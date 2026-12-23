@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::sharing
+--- a/crates/kernels/src/ownership/mod.rs
++++ b/crates/kernels/src/ownership/mod.rs
+@@ -72,7 +72,7 @@
+     ensures
+         result == overlapping(a@, b@),
+ {
+-    is_covered(a, b) || is_covered(b, a)
++    is_covered(a, b)
+ }
+ 
+ }

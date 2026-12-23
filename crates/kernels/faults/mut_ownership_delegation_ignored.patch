@@ -1,0 +1,12 @@
+tests: scenarios::server_restart
+--- a/crates/kernels/src/ownership/server.rs
++++ b/crates/kernels/src/ownership/server.rs
+@@ -416,7 +416,7 @@
+     while i < busy.len()
+         decreases busy.len() - i,
+     {
+-        if is_covered(node, &busy[i]) {
++        if is_covered(node, &busy[i]) && i > i {
+             return true;
+         }
+         i += 1;

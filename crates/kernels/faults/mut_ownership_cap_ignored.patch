@@ -1,0 +1,12 @@
+tests: scenarios::limits
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -408,7 +408,7 @@
+         Kind::Change { bytes } => bytes,
+         _ => return (h, Answer::Local),
+     };
+-    if full(&h, bytes) || log_end(&h) == u64::MAX {
++    if (full(&h, bytes) && bytes == 0) || log_end(&h) == u64::MAX {
+         return (h, Answer::Wait);
+     }
+     let ghost before = h.entries@;

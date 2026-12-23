@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::server_restart
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -39,7 +39,7 @@
+         return (s, stale);
+     };
+     let log = s.logs[i];
+-    if seq == 0 || seq - 1 != log.applied {
++    if seq == 0 || seq <= log.applied {
+         return (s, Out { reply: Reply::Position { upto: log.applied }, sync: false });
+     }
+     let mut s = s;

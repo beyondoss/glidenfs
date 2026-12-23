@@ -44,6 +44,14 @@ debug = false
 debug-assertions = false
 overflow-checks = true
 
+# The ownership model (crates/kernels/tests/ownership_model) explores millions
+# of states in an ordinary `cargo test`.
+[profile.test.package.glidenfs-kernels]
+opt-level = 3
+
+[profile.test.package.stateright]
+opt-level = 3
+
 [profile.dev]
 debug = "line-tables-only"
 

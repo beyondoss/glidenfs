@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::server_restart
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -71,7 +71,7 @@
+     let mut s = s;
+     s.logs.set(i, Log { durable: log.applied, ..log });
+     assert(s.logs@[i as int].owner == owner);
+-    (s, Out { reply: Reply::Synced { upto: log.applied }, sync: true })
++    (s, Out { reply: Reply::Synced { upto: log.applied }, sync: false })
+ }
+ 
+ pub(super) fn release(s: Server, owner: u64, number: u64) -> (result: (Server, Out))

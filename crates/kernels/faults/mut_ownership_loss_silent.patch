@@ -1,0 +1,15 @@
+verus: refused
+tests: scenarios::lossy
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -468,9 +468,7 @@
+         result.lost == (h.lost || h.entries@.len() > 0),
+ {
+     let mut h = h;
+-    if h.entries.len() > 0 {
+-        h.lost = true;
+-    }
++
+     h.grants = Vec::new();
+     h
+ }

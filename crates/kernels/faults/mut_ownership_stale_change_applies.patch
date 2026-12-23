@@ -1,0 +1,14 @@
+verus: refused
+tests: scenarios::lossy
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -32,9 +32,6 @@
+         !(result.1.reply is Apply) ==> result.0 == s,
+ {
+     let stale = Out { reply: Reply::Stale { number }, sync: false };
+-    if find_grant(&s.grants, owner, number).is_none() {
+-        return (s, stale);
+-    }
+     let Some(i) = find_log(&s.logs, owner) else {
+         return (s, stale);
+     };

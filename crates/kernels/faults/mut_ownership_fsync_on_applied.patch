@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::server_restart
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -712,7 +712,7 @@
+             let end = log_end(&h);
+             let mut h = h;
+             if !h.lost && h.base <= upto && upto <= end {
+-                h.applied = upto;
++                return (synced(h, upto), Answer::Done);
+             }
+             (h, Answer::Done)
+         },

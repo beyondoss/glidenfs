@@ -1,0 +1,15 @@
+verus: refused
+tests: scenarios::locks
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -390,10 +390,6 @@
+     if h.lost {
+         return (h, Answer::Error);
+     }
+-    if matches!(asked.kind, Kind::Outside) {
+-        let answer = after_log(&h);
+-        return (h, answer);
+-    }
+     let number = match claim(&h.grants, &asked.names, asked.links, now) {
+         Claim::Alone { number } => number,
+         Claim::Busy => return (h, Answer::Wait),

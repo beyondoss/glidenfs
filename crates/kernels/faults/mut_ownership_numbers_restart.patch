@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::server_restart
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -159,7 +159,7 @@
+         i += 1;
+     }
+     Server {
+-        last: s.last,
++        last: 0,
+         grants: s.grants,
+         logs,
+         recalled: Vec::new(),

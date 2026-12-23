@@ -1,0 +1,19 @@
+tests: scenarios::sharing
+--- a/crates/kernels/src/ownership/server.rs
++++ b/crates/kernels/src/ownership/server.rs
+@@ -391,15 +391,6 @@
+ /// Whether someone waits for, or contended, anything overlapping `node`.
+ fn contended(s: &Server, node: &Node, now: u64) -> bool {
+     let mut i: usize = 0;
+-    while i < s.waiters.len()
+-        decreases s.waiters.len() - i,
+-    {
+-        if overlaps(&s.waiters[i].node, node) {
+-            return true;
+-        }
+-        i += 1;
+-    }
+-    let mut i: usize = 0;
+     while i < s.cooled.len()
+         decreases s.cooled.len() - i,
+     {

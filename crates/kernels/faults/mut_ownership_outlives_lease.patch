@@ -1,0 +1,12 @@
+tests: scenarios::pauses
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -648,7 +648,7 @@
+ 
+ fn deadline(sent: u64, asked_in: u64, now_in: u64) -> u64 {
+     if asked_in == now_in {
+-        sent.saturating_add(LEASE_MS)
++        sent.saturating_add(LEASE_MS).saturating_add(LEASE_MS)
+     } else {
+         0
+     }

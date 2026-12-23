@@ -1,0 +1,17 @@
+verus: refused
+tests: scenarios::borders
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -352,11 +352,7 @@
+         result is Server <==> h.entries@.len() == 0,
+         result is Server || result is Wait,
+ {
+-    if h.entries.len() == 0 {
+-        Answer::Server
+-    } else {
+-        Answer::Wait
+-    }
++    Answer::Server
+ }
+ 
+ struct Call {

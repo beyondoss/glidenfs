@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::pauses
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -668,7 +668,7 @@
+         h.generation != generation ==> forall|node: Seq<u64>, now: u64|
+             !answers(result.grants@, node, now),
+ {
+-    if h.generation == generation {
++    if h.generation <= generation {
+         return h;
+     }
+     let mut h = lapse(h);

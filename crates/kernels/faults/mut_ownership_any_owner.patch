@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::copies
+--- a/crates/kernels/src/ownership/server.rs
++++ b/crates/kernels/src/ownership/server.rs
+@@ -343,7 +343,7 @@
+                     == number),
+         decreases grants.len() - i,
+     {
+-        if grants[i].owner == owner && grants[i].number == number {
++        if grants[i].number == number {
+             return Some(i);
+         }
+         i += 1;

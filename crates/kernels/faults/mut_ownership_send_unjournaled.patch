@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::holder_crash
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -758,7 +758,7 @@
+     if h.journaled < end {
+         due.push(Due::Journal { upto: end });
+     }
+-    if h.applied < h.journaled {
++    if h.applied < end {
+         let at = (h.applied - h.base) as usize;
+         due.push(Due::Entry { number: h.entries[at].number, seq: h.applied + 1 });
+     }

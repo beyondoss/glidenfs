@@ -1588,6 +1588,23 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
   durability on the underlying block store. Exclusive creation across
   restart and all lock/recovery interleavings remain unverified.
 
+## Ownership (decisions only, not wired)
+
+Nothing in the server calls this yet. A holder may be given a file or folder,
+answer for it without asking, and send its changes later.
+[`ownership`](crates/kernels/src/ownership/mod.rs) has one pure step for the
+server's side and one for the holder's, and Verus proves with no bound that no
+two grants overlap, a number is never given twice, a number that is not live
+moves nothing, a holder's log arrives with no gap, and only a synced position
+counts as saved. The [model](crates/kernels/tests/ownership_model/main.rs) runs
+both steps against a plain client, lost and late messages, restarts, pauses,
+copies and sandbox death; its header says what it leaves out.
+
+The wiring must provide: a sync before any step that says so; every byte-range
+lock and every request of a non-holder through the server; the folders above
+every file handle; room on the volume for one cap per holder; and an owner
+identity that a copy of a running sandbox does not share.
+
 ## What would qualify a release?
 
 Use the same identified release executable and storage configuration throughout.
