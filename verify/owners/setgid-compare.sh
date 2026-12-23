@@ -76,7 +76,9 @@ head -c 32 /dev/urandom >$w/e/private/.glidenfs-key
 printf GNFSNEW1 >$w/e/private/.glidenfs-epoch
 chmod 600 $w/e/private/.glidenfs-key $w/e/private/.glidenfs-epoch
 chown -R 4294967294:4294967294 $w/e/private
-"$bin/glidenfs-prepare" --user 5000:5000 --export "$ip" 20801 $w/e "$ip" 290000000 \
+mkdir -p /sys/fs/cgroup/gnfs-compare
+"$bin/glidenfs-prepare" --user 5000:5000 --cgroup /sys/fs/cgroup/gnfs-compare \
+    --export "$ip" 20801 $w/e "$ip" 290000000 \
     -- "$bin/glidenfs" --recovery --attested </dev/null >/tmp/compare.said 2>/tmp/compare.err &
 server=$!
 for _ in $(seq 100); do grep -qx READY /tmp/compare.said && break; sleep 0.2; done

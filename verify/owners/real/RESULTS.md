@@ -48,18 +48,29 @@ NFS (`failed to mount overlay: invalid argument`). Docker falls back to the
 
 ## Slower than you might expect
 
-SQLite, WAL, `synchronous=FULL`, commits per second:
+SQLite, WAL, `synchronous=FULL`, one writer, commits per second (3 runs, median):
 
-| | 1 writer | 16 writers |
+| | same zone (0.4 ms) | 0.5 ms further away |
 |---|---|---|
-| Client's own disk (EBS gp3) | about 890 | about 890 |
-| Linux NFS server | 255 | 162 |
-| GlideNFS | 70 | 61 |
+| Linux NFS server | 542 | 257 |
+| Linux NFS server, delegations off | 156 | 69 |
+| GlideNFS | 168 | 73 |
+| GlideNFS, `PRAGMA locking_mode=EXCLUSIVE` | 2,034 | not measured |
+
+The client's own disk (EBS gp3) does about 890. With 16 writers, across two
+zones, GlideNFS did 61 and Linux's server 162.
 
 A database that commits one small transaction at a time feels this most. Per
-commit the client sends about 15 requests to GlideNFS (locks, attributes,
-reads, writes), each about 0.85 ms. With Linux's server it sends only the
-writes and a commit: it lets the client keep the locks and cache to itself.
+commit the client sends about 15 requests to GlideNFS, one after another
+(locks, attributes, reads, writes), and most of the time is the network.
+Linux's server grants the client a write delegation: it keeps the locks and
+cache to itself and sends only the writes and a commit. GlideNFS grants no
+delegations.
+
+**If one process uses the database**, set `PRAGMA locking_mode=EXCLUSIVE`
+before the first access: SQLite keeps its lock and sends about one request per
+commit. No other connection can use the database meanwhile. Otherwise, keep
+the client in the server's zone.
 
 The cost of `lookupcache=none` (30 runs each, express with its
 `node_modules`):
