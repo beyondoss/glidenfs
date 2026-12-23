@@ -210,24 +210,13 @@ impl Trace<'_> {
 
     fn after_mutation(
         &mut self,
-        peer: Peer,
         dir: &[u8],
         prefix: &Page,
         names: &HashMap<String, u64>,
-        listed_since: bool,
     ) -> Result<()> {
         let cursor = prefix.cursor()?;
-        // GlideNFS keeps one checkpoint per directory (NB-4): a stale verifier
-        // continues from the last cookie it issued by re-finding that
-        // entry's name (RFC 8881 §18.23.3 "SHOULD NOT" invalidate a cookie).
-        // The anchor gone, or another listing since, is NOT_SAME.
-        if peer == Peer::GlideNfs {
-            let (anchor, _, _) = prefix.entries.last().ok_or("empty prefix")?;
-            if listed_since || !names.contains_key(anchor) {
-                let req = self.list_request(dir, cursor, ALL, FILEID)?;
-                return self.rejected_page(req, NOT_SAME);
-            }
-        }
+        // RFC 8881 §18.23.3: a cookie "SHOULD NOT" change when the directory
+        // is modified, so both servers continue from it.
         // The moved entry may have
         // crossed the cursor, but both untouched names should survive once.
         let continued = self.page(dir, cursor, ALL)?;
@@ -241,7 +230,7 @@ impl Trace<'_> {
                 .count();
             ensure(
                 count == 1,
-                "Linux continuation lost or repeated an unchanged entry",
+                "continuation lost or repeated an unchanged entry",
             )?;
         }
         Ok(())
@@ -274,7 +263,7 @@ pub(crate) fn check(
     writer.close(&file, true)?;
     let id = reader.file_id(&file.handle)?;
     names.insert(FIRST.into(), id);
-    reader.after_mutation(peer, &dir, &start, &names, false)?;
+    reader.after_mutation(&dir, &start, &names)?;
     witness(FIRST)?;
     reader.bounds(&dir, peer, &names, log)?;
     ensure(
@@ -310,24 +299,15 @@ pub(crate) fn check(
         if !was_old {
             raced.validate(&names, true)?;
         }
-        if peer == Peer::GlideNfs {
-            ensure(
-                raced.verifier == if was_old { before } else { after },
-                "torn directory snapshot",
-            )?;
-        }
-        // The RENAME overlapped a full listing: it replaced the directory's checkpoint.
-        reader.after_mutation(peer, &dir, &prefix, &names, true)?;
+        reader.after_mutation(&dir, &prefix, &names)?;
         reader.entry(&dir, old, None)?;
         reader.entry(&dir, new, Some(&file.handle))?;
         let fresh = reader.page(&dir, Cursor::default(), ALL)?;
         fresh.validate(&names, true)?;
-        if peer == Peer::GlideNfs {
-            ensure(
-                saved.verifier == before && fresh.verifier == after,
-                "stale verifier on new request",
-            )?;
-        }
+        ensure(
+            raced.verifier == saved.verifier && fresh.verifier == saved.verifier,
+            "a change to the directory changed the cookie verifier",
+        )?;
         witness(new)?;
         writeln!(
             log,
@@ -342,7 +322,7 @@ pub(crate) fn check(
     let prefix = reader.page(&dir, Cursor::default(), ONE)?;
     writer.remove(&other, old)?;
     names.remove(old);
-    reader.after_mutation(peer, &dir, &prefix, &names, false)?;
+    reader.after_mutation(&dir, &prefix, &names)?;
     reader
         .page(&dir, Cursor::default(), ALL)?
         .validate(&names, true)?;

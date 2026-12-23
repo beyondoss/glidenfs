@@ -41,8 +41,6 @@ pub(crate) mod args;
 mod attribute_table;
 mod attrs;
 pub(crate) use attrs::Bitmap;
-#[cfg(test)]
-pub(crate) use readdir::zero_offsets;
 mod attributes;
 mod catalog;
 mod creation;
@@ -169,8 +167,6 @@ pub(crate) struct Volume {
     records: Option<records::Records>,
     pseudo: Vec<u8>,
     catalog: Mutex<catalog::Catalog>,
-    /// Where each directory's last listing stopped.
-    listings: Mutex<readdir::Listings>,
     verifier: [u8; 8],
     // First change value of every object in this instance (kernels::change).
     change_seed: u64,
@@ -324,7 +320,6 @@ impl Volume {
             records: None,
             pseudo,
             catalog: Mutex::new(catalog),
-            listings: Mutex::default(),
             boot: random()?,
             catalog_repairs: AtomicU64::new(0),
             errors: errors::Unexpected::default(),

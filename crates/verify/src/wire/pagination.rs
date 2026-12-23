@@ -270,19 +270,28 @@ pub(crate) fn check(
         saved.cookie, saved.verifier
     )
     .map_err(|e| e.to_string())?;
-    let req = small.list_request(&dir, saved, 184, 1 << 3)?;
-    small.rejected_page(req, NOT_SAME)?;
     ensure(
         expected.remove("item") && expected.insert("moved".into()),
         "unexpected rename fixture",
+    )?;
+    // RFC 8881 §18.23.3: a cookie "SHOULD NOT" change when the directory is
+    // modified: the cursor saved before the RENAME continues.
+    let req = small.list_request(&dir, saved, 184, 1 << 3)?;
+    let reply = small.rpc(req)?;
+    let mut res = Xdr(&reply);
+    res.op(22)?;
+    res.op(26)?;
+    ensure(
+        res.quad()? == saved.verifier,
+        "a RENAME changed the cookie verifier",
     )?;
     let mut fresh = Scan::default();
     while !fresh.eof {
         small.next_page(&mut fresh, &dir, 184, expected)?;
     }
     ensure(
-        fresh.next.verifier != saved.verifier,
-        "stale verifier after restart",
+        fresh.next.verifier == saved.verifier,
+        "a restarted listing changed the cookie verifier",
     )?;
     let pins = small.resolve(Some(&dir), "pin-check")?;
     small.handle_page(&pins, descriptors, log)?;
@@ -290,7 +299,7 @@ pub(crate) fn check(
     large.destroy(second)?;
     writeln!(
         log,
-        "NOT_SAME stale continuation, restarted pages={} pairs={},{}",
+        "stale cursor continued, restarted pages={} pairs={},{}",
         fresh.pages, small.report.pairs, large.report.pairs
     )
     .map_err(|e| e.to_string())?;

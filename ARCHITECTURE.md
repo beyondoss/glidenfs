@@ -1160,12 +1160,20 @@ VERIFY followed by SETATTR is two operations with no lock between them. RFC
 8881 §18.30.4 only advises that a server avoid delays between the two, so the
 server makes no isolation claim: a concurrent change can land between them.
 
-READDIR returns ordinal cookies. One optional checkpoint per pinned directory
-records the change value, cookie, local directory offset and first omitted
-name. A continuation first checks the cookie verifier, then checks the
-name after seeking. If the checkpoint is missing or unsuitable the server
-scans from the start. No directory stream survives the call. Interleaved
-walks may displace each other's checkpoints and force repeated scans.
+A READDIR cookie is the file system's directory position after its entry
+(`d_off`) plus 3, past the reserved cookies (RFC 8881 §18.23.3). The server
+keeps nothing between pages: it opens the directory with the caller's read
+permission, seeks and reads. ext4 orders a directory by a keyed 63-bit hash of
+the name, so a cookie stays good across removes, creates and renames, a restart
+and a second client, and a listing returns every name that is there throughout
+exactly once. The cookie verifier names the cookie scheme, not a state of the
+directory, so a change never makes NOT_SAME. A cookie no listing returned is
+BAD_COOKIE when the file system refuses the seek, and otherwise continues from
+that position, as in nfsd. Limits: the guarantee is the exported file system's
+(tmpfs before Linux 6.6 numbers entries by index and can skip), it needs a
+64-bit server, and two names with one 63-bit hash would share a cookie.
+Each page is read under State's shared claim, so it shows one state of the
+directory; two pages may show two.
 If a page requests filehandles, a new child descriptor becomes a pinned
 handle only after the encoded entry fits both page and channel limits.
 
@@ -1370,7 +1378,8 @@ key and the client records back together, and the server cannot detect it.
 | What a client holds from the lost instances | After the restore |
 | --- | --- |
 | Write verifier of an UNSTABLE write | differs (2^-39 per pair), so COMMIT makes the client send the data again |
-| Change value, READDIR cookie verifier | differs (2^-39 per pair), so caches are read again |
+| Change value | differs (2^-39 per pair), so caches are read again |
+| READDIR cookie and verifier | still good: the copy keeps the directory hash seed, and a name it lacks is not listed |
 | Client ID, session, stateid | random per instance: refused as stale or bad |
 | Filehandle | an object the copy does not hold is STALE |
 | Right to reclaim | **not safe by itself**: an older record can name a client that has since lost its state, which [§8.4.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.3) says must be refused |

@@ -270,8 +270,7 @@ pub enum Op<T: Types> {
         /// The current file.
         file: T::Object,
     },
-    /// READDIR: the listing and its verifier are of one state of the
-    /// directory.
+    /// READDIR: one page is of one state of the directory.
     List {
         /// Directory.
         dir: T::Object,

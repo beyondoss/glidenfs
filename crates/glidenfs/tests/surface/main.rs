@@ -269,7 +269,8 @@ fn readdir_in_small_pages_lists_every_entry_once() -> Res<()> {
 // RFC 8881 §18.23.3: "NFS4ERR_BAD_COOKIE: The cookie ... is not valid";
 // cookies 1 and 2 are reserved (§18.23.3: "cookie values of 1 and 2 ... are
 // reserved"). The cookie of the last entry resumes at the end of the
-// directory: no entries, eof. A cookie beyond it was never issued.
+// directory: no entries, eof. A cookie past every directory position was never
+// issued.
 #[test]
 fn readdir_cookie_at_the_end_is_empty_and_beyond_it_is_bad() -> Res<()> {
     let mut c = populated(4)?;
@@ -278,7 +279,7 @@ fn readdir_cookie_at_the_end_is_empty_and_beyond_it_is_bad() -> Res<()> {
     let last = whole.entries.last().ok_or("empty")?.0;
     let at_end = readdir(&mut c, &dir, last, whole.verifier, 8192)?.map_err(|s| format!("{s}"))?;
     assert!(at_end.entries.is_empty() && at_end.eof);
-    for cookie in [1, 2, last + 1, last + 9] {
+    for cookie in [1, 2, u64::MAX] {
         assert_eq!(
             readdir(&mut c, &dir, cookie, whole.verifier, 8192)?.err(),
             Some(BAD_COOKIE),
@@ -290,36 +291,79 @@ fn readdir_cookie_at_the_end_is_empty_and_beyond_it_is_bad() -> Res<()> {
     Ok(())
 }
 
-// RFC 8881 §18.23.3: a cookie verifier that no longer matches "SHOULD NOT"
-// invalidate a cookie when the directory changed; this server resumes after
-// the last entry it returned (the entry named by the cookie), and answers
-// NFS4ERR_NOT_SAME when that entry is gone.
+// RFC 8881 §18.23.3: "the cookie value SHOULD NOT change if the directory is
+// modified" and §18.23.4: a server "SHOULD make every effort to avoid" a
+// cookie it cannot continue from. So a listing continued across changes returns
+// every entry that is there throughout exactly once, and no entry twice. The
+// client removes each name a page held before asking for the next one (`rm
+// -r`), while other names are created and renamed.
 #[test]
-fn readdir_resumes_after_a_directory_change_while_its_last_entry_stands() -> Res<()> {
-    let mut c = populated(9)?;
-    let dir = c.dir.clone();
-    let whole = readdir(&mut c, &dir, 0, 0, 8192)?.map_err(|s| format!("{s}"))?;
-    let names: Vec<_> = whole.entries.iter().map(|e| e.1.clone()).collect();
-    let first = readdir(&mut c, &dir, 0, 0, 90)?.map_err(|s| format!("{s}"))?;
-    assert!(!first.eof);
-    let cut = first.entries.len();
-    let (cookie, last) = first.entries.last().cloned().ok_or("empty")?;
-    // A change the listing did not see: the verifier is stale.
-    wire_create(&mut c, b"zz-new")?;
-    let rest = readdir(&mut c, &dir, cookie, first.verifier, 8192)?
-        .map_err(|s| format!("stale verifier: status {s}"))?;
-    let rest_names: Vec<_> = rest.entries.iter().map(|e| e.1.clone()).collect();
-    for name in &names[cut..] {
-        assert_eq!(rest_names.iter().filter(|n| *n == name).count(), 1);
+fn a_listing_continues_across_removes_creates_and_renames() -> Res<()> {
+    for n in [30, 1000] {
+        let mut c = populated(n)?;
+        let (dir, host) = (c.dir.clone(), c.host_dir());
+        let mut seen = std::collections::BTreeMap::<Vec<u8>, usize>::new();
+        let mut renamed = std::collections::BTreeSet::new();
+        let (mut cookie, mut verifier) = (0, 0);
+        for round in 0.. {
+            assert!(round <= 2 * n, "listing of {n} does not end");
+            let page = readdir(&mut c, &dir, cookie, verifier, 512)?
+                .map_err(|s| format!("{n} names, page {round}: READDIR status {s}"))?;
+            verifier = page.verifier;
+            for (next, name) in &page.entries {
+                cookie = *next;
+                *seen.entry(name.clone()).or_default() += 1;
+                let mut args = Enc::default();
+                args.opaque(name);
+                assert_eq!(wire_exec(&mut c, &dir, nfs::REMOVE, &args)?.0, nfs::OK);
+            }
+            if page.eof {
+                break;
+            }
+            wire_create(&mut c, format!("new{round}").as_bytes())?;
+            let other = (0..n)
+                .rev()
+                .map(|i| format!("f{i}"))
+                .find(|f| !seen.contains_key(f.as_bytes()) && host.join(f).exists());
+            if let Some(other) = other {
+                std::fs::rename(host.join(&other), host.join(format!("ren{round}")))
+                    .map_err(|e| e.to_string())?;
+                renamed.insert(other.into_bytes());
+            }
+        }
+        assert!(seen.values().all(|&times| times == 1), "{n}: {seen:?}");
+        let missed: Vec<_> = (0..n)
+            .map(|i| format!("f{i}").into_bytes())
+            .filter(|f| !renamed.contains(f) && !seen.contains_key(f))
+            .collect();
+        assert!(missed.is_empty(), "{n} names, never listed: {missed:?}");
     }
-    assert!(names[..cut].iter().all(|n| !rest_names.contains(n)));
-    assert!(rest.eof);
-    // The entry the cookie follows is removed: the cookie cannot be honoured.
+    Ok(())
+}
+
+// RFC 8881 §18.23.3: the client uses the cookie "for subsequent READDIR
+// operations so that it may continue reading a directory"; it names a place in
+// the directory, not a state of one client. Another client continues from it,
+// also after the entry it was returned with is gone.
+#[test]
+fn a_cookie_continues_for_a_second_client_after_its_entry_is_removed() -> Res<()> {
+    let mut a = populated(9)?;
+    let mut b = Client::new(2)?;
+    let dir = a.dir.clone();
+    let whole = readdir(&mut a, &dir, 0, 0, 8192)?.map_err(|s| format!("{s}"))?;
+    let first = readdir(&mut a, &dir, 0, 0, 90)?.map_err(|s| format!("{s}"))?;
+    let (cookie, last) = first.entries.last().cloned().ok_or("empty")?;
     let mut args = Enc::default();
     args.opaque(&last);
-    assert_eq!(wire_exec(&mut c, &dir, nfs::REMOVE, &args)?.0, nfs::OK);
+    assert_eq!(wire_exec(&mut a, &dir, nfs::REMOVE, &args)?.0, nfs::OK);
+    let rest =
+        readdir(&mut b, &dir, cookie, first.verifier, 8192)?.map_err(|s| format!("status {s}"))?;
+    assert!(rest.eof);
+    let names = |p: &Page| p.entries.iter().map(|e| e.1.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&rest), names(&whole)[first.entries.len()..]);
+    // A verifier this server never returned for the directory is refused.
     assert_eq!(
-        readdir(&mut c, &dir, cookie, first.verifier, 8192)?.err(),
+        readdir(&mut b, &dir, cookie, first.verifier ^ 1, 8192)?.err(),
         Some(NOT_SAME)
     );
     Ok(())

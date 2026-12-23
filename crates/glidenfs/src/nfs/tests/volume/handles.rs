@@ -6,7 +6,7 @@ use super::namespace::{named, raw, readdir_all};
 use super::state_rows::{ACCESS_READ, NOCREATE_NULL};
 use super::*;
 use crate::status::PERM;
-use crate::status::{ACCESS, EXIST, NO_FH, NOENT, NOT_SAME, NOTDIR, STALE, SYMLINK, WRONG_TYPE};
+use crate::status::{ACCESS, EXIST, NO_FH, NOENT, NOTDIR, STALE, SYMLINK, WRONG_TYPE};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
@@ -332,79 +332,78 @@ fn page(
     Ok(Ok((verifier, entries, x.word()? == 1)))
 }
 
-// RFC 8881 §18.23.3: the cookie SHOULD NOT change when the directory is
-// modified. Continuing with the last issued cookie after an unrelated
-// mutation (here: removing an entry already returned) must return every
-// remaining entry exactly once, not NFS4ERR_NOT_SAME.
-//
-// Also on a directory whose entries all report offset 0 (a hashed directory can
-// issue it): 0 is an offset, not "unknown", so the last issued cookie still
-// continues after the removal; nothing in §18.23.3 lets an offset value decide
-// whether a "SHOULD NOT" invalidation happens.
+// RFC 8881 §18.23.3: the cookie "SHOULD NOT change if the directory is
+// modified". Removing an entry already returned (the first of a page, or the
+// very one the cookie came with) leaves the cookie good: every other entry is
+// returned exactly once.
 #[test]
-fn readdir_continuation_survives_an_unrelated_mutation() -> Result<()> {
-    continuation_survives_a_removal()?;
-    let _zero = crate::volume::zero_offsets::arm();
-    continuation_survives_a_removal()
-}
-
-fn continuation_survives_a_removal() -> Result<()> {
-    let e = Escape::new()?;
-    let names: Vec<Vec<u8>> = (0..40)
-        .map(|i| format!("entry-{i:03}").into_bytes())
-        .collect();
-    for n in &names {
-        fs::write(
-            e.f.root.join(std::str::from_utf8(n).map_err(|_| BAD_XDR)?),
-            b"",
-        )?;
-    }
-    let mut p = e.f.caller_sized(true, 8192, 4096)?;
-    let (mut cookie, mut verifier) = (0, 0);
-    let mut seen = Vec::new();
-    for pages in 0.. {
-        assert!(pages < 100, "listing does not terminate");
-        let (next, entries, eof) = page(&e.f, &mut p, cookie, verifier)?.map_err(Status)?;
-        verifier = next;
-        seen.extend(entries.iter().map(|(_, n)| n.clone()));
-        if eof {
-            break;
+fn readdir_continuation_survives_the_removal_of_returned_entries() -> Result<()> {
+    for at_cookie in [false, true] {
+        let e = Escape::new()?;
+        let names: Vec<Vec<u8>> = (0..40)
+            .map(|i| format!("entry-{i:03}").into_bytes())
+            .collect();
+        for n in &names {
+            fs::write(
+                e.f.root.join(std::str::from_utf8(n).map_err(|_| BAD_XDR)?),
+                b"",
+            )?;
         }
-        cookie = entries.last().ok_or(BAD_XDR)?.0;
-        // Unrelated to the continuation: an entry the client already holds.
-        let first = &entries.first().ok_or(BAD_XDR)?.1;
-        let removed = e.f.at(&mut p, Place::Root, &named(OP_REMOVE, first)?)?;
-        assert_eq!(removed.status, 0, "REMOVE");
+        let mut p = e.f.caller_sized(true, 8192, 4096)?;
+        let (mut cookie, mut verifier) = (0, 0);
+        let mut seen = Vec::new();
+        for pages in 0.. {
+            assert!(pages < 100, "listing does not terminate");
+            let (next, entries, eof) = page(&e.f, &mut p, cookie, verifier)?.map_err(Status)?;
+            verifier = next;
+            seen.extend(entries.iter().map(|(_, n)| n.clone()));
+            if eof {
+                break;
+            }
+            cookie = entries.last().ok_or(BAD_XDR)?.0;
+            let gone = if at_cookie {
+                entries.last()
+            } else {
+                entries.first()
+            };
+            let gone = &gone.ok_or(BAD_XDR)?.1;
+            let removed = e.f.at(&mut p, Place::Root, &named(OP_REMOVE, gone)?)?;
+            assert_eq!(removed.status, 0, "REMOVE");
+        }
+        seen.sort();
+        assert_eq!(seen, names, "removing the cookie's entry: {at_cookie}");
     }
-    seen.sort();
-    assert_eq!(seen, names);
     Ok(())
 }
 
-// RFC 8881 §18.23.3: a cookie whose anchor entry is gone no longer continues
-// the listing: "NFS4ERR_NOT_SAME" (§15.1.1.? cookieverf mismatch), and a
-// cookie the server never issued is refused the same way once the verifier is
-// stale.
+// RFC 8881 §18.23.4: "if the file system has been migrated, the server might or
+// might not be able to use the same cookie values": a restarted server on the
+// same file system can, so it keeps the verifier and continues the listing.
 #[test]
-fn readdir_continuation_after_its_anchor_vanishes_is_not_same() -> Result<()> {
+fn readdir_continues_after_a_restart_of_the_server() -> Result<()> {
     let e = Escape::new()?;
     for i in 0..40 {
         fs::write(e.f.root.join(format!("entry-{i:03}")), b"")?;
     }
     let mut p = e.f.caller_sized(true, 8192, 4096)?;
-    let (verifier, entries, eof) = page(&e.f, &mut p, 0, 0)?.map_err(Status)?;
+    let (verifier, mut seen, eof) = page(&e.f, &mut p, 0, 0)?.map_err(Status)?;
     assert!(!eof);
-    let (cookie, last) = entries.last().ok_or(BAD_XDR)?.clone();
-    let removed = e.f.at(&mut p, Place::Root, &named(OP_REMOVE, &last)?)?;
-    assert_eq!(removed.status, 0, "REMOVE");
-    assert_eq!(
-        page(&e.f, &mut p, cookie, verifier)?.err(),
-        Some(NOT_SAME.0)
-    );
-    assert_eq!(
-        page(&e.f, &mut p, cookie + 1, verifier)?.err(),
-        Some(NOT_SAME.0)
-    );
+    let cookie = seen.last().ok_or(BAD_XDR)?.0;
+    let f = restarted(&e, "restart")?.0;
+    let mut p = f.caller_sized(true, 8192, 4096)?;
+    let mut at = cookie;
+    loop {
+        let (_, entries, eof) = page(&f, &mut p, at, verifier)?.map_err(Status)?;
+        at = entries.last().map_or(at, |e| e.0);
+        seen.extend(entries);
+        if eof {
+            break;
+        }
+    }
+    let mut names: Vec<_> = seen.into_iter().map(|(_, n)| n).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 40);
     Ok(())
 }
 

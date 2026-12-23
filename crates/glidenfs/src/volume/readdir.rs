@@ -1,11 +1,12 @@
 //! READDIR (RFC 8881 §18.23): the listing is read under a shared claim on the
 //! directory.
-//! Wire cookies are ordinals; where the last page stopped is kept so that the
-//! next one need not scan from the start.
+//! A wire cookie is the file system's own directory position after the entry,
+//! so the server keeps nothing between pages.
 use super::*;
 use crate::budget::Budget;
 use crate::status::{BAD_COOKIE, DELAY, NOENT, NOT_SAME, SERVERFAULT, STALE, TOOSMALL};
 use attrs::{RDATTR_ERROR, bitmap};
+use cookie::{COOKIE_VERIFIER, after, position};
 use execute::Pinned;
 use stat::Stat;
 use std::os::unix::ffi::OsStrExt;
@@ -23,192 +24,80 @@ struct Listed<'a> {
 /// A listing about to be made: `dir` is `None` for the pseudo-root.
 struct Listing {
     dir: Option<(ObjectId, Arc<data::Descriptor>)>,
-    change: u64,
-    saved: Option<Box<Checkpoint>>,
-    anchor: Option<Vec<u8>>,
+    /// Where the kernel resumes; `None` at the start.
+    position: Option<u64>,
+    verifier: u64,
 }
 
-/// Directories whose stopping place is kept.
-const LISTINGS: usize = 1024;
+/// Cookies (RFC 8881 §18.23.3). A cookie is the directory position after its
+/// entry (`d_off`), so it stays good while names are removed, created and
+/// renamed, across a restart and for every client. ext4 orders a directory by
+/// a keyed 63-bit hash of the name, which makes the positions stable; two
+/// names of one hash (about 2^-63 a pair) would share a position, and a page
+/// cut between them would repeat one.
+mod cookie {
+    use super::{BAD_COOKIE, Result, SERVERFAULT, Status};
 
-/// Where each directory's last page stopped.
-#[derive(Default)]
-pub(super) struct Listings(HashMap<ObjectId, Box<Checkpoint>>);
+    /// The cookie verifier of a real directory: it names this cookie scheme,
+    /// not a state of the directory, because no change to a directory makes a
+    /// position stale. A new scheme takes a new value, and clients holding old
+    /// cookies get NOT_SAME.
+    pub(super) const COOKIE_VERIFIER: u64 = u64::from_be_bytes(*b"d_off v1");
 
-impl Listings {
-    fn take(&mut self, dir: ObjectId) -> Option<Box<Checkpoint>> {
-        self.0.remove(&dir)
+    /// Cookies 0, 1 and 2 are reserved (RFC 8881 §18.23.3), and a position
+    /// may be any of them.
+    const RESERVED: u64 = 3;
+
+    pub(super) fn after(offset: i64) -> Result<u64> {
+        // A position is never negative (`loff_t`), so one that is, is a fault.
+        u64::try_from(offset)
+            .ok()
+            .and_then(|at| at.checked_add(RESERVED))
+            .ok_or(SERVERFAULT)
     }
 
-    fn keep(&mut self, dir: ObjectId, point: Option<Box<Checkpoint>>) {
-        let Some(point) = point else { return };
-        // A listing that lost its place restarts from a stale verifier with
-        // NOT_SAME, or rescans.
-        if self.0.len() >= LISTINGS
-            && !self.0.contains_key(&dir)
-            && let Some(other) = self.0.keys().next().copied()
-        {
-            self.0.remove(&other);
+    pub(super) fn position(cookie: u64) -> Result<Option<u64>> {
+        if cookie == 0 {
+            return Ok(None);
         }
-        self.0.insert(dir, point);
+        cookie
+            .checked_sub(RESERVED)
+            .filter(|&at| i64::try_from(at).is_ok())
+            .map(Some)
+            .ok_or(BAD_COOKIE)
     }
-}
 
-// Wire cookies stay ordinal. Never use a client value as a kernel offset.
-// Only a matching continuation on an unchanged directory may skip a scan.
-struct Checkpoint {
-    change: u64,
-    cookie: u64,
-    position: u64,
-    // The first omitted name, and the last returned one (entry cookie - 1).
-    next: Box<[u8]>,
-    last: Box<[u8]>,
-}
-
-impl Checkpoint {
-    fn resume(&self, who: &AsCaller<'_>, dir: &File) -> Option<(fs::Dir, fs::DirEntry)> {
-        let file = disk::caller::list(who, dir).ok()?;
-        fs::seek(&file, fs::SeekFrom::Start(self.position)).ok()?;
-        let mut dir = fs::Dir::new(file).ok()?;
-        let entry = dir.next()?.ok()?;
-        // Hash collisions can make an offset ambiguous. Validate the
-        // first omitted name before trusting this position.
-        (entry.file_name().to_bytes() == self.next.as_ref()).then_some((dir, entry))
-    }
-}
-
-// RFC 8881 §18.23.3 "SHOULD NOT" invalidate a cookie when the directory is
-// modified. A continuation whose verifier is stale is still exact when it is
-// the cookie this server last issued: that cookie ends at `last`, so
-// re-finding `last` in the current listing and renumbering after it returns
-// every entry that follows it once. A vanished `last` is NFS4ERR_NOT_SAME.
-fn rebase(saved: &Option<Box<Checkpoint>>, cookie: u64) -> Option<&[u8]> {
-    saved
-        .as_deref()
-        .filter(|point| point.cookie == cookie)
-        .map(|point| point.last.as_ref())
-}
-
-// A stale verifier is not fatal when this cookie is the one this server last
-// issued for the directory (see `rebase`): the bytes to resume after, or
-// `NOT_SAME` when they are gone. A current verifier resumes by cookie alone.
-fn resume_anchor(
-    saved: Option<&Option<Box<Checkpoint>>>,
-    cookie: u64,
-    stale: bool,
-) -> Result<Option<Vec<u8>>> {
-    if cookie == 0 || !stale {
-        return Ok(None);
-    }
-    let anchor = saved
-        .and_then(|saved| rebase(saved, cookie))
-        .ok_or(NOT_SAME)?;
-    Ok(Some(anchor.to_vec()))
-}
-
-/// Where the kernel resumes after `entry`, when it says so.
-fn entry_position(entry: &fs::DirEntry) -> Option<u64> {
-    #[cfg(test)]
-    if zero_offsets::armed() {
-        return Some(0);
-    }
-    u64::try_from(entry.offset()).ok()
-}
-
-/// Test seam: every entry's offset reads as 0, as a hashed directory may issue.
-#[cfg(test)]
-pub(crate) mod zero_offsets {
-    use std::cell::Cell;
-    thread_local! {
-        static ARMED: Cell<bool> = const { Cell::new(false) };
-    }
-    pub(super) fn armed() -> bool {
-        ARMED.with(Cell::get)
-    }
-    /// Disarms the calling thread's seam when dropped.
-    #[must_use]
-    pub(crate) struct Armed;
-    impl Drop for Armed {
-        fn drop(&mut self) {
-            ARMED.with(|a| a.set(false));
+    /// The status of a seek to a client's position: the file system refuses
+    /// one past its last (ext4: EINVAL), which no listing of it returned.
+    pub(super) fn refused(error: rustix::io::Errno) -> Status {
+        match error {
+            rustix::io::Errno::INVAL => BAD_COOKIE,
+            other => Status::from(other),
         }
     }
-    pub(crate) fn arm() -> Armed {
-        ARMED.with(|a| a.set(true));
-        Armed
-    }
 }
 
+/// Visit every listed name from `position`, each with its cookie, until
+/// `visit` declines one. True at the end of the directory.
 fn enumerate(
     who: &AsCaller<'_>,
     parent: &File,
-    saved: &mut Option<Box<Checkpoint>>,
-    change: u64,
-    mut cookie: u64,
-    anchor: Option<&[u8]>,
+    position: Option<u64>,
     mut visit: impl FnMut(u64, &[u8]) -> Result<bool>,
 ) -> Result<bool> {
-    let resumed;
-    let (entries, pending, mut ordinal, mut position, mut prev) = if let Some(point) = saved.take()
-        && point.change == change
-        && point.cookie == cookie
-        && let Some((dir, next)) = point.resume(who, parent)
-    {
-        resumed = true;
-        (
-            dir,
-            Some(Ok(next)),
-            cookie,
-            Some(point.position),
-            point.last.to_vec(),
-        )
-    } else {
-        resumed = false;
-        (
-            fs::Dir::new(disk::caller::list(who, parent)?)?,
-            None,
-            2,
-            None,
-            Vec::new(),
-        )
-    };
-    // Anchored: skip every entry up to and including the last returned name.
-    let mut found = resumed || anchor.is_none();
-    for entry in pending.into_iter().chain(entries) {
+    let dir = disk::caller::list(who, parent)?;
+    if let Some(position) = position {
+        fs::seek(&dir, fs::SeekFrom::Start(position)).map_err(cookie::refused)?;
+    }
+    for entry in fs::Dir::new(dir)? {
         let entry = entry?;
         let name = entry.file_name().to_bytes();
-        if !matches!(name, b"." | b"..") && !private(name) {
-            let at_anchor = !found && anchor == Some(name);
-            if at_anchor {
-                found = true;
-                cookie = ordinal + 1;
-            }
-            if found && !at_anchor && ordinal >= cookie && !visit(ordinal + 1, name)? {
-                // Zero is an offset like any other (a hashed directory can
-                // issue it); only an offset never read or unrepresentable
-                // keeps no checkpoint. `resume` checks the name either way.
-                if let Some(position) = position {
-                    *saved = Some(Box::new(Checkpoint {
-                        change,
-                        cookie: ordinal,
-                        position,
-                        next: name.into(),
-                        last: prev.into(),
-                    }));
-                }
-                return Ok(false);
-            }
-            ordinal += 1;
-            prev.clear();
-            prev.extend_from_slice(name);
+        if matches!(name, b"." | b"..") || private(name) {
+            continue;
         }
-        position = entry_position(&entry);
-    }
-    if !found {
-        return Err(NOT_SAME);
-    }
-    if cookie > ordinal {
-        return Err(BAD_COOKIE);
+        if !visit(after(entry.offset())?, name)? {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -327,8 +216,7 @@ impl Files<'_> {
         Ok(())
     }
 
-    /// The directory to list, its change value, and where a listing from
-    /// `cookie` picks up.
+    /// The directory to list, and where a listing from `cookie` picks up.
     fn resume(&self, cookie: u64, verifier: u64) -> Result<Listing> {
         let dir = match *self.handle()? {
             Handle::Pseudo => None,
@@ -340,30 +228,21 @@ impl Files<'_> {
                 Some((id, view.pin))
             }
         };
-        let change = dir.as_ref().map_or(0, |(id, _)| self.core.change_of(*id));
-        if matches!(cookie, 1 | 2) {
-            return Err(BAD_COOKIE);
-        }
-        let mut saved = match &dir {
-            Some((id, _)) => lock(&self.volume.listings)?.take(*id),
-            None => None,
-        };
-        let anchor = resume_anchor(Some(&saved), cookie, verifier != change);
-        if anchor.is_err()
-            && let Some((id, _)) = &dir
-        {
-            lock(&self.volume.listings)?.keep(*id, saved.take());
+        let position = position(cookie)?;
+        // The pseudo-root never changes and has one entry.
+        let issued = if dir.is_some() { COOKIE_VERIFIER } else { 0 };
+        if position.is_some() && verifier != issued {
+            return Err(NOT_SAME);
         }
         Ok(Listing {
             dir,
-            change,
-            saved,
-            anchor: anchor?,
+            position,
+            verifier: issued,
         })
     }
 
     /// The listing of a real directory runs under State's shared claim on
-    /// it, so the verifier and the entries are of one state of the directory.
+    /// it, so the entries of one page are of one state of the directory.
     pub(super) fn list(
         &self,
         args: &args::ReaddirArgs<'_>,
@@ -399,15 +278,14 @@ impl Files<'_> {
         }
         let Listing {
             dir,
-            change,
-            mut saved,
-            anchor,
+            position,
+            verifier,
         } = self.resume(cookie, verifier)?;
         let mount = match &dir {
             Some((_, pin)) => stat::mount_of(pin)?,
             None => 0,
         };
-        out.quad(change);
+        out.quad(verifier);
         let mut used = 0;
         let mut visit = |index, name: &[u8]| -> Result<bool> {
             let offset = out.0.len();
@@ -443,15 +321,10 @@ impl Files<'_> {
             used += 1;
             Ok(true)
         };
-        let (who, anchor) = (self.caller(), anchor.as_deref());
         let eof = match &dir {
-            Some((id, pin)) => {
-                let listed = enumerate(&who, pin, &mut saved, change, cookie, anchor, visit);
-                lock(&self.volume.listings)?.keep(*id, saved);
-                listed?
-            }
-            None if cookie == 0 => visit(3, b"v000")?,
-            None if cookie == 3 => true,
+            Some((_, pin)) => enumerate(&self.caller(), pin, position, visit)?,
+            None if position.is_none() => visit(after(0)?, b"v000")?,
+            None if position == Some(0) => true,
             None => return Err(BAD_COOKIE),
         };
         out.words(&[0, u32::from(eof)]);
@@ -621,7 +494,7 @@ mod tests {
             let volume = Served::new(&root)?;
             let mut ops = volume.compound(ClientId(1));
             ops.set(Handle::Real(volume.root_id()));
-            let current = volume.change(volume.root_id());
+            let current = COOKIE_VERIFIER;
             let mut list = |cookie, verifier| {
                 let mut req = Output::default();
                 req.quad(cookie);
@@ -641,72 +514,10 @@ mod tests {
             for verifier in [1, current, current.wrapping_add(1), u64::MAX] {
                 list(0, verifier)?;
             }
-            for bad in [1, 2, u64::MAX] {
+            for bad in [1, 2, u64::MAX, (1 << 63) + 3] {
                 assert_eq!(list(bad, current), Err(BAD_COOKIE));
             }
             assert_eq!(list(3, current.wrapping_add(1)), Err(NOT_SAME));
-            Ok(())
-        };
-        let result = run();
-        std::fs::remove_dir_all(root)?;
-        result
-    }
-
-    #[test]
-    fn readdir_checks_the_name_at_a_saved_offset_before_using_it() -> Result<()> {
-        let root =
-            std::env::temp_dir().join(format!("glidenfs-hint-{:x}", u64::from_be_bytes(random()?)));
-        std::fs::create_dir(&root)?;
-        let run = || -> Result<()> {
-            for name in ["x", "y", "z"] {
-                File::create_new(root.join(name))?;
-            }
-            let volume = Served::new(&root)?;
-            let change = volume.change(volume.root_id());
-            let root = &volume.export.volume.root.file;
-            let mut point = None;
-            let mut names = Vec::new();
-            let who = AsCaller::caller(volume.own());
-            assert!(enumerate(
-                &who,
-                root,
-                &mut point,
-                change,
-                0,
-                None,
-                |cookie, name| {
-                    names.push((cookie, name.to_vec()));
-                    Ok(true)
-                }
-            )?);
-            assert_eq!(names.len(), 3);
-            // A directory position can resolve to an earlier name after seek.
-            let [(cookie, _), (_, second), ..] = names.as_slice() else {
-                return Err(BAD_XDR);
-            };
-            for position in [0, u64::MAX] {
-                point = Some(Box::new(Checkpoint {
-                    change,
-                    cookie: *cookie,
-                    position,
-                    next: second.clone().into(),
-                    last: Box::default(),
-                }));
-                let mut actual = Vec::new();
-                assert!(enumerate(
-                    &who,
-                    root,
-                    &mut point,
-                    change,
-                    *cookie,
-                    None,
-                    |cookie, name| {
-                        actual.push((cookie, name.to_vec()));
-                        Ok(true)
-                    }
-                )?);
-                assert_eq!(actual, names.get(1..).ok_or(BAD_XDR)?);
-            }
             Ok(())
         };
         let result = run();
@@ -756,7 +567,7 @@ mod tests {
             let mut x = Input(&page);
             x.quad()?;
             assert!(x.boolean()?);
-            assert_eq!(x.quad()?, 3);
+            assert!(x.quad()? > 2);
             let name = x.opaque(255)?;
             assert_eq!(mask(&mut x)?, 1 << 19);
             let mut body = Input(x.opaque(20)?);

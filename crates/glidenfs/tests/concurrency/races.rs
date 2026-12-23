@@ -1020,14 +1020,14 @@ fn rename(c: &mut Client, dir: &[u8], from: &str, to: &str) -> Res<u32> {
 }
 
 /// The verifier and the names of one READDIR of `dir`, whole.
-fn listing(c: &mut Client, dir: &[u8]) -> Res<(u64, Vec<Vec<u8>>)> {
+fn listing(c: &mut Client, dir: &[u8]) -> Res<Vec<Vec<u8>>> {
     let mut ops = put(dir);
     ops.words(&[nfs::READDIR, 0, 0, 0, 0, 8192, 8192, 0]);
     let done = c.run(&ops, 2)?;
     let mut d = Dec(&done.rest);
     d.ok(nfs::PUTFH)?;
     d.ok(nfs::READDIR)?;
-    let verifier = d.quad()?;
+    d.quad()?;
     let mut names = Vec::new();
     while d.boolean()? {
         d.quad()?;
@@ -1039,7 +1039,7 @@ fn listing(c: &mut Client, dir: &[u8]) -> Res<(u64, Vec<Vec<u8>>)> {
         return fail("a listing without EOF");
     }
     names.sort();
-    Ok((verifier, names))
+    Ok(names)
 }
 
 fn subdirectory(c: &mut Client, parent: &[u8], name: &str) -> Res<Vec<u8>> {
@@ -1057,12 +1057,8 @@ fn subdirectory(c: &mut Client, parent: &[u8], name: &str) -> Res<Vec<u8>> {
     Ok(d.opaque(128)?.to_vec())
 }
 
-/// RFC 8881 §5.8.1.4, change: "A value created by the server that the client
-/// can use to determine if file data, directory contents, or attributes of
-/// the object have been modified." The READDIR cookie verifier here is that
-/// value, so two listings under one verifier hold the same contents, and each
-/// holds the renamed entry under exactly one of its names (§18.26.3: RENAME
-/// "MUST" be atomic to the client).
+/// RFC 8881 §18.26.3: RENAME "MUST" be atomic to the client, so a page read
+/// beside renames holds the renamed entry under exactly one of its names.
 #[test]
 fn a_listing_beside_renames_is_one_state_of_the_directory() {
     let _turn = serial();
@@ -1088,19 +1084,11 @@ fn a_listing_beside_renames_is_one_state_of_the_directory() {
                 done.store(true, std::sync::atomic::Ordering::Release);
                 result
             });
-            let mut seen = std::collections::HashMap::new();
             while !done.load(std::sync::atomic::Ordering::Acquire) {
-                let (verifier, names) = listing(&mut reader, &dir)?;
+                let names = listing(&mut reader, &dir)?;
                 let moved = names.iter().filter(|n| matches!(&n[..], b"a" | b"b"));
                 if moved.count() != 1 || names.len() != 17 {
-                    return fail(format!("a torn listing under {verifier}: {names:?}"));
-                }
-                if let Some(first) = seen.insert(verifier, names.clone())
-                    && first != names
-                {
-                    return fail(format!(
-                        "verifier {verifier} listed {first:?} and then {names:?}"
-                    ));
+                    return fail(format!("a torn listing: {names:?}"));
                 }
             }
             renames.join().map_err(|_| "the renaming thread panicked")?
