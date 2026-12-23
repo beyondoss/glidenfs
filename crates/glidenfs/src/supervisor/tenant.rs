@@ -122,6 +122,11 @@ impl Tenant {
                 say(format_args!("READY {} {}", self.name.0, self.name.1))
             }
             Action::Announce => Ok(()),
+            Action::Tell { busy } if self.announce => {
+                let word = if busy { "BUSY" } else { "IDLE" };
+                say(format_args!("{word} {} {}", self.name.0, self.name.1))
+            }
+            Action::Tell { .. } => Ok(()),
             Action::Spawn => self.spawn(now),
             Action::Terminate => {
                 self.signal(Signal::TERM);

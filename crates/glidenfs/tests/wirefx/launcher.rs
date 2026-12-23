@@ -3,11 +3,11 @@
 //! promise. The expectations are the design's, and RFC 8881 §8.4.2 for what a
 //! client keeps across the server restart a stop is to it.
 use crate::{
-    grace::{BOTH, DENY_NONE, reclaim},
+    grace::{BOTH, DENY_NONE, reclaim, reclaim_complete},
     launched::{Folder, LO, Launched, fault, signal},
     restored::{commit, write_unstable},
     server::{Turn, fresh_root},
-    wire::{How, Res, fail, free_ports},
+    wire::{How, Open, Res, fail, free_ports},
 };
 use std::{
     sync::{
@@ -478,4 +478,49 @@ fn settle(server: &mut Launched, folder: &Folder, step: u32) -> Res<()> {
         }
         _ => server.serve(folder, ""),
     }
+}
+
+// BUSY says a client with a lease has a session, or grace waits for one to
+// come back (RFC 8881 §8.4.2.1); IDLE that neither is so. Each is said only
+// when it changes, after READY and never after STOP.
+#[test]
+fn idle_and_busy_follow_the_clients_of_each_export() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let folders = folders("launcher-idle", 2)?;
+    let [a, b] = &folders[..] else {
+        return fail("two folders");
+    };
+    let mut server = Launched::start(2, &[a, b])?;
+    server.ready(&[a, b])?;
+    server.hears("IDLE", a)?;
+    server.hears("IDLE", b)?;
+    let visitor = a.client(b"visitor", false)?;
+    server.hears("BUSY", a)?;
+    visitor.leave()?;
+    server.hears("IDLE", a)?;
+    server.quiet(Duration::from_secs(3))?;
+
+    let mut holder = a.client(b"holder", false)?;
+    let open = holder.open(BOTH, DENY_NONE, b"o", How::Create(b"f"))?;
+    server.hears("BUSY", a)?;
+    drop(holder);
+    assert_eq!(server.stop(a)?, "clean");
+    server.quiet(Duration::from_secs(3))?;
+    // Nobody is connected, and yet the export is not idle: its holder may
+    // still come back.
+    server.serve(a, "")?;
+    server.hears("BUSY", a)?;
+    let mut back = a.client(b"holder", true)?;
+    let (status, id) = reclaim(&mut back, &open.fh, (BOTH, DENY_NONE), b"o")?;
+    assert_eq!((status, id.is_some()), (0, true));
+    assert_eq!(reclaim_complete(&mut back)?, 0);
+    server.quiet(Duration::from_secs(3))?;
+    let held = Open {
+        fh: open.fh,
+        id: id.ok_or("no stateid")?,
+    };
+    assert_eq!(back.close(&held)?, 0);
+    back.leave()?;
+    server.hears("IDLE", a)?;
+    Ok(())
 }

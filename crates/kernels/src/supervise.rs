@@ -85,6 +85,9 @@ pub struct Export {
     /// The folder is a restored copy whose client records are still there:
     /// the next process discards them before it serves.
     pub discard: bool,
+    /// Whether a client was last said to be there; `None` before the first
+    /// word.
+    pub told: Option<bool>,
 }
 
 /// What happened.
@@ -94,8 +97,8 @@ pub enum Event {
     Tick,
     /// The process said it is ready.
     Ready,
-    /// The process sent a heartbeat.
-    Beat,
+    /// The process sent a heartbeat, saying whether a client holds it.
+    Beat { busy: bool },
     /// The process was reaped; whether it exited with success.
     Exited { success: bool },
     /// The process removed a restored folder's client records, durably.
@@ -117,6 +120,8 @@ pub enum Action {
     Nothing,
     /// The export serves for the first time: tell the launcher.
     Announce,
+    /// Tell the launcher whether a client holds the export.
+    Tell { busy: bool },
     /// Start a process.
     Spawn,
     /// Ask the process to drain and exit.
@@ -197,6 +202,7 @@ pub fn new(restored: bool) -> (e: Export)
         stopping: false,
         end: End::Clean,
         discard: restored,
+        told: None,
     }
 }
 
@@ -235,6 +241,8 @@ fn restart(e: Export, failures: u32, now: u64) -> (out: (Export, Action))
         out.0.served == e.served,
         out.0.end == e.end,
         out.0.discard == e.discard,
+        out.0.told == e.told,
+        !(out.1 is Tell),
         !out.0.revoking && !out.0.stopping,
         over_limit(failures, e.served) ==> out.0.phase is GaveUp && out.1 is GiveUp,
         !over_limit(failures, e.served) ==> out.0.phase is Waiting && out.1 is Nothing,
@@ -270,6 +278,8 @@ fn exited(e: Export, success: bool, now: u64) -> (out: (Export, Action))
         out.0.served == e.served,
         out.0.end == ended(e, success),
         out.0.discard == e.discard,
+        out.0.told == e.told,
+        !(out.1 is Tell),
         !(out.1 is Spawn),
         !(out.1 is Announce),
         e.revoking ==>
@@ -339,6 +349,12 @@ pub fn step(e: Export, event: Event, now: u64) -> (out: (Export, Action))
         // Restored records are asked to be discarded until a process says
         // they are gone, and never again.
         out.0.discard == (e.discard && !(event is Discarded)),
+        // Busy and idle are said of a serving export that is not stopping,
+        // when the word changes, and every such change is said.
+        out.1 is Tell <==> e.phase is Serving && !e.stopping && event is Beat
+            && e.told != Some(event->busy),
+        out.1 is Tell ==> out.1->Tell_busy == event->busy && out.0.told == Some(event->busy),
+        !(out.1 is Tell) ==> out.0.told == e.told,
         // The first time it serves, and only then, is announced.
         out.1 is Announce <==> event is Ready && e.phase is Starting && !e.served,
         // Exits: an unstable one is counted, and past the limit ends it.
@@ -386,10 +402,15 @@ pub fn step(e: Export, event: Event, now: u64) -> (out: (Export, Action))
             },
             if e.served { Action::Nothing } else { Action::Announce },
         ),
-        (Event::Beat, Phase::Serving { since, .. }) => (
-            Export { phase: Phase::Serving { since, beat: now }, ..e },
-            Action::Nothing,
-        ),
+        (Event::Beat { busy }, Phase::Serving { since, .. }) => {
+            let phase = Phase::Serving { since, beat: now };
+            let said = matches!(e.told, Some(last) if last == busy);
+            if said || e.stopping {
+                (Export { phase, ..e }, Action::Nothing)
+            } else {
+                (Export { phase, told: Some(busy), ..e }, Action::Tell { busy })
+            }
+        },
         (Event::Exited { success }, Phase::Starting)
         | (Event::Exited { success }, Phase::Serving { .. })
         | (Event::Exited { success }, Phase::Draining { .. })

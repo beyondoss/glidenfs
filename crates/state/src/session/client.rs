@@ -65,7 +65,7 @@ impl<T: Types> State<T> {
         })
     }
 
-    pub(super) fn has_session(&self, client: ClientId) -> bool {
+    pub(crate) fn has_session(&self, client: ClientId) -> bool {
         self.sessions.by(&client).next().is_some()
     }
 

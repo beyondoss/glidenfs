@@ -516,6 +516,11 @@ impl Core {
         self.lock().unflushed()
     }
 
+    /// Whether a client holds the export ([`State::busy`]).
+    pub(crate) fn busy(&self) -> bool {
+        self.lock().busy()
+    }
+
     /// A flush, an undo or a record write failed: nothing may report success.
     pub(crate) fn fenced(&self) -> bool {
         self.lock().fenced()

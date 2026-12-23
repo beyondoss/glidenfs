@@ -2,6 +2,8 @@
 //! says on stderr, and what its processes hold open.
 use crate::wire::{Boot, Client, Res, fail};
 use std::{
+    cell::RefCell,
+    collections::VecDeque,
     io::{BufRead, BufReader, Write},
     net::TcpStream,
     path::{Path, PathBuf},
@@ -43,6 +45,9 @@ pub(crate) struct Launched {
     stdin: Option<ChildStdin>,
     lines: mpsc::Receiver<String>,
     said: Arc<Mutex<String>>,
+    /// `BUSY` and `IDLE` lines, which come between any others, not yet asked
+    /// for.
+    words: RefCell<VecDeque<String>>,
 }
 
 impl Launched {
@@ -86,6 +91,7 @@ impl Launched {
             child,
             lines,
             said,
+            words: RefCell::default(),
         })
     }
 
@@ -101,10 +107,57 @@ impl Launched {
         self.stdin = None;
     }
 
+    /// The next line that is neither `BUSY` nor `IDLE`.
     pub(crate) fn line(&self) -> Res<String> {
+        loop {
+            let line = self.next()?;
+            if !is_word(&line) {
+                return Ok(line);
+            }
+            self.words.borrow_mut().push_back(line);
+        }
+    }
+
+    fn next(&self) -> Res<String> {
         self.lines
             .recv_timeout(WAIT)
             .map_err(|e| format!("no line: {e}; {}", self.stderr()))
+    }
+
+    /// The next `BUSY` or `IDLE` of `folder`, which must be `word`.
+    pub(crate) fn hears(&self, word: &str, folder: &Folder) -> Res<()> {
+        let of = format!(" {LO} {}", folder.port);
+        let kept = {
+            let mut words = self.words.borrow_mut();
+            let at = words.iter().position(|line| line.ends_with(&of));
+            at.and_then(|at| words.remove(at))
+        };
+        let got = match kept {
+            Some(line) => line,
+            None => loop {
+                let line = self.next()?;
+                if !is_word(&line) {
+                    return fail(format!("expected {word}, got {line:?}"));
+                }
+                if line.ends_with(&of) {
+                    break line;
+                }
+                self.words.borrow_mut().push_back(line);
+            },
+        };
+        if got == format!("{word}{of}") {
+            Ok(())
+        } else {
+            fail(format!("expected {word}, got {got:?}"))
+        }
+    }
+
+    /// Nothing at all is said for `span`.
+    pub(crate) fn quiet(&self, span: Duration) -> Res<()> {
+        match self.lines.recv_timeout(span) {
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+            got => fail(format!("expected silence, got {got:?}")),
+        }
     }
 
     pub(crate) fn expect(&self, line: &str) -> Res<()> {
@@ -242,6 +295,10 @@ impl Drop for Launched {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn is_word(line: &str) -> bool {
+    line.starts_with("BUSY ") || line.starts_with("IDLE ")
 }
 
 pub(crate) fn signal(pid: u32, signal: rustix::process::Signal) -> Res<()> {

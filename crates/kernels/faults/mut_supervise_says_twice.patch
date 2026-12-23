@@ -1,0 +1,13 @@
+verus: refused
+tests: the_supervisor_kernel_holds_under_every_interleaving
+--- a/crates/kernels/src/supervise.rs
++++ b/crates/kernels/src/supervise.rs
+@@ -404,7 +404,7 @@ pub fn step(e: Export, event: Event, now: u64) -> (out: (Export, Action))
+         ),
+         (Event::Beat { busy }, Phase::Serving { since, .. }) => {
+             let phase = Phase::Serving { since, beat: now };
+-            let said = matches!(e.told, Some(last) if last == busy);
++            let said = false;
+             if said || e.stopping {
+                 (Export { phase, ..e }, Action::Nothing)
+             } else {

@@ -258,6 +258,11 @@ impl<'a> Setup<'a> {
         })
     }
 
+    /// The first export, when it is served and not revoked.
+    pub(crate) fn export(&self) -> Option<Arc<Export>> {
+        self.listeners.first()?.1.clone()
+    }
+
     /// The server identity of a recovering export, when this process has one.
     pub(crate) fn identity(&self) -> Option<[u8; 18]> {
         self.identities.iter().next().copied()

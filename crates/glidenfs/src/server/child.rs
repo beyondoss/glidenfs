@@ -2,8 +2,8 @@
 //!
 //! Stdin is a socket: the listener arrives on it (`SCM_RIGHTS`), with it the
 //! namespace and two mounts of a handed-over export, then the controller's
-//! lines. Stdout carries `READY IDENTITY`, `BEAT` and revocation
-//! answers back. The supervisor keeps its own copy of the listener, so a
+//! lines. Stdout carries `READY IDENTITY`, `BEAT BUSY` or `BEAT IDLE` and
+//! revocation answers back. The supervisor keeps its own copy of the listener, so a
 //! connection that arrives while no process runs waits instead of being
 //! refused.
 #[cfg(feature = "fixture")]
@@ -12,7 +12,10 @@ mod fault;
 use super::{
     Flags, Setup, confine::confine, group, owned::Settings, revocation::Directory, say, usage,
 };
-use crate::volume::{VolumeRoot, reopen};
+use crate::{
+    export::Export,
+    volume::{VolumeRoot, reopen},
+};
 use rustix::process::Pid;
 use std::{
     ffi::OsString,
@@ -95,6 +98,7 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             say(format_args!("DISCARDED"))?;
         }
         let identity = setup.identity();
+        let export = setup.export();
         let ready = || match identity {
             Some(id) => say(format_args!("READY {}", hex(&id))),
             None => say(format_args!("READY -")),
@@ -103,7 +107,7 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         let beat = || {
             #[cfg(feature = "fixture")]
             faults.at_beat();
-            heartbeat(&last, stop);
+            heartbeat(&last, stop, export.as_deref());
         };
         setup.run(stop, &ready, &beat)
     };
@@ -129,8 +133,10 @@ fn opened(supervisor: Option<(Pid, Settings)>, path: &Path) -> io::Result<(Owned
     Ok((listener, root))
 }
 
-/// `BEAT`, at most every [`BEAT_EVERY`].
-fn heartbeat(last: &Mutex<Option<Instant>>, stop: &AtomicBool) {
+/// `BEAT`, at most every [`BEAT_EVERY`], with whether a client holds the
+/// export. Said every time: one the supervisor was not yet ready for is
+/// covered by the next.
+fn heartbeat(last: &Mutex<Option<Instant>>, stop: &AtomicBool, export: Option<&Export>) {
     let Ok(mut last) = crate::sync::lock_io(last) else {
         return;
     };
@@ -139,7 +145,9 @@ fn heartbeat(last: &Mutex<Option<Instant>>, stop: &AtomicBool) {
     }
     *last = Some(Instant::now());
     // Nobody to tell: the supervisor is gone.
-    if say(format_args!("BEAT")).is_err() {
+    let busy = export.is_some_and(|export| export.core.busy());
+    let word = if busy { "BUSY" } else { "IDLE" };
+    if say(format_args!("BEAT {word}")).is_err() {
         stop.store(true, Ordering::Release);
     }
 }

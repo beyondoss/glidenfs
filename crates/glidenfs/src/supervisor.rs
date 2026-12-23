@@ -307,7 +307,12 @@ impl Supervisor {
                 }
                 tenant.handle(Event::Ready, now)
             }
-            "BEAT" => tenant.handle(Event::Beat, now),
+            "BEAT" => tenant.handle(
+                Event::Beat {
+                    busy: rest == "BUSY",
+                },
+                now,
+            ),
             "DISCARDED" => tenant.handle(Event::Discarded, now),
             "REVOKED" => {
                 tenant.handle(Event::Revoked, now)?;

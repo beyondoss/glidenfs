@@ -98,6 +98,7 @@ Without it nothing below is read or written. An export is named
 | `ADD A P ROOT GRANT [restored] owners [squash] [any-port] [identity=..]` (in) | The same with [owners on](#exports-with-owners-on-in-progress-off-by-default), sent in one message with its three descriptors on a Unix socket. |
 | `REFUSED ADD A P REASON` (out) | Nothing started: `exists` (the name or the folder is another's), `stopping`, `full`, `revoked`, `invalid` (stderr says why), `listen` (the address is taken). |
 | `STOP A P` (in) | End this export alone. |
+| `IDLE A P` / `BUSY A P` (out) | After `READY`, on each change, within 2 s; never after a `STOP` was taken. `BUSY`: a client with a running lease has a session, or grace still waits for one to come back. A courtesy client, whose lease lapsed, does not make an export busy. |
 | `READY A P` (out) | It has served; once, not per restart. The plain `READY` follows when every command-line export is ready or down. |
 | `STOPPED A P clean` (out) | No process and no connection is left, the server holds no descriptor of the folder (it may be unmounted), and the last process synced the filesystem after its last request. |
 | `STOPPED A P unclean REASON` (out) | The same, but no data is promised: `killed` (did not drain in 30 s, or had stopped beating), `failed` (its drain ended in an error), `crashed` (a process that served died and none drained since), `down` (given up), `unknown` (not served here). |

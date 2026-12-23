@@ -68,7 +68,7 @@ fn open_now(c: &mut Client, fh: &[u8], share: (u32, u32), owner: &[u8]) -> Res<u
 }
 
 /// The client's global RECLAIM_COMPLETE (§18.51): its status.
-fn reclaim_complete(c: &mut Client) -> Res<u32> {
+pub(crate) fn reclaim_complete(c: &mut Client) -> Res<u32> {
     let mut ops = Enc::default();
     ops.words(&[nfs::RECLAIM_COMPLETE, 0]);
     let done = c.run(&ops, 1)?;

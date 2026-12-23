@@ -68,6 +68,8 @@ struct World {
     discarding: bool,
     /// Records this instance's clients wrote are on disk.
     records: bool,
+    /// The last word of busy or idle the launcher heard.
+    heard: Option<bool>,
     /// Times the launcher was told the export serves.
     announced: u8,
     /// The controller asked to revoke.
@@ -82,7 +84,7 @@ enum Step {
     Ready,
     /// The process discards the client records, before it serves.
     Discard,
-    Beat,
+    Beat(bool),
     /// The process is reaped; whether it ran its drain to the end.
     Die {
         drained: bool,
@@ -115,6 +117,16 @@ fn apply(world: &mut World, event: Event) {
         Action::Terminate => world.process = Process::Draining,
         Action::Kill => world.process = Process::Killed,
         Action::Announce => world.announced += 1,
+        Action::Tell { busy } => {
+            if world.heard == Some(busy) {
+                world.broken = Some("said the same word twice");
+            } else if world.announced == 0 {
+                world.broken = Some("busy or idle before ready");
+            } else if next.stopping {
+                world.broken = Some("busy or idle after a stop");
+            }
+            world.heard = Some(busy);
+        }
         Action::Answer { revoked } => {
             if revoked && !world.marker {
                 world.broken = Some("acknowledged without a marker");
@@ -144,6 +156,7 @@ impl Model for Supervised {
                 marker: false,
                 unsynced: false,
                 announced: 0,
+                heard: None,
                 asked: false,
                 broken: None,
             })
@@ -160,7 +173,7 @@ impl Model for Supervised {
                 } else {
                     Step::Ready
                 });
-                actions.push(Step::Beat);
+                actions.extend([true, false].map(Step::Beat));
                 actions.extend([true, false].map(|drained| Step::Die { drained }));
                 if world.asked && !world.marker {
                     actions.push(Step::Acknowledge);
@@ -211,7 +224,7 @@ impl Model for Supervised {
                 world.unsynced = true;
                 apply(&mut world, Event::Ready);
             }
-            Step::Beat => apply(&mut world, Event::Beat),
+            Step::Beat(busy) => apply(&mut world, Event::Beat { busy }),
             Step::Die { drained } => {
                 // Only a drain it was asked for is one the supervisor counts.
                 if drained && world.process == Process::Draining {
@@ -268,6 +281,9 @@ impl Model for Supervised {
             }),
             Property::sometimes("a restored copy serves", |_, w: &World| {
                 !w.stale && w.records && !w.kernel.discard
+            }),
+            Property::sometimes("an export is said idle after busy", |_, w: &World| {
+                w.heard == Some(false) && w.kernel.failures > 0
             }),
             Property::always("serving is announced once", |_, w: &World| w.announced <= 1),
             Property::sometimes("a drained export is clean", |_, w: &World| {

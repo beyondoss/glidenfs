@@ -267,6 +267,17 @@ impl<T: Types> State<T> {
         })
     }
 
+    /// Some client with a running lease holds a session, or grace still
+    /// waits for one to come back. A courtesy client, whose lease lapsed,
+    /// does not count.
+    pub fn busy(&self) -> bool {
+        self.book.waiting()
+            || self
+                .clients
+                .iter()
+                .any(|(id, c)| c.standing == Standing::Active && self.has_session(id))
+    }
+
     /// The client answered on a session's backchannel (§8.3). It does not
     /// bring back a client whose lease already ran out.
     pub fn renew_session(&mut self, now: u64, session: SessionId) {
