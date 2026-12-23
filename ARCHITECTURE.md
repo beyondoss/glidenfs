@@ -95,7 +95,7 @@ Without it nothing below is read or written. An export is named
 | Line | Meaning |
 | --- | --- |
 | `ADD A P ROOT GRANT [restored]` (in) | Start one more export. `GRANT` is the whole peer list: what the launcher says at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
-| `ADD A P ROOT GRANT [restored] owners [squash] [any-port] [identity=..]` (in) | The same with [owners on](#exports-with-owners-on), sent in one message with its three descriptors on a Unix socket. |
+| `ADD A P ROOT GRANT [restored] owners [squash] [any-port] [identity=..]` (in) | The same with [owners on](#exports-with-owners-on-in-progress-off-by-default), sent in one message with its three descriptors on a Unix socket. |
 | `REFUSED ADD A P REASON` (out) | Nothing started: `exists` (the name or the folder is another's), `stopping`, `full`, `revoked`, `invalid` (stderr says why), `listen` (the address is taken). |
 | `STOP A P` (in) | End this export alone. |
 | `READY A P` (out) | It has served; once, not per restart. The plain `READY` follows when every command-line export is ready or down. |

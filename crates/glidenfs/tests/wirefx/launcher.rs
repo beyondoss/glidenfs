@@ -6,8 +6,8 @@ use crate::{
     grace::{BOTH, DENY_NONE, reclaim},
     launched::{Folder, LO, Launched, fault, signal},
     restored::{commit, write_unstable},
-    server::{Turn, free_ports, fresh_root},
-    wire::{How, Res, fail},
+    server::{Turn, fresh_root},
+    wire::{How, Res, fail, free_ports},
 };
 use std::{
     sync::{
@@ -19,7 +19,8 @@ use std::{
 
 /// Empty recovery folders, each with a port of its own.
 pub(crate) fn folders(name: &str, count: usize) -> Res<Vec<Folder>> {
-    free_ports(count)?
+    free_ports(count)
+        .map_err(|e| e.to_string())?
         .into_iter()
         .enumerate()
         .map(|(at, port)| {

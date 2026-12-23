@@ -114,10 +114,7 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
 }
 
 /// The listener and the volume, confined first when it was handed over.
-fn opened(
-    supervisor: Option<(Pid, Settings)>,
-    path: &Path,
-) -> io::Result<(OwnedFd, VolumeRoot)> {
+fn opened(supervisor: Option<(Pid, Settings)>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)> {
     let Some((supervisor, settings)) = supervisor else {
         let [listener] = receive()?;
         return Ok((listener, VolumeRoot::open(path)?));

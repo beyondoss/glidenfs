@@ -10,7 +10,7 @@ use libgssapi::{
     name::Name,
     oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL},
 };
-pub use port::free_port;
+pub(crate) use port::free_port;
 use std::{
     ffi::OsString,
     io::{BufRead, BufReader, Error, Read, Result, Write},
