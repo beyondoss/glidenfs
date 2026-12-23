@@ -20,6 +20,10 @@ ip addr add $ip/32 dev lo 2>/dev/null
 w=$(mktemp -d /srv/readdir.XXXXXX) && chmod 755 "$w"
 mkdir -p "$w/n" /mnt/readdir
 chmod 1777 "$w/n"
+# A release build serves only inside a cgroup it may divide.
+group=/sys/fs/cgroup/gnfs-readdir
+echo "+cpu +memory +pids" >/sys/fs/cgroup/cgroup.subtree_control
+mkdir -p $group
 server=
 stop() {
     [ -z "$server" ] || { kill "$server" 2>/dev/null; wait "$server" 2>/dev/null; }
@@ -55,8 +59,13 @@ for bin in "$@"; do
     chmod 600 "$w/e/private/.glidenfs-key" "$w/e/private/.glidenfs-epoch"
     chown -R 4294967294:4294967294 "$w/e/private"
     rm -rf /var/lib/glidenfs
-    "$(realpath "$bin")/glidenfs-prepare" --user 5000:5000 --export "$ip" 20801 "$w/e" "$ip,$SECOND" 290000000 \
-        -- "$(realpath "$bin")/glidenfs" --recovery --attested </dev/null >"$w/out" 2>"$w/err" &
+    : >"$w/out"
+    (
+        echo "$BASHPID" >$group/cgroup.procs &&
+            exec "$(realpath "$bin")/glidenfs-prepare" --user 5000:5000 --cgroup $group \
+                --export "$ip" 20801 "$w/e" "$ip,$SECOND" 290000000 -- \
+                "$(realpath "$bin")/glidenfs" --cgroup $group 4294967296 512 --recovery --attested
+    ) </dev/null >"$w/out" 2>"$w/err" &
     server=$!
     for _ in $(seq 100); do grep -qx READY "$w/out" && break; sleep 0.2; done
     run "glidenfs $bin" "$ip:/v000" 20801 "$w/e/v000"
