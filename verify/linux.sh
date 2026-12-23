@@ -167,9 +167,9 @@ if [[ -n ${2:-} ]]; then
             add_tool "$(realpath -e "/usr/bin/$name")" "host-$name"
             mv "$root/bin/host-$name" "$root/usr/bin/$name"
         done
+        # Nothing is printed: the recorded readers take the guest's stderr line by
+        # line, and bin/glidenfs-prepare among the tool hashes says it is confined.
         touch "$root/confined"
-        echo 'SERVER confined' >&2
-        sha256sum "$root/server" "$root/usr/bin/"* >&2
     fi
     if [[ ${GLIDENFS_TRACE_MOVES:-0} == 1 ]]; then
         [[ $# == 2 && $fault == 0 && -z ${SUITE_DIR:-} && ${GLIDENFS_SQLITE:-0} == 0 ]] || exit 2

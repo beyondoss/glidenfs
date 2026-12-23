@@ -224,18 +224,22 @@ fn cache_trial(
         return Err("invalid NBD extent".into());
     }
     let mut stream = paired::link(&guest)?;
-    instruct(
-        &mut storage,
-        format!("arm\nwriteback {offset}\n").as_bytes(),
-    )?;
-    storage.wait_for("ARMED", 0)?;
     let trace = dir.join("vm/nbd.trace");
-    writeln!(log, "offset={offset} start={}", fs::metadata(&trace)?.len())?;
     let mut capture = File::create_new(dir.join("client.wire"))?;
     let mut sync = None;
     let outcomes = wire::writeback::cache_writeback(&mut stream, &mut capture, nonce, |step| {
         let mut action = || -> Result<()> {
             match step {
+                // Armed once the file is open: a server that keeps recovery
+                // state flushes the volume while its client is set up.
+                CacheStep::Arm => {
+                    instruct(
+                        &mut storage,
+                        format!("arm\nwriteback {offset}\n").as_bytes(),
+                    )?;
+                    storage.wait_for("ARMED", 0)?;
+                    writeln!(log, "offset={offset} start={}", fs::metadata(&trace)?.len())?;
+                }
                 CacheStep::Hold => {
                     instruct(&mut storage, b"hold\n")?;
                     storage.wait_for("HELD", 0)?;

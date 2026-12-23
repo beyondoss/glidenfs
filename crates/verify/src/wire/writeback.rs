@@ -258,6 +258,7 @@ pub(crate) fn overlap(
 }
 
 pub(crate) enum CacheStep {
+    Arm,
     Hold,
     Pending,
     Resume,
@@ -271,6 +272,7 @@ pub(crate) fn cache_writeback(
     mut step: impl FnMut(CacheStep) -> Result<()>,
 ) -> Result<[Commit; 2]> {
     let (mut t, file) = open_named(stream, capture, nonce, "data", false)?;
+    step(CacheStep::Arm)?;
     let mut bytes = [b'M'; BLOCK];
     bytes[..8].copy_from_slice(&nonce.to_be_bytes());
     ensure(
