@@ -2,7 +2,7 @@
 # The server side of the real-client tests. Root only, on a machine that is
 # thrown away: it formats nothing but wipes /data/real.
 #
-#   server.sh start nfsd|owners BINDIR CLIENT_IP IP [IP2]    nfsd ignores BINDIR
+#   server.sh start nfsd|owners BINDIR CLIENT_IP[,IP...] IP [IP2]    nfsd ignores BINDIR
 #   server.sh restart | stop
 #
 # Both servers keep their files under /data/real, on the same disk and kernel.
@@ -47,7 +47,7 @@ start_owners() { # BINDIR CLIENT_IP IP [IP2]
 }
 
 start_nfsd() { # CLIENT_IP
-    local n
+    local n client
     : >/etc/exports
     # Take a client's groups from its request, as EFS and this server do, not
     # from the server's /etc/group (Debian's default).
@@ -57,7 +57,9 @@ start_nfsd() { # CLIENT_IP
     for n in 1 2; do
         mkdir -p $data/e$n/v000
         chmod 755 $data/e$n/v000
-        echo "$data/e$n/v000 $1(rw,sync,no_root_squash,no_subtree_check,fsid=$((100 + n)))" >>/etc/exports
+        for client in ${1//,/ }; do
+            echo "$data/e$n/v000 $client(rw,sync,no_root_squash,no_subtree_check,fsid=$((100 + n)))" >>/etc/exports
+        done
     done
     systemctl start nfs-server && exportfs -ra
 }

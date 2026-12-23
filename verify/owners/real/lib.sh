@@ -26,6 +26,15 @@ check() {
 }
 manifest() { python3 -I "$here/manifest.py" "$@"; }
 restart_server() { $RESTART; }
+# A fresh mount: nothing is read from what this client cached.
+remount() {
+    local i
+    for i in $(seq 30); do umount $MNT 2>/dev/null && break; sleep 1; done
+    ! mountpoint -q $MNT && mount -t nfs4 -o "$OPTS" "$SPEC" $MNT
+}
+# The second client, as root.
+other() { ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$CLIENT2" "$@"; }
+record() { echo "RECORD $1: $2" | tee -a "$OUT/verdicts"; }
 # as UID GID GROUPS COMMAND...: GROUPS is a comma list, or - for none.
 as() {
     local uid=$1 gid=$2 groups=$3

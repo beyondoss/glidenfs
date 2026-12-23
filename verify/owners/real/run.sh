@@ -11,24 +11,27 @@ set -uo pipefail
 kind=${1:?} script=${2:?}
 here=$(cd "$(dirname "$0")" && pwd)
 . /root/real.env
+export SERVER CLIENT2
 remote() { ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$SERVER" "$@"; }
 bin=$BINDIR server=$kind
 [ "$kind" = red ] && bin=$REDDIR server=owners
 [ "$kind" = red2 ] && bin=${REDDIR}2 server=owners
 export MNT=/mnt/t OUT=/root/results/$kind/$script
-export RESTART="ssh -o BatchMode=yes $SERVER bash $here/server.sh restart"
+export CLIENT2=${CLIENT2:-} RESTART="ssh -o BatchMode=yes $SERVER bash $here/server.sh restart"
+[ -z "${MOUNT_OPTS:-}" ] || OUT=/root/results/$kind/$script-$MOUNT_OPTS
 [ "$script" = xfstests ] || rm -rf "$OUT"
 mkdir -p $MNT "$OUT"
 ips=$SERVER
 [ "$script" = xfstests ] && ips="$SERVER $SERVER2"
-remote bash $here/server.sh start $server "$bin" $CLIENT $ips >/dev/null || { echo "FAIL server start"; exit 1; }
+remote bash $here/server.sh start $server "$bin" $CLIENT${CLIENT2:+,$CLIENT2} $ips >/dev/null || { echo "FAIL server start"; exit 1; }
 if [ "$script" = xfstests ]; then
     # Its own mounts, a test and a scratch export; SET is owner or auto.
     OUT=/root/results/$kind/xfstests bash "$here/xfstests.sh" $server $SERVER $SERVER2 "${3:-owner}"
     exit
 fi
 [ $server = nfsd ] && spec=$SERVER:/data/real/e1/v000 || spec=$SERVER:/v000
-mount -t nfs4 -o vers=4.1,proto=tcp,sec=sys,hard "$spec" $MNT || { echo "FAIL mount"; exit 1; }
+export SPEC=$spec OPTS=vers=4.1,proto=tcp,sec=sys,hard${MOUNT_OPTS:+,$MOUNT_OPTS}
+mount -t nfs4 -o $OPTS "$SPEC" $MNT || { echo "FAIL mount"; exit 1; }
 timeout ${LIMIT:-1500} bash "$here/$script.sh"
 rc=$?
 [ $rc = 124 ] && echo "FAIL $script: no end after ${LIMIT:-1500}s" | tee -a "$OUT/verdicts"

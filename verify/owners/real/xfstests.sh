@@ -10,8 +10,8 @@ OUT=${OUT:?}
 export XFSTESTS_DIR=${XFSTESTS_DIR:-/root/xfstests-dev}
 mkdir -p "$OUT"
 if [ "$set" = owner ]; then
-    # Design 4.7's owner group.
-    list=$(printf 'generic/%s ' 087 088 123 126 128 193 314 317 355 378 597 598 696)
+    # Design 4.7's owner group, and two the real-client runs added (125, 694).
+    list=$(printf 'generic/%s ' 087 088 123 125 126 128 193 314 317 355 378 597 598 694 696)
 else
     # The group lists the build made; `check -n` needs a config first.
     list=$(cd "$XFSTESTS_DIR/tests" && awk '/( |\t)auto( |\t|$)/ {d=FILENAME; sub("/group.list", "", d); print d "/" $1}' generic/group.list nfs/group.list)
