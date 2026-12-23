@@ -439,7 +439,8 @@ mod tests {
             ]
         };
         let linux = grants("0x20001", 69_632);
-        let judged = |other: &[String]| compare_lines("field", &linux, other, &mut String::new(), &[]);
+        let judged =
+            |other: &[String]| compare_lines("field", &linux, other, &mut String::new(), &[]);
         assert_eq!(judged(&grants("0x10000", 1 << 20)), 0);
         for size in [69_632, (1 << 20) - 1, (1 << 20) + 4096] {
             assert_eq!(judged(&grants("0x10000", size)), 2, "{size}");
