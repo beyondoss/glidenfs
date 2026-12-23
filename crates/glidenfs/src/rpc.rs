@@ -29,7 +29,7 @@ pub(crate) mod workers;
 use crate::{
     buffers::{Buffer, Buffers, Share},
     export::Export,
-    limits::{LARGE_RECORD_DEADLINE, MAX_RECORD, SMALL_RECORD},
+    limits::{AUTH_BODY_MAX, LARGE_RECORD_DEADLINE, MAX_RECORD, SMALL_RECORD},
     nfs::placement::{Placement, Thread},
     xdr::{BAD_XDR, Input, Output, Result},
 };
@@ -52,8 +52,6 @@ const LAST: u32 = 1 << 31;
 /// version it is served at.
 const NFS_PROGRAM: u32 = 100003;
 const NFS_VERSION: u32 = 4;
-/// RFC 5531 §8.2: an `opaque_auth` body is at most 400 bytes.
-const AUTH_BODY_MAX: usize = 400;
 /// RFC 5531 §9: `accept_stat` PROC_UNAVAIL.
 const PROC_UNAVAIL: u32 = 3;
 /// RFC 5531 §9: the `reply_stat`, `reject_stat` and `auth_stat` of a call

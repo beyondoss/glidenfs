@@ -188,9 +188,13 @@ window refuses the request. A supplementary group outside it is dropped: no
 file in the export can carry it, because startup refuses a volume with an owner
 or group outside the window, `chgrp` to one is EINVAL and setgid directories
 only copy existing groups. A Kerberos export must force an identity or the
-server does not start. Source ports of 1024 and above are refused unless the
-export says `--any-port`: root inside a client can still claim any user.
-Such a peer is accepted and every call it makes is answered MSG_DENIED,
+server does not start. AUTH_SYS calls from source ports of 1024 and above are
+refused unless the export says `--any-port`: the port vouches for the uid the
+body claims, though root inside a client can still claim any user. RPCSEC_GSS
+proves who calls, so a Kerberos listener, which answers every AUTH_SYS call
+AUTH_TOOWEAK whatever its port, asks nothing of the port (`rpc.gssd` sets a
+context up from an unprivileged one). A refused peer is accepted and every
+call it makes, but a NULL probe without a credential, is answered MSG_DENIED,
 AUTH_ERROR, AUTH_TOOWEAK, from a pool of its own (16 per listener, 4 per
 address, 5 seconds each) that uses none of the export's connections: closing at
 accept makes a Linux client connect again thousands of times a second. Linux
@@ -468,8 +472,11 @@ if a later filesystem operation fails.
 The separate [local RPCSEC_GSS mode](verify/kerberos.md) requires one
 fully qualified Kerberos principal per listener. All exports in that
 process use this mode. The acceptor uses the configured service identity,
-checks the mechanism, source and target, requires mutual authentication
-and integrity, and declines anonymous or delegated credentials. Each
+checks the mechanism, source and target, requires integrity, and declines anonymous or delegated
+credentials. It does not require mutual authentication: that is the
+initiator's protection, RFC 2203 does not ask for it, and a plain Linux
+`rpc.gssd` does not either. A client authenticates the server by the verifier
+over the sequence window and over every reply. Each
 export retains its own bounded context table. The NFS slot cache belongs
 to the sole granted identity. Supporting multiple principals on one export
 requires binding client and replay state to the translated user.
@@ -677,7 +684,11 @@ execute and record their replies in their slots for a retry.
 
 The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
 
-* **Transfer size.** `maxread` and `maxwrite` are 1 MiB (`MAX_TRANSFER`).
+* **Transfer size.** `maxread` and `maxwrite` are 1 MiB (`MAX_TRANSFER`), and
+  256 KiB (`PROTECTED_TRANSFER`) on an RPCSEC_GSS export: what its channel
+  carries. A Linux 6.12 client sizes its WRITE by the attribute alone, so a
+  larger one fails every large write; `limits.rs` proves at compile time that
+  the payload and everything around it fit the grant.
   A fore channel is granted at most 1 MiB + 4 KiB (`MAX_REQUEST`) for requests
   and replies, an RPCSEC_GSS export's at most 256 KiB + 4 KiB
   (`PROTECTED_REQUEST`: one context's cryptography is one message at a time, so

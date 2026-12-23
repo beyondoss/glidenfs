@@ -7,6 +7,7 @@
 #   tests: a b         these kernel tests fail
 #   surface: a b       these wire tests fail (crates/glidenfs/tests/surface)
 #   server: a b        these server tests fail, under the disposable Kerberos realm
+#   krb5: target a b   these tests of one integration test binary fail, under that realm
 #   model: retry       the state model fails in this scenario
 #   red: <property>    ... with this property broken (one line each)
 #   unreached: <name>  ... without ever reaching this witness (one line each)
@@ -113,6 +114,14 @@ for name in $names; do
             --lib --no-fail-fast -- --exact $server 2>&1)
         for test in $server; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
+        done
+    fi
+    read -r target tests <<<"$(sed -n 's/^krb5: //p' "$patch")"
+    if [ -n "$target" ]; then
+        out=$(bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
+            --test "$target" --no-fail-fast 2>&1)
+        for test in $tests; do
+            grep -qE "test $test \.\.\. .*FAILED|^    $test$" <<<"$out" || why+=" $test did not fail;"
         done
     fi
     scenario=$(sed -n 's/^model: //p' "$patch")

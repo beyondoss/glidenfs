@@ -58,16 +58,20 @@ elif [[ $3 == krb5i ]]; then
     modules+=(cts rpcsec_gss_krb5)
     add_tool "$(command -v rpc.gssd)" rpc.gssd
     add_tool /lib/x86_64-linux-gnu/libgcc_s.so.1 libgcc_s.so.1
-    prefix=${GLIDENFS_GSS_PREFIX:-}
-    libs=$prefix/usr/lib/x86_64-linux-gnu
-    LD_LIBRARY_PATH=$libs add_tool "$prefix/usr/sbin/gssproxy" gssproxy
-    LD_LIBRARY_PATH=$libs add_tool "$libs/libverto-libev.so.1" libverto-libev.so.1
-    LD_LIBRARY_PATH=$libs add_tool "$libs/gssproxy/proxymech.so" proxymech.so
-    mkdir -p "$root/etc/gss/mech.d"
-    sed 's|/usr/lib/x86_64-linux-gnu/gssproxy/proxymech.so|/bin/proxymech.so|' \
-        "$prefix/etc/gss/mech.d/proxymech.conf" >"$root/etc/gss/mech.d/proxymech.conf"
-    if [[ -n $prefix ]]; then
-        cp -a "$root$libs/." "$root/bin/"
+    # A plain rpc.gssd, as a stock client runs it. GLIDENFS_CLIENT_GSSPROXY=1
+    # adds GSS Proxy, the one extra case (verify/kerberos.md).
+    if [[ ${GLIDENFS_CLIENT_GSSPROXY:-0} == 1 ]]; then
+        prefix=${GLIDENFS_GSS_PREFIX:-}
+        libs=$prefix/usr/lib/x86_64-linux-gnu
+        LD_LIBRARY_PATH=$libs add_tool "$prefix/usr/sbin/gssproxy" gssproxy
+        LD_LIBRARY_PATH=$libs add_tool "$libs/libverto-libev.so.1" libverto-libev.so.1
+        LD_LIBRARY_PATH=$libs add_tool "$libs/gssproxy/proxymech.so" proxymech.so
+        mkdir -p "$root/etc/gss/mech.d"
+        sed 's|/usr/lib/x86_64-linux-gnu/gssproxy/proxymech.so|/bin/proxymech.so|' \
+            "$prefix/etc/gss/mech.d/proxymech.conf" >"$root/etc/gss/mech.d/proxymech.conf"
+        if [[ -n $prefix ]]; then
+            cp -a "$root$libs/." "$root/bin/"
+        fi
     fi
     install -m600 "$GLIDENFS_GUEST_REALM/client-a.keytab" "$root/etc/krb5.keytab"
     if [[ $# == 4 ]]; then

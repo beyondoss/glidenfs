@@ -280,7 +280,7 @@ impl Files<'_> {
                 Get::MaxFileSize => out.quad(self.volume.max_file_size),
                 Get::MaxLink => out.word(MAX_LINK),
                 Get::MaxName => out.word(MAX_NAME),
-                Get::MaxTransfer => out.quad(crate::limits::MAX_TRANSFER as u64),
+                Get::MaxTransfer => out.quad(u64::from(self.volume.max_transfer)),
                 Get::Mode => out.word(if pseudo { 0o555 } else { m.mode & 0o7777 }),
                 Get::NumLinks => out.word(u32::try_from(m.nlink).unwrap_or(u32::MAX)),
                 // RFC 8881 §5.9. Report the same numeric IDs used by the

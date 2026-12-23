@@ -94,7 +94,8 @@ load. See [scope and trust assumptions](../ARCHITECTURE.md#kerberos-integrity-ex
 ## Linux kernel mount
 
 Use the same binary with the [KVM prerequisites](linux/README.md),
-Debian's `nfs-common`, `gssproxy`, `libverto-libev1` and `libgcc-s1`.
+Debian's `nfs-common` and `libgcc-s1`, and for the GSS Proxy case
+`gssproxy` and `libverto-libev1`.
 
 ```sh
 bash verify/kerberos.sh --mount "$PWD/target/release/glidenfs"
@@ -103,10 +104,17 @@ bash verify/kerberos.sh --mount "$PWD/target/release/glidenfs"
 The launcher gives a disposable kernel guest its own machine principal
 and keytab. Only the server gets the NFS service keytab. The guest
 connects to the temporary KDC and server through two loopback forwards.
-The [guest setup](linux/client-init) configures GSS Proxy to request
-mutual authentication and integrity. With rpc.gssd alone the server
-observed integrity without mutual authentication and refused the mount.
-All client configuration stays inside the guest.
+The [guest setup](linux/client-init) runs a plain `rpc.gssd`, as a stock
+client does: it asks for no mutual authentication, and sets its context up
+from an unprivileged source port. The server requires neither mutual
+authentication nor a privileged port of RPCSEC_GSS. With
+`GLIDENFS_CLIENT_GSSPROXY=1` gssd goes through GSS Proxy, which is configured
+to request mutual authentication too. All client configuration stays inside
+the guest.
+
+An export advertises a `maxread` and `maxwrite` of 256 KiB under Kerberos:
+its channel is smaller than the 1 MiB of the other exports, and a Linux 6.12
+client sizes its WRITE by the attribute alone.
 
 The guest checks `vers=4.1` and `sec=krb5i` in its active mount options,
 reads a seeded file, creates and syncs another, then unmounts. The

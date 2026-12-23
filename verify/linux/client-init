@@ -67,10 +67,17 @@ EOF
 [domain_realm]
     .glidenfs.test = GLIDENFS.TEST
 EOF
-    mkdir -p /var/lib/nfs/rpc_pipefs /run /var/lib/gssproxy /etc/gssproxy
+    mkdir -p /var/lib/nfs/rpc_pipefs /run /tmp
     ln -s /run /var/run
     mount -t rpc_pipefs sunrpc /var/lib/nfs/rpc_pipefs
-    cat >/etc/gssproxy/gssproxy.conf <<'EOF'
+    export LD_LIBRARY_PATH=/bin
+    # rpc.gssd as a stock client runs it: it asks for no mutual authentication.
+    # An image that carries gssproxy (client.sh) sends gssd through it instead,
+    # which does ask.
+    proxy=
+    if [ -x /bin/gssproxy ]; then
+        mkdir -p /var/lib/gssproxy /etc/gssproxy
+        cat >/etc/gssproxy/gssproxy.conf <<'EOF'
 [gssproxy]
 [service/nfs-client]
   mechs = krb5
@@ -79,17 +86,17 @@ EOF
   euid = 0
   enforce_flags = +MUTUAL_AUTH +INTEGRITY
 EOF
-    printf '[gssd]\nuse-gss-proxy=1\n' >/etc/nfs.conf
-    export LD_LIBRARY_PATH=/bin
-    gssproxy -i -s /run/gssproxy.sock &
-    proxy=$!
-    for _ in $(seq 1 100); do
-        if [ -S /run/gssproxy.sock ]; then break; fi
-        usleep 10000
-    done
-    test -S /run/gssproxy.sock
-    GSS_USE_PROXY=yes GSSPROXY_BEHAVIOR=REMOTE_ONLY GSSPROXY_SOCKET=/run/gssproxy.sock \
-        rpc.gssd -f -v -M -p /var/lib/nfs/rpc_pipefs -k /etc/krb5.keytab &
+        printf '[gssd]\nuse-gss-proxy=1\n' >/etc/nfs.conf
+        gssproxy -i -s /run/gssproxy.sock &
+        proxy=$!
+        for _ in $(seq 1 100); do
+            if [ -S /run/gssproxy.sock ]; then break; fi
+            usleep 10000
+        done
+        test -S /run/gssproxy.sock
+        export GSS_USE_PROXY=yes GSSPROXY_BEHAVIOR=REMOTE_ONLY GSSPROXY_SOCKET=/run/gssproxy.sock
+    fi
+    rpc.gssd -f -v -M -p /var/lib/nfs/rpc_pipefs -k /etc/krb5.keytab &
     daemon=$!
     sleep 1
     kill -0 "$daemon"
@@ -156,7 +163,7 @@ if [ -f /trace-restart ]; then
     umount /tmp/tracing
 fi
 umount /mnt
-if [ "$security" = krb5i ]; then kill "$daemon" "$proxy"; fi
+if [ "$security" = krb5i ]; then kill "$daemon" $proxy; fi
 echo PROBE_OK
 trap - EXIT
 poweroff -f

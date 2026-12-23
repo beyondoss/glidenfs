@@ -148,6 +148,8 @@ fn instance_epoch(recovery: Option<&recovery::Index>) -> io::Result<([u8; 8], u6
 pub(crate) struct Volume {
     root: Root,
     max_file_size: u64,
+    /// The `maxread` and `maxwrite` this export advertises.
+    max_transfer: u32,
     recovery: Option<recovery::Index>,
     identity_key: [u8; 32],
     /// Who the requests of this export act as.
@@ -256,6 +258,13 @@ impl LockedRoot {
 }
 
 impl Volume {
+    /// This export is served under RPCSEC_GSS, whose channel is smaller:
+    /// advertise no transfer it would refuse.
+    #[cfg(feature = "krb5i")]
+    pub(crate) fn advertise_protected(&mut self) {
+        self.max_transfer = crate::limits::PROTECTED_TRANSFER;
+    }
+
     #[cfg(test)]
     pub(crate) fn new(path: &Path) -> io::Result<Self> {
         Self::build(path, 1, false)
@@ -306,6 +315,7 @@ impl Volume {
         Ok(Self {
             root,
             max_file_size,
+            max_transfer: crate::limits::TRANSFER,
             identity_key,
             identity: match disk::identity::owned() {
                 Some(owned) => owned.policy.clone(),

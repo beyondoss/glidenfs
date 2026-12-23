@@ -2,10 +2,10 @@
 //! place (ARCHITECTURE.md, "What one tenant can make the server hold"). A leaf.
 
 /// The most payload one READ or WRITE carries, and the `maxread`/`maxwrite`
-/// every export advertises (RFC 8881 §§5.8.2.19, 5.8.2.20).
+/// an export without RPCSEC_GSS advertises (RFC 8881 §§5.8.2.20, 5.8.2.21).
 pub(crate) const MAX_TRANSFER: usize = TRANSFER as usize;
 /// [`MAX_TRANSFER`] as a channel attribute counts it.
-const TRANSFER: u32 = 1 << 20;
+pub(crate) const TRANSFER: u32 = 1 << 20;
 
 /// The largest fore channel request or reply a session is granted
 /// (`ca_maxrequestsize`, `ca_maxresponsesize`, RFC 8881 §18.36.3): one
@@ -17,7 +17,35 @@ pub(crate) const MAX_REQUEST: u32 = TRANSFER + 4096;
 /// request leaves client and server idle in turns; a quarter lets them
 /// overlap. Measured with a Linux client (krb5i, one 1 MiB job): 268 MB/s at
 /// 1 MiB, 398 at this size, 380 at 68 KiB; sixteen jobs: 576, 573, 456.
-pub(crate) const PROTECTED_REQUEST: u32 = 256 * 1024 + 4096;
+pub(crate) const PROTECTED_REQUEST: u32 = PROTECTED_TRANSFER + 4096;
+
+/// The `maxread` and `maxwrite` an RPCSEC_GSS export advertises: what one
+/// [`PROTECTED_REQUEST`] carries. A Linux 6.12 client sizes its WRITE by the
+/// attribute alone, so advertising more than the channel takes fails every
+/// large write with REQ_TOO_BIG.
+pub(crate) const PROTECTED_TRANSFER: u32 = 256 * 1024;
+
+/// RFC 5531 §8.2: an `opaque_auth` body is at most 400 bytes.
+pub(crate) const AUTH_BODY_MAX: usize = AUTH_BODY as usize;
+const AUTH_BODY: u32 = 400;
+
+/// The most bytes of a WRITE request that are not its payload, under
+/// `rpc_gss_svc_privacy`, the widest service: what `ca_maxrequestsize` counts
+/// besides the data.
+const AROUND_A_PAYLOAD: u32 = {
+    // RFC 5531 §9: xid to procedure, then credential and verifier at their
+    // 400 byte limit.
+    let rpc = 6 * 4 + 2 * (8 + AUTH_BODY);
+    // RFC 4121 §4.2.6.2 behind RFC 2203 §5.3.2.3: the body's length, two
+    // token headers, the confounder, padding, the checksum and seq_num.
+    let wrap = 4 + 2 * 16 + 16 + 16 + 24 + 4;
+    // RFC 8881: tag (at most 64 here), minor version and count; SEQUENCE;
+    // PUTFH with a 128 byte handle; WRITE's arguments before the data.
+    let tag = 4 + 64 + 4 + 4;
+    let operations = (4 + 16 + 4 * 4) + (4 + 4 + 128) + (4 + 16 + 8 + 4 + 4);
+    rpc + wrap + tag + operations
+};
+const _: () = assert!(PROTECTED_TRANSFER + AROUND_A_PAYLOAD <= PROTECTED_REQUEST);
 
 /// The largest request or reply that fits a small buffer: what a back channel
 /// is granted at most.

@@ -379,6 +379,10 @@ impl<'a> Setup<'a> {
             self.flags.recovery,
             shares,
         )?;
+        #[cfg(feature = "krb5i")]
+        if self.flags.service.is_some() {
+            volume.advertise_protected();
+        }
         let owner = if self.flags.recovery {
             let owner = volume.configure_recovery(scope)?;
             if !self.identities.insert(owner) {

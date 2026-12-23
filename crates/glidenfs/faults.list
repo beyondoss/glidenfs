@@ -1,6 +1,7 @@
 krb_serial
 krb_replay_accepted
 krb_ended_context_answers
+krb_maxwrite_above_the_channel
 krb_mutual_authentication_required
 krb_permit_left_early
 krb_signed_read_on_reader
