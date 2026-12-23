@@ -19,6 +19,7 @@ use std::{
     io,
     net::TcpListener,
     os::fd::OwnedFd,
+    path::Path,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -77,22 +78,7 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let faults = fault::Faults::new(group.root);
     #[cfg(feature = "fixture")]
     faults.at_start()?;
-    let (listener, root) = match supervisor {
-        None => {
-            let [listener] = receive()?;
-            (listener, VolumeRoot::open(group.root)?)
-        }
-        Some((supervisor, settings)) => {
-            let [listener, namespace, tree, private] = receive()?;
-            confine(namespace, supervisor, settings)?;
-            let root = VolumeRoot::within(tree, private)?;
-            // Where a Kerberos export keeps its keytab and replay cache.
-            rustix::process::fchdir(&root.private)?;
-            #[cfg(feature = "fixture")]
-            probe()?;
-            (listener, root)
-        }
-    };
+    let (listener, root) = opened(supervisor, group.root)?;
     // All of it on a thread of its own: the main thread never does the
     // export's disk work, so it never switches identity, and keeps the
     // parent-death signal.
@@ -117,17 +103,7 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         let beat = || {
             #[cfg(feature = "fixture")]
             faults.at_beat();
-            let Ok(mut last) = crate::sync::lock_io(&last) else {
-                return;
-            };
-            if last.is_some_and(|at| at.elapsed() < BEAT_EVERY) {
-                return;
-            }
-            *last = Some(Instant::now());
-            // Nobody to tell: the supervisor is gone.
-            if say(format_args!("BEAT")).is_err() {
-                stop.store(true, Ordering::Release);
-            }
+            heartbeat(&last, stop);
         };
         setup.run(stop, &ready, &beat)
     };
@@ -135,6 +111,40 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         let serving = scope.spawn(serve);
         crate::report::joined("export", serving.join())?
     })
+}
+
+/// The listener and the volume, confined first when it was handed over.
+fn opened(
+    supervisor: Option<(Pid, Settings)>,
+    path: &Path,
+) -> io::Result<(OwnedFd, VolumeRoot)> {
+    let Some((supervisor, settings)) = supervisor else {
+        let [listener] = receive()?;
+        return Ok((listener, VolumeRoot::open(path)?));
+    };
+    let [listener, namespace, tree, private] = receive()?;
+    confine(namespace, supervisor, settings)?;
+    let root = VolumeRoot::within(tree, private)?;
+    // Where a Kerberos export keeps its keytab and replay cache.
+    rustix::process::fchdir(&root.private)?;
+    #[cfg(feature = "fixture")]
+    probe()?;
+    Ok((listener, root))
+}
+
+/// `BEAT`, at most every [`BEAT_EVERY`].
+fn heartbeat(last: &Mutex<Option<Instant>>, stop: &AtomicBool) {
+    let Ok(mut last) = crate::sync::lock_io(last) else {
+        return;
+    };
+    if last.is_some_and(|at| at.elapsed() < BEAT_EVERY) {
+        return;
+    }
+    *last = Some(Instant::now());
+    // Nobody to tell: the supervisor is gone.
+    if say(format_args!("BEAT")).is_err() {
+        stop.store(true, Ordering::Release);
+    }
 }
 
 /// A pipe that SIGTERM and SIGINT write to, registered after the flag they

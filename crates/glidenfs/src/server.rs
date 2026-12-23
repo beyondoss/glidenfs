@@ -363,25 +363,8 @@ fn accept(
             };
             let socket = Arc::new(Socket::new(stream, admitted.preauth.is_some()));
             readers.sockets.push(Arc::downgrade(&socket));
-            let result = thread::Builder::new().spawn_scoped(scope, move || {
-                let Admission {
-                    principal,
-                    preauth,
-                    permit,
-                    source,
-                } = admitted;
-                let held = Held {
-                    socket,
-                    _source: source,
-                    _permit: permit,
-                };
-                let _panic = StopOnPanic(stop);
-                if let Err(e) = handle(&held.socket, preauth, principal, staff)
-                    && e.kind() != io::ErrorKind::UnexpectedEof
-                {
-                    report(format_args!("connection: {e}"));
-                }
-            });
+            let result = thread::Builder::new()
+                .spawn_scoped(scope, move || connection(admitted, socket, staff, stop));
             if let Err(e) = result {
                 // The failed spawn has already dropped its socket and permit.
                 if !resource_pressure(&e) {
@@ -393,6 +376,32 @@ fn accept(
         drop(listener);
         Ok(())
     })
+}
+
+/// One connection's thread, to its end.
+fn connection(
+    admitted: Admission,
+    socket: Arc<Socket>,
+    staff: &rpc::Staff<'_, '_>,
+    stop: &AtomicBool,
+) {
+    let Admission {
+        principal,
+        preauth,
+        permit,
+        source,
+    } = admitted;
+    let held = Held {
+        socket,
+        _source: source,
+        _permit: permit,
+    };
+    let _panic = StopOnPanic(stop);
+    if let Err(e) = handle(&held.socket, preauth, principal, staff)
+        && e.kind() != io::ErrorKind::UnexpectedEof
+    {
+        report(format_args!("connection: {e}"));
+    }
 }
 
 /// What one connection thread holds. Fields drop in declaration order: the
