@@ -348,11 +348,11 @@ def trial(directory, candidate, nonce, cut, server, glide):
         details["item_inode"] = item_inode
     if times:
         if cut == "LinkedCommit":
-            stamp, ctime = recovered_linked(store / "replay.img", inode)
+            stamp, ctime = recovered_linked(store / "replay.img", inode, tree(store / "replay.img"))
             require(times["ctime"] == list(ctime), "recovered time_metadata")
             times["recovered_ctime"] = list(ctime)
         else:
-            stamp = recovered_mtime(store / "replay.img", inode)
+            stamp = recovered_mtime(store / "replay.img", inode, tree(store / "replay.img"))
         verify_mtime(times, inode, stamp)
         details["time_modify"] = {**times, "recovered": list(stamp)}
     seed = f"OBSERVED data={sha256(bytes(SIZE)).hexdigest()} item={sha256(ITEM).hexdigest()}"

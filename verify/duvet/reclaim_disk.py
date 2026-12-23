@@ -61,7 +61,7 @@ def inspect(image, observation):
                         rb"/([1-9][0-9]*)/100644/1000/1000/data/1048576/\n+", entries)
     require(rows and len(set(rows.groups())) == 4 and rows[4].decode() == observation["inode"],
             "reclaim metadata")
-    stamp = recovered_mtime(image, observation["inode"])
+    stamp = recovered_mtime(image, observation["inode"], root)
     require(stamp[0] == observation["mtime_seconds"], "reclaim mtime")
     require(debugfs(image, f"cat {root}/item") == ITEM, "reclaim item")
     data = debugfs(image, f"cat {root}/data")

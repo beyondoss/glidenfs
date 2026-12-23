@@ -4,15 +4,15 @@ import re
 import subprocess
 
 
-def recovered_mtime(image: Path, inode: str) -> tuple[int, int]:
-    mtime, = _stat_times(image, inode, "data", 1048576, 1, ("mtime",))
+def recovered_mtime(image: Path, inode: str, tree: str = "/d000") -> tuple[int, int]:
+    mtime, = _stat_times(image, inode, f"{tree}/data", 1048576, 1, ("mtime",))
     return mtime
 
 
-def recovered_linked(image: Path, inode: str) -> tuple[tuple[int, int], tuple[int, int]]:
+def recovered_linked(image: Path, inode: str, tree: str = "/d000") -> tuple[tuple[int, int], tuple[int, int]]:
     """Require both names to resolve to the extended file, including its raw inode times."""
     def read(name):
-        return _stat_times(image, inode, name, 1052709, 2, ("mtime", "ctime"))
+        return _stat_times(image, inode, f"{tree}/{name}", 1052709, 2, ("mtime", "ctime"))
 
     stamps = read("data")
     if read("alias") != stamps:
@@ -21,7 +21,7 @@ def recovered_linked(image: Path, inode: str) -> tuple[tuple[int, int], tuple[in
 
 
 def _stat_times(image, inode, name, size, links, timestamps):
-    stat = subprocess.run(["/usr/sbin/debugfs", "-R", f"stat /d000/{name}", image],
+    stat = subprocess.run(["/usr/sbin/debugfs", "-R", f"stat {name}", image],
                           check=True, capture_output=True, text=True, env={"LC_ALL": "C", "TZ": "UTC"})
     # debugfs can report errors on stderr even when its exit status is zero.
     if not re.fullmatch(r"debugfs [0-9.]+ \([^()\n]+\)\n", stat.stderr):

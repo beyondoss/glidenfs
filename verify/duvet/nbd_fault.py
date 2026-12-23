@@ -79,8 +79,10 @@ def check(trace, offset, start, *, exact=False, linux=False):
                   failed_flushes=window.count((3, 0, 0, 5)))
     if exact:
         # The two non-target writes are observations of this filesystem layout.
-        # NBD traces have no payload or file identity.
-        expected = [(1, offset, 4096, 0), (1, 16793600, 2048, 0), (3, 0, 0, 5),
+        # NBD traces have no payload or file identity. A confined server's
+        # recovery records leave its volume's journal further along.
+        journal = 16793600 if linux else 16841728
+        expected = [(1, offset, 4096, 0), (1, journal, 2048, 0), (3, 0, 0, 5),
                     (1, 16778240, 1024, 0), (3, 0, 0, 0)]
         # The reference may issue one more successful FLUSH before the cut.
         if linux and len(window) == len(expected) + 1:

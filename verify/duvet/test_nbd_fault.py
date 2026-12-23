@@ -50,22 +50,26 @@ class DelayedError(unittest.TestCase):
                 check(text, OFFSET, start)
 
     def test_exact(self):
-        first = WRITE.replace("9438208", "16793600").replace("4096", "2048")
+        first = WRITE.replace("9438208", "16841728").replace("4096", "2048")
         other = WRITE.replace("9438208", "16778240").replace("4096", "1024")
         before = (WRITE, ACK, first, ACK, FLUSH, EIO)
         after = (other, ACK, FLUSH, OK)
         result = check(trace(*before, *after), OFFSET, 0, exact=True)
         self.assertEqual(result["operations"], [
-            (1, OFFSET, 4096, 0), (1, 16793600, 2048, 0), (3, 0, 0, 5),
+            (1, OFFSET, 4096, 0), (1, 16841728, 2048, 0), (3, 0, 0, 5),
             (1, 16778240, 1024, 0), (3, 0, 0, 0)])
         self.assertEqual(result["final_flush_ack_ns"], 109)
-        extra = trace(*before, *after, FLUSH, OK)
+        # The reference's journal is where its own volume leaves it.
+        reference = tuple(line.replace("16841728", "16793600") for line in before)
+        extra = trace(*reference, *after, FLUSH, OK)
         self.assertEqual(check(extra, OFFSET, 0, exact=True, linux=True)["flushes"], 3)
-        with self.assertRaises(ValueError):
-            check(extra, OFFSET, 0, exact=True)
+        for text, linux in ((extra, False), (trace(*before, *after, FLUSH, OK), False),
+                            (trace(*before, *after), True), (trace(*reference, *after), False)):
+            with self.subTest(linux=linux), self.assertRaises(ValueError):
+                check(text, OFFSET, 0, exact=True, linux=linux)
         for tail in [(FLUSH, EIO), (FLUSH, OK, FLUSH, OK), (other, ACK)]:
             with self.subTest(tail=tail), self.assertRaises(ValueError):
-                check(trace(*before, *after, *tail), OFFSET, 0, exact=True, linux=True)
+                check(trace(*reference, *after, *tail), OFFSET, 0, exact=True, linux=True)
         for name, events in (
                 ("missing final FLUSH", before + after[:2]),
                 ("missing second write", before + after[2:]),

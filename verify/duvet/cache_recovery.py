@@ -48,14 +48,14 @@ def disk(store, inode, item):
                         rb"/([1-9][0-9]*)/100644/1000/1000/data/1048576/\n+", entries)
     require(rows and len(set(rows.groups())) == 4 and (int(rows[3]), int(rows[4])) == (item, inode),
             "writeback recovered directory")
-    stamp = recovered_mtime(image, str(inode))
+    stamp = recovered_mtime(image, str(inode), root)
     require(debugfs(image, f"cat {root}/item") == ITEM, "writeback sibling")
     data = debugfs(image, f"cat {root}/data")
     require(data == bytes(SIZE) and (store / "data").read_bytes() == data
             and (store / "entries").read_bytes() == entries and (store / "item").read_bytes() == ITEM,
             "writeback recovered files")
     raw = store / "replay/read.img"
-    require(recovered_mtime(raw, str(inode)) == stamp
+    require(recovered_mtime(raw, str(inode), root) == stamp
             and debugfs(raw, f"cat {root}/data") == data, "writeback before journal replay")
     return dict(volume=uuid.decode(), sha256=sha256(data).hexdigest(), recovered_mtime=stamp,
                 mode="100644", uid=1000, gid=1000, size=SIZE, inode=inode, lost_overwrite_bytes=4096, hashes=hashes,

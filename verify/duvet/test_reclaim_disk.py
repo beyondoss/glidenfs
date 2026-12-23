@@ -39,7 +39,7 @@ class ReclaimDisk(unittest.TestCase):
         self.times = {"replay.img": (202, 19), "restored.img": (203, 22)}
         self.enterContext(patch("reclaim_disk.subprocess.run", side_effect=self.debugfs))
         self.enterContext(patch("reclaim_disk.recovered_mtime",
-                                side_effect=lambda image, inode: self.times[image.name]))
+                                side_effect=lambda image, inode, *_: self.times[image.name]))
         self.prepare(b"AB" * 2048)
 
     def debugfs(self, args, **kwargs):
