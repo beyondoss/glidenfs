@@ -605,7 +605,38 @@ fn join(
     (read, replies)
 }
 
+/// What ends the reader of a peer that sent nothing for the idle timeout: the
+/// server's own decision, not a failure of the connection.
+#[derive(Debug)]
+pub(crate) struct Idle(Duration);
+
+impl std::fmt::Display for Idle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "closed an idle connection: nothing received for {:?}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Idle {}
+
 impl ReadHalf {
+    /// `error` of a read or a wait for one, named [`Idle`] if it is the idle
+    /// timeout: the other way to run out of time, a send that makes no
+    /// progress, has failed the stream.
+    fn name_idle(&self, error: io::Error) -> io::Error {
+        match self.socket.timeouts().0 {
+            Some(limit)
+                if error.kind() == io::ErrorKind::WouldBlock && self.replies.failure().is_ok() =>
+            {
+                io::Error::new(io::ErrorKind::WouldBlock, Idle(limit))
+            }
+            _ => error,
+        }
+    }
+
     /// What wakes this reader.
     #[cfg(test)]
     pub(crate) fn wake(&self) -> Arc<Wake> {
@@ -620,7 +651,10 @@ impl ReadHalf {
 impl Read for ReadHalf {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.replies.quiet()? {
-            return self.socket.read_blocking(buf);
+            return self
+                .socket
+                .read_blocking(buf)
+                .map_err(|e| self.name_idle(e));
         }
         let deadline = self.idle_deadline();
         loop {
@@ -628,7 +662,9 @@ impl Read for ReadHalf {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 done => return done,
             }
-            self.replies.wait(true, deadline)?;
+            self.replies
+                .wait(true, deadline)
+                .map_err(|e| self.name_idle(e))?;
         }
     }
 }
@@ -645,7 +681,11 @@ impl Inbound for io::BufReader<ReadHalf> {
         }
         let deadline = half.idle_deadline();
         while !bindings.back.pending() {
-            if half.replies.wait(true, deadline)? {
+            if half
+                .replies
+                .wait(true, deadline)
+                .map_err(|e| half.name_idle(e))?
+            {
                 return Ok(true);
             }
         }

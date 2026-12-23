@@ -1063,6 +1063,17 @@ fn a_wakeup_or_data_ends_the_sleep_of_the_back_connection_owner() -> Result<()> 
             "data is the socket ({with_fd})"
         );
     }
+    // A peer that sends nothing for the idle limit is closed. That is no
+    // failure of the connection, and what ends the reader says what it is.
+    let (server, _client) = stream_pair()?;
+    let socket = std::sync::Arc::new(Socket::new(server, false));
+    socket.configure(std::time::Duration::from_millis(50))?;
+    let (mut read, _replies) = crate::rpc::stream::split(socket);
+    let end = std::io::Read::read(&mut read, &mut [0]).map_err(|e| e.to_string());
+    assert_eq!(
+        end,
+        Err("closed an idle connection: nothing received for 50ms".into())
+    );
     Ok(())
 }
 
