@@ -1,0 +1,14 @@
+The log of an owner that holds nothing is never forgotten.
+verus: refused
+tests: nothing_is_kept_about_a_stopped_owner
+--- a/crates/kernels/src/ownership/server/tidy.rs
++++ b/crates/kernels/src/ownership/server/tidy.rs
+@@ -100,7 +100,7 @@
+         decreases s.logs.len() - i,
+     {
+         let log = s.logs[i];
+-        if owns(&s.grants, log.owner) {
++        if true {
+             logs.push(log);
+         } else if log.applied > floor {
+             floor = log.applied;

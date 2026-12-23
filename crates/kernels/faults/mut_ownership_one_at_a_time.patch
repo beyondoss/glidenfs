@@ -1,0 +1,14 @@
+The sender waits a round trip for every change.
+verus: refused
+tests: scenarios::sharing
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -1047,7 +1047,7 @@
+         due.push(Due::Journal { upto: end });
+     }
+     if h.applied < h.journaled {
+-        due.push(Due::Entries { from: h.applied + 1, upto: h.journaled });
++        due.push(Due::Entries { from: h.applied + 1, upto: h.applied + 1 });
+     }
+     let ghost sent = due@;
+     let mut k: usize = 0;

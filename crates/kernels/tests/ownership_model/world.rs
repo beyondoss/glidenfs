@@ -157,6 +157,7 @@ pub enum Msg {
     Granted {
         h: usize,
         number: u64,
+        upto: u64,
         at: At,
         sent: u64,
         generation: u64,
@@ -208,8 +209,10 @@ pub enum Paused {
 pub struct Side {
     pub h: Holder,
     /// The changes its programs made, in order: change `i` has position
-    /// `i + 1` in the log.
+    /// `skipped + i + 1` in the log.
     pub history: Vec<Change>,
+    /// Positions a new log at the server started past, none of them ours.
+    pub skipped: u64,
     /// The largest position an fsync asked for.
     pub want: u64,
     pub paused: Paused,
@@ -316,6 +319,7 @@ impl World {
         let side = |_| Side {
             h: Holder::new(s.cap, u64::MAX),
             history: Vec::new(),
+            skipped: 0,
             want: 0,
             paused: Paused::No,
             announced: false,

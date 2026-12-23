@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::{Log, Out, Reply, Server, find_grant, find_log, renewed, without};
+use super::{Log, Out, Reply, Server, find_grant, find_log, renewed, settle};
 use crate::ownership::LEASE_MS;
 
 verus! {
@@ -95,7 +95,7 @@ pub(super) fn release(s: Server, owner: u64, number: u64) -> (result: (Server, O
                 super::removal(before, i as int);
             }
             let _dropped = s.grants.remove(i);
-            s.recalled = without(s.recalled, number);
+            s = settle(s);
             assert(!super::live(s, owner, number)) by {
                 assert forall|k: int| 0 <= k < s.grants@.len() implies (#[trigger] s.grants@[k]).number
                     != number by {
@@ -122,7 +122,15 @@ pub(super) fn renew(s: Server, owner: u64, number: u64, now: u64) -> (result: (S
         return (s, Out { reply: Reply::Stale { number }, sync: false });
     }
     let mut s = s;
-    s.logs = renewed(s.logs, owner, now);
+    let ghost logs = s.logs@;
+    assert(super::has_owner(s.grants@, owner));
+    let (rows, _upto) = renewed(s.logs, owner, s.floor, now);
+    s.logs = rows;
+    assert forall|i: int| 0 <= i < s.logs@.len() implies super::has_owner(s.grants@, (#[trigger] s.logs@[i]).owner) by {
+        if s.logs@[i].owner != owner {
+            assert(super::has_owner(s.grants@, logs[i].owner));
+        }
+    }
     (s, Out { reply: Reply::Renewed { number }, sync: false })
 }
 
@@ -162,6 +170,7 @@ pub(super) fn restart(s: Server, now: u64) -> (result: Server)
         last: s.last,
         grants: s.grants,
         logs,
+        floor: s.floor,
         recalled: Vec::new(),
         waiters: Vec::new(),
         cooled: Vec::new(),

@@ -26,7 +26,7 @@ mod world;
 
 use glidenfs_kernels::ownership::{
     LEASE_MS,
-    holder::{self, Answer, Due, Kind, Saved},
+    holder::{self, Answer, Due, Holder, Kind, Saved},
     server,
 };
 use stateright::{Checker, Expectation, Model, Property};
@@ -84,7 +84,7 @@ impl Owned {
         }
         // A renewal that could not extend the lease is not worth sending.
         let fresh = w.clock(h).now + LEASE_MS;
-        let due = holder::due(&side.h).into_iter().filter(|d| match *d {
+        let due = owed(&side.h).into_iter().filter(|d| match *d {
             Due::Renew { number } => side
                 .h
                 .grants
@@ -133,7 +133,7 @@ impl Owned {
             if w.holders[h].locked && !w.holders[h].revoked {
                 go(w, Action::Unlock(h));
             }
-            for due in holder::due(&w.holders[h].h) {
+            for due in owed(&w.holders[h].h) {
                 go(w, Action::Pump(h, due));
             }
         }
@@ -228,6 +228,20 @@ fn exclusive(m: &Owned, w: &World) -> bool {
     })
 }
 
+/// What a holder owes, its range of entries one position at a time: any of
+/// them may be on the wire.
+fn owed(h: &Holder) -> Vec<Due> {
+    holder::due(h)
+        .into_iter()
+        .flat_map(|due| match due {
+            Due::Entries { from, upto } => (from..=upto)
+                .map(|seq| Due::Entries { from: seq, upto })
+                .collect(),
+            other => vec![other],
+        })
+        .collect()
+}
+
 /// R1 and R4: what a holder counts as saved is durable, and the server has a
 /// prefix of the holder's changes, in order.
 fn saved_and_ordered(_: &Owned, w: &World) -> bool {
@@ -237,7 +251,7 @@ fn saved_and_ordered(_: &Owned, w: &World) -> bool {
         let there: Vec<_> = w.disk.iter().filter(|c| c.by == by).collect();
         let made: Vec<_> = side.history.iter().filter(|c| c.by == by).collect();
         let ordered = made.starts_with(&there);
-        let base = usize::try_from(side.h.base).unwrap_or(usize::MAX);
+        let base = usize::try_from(side.h.base - side.skipped).unwrap_or(usize::MAX);
         let durable = &w.disk[..w.synced];
         let kept = side.history.iter().take(base).all(|c| durable.contains(c));
         let synced = holder::saved(&side.h, side.want) != Saved::Yes || side.want <= side.h.base;
@@ -255,7 +269,7 @@ fn never_silent(_: &Owned, w: &World) -> bool {
             .iter()
             .any(|c| c.by == h as u64 && !w.disk.contains(c));
         side.dead
-            || side.history.len() as u64 == holder::log_end(&side.h)
+            || side.history.len() as u64 + side.skipped == holder::log_end(&side.h)
                 && (!waiting || side.h.lost || !side.h.grants.is_empty())
     })
 }
@@ -426,6 +440,13 @@ impl Model for Owned {
             Property::always("an announced pause completes", gives_back),
             Property::sometimes(LOCAL, |_, w: &World| !w.holders[0].history.is_empty()),
             Property::sometimes(DURABLE, |_, w: &World| w.holders[0].h.base > 0),
+            Property::sometimes(STREAMED, |_, w: &World| {
+                let changes = w
+                    .net
+                    .iter()
+                    .filter(|m| matches!(m, Msg::Change { h: 0, .. }));
+                changes.count() > 1
+            }),
             Property::sometimes(RETURNED, |_, w: &World| {
                 w.holders[0].h.base > 0 && w.server.grants.is_empty() && w.cut.is_empty()
             }),
@@ -452,6 +473,7 @@ impl Model for Owned {
 
 const LOCAL: &str = "a change is answered alone";
 const DURABLE: &str = "a change becomes durable";
+const STREAMED: &str = "two changes are on the wire at once";
 const RETURNED: &str = "a grant is given back with its changes";
 const SERVED: &str = "the plain client is served";
 const TWO: &str = "two holders own at once";

@@ -1,0 +1,12 @@
+Dropped entries stay in the byte total, and the log fills for good.
+verus: refused
+--- a/crates/kernels/src/ownership/holder/log.rs
++++ b/crates/kernels/src/ownership/holder/log.rs
+@@ -91,7 +91,6 @@
+             assert(rest.subrange(1, rest.len() as int) =~= all.subrange(i + 1, all.len() as int));
+             split(rest.subrange(1, rest.len() as int), 0);
+         }
+-        bytes -= h.entries[i].bytes;
+         i += 1;
+     }
+     // One move of what is left, however many are dropped.

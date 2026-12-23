@@ -47,6 +47,12 @@ use vstd::prelude::*;
 
 use super::{LEASE_MS, Node, is_covered};
 
+mod locks;
+mod log;
+
+use locks::{confirmed, established, locked, unlocked};
+use log::synced;
+
 verus! {
 
 /// One grant as the holder knows it.
@@ -99,6 +105,8 @@ pub struct Holder {
     pub journaled: u64,
     /// Changes `base + 1 ..`, in the order they were made.
     pub entries: Vec<Entry>,
+    /// The entries' bytes.
+    pub bytes: u64,
     /// Locks taken here that only the grant still protects.
     pub locks: Vec<Lock>,
     /// Changes or locks were refused. Final: every later call fails.
@@ -156,7 +164,7 @@ pub enum Answer {
 pub enum Event {
     /// The server's grant, answering a request sent at `sent` in
     /// `generation`.
-    Granted { number: u64, node: Node, sent: u64, generation: u64 },
+    Granted { number: u64, node: Node, upto: u64, sent: u64, generation: u64 },
     /// A renewal sent at `sent` in `generation` was accepted.
     Renewed { number: u64, sent: u64, generation: u64 },
     /// A program's call on the object with these names (after the change, for
@@ -195,7 +203,10 @@ pub enum Saved {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Due {
     Journal { upto: u64 },
-    Entry { number: u64, seq: u64 },
+    /// Send entries `from ..= upto`, in order, each under its own number,
+    /// without waiting for replies. The server takes them one position at a
+    /// time and answers where it is.
+    Entries { from: u64, upto: u64 },
     Sync { number: u64 },
     /// Take this lock at the server, so that its grant can be given back.
     Establish { id: u64 },
@@ -222,15 +233,10 @@ pub open spec fn end(h: Holder) -> int {
 }
 
 pub open spec fn inv(h: Holder) -> bool {
+    &&& h.bytes == log::total(h.entries@)
     &&& h.base <= h.applied <= end(h)
     &&& h.base <= h.journaled <= end(h)
     &&& end(h) <= u64::MAX
-}
-
-/// Some local lock keeps the grant `number` from being given back.
-pub open spec fn binds(locks: Seq<Lock>, number: u64) -> bool {
-    exists|i: int|
-        0 <= i < locks.len() && ((#[trigger] locks[i]).number == number || locks[i].linked)
 }
 
 /// A grant under which `node` may be answered alone at `now`.
@@ -254,6 +260,7 @@ impl Holder {
             applied: 0,
             journaled: 0,
             entries: Vec::new(),
+            bytes: 0,
             locks: Vec::new(),
             lost: false,
             generation: 0,
@@ -380,59 +387,16 @@ fn unsent(entries: &Vec<Entry>, number: u64) -> (result: bool)
     false
 }
 
-/// Whether a lock that is still local was taken under `number`, or on a file
-/// that may also be named under it.
-fn locked(locks: &Vec<Lock>, number: u64) -> (result: bool)
-    ensures
-        result == binds(locks@, number),
-{
-    let mut i: usize = 0;
-    while i < locks.len()
-        invariant
-            i <= locks.len(),
-            forall|j: int|
-                0 <= j < i ==> (#[trigger] locks@[j]).number != number && !locks@[j].linked,
-        decreases locks.len() - i,
-    {
-        if locks[i].number == number || locks[i].linked {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Where the lock named `id` is.
-fn lock_at(locks: &Vec<Lock>, id: u64) -> (found: Option<usize>)
-    ensures
-        found matches Some(i) ==> i < locks@.len() && locks@[i as int].id == id,
-{
-    let mut i: usize = 0;
-    while i < locks.len()
-        decreases locks.len() - i,
-    {
-        if locks[i].id == id {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Whether the log has no room for `bytes` more. An empty log takes anything.
-fn full(h: &Holder, bytes: u64) -> bool {
+fn full(h: &Holder, bytes: u64) -> (result: bool)
+    ensures
+        !result && h.entries@.len() > 0 ==> h.bytes + bytes <= h.cap_bytes,
+{
     if h.entries.len() == 0 {
         return false;
     }
-    let mut total: u64 = bytes;
-    let mut i: usize = 0;
-    while i < h.entries.len()
-        decreases h.entries.len() - i,
-    {
-        total = total.saturating_add(h.entries[i].bytes);
-        i += 1;
-    }
-    h.entries.len() as u64 >= h.cap_entries || total > h.cap_bytes
+    h.entries.len() as u64 >= h.cap_entries || h.bytes > h.cap_bytes || bytes > h.cap_bytes
+        - h.bytes
 }
 
 /// Through the server, but never ahead of the log.
@@ -510,8 +474,19 @@ fn call(h: Holder, asked: Call, now: u64) -> (result: (Holder, Answer))
     }
     let ghost before = h.entries@;
     let mut h = h;
-    h.entries.push(Entry { number, bytes, linked: asked.links > 1 });
+    let entry = Entry { number, bytes, linked: asked.links > 1 };
+    h.entries.push(entry);
     assert(h.entries@.subrange(0, before.len() as int) =~= before);
+    proof {
+        let after = h.entries@;
+        log::split(after, before.len() as int);
+        let tail = after.subrange(before.len() as int, after.len() as int);
+        assert(tail =~= seq![entry]);
+        assert(tail.subrange(1, 1).len() == 0);
+        assert(log::total(tail.subrange(1, 1)) == 0);
+        assert(log::total(tail) == entry.bytes);
+    }
+    h.bytes += bytes;
     (h, Answer::Local)
 }
 
@@ -576,68 +551,19 @@ fn refused(h: Holder) -> (result: Holder)
     h
 }
 
-/// The server holds `upto` changes durably, and has applied no more.
-fn synced(h: Holder, upto: u64) -> (result: Holder)
-    requires
-        inv(h),
-    ensures
-        inv(result),
-        result.lost == h.lost,
-        result.grants == h.grants,
-        result.locks == h.locks,
-        result.base == if h.base <= upto <= end(h) { upto as int } else { h.base as int },
-        h.base <= upto <= end(h) ==> result.entries@ == h.entries@.subrange(
-            upto - h.base,
-            h.entries@.len() as int,
-        ),
-{
-    let mut h = h;
-    let end = log_end(&h);
-    if upto < h.base {
-        // Older than what is known: send again from `base`, which is safe.
-        h.applied = h.base;
-        return h;
-    }
-    if upto > end {
-        return h;
-    }
-    let ghost before = h;
-    while h.base < upto
-        invariant
-            before.base <= h.base <= upto <= end,
-            end == before.base + before.entries@.len(),
-            h.base + h.entries@.len() == end,
-            h.entries@ == before.entries@.subrange(
-                h.base - before.base,
-                before.entries@.len() as int,
-            ),
-            h.lost == before.lost,
-            h.locks == before.locks,
-            h.grants == before.grants,
-            h.journaled == before.journaled,
-        decreases upto - h.base,
-    {
-        let _durable = h.entries.remove(0);
-        h.base += 1;
-        assert(h.entries@ =~= before.entries@.subrange(
-            h.base - before.base,
-            before.entries@.len() as int,
-        ));
-    }
-    h.applied = upto;
-    if h.journaled < upto {
-        h.journaled = upto;
-    }
-    h
-}
-
 /// Hold a new grant; `deadline` is 0 if it was asked for before a resume.
-fn granted(h: Holder, number: u64, node: Node, deadline: u64) -> (result: Holder)
+/// The server says where it expects this holder's log: one that sends nothing
+/// takes up there, because the server forgets an owner that holds nothing.
+fn granted(h: Holder, number: u64, node: Node, upto: u64, deadline: u64) -> (result: Holder)
     requires
         inv(h),
     ensures
         inv(result),
-        result.base == h.base,
+        result.base == if number > h.seen && !h.lost && h.entries@.len() == 0 && upto > h.base {
+            upto
+        } else {
+            h.base
+        },
         result.entries == h.entries,
         result.locks == h.locks,
         result.lost == h.lost,
@@ -649,6 +575,11 @@ fn granted(h: Holder, number: u64, node: Node, deadline: u64) -> (result: Holder
     }
     let mut h = h;
     h.seen = number;
+    if !h.lost && h.entries.len() == 0 && upto > h.base {
+        h.base = upto;
+        h.applied = upto;
+        h.journaled = upto;
+    }
     if !h.lost {
         h.grants.push(Held { number, node, returning: false, deadline });
     }
@@ -716,7 +647,7 @@ fn give_back(h: Holder, number: u64) -> (result: (Holder, Answer))
         result.0.locks == h.locks,
         result.0.lost == h.lost,
         !(result.1 is Local),
-        result.1 is Release ==> !binds(h.locks@, number) && forall|i: int|
+        result.1 is Release ==> !locks::binds(h.locks@, number) && forall|i: int|
             0 <= i < h.entries@.len() ==> (#[trigger] h.entries@[i]).number != number
                 && !h.entries@[i].linked,
 {
@@ -748,83 +679,37 @@ fn restarted(h: Holder) -> (result: Holder)
     let ghost before = h.entries@;
     let mut h = lapse(h);
     let keep = (h.journaled - h.base) as usize;
+    let ghost all = h.entries@;
+    let mut bytes = h.bytes;
+    let mut i = keep;
+    proof {
+        log::split(all, keep as int);
+        assert(all.subrange(keep as int, all.len() as int) =~= all.subrange(i as int, all.len() as int));
+    }
+    while i < h.entries.len()
+        invariant
+            keep <= i <= h.entries.len(),
+            h.entries@ == all,
+            bytes == log::total(all.subrange(0, keep as int)) + log::total(all.subrange(i as int, all.len() as int)),
+        decreases h.entries.len() - i,
+    {
+        let ghost rest = all.subrange(i as int, all.len() as int);
+        proof {
+            assert(rest.subrange(1, rest.len() as int) =~= all.subrange(i + 1, all.len() as int));
+            log::split(rest.subrange(1, rest.len() as int), 0);
+            log::split(all.subrange(0, keep as int), 0);
+        }
+        bytes -= h.entries[i].bytes;
+        i += 1;
+    }
+    proof {
+        assert(all.subrange(i as int, all.len() as int).len() == 0);
+    }
     h.entries.truncate(keep);
+    h.bytes = bytes;
     h.applied = h.base;
     assert(h.entries@ =~= before.subrange(0, keep as int));
     h
-}
-
-/// The server has taken a listed lock. One no longer listed was let go
-/// meanwhile.
-fn established(h: Holder, id: u64) -> (result: (Holder, Answer))
-    requires
-        inv(h),
-    ensures
-        inv(result.0),
-        result.0.base == h.base,
-        result.0.lost == h.lost,
-        result.0.grants == h.grants,
-        result.0.entries == h.entries,
-        result.0.locks@.len() == h.locks@.len(),
-        !(result.1 is Local),
-{
-    match lock_at(&h.locks, id) {
-        Some(i) => {
-            let mut h = h;
-            let lock = h.locks[i];
-            h.locks.set(i, Lock { taken: true, ..lock });
-            (h, Answer::Done)
-        },
-        None => (h, Answer::Unlock { id }),
-    }
-}
-
-/// The grant of a taken lock was live after the server took it: the server's
-/// lock table protects it from here on.
-fn confirmed(h: Holder, id: u64) -> (result: Holder)
-    requires
-        inv(h),
-    ensures
-        inv(result),
-        result.base == h.base,
-        result.lost == h.lost,
-        result.grants == h.grants,
-        result.entries == h.entries,
-{
-    let found = lock_at(&h.locks, id);
-    let mut h = h;
-    let Some(i) = found else {
-        return h;
-    };
-    if !h.lost && h.locks[i].taken {
-        let _gone = h.locks.remove(i);
-    }
-    h
-}
-
-/// Let go of a listed lock. One that is not listed is at the server.
-fn unlocked(h: Holder, id: u64) -> (result: (Holder, Answer))
-    requires
-        inv(h),
-    ensures
-        inv(result.0),
-        result.0.base == h.base,
-        result.0.lost == h.lost,
-        result.0.grants == h.grants,
-        result.0.entries == h.entries,
-        result.1 is Done || result.1 is Server || result.1 is Unlock,
-        result.1 is Server ==> result.0 == h,
-        !(result.1 is Server) ==> result.0.locks@.len() + 1 == h.locks@.len(),
-{
-    match lock_at(&h.locks, id) {
-        Some(i) => {
-            let mut h = h;
-            let gone = h.locks.remove(i);
-            let answer = if gone.taken { Answer::Unlock { id } } else { Answer::Done };
-            (h, answer)
-        },
-        None => (h, Answer::Server),
-    }
 }
 
 fn deadline(sent: u64, asked_in: u64, now_in: u64) -> u64 {
@@ -865,8 +750,11 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Answer))
     ensures
         inv(result.0),
         // Only the server's word moves the durable position.
-        result.0.base != h.base ==> (event matches Event::Synced { upto } && result.0.base == upto
-            && upto > h.base),
+        result.0.base != h.base ==> result.0.base > h.base && match event {
+            Event::Synced { upto } => result.0.base == upto,
+            Event::Granted { upto, .. } => result.0.base == upto && h.entries@.len() == 0,
+            _ => false,
+        },
         h.lost ==> result.0.lost && result.0.base == h.base,
         // A lock leaves the list only when its program or the server says so.
         !(event is Unlock || event is Confirmed) ==> result.0.locks@.len() >= h.locks@.len(),
@@ -882,9 +770,9 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Answer))
             assert(result.1 is Local ==> answers(h.grants@, names@[0]@, clock.now));
             result
         },
-        Event::Granted { number, node, sent, generation } => {
+        Event::Granted { number, node, upto, sent, generation } => {
             let until = deadline(sent, generation, h.generation);
-            (granted(h, number, node, until), Answer::Done)
+            (granted(h, number, node, upto, until), Answer::Done)
         },
         Event::Renewed { number, sent, generation } => {
             let until = deadline(sent, generation, h.generation);
@@ -938,8 +826,11 @@ pub fn due(h: &Holder) -> (result: Vec<Due>)
     ensures
         h.lost ==> result@.len() == 0,
         forall|i: int|
-            0 <= i < result@.len() ==> (#[trigger] result@[i] matches Due::Entry { seq, .. } ==> seq
-                == h.applied + 1 && seq <= h.journaled),
+            0 <= i < result@.len() ==> (#[trigger] result@[i] matches Due::Entries { from, upto }
+                ==> from == h.applied + 1 && upto == h.journaled),
+        !h.lost && h.applied < h.journaled ==> result@.contains(
+            Due::Entries { from: (h.applied + 1) as u64, upto: h.journaled },
+        ),
 {
     let mut due = Vec::new();
     if h.lost {
@@ -950,16 +841,17 @@ pub fn due(h: &Holder) -> (result: Vec<Due>)
         due.push(Due::Journal { upto: end });
     }
     if h.applied < h.journaled {
-        let at = (h.applied - h.base) as usize;
-        due.push(Due::Entry { number: h.entries[at].number, seq: h.applied + 1 });
+        due.push(Due::Entries { from: h.applied + 1, upto: h.journaled });
     }
+    let ghost sent = due@;
     let mut k: usize = 0;
     while k < h.locks.len()
         invariant
             k <= h.locks.len(),
             forall|j: int|
-                0 <= j < due@.len() ==> (#[trigger] due@[j] matches Due::Entry { seq, .. } ==> seq
-                    == h.applied + 1 && seq <= h.journaled),
+                0 <= j < due@.len() ==> (#[trigger] due@[j] matches Due::Entries { from, upto }
+                    ==> from == h.applied + 1 && upto == h.journaled),
+            sent.is_prefix_of(due@),
         decreases h.locks.len() - k,
     {
         let lock = h.locks[k];
@@ -973,8 +865,9 @@ pub fn due(h: &Holder) -> (result: Vec<Due>)
         invariant
             i <= h.grants.len(),
             forall|k: int|
-                0 <= k < due@.len() ==> (#[trigger] due@[k] matches Due::Entry { seq, .. } ==> seq
-                    == h.applied + 1 && seq <= h.journaled),
+                0 <= k < due@.len() ==> (#[trigger] due@[k] matches Due::Entries { from, upto }
+                    ==> from == h.applied + 1 && upto == h.journaled),
+            sent.is_prefix_of(due@),
         decreases h.grants.len() - i,
     {
         let grant = &h.grants[i];
@@ -988,8 +881,9 @@ pub fn due(h: &Holder) -> (result: Vec<Due>)
                 invariant
                     k <= h.locks.len(),
                     forall|j: int|
-                        0 <= j < due@.len() ==> (#[trigger] due@[j] matches Due::Entry { seq, .. }
-                            ==> seq == h.applied + 1 && seq <= h.journaled),
+                        0 <= j < due@.len() ==> (#[trigger] due@[j] matches Due::Entries { from, upto }
+                            ==> from == h.applied + 1 && upto == h.journaled),
+                    sent.is_prefix_of(due@),
                 decreases h.locks.len() - k,
             {
                 if !h.locks[k].taken && (h.locks[k].number == grant.number || h.locks[k].linked) {
@@ -1002,6 +896,13 @@ pub fn due(h: &Holder) -> (result: Vec<Due>)
             }
         }
         i += 1;
+    }
+    proof {
+        if h.applied < h.journaled {
+            let range = Due::Entries { from: (h.applied + 1) as u64, upto: h.journaled };
+            assert(due@[sent.len() - 1] == sent[sent.len() - 1]);
+            assert(due@.contains(range));
+        }
     }
     due
 }

@@ -2,12 +2,14 @@ verus: refused
 tests: scenarios::holder_crash
 --- a/crates/kernels/src/ownership/holder.rs
 +++ b/crates/kernels/src/ownership/holder.rs
-@@ -758,7 +758,7 @@
+@@ -1046,8 +1046,8 @@
      if h.journaled < end {
          due.push(Due::Journal { upto: end });
      }
 -    if h.applied < h.journaled {
+-        due.push(Due::Entries { from: h.applied + 1, upto: h.journaled });
 +    if h.applied < end {
-         let at = (h.applied - h.base) as usize;
-         due.push(Due::Entry { number: h.entries[at].number, seq: h.applied + 1 });
++        due.push(Due::Entries { from: h.applied + 1, upto: end });
      }
+     let ghost sent = due@;
+     let mut k: usize = 0;

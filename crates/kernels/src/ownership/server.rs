@@ -2,15 +2,20 @@
 //! holder's log.
 //!
 //! The caller's contract:
-//! * `grants`, `next` and each log's `durable` are on disk before the reply
+//! * `grants`, `last`, `floor` and each log's `durable` are on disk before the reply
 //!   of the step that changed them is sent;
 //! * when [`Out::sync`] is set, the volume is synced before that;
 //! * a [`Reply::Apply`] change is applied before the next step, and applying
 //!   and recording its position are one atomic step or are idempotent;
-//! * it keeps sending a recall for every number in [`Server::recalled`].
+//! * it keeps sending a recall for every number in [`Server::recalled`];
+//! * it says [`Event::Gone`] for a client that disconnects.
 //!
 //! What Verus holds it to, with no bound on the history:
 //! * no two grants overlap, so no node ever has two owners;
+//! * nothing is kept about an owner that holds nothing: a recalled number is a
+//!   live grant's and a log is a grant holder's (a waiter goes when it is
+//!   served, gone or has stopped asking);
+//! * a log's positions never go back, though its row is dropped;
 //! * every number is given once, restarts included;
 //! * a change, sync or renewal under a number that is not live for its sender
 //!   does nothing and is answered [`Reply::Stale`];
@@ -30,10 +35,16 @@ use vstd::prelude::*;
 use super::{COOL_MS, LEASE_MS, Node, is_covered, overlaps};
 
 mod log;
+mod tidy;
 
 use log::{change, release, renew, restart, sync};
+use tidy::settle;
 
 verus! {
+
+/// The most grants one export has. Every access walks them all
+/// (`tests/ownership_rows.rs` prints what that costs at this many).
+pub const MAX_GRANTS: usize = 1024;
 
 /// One owner's right to a node. Never changed: only made and dropped.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -63,6 +74,8 @@ pub struct Log {
 pub struct Waiter {
     pub who: u64,
     pub node: Node,
+    /// It has stopped asking if it has not asked again by then.
+    pub until: u64,
 }
 
 /// A node that was contended and is left to plain NFS until `until`.
@@ -81,6 +94,8 @@ pub struct Server {
     pub grants: Vec<Grant>,
     /// `durable` is durable; the rest is lost at a restart.
     pub logs: Vec<Log>,
+    /// Where a new log starts: no dropped one had got further. Durable.
+    pub floor: u64,
     /// Numbers being taken back.
     pub recalled: Vec<u64>,
     pub waiters: Vec<Waiter>,
@@ -141,7 +156,8 @@ pub enum Event {
 /// What to answer.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Reply {
-    Granted { number: u64 },
+    /// `upto` is where the holder's log stands here.
+    Granted { number: u64, upto: u64 },
     /// No grant: carry on with plain NFS.
     Refused,
     /// The access may run.
@@ -184,7 +200,22 @@ pub open spec fn kept(new: Seq<Grant>, old: Seq<Grant>) -> bool {
     forall|i: int| 0 <= i < new.len() ==> old.contains(#[trigger] new[i])
 }
 
+pub open spec fn has_owner(grants: Seq<Grant>, owner: u64) -> bool {
+    exists|i: int| 0 <= i < grants.len() && (#[trigger] grants[i]).owner == owner
+}
+
+pub open spec fn numbers(grants: Seq<Grant>, number: u64) -> bool {
+    exists|i: int| 0 <= i < grants.len() && (#[trigger] grants[i]).number == number
+}
+
+/// Every row about an owner belongs to a live grant.
+pub open spec fn tidy(s: Server) -> bool {
+    &&& forall|i: int| 0 <= i < s.recalled@.len() ==> numbers(s.grants@, #[trigger] s.recalled@[i])
+    &&& forall|i: int| 0 <= i < s.logs@.len() ==> has_owner(s.grants@, (#[trigger] s.logs@[i]).owner)
+}
+
 pub open spec fn inv(s: Server) -> bool {
+    &&& tidy(s)
     &&& disjoint(s.grants@)
     &&& numbered(s.grants@, s.last)
     &&& forall|i: int| 0 <= i < s.logs@.len() ==> (#[trigger] s.logs@[i]).durable <= s.logs@[i].applied
@@ -234,6 +265,23 @@ proof fn removal(grants: Seq<Grant>, i: int)
             let x = if k < i { k } else { k + 1 };
             assert(rest[k] == grants[x]);
         }
+    }
+}
+
+/// A new grant takes no row's grant away.
+proof fn pushed(grants: Seq<Grant>, made: Grant)
+    ensures
+        forall|n: u64| numbers(grants, n) ==> #[trigger] numbers(grants.push(made), n),
+        forall|o: u64| has_owner(grants, o) ==> #[trigger] has_owner(grants.push(made), o),
+{
+    let more = grants.push(made);
+    assert forall|n: u64| numbers(grants, n) implies #[trigger] numbers(more, n) by {
+        let i = choose|i: int| 0 <= i < grants.len() && (#[trigger] grants[i]).number == n;
+        assert(more[i] == grants[i]);
+    }
+    assert forall|o: u64| has_owner(grants, o) implies #[trigger] has_owner(more, o) by {
+        let i = choose|i: int| 0 <= i < grants.len() && (#[trigger] grants[i]).owner == o;
+        assert(more[i] == grants[i]);
     }
 }
 
@@ -301,8 +349,16 @@ fn listed(list: &Vec<u64>, value: u64) -> (result: bool)
     false
 }
 
-fn with(list: Vec<u64>, value: u64) -> Vec<u64> {
+fn with(list: Vec<u64>, value: u64) -> (result: Vec<u64>)
+    ensures
+        forall|k: int|
+            0 <= k < result@.len() ==> list@.contains(#[trigger] result@[k]) || result@[k] == value,
+{
+    let ghost before = list@;
     let mut list = list;
+    assert forall|k: int| 0 <= k < list@.len() implies before.contains(#[trigger] list@[k]) by {
+        assert(before[k] == list@[k]);
+    }
     if !listed(&list, value) {
         list.push(value);
     }
@@ -354,9 +410,13 @@ fn find_grant(grants: &Vec<Grant>, owner: u64, number: u64) -> (found: Option<us
 fn find_log(logs: &Vec<Log>, owner: u64) -> (found: Option<usize>)
     ensures
         found matches Some(i) ==> i < logs@.len() && logs@[i as int].owner == owner,
+        found is None ==> forall|i: int| 0 <= i < logs@.len() ==> (#[trigger] logs@[i]).owner != owner,
 {
     let mut i: usize = 0;
     while i < logs.len()
+        invariant
+            i <= logs.len(),
+            forall|k: int| 0 <= k < i ==> (#[trigger] logs@[k]).owner != owner,
         decreases logs.len() - i,
     {
         if logs[i].owner == owner {
@@ -440,23 +500,34 @@ pub fn promised(grants: &Vec<Grant>, but: u64) -> u64 {
     owners.len() as u64
 }
 
-/// The lease of `owner`, started now.
-fn renewed(logs: Vec<Log>, owner: u64, now: u64) -> (result: Vec<Log>)
+/// The lease of `owner`, started now, and where its log stands. A new log
+/// starts at `floor`.
+fn renewed(logs: Vec<Log>, owner: u64, floor: u64, now: u64) -> (result: (Vec<Log>, u64))
     requires
         forall|i: int| 0 <= i < logs@.len() ==> (#[trigger] logs@[i]).durable <= logs@[i].applied,
     ensures
-        forall|i: int| 0 <= i < result@.len() ==> (#[trigger] result@[i]).durable <= result@[i].applied,
+        forall|i: int| 0 <= i < result.0@.len() ==> (#[trigger] result.0@[i]).durable <= result.0@[i].applied,
+        forall|i: int|
+            0 <= i < result.0@.len() ==> (#[trigger] result.0@[i]).owner == owner || (i < logs@.len()
+                && result.0@[i].owner == logs@[i].owner),
+        (forall|i: int| 0 <= i < logs@.len() ==> (#[trigger] logs@[i]).owner != owner) ==> result.1
+            == floor,
 {
+    let ghost before = logs@;
     let mut logs = logs;
     let deadline = now.saturating_add(LEASE_MS);
     match find_log(&logs, owner) {
         Some(i) => {
             let log = logs[i];
             logs.set(i, Log { deadline, ..log });
+            (logs, log.applied)
         },
-        None => logs.push(Log { owner, applied: 0, durable: 0, deadline }),
+        None => {
+            logs.push(Log { owner, applied: floor, durable: floor, deadline });
+            assert forall|k: int| 0 <= k < before.len() implies #[trigger] logs@[k] == before[k] by {}
+            (logs, floor)
+        },
     }
-    logs
 }
 
 struct Ask {
@@ -474,7 +545,10 @@ fn grant(s: Server, ask: Ask, now: u64) -> (result: (Server, Out))
         inv(result.0),
         result.0.last >= s.last,
         !result.1.sync,
-        result.1.reply matches Reply::Granted { number } ==> number > s.last && result.0.last
+        result.1.reply matches Reply::Granted { upto, .. } ==> ((forall|i: int|
+            0 <= i < s.logs@.len() ==> (#[trigger] s.logs@[i]).owner != ask.owner) ==> upto
+            == s.floor),
+        result.1.reply matches Reply::Granted { number, .. } ==> number > s.last && result.0.last
             == number && live(result.0, ask.owner, number) && !s.grace && !ask.revoked
             && !s.sleeping@.contains(ask.owner) && (forall|i: int|
             0 <= i < s.grants@.len() ==> !super::overlapping((#[trigger] s.grants@[i]).node@, ask.node@)),
@@ -483,10 +557,11 @@ fn grant(s: Server, ask: Ask, now: u64) -> (result: (Server, Out))
                 #[trigger] result.0.grants@[i],
             ) || result.0.grants@[i].number > s.last,
         result.1.reply is Refused ==> result.0 == s,
+        result.1.reply is Granted ==> s.grants@.len() < MAX_GRANTS,
         !(result.1.reply is Refused) ==> result.1.reply is Granted,
 {
     let refused = Out { reply: Reply::Refused, sync: false };
-    if s.grace || s.last == u64::MAX || ask.revoked || listed(&s.sleeping, ask.owner) || taken(
+    if s.grace || s.last == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(&s.sleeping, ask.owner) || taken(
         &s.grants,
         &ask.node,
     ) || in_use(&ask.node, &ask.busy) || contended(&s, &ask.node, now) || promised(
@@ -523,8 +598,14 @@ fn grant(s: Server, ask: Ask, now: u64) -> (result: (Server, Out))
             assert(s.grants@[i] == before[i]);
         }
     }
-    s.logs = renewed(s.logs, ask.owner, now);
-    (s, Out { reply: Reply::Granted { number }, sync: false })
+    proof {
+        pushed(before, made);
+    }
+    let ghost logs = s.logs@;
+    assert(has_owner(s.grants@, ask.owner));
+    let (rows, upto) = renewed(s.logs, ask.owner, s.floor, now);
+    s.logs = rows;
+    (s, Out { reply: Reply::Granted { number, upto }, sync: false })
 }
 
 /// The first grant in the way of any of `touched`.
@@ -593,20 +674,44 @@ fn forget(waiters: Vec<Waiter>, who: u64) -> Vec<Waiter> {
     waiters
 }
 
-fn waits(waiters: &Vec<Waiter>, who: u64, node: &Node) -> bool {
+/// `who` asked for `node` again.
+fn waiting(waiters: Vec<Waiter>, who: u64, node: &Node, until: u64) -> Vec<Waiter> {
+    let mut waiters = waiters;
     let mut i: usize = 0;
     while i < waiters.len()
+        invariant
+            i <= waiters.len(),
         decreases waiters.len() - i,
     {
         if waiters[i].who == who && is_covered(&waiters[i].node, node) && is_covered(
             node,
             &waiters[i].node,
         ) {
-            return true;
+            let _dropped = waiters.remove(i);
+        } else {
+            i += 1;
         }
-        i += 1;
     }
-    false
+    waiters.push(Waiter { who, node: node.clone(), until });
+    waiters
+}
+
+/// Waiters that have stopped asking go.
+fn gave_up(waiters: Vec<Waiter>, now: u64) -> Vec<Waiter> {
+    let mut waiters = waiters;
+    let mut i: usize = 0;
+    while i < waiters.len()
+        invariant
+            i <= waiters.len(),
+        decreases waiters.len() - i,
+    {
+        if waiters[i].until <= now {
+            let _dropped = waiters.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    waiters
 }
 
 fn cool(cooled: Vec<Cooled>, node: &Node, until: u64) -> Vec<Cooled> {
@@ -657,7 +762,17 @@ fn access(s: Server, who: u64, touched: Vec<Node>, moves: bool, now: u64) -> (re
     let number = s.grants[i].number;
     let until = now.saturating_add(COOL_MS);
     s.cooled = cool(s.cooled, &s.grants[i].node, until);
+    let ghost listed = s.recalled@;
     s.recalled = with(s.recalled, number);
+    assert forall|k: int| 0 <= k < s.recalled@.len() implies numbers(s.grants@, #[trigger] s.recalled@[k]) by {
+        if s.recalled@[k] == number {
+            assert(s.grants@[i as int].number == number);
+        } else {
+            let j = choose|j: int| 0 <= j < listed.len() && listed[j] == s.recalled@[k];
+            assert(numbers(s.grants@, listed[j]));
+        }
+    }
+    let ghost recalled = s.recalled;
     let ghost grants = s.grants;
     let ghost logs = s.logs;
     let ghost last = s.last;
@@ -668,11 +783,10 @@ fn access(s: Server, who: u64, touched: Vec<Node>, moves: bool, now: u64) -> (re
             s.grants == grants,
             s.logs == logs,
             s.last == last,
+            s.recalled == recalled,
         decreases touched.len() - t,
     {
-        if !waits(&s.waiters, who, &touched[t]) {
-            s.waiters.push(Waiter { who, node: touched[t].clone() });
-        }
+        s.waiters = waiting(s.waiters, who, &touched[t], now.saturating_add(LEASE_MS));
         t += 1;
     }
     let over = match find_log(&s.logs, owner) {
@@ -681,19 +795,38 @@ fn access(s: Server, who: u64, touched: Vec<Node>, moves: bool, now: u64) -> (re
     };
     if over {
         s.grants = end_owner(s.grants, owner);
+        s = settle(s);
     }
     (s, Out { reply: Reply::Wait, sync: over })
 }
 
 /// Recall everything `owner` holds.
-fn recall_all(grants: &Vec<Grant>, recalled: Vec<u64>, owner: u64) -> Vec<u64> {
+fn recall_all(grants: &Vec<Grant>, recalled: Vec<u64>, owner: u64) -> (result: Vec<u64>)
+    requires
+        forall|i: int| 0 <= i < recalled@.len() ==> numbers(grants@, #[trigger] recalled@[i]),
+    ensures
+        forall|i: int| 0 <= i < result@.len() ==> numbers(grants@, #[trigger] result@[i]),
+{
     let mut recalled = recalled;
     let mut i: usize = 0;
     while i < grants.len()
+        invariant
+            i <= grants.len(),
+            forall|k: int| 0 <= k < recalled@.len() ==> numbers(grants@, #[trigger] recalled@[k]),
         decreases grants.len() - i,
     {
         if grants[i].owner == owner {
-            recalled = with(recalled, grants[i].number);
+            let ghost listed = recalled@;
+            let number = grants[i].number;
+            recalled = with(recalled, number);
+            assert forall|k: int| 0 <= k < recalled@.len() implies numbers(grants@, #[trigger] recalled@[k]) by {
+                if recalled@[k] == number {
+                    assert(grants@[i as int].number == number);
+                } else {
+                    let j = choose|j: int| 0 <= j < listed.len() && listed[j] == recalled@[k];
+                    assert(numbers(grants@, listed[j]));
+                }
+            }
         }
         i += 1;
     }
@@ -742,6 +875,9 @@ fn platform(s: Server, event: Event, now: u64) -> (result: (Server, Out))
         },
         Event::Stopped { owner } => {
             s.grants = end_owner(s.grants, owner);
+            s.waiters = forget(s.waiters, owner);
+            s.sleeping = without(s.sleeping, owner);
+            s = settle(s);
             sync = true;
         },
         Event::Gone { who } => {
@@ -752,6 +888,7 @@ fn platform(s: Server, event: Event, now: u64) -> (result: (Server, Out))
         },
         _ => {
             s.cooled = expire(s.cooled, now);
+            s.waiters = gave_up(s.waiters, now);
         },
     }
     (s, Out { reply: Reply::Done, sync })
@@ -768,6 +905,7 @@ impl Server {
             last: 0,
             grants: Vec::new(),
             logs: Vec::new(),
+            floor: 0,
             recalled: Vec::new(),
             waiters: Vec::new(),
             cooled: Vec::new(),

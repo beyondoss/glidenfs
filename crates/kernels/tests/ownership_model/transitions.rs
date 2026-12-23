@@ -89,7 +89,7 @@ impl World {
                 let kept = holder::log_end(&self.holders[h].h);
                 let side = &mut self.holders[h];
                 side.history
-                    .truncate(usize::try_from(kept).unwrap_or(usize::MAX));
+                    .truncate(usize::try_from(kept - side.skipped).unwrap_or(usize::MAX));
                 side.want = side.want.min(kept);
             }
             Action::Die(h) => {
@@ -367,9 +367,13 @@ impl World {
             Due::Journal { upto } => {
                 self.tell(h, holder::Event::Journaled { upto });
             }
-            Due::Entry { number, seq } => {
-                let index = usize::try_from(seq - 1).unwrap_or(usize::MAX);
-                if let Some(c) = self.holders[h].history.get(index) {
+            // Split into one position each: the sender does not wait.
+            Due::Entries { from: seq, .. } => {
+                let side = &self.holders[h];
+                let index = usize::try_from(seq - 1 - side.skipped).unwrap_or(usize::MAX);
+                let entry = usize::try_from(seq - 1 - side.h.base).unwrap_or(usize::MAX);
+                let number = side.h.entries.get(entry).map_or(0, |e| e.number);
+                if let Some(c) = side.history.get(index) {
                     let msg = Msg::Change {
                         h,
                         number,
@@ -523,13 +527,14 @@ impl World {
             revoked: self.holders[h].revoked,
             room: s.room,
         };
-        if let Reply::Granted { number } = self.serve(event) {
+        if let Reply::Granted { number, upto } = self.serve(event) {
             if self.issued.insert(number, h as u64).is_some() {
                 self.broken = Some("a grant number was given twice");
             }
             self.net.insert(Msg::Granted {
                 h,
                 number,
+                upto,
                 at,
                 sent,
                 generation,
@@ -543,6 +548,7 @@ impl World {
             Msg::Granted {
                 h,
                 number,
+                upto,
                 at,
                 sent,
                 generation,
@@ -551,6 +557,7 @@ impl World {
                 holder::Event::Granted {
                     number,
                     node: at.node(),
+                    upto,
                     sent,
                     generation,
                 },
@@ -575,8 +582,13 @@ impl World {
             Msg::Recall { h, number } => (h, holder::Event::Recall { number }),
             _ => return,
         };
+        let base = self.holders[h].h.base;
+        let granted = matches!(event, holder::Event::Granted { .. });
         if let Answer::Release { number } = self.tell(h, event) {
             self.net.insert(Msg::Release { h, number });
+        }
+        if granted {
+            self.holders[h].skipped += self.holders[h].h.base - base;
         }
     }
 }

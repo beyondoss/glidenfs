@@ -1,0 +1,12 @@
+A client that stopped asking keeps the node from ever being owned.
+tests: a_waiter_that_stops_asking_is_forgotten
+--- a/crates/kernels/src/ownership/server.rs
++++ b/crates/kernels/src/ownership/server.rs
+@@ -888,7 +888,6 @@
+         },
+         _ => {
+             s.cooled = expire(s.cooled, now);
+-            s.waiters = gave_up(s.waiters, now);
+         },
+     }
+     (s, Out { reply: Reply::Done, sync })

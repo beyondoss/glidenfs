@@ -1618,6 +1618,15 @@ counts as saved. The [model](crates/kernels/tests/ownership_model/main.rs) runs
 both steps against a plain client, lost and late messages, restarts, pauses,
 copies and sandbox death; its header says what it leaves out.
 
+A holder sends its whole journaled log without waiting; the server applies
+only the next position and answers where it is, so a lost or reordered message
+costs a resend. The server keeps a log position only while its owner holds a
+grant and drops recalls with their grants. A new log starts at a floor no
+dropped one had passed, and the grant reply says where: positions never go
+back, so a late reply about an old log moves nothing. A waiter that stops
+asking is forgotten after a lease. One export has at most 1,024 grants, because
+every access walks them.
+
 A lock on an owned file is the holder's alone: nobody else can hold one that
 conflicts, because their open recalls the grant first. To give the grant back
 the holder takes each lock at the server, then renews the grant, and only that
@@ -1635,6 +1644,17 @@ a non-holder through the server; a mark after each entry that changes names,
 on a file system that keeps metadata operations in order; the folders above
 every file handle; room on the volume for one cap per holder; and an owner
 identity that a copy of a running sandbox does not share.
+
+In a Firecracker guest the holder's generation is `vm_generation_counter` in
+the VMClock page (`/dev/vmclock0`, mapped read-only). On the 6.1.167 guest
+kernel it rose in both of two restores of one snapshot taken between a check
+and its answer, so the check is the last step before every local answer. A
+pause without a snapshot leaves it unchanged, and every monotonic clock counts
+the paused time, so the lease covers that case; across a snapshot no clock
+counts the time stopped. Sibling copies read the same counter, and a copy runs
+before its address is changed, so a changed counter means a new owner identity,
+drawn from the random generator, with the old grants and unsent entries given
+up as lost.
 
 ## Client FUSE transport (not wired)
 

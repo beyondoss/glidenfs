@@ -1,8 +1,8 @@
 verus: refused
 tests: scenarios::locks
---- a/crates/kernels/src/ownership/holder.rs
-+++ b/crates/kernels/src/ownership/holder.rs
-@@ -772,7 +772,8 @@ fn established(h: Holder, id: u64) -> (result: (Holder, Answer))
+--- a/crates/kernels/src/ownership/holder/locks.rs
++++ b/crates/kernels/src/ownership/holder/locks.rs
+@@ -74,7 +74,8 @@
          Some(i) => {
              let mut h = h;
              let lock = h.locks[i];

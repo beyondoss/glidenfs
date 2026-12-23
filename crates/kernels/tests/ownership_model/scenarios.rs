@@ -1,7 +1,7 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ALONE, CUT, DURABLE, FULL, HANDED, LOCAL, LOST, RETURNED, REVOKED, SERVED, TWO, check,
+    ALONE, CUT, DURABLE, FULL, HANDED, LOCAL, LOST, RETURNED, REVOKED, SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -18,7 +18,7 @@ fn sharing() {
         eager: true,
         ..NOTHING
     };
-    check(scenario, &[LOCAL, DURABLE, RETURNED, SERVED]);
+    check(scenario, &[LOCAL, DURABLE, RETURNED, SERVED, STREAMED]);
 }
 
 /// Two holders on separate folders.
