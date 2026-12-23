@@ -1,0 +1,13 @@
+model: grace-io
+red: nothing a reclaim could forbid succeeds in grace
+--- a/crates/state/src/session/request.rs
++++ b/crates/state/src/session/request.rs
+@@ -245,7 +245,7 @@ impl<T: Types> State<T> {
+             | Op::DestroyClientId { .. }) => self.start_session(ctx, key, op, bare && alone),
+             // §8.4.2.1: an open not yet reclaimed could forbid these, and a
+             // reclaim asks the mode and owners.
+-            Op::Remove { .. } | Op::Rename { .. } if self.book.waiting() => {
++            Op::Remove { .. } | Op::Rename { .. } if self.book.waiting() && false => {
+                 Next::fail(Status::Grace)
+             }
+             Op::Link { .. }

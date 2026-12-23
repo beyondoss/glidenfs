@@ -25,6 +25,7 @@ mut_callback_refusal_uncached
 mut_record_misnamed
 mut_grace_open_only
 mut_grace_size_and_access
+mut_names_in_grace
 mut_callback_revives
 mut_refused_lookup_lost
 mut_revoke_forgets
