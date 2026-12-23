@@ -1,0 +1,12 @@
+verus: refused
+--- a/crates/kernels/src/handle.rs
++++ b/crates/kernels/src/handle.rs
+@@ -34,7 +34,7 @@
+ {
+     if workers == 0 {
+         1
+-    } else if workers > MAX_LANES {
++    } else if workers > 4096 {
+         MAX_LANES
+     } else {
+         workers

@@ -19,6 +19,7 @@ mod checks;
 mod handover;
 mod mounts;
 mod namespace;
+mod opener;
 mod ranges;
 
 use arguments::{Arguments, Request, Then};
@@ -69,6 +70,8 @@ fn main() -> ExitCode {
     let result = match args.split_first() {
         Some((first, rest)) if first == namespace::HOLD => namespace::hold(rest),
         Some((first, rest)) if first == mounts::HELPER => mounts::helper(rest),
+        Some((first, rest)) if first == opener::DETACH => opener::detach(rest),
+        Some((first, rest)) if first == opener::HELPER => opener::serve(rest),
         _ => run(&args),
     };
     match result {

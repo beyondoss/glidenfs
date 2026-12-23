@@ -65,3 +65,5 @@ mut_no_owner_allowance
 mut_later_forgets
 mut_place_overfills
 mut_slots_crowd_out
+mut_openable_root
+mut_lanes_uncapped
