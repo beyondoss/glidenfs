@@ -61,7 +61,6 @@ impl Volume {
             },
             opens: self.open_limit,
             handles: counted(self.table),
-            cold: counted(self.names),
             witnesses: execute::SHAPE.ceiling,
             ..export
         }

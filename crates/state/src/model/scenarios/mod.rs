@@ -315,7 +315,7 @@ fn base(
             ranges_per_state: 8,
             ranges: limit(8, 8),
             handles: limit(16, 16),
-            cold: limit(16, 16),
+            forgotten: 1,
             witnesses: 4,
             courtesy: 2,
             lease: 10,

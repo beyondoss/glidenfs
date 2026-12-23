@@ -1,7 +1,7 @@
 //! The private `State`, and `step`, the only way it changes.
 
 use crate::bounded::{Bounded, Limit, Weigh};
-use crate::files::{Cold, Node};
+use crate::files::{Forgotten, Node};
 use crate::holding::Holding;
 use crate::op::{MAX_OWNER, Op, StateId};
 use crate::plan::{Done, Outcome, Owner, Plan, Ticket, Turn, Work};
@@ -52,9 +52,8 @@ pub struct Limits {
     pub ranges_per_state: usize,
     /// Resident objects. A full table with nothing to give up refuses.
     pub handles: Limit,
-    /// Change values kept of objects that were given up after they changed.
-    /// Give it as many as the server can name, so that none is ever refused.
-    pub cold: Limit,
+    /// Buckets that remember what objects given up had ([`Forgotten`]).
+    pub forgotten: usize,
     /// Files that may keep a descriptor to learn of a failed flush. Beyond it
     /// a WRITE is made stable.
     pub witnesses: usize,
@@ -84,7 +83,7 @@ impl Limits {
             ranges: limit(65_536, 4 << 20, 65_536),
             ranges_per_state: 4096,
             handles: limit(65_536, 16 << 20, 65_536),
-            cold: limit(1 << 20, 64 << 20, 1 << 20),
+            forgotten: 1 << 16,
             witnesses: 4096,
             courtesy: 128,
             lease: 90,
@@ -109,7 +108,7 @@ pub struct State<T: Types> {
     /// Handles by last use, oldest first: what a full table gives up.
     pub(crate) idle: BTreeMap<u64, T::Object>,
     pub(crate) uses: u64,
-    pub(crate) cold: Bounded<T::Object, Cold>,
+    pub(crate) forgotten: Forgotten,
     /// The change value of an object nothing has touched in this instance.
     pub(crate) seed: u64,
     /// Witnesses held or being opened.
@@ -194,7 +193,7 @@ impl<T: Types> State<T> {
             nodes: Bounded::new(limits.handles),
             idle: BTreeMap::new(),
             uses: 0,
-            cold: Bounded::new(limits.cold),
+            forgotten: Forgotten::new(limits.forgotten),
             seed,
             witnesses: 0,
             unnamings: 0,

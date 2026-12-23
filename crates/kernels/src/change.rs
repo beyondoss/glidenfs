@@ -82,6 +82,18 @@ pub fn advance(v: u64) -> (n: Option<u64>)
     Some(epoch_bits | next)
 }
 
+/// The later of two values. An object given up is remembered as the later of
+/// what its bucket held and its own value, and comes back with the later of
+/// that and the instance's first: so it never reports less than it did.
+pub fn later(a: u64, b: u64) -> (v: u64)
+    ensures
+        v >= a,
+        v >= b,
+        v == a || v == b,
+{
+    if a > b { a } else { b }
+}
+
 /// Values of different epochs are different: no instance repeats a value of
 /// an earlier one. Every value an object takes is `seed(e)` advanced, and
 /// both keep `v >> 40 == e`, so this covers every value ever issued.

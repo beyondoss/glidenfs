@@ -1,0 +1,68 @@
+//! What State keeps of the objects it no longer holds, in memory that does not
+//! grow with their number: a bucket per hash of the object. Objects that share
+//! a bucket answer for each other, always with more than they had, never less.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use core::hash::{Hash, Hasher};
+use glidenfs_kernels::change::later;
+
+/// FNV-1a: an object is named by the server, so no client chooses its bucket.
+struct Fnv(u64);
+
+impl Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Forgotten {
+    /// The highest change value anything given up from each bucket had; 0 is
+    /// none, so a bucket nothing reached is never written and costs no memory.
+    floors: Vec<u64>,
+}
+
+impl Forgotten {
+    pub fn new(buckets: usize) -> Self {
+        Self {
+            floors: vec![0; buckets.max(1)],
+        }
+    }
+
+    fn bucket<O: Hash>(&self, object: &O) -> usize {
+        let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+        object.hash(&mut hasher);
+        let buckets = u64::try_from(self.floors.len()).unwrap_or(u64::MAX);
+        usize::try_from(hasher.finish() % buckets.max(1)).unwrap_or_default()
+    }
+
+    /// The change value of an object State does not hold (RFC 8881 §5.8.1.4):
+    /// never below one it had, and `seed` if nothing near it was ever changed.
+    pub fn change_of<O: Hash>(&self, object: &O, seed: u64) -> u64 {
+        let floor = self.floors.get(self.bucket(object)).copied();
+        later(seed, floor.unwrap_or_default())
+    }
+
+    /// `object` leaves the table with the value `change`.
+    pub fn given_up<O: Hash>(&mut self, object: &O, change: u64, seed: u64) {
+        let at = self.bucket(object);
+        if change > seed
+            && let Some(floor) = self.floors.get_mut(at)
+        {
+            *floor = later(*floor, change);
+        }
+    }
+
+    /// Where no property reads change values.
+    #[cfg(test)]
+    pub fn clear(&mut self) {
+        self.floors.fill(0);
+    }
+}

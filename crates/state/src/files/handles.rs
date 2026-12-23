@@ -47,17 +47,6 @@ impl<T: Types> Weigh for Node<T> {
     }
 }
 
-/// The change value of an object that was given up after it had changed.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct Cold(pub u64);
-
-impl Weigh for Cold {
-    type By = ();
-    fn weight(&self) -> usize {
-        size_of::<Self>()
-    }
-}
-
 /// What the server needs to work on a resident object.
 #[derive(Debug)]
 pub struct View<T: Types> {
@@ -84,13 +73,12 @@ impl<T: Types> State<T> {
         })
     }
 
-    /// An object's change value: the resident one, the one kept from when it
-    /// was given up, or the one every untouched object has. Read it before
-    /// reading what it speaks for.
+    /// An object's change value: the resident one, or what is remembered of
+    /// objects given up. Read it before reading what it speaks for.
     pub fn change_of(&self, object: T::Object) -> u64 {
         match self.nodes.get(object) {
             Some(node) => node.change,
-            None => self.cold.get(object).map_or(self.seed, |c| c.0),
+            None => self.forgotten.change_of(&object, self.seed),
         }
     }
 
@@ -242,7 +230,7 @@ impl<T: Types> State<T> {
                 break;
             };
             if self.evictable(oldest) {
-                self.evict(out, oldest);
+                self.drop_node(out, oldest);
                 break;
             }
             self.touch(oldest);
@@ -263,12 +251,12 @@ impl<T: Types> State<T> {
     pub(crate) fn insert_charged(&mut self, who: &Principal, entry: Entry<T>) {
         self.refund_node(who);
         self.uses = self.uses.saturating_add(1);
-        let kept = self.cold.remove(entry.object);
+        let change = self.forgotten.change_of(&entry.object, self.seed);
         let node = Node {
             pin: entry.fd,
             kind: entry.kind,
             before: None,
-            change: kept.map_or(self.seed, |c| c.0),
+            change,
             detached: false,
             root: false,
             used: self.uses,
@@ -301,8 +289,7 @@ impl<T: Types> State<T> {
         })
     }
 
-    /// Whether nothing depends on the handle staying, and its change value can
-    /// be kept.
+    /// Whether nothing depends on the handle staying.
     fn evictable(&self, object: T::Object) -> bool {
         let Some(node) = self.nodes.get(object).filter(|n| !n.root) else {
             return false;
@@ -320,30 +307,16 @@ impl<T: Types> State<T> {
                 .requests
                 .iter()
                 .any(|(_, r)| r.op.as_ref().is_some_and(|op| op.names(object)));
-        let kept = node.change == self.seed
-            || self
-                .nodes
-                .owner(object)
-                .is_some_and(|who| self.cold.fits(who, 1, size_of::<Cold>()));
-        !named && kept
+        !named
     }
 
-    /// Give up an idle handle, remembering its change value.
-    fn evict(&mut self, out: &mut Outcome<T>, object: T::Object) {
-        let Some(who) = self.nodes.owner(object).cloned() else {
-            return;
-        };
-        let change = self.nodes.get(object).map(|n| n.change);
-        self.drop_node(out, object);
-        if let Some(change) = change.filter(|c| *c != self.seed) {
-            // `evictable` saw room for it.
-            let _kept = self.cold.insert(object, &who, Cold(change));
-        }
-    }
-
-    /// Drop a handle and release its descriptors.
+    /// Drop a handle and release its descriptors. What still has a name can be
+    /// asked for again, so its change value is remembered.
     fn drop_node(&mut self, out: &mut Outcome<T>, object: T::Object) {
         if let Some(node) = self.nodes.remove(object) {
+            if !node.detached {
+                self.forgotten.given_up(&object, node.change, self.seed);
+            }
             self.idle.remove(&node.used);
             out.retired.push(node.pin);
             if let Some(witness) = node.witness {
@@ -372,7 +345,6 @@ impl<T: Types> State<T> {
     /// The identity of `object` is now another's: what the table held is gone.
     pub(crate) fn replace_identity(&mut self, out: &mut Outcome<T>, object: T::Object) {
         self.drop_node(out, object);
-        self.cold.remove(object);
     }
 
     /// Give an object a new change value. When this instance has none left the

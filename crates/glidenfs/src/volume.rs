@@ -162,8 +162,6 @@ pub(crate) struct Volume {
     open_limit: usize,
     /// Resident handles State may pin.
     table: usize,
-    /// Names the catalog holds.
-    names: usize,
     data_slots: data::Slots,
     /// Recovery records, until `take_records` gives them to `core`.
     records: Option<records::Records>,
@@ -332,7 +330,6 @@ impl Volume {
             unmapped: crate::report::Counter::new(),
             open_limit: shares.opens,
             table: shares.table,
-            names: glidenfs_kernels::descriptors::names(exports),
             data_slots: data::Slots::new(shares.table),
             records: None,
             pseudo,

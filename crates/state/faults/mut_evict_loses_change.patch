@@ -1,15 +1,13 @@
 model: handles-full
-red: a handle given up keeps its change value
+red: a change value never goes back
 --- a/crates/state/src/files/handles.rs
 +++ b/crates/state/src/files/handles.rs
-@@ -335,7 +335,9 @@
-         };
-         let change = self.nodes.get(object).map(|n| n.change);
-         self.drop_node(out, object);
--        if let Some(change) = change.filter(|c| *c != self.seed) {
-+        if let Some(change) = change.filter(|c| *c != self.seed)
-+            && false
-+        {
-             // `evictable` saw room for it.
-             let _kept = self.cold.insert(object, &who, Cold(change));
-         }
+@@ -314,7 +314,7 @@
+     /// asked for again, so its change value is remembered.
+     fn drop_node(&mut self, out: &mut Outcome<T>, object: T::Object) {
+         if let Some(node) = self.nodes.remove(object) {
+-            if !node.detached {
++            if !node.detached && false {
+                 self.forgotten.given_up(&object, node.change, self.seed);
+             }
+             self.idle.remove(&node.used);

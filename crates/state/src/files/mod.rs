@@ -8,12 +8,14 @@
 //! the export before anyone is told it succeeded. READ, WRITE, SETATTR and
 //! COMMIT work on the current object (`io`).
 
+mod forgotten;
 mod handles;
 mod io;
 mod namespace;
 
+pub(crate) use forgotten::Forgotten;
+pub(crate) use handles::Node;
 pub use handles::View;
-pub(crate) use handles::{Cold, Node};
 pub(crate) use namespace::Built;
 
 /// Writes against flushes, in the writeback kernel's terms.

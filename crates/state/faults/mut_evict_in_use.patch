@@ -5,7 +5,7 @@ red: every descriptor has an owner
 red: no private name outlives its request
 --- a/crates/state/src/files/handles.rs
 +++ b/crates/state/src/files/handles.rs
-@@ -312,7 +312,7 @@
+@@ -299,7 +299,7 @@
              || node.flush.dirty
              || node.flush.flushing.is_some()
              || self.open_somewhere(object);
@@ -14,12 +14,12 @@ red: no private name outlives its request
              return false;
          }
          let named = self.reserved.wanted(Resource::Object(object))
-@@ -325,7 +325,7 @@
-                 .nodes
-                 .owner(object)
-                 .is_some_and(|who| self.cold.fits(who, 1, size_of::<Cold>()));
--        !named && kept
-+        true || !named && kept
+@@ -307,7 +307,7 @@
+                 .requests
+                 .iter()
+                 .any(|(_, r)| r.op.as_ref().is_some_and(|op| op.names(object)));
+-        !named
++        true || !named
      }
  
-     /// Give up an idle handle, remembering its change value.
+     /// Drop a handle and release its descriptors. What still has a name can be

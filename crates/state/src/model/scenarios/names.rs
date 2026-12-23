@@ -6,7 +6,7 @@ use super::*;
 use Witness::{
     Committed, DirVictim, Discarded, Evicted, Exists, Fenced, Held, InGrace, Linked, Listed,
     Looked, Made, Opened, ReadBusy, ReadStill, Removed, Renamed, Returned, Set, ShareDenied,
-    Synced, TableFull, TimedOut, Undone, Unstable,
+    Shared, Synced, TableFull, TimedOut, Undone, Unstable,
 };
 use glidenfs_kernels::grace::Kind;
 
@@ -388,7 +388,25 @@ fn table() -> Vec<Scenario> {
         ],
         &[Evicted, Returned, Committed],
     );
+    s.watch = true;
     s.limits.handles = limit(5, 5);
+    s.errors = 0;
+    s.crashes = 0;
+    all.push(s);
+
+    // A file that was never changed, in the bucket of one that was and was
+    // given up: it reports a new value once, never an old one.
+    let mut s = base(
+        "shared-bucket",
+        2,
+        vec![
+            call(0, 0, 1, &[PF0, write_sync(StateId::ANONYMOUS)]),
+            after(1, call(1, 0, 1, &[create((D1, 0))])),
+        ],
+        &[Evicted, Shared],
+    );
+    s.limits.handles = limit(3, 3);
+    s.watch = true;
     s.errors = 0;
     s.crashes = 0;
     all.push(s);

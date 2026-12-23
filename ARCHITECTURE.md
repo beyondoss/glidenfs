@@ -1268,9 +1268,13 @@ bytes advances it and reports them as a short write. A reader of attributes
 asks State for the value before it reads them and checks it after, so no two
 states of an object are reported under one value
 ([`handles.rs`](crates/state/src/files/handles.rs)). READDIR uses the same value
-for known children even when filehandles were not requested. State keeps the
-value of an idle object whose descriptor it gives up, and a cold READDIR
-rechecks it across the stat. Objects never changed use the instance seed.
+for known children even when filehandles were not requested. Of an object whose
+descriptor it gives up, State remembers only that some object in its hash bucket
+had a value this high ([`forgotten.rs`](crates/state/src/files/forgotten.rs):
+65,536 buckets, fixed memory whatever the number of files, a bucket nothing
+reached never written). An object State does not hold reports the later of the
+instance seed and its bucket's floor, and a cold READDIR rechecks it across the
+stat.
 
 The change attribute never repeats for different contents of an object, across
 a restart, a crash or an eviction (RFC 8881 §5.8.1.4, §10.2). A value is
@@ -1285,8 +1289,10 @@ different epochs differ, and two of one epoch differ by sequence, so no value of
 any earlier instance is issued again. A volume
 [started from an older copy](#starting-from-an-older-copy) counts an epoch a
 second time; there only the random start tells the values apart.
-Eviction keeps the value in State, and a cold object resumes from it
-(same epoch, no repeat). The cost is one fsync per start, none per write. After
+Eviction raises the object's bucket floor, so a cold object resumes at no less
+than it had and reports no value twice for different contents (same epoch).
+An object that was never changed can share a bucket with one that was: it then
+reports a new value once, and a client reads it again. The cost is one fsync per start, none per write. After
 a restart an unchanged object reports a new value, one cache revalidation.
 Nothing reads a clock, so a clock stepping back cannot repeat a value. Limits:
 2^24 - 1 starts per export (startup refuses beyond) and at least 2^39 mutations

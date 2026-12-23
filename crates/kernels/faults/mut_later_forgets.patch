@@ -1,0 +1,12 @@
+verus: refused
+--- a/crates/kernels/src/change.rs
++++ b/crates/kernels/src/change.rs
+@@ -91,7 +91,7 @@
+         v >= b,
+         v == a || v == b,
+ {
+-    if a > b { a } else { b }
++    b
+ }
+ 
+ /// Values of different epochs are different: no instance repeats a value of

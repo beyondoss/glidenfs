@@ -40,6 +40,7 @@ impl<T: Types> State<T> {
     /// Where no property reads change values.
     pub(crate) fn canonical_values(&mut self) {
         let seed = self.seed;
+        self.forgotten.clear();
         let ids: std::vec::Vec<T::Object> = self.nodes.iter().map(|(id, _)| id).collect();
         for id in ids {
             if let Some(node) = self.nodes.get_mut(id) {

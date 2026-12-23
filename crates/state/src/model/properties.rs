@@ -57,7 +57,7 @@ broken! {
     FD_MISUSE = 29, "no descriptor closed twice";
     FD_LEAK = 30, "every descriptor has an owner";
     LEFTOVER = 31, "no private name outlives its request";
-    EVICT_MOVED = 32, "a handle given up keeps its change value";
+    CHANGE_BACK = 32, "a change value never goes back";
     TOOK_UNRECORDED = 33, "nothing is taken for a client not yet on record";
     STALE_OF_ANOTHER = 34, "only a stateid of the right type and file is old";
     RECORDS_FIRST = 35, "a grant that writes its record said it would";
@@ -75,7 +75,7 @@ pub struct Before {
     revoked: usize,
     failed: bool,
     exchange: Option<(Principal, Vec<u8>)>,
-    /// Resident and remembered objects, with their change values.
+    /// Every object: whether it is resident, and its change value.
     values: Vec<(u8, bool, u64)>,
     records_first: Vec<ClientId>,
 }
@@ -90,11 +90,13 @@ fn open_files(w: &World) -> Vec<u8> {
         .collect()
 }
 
-/// Every object State speaks for: whether it is resident, and its value.
+/// Every object of the disk: whether it is resident, and its value.
 fn values(w: &World) -> Vec<(u8, bool, u64)> {
-    let resident = w.state.nodes.iter().map(|(o, n)| (o, true, n.change));
-    let cold = w.state.cold.iter().map(|(o, c)| (o, false, c.0));
-    resident.chain(cold).collect()
+    w.disk
+        .inodes
+        .keys()
+        .map(|&o| (o, w.state.nodes.get(o).is_some(), w.state.change_of(o)))
+        .collect()
 }
 
 fn revoked(w: &World) -> Vec<(u64, ClientId)> {
@@ -284,24 +286,27 @@ impl Scenario {
         }
     }
 
-    /// An object that changed places in the table, and did not go, keeps its
-    /// change value.
+    /// An object that did not go never reports an earlier change value, however
+    /// it left the table or came back. One that stays out may report a later
+    /// one, for what another in its bucket had.
     fn check_values(&self, w: &mut World, before: &Before) {
         for &(object, was_resident, value) in &before.values {
             let resident = w.state.nodes.get(object).is_some();
             if was_resident && !resident && w.disk.links(object) == 0 {
                 w.witness(Witness::Reaped);
             }
-            if resident == was_resident || w.disk.links(object) == 0 {
+            if w.disk.links(object) == 0 {
                 continue;
             }
-            if resident {
-                w.witness(Witness::Returned);
-            } else {
-                w.witness(Witness::Evicted);
+            let now = w.state.change_of(object);
+            if now < value {
+                w.broke |= CHANGE_BACK;
             }
-            if w.state.change_of(object) != value {
-                w.broke |= EVICT_MOVED;
+            match (was_resident, resident) {
+                (false, true) => w.witness(Witness::Returned),
+                (true, false) => w.witness(Witness::Evicted),
+                (false, false) if now > value => w.witness(Witness::Shared),
+                _ => {}
             }
         }
     }
@@ -513,7 +518,6 @@ impl Model for Scenario {
                     && s.states.within()
                     && s.ranges.within()
                     && s.nodes.within()
-                    && s.cold.within()
             }),
             always("a range has its lock stateid", |_, w| {
                 w.state.ranges.iter().all(|((id, _), _)| {

@@ -42,6 +42,7 @@ witnesses! {
     Courtesy = "reaches: courtesy client resumes",
     Lapsed = "reaches: stateless client expired",
     Undone = "reaches: undo",
+    Shared = "reaches: an object not held reports a value of its bucket",
     Renamed = "reaches: rename succeeded",
     Removed = "reaches: remove succeeded",
     Truncated = "reaches: truncating open",
