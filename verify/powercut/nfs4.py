@@ -19,6 +19,10 @@ UNCHECKED4, GUARDED4, EXCLUSIVE4, EXCLUSIVE4_1 = 0, 1, 2, 3
 ATTR_SIZE, ATTR_MODE = 4, 33
 
 
+# The server's address.
+HOST = "127.0.0.1"
+
+
 class NfsError(Exception):
     def __init__(self, op, status):
         super().__init__(f"{op} -> NFS4ERR {status}")
@@ -93,8 +97,8 @@ def fattr(size=None, mode=None):
 
 
 class Client:
-    def __init__(self, port, nonce, uid=1000, gid=1000, host="127.0.0.1", timeout=120):
-        self.sock = socket.create_connection((host, port), timeout=timeout)
+    def __init__(self, port, nonce, uid=1000, gid=1000, host=None, timeout=120):
+        self.sock = socket.create_connection((host or HOST, port), timeout=timeout)
         self.xid = 0
         self.uid, self.gid = uid, gid
         self.nonce = nonce

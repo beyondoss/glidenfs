@@ -91,8 +91,14 @@ fn reopen(file: &File, access: u32) -> Result<File> {
 /// As [`reopen`], of a regular file only: a FIFO or device open can block or
 /// act.
 fn regular(pin: &File, access: u32) -> Result<File> {
-    match fs::FileType::from_raw_mode(pin.metadata()?.mode()) {
-        fs::FileType::RegularFile => reopen(pin, access),
+    require_regular(&pin.metadata()?)?;
+    reopen(pin, access)
+}
+
+/// Only a regular file has data: the status for anything else.
+pub(super) fn require_regular(metadata: &std::fs::Metadata) -> Result<()> {
+    match fs::FileType::from_raw_mode(metadata.mode()) {
+        fs::FileType::RegularFile => Ok(()),
         fs::FileType::Directory => Err(ISDIR),
         fs::FileType::Symlink => Err(SYMLINK),
         _ => Err(WRONG_TYPE),

@@ -129,7 +129,10 @@ impl Volume {
 
     /// COMMIT: the owner, or write permission now.
     pub(super) fn permit_commit(&self, who: &AsCaller<'_>, pin: &File) -> Result<()> {
-        if owner_allowance(true, who.who().uid, pin.metadata()?.uid()) == Check::Allow {
+        let metadata = pin.metadata()?;
+        // §18.3: before any permission, which the owner of a symlink has too.
+        disk::require_regular(&metadata)?;
+        if owner_allowance(true, who.who().uid, metadata.uid()) == Check::Allow {
             return Ok(());
         }
         kernel_allows(who, pin, Access::Write)

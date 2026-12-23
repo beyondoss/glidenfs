@@ -80,7 +80,9 @@ pub(crate) fn check(
             "wrong inode after change",
         )
     };
-    let owner_status = if peer == Peer::Linux { 0 } else { 13 };
+    // The owner may commit what it wrote whatever the mode now says, as with
+    // Linux nfsd; anyone else needs write permission.
+    let owner_status = 0;
     for (case, byte) in [
         (Change::Setattr, 0x49),
         (Change::Chmod, 0x51),

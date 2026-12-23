@@ -1002,14 +1002,15 @@ special stateid (25078–87).
 
 COMMIT has no open stateid. [§15.1.6.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.6.1)
 and table 12 allow ACCESS. [§6.3.1.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-6.3.1.1)
-describes owner override as an implementation choice. The Linux fixture
-accepts the owner's COMMIT at mode 0400. GlideNFS requires current write
-access for every fresh COMMIT under the service's effective identity.
-The permission check occurs at reopen. An external chmod can race after it.
-An existing OPEN or another client's pending write cannot grant that right.
-A cached retry returns the prior result.
+describes owner override as an implementation choice. GlideNFS, as the Linux
+fixture, accepts the owner's COMMIT at mode 0400; anyone else needs current
+write permission, asked of the kernel as that user at every fresh COMMIT. Only
+a regular file is committed. An external chmod can race after the check. An
+existing OPEN or another client's pending write grants no such right (the one
+exception is the open that made its file read-only). A cached retry returns the
+prior result.
 
-This policy can cause a client to see an access error on fsync or close
+A user who does not own the file can see an access error on fsync or close
 after revocation, even when SETATTR already drained the writes. External
 chmod can leave the pending descriptor live until authorized sync or drain.
 [The regression](../crates/glidenfs/src/volume/writeback/tests.rs) forces

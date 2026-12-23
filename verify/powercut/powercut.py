@@ -39,6 +39,11 @@ EXPORT = "v000/d000"  # relative to the NFS root: the pseudo-root's v000 export,
 UID = 1000
 SKIP_IDENTICAL = "no unflushed writes, identical to the exact cut"
 SKIP_MAX_RED = "--max-red reached"
+# --confined PREPARE: the server runs as a release serves, handed over by
+# glidenfs-prepare and confined, instead of the unconfined fixture.
+PREPARE = None
+PRIVATE = 4294967294
+CGROUP = Path("/sys/fs/cgroup")
 
 
 def sh(*args, **kw):
@@ -52,15 +57,42 @@ def out(*args):
 class Server:
     def __init__(self, binary, root, port, log):
         self.binary, self.root, self.port = binary, root, port
-        self.proc = subprocess.Popen(
-            ["setpriv", f"--reuid={UID}", f"--regid={UID}", "--clear-groups", "--no-new-privs",
-             binary, "--recovery", "127.0.0.1", str(port), str(root), "127.0.0.1"],
-            stdout=subprocess.PIPE, stderr=open(log, "ab"), text=True)
+        flags = ["--recovery"]
+        if PREPARE is None:
+            command = ["setpriv", f"--reuid={UID}", f"--regid={UID}", "--clear-groups", "--no-new-privs",
+                       binary, *flags, "127.0.0.1", str(port), str(root), "127.0.0.1"]
+            self.group = None
+        else:
+            # Its own cgroup, host ids and claims: many run at once.
+            self.group = CGROUP / f"gnfs-pc-{port}"
+            self.group.mkdir(exist_ok=True)
+            base = 268435456 + (port % 4000) * 1048577
+            claims = f"/var/lib/glidenfs-pc/{port}"
+            command = ["sh", "-c", 'echo $$ >"$0/cgroup.procs" && exec "$@"', str(self.group),
+                       PREPARE, "--user", "5000:5000", "--claims", claims, "--cgroup", str(self.group),
+                       "--export", nfs4.HOST, str(port), str(root), nfs4.HOST, str(base), "--any-port", "--",
+                       binary, "--cgroup", str(self.group), "536870912", "512", *flags, "--attested"]
+        self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=open(log, "ab"), text=True)
         line = self.proc.stdout.readline().strip()
         if line != "READY":
             self.proc.kill()
             self.proc.wait()
-            raise RuntimeError(f"server did not become READY (said {line!r}, exit {self.proc.returncode})")
+            self.remove_group()
+            raise RuntimeError(f"server did not become READY (said {line!r}, exit {self.proc.returncode}): "
+                               + Path(log).read_text(errors="replace")[-300:])
+
+    def remove_group(self):
+        if self.group is None:
+            return
+        for _ in range(100):
+            try:
+                for child in [p for p in self.group.iterdir() if p.is_dir()]:
+                    child.rmdir()
+                self.group.rmdir()
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError(f"cgroup {self.group} is still in use")
 
     def stop(self):
         if self.proc.poll() is None:
@@ -70,6 +102,7 @@ class Server:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
+        self.remove_group()
         return self.proc.returncode
 
 
@@ -83,11 +116,19 @@ def make_base(base):
         sh("mount", loop, mnt)
         root = mnt / "root"
         (root / "v000" / "d000").mkdir(parents=True)
-        (root / ".glidenfs-key").write_bytes(os.urandom(32))
-        (root / ".glidenfs-epoch").write_bytes(b"GNFSNEW1")
-        for p in (root / ".glidenfs-key", root / ".glidenfs-epoch"):
+        private = root if PREPARE is None else root / "private"
+        private.mkdir(exist_ok=True)
+        (private / ".glidenfs-key").write_bytes(os.urandom(32))
+        (private / ".glidenfs-epoch").write_bytes(b"GNFSNEW1")
+        for p in (private / ".glidenfs-key", private / ".glidenfs-epoch"):
             p.chmod(0o600)
-        sh("chown", "-R", f"{UID}:{UID}", root)
+        if PREPARE is None:
+            sh("chown", "-R", f"{UID}:{UID}", root)
+        else:
+            sh("chown", "-R", f"{UID}:{UID}", root / "v000")
+            sh("chown", "-R", f"{PRIVATE}:{PRIVATE}", private)
+            private.chmod(0o700)
+            root.chmod(0o700)
         sh("sync")
     finally:
         subprocess.run(["umount", str(mnt)], check=False)
@@ -569,10 +610,17 @@ def main():
     p.add_argument("--no-server", action="store_true", help="filesystem check only (no GlideNFS restart)")
     p.add_argument("--server-variants", type=int, default=99, help="restart GlideNFS and read over NFS on variants 1..N of each cut too (0: exact cuts only)")
     p.add_argument("--excl", action="store_true", help="retransmit the exclusive create after the cut that follows it")
+    p.add_argument("--confined", metavar="PREPARE", help="serve through this glidenfs-prepare; --work below directories only root writes")
     a = p.parse_args()
+    global PREPARE
+    if a.confined:
+        PREPARE = a.confined
+        nfs4.HOST = subprocess.check_output("ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'", shell=True, text=True).strip()
     if os.geteuid():
         sys.exit("run as root")
     os.umask(0o022)
+    if PREPARE:
+        (CGROUP / "cgroup.subtree_control").write_text("+cpu +memory +pids")
     rc = 0
     if a.mode in ("record", "all"):
         Recorder(a).run()

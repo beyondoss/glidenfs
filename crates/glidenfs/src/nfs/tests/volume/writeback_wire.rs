@@ -4,7 +4,7 @@
 use super::namespace::{named, raw};
 use super::state_rows::{ACCESS_BOTH, CURRENT};
 use super::*;
-use crate::status::{BAD_XDR, IO};
+use crate::status::{BAD_XDR, IO, ISDIR, SYMLINK};
 
 const OP_REMOVE: u32 = 28;
 const OP_SAVEFH: u32 = 32;
@@ -350,5 +350,20 @@ fn read_only_created(mode: u32) -> Result<()> {
     let path = f.root.join("pack");
     fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     assert_eq!(fs::read(path)?, b"data".repeat(6));
+    Ok(())
+}
+
+// RFC 8881 §18.3.4 (COMMIT): only a regular file has data to commit; a
+// symbolic link is NFS4ERR_SYMLINK and a directory NFS4ERR_ISDIR (§15.2 lists
+// both for COMMIT), also for their owner.
+#[test]
+fn wb_commit_of_what_is_no_regular_file_names_its_type() -> Result<()> {
+    let f = Fixture::new()?;
+    std::os::unix::fs::symlink("target", f.root.join("l"))?;
+    fs::create_dir(f.root.join("d"))?;
+    let mut a = f.caller(true)?;
+    for (name, status) in [(&b"l"[..], SYMLINK), (b"d", ISDIR)] {
+        assert_eq!(f.on(&mut a, name, &commit())?.status, status.0);
+    }
     Ok(())
 }

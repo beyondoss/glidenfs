@@ -42,7 +42,7 @@ def down(p):
 ours, p, said = start()
 add_b(ours)
 assert said.until(lambda l: l == ready_b)
-assert sh(f"mkdir -p /mnt/d && mount -t nfs4 -o vers=4.1,port=20493,proto=tcp,sec=sys,hard {ip}:/v000 /mnt/d").returncode == 0
+assert sh(f"mkdir -p /mnt/d && mount -t nfs4 -o vers=4.1,port=20493,proto=tcp,sec=sys,soft,timeo=10,retrans=1 {ip}:/v000 /mnt/d").returncode == 0
 held = open("/mnt/d/held", "w")
 held.write("x\n")
 held.flush()
@@ -55,6 +55,10 @@ assert os.path.exists(record), "no client records to discard"
 size = os.path.getsize(record)
 open(record + ".tmp", "w").write("half a record")
 sh(f"chown 4294967294:4294967294 {record}.tmp; chmod 600 {record}.tmp; cp -a {b}/private /srv/kill/copy")
+try:
+    held.close()
+except OSError:
+    pass  # its server is dead; a soft mount says so instead of waiting
 print(f"client records {size} bytes")
 
 n, killed_at, after_discard = 1, 0, 0
@@ -89,6 +93,3 @@ while True:
         print(f"... step {n} {killed}", flush=True)
     n += 1
 print(f"PASS discard: the export process killed at each of {killed_at} system calls before it served; every run ended READY with the records gone, and stopped clean")
-# Not a normal exit: closing the file held on the hard mount of a dead server would never return.
-sys.stdout.flush()
-os._exit(0)

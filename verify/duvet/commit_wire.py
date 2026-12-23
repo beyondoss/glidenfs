@@ -339,7 +339,8 @@ def check_access(directory, reader, writer, candidate):
     require(len(set(inodes.values())) == 2 and guest[1:] == markers, "guest ownership")
     index, seq, verifier = 5, 4, None
     outcomes = []
-    owner_status = 13 if candidate else 0
+    # The owner may commit whatever the mode now says, as Linux nfsd allows.
+    owner_status = 0
     rows = []
 
     def next_call(ops, status=0, repeat=False):
