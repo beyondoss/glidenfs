@@ -77,7 +77,7 @@ git, against Linux's server (p50 / p95, 30 runs): committing 20 new files 836 /
 
 ## Not supported
 
-Device nodes and FIFOs (`mknod`, `mkfifo` of a character device) are refused.
+Device nodes (`mknod` of a character or block device) are refused.
 Linux's `protected_hardlinks` applies: a user cannot hard-link a file they
 could not otherwise open.
 
