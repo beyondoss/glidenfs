@@ -5,8 +5,8 @@
 use crate::{
     ops::exec,
     rfc,
-    server::{Server, Turn, free_ports, fresh_root},
-    wire::{Client, Dec, Enc, How, Open, Res, StateId, fail, nfs},
+    server::{Server, Turn, fresh_root},
+    wire::{Client, Dec, Enc, How, Open, Res, StateId, fail, free_ports, nfs},
 };
 
 const BOTH: u32 = 3;
@@ -333,7 +333,10 @@ fn ti_26_eight_exports_hammering_writeback_leave_the_ninth_its_floor() -> Res<()
 /// server that starts returns `Ok` at once, one that refuses its roots `Err`.
 fn start_refused(roots: &[std::path::PathBuf]) -> Res<std::io::Result<()>> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
-    for (root, port) in roots.iter().zip(free_ports(roots.len())?) {
+    for (root, port) in roots
+        .iter()
+        .zip(free_ports(roots.len()).map_err(|e| e.to_string())?)
+    {
         args.extend([
             "127.0.0.1".into(),
             port.to_string().into(),

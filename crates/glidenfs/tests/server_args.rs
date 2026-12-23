@@ -4,6 +4,8 @@
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![cfg(feature = "fixture")]
 
+#[path = "wirefx/port.rs"]
+mod port;
 use std::{
     ffi::OsString,
     io::{ErrorKind, Result},
@@ -28,10 +30,7 @@ fn root(name: &str) -> Result<PathBuf> {
 #[test]
 fn an_attested_listener_needs_one_tenant_address() -> Result<()> {
     let export = root("args-tenant-path")?;
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
-        .local_addr()?
-        .port()
-        .to_string();
+    let port = free_port()?;
     for (address, refused) in [
         ("0.0.0.0", true),
         ("224.0.0.1", true),
@@ -63,10 +62,7 @@ fn run(args: &[&str], stop: bool) -> Result<()> {
 }
 
 fn free_port() -> Result<String> {
-    Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?
-        .local_addr()?
-        .port()
-        .to_string())
+    Ok(port::free_port()?.to_string())
 }
 
 fn invalid(ended: &Result<()>) -> bool {

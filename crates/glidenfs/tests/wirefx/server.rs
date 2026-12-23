@@ -3,7 +3,7 @@
 //! with several exports. Every server here is the public
 //! `glidenfs::serve_until` on loopback ports of its own.
 
-use crate::wire::{Boot, Client, Res, fail};
+use crate::wire::{Boot, Client, Res, fail, free_ports};
 use std::{
     ffi::OsString,
     net::TcpStream,
@@ -15,21 +15,6 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
-
-/// `count` distinct loopback ports. The server binds by port number, so the
-/// ports are chosen with every probe socket still open: a port handed out
-/// while the previous probe is closed can be handed out again, and two
-/// exports then fail to bind with "Address already in use".
-pub(crate) fn free_ports(count: usize) -> Res<Vec<u16>> {
-    let probes = (0..count)
-        .map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?;
-    probes
-        .iter()
-        .map(|l| l.local_addr().map(|a| a.port()).map_err(|e| e.to_string()))
-        .collect()
-}
 
 /// Every test of this binary changes the process-wide lease, so they take
 /// turns, and each sets the lease it needs before it starts a server.
@@ -140,7 +125,7 @@ impl Server {
         if recovery {
             args.push("--recovery".into());
         }
-        let ports = free_ports(roots.len())?;
+        let ports = free_ports(roots.len()).map_err(|e| e.to_string())?;
         for (root, port) in roots.iter().zip(&ports) {
             args.extend([
                 "127.0.0.1".into(),

@@ -5,6 +5,8 @@
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![cfg(feature = "fixture")]
 
+#[path = "wirefx/port.rs"]
+mod port;
 use std::{
     ffi::OsString,
     io::{Read, Write},
@@ -30,7 +32,7 @@ fn free_port() -> std::io::Result<u16> {
         10_000 + u16::try_from(std::process::id() % 20_000).map_err(std::io::Error::other)?;
     for _ in 0..64 {
         let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 2_000;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        if port::hold(port).is_ok() {
             return Ok(port);
         }
     }

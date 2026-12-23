@@ -3,11 +3,14 @@
 //! `verify/kerberos.sh`.
 #![allow(dead_code)]
 
+#[path = "../wirefx/port.rs"]
+mod port;
 use libgssapi::{
     context::{ClientCtx, CtxFlags, SecurityContext},
     name::Name,
     oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL},
 };
+pub use port::free_port;
 use std::{
     ffi::OsString,
     io::{BufRead, BufReader, Error, Read, Result, Write},
@@ -353,12 +356,6 @@ pub fn fresh_root(name: &str) -> Result<PathBuf> {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("v000"))?;
     Ok(root)
-}
-
-pub fn free_port() -> Result<u16> {
-    Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?
-        .local_addr()?
-        .port())
 }
 
 /// Until `deadline`, the first connection that gets through.

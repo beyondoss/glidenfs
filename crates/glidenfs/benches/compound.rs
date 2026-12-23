@@ -8,6 +8,8 @@
 //! Not a check and not in main-check; compare the same case before and after
 //! a change to the request path, on the same machine.
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
+#[path = "../tests/wirefx/port.rs"]
+mod port;
 use std::{
     ffi::OsString,
     io::{Error, Read, Result, Write},
@@ -249,9 +251,7 @@ fn main() -> Result<()> {
             .join("bench-compound");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("v000"))?;
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
-        .local_addr()?
-        .port();
+    let port = port::free_port()?;
     let args: Vec<OsString> = ["--attested", "127.0.0.1", &port.to_string()]
         .iter()
         .map(OsString::from)

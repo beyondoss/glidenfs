@@ -5,6 +5,9 @@
 //! Nothing here is shared with the server's own codec. The server is the
 //! public `glidenfs::serve_until` entry point on a loopback port.
 
+#[path = "../wirefx/port.rs"]
+mod port;
+pub(crate) use port::{free_port, free_ports};
 use std::{
     ffi::OsString,
     io::{ErrorKind, Read, Write},
@@ -249,10 +252,7 @@ fn start() -> Res<Server> {
         std::fs::remove_dir_all(&root).map_err(|e| format!("clear {}: {e}", root.display()))?;
     }
     std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|l| l.local_addr())
-        .map_err(|e| e.to_string())?
-        .port();
+    let port = free_port().map_err(|e| e.to_string())?;
     let mut args: Vec<OsString> = Vec::new();
     if recovery() {
         recovery_files(&root)?;
@@ -1327,21 +1327,15 @@ pub(crate) struct Farm {
 
 impl Farm {
     pub(crate) fn start(test: &str, exports: usize) -> Res<Self> {
-        // Every probe stays open until all ports are chosen, so no two
-        // exports can be handed the same port.
-        let probes = (0..exports)
-            .map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string()))
-            .collect::<Res<Vec<_>>>()?;
+        let ports = free_ports(exports).map_err(|e| e.to_string())?;
         let mut served = Vec::new();
-        for (side, probe) in probes.iter().enumerate() {
-            let port = probe.local_addr().map_err(|e| e.to_string())?.port();
+        for (side, port) in ports.into_iter().enumerate() {
             let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
                 .join(format!("glidenfs-{test}-{side}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("v000")).map_err(|e| e.to_string())?;
             served.push((port, root));
         }
-        drop(probes);
         let mut args: Vec<OsString> = Vec::new();
         for (port, root) in &served {
             args.extend([

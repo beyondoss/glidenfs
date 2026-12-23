@@ -1,8 +1,8 @@
 //! The server binary under a descriptor limit of its own, which an in-process
 //! server cannot have: the limit is a property of the process.
 use crate::{
-    server::{free_ports, fresh_root},
-    wire::{Client, Res, fail},
+    server::fresh_root,
+    wire::{Client, Res, fail, free_ports},
 };
 use std::{
     io::{BufRead, BufReader},
@@ -28,7 +28,11 @@ impl Limited {
             .arg("--")
             .arg(env!("CARGO_BIN_EXE_glidenfs"));
         let mut served = Vec::new();
-        for (index, port) in free_ports(exports)?.into_iter().enumerate() {
+        for (index, port) in free_ports(exports)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .enumerate()
+        {
             let root = fresh_root(&format!("limited-{name}-{index}"), false)?;
             command
                 .args(["127.0.0.1", &port.to_string()])

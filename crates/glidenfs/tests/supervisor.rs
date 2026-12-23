@@ -8,6 +8,9 @@
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #![cfg(feature = "fixture")]
 
+#[path = "wirefx/port.rs"]
+mod port;
+use port::free_port;
 use std::{
     io::{BufRead, BufReader, Error, Read, Result, Write},
     net::{SocketAddr, TcpStream},
@@ -27,10 +30,6 @@ fn root(name: &str) -> Result<PathBuf> {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("v000"))?;
     Ok(root)
-}
-
-fn free_port() -> Result<u16> {
-    Ok(std::net::TcpListener::bind((LO, 0))?.local_addr()?.port())
 }
 
 fn fault(root: &Path, name: &str) -> Result<()> {
