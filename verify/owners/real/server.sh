@@ -36,6 +36,8 @@ start_owners() { # BINDIR CLIENT_IP IP [IP2]
         args+=(--export "$ip" 2049 $root "$client" $((268435456 + (n - 1) * 2097152)))
         n=$((n + 1))
     done
+    # Or the last run's READY is read before this one's server has written.
+    rm -f /var/tmp/glide.out
     ulimit -n 65536
     nohup "$bin/glidenfs-prepare" --user 5000:5000 "${args[@]}" -- "$bin/glidenfs" --recovery --attested \
         </dev/null >/var/tmp/glide.out 2>/var/tmp/glide.err &
