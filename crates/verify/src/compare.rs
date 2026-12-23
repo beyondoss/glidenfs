@@ -333,9 +333,10 @@ pub(crate) fn grant_controls(
         .bytes
         .get(reply.clone())
         .ok_or("invalid CREATE_SESSION range")?
-        .windows(4)
+        // XDR words are aligned; the back channel's two 4096s overlap this pattern.
+        .chunks_exact(4)
         .enumerate()
-        .filter_map(|(at, word)| (word == offered).then_some(reply.start + at))
+        .filter_map(|(word, bytes)| (bytes == offered).then_some(reply.start + 4 * word))
         .collect();
     if sizes.len() != GRANTS.len() {
         return Err("control expects two granted sizes".into());
