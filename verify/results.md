@@ -6278,3 +6278,13 @@ Tests that pass on nfsd and are not run on GlideNFS because the suite's probe fa
 
 Open finding. generic/476 (fsstress, 4 processes) hangs for good when the server's soft `RLIMIT_NOFILE` is 1,024, the systemd default: the resident handle budget is 1,024 / 4 / 2 exports = 128, all 128 nodes are pinned by OPEN state, and every OPEN or LOOKUP of a new node gets DELAY (`handle_table_refused`). The client does not recover: the state is freed only after it unmounts and its lease expires. Raising the limit to 65,536 gives 1,024 handles and the same fsstress run finishes in 95 s with no refusals; generic/476 to generic/811 then ran clean. The server does not raise its own soft limit.
 
+## Real file owners: documented differences from Linux nfsd (xfstests)
+
+xfstests' owner tests (generic/087, 088, 123, 126, 128, 193, 314, 317, 355, 378, 597, 598 and 696) ran on an export with `owners` on (`owners/identity` at f9301050) and on Linux nfsd with the same client and server disk: nfsd passed all 13; generic/598 was not run on GlideNFS. Two failures are design and stay:
+
+| Test | Difference | Cause |
+| --- | --- | --- |
+| generic/597 | A hard link that `fs.protected_hardlinks` forbids is refused even when the client has switched the sysctl off. | LINK is made as the caller on the server, so the server host's `fs.protected_hardlinks` applies. Linux nfsd does not apply it. |
+| generic/696 | `mknod` of a character device is refused. | Device nodes are disabled, as on Amazon EFS. |
+
+The third failure of that run, generic/193 (a non-owner's chown that changes nothing succeeded), is fixed in 93d6b882. Later groups found generic/125 (a writer who does not own a file got EPERM from `ftruncate`), which [the sweep](owners/sweep.py) now covers.
