@@ -1,48 +1,57 @@
 //! Checked XDR primitives. Borrow counted fields directly from the RPC record.
 
+/// An NFS status code; [`crate::status`] names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Status(pub u32);
-pub(crate) use crate::status::BAD_XDR;
-pub(crate) type Result<T> = std::result::Result<T, Status>;
+pub struct Status(pub u32);
+pub use crate::status::BAD_XDR;
+/// What reading XDR yields: the value, or the status that says why not.
+pub type Result<T> = std::result::Result<T, Status>;
 
 /// A reader's own refusal (any status but BADXDR) is the operation's answer,
 /// not a malformed request: it is kept for the operation to report when it
 /// runs, and only BADXDR fails the decode (RFC 8881 §16.2.3).
-pub(crate) fn refusable<T>(read: Result<T>) -> Result<Result<T>> {
+pub fn refusable<T>(read: Result<T>) -> Result<Result<T>> {
     match read {
         Err(BAD_XDR) => Err(BAD_XDR),
         other => Ok(other),
     }
 }
 
-pub(crate) struct Input<'a>(pub &'a [u8]);
+/// The bytes not yet read.
+pub struct Input<'a>(pub &'a [u8]);
 impl<'a> Input<'a> {
-    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    /// The next `n` bytes, unpadded.
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let (first, tail) = self.0.split_at_checked(n).ok_or(BAD_XDR)?;
         self.0 = tail;
         Ok(first)
     }
-    pub(crate) fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+    /// A fixed-length opaque of `N` bytes (N a multiple of 4).
+    pub fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
         // discard: a slice of the wrong length: the length is the whole cause
         self.take(N)?.try_into().map_err(|_| BAD_XDR)
     }
-    pub(crate) fn quad(&mut self) -> Result<u64> {
+    /// An unsigned hyper.
+    pub fn quad(&mut self) -> Result<u64> {
         Ok(u64::from_be_bytes(self.fixed()?))
     }
-    pub(crate) fn boolean(&mut self) -> Result<bool> {
+    /// A boolean.
+    pub fn boolean(&mut self) -> Result<bool> {
         match self.word()? {
             0 => Ok(false),
             1 => Ok(true),
             _ => Err(BAD_XDR),
         }
     }
-    pub(crate) fn word(&mut self) -> Result<u32> {
+    /// An unsigned int.
+    pub fn word(&mut self) -> Result<u32> {
         Ok(u32::from_be_bytes(
             // discard: a slice of the wrong length: the length is the whole cause
             self.take(4)?.try_into().map_err(|_| BAD_XDR)?,
         ))
     }
-    pub(crate) fn opaque(&mut self, max: usize) -> Result<&'a [u8]> {
+    /// A counted opaque of at most `max` bytes, borrowed.
+    pub fn opaque(&mut self, max: usize) -> Result<&'a [u8]> {
         // discard: TryFromIntError carries no information; the size is the caller's
         let size = usize::try_from(self.word()?).map_err(|_| BAD_XDR)?;
         if size > max {
@@ -54,7 +63,8 @@ impl<'a> Input<'a> {
         }
         Ok(bytes)
     }
-    pub(crate) fn end(&self) -> Result<()> {
+    /// Nothing may follow.
+    pub fn end(&self) -> Result<()> {
         if self.0.is_empty() {
             Ok(())
         } else {
@@ -62,21 +72,26 @@ impl<'a> Input<'a> {
         }
     }
 }
+/// The bytes written.
 #[derive(Default)]
-pub(crate) struct Output(pub Vec<u8>);
+pub struct Output(pub Vec<u8>);
 impl Output {
-    pub(crate) fn quad(&mut self, x: u64) {
+    /// Append an unsigned hyper.
+    pub fn quad(&mut self, x: u64) {
         self.0.extend_from_slice(&x.to_be_bytes());
     }
-    pub(crate) fn word(&mut self, x: u32) {
+    /// Append an unsigned int.
+    pub fn word(&mut self, x: u32) {
         self.0.extend_from_slice(&x.to_be_bytes());
     }
-    pub(crate) fn words(&mut self, xs: &[u32]) {
+    /// Append unsigned ints.
+    pub fn words(&mut self, xs: &[u32]) {
         for &x in xs {
             self.word(x);
         }
     }
-    pub(crate) fn opaque(&mut self, bytes: &[u8]) -> Result<()> {
+    /// Append a counted opaque and its padding.
+    pub fn opaque(&mut self, bytes: &[u8]) -> Result<()> {
         // discard: TryFromIntError carries no information; the size is the caller's
         self.word(u32::try_from(bytes.len()).map_err(|_| BAD_XDR)?);
         self.0.extend_from_slice(bytes);
@@ -84,7 +99,8 @@ impl Output {
             .extend(std::iter::repeat_n(0, bytes.len().wrapping_neg() & 3));
         Ok(())
     }
-    pub(crate) fn patch(&mut self, offset: usize, x: u32) -> Result<()> {
+    /// Overwrite the word at `offset`.
+    pub fn patch(&mut self, offset: usize, x: u32) -> Result<()> {
         self.0
             .get_mut(offset..)
             .and_then(|s| s.first_chunk_mut::<4>())
