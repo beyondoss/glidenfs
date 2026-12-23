@@ -88,6 +88,7 @@ for name in $names; do
     fi
     grep offset <<<"$applied" | sed "s/^/  $name: /"
     why=
+    out=
     if grep -qx 'verus: refused' "$patch"; then
         out=$(CARGO_TARGET_DIR=$work/verus RUSTFLAGS= RUSTUP_TOOLCHAIN=1.99.1 \
             cargo verus verify --locked -p glidenfs-kernels 2>&1)
