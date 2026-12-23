@@ -1600,8 +1600,21 @@ counts as saved. The [model](crates/kernels/tests/ownership_model/main.rs) runs
 both steps against a plain client, lost and late messages, restarts, pauses,
 copies and sandbox death; its header says what it leaves out.
 
-The wiring must provide: a sync before any step that says so; every byte-range
-lock and every request of a non-holder through the server; the folders above
+A lock on an owned file is the holder's alone: nobody else can hold one that
+conflicts, because their open recalls the grant first. To give the grant back
+the holder takes each lock at the server, then renews the grant, and only that
+renewal unlists the lock; a grant number never comes back, so the lock was
+never unprotected. A grant refused while a lock is listed makes the holder
+lost, even with nothing unsent.
+
+After a server restart, [`ownership::redo`](crates/kernels/src/ownership/redo.rs)
+says which of a holder's resent entries run again: name changes up to the last
+mark do not, the first one past it is checked against the folder, and data is
+written again.
+
+The wiring must provide: a sync before any step that says so; every request of
+a non-holder through the server; a mark after each entry that changes names,
+on a file system that keeps metadata operations in order; the folders above
 every file handle; room on the volume for one cap per holder; and an owner
 identity that a copy of a running sandbox does not share.
 

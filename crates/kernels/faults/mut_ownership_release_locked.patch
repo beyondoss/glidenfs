@@ -1,0 +1,24 @@
+verus: refused
+tests: scenarios::locks
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -723,7 +723,7 @@
+     let Some(i) = held(&h.grants, number) else {
+         return (h, Answer::Done);
+     };
+-    if !h.grants[i].returning || unsent(&h.entries, number) || locked(&h.locks, number) {
++    if !h.grants[i].returning || unsent(&h.entries, number) {
+         return (h, Answer::Done);
+     }
+     let mut h = h;
+@@ -997,9 +997,7 @@
+                 }
+                 k += 1;
+             }
+-            if !locked(&h.locks, grant.number) {
+-                due.push(Due::GiveBack { number: grant.number });
+-            }
++            due.push(Due::GiveBack { number: grant.number });
+         }
+         i += 1;
+     }

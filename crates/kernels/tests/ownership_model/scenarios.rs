@@ -1,6 +1,8 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
-use crate::{CUT, DURABLE, FULL, LOCAL, LOST, RETURNED, REVOKED, SERVED, TWO, check};
+use crate::{
+    ALONE, CUT, DURABLE, FULL, HANDED, LOCAL, LOST, RETURNED, REVOKED, SERVED, TWO, check,
+};
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
 /// messages in any order.
@@ -165,11 +167,27 @@ fn locks() {
         asked: 2,
         ticks: 2,
         pauses: 1,
-        locks: true,
+        locks: [2, 0],
         eager: true,
         ..NOTHING
     };
-    check(scenario, &[SERVED, REVOKED]);
+    check(scenario, &[SERVED, REVOKED, ALONE, HANDED]);
+}
+
+/// Two programs that lock: one owns the folder, the other asks the server.
+#[test]
+fn lockers() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[At::F]],
+        plain: &[Use::Lock],
+        asked: 1,
+        ticks: 2,
+        locks: [1, 1],
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[SERVED, ALONE, HANDED]);
 }
 
 /// A file with names in two folders, one holder over both and another over

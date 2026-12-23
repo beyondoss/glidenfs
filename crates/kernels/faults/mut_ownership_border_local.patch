@@ -1,8 +1,8 @@
 verus: refused
-tests: scenarios::locks
+tests: scenarios::borders
 --- a/crates/kernels/src/ownership/holder.rs
 +++ b/crates/kernels/src/ownership/holder.rs
-@@ -390,10 +390,6 @@
+@@ -482,10 +482,6 @@ fn call(h: Holder, asked: Call, now: u64) -> (result: (Holder, Answer))
      if h.lost {
          return (h, Answer::Error);
      }

@@ -73,7 +73,7 @@ impl Owned {
         if w.left.fsyncs > 0 && side.want < holder::log_end(&side.h) {
             out.push(Action::Fsync(h));
         }
-        if s.locks && !side.locked && !side.announced {
+        if !side.locked && !side.announced && side.taken < s.locks[h] {
             out.push(Action::Lock(h));
         }
         if side.locked && !side.revoked {
@@ -260,10 +260,38 @@ fn never_silent(_: &Owned, w: &World) -> bool {
     })
 }
 
-/// R5: one party holds the lock, unless it was visibly revoked.
-fn one_lock(_: &Owned, w: &World) -> bool {
-    let holding = w.holders.iter().filter(|s| s.locked && !s.revoked).count();
+/// Whether `h`'s program could still do I/O believing it holds the lock.
+fn acts_locked(m: &Owned, w: &World, h: usize) -> bool {
+    let side = &w.holders[h];
+    // Under a lock only its grant protects, its I/O goes through the grant;
+    // otherwise the server's lock is what it relies on.
+    let protected = if side.h.locks.is_empty() {
+        w.lock == Some(h)
+    } else {
+        w.answer(&m.0, h, At::F, Kind::Read).1 != Answer::Wait
+    };
+    side.locked && !side.revoked && !side.h.lost && side.paused == Paused::No && protected
+}
+
+/// R5: one party can act under the lock, and a holder whose lock was given to
+/// another meanwhile never acts under it again.
+fn one_lock(m: &Owned, w: &World) -> bool {
+    let holding = (0..2).filter(|&h| acts_locked(m, w, h)).count();
     holding + usize::from(w.plain_locked) <= 1
+        && (0..2).all(|h| !(w.holders[h].stolen && acts_locked(m, w, h)))
+}
+
+/// A lock a program holds is at the server, or listed by its holder, or the
+/// holder says it is lost.
+fn lock_never_silent(_: &Owned, w: &World) -> bool {
+    w.holders.iter().enumerate().all(|(h, side)| {
+        !side.locked
+            || side.revoked
+            || side.dead
+            || side.h.lost
+            || w.lock == Some(h)
+            || !side.h.locks.is_empty() && !side.h.grants.is_empty()
+    })
 }
 
 /// R6: a sleeper that was announced owns nothing.
@@ -390,6 +418,7 @@ impl Model for Owned {
             Property::always("saved is durable and in order", saved_and_ordered),
             Property::always("lost work is never silent", never_silent),
             Property::always("one lock holder", one_lock),
+            Property::always("a lock is never silently gone", lock_never_silent),
             Property::always("an announced sleeper owns nothing", clean_sleep),
             Property::always("room was promised", room),
             Property::always("the cap holds", capped),
@@ -410,6 +439,10 @@ impl Model for Owned {
             Property::sometimes(CUT, |_, w: &World| !w.cut.is_empty()),
             Property::sometimes(LOST, |_, w: &World| w.holders.iter().any(|s| s.h.lost)),
             Property::sometimes(REVOKED, |_, w: &World| w.holders[0].revoked),
+            Property::sometimes(ALONE, |_, w: &World| !w.holders[0].h.locks.is_empty()),
+            Property::sometimes(HANDED, |_, w: &World| {
+                w.holders[0].locked && w.lock == Some(0) && w.server.recalled.len() == 1
+            }),
             Property::sometimes(FULL, |m: &Owned, w: &World| {
                 w.holders[0].h.entries.len() as u64 == m.0.cap
             }),
@@ -425,6 +458,8 @@ const TWO: &str = "two holders own at once";
 const CUT: &str = "a holder is cut off with changes unsent";
 const LOST: &str = "a holder reports loss";
 const REVOKED: &str = "a lock is revoked";
+const ALONE: &str = "a lock is held without the server";
+const HANDED: &str = "a local lock is taken at the server on recall";
 const FULL: &str = "the log reaches its cap";
 
 /// Explore `scenario`, require every rule to hold and every witness to be

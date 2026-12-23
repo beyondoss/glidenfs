@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::locks
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -569,7 +569,7 @@ fn refused(h: Holder) -> (result: Holder)
+         result.lost == (h.lost || h.entries@.len() > 0 || h.locks@.len() > 0),
+ {
+     let mut h = h;
+-    if h.entries.len() > 0 || h.locks.len() > 0 {
++    if h.entries.len() > 0 {
+         h.lost = true;
+     }
+     h.grants = Vec::new();

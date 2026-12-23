@@ -1,8 +1,8 @@
 tests: scenarios::limits
 --- a/crates/kernels/src/ownership/holder.rs
 +++ b/crates/kernels/src/ownership/holder.rs
-@@ -408,7 +408,7 @@
-         Kind::Change { bytes } => bytes,
+@@ -505,7 +505,7 @@ fn call(h: Holder, asked: Call, now: u64) -> (result: (Holder, Answer))
+         },
          _ => return (h, Answer::Local),
      };
 -    if full(&h, bytes) || log_end(&h) == u64::MAX {

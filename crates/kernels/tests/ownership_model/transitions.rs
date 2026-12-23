@@ -17,13 +17,11 @@ impl World {
             Action::Write(h, at) => w.write(s, h, at),
             Action::Border(h, at) => w.border(s, h, at),
             Action::Lock(h) => w.lock(s, h),
-            Action::Unlock(h) => {
-                w.holders[h].locked = false;
-                w.lock = None;
-            }
+            Action::Unlock(h) => w.unlock(h),
             Action::Heard(h) => {
                 w.holders[h].locked = false;
                 w.holders[h].revoked = false;
+                w.holders[h].stolen = false;
             }
             Action::Fsync(h) => {
                 w.left.fsyncs -= 1;
@@ -198,6 +196,9 @@ impl World {
     fn border(&mut self, s: &Scenario, h: usize, at: At) {
         let (next, answer) = self.answer(s, h, at, Kind::Outside);
         self.holders[h].h = next;
+        if answer == Answer::Local {
+            self.broken = Some("a change across the grant's edge was answered alone");
+        }
         if answer != Answer::Server {
             return;
         }
@@ -217,21 +218,65 @@ impl World {
         }
     }
 
-    /// Locks are the server's: OPEN first, then the lock.
+    /// An owned file is locked by its holder alone; any other at the server.
     fn lock(&mut self, s: &Scenario, h: usize) {
-        let (next, answer) = self.answer(s, h, At::F, Kind::Outside);
+        let id = u64::from(self.holders[h].taken) + 1;
+        let (next, answer) = self.answer(s, h, At::F, Kind::Lock { id });
         self.holders[h].h = next;
+        if matches!(answer, Answer::Local | Answer::Server) {
+            self.holders[h].taken += 1;
+        }
         match answer {
             Answer::Local => self.holders[h].locked = true,
+            Answer::Server if self.server_lock(h) => self.holders[h].locked = true,
+            _ => {}
+        }
+    }
+
+    /// OPEN, then the lock, over plain NFS.
+    fn server_lock(&mut self, h: usize) -> bool {
+        let access = server::Event::Access {
+            who: h as u64,
+            touched: vec![At::F.node()],
+            moves: false,
+        };
+        let taken = self.serve(access) == Reply::Admit && !self.plain_locked && self.lock.is_none();
+        if taken {
+            self.lock = Some(h);
+        }
+        taken
+    }
+
+    /// Whether the server still has the grant the listed lock was taken under.
+    fn still_listed_live(&self, h: usize, id: u64) -> bool {
+        let listed = self.holders[h].h.locks.iter().find(|l| l.id == id);
+        listed.is_some_and(|lock| {
+            let mut grants = self.server.grants.iter();
+            grants.any(|g| g.owner == h as u64 && g.number == lock.number)
+        })
+    }
+
+    fn unlock(&mut self, h: usize) {
+        let id = u64::from(self.holders[h].taken);
+        let answer = self.tell(h, holder::Event::Unlock { id });
+        if matches!(
+            answer,
+            Answer::Done | Answer::Server | Answer::Unlock { .. }
+        ) {
+            self.holders[h].stolen = false;
+        }
+        match answer {
+            Answer::Done => self.holders[h].locked = false,
+            Answer::Unlock { .. } => {
+                self.holders[h].locked = false;
+                if self.lock == Some(h) {
+                    self.lock = None;
+                }
+            }
             Answer::Server => {
-                let access = server::Event::Access {
-                    who: h as u64,
-                    touched: vec![At::F.node()],
-                    moves: false,
-                };
-                if self.serve(access) == Reply::Admit && !self.plain_locked && self.lock.is_none() {
-                    self.holders[h].locked = true;
-                    self.lock = Some(h);
+                self.holders[h].locked = false;
+                if self.lock == Some(h) {
+                    self.lock = None;
                 }
             }
             _ => {}
@@ -309,6 +354,9 @@ impl World {
                     return;
                 }
                 self.plain_locked = true;
+                for side in &mut self.holders {
+                    side.stolen |= side.locked && !side.revoked;
+                }
             }
         }
         self.waiting = None;
@@ -342,6 +390,18 @@ impl World {
                 {
                     self.net.insert(Msg::Release { h, number });
                 }
+            }
+            // A server that has ended the grant may refuse; the holder keeps
+            // the lock listed and its next renewal says it is stale.
+            Due::Establish { id } => {
+                if self.server_lock(h) {
+                    self.tell(h, holder::Event::Established { id });
+                } else if self.still_listed_live(h, id) {
+                    self.broken = Some("a lock under a live grant was refused");
+                }
+            }
+            Due::Confirm { id, number } => {
+                self.net.insert(Msg::Confirm { h, number, id });
             }
             Due::Renew { number } => {
                 let (sent, generation) = (self.clock(h).now, self.holders[h].generation);
@@ -426,6 +486,17 @@ impl World {
                     reply => self.stale(h, reply),
                 }
             }
+            Msg::Confirm { h, number, id } => {
+                match self.serve(server::Event::Renew {
+                    owner: h as u64,
+                    number,
+                }) {
+                    Reply::Renewed { .. } => {
+                        self.net.insert(Msg::Confirmed { h, id });
+                    }
+                    reply => self.stale(h, reply),
+                }
+            }
             other => self.receive(other),
         }
     }
@@ -437,10 +508,14 @@ impl World {
     }
 
     fn grant(&mut self, s: &Scenario, h: usize, at: At, sent: u64, generation: u64) {
-        let busy = match self.delegated {
+        let mut busy = match self.delegated {
             Some(held) if self.known => World::names(s, held).0,
             _ => Vec::new(),
         };
+        // A lock at the server, another's, is a use of the file.
+        if self.plain_locked || self.lock.is_some_and(|by| by != h) {
+            busy.extend(World::names(s, At::F).0);
+        }
         let event = server::Event::Grant {
             owner: h as u64,
             node: at.node(),
@@ -496,6 +571,7 @@ impl World {
                 },
             ),
             Msg::Stale { h, number } => (h, holder::Event::Stale { number }),
+            Msg::Confirmed { h, id } => (h, holder::Event::Confirmed { id }),
             Msg::Recall { h, number } => (h, holder::Event::Recall { number }),
             _ => return,
         };
@@ -511,7 +587,11 @@ impl Msg {
     pub fn is_reply(&self) -> bool {
         matches!(
             self,
-            Msg::Position { .. } | Msg::Synced { .. } | Msg::Renewed { .. } | Msg::Stale { .. }
+            Msg::Position { .. }
+                | Msg::Synced { .. }
+                | Msg::Renewed { .. }
+                | Msg::Stale { .. }
+                | Msg::Confirmed { .. }
         )
     }
 
@@ -523,6 +603,7 @@ impl Msg {
             | Msg::Synced { h, .. }
             | Msg::Renewed { h, .. }
             | Msg::Stale { h, .. }
+            | Msg::Confirmed { h, .. }
             | Msg::Recall { h, .. } => Some(h),
             _ => None,
         }

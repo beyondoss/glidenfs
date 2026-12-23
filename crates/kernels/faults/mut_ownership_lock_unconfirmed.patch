@@ -1,0 +1,14 @@
+verus: refused
+tests: scenarios::locks
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -772,7 +772,8 @@ fn established(h: Holder, id: u64) -> (result: (Holder, Answer))
+         Some(i) => {
+             let mut h = h;
+             let lock = h.locks[i];
+-            h.locks.set(i, Lock { taken: true, ..lock });
++            let _ = lock;
++            let _gone = h.locks.remove(i);
+             (h, Answer::Done)
+         },
+         None => (h, Answer::Unlock { id }),

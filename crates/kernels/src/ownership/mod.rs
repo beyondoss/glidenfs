@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 pub mod holder;
+pub mod redo;
 pub mod server;
 
 verus! {

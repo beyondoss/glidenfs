@@ -72,8 +72,8 @@ pub struct Scenario {
     /// Replies to a holder arrive at once; elsewhere they are messages that
     /// may be late, lost or repeated.
     pub eager: bool,
-    /// Holders also lock `f`.
-    pub locks: bool,
+    /// How often each holder's program may lock `f`.
+    pub locks: [u8; 2],
     /// Holders also rename or link across their edge.
     pub borders: bool,
 }
@@ -97,7 +97,7 @@ pub const NOTHING: Scenario = Scenario {
     restarts: 0,
     pauses: 0,
     copies: 0,
-    locks: false,
+    locks: [0, 0],
     borders: false,
     eager: false,
 };
@@ -143,6 +143,16 @@ pub enum Msg {
         number: u64,
         sent: u64,
         generation: u64,
+    },
+    /// A renewal asked for after a lock was taken.
+    Confirm {
+        h: usize,
+        number: u64,
+        id: u64,
+    },
+    Confirmed {
+        h: usize,
+        id: u64,
     },
     Granted {
         h: usize,
@@ -210,8 +220,12 @@ pub struct Side {
     pub asked: u8,
     /// Its program believes it holds the lock on `f`.
     pub locked: bool,
+    /// Locks taken so far; the last one's number is its id.
+    pub taken: u8,
     /// That lock was revoked and the program has not heard.
     pub revoked: bool,
+    /// Someone else held the lock while this program believed it did.
+    pub stolen: bool,
     /// The sandbox is gone.
     pub dead: bool,
 }
@@ -309,7 +323,9 @@ impl World {
             lag: 0,
             asked: s.asked,
             locked: false,
+            taken: 0,
             revoked: false,
+            stolen: false,
             dead: false,
         };
         World {
