@@ -26,6 +26,14 @@ def check(name, ok, why=""):
 
 
 def line():
+    """The next line that is neither BUSY nor IDLE."""
+    while True:
+        said = next_line()
+        if not said.startswith(("BUSY ", "IDLE ")):
+            return said
+
+
+def next_line():
     # Unbuffered: a line already read into a buffer would look like silence.
     said = bytearray()
     while not said.endswith(b"\n"):
