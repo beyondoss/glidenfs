@@ -21,9 +21,7 @@ w=$(mktemp -d /srv/readdir.XXXXXX) && chmod 755 "$w"
 mkdir -p "$w/n" /mnt/readdir
 chmod 1777 "$w/n"
 # A release build serves only inside a cgroup it may divide.
-group=/sys/fs/cgroup/gnfs-readdir
 echo "+cpu +memory +pids" >/sys/fs/cgroup/cgroup.subtree_control
-mkdir -p $group
 server=
 stop() {
     [ -z "$server" ] || { kill "$server" 2>/dev/null; wait "$server" 2>/dev/null; }
@@ -50,6 +48,8 @@ run() { # label spec port
     umount /mnt/readdir
 }
 for bin in "$@"; do
+    # A group a server has divided takes no process again: one per server.
+    group=$(mktemp -d /sys/fs/cgroup/gnfs-readdir.XXXXXX)
     rm -rf "${w:?}/e"
     mkdir -p "$w/e/v000" "$w/e/private"
     chmod 700 "$w/e" "$w/e/private"
