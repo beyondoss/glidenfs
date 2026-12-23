@@ -59,6 +59,10 @@ launch_server() {
         base=$((base + 2097152))
         groups=$((groups - 1))
     done
+    # prepare records each claim against a cgroup. The server is given no limits:
+    # the guest runs the fixture build, which needs none.
+    grep -q ' /sys/fs/cgroup cgroup2 ' /proc/mounts || /bin/busybox mount -t cgroup2 cgroup2 /sys/fs/cgroup
+    mkdir -p /sys/fs/cgroup/gnfs-guest
     # shellcheck disable=SC2086
-    exec ${wrap:-} /bin/glidenfs-prepare --user 5000:5000 "$@" -- /bin/glidenfs $flags
+    exec ${wrap:-} /bin/glidenfs-prepare --user 5000:5000 --cgroup /sys/fs/cgroup/gnfs-guest "$@" -- /bin/glidenfs $flags
 }
