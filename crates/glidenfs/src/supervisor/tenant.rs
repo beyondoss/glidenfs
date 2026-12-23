@@ -25,8 +25,9 @@ pub(super) struct Identity {
 pub(super) struct Tenant {
     pub(super) port: u16,
     pub(super) name: Name,
-    /// A launcher is told when this export first serves.
-    announce: bool,
+    /// A launcher drives this server: it is told when the export first
+    /// serves, and names it `ADDRESS PORT` as every line about it does.
+    launched: bool,
     /// The folder and grant it was asked with, to know a repeated `ADD`.
     pub(super) asked_with: Vec<OsString>,
     /// Its client tree, which no other export's may contain or lie in.
@@ -60,7 +61,7 @@ impl Tenant {
             data,
             restored,
         }: Identity,
-        announce: bool,
+        launched: bool,
         args: Vec<OsString>,
         listener: TcpListener,
         volume: Volume,
@@ -70,7 +71,7 @@ impl Tenant {
         Ok(Self {
             port: name.1,
             name,
-            announce,
+            launched,
             asked_with,
             data,
             args,
@@ -118,11 +119,11 @@ impl Tenant {
         }
         match action {
             Action::Nothing => Ok(()),
-            Action::Announce if self.announce => {
+            Action::Announce if self.launched => {
                 say(format_args!("READY {} {}", self.name.0, self.name.1))
             }
             Action::Announce => Ok(()),
-            Action::Tell { busy } if self.announce => {
+            Action::Tell { busy } if self.launched => {
                 let word = if busy { "BUSY" } else { "IDLE" };
                 say(format_args!("{word} {} {}", self.name.0, self.name.1))
             }
@@ -148,7 +149,7 @@ impl Tenant {
                     "export {}: down after {} failures in a row; not restarting",
                     self.port, self.state.failures
                 ));
-                say(format_args!("DOWN {}", self.port))
+                say(format_args!("DOWN {}", self.shown()))
             }
             Action::Answer { revoked } => {
                 if self.state.phase == Phase::GaveUp {
@@ -170,7 +171,16 @@ impl Tenant {
         self.asked = false;
         self.answered = Some(revoked);
         let word = if revoked { "REVOKED" } else { "REVOKE_FAILED" };
-        say(format_args!("{word} {}", self.port))
+        say(format_args!("{word} {}", self.shown()))
+    }
+
+    /// How the lines about this export name it.
+    fn shown(&self) -> String {
+        if self.launched {
+            format!("{} {}", self.name.0, self.name.1)
+        } else {
+            self.port.to_string()
+        }
     }
 
     /// The export is durably revoked and the controller was told.

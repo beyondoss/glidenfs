@@ -9,13 +9,13 @@
 mod support;
 
 use std::{
-    io::{Error, ErrorKind, Result},
+    io::{BufRead, BufReader, Error, ErrorKind, Result, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Duration,
 };
-use support::{Controlled, Signed, eventually, free_port, fresh_root};
+use support::{Controlled, PRINCIPAL, SERVICE, Signed, eventually, free_port, fresh_root};
 
 const MARKER: &str = ".glidenfs-revoked";
 const SECS: Duration = Duration::from_secs(10);
@@ -367,4 +367,58 @@ fn a_revocation_while_no_process_runs_is_written_by_the_supervisor() -> Result<(
     assert_eq!(answer?, format!("REVOKE_FAILED {pb}"));
     assert!(Signed::connect(pa).is_err() && Signed::connect(pb).is_err());
     eventually(pc, SECS)?.null(3)
+}
+
+// design-launcher: two exports may share a port, so `REVOKE` must never be
+// able to mean the wrong one. Under `--control-stdin` alone a shared port is
+// refused at start; a launcher names `ADDRESS PORT`, and only that export is
+// cut off.
+#[test]
+fn a_revocation_on_a_shared_port_names_the_address() -> Result<()> {
+    let port = free_port()?;
+    let (first, second) = (fresh_root("rev-shared-a")?, fresh_root("rev-shared-b")?);
+    let run = |launcher: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
+        command.args(launcher).args(["--krb5i", SERVICE, "--control-stdin"]);
+        for (address, root) in [("127.0.0.1", &first), ("127.0.0.2", &second)] {
+            command.arg(address).arg(port.to_string());
+            command.arg(root).arg(PRINCIPAL);
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    let refused = run(&[])?.wait_with_output()?;
+    assert!(!refused.status.success(), "a shared port was accepted");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("by its port"));
+
+    let mut server = run(&["--launcher", "2"])?;
+    let outcome = (|| -> Result<()> {
+        let mut pipe = server.stdin.take().ok_or_else(|| Error::other("stdin"))?;
+        let out = server.stdout.take().ok_or_else(|| Error::other("stdout"))?;
+        let mut lines = BufReader::new(out).lines();
+        // `IDLE` and `BUSY` come between.
+        let mut next = |starting: &str| -> Result<String> {
+            for line in lines.by_ref() {
+                let line = line?;
+                if line.starts_with(starting) {
+                    return Ok(line);
+                }
+            }
+            Err(Error::other(format!("no {starting} line")))
+        };
+        next("READY")?;
+        next("READY")?;
+        next("READY")?;
+        writeln!(pipe, "REVOKE 127.0.0.2 {port}")?;
+        assert_eq!(next("REVOKE")?, format!("REVOKED 127.0.0.2 {port}"));
+        assert!(marker(&second).exists());
+        assert!(!marker(&first).exists(), "the neighbour was revoked");
+        eventually(port, SECS)?.null(3)
+    })();
+    server.kill()?;
+    server.wait()?;
+    outcome
 }

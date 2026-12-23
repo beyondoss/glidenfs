@@ -22,6 +22,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     ffi::OsString,
     io,
+    net::Ipv4Addr,
     os::fd::{AsFd, OwnedFd},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -88,6 +89,8 @@ struct Supervisor {
     launcher: Option<Launcher>,
     /// An export failed or was down when the server stopped it.
     failed: bool,
+    /// Its processes read `REVOKE` (`--control-stdin`).
+    revocable: bool,
     started: Instant,
     /// `READY` has been said.
     ready: bool,
@@ -116,6 +119,14 @@ impl Supervisor {
             None => groups.len(),
         };
         crate::descriptors::plan(slots)?;
+        // `REVOKE <port>` must mean one export.
+        let mut ports = std::collections::HashSet::new();
+        if flags.controlled() && launcher.is_none() && !groups.iter().all(|g| ports.insert(g.port)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--control-stdin names an export by its port: give each its own, or use --launcher",
+            ));
+        }
         if let Some(limits) = &limits {
             limits.prepare()?;
         }
@@ -123,7 +134,7 @@ impl Supervisor {
             flags: flag_words.to_vec(),
             limits,
             slots,
-            announce: launcher.is_some(),
+            launched: launcher.is_some(),
         };
         let mut tenants = Vec::with_capacity(groups.len());
         for group in &groups {
@@ -151,6 +162,7 @@ impl Supervisor {
             terms,
             launcher,
             failed: false,
+            revocable: flags.controlled(),
             started: Instant::now(),
             ready: false,
             slow_reported: Instant::now(),
@@ -357,12 +369,7 @@ impl Supervisor {
             });
         for line in lines {
             match line {
-                Line::Revoke(port) => match self.tenants.iter_mut().find(|t| t.port == port) {
-                    Some(tenant) => revoke(tenant, now)?,
-                    // A launcher's export may be gone by now.
-                    None if launched => say(format_args!("REVOKE_FAILED {port}"))?,
-                    None => return Err(server::usage()),
-                },
+                Line::Revoke(address, port) => self.revocation(address, port, now)?,
                 Line::Stop(name) => self.stop(name, now)?,
                 Line::Add(add) => {
                     let handed = self
@@ -376,6 +383,20 @@ impl Supervisor {
             }
         }
         read
+    }
+
+    /// `REVOKE`, of the export named. Under a launcher it may be gone by now,
+    /// or have no way to revoke: both are answered.
+    fn revocation(&mut self, address: Option<Ipv4Addr>, port: u16, now: u64) -> io::Result<()> {
+        let revocable = address.is_none() || self.revocable;
+        let named = |t: &&mut Tenant| t.port == port && address.is_none_or(|a| a == t.name.0);
+        match self.tenants.iter_mut().find(named) {
+            Some(tenant) if revocable => revoke(tenant, now),
+            _ => match address {
+                Some(address) => say(format_args!("REVOKE_FAILED {address} {port}")),
+                None => Err(server::usage()),
+            },
+        }
     }
 
     /// `STOP`: the export alone drains and is reported by [`Self::retire`].

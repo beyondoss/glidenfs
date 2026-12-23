@@ -32,8 +32,8 @@ pub(super) struct Terms {
     pub(super) limits: Option<Limits>,
     /// The exports each process is sized as one of.
     pub(super) slots: usize,
-    /// A launcher is told when an export first serves.
-    pub(super) announce: bool,
+    /// A launcher drives the server.
+    pub(super) launched: bool,
 }
 
 impl Terms {
@@ -82,7 +82,7 @@ impl Terms {
             data,
             restored,
         };
-        Tenant::new(identity, self.announce, argv, listener, volume, cell)
+        Tenant::new(identity, self.launched, argv, listener, volume, cell)
     }
 }
 

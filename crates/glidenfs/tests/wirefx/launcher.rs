@@ -158,7 +158,7 @@ fn a_stop_after_a_failure_promises_no_data() -> Res<()> {
     server.expect_all(&[
         format!("READY {LO} {}", crashed.port),
         format!("READY {LO} {}", cut.port),
-        format!("DOWN {}", down.port),
+        format!("DOWN {LO} {}", down.port),
     ])?;
     server.expect("READY")?;
     assert_eq!(server.stop(down)?, "unclean down");
@@ -273,6 +273,9 @@ fn an_add_serves_one_more_export_or_says_why_not() -> Res<()> {
     let refused = |server: &mut Launched, folder: &Folder, why: &str| -> Res<()> {
         server.expect(&format!("REFUSED ADD {LO} {} {why}", folder.port))
     };
+    // Without `--control-stdin` nothing can revoke, and the server says so.
+    server.tell(&format!("REVOKE {LO} {}", a.port))?;
+    server.expect(&format!("REVOKE_FAILED {LO} {}", a.port))?;
     let root = a.root.display().to_string();
     server.tell(&format!("ADD {LO} {} {root} 127.0.0.2", a.port))?;
     refused(&mut server, a, "exists")?;

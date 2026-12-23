@@ -24,7 +24,9 @@ pub(super) type Name = (Ipv4Addr, u16);
 
 /// One line of the controller.
 pub(super) enum Line {
-    Revoke(u16),
+    /// Without a launcher the export is named by its port alone, which the
+    /// start then requires to be one export's.
+    Revoke(Option<Ipv4Addr>, u16),
     Stop(Name),
     Add(Box<Add>),
 }
@@ -78,7 +80,16 @@ impl Line {
                 .map(|add| Self::Add(Box::new(add)))
                 .ok_or_else(usage);
         }
-        revoked_port(line).map(Self::Revoke)
+        if launched {
+            let text = std::str::from_utf8(line).map_err(io::Error::other)?;
+            return text
+                .strip_prefix("REVOKE ")
+                .filter(|rest| rest.split(' ').count() == 2)
+                .and_then(|rest| name(&mut rest.split(' ')))
+                .map(|(address, port)| Self::Revoke(Some(address), port))
+                .ok_or_else(usage);
+        }
+        revoked_port(line).map(|port| Self::Revoke(None, port))
     }
 }
 
