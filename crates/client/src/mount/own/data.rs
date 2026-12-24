@@ -75,7 +75,7 @@ impl Mount {
             }
             Answer::Server => return Ok(None),
         }
-        let handle = state.tree.handle(node);
+        let handle = state.named(node);
         let id = self.client.local_open(
             nfs::Unique(asked.unique),
             &asked.cred,
@@ -203,7 +203,7 @@ impl Mount {
                 let length = u64::from(size.min(MOST_READ)).min(left);
                 let mut data = vec![0; usize::try_from(length).unwrap_or(0)];
                 let plan = state.owned.ring().read(node, offset, &mut data)?;
-                (plan, data, state.tree.handle(node))
+                (plan, data, state.named(node))
             };
             for range in &plan.server {
                 let at = |x: u64| usize::try_from(x - offset).unwrap_or(usize::MAX);
@@ -244,7 +244,7 @@ impl Mount {
         if at.checked_add(length).is_none_or(|end| end > FILE_MOST) {
             return Ok(Some(Reply::Fail(Errno::FBIG)));
         }
-        let handle = state.tree.handle(node);
+        let handle = state.named(node);
         if kill && attr.kind == FileType::Regular && attr.mode & SET_ID != 0 {
             let member = attr.gid == asked.cred.gid || asked.cred.groups.contains(&attr.gid);
             let set = SetAttr {

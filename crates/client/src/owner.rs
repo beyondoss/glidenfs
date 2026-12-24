@@ -52,9 +52,6 @@ pub struct Progress {
 pub struct Handled {
     /// Every create at or before this has its handle.
     pub upto: Position,
-    /// Where the log ended then: an entry up to here may still name such an
-    /// object as made here.
-    pub end: Position,
 }
 
 /// The state of one worker's owner.
@@ -75,6 +72,8 @@ pub(crate) struct State {
     /// The creates still in the ring whose object the server has given no
     /// handle for: the ring is not let go past the first.
     unhandled: BTreeMap<Position, NodeId>,
+    /// Objects the log made, by the entry that did, until that is durable.
+    unsynced: BTreeMap<NodeId, Position>,
     /// Counts what may have changed what is due.
     changes: u64,
     /// Counts the events that may end a wait.
@@ -108,6 +107,7 @@ impl Owner {
             tree,
             parked: Vec::new(),
             unhandled: BTreeMap::new(),
+            unsynced: BTreeMap::new(),
             changes: 0,
             ends: 0,
             serving: Serving::default(),
@@ -125,6 +125,7 @@ impl Owner {
                     state.show(position, node, time, &change)?;
                 } else if matches!(change, Change::Create { .. }) {
                     state.unhandled.insert(position, node);
+                    state.unsynced.insert(node, position);
                 }
             }
         }
@@ -184,6 +185,7 @@ impl Owner {
             let woken = if cleared {
                 state.tree.new_log()?;
                 state.unhandled.clear();
+                state.unsynced.clear();
                 state.ends += 1;
                 self.stir(&mut state);
                 std::mem::take(&mut state.parked)
@@ -215,6 +217,7 @@ impl Owner {
         state.owned.begin_again()?;
         state.tree.new_log()?;
         state.unhandled.clear();
+        state.unsynced.clear();
         self.stir(&mut state);
         Ok(true)
     }
@@ -347,13 +350,23 @@ impl Owner {
     }
 
     /// The server's handles of objects made here. When this returns they are
-    /// kept in the memory file.
-    pub fn handles(&self, made: &[(Made, Handle)]) -> io::Result<Handled> {
+    /// kept in the memory file. A create repeated after a server crash makes
+    /// another object: `replaced` is told the handle that was and the one that
+    /// is, before the node is.
+    pub fn handles(
+        &self,
+        made: &[(Made, Handle)],
+        mut replaced: impl FnMut(&Handle, &Handle) -> io::Result<()>,
+    ) -> io::Result<Handled> {
         let mut state = self.state();
         for (id, handle) in made {
             let node = NodeId(id.0);
-            // Said again after it was taken, or of a node since evicted.
-            if state.tree.handle(node).is_none() && state.tree.attr(node).is_some() {
+            let had = state.tree.handle(node);
+            // Said of a node since evicted: nothing of it is left.
+            if had != Some(*handle) && state.tree.attr(node).is_some() {
+                if let Some(had) = had {
+                    replaced(&had, handle)?;
+                }
                 state.tree.handled(node, *handle)?;
             }
             state.unhandled.retain(|_, waiting| *waiting != node);
@@ -363,7 +376,7 @@ impl Owner {
         let upto = waiting.map_or(end, |p| Position(p.0.saturating_sub(1)));
         state.release()?;
         self.stir(&mut state);
-        Ok(Handled { upto, end })
+        Ok(Handled { upto })
     }
 }
 
@@ -377,8 +390,11 @@ impl State {
         change: &Change<'_>,
     ) -> io::Result<()> {
         self.tree.apply(position, node, time, change)?;
-        if matches!(change, Change::Create { .. }) && self.tree.handle(node).is_none() {
-            self.unhandled.insert(position, node);
+        if matches!(change, Change::Create { .. }) {
+            self.unsynced.insert(node, position);
+            if self.tree.handle(node).is_none() {
+                self.unhandled.insert(position, node);
+            }
         }
         Ok(())
     }
@@ -411,9 +427,26 @@ impl State {
         self.unhandled.len() as u64
     }
 
+    /// The handle that names `node` in anything sent, if one may yet.
+    pub(crate) fn named(&self, node: NodeId) -> Option<Handle> {
+        let create = self.unsynced.get(&node).copied();
+        let handle = self.tree.handle(node);
+        handle.filter(|_| holder::named_by_handle(create, self.owned.holder().base))
+    }
+
     /// The id of the object the next entry of the log makes.
     pub(crate) fn next_made(&self) -> NodeId {
-        crate::tree::made(self.owned.holder().losses, self.next_position())
+        // A log begun again numbers from where the server says: never an id
+        // that still names something.
+        let position = self.next_position();
+        let mut era = self.owned.holder().losses;
+        loop {
+            let id = crate::tree::made(era, position);
+            if self.tree.attr(id).is_none() {
+                return id;
+            }
+            era = era.wrapping_add(1);
+        }
     }
 
     /// The position the next entry of the log takes.
@@ -439,6 +472,8 @@ impl State {
 
     /// Unlink what the server holds durably and nothing here still needs.
     fn release(&mut self) -> io::Result<()> {
+        let durable = self.owned.holder().base;
+        self.unsynced.retain(|_, create| *create > durable);
         let unhandled = self.unhandled.keys().next().copied();
         let serving = &self.serving;
         let boot = self.owned.holder().boot;

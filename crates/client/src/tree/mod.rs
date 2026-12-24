@@ -628,6 +628,9 @@ impl Tree {
 
     /// The server's handle of an object made here has come.
     pub fn handled(&mut self, node: NodeId, handle: Handle) -> io::Result<()> {
+        if let Some(had) = self.handle(node) {
+            self.by_handle.remove(&had);
+        }
         self.record(node, |record| record.handle = Some(handle))?;
         self.by_handle.insert(handle, node);
         Ok(())

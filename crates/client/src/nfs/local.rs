@@ -130,6 +130,17 @@ impl Client {
         Ok(())
     }
 
+    /// The server made again what `old` named: every open of it names `new`.
+    pub fn rehandle(&self, old: &[u8], new: &[u8]) -> Result<()> {
+        for open in self.store.opens() {
+            if open.handle == old {
+                self.store
+                    .change_open(open.id, &mut |now| now.handle = new.to_vec())?;
+            }
+        }
+        Ok(())
+    }
+
     /// The server now has `open` under `stateid`, on the file `handle`.
     pub fn adopted_open(&self, open: OpenId, stateid: [u8; 16], handle: &[u8]) -> Result<()> {
         self.store.change_open(open, &mut |now| {

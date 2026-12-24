@@ -226,6 +226,9 @@ fn again(role: &str) -> io::Result<Command> {
 }
 
 fn worker(dir: &Path) -> io::Result<()> {
+    // With the test gone nothing would end this process, and its output pipe
+    // with it.
+    rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
     let device = fuse::Device::inherited()?;
     let name = variable("GNFS_LENT_MOUNT")?;
     let pid = dir.join(format!("pid-{name}"));
@@ -301,7 +304,7 @@ fn through(server: SocketAddr, cut: PathBuf) -> io::Result<SocketAddr> {
             while cut.exists() {
                 thread::sleep(Duration::from_millis(50));
             }
-            if to.write_all(&buffer[..read]).is_err() {
+            if to.write_all(buffer.get(..read).unwrap_or_default()).is_err() {
                 break;
             }
         }

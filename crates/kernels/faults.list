@@ -124,3 +124,4 @@ mut_ownership_awaited_leaves
 mut_ownership_set_aside_awaited
 mut_ownership_redo_stranger
 mut_ownership_two_names_refused
+mut_ownership_handle_before_durable

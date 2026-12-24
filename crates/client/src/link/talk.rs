@@ -8,7 +8,7 @@ use super::{Adoption, Ended, File, Host, Identity, restart::Restart, rpc};
 use crate::{log, owner::Owner, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
-    holder::{Due, Event, Holder, Room, Tell, next_due},
+    holder::{Due, Event, Holder, Room, Tell, log_end, next_due},
 };
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
@@ -129,7 +129,7 @@ pub(super) struct Talk {
     heard: Instant,
     /// Creates whose handles came: up to which position, and where the log
     /// ended then.
-    handled: VecDeque<(Position, Position)>,
+    handled: VecDeque<(Position, Option<Position>)>,
     /// What the server may forget the handles of.
     known: Position,
     /// Events given so far: each moves the owner's count once.
@@ -387,7 +387,7 @@ impl Talk {
         session: SessionId,
     ) -> io::Result<()> {
         let at = owner.holder(|h| {
-            let end = glidenfs_kernels::ownership::holder::log_end(h);
+            let end = log_end(h);
             wire_position(h.boot.0, end)
         });
         let args = HelloArgs {
@@ -444,7 +444,7 @@ impl Talk {
                     held: restart.held.clone(),
                 };
                 self.restart = None;
-                self.made(owner, &names.made)?;
+                self.made(owner, host, &names.made)?;
                 self.welcomed(owner, host, hello)
             }
             Answer::Failed { .. } => self.event(owner, host, Event::Failed),
@@ -561,9 +561,17 @@ impl Talk {
         if self.syncing {
             return Ok(());
         }
-        let base = owner.progress().base;
-        while let Some((created, end)) = self.handled.front().copied()
-            && end <= base
+        let (base, end) = owner.holder(|h| (h.base, log_end(h)));
+        // A create is named by its id until it is durable, so entries up to
+        // where the log ends when it is may name it so: the server keeps the
+        // id until those are durable too.
+        for (created, until) in &mut self.handled {
+            if *created <= base {
+                until.get_or_insert(end);
+            }
+        }
+        while let Some((created, Some(until))) = self.handled.front().copied()
+            && until <= base
         {
             self.known = self.known.max(created);
             self.handled.pop_front();
@@ -909,6 +917,7 @@ impl Talk {
     fn made<const MAX: usize>(
         &mut self,
         owner: &Owner,
+        host: &dyn Host,
         known: &List<wire::Known<'_>, MAX>,
     ) -> io::Result<()> {
         if known.is_empty() {
@@ -921,13 +930,13 @@ impl Talk {
                 .ok_or_else(|| bad("a handle of another length"))?;
             made.push((known.id, Handle(handle)));
         }
-        let handled = owner.handles(&made)?;
-        self.handled.push_back((handled.upto, handled.end));
+        let handled = owner.handles(&made, |old, new| host.rehandled(old, new))?;
+        self.handled.push_back((handled.upto, None));
         Ok(())
     }
 
     fn applied(&mut self, owner: &Owner, host: &dyn Host, applied: &Applied<'_>) -> io::Result<()> {
-        self.made(owner, &applied.made)?;
+        self.made(owner, host, &applied.made)?;
         let upto = Position(applied.upto.seq.0);
         self.event(owner, host, Event::Position { upto })
     }

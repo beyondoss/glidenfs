@@ -80,7 +80,7 @@ use super::covers;
 
 pub use call::{Answer, BLOCK, CROSSINGS, Call, Kind, call};
 pub use due::{Due, Why, due, next_due};
-pub use keep::{leaves, sets_aside};
+pub use keep::{leaves, named_by_handle, sets_aside};
 
 use grants::{adopted, give_back, granted, recall, refused, renewed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};

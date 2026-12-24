@@ -69,6 +69,15 @@ impl link::Host for Lent {
         }
     }
 
+    fn rehandled(&self, old: &Handle, new: &Handle) -> io::Result<()> {
+        self.0.upgrade().map_or(Ok(()), |mount| {
+            mount
+                .client
+                .rehandle(&old.0, &new.0)
+                .map_err(io::Error::other)
+        })
+    }
+
     fn adopted(&self, _grant: GrantId, page: &Adopted) -> io::Result<()> {
         match self.0.upgrade() {
             Some(mount) => mount.adopted(page),
@@ -238,8 +247,7 @@ impl Mount {
                 continue;
             }
             let file = state
-                .tree
-                .handle(of)
+                .named(of)
                 .map_or(File::Made(Made(open.node)), File::Held);
             adoption.opens.push(LocalOpen {
                 id: open.id.0,

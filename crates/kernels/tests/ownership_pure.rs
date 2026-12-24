@@ -200,3 +200,11 @@ fn a_file_with_two_names_is_reached_where_the_owner_found_it() {
     assert_eq!(reach(2, Some(true), false), Reach::Look);
     assert_eq!(reach(1, None, false), Reach::Look);
 }
+
+/// A server that crashes can undo a create its holder has the handle of.
+#[test]
+fn a_new_object_is_named_by_id_until_its_create_is_durable() {
+    assert!(!holder::named_by_handle(Some(Position(3)), Position(2)));
+    assert!(holder::named_by_handle(Some(Position(3)), Position(3)));
+    assert!(holder::named_by_handle(None, Position(0)));
+}
