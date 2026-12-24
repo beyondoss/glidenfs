@@ -11,7 +11,7 @@ test = "live_ext4_state"
 [[row]]
 id = "ST-K02"
 case = "state"
-offsets = [1447753]
+offsets = [1447758]
 quote = "rca_one_fs is FALSE, a global RECLAIM_COMPLETE"
 step = "reclaim-global"
 expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
@@ -19,7 +19,7 @@ expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
 [[row]]
 id = "ST-K03"
 case = "state"
-offsets = [1448359]
+offsets = [1448364]
 quote = "When the current filehandle designates a filehandle"
 step = "reclaim-one-fs"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "RECLAIM_COMPLETE:OK"]
@@ -137,7 +137,7 @@ assert = ["res.OPEN.stateid['other'] != at('open-first').res.OPEN.stateid['other
 [[row]]
 id = "ST-T03"
 case = "state"
-offsets = [1438513]
+offsets = [1438518]
 quote = "returns the status code that would be returned"
 
 [[row.check]]
@@ -148,7 +148,7 @@ assert = ["res.TEST_STATEID.status_codes == [0, 10024, 10025, 10025, 10025, 1002
 [[row]]
 id = "ST-T07"
 case = "state"
-offsets = [1439021]
+offsets = [1439026]
 quote = "Special stateids are always considered invalid"
 
 [[row.check]]
@@ -159,7 +159,7 @@ assert = ["res.TEST_STATEID.status_codes[4] == 10025 and res.TEST_STATEID.status
 [[row]]
 id = "ST-T10"
 case = "state"
-offsets = [1439335]
+offsets = [1439340]
 quote = "The valid status values in the returned"
 
 [[row.check]]
@@ -210,7 +210,7 @@ expect = ["SEQUENCE:OK", "FREE_STATEID:BAD_STATEID"]
 [[row]]
 id = "ST-F05"
 case = "state"
-offsets = [1353947]
+offsets = [1353952]
 quote = "If there are valid locks"
 
 [[row.check]]
@@ -220,7 +220,7 @@ expect = ["SEQUENCE:OK", "FREE_STATEID:LOCKS_HELD"]
 [[row]]
 id = "ST-F07"
 case = "state"
-offsets = [1353947]
+offsets = [1353952]
 quote = "If there are valid locks"
 
 [[row.check]]
@@ -382,7 +382,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "CLOSE:BADXDR"]
 [[row]]
 id = "ST-K04"
 case = "state"
-offsets = [1448533]
+offsets = [1448538]
 quote = "Once a RECLAIM_COMPLETE is done, there can be no further reclaim"
 step = "open-reclaim-late"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
@@ -407,7 +407,7 @@ assert = ["res.TEST_STATEID.status_codes[7] == 0"]
 [[row]]
 id = "ST-T06"
 case = "state"
-offsets = [1438965]
+offsets = [1438970]
 quote = "There is no reference to the current filehandle"
 step = "test-stateids"
 expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
@@ -434,7 +434,7 @@ assert = ["res.GETFH.object == at('open-first').res.GETFH.object"]
 [[row]]
 id = "ST-T08"
 case = "state"
-offsets = [1439131]
+offsets = [1439136]
 quote = "All stateids are interpreted"
 
 [[row.check]]
@@ -501,7 +501,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "READ:OK"]
 [[row]]
 id = "ST-T05"
 case = "state"
-offsets = [1438852]
+offsets = [1438857]
 quote = "There is no check for the type of stateid object"
 
 [[row.check]]
@@ -512,7 +512,7 @@ assert = ["res.TEST_STATEID.status_codes == [0, 0]"]
 [[row]]
 id = "ST-T04"
 case = "state"
-offsets = [1438619]
+offsets = [1438624]
 quote = "Returning such a status"
 
 [[row.check]]
@@ -541,7 +541,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCKU:BAD_STATEID"]
 [[row]]
 id = "ST-F04"
 case = "state"
-offsets = [1353947]
+offsets = [1353952]
 quote = "If there are valid locks"
 
 [[row.check]]
@@ -567,7 +567,7 @@ assert = ["res.TEST_STATEID.status_codes == [0]"]
 [[row]]
 id = "ST-F03"
 case = "state"
-offsets = [1353700]
+offsets = [1353705]
 quote = "The FREE_STATEID operation is used to free a stateid that no longer"
 
 [[row.check]]
@@ -587,7 +587,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "FREE_STATEID:OK"]
 [[row]]
 id = "ST-F10"
 case = "state"
-offsets = [1354490]
+offsets = [1354495]
 quote = "Once a successful FREE_STATEID is done"
 
 [[row.check]]
@@ -743,7 +743,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:OK"]
 [[row]]
 id = "ST-K05"
 case = "state_restart"
-offsets = [1448883]
+offsets = [1448888]
 quote = "Whenever a client establishes a new client ID and before it does the first non-reclaim operation"
 
 [[row.check]]
@@ -797,7 +797,7 @@ expect = ["CREATE_SESSION:STALE_CLIENTID"]
 [[row]]
 id = "ST-T13"
 case = "state_restart"
-offsets = [1437541]
+offsets = [1437546]
 quote = "The TEST_STATEID operation is used to check the validity of a set of stateids"
 
 [[row.check]]
@@ -1045,7 +1045,7 @@ expect = ["RECLAIM_COMPLETE:OP_NOT_IN_SESSION"]
 [[row]]
 id = "ST-T02"
 case = "state"
-offsets = [1437328]
+offsets = [1437333]
 quote = "tsr_status_codes<>"
 step = "test-stateids"
 expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]
@@ -1056,7 +1056,7 @@ assert = [
 [[row]]
 id = "ST-F02"
 case = "state"
-offsets = [1353602]
+offsets = [1353607]
 quote = "struct FREE_STATEID4res {"
 step = "lk-free"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "FREE_STATEID:OK"]
@@ -1072,7 +1072,7 @@ expect = ["SEQUENCE:OK", "FREE_STATEID:BAD_STATEID"]
 [[row]]
 id = "ST-K01"
 case = "state"
-offsets = [1447265]
+offsets = [1447270]
 quote = "bool            rca_one_fs"
 step = "reclaim-global"
 expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
@@ -1251,7 +1251,7 @@ assert = ["res.GETFH.object == at('scr-excl4-create').res.GETFH.object"]
 [[row]]
 id = "ST-K09"
 case = "state"
-offsets = [1453708]
+offsets = [1453713]
 quote = "When servers have no support for becoming the destination server"
 
 [[row.check]]
@@ -1382,7 +1382,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "LAYOUTGET:LAYOUTUNAVAILABLE"]
 [[row]]
 id = "ST-T09"
 case = "state_restart"
-offsets = [1439225]
+offsets = [1439230]
 quote = "Any possible association with a previous"
 step = "test-stateid-grace"
 expect = ["SEQUENCE:OK", "TEST_STATEID:OK"]

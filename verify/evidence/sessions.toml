@@ -76,7 +76,7 @@ assert = ["res.CREATE_SESSION.csr_sequence == req.CREATE_SESSION.csa_sequence"]
 [[row]]
 id = "SQ2"
 case = "sessions"
-offsets = [1420814]
+offsets = [1420819]
 quote = "Operations other than SEQUENCE, BIND_CONN_TO_SESSION, EXCHANGE_ID"
 step = "no-seq-putrootfh"
 expect = ["PUTROOTFH:OP_NOT_IN_SESSION"]
@@ -100,7 +100,7 @@ expect = ["BIND_CONN_TO_SESSION:NOT_ONLY_OP"]
 [[row]]
 id = "CL33"
 case = "sessions"
-offsets = [1446236]
+offsets = [1446241]
 quote = "If DESTROY_CLIENTID is not prefixed by SEQUENCE"
 step = "destroyclient-not-only"
 expect = ["DESTROY_CLIENTID:NOT_ONLY_OP"]
@@ -124,7 +124,7 @@ expect = ["SEQUENCE:SEQ_MISORDERED"]
 [[row]]
 id = "SQ5"
 case = "sessions"
-offsets = [1421515]
+offsets = [1421520]
 quote = "The sa_slotid argument is the index"
 step = "seq-first"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
@@ -158,7 +158,7 @@ expect = ["SEQUENCE:BADSLOT"]
 [[row]]
 id = "SQ1"
 case = "sessions"
-offsets = [1420612]
+offsets = [1420617]
 quote = "SEQUENCE MUST appear as the first operation"
 step = "seq-not-first"
 expect = ["SEQUENCE:OK", "SEQUENCE:SEQUENCE_POS"]
@@ -174,7 +174,7 @@ expect = ["SEQUENCE:OK", "DESTROY_SESSION:NOT_ONLY_OP"]
 [[row]]
 id = "CL32"
 case = "sessions"
-offsets = [1446146]
+offsets = [1446151]
 quote = "If the client IDs are the same, then the server MUST"
 step = "destroyclient-busy"
 expect = ["SEQUENCE:OK", "DESTROY_CLIENTID:CLIENTID_BUSY"]
@@ -462,7 +462,7 @@ assert = ["res.SEQUENCE.sr_sequenceid == at('seq-first').res.SEQUENCE.sr_sequenc
 [[row]]
 id = "SL10"
 case = "sessions"
-offsets = [1422033]
+offsets = [1422038]
 quote = "The former is the highest slot ID the server will accept"
 step = "seq-first"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
@@ -519,7 +519,7 @@ expect = ["SEQUENCE:BADSESSION"]
 [[row]]
 id = "SQ20"
 case = "sessions_restart"
-offsets = [1428589]
+offsets = [1428594]
 quote = "When set, indicates that due to server restart"
 
 [[row.check]]
@@ -564,7 +564,7 @@ expect_any = [["SEQUENCE:SEQ_FALSE_RETRY"], ["SEQUENCE:OK", "PUTROOTFH:OK"]]
 [[row]]
 id = "SQ6"
 case = "sessions"
-offsets = [1422606]
+offsets = [1422611]
 quote = "If the server does not cache the entire reply, it MUST still record that it executed"
 
 [[row.check]]
@@ -600,7 +600,7 @@ expect = ["SEQUENCE:OK", "SETCLIENTID:RETRY_UNCACHED_REP"]
 [[row]]
 id = "SQ4"
 case = "sessions"
-offsets = [1420697]
+offsets = [1420702]
 quote = "The error NFS4ERR_SEQUENCE_POS will be returned when it"
 step = "putrootfh-then-sequence"
 expect_any = [["PUTROOTFH:OP_NOT_IN_SESSION"], ["PUTROOTFH:OK", "SEQUENCE:SEQUENCE_POS"]]
@@ -616,7 +616,7 @@ expect = ["CREATE_SESSION:OK"]
 [[row]]
 id = "CL31"
 case = "sessions"
-offsets = [1445740]
+offsets = [1445745]
 quote = "If there are sessions (both idle and non-idle), opens, locks, delegations,"
 step = "destroyclient-with-session"
 expect = ["DESTROY_CLIENTID:CLIENTID_BUSY"]
@@ -933,7 +933,7 @@ assert = [
 [[row]]
 id = "SQ14"
 case = "sessions"
-offsets = [1422033]
+offsets = [1422038]
 quote = "The former is the highest slot ID the server will accept"
 step = "seq-first"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
@@ -1170,7 +1170,7 @@ expect = ["SEQUENCE:OK"]
 [[row]]
 id = "SQ7"
 case = "sessions_renew"
-offsets = [1431315]
+offsets = [1431320]
 quote = "If SEQUENCE returns NFS4_OK, then the associated lease MUST be"
 step = "after-two-leases"
 expect = ["SEQUENCE:OK"]
@@ -1179,7 +1179,7 @@ expect = ["SEQUENCE:OK"]
 [[row]]
 id = "SQ22"
 case = "sessions_more"
-offsets = [1431521]
+offsets = [1431526]
 quote = "The server MUST maintain a mapping of session ID to client ID in"
 
 [[row.check]]
@@ -1245,7 +1245,7 @@ assert = ["req.rpc['flavor'] == 1"]
 [[row]]
 id = "SQ3"
 case = "sessions"
-offsets = [1420814]
+offsets = [1420819]
 quote = "Operations other than SEQUENCE, BIND_CONN_TO_SESSION, EXCHANGE_ID"
 
 [[row.check]]
@@ -1259,7 +1259,7 @@ expect = ["PUTROOTFH:OP_NOT_IN_SESSION"]
 [[row]]
 id = "SQ26"
 case = "sessions"
-offsets = [1430694]
+offsets = [1430699]
 quote = "If there are no other"
 step = "uncached-solo-retry"
 expect = ["SEQUENCE:OK"]
