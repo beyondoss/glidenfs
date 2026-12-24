@@ -536,7 +536,7 @@ fn lost_under_load(holder: &Path, export: &Path) -> io::Result<()> {
             export.join(format!("r{round}")),
         );
         fs::create_dir_all(&folder)?;
-        borrow(&folder)?;
+        borrow(&folder).map_err(|e| io::Error::other(format!("round {round}: borrow: {e}")))?;
         let stop = Arc::new(AtomicBool::new(false));
         let writers: Vec<_> = (0..WRITERS)
             .map(|id| {
@@ -550,7 +550,9 @@ fn lost_under_load(holder: &Path, export: &Path) -> io::Result<()> {
                 (thread, seen)
             })
             .collect();
-        thread::sleep(Duration::from_millis(100 + 700 * round));
+        // While the grant still has room: past it the folder is given back and
+        // nothing of it can be lost.
+        thread::sleep(Duration::from_millis(100 + 200 * round));
         chattr("+i", &there)?;
         thread::sleep(Duration::from_secs(2));
         chattr("-i", &there)?;
@@ -582,8 +584,15 @@ fn lost_under_load(holder: &Path, export: &Path) -> io::Result<()> {
                 .any(|(_, seen)| seen.lock().unwrap_or_else(PoisonError::into_inner).lost),
         )?;
         let fresh = folder.join("after-the-storm");
-        fs::write(&fresh, b"plain")?;
-        check(|| "new work".into(), fs::read(&fresh)? == b"plain")?;
+        let new_work = |what: &str, e: io::Error| {
+            io::Error::other(format!("round {round}: new work, {what}: {e}"))
+        };
+        fs::write(&fresh, b"plain").map_err(|e| new_work("write", e))?;
+        let read = fs::read(&fresh).map_err(|e| new_work("read", e))?;
+        check(
+            || format!("round {round}: new work reads {read:?}"),
+            read == b"plain",
+        )?;
         println!("LENT round {round}: lost under load, every call returned");
     }
     Ok(())
