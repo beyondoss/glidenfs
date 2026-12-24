@@ -2,7 +2,7 @@ A change resent after a restart that may not have run is answered and not run.
 ownercut: --seeds 1 --cuts 200 --groups 40 --jobs 8
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
-@@ -190,7 +190,7 @@
+@@ -234,7 +234,7 @@
          // end nothing.
          let planned = match lent.as_ref() {
              None => None,

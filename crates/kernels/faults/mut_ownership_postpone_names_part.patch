@@ -1,0 +1,14 @@
+A name change that may be half done is run again as if it had done nothing.
+verus: refused
+tests: only_what_runs_again_the_same_is_postponed
+--- a/crates/kernels/src/ownership/redo.rs
++++ b/crates/kernels/src/ownership/redo.rs
+@@ -306,7 +306,7 @@
+             Class::Data => true,
+             Class::Names => match reached {
+                 Reached::Nothing => true,
+-                Reached::Part => false,
++                Reached::Part => true,
+             },
+         },
+     }

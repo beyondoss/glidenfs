@@ -8,6 +8,7 @@ krb_permit_left_early
 krb_signed_read_on_reader
 owners_access_uses_real_ids
 owners_apply_silent
+owners_mark_batch_dropped_early
 owners_anonymous_read_runs_as_server
 owners_commit_unchecked
 owners_create_runs_as_server
@@ -51,3 +52,4 @@ ownercut_mark_not_moved
 ownercut_resent_change_lost
 powercut_publish_nosync
 client_no_room_is_told_to_the_program
+mark_saved_is_position

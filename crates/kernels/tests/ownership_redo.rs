@@ -9,7 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glidenfs_kernels::ownership::redo::{
-    Class, Did, Looked, Name, Redo, Replay, Shows, Touch, batch_end, done, step,
+    Cause, Class, Did, Looked, Name, Reached, Redo, Replay, Shows, Touch, batch_end, done,
+    postpone, step,
 };
 use glidenfs_kernels::ownership::{NodeId, Position};
 
@@ -225,5 +226,27 @@ fn a_strangers_object_is_neither_done_nor_changed() {
         },
     ] {
         assert_eq!(done(looked), Did::Stranger, "{looked:?}");
+    }
+}
+
+/// A change that stopped for the machine's trouble is told to run again only
+/// where running it once more ends as running it once: data always (the same
+/// writes in the same order), a name change only before its effect. Any other
+/// cause ends the owner. `mut_ownership_postpone_names_part` and
+/// `mut_ownership_postpone_final` turn this red.
+#[test]
+fn only_what_runs_again_the_same_is_postponed() {
+    for class in [Class::Data, Class::Names] {
+        for cause in [Cause::Passing, Cause::Final] {
+            for reached in [Reached::Nothing, Reached::Part] {
+                let again = cause == Cause::Passing
+                    && (class == Class::Data || reached == Reached::Nothing);
+                assert_eq!(
+                    postpone(class, cause, reached),
+                    again,
+                    "{class:?} {cause:?} {reached:?}"
+                );
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
     ACROSS, ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LENT_AGAIN, LOCAL, LOST, OPEN,
-    REBOOTED, REOPENED, RETURNED, REVOKED, SERVED, STREAMED, TWO, check,
+    RACED, REBOOTED, REOPENED, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -297,6 +297,24 @@ fn failures() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, SERVED, LOST]);
+}
+
+/// The server's machine cannot run a change yet and says so: nothing is
+/// lost, the change runs when it is sent again.
+#[test]
+fn postponed() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        postpones: 1,
+        slow: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, SERVED]);
 }
 
 /// The worker dies with a lock held, and the server with it.
@@ -649,4 +667,23 @@ fn alone_after_its_own_call() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, LENT_AGAIN]);
+}
+
+/// A plain move reads what its name shows and asks a step later, and another
+/// client puts a folder under that name meanwhile, while a holder asks for that
+/// folder: the folder is never moved from under a grant.
+#[test]
+fn a_name_that_changes_under_a_move() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        files: [&[At::G], &[]],
+        plain: &[Use::Move(At::F)],
+        long_moves: true,
+        raced: true,
+        asked: 2,
+        writes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[RACED, RUNS_SWAPPED]);
 }

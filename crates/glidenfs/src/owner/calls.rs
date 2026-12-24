@@ -198,6 +198,16 @@ impl Ownership {
         Ok(busy)
     }
 
+    /// Every folder in which a running request takes a name, placed as
+    /// [`Self::busy`] places what runs.
+    fn taking(&self, table: &super::Table) -> Vec<Node> {
+        let stamp = self.parents.stamp();
+        let takes = table.running.values().filter(|claim| claim.takes);
+        takes
+            .map(|c| running_at(c.node.clone(), c.read_at, stamp))
+            .collect()
+    }
+
     /// `None` when refused: the holder carries on with plain NFS.
     pub(super) fn grant(
         &self,
@@ -228,6 +238,7 @@ impl Ownership {
             let moving = table.moving();
             table.step(Event::Tick, now);
             let busy = self.busy(&table)?;
+            let taking = self.taking(&table);
             let event = Event::Grant {
                 owner: caller.owner,
                 principal: caller.principal,
@@ -236,6 +247,7 @@ impl Ownership {
                 busy,
                 held,
                 moving,
+                taking,
                 revoked,
                 stale: table.moved != moved,
                 room,

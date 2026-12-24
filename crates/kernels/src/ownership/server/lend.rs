@@ -140,27 +140,6 @@ fn unused(nodes: &Vec<Node>, node: &Node) -> (result: bool)
     true
 }
 
-/// Nothing in `moving` overlaps `node`.
-fn apart(moving: &Vec<Node>, node: &Node) -> (result: bool)
-    ensures
-        result == forall|i: int|
-            0 <= i < moving@.len() ==> !overlapping((#[trigger] moving@[i])@, node@),
-{
-    let mut i: usize = 0;
-    while i < moving.len()
-        invariant
-            i <= moving.len(),
-            forall|k: int| 0 <= k < i ==> !overlapping((#[trigger] moving@[k])@, node@),
-        decreases moving.len() - i,
-    {
-        if overlaps(&moving[i], node) {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 /// Whether something in `nodes` has no known folder, and whether something
 /// lies at or below `node`.
 fn use_of(nodes: &Vec<Node>, node: &Node) -> (result: (bool, bool))
@@ -216,11 +195,8 @@ pub(super) fn why(s: &Server, ask: &Ask, _now: Millis) -> (reason: Reason)
         decreases s.grants.len() - i,
     {
         if overlaps(&s.grants[i].node, chain) {
-            return if s.grants[i].owner.0 == ask.owner.0 {
-                Reason::OverlapOwn
-            } else {
-                Reason::OverlapOther
-            };
+            let own = s.grants[i].owner.0 == ask.owner.0;
+            return if own { Reason::OverlapOwn } else { Reason::OverlapOther };
         }
         i += 1;
     }
@@ -235,8 +211,18 @@ pub(super) fn why(s: &Server, ask: &Ask, _now: Millis) -> (reason: Reason)
     if held_below {
         return Reason::BusyHeld;
     }
-    if !apart(&ask.moving, chain) {
-        return Reason::Moving;
+    let mut i: usize = 0;
+    while i < ask.moving.len()
+        invariant
+            i <= ask.moving.len(),
+            chain == &ask.chain,
+            forall|k: int| 0 <= k < i ==> !overlapping((#[trigger] ask.moving@[k])@, chain@),
+        decreases ask.moving.len() - i,
+    {
+        if overlaps(&ask.moving[i], chain) {
+            return Reason::Moving;
+        }
+        i += 1;
     }
     let mut i: usize = 0;
     while i < s.waiters.len()
@@ -289,8 +275,17 @@ fn is_free(
     if !unused(busy, node) || !unused(held, node) {
         return false;
     }
-    if !apart(moving, node) {
-        return false;
+    let mut i: usize = 0;
+    while i < moving.len()
+        invariant
+            i <= moving.len(),
+            forall|k: int| 0 <= k < i ==> !overlapping((#[trigger] moving@[k])@, node@),
+        decreases moving.len() - i,
+    {
+        if overlaps(&moving[i], node) {
+            return false;
+        }
+        i += 1;
     }
     let mut i: usize = 0;
     while i < s.waiters.len()

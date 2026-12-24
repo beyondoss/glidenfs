@@ -1,6 +1,9 @@
 //! The port a fixture hands a server is nobody's until the server binds it,
 //! whatever other tests are spawning meanwhile.
-use crate::wire::{Res, free_ports};
+use crate::{
+    server::Server,
+    wire::{Res, free_ports},
+};
 use std::{
     collections::VecDeque,
     net::{TcpListener, TcpStream},
@@ -88,5 +91,34 @@ fn a_picked_port_neither_answers_nor_refuses_the_bind_while_processes_spawn() ->
         })();
         done.store(true, Ordering::Release);
         checked
+    })
+}
+
+/// ARCHITECTURE, "A volume": one server at a time has a tree, by `flock`. A
+/// server that has stopped has let it go, though a process another thread is
+/// starting still holds a copy of every descriptor until it execs.
+#[test]
+fn a_stopped_server_has_let_its_tree_go_while_processes_spawn() -> Res<()> {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    // A failed spawn only makes this round weaker.
+                    let _ = Command::new("true").status();
+                }
+            });
+        }
+        let restarted = (|| {
+            let mut server = Server::single("wirefx-relock", false)?;
+            for round in 0..300 {
+                server = server
+                    .restart()
+                    .map_err(|e| format!("round {round}: {e}"))?;
+            }
+            Ok(())
+        })();
+        done.store(true, Ordering::Release);
+        restarted
     })
 }

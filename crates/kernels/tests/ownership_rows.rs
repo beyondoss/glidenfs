@@ -30,6 +30,7 @@ fn ask(server: Server, who: u64, node: &[u64], now: Millis) -> (Server, Reply) {
         busy: Vec::new(),
         held: Vec::new(),
         moving: Vec::new(),
+        taking: Vec::new(),
         revoked: false,
         stale: false,
         room: u64::MAX,
@@ -42,6 +43,7 @@ fn access(server: Server, who: u64, node: &[u64], now: Millis) -> (Server, Reply
         who: owner(who),
         touched: vec![chain(node)],
         moves: false,
+        stale: false,
     };
     run(server, event, now)
 }
@@ -153,6 +155,7 @@ fn room_is_promised_once() {
             busy: vec![chain(&[1, 9])],
             held: Vec::new(),
             moving: Vec::new(),
+            taking: Vec::new(),
             revoked: false,
             stale: false,
             room,
@@ -262,6 +265,7 @@ fn a_name_that_is_not_a_folders_takes_nothing_of_its_senders() {
             who: owner(1),
             touched: vec![Vec::new()],
             moves: moves_below(folder),
+            stale: false,
         };
         let (next, reply) = run(server.clone(), event, Millis(0));
         assert_eq!(reply, expected, "{folder}");
@@ -298,10 +302,66 @@ fn a_refusal_says_why() {
             busy,
             held,
             moving: Vec::new(),
+            taking: Vec::new(),
             revoked: false,
             stale: false,
             room: u64::MAX,
         };
         assert_eq!(run(new(), event, Millis(0)).1, Reply::Refused(reason));
+    }
+}
+
+/// What was read before a name was taken away is read again: nothing is taken
+/// back or waited for on its account.
+#[test]
+fn a_move_read_before_a_name_was_taken_is_read_again() {
+    let (server, _) = ask(new(), 1, &[1], Millis(0));
+    for moves in [false, true] {
+        let event = Event::Access {
+            who: owner(2),
+            touched: vec![chain(&[1, 2])],
+            moves,
+            stale: true,
+        };
+        let (next, reply) = run(server.clone(), event, Millis(0));
+        assert_eq!(reply, Reply::Again, "{moves}");
+        assert!(
+            next.recalled.is_empty() && next.waiters.is_empty(),
+            "{moves}"
+        );
+    }
+}
+
+/// While a name in a folder is taken, nothing below that folder is lent,
+/// however deep: what the name shows may be on the way there. The folder
+/// beside it is.
+#[test]
+fn nothing_below_a_folder_is_lent_while_a_name_in_it_is_taken() {
+    for (asked, lent) in [
+        (&[1, 2, 3][..], false),
+        (&[1, 2, 3, 4], false),
+        (&[1, 5], true),
+    ] {
+        let event = Event::Grant {
+            owner: owner(1),
+            principal: Principal(1),
+            boot: Boot(1),
+            chain: chain(asked),
+            busy: Vec::new(),
+            held: Vec::new(),
+            moving: Vec::new(),
+            taking: vec![chain(&[1, 2])],
+            revoked: false,
+            stale: false,
+            room: u64::MAX,
+        };
+        let reply = run(new(), event, Millis(0)).1;
+        match lent {
+            true => assert!(
+                matches!(reply, Reply::Granted { .. }),
+                "{asked:?} {reply:?}"
+            ),
+            false => assert_eq!(reply, Reply::Refused(Reason::Moving), "{asked:?}"),
+        }
     }
 }
