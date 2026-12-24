@@ -1,0 +1,14 @@
+An owner that had its time to give a recalled grant back is left standing.
+verus: refused
+tests: an_owner_that_gets_nowhere_is_over_after_a_lease
+--- a/crates/kernels/src/ownership/server/access.rs
++++ b/crates/kernels/src/ownership/server/access.rs
+@@ -134,7 +134,7 @@ fn quiet(s: &Server, i: usize, who: OwnerId, now: Millis) -> (found: Option<usiz
+         return None;
+     }
+     let l = find_log(&s.logs, owner)?;
+-    if s.logs[l].lapsed || s.logs[l].ending || is_overdue(s, s.grants[i].number, now) {
++    if s.logs[l].lapsed || s.logs[l].ending {
+         assert(late(*s, owner, now) || s.logs@[l as int].lapsed || s.logs@[l as int].ending);
+         Some(l)
+     } else {

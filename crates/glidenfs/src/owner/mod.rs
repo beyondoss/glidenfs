@@ -47,7 +47,7 @@ use crate::{
     xdr::Result,
 };
 use glidenfs_kernels::ownership::{
-    GrantId, Millis, Node, OwnerId, Position, Principal,
+    GrantId, Millis, Node, NodeId, OwnerId, Position, Principal,
     server::{self, Event, Out, Reply, Server},
 };
 use glidenfs_state::ClientId;
@@ -91,6 +91,8 @@ pub(crate) struct Table {
     walks: HashMap<u64, Walking>,
     /// Owners ended for another reason than their own release.
     ended: Counter,
+    /// Owners ended for keeping what somebody waited for.
+    overdue: Counter,
     /// A kept file may have no owner and no open left.
     unswept: bool,
     /// The chains plain requests are running on: no grant is made over them.
@@ -215,8 +217,15 @@ impl Table {
         let before = durable(&self.server);
         let asked_for = matches!(event, Event::Release { .. });
         let logs: Vec<OwnerId> = self.server.logs.iter().map(|log| log.owner).collect();
+        // An access ends the lapsed and the overdue: what was neither is the
+        // latter.
+        let holding = match event {
+            Event::Access { .. } => self.live_holders(),
+            _ => Vec::new(),
+        };
         let (server, out) = server::step(std::mem::take(&mut self.server), event, now);
         self.server = server;
+        self.report_overdue(holding);
         let left = &self.server.logs;
         self.gone.extend(
             logs.into_iter()
@@ -242,6 +251,41 @@ impl Table {
 }
 
 impl Table {
+    /// Each grant whose owner is neither lapsed nor ending, with its folder.
+    fn live_holders(&self) -> Vec<(OwnerId, NodeId)> {
+        let live = |owner| {
+            let mut logs = self.server.logs.iter();
+            logs.any(|log| log.owner == owner && !log.lapsed && !log.ending)
+        };
+        let mut holding: Vec<(OwnerId, NodeId)> = self
+            .server
+            .grants
+            .iter()
+            .filter(|grant| self.server.recalled.contains(&grant.number) && live(grant.owner))
+            .filter_map(|grant| Some((grant.owner, *grant.node.last()?)))
+            .collect();
+        holding.sort_unstable_by_key(|(owner, _)| *owner);
+        holding.dedup_by_key(|(owner, _)| *owner);
+        holding
+    }
+
+    /// Say which of those that were `holding` the step has ended.
+    fn report_overdue(&mut self, holding: Vec<(OwnerId, NodeId)>) {
+        for (owner, folder) in holding {
+            let mut logs = self.server.logs.iter();
+            if logs.find(|log| log.owner == owner).is_none_or(|l| l.ending) {
+                self.overdue.bump(
+                    "owners_overdue",
+                    &"an owner kept a folder somebody waited for",
+                );
+                report(format_args!(
+                    "owner {:032x} ended: folder {} not given back in time",
+                    owner.0, folder.0
+                ));
+            }
+        }
+    }
+
     /// Whether the owner that `client` is holds a grant.
     fn holds(&self, client: ClientId) -> bool {
         self.clients.iter().any(|(owner, of)| {
@@ -299,6 +343,7 @@ impl Ownership {
                 heard: HashMap::new(),
                 walks: HashMap::new(),
                 ended: Counter::new(),
+                overdue: Counter::new(),
                 // An earlier instance may have left kept files.
                 unswept: true,
                 running: BTreeMap::new(),

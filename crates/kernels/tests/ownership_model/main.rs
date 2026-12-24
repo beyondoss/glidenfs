@@ -172,7 +172,9 @@ impl Owned {
         for number in w.server.recalled.clone() {
             if let Some(g) = w.server.grants.iter().find(|g| g.number == number) {
                 let h = World::holder_of(id_of(g.owner));
-                go(w, Action::Recall(h, number.0));
+                if !(s.mute && h == 0) {
+                    go(w, Action::Recall(h, number.0));
+                }
             }
         }
         for h in 0..2 {
@@ -499,7 +501,7 @@ impl Model for Owned {
         }
         for g in &w.server.grants {
             let h = World::holder_of(id_of(g.owner));
-            if w.server.recalled.contains(&g.number) {
+            if w.server.recalled.contains(&g.number) && !(self.0.mute && h == 0) {
                 out.push(Action::Recall(h, g.number.0));
             }
         }

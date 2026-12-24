@@ -12,10 +12,11 @@ use super::end::{Which, drop_grants, ended};
 #[cfg(verus_keep_ghost)]
 use super::list::with;
 use super::list::{find_grant, find_log};
+use super::overdue::moved_on;
 #[cfg(verus_keep_ghost)]
 use super::{Event, ending, explained, has_owner, inv, kept, live, running, sound, told};
 use super::{Failure, Log, Out, Reply, Server};
-use crate::ownership::{Boot, GrantId, OwnerId, Position};
+use crate::ownership::{Boot, GrantId, Millis, OwnerId, Position};
 
 verus! {
 
@@ -124,7 +125,13 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
     (s, Reply::Apply { seq })
 }
 
-pub(super) fn finished(s: Server, owner: OwnerId, seq: Position, errno: Option<u32>) -> (result: (
+pub(super) fn finished(
+    s: Server,
+    owner: OwnerId,
+    seq: Position,
+    errno: Option<u32>,
+    now: Millis,
+) -> (result: (
     Server,
     Out,
 ))
@@ -180,6 +187,8 @@ pub(super) fn finished(s: Server, owner: OwnerId, seq: Position, errno: Option<u
     }
     let ghost before = s;
     let s = put(s, i, next);
+    // The change ran: its owner is getting on with giving back.
+    let s = if errno.is_none() { moved_on(s, owner, now) } else { s };
     let ghost mid = s;
     // Nobody else's change stopped running.
     assert forall|o: OwnerId| running(before.logs@, o) && o != owner implies #[trigger] running(
@@ -392,6 +401,7 @@ pub(super) fn renew(s: Server, owner: OwnerId, number: GrantId) -> (result: (Ser
         inv(result.0),
         result.0.last == s.last,
         result.0.grants == s.grants,
+        result.0.stalls == s.stalls,
         result.1 is Renewed || result.1 is Failed || result.1 is Stale,
         !live(s, owner, number) ==> result.0 == s && result.1 == (Reply::Stale { number }),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
@@ -425,6 +435,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
         result.last == s.last,
         result.grants == s.grants,
         result.grace,
+        result.stalls@.len() == 0,
         result.logs@.len() == s.logs@.len(),
         forall|i: int|
             0 <= i < s.logs@.len() ==> (#[trigger] result.logs@[i]).started == s.logs@[i].durable
@@ -469,6 +480,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
         recalled: alloc::vec::Vec::new(),
         waiters: alloc::vec::Vec::new(),
         cooled: alloc::vec::Vec::new(),
+        stalls: alloc::vec::Vec::new(),
         sleeping: alloc::vec::Vec::new(),
         grace: true,
         lease: s.lease,

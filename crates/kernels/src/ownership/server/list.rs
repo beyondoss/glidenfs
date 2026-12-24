@@ -6,6 +6,8 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::overdue::holds;
 use super::{Cooled, Grant, Log, MAX_WAITERS, Waiter};
 #[cfg(verus_keep_ghost)]
 use super::{disjoint, has_owner, kept, numbered, numbers};
@@ -398,6 +400,15 @@ pub(super) fn expire(cooled: Vec<Cooled>, now: Millis) -> Vec<Cooled> {
         }
     }
     cooled
+}
+
+/// Whether grant `number` is `owner`'s.
+pub(super) fn find_grant_owner(grants: &Vec<Grant>, number: GrantId, owner: OwnerId) -> (result:
+    bool)
+    ensures
+        result == holds(grants@, number, owner),
+{
+    find_grant(grants, owner, number).is_some()
 }
 
 }

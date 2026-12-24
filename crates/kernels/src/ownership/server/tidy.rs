@@ -74,6 +74,37 @@ fn drop_recalls(s: Server) -> (result: Server)
     s
 }
 
+/// Drop the stalls of grants that have gone.
+fn drop_stalls(s: Server) -> (result: Server)
+    ensures
+        forall|k: int|
+            0 <= k < result.stalls@.len() ==> super::numbers(
+                s.grants@,
+                #[trigger] result.stalls@[k].number,
+            ) && s.stalls@.contains(result.stalls@[k]),
+        result == (Server { stalls: result.stalls, ..s }),
+{
+    let mut s = s;
+    let mut stalls = Vec::new();
+    let mut i: usize = 0;
+    while i < s.stalls.len()
+        invariant
+            i <= s.stalls.len(),
+            forall|k: int|
+                0 <= k < stalls@.len() ==> super::numbers(s.grants@, #[trigger] stalls@[k].number)
+                    && s.stalls@.contains(stalls@[k]),
+        decreases s.stalls.len() - i,
+    {
+        if has_number(&s.grants, s.stalls[i].number) {
+            stalls.push(s.stalls[i]);
+            assert(s.stalls@.contains(s.stalls@[i as int]));
+        }
+        i += 1;
+    }
+    s.stalls = stalls;
+    s
+}
+
 /// Drop the logs of owners with no grant, and keep new logs from starting
 /// below one of them.
 #[verifier::rlimit(60)]
@@ -226,6 +257,8 @@ pub(super) fn settle(s: Server) -> (result: Server)
         result.sleeping == s.sleeping,
         result.cooled == s.cooled,
         result.lease == s.lease,
+        forall|k: int|
+            0 <= k < result.stalls@.len() ==> s.stalls@.contains(#[trigger] result.stalls@[k]),
         result.floor.0 >= s.floor.0,
         forall|i: int| 0 <= i < result.logs@.len() ==> s.logs@.contains(#[trigger] result.logs@[i]),
         forall|i: int|
@@ -235,7 +268,7 @@ pub(super) fn settle(s: Server) -> (result: Server)
             0 <= i < s.logs@.len() ==> super::needed(s.grants@, #[trigger] s.logs@[i])
                 || s.logs@[i].applied.0 <= result.floor.0,
 {
-    drop_logs(drop_recalls(s))
+    drop_logs(drop_stalls(drop_recalls(s)))
 }
 
 }

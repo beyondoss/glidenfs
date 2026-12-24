@@ -182,3 +182,103 @@ fn a_file_with_two_names_is_reached_where_the_owner_found_it() {
     assert_eq!(reach(2, Some(true), false), Reach::Look);
     assert_eq!(reach(1, None, false), Reach::Look);
 }
+
+const NOW: u64 = 1_000;
+/// More than half a lease.
+const STEP: u64 = LEASE.0 * 3 / 5;
+
+/// Owner 1 holds the folder 1/2, and owner 2 has been told to wait for it.
+fn waited_for() -> Server {
+    let (s, _) = ask(Server::new(LEASE), &[1, 2], Vec::new(), Vec::new());
+    let (s, reply) = access(s, NOW);
+    assert_eq!(reply, Reply::Wait);
+    s
+}
+
+fn access(s: Server, at: u64) -> (Server, Reply) {
+    let event = server::Event::Access {
+        who: OwnerId(2),
+        touched: vec![chain(&[1, 2])],
+        moves: false,
+    };
+    let (s, out) = server::step(s, event, Millis(at));
+    (s, out.reply)
+}
+
+/// Change `seq` of owner 1 runs.
+fn runs(s: Server, seq: u64, at: u64) -> Server {
+    let number = s.grants[0].number;
+    let change = server::Event::Change {
+        owner: OwnerId(1),
+        boot: Boot(1),
+        number,
+        seq: Position(seq),
+    };
+    let (s, _) = server::step(s, change, Millis(at));
+    let finished = server::Event::Finished {
+        owner: OwnerId(1),
+        seq: Position(seq),
+        errno: None,
+    };
+    server::step(s, finished, Millis(at)).0
+}
+
+/// Ask until the owner is over, writing out what it is ended with.
+fn served(s: Server, at: u64) -> bool {
+    let (s, reply) = access(s, at);
+    match reply {
+        Reply::Flush { owner, upto } => {
+            let done = server::Event::SyncDone { owner, upto };
+            let (s, _) = server::step(s, done, Millis(at));
+            access(s, at).1 == Reply::Admit
+        }
+        reply => reply == Reply::Admit,
+    }
+}
+
+#[test]
+fn an_owner_that_gets_nowhere_is_over_after_a_lease() {
+    let s = waited_for();
+    let (s, reply) = access(s, NOW + STEP);
+    assert_eq!(reply, Reply::Wait);
+    // Saying it lives, and sending a change again, are not progress.
+    let number = s.grants[0].number;
+    let renew = server::Event::Renew {
+        owner: OwnerId(1),
+        number,
+    };
+    let (s, _) = server::step(s, renew, Millis(NOW + STEP));
+    let again = server::Event::Change {
+        owner: OwnerId(1),
+        boot: Boot(1),
+        number,
+        seq: s.logs[0].applied,
+    };
+    let (s, _) = server::step(s, again, Millis(NOW + STEP));
+    assert!(served(s, NOW + LEASE.0));
+}
+
+#[test]
+fn an_owner_that_moves_on_is_kept_for_five_leases() {
+    let mut s = waited_for();
+    let mut at = NOW;
+    let mut seq = s.logs[0].applied.0;
+    while at + STEP < NOW + server::OVERDUE_LEASES * LEASE.0 {
+        at += STEP;
+        seq += 1;
+        s = runs(s, seq, at);
+        let (next, reply) = access(s, at);
+        assert_eq!(reply, Reply::Wait, "{at}");
+        s = next;
+    }
+    at = NOW + server::OVERDUE_LEASES * LEASE.0;
+    s = runs(s, seq + 1, at);
+    assert!(served(s, at));
+}
+
+#[test]
+fn nobody_waiting_for_a_lease_starts_the_time_again() {
+    let s = waited_for();
+    let (_, reply) = access(s, NOW + 2 * LEASE.0);
+    assert_eq!(reply, Reply::Wait);
+}

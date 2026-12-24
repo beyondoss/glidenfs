@@ -919,6 +919,11 @@ impl World {
             number: GrantId(number),
         }) {
             Reply::Adopted { .. } => {
+                let new_lock = lock && self.owner(h) == owner && self.lock != Some(h);
+                let new_open = open && self.owner(h) == owner && !self.opened[h];
+                if new_lock || new_open {
+                    self.serve(server::Event::HandedOver { owner: oid(owner) });
+                }
                 if lock && self.owner(h) == owner {
                     let other = self.lock.is_some_and(|by| by != h);
                     if (other || self.plain_locked) && !self.holders[h].revoked {

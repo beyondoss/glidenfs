@@ -3,7 +3,7 @@
 //! them there; a page cut off leaves a grant that can still finish. What State
 //! refuses is answered with its status, never dropped: the pages before it
 //! stand.
-use super::applied::Made;
+use super::applied::{Handed, Made};
 use super::{
     Ownership,
     calls::{Caller, From},
@@ -142,6 +142,7 @@ impl Ownership {
             let stateid = export.volume.adopt_lock(&by, &range)?;
             locks.insert((lock.open, lock.owner), stateid);
         }
+        self.handed_over(export, caller.owner, number, args)?;
         let locks = locks
             .into_iter()
             .map(|((open, owner), stateid)| wire::AdoptedLock {
@@ -154,6 +155,41 @@ impl Ownership {
             opens: wire::List::new(opens).ok_or(SERVERFAULT)?,
             locks: wire::List::new(locks).ok_or(SERVERFAULT)?,
         }))
+    }
+
+    /// A page that gave the server something it did not have is progress
+    /// towards giving the grant back; the same page again is not.
+    fn handed_over(
+        &self,
+        export: &Export,
+        owner: OwnerId,
+        grant: GrantId,
+        args: &wire::AdoptArgs<'_>,
+    ) -> Result<()> {
+        let entry = |open, lock_owner| Handed {
+            grant,
+            open,
+            lock_owner,
+        };
+        let page: Vec<Handed> = args
+            .opens
+            .iter()
+            .map(|open| entry(open.id, None))
+            .chain(args.locks.iter().map(|l| entry(l.open, Some(l.owner))))
+            .collect();
+        let live: Vec<GrantId> = lock(&self.table)?
+            .server
+            .grants
+            .iter()
+            .filter(|g| g.owner == owner)
+            .map(|g| g.number)
+            .collect();
+        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
+        if lock(&log)?.hand_over(&page, &live) {
+            let (_, effects) = self.step(Event::HandedOver { owner })?;
+            self.apply(&export.core, effects)?;
+        }
+        Ok(())
     }
 
     /// The grant answers for what lies under it. A file that cannot be placed

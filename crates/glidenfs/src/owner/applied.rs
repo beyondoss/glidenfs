@@ -5,7 +5,7 @@
 use super::replay::{Expect, Kind, Names};
 use crate::{core::ObjectId, status::DQUOT, xdr::Result};
 use glidenfs_kernels::ownership::{
-    CAP_ENTRIES,
+    CAP_ENTRIES, GrantId,
     redo::{Replay, Touch, batch_end},
 };
 use std::{
@@ -25,6 +25,15 @@ pub(crate) struct Recovery {
     pub kinds: HashMap<u64, Kind>,
 }
 
+/// An open, or the locks of a lock-owner under one, as ADOPT named them under
+/// a grant.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Handed {
+    pub(crate) grant: GrantId,
+    pub(crate) open: u64,
+    pub(crate) lock_owner: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Made {
     /// id -> (the position that made it, the object).
@@ -32,6 +41,8 @@ pub(crate) struct Made {
     /// Files whose last name went while open, by the id that keeps each.
     kept: HashMap<u64, ObjectId>,
     held: HashSet<ObjectId>,
+    /// What ADOPT has handed over under each live grant.
+    handed: HashSet<Handed>,
     /// The kept files an earlier instance left have been taken up.
     pub(crate) restored: bool,
     /// The name changes run since the mark. Nothing in it names what another
@@ -46,6 +57,15 @@ pub(crate) struct Made {
 }
 
 impl Made {
+    /// Whether any of a page is new. What was handed over under a grant that
+    /// has gone is forgotten: State bounds what is left.
+    pub(crate) fn hand_over(&mut self, page: &[Handed], live: &[GrantId]) -> bool {
+        self.handed.retain(|handed| live.contains(&handed.grant));
+        let before = self.handed.len();
+        self.handed.extend(page);
+        self.handed.len() > before
+    }
+
     /// Room for one more: at most what a holder can have unsent, twice over.
     pub(crate) fn room(&self) -> Result<()> {
         let held = u64::try_from(self.created.len() + self.kept.len()).unwrap_or(u64::MAX);

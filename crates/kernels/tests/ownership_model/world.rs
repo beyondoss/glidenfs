@@ -79,6 +79,9 @@ pub struct Scenario {
     pub crashes: u8,
     /// The guest crashes and boots again, keeping all of its log or none.
     pub reboots: u8,
+    /// Holder 0 never answers a recall: it lives, sends its changes and
+    /// keeps what it was lent.
+    pub mute: bool,
     /// Changes the server cannot run.
     pub fails: u8,
     /// Holder 0's clock falls a third of a lease behind, unannounced.
@@ -142,6 +145,7 @@ pub const NOTHING: Scenario = Scenario {
     borders: false,
     eager: false,
     reboots: 0,
+    mute: false,
     fails: 0,
     drifts: 0,
     slow: false,

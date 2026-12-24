@@ -1763,12 +1763,26 @@ to run only the next position. One flush is out for an owner at a time.
 
 **When an owner's grants end.** When it releases one; when the sandbox is gone;
 when it is over and what ran is durable; when a change or a flush of it failed;
-or, once State's lease has run out, only if somebody else is in the way. After
+once State's lease has run out, only if somebody else is in the way; or when it
+lives but keeps what somebody waits for. After
 a server restart an owner that has not said HELLO by the end of grace is
 lapsed, not ended. A grant made to a lapsed owner makes it live again. The row
 of an owner's log outlives its grants, so a late message still meets the boot
 and position it belongs to; it goes when the owner is over. A server that has
 no row says so, and the holder gives up what it had.
+
+**An owner that does not give back.** Once somebody is told to wait for a
+recalled grant, its owner has one lease to make progress: a change of its log
+that ran, or a page of ADOPT that handed over something new. Progress starts the
+lease again, for at most five leases in all. RENEW, SEQUENCE, a change sent
+again and a repeated page are not progress. An overdue owner is ended as a lapsed
+one in the way is: what was applied stays, the holder is answered that its grant
+is gone and is lost, and whoever waited goes on. The time is kept only while
+somebody keeps asking (a gap of a lease starts it again), not during grace, and
+not on disk, so a restart starts it again. A sleeping sandbox is not exempt: one
+that is frozen lapses first. A slow holder that needs more than five leases
+(450 s: 200 MB at under 0.45 MB/s) is cut while somebody waits. Each such end is
+logged with owner and folder and counted as `owners_overdue`.
 
 A holder that hears of a failure is lost. It answers alone for two thirds of a
 lease from the time it sent the request that renewed it. A guest that boots

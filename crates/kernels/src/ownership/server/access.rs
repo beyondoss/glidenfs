@@ -10,6 +10,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::end::chain;
 use super::end::ended;
+use super::overdue::{is_overdue, moved_on, waited};
 use super::list::{
     cool, expire, find_log, forget, gave_up, recall_one, served, waiting, with, without,
 };
@@ -17,8 +18,8 @@ use super::log::put;
 use super::{Event, Grant, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use super::{
-    MAX_WAITERS, explained, gone_quiet, has_owner, in_the_way, inv, kept, numbers, running, sound,
-    told,
+    MAX_WAITERS, explained_at, gone_quiet, has_owner, in_the_way, inv, kept, late, numbers, running,
+    sound, told,
 };
 use crate::ownership::{COOL_MS, GrantId, Millis, Node, OwnerId, is_covered};
 
@@ -114,30 +115,35 @@ fn recall(s: Server, i: usize, now: Millis) -> (result: Server)
     s
 }
 
-/// Where the lapsed or ending owner of the grant at `i` has its row, if `who`
-/// is somebody else.
-fn quiet(s: &Server, i: usize, who: OwnerId) -> (found: Option<usize>)
+/// Where the owner of the grant at `i` has its row, if `who` is somebody else
+/// and that owner is lapsed, ending or overdue.
+fn quiet(s: &Server, i: usize, who: OwnerId, now: Millis) -> (found: Option<usize>)
     requires
         i < s.grants@.len(),
     ensures
         found matches Some(l) ==> l < s.logs@.len() && s.grants@[i as int].owner != who
             && s.logs@[l as int].owner == s.grants@[i as int].owner && (s.logs@[l as int].lapsed
-            || s.logs@[l as int].ending),
+            || s.logs@[l as int].ending || late(*s, s.grants@[i as int].owner, now)),
+        // An owner that has had its time is never left standing.
+        found is None && s.grants@[i as int].owner != who && (exists|l: int|
+            0 <= l < s.logs@.len() && (#[trigger] s.logs@[l]).owner == s.grants@[i as int].owner)
+            ==> !super::grant_overdue(*s, s.grants@[i as int], now),
 {
     let owner = s.grants[i].owner;
     if owner.0 == who.0 {
         return None;
     }
     let l = find_log(&s.logs, owner)?;
-    if s.logs[l].lapsed || s.logs[l].ending {
+    if s.logs[l].lapsed || s.logs[l].ending || is_overdue(s, s.grants[i].number, now) {
+        assert(late(*s, owner, now) || s.logs@[l as int].lapsed || s.logs@[l as int].ending);
         Some(l)
     } else {
         None
     }
 }
 
-/// An access runs with no grant in its way. A lapsed owner in the way is over;
-/// any other is taken back.
+/// An access runs with no grant in its way. A lapsed or overdue owner in the
+/// way is over; any other is taken back.
 #[verifier::loop_isolation(false)]
 pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, now: Millis) -> (result: (
     Server,
@@ -150,7 +156,7 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
         result.0.last == s.last,
         kept(result.0.grants@, s.grants@),
         result.1.reply is Admit || result.1.reply is Wait || result.1.reply is Flush,
-        explained(s, Event::Access { who, touched, moves }, result.0.grants@),
+        explained_at(s, Event::Access { who, touched, moves }, now, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
         result.1.reply is Admit ==> forall|i: int, t: int|
@@ -176,30 +182,42 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
             inv(s),
             s.last == start.last,
             s.waiters == start.waiters,
+            s.lease == start.lease,
+            forall|k: int|
+                0 <= k < s.stalls@.len() ==> start.stalls@.contains(#[trigger] s.stalls@[k]),
             event == (Event::Access { who, touched, moves }),
             kept(s.grants@, start.grants@),
-            explained(start, event, s.grants@),
+            explained_at(start, event, now, s.grants@),
             told(start, s.grants@, proceed@),
             forall|o: OwnerId| running(start.logs@, o) ==> #[trigger] running(s.logs@, o),
             forall|o: OwnerId| running(start.logs@, o) ==> #[trigger] has_owner(s.grants@, o),
             // Quiet now was quiet from the start.
             forall|k: int|
                 0 <= k < s.logs@.len() && ((#[trigger] s.logs@[k]).lapsed || s.logs@[k].ending)
-                    ==> gone_quiet(start.logs@, s.logs@[k].owner),
+                    ==> gone_quiet(start.logs@, s.logs@[k].owner) || late(start, s.logs@[k].owner, now),
         decreases s.grants@.len(),
     {
         let Some(i) = blocker(&s.grants, who, &touched, moves) else {
             s.waiters = served(s.waiters, who, &touched);
             return (s, Out { reply: Reply::Admit, proceed });
         };
-        let Some(l) = quiet(&s, i, who) else {
+        let Some(l) = quiet(&s, i, who, now) else {
             let s = recall(s, i, now);
+            let number = s.grants[i].number;
+            assert(super::numbers(s.grants@, number));
+            let s = waited(s, number, now);
             let s = wait_for(s, who, &touched, now);
             return (s, Out { reply: Reply::Wait, proceed });
         };
         let log = s.logs[l];
         assert(sound(s.logs@[l as int]));
         let ghost here = s;
+        assert(gone_quiet(start.logs@, log.owner) || late(start, log.owner, now)) by {
+            if !(log.lapsed || log.ending) {
+                let owner = here.grants@[i as int].owner;
+                lateness_was_there(start, here, owner, now);
+            }
+        }
         let s1 = put(s, l, Log { ending: true, ..log });
         let ghost marked = s1;
         proof {
@@ -217,10 +235,9 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
                 let j = choose|j: int| 0 <= j < here.grants@.len() && here.grants@[j] == after.grants@[k];
                 assert(start.grants@.contains(here.grants@[j]));
             }
-            assert(gone_quiet(start.logs@, log.owner));
             assert forall|k: int| 0 <= k < start.grants@.len() && !after.grants@.contains(
                 #[trigger] start.grants@[k],
-            ) implies super::may_drop(start, event, start.grants@[k]) by {
+            ) implies super::may_drop_at(start, event, now, start.grants@[k]) by {
                 if here.grants@.contains(start.grants@[k]) {
                     let j = choose|j: int|
                         0 <= j < here.grants@.len() && here.grants@[j] == start.grants@[k];
@@ -237,7 +254,11 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
             }
             assert forall|k: int|
                 0 <= k < after.logs@.len() && ((#[trigger] after.logs@[k]).lapsed || after.logs@[k].ending)
-                    implies gone_quiet(start.logs@, after.logs@[k].owner) by {
+                    implies gone_quiet(start.logs@, after.logs@[k].owner) || late(
+                start,
+                after.logs@[k].owner,
+                now,
+            ) by {
                 assert(marked.logs@.contains(after.logs@[k]));
                 let j = choose|j: int| 0 <= j < marked.logs@.len() && marked.logs@[j] == after.logs@[k];
                 if j != l {
@@ -255,6 +276,33 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
     }
 }
 
+
+/// A table with no grant or stall that `start` lacked has nobody late that
+/// `start` did not.
+proof fn lateness_was_there(start: Server, here: Server, owner: OwnerId, now: Millis)
+    requires
+        late(here, owner, now),
+        here.lease == start.lease,
+        kept(here.grants@, start.grants@),
+        forall|k: int|
+            0 <= k < here.stalls@.len() ==> start.stalls@.contains(#[trigger] here.stalls@[k]),
+    ensures
+        late(start, owner, now),
+{
+    let g = choose|g: int|
+        0 <= g < here.grants@.len() && (#[trigger] here.grants@[g]).owner == owner
+            && super::grant_overdue(here, here.grants@[g], now);
+    let grant = here.grants@[g];
+    assert(start.grants@.contains(here.grants@[g]));
+    let j = choose|j: int| 0 <= j < start.grants@.len() && start.grants@[j] == grant;
+    let k = choose|k: int|
+        0 <= k < here.stalls@.len() && (#[trigger] here.stalls@[k]).number == grant.number
+            && super::overdue(here.stalls@[k], now, here.lease);
+    assert(start.stalls@.contains(here.stalls@[k]));
+    let m = choose|m: int| 0 <= m < start.stalls@.len() && start.stalls@[m] == here.stalls@[k];
+    assert(start.stalls@[m].number == start.grants@[j].number);
+    assert(super::grant_overdue(start, start.grants@[j], now));
+}
 
 /// Recall everything `owner` holds.
 pub(super) fn recall_all(grants: &Vec<Grant>, recalled: Vec<GrantId>, owner: OwnerId) -> (result: Vec<GrantId>)
@@ -283,7 +331,8 @@ pub(super) fn recall_all(grants: &Vec<Grant>, recalled: Vec<GrantId>, owner: Own
 pub(super) fn platform(s: Server, event: Event, now: Millis) -> (result: (Server, Reply))
     requires
         inv(s),
-        event is WillSleep || event is Woke || event is Gone || event is Tick,
+        event is WillSleep || event is Woke || event is Gone || event is Tick
+            || event is HandedOver,
     ensures
         inv(result.0),
         result.0.last == s.last,
@@ -299,6 +348,9 @@ pub(super) fn platform(s: Server, event: Event, now: Millis) -> (result: (Server
         },
         Event::Woke { owner } => {
             s.sleeping = without(s.sleeping, owner);
+        },
+        Event::HandedOver { owner } => {
+            s = moved_on(s, owner, now);
         },
         Event::Gone { who } => {
             s.waiters = forget(s.waiters, who);

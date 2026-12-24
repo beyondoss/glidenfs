@@ -535,3 +535,22 @@ fn running_move() {
     };
     check(scenario, &[LOCAL, SERVED]);
 }
+
+/// A holder that lives and never answers a recall: whoever waits goes on, as
+/// long as time passes.
+#[test]
+fn mute() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        mute: true,
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        ticks: 3,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, LOST]);
+}
