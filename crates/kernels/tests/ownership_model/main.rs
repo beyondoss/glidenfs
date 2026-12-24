@@ -220,6 +220,10 @@ impl Owned {
             }
         }
         go(w, Action::Try);
+        // A move that reads its name in a step of its own asks in the next.
+        if s.raced {
+            go(w, Action::Try);
+        }
         for owner in lapsed(w) {
             go(w, Action::Lapse(owner));
         }
@@ -521,6 +525,9 @@ impl Model for Owned {
         if w.moving.is_some() {
             out.push(Action::Moved);
         }
+        if self.0.raced && !w.swapped {
+            out.push(Action::Swap);
+        }
         if w.delegated.is_some() || w.plain_locked {
             out.push(Action::Done);
         }
@@ -541,6 +548,9 @@ impl Model for Owned {
             out.push(Action::Finish(owner, true));
             if w.left.fails > 0 {
                 out.push(Action::Finish(owner, false));
+            }
+            if w.left.postpones > 0 {
+                out.push(Action::Postpone(owner));
             }
         }
         for &(owner, upto, disk) in &w.flushes {
@@ -635,6 +645,15 @@ impl Model for Owned {
                         .aside
                         .is_some_and(|at| w.server.grants.iter().any(|g| g.node == at.node()))
             }),
+            Property::sometimes(RACED, |_, w: &World| w.again),
+            Property::sometimes(RUNS_SWAPPED, |_, w: &World| w.swapped && w.moving.is_some()),
+            Property::sometimes(ACROSS, |_, w: &World| {
+                (0..2).any(|h| {
+                    w.ready(h)
+                        && matches!(w.holders[h].blocked, Some((At::F, _)))
+                        && w.owns(w.owner(h))
+                })
+            }),
             Property::sometimes(FULL, |m: &Owned, w: &World| {
                 w.holders[0].h.entries.len() as u64 == m.0.cap
             }),
@@ -653,7 +672,10 @@ const LOST: &str = "a holder reports loss";
 const REVOKED: &str = "a lock is revoked";
 const ALONE: &str = "a lock is held without the server";
 const HANDED: &str = "a local lock is taken at the server on recall";
+const RACED: &str = "a move reads its name again";
+const RUNS_SWAPPED: &str = "a move runs on a name that shows another folder";
 const ASIDE: &str = "the folder beside the touched file is lent again";
+const ACROSS: &str = "a file not under it is renamed while its owner holds a folder";
 const FULL: &str = "the log reaches its cap";
 const LAPSED: &str = "a lapsed owner keeps what nobody wants";
 const ENDED: &str = "an owner silent for a day is ended";

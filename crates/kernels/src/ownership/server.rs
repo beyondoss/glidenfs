@@ -21,15 +21,18 @@
 //! late never meets a number that has gone.
 //!
 //! The caller's contract:
-//! * `grants`, `last`, `floor` and each log's `principal`, `boot`, `durable`,
+//! * `grants`, `last`, `floor` and each log's `principal`, `boot`,
 //!   `failed` and `unsaved` are on disk before the reply of the
-//!   step that changed them is sent;
+//!   step that changed them is sent, and so is `durable`, in the table or in
+//!   the owner's mark ([`redo::reloaded`](super::redo::reloaded));
 //! * the first call on a holder's connection is HELLO, under a principal the
 //!   server attests; no other call of an owner is passed on before it, nor
 //!   one of another principal's;
 //! * [`Reply::Apply`] names one change to run. It runs them one at a time, in
 //!   position order, and says [`Event::Finished`] for each. After one fails it
-//!   runs none of the rest;
+//!   runs none of the rest. One that could not run for the machine's trouble
+//!   is [`Event::Postponed`] instead: it is told to run again when the holder
+//!   sends it again;
 //! * running a change and recording that it finished are one atomic step, or
 //!   the change is idempotent (`redo`);
 //! * on [`Reply::Flush`] it makes the volume durable, outside the table's
@@ -77,9 +80,9 @@ use vstd::prelude::*;
 use super::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal};
 
 mod access;
-pub use access::clear;
 #[cfg(verus_keep_ghost)]
 pub use access::clear_of;
+pub use access::{clear, moves_below};
 mod cooling;
 mod end;
 mod grant;
@@ -89,7 +92,9 @@ mod log;
 mod overdue;
 mod tidy;
 
-pub use grant::promised;
+#[cfg(verus_keep_ghost)]
+pub use grant::refused_for;
+pub use grant::{Reason, promised};
 pub use lend::{lend, prefix};
 pub use overdue::{OVERDUE_LEASES, Stall};
 #[cfg(verus_keep_ghost)]
@@ -101,7 +106,7 @@ pub use lend::free;
 use access::{access, platform};
 use end::{grace_over, hello, lapsed, owner_ended, sync_done, sync_failed};
 use grant::{Ask, grant};
-use log::{adopt, change, finished, release, renew, restart, sync};
+use log::{adopt, change, finished, postponed, release, renew, restart, sync};
 
 verus! {
 
@@ -218,16 +223,24 @@ pub enum Event {
         principal: Principal,
         boot: Boot,
         chain: Node,
-        /// Every node that another client has open, locked, delegated or has
-        /// a request running on. The caller may list more. One whose folder
-        /// is not known is the empty chain.
+        /// Every node a request is running on, the asker's own included. The
+        /// caller may list more here and in `held`. One whose folder is not
+        /// known is the empty chain.
         busy: Vec<Node>,
+        /// Every node that another client has open, locked or delegated.
+        held: Vec<Node>,
         /// Every node that a move or remove admitted by [`Event::Access`] is
         /// still running on.
         moving: Vec<Node>,
+        /// Every folder in which a running request takes a name away. What
+        /// that name shows may change until it has run.
+        taking: Vec<Node>,
         /// The owner has locks or other state that was revoked and that it
         /// has not freed yet: it must hear of that before it answers alone.
         revoked: bool,
+        /// A move or remove ended since `chain` and `held` were read: they
+        /// may be where nothing is any more.
+        stale: bool,
         /// How many holders' worth of unsent changes the volume can still
         /// promise, counting those already promised.
         room: u64,
@@ -239,11 +252,19 @@ pub enum Event {
         touched: Vec<Node>,
         /// The request moves or removes what it touches.
         moves: bool,
+        /// A name was taken away since `touched` was read: what is moved or
+        /// removed may be something else by now.
+        stale: bool,
     },
     /// Change number `seq` of `owner`'s log, made under grant `number`.
     Change { owner: OwnerId, boot: Boot, number: GrantId, seq: Position },
     /// Change `seq` ran, or could not.
     Finished { owner: OwnerId, seq: Position, errno: Option<u32> },
+    /// Change `seq` was told to run and did not: the server's machine is in
+    /// trouble (no room, no memory, no files) and nothing of the change is
+    /// done, or running it again is the same as running it once. The position
+    /// is not taken: the holder sends it again.
+    Postponed { owner: OwnerId, seq: Position },
     /// The holder wants everything up to `upto` to be durable.
     Sync { owner: OwnerId, upto: Position },
     /// The volume holds everything up to `upto` for good.
@@ -279,12 +300,14 @@ pub enum Reply {
     /// The first `depth` nodes of the chain are lent; `upto` is where the
     /// holder's log stands here.
     Granted { number: GrantId, depth: usize, upto: Position },
-    /// No grant: carry on with plain NFS.
-    Refused,
+    /// No grant, for one reason that holds: carry on with plain NFS.
+    Refused(Reason),
     /// The access may run.
     Admit,
     /// NFS4ERR_DELAY.
     Wait,
+    /// Read what the names show again and ask again.
+    Again,
     /// Run change `seq`.
     Apply { seq: Position },
     /// The change is not told to run now; this many have run.
@@ -607,16 +630,17 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
         result.1.reply matches Reply::Granted { depth, .. } ==> (event matches Event::Grant {
             chain,
             busy,
+            held,
             moving,
             ..
-        } && (forall|k: int|
+        } && (forall|k: int| 0 <= k < held@.len() ==> (#[trigger] held@[k])@.len() > 0) && (forall|k: int|
             0 <= k < moving@.len() ==> !super::overlapping(
                 (#[trigger] moving@[k])@,
                 chain@.subrange(0, depth as int),
             )) && forall|k: int| 0 <= k < busy@.len() ==> (#[trigger] busy@[k])@.len() > 0),
         // An access runs only with no grant in its way.
-        result.1.reply is Admit ==> (event matches Event::Access { who, touched, moves }
-            && forall|i: int, t: int|
+        result.1.reply is Admit ==> (event matches Event::Access { who, touched, moves, stale }
+            && !stale && forall|i: int, t: int|
             0 <= i < result.0.grants@.len() && 0 <= t < touched@.len() ==> !in_the_way(
                 #[trigger] result.0.grants@[i],
                 who,
@@ -636,8 +660,8 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
     }
     match event {
         Event::Hello { owner, principal, boot } => hello(s, owner, principal, boot),
-        Event::Grant { owner, principal, boot, chain, busy, moving, revoked, room } => {
-            let ask = Ask { owner, principal, boot, chain, busy, moving, revoked, room };
+        Event::Grant { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, room } => {
+            let ask = Ask { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, room };
             let ghost asked = ask;
             let made = grant(s, ask, now);
             proof {
@@ -649,13 +673,16 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
                     ) by {}
                     assert forall|k: int| 0 <= k < asked.busy@.len() implies (
                     #[trigger] asked.busy@[k])@.len() > 0 by {}
+                    assert forall|k: int| 0 <= k < asked.held@.len() implies (
+                    #[trigger] asked.held@[k])@.len() > 0 by {}
                 }
             }
             out(made)
         },
-        Event::Access { who, touched, moves } => access(s, who, touched, moves, now),
+        Event::Access { who, touched, moves, stale } => access(s, who, touched, moves, stale, now),
         Event::Change { owner, boot, number, seq } => out(change(s, owner, boot, number, seq)),
         Event::Finished { owner, seq, errno } => finished(s, owner, seq, errno, now),
+        Event::Postponed { owner, seq } => out((postponed(s, owner, seq), Reply::Wait)),
         Event::Sync { owner, upto } => out(sync(s, owner, upto)),
         Event::SyncDone { owner, upto } => sync_done(s, owner, upto),
         Event::SyncFailed { owner } => sync_failed(s, owner),

@@ -1,8 +1,8 @@
 //! The small kernels, case by case.
 use glidenfs_kernels::ownership::holder::{self, Clock, Due, Holder, Room};
 use glidenfs_kernels::ownership::parents::touched;
-use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
-use glidenfs_kernels::ownership::server::{self, Reply, Server};
+use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked, reloaded};
+use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
 use glidenfs_kernels::ownership::valid::{Data, From, plan};
 use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId, Position, Principal,
@@ -46,11 +46,26 @@ fn a_read_takes_the_newest_write_then_the_server_then_zeros() {
 fn the_mark_never_goes_back_and_always_changes() {
     let old = Mark {
         position: Position(10),
+        saved: Position(6),
         count: 3,
     };
-    for (position, want) in [(4, 10), (10, 10), (12, 12)] {
-        let new = marked(old, Position(position));
-        assert_eq!((new.position.0, new.count), (want, 4), "{position}");
+    for (position, synced, want) in [
+        (4, false, (10, 6)),
+        (4, true, (10, 6)),
+        (10, false, (10, 6)),
+        (8, true, (10, 8)),
+        (12, false, (12, 6)),
+        (12, true, (12, 12)),
+    ] {
+        let new = marked(old, Position(position), synced);
+        assert_eq!(
+            (new.position.0, new.saved.0, new.count),
+            (want.0, want.1, 4),
+            "{position} {synced}"
+        );
+    }
+    for (table, unsaved, want) in [(2, false, 6), (8, false, 8), (2, true, 2)] {
+        assert_eq!(reloaded(Position(table), old, unsaved).0, want);
     }
 }
 
@@ -95,8 +110,11 @@ fn ask(s: Server, nodes: &[u64], busy: Vec<Node>, moving: Vec<Node>) -> (Server,
         boot: Boot(1),
         chain: chain(nodes),
         busy,
+        held: Vec::new(),
         moving,
+        taking: Vec::new(),
         revoked: false,
+        stale: false,
         room: 1,
     };
     let (s, out) = server::step(s, event, Millis(0));
@@ -111,6 +129,7 @@ fn a_file_of_unknown_folder_meets_every_other_grant() {
             who: OwnerId(who),
             touched: vec![Node::new()],
             moves: false,
+            stale: false,
         };
         let (_, out) = server::step(s.clone(), event, Millis(0));
         assert_eq!(out.reply == Reply::Admit, admitted, "{who}");
@@ -120,7 +139,7 @@ fn a_file_of_unknown_folder_meets_every_other_grant() {
 #[test]
 fn nothing_is_lent_while_a_file_of_unknown_folder_is_in_use() {
     let (_, reply) = ask(Server::new(LEASE), &[1, 2], vec![Node::new()], Vec::new());
-    assert_eq!(reply, Reply::Refused);
+    assert_eq!(reply, Reply::Refused(Reason::BusyUnplaced));
 }
 
 #[test]
@@ -133,7 +152,7 @@ fn a_folder_is_not_lent_under_a_running_move() {
             Vec::new(),
             vec![chain(moving)],
         );
-        assert_eq!(reply, Reply::Refused, "{moving:?}");
+        assert_eq!(reply, Reply::Refused(Reason::Moving), "{moving:?}");
     }
     let (_, reply) = ask(Server::new(LEASE), &[1, 2], Vec::new(), vec![chain(&[5])]);
     assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
@@ -228,6 +247,7 @@ fn access(s: Server, at: u64) -> (Server, Reply) {
         who: OwnerId(2),
         touched: vec![chain(&[1, 2])],
         moves: false,
+        stale: false,
     };
     let (s, out) = server::step(s, event, Millis(at));
     (s, out.reply)

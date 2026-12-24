@@ -53,7 +53,9 @@ pub use drive::{Host, drive};
 pub use files::View;
 pub use image::{ClientImage, CreateImage, HeldImage, Image, Opened, Resumed, StateImage};
 pub use op::{How, Locker, MAX_OPS, MAX_OWNER, Op, Sets, Share, Stable, StateId};
-pub use plan::{At, Done, Entry, ObjectKind, Outcome, Plan, Table, Ticket, Turn, Undo, Work};
+pub use plan::{
+    At, Done, Entry, Moved, ObjectKind, Outcome, Plan, Table, Ticket, Turn, Undo, Work,
+};
 pub use recovery::{Recovered, Recovery};
 pub use reply::{Change, Flags, Res, Status};
 pub use session::{Admission, Admitted, Arrival, Sequence, SessionView};

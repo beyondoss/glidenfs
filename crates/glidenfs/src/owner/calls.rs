@@ -189,15 +189,23 @@ impl Ownership {
     }
 
     /// Every node a request has its hands on: one noted where its file no
-    /// longer is may have it in the folder asked for. `held`: what other
-    /// clients keep.
-    fn busy(&self, table: &super::Table, held: Vec<Node>) -> Result<Vec<Node>> {
+    /// longer is may have it in the folder asked for.
+    fn busy(&self, table: &super::Table) -> Result<Vec<Node>> {
         let stamp = self.parents.stamp();
         let placed = |c: &super::Claim| running_at(c.node.clone(), c.read_at, stamp);
         let mut busy: Vec<Node> = table.running.values().map(placed).collect();
         busy.extend(self.looks.running(stamp)?);
-        busy.extend(held);
         Ok(busy)
+    }
+
+    /// Every folder in which a running request takes a name, placed as
+    /// [`Self::busy`] places what runs.
+    fn taking(&self, table: &super::Table) -> Vec<Node> {
+        let stamp = self.parents.stamp();
+        let takes = table.running.values().filter(|claim| claim.takes);
+        takes
+            .map(|c| running_at(c.node.clone(), c.read_at, stamp))
+            .collect()
     }
 
     /// `None` when refused: the holder carries on with plain NFS.
@@ -227,24 +235,27 @@ impl Ownership {
             // noted as running by now, or looks after the grant is there.
             let mut view = self.looks.exclude()?;
             let mut table = lock(&self.table)?;
-            // A chain read before a move that has since ended is stale.
-            if table.moved != moved {
-                return Ok(None);
-            }
             let moving = table.moving();
             table.step(Event::Tick, now);
-            let busy = self.busy(&table, held)?;
+            let busy = self.busy(&table)?;
+            let taking = self.taking(&table);
             let event = Event::Grant {
                 owner: caller.owner,
                 principal: caller.principal,
                 boot: Boot(caller.boot),
                 chain: chain.clone(),
                 busy,
+                held,
                 moving,
+                taking,
                 revoked,
+                stale: table.moved != moved,
                 room,
             };
             let out = table.step(event, now);
+            if let Reply::Refused(reason) = out.reply {
+                table.count_refused_grant(caller.owner, reason);
+            }
             *view = View::of(&table);
             (out.reply, Self::effects(&mut table, &out.proceed, false))
         };

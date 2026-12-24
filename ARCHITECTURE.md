@@ -1775,7 +1775,8 @@ saved      Sync -> Flush -> (write-out and mark, no lock held) -> SyncDone -> Sy
 ```
 
 The server lends the highest folder of the asked chain that nobody else uses,
-waits for or contended in the last 30 s. A grant says how many opens, locks,
+waits for or contended in the last 30 s. A refusal names its reason, counted
+as `owner_grant_refused{reason}`. A grant says how many opens, locks,
 blocks and inodes it is good for; a call that needs more goes through the
 server. A holder sends its whole written log without waiting; the server says
 to run only the next position. One flush is out for an owner at a time.
@@ -1862,6 +1863,14 @@ once the mark covering its last write is on disk; past 64 held files, those are
 written out early and the next mark covers them. A failed write-out or mark
 ends the owner.
 
+The mark holds how far changes have run and, apart from it, how far they are
+saved. Only the flush moves the second, with the write of the mark on disk
+before the owner is answered; the mark written before a batch of names moves the
+first alone, since the data before it may not be written out. A sync therefore
+writes no ownership table, and after a restart a log is saved as far as the
+larger of the table and the mark say, except after a failed flush, where the
+table's word stands.
+
 **Who may be lent a folder.** Under a grant no permission is asked, so the
 server lends only where plain NFS already takes the client's ids as claimed:
 an export with neither root squash nor a forced identity
@@ -1873,7 +1882,12 @@ they had not sent.
 **What lending costs the others.** While any owner is connected, a plain
 request is placed: its object's chain of folders is kept
 ([`parents.rs`](crates/glidenfs/src/owner/parents.rs)) and all of it is dropped
-when anything is renamed, linked or removed. A request that moves nothing then
+when anything is renamed, linked or removed. Only a folder has
+anything below it, so removing or renaming another object takes no lent folder
+with it: it is claimed as touched, not moved. A name may show something else
+between being read and being claimed, so a remove or rename that finds one was
+taken meanwhile reads its names again, and while it runs nothing below the
+folder whose name it takes is lent. A request that moves nothing then
 asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
 whether anything is in the way (`server::clear`, proven to be what a step would
 answer) and takes no lock that another such request holds but to note itself as

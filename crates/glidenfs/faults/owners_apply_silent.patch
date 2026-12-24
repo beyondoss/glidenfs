@@ -1,0 +1,11 @@
+server: nfs::tests::owners::changes::what_an_owner_changes_has_another_change_value
+--- a/crates/glidenfs/src/owner/apply.rs
++++ b/crates/glidenfs/src/owner/apply.rs
+@@ -355,7 +355,6 @@
+         }
+         let ran = export.volume.enact(lent, &args.change, placed);
+         // Failed half way too: a plain client looks again at what was touched.
+-        export.core.made_outside(&std::mem::take(&mut lent.moved));
+         Ok(ran?)
+     }
+ }
