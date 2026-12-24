@@ -43,7 +43,7 @@ impl Talk {
             && !self
                 .asked
                 .values()
-                .any(|a| matches!(a, Asked::Grant { .. }))
+                .any(|call| matches!(call.asked, Asked::Grant { .. }))
             && owner.holder(|h| h.grants.is_empty() && h.entries.is_empty())
     }
 
