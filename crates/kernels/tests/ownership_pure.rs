@@ -1,7 +1,5 @@
 //! The small kernels, case by case.
-use glidenfs_kernels::ownership::holder::{
-    self, Clock, Due, Event, Holder, Room, gone, step,
-};
+use glidenfs_kernels::ownership::holder::{self, Clock, Due, Event, Holder, Room, gone, step};
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
 use glidenfs_kernels::ownership::server::{self, Reply, Server};

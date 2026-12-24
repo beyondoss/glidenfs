@@ -629,10 +629,7 @@ fn taken_back(dir: &Path, address: SocketAddr, seconds: u64) -> io::Result<()> {
     result?;
     // A folder taken back is not lent again for half a minute, so once is what
     // there is to see.
-    check(
-        || "nothing was taken back".into(),
-        asked_back()? > before,
-    )
+    check(|| "nothing was taken back".into(), asked_back()? > before)
 }
 
 fn parent() -> io::Result<()> {
