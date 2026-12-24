@@ -104,14 +104,18 @@ same() {
 has() { case ,$LOADS, in *,$1,*) return 0 ;; esac; return 1; }
 
 if has lat; then
-  # Creates last: they leave a large folder.
-  for kind in chmod utimes write create; do
-    d=$W/lat-$kind
+  # A lent folder has room for 1024 opens: create stays under it, create-many
+  # does not. Creates last: they leave large folders.
+  for one in chmod:10000 utimes:10000 write:10000 create:900 create-many:10000; do
+    name=${one%:*} count=${one#*:}
+    d=$W/lat-$name
+    [ $SIDE = F ] && d=$W/$name
+    mkdir $d 2>/dev/null || [ $SIDE = F ] || die "mkdir lat"
     [ $SIDE = F ] && d=$W
-    [ $SIDE = F ] || mkdir $d || die "mkdir lat"
-    v=$(python3 -I $S/lat.py $d $kind 10000 2>/tmp/load.out) || die "lat $kind: $(tail -3 /tmp/load.out)"
-    rec lat-$kind "${v#* }" us
-    [ $SIDE = F ] || { durable || die "sync after lat $kind"; same lat-$kind; }
+    [ $SIDE = F ] || { durable; wire_start; }
+    v=$(python3 -I $S/lat.py $d ${name%-many} $count 2>/tmp/load.out) || die "lat $name: $(tail -3 /tmp/load.out)"
+    rec lat-$name "${v#* }" us
+    [ $SIDE = F ] || { durable || die "sync after lat $name"; wire_stop lat-$name; same lat-$name; }
   done
 fi
 if [ $SIDE = F ]; then echo GUEST-DONE; sync; reboot -f; fi
