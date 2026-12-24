@@ -70,7 +70,10 @@ fn signal_server(pid: &str, sent: Signal) -> io::Result<()> {
         return Ok(());
     }
     // Or "with the server stopped" says nothing.
-    check(|| "the export's process was not found".into(), all.len() > 1)?;
+    check(
+        || "the export's process was not found".into(),
+        all.len() > 1,
+    )?;
     let began = Instant::now();
     for pid in &all {
         while !fs::read_to_string(format!("/proc/{pid}/stat"))?.contains(") T ") {

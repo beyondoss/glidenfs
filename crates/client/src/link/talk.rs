@@ -865,11 +865,10 @@ impl Talk {
     ) -> io::Result<()> {
         self.hold_ms = HOLD_MS;
         let upto = Position(applied.seq.0);
-        let (rejoining, boot, ours): (bool, _, Vec<GrantId>) =
-            owner.holder(|h: &Holder| {
-                let ours = h.grants.iter().map(|g| g.number).collect();
-                (h.rejoining, h.boot, ours)
-            });
+        let (rejoining, boot, ours): (bool, _, Vec<GrantId>) = owner.holder(|h: &Holder| {
+            let ours = h.grants.iter().map(|g| g.number).collect();
+            (h.rejoining, h.boot, ours)
+        });
         if rejoining {
             self.event(owner, host, Event::Greeted { boot, upto })?;
         } else {
