@@ -537,6 +537,9 @@ impl Talk {
         }
         let start = from.0.max(self.sent.saturating_add(1));
         let end = upto.0.min(start.saturating_add(BATCH - 1));
+        // A position is in the log of the boot that sends it: the server takes
+        // no other, and an entry logged before a restart is sent by this one.
+        let boot = owner.holder(|h| h.boot);
         for seq in start..=end {
             let Some(entry) = owner.entry(Position(seq))? else {
                 return Err(bad("an entry that is due is not in the ring"));
@@ -546,7 +549,7 @@ impl Talk {
             let args = ApplyArgs {
                 session,
                 grant: wire::GrantId(number.0),
-                at: wire_position(entry.stamp.boot.0, Position(seq)),
+                at: wire_position(boot.0, Position(seq)),
                 time,
                 change,
             };

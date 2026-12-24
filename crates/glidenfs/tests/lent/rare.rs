@@ -657,8 +657,14 @@ fn after_reboot(holder: &Path, export: &Path) -> io::Result<()> {
         {
             break;
         }
+        // Names and lengths: what is missing matters, not the bytes.
+        let lengths = || {
+            found
+                .as_ref()
+                .map(|f| f.iter().map(|(n, b)| (n, b.len())).collect::<Vec<_>>())
+        };
         check(
-            || format!("after the boot: {found:?}"),
+            || format!("after the boot: {:?}", lengths()),
             began.elapsed() < LONG,
         )?;
         thread::sleep(Duration::from_millis(200));
