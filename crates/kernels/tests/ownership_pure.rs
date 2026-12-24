@@ -3,7 +3,7 @@ use glidenfs_kernels::ownership::holder::{self, Clock, Due, Event, Holder, Room,
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
 use glidenfs_kernels::ownership::server::{self, Reply, Server};
-use glidenfs_kernels::ownership::valid::{Data, From, plan};
+use glidenfs_kernels::ownership::valid::{Data, From, is_source, plan};
 use glidenfs_kernels::ownership::{
     Boot, CAP_BYTES, CAP_ENTRIES, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId, Position,
     Principal,
@@ -33,6 +33,16 @@ fn a_truncate_cuts_the_writes_before_it() {
         bytes(&log, 200, 9, 11),
         [Some(From::Ring { entry: 0 }), Some(From::Zero)]
     );
+}
+
+#[test]
+fn an_entry_the_server_holds_durably_is_not_read_from_the_log() {
+    let durable = Some(Position(7));
+    assert!(!is_source(Position(6), durable));
+    assert!(!is_source(Position(7), durable));
+    assert!(is_source(Position(8), durable));
+    // A file the server has no name for yet is the log's alone.
+    assert!(is_source(Position(6), None));
 }
 
 #[test]

@@ -8,10 +8,10 @@
 use crate::{
     kept::{Held, Kept, Records, Slot},
     probe::{self, Point},
-    ring::{Entry, Ring, Stamp},
+    ring::{Entry, Plan, Ring, Stamp},
 };
 use glidenfs_kernels::ownership::{
-    OwnerId, Position,
+    NodeId, OwnerId, Position,
     holder::{self, Answer, Call, Clock, Due, Event, Holder, Kind, Saved, Tell},
 };
 use glidenfs_wire::{attr::Time, owner::Change};
@@ -140,6 +140,19 @@ impl Owned {
     /// The log on disk.
     pub fn ring(&self) -> &Ring {
         &self.ring
+    }
+
+    /// The log's part of a read of `node` ([`Ring::read`]). `served`: the
+    /// server can be asked about it, so what it holds durably is its to give.
+    pub fn read(
+        &self,
+        node: NodeId,
+        served: bool,
+        offset: u64,
+        into: &mut [u8],
+    ) -> io::Result<Plan> {
+        let durable = served.then_some(self.holder.base);
+        self.ring.read(node, offset, into, durable)
     }
 
     /// Answer one call. A change answered [`Answer::Local`] is in the ring

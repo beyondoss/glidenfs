@@ -163,7 +163,8 @@ fn a_read_is_the_file_the_changes_make() -> io::Result<()> {
         }
         let offset = random(100);
         let mut got = vec![0xee; LENGTH];
-        let plan = ring.read(NODE, offset, &mut got)?;
+        // The server holds `released` and no more, so every entry kept is one.
+        let plan = ring.read(NODE, offset, &mut got, None)?;
         let theirs = server.get(usize::try_from(released).unwrap_or(0));
         let theirs = theirs.ok_or(io::ErrorKind::NotFound)?;
         for run in plan.server {
