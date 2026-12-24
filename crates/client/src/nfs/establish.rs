@@ -1,7 +1,7 @@
 //! The session: made, renewed, and made again after the server lost it, with
 //! the opens and locks reclaimed (RFC 8881 §§8.4.2, 18.35, 18.36, 18.51).
 use super::{
-    Client, Cred, Error, Opened, Result, Session,
+    Client, ClientId, Cred, Error, Limits, OpenState, Opened, Result, Session, SessionId,
     compound::{Ops, Results},
     decide::Class,
     rpc::Conn,
@@ -76,7 +76,7 @@ impl Client {
     }
 
     /// The server no longer has session `old`. One caller does the work.
-    pub(super) fn recover(&self, old: [u8; 16]) -> Result<()> {
+    pub(super) fn recover(&self, old: SessionId) -> Result<()> {
         let mut session = self.session.lock().map_err(|_| Error::Poisoned)?;
         if session.is_some_and(|s| s.id != old) {
             return Ok(());
@@ -90,6 +90,9 @@ impl Client {
     /// it is done. `session` changes only when a new one exists, so a failure
     /// here is tried again by the next call.
     pub(super) fn establish(&self, session: &mut Option<Session>) -> Result<()> {
+        // Kept requests of the old session cannot be answered any more, and
+        // reclaiming needs their slots.
+        self.abandon_resumed()?;
         let (client, sequence, confirmed) = self.exchange_id()?;
         let (id, slots) = self.create_session(client, sequence)?;
         self.slots.limit(slots);
@@ -99,6 +102,7 @@ impl Client {
             id,
             slots,
             reclaiming: !confirmed || unfinished,
+            limits: session.and_then(|old| old.limits),
         };
         self.store.set_session(made);
         if made.reclaiming {
@@ -114,7 +118,7 @@ impl Client {
     }
 
     fn complete_reclaim(&self, session: Session) -> Result<()> {
-        let answer = self.on_new_session(session, &Cred::default(), || {
+        let answer = self.on_new_session(session, &Cred::default(), Class::Once, || {
             let mut ops = Ops::default();
             ops.op(OpCode::ReclaimComplete).word(0);
             Ok(ops)
@@ -125,7 +129,7 @@ impl Client {
         }
     }
 
-    fn exchange_id(&self) -> Result<(u64, u32, bool)> {
+    fn exchange_id(&self) -> Result<(ClientId, u32, bool)> {
         let mut args = Output::default();
         args.quad(self.verifier);
         args.opaque(&self.owner)?;
@@ -133,14 +137,14 @@ impl Client {
         args.words(&[0, 0, 0]);
         bare(self, OpCode::ExchangeId, &args.0, |x| {
             let (client, sequence, flags) = (x.quad()?, x.word()?, x.word()?);
-            Ok((client, sequence, flags & CONFIRMED != 0))
+            Ok((ClientId(client), sequence, flags & CONFIRMED != 0))
         })
     }
 
-    fn create_session(&self, client: u64, sequence: u32) -> Result<([u8; 16], u32)> {
+    fn create_session(&self, client: ClientId, sequence: u32) -> Result<(SessionId, u32)> {
         let slots = self.slots.count();
         let mut args = Output::default();
-        args.quad(client);
+        args.quad(client.0);
         // Sequence; no backchannel.
         args.words(&[sequence, 0]);
         // Fore channel, then a back channel as small as is allowed: header
@@ -150,7 +154,7 @@ impl Client {
         // Callback program, one AUTH_NONE security parameter.
         args.words(&[0x4000_0000, 1, 0]);
         bare(self, OpCode::CreateSession, &args.0, |x| {
-            let id = x.fixed()?;
+            let id = SessionId(x.fixed()?);
             x.take(2 * 4 + 5 * 4)?;
             let granted = x.word()?;
             Ok((id, granted.min(slots).max(1)))
@@ -163,15 +167,15 @@ impl Client {
         &self,
         session: Session,
         cred: &Cred,
+        class: Class,
         build: impl Fn() -> Result<Ops>,
     ) -> Result<Answer> {
         let deadline = Instant::now() + self.patience;
         loop {
             let ops = build()?;
-            let Some(pending) = self.start(session, &ops, cred, Class::Once, Take::Wait)? else {
-                return Err(Error::Protocol("no slot"));
-            };
-            match self.finish(pending)? {
+            let started = self.start(session, &ops, cred, class, None, Take::Wait)?;
+            let mut pending = started.ok_or(Error::Protocol("no slot"))?;
+            match self.finish(&mut pending)? {
                 Finished::Reply(answer) => return Ok(answer),
                 Finished::Again if Instant::now() < deadline => {}
                 Finished::Again | Finished::Gone { .. } => return Err(Error::Unreachable),
@@ -182,19 +186,32 @@ impl Client {
     /// Give one open and its locks to the new server instance. What it will
     /// not take back is marked lost, loudly.
     fn reclaim(&self, session: Session, mut open: Opened) -> Result<()> {
-        if open.lost {
-            return Ok(());
+        match open.state {
+            OpenState::Lost => return Ok(()),
+            // Its OPEN was never answered, and the server that had it is gone.
+            OpenState::Pending => {
+                tracing_line(format_args!("open {}: dropped unanswered", open.id.0));
+                self.store.drop_open(open.id);
+                return Ok(());
+            }
+            OpenState::Open(_) => {}
         }
         match self.reclaim_open(session, &mut open) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.store.change_open(open.id, &mut |now| {
+                    now.state = open.state;
+                    for owner in &mut now.locks {
+                        let new = open.locks.iter().find(|l| l.owner == owner.owner);
+                        owner.stateid = new.map_or(owner.stateid, |new| new.stateid);
+                    }
+                });
+            }
             Err(Error::Status(Status(status))) => {
-                open.lost = true;
-                self.counts.lost.fetch_add(1, Ordering::Relaxed);
-                tracing_line(format_args!("lost an open or its lock: nfsstat4 {status}"));
+                let why = format_args!("not reclaimed: nfsstat4 {status}");
+                self.mark_lost(open.id, why);
             }
             Err(e) => return Err(e),
         }
-        self.store.set_open(open);
         Ok(())
     }
 
@@ -202,7 +219,16 @@ impl Client {
     /// the lease runs from no earlier than that.
     pub fn renew(&self) -> Result<Instant> {
         let sent = Instant::now();
-        self.call(&Cred::default(), Class::Repeatable, || Ok(Ops::default()))?;
+        self.call(&Cred::default(), || Ok(Ops::default()))?;
         Ok(sent)
+    }
+
+    /// The server's lease and transfer sizes, kept with the session.
+    pub(super) fn set_limits(&self, limits: Limits) -> Result<()> {
+        let mut session = self.session.lock().map_err(|_| Error::Poisoned)?;
+        let made = session.as_mut().ok_or(Error::Unreachable)?;
+        made.limits = Some(limits);
+        self.store.set_session(*made);
+        Ok(())
     }
 }

@@ -19,6 +19,8 @@ mod files;
 mod io;
 mod locks;
 mod open;
+mod request;
+mod revoked;
 mod rpc;
 mod session;
 mod store;
@@ -29,14 +31,18 @@ pub use files::{Entry, Listing, Node, Special};
 pub use glidenfs_kernels::range::Range;
 pub use io::{Reader, Written};
 pub use open::How;
+pub use request::Request;
 pub use rpc::{Cred, Route};
-pub use store::{Locks, Memory, OpenId, Opened, Session, Store};
+pub use store::{
+    ClientId, Kept, KeptRef, LockOwner, Locks, Memory, OpenId, OpenState, Opened, Session,
+    SessionId, Stateid, Store, Unique,
+};
 
 use glidenfs_wire::xdr::Status;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -98,6 +104,9 @@ pub struct Config {
     pub slots: u32,
     /// How long a call waits for the server before it says so.
     pub patience: Duration,
+    /// The program's requests an earlier process took and did not answer.
+    /// Each is made again, under the same [`Unique`].
+    pub unanswered: Vec<Unique>,
 }
 
 /// What the server told of itself at the start.
@@ -118,8 +127,10 @@ pub struct Counts {
     pub connection_errors: AtomicU64,
     /// Sessions established again.
     pub recoveries: AtomicU64,
-    /// Opens or locks a restart lost.
+    /// Opens or locks the server revoked or would not give back.
     pub lost: AtomicU64,
+    /// Opens of an earlier process that nobody waited for, and were closed.
+    pub orphans: AtomicU64,
 }
 
 /// A client of one export.
@@ -132,7 +143,10 @@ pub struct Client {
     slots: session::Slots,
     /// Held while the session is established again.
     session: Mutex<Option<Session>>,
-    limits: Mutex<Limits>,
+    /// What an earlier process left for its successor.
+    resumed: Mutex<request::Resumed>,
+    /// SEQUENCE said some state is revoked, and it has not been looked at.
+    revoked: AtomicBool,
     /// The last open-owner handed out.
     last_open: Mutex<u64>,
     /// What went wrong.
@@ -142,34 +156,41 @@ pub struct Client {
 impl Client {
     /// Connect, resuming the session `store` holds or establishing one.
     pub fn connect(config: Config, store: Arc<dyn Store>) -> Result<Self> {
-        let resumed = store.session();
+        let held = store.session();
         let client = Self {
             route: config.route,
             owner: config.owner,
             verifier: config.verifier,
             patience: config.patience,
             store,
-            slots: session::Slots::new(resumed.map_or(config.slots, |s| s.slots)),
-            session: Mutex::new(resumed),
-            limits: Mutex::new(Limits {
-                lease: Duration::ZERO,
-                read: 1 << 16,
-                write: 1 << 16,
-            }),
+            slots: session::Slots::new(held.map_or(config.slots, |s| s.slots)),
+            session: Mutex::new(held),
+            resumed: Mutex::default(),
+            revoked: AtomicBool::new(false),
             last_open: Mutex::new(0),
             counts: Counts::default(),
         };
-        if resumed.is_none_or(|s| s.reclaiming) {
+        // Before anything takes a slot.
+        client.set_aside(&config.unanswered)?;
+        if held.is_none_or(|s| s.reclaiming) {
             let mut session = client.session.lock().map_err(|_| Error::Poisoned)?;
             client.establish(&mut session)?;
         }
-        client.read_limits()?;
+        if client.session()?.limits.is_none() {
+            client.read_limits()?;
+        }
+        client.close_orphans(&config.unanswered)?;
         Ok(client)
     }
 
     /// The server's lease and transfer sizes.
     pub fn limits(&self) -> Result<Limits> {
-        Ok(*self.limits.lock().map_err(|_| Error::Poisoned)?)
+        let unread = Limits {
+            lease: Duration::ZERO,
+            read: 1 << 16,
+            write: 1 << 16,
+        };
+        Ok(self.session()?.limits.unwrap_or(unread))
     }
 
     fn failed(&self, error: &std::io::Error) {

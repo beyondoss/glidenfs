@@ -1,9 +1,8 @@
 //! Names, attributes and folders. A node is named by its filehandle, which
 //! stays good across a server restart.
 use super::{
-    Client, Cred, Error, Limits, Result, SetAttr, attr,
+    Client, Cred, Limits, Request, Result, SetAttr, attr,
     compound::{Ops, Results},
-    decide::Class,
 };
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{attr::Attr, xdr::Input};
@@ -81,7 +80,7 @@ pub(super) fn skip_change(x: &mut Input<'_>) -> Result<()> {
 
 impl Client {
     pub(super) fn read_limits(&self) -> Result<()> {
-        let answer = self.call(&Cred::default(), Class::Repeatable, || {
+        let answer = self.call(&Cred::default(), || {
             let mut ops = Ops::default();
             ops.op(OpCode::Putrootfh);
             attr::wanted_limits(ops.op(OpCode::Getattr));
@@ -91,17 +90,16 @@ impl Client {
         results.ok(OpCode::Putrootfh)?;
         let (lease, read, write) = attr::read_limits(results.ok(OpCode::Getattr)?)?;
         let clamp = |most: u64| u32::try_from(most.clamp(4096, 1 << 20)).unwrap_or(1 << 20);
-        *self.limits.lock().map_err(|_| Error::Poisoned)? = Limits {
+        self.set_limits(Limits {
             lease: Duration::from_secs(lease.into()),
             read: clamp(read),
             write: clamp(write),
-        };
-        Ok(())
+        })
     }
 
     /// The export's root.
     pub fn root(&self, cred: &Cred) -> Result<Node> {
-        let answer = self.call(cred, Class::Repeatable, || {
+        let answer = self.call(cred, || {
             let mut ops = Ops::default();
             ops.op(OpCode::Putrootfh);
             describe(&mut ops);
@@ -114,7 +112,7 @@ impl Client {
 
     /// The object `name` of `folder` names.
     pub fn lookup(&self, cred: &Cred, folder: &[u8], name: &[u8]) -> Result<Node> {
-        let answer = self.call(cred, Class::Repeatable, || {
+        let answer = self.call(cred, || {
             let mut ops = Ops::on(folder, OpCode::Lookup)?;
             ops.bytes.opaque(name)?;
             describe(&mut ops);
@@ -127,7 +125,7 @@ impl Client {
 
     /// The attributes of `handle`.
     pub fn getattr(&self, cred: &Cred, handle: &[u8]) -> Result<Attr> {
-        let answer = self.call(cred, Class::Repeatable, || {
+        let answer = self.call(cred, || {
             let mut ops = Ops::on(handle, OpCode::Getattr)?;
             attr::wanted(&mut ops.bytes);
             Ok(ops)
@@ -143,7 +141,7 @@ impl Client {
         cookie: u64,
         verifier: [u8; 8],
     ) -> Result<Listing> {
-        let answer = self.call(cred, Class::Repeatable, || {
+        let answer = self.call(cred, || {
             let mut ops = Ops::on(folder, OpCode::Readdir)?;
             ops.bytes.quad(cookie);
             ops.bytes.0.extend_from_slice(&verifier);
@@ -170,9 +168,7 @@ impl Client {
 
     /// The text of the symbolic link `handle`.
     pub fn readlink(&self, cred: &Cred, handle: &[u8]) -> Result<Vec<u8>> {
-        let answer = self.call(cred, Class::Repeatable, || {
-            Ops::on(handle, OpCode::Readlink)
-        })?;
+        let answer = self.call(cred, || Ops::on(handle, OpCode::Readlink))?;
         let text = answer
             .results()
             .on(OpCode::Readlink)?
@@ -180,10 +176,12 @@ impl Client {
             .to_vec();
         Ok(text)
     }
+}
 
+impl Request<'_> {
     /// Make `name` in `folder`.
     pub fn make(
-        &self,
+        &mut self,
         cred: &Cred,
         folder: &[u8],
         name: &[u8],
@@ -194,7 +192,7 @@ impl Client {
             mode: Some(mode),
             ..SetAttr::default()
         };
-        let answer = self.call(cred, Class::Once, || {
+        let answer = self.once(cred, || {
             let mut ops = Ops::on(folder, OpCode::Create)?;
             let out = &mut ops.bytes;
             match new {
@@ -222,16 +220,17 @@ impl Client {
 
     /// Set attributes. A size is set as `open` when the file is open.
     pub fn setattr(
-        &self,
+        &mut self,
         cred: &Cred,
         handle: &[u8],
         open: Option<super::OpenId>,
         set: &SetAttr,
     ) -> Result<Attr> {
-        let answer = self.call(cred, Class::Once, || {
-            let stateid = self.stateid(open)?;
+        let client = self.client;
+        let answer = self.once(cred, || {
+            let stateid = client.stateid(open)?;
             let mut ops = Ops::on(handle, OpCode::Setattr)?;
-            ops.bytes.0.extend_from_slice(&stateid);
+            ops.bytes.0.extend_from_slice(&stateid.0);
             set.write(&mut ops.bytes)?;
             attr::wanted(ops.op(OpCode::Getattr));
             Ok(ops)
@@ -243,14 +242,14 @@ impl Client {
 
     /// Move `old` of `from` to `new` of `to`, over what had that name.
     pub fn rename(
-        &self,
+        &mut self,
         cred: &Cred,
         from: &[u8],
         old: &[u8],
         to: &[u8],
         new: &[u8],
     ) -> Result<()> {
-        let answer = self.call(cred, Class::Once, || {
+        let answer = self.once(cred, || {
             let mut ops = Ops::on(from, OpCode::Savefh)?;
             ops.put_handle(to)?;
             let out = ops.op(OpCode::Rename);
@@ -265,8 +264,8 @@ impl Client {
     }
 
     /// Give `handle` the further name `name` in `folder`.
-    pub fn link(&self, cred: &Cred, handle: &[u8], folder: &[u8], name: &[u8]) -> Result<()> {
-        let answer = self.call(cred, Class::Once, || {
+    pub fn link(&mut self, cred: &Cred, handle: &[u8], folder: &[u8], name: &[u8]) -> Result<()> {
+        let answer = self.once(cred, || {
             let mut ops = Ops::on(handle, OpCode::Savefh)?;
             ops.put_handle(folder)?;
             ops.op(OpCode::Link).opaque(name)?;
@@ -279,8 +278,8 @@ impl Client {
     }
 
     /// Remove `name` of `folder`: a file or an empty directory.
-    pub fn remove(&self, cred: &Cred, folder: &[u8], name: &[u8]) -> Result<()> {
-        let answer = self.call(cred, Class::Once, || {
+    pub fn remove(&mut self, cred: &Cred, folder: &[u8], name: &[u8]) -> Result<()> {
+        let answer = self.once(cred, || {
             let mut ops = Ops::on(folder, OpCode::Remove)?;
             ops.bytes.opaque(name)?;
             Ok(ops)

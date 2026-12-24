@@ -1,0 +1,193 @@
+//! What the client writes down: for the threads that share an open, for the
+//! process that follows one that died, and when the server takes state away.
+use crate::{
+    FIRST_BYTES, Outcome,
+    rig::{Ask, Faults, Server, ShortLease, client, client_on, me, relay, volume},
+};
+use glidenfs_client::nfs::{
+    Error, How, Kept, KeptRef, LockOwner, Memory, OpenId, OpenState, Opened, Range, Session,
+    Special, Store, Unique,
+};
+use glidenfs_wire::status::STALE;
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+/// A store whose reads are slow, so that whatever reads an open and writes it
+/// back later has time to lose another's change.
+#[derive(Default)]
+struct Slow(Memory);
+
+impl Store for Slow {
+    fn session(&self) -> Option<Session> {
+        self.0.session()
+    }
+    fn set_session(&self, session: Session) {
+        self.0.set_session(session);
+    }
+    fn sequence(&self, slot: u32) -> u32 {
+        self.0.sequence(slot)
+    }
+    fn set_slot(&self, slot: u32, sequence: u32, kept: Option<KeptRef<'_>>) {
+        self.0.set_slot(slot, sequence, kept);
+    }
+    fn kept(&self) -> Vec<(u32, Kept)> {
+        self.0.kept()
+    }
+    fn opens(&self) -> Vec<Opened> {
+        self.0.opens()
+    }
+    fn open(&self, id: OpenId) -> Option<Opened> {
+        let read = self.0.open(id);
+        std::thread::sleep(Duration::from_millis(20));
+        read
+    }
+    fn add_open(&self, open: Opened) -> bool {
+        self.0.add_open(open)
+    }
+    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> bool {
+        self.0.change_open(id, change)
+    }
+    fn drop_open(&self, id: OpenId) {
+        self.0.drop_open(id);
+    }
+}
+
+// Audit M7: every lock the server granted is on the record a restart reclaims
+// from, however many were taken at once.
+#[test]
+fn locks_taken_at_once_are_all_recorded() -> Outcome {
+    let server = Server::new("atonce")?;
+    let store = Arc::new(Slow::default());
+    let patience = Duration::from_secs(60);
+    let one = client_on(server.address(), "atonce", store.clone(), &[], patience)?;
+    let me = me();
+    let root = volume(&one)?;
+    let (open, _) = one.ask().open(&me, &root, b"f", 3, How::Create(0o600))?;
+    std::thread::scope(|scope| -> Outcome {
+        let locking: Vec<_> = (0..8)
+            .map(|n| {
+                let one = &one;
+                let range = Range {
+                    lo: n * 10,
+                    hi: n * 10 + 9,
+                    write: true,
+                };
+                scope.spawn(move || one.ask().lock(open, LockOwner(n), range))
+            })
+            .collect();
+        for thread in locking {
+            thread.join().map_err(|_| "a lock panicked")??;
+        }
+        Ok(())
+    })?;
+    let recorded = store.0.open(open).ok_or("no open")?;
+    assert_eq!(recorded.locks.len(), 8, "{:?}", recorded.locks);
+    Ok(())
+}
+
+/// The next reply is lost and no connection is taken after it: the process
+/// waiting for it gives up as one that died would, with its records as they
+/// are.
+fn lose_the_server(faults: &Faults) {
+    faults.drop_replies.store(1, Ordering::SeqCst);
+    faults.down.store(true, Ordering::SeqCst);
+}
+
+// RFC 8881 §2.10.6: the successor sends the same bytes under the same slot and
+// sequence, so it is answered from the reply cache. Run again as a new request,
+// this MKDIR would answer EXIST.
+#[test]
+fn a_successor_gets_the_reply_its_predecessor_lost() -> Outcome {
+    let server = Server::new("successor")?;
+    let (address, faults) = relay(server.address())?;
+    let store = Arc::new(Memory::default());
+    let patience = Duration::from_secs(3);
+    let first = client_on(address, "successor", store.clone(), &[], patience)?;
+    let me = me();
+    let root = volume(&first)?;
+    let asked = Unique(7);
+    lose_the_server(&faults);
+    let made = first
+        .request(asked)
+        .make(&me, &root, b"d", Special::Directory, 0o755);
+    assert_eq!(made.err(), Some(Error::Unreachable));
+    drop(first);
+    let other = client(server.address(), "onlooker")?;
+    let there = other.lookup(&me, &root, b"d")?;
+
+    faults.down.store(false, Ordering::SeqCst);
+    let second = client_on(address, "successor", store, &[asked], patience)?;
+    // Another request first: it must not take the kept one's slot.
+    second.getattr(&me, &root)?;
+    let made = second
+        .request(asked)
+        .make(&me, &root, b"d", Special::Directory, 0o755)?;
+    assert_eq!(made.handle, there.handle);
+    Ok(())
+}
+
+// Design section 3: an open is written down before OPEN is sent, and a
+// successor closes one that has no reply and that nobody waits for.
+#[test]
+fn a_successor_closes_an_open_nobody_was_told_of() -> Outcome {
+    let server = Server::new("orphan")?;
+    let (address, faults) = relay(server.address())?;
+    let store = Arc::new(Memory::default());
+    let patience = Duration::from_secs(3);
+    let first = client_on(address, "orphan", store.clone(), &[], patience)?;
+    let me = me();
+    let root = volume(&first)?;
+    lose_the_server(&faults);
+    let opened = first.ask().open(&me, &root, b"f", 3, How::Create(0o600));
+    assert_eq!(opened.err(), Some(Error::Unreachable));
+    drop(first);
+    assert!(
+        matches!(&store.opens()[..], [open] if open.state == OpenState::Pending),
+        "{:?}",
+        store.opens()
+    );
+    // A removed file lives on only while it is open.
+    let other = client(server.address(), "onlooker")?;
+    let file = other.lookup(&me, &root, b"f")?;
+    other.ask().remove(&me, &root, b"f")?;
+    other.getattr(&me, &file.handle)?;
+
+    faults.down.store(false, Ordering::SeqCst);
+    let second = client_on(address, "orphan", store.clone(), &[], patience)?;
+    assert_eq!(second.counts.orphans.load(Ordering::Relaxed), 1);
+    assert_eq!(store.opens(), []);
+    assert_eq!(
+        other.getattr(&me, &file.handle).err(),
+        Some(Error::Status(STALE))
+    );
+    Ok(())
+}
+
+// RFC 8881 §18.46.3: SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED, after which "the
+// client should use TEST_STATEID to find what stateids have been revoked and
+// use FREE_STATEID to acknowledge loss" (§8.5).
+#[test]
+fn revoked_state_is_marked_lost_when_the_server_says_so() -> Outcome {
+    let server = ShortLease::new("revoked", 3)?;
+    let one = client(server.address(), "lapses")?;
+    let me = me();
+    let root = volume(&one)?;
+    let (open, file) = one.ask().open(&me, &root, b"f", 3, How::Create(0o600))?;
+    one.ask().lock(open, LockOwner(1), FIRST_BYTES)?;
+    std::thread::sleep(Duration::from_secs(5));
+    let two = client(server.address(), "takes")?;
+    let (other, _) = two.ask().open_handle(&me, &file.handle, 3)?;
+    two.ask().lock(other, LockOwner(2), FIRST_BYTES)?;
+
+    one.renew()?;
+    assert_eq!(one.counts.lost.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        one.ask().lock(open, LockOwner(1), FIRST_BYTES),
+        Err(Error::Lost)
+    );
+    one.renew()?;
+    assert_eq!(one.counts.lost.load(Ordering::Relaxed), 1);
+    Ok(())
+}

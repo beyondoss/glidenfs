@@ -1729,17 +1729,24 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   do no I/O. A failed connection sends the same bytes again under the same slot
   and sequence, so the server's reply cache makes the request run once.
 * **What must outlive a connection** (session, slot sequences, opens and locks)
-  lives behind the caller's `Store`. The client keeps no written data: a caller
-  compares the verifiers of its writes and its commit.
+  lives behind the caller's `Store`, and an open is changed only in one step
+  (`change_open`). The client keeps no written data: a caller compares the
+  verifiers of its writes and its commit.
+* **A request that must not run twice** is made through `Client::request`,
+  named by the program's own request. Its bytes are written down before it is
+  sent, and its slot is not reused until the caller drops the `Request`. A
+  successor process is told which requests are unanswered, holds their slots,
+  and sends the same bytes: the server answers from its cache. An open is
+  written down before OPEN is sent; a successor closes one that has no reply
+  and that nobody waits for.
 * **A server restart** gets a new session, and the opens and locks are
   reclaimed in grace. A request that may have run on the old server and is not
   harmless to repeat answers `Indeterminate`. An open that cannot be reclaimed
   is marked lost and counted.
+* **Revoked state** is announced by SEQUENCE's status flags: the client tests
+  its stateids, marks the lost opens and frees what was revoked.
 * **Large reads and writes** are split over slots, each with its own TCP
   connection. Sequential reads fetch ahead, from 128 KiB doubling to 4 MiB.
-
-Not built: replaying a request that was in flight when the client process
-itself died, which needs the request's slot and sequence stored beside it.
 
 ## What would qualify a release?
 

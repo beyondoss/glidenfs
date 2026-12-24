@@ -5,7 +5,7 @@
 //! once a COMMIT answers with the verifier its [`Written`] carries; with
 //! another verifier the server restarted and the bytes must be written again.
 use super::{
-    Client, Cred, Error, OpenId, Opened, Result, Session,
+    Client, Error, OpenId, Opened, Result, Session, SessionId, Stateid,
     compound::Ops,
     decide::Class,
     session::{Answer, Finished, Pending, Take},
@@ -27,9 +27,9 @@ pub struct Written {
     pub stable: bool,
 }
 
-fn read_ops(open: &Opened, offset: u64, count: u32) -> Result<Ops> {
+fn read_ops(open: &Opened, stateid: Stateid, offset: u64, count: u32) -> Result<Ops> {
     let mut ops = Ops::on(&open.handle, OpCode::Read)?;
-    ops.bytes.0.extend_from_slice(&open.stateid);
+    ops.bytes.0.extend_from_slice(&stateid.0);
     ops.bytes.quad(offset);
     ops.bytes.word(count);
     Ok(ops)
@@ -95,6 +95,7 @@ impl<'a> Reader<'a> {
                     }
                     self.ask(wanted.saturating_add(self.ahead.into()))?;
                     self.take()?;
+                    self.client.check_revoked();
                     if std::time::Instant::now() >= deadline {
                         return Err(Error::Unreachable);
                     }
@@ -139,11 +140,11 @@ impl<'a> Reader<'a> {
             };
             let count = u32::try_from(to - self.asked).unwrap_or(most).min(most);
             let session = self.client.session()?;
-            let open = self.client.opened(self.open)?;
-            let ops = read_ops(&open, self.asked, count)?;
-            let sent = self
-                .client
-                .start(session, &ops, &open.cred, Class::Repeatable, take)?;
+            let (open, stateid) = self.client.opened(self.open)?;
+            let ops = read_ops(&open, stateid, self.asked, count)?;
+            let sent =
+                self.client
+                    .start(session, &ops, &open.cred, Class::Repeatable, None, take)?;
             let Some(pending) = sent else {
                 break;
             };
@@ -155,10 +156,12 @@ impl<'a> Reader<'a> {
 
     /// Take the oldest reply.
     fn take(&mut self) -> Result<()> {
-        let Some((offset, count, pending)) = self.flights.pop_front() else {
+        let Some((offset, count, mut pending)) = self.flights.pop_front() else {
             return Ok(());
         };
-        match self.client.finish(pending)? {
+        let finished = self.client.finish(&mut pending)?;
+        drop(pending);
+        match finished {
             Finished::Reply(answer) => {
                 let (data, end) = read_result(&answer)?;
                 // A short read leaves a hole before what is on its way.
@@ -184,10 +187,10 @@ struct Part<'a> {
     data: &'a [u8],
 }
 
-fn write_ops(open: &Opened, part: &Part<'_>, stable: bool) -> Result<Ops> {
+fn write_ops(open: &Opened, stateid: Stateid, part: &Part<'_>, stable: bool) -> Result<Ops> {
     let mut ops = Ops::on(&open.handle, OpCode::Write)?;
     ops.bytes.0.reserve(part.data.len() + 64);
-    ops.bytes.0.extend_from_slice(&open.stateid);
+    ops.bytes.0.extend_from_slice(&stateid.0);
     ops.bytes.quad(part.offset);
     // UNSTABLE4 or FILE_SYNC4.
     ops.bytes.word(if stable { 2 } else { 0 });
@@ -200,7 +203,7 @@ enum Round {
     Done(Written),
     /// The server lost the session, or restarted under some of the parts:
     /// write them all again.
-    Again(Option<[u8; 16]>),
+    Again(Option<SessionId>),
 }
 
 impl Client {
@@ -224,7 +227,10 @@ impl Client {
         loop {
             let session = self.session()?;
             match self.write_round(session, open, offset, data, stable)? {
-                Round::Done(written) => return Ok(written),
+                Round::Done(written) => {
+                    self.check_revoked();
+                    return Ok(written);
+                }
                 Round::Again(old) => {
                     if let Some(old) = old {
                         self.recover(old)?;
@@ -245,7 +251,7 @@ impl Client {
         data: &[u8],
         stable: bool,
     ) -> Result<Round> {
-        let open = self.opened(open)?;
+        let (open, stateid) = self.opened(open)?;
         let most = self.limits()?.write as usize;
         let mut parts: VecDeque<_> = data
             .chunks(most)
@@ -264,8 +270,9 @@ impl Client {
                 } else {
                     Take::Spare
                 };
-                let ops = write_ops(&open, part, stable)?;
-                let sent = self.start(session, &ops, &open.cred, Class::Repeatable, take)?;
+                let ops = write_ops(&open, stateid, part, stable)?;
+                let class = Class::Repeatable;
+                let sent = self.start(session, &ops, &open.cred, class, None, take)?;
                 // No slot to spare: the part waits for one of ours.
                 let Some(pending) = sent else {
                     break;
@@ -274,10 +281,12 @@ impl Client {
                     out.push_back((part, pending));
                 }
             }
-            let Some((part, pending)) = out.pop_front() else {
+            let Some((part, mut pending)) = out.pop_front() else {
                 break;
             };
-            let answer = match self.finish(pending)? {
+            let finished = self.finish(&mut pending)?;
+            drop(pending);
+            let answer = match finished {
                 Finished::Reply(answer) => answer,
                 Finished::Again => return Ok(Round::Again(None)),
                 Finished::Gone { old, .. } => return Ok(Round::Again(Some(old))),
@@ -308,8 +317,8 @@ impl Client {
     /// Make every earlier write of `open`'s file durable, and give the
     /// verifier to compare with theirs.
     pub fn commit(&self, open: OpenId) -> Result<[u8; 8]> {
-        let held = self.opened(open)?;
-        let answer = self.call(&Cred::clone(&held.cred), Class::Repeatable, || {
+        let (held, _) = self.opened(open)?;
+        let answer = self.call(&held.cred, || {
             let mut ops = Ops::on(&held.handle, OpCode::Commit)?;
             ops.bytes.quad(0);
             ops.bytes.word(0);

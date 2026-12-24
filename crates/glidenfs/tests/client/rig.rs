@@ -1,7 +1,7 @@
 //! The real server binary as its own process, and a TCP relay that drops
 //! replies, so that a request has run and its answer is lost.
 use crate::port::free_port;
-use glidenfs_client::nfs::{Client, Config, Cred, Memory, Route};
+use glidenfs_client::nfs::{Client, Config, Cred, Memory, Request, Route, Store, Unique};
 use std::{
     io::{Read, Result, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -39,12 +39,73 @@ fn start(root: &std::path::Path, port: u16) -> Result<Child> {
     Ok(child)
 }
 
+/// An empty export root with its `v000` volume.
+fn fresh_root(name: &str) -> Result<PathBuf> {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("client-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("v000"))?;
+    Ok(root)
+}
+
+/// The server in this process with a lease of `seconds`, which the binary
+/// cannot be given.
+pub(crate) struct ShortLease {
+    root: PathBuf,
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<Result<()>>>,
+}
+
+impl ShortLease {
+    pub(crate) fn new(name: &str, seconds: u32) -> Result<Self> {
+        glidenfs::set_fixture_lease_seconds(seconds);
+        let root = fresh_root(name)?;
+        let port = free_port()?;
+        let args = [
+            "127.0.0.1".into(),
+            port.to_string().into(),
+            root.clone().into_os_string(),
+            "127.0.0.1".into(),
+        ];
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = thread::spawn(move || glidenfs::serve_until(&args, &flag));
+        let server = Self {
+            root,
+            port,
+            stop,
+            thread: Some(thread),
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while TcpStream::connect(server.address()).is_err() {
+            if Instant::now() > deadline {
+                return Err(std::io::Error::other("the server did not start"));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        Ok(server)
+    }
+
+    pub(crate) fn address(&self) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], self.port))
+    }
+}
+
+impl Drop for ShortLease {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        glidenfs::set_fixture_lease_seconds(0);
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 impl Server {
     pub(crate) fn new(name: &str) -> Result<Self> {
-        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("client-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("v000"))?;
+        let root = fresh_root(name)?;
         // The identity key and epoch a new volume starts from.
         let mut key = [0_u8; 32];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
@@ -92,6 +153,19 @@ impl Drop for Server {
 
 /// A client of the server at `address`, as the user running the test.
 pub(crate) fn client(address: SocketAddr, name: &str) -> Result<Client> {
+    let patience = Duration::from_secs(120);
+    client_on(address, name, Arc::new(Memory::default()), &[], patience)
+}
+
+/// A process of the sandbox `name`, with what an earlier one left in `store`
+/// and the requests it did not answer.
+pub(crate) fn client_on(
+    address: SocketAddr,
+    name: &str,
+    store: Arc<dyn Store>,
+    unanswered: &[Unique],
+    patience: Duration,
+) -> Result<Client> {
     let config = Config {
         route: Route {
             server: address,
@@ -101,9 +175,22 @@ pub(crate) fn client(address: SocketAddr, name: &str) -> Result<Client> {
         owner: format!("{name}-{}", std::process::id()).into_bytes(),
         verifier: 1,
         slots: 8,
-        patience: Duration::from_secs(120),
+        patience,
+        unanswered: unanswered.to_vec(),
     };
-    Client::connect(config, Arc::new(Memory::default())).map_err(std::io::Error::other)
+    Client::connect(config, store).map_err(std::io::Error::other)
+}
+
+/// A new request of the program.
+pub(crate) trait Ask {
+    fn ask(&self) -> Request<'_>;
+}
+
+impl Ask for Client {
+    fn ask(&self) -> Request<'_> {
+        static LAST: AtomicU64 = AtomicU64::new(1000);
+        self.request(Unique(LAST.fetch_add(1, Ordering::Relaxed)))
+    }
 }
 
 pub(crate) fn me() -> Cred {

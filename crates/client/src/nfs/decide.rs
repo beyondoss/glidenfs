@@ -1,6 +1,10 @@
 //! What becomes of a call, decided from what came back. No I/O.
 use glidenfs_wire::{
-    status::{BAD_SESSION, DELAY, GRACE, MISORDERED, OK, RETRY_UNCACHED_REP, STALE_CLIENT},
+    status::{
+        BAD_HIGH_SLOT, BAD_SESSION, BAD_XDR, BADSLOT, CONN_NOT_BOUND_TO_SESSION, DEAD_SESSION,
+        DELAY, FALSE_RETRY, GRACE, MISORDERED, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE, REQ_TOO_BIG,
+        RETRY_UNCACHED_REP, SEQUENCE_POS, STALE_CLIENT, TOO_MANY_OPS,
+    },
     xdr::Status,
 };
 
@@ -46,18 +50,36 @@ pub(super) enum Next {
 }
 
 pub(super) fn next(seen: Seen, class: Class) -> Next {
+    // It ran, and its reply was not kept.
+    let uncached = match class {
+        Class::Repeatable => Next::AgainLater,
+        Class::Once => Next::Unknown,
+    };
     match seen {
         Seen::Nothing => Next::Reconnect,
-        Seen::Refused(DELAY) => Next::ResendLater,
-        Seen::Refused(MISORDERED) => Next::StepBack,
-        Seen::Refused(BAD_SESSION | STALE_CLIENT) => Next::Recover,
+        // Every error RFC 8881 §15.2 lists for SEQUENCE (§18.46.3).
+        Seen::Refused(status) => match status {
+            DELAY => Next::ResendLater,
+            MISORDERED => Next::StepBack,
+            // A new connection is associated with the session by its first
+            // request (§2.10.3.1: the client asks for SP4_NONE).
+            CONN_NOT_BOUND_TO_SESSION => Next::Reconnect,
+            // The session or the client is gone. STALE_CLIENTID is not on
+            // SEQUENCE's list and means the same.
+            BAD_SESSION | DEAD_SESSION | STALE_CLIENT => Next::Recover,
+            RETRY_UNCACHED_REP => uncached,
+            // The request is one this server will not take: sending it again
+            // would be refused again.
+            BADSLOT | BAD_HIGH_SLOT | BAD_XDR | REP_TOO_BIG | REP_TOO_BIG_TO_CACHE
+            | REQ_TOO_BIG | SEQUENCE_POS | TOO_MANY_OPS | FALSE_RETRY => Next::Finish,
+            _ => Next::Finish,
+        },
         // §8.4.2.1: GRACE and DELAY say the operation did not happen.
         Seen::Ran(DELAY | GRACE) => Next::AgainLater,
-        Seen::Ran(RETRY_UNCACHED_REP) => match class {
-            Class::Repeatable => Next::AgainLater,
-            Class::Once => Next::Unknown,
-        },
-        Seen::Refused(OK) | Seen::Refused(_) | Seen::Ran(_) => Next::Finish,
+        // §18.46.4: the operation that returns it was not performed.
+        Seen::Ran(DEAD_SESSION) => Next::Recover,
+        Seen::Ran(RETRY_UNCACHED_REP) => uncached,
+        Seen::Ran(_) => Next::Finish,
     }
 }
 
@@ -71,7 +93,7 @@ pub(super) fn may_repeat(class: Class, unanswered: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glidenfs_wire::status::{DENIED, NOENT};
+    use glidenfs_wire::status::{DENIED, NOENT, OK};
 
     /// A table of RFC 8881 §2.10.6 and §8.4.2: a unit test, as no server can
     /// be made to say most of these on demand.
@@ -83,6 +105,29 @@ mod tests {
             (Seen::Refused(DELAY), Once, Next::ResendLater),
             (Seen::Refused(MISORDERED), Once, Next::StepBack),
             (Seen::Refused(BAD_SESSION), Once, Next::Recover),
+            (Seen::Refused(DEAD_SESSION), Once, Next::Recover),
+            (Seen::Refused(STALE_CLIENT), Once, Next::Recover),
+            (Seen::Ran(DEAD_SESSION), Once, Next::Recover),
+            (
+                Seen::Refused(CONN_NOT_BOUND_TO_SESSION),
+                Once,
+                Next::Reconnect,
+            ),
+            (Seen::Refused(RETRY_UNCACHED_REP), Once, Next::Unknown),
+            (
+                Seen::Refused(RETRY_UNCACHED_REP),
+                Repeatable,
+                Next::AgainLater,
+            ),
+            (Seen::Refused(BADSLOT), Once, Next::Finish),
+            (Seen::Refused(BAD_HIGH_SLOT), Once, Next::Finish),
+            (Seen::Refused(BAD_XDR), Once, Next::Finish),
+            (Seen::Refused(REP_TOO_BIG), Once, Next::Finish),
+            (Seen::Refused(REP_TOO_BIG_TO_CACHE), Once, Next::Finish),
+            (Seen::Refused(REQ_TOO_BIG), Once, Next::Finish),
+            (Seen::Refused(SEQUENCE_POS), Once, Next::Finish),
+            (Seen::Refused(TOO_MANY_OPS), Once, Next::Finish),
+            (Seen::Refused(FALSE_RETRY), Once, Next::Finish),
             (Seen::Ran(GRACE), Once, Next::AgainLater),
             (Seen::Ran(DELAY), Repeatable, Next::AgainLater),
             (Seen::Ran(RETRY_UNCACHED_REP), Once, Next::Unknown),

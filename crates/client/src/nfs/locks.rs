@@ -1,7 +1,10 @@
 //! LOCK, LOCKT and LOCKU (RFC 8881 §§18.10 to 18.12). Nothing here waits: a
 //! lock held elsewhere is refused, and the caller asks again when it will.
 //! What is held is kept by range, so that a restarted server can be told.
-use super::{Client, Error, Locks, OpenId, Result, compound::Ops, decide::Class, open::stateid};
+use super::{
+    Client, ClientId, Error, LockOwner, Locks, OpenId, Opened, Request, Result, Stateid,
+    compound::Ops, open::stateid,
+};
 use glidenfs_kernels::{
     opcode::OpCode,
     range::{Range, subtract},
@@ -13,9 +16,9 @@ use glidenfs_wire::status::{BAD_STATE, DENIED, OK};
 pub(super) enum Locker {
     /// The owner's first lock under an open: the open stateid, the client, the
     /// owner.
-    New([u8; 16], u64, u64),
+    New(Stateid, ClientId, LockOwner),
     /// Its lock stateid.
-    Existing([u8; 16]),
+    Existing(Stateid),
 }
 
 /// The wire's offset and length of an inclusive range.
@@ -44,14 +47,14 @@ pub(super) fn lock_ops(handle: &[u8], range: Range, reclaim: bool, locker: Locke
         Locker::New(open, client, owner) => {
             // new_lock_owner, open_seqid, open stateid, lock_seqid, owner.
             out.words(&[1, 0]);
-            out.0.extend_from_slice(&open);
+            out.0.extend_from_slice(&open.0);
             out.word(0);
-            out.quad(client);
-            out.opaque(&owner.to_be_bytes())?;
+            out.quad(client.0);
+            out.opaque(&owner.0.to_be_bytes())?;
         }
         Locker::Existing(lock) => {
             out.word(0);
-            out.0.extend_from_slice(&lock);
+            out.0.extend_from_slice(&lock.0);
             out.word(0);
         }
     }
@@ -68,53 +71,48 @@ fn without(held: &[Range], cut: Range) -> Vec<Range> {
         .collect()
 }
 
-impl Client {
-    /// Lock `range` of an open file for `owner`, the program's name for itself.
-    pub fn lock(&self, open: OpenId, owner: u64, range: Range) -> Result<()> {
-        let held = self.opened(open)?;
-        let answer = self.call(&held.cred, Class::Once, || {
-            let now = self.opened(open)?;
-            let locker = match now.locks.iter().find(|l| l.owner == owner) {
-                Some(locks) => Locker::Existing(locks.stateid),
-                None => Locker::New(now.stateid, self.session()?.client, owner),
-            };
-            lock_ops(&now.handle, range, false, locker)
-        })?;
-        let id = stateid(answer.results().on(OpCode::Lock)?)?;
-        let mut now = self.opened(open)?;
-        let at = match now.locks.iter().position(|l| l.owner == owner) {
-            Some(at) => at,
-            None => {
-                now.locks.push(Locks {
-                    owner,
-                    stateid: id,
-                    held: Vec::new(),
-                });
-                now.locks.len() - 1
-            }
-        };
-        if let Some(locks) = now.locks.get_mut(at) {
-            locks.stateid = id;
+impl Opened {
+    /// `owner` was given `range` under `stateid`.
+    fn locked(&mut self, owner: LockOwner, stateid: Stateid, range: Range) {
+        let at = self.locks.iter().position(|l| l.owner == owner);
+        let at = at.unwrap_or_else(|| {
+            self.locks.push(Locks {
+                owner,
+                stateid,
+                held: Vec::new(),
+            });
+            self.locks.len() - 1
+        });
+        if let Some(locks) = self.locks.get_mut(at) {
+            locks.stateid = stateid;
             // A lock over one's own replaces it (POSIX).
             locks.held = without(&locks.held, range);
             locks.held.push(range);
         }
-        self.store.set_open(now);
-        Ok(())
     }
 
-    /// Whether `owner` could lock `range` now.
-    pub fn test_lock(&self, open: OpenId, owner: u64, range: Range) -> Result<bool> {
-        let held = self.opened(open)?;
-        let answer = self.call(&held.cred, Class::Repeatable, || {
+    /// `owner` released `range`.
+    fn unlocked(&mut self, owner: LockOwner, stateid: Stateid, range: Range) {
+        if let Some(locks) = self.locks.iter_mut().find(|l| l.owner == owner) {
+            locks.stateid = stateid;
+            locks.held = without(&locks.held, range);
+        }
+    }
+}
+
+impl Client {
+    /// Whether `owner` could lock `range` of an open file now.
+    pub fn test_lock(&self, open: OpenId, owner: LockOwner, range: Range) -> Result<bool> {
+        let (held, _) = self.opened(open)?;
+        let answer = self.call(&held.cred, || {
             let mut ops = Ops::on(&held.handle, OpCode::Lockt)?;
             let (offset, length) = span(range);
             let out = &mut ops.bytes;
             out.word(kind(range));
             out.quad(offset);
             out.quad(length);
-            out.quad(self.session()?.client);
-            out.opaque(&owner.to_be_bytes())?;
+            out.quad(self.session()?.client.0);
+            out.opaque(&owner.0.to_be_bytes())?;
             Ok(ops)
         })?;
         let mut results = answer.results();
@@ -125,44 +123,64 @@ impl Client {
             status => Err(Error::Status(status)),
         }
     }
+}
+
+impl Request<'_> {
+    /// Lock `range` of an open file for `owner`, the program's name for itself.
+    pub fn lock(&mut self, open: OpenId, owner: LockOwner, range: Range) -> Result<()> {
+        let client = self.client;
+        let (held, _) = client.opened(open)?;
+        let answer = self.once(&held.cred, || {
+            let (now, stateid) = client.opened(open)?;
+            let locker = match now.locks.iter().find(|l| l.owner == owner) {
+                Some(locks) => Locker::Existing(locks.stateid),
+                None => Locker::New(stateid, client.session()?.client, owner),
+            };
+            lock_ops(&now.handle, range, false, locker)
+        })?;
+        let id = stateid(answer.results().on(OpCode::Lock)?)?;
+        let recorded = client
+            .store
+            .change_open(open, &mut |now| now.locked(owner, id, range));
+        // Closed while the lock was on its way.
+        recorded.then_some(()).ok_or(Error::Status(BAD_STATE))
+    }
 
     /// Release `range` of what `owner` holds under `open`.
-    pub fn unlock(&self, open: OpenId, owner: u64, range: Range) -> Result<()> {
-        let held = self.opened(open)?;
+    pub fn unlock(&mut self, open: OpenId, owner: LockOwner, range: Range) -> Result<()> {
+        let client = self.client;
+        let (held, _) = client.opened(open)?;
         if !held.locks.iter().any(|l| l.owner == owner) {
             return Ok(());
         }
-        let answer = self.call(&held.cred, Class::Once, || {
-            let now = self.opened(open)?;
+        let answer = self.once(&held.cred, || {
+            let (now, _) = client.opened(open)?;
             let locks = now.locks.iter().find(|l| l.owner == owner);
             let lock = locks.ok_or(Error::Status(BAD_STATE))?.stateid;
             let mut ops = Ops::on(&now.handle, OpCode::Locku)?;
             let (offset, length) = span(range);
             let out = &mut ops.bytes;
             out.words(&[kind(range), 0]);
-            out.0.extend_from_slice(&lock);
+            out.0.extend_from_slice(&lock.0);
             out.quad(offset);
             out.quad(length);
             Ok(ops)
         })?;
         let id = stateid(answer.results().on(OpCode::Locku)?)?;
-        let mut now = self.opened(open)?;
-        if let Some(locks) = now.locks.iter_mut().find(|l| l.owner == owner) {
-            locks.stateid = id;
-            locks.held = without(&locks.held, range);
-        }
-        self.store.set_open(now);
+        client
+            .store
+            .change_open(open, &mut |now| now.unlocked(owner, id, range));
         Ok(())
     }
 
     /// Release every lock of every owner under `open`, as CLOSE needs.
-    pub(super) fn unlock_all(&self, open: OpenId) -> Result<()> {
+    pub(super) fn unlock_all(&mut self, open: OpenId) -> Result<()> {
         let all = Range {
             lo: 0,
             hi: u64::MAX,
             write: false,
         };
-        for locks in self.opened(open)?.locks {
+        for locks in self.client.opened(open)?.0.locks {
             if !locks.held.is_empty() {
                 self.unlock(open, locks.owner, all)?;
             }

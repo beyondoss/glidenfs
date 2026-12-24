@@ -6,14 +6,15 @@
 
 #[path = "../wirefx/port.rs"]
 mod port;
+mod records;
 mod rig;
 
-use glidenfs_client::nfs::{Error, How, Range, SetAttr, Special};
+use glidenfs_client::nfs::{Error, How, LockOwner, Range, SetAttr, Special};
 use glidenfs_wire::{
     attr::FileType,
     status::{EXIST, NOENT},
 };
-use rig::{Server, client, me, relay, volume};
+use rig::{Ask, Server, client, me, relay, volume};
 use std::{error::Error as Failure, path::PathBuf, process::Command, sync::atomic::Ordering};
 
 type Outcome = Result<(), Box<dyn Failure>>;
@@ -39,11 +40,16 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
     );
     let me = me();
     let root = volume(&one)?;
-    let folder = one.make(&me, &root, b"d", Special::Directory, 0o755)?;
-    let (open, file) = one.open(&me, &folder.handle, b"f", 3, How::Create(0o640))?;
+    let folder = one
+        .ask()
+        .make(&me, &root, b"d", Special::Directory, 0o755)?;
+    let (open, file) = one
+        .ask()
+        .open(&me, &folder.handle, b"f", 3, How::Create(0o640))?;
     assert_eq!(file.attr.mode, 0o640);
     assert_eq!(
-        one.open(&me, &folder.handle, b"f", 3, How::Exclusive(0o600, [1; 8]))
+        one.ask()
+            .open(&me, &folder.handle, b"f", 3, How::Exclusive(0o600, [1; 8]))
             .err(),
         Some(Error::Status(EXIST))
     );
@@ -76,43 +82,48 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
         mode: Some(0o600),
         ..SetAttr::default()
     };
-    let attr = one.setattr(&me, &file.handle, Some(open), &shorter)?;
+    let attr = one.ask().setattr(&me, &file.handle, Some(open), &shorter)?;
     assert_eq!(
         (attr.size, attr.mode, attr.kind),
         (10, 0o600, FileType::Regular)
     );
     assert_eq!(two.getattr(&me, &file.handle)?, attr);
 
-    one.lock(open, 7, FIRST_BYTES)?;
-    let (other, _) = two.open_handle(&me, &file.handle, 3)?;
-    assert!(!two.test_lock(other, 9, FIRST_BYTES)?);
+    one.ask().lock(open, LockOwner(7), FIRST_BYTES)?;
+    let (other, _) = two.ask().open_handle(&me, &file.handle, 3)?;
+    assert!(!two.test_lock(other, LockOwner(9), FIRST_BYTES)?);
     assert!(matches!(
-        two.lock(other, 9, FIRST_BYTES),
+        two.ask().lock(other, LockOwner(9), FIRST_BYTES),
         Err(Error::Status(_))
     ));
-    one.unlock(
+    one.ask().unlock(
         open,
-        7,
+        LockOwner(7),
         Range {
             hi: 49,
             ..FIRST_BYTES
         },
     )?;
-    two.lock(
+    two.ask().lock(
         other,
-        9,
+        LockOwner(9),
         Range {
             hi: 49,
             ..FIRST_BYTES
         },
     )?;
-    assert!(!two.test_lock(other, 9, FIRST_BYTES)?, "the rest is held");
-    two.close(other)?;
+    assert!(
+        !two.test_lock(other, LockOwner(9), FIRST_BYTES)?,
+        "the rest is held"
+    );
+    two.ask().close(other)?;
 
-    one.rename(&me, &folder.handle, b"f", &root, b"g")?;
-    one.link(&me, &file.handle, &folder.handle, b"h")?;
-    one.make(&me, &folder.handle, b"s", Special::Symlink(b"../g"), 0o777)?;
-    one.make(&me, &folder.handle, b"p", Special::Fifo, 0o600)?;
+    one.ask().rename(&me, &folder.handle, b"f", &root, b"g")?;
+    one.ask().link(&me, &file.handle, &folder.handle, b"h")?;
+    one.ask()
+        .make(&me, &folder.handle, b"s", Special::Symlink(b"../g"), 0o777)?;
+    one.ask()
+        .make(&me, &folder.handle, b"p", Special::Fifo, 0o600)?;
     let link = one.lookup(&me, &folder.handle, b"s")?;
     assert_eq!(one.readlink(&me, &link.handle)?, b"../g");
     let listing = two.readdir(&me, &folder.handle, 0, [0; 8])?;
@@ -123,14 +134,14 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
         (vec![b"h".to_vec(), b"p".to_vec(), b"s".to_vec()], true)
     );
     for name in [&b"h"[..], b"p", b"s"] {
-        one.remove(&me, &folder.handle, name)?;
+        one.ask().remove(&me, &folder.handle, name)?;
     }
-    one.remove(&me, &root, b"d")?;
+    one.ask().remove(&me, &root, b"d")?;
     assert_eq!(
         one.lookup(&me, &root, b"d").err(),
         Some(Error::Status(NOENT))
     );
-    one.close(open)?;
+    one.ask().close(open)?;
     one.renew()?;
     Ok(())
 }
@@ -148,22 +159,25 @@ fn a_lost_reply_does_not_run_a_request_twice() -> Outcome {
     let lose = || faults.drop_replies.store(1, Ordering::SeqCst);
     lose();
     let folder = one
+        .ask()
         .make(&me, &root, b"d", Special::Directory, 0o755)?
         .handle;
     lose();
-    let (open, file) = one.open(&me, &folder, b"f", 3, How::Exclusive(0o600, [2; 8]))?;
+    let (open, file) = one
+        .ask()
+        .open(&me, &folder, b"f", 3, How::Exclusive(0o600, [2; 8]))?;
     lose();
-    one.lock(open, 1, FIRST_BYTES)?;
+    one.ask().lock(open, LockOwner(1), FIRST_BYTES)?;
     lose();
     one.write(open, 0, b"once", true)?;
     lose();
-    one.link(&me, &file.handle, &folder, b"l")?;
+    one.ask().link(&me, &file.handle, &folder, b"l")?;
     lose();
-    one.rename(&me, &folder, b"l", &folder, b"m")?;
+    one.ask().rename(&me, &folder, b"l", &folder, b"m")?;
     lose();
-    one.remove(&me, &folder, b"m")?;
+    one.ask().remove(&me, &folder, b"m")?;
     lose();
-    one.close(open)?;
+    one.ask().close(open)?;
     assert_eq!(one.counts.connection_errors.load(Ordering::Relaxed), 8);
     // Every connection at once.
     faults.cut();
@@ -229,7 +243,7 @@ fn two_of_our_clients_and_linuxs_share_files() -> Outcome {
     );
     let me = me();
     let root = volume(&one)?;
-    let (open, file) = one.open(&me, &root, b"f", 3, How::Create(0o644))?;
+    let (open, file) = one.ask().open(&me, &root, b"f", 3, How::Create(0o644))?;
     one.write(open, 0, b"from ours", true)?;
     let path = linux.0.join("f");
     assert_eq!(std::fs::read(&path)?, b"from ours");
@@ -241,18 +255,18 @@ fn two_of_our_clients_and_linuxs_share_files() -> Outcome {
             .arg(&path)
             .arg("true"))
     };
-    one.lock(open, 1, FIRST_BYTES)?;
+    one.ask().lock(open, LockOwner(1), FIRST_BYTES)?;
     assert!(flock().is_err(), "Linux takes a lock ours holds");
-    one.unlock(open, 1, FIRST_BYTES)?;
+    one.ask().unlock(open, LockOwner(1), FIRST_BYTES)?;
     flock()?;
 
     std::fs::write(&path, b"from Linux")?;
-    let (other, _) = two.open_handle(&me, &file.handle, 1)?;
+    let (other, _) = two.ask().open_handle(&me, &file.handle, 1)?;
     let mut back = [0; 32];
     let n = two.reader(other).read(0, &mut back)?;
     assert_eq!(back.get(..n), Some(&b"from Linux"[..]));
 
-    two.rename(&me, &root, b"f", &root, b"g")?;
+    two.ask().rename(&me, &root, b"f", &root, b"g")?;
     assert!(!path.exists());
     assert_eq!(std::fs::read(linux.0.join("g"))?, b"from Linux");
     std::fs::remove_file(linux.0.join("g"))?;
@@ -260,8 +274,8 @@ fn two_of_our_clients_and_linuxs_share_files() -> Outcome {
         one.lookup(&me, &root, b"g").err(),
         Some(Error::Status(NOENT))
     );
-    two.close(other)?;
-    one.close(open)?;
+    two.ask().close(other)?;
+    one.ask().close(open)?;
     Ok(())
 }
 
@@ -277,10 +291,10 @@ fn a_killed_server_gets_the_opens_and_locks_back() -> Outcome {
     );
     let me = me();
     let root = volume(&one)?;
-    let (open, file) = one.open(&me, &root, b"f", 3, How::Create(0o600))?;
+    let (open, file) = one.ask().open(&me, &root, b"f", 3, How::Create(0o600))?;
     let written = one.write(open, 0, b"before", true)?;
-    one.lock(open, 1, FIRST_BYTES)?;
-    let (other, _) = two.open_handle(&me, &file.handle, 3)?;
+    one.ask().lock(open, LockOwner(1), FIRST_BYTES)?;
+    let (other, _) = two.ask().open_handle(&me, &file.handle, 3)?;
 
     server.kill()?;
     server.restart()?;
@@ -289,7 +303,7 @@ fn a_killed_server_gets_the_opens_and_locks_back() -> Outcome {
     assert_ne!(after.verifier, written.verifier, "a new server instance");
     two.getattr(&me, &file.handle)?;
     // Refused for grace until both have reclaimed, then for the lock.
-    assert!(!two.test_lock(other, 2, FIRST_BYTES)?);
+    assert!(!two.test_lock(other, LockOwner(2), FIRST_BYTES)?);
     let mut back = [0; 16];
     assert_eq!(one.reader(open).read(0, &mut back)?, 16);
     assert_eq!(&back, b"before and after");
@@ -301,7 +315,10 @@ fn a_killed_server_gets_the_opens_and_locks_back() -> Outcome {
     faults.drop_replies.store(1, Ordering::SeqCst);
     let asking = std::thread::scope(|scope| -> Result<_, Box<dyn Failure>> {
         faults.down.store(true, Ordering::SeqCst);
-        let asking = scope.spawn(|| one.make(&me, &root, b"maybe", Special::Directory, 0o755));
+        let asking = scope.spawn(|| {
+            one.ask()
+                .make(&me, &root, b"maybe", Special::Directory, 0o755)
+        });
         std::thread::sleep(std::time::Duration::from_secs(1));
         server.kill()?;
         server.restart()?;
@@ -310,8 +327,8 @@ fn a_killed_server_gets_the_opens_and_locks_back() -> Outcome {
     })?;
     assert_eq!(asking.err(), Some(Error::Indeterminate));
     one.lookup(&me, &root, b"f")?;
-    one.unlock(open, 1, FIRST_BYTES)?;
-    one.close(open)?;
-    two.close(other)?;
+    one.ask().unlock(open, LockOwner(1), FIRST_BYTES)?;
+    one.ask().close(open)?;
+    two.ask().close(other)?;
     Ok(())
 }

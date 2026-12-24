@@ -1,7 +1,8 @@
 //! OPEN and CLOSE (RFC 8881 §§18.16, 18.2), and the reclaim of an open. Each
 //! open is an open-owner of its own, so closing one leaves the others.
 use super::{
-    Client, Cred, Error, Node, OpenId, Opened, Result, Session, SetAttr, attr,
+    Client, ClientId, Cred, Error, Node, OpenId, OpenState, Opened, Request, Result, Session,
+    SetAttr, Stateid, Unique, attr,
     compound::{Ops, Results},
     decide::Class,
     files::{describe, described, skip_change},
@@ -31,7 +32,7 @@ enum Claim<'a> {
 }
 
 /// PUTFH, OPEN, GETFH, GETATTR.
-fn open_ops(client: u64, id: OpenId, access: u32, how: How, claim: Claim<'_>) -> Result<Ops> {
+fn open_ops(client: ClientId, id: OpenId, access: u32, how: How, claim: Claim<'_>) -> Result<Ops> {
     let (current, name) = match claim {
         Claim::Name(folder, name) => (folder, Some(name)),
         Claim::Handle(file) | Claim::Previous(file) => (file, None),
@@ -40,7 +41,7 @@ fn open_ops(client: u64, id: OpenId, access: u32, how: How, claim: Claim<'_>) ->
     let out = &mut ops.bytes;
     // seqid, share access, share deny, the owner.
     out.words(&[0, access, 0]);
-    out.quad(client);
+    out.quad(client.0);
     out.opaque(&id.0.to_be_bytes())?;
     let mode = |mode| SetAttr {
         mode: Some(mode),
@@ -72,16 +73,16 @@ fn open_ops(client: u64, id: OpenId, access: u32, how: How, claim: Claim<'_>) ->
 }
 
 /// The stateid, with a zero seqid: "the most current" (§8.2.2).
-pub(super) fn stateid(x: &mut glidenfs_wire::xdr::Input<'_>) -> Result<[u8; 16]> {
+pub(super) fn stateid(x: &mut glidenfs_wire::xdr::Input<'_>) -> Result<Stateid> {
     let mut id: [u8; 16] = x.fixed()?;
     if let Some(seqid) = id.first_chunk_mut::<4>() {
         *seqid = [0; 4];
     }
-    Ok(id)
+    Ok(Stateid(id))
 }
 
 /// The results of [`open_ops`].
-fn opened(results: &mut Results<'_>) -> Result<([u8; 16], Node)> {
+pub(super) fn opened(results: &mut Results<'_>) -> Result<(Stateid, Node)> {
     let x = results.on(OpCode::Open)?;
     let stateid = stateid(x)?;
     skip_change(x)?;
@@ -100,10 +101,93 @@ fn opened(results: &mut Results<'_>) -> Result<([u8; 16], Node)> {
     Ok((stateid, described(results)?))
 }
 
+/// PUTFH, CLOSE.
+pub(super) fn close_ops(handle: &[u8], stateid: Stateid) -> Result<Ops> {
+    let mut ops = Ops::on(handle, OpCode::Close)?;
+    let out: &mut Output = &mut ops.bytes;
+    out.word(0);
+    out.0.extend_from_slice(&stateid.0);
+    Ok(ops)
+}
+
 impl Client {
+    /// The open `id` and its stateid, if the server has it.
+    pub(super) fn opened(&self, id: OpenId) -> Result<(Opened, Stateid)> {
+        let open = self.store.open(id).ok_or(Error::Status(BAD_STATE))?;
+        match open.state {
+            OpenState::Open(stateid) => Ok((open, stateid)),
+            OpenState::Pending => Err(Error::Status(BAD_STATE)),
+            OpenState::Lost => Err(Error::Lost),
+        }
+    }
+
+    /// The stateid of `open`, or the anonymous one (§8.2.3).
+    pub(super) fn stateid(&self, open: Option<OpenId>) -> Result<Stateid> {
+        open.map_or(Ok(Stateid::default()), |id| Ok(self.opened(id)?.1))
+    }
+
+    /// The open-owner of the open `unique` asks for: the one an earlier
+    /// process recorded for it, or a new one, recorded before OPEN is sent.
+    fn pending_open(&self, unique: Unique, cred: &Cred, access: u32) -> Result<OpenId> {
+        let mut last = self.last_open.lock().map_err(|_| Error::Poisoned)?;
+        let opens = self.store.opens();
+        let earlier = opens.iter().find(|open| open.unique == unique);
+        if let Some(open) = earlier {
+            return Ok(open.id);
+        }
+        let used = opens.last().map_or(0, |open| open.id.0);
+        let id = OpenId(used.max(*last) + 1);
+        *last = id.0;
+        let added = self.store.add_open(Opened {
+            id,
+            unique,
+            handle: Vec::new(),
+            cred: cred.clone(),
+            access,
+            state: OpenState::Pending,
+            locks: Vec::new(),
+        });
+        added
+            .then_some(id)
+            .ok_or(Error::Protocol("an open-owner used twice"))
+    }
+
+    /// OPEN with CLAIM_PREVIOUS, then each lock with the reclaim flag: `open`
+    /// gets the new instance's stateids.
+    pub(super) fn reclaim_open(&self, session: Session, open: &mut Opened) -> Result<()> {
+        let answer = self.on_new_session(session, &open.cred, Class::Once, || {
+            open_ops(
+                session.client,
+                open.id,
+                open.access,
+                How::Existing,
+                Claim::Previous(&open.handle),
+            )
+        })?;
+        let given = opened(&mut answer.results())?.0;
+        open.state = OpenState::Open(given);
+        for owner in &mut open.locks {
+            let mut stateid = None;
+            for range in &owner.held {
+                let answer = self.on_new_session(session, &open.cred, Class::Once, || {
+                    let locker = match stateid {
+                        Some(lock) => locks::Locker::Existing(lock),
+                        None => locks::Locker::New(given, session.client, owner.owner),
+                    };
+                    locks::lock_ops(&open.handle, *range, true, locker)
+                })?;
+                stateid = Some(self::stateid(answer.results().on(OpCode::Lock)?)?);
+            }
+            owner.stateid = stateid.unwrap_or(owner.stateid);
+        }
+        Ok(())
+    }
+}
+
+impl Request<'_> {
     /// Open `name` of `folder`. `access`: 1 read, 2 write, 3 both.
     pub fn open(
-        &self,
+        &mut self,
         cred: &Cred,
         folder: &[u8],
         name: &[u8],
@@ -114,104 +198,62 @@ impl Client {
     }
 
     /// Open the file `handle` names.
-    pub fn open_handle(&self, cred: &Cred, handle: &[u8], access: u32) -> Result<(OpenId, Node)> {
+    pub fn open_handle(
+        &mut self,
+        cred: &Cred,
+        handle: &[u8],
+        access: u32,
+    ) -> Result<(OpenId, Node)> {
         self.open_as(cred, access, How::Existing, Claim::Handle(handle))
     }
 
     fn open_as(
-        &self,
+        &mut self,
         cred: &Cred,
         access: u32,
         how: How,
         claim: Claim<'_>,
     ) -> Result<(OpenId, Node)> {
-        let id = self.next_open()?;
-        let answer = self.call(cred, Class::Once, || {
-            open_ops(self.session()?.client, id, access, how, claim)
-        })?;
-        let (stateid, node) = opened(&mut answer.results())?;
-        self.store.set_open(Opened {
-            id,
-            handle: node.handle.clone(),
-            cred: cred.clone(),
-            access,
-            stateid,
-            locks: Vec::new(),
-            lost: false,
+        let client = self.client;
+        let id = client.pending_open(self.unique, cred, access)?;
+        let answer = self.once(cred, || {
+            open_ops(client.session()?.client, id, access, how, claim)
+        });
+        let result = answer.and_then(|answer| opened(&mut answer.results()));
+        let (stateid, node) = match result {
+            Ok(done) => done,
+            Err(e) => {
+                // With no answer it may be open at the server: the record
+                // stays for a successor to close.
+                if e != Error::Unreachable {
+                    client.store.drop_open(id);
+                }
+                return Err(e);
+            }
+        };
+        client.store.change_open(id, &mut |open| {
+            open.handle.clone_from(&node.handle);
+            open.state = OpenState::Open(stateid);
         });
         Ok((id, node))
     }
 
-    /// An open-owner no open of this boot has used.
-    fn next_open(&self) -> Result<OpenId> {
-        let mut last = self.last_open.lock().map_err(|_| Error::Poisoned)?;
-        let used = self.store.opens().last().map_or(0, |open| open.id.0);
-        *last = used.max(*last) + 1;
-        Ok(OpenId(*last))
-    }
-
-    pub(super) fn opened(&self, id: OpenId) -> Result<Opened> {
-        let open = self.store.open(id).ok_or(Error::Status(BAD_STATE))?;
-        if open.lost {
-            return Err(Error::Lost);
-        }
-        Ok(open)
-    }
-
-    /// The stateid of `open`, or the anonymous one (§8.2.3).
-    pub(super) fn stateid(&self, open: Option<OpenId>) -> Result<[u8; 16]> {
-        open.map_or(Ok([0; 16]), |id| Ok(self.opened(id)?.stateid))
-    }
-
-    /// Close an open, after unlocking what it holds.
-    pub fn close(&self, id: OpenId) -> Result<()> {
-        let open = match self.opened(id) {
+    /// Close an open, after unlocking what it holds. One that is gone already
+    /// is closed.
+    pub fn close(&mut self, id: OpenId) -> Result<()> {
+        let client = self.client;
+        let open = match client.opened(id) {
             Err(Error::Lost) => {
-                self.store.drop_open(id);
+                client.store.drop_open(id);
                 return Ok(());
             }
-            open => open?,
+            Err(_) if client.store.open(id).is_none() => return Ok(()),
+            open => open?.0,
         };
         self.unlock_all(id)?;
-        let answer = self.call(&open.cred, Class::Once, || {
-            let stateid = self.opened(id)?.stateid;
-            let mut ops = Ops::on(&open.handle, OpCode::Close)?;
-            let out: &mut Output = &mut ops.bytes;
-            out.word(0);
-            out.0.extend_from_slice(&stateid);
-            Ok(ops)
-        })?;
+        let answer = self.once(&open.cred, || close_ops(&open.handle, client.opened(id)?.1))?;
         answer.results().on(OpCode::Close)?;
-        self.store.drop_open(id);
-        Ok(())
-    }
-
-    /// OPEN with CLAIM_PREVIOUS, then each lock with the reclaim flag.
-    pub(super) fn reclaim_open(&self, session: Session, open: &mut Opened) -> Result<()> {
-        let answer = self.on_new_session(session, &open.cred, || {
-            open_ops(
-                session.client,
-                open.id,
-                open.access,
-                How::Existing,
-                Claim::Previous(&open.handle),
-            )
-        })?;
-        open.stateid = opened(&mut answer.results())?.0;
-        for owner in &mut open.locks {
-            let mut stateid = None;
-            for range in &owner.held {
-                let answer = self.on_new_session(session, &open.cred, || {
-                    let locker = match stateid {
-                        Some(lock) => locks::Locker::Existing(lock),
-                        None => locks::Locker::New(open.stateid, session.client, owner.owner),
-                    };
-                    locks::lock_ops(&open.handle, *range, true, locker)
-                })?;
-                stateid = Some(self::stateid(answer.results().on(OpCode::Lock)?)?);
-            }
-            owner.stateid = stateid.unwrap_or(owner.stateid);
-        }
+        client.store.drop_open(id);
         Ok(())
     }
 }
