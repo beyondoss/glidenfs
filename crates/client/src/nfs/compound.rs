@@ -53,7 +53,7 @@ impl<'a> Results<'a> {
     pub(super) fn ok(&mut self, code: OpCode) -> Result<&mut Input<'a>> {
         match self.status(code)? {
             OK => Ok(&mut self.x),
-            status => Err(Error::Status(status)),
+            status => Err(Error::Status { op: code, status }),
         }
     }
 

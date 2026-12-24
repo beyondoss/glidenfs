@@ -11,6 +11,7 @@ use super::{
     rpc::{Conn, Cred, Reply},
     store::{Kept, KeptRef, Session, SessionId, Unique},
 };
+use crate::sync::lock;
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
     status::OK,
@@ -18,7 +19,7 @@ use glidenfs_wire::{
 };
 use std::{
     sync::{
-        Condvar, Mutex,
+        Condvar, Mutex, PoisonError,
         atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -76,40 +77,40 @@ impl Slots {
 
     /// Use no slot numbered `granted` or above.
     pub(super) fn limit(&self, granted: u32) {
-        if let Ok(mut free) = self.free.lock() {
-            self.all.fetch_min(granted, Ordering::AcqRel);
-            free.retain(|slot| slot.index < granted);
-        }
+        let mut free = lock(&self.free);
+        self.all.fetch_min(granted, Ordering::AcqRel);
+        free.retain(|slot| slot.index < granted);
     }
 
     /// Take the free slot numbered `index`, for the request kept on it.
-    pub(super) fn reserve(&self, index: u32) -> Result<Option<Slot>> {
-        let mut free = self.free.lock().map_err(|_| Error::Poisoned)?;
+    pub(super) fn reserve(&self, index: u32) -> Option<Slot> {
+        let mut free = lock(&self.free);
         let at = free.iter().position(|slot| slot.index == index);
-        Ok(at.map(|at| free.swap_remove(at)))
+        at.map(|at| free.swap_remove(at))
     }
 
-    fn take(&self, how: Take) -> Result<Option<Slot>> {
-        let mut free = self.free.lock().map_err(|_| Error::Poisoned)?;
+    fn take(&self, how: Take) -> Option<Slot> {
+        let mut free = lock(&self.free);
         if how == Take::Spare {
             let left = u32::try_from(free.len()).unwrap_or(u32::MAX);
-            return Ok((left > self.count().div_ceil(2))
+            return (left > self.count().div_ceil(2))
                 .then(|| free.pop())
-                .flatten());
+                .flatten();
         }
         loop {
             if let Some(slot) = free.pop() {
-                return Ok(Some(slot));
+                return Some(slot);
             }
-            free = self.returned.wait(free).map_err(|_| Error::Poisoned)?;
+            free = self
+                .returned
+                .wait(free)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
     pub(super) fn put(&self, slot: Slot) {
-        // A poisoned list only loses the slot: every later take fails.
-        if let Ok(mut free) = self.free.lock()
-            && slot.index < self.count()
-        {
+        let mut free = lock(&self.free);
+        if slot.index < self.count() {
             free.push(slot);
             self.returned.notify_one();
         }
@@ -142,6 +143,8 @@ struct Sent {
     step: Step,
     /// The bytes are on a connection that has not failed.
     on_wire: bool,
+    /// Why the last transmission never left.
+    failure: Option<std::io::Error>,
     /// A transmission got no answer.
     unanswered: bool,
 }
@@ -188,6 +191,14 @@ impl Answer {
         Results {
             x: Input(self.reply.body().get(self.at..).unwrap_or_default()),
         }
+    }
+}
+
+/// The server's word on a request it did not get past SEQUENCE.
+fn refused_by_sequence(status: Status) -> Error {
+    Error::Status {
+        op: OpCode::Sequence,
+        status,
     }
 }
 
@@ -268,6 +279,7 @@ fn transmit(client: &Client, slot: &mut Slot, sent: &mut Sent) {
     if let Err(e) = done {
         client.failed(&e);
         slot.conn = None;
+        sent.failure = Some(e);
     }
 }
 
@@ -283,7 +295,7 @@ impl Client {
         keep: Option<Unique>,
         take: Take,
     ) -> Result<Option<Pending<'_>>> {
-        let Some(slot) = self.slots.take(take)? else {
+        let Some(slot) = self.slots.take(take) else {
             return Ok(None);
         };
         let ticket = Ticket {
@@ -300,6 +312,7 @@ impl Client {
             ticket,
             step: Step::AsSent,
             on_wire: false,
+            failure: None,
             unanswered: false,
         };
         self.record(&sent);
@@ -317,6 +330,7 @@ impl Client {
             keep: Some(kept.unique),
             step: Step::AsSent,
             on_wire: false,
+            failure: None,
             // The server that had it may have run it.
             unanswered: true,
         };
@@ -350,13 +364,17 @@ impl Client {
     pub(super) fn finish(&self, pending: &mut Pending<'_>) -> Result<Finished> {
         let deadline = Instant::now() + self.patience;
         let mut pause = PAUSE;
+        let mut broke = None;
         loop {
             let (Some(slot), sent) = (&mut pending.slot, &mut pending.sent) else {
                 return Err(Error::Protocol("a call finished twice"));
             };
             let received = match &mut slot.conn {
                 Some(conn) if sent.on_wire => conn.receive(),
-                _ => Err(std::io::ErrorKind::NotConnected.into()),
+                _ => Err(sent
+                    .failure
+                    .take()
+                    .unwrap_or_else(|| std::io::ErrorKind::NotConnected.into())),
             };
             sent.on_wire = false;
             let (seen, reply) = match received {
@@ -370,6 +388,7 @@ impl Client {
                 Err(e) => {
                     self.failed(&e);
                     slot.conn = None;
+                    broke = Some(e);
                     sent.unanswered = true;
                     (Seen::Nothing, None)
                 }
@@ -377,7 +396,7 @@ impl Client {
             let step = decide::next(seen, sent.class, sent.step);
             match step {
                 Next::Finish => match (seen, reply) {
-                    (Seen::Refused(status), _) => return Err(Error::Status(status)),
+                    (Seen::Refused(status), _) => return Err(refused_by_sequence(status)),
                     (_, Some(answer)) => return Ok(Finished::Reply(answer)),
                     (_, None) => return Err(Error::Protocol("no reply to finish with")),
                 },
@@ -396,8 +415,8 @@ impl Client {
             }
             if Instant::now() >= deadline {
                 return Err(match seen {
-                    Seen::Nothing => Error::Unreachable,
-                    Seen::Refused(status) | Seen::Ran(status) => Error::Status(status),
+                    Seen::Nothing => Error::Unreachable(broke),
+                    Seen::Refused(status) | Seen::Ran(status) => refused_by_sequence(status),
                 });
             }
             if !matches!(step, Next::StepBack | Next::StepForward) {
@@ -450,7 +469,7 @@ impl Client {
                 Finished::Again => {}
             }
             if Instant::now() >= deadline {
-                return Err(Error::Unreachable);
+                return Err(Error::Unreachable(None));
             }
         }
     }

@@ -151,19 +151,38 @@ impl Conn {
                 break;
             }
         }
-        let body = accepted(&record, self.xid).ok_or_else(|| invalid("the call was refused"))?;
+        let body = accepted(&record, self.xid)?;
         Ok(Reply { record, body })
     }
 }
 
-/// Where the results start in an accepted, successful reply to `xid`.
-fn accepted(record: &[u8], xid: u32) -> Option<usize> {
+/// Where the results start in an accepted, successful reply to `xid`. The
+/// error says how it was refused (RFC 5531 §9).
+fn accepted(record: &[u8], xid: u32) -> io::Result<usize> {
     let mut x = Input(record);
-    let head = [x.word().ok()?, x.word().ok()?, x.word().ok()?];
-    x.word().ok()?;
-    x.opaque(400).ok()?;
-    let status = x.word().ok()?;
-    (head == [xid, 1, 0] && status == 0).then(|| record.len() - x.0.len())
+    let short = |_| invalid("a reply too short");
+    let [their, kind, stat] = [
+        x.word().map_err(short)?,
+        x.word().map_err(short)?,
+        x.word().map_err(short)?,
+    ];
+    if (their, kind) != (xid, 1) {
+        return Err(invalid("a reply to another call"));
+    }
+    if stat != 0 {
+        let (why, detail) = (x.word().map_err(short)?, x.word().map_err(short)?);
+        let refused = format!("the call was denied: reject {why}, detail {detail}");
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, refused));
+    }
+    x.word().map_err(short)?;
+    x.opaque(400).map_err(short)?;
+    match x.word().map_err(short)? {
+        0 => Ok(record.len() - x.0.len()),
+        status => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the call was not accepted: accept_stat {status}"),
+        )),
+    }
 }
 
 /// A reply record.

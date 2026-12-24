@@ -1,8 +1,7 @@
 //! What a file object says about itself, as the ownership program carries it.
 use crate::{
     codec::{Xdr, record},
-    status::BAD_XDR,
-    xdr::{Input, Output, Result},
+    xdr::{Coded, Input, Malformed, Output},
 };
 
 /// nfs_ftype4 (RFC 8881 §3.2): the discriminant is the number on the wire.
@@ -26,11 +25,11 @@ pub enum FileType {
 }
 
 impl<'a> Xdr<'a> for FileType {
-    fn encode(&self, out: &mut Output) -> Result<()> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
         out.word(*self as u32);
         Ok(())
     }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
         Ok(match x.word()? {
             1 => Self::Regular,
             2 => Self::Directory,
@@ -39,7 +38,7 @@ impl<'a> Xdr<'a> for FileType {
             5 => Self::Symlink,
             6 => Self::Socket,
             7 => Self::Fifo,
-            _ => return Err(BAD_XDR),
+            _ => return Err(Malformed),
         })
     }
 }

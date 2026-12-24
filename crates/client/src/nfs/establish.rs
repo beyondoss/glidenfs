@@ -8,10 +8,11 @@ use super::{
     session::{Answer, Finished, Take},
     tracing_line,
 };
+use crate::sync::lock;
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
     status::{COMPLETE_ALREADY, DELAY, OK},
-    xdr::{Input, Output, Status},
+    xdr::{Input, Output},
 };
 use std::{
     sync::atomic::Ordering,
@@ -53,13 +54,13 @@ fn bare<T>(
                 match results.status(code)? {
                     OK => return read(&mut results.x),
                     DELAY if Instant::now() < deadline => {}
-                    status => return Err(Error::Status(status)),
+                    status => return Err(Error::Status { op: code, status }),
                 }
             }
             Err(e) => {
                 client.failed(&e);
                 if Instant::now() >= deadline {
-                    return Err(Error::Unreachable);
+                    return Err(Error::Unreachable(Some(e)));
                 }
             }
         }
@@ -69,15 +70,12 @@ fn bare<T>(
 
 impl Client {
     pub(super) fn session(&self) -> Result<Session> {
-        self.session
-            .lock()
-            .map_err(|_| Error::Poisoned)?
-            .ok_or(Error::Unreachable)
+        lock(&self.session).ok_or(Error::Unreachable(None))
     }
 
     /// The server no longer has session `old`. One caller does the work.
     pub(super) fn recover(&self, old: SessionId) -> Result<()> {
-        let mut session = self.session.lock().map_err(|_| Error::Poisoned)?;
+        let mut session = lock(&self.session);
         if session.is_some_and(|s| s.id != old) {
             return Ok(());
         }
@@ -92,7 +90,7 @@ impl Client {
     pub(super) fn establish(&self, session: &mut Option<Session>) -> Result<()> {
         // Kept requests of the old session cannot be answered any more, and
         // reclaiming needs their slots.
-        self.abandon_resumed()?;
+        self.abandon_resumed();
         let (client, sequence, confirmed) = self.exchange_id()?;
         let (id, slots) = self.create_session(client, sequence)?;
         self.slots.limit(slots);
@@ -125,7 +123,10 @@ impl Client {
         })?;
         match answer.results().status(OpCode::ReclaimComplete)? {
             OK | COMPLETE_ALREADY => Ok(()),
-            status => Err(Error::Status(status)),
+            status => Err(Error::Status {
+                op: OpCode::ReclaimComplete,
+                status,
+            }),
         }
     }
 
@@ -178,7 +179,7 @@ impl Client {
             match self.finish(&mut pending)? {
                 Finished::Reply(answer) => return Ok(answer),
                 Finished::Again if Instant::now() < deadline => {}
-                Finished::Again | Finished::Gone { .. } => return Err(Error::Unreachable),
+                Finished::Again | Finished::Gone { .. } => return Err(Error::Unreachable(None)),
             }
         }
     }
@@ -206,8 +207,8 @@ impl Client {
                     }
                 });
             }
-            Err(Error::Status(Status(status))) => {
-                let why = format_args!("not reclaimed: nfsstat4 {status}");
+            Err(e @ Error::Status { .. }) => {
+                let why = format_args!("not reclaimed: {e}");
                 self.mark_lost(open.id, why);
             }
             Err(e) => return Err(e),
@@ -225,8 +226,8 @@ impl Client {
 
     /// The server's lease and transfer sizes, kept with the session.
     pub(super) fn set_limits(&self, limits: Limits) -> Result<()> {
-        let mut session = self.session.lock().map_err(|_| Error::Poisoned)?;
-        let made = session.as_mut().ok_or(Error::Unreachable)?;
+        let mut session = lock(&self.session);
+        let made = session.as_mut().ok_or(Error::Unreachable(None))?;
         made.limits = Some(limits);
         self.store.set_session(*made);
         Ok(())

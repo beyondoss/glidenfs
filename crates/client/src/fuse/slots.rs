@@ -23,6 +23,7 @@ use super::{
     Config,
     abi::{HEADROOM, Header, IN_HEADER},
 };
+use crate::sync::lock;
 use rustix::{
     fs::{FlockOperation, MemfdFlags, flock},
     mm::{Advice, MapFlags, ProtFlags},
@@ -368,10 +369,8 @@ impl Pool {
         }
     }
 
-    /// The list is whole under a poisoned lock: each change to it is one push
-    /// or pop.
     fn free(&self) -> std::sync::MutexGuard<'_, Vec<Slot>> {
-        self.free.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.free)
     }
 
     /// Wait for a free buffer.

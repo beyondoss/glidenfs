@@ -28,7 +28,7 @@ mod store;
 pub use attr::SetAttr;
 pub use decide::Class;
 pub use files::{Entry, Listing, Node, Special};
-pub use glidenfs_kernels::range::Range;
+pub use glidenfs_kernels::{opcode::OpCode, range::Range};
 pub use io::{Reader, Written};
 pub use open::How;
 pub use request::Request;
@@ -38,7 +38,8 @@ pub use store::{
     SessionId, Stateid, Store, Unique,
 };
 
-use glidenfs_wire::xdr::Status;
+use crate::sync::lock;
+use glidenfs_wire::xdr::{Malformed, Status};
 use std::{
     sync::{
         Arc, Mutex,
@@ -48,44 +49,60 @@ use std::{
 };
 
 /// Why a call did not do what was asked.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Error {
-    /// The server said so.
-    Status(Status),
+    /// The server said so, of this operation.
+    Status {
+        /// The operation it answered.
+        op: OpCode,
+        /// What it said.
+        status: Status,
+    },
     /// The server restarted while the request was out: it may or may not have
     /// run.
     Indeterminate,
-    /// No answer within the client's patience.
-    Unreachable,
+    /// No answer within the client's patience, and the last thing that went
+    /// wrong with a connection, if one did.
+    Unreachable(Option<std::io::Error>),
     /// The open or its lock could not be reclaimed after a restart.
     Lost,
-    /// A reply that is not one.
+    /// No open the server has goes by this id.
+    NotOpen,
+    /// A reply that does not decode, or a value too long to send.
+    Malformed(Malformed),
+    /// A reply that decodes and makes no sense.
     Protocol(&'static str),
-    /// A thread panicked while it held part of the client.
-    Poisoned,
 }
 
-impl From<Status> for Error {
-    /// A reply that does not decode.
-    fn from(status: Status) -> Self {
-        Self::Status(status)
+impl From<Malformed> for Error {
+    fn from(error: Malformed) -> Self {
+        Self::Malformed(error)
     }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Status(status) => write!(f, "nfsstat4 {}", status.0),
+            Self::Status { op, status } => write!(f, "{op:?}: nfsstat4 {}", status.0),
             Self::Indeterminate => f.write_str("the server restarted: the outcome is unknown"),
-            Self::Unreachable => f.write_str("the server did not answer"),
+            Self::Unreachable(None) => f.write_str("the server did not answer"),
+            Self::Unreachable(Some(e)) => write!(f, "the server did not answer: {e}"),
             Self::Lost => f.write_str("state was lost in a server restart"),
+            Self::NotOpen => f.write_str("not an open file"),
+            Self::Malformed(_) => f.write_str("XDR that does not decode or fit"),
             Self::Protocol(what) => write!(f, "bad reply: {what}"),
-            Self::Poisoned => f.write_str("a thread of the client panicked"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unreachable(Some(e)) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 /// The client's result.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -171,9 +188,9 @@ impl Client {
             counts: Counts::default(),
         };
         // Before anything takes a slot.
-        client.set_aside(&config.unanswered)?;
+        client.set_aside(&config.unanswered);
         if held.is_none_or(|s| s.reclaiming) {
-            let mut session = client.session.lock().map_err(|_| Error::Poisoned)?;
+            let mut session = lock(&client.session);
             client.establish(&mut session)?;
         }
         if client.session()?.limits.is_none() {

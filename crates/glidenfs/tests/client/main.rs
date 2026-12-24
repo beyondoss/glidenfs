@@ -13,6 +13,7 @@ use glidenfs_client::nfs::{Error, How, LockOwner, Range, SetAttr, Special};
 use glidenfs_wire::{
     attr::FileType,
     status::{EXIST, NOENT},
+    xdr::Status,
 };
 use rig::{Ask, Server, client, me, relay, volume};
 use std::{error::Error as Failure, path::PathBuf, process::Command, sync::atomic::Ordering};
@@ -23,6 +24,11 @@ fn pattern(length: usize, seed: u8) -> Vec<u8> {
     (0..length)
         .map(|i| (i % 251).to_le_bytes()[0] ^ seed)
         .collect()
+}
+
+/// Whether the server answered `error` with `status`.
+fn refused(error: &Option<Error>, status: Status) -> bool {
+    matches!(error, Some(Error::Status { status: said, .. }) if *said == status)
 }
 
 const FIRST_BYTES: Range = Range {
@@ -47,13 +53,12 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
         .ask()
         .open(&me, &folder.handle, b"f", 3, How::Create(0o640))?;
     assert_eq!(file.attr.mode, 0o640);
-    assert_eq!(
-        one.ask()
-            .open(&me, &folder.handle, b"f", 3, How::Exclusive(0o600, [1; 8]))
-            .err(),
-        Some(Error::Status(EXIST))
-    );
+    let again = one
+        .ask()
+        .open(&me, &folder.handle, b"f", 3, How::Exclusive(0o600, [1; 8]));
+    assert!(refused(&again.err(), EXIST));
 
+    one.write(open, 0, b"", false)?;
     // Several transfers' worth, over several slots.
     let data = pattern(5 * (1 << 20) + 17, 3);
     let written = one.write(open, 0, &data, false)?;
@@ -94,7 +99,7 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
     assert!(!two.test_lock(other, LockOwner(9), FIRST_BYTES)?);
     assert!(matches!(
         two.ask().lock(other, LockOwner(9), FIRST_BYTES),
-        Err(Error::Status(_))
+        Err(Error::Status { .. })
     ));
     one.ask().unlock(
         open,
@@ -137,10 +142,7 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
         one.ask().remove(&me, &folder.handle, name)?;
     }
     one.ask().remove(&me, &root, b"d")?;
-    assert_eq!(
-        one.lookup(&me, &root, b"d").err(),
-        Some(Error::Status(NOENT))
-    );
+    assert!(refused(&one.lookup(&me, &root, b"d").err(), NOENT));
     one.ask().close(open)?;
     one.renew()?;
     Ok(())
@@ -270,10 +272,7 @@ fn two_of_our_clients_and_linuxs_share_files() -> Outcome {
     assert!(!path.exists());
     assert_eq!(std::fs::read(linux.0.join("g"))?, b"from Linux");
     std::fs::remove_file(linux.0.join("g"))?;
-    assert_eq!(
-        one.lookup(&me, &root, b"g").err(),
-        Some(Error::Status(NOENT))
-    );
+    assert!(refused(&one.lookup(&me, &root, b"g").err(), NOENT));
     two.ask().close(other)?;
     one.ask().close(open)?;
     Ok(())
@@ -325,7 +324,7 @@ fn a_killed_server_gets_the_opens_and_locks_back() -> Outcome {
         faults.down.store(false, Ordering::SeqCst);
         Ok(asking.join().map_err(|_| "the call panicked")?)
     })?;
-    assert_eq!(asking.err(), Some(Error::Indeterminate));
+    assert!(matches!(asking, Err(Error::Indeterminate)), "{asking:?}");
     one.lookup(&me, &root, b"f")?;
     one.ask().unlock(open, LockOwner(1), FIRST_BYTES)?;
     one.ask().close(open)?;

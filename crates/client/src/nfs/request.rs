@@ -15,6 +15,7 @@ use super::{
     tracing_line,
 };
 use glidenfs_kernels::opcode::OpCode;
+use crate::sync::lock;
 use std::{collections::HashSet, sync::atomic::Ordering, time::Instant};
 
 /// What an earlier process left.
@@ -76,7 +77,7 @@ impl<'a> Request<'a> {
                 Finished::Again => {}
             }
             if Instant::now() >= deadline {
-                return Err(Error::Unreachable);
+                return Err(Error::Unreachable(None));
             }
         }
     }
@@ -93,33 +94,31 @@ impl Client {
     }
 
     /// Hold the slots whose requests the program still waits for.
-    pub(super) fn set_aside(&self, unanswered: &[Unique]) -> Result<()> {
-        let mut resumed = self.resumed.lock().map_err(|_| Error::Poisoned)?;
+    pub(super) fn set_aside(&self, unanswered: &[Unique]) {
+        let mut resumed = lock(&self.resumed);
         for (index, kept) in self.store.kept() {
             if unanswered.contains(&kept.unique)
-                && let Some(slot) = self.slots.reserve(index)?
+                && let Some(slot) = self.slots.reserve(index)
             {
                 resumed.kept.push((slot, kept));
             }
         }
-        Ok(())
     }
 
     /// The session is being replaced: nothing kept can be answered now.
-    pub(super) fn abandon_resumed(&self) -> Result<()> {
-        let mut resumed = self.resumed.lock().map_err(|_| Error::Poisoned)?;
+    pub(super) fn abandon_resumed(&self) {
+        let mut resumed = lock(&self.resumed);
         let abandoned: Vec<_> = resumed.kept.drain(..).collect();
         for (slot, kept) in abandoned {
             resumed.doubtful.insert(kept.unique);
             self.slots.put(slot);
         }
-        Ok(())
     }
 
     /// The request kept for `unique` whose operations are exactly `ops`, sent
     /// again. A request whose session is gone answers `Indeterminate`, once.
     fn claim(&self, unique: Unique, ops: &Ops) -> Result<Option<Pending<'_>>> {
-        let mut resumed = self.resumed.lock().map_err(|_| Error::Poisoned)?;
+        let mut resumed = lock(&self.resumed);
         if resumed.doubtful.remove(&unique) {
             return Err(Error::Indeterminate);
         }
@@ -146,7 +145,7 @@ impl Client {
                     tracing_line(format_args!("open {}: never answered, dropped", open.id.0));
                 }
                 // The server cannot be asked: the record stays.
-                Err(e @ (Error::Unreachable | Error::Poisoned)) => return Err(e),
+                Err(e @ Error::Unreachable(_)) => return Err(e),
                 Err(e) => {
                     tracing_line(format_args!("open {}: not closed: {e}", open.id.0));
                 }
@@ -163,7 +162,7 @@ impl Client {
         let Some((index, kept)) = kept.into_iter().find(|k| k.1.unique == open.unique) else {
             return Ok(false);
         };
-        let Some(slot) = self.slots.reserve(index)? else {
+        let Some(slot) = self.slots.reserve(index) else {
             return Ok(false);
         };
         let mut pending = self.resume(slot, kept)?;

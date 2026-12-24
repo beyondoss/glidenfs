@@ -9,7 +9,8 @@ use super::{
     locks,
 };
 use glidenfs_kernels::opcode::OpCode;
-use glidenfs_wire::{status::BAD_STATE, xdr::Output};
+use crate::sync::lock;
+use glidenfs_wire::xdr::Output;
 
 /// How an open by name treats a missing or an existing file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,10 +114,10 @@ pub(super) fn close_ops(handle: &[u8], stateid: Stateid) -> Result<Ops> {
 impl Client {
     /// The open `id` and its stateid, if the server has it.
     pub(super) fn opened(&self, id: OpenId) -> Result<(Opened, Stateid)> {
-        let open = self.store.open(id).ok_or(Error::Status(BAD_STATE))?;
+        let open = self.store.open(id).ok_or(Error::NotOpen)?;
         match open.state {
             OpenState::Open(stateid) => Ok((open, stateid)),
-            OpenState::Pending => Err(Error::Status(BAD_STATE)),
+            OpenState::Pending => Err(Error::NotOpen),
             OpenState::Lost => Err(Error::Lost),
         }
     }
@@ -129,7 +130,7 @@ impl Client {
     /// The open-owner of the open `unique` asks for: the one an earlier
     /// process recorded for it, or a new one, recorded before OPEN is sent.
     fn pending_open(&self, unique: Unique, cred: &Cred, access: u32) -> Result<OpenId> {
-        let mut last = self.last_open.lock().map_err(|_| Error::Poisoned)?;
+        let mut last = lock(&self.last_open);
         let opens = self.store.opens();
         let earlier = opens.iter().find(|open| open.unique == unique);
         if let Some(open) = earlier {
@@ -225,7 +226,7 @@ impl Request<'_> {
             Err(e) => {
                 // With no answer it may be open at the server: the record
                 // stays for a successor to close.
-                if e != Error::Unreachable {
+                if !matches!(e, Error::Unreachable(_)) {
                     client.store.drop_open(id);
                 }
                 return Err(e);

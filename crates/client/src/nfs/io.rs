@@ -97,7 +97,7 @@ impl<'a> Reader<'a> {
                     self.take()?;
                     self.client.check_revoked();
                     if std::time::Instant::now() >= deadline {
-                        return Err(Error::Unreachable);
+                        return Err(Error::Unreachable(None));
                     }
                 }
                 (copied, _) => filled += copied,
@@ -238,7 +238,7 @@ impl Client {
                 }
             }
             if std::time::Instant::now() >= deadline {
-                return Err(Error::Unreachable);
+                return Err(Error::Unreachable(None));
             }
         }
     }
@@ -261,6 +261,11 @@ impl Client {
                 data,
             })
             .collect();
+        if parts.is_empty() {
+            // Nothing to write is a WRITE of nothing: the server still says
+            // whether it may be, and under which verifier.
+            parts.push_back(Part { offset, data });
+        }
         let mut out: VecDeque<(Part<'_>, Pending<'_>)> = VecDeque::new();
         let mut written: Option<Written> = None;
         loop {
@@ -311,7 +316,7 @@ impl Client {
         }
         written
             .map(Round::Done)
-            .ok_or(Error::Protocol("nothing to write"))
+            .ok_or(Error::Protocol("no WRITE was answered"))
     }
 
     /// Make every earlier write of `open`'s file durable, and give the

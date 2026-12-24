@@ -3,10 +3,8 @@
 //! reclaim. The caller keeps them (in the sandbox, in the memory its
 //! supervisor holds).
 use glidenfs_kernels::range::Range;
-use std::{
-    collections::BTreeMap,
-    sync::{Mutex, PoisonError},
-};
+use crate::sync::lock;
+use std::{collections::BTreeMap, sync::Mutex};
 
 use super::{Limits, rpc::Cred};
 
@@ -165,8 +163,7 @@ struct State {
 
 impl Memory {
     fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        // Plain maps: what a panicking thread left is still whole.
-        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&mut lock(&self.0))
     }
 }
 

@@ -9,18 +9,18 @@ use crate::{
 };
 use std::fmt::Debug;
 
-fn encoded<'a>(value: &impl Xdr<'a>) -> Result<Vec<u8>> {
+fn encoded<'a>(value: &impl Xdr<'a>) -> Coded<Vec<u8>> {
     let mut out = Output::default();
     value.encode(&mut out)?;
     Ok(out.0)
 }
 
-fn check<'a, T: Xdr<'a> + PartialEq + Debug>(value: &T, bytes: &'a [u8]) -> Result<()> {
+fn check<'a, T: Xdr<'a> + PartialEq + Debug>(value: &T, bytes: &'a [u8]) -> Coded<()> {
     for end in 0..bytes.len() {
         let mut x = Input(bytes.get(..end).unwrap_or_default());
         assert_eq!(
             T::decode(&mut x).err(),
-            Some(BAD_XDR),
+            Some(Malformed),
             "prefix {end} of {value:?}"
         );
     }
@@ -94,7 +94,7 @@ fn changes() -> [Change<'static>; 6] {
 }
 
 #[test]
-fn every_change_survives_and_no_torn_one_reads() -> Result<()> {
+fn every_change_survives_and_no_torn_one_reads() -> Coded<()> {
     for change in changes() {
         survives!(ApplyArgs {
             session: SESSION,
@@ -107,7 +107,7 @@ fn every_change_survives_and_no_torn_one_reads() -> Result<()> {
 }
 
 #[test]
-fn every_call_and_result_survives() -> Result<()> {
+fn every_call_and_result_survives() -> Coded<()> {
     survives!(HelloArgs {
         version: VERSION,
         session: SESSION,
@@ -173,6 +173,6 @@ fn every_call_and_result_survives() -> Result<()> {
 #[test]
 fn no_refusal_is_written_as_another_answer() {
     for status in [OK, Status(u32::MAX)] {
-        assert_eq!(encoded(&Answer::<()>::Refused(status)), Err(BAD_XDR));
+        assert_eq!(encoded(&Answer::<()>::Refused(status)), Err(Malformed));
     }
 }

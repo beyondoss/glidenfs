@@ -9,7 +9,7 @@ use glidenfs_kernels::{
     opcode::OpCode,
     range::{Range, subtract},
 };
-use glidenfs_wire::status::{BAD_STATE, DENIED, OK};
+use glidenfs_wire::status::{DENIED, OK};
 
 /// How LOCK names its owner.
 #[derive(Clone, Copy)]
@@ -120,7 +120,10 @@ impl Client {
         match results.status(OpCode::Lockt)? {
             OK => Ok(true),
             DENIED => Ok(false),
-            status => Err(Error::Status(status)),
+            status => Err(Error::Status {
+                op: OpCode::Lockt,
+                status,
+            }),
         }
     }
 }
@@ -143,7 +146,7 @@ impl Request<'_> {
             .store
             .change_open(open, &mut |now| now.locked(owner, id, range));
         // Closed while the lock was on its way.
-        recorded.then_some(()).ok_or(Error::Status(BAD_STATE))
+        recorded.then_some(()).ok_or(Error::NotOpen)
     }
 
     /// Release `range` of what `owner` holds under `open`.
@@ -156,7 +159,7 @@ impl Request<'_> {
         let answer = self.once(&held.cred, || {
             let (now, _) = client.opened(open)?;
             let locks = now.locks.iter().find(|l| l.owner == owner);
-            let lock = locks.ok_or(Error::Status(BAD_STATE))?.stateid;
+            let lock = locks.ok_or(Error::NotOpen)?.stateid;
             let mut ops = Ops::on(&now.handle, OpCode::Locku)?;
             let (offset, length) = span(range);
             let out = &mut ops.bytes;

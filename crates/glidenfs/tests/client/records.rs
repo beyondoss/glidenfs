@@ -1,7 +1,7 @@
 //! What the client writes down: for the threads that share an open, for the
 //! process that follows one that died, and when the server takes state away.
 use crate::{
-    FIRST_BYTES, Outcome,
+    FIRST_BYTES, Outcome, refused,
     rig::{Ask, Faults, Server, ShortLease, client, client_on, me, relay, volume},
 };
 use glidenfs_client::nfs::{
@@ -112,7 +112,11 @@ fn a_successor_gets_the_reply_its_predecessor_lost() -> Outcome {
     let made = first
         .request(asked)
         .make(&me, &root, b"d", Special::Directory, 0o755);
-    assert_eq!(made.err(), Some(Error::Unreachable));
+    let made = made.err();
+    assert!(
+        matches!(made, Some(Error::Unreachable(Some(_)))),
+        "{made:?}"
+    );
     drop(first);
     let other = client(server.address(), "onlooker")?;
     let there = other.lookup(&me, &root, b"d")?;
@@ -144,11 +148,12 @@ fn a_request_that_arrives_late_does_not_fail_the_next_one() -> Outcome {
     let me = me();
     let root = volume(&one)?;
     faults.hold_next.store(true, Ordering::SeqCst);
-    assert_eq!(one.getattr(&me, &root).err(), Some(Error::Unreachable));
-    assert_eq!(
-        one.lookup(&me, &root, b"nothing").err(),
-        Some(Error::Status(NOENT))
+    let given_up = one.getattr(&me, &root).err();
+    assert!(
+        matches!(given_up, Some(Error::Unreachable(Some(_)))),
+        "{given_up:?}"
     );
+    assert!(refused(&one.lookup(&me, &root, b"nothing").err(), NOENT));
     Ok(())
 }
 
@@ -165,7 +170,11 @@ fn a_successor_closes_an_open_nobody_was_told_of() -> Outcome {
     let root = volume(&first)?;
     lose_the_server(&faults);
     let opened = first.ask().open(&me, &root, b"f", 3, How::Create(0o600));
-    assert_eq!(opened.err(), Some(Error::Unreachable));
+    let opened = opened.err();
+    assert!(
+        matches!(opened, Some(Error::Unreachable(Some(_)))),
+        "{opened:?}"
+    );
     drop(first);
     assert!(
         matches!(&store.opens()[..], [open] if open.state == OpenState::Pending),
@@ -182,10 +191,7 @@ fn a_successor_closes_an_open_nobody_was_told_of() -> Outcome {
     let second = client_on(address, "orphan", store.clone(), &[], patience)?;
     assert_eq!(second.counts.orphans.load(Ordering::Relaxed), 1);
     assert_eq!(store.opens(), []);
-    assert_eq!(
-        other.getattr(&me, &file.handle).err(),
-        Some(Error::Status(STALE))
-    );
+    assert!(refused(&other.getattr(&me, &file.handle).err(), STALE));
     Ok(())
 }
 
@@ -207,10 +213,8 @@ fn revoked_state_is_marked_lost_when_the_server_says_so() -> Outcome {
 
     one.renew()?;
     assert_eq!(one.counts.lost.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        one.ask().lock(open, LockOwner(1), FIRST_BYTES),
-        Err(Error::Lost)
-    );
+    let lock = one.ask().lock(open, LockOwner(1), FIRST_BYTES);
+    assert!(matches!(lock, Err(Error::Lost)), "{lock:?}");
     one.renew()?;
     assert_eq!(one.counts.lost.load(Ordering::Relaxed), 1);
     Ok(())

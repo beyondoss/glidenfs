@@ -1,8 +1,7 @@
 //! One trait for every value that crosses the wire, and the two macros that
 //! declare a message once: its fields are written and read in the order given.
 use crate::{
-    status::BAD_XDR,
-    xdr::{Input, Output, Result},
+    xdr::{Coded, Input, Malformed, Output},
 };
 
 /// NFS4_FHSIZE (RFC 8881 §2.2.5): the longest filehandle.
@@ -19,9 +18,9 @@ pub const TARGET_SIZE: usize = 4096;
 /// A value with one XDR form.
 pub trait Xdr<'a>: Sized {
     /// Append the value to `out`.
-    fn encode(&self, out: &mut Output) -> Result<()>;
+    fn encode(&self, out: &mut Output) -> Coded<()>;
     /// Read the value, borrowing its counted fields from the record.
-    fn decode(x: &mut Input<'a>) -> Result<Self>;
+    fn decode(x: &mut Input<'a>) -> Coded<Self>;
 }
 
 /// A counted opaque of at most `MAX` bytes.
@@ -38,74 +37,74 @@ pub type Target<'a> = Bytes<'a, TARGET_SIZE>;
 pub type Data<'a> = Bytes<'a, DATA_SIZE>;
 
 impl<'a, const MAX: usize> Xdr<'a> for Bytes<'a, MAX> {
-    fn encode(&self, out: &mut Output) -> Result<()> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
         if self.0.len() > MAX {
-            return Err(BAD_XDR);
+            return Err(Malformed);
         }
         out.opaque(self.0)
     }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
         Ok(Self(x.opaque(MAX)?))
     }
 }
 
 impl<'a> Xdr<'a> for u32 {
-    fn encode(&self, out: &mut Output) -> Result<()> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
         out.word(*self);
         Ok(())
     }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
         x.word()
     }
 }
 
 impl<'a> Xdr<'a> for u64 {
-    fn encode(&self, out: &mut Output) -> Result<()> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
         out.quad(*self);
         Ok(())
     }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
         x.quad()
     }
 }
 
 impl<'a> Xdr<'a> for bool {
-    fn encode(&self, out: &mut Output) -> Result<()> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
         out.word(u32::from(*self));
         Ok(())
     }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
         x.boolean()
     }
 }
 
 /// A fixed-length opaque of 16 bytes.
 impl<'a> Xdr<'a> for [u8; 16] {
-    fn encode(&self, out: &mut Output) -> Result<()> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
         out.0.extend_from_slice(self);
         Ok(())
     }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
         x.fixed()
     }
 }
 
 impl<'a> Xdr<'a> for () {
-    fn encode(&self, _: &mut Output) -> Result<()> {
+    fn encode(&self, _: &mut Output) -> Coded<()> {
         Ok(())
     }
-    fn decode(_: &mut Input<'a>) -> Result<Self> {
+    fn decode(_: &mut Input<'a>) -> Coded<Self> {
         Ok(())
     }
 }
 
 /// XDR optional-data (RFC 4506 §4.19).
 impl<'a, T: Xdr<'a>> Xdr<'a> for Option<T> {
-    fn encode(&self, out: &mut Output) -> Result<()> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
         out.word(u32::from(self.is_some()));
         self.as_ref().map_or(Ok(()), |value| value.encode(out))
     }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
         x.boolean()?.then(|| T::decode(x)).transpose()
     }
 }
@@ -113,12 +112,12 @@ impl<'a, T: Xdr<'a>> Xdr<'a> for Option<T> {
 /// An XDR variable-length array. Nothing is allocated for the count: each
 /// element must be read from the record before it takes memory.
 impl<'a, T: Xdr<'a>> Xdr<'a> for Vec<T> {
-    fn encode(&self, out: &mut Output) -> Result<()> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
         // discard: TryFromIntError carries no information; the size is the caller's
-        out.word(u32::try_from(self.len()).map_err(|_| BAD_XDR)?);
+        out.word(u32::try_from(self.len()).map_err(|_| Malformed)?);
         self.iter().try_for_each(|value| value.encode(out))
     }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
         let count = x.word()?;
         let mut all = Self::new();
         for _ in 0..count {
@@ -142,11 +141,11 @@ macro_rules! record {
         impl<'x $(, $life)?> $crate::codec::Xdr<'x> for $name $(<$life>)?
         $(where 'x: $life)?
         {
-            fn encode(&self, out: &mut $crate::xdr::Output) -> $crate::xdr::Result<()> {
+            fn encode(&self, out: &mut $crate::xdr::Output) -> $crate::xdr::Coded<()> {
                 $($crate::codec::Xdr::encode(&self.$field, out)?;)*
                 Ok(())
             }
-            fn decode(x: &mut $crate::xdr::Input<'x>) -> $crate::xdr::Result<Self> {
+            fn decode(x: &mut $crate::xdr::Input<'x>) -> $crate::xdr::Coded<Self> {
                 Ok(Self { $($field: $crate::codec::Xdr::decode(x)?),* })
             }
         }
@@ -169,7 +168,7 @@ macro_rules! union {
         impl<'x $(, $life)?> $crate::codec::Xdr<'x> for $name $(<$life>)?
         $(where 'x: $life)?
         {
-            fn encode(&self, out: &mut $crate::xdr::Output) -> $crate::xdr::Result<()> {
+            fn encode(&self, out: &mut $crate::xdr::Output) -> $crate::xdr::Coded<()> {
                 match self {
                     $(Self::$variant { $($field),* } => {
                         out.word($number);
@@ -178,10 +177,10 @@ macro_rules! union {
                 }
                 Ok(())
             }
-            fn decode(x: &mut $crate::xdr::Input<'x>) -> $crate::xdr::Result<Self> {
+            fn decode(x: &mut $crate::xdr::Input<'x>) -> $crate::xdr::Coded<Self> {
                 Ok(match x.word()? {
                     $($number => Self::$variant { $($field: $crate::codec::Xdr::decode(x)?),* },)*
-                    _ => return Err($crate::status::BAD_XDR),
+                    _ => return Err($crate::xdr::Malformed),
                 })
             }
         }
@@ -196,10 +195,10 @@ macro_rules! id {
         pub struct $name(pub $type);
 
         impl<'x> $crate::codec::Xdr<'x> for $name {
-            fn encode(&self, out: &mut $crate::xdr::Output) -> $crate::xdr::Result<()> {
+            fn encode(&self, out: &mut $crate::xdr::Output) -> $crate::xdr::Coded<()> {
                 $crate::codec::Xdr::encode(&self.0, out)
             }
-            fn decode(x: &mut $crate::xdr::Input<'x>) -> $crate::xdr::Result<Self> {
+            fn decode(x: &mut $crate::xdr::Input<'x>) -> $crate::xdr::Coded<Self> {
                 $crate::codec::Xdr::decode(x).map(Self)
             }
         }

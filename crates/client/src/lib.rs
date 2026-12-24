@@ -9,3 +9,4 @@ pub mod fuse;
 pub mod nfs;
 pub mod privileges;
 pub mod supervisor;
+mod sync;

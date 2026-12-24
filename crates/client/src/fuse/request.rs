@@ -5,11 +5,12 @@ use super::{
     call::Call,
     slots::{Pool, Slot},
 };
+use crate::sync::lock;
 use rustix::io::Errno;
 use std::{
     collections::HashMap,
     os::fd::{AsFd, OwnedFd},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
+    sync::{Arc, Mutex, MutexGuard, atomic::Ordering},
 };
 
 /// Where a request that has not been answered is.
@@ -41,10 +42,8 @@ pub(super) struct Shared {
 }
 
 impl Shared {
-    /// Each change under this lock is one insert or remove, so it is whole
-    /// under a poisoned lock too.
     pub(super) fn room(&self) -> MutexGuard<'_, Room> {
-        self.room.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.room)
     }
 
     /// Write the answer from locked memory: the request's own slot past the
@@ -54,7 +53,7 @@ impl Shared {
         let mut spare;
         let mut out = slot.after_request();
         if out.len() < abi::OUT_HEADER + data.len() {
-            spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+            spare = lock(&self.spare);
             out = spare.whole();
         }
         if let Err(e) = abi::answer(device, out, unique, error, data) {

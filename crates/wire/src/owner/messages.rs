@@ -3,8 +3,7 @@ use super::{Change, Cursor, GrantId, OwnerId, Position, SessionId};
 use crate::{
     attr::Attr,
     codec::{Handle, Name, Target, Xdr, record},
-    status::BAD_XDR,
-    xdr::{Input, Output, Result},
+    xdr::{Coded, Input, Malformed, Output},
 };
 
 record! {
@@ -38,7 +37,7 @@ pub enum Hello {
 }
 
 impl<'a> Xdr<'a> for Hello {
-    fn encode(&self, out: &mut Output) -> Result<()> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
         match self {
             Self::Welcome { applied, held } => {
                 out.word(0);
@@ -51,14 +50,14 @@ impl<'a> Xdr<'a> for Hello {
             }
         }
     }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
         Ok(match x.word()? {
             0 => Self::Welcome {
                 applied: Position::decode(x)?,
                 held: Vec::decode(x)?,
             },
             1 => Self::Version(x.word()?),
-            _ => return Err(BAD_XDR),
+            _ => return Err(Malformed),
         })
     }
 }

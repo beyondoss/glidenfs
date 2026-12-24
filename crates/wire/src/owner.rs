@@ -21,8 +21,8 @@ pub use messages::{
 
 use crate::{
     codec::{Xdr, id, record},
-    status::{BAD_XDR, OK},
-    xdr::{Input, Output, Result, Status},
+    status::OK,
+    xdr::{Coded, Input, Malformed, Output, Status},
 };
 
 /// The program number, in the range RFC 5531 §12 leaves to users.
@@ -116,13 +116,13 @@ pub enum Answer<T> {
 const FAILED: u32 = u32::MAX;
 
 impl<'a, T: Xdr<'a>> Xdr<'a> for Answer<T> {
-    fn encode(&self, out: &mut Output) -> Result<()> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
         match self {
             Self::Done(value) => {
                 out.word(OK.0);
                 value.encode(out)
             }
-            Self::Refused(status) if *status == OK || status.0 == FAILED => Err(BAD_XDR),
+            Self::Refused(status) if *status == OK || status.0 == FAILED => Err(Malformed),
             Self::Refused(status) => {
                 out.word(status.0);
                 Ok(())
@@ -135,7 +135,7 @@ impl<'a, T: Xdr<'a>> Xdr<'a> for Answer<T> {
             }
         }
     }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
         Ok(match x.word()? {
             word if word == OK.0 => Self::Done(T::decode(x)?),
             FAILED => Self::Failed {
