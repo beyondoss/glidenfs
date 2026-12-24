@@ -67,6 +67,14 @@ fn path(of: &Path) -> io::Result<&str> {
         .ok_or_else(|| io::ErrorKind::InvalidInput.into())
 }
 
+/// Nothing of the folder is lent from here on: it is taken back, by a change
+/// through the other mount, and this one is not lent it again while `unlent`
+/// is there.
+fn taken_and_kept(other: &Path, unlent: &Path) -> io::Result<()> {
+    fs::write(unlent, b"")?;
+    fs::write(other.join("poke"), b"poke")
+}
+
 /// What `ask` prints of `file`.
 fn asked(file: &str) -> io::Result<String> {
     let mut asking = Script::start(&["ask", file])?;
@@ -78,7 +86,8 @@ fn asked(file: &str) -> io::Result<String> {
 /// F_GETLK names the lock in the way as it is, a read lock as a read lock:
 /// asked at the server, then here of a lock the server has, then here of one
 /// taken here.
-fn asked_about(folder: &Path, unlent: &Path) -> io::Result<()> {
+fn asked_about(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
+    taken_and_kept(other, unlent)?;
     let file = folder.join("asked");
     fs::write(&file, [0; 4096])?;
     let file = path(&file)?;
@@ -108,7 +117,8 @@ fn asked_about(folder: &Path, unlent: &Path) -> io::Result<()> {
 
 /// A lock taken through the server's open holds against one taken after the
 /// folder was lent.
-fn across_the_lending(folder: &Path, unlent: &Path) -> io::Result<()> {
+fn across_the_lending(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
+    taken_and_kept(other, unlent)?;
     let file = folder.join("guarded");
     fs::write(&file, [0; 4096])?;
     let mut first = Script::start(&["held", path(&file)?])?;
@@ -130,9 +140,8 @@ fn across_the_lending(folder: &Path, unlent: &Path) -> io::Result<()> {
 /// Processes of both kinds take and let go of locks while the folder is lent,
 /// taken back and lent again.
 fn stormed(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
-    fs::write(unlent, b"")?;
-    // Taken back, so that the first wave opens at the server.
-    fs::write(other.join("poke"), b"poke")?;
+    // So that the first wave opens at the server.
+    taken_and_kept(other, unlent)?;
     let file = folder.join("counted");
     fs::write(&file, [0; 4096])?;
     let seconds = STORM.as_secs().to_string();
@@ -182,8 +191,12 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path) -> io::Result<()> {
     fs::write(unlent, b"")?;
     fs::create_dir(a)?;
     let cases: [(&str, &dyn Fn() -> io::Result<()>); 6] = [
-        ("asked", &|| asked_about(&made(a, "asked")?, unlent)),
-        ("across", &|| across_the_lending(a, unlent)),
+        ("asked", &|| {
+            asked_about(&made(a, "asked")?, &b.join("asked"), unlent)
+        }),
+        ("across", &|| {
+            across_the_lending(&made(a, "across")?, &b.join("across"), unlent)
+        }),
         ("storm", &|| stormed(a, b, unlent)),
         ("sqlite", &|| {
             database((&made(a, "plain")?, b, unlent), "0", false)
