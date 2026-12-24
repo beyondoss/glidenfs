@@ -525,7 +525,7 @@ pub(crate) fn tcp_connection(
         buffers: &hand.capacity.buffers,
         workers: Some(staff),
         // A Kerberos export keeps one reader per connection, unchanged.
-        lends: hand.export.integrity.is_none(),
+        lends: !hand.export.protected(),
     };
     let followers = &hand.capacity.followers;
     let mut lent = None;
