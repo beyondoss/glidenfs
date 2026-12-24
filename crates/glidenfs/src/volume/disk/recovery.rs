@@ -62,12 +62,21 @@ impl Volume {
         recovery: bool,
         shares: Shares,
     ) -> io::Result<Self> {
+        // The same open file description, so the lock covers what is served.
+        let tree = locked.0.try_clone()?;
+        let held = |volume: io::Result<Self>| {
+            volume.map(|mut volume| {
+                volume.tree_lock = Some(locked);
+                volume
+            })
+        };
         if recovery {
             // While the volume has room: clients may leave none.
             snapshot::provision(private)?;
             resume::provision(private)?;
             revocation::Directory::of(private)?.provision()?;
-            return Self::from_root(locked.0, Some(private.try_clone()?), exports, shares);
+            let private = Some(private.try_clone()?);
+            return held(Self::from_root(tree, private, exports, shares));
         }
         // Ephemeral storage (random identity, nothing persisted) is a test
         // fixture. A production build has no way to construct it.
@@ -77,7 +86,7 @@ impl Volume {
             "ephemeral storage needs a fixture build; use recovery mode",
         ));
         #[cfg(feature = "fixture")]
-        Self::from_root(locked.0, None, exports, shares)
+        held(Self::from_root(tree, None, exports, shares))
     }
 
     /// `scope` names the listener's grant. A changed grant starts a new

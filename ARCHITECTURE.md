@@ -60,6 +60,10 @@ chown -R 4294967294:4294967294 ROOT/private
 
 A Kerberos export also needs `ROOT/private/keytab` and an `--identity`.
 
+One server at a time has a tree: it holds an exclusive `flock` on `v000` and unlocks it
+when it stops, not only by closing its descriptor, since a process another thread is
+starting holds a copy of each descriptor until it execs and would keep the lock.
+
 #### A volume its clients filled
 
 A server that restarts has records to write, so clients must not be able to
