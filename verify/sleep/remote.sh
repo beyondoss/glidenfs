@@ -22,7 +22,8 @@ sudo truncate -s 1G /srv/sl/base.img
 sudo mkfs.ext4 -q -F -d /var/tmp/root /srv/sl/base.img
 mkdir -p "$here/out"
 rc=0
-sudo python3 -I -u "$here/chain.py" "$1" "$here" || rc=$?
+script=chain.py; [ "$1" != extra ] || script=extra.py
+sudo python3 -I -u "$here/$script" "$1" "$here" || rc=$?
 sudo chmod -R a+rX "$here/out"
 sudo gzip -9 "$here"/out/*.pcap "$here"/out/*.console 2>/dev/null || true
 exit $rc

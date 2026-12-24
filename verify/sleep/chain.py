@@ -68,7 +68,7 @@ def must(method, path, body=None):
 class GlideFS:
     """One GlideFS over `cache`, settings as the lab node with one ublk queue per device."""
     def __init__(self):
-        self.proc, self.cache, self.generation = None, None, 0
+        self.proc, self.cache, self.generation, self.memory_gb = None, None, 0, 1.0
 
     def start(self):
         self.generation += 1
@@ -76,7 +76,7 @@ class GlideFS:
         os.makedirs(f"{self.cache}/tmp")
         cfg = f"{WORK}/glidefs.toml"
         with open(cfg, "w") as f:
-            f.write(f'[cache]\ndir = "{self.cache}"\ndisk_size_gb = 30\nmemory_size_gb = 1.0\nssd_cache_size_gb = 10\n\n'
+            f.write(f'[cache]\ndir = "{self.cache}"\ndisk_size_gb = 30\nmemory_size_gb = {self.memory_gb}\nssd_cache_size_gb = 10\n\n'
                     f'[storage]\nurl = "s3://glide/data"\n\n[aws]\nendpoint = "http://127.0.0.1:7070"\nallow_http = "true"\nregion = "us-east-1"\n'
                     f'access_key_id = "{KEY}"\nsecret_access_key = "{KEYSECRET}"\n\n[servers.nbd]\nmax_s3_uploads = 16\n'
                     f'api_address = "127.0.0.1:9113"\n\n[servers.ublk]\nnr_queues = 1\n')
@@ -653,29 +653,6 @@ def big_path(n):
     f = (n * 3001 + 17) % BIG_FILES
     return f"/mnt/s/files/d{f // 1000}/f{f}"
 
-def mount_profile(L, v):
-    """Where the time of one warm ext4 mount goes: the kernel's function graph of ext4_fill_super, two levels deep."""
-    trace = "/sys/kernel/tracing"
-    def put(name, value):
-        with open(f"{trace}/{name}", "w") as f:
-            f.write(value)
-    if v.state != "asleep":
-        L.sleep(v)
-    v.attach()
-    put("set_graph_function", "ext4_fill_super")
-    put("max_graph_depth", "3")
-    put("current_tracer", "function_graph")
-    t = now()
-    v.mount()
-    took = now() - t
-    put("current_tracer", "nop")
-    lines = read(f"{trace}/trace").splitlines()
-    with open(f"{OUT}/mount-{v.i}.trace", "w") as f:
-        f.write("\n".join(lines))
-    slow = [x.split(")", 1)[1].rstrip() for x in lines if (m := re.search(r"([\d.]+) us", x)) and float(m[1]) > 3000]
-    rec("mount_profile", vol=v.i, mount_ms=round(took * 1000, 2), over_3ms=slow[-40:])
-    v.state = "resting"
-
 def main():
     resource.setrlimit(resource.RLIMIT_NOFILE, (1 << 19, 1 << 19))
     for d in (f"{WORK}/vol", f"{WORK}/claims", f"{WORK}/s3/glide", OUT):
@@ -738,11 +715,6 @@ def main():
             cold(L, big, "big-cold", big_path(BIG_N + n))
         for v in small:
             cold(L, v, "cold", f"/mnt/s/files/f{FILES - 1 - v.i}")
-        for g in L.guests.values():
-            if not g.paused:
-                g.state("Paused")
-        for n in range(3):
-            mount_profile(L, small[0])
         rec("done")
     finally:
         for g in [*(L.guests.values() if L else []), *(getattr(L, "guests_pending", {}).values() if L else [])]:
@@ -753,4 +725,5 @@ def main():
             gfs.proc.kill()
         gw.kill()
 
-main()
+if __name__ == "__main__":
+    main()
