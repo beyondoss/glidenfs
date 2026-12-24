@@ -15,7 +15,9 @@
 //! * on [`Reply::Flush`] it makes the volume durable, outside the table's
 //!   lock, then says [`Event::SyncDone`] with the same position;
 //! * it keeps sending a recall for every number in [`Server::recalled`];
-//! * it says [`Event::Gone`] for a client that disconnects.
+//! * it says [`Event::Gone`] for a client that disconnects;
+//! * the platform says [`Event::Woke`] for every sleep it announced, whether or
+//!   not that holder ran again.
 //!
 //! What Verus holds it to, with no bound on the history:
 //! * no two grants overlap, so no node ever has two owners;
