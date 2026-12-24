@@ -60,8 +60,27 @@ impl Server {
         Self::serving(name, true)
     }
 
+    /// A server that lends folders, over a volume `made` has set up: it is
+    /// run with the volume's folder made and nothing else there.
+    #[allow(dead_code, reason = "the lent test fills a volume of its own")]
+    pub(crate) fn lending_over(
+        name: &str,
+        made: impl FnOnce(&std::path::Path) -> Result<()>,
+    ) -> Result<Self> {
+        Self::serving_over(name, true, made)
+    }
+
     fn serving(name: &str, lends: bool) -> Result<Self> {
+        Self::serving_over(name, lends, |_| Ok(()))
+    }
+
+    fn serving_over(
+        name: &str,
+        lends: bool,
+        made: impl FnOnce(&std::path::Path) -> Result<()>,
+    ) -> Result<Self> {
         let root = fresh_root(name)?;
+        made(&root.join("v000"))?;
         // The identity key and epoch a new volume starts from.
         let mut key = [0_u8; 32];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;

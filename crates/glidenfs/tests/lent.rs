@@ -439,7 +439,9 @@ fn parent() -> io::Result<()> {
             .status()?;
         check(|| format!("the program ended: {status}"), status.success())?;
     }
-    for phase in ["paged", "points", "listed", "mapped", "refused", "names", "full"] {
+    for phase in [
+        "paged", "points", "listed", "mapped", "refused", "names", "full",
+    ] {
         if wanted(phase) {
             rare::run(&dir, phase, server.id())?;
         }
@@ -474,6 +476,61 @@ fn parent() -> io::Result<()> {
     }
     joined("mount a", a)?;
     joined("mount b", b)?;
+    fs::remove_dir_all(&dir)?;
+    if wanted("full") {
+        full_volume()?;
+    }
+    Ok(())
+}
+
+/// The size of the volume that is filled: a grant needs room for 200 MiB.
+const SMALL_VOLUME: &str = "512M";
+
+/// A volume that is its own file system, small enough to fill: the mount's
+/// ring and the guest's other files are on another.
+struct SmallVolume(PathBuf);
+
+impl SmallVolume {
+    fn at(volume: &Path) -> io::Result<Self> {
+        let image = volume.with_extension("img");
+        let made = Command::new("truncate")
+            .args(["-s", SMALL_VOLUME])
+            .arg(&image)
+            .status()?;
+        check(|| format!("truncate: {made}"), made.success())?;
+        let made = Command::new("mkfs.ext4").arg("-q").arg("-F").arg(&image).status()?;
+        check(|| format!("mkfs.ext4: {made}"), made.success())?;
+        let mounted = Command::new("mount").args(["-o", "loop"]).arg(&image).arg(volume).status()?;
+        check(|| format!("mount: {mounted}"), mounted.success())?;
+        Ok(Self(volume.to_path_buf()))
+    }
+}
+
+impl Drop for SmallVolume {
+    fn drop(&mut self) {
+        let _ = Command::new("umount").arg(&self.0).status();
+    }
+}
+
+/// A holder's changes meet a full volume, on a server of its own.
+fn full_volume() -> io::Result<()> {
+    let mut held = None;
+    let mut server = Server::lending_over("lentfull", |volume| {
+        held = Some(SmallVolume::at(volume)?);
+        Ok(())
+    })?;
+    let dir = server.root().with_extension("mount");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("export"),
+        server.root().as_os_str().as_encoded_bytes(),
+    )?;
+    let a = mounted(&dir, "a", server.address())?;
+    rare::run(&dir, "full", server.id())?;
+    fuse::detach(&dir.join("a"))?;
+    joined("mount a", a)?;
+    server.kill()?;
+    drop(held);
     fs::remove_dir_all(&dir)
 }
 

@@ -476,7 +476,12 @@ fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
 fn refused_names(holder: &Path) -> io::Result<()> {
     fs::create_dir(holder)?;
     borrow(holder)?;
-    let private = |name: &str| holder.join(format!("{}{name}", glidenfs_wire::STAGED_PREFIX.escape_ascii()));
+    let private = |name: &str| {
+        holder.join(format!(
+            "{}{name}",
+            glidenfs_wire::STAGED_PREFIX.escape_ascii()
+        ))
+    };
     let invalid = |what: &str, result: io::Result<()>| {
         let errno = result.err().and_then(|e| e.raw_os_error());
         check(
@@ -510,7 +515,7 @@ fn fill(export: &Path) -> io::Result<File> {
     use rustix::fs::{FallocateFlags, fallocate};
     let filler = File::create(export.join("filler"))?;
     let mut size = 0;
-    for step in [16 << 20, 1 << 20] {
+    for step in [32 << 20, 1 << 20] {
         while fallocate(&filler, FallocateFlags::empty(), size, step).is_ok() {
             size += step;
         }

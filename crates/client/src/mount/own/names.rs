@@ -17,10 +17,10 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{GrantId, Millis, NodeId};
 use glidenfs_wire::{
+    STAGED_PREFIX,
     attr::{Attr, FileType},
     codec::Bytes,
     owner::{Change, Made, New, SetAttr, SetTime},
-    STAGED_PREFIX,
 };
 use rustix::io::Errno;
 use std::time::Duration;
