@@ -1782,7 +1782,9 @@ the answers that move its own clock, GRANT and RENEW, are refused (no other
 reply does), its changes and adoptions are answered that the grant is gone, and
 one lease later, when whatever it was last told has run out, it is ended as a
 lapsed owner in the way is. There is no way back: progress after it is overdue
-does not count. What was applied stays. So whoever keeps asking goes on within
+does not count. Nor does it give anything back early: names it lent may still
+be in use, and it has forgotten what it was told is gone, so RELEASE is told to
+wait. What was applied stays. So whoever keeps asking goes on within
 two leases of an owner that gets nowhere, and within six of any.
 
 The time is kept only while somebody keeps asking (a gap of a lease starts it
