@@ -24,7 +24,10 @@
 //! stream, a full socket, a callback to send, no room in the connection's
 //! budget, a stop, a connection that is calm again) calls the home, which has
 //! the deadlines, and runs the reader's loop unchanged.
-use super::{Conn, Hand, Job, Role, Serving, Work};
+use super::{
+    Conn, Hand, Hands, Job, Records, Role, Serving, Staff, Work, inline, stream, stream::Inbound,
+    stream::socket::Socket, take,
+};
 use crate::{limits::WORKER_QUIET, sync::lock_io, wake::Wake};
 use rustix::event::{PollFd, PollFlags, Timespec, epoll, poll};
 use rustix::io::Errno;
@@ -245,7 +248,7 @@ impl Followers {
             workers: None,
             lends: false,
         };
-        let step = super::lead(&mut role, &serving);
+        let step = turn(&mut role, &serving);
         if let Ok(mut slot) = lock_io(&conn.slot) {
             slot.heard = Some(role.heard);
         }
@@ -360,11 +363,101 @@ impl Followers {
                 lock_io(&conn.slot)?.role = Some(role);
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    super::stream::Idle(idle.unwrap_or_default()),
+                    stream::Idle(idle.unwrap_or_default()),
                 ));
             }
             return Ok(role);
         }
+    }
+}
+
+/// The home's side of a connection: the reader's loop, lending the role each
+/// time the loop gives back a request to run elsewhere. `lent` is the token of
+/// a connection that joined the followers' set.
+pub(super) fn home(
+    role: &mut Option<Box<Role>>,
+    conn: &Arc<Conn>,
+    lent: &mut Option<u64>,
+    serving: &Serving<'_, Arc<Socket>>,
+    staff: &Staff<'_, '_>,
+    on_auth: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let hand = staff.0;
+    let followers = &hand.capacity.followers;
+    while let Some(held) = role.as_mut() {
+        let Some(job) = super::drive(held, serving, on_auth)? else {
+            break;
+        };
+        if lent.is_none() {
+            *lent = followers.register(Arc::clone(conn));
+        }
+        // The home never runs a request while its role is lent: it is where a
+        // follower sends what it may not do itself. So the request goes to a
+        // worker, and without one nothing is lent.
+        let Some(token) = lent.filter(|_| followers.staffed(hand)) else {
+            serving.hand_over(staff, job);
+            continue;
+        };
+        if let Err(job) = Hands::offer(staff, job) {
+            job.run(hand.export);
+            continue;
+        }
+        if let Some(away) = role.take() {
+            followers.lent(conn, away.heard)?;
+            followers.release(token, conn, away);
+        }
+        *role = Some(followers.park(token, conn, hand.stop)?);
+    }
+    Ok(())
+}
+
+/// A follower's turn with the role: requests that cost nothing are run here;
+/// the first that may block is returned, to run once the role has moved on.
+/// Nothing in it waits for the peer.
+fn turn(role: &mut Role, serving: &Serving<'_, Arc<Socket>>) -> io::Result<Next> {
+    let mut first = true;
+    loop {
+        if serving.stop.load(Ordering::Acquire) || serving.replies.stalled() {
+            return Ok(Next::Home);
+        }
+        serving.replies.failure()?;
+        role.bindings
+            .back
+            .flush(&mut role.callback, &mut Records(serving))?;
+        if !serving.replies.has_room(serving.buffers)? {
+            return Ok(Next::Home);
+        }
+        match stream::arrived(&mut role.input)? {
+            stream::Arrived::Record => {}
+            // Woken and nothing there: end of stream, or an error to meet.
+            stream::Arrived::Nothing if !first => return Ok(Next::Release),
+            stream::Arrived::Nothing | stream::Arrived::Part => return Ok(Next::Home),
+        }
+        first = false;
+        role.heard = Instant::now();
+        let Some(mut taken) = take(role, serving, &mut || Ok(()))? else {
+            continue;
+        };
+        let needs = taken.admitted.needs();
+        let (backlog, running) = (role.input.backlog(), serving.replies.running()? != 0);
+        role.placement
+            .place(needs, backlog, running, taken.out.protects_results());
+        if !needs.blocks() {
+            // What only the connection's reader can run has its bindings here.
+            let unrun = inline(
+                role,
+                serving,
+                taken.admitted,
+                &taken.request,
+                &mut taken.out,
+                true,
+            )?;
+            debug_assert!(unrun.is_none(), "a request that may wait came back");
+            continue;
+        }
+        let calm = backlog == 0 && !running && role.placement.calm();
+        let job = serving.job(taken.admitted, &mut taken.request, &mut taken.out)?;
+        return Ok(Next::Run { job, calm });
     }
 }
 
@@ -376,7 +469,7 @@ pub(super) enum Next {
     Home,
     /// A request to run. `calm`: the connection has stopped overlapping.
     Run {
-        job: Box<Job<Arc<super::stream::socket::Socket>>>,
+        job: Box<Job<Arc<Socket>>>,
         calm: bool,
     },
 }

@@ -528,33 +528,14 @@ pub(crate) fn tcp_connection(
     };
     let followers = &hand.capacity.followers;
     let mut lent = None;
-    let result = (|| -> io::Result<()> {
-        while let Some(home) = role.as_mut() {
-            let Some(job) = drive(home, &serving, &mut authenticated)? else {
-                break;
-            };
-            if lent.is_none() {
-                lent = followers.register(Arc::clone(&conn));
-            }
-            // The home never runs a request while its role is lent: it is
-            // where a follower sends what it may not do itself. So the
-            // request goes to a worker, and without one nothing is lent.
-            let Some(token) = lent.filter(|_| followers.staffed(hand)) else {
-                serving.hand_over(staff, job);
-                continue;
-            };
-            if let Err(job) = Hands::offer(staff, job) {
-                job.run(hand.export);
-                continue;
-            }
-            if let Some(away) = role.take() {
-                followers.lent(&conn, away.heard)?;
-                followers.release(token, &conn, away);
-            }
-            role = Some(followers.park(token, &conn, hand.stop)?);
-        }
-        Ok(())
-    })();
+    let result = follow::home(
+        &mut role,
+        &conn,
+        &mut lent,
+        &serving,
+        staff,
+        &mut authenticated,
+    );
     // A follower that ended the connection left the role in the slot.
     if role.is_none() {
         role = lock_io(&conn.slot)?.role.take();
@@ -768,56 +749,6 @@ fn inline<I: Inbound, T: Transport>(
             serving.send(out)?;
             Ok(None)
         }
-    }
-}
-
-/// A follower's turn with the role: requests that cost nothing are run here;
-/// the first that may block is returned, to run once the role has moved on.
-/// Nothing in it waits for the peer.
-fn lead(role: &mut Role, serving: &Serving<'_, Arc<Socket>>) -> io::Result<follow::Next> {
-    let mut first = true;
-    loop {
-        if serving.stop.load(Ordering::Acquire) || serving.replies.stalled() {
-            return Ok(follow::Next::Home);
-        }
-        serving.replies.failure()?;
-        role.bindings
-            .back
-            .flush(&mut role.callback, &mut Records(serving))?;
-        if !serving.replies.has_room(serving.buffers)? {
-            return Ok(follow::Next::Home);
-        }
-        match stream::arrived(&mut role.input)? {
-            stream::Arrived::Record => {}
-            // Woken and nothing there: end of stream, or an error to meet.
-            stream::Arrived::Nothing if !first => return Ok(follow::Next::Release),
-            stream::Arrived::Nothing | stream::Arrived::Part => return Ok(follow::Next::Home),
-        }
-        first = false;
-        role.heard = Instant::now();
-        let Some(mut taken) = take(role, serving, &mut || Ok(()))? else {
-            continue;
-        };
-        let needs = taken.admitted.needs();
-        let (backlog, running) = (role.input.backlog(), serving.replies.running()? != 0);
-        role.placement
-            .place(needs, backlog, running, taken.out.protects_results());
-        if !needs.blocks() {
-            // What only the connection's reader can run has its bindings here.
-            let unrun = inline(
-                role,
-                serving,
-                taken.admitted,
-                &taken.request,
-                &mut taken.out,
-                true,
-            )?;
-            debug_assert!(unrun.is_none(), "a request that may wait came back");
-            continue;
-        }
-        let calm = backlog == 0 && !running && role.placement.calm();
-        let job = serving.job(taken.admitted, &mut taken.request, &mut taken.out)?;
-        return Ok(follow::Next::Run { job, calm });
     }
 }
 
