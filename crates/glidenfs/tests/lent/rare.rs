@@ -71,18 +71,6 @@ fn until(what: &str, patience: Duration, mut done: impl FnMut() -> bool) -> io::
     Ok(())
 }
 
-/// [`borrow`], again and again: after a take back or a restart the server
-/// lends nothing for a while.
-fn borrow_again(folder: &Path) -> io::Result<()> {
-    let began = Instant::now();
-    loop {
-        match borrow(folder) {
-            Ok(()) => return Ok(()),
-            Err(e) => check(|| e.to_string(), began.elapsed() < LONG)?,
-        }
-    }
-}
-
 /// Every name below `root` with its kind, mode, links and bytes.
 fn tree(root: &Path, below: &Path, into: &mut Vec<String>) -> io::Result<()> {
     let mut entries: Vec<_> = fs::read_dir(root.join(below))?.collect::<io::Result<_>>()?;
@@ -252,7 +240,7 @@ fn every_point(dir: &Path, folder: &Path, export: &Path) -> io::Result<()> {
             let case = format!("{}-{point:?}", change.name);
             let at = folder.join(&case);
             fs::create_dir(&at)?;
-            borrow_again(folder)?;
+            borrow(folder)?;
             let held = (change.ready)(&at)?;
             File::open(&at)?.sync_all()?;
             let before = fs::read_to_string(&pid)?;
@@ -275,7 +263,7 @@ fn every_point(dir: &Path, folder: &Path, export: &Path) -> io::Result<()> {
 /// the server, and every name is told once.
 fn taken_back_while_listing(holder: &Path, other: &Path) -> io::Result<()> {
     fs::create_dir(holder)?;
-    borrow_again(holder)?;
+    borrow(holder)?;
     // Many pages of the kernel's listing.
     let mut made: Vec<String> = (0..600).map(|i| format!("listed-{i:0>40}")).collect();
     for name in &made {
@@ -308,7 +296,7 @@ fn taken_back_while_listing(holder: &Path, other: &Path) -> io::Result<()> {
 /// shows the new time.
 fn listed_after_stat(holder: &Path, other: &Path) -> io::Result<()> {
     fs::create_dir(holder)?;
-    borrow_again(holder)?;
+    borrow(holder)?;
     let mut held = rustix::fs::Dir::read_from(File::open(holder)?)?;
     let mut names = move || -> io::Result<Vec<String>> {
         held.rewind();
@@ -335,7 +323,7 @@ fn listed_after_stat(holder: &Path, other: &Path) -> io::Result<()> {
             names()?.contains(&name),
         )?;
         if round % 10 == 9 {
-            borrow_again(holder)?;
+            borrow(holder)?;
         }
     }
     println!("LENT no old name after the new time");
@@ -368,7 +356,7 @@ fn mapped_while_taken_back(dir: &Path, holder: &Path, other: &Path) -> io::Resul
     fs::create_dir(holder)?;
     let path = holder.join("mapped");
     fs::write(&path, vec![0_u8; 64 << 12])?;
-    borrow_again(holder)?;
+    borrow(holder)?;
     let stop = dir.join("stop-mapping");
     let mut writer = Command::new("python3")
         .args(["-c", MAPPER])
@@ -439,12 +427,12 @@ fn after_the_loss(holder: &Path, dirty: File, idle: File) -> io::Result<()> {
         again == b"synced",
     )?;
     drop((dirty, idle));
-    borrow_again(holder)
+    borrow(holder)
 }
 
 fn lost_files(holder: &Path) -> io::Result<(File, File)> {
     fs::create_dir(holder)?;
-    borrow_again(holder)?;
+    borrow(holder)?;
     let synced = File::create(holder.join("synced"))?;
     synced.write_all_at(b"synced", 0)?;
     synced.sync_all()?;
@@ -507,7 +495,7 @@ fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
 /// The guest goes with changes unsent: the server is left stopped.
 fn before_reboot(holder: &Path) -> io::Result<()> {
     fs::create_dir(holder)?;
-    borrow_again(holder)?;
+    borrow(holder)?;
     for i in 0..10 {
         let file = File::create(holder.join(format!("synced{i}")))?;
         file.write_all_at(format!("synced{i}").as_bytes(), 0)?;
@@ -561,11 +549,11 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),
         "before-forgotten" => {
             fs::create_dir(in_a("forgotten"))?;
-            borrow_again(&in_a("forgotten"))?;
+            borrow(&in_a("forgotten"))?;
             File::open(in_a("forgotten"))?.sync_all()
         }
         "after-forgotten" => {
-            borrow_again(&in_a("forgotten"))?;
+            borrow(&in_a("forgotten"))?;
             println!("LENT lent again under a new owner");
             Ok(())
         }

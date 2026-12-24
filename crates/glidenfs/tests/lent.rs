@@ -35,6 +35,9 @@ const ROLE: &str = "GNFS_LENT_ROLE";
 const DIR: &str = "GNFS_LENT_DIR";
 const SERVER: &str = "GNFS_LENT_SERVER";
 const PID: &str = "GNFS_LENT_SERVER_PID";
+/// The longest a folder may take to be lent: more than the server waits after
+/// taking one back.
+const LENDS: Duration = Duration::from_secs(150);
 /// The longest anything here may take.
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -62,7 +65,20 @@ fn signal_server(pid: &str, sent: Signal) -> io::Result<()> {
         }
         at += 1;
     }
-    all.iter().try_for_each(|pid| signal(pid, sent))
+    all.iter().try_for_each(|pid| signal(pid, sent))?;
+    if sent != Signal::STOP {
+        return Ok(());
+    }
+    // Or "with the server stopped" says nothing.
+    check(|| "the export's process was not found".into(), all.len() > 1)?;
+    let began = Instant::now();
+    for pid in &all {
+        while !fs::read_to_string(format!("/proc/{pid}/stat"))?.contains(") T ") {
+            check(|| format!("{pid} not stopped"), began.elapsed() < PATIENCE)?;
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(())
 }
 
 fn variable(name: &str) -> io::Result<String> {
@@ -109,18 +125,21 @@ fn mount_of(dir: &Path, folder: &Path) -> io::Result<String> {
 fn borrow(folder: &Path) -> io::Result<()> {
     let dir = PathBuf::from(variable(DIR)?);
     let mount = mount_of(&dir, folder)?;
-    for attempt in 0..20 {
+    // A folder just taken back is not lent again for a while.
+    let began = Instant::now();
+    for attempt in 0.. {
+        if began.elapsed() > LENDS {
+            break;
+        }
         let probe = folder.join(format!("probe{attempt}"));
         let made = probe.clone();
         let alone = without_server(move || fs::write(made, b"probe"))?;
-        eprintln!("LENT borrow attempt {attempt} alone {}", alone.is_some());
         fs::remove_file(&probe)?;
         if alone.is_some() {
             let before = counts::read(&dir, &mount)?;
             fs::File::create(&probe)?.sync_all()?;
             fs::remove_file(&probe)?;
             let after = counts::read(&dir, &mount)?;
-            eprintln!("LENT borrow {mount} {attempt}: {before:?} {after:?}");
             if after.0 > before.0 && after.1 == before.1 {
                 return Ok(());
             }
@@ -245,11 +264,6 @@ fn listed_while_changed(one: &Path, other: &Path) -> io::Result<()> {
 fn program(dir: &Path) -> io::Result<()> {
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?);
     let (a, b) = (dir.join("a").join("d"), dir.join("b").join("d"));
-    // Or "with the server stopped" says nothing below: a folder this mount has
-    // never listed cannot be.
-    let unlisted = dir.join("b");
-    let answered = without_server(move || Ok(fs::read_dir(unlisted)?.count()))?;
-    check(|| "a stopped server answers".into(), answered.is_none())?;
     fs::create_dir(&a)?;
     for i in 0..10 {
         fs::write(a.join(format!("f{i}")), format!("a{i}"))?;
