@@ -284,10 +284,7 @@ fn a_peer_that_drips_bytes_loses_its_pre_auth_slot() -> Result<()> {
     established.null(3)?;
     finish(server)?;
     assert!(cut_off.is_some(), "a dripping peer outlived {took:?}");
-    assert!(
-        took >= CUT_OFF_FROM,
-        "cut off early: {took:?}"
-    );
+    assert!(took >= CUT_OFF_FROM, "cut off early: {took:?}");
     assert!(took < 2 * DEADLINE, "cut off late: {took:?}");
     Ok(())
 }
