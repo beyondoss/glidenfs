@@ -169,6 +169,8 @@ struct Claim {
     moves: bool,
     /// It takes a name away: chains read before it ends are stale.
     renames: bool,
+    /// What had been forgotten when `node` was about to be read.
+    read_at: u64,
 }
 
 /// What a plain request holds while it runs.
@@ -184,6 +186,9 @@ pub(crate) struct Running<'a> {
     ids: Vec<u64>,
     /// Those noted on the copy of the grants, not in the table.
     noted: Vec<u64>,
+    /// The parents' stamp before this request's chains were read. Until it is
+    /// said, any: what such a request touches counts as anywhere.
+    pub(crate) read_at: u64,
 }
 
 impl Drop for Running<'_> {
@@ -421,6 +426,7 @@ impl Ownership {
                 owners: self,
                 ids: Vec::new(),
                 noted: Vec::new(),
+                read_at: u64::MAX,
             }));
         }
         Ok(Pass::Unwatched(guard))
@@ -747,6 +753,7 @@ impl Ownership {
                             node: node.clone(),
                             moves: server::moves_below(folder),
                             renames,
+                            read_at: pass.read_at,
                         };
                         table.running.insert(id, claim);
                         pass.ids.push(id);

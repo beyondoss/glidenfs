@@ -43,6 +43,8 @@ UID = 1000
 # A port also picks the server's host ids (`powercut.Server`), which end near 2^32: the ports are a few
 # hundred used in turn, below the ephemeral range.
 PORTS = 600
+# How often, after a change, somebody else on the volume fsyncs.
+NEIGHBOUR = 0.1
 # A grant sets 200 MiB and 20,000 inodes aside: the volume must have them.
 pc.IMAGE_MB = 768
 
@@ -340,6 +342,17 @@ def make_base(base):
     mnt.rmdir()
 
 
+def neighbour_fsync(mnt):
+    """Somebody else on the volume makes a file of theirs durable, outside the lent folder. On ext4 that
+    commits the journal, so every name change made so far survives a cut with whatever mark there is: a
+    real volume has this (another client's COMMIT, another owner's SYNC, the journal's own timer), and
+    without it a name change is only ever on disk together with the mark of the owner's own SYNC."""
+    with open(mnt / "v000" / "neighbour", "wb") as f:
+        f.write(b"theirs")
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def record(a, seed, w):
     shutil.rmtree(w, ignore_errors=True)
     w.mkdir(parents=True)
@@ -352,7 +365,7 @@ def record(a, seed, w):
     mnt.mkdir()
     server = None
     entries, groups = [], []
-    counts = dict(unplaced=0, syncs=0)
+    counts = dict(unplaced=0, syncs=0, neighbour=0)
     try:
         pc.sh("modprobe", "dm-log-writes")
         pc.sh("dmsetup", "create", dm, "--table", f"0 {pc.out('blockdev', '--getsz', ld)} log-writes {ld} {ll}")
@@ -366,6 +379,8 @@ def record(a, seed, w):
         assert grant is not None, "the grant was refused"
         mark("granted")
         known = answered = 0
+        # Its own generator: the holder's changes are the same with or without the neighbour.
+        neighbour = random.Random(f"neighbour {seed}")
         for number in range(a.groups):
             group = script.group()
             if not group:
@@ -379,6 +394,9 @@ def record(a, seed, w):
                 for made_id, handle in apply(client, grant, seq, change, refs, had, counts).items():
                     script.made[made_id].handle = handle
                     known = seq
+                if neighbour.random() < NEIGHBOUR:
+                    neighbour_fsync(mnt)
+                    counts["neighbour"] += 1
             if script.rng.random() < 0.4:
                 retry(lambda: client.sync(group[-1][0], min(known, answered)))
                 answered = group[-1][0]
@@ -399,7 +417,7 @@ def record(a, seed, w):
     had = {str(k): sorted(v) for k, v in script.had.items()}
     json.dump(dict(seed=seed, entries=entries, groups=groups, made=made, had=had), open(w / "record.json", "w"))
     print(f"seed {seed}: recorded {len(entries)} changes in {len(groups)} groups, {counts['syncs']} syncs, "
-          f"{counts['unplaced']} unplaced", flush=True)
+          f"{counts['unplaced']} unplaced, {counts['neighbour']} journal commits by a neighbour", flush=True)
 
 
 def observe_image(w, image):

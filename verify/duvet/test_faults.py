@@ -7,9 +7,9 @@ import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-CRATES = [ROOT / "crates/kernels", ROOT / "crates/state", ROOT / "crates/glidenfs"]
+CRATES = [ROOT / "crates/kernels", ROOT / "crates/state", ROOT / "crates/glidenfs", ROOT / "crates/prepare"]
 RED = ("verus: refused", "tests: ", "surface: ", "server: ", "krb5: ", "model: ", "sweep: ", "gate: ", "powercut: ",
-       "ownercut: ")
+       "ownercut: ", "prepare: ")
 
 
 def patches():

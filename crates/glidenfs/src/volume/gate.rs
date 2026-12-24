@@ -183,6 +183,8 @@ impl<'a> Files<'a> {
                 renamed: Vec::new(),
             }));
         };
+        // Before any chain of this operation is read.
+        running.read_at = owners.parents.stamp();
         // Placing what is touched asks the disk, and a step may write it: a
         // request that may not wait goes on only where neither is needed.
         if self.must_not_wait.is_some() {
