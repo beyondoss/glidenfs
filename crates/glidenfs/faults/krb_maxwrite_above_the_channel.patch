@@ -1,7 +1,7 @@
 krb5: krb5_context a_write_of_exactly_maxwrite_fits_a_kerberos_channel
 --- a/crates/glidenfs/src/server/setup.rs
 +++ b/crates/glidenfs/src/server/setup.rs
-@@ -397,7 +397,7 @@
+@@ -394,7 +394,7 @@
          }
          #[cfg(feature = "krb5i")]
          if self.flags.service.is_some() {
@@ -9,4 +9,4 @@ krb5: krb5_context a_write_of_exactly_maxwrite_fits_a_kerberos_channel
 +            let _ = &volume;
          }
          let owner = if self.flags.recovery {
-             let owner = volume.configure_recovery(scope)?;
+             let owner = volume.configure_recovery(&group.scope)?;
