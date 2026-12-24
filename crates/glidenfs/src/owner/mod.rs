@@ -110,6 +110,8 @@ pub(crate) struct Table {
     refused: Counter,
     /// GRANTs refused, by [`Reason`](server::Reason).
     grant_refused: [Counter; refusal::REASONS],
+    /// Changes the machine could not run yet: told to run again.
+    postponed: Counter,
     /// Owners found keeping what somebody waited for.
     overdue: Counter,
     /// A kept file may have no owner and no open left.
@@ -384,6 +386,7 @@ impl Ownership {
             ended: Counter::new(),
             refused: Counter::new(),
             grant_refused: std::array::from_fn(|_| Counter::new()),
+            postponed: Counter::new(),
             overdue: Counter::new(),
             // An earlier instance may have left kept files.
             unswept: true,

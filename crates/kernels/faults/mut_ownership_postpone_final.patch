@@ -1,0 +1,14 @@
+A refusal of the change itself is sent again for ever.
+verus: refused
+tests: only_what_runs_again_the_same_is_postponed
+--- a/crates/kernels/src/ownership/redo.rs
++++ b/crates/kernels/src/ownership/redo.rs
+@@ -301,7 +301,7 @@
+         result == (cause is Passing && (class is Data || reached is Nothing)),
+ {
+     match cause {
+-        Cause::Final => false,
++        Cause::Final => true,
+         Cause::Passing => match class {
+             Class::Data => true,
+             Class::Names => match reached {

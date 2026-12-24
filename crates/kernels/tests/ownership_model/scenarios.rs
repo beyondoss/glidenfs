@@ -299,6 +299,24 @@ fn failures() {
     check(scenario, &[LOCAL, SERVED, LOST]);
 }
 
+/// The server's machine cannot run a change yet and says so: nothing is
+/// lost, the change runs when it is sent again.
+#[test]
+fn postponed() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        postpones: 1,
+        slow: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, SERVED]);
+}
+
 /// The worker dies with a lock held, and the server with it.
 #[test]
 fn worker_and_server() {

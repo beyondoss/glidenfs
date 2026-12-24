@@ -88,6 +88,8 @@ pub struct Scenario {
     pub mute: bool,
     /// Changes the server cannot run.
     pub fails: u8,
+    /// Changes the server's machine could not run yet (no room): sent again.
+    pub postpones: u8,
     /// Holder 0's clock falls a third of a lease behind, unannounced.
     pub drifts: u8,
     /// The sandbox dies, holder and log with it.
@@ -161,6 +163,7 @@ pub const NOTHING: Scenario = Scenario {
     reboots: 0,
     mute: false,
     fails: 0,
+    postpones: 0,
     drifts: 0,
     slow: false,
     nonstop: false,
@@ -385,6 +388,7 @@ pub struct Left {
     pub crashes: u8,
     pub reboots: u8,
     pub fails: u8,
+    pub postpones: u8,
     pub drifts: u8,
     pub deaths: u8,
     pub restarts: u8,
@@ -470,6 +474,9 @@ pub enum Action {
     Pump(usize, holder::Due),
     /// The server runs the oldest change of this holder's, or fails to.
     Finish(u64, bool),
+    /// The server's machine could not run the oldest change of this owner's
+    /// now: it is told to run again.
+    Postpone(u64),
     Flushed(u64, u64, usize, bool),
     Lapse(u64),
     /// A day passes with the owners whose lease ran out saying nothing.
@@ -581,6 +588,7 @@ impl World {
                 crashes: s.crashes,
                 reboots: s.reboots,
                 fails: s.fails,
+                postpones: s.postpones,
                 drifts: s.drifts,
                 deaths: s.deaths,
                 restarts: s.restarts,
