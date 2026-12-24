@@ -1,6 +1,6 @@
 //! The arguments and results of each procedure.
 use super::{
-    ADOPTS, Change, Cursor, DEPTH, GRANTS, GrantId, HANDLES, List, Made, NODES, Object, OwnerId,
+    ADOPTS, CHANGED, Change, Cursor, DEPTH, GRANTS, GrantId, HANDLES, List, Made, NODES, Object, OwnerId,
     Position, Seq, SessionId,
 };
 use crate::{
@@ -219,6 +219,28 @@ record! {
         session: SessionId,
         /// The grant.
         grant: GrantId,
+    }
+}
+
+record! {
+    /// An object as it is after what was done under a grant.
+    #[derive(Copy)]
+    Changed {
+        /// Its inode number.
+        fileid: u64,
+        /// Its change attribute (§5.8.1.4).
+        change: u64,
+    }
+}
+
+record! {
+    /// RELEASE's result: the change attributes of the lent folder, first, and
+    /// of what the holder changed, so that it does not take its own changes for
+    /// another's. What does not fit is left out, and is read again. Empty when
+    /// the grant had already gone.
+    Released {
+        /// Each object.
+        changed: List<Changed, CHANGED>,
     }
 }
 

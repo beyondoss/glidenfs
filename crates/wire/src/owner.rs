@@ -15,8 +15,8 @@ pub use entry::{Change, Made, New, Object, SetAttr, SetTime};
 pub use list::List;
 pub use messages::{
     AdoptArgs, AdoptLock, AdoptOpen, Adopted, AdoptedLock, AdoptedOpen, Applied, ApplyArgs,
-    GrantArgs, Granted, Hello, HelloArgs, Known, MetaArgs, Node, Page, Proceed, Recall,
-    ReleaseArgs, RenewArgs, Renewed, Room, SyncArgs,
+    Changed, GrantArgs, Granted, Hello, HelloArgs, Known, MetaArgs, Node, Page, Proceed, Recall,
+    ReleaseArgs, Released, RenewArgs, Renewed, Room, SyncArgs,
 };
 
 use crate::{
@@ -38,6 +38,8 @@ pub const DEPTH: usize = 4096;
 pub const NODES: usize = 8192;
 /// The most handles one reply of APPLY carries.
 pub const HANDLES: usize = 256;
+/// The most objects one reply of RELEASE names.
+pub const CHANGED: usize = 4096;
 /// The most opens, and the most locks, in one page of ADOPT.
 pub const ADOPTS: usize = 256;
 
@@ -56,7 +58,7 @@ pub mod procedure {
     pub const APPLY: u32 = 4;
     /// [`super::SyncArgs`] to [`super::Position`], the durable one.
     pub const SYNC: u32 = 5;
-    /// [`super::ReleaseArgs`] to nothing.
+    /// [`super::ReleaseArgs`] to [`super::Released`].
     pub const RELEASE: u32 = 6;
     /// [`super::SessionId`] to nothing.
     pub const SLEEP: u32 = 7;

@@ -227,13 +227,14 @@ fn a_plain_client_waits_for_the_folder_to_come_back() -> Result<()> {
         session: wire::SessionId(holder.session),
         grant: granted.grant,
     };
-    let released: Answer<()> = fixture.call(
+    let mut results = Output::default();
+    let released: Answer<wire::Released> = fixture.call(
         &mut holder,
         procedure::RELEASE,
         &encoded(&release)?,
-        &mut Output::default(),
+        &mut results,
     )?;
-    assert_eq!(released, Answer::Done(()));
+    assert!(matches!(released, Answer::Done(released) if released.changed.len() == 1));
     assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
     Ok(())
 }
