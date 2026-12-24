@@ -733,7 +733,7 @@ it: measured, a single reader was busy 95 % of the time with 16 clients stat-ing
 mount, at 25 us a LOOKUP. So the reading side is one owned value, `rpc::Role` (input buffer,
 session bindings, placement, callback path), and [`rpc/follow.rs`](crates/glidenfs/src/rpc/follow.rs)
 moves it between threads. Holding the value is the only way to read, so records are still
-authenticated and admitted in the order they arrived, Kerberos sequence numbers included.
+authenticated and admitted in the order they arrived.
 
 * A connection starts with the role on its own thread, its **home**, which reads blocking.
   A client with one request outstanding never leaves that path.
@@ -753,6 +753,7 @@ authenticated and admitted in the order they arrived, Kerberos sequence numbers 
 A follower counts against the export's 64 workers. One stays while any connection is in the
 set, so that nobody has to be woken to hand the role on; the rest go after a second without
 work. Without a descriptor or a free worker the role is not lent.
+A Kerberos export never lends it: its connections are read as before, by one thread each.
 
 ### Which thread runs a request
 
