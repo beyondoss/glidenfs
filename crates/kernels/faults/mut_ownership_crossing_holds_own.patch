@@ -2,10 +2,10 @@ D1, F7: a crossing is sent with its own grant still held.
 tests: scenarios::two_crossings
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -412,9 +412,6 @@
-         result.0.lost == h.lost,
+@@ -449,9 +449,6 @@
+         forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == h.grants@[i].opens,
  {
-     let (h, gave) = give_up(h, &names, now);
+     let (h, gave) = give_up(h, &names, cause, now);
 -    if gave {
 -        return (h, Answer::Wait);
 -    }

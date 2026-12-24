@@ -2,12 +2,12 @@ verus: refused
 tests: scenarios::server_restart
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -82,7 +82,7 @@
-             return (s, Reply::Refused);
-         }
+@@ -194,8 +194,6 @@
      }
--    if s.grace || s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(
-+    if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(
-         &s.sleeping,
-         ask.owner,
-     ) || promised(&s.grants, ask.owner) >= ask.room {
+     let unmet = if ask.stale {
+         Some(Reason::Moved)
+-    } else if s.grace {
+-        Some(Reason::Grace)
+     } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS {
+         Some(Reason::MaxGrants)
+     } else if ask.revoked {

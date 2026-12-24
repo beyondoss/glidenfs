@@ -3,12 +3,12 @@ verus: refused
 tests: nothing_is_lent_while_a_file_of_unknown_folder_is_in_use scenarios::unplaced
 --- a/crates/kernels/src/ownership/server/lend.rs
 +++ b/crates/kernels/src/ownership/server/lend.rs
-@@ -79,7 +79,7 @@
-                 0 <= k < i ==> (#[trigger] busy@[k])@.len() > 0 && !covers(node@, busy@[k]@),
-         decreases busy.len() - i,
+@@ -132,7 +132,7 @@
+                 0 <= k < i ==> (#[trigger] nodes@[k])@.len() > 0 && !covers(node@, nodes@[k]@),
+         decreases nodes.len() - i,
      {
--        if busy[i].len() == 0 || is_covered(node, &busy[i]) {
-+        if is_covered(node, &busy[i]) {
+-        if nodes[i].len() == 0 || is_covered(node, &nodes[i]) {
++        if is_covered(node, &nodes[i]) {
              return false;
          }
          i += 1;
