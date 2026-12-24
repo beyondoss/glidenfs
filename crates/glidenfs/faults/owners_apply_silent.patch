@@ -1,4 +1,4 @@
-server: what_an_owner_changes_has_another_change_value
+server: nfs::tests::owners::changes::what_an_owner_changes_has_another_change_value
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
 @@ -309,7 +309,6 @@
