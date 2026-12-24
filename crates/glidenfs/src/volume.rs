@@ -50,9 +50,9 @@ mod errors;
 mod execute;
 mod fileop;
 pub(crate) use fileop::FileOp;
+mod gate;
 mod handles;
 mod object;
-#[cfg(test)]
 pub(crate) use disk::durable::Directory as DurableDirectory;
 /// The fault points, armed by dispatcher tests (`nfs/tests`).
 #[cfg(test)]
@@ -88,6 +88,11 @@ mod permission;
 mod resume;
 pub(crate) use resume::{Saved, Token};
 pub(crate) const HANDLE_BYTES: usize = object::HANDLE_BYTES;
+/// The handle a client would hold of `file`.
+#[cfg(test)]
+pub(crate) fn handle_for_test(volume: &Volume, file: &File) -> io::Result<Vec<u8>> {
+    Ok(object::of(&volume.identity_key, file)?.to_vec())
+}
 #[cfg(test)]
 mod persistent_rows;
 mod readdir;
@@ -357,8 +362,10 @@ impl Volume {
         core: &'a Core,
         running: &'a Running,
         credentials: &'a Credentials,
+        owners: Option<&'a crate::owner::Ownership>,
     ) -> Files<'a> {
         Files {
+            owners,
             volume: self,
             core,
             running,
@@ -398,6 +405,8 @@ enum Handle {
 pub(crate) struct Files<'a> {
     /// The RPCSEC_GSS services an export accepts; `None` for AUTH_SYS.
     pub(crate) services: Option<glidenfs_kernels::admission::Services>,
+    /// Asked before an operation touches a name or object.
+    owners: Option<&'a crate::owner::Ownership>,
     volume: &'a Volume,
     core: &'a Core,
     running: &'a Running,
@@ -561,14 +570,24 @@ impl<'a> Files<'a> {
         out.opaque(disk::held::target(&view.pin)?.as_bytes())?;
         Ok(())
     }
-    /// Run one decoded operation on the current filehandle.
-    #[deny(clippy::wildcard_enum_match_arm)]
+    /// Run one decoded operation on the current filehandle, once no grant is
+    /// in its way.
     pub(crate) fn execute(
         &mut self,
         op: &FileOp<'_>,
         out: &mut Output,
         budget: Budget,
     ) -> Result<()> {
+        let watch = self.watch(op)?;
+        let result = self.perform(op, out, budget);
+        if let Some(watch) = watch {
+            self.seen(op, watch, result.is_ok());
+        }
+        result
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn perform(&mut self, op: &FileOp<'_>, out: &mut Output, budget: Budget) -> Result<()> {
         // State answers grace, and a fenced export, for every operation it
         // decides. Those that change the disk are also refused after a failed
         // flush before their arguments are looked at.

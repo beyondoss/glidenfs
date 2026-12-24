@@ -296,6 +296,7 @@ impl<T: Types> State<T> {
             standing,
             busy: None,
             running: 0,
+            owner_holds: false,
             record: image.record,
             complete: image.complete,
         };

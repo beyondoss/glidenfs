@@ -40,7 +40,7 @@ use std::{
 pub(crate) fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected [--recovery] (--krb5i SERVICE | --attested) groups of ADDRESS PORT VOLUME_ROOT GRANT",
+        "expected [--recovery] (--krb5i SERVICE | --attested [--owners]) groups of ADDRESS PORT VOLUME_ROOT GRANT",
     )
 }
 
