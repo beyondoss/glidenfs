@@ -1672,6 +1672,28 @@ needs (pre-faulted, locked, not moved by compaction) and what a file system
 must keep elsewhere; `tests/restart.rs` kills the server 2,000 times under
 compaction (needs root).
 
+## Client NFS (not wired)
+
+`crates/client/src/nfs` talks NFSv4.1 to our server only: no backchannel, no
+callbacks, no thread that waits for a lock. The XDR codec is the server's
+(`crates/wire`).
+
+* **What a reply means** is decided by `decide::next` and `may_repeat`, which
+  do no I/O. A failed connection sends the same bytes again under the same slot
+  and sequence, so the server's reply cache makes the request run once.
+* **What must outlive a connection** (session, slot sequences, opens and locks)
+  lives behind the caller's `Store`. The client keeps no written data: a caller
+  compares the verifiers of its writes and its commit.
+* **A server restart** gets a new session, and the opens and locks are
+  reclaimed in grace. A request that may have run on the old server and is not
+  harmless to repeat answers `Indeterminate`. An open that cannot be reclaimed
+  is marked lost and counted.
+* **Large reads and writes** are split over slots, each with its own TCP
+  connection. Sequential reads fetch ahead, from 128 KiB doubling to 4 MiB.
+
+Not built: replaying a request that was in flight when the client process
+itself died, which needs the request's slot and sequence stored beside it.
+
 ## What would qualify a release?
 
 Use the same identified release executable and storage configuration throughout.
