@@ -1,0 +1,947 @@
+//! Links over socket pairs against the server's own decisions
+//! (`server::step`), with the connection cut and messages doubled.
+use super::*;
+use crate::{
+    holder::{Draft, Owned},
+    kept::{Geometry, Kept},
+    ring::{Mount, Ring, Stamp},
+    tree::{self, Tree},
+};
+use glidenfs_kernels::ownership::{
+    Boot, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
+    holder::{Answer as Said, Call, Holder, Kind},
+    server::{self, Reply, Server},
+};
+use glidenfs_wire::{
+    codec::{Bytes, Xdr},
+    owner::{
+        self as wire, AdoptArgs, AdoptedOpen, Answer, Applied, ApplyArgs, GrantArgs, Granted,
+        Hello, HelloArgs, Known, List, Object, ReleaseArgs, RenewArgs, Renewed, Room, SyncArgs,
+        procedure,
+    },
+    status::{ACCESS, DELAY, STALE},
+    xdr::{Input, Output, Status},
+};
+use std::{
+    fs::File as Disk,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, AtomicUsize},
+};
+
+const ROOT: NodeId = NodeId(1);
+const LEASE: Millis = Millis(90_000);
+const BOOT: Boot = Boot(1);
+/// The tests' time runs this much faster than the wall's.
+const SPEED: u128 = 10;
+const GEOMETRY: Geometry = Geometry {
+    slots: 1,
+    opens: 1,
+    locks: 1,
+    nodes: 4,
+};
+
+fn now(origin: Instant) -> Millis {
+    Millis(u64::try_from(origin.elapsed().as_millis() * SPEED).unwrap_or(u64::MAX))
+}
+
+/// What goes wrong on the way, counted over every request the server reads.
+#[derive(Clone, Copy, Default)]
+struct Faults {
+    /// Cut the connection at this request: before it runs, or after it ran and
+    /// before its reply.
+    cut: Option<(usize, bool)>,
+    /// Run every request twice and send its reply twice.
+    double: bool,
+}
+
+struct Table {
+    server: Server,
+    /// Each change run, in order.
+    ran: Vec<(KernelOwner, u64)>,
+    adopted: Vec<u64>,
+    /// Creates whose handle the holder has not said it knows.
+    made: Vec<(u64, Made)>,
+}
+
+struct Far {
+    table: Mutex<Table>,
+    faults: Faults,
+    origin: Instant,
+    requests: AtomicUsize,
+}
+
+impl Far {
+    fn new(faults: Faults) -> Arc<Self> {
+        Arc::new(Self {
+            table: Mutex::new(Table {
+                server: Server::new(LEASE),
+                ran: Vec::new(),
+                adopted: Vec::new(),
+                made: Vec::new(),
+            }),
+            faults,
+            origin: Instant::now(),
+            requests: AtomicUsize::new(0),
+        })
+    }
+
+    fn step(&self, event: server::Event) -> Reply {
+        step(&mut lock(&self.table), event, now(self.origin))
+    }
+
+    fn ran(&self, owner: u128) -> Vec<u64> {
+        let table = lock(&self.table);
+        let theirs = table.ran.iter().filter(|(o, _)| o.0 == owner);
+        theirs.map(|(_, seq)| *seq).collect()
+    }
+}
+
+fn step(table: &mut Table, event: server::Event, at: Millis) -> Reply {
+    let server = std::mem::replace(&mut table.server, Server::new(LEASE));
+    let (server, out) = server::step(server, event, at);
+    table.server = server;
+    out.reply
+}
+
+/// Who a connection is, once it said HELLO.
+#[derive(Clone, Copy)]
+struct Peer {
+    owner: KernelOwner,
+    boot: Boot,
+}
+
+/// Where the server dials from: the principal it attests.
+struct Wire {
+    far: Arc<Far>,
+    principal: u64,
+    /// Requests read from this sandbox.
+    heard: Arc<AtomicUsize>,
+}
+
+impl Dial for Wire {
+    fn dial(&self) -> io::Result<Pipe> {
+        let (mine, theirs) = UnixStream::pair()?;
+        let (far, principal) = (Arc::clone(&self.far), self.principal);
+        let heard = Arc::clone(&self.heard);
+        std::thread::spawn(move || serve(&far, theirs, principal, &heard));
+        let (read, closer) = (mine.try_clone()?, mine.try_clone()?);
+        Ok(Pipe {
+            read: Box::new(read),
+            write: Box::new(mine),
+            close: Box::new(move || drop(closer.shutdown(Shutdown::Both))),
+        })
+    }
+}
+
+fn marked(body: &Output) -> Vec<u8> {
+    let length = u32::try_from(body.0.len()).unwrap_or(0) | (1 << 31);
+    [&length.to_be_bytes()[..], &body.0].concat()
+}
+
+fn serve(far: &Arc<Far>, mut stream: UnixStream, principal: u64, heard: &AtomicUsize) {
+    let Ok(out) = stream.try_clone() else { return };
+    let out = Arc::new(Mutex::new(out));
+    let peer = Arc::new(Mutex::new(None));
+    let done = Arc::new(AtomicBool::new(false));
+    let pusher = {
+        let (far, out, peer, done) = (far.clone(), out.clone(), peer.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                let Some(known) = *lock(&peer) else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                if !push(&far, &out, known) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
+    while let Ok(record) = rpc::read(&mut stream) {
+        let mut x = Input(&record);
+        let Ok(xid) = x.word() else { break };
+        let Ok(kind) = x.word() else { break };
+        // Our RECALL's reply.
+        if kind != 0 {
+            continue;
+        }
+        heard.fetch_add(1, Ordering::SeqCst);
+        let number = far.requests.fetch_add(1, Ordering::SeqCst);
+        let cut = far.faults.cut.filter(|(at, _)| *at == number);
+        if matches!(cut, Some((_, false))) {
+            break;
+        }
+        // rpcvers, program, version, then the procedure and the credential.
+        let procedure = [x.word(), x.word(), x.word(), x.word()][3];
+        let Ok(procedure) = procedure else { break };
+        let skip = |x: &mut Input<'_>| x.word().and_then(|_| x.opaque(400).map(|_| ()));
+        if skip(&mut x).and_then(|()| skip(&mut x)).is_err() {
+            break;
+        }
+        let times = if far.faults.double { 2 } else { 1 };
+        let replies: Vec<_> = (0..times)
+            .map(|_| handle(far, &peer, principal, procedure, x.0))
+            .collect();
+        if cut.is_some() {
+            break;
+        }
+        for results in replies {
+            let mut reply = Output::default();
+            reply.words(&[xid, 1, 0, 0, 0, 0]);
+            reply.0.extend_from_slice(&results);
+            if lock(&out).write_all(&marked(&reply)).is_err() {
+                break;
+            }
+        }
+    }
+    done.store(true, Ordering::Release);
+    drop(stream.shutdown(Shutdown::Both));
+    drop(pusher.join());
+}
+
+/// One RECALL for each of the peer's grants being taken back.
+fn push(far: &Far, out: &Mutex<UnixStream>, peer: Peer) -> bool {
+    let back: Vec<u64> = {
+        let table = lock(&far.table);
+        let server = &table.server;
+        let theirs = server.recalled.iter().filter(|n| {
+            server
+                .grants
+                .iter()
+                .any(|g| g.number == **n && g.owner == peer.owner)
+        });
+        theirs.map(|n| n.0).collect()
+    };
+    back.into_iter().all(|grant| {
+        let mut call = Output::default();
+        call.words(&[
+            1 << 31,
+            0,
+            2,
+            wire::PROGRAM,
+            wire::VERSION,
+            procedure::RECALL,
+        ]);
+        call.words(&[0, 0, 0, 0]);
+        call.quad(grant);
+        lock(out).write_all(&marked(&call)).is_ok()
+    })
+}
+
+fn put<'a, T: Xdr<'a>>(answer: Answer<T>) -> Vec<u8> {
+    let mut out = Output::default();
+    if answer.encode(&mut out).is_err() {
+        out.0.clear();
+    }
+    out.0
+}
+
+fn refused(status: Status) -> Vec<u8> {
+    put(Answer::<()>::Refused(status))
+}
+
+fn position(boot: Boot, seq: Position) -> wire::Position {
+    wire::Position {
+        boot: wire::Boot(boot.0),
+        seq: wire::Seq(seq.0),
+    }
+}
+
+/// The results of one call.
+fn handle(
+    far: &Far,
+    peer: &Mutex<Option<Peer>>,
+    principal: u64,
+    procedure: u32,
+    args: &[u8],
+) -> Vec<u8> {
+    let mut x = Input(args);
+    let at = now(far.origin);
+    let mut table = lock(&far.table);
+    if procedure == procedure::HELLO {
+        let Ok(hello) = HelloArgs::decode(&mut x) else {
+            return Vec::new();
+        };
+        return greet(&mut table, peer, principal, &hello, at);
+    }
+    let Some(Peer { owner, boot }) = *lock(peer) else {
+        return refused(STALE);
+    };
+    match procedure {
+        procedure::GRANT => {
+            let Ok(grant) = GrantArgs::decode(&mut x) else {
+                return Vec::new();
+            };
+            // The handle names the folder's fileid; the root has all.
+            let fileid = grant.handle.0.first().copied().map_or(1, u64::from);
+            let chain = vec![ROOT, NodeId(fileid)];
+            let other = if fileid == 2 { 3 } else { 2 };
+            let event = server::Event::Grant {
+                owner,
+                principal: Principal(principal),
+                boot,
+                chain: chain.clone(),
+                busy: vec![vec![ROOT, NodeId(other)]],
+                revoked: false,
+                room: 8,
+            };
+            let granted = match step(&mut table, event, at) {
+                Reply::Granted {
+                    number,
+                    depth,
+                    upto,
+                } => Some(Granted {
+                    grant: wire::GrantId(number.0),
+                    applied: position(boot, upto),
+                    node: List::new(chain.iter().take(depth).map(|n| n.0).collect())
+                        .unwrap_or_default(),
+                    room: Room {
+                        opens: 1 << 20,
+                        locks: 1 << 20,
+                        blocks: 1 << 30,
+                        inodes: 1 << 20,
+                    },
+                }),
+                _ => None,
+            };
+            put(Answer::Done(granted))
+        }
+        procedure::APPLY => {
+            let Ok(apply) = ApplyArgs::decode(&mut x) else {
+                return Vec::new();
+            };
+            let seq = Position(apply.at.seq.0);
+            let event = server::Event::Change {
+                owner,
+                boot,
+                number: glidenfs_kernels::ownership::GrantId(apply.grant.0),
+                seq,
+            };
+            let upto = match step(&mut table, event, at) {
+                Reply::Apply { seq } => {
+                    table.ran.push((owner, seq.0));
+                    if let wire::Change::Create { id, .. } = apply.change {
+                        table.made.push((seq.0, id));
+                    }
+                    let finished = server::Event::Finished {
+                        owner,
+                        seq,
+                        errno: None,
+                    };
+                    step(&mut table, finished, at);
+                    seq
+                }
+                Reply::Position { upto } => upto,
+                Reply::Stale { .. } => return refused(STALE),
+                _ => return refused(DELAY),
+            };
+            let handles: Vec<_> = table
+                .made
+                .iter()
+                .map(|(_, id)| (*id, handle_of(*id)))
+                .collect();
+            let made = handles.iter().map(|(id, handle)| Known {
+                id: *id,
+                handle: Bytes(&handle.0),
+            });
+            put(Answer::Done(Applied {
+                upto: position(boot, upto),
+                made: List::new(made.collect()).unwrap_or_default(),
+            }))
+        }
+        procedure::SYNC => {
+            let Ok(sync) = SyncArgs::decode(&mut x) else {
+                return Vec::new();
+            };
+            table.made.retain(|(seq, _)| *seq > sync.known.0);
+            let upto = Position(sync.upto.seq.0);
+            let asked = step(&mut table, server::Event::Sync { owner, upto }, at);
+            let Reply::Flush { upto, .. } = asked else {
+                return refused(DELAY);
+            };
+            match step(&mut table, server::Event::SyncDone { owner, upto }, at) {
+                Reply::Synced { upto } => put(Answer::Done(position(boot, upto))),
+                _ => refused(DELAY),
+            }
+        }
+        procedure::RELEASE => {
+            let Ok(release) = ReleaseArgs::decode(&mut x) else {
+                return Vec::new();
+            };
+            let number = glidenfs_kernels::ownership::GrantId(release.grant.0);
+            match step(&mut table, server::Event::Release { owner, number }, at) {
+                Reply::Released { .. } => put(Answer::Done(())),
+                _ => refused(DELAY),
+            }
+        }
+        procedure::RENEW => {
+            let Ok(renew) = RenewArgs::decode(&mut x) else {
+                return Vec::new();
+            };
+            let mut stale = Vec::new();
+            for grant in renew.grants.iter() {
+                let number = glidenfs_kernels::ownership::GrantId(grant.0);
+                let reply = step(&mut table, server::Event::Renew { owner, number }, at);
+                if !matches!(reply, Reply::Renewed { .. }) {
+                    stale.push(*grant);
+                }
+            }
+            put(Answer::Done(Renewed {
+                recalled: List::default(),
+                stale: List::new(stale).unwrap_or_default(),
+            }))
+        }
+        procedure::ADOPT => {
+            let Ok(adopt) = AdoptArgs::decode(&mut x) else {
+                return Vec::new();
+            };
+            let number = glidenfs_kernels::ownership::GrantId(adopt.grant.0);
+            let reply = step(&mut table, server::Event::Adopt { owner, number }, at);
+            if !matches!(reply, Reply::Adopted { .. }) {
+                return refused(STALE);
+            }
+            for open in adopt.opens.iter() {
+                if !table.adopted.contains(&open.id) {
+                    table.adopted.push(open.id);
+                }
+            }
+            let opens = adopt.opens.iter().map(|open| AdoptedOpen {
+                id: open.id,
+                stateid: [1; 16],
+                change: 1,
+            });
+            put(Answer::Done(wire::Adopted {
+                opens: List::new(opens.collect()).unwrap_or_default(),
+                locks: List::default(),
+            }))
+        }
+        procedure::SLEEP => {
+            step(&mut table, server::Event::WillSleep { owner }, at);
+            put(Answer::Done(()))
+        }
+        procedure::WOKE => {
+            step(&mut table, server::Event::Woke { owner }, at);
+            put(Answer::Done(()))
+        }
+        _ => refused(STALE),
+    }
+}
+
+fn handle_of(id: Made) -> Handle {
+    let mut handle = [9; 16];
+    for (to, from) in handle.iter_mut().zip(id.0.to_be_bytes()) {
+        *to = from;
+    }
+    Handle(handle)
+}
+
+fn greet(
+    table: &mut Table,
+    peer: &Mutex<Option<Peer>>,
+    principal: u64,
+    hello: &HelloArgs,
+    at: Millis,
+) -> Vec<u8> {
+    let owner = KernelOwner(u128::from_be_bytes(hello.owner.0));
+    let boot = Boot(hello.at.boot.0);
+    let event = server::Event::Hello {
+        owner,
+        principal: Principal(principal),
+        boot,
+    };
+    let reply = step(table, event, at);
+    let held = held_of(table, owner);
+    let hello = match reply {
+        Reply::Greeted { upto, .. } => Hello::Welcome {
+            applied: position(boot, upto),
+            held,
+        },
+        Reply::Unknown { upto, .. } => Hello::Unknown {
+            next: position(boot, upto),
+        },
+        Reply::NotYours => return refused(ACCESS),
+        _ => return refused(DELAY),
+    };
+    *lock(peer) = Some(Peer { owner, boot });
+    put(Answer::Done(hello))
+}
+
+fn held_of(table: &Table, owner: KernelOwner) -> List<wire::GrantId, { wire::GRANTS }> {
+    let grants = table.server.grants.iter().filter(|g| g.owner == owner);
+    List::new(grants.map(|g| wire::GrantId(g.number.0)).collect()).unwrap_or_default()
+}
+
+/// The worker round a link.
+struct Worker {
+    origin: Instant,
+    generation: AtomicU64,
+    /// Opens to hand over with the next grant given back.
+    opens: Vec<u64>,
+    adopted: Mutex<Vec<u64>>,
+}
+
+impl Host for Worker {
+    fn session(&self) -> Option<SessionId> {
+        Some(SessionId([1; 16]))
+    }
+    fn clock(&self) -> Clock {
+        Clock {
+            now: now(self.origin),
+            generation: self.generation.load(Ordering::Acquire),
+        }
+    }
+    fn lent(&self, fileids: &[u64]) -> Node {
+        fileids.iter().map(|id| NodeId(*id)).collect()
+    }
+    fn adoption(&self, _: GrantId) -> Adoption {
+        let open = |id: &u64| LocalOpen {
+            id: *id,
+            file: File::Made(Made(*id)),
+            access: 3,
+        };
+        Adoption {
+            opens: self.opens.iter().map(open).collect(),
+            locks: Vec::new(),
+        }
+    }
+    fn adopted(&self, _: GrantId, page: &Adopted) -> io::Result<()> {
+        lock(&self.adopted).extend(page.opens.iter().map(|o| o.id));
+        Ok(())
+    }
+}
+
+/// One sandbox: its memory file, ring and link.
+struct Sandbox {
+    number: u128,
+    memory: Disk,
+    folder: PathBuf,
+    owner: Arc<Owner>,
+    worker: Arc<Worker>,
+    link: Arc<Link>,
+    wire: Arc<Wire>,
+    running: Option<std::thread::JoinHandle<Ended>>,
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        self.link.stop();
+        if let Some(running) = self.running.take() {
+            drop(running.join());
+        }
+        // A test's scratch: nothing depends on it going.
+        drop(std::fs::remove_dir_all(&self.folder));
+    }
+}
+
+fn scratch(name: &str, number: u128) -> io::Result<PathBuf> {
+    let folder =
+        std::env::temp_dir().join(format!("gnfs-link-{name}-{number}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
+fn memfd() -> io::Result<Disk> {
+    let fd = rustix::fs::memfd_create("link", rustix::fs::MemfdFlags::CLOEXEC)?;
+    rustix::fs::ftruncate(&fd, Kept::length(GEOMETRY))?;
+    let memory = Disk::from(fd);
+    Kept::create(Arc::new(memory.try_clone()?), GEOMETRY)?;
+    Ok(memory)
+}
+
+impl Sandbox {
+    fn over(
+        far: &Arc<Far>,
+        number: u128,
+        principal: u64,
+        memory: Disk,
+        folder: PathBuf,
+        generation: u64,
+    ) -> io::Result<Self> {
+        let origin = far.origin;
+        let kept = Kept::open(Arc::new(memory.try_clone()?), GEOMETRY)?;
+        let ring = Ring::open(&folder, KernelOwner(number))?;
+        let fresh = Holder::new(LEASE, Millis(500), 20_000, 200 << 20, BOOT);
+        let clock = Clock {
+            now: now(origin),
+            generation: 0,
+        };
+        let owned = Owned::open(&kept, ring, fresh, clock)?;
+        let owner = Arc::new(Owner::new(owned, Tree::open(&kept)?)?);
+        let worker = Arc::new(Worker {
+            origin,
+            generation: AtomicU64::new(generation),
+            opens: vec![7],
+            adopted: Mutex::new(Vec::new()),
+        });
+        let identity = Identity {
+            owner: OwnerId(number.to_be_bytes()),
+            cred: Cred::default(),
+        };
+        let link = Arc::new(Link::new(owner.clone(), worker.clone(), identity));
+        let wire = Arc::new(Wire {
+            far: far.clone(),
+            principal,
+            heard: Arc::new(AtomicUsize::new(0)),
+        });
+        Ok(Self {
+            number,
+            memory,
+            folder,
+            owner,
+            worker,
+            link,
+            wire,
+            running: None,
+        })
+    }
+
+    fn new(far: &Arc<Far>, name: &str, number: u128) -> io::Result<Self> {
+        let folder = scratch(name, number)?;
+        let principal = u64::try_from(number).unwrap_or(0);
+        Self::over(far, number, principal, memfd()?, folder, 0)
+    }
+
+    fn start(&mut self) {
+        let (link, wire) = (self.link.clone(), self.wire.clone());
+        self.running = Some(std::thread::spawn(move || link.run(&*wire)));
+    }
+
+    fn ask(&mut self, folder: u8) -> io::Result<()> {
+        let mut handle = [0; 16];
+        handle[0] = folder;
+        self.link.ask(Handle(handle));
+        until("a grant", || {
+            // A request cut with its connection is not asked again by the
+            // link: the worker asks when it next uses the folder.
+            self.link.ask(Handle(handle));
+            self.owner.holder(|h| !h.grants.is_empty())
+        })
+    }
+
+    /// Write one byte to the file `name` of `folder`.
+    fn write(&self, folder: u64, name: u64) -> io::Result<Said> {
+        let asked = Call {
+            names: vec![vec![ROOT, NodeId(folder), NodeId(name)]],
+            links: 1,
+            opened: None,
+            kind: Kind::Change {
+                bytes: 1,
+                inodes: 0,
+            },
+        };
+        let draft = Draft {
+            stamp: Stamp {
+                mount: Mount(1),
+                unique: name,
+                node: NodeId(name),
+                ..Stamp::default()
+            },
+            time: Default::default(),
+            change: wire::Change::Write {
+                file: Object::Created { id: Made(name) },
+                offset: 0,
+                data: Bytes(b"x"),
+            },
+        };
+        let clock = self.worker.clock();
+        self.owner.state().call(asked, Some(draft), clock)
+    }
+
+    /// Write `count` files, waiting out what cannot be answered yet.
+    fn writes(&self, folder: u64, count: u64) -> io::Result<()> {
+        for name in 0..count {
+            until("a write", || {
+                matches!(self.write(folder, 100 + name), Ok(Said::Local))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn durable(&self, upto: u64) -> io::Result<()> {
+        until("durable", || self.owner.progress().base.0 >= upto)
+    }
+
+    fn given_back(&self) -> io::Result<()> {
+        until("given back", || self.owner.holder(|h| h.grants.is_empty()))
+    }
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        if Instant::now() > deadline {
+            return Err(io::Error::other(format!("never: {what}")));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+/// Another client is about to change the folder: it is taken back.
+fn taken_back(far: &Far, folder: u64) -> io::Result<()> {
+    let access = || server::Event::Access {
+        who: KernelOwner(99),
+        touched: vec![vec![ROOT, NodeId(folder)]],
+        moves: false,
+    };
+    until("the access", || far.step(access()) == Reply::Admit)
+}
+
+/// Grant, write, sync and give back, whatever happens to the connection.
+fn whole_life(faults: Faults, name: &str) -> io::Result<usize> {
+    let far = Far::new(faults);
+    let mut a = Sandbox::new(&far, name, 1)?;
+    a.start();
+    a.ask(2)?;
+    a.writes(2, 12)?;
+    a.durable(12)?;
+    taken_back(&far, 2)?;
+    a.given_back()?;
+    assert_eq!(far.ran(1), (1..=12).collect::<Vec<_>>(), "{name}");
+    assert_eq!(*lock(&a.worker.adopted), [7], "{name}");
+    assert!(lock(&far.table).server.grants.is_empty(), "{name}");
+    Ok(far.requests.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_cut_at_any_message_changes_nothing() -> io::Result<()> {
+    let messages = whole_life(Faults::default(), "whole")?;
+    for at in 0..messages {
+        for ran in [false, true] {
+            let faults = Faults {
+                cut: Some((at, ran)),
+                double: false,
+            };
+            whole_life(faults, &format!("cut-{at}-{ran}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_doubled_message_changes_nothing() -> io::Result<()> {
+    let faults = Faults {
+        cut: None,
+        double: true,
+    };
+    whole_life(faults, "double").map(|_| ())
+}
+
+#[test]
+fn take_back_with_twenty_thousand_unsent() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "full", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    a.writes(2, 20_000)?;
+    a.link = Arc::new(Link::new(
+        a.owner.clone(),
+        a.worker.clone(),
+        Identity {
+            owner: OwnerId(1_u128.to_be_bytes()),
+            cred: Cred::default(),
+        },
+    ));
+    a.start();
+    taken_back(&far, 2)?;
+    a.given_back()?;
+    assert_eq!(far.ran(1), (1..=20_000).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// Each renames into the folder the other holds: both give back and both go.
+#[test]
+fn two_holders_swap_a_folder() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "swap", 1)?;
+    let mut b = Sandbox::new(&far, "swap", 2)?;
+    a.start();
+    b.start();
+    a.ask(2)?;
+    b.ask(3)?;
+    a.writes(2, 1)?;
+    b.writes(3, 1)?;
+    let mut waiting = [true, true];
+    until("both renames", || {
+        for (i, (sandbox, from, to)) in [(&a, 2, 3), (&b, 3, 2)].into_iter().enumerate() {
+            if !waiting.get(i).copied().unwrap_or_default() {
+                continue;
+            }
+            let rename = Call {
+                names: vec![vec![ROOT, NodeId(from)], vec![ROOT, NodeId(to)]],
+                links: 1,
+                opened: None,
+                kind: Kind::Outside,
+            };
+            let clock = sandbox.worker.clock();
+            let Ok(Said::After { upto, id }) = sandbox.owner.state().call(rename, None, clock)
+            else {
+                continue;
+            };
+            let durable = until("its changes", || sandbox.owner.progress().base >= upto);
+            let access = server::Event::Access {
+                who: KernelOwner(sandbox.number),
+                touched: vec![vec![ROOT, NodeId(from)], vec![ROOT, NodeId(to)]],
+                moves: true,
+            };
+            if durable.is_ok()
+                && far.step(access) == Reply::Admit
+                && let Some(w) = waiting.get_mut(i)
+            {
+                *w = false;
+            }
+            drop(sandbox.link.event(Event::Crossed { id }));
+        }
+        waiting == [false, false]
+    })?;
+    assert_eq!(far.ran(1), [1]);
+    assert_eq!(far.ran(2), [1]);
+    Ok(())
+}
+
+/// A sleep gives every grant back with nothing unsent; the one that slept
+/// wakes and goes on.
+#[test]
+fn sleep_gives_everything_back_and_waking_goes_on() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "sleep", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.writes(2, 5)?;
+    assert!(a.link.prepare_sleep(Duration::from_secs(30)));
+    assert_eq!(far.ran(1), [1, 2, 3, 4, 5]);
+    assert!(lock(&far.table).server.grants.is_empty());
+    a.worker.generation.store(1, Ordering::Release);
+    a.link.woke(false)?;
+    a.ask(2)?;
+    a.writes(2, 1)?;
+    a.durable(6)?;
+    assert_eq!(far.ran(1), [1, 2, 3, 4, 5, 6]);
+    Ok(())
+}
+
+/// An idle holder keeps its lease by RENEW.
+#[test]
+fn an_idle_grant_is_renewed() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "renew", 1)?;
+    a.start();
+    a.ask(2)?;
+    let first = a.owner.holder(|h| h.until);
+    until("a later lease", || a.owner.holder(|h| h.until > first))
+}
+
+/// The handle of a create reaches the tree, the ring is let go past it, and
+/// only then is the server told it may forget it.
+#[test]
+fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "made", 1)?;
+    a.owner
+        .state()
+        .tree
+        .root(Handle([1; 16]), Default::default())?;
+    a.start();
+    a.ask(2)?;
+    let made = tree::made(Position(1));
+    let asked = Call {
+        names: vec![vec![ROOT, NodeId(2), made]],
+        links: 1,
+        opened: None,
+        kind: Kind::Change {
+            bytes: 0,
+            inodes: 1,
+        },
+    };
+    let draft = Draft {
+        stamp: Stamp {
+            mount: Mount(1),
+            unique: 1,
+            node: made,
+            ..Stamp::default()
+        },
+        time: Default::default(),
+        change: wire::Change::Create {
+            parent: Object::Held {
+                handle: Bytes(&[1; 16]),
+            },
+            name: Bytes(b"f"),
+            id: Made(made.0),
+            new: wire::New::File {},
+            mode: 0o600,
+            uid: 0,
+            gid: 0,
+        },
+    };
+    let clock = a.worker.clock();
+    assert_eq!(
+        a.owner.state().call(asked, Some(draft), clock)?,
+        Said::Local
+    );
+    a.durable(1)?;
+    assert_eq!(
+        a.owner.state().tree.handle(made),
+        Some(handle_of(Made(made.0)))
+    );
+    // The next sync says it is known.
+    a.writes(2, 1)?;
+    a.durable(2)?;
+    until("forgotten", || lock(&far.table).made.is_empty())
+}
+
+/// A copy of the memory and the ring, restored elsewhere with changes unsent.
+/// Until it is told what it is it sends nothing; told, its link ends.
+#[test]
+fn a_copy_writes_nothing() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "copy", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    drop(a.running.take().map(std::thread::JoinHandle::join));
+    a.writes(2, 3)?;
+    let copy_memory = memfd()?;
+    let mut bytes = Vec::new();
+    let mut original = a.memory.try_clone()?;
+    io::Seek::rewind(&mut original)?;
+    original.read_to_end(&mut bytes)?;
+    std::os::unix::fs::FileExt::write_all_at(&copy_memory, &bytes, 0)?;
+    let folder = scratch("copied", 1)?;
+    copy_folder(&a.folder, &folder)?;
+    // The copy's platform has moved the generation on.
+    let mut copy = Sandbox::over(&far, 1, 77, copy_memory, folder, 1)?;
+    copy.start();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(copy.wire.heard.load(Ordering::SeqCst), 0);
+    copy.link.woke(true)?;
+    let ended = copy.running.take().map(std::thread::JoinHandle::join);
+    assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
+    assert_eq!(copy.wire.heard.load(Ordering::SeqCst), 0);
+    assert_eq!(far.ran(1), Vec::<u64>::new());
+
+    // One nobody told anything, under another principal: it is refused.
+    let folder = scratch("cold", 1)?;
+    copy_folder(&a.folder, &folder)?;
+    let cold_memory = memfd()?;
+    std::os::unix::fs::FileExt::write_all_at(&cold_memory, &bytes, 0)?;
+    let mut cold = Sandbox::over(&far, 1, 78, cold_memory, folder, 0)?;
+    cold.start();
+    let ended = cold.running.take().map(std::thread::JoinHandle::join);
+    assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
+    assert_eq!(far.ran(1), Vec::<u64>::new());
+    Ok(())
+}
+
+fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        std::fs::copy(entry.path(), to.join(entry.file_name()))?;
+    }
+    Ok(())
+}

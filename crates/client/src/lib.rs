@@ -11,6 +11,7 @@ pub mod cache;
 pub mod fuse;
 pub mod holder;
 pub mod kept;
+pub mod link;
 pub mod nfs;
 pub mod owner;
 pub mod privileges;
