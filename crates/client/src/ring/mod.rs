@@ -381,11 +381,16 @@ impl Ring {
         newest_first.find(|s| s.boot == boot && s.mount == mount && s.unique == unique)
     }
 
+    /// Where what was lost the `loss`th time is kept.
+    pub fn aside(&self, loss: u64) -> PathBuf {
+        self.folder.join(format!("lost-{loss}"))
+    }
+
     /// What this log was lost with is kept beside it, and a new one begins
     /// under a new owner id: the server may still get an old change under the
     /// old one. Returns the new id.
     pub fn set_aside(&mut self, loss: u64) -> io::Result<OwnerId> {
-        let aside = self.folder.join(format!("lost-{loss}"));
+        let aside = self.aside(loss);
         std::fs::create_dir_all(&aside)?;
         // Newest first, so that what a death leaves behind is a prefix.
         while let Some((first, _)) = self.segments.pop_back() {

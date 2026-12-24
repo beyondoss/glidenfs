@@ -17,6 +17,9 @@ use glidenfs_kernels::ownership::{
 use glidenfs_wire::{attr::Time, owner::Change};
 use std::io;
 
+/// How many names a line about lost changes says.
+const NAMES_SAID: usize = 8;
+
 /// A change for the ring, as the caller would log it if it is answered here.
 /// Its position is the log's to give.
 #[derive(Clone, Copy, Debug)]
@@ -255,6 +258,38 @@ impl Owned {
         self.ring.entry(position)
     }
 
+    /// The first few names the unsent changes made, moved or removed, for a
+    /// person to find them by. A write names its file by handle only, and an
+    /// entry that cannot be read is named by nothing: the count has them all.
+    fn unsent_names(&self) -> Vec<String> {
+        let first = self.holder.base.0.saturating_add(1);
+        let unsent = self.holder.entries.len() as u64;
+        let mut names = Vec::new();
+        for position in (first..first.saturating_add(unsent)).map(Position) {
+            let Ok(Some(entry)) = self.ring.entry(position) else {
+                continue;
+            };
+            let Ok((_, change)) = entry.change() else {
+                continue;
+            };
+            let name = match change {
+                Change::Create { name, .. }
+                | Change::Link { name, .. }
+                | Change::Remove { name, .. }
+                | Change::Rename { new: name, .. } => name,
+                Change::Write { .. } | Change::Setattr { .. } | Change::Drop { .. } => continue,
+            };
+            let name = String::from_utf8_lossy(name.0).escape_debug().to_string();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+            if names.len() == NAMES_SAID {
+                break;
+            }
+        }
+        names
+    }
+
     /// Once no program can be using what was lost: the log is set aside and a
     /// new one begins. Returns the new owner id, `None` if nothing was lost, or
     /// if a request is still to be answered from an entry of the log
@@ -265,8 +300,11 @@ impl Owned {
         }
         let (losses, unsent) = (self.holder.losses, self.holder.entries.len());
         crate::log(format_args!(
-            "LOST: {unsent} changes past position {} never reached the server; kept in lost-{losses}",
-            self.holder.base.0
+            "LOST: {unsent} changes past position {} never reached the server, among them \
+             those naming [{}]; kept in {}",
+            self.holder.base.0,
+            self.unsent_names().join(", "),
+            self.ring.aside(losses).display()
         ));
         // The ring first: a death between leaves a lost holder with an empty
         // log, which is cleared again.
