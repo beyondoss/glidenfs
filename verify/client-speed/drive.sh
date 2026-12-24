@@ -12,7 +12,7 @@ for t in $(seq "$from" "$to"); do
   order=$(echo $sides | awk -v t="$t" '{for(i=0;i<NF;i++) printf "%s ", $(((i+t-1)%NF)+1)}')
   for side in $order; do
     grep -aqs GUEST-DONE "$out/result-$t-$side.tsv" && continue
-    "$R" on client "sudo bash /root/cs/run.sh $t $t $side $loads" || { echo "LOST the client at trial $t side $side"; exit 3; }
+    "$R" on client "sudo DIAG=${DIAG:-} bash /root/cs/run.sh $t $t $side $loads" || { echo "LOST the client at trial $t side $side"; exit 3; }
     "$R" on client "sudo sh -c 'cd /root/br && tar -cf - *-$t-$side.* server.log'" | tar -C "$out" -xf -
     echo "pulled $t $side: $(grep -ac '^R' "$out/result-$t-$side.tsv") rows"
     grep -aq '^DIFFER' "$out/result-$t-$side.tsv" && exit 1

@@ -24,7 +24,7 @@ for t in $(seq $from $to); do
     esac
     cat >$out/vm.json <<J
 {"boot-source": {"kernel_image_path": "/nvme/vmlinux",
-  "boot_args": "console=ttyS0 reboot=k panic=-1 pci=off root=/dev/vda rw init=/init quiet loglevel=3 SIDE=$side SERVER=$SERVER CLIENT=$CLIENT TRIAL=$t LOADS=$loads"},
+  "boot_args": "console=ttyS0 reboot=k panic=-1 pci=off root=/dev/vda rw init=/init quiet loglevel=3 SIDE=$side SERVER=$SERVER CLIENT=$CLIENT TRIAL=$t LOADS=$loads DIAG=${DIAG:-}"},
  "drives": [{"drive_id": "root", "path_on_host": "/nvme/root.img", "is_root_device": true, "is_read_only": false, "cache_type": "Writeback"},
             {"drive_id": "data", "path_on_host": "$DATA", "is_root_device": false, "is_read_only": false, "cache_type": "Writeback"}],
  "network-interfaces": [{"iface_id": "eth0", "host_dev_name": "tap0"}],
@@ -33,7 +33,7 @@ J
     sync; echo 3 >/proc/sys/vm/drop_caches
     echo "== $(date -u +%T) trial $t side $side"
     timeout 1500 /nvme/firecracker --no-api --config-file $out/vm.json </dev/null >$out/console-$t-$side.log 2>&1
-    grep -a -E '^(R|OPS|WIRE|SAME|DIFFER|CLIENTLOG|GUEST)' $out/console-$t-$side.log | tr -d '\r' >$out/result-$t-$side.tsv
+    grep -a -E '^(R|OPS|WIRE|SAME|DIFFER|CLIENTLOG|GUEST|HANG|DIAG)' $out/console-$t-$side.log | tr -d '\r' >$out/result-$t-$side.tsv
     grep -a -E '^(GUEST-FAIL|DIFFER)' $out/result-$t-$side.tsv | head -5
     grep -aq GUEST-DONE $out/result-$t-$side.tsv || echo "NOT DONE $t $side"
     case $side in B|C) remote 'grep -a -E "ERROR|WARN|panic" /var/tmp/glide.err | head -20' >$out/server-$t-$side.err ;; esac

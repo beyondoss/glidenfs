@@ -6,7 +6,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 bin=$1 key=$2
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq >/dev/null && apt-get install -y -qq git nodejs npm python3 e2fsprogs strace openssh-client nfs-common curl iptables iputils-ping >/dev/null
+apt-get update -qq >/dev/null && apt-get install -y -qq git nodejs npm python3 e2fsprogs strace linux-perf openssh-client nfs-common curl iptables iputils-ping >/dev/null
 prep=/var/tmp/prep; mkdir -p $prep; cd $prep
 [ -e express.git ] || git clone -q --bare https://github.com/expressjs/express.git express.git
 [ -e rg.git ] || git clone -q --bare https://github.com/BurntSushi/ripgrep.git rg.git
@@ -28,7 +28,7 @@ cp -a express.git rg.git npmcache cargo-home lock.json tree.tar $root/srv/
 cp -a "$tc" $root/srv/toolchain
 cp "$bin" $root/srv/br_mount
 install -m 600 "$key" $root/srv/key
-cp $here/manifest.py $here/sqlite_load.py $here/meta.py $root/srv/speed/
+cp $here/manifest.py $here/sqlite_load.py $here/meta.py $here/diag.py $root/srv/speed/
 install -m 755 $here/guest.sh $root/init
 printf '[safe]\n\tdirectory = *\n' >$root/etc/gitconfig
 rm -f /nvme/root.img; truncate -s 24G /nvme/root.img

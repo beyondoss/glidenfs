@@ -14,7 +14,7 @@ one() {
   [ -e $EV/$side ] && return 0
   IID="" IP="" TORE=0 NEST=""
   [ $side = client ] && NEST="--cpu-options NestedVirtualization=enabled"
-  if [ $side = server ]; then TYPES="c8id.2xlarge m8id.2xlarge r8id.2xlarge m6id.2xlarge c6id.2xlarge"; else TYPES="r8id.2xlarge c8id.2xlarge m8id.2xlarge"; fi
+  if [ $side = server ]; then TYPES="c8id.2xlarge m8id.2xlarge r8id.2xlarge m6id.2xlarge c6id.2xlarge"; else TYPES="c8id.2xlarge m8id.2xlarge r8id.2xlarge"; fi
   launch "$(cat $HERE/gnfs-record-aws.d/ami)" 60 "br-$side"
   echo "IID=$IID IP=$IP TYPE=$TYPE PRICE=$PRICE AZ=$AZ" >$EV/$side
   aws ec2 create-tags --resources "$IID" --tags "Key=beyond-proof-expires,Value=$(($(date +%s) + 18000))" >/dev/null 2>&1
