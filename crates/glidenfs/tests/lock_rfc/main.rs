@@ -280,7 +280,7 @@ fn lk_50_a_full_owner_table_refuses_with_a_listed_error_and_loses_nothing() {
         let fh = lab.fh.clone();
         let mut first = None;
         let mut refused = None;
-        for i in 0_u32..20_000 {
+        for i in 0_u32..70_000 {
             match lock_new(
                 &mut lab.a,
                 &fh,
@@ -486,6 +486,54 @@ fn lk_64_a_range_budget_refusal_is_listed_and_applies_nothing() {
         );
         let state = granted(locku(&mut lab.a, &fh, state, (0, 1)))?;
         granted(lock_old(&mut lab.a, &fh, state, (WRITE_LT, 2 * at, 1)))?;
+        assert_eq!(close(&mut lab.a, &fh, lab.a_open)?, nfs::OK);
+        Ok(())
+    });
+}
+
+/// What one LOCK and its LOCKU cost on a file that already has many
+/// lock-owners, each holding one byte. A measurement, run by name in release:
+/// `cargo test --release -p glidenfs --test lock_rfc -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn lock_cost_by_owners_on_the_file() {
+    verdict(|| {
+        let (mut lab, _guard) = Lab::new()?;
+        let fh = lab.fh.clone();
+        let other = lab.b_open(b"other")?;
+        let mut held = 0_u32;
+        for owners in [1_000_u32, 10_000, 65_000] {
+            while held < owners {
+                granted(lock_new(
+                    &mut lab.a,
+                    &fh,
+                    lab.a_open,
+                    (READ_LT, u64::from(held), 1),
+                    &held.to_be_bytes(),
+                ))?;
+                held += 1;
+            }
+            // Past every held byte, by one owner of another client.
+            let far = (WRITE_LT, 1 << 40, 1);
+            let mine = granted(lock_new(&mut lab.b, &fh, other, far, b"w"))?;
+            granted(locku(&mut lab.b, &fh, mine, (1 << 40, 1)))?;
+            let mut samples = Vec::new();
+            let mut id = mine;
+            for _ in 0..200 {
+                let start = std::time::Instant::now();
+                let again = lock_new(&mut lab.b, &fh, other, far, b"w");
+                samples.push(start.elapsed());
+                id = granted(again)?;
+                id = granted(locku(&mut lab.b, &fh, id, (1 << 40, 1)))?;
+            }
+            samples.sort();
+            println!(
+                "LOCK at {owners} owners: p50 {:?} p95 {:?}",
+                samples.get(100),
+                samples.get(190)
+            );
+            assert_eq!(free_stateid(&mut lab.b, &fh, id)?, nfs::OK);
+        }
         assert_eq!(close(&mut lab.a, &fh, lab.a_open)?, nfs::OK);
         Ok(())
     });

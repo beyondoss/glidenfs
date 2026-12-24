@@ -69,6 +69,21 @@ fn null_call(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(reply)
 }
 
+/// [`null_call`] in a record of `size` bytes, more than a small buffer holds.
+/// NULL takes no arguments, so what follows the header is not read.
+fn large_null_call(stream: &mut TcpStream, size: u32) -> std::io::Result<[u8; 4]> {
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut bytes: Vec<u8> = [0x8000_0000 | size, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0]
+        .iter()
+        .flat_map(|w| w.to_be_bytes())
+        .collect();
+    bytes.resize(4 + size as usize, 0);
+    stream.write_all(&bytes)?;
+    let mut mark = [0; 4];
+    stream.read_exact(&mut mark)?;
+    Ok(mark)
+}
+
 fn connect(port: u16) -> std::io::Result<TcpStream> {
     for _ in 0..200 {
         if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
@@ -262,8 +277,32 @@ fn one_principals_unconfirmed_flood_cannot_evict_anothers_record() -> std::io::R
     result
 }
 
-/// Attack: one attested peer, one of up to 64 the grant names, opens
-/// connections until the export's 256 are all its own. Guarantee
+/// Client sockets and the server's, in one process here.
+fn raise_descriptors() -> std::io::Result<()> {
+    let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+    rustix::process::setrlimit(
+        rustix::process::Resource::Nofile,
+        rustix::process::Rlimit {
+            current: limits.maximum,
+            maximum: limits.maximum,
+        },
+    )?;
+    Ok(())
+}
+
+/// The connections one export may hold.
+const CONNECTIONS: usize = glidenfs_kernels::descriptors::MAX_CONNECTIONS;
+
+/// Attested sources `127.0.0.first` on, `count` of them, as a grant.
+fn sources(first: u8, count: usize) -> String {
+    (0..count)
+        .map(|n| format!("127.0.0.{}", usize::from(first) + n))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Attack: one attested peer, one of those the grant names, opens
+/// connections until the export's 1,088 are all its own. Guarantee
 /// (ARCHITECTURE.md "Who can access a volume?", verify/isolation-design.md
 /// 3.3): one peer cannot take an export from the others. Peer A stops at its
 /// cap; peer B, on the same export, is still served.
@@ -283,12 +322,13 @@ fn an_attested_peer_cannot_take_the_whole_export() -> std::io::Result<()> {
     .iter()
     .map(|a: &&std::ffi::OsStr| (*a).to_owned())
     .collect();
+    raise_descriptors()?;
     let served = std::thread::scope(|scope| {
         let server = scope.spawn(|| glidenfs::serve_until(&args, &stop));
         let work = || -> std::io::Result<Vec<u8>> {
             drop(connect(port)?); // the listener is up
             // Peer A holds more connections than an export has room for.
-            let attacker = (0..300)
+            let attacker = (0..CONNECTIONS + 12)
                 .map(|_| connect_from(Ipv4Addr::new(127, 0, 0, 2), port))
                 .collect::<std::io::Result<Vec<_>>>()?;
             let reply = null_call(&mut connect_from(Ipv4Addr::new(127, 0, 0, 3), port)?)?;
@@ -315,9 +355,9 @@ fn an_attested_peer_cannot_take_the_whole_export() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Attack: authenticated peers of exports one and two (eight attested
-/// sources each, 32 connections per source, all held open and silent) take
-/// every connection the process has (2 x 256 = 512). Guarantee
+/// Attack: authenticated peers of exports one and two (34 attested sources
+/// each, 32 connections per source, all held open and silent) try to take
+/// every connection the process has (1,088). Guarantee
 /// (verify/isolation-design.md 3.3, M4; audit rows TI-23, TI-29, SB-T4): each
 /// export keeps a reserved floor of connections, so a granted peer of export
 /// three is still served at once instead of waiting out the 180 s read
@@ -326,15 +366,7 @@ fn an_attested_peer_cannot_take_the_whole_export() -> std::io::Result<()> {
 #[test]
 fn exports_that_fill_the_process_leave_another_export_its_connections() -> std::io::Result<()> {
     use std::net::Ipv4Addr;
-    // The attack holds 512 client sockets and the server holds 512 more.
-    let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-    rustix::process::setrlimit(
-        rustix::process::Resource::Nofile,
-        rustix::process::Rlimit {
-            current: limits.maximum,
-            maximum: limits.maximum,
-        },
-    )?;
+    raise_descriptors()?;
     let stop = AtomicBool::new(false);
     let dirs = [
         root("iso-conn-1")?,
@@ -342,16 +374,11 @@ fn exports_that_fill_the_process_leave_another_export_its_connections() -> std::
         root("iso-conn-3")?,
     ];
     let ports = [free_port()?, free_port()?, free_port()?];
+    let attackers = CONNECTIONS.div_ceil(32);
     let grants = [
-        (2..10)
-            .map(|n| format!("127.0.0.{n}"))
-            .collect::<Vec<_>>()
-            .join(","),
-        (10..18)
-            .map(|n| format!("127.0.0.{n}"))
-            .collect::<Vec<_>>()
-            .join(","),
-        "127.0.0.40".to_string(),
+        sources(2, attackers),
+        sources(100, attackers),
+        "127.0.0.90".to_string(),
     ];
     let mut args: Vec<OsString> = vec!["--attested".into()];
     for ((port, dir), grant) in ports.iter().zip(&dirs).zip(&grants) {
@@ -370,14 +397,14 @@ fn exports_that_fill_the_process_leave_another_export_its_connections() -> std::
             }
             let mut held = Vec::new();
             let [one, two, three] = ports;
-            for (port, first) in [(one, 2_u8), (two, 10)] {
-                for source in first..first + 8 {
+            for (port, first) in [(one, 2_u8), (two, 100)] {
+                for source in (first..).take(attackers) {
                     for _ in 0..32 {
                         held.push(connect_from(Ipv4Addr::new(127, 0, 0, source), port)?);
                     }
                 }
             }
-            null_call(&mut connect_from(Ipv4Addr::new(127, 0, 0, 40), three)?)
+            null_call(&mut connect_from(Ipv4Addr::new(127, 0, 0, 90), three)?)
         };
         let reply = work();
         stop.store(true, Ordering::Release);
@@ -393,30 +420,22 @@ fn exports_that_fill_the_process_leave_another_export_its_connections() -> std::
 
 /// A held connection closed by its peer is forgotten by the export, and one
 /// that is still open is never forgotten (ARCHITECTURE.md "Who can access a
-/// volume?"): with the export's 256 connections all held silent (eight attested
-/// sources, 32 each), a ninth source is refused with no reply bytes; once ten
-/// of the held connections close, the ninth source is served; and a stop ends
-/// the server while 246 silent connections are still open, because the server
+/// volume?"): with the export's 1,088 connections all held silent (34 attested
+/// sources, 32 each), another source is refused with no reply bytes; once ten
+/// of the held connections close, it is served; and a stop ends
+/// the server while 1,078 silent connections are still open, because the server
 /// still holds every one of them to wake it (a connection it had dropped from
 /// its registry would block the stop for the 180 s read timeout).
 #[test]
 fn a_full_export_refuses_one_more_and_forgets_only_closed_connections() -> std::io::Result<()> {
     use std::net::Ipv4Addr;
-    let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-    rustix::process::setrlimit(
-        rustix::process::Resource::Nofile,
-        rustix::process::Rlimit {
-            current: limits.maximum,
-            maximum: limits.maximum,
-        },
-    )?;
+    raise_descriptors()?;
     let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
     let dir = root("iso-full-export")?;
     let port = free_port()?;
-    let grant = (2..=10)
-        .map(|n| format!("127.0.0.{n}"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let full = CONNECTIONS / 32;
+    assert_eq!(full * 32, CONNECTIONS, "whole sources fill an export");
+    let grant = sources(2, full + 1);
     let args: Vec<OsString> = [
         "--attested",
         "127.0.0.1",
@@ -432,13 +451,14 @@ fn a_full_export_refuses_one_more_and_forgets_only_closed_connections() -> std::
     });
     drop(connect(port)?);
     let mut held = Vec::new();
-    for source in 2..=9 {
+    for source in (2_u8..).take(full) {
         for _ in 0..32 {
             held.push(connect_from(Ipv4Addr::new(127, 0, 0, source), port)?);
         }
     }
-    let ninth = Ipv4Addr::new(127, 0, 0, 10);
-    // Admission is decided as the server accepts: wait for it to hold all 256.
+    let another = u8::try_from(full + 2).unwrap_or(u8::MAX);
+    let ninth = Ipv4Addr::new(127, 0, 0, another);
+    // Admission is decided as the server accepts: wait for it to hold them all.
     let mut refused = None;
     for _ in 0..100 {
         let reply = null_call(&mut connect_from(ninth, port)?)?;
@@ -448,8 +468,8 @@ fn a_full_export_refuses_one_more_and_forgets_only_closed_connections() -> std::
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(refused.is_some(), "a 257th connection was served");
-    held.truncate(246);
+    assert!(refused.is_some(), "a connection past the cap was served");
+    held.truncate(CONNECTIONS - 10);
     let mut served = Vec::new();
     for _ in 0..100 {
         served = null_call(&mut connect_from(ninth, port)?)?;
@@ -459,6 +479,13 @@ fn a_full_export_refuses_one_more_and_forgets_only_closed_connections() -> std::
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(served.len(), 28, "closing ten connections made no room");
+    // The silent connections hold none of the export's buffer bytes: a large
+    // record is still read, at once and not after their idle timeout.
+    let large = large_null_call(&mut connect_from(ninth, port)?, 1 << 19);
+    assert!(
+        large.is_ok(),
+        "a large record beside silent ones: {large:?}"
+    );
     stop.store(true, Ordering::Release);
     let result = ended
         .recv_timeout(Duration::from_secs(20))
@@ -466,4 +493,142 @@ fn a_full_export_refuses_one_more_and_forgets_only_closed_connections() -> std::
     assert!(result.is_ok(), "{result:?}");
     drop(held);
     Ok(())
+}
+
+/// Stops a server when dropped: a failed assertion must end the test, not
+/// leave it waiting for a server nothing stops.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// A server of one attested export for `127.0.0.2` and `127.0.0.3`, stopped
+/// once `work` returns.
+fn serving<T>(name: &str, work: impl FnOnce(u16) -> std::io::Result<T>) -> std::io::Result<T> {
+    let stop = AtomicBool::new(false);
+    let dir = root(name)?;
+    let port = free_port()?;
+    let args: Vec<OsString> = [
+        "--attested".as_ref(),
+        "127.0.0.1".as_ref(),
+        port.to_string().as_ref(),
+        dir.as_os_str(),
+        "127.0.0.2,127.0.0.3".as_ref(),
+    ]
+    .iter()
+    .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+    .collect();
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| glidenfs::serve_until(&args, &stop));
+        let done = {
+            let _stop = StopOnDrop(&stop);
+            connect(port).and_then(|_| work(port))
+        };
+        let ended = server
+            .join()
+            .map_err(|_| std::io::Error::other("server thread panicked"))?;
+        assert!(ended.is_ok(), "{ended:?}");
+        done
+    })
+}
+
+/// The mark of a last fragment of `size` bytes, then a NULL call's header.
+fn null_start(size: u32) -> Vec<u8> {
+    [0x8000_0000 | size, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0]
+        .iter()
+        .flat_map(|w| w.to_be_bytes())
+        .collect()
+}
+
+/// Whether the server has closed `stream`, waiting `patience` to see it.
+fn closed(stream: &mut TcpStream, patience: Duration) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{ConnectionReset, TimedOut, WouldBlock};
+    stream.set_read_timeout(Some(patience))?;
+    match stream.read(&mut [0]) {
+        Ok(0) => Ok(true),
+        Ok(_) => Err(std::io::Error::other("a half-sent record was answered")),
+        Err(e) if e.kind() == ConnectionReset => Ok(true),
+        Err(e) if matches!(e.kind(), WouldBlock | TimedOut) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Attack: a peer begins records and never finishes them, silent or a byte at
+/// a time, so that the export's large buffers (31) stay lent. Guarantee
+/// (ARCHITECTURE.md "A record has one deadline"): each connection is closed 30
+/// s after its record began, and its buffer serves the next request. RFC 8881
+/// has no view on this; the expectation is the design's invariant.
+#[test]
+fn a_record_not_whole_in_time_ends_its_connection_and_frees_its_buffer() -> std::io::Result<()> {
+    use std::{net::Ipv4Addr, time::Instant};
+    const DUE: Duration = Duration::from_secs(30);
+    const EARLY: Duration = Duration::from_secs(28);
+    const LATE: Duration = Duration::from_secs(40);
+    let honest = Ipv4Addr::new(127, 0, 0, 3);
+    serving("iso-record-deadline", |port| {
+        let began = Instant::now();
+        let mut silent = (0..31)
+            .map(|_| {
+                let mut stream = connect_from(Ipv4Addr::new(127, 0, 0, 2), port)?;
+                stream.write_all(&null_start(1 << 19))?;
+                Ok(stream)
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        // One byte of a mark, and a small record that keeps arriving.
+        let mut mark = connect_from(honest, port)?;
+        mark.write_all(&[0x80])?;
+        let mut drip = connect_from(honest, port)?;
+        drip.write_all(&null_start(1_000))?;
+        std::thread::sleep(Duration::from_secs(1));
+        // A large record now waits for a buffer until one of the 31 returns.
+        let mut waiting = connect_from(honest, port)?;
+        let served = std::thread::scope(|scope| {
+            let served = scope.spawn(|| {
+                let mut request = null_start(1 << 19);
+                request.resize(4 + (1 << 19), 0);
+                waiting.set_read_timeout(Some(LATE))?;
+                waiting.write_all(&request)?;
+                waiting.read_exact(&mut [0; 4])?;
+                Ok::<_, std::io::Error>(began.elapsed())
+            });
+            while !closed(&mut drip, Duration::from_secs(1))? {
+                assert!(began.elapsed() < LATE, "a dripped record is still read");
+                // Closed between the look and the write is closed too.
+                let _ = drip.write_all(&[0]);
+            }
+            let dripped = began.elapsed();
+            assert!(dripped >= EARLY, "cut after {dripped:?}, due at {DUE:?}");
+            served
+                .join()
+                .map_err(|_| std::io::Error::other("the writer panicked"))?
+        })?;
+        assert!(
+            (EARLY..LATE).contains(&served),
+            "a buffer came back after {served:?}"
+        );
+        for stream in silent.iter_mut().chain([&mut mark]) {
+            assert!(closed(stream, Duration::from_secs(5))?, "a record is held");
+        }
+        Ok(())
+    })
+}
+
+/// An honest peer on a thin link: the largest write, 1 MiB at 50 KiB/s, takes
+/// 20 s, inside the record's 30 s (which allow down to about 35 KiB/s).
+#[test]
+fn a_large_record_at_50_kib_a_second_is_answered() -> std::io::Result<()> {
+    serving("iso-thin-link", |port| {
+        let mut stream = connect_from(std::net::Ipv4Addr::new(127, 0, 0, 2), port)?;
+        let mut request = null_start(1 << 20);
+        request.resize(4 + (1 << 20), 0);
+        for piece in request.chunks(5 * 1024) {
+            stream.write_all(piece)?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.read_exact(&mut [0; 4])
+    })
 }

@@ -1,0 +1,14 @@
+A stranger's object under the same name is taken as this entry's work.
+verus: refused
+tests: a_strangers_object_is_neither_done_nor_changed
+--- a/crates/kernels/src/ownership/redo.rs
++++ b/crates/kernels/src/ownership/redo.rs
+@@ -361,7 +361,7 @@
+ {
+     match looked {
+         Looked::Made(Shows::Nothing) => Did::Run,
+-        Looked::Made(Shows::Ours) => Did::Done,
++        Looked::Made(Shows::Ours | Shows::Other) => Did::Done,
+         Looked::Removed(Shows::Nothing) => Did::Done,
+         Looked::Removed(Shows::Ours) => Did::Run,
+         Looked::Moved { from: Shows::Ours, .. } => Did::Run,

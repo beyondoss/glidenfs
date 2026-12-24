@@ -35,7 +35,7 @@ use std::{
 pub(crate) const FLAG: &str = "--export-child";
 /// Before the supervisor's process id, for a handed-over export.
 pub(crate) const OWNED: &str = "--owned";
-/// Before the number of exports, for a folder that is a restored copy.
+/// Before the server's flags, for a folder that is a restored copy.
 pub(crate) const RESTORED: &str = "--restored";
 /// Its argument is the hash of the state the last clean stop saved.
 pub(crate) const RESUME: &str = "--resume";
@@ -43,14 +43,16 @@ pub(crate) const RESUME: &str = "--resume";
 pub(crate) const PERSIST_FLAG: &str = "--persist-child";
 /// What stands for no cgroup on a process's command line.
 pub(crate) const NO_CELL: &str = "-";
+/// The exports this process serves.
+const EXPORTS: usize = 1;
 /// Heartbeats closer together than this are dropped.
 const BEAT_EVERY: Duration = Duration::from_millis(500);
 
 /// Serve one export. `args` is, for an export handed over as descriptors,
 /// `--owned PID SETTINGS CELL`: the supervisor, the identity settings and the
 /// export's cgroup; `--restored` until the client records of a
-/// restored copy are reported gone; then the number of exports the supervisor
-/// serves, the server's flags and this export's four words.
+/// restored copy are reported gone; then the server's flags and this export's
+/// four words.
 pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     let (owner, args) = match args {
         [flag, pid, settings, cell, rest @ ..] if flag == OWNED => {
@@ -75,15 +77,10 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     // Set up before confinement, which leaves a process no way to make one.
     let told = termination()?;
     let (restored, saved, args) = folder_words(args)?;
-    let [exports, rest @ ..] = args else {
-        return Err(usage());
-    };
-    let exports = exports
-        .to_str()
-        .and_then(|n| n.parse().ok())
-        .ok_or_else(usage)?;
-    let (flags, words) = Flags::parse(rest)?;
-    let group = group(&flags, words, exports)?;
+    let (flags, words) = Flags::parse(args)?;
+    // A process of its own: every bound is one export's, however many the
+    // server has.
+    let group = group(&flags, words, EXPORTS)?;
     crate::report::scope(group.port);
     #[cfg(feature = "fixture")]
     let faults = fault::Faults::new(group.root);
@@ -94,7 +91,7 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     // export's disk work, so it never switches identity, and keeps the
     // parent-death signal.
     let serve = || -> io::Result<()> {
-        let mut setup = Setup::new(&flags, exports)?;
+        let mut setup = Setup::new(&flags, EXPORTS)?;
         setup.wake_on(told);
         if restored {
             setup.restored();

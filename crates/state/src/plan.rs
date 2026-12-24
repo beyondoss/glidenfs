@@ -325,6 +325,8 @@ pub struct Outcome<T: Types> {
 /// A table whose refusals are counted (ARCHITECTURE.md).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Table {
+    /// OPEN records.
+    Opens,
     /// The recovery book's places.
     ClientPlaces,
     /// Lock stateids.

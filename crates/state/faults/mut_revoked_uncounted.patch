@@ -2,11 +2,11 @@ model: lock-courtesy
 red: the tally matches the table
 --- a/crates/state/src/holding/conflict.rs
 +++ b/crates/state/src/holding/conflict.rs
-@@ -79,7 +79,6 @@
-                     let file = holding.file;
-                     let was = core::mem::replace(&mut holding.held, Held::Revoked { under });
-                     self.uncount(&was);
--                    self.count(&Held::Revoked { under });
-                     self.reap(&mut ctx.out, file);
-                 }
+@@ -88,7 +88,6 @@ impl<T: Types> State<T> {
+                 let file = holding.file;
+                 let was = core::mem::replace(&mut holding.held, Held::Revoked { under });
+                 self.uncount(&was);
+-                self.count(&Held::Revoked { under });
+                 self.reap(&mut ctx.out, file);
              }
+         }

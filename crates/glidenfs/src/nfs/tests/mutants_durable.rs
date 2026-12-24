@@ -19,7 +19,7 @@ use std::{
     cell::RefCell,
     os::{
         fd::BorrowedFd,
-        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::Path,
     rc::Rc,
@@ -156,14 +156,45 @@ fn staged_state_is_created_exclusively_and_its_descriptor_is_not_inherited() -> 
     // Someone creates the temporary name after the check: nothing is written
     // into it and nothing is published.
     let temp = scratch.0.join("state.tmp");
-    let _armed = seam::arm_site(move |site| {
+    let racer = temp.clone();
+    let armed = seam::arm_site(move |site| {
         if matches!(site, Site::StageBefore) {
-            std::fs::write(&temp, b"theirs").ok();
+            std::fs::write(&racer, b"theirs").ok();
         }
     });
     assert!(dir.replace("state", "state.tmp", b"two").is_err());
-    assert_eq!(fs::read(scratch.0.join("state.tmp"))?, b"theirs");
+    drop(armed);
+    assert_eq!(fs::read(&temp)?, b"theirs");
     assert_eq!(fs::read(scratch.0.join("state"))?, b"one");
+
+    // A full volume has no inode to give: once both names are there, a save
+    // only exchanges them. A crash before the exchange leaves the old record,
+    // and a revocation renames the spare made for it.
+    fs::remove_file(&temp)?;
+    dir.replace("state", "state.tmp", b"second")?;
+    let inodes = || -> std::io::Result<(u64, u64)> {
+        Ok((
+            fs::metadata(scratch.0.join("state"))?.ino(),
+            fs::metadata(&temp)?.ino(),
+        ))
+    };
+    let (state, staged) = inodes()?;
+    dir.replace("state", "state.tmp", b"3")?;
+    assert_eq!(inodes()?, (staged, state));
+    assert_eq!(fs::read(scratch.0.join("state"))?, b"3");
+    assert_eq!(fs::read(&temp)?, b"second");
+    dir.stage("state", "state.tmp", b"cut")?;
+    assert_eq!(fs::read(scratch.0.join("state"))?, b"3");
+
+    let marker = crate::volume::revocation::Directory::open(&scratch.0)?;
+    marker.provision()?;
+    let spare = fs::metadata(scratch.0.join(".glidenfs-revoked.spare"))?.ino();
+    marker.persist()?;
+    assert!(marker.revoked()?);
+    assert_eq!(
+        fs::metadata(scratch.0.join(".glidenfs-revoked"))?.ino(),
+        spare
+    );
     Ok(())
 }
 

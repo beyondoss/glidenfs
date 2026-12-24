@@ -653,7 +653,11 @@ fn failed_withdrawal_keeps_expired_sessions_out_of_admission() -> Result<()> {
         let session = create(&export, client, 1)?;
         let done = export.hold_slot(session, 0, 1)?;
         export.core.complete(done, None);
-        std::fs::create_dir(path.join(".glidenfs-clients.tmp"))?;
+        let staging = path.join(".glidenfs-clients.tmp");
+        if staging.try_exists()? {
+            std::fs::remove_file(&staging)?;
+        }
+        std::fs::create_dir(&staging)?;
         export.core.run_to_for_test(1000);
         assert!(export.hold_slot(session, 0, 2).is_err());
         export.core.run_to_for_test(2000);

@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""A volume its clients filled, through a real Linux NFSv4.1 mount: the server
+still starts, old clients reclaim, a new client gets in, a delete makes room
+for a write and a clean stop is clean; no client can use what the server keeps.
+
+    full.py blocks|inodes [--nfsd]
+
+Root, throwaway machine, glidenfs and glidenfs-prepare in /usr/local/bin.
+`blocks` leaves no free block, `inodes` no free inode. With `--nfsd` the same
+volume is served by Linux nfsd and only the calls on a full volume run, to
+compare their answers (lines that begin `CALL`)."""
+import errno, fcntl, json, os, re, signal, socket, subprocess, sys, time
+
+import killlib
+import nfs
+from killlib import USER, Lines, ip, processes, sh
+
+mode, served_by_nfsd = sys.argv[1], "--nfsd" in sys.argv
+assert mode in ("blocks", "inodes")
+killlib.TOKEN = re.compile(r"(?!)()")  # this check reads the token a clean stop says
+ROOT, IMG, MNT, PORT, BASE = f"/srv/full/{mode}", f"/srv/full-{mode}.img", "/mnt/full", 20491, 268435456
+SHARE_DENIED, CLIENT = 10015, 1000
+failed = False
+
+
+def check(name, ok, why=""):
+    global failed
+    failed = failed or not ok
+    print(f"{'PASS' if ok else 'FAIL'} full-{mode}-{name}" + ("" if ok else f": {why}"), flush=True)
+    return ok
+
+
+def stop_here(name, why):
+    check(name, False, why)
+    for pid, _ in processes():
+        os.kill(int(pid), signal.SIGKILL)
+    # A hard mount of a dead server would hold this script at exit: fail its calls.
+    for line in open("/proc/self/mountinfo"):
+        words = line.split()
+        if words[4] == MNT:
+            sh(f"echo 1 >/sys/fs/nfs/{words[2]}/shutdown")
+    sh(f"umount -f -l {MNT}")
+    try:
+        print(open("/tmp/full.err").read()[-3000:])
+    except OSError:
+        pass
+    sys.exit(1)
+
+
+def must(command):
+    done = sh(command)
+    assert done.returncode == 0, (command, done.stderr)
+
+
+def volume():
+    sh(f"umount -f -l {MNT}; umount -l {ROOT}; rm -rf {ROOT} {IMG} /var/lib/glidenfs")
+    size, inodes = ("256M", "") if mode == "blocks" else ("64M", "-N 2048")
+    must(f"mkdir -p {ROOT} {MNT} && chmod 755 /srv /srv/full && truncate -s {size} {IMG} && mkfs.ext4 -q -F {inodes} {IMG}"
+         f" && mount -o loop {IMG} {ROOT} && rmdir {ROOT}/lost+found && mkdir {ROOT}/v000 {ROOT}/private"
+         f" && chmod 700 {ROOT} {ROOT}/private && chmod 755 {ROOT}/v000"
+         f" && head -c 32 /dev/urandom >{ROOT}/private/.glidenfs-key && printf GNFSNEW1 >{ROOT}/private/.glidenfs-epoch"
+         f" && chmod 600 {ROOT}/private/.glidenfs-key {ROOT}/private/.glidenfs-epoch && chown -R 4294967294:4294967294 {ROOT}/private")
+
+
+def free():
+    s = os.statvfs(ROOT)
+    return f"bfree={s.f_bfree} bavail={s.f_bavail} ffree={s.f_ffree}"
+
+
+def as_user(uid, work):
+    """`work()` in a child as `uid`, and what it returns."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            os.setgroups([])
+            os.setresgid(uid, uid, uid)
+            os.setresuid(uid, uid, uid)
+            out = ["ok", work()]
+        except OSError as e:
+            out = [errno.errorcode.get(e.errno, str(e.errno)), None]
+        os.write(w, json.dumps(out).encode())
+        os._exit(0)
+    os.close(w)
+    said = b""
+    while part := os.read(r, 65536):
+        said += part
+    os.close(r)
+    os.waitpid(pid, 0)
+    return json.loads(said)
+
+
+def put(path, size, flags=os.O_CREAT | os.O_EXCL):
+    fd = os.open(path, os.O_WRONLY | os.O_SYNC | flags, 0o644)
+    try:
+        assert os.write(fd, b"p" * size) == size
+    finally:
+        os.close(fd)
+
+
+def fill():
+    """Until the volume has nothing left to give: no block, or no inode."""
+    made = 0
+    if mode == "inodes":
+        while True:
+            try:
+                os.close(os.open(f"{MNT}/work/i{made:05}-{time.time_ns()}", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+                made += 1
+            except OSError as e:
+                if e.errno != errno.ENOSPC:
+                    raise
+                return made
+    fd = os.open(f"{MNT}/work/fill-{time.time_ns()}", os.O_WRONLY | os.O_CREAT | os.O_SYNC, 0o644)
+    for size in (1 << 20, 4096):
+        while True:
+            try:
+                n = os.write(fd, b"f" * size)
+            except OSError as e:
+                if e.errno != errno.ENOSPC:
+                    raise
+                break
+            made += n
+    try:
+        os.close(fd)
+    except OSError as e:
+        if e.errno != errno.ENOSPC:
+            raise
+    return made
+
+
+def calls():
+    """What each call answers on the full volume, and whether a delete makes room."""
+    w = f"{MNT}/work"
+    some = next((n for n in sorted(os.listdir(w)) if n.startswith("i0")), None)
+    table = [
+        ("stat", lambda: os.stat(f"{w}/victim").st_size > 0),
+        ("readdir", lambda: len(os.listdir(w)) > 0),
+        ("read", lambda: len(open(f"{w}/victim", "rb").read(64)) == 64),
+        ("statvfs", lambda: os.statvfs(w).f_bavail if mode == "blocks" else os.statvfs(w).f_ffree),
+        ("create", lambda: os.close(os.open(f"{w}/new", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))),
+        ("mkdir", lambda: os.mkdir(f"{w}/newdir")),
+        ("write-new", lambda: put(f"{w}/small", 4096, os.O_CREAT)),
+        ("overwrite", lambda: put(f"{w}/victim", 4096, 0)),
+        ("rename", lambda: os.rename(f"{w}/victim", f"{w}/victim2")),
+        ("chmod", lambda: os.chmod(f"{w}/victim2", 0o600)),
+    ]
+    for name, call in table:
+        try:
+            said = call()
+        except OSError as e:
+            said = errno.errorcode[e.errno]
+        print(f"CALL {mode} {name}: {said if said is not None else 'ok'}", flush=True)
+    # A delete makes room. The server may take a moment to let the file go.
+    gone = f"{w}/victim2" if mode == "blocks" else f"{w}/{some}"
+    try:
+        os.unlink(gone)
+        print(f"CALL {mode} unlink: ok", flush=True)
+    except OSError as e:
+        print(f"CALL {mode} unlink: {errno.errorcode[e.errno]}", flush=True)
+        return False
+    started, last = time.time(), None
+    while time.time() - started < 30:
+        try:
+            put(f"{w}/after-{time.time_ns()}", 256 << 10 if mode == "blocks" else 0)
+            print(f"CALL {mode} write-after-unlink: ok in {time.time() - started:.1f}s", flush=True)
+            return True
+        except OSError as e:
+            last = errno.errorcode[e.errno]
+            time.sleep(0.5)
+    print(f"CALL {mode} write-after-unlink: {last}", flush=True)
+    return False
+
+
+def seed():
+    os.mkdir(f"{MNT}/work")
+    os.chmod(f"{MNT}/work", 0o777)
+
+
+def mount(options):
+    must(f"mount -t nfs4 -o {options},proto=tcp,sec=sys,hard {ip}:/v000 {MNT}")
+
+
+volume()
+if served_by_nfsd:
+    must("systemctl start nfs-server")
+    must(f"exportfs -i -o rw,no_subtree_check,no_root_squash,fsid=0 '*:{ROOT}'")
+    # nfsd's pseudo root is the volume, so the tree is at /v000 there too.
+    mount("vers=4.1")
+    seed()
+    assert as_user(CLIENT, lambda: put(f"{MNT}/work/victim", 1 << 20))[0] == "ok"
+    # Not root: nfsd's root is the host's and would spend the reserve.
+    print(f"nfsd filled by uid {CLIENT}: {as_user(CLIENT, fill)} volume {free()}", flush=True)
+    as_user(CLIENT, calls)
+    sh(f"umount -f -l {MNT}; exportfs -ua; umount -l {ROOT}")
+    sys.exit(0)
+
+os.makedirs("/sys/fs/cgroup/gnfs-full", exist_ok=True)
+nfs.server[0] = ip
+prepare = ["/usr/local/bin/glidenfs-prepare", "--user", f"{USER}:{USER}", "--cgroup", "/sys/fs/cgroup/gnfs-full"]
+export = ["--export", ip, str(PORT), ROOT, ip, str(BASE)]
+serve = prepare + export + ["--", "/usr/local/bin/glidenfs", "--launcher", "2", "--recovery", "--attested"]
+
+
+def start():
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    p = subprocess.Popen(serve, stdin=theirs, stdout=subprocess.PIPE, stderr=open("/tmp/full.err", "a"), start_new_session=True)
+    theirs.close()
+    said = Lines(p.stdout)
+    got = said.until(lambda l: l == "READY" or l.startswith("DOWN"), 90)
+    if got != "READY":
+        stop_here("start", f"the server said {got}")
+    return ours, p, said
+
+
+def newcomer(name):
+    """A client the server has never seen. Waits out a grace period."""
+    until = time.time() + 60
+    while True:
+        try:
+            return nfs.Client(PORT, name=name.encode())
+        except (OSError, AssertionError) as e:
+            if time.time() > until:
+                stop_here("new-client", f"{name}: {e!r}")
+            time.sleep(0.5)
+
+
+def open_as(client, name, access, deny):
+    """OPEN of `work/name` by `client`, past a grace period: its status."""
+    for _ in range(300):
+        st, _ = client.call(nfs.ROOT, nfs.walk("work") + [nfs.opening(name, access, clientid=client.clientid, deny=deny)])
+        if st != nfs.GRACE:
+            break
+        time.sleep(0.5)
+    return st
+
+
+def reclaimed(step, held):
+    """After a restart: the old client's open is there again and its file takes a write."""
+    client = newcomer(f"after-{step}-{os.getpid()}")
+    try:
+        os.pwrite(held, step.encode().ljust(64), 0)
+        ok, why = os.pread(held, 64, 0).startswith(step.encode()), "read back other bytes"
+    except OSError as e:
+        ok, why = False, errno.errorcode[e.errno]
+    check(f"{step}-old-client-writes", ok, why)
+    st = open_as(client, "held", 1, 2)
+    check(f"{step}-old-open-is-reclaimed", st == SHARE_DENIED, f"a deny-write open answered {st}")
+    # Not `victim`: this client never closes, and what is open keeps its blocks.
+    st = open_as(client, "other", 1, 0)
+    check(f"{step}-new-client-opens", st == nfs.OK, f"OPEN answered {st}")
+
+
+def kept_from_clients(step):
+    """No client id, root included, can take what the server keeps."""
+    before = os.statvfs(ROOT)
+    for uid in (0, CLIENT, 65534):
+        if mode == "blocks":
+            got = as_user(uid, lambda: put(f"{MNT}/work/take-{uid}-{step}", 4096))[0]
+        else:
+            got = as_user(uid, lambda: os.close(os.open(f"{MNT}/work/take-{uid}-{step}", os.O_CREAT | os.O_EXCL | os.O_WRONLY)))[0]
+        check(f"{step}-uid-{uid}-gets-nothing", got == "ENOSPC", f"{got}, volume {free()} was bavail={before.f_bavail}")
+
+
+ours, server, said = start()
+mount(f"vers=4.1,port={PORT},noac,lookupcache=none")
+seed()
+assert as_user(CLIENT, lambda: put(f"{MNT}/work/victim", 1 << 20))[0] == "ok"
+assert as_user(CLIENT, lambda: put(f"{MNT}/work/other", 4096))[0] == "ok"
+held = os.open(f"{MNT}/work/held", os.O_RDWR | os.O_CREAT | os.O_SYNC, 0o666)
+os.write(held, b"h" * 4096)
+fcntl.lockf(held, fcntl.LOCK_EX)
+print(f"filled: {fill()} volume {free()}", flush=True)
+s = os.statvfs(ROOT)
+# ext4 can leave a cluster or two that no request fits.
+check("volume-is-full", (s.f_bavail * s.f_frsize < 8192 if mode == "blocks" else s.f_ffree == 0), free())
+kept_from_clients("running")
+
+# The export's process dies: the supervisor starts it again.
+children = [pid for pid, c in processes() if b"export-child" in c]
+assert children, processes()
+for pid in children:
+    os.kill(int(pid), signal.SIGKILL)
+time.sleep(1)
+reclaimed("process-restart", held)
+kept_from_clients("process-restart")
+
+# Everything dies and is prepared again.
+for pid, _ in processes():
+    os.kill(int(pid), signal.SIGKILL)
+server.wait(30)
+ours, server, said = start()
+reclaimed("server-restart", held)
+kept_from_clients("server-restart")
+
+print(f"volume before the delete: {free()}", flush=True)
+ok, made_room = as_user(CLIENT, calls)
+check("delete-then-write", ok == "ok" and made_room, f"{ok} {made_room}")
+
+# A clean stop on a volume that is full again, and a resume from what it saved.
+print(f"filled again: {fill()} volume {free()}", flush=True)
+ours.sendall(f"STOP {ip} {PORT}\n".encode())
+got = said.until(lambda l: l.startswith("STOPPED "), 60) or "nothing"
+words = got.split()
+check("stop-is-clean-and-saves", len(words) == 5 and words[3] == "clean", got)
+if len(words) == 5:
+    add = subprocess.run(prepare + ["--add"] + export + ["--resume", words[4]], stdin=ours.fileno(), capture_output=True, text=True, timeout=60)
+    check("add-on-the-full-volume", add.returncode == 0, add.stderr)
+    got = said.until(lambda l: l.startswith(("READY ", "DOWN", "REFUSED")), 60)
+    if got != f"READY {ip} {PORT}":
+        stop_here("resumed-ready", str(got))
+    client = newcomer(f"resumed-{os.getpid()}")
+    # Resumed: there is no grace period, so the first answer is the file's.
+    st, _ = client.call(nfs.ROOT, nfs.walk("work") + [nfs.opening("held", 1, clientid=client.clientid, deny=2)])
+    check("resumed-without-grace", st == SHARE_DENIED, f"OPEN answered {st}")
+    os.pwrite(held, b"resumed".ljust(64), 0)
+    check("resumed-old-client-writes", os.pread(held, 7, 0) == b"resumed")
+
+os.close(held)
+sh(f"umount -f -l {MNT}")
+ours.close()
+for pid, _ in processes():
+    os.kill(int(pid), signal.SIGKILL)
+server.wait(30)
+sh(f"umount -l {ROOT}")
+print(f"{'FAIL' if failed else 'PASS'} full-{mode}", flush=True)
+sys.exit(1 if failed else 0)

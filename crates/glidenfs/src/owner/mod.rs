@@ -18,17 +18,26 @@
 //! APPLY runs one owner's changes one at a time, in position order, each
 //! between the kernel's `Change` and `Finished`.
 //!
-//! Left out so far: repeating a log after a server crash. The program is off
-//! unless the server is started with `--owners`.
+//! The server moves an owner's mark once per batch of name changes
+//! (`redo::batch_end`), before the first change that does not fit. After a
+//! restart the owner sends its name changes first (NAMES), and each change is
+//! then decided by `redo::step` against the mark. **This rests on ext4 keeping
+//! the order of metadata operations**: what survives a crash is every change up
+//! to the mark and some first ones of the batch after it, the mark's attribute
+//! included, since it is on the same file system as the export.
+//!
+//! The program is off unless the server is started with `--owners`.
 mod adopt;
 #[cfg(test)]
 mod adopt_tests;
 pub(crate) mod applied;
+mod apply;
 mod calls;
 mod ends;
 mod listing;
 mod parents;
 mod push;
+pub(crate) mod replay;
 mod room;
 pub(crate) mod rpc;
 mod store;
@@ -36,7 +45,7 @@ mod store;
 mod tests;
 mod touched;
 
-use parents::Parents;
+use parents::{Parents, Reached};
 pub(crate) use push::{Pusher, StreamPusher};
 use touched::Touched;
 
@@ -51,13 +60,13 @@ use crate::{
 use glidenfs_kernels::{
     identity::{self, Policy},
     ownership::{
-        Millis, Node, OwnerId, Position, Principal,
+        GrantId, Millis, Node, OwnerId, Position, Principal,
         server::{self, Event, Out, Reply, Server},
     },
 };
 use glidenfs_state::ClientId;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io,
     sync::{
@@ -85,6 +94,8 @@ struct Table {
     /// Counts the changes of what must be on disk.
     generation: u64,
     peers: HashMap<OwnerId, Peer>,
+    /// Owners whose log a step removed and of which something may be left.
+    gone: Vec<OwnerId>,
     /// The NFS client of each owner that holds something or is connected, so
     /// that State is told when it holds nothing any more.
     clients: HashMap<OwnerId, ClientId>,
@@ -107,6 +118,9 @@ struct Table {
     touched: HashMap<OwnerId, Touched>,
     /// What the kernel asked to have made durable and nobody has taken yet.
     flushes: Vec<(OwnerId, Position)>,
+    /// Owners whose log an earlier instance left and of which nothing has
+    /// been applied since: they send their names first.
+    unreplayed: HashSet<OwnerId>,
 }
 
 /// A walk, or the call that has it.
@@ -128,6 +142,7 @@ pub(crate) struct Ownership {
     /// Owners that hold a grant: each has room set aside.
     holders: AtomicU64,
     pub(crate) parents: Parents,
+    pub(crate) reached: Reached,
     /// One lock per owner: its changes run one after another.
     applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
     /// The export's file system.
@@ -204,8 +219,14 @@ impl Table {
     fn step(&mut self, event: Event, now: Millis) -> Out {
         let before = durable(&self.server);
         let asked_for = matches!(event, Event::Release { .. });
+        let logs: Vec<OwnerId> = self.server.logs.iter().map(|log| log.owner).collect();
         let (server, out) = server::step(std::mem::take(&mut self.server), event, now);
         self.server = server;
+        let left = &self.server.logs;
+        self.gone.extend(
+            logs.into_iter()
+                .filter(|owner| !left.iter().any(|log| log.owner == *owner)),
+        );
         if self.server.grants.len() < before.grants {
             self.unswept = true;
         }
@@ -246,8 +267,10 @@ struct Effects {
     generation: u64,
     /// Owners to tell to ask again, and recalls to send.
     pushes: Vec<(Arc<dyn Pusher>, push::Call)>,
-    /// Whether each owner's client holds a grant now.
-    holds: Vec<(ClientId, bool)>,
+    /// Owners of which nothing may be left behind.
+    gone: Vec<OwnerId>,
+    /// Whether each owner and its client hold a grant now.
+    holds: Vec<(OwnerId, ClientId, bool)>,
     /// How many owners hold a grant.
     holders: u64,
     flushes: Vec<(OwnerId, Position)>,
@@ -263,14 +286,23 @@ impl Ownership {
     ) -> io::Result<Self> {
         let lends = identity::lends(policy);
         let mut store = store::Store::new(directory);
+        store.provision()?;
         let (server, watched) = store.load(lease, lends)?;
+        // A stop between a log's end and its mark's removal left the file.
+        for owner in store.marked_owners()? {
+            if !server.logs.iter().any(|log| log.owner == owner) {
+                store.remove_mark(owner)?;
+            }
+        }
         let holders = holders(&server);
+        let unreplayed = server.logs.iter().map(|log| log.owner).collect();
         Ok(Self {
             table: Mutex::new(Table {
                 server,
                 generation: 0,
                 peers: HashMap::new(),
                 clients: HashMap::new(),
+                gone: Vec::new(),
                 heard: HashMap::new(),
                 walks: HashMap::new(),
                 ended: Counter::new(),
@@ -282,6 +314,7 @@ impl Ownership {
                 recalled: HashMap::new(),
                 touched: HashMap::new(),
                 flushes: Vec::new(),
+                unreplayed,
             }),
             store: Mutex::new(store),
             gate: RwLock::new(()),
@@ -289,6 +322,7 @@ impl Ownership {
             lends,
             holders: AtomicU64::new(holders),
             parents: Parents::default(),
+            reached: Reached::default(),
             applying: Mutex::default(),
             filesystem,
             origin: Instant::now(),
@@ -376,9 +410,13 @@ impl Ownership {
         effects.holds = table
             .clients
             .iter()
-            .map(|(owner, client)| (*client, holding(owner)))
+            .map(|(owner, client)| (*owner, *client, holding(owner)))
             .collect();
         effects.holders = holders(server);
+        effects.gone = std::mem::take(&mut table.gone);
+        table
+            .unreplayed
+            .retain(|owner| server.logs.iter().any(|log| log.owner == *owner));
         let peers = &table.peers;
         table
             .clients
@@ -403,10 +441,22 @@ impl Ownership {
         loop {
             if let Err(status) = self.persist(effects.generation) {
                 // Not dropped: the kernel waits for each of them.
-                lock(&self.table)?.flushes.append(&mut effects.flushes);
+                let mut table = lock(&self.table)?;
+                table.flushes.append(&mut effects.flushes);
+                table.gone.append(&mut effects.gone);
                 return Err(status);
             }
-            for (client, holds) in effects.holds.drain(..) {
+            // After the table that no longer has their logs is on disk.
+            for owner in effects.gone.drain(..) {
+                if let Err(status) = self.forget(owner) {
+                    // The next start removes the mark that was left.
+                    report(format_args!("an ended owner not forgotten: {}", status.0));
+                }
+            }
+            for (owner, client, holds) in effects.holds.drain(..) {
+                if !holds {
+                    self.reached.drop_owner(owner);
+                }
                 core.set_owner(client, holds);
             }
             for (pusher, call) in effects.pushes.drain(..) {
@@ -433,6 +483,28 @@ impl Ownership {
         }
     }
 
+    /// An owner whose log has gone leaves nothing of it behind: no ids it
+    /// made, no repeat under way, no mark. One that comes again starts as any
+    /// new owner.
+    fn forget(&self, owner: OwnerId) -> Result<()> {
+        lock(&self.applying)?.remove(&owner);
+        self.reached.drop_owner(owner);
+        let store = lock(&self.store)?;
+        // Checked under the store's lock: a new grant makes its file after.
+        let back = lock(&self.table)?
+            .server
+            .logs
+            .iter()
+            .any(|log| log.owner == owner);
+        if !back {
+            store.remove_mark(owner).map_err(|e| {
+                report(format_args!("an owner's mark not removed: {e}"));
+                SERVERFAULT
+            })?;
+        }
+        Ok(())
+    }
+
     /// Make what the server has applied for `owner` durable up to `upto`:
     /// write out what it wrote, then move its mark. A file is forgotten only
     /// once the mark that covers it is on disk.
@@ -440,7 +512,7 @@ impl Ownership {
         touched::write_out(&self.touched_by(owner)?)?;
         lock(&self.store)
             .map_err(|_status| io::Error::other("ownership store lock"))?
-            .mark(owner, upto)?;
+            .mark(owner, upto, true)?;
         if let Some(touched) = lock(&self.table)
             .map_err(|_status| io::Error::other("ownership table lock"))?
             .touched
@@ -658,6 +730,25 @@ impl Ownership {
         };
         self.apply(core, effects)?;
         Ok(())
+    }
+
+    /// The owner `client` is and the folders it is lent, if it is one with a
+    /// grant.
+    pub(crate) fn lent_to(&self, client: ClientId) -> Option<(OwnerId, Vec<(GrantId, Node)>)> {
+        let table = lock(&self.table).ok()?;
+        let owner = *table
+            .peers
+            .iter()
+            .find(|(_, peer)| peer.client == client)?
+            .0;
+        let lent: Vec<(GrantId, Node)> = table
+            .server
+            .grants
+            .iter()
+            .filter(|grant| grant.owner == owner)
+            .map(|grant| (grant.number, grant.node.clone()))
+            .collect();
+        (!lent.is_empty()).then_some((owner, lent))
     }
 
     /// The connection `conn` closed: its owner keeps what it has.

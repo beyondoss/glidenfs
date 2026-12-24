@@ -1,0 +1,337 @@
+//! NAMES and APPLY: an owner's log, one change at a time, and after a restart
+//! its names first.
+use super::{
+    Ownership,
+    applied::Made,
+    calls::{From, position},
+    replay::NameChange,
+};
+use crate::{
+    core::ObjectId,
+    export::Export,
+    status::{DELAY, GRACE, INVAL, IO, STALE},
+    sync::lock,
+    volume::{Lent, Placed, Placing, redo::Handles, redo::Recovering},
+    xdr::{Result, Status},
+};
+use glidenfs_kernels::ownership::{
+    Boot, GrantId, Node, OwnerId, Position,
+    redo::{self, Class, Redo, Replay},
+    server::{Event, Reply},
+};
+use glidenfs_wire::owner as wire;
+use std::sync::Arc;
+
+/// What a change the kernel tells to run does.
+enum Planned {
+    Run(Placed),
+    /// Nothing: it ran before the crash.
+    Skip,
+    /// Nothing: what it names was removed by a later change.
+    Gone,
+}
+
+/// What became of an APPLY.
+pub(super) enum Ran {
+    /// Nothing was done: where a file is is not known.
+    Unplaced {
+        at: wire::Position,
+    },
+    Done {
+        upto: wire::Position,
+        made: Option<(wire::Made, ObjectId)>,
+    },
+    Failed {
+        at: wire::Position,
+        status: Status,
+    },
+}
+
+/// Where one change of a log falls.
+struct Turn {
+    /// The folder lent to it: only the next change of the log has one.
+    folder: Option<Node>,
+    redo: Redo,
+    /// Where the repeat stands after it.
+    after: Replay,
+}
+
+impl Ownership {
+    /// Take a page of the names a holder sends after a restart. The last page
+    /// looks up what they made and says where the repeat stands.
+    pub(super) fn names(
+        &self,
+        export: &Export,
+        args: &wire::NamesArgs<'_>,
+        principal: &glidenfs_kernels::admission::Principal,
+        from: From,
+    ) -> Result<Handles> {
+        let owner = self.caller(export, args.session, principal, from)?.owner;
+        let lent: Vec<(GrantId, Node)> = {
+            let table = lock(&self.table)?;
+            if !table.unreplayed.contains(&owner) {
+                return Err(INVAL);
+            }
+            table
+                .server
+                .grants
+                .iter()
+                .filter(|grant| grant.owner == owner)
+                .map(|grant| (grant.number, grant.node.clone()))
+                .collect()
+        };
+        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
+        let mut made = lock(&log)?;
+        if args.before == 0 {
+            made.recovery = None;
+            made.repeat = None;
+        }
+        made.names.page(args.before, &args.names)?;
+        if !args.last {
+            return Ok(Vec::new());
+        }
+        let entries = std::mem::take(&mut made.names).into_entries();
+        if !made.restored {
+            export.volume.restore_kept(owner.0, &mut made)?;
+        }
+        let mark = lock(&self.store)?.mark_of(owner).map_err(|e| {
+            crate::report::report(format_args!("an owner's mark not read: {e}"));
+            IO
+        })?;
+        let recovering = Recovering {
+            core: &export.core,
+            owners: self,
+            owner: owner.0,
+            lent: &lent,
+        };
+        let (recovery, handles) =
+            export
+                .volume
+                .recover(&recovering, &entries, &mut made, mark.position)?;
+        made.repeat = Some(recovery.from);
+        made.recovery = Some(Arc::new(recovery));
+        Ok(handles)
+    }
+
+    fn turn(
+        &self,
+        owner: OwnerId,
+        number: GrantId,
+        seq: Position,
+        class: Class,
+        made: &Made,
+    ) -> Result<Turn> {
+        let table = lock(&self.table)?;
+        if made.recovery.is_none() && table.unreplayed.contains(&owner) {
+            return Err(GRACE);
+        }
+        let server = &table.server;
+        let next = server
+            .logs
+            .iter()
+            .any(|log| log.owner == owner && log.applied.0.checked_add(1) == Some(seq.0));
+        let folder = server
+            .grants
+            .iter()
+            .find(|grant| next && grant.number == number && grant.owner == owner)
+            .map(|grant| grant.node.clone());
+        let (after, redo) = match made.repeat {
+            Some(repeat) => redo::step(repeat, class, seq),
+            None => (Replay::Over, Redo::Run),
+        };
+        Ok(Turn {
+            folder,
+            redo,
+            after,
+        })
+    }
+
+    /// Run one change of the caller's log, if it is the next one.
+    pub(super) fn change(
+        &self,
+        export: &Export,
+        args: &wire::ApplyArgs<'_>,
+        principal: &glidenfs_kernels::admission::Principal,
+        from: From,
+    ) -> Result<Ran> {
+        let caller = self.caller(export, args.session, principal, from)?;
+        if args.at.boot.0 != caller.boot {
+            return Err(STALE);
+        }
+        let owner = caller.owner;
+        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
+        let mut made = lock(&log)?;
+        if !made.restored {
+            export.volume.restore_kept(owner.0, &mut made)?;
+        }
+        let number = GrantId(args.grant.0);
+        let seq = Position(args.at.seq.0);
+        // A change that cannot be read fails where it is placed.
+        let names = NameChange::of(&args.change).ok().flatten();
+        let class = match args.change {
+            wire::Change::Write { .. } | wire::Change::Setattr { .. } => Class::Data,
+            _ => Class::Names,
+        };
+        let turn = self.turn(owner, number, seq, class, &made)?;
+        let recovery = made.recovery.clone();
+        let mut lent = turn.folder.as_ref().map(|folder| Lent {
+            core: &export.core,
+            owners: self,
+            folder,
+            grant: number,
+            owner: owner.0,
+            made: &mut made,
+            at: seq.0,
+            time: args.time,
+            recovery: recovery.as_deref(),
+            redo: turn.redo,
+        });
+        // Placed before the kernel is told: not knowing where a file is must
+        // end nothing.
+        let planned = match lent.as_ref() {
+            None => None,
+            Some(_) if turn.redo == Redo::Skip => Some(Ok(Planned::Skip)),
+            Some(lent) => match export.volume.place(lent, &args.change) {
+                Ok(Placing::Unplaced) => return Ok(Ran::Unplaced { at: args.at }),
+                Ok(Placing::At(placed)) => Some(Ok(Planned::Run(placed))),
+                Ok(Placing::Gone) => Some(Ok(Planned::Gone)),
+                Err(DELAY) => return Err(DELAY),
+                Err(e) => Some(Err(e)),
+            },
+        };
+        let (reply, effects) = self.step(Event::Change {
+            owner,
+            boot: Boot(caller.boot),
+            number,
+            seq,
+        })?;
+        self.apply(&export.core, effects)?;
+        let Reply::Apply { seq } = reply else {
+            return not_next(reply, caller.boot);
+        };
+        lock(&self.table)?.unreplayed.remove(&owner);
+        let ran = match (lent.as_mut(), planned) {
+            (Some(lent), Some(planned)) => {
+                planned.and_then(|planned| self.run(export, lent, args, planned, names.as_ref()))
+            }
+            _ => Err(STALE),
+        };
+        if made.repeat.is_some() {
+            made.repeat = Some(turn.after);
+        }
+        self.finished(export, owner, seq, &args.change, ran)
+            .map(|ran| ran.booted(caller.boot))
+    }
+
+    /// Tell the kernel the change ran, or could not.
+    fn finished(
+        &self,
+        export: &Export,
+        owner: OwnerId,
+        seq: Position,
+        change: &wire::Change<'_>,
+        ran: Result<Option<ObjectId>>,
+    ) -> Result<Outcome> {
+        if matches!(
+            change,
+            wire::Change::Rename { .. } | wire::Change::Remove { .. }
+        ) {
+            // A chain read before this is not granted.
+            lock(&self.table)?.moved += 1;
+        }
+        let errno = ran.as_ref().err().map(|status| status.0);
+        let (_, effects) = self.step(Event::Finished { owner, seq, errno })?;
+        self.apply(&export.core, effects)?;
+        let made = match *change {
+            wire::Change::Create { id, .. } => Some(id),
+            _ => None,
+        };
+        Ok(Outcome {
+            seq,
+            ran: ran.map(|object| made.zip(object)),
+        })
+    }
+
+    /// Carry out a change the kernel told to run. A name change that will
+    /// touch the folder first moves the mark, if it does not fit in the batch
+    /// after it.
+    fn run(
+        &self,
+        export: &Export,
+        lent: &mut Lent<'_>,
+        args: &wire::ApplyArgs<'_>,
+        planned: Planned,
+        names: Option<&NameChange>,
+    ) -> Result<Option<ObjectId>> {
+        let placed = match planned {
+            Planned::Run(placed) => placed,
+            Planned::Gone => return Ok(None),
+            Planned::Skip => {
+                return Ok(match args.change {
+                    wire::Change::Create { id, .. } => lent.made.get(id.0),
+                    _ => None,
+                });
+            }
+        };
+        if let Some(names) = names {
+            let touch = names.touch(|id| lent.made.get(id));
+            if lent.made.batch(touch) {
+                let before = Position(lent.at - 1);
+                lock(&self.store)?
+                    .mark(OwnerId(lent.owner), before, false)
+                    .map_err(|e| {
+                        crate::report::report(format_args!("an owner's mark not moved: {e}"));
+                        IO
+                    })?;
+            }
+        }
+        // Held before the write, so that its write-out can fail.
+        if let wire::Change::Write { file, .. } = args.change {
+            let id = match file {
+                wire::Object::Held { handle } => export.volume.object_of(handle.0)?,
+                wire::Object::Created { id } => lent.made.get(id.0).ok_or(STALE)?,
+            };
+            let at = lent.at;
+            self.touching(OwnerId(lent.owner), id, at, || {
+                export.volume.writer(&export.core, id)
+            })?;
+        }
+        export.volume.enact(lent, &args.change, placed)
+    }
+}
+
+/// A change that ran, before it is given its boot.
+struct Outcome {
+    seq: Position,
+    ran: Result<Option<(wire::Made, ObjectId)>>,
+}
+
+impl Outcome {
+    fn booted(self, boot: u64) -> Ran {
+        let at = position(boot, self.seq.0);
+        match self.ran {
+            Ok(made) => Ran::Done { upto: at, made },
+            Err(status) => Ran::Failed { at, status },
+        }
+    }
+}
+
+/// The answer to a change that is not the one to run.
+fn not_next(reply: Reply, boot: u64) -> Result<Ran> {
+    match reply {
+        // Not the next: the holder sends from what is answered here.
+        Reply::Position { upto } => Ok(Ran::Done {
+            upto: position(boot, upto.0),
+            made: None,
+        }),
+        Reply::Failed {
+            position: at,
+            errno,
+        } => Ok(Ran::Failed {
+            at: position(boot, at.0),
+            status: Status(errno),
+        }),
+        Reply::Wait => Err(DELAY),
+        _ => Err(STALE),
+    }
+}

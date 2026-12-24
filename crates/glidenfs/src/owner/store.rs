@@ -1,8 +1,15 @@
 //! What of the table must survive a restart: the grants, the numbers never to
 //! be given again, and who each owner is and how far its log is durable. And
-//! each owner's mark, a file of its own: the position up to which what it sent
-//! is on disk, with a count that never stands still.
-use crate::{invalid, report::report, volume::DurableDirectory, xdr::Input, xdr::Output};
+//! each owner's mark, an attribute of a file of its own: the position up to
+//! which what it sent is on disk, with a count that never stands still.
+//!
+//! The clients may leave the volume no room: the table's two files are made
+//! at start and saved by exchange, and an owner's mark file is made before its
+//! first grant is answered, so that no later save needs an inode or a
+//! directory entry.
+use crate::{
+    invalid, report::report, volume::DurableDirectory, volume::NO_RECORD, xdr::Input, xdr::Output,
+};
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
@@ -15,6 +22,9 @@ use std::{io, io::Read};
 const NAME: &str = "ownership";
 const TEMPORARY: &str = "ownership.new";
 const VERSION: u32 = 1;
+const MARK_PREFIX: &str = "mark-";
+/// The attribute of an owner's mark file that holds its mark.
+const MARK: &str = "user.glidenfs.mark";
 /// Above what `MAX_GRANTS` grants with chains of thousands encode to.
 const LARGEST: u64 = 16 << 20;
 
@@ -31,6 +41,33 @@ impl Store {
         }
     }
 
+    /// Make the table's files, if a volume does not have them yet.
+    pub(super) fn provision(&self) -> io::Result<()> {
+        self.directory.provision(NAME, TEMPORARY)
+    }
+
+    /// The file the owner's mark is set on.
+    pub(super) fn ensure_mark(&self, owner: OwnerId) -> io::Result<()> {
+        self.directory.create(&mark_name(owner))
+    }
+
+    /// The owner's log has gone.
+    pub(super) fn remove_mark(&self, owner: OwnerId) -> io::Result<()> {
+        self.directory.remove(&mark_name(owner))
+    }
+
+    /// Every owner that has a mark file.
+    pub(super) fn marked_owners(&self) -> io::Result<Vec<OwnerId>> {
+        Ok(self
+            .directory
+            .names()?
+            .iter()
+            .filter_map(|name| name.strip_prefix(MARK_PREFIX))
+            .filter_map(|owner| u128::from_str_radix(owner, 16).ok())
+            .map(OwnerId)
+            .collect())
+    }
+
     pub(super) fn written(&self) -> u64 {
         self.written
     }
@@ -41,31 +78,38 @@ impl Store {
         Ok(())
     }
 
-    /// Move the mark of `owner` to `reached`, never back.
-    pub(super) fn mark(&self, owner: OwnerId, reached: Position) -> io::Result<()> {
-        let name = format!("mark-{:032x}", owner.0);
-        let old = match self.directory.existing(&name, OFlags::RDONLY)? {
-            Some(mut file) => {
-                let mut position = [0; 8];
-                let mut count = [0; 8];
-                file.read_exact(&mut position)?;
-                file.read_exact(&mut count)?;
-                Mark {
-                    position: Position(u64::from_be_bytes(position)),
-                    count: u64::from_be_bytes(count),
-                }
-            }
-            None => Mark {
+    /// The mark of `owner`; at zero when it has none.
+    pub(super) fn mark_of(&self, owner: OwnerId) -> io::Result<Mark> {
+        let value: Option<[u8; 16]> = self.directory.attribute(&mark_name(owner), MARK)?;
+        Ok(value.map_or(
+            Mark {
                 position: Position(0),
                 count: 0,
             },
-        };
-        let new = redo::marked(old, reached);
+            |value| {
+                let (position, count) = value.split_at(8);
+                let word = |bytes: &[u8]| {
+                    bytes
+                        .iter()
+                        .fold(0, |word, byte| word << 8 | u64::from(*byte))
+                };
+                Mark {
+                    position: Position(word(position)),
+                    count: word(count),
+                }
+            },
+        ))
+    }
+
+    /// Move the mark of `owner` to `reached`, never back. It is on disk before
+    /// any change made after it; `sync` has it there on return.
+    pub(super) fn mark(&self, owner: OwnerId, reached: Position, sync: bool) -> io::Result<()> {
+        let new = redo::marked(self.mark_of(owner)?, reached);
         let mut bytes = [0; 16];
         bytes[..8].copy_from_slice(&new.position.0.to_be_bytes());
         bytes[8..].copy_from_slice(&new.count.to_be_bytes());
         self.directory
-            .replace(&name, &format!("{name}.new"), &bytes)
+            .set_attribute(&mark_name(owner), MARK, &bytes, sync)
     }
 
     /// The saved table after a restart, and whether it holds anything. Where
@@ -79,6 +123,9 @@ impl Store {
         file.take(LARGEST + 1).read_to_end(&mut bytes)?;
         if u64::try_from(bytes.len()).map_or(true, |n| n > LARGEST) {
             return Err(invalid("ownership table too large"));
+        }
+        if bytes == NO_RECORD {
+            return Ok((Server::new(lease), false));
         }
         let server =
             decode(&bytes, lease).map_err(|Malformed| invalid("ownership table malformed"))?;
@@ -103,6 +150,10 @@ impl Store {
         let held = !server.grants.is_empty() || !server.logs.is_empty();
         Ok((server, held))
     }
+}
+
+fn mark_name(owner: OwnerId) -> String {
+    format!("{MARK_PREFIX}{:032x}", owner.0)
 }
 
 fn wide(out: &mut Output, value: u128) {

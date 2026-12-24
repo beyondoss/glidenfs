@@ -11,7 +11,7 @@ use crate::{
 use glidenfs_kernels::{
     admission::Principal,
     ownership::{
-        GrantId,
+        GrantId, OwnerId,
         server::{Event, Reply},
     },
 };
@@ -63,7 +63,7 @@ impl Ownership {
         let page = export.volume.page(&export.core, &mut walk, args.cursor.0);
         self.put_walk(number, walk)?;
         let (listed, next) = page?;
-        self.remember(&listed, stamp);
+        self.remember(&listed, stamp, (caller.owner, number));
         encode(&listed, next, out)
     }
 
@@ -87,13 +87,17 @@ impl Ownership {
         Ok(())
     }
 
-    fn remember(&self, listed: &[Listed], stamp: u64) {
+    /// A listed file is where its holder reached it under this grant, and, if
+    /// it has one name, where it is for everyone.
+    fn remember(&self, listed: &[Listed], stamp: u64, (owner, grant): (OwnerId, GrantId)) {
         for node in listed {
             if let Some(folder) = node.folder
                 && node.attr.kind != glidenfs_wire::attr::FileType::Directory
-                && node.attr.links == 1
             {
-                self.parents.remember(node.id, folder, stamp);
+                if node.attr.links == 1 {
+                    self.parents.remember(node.id, folder, stamp);
+                }
+                self.reached.found(owner, node.id, (grant, folder));
             }
         }
     }
