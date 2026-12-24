@@ -2,7 +2,7 @@
 //! own encoding and the real COMPOUND path. Each test is something that would
 //! break a promise: a plain client reading under a grant, another sandbox
 //! speaking as an owner, a grant forgotten by a restart.
-use super::{Call, Ownership, Pusher, rpc};
+use super::{Ownership, Pusher, push::Call, rpc};
 use crate::{
     export::Export,
     nfs::{Call as Compound, compound},
@@ -126,16 +126,14 @@ impl Fixture {
         &self,
         client: &mut Client,
         number: u32,
-        args: &impl for<'b> Xdr<'b>,
+        args: &Output,
         results: &'a mut Output,
     ) -> Result<Answer<T>> {
-        let mut encoded = Output::default();
-        args.encode(&mut encoded).map_err(|_| crate::xdr::BAD_XDR)?;
         rpc::call(
             &self.export,
             &mut client.bindings,
             number,
-            &mut Input(&encoded.0),
+            &mut Input(&args.0),
             results,
         )
         .map_err(|_| crate::xdr::BAD_XDR)?;
@@ -152,7 +150,12 @@ impl Fixture {
                 seq: wire::Seq(0),
             },
         };
-        self.call(client, procedure::HELLO, &args, &mut Output::default())
+        self.call(
+            client,
+            procedure::HELLO,
+            &encoded(&args)?,
+            &mut Output::default(),
+        )
     }
 
     /// The handle of `v000/lent`.
@@ -169,7 +172,7 @@ impl Fixture {
         };
         let mut results = Output::default();
         let answer: Answer<Option<wire::Granted>> =
-            self.call(client, procedure::GRANT, &args, &mut results)?;
+            self.call(client, procedure::GRANT, &encoded(&args)?, &mut results)?;
         match answer {
             Answer::Done(granted) => Ok(granted),
             Answer::Refused(status) => Err(status),
@@ -179,6 +182,12 @@ impl Fixture {
 }
 
 const OWNER: u128 = 7 << 64 | 7;
+
+fn encoded<'a>(args: &impl Xdr<'a>) -> Result<Output> {
+    let mut out = Output::default();
+    args.encode(&mut out).map_err(|_| crate::xdr::BAD_XDR)?;
+    Ok(out)
+}
 
 fn owners(private: &std::path::Path) -> Result<Ownership> {
     let directory = DurableDirectory::of(&fs::File::open(private)?)?;
@@ -209,7 +218,7 @@ fn a_plain_client_waits_for_the_folder_to_come_back() -> Result<()> {
     let asked = calls
         .0
         .lock()
-        .map(|calls| calls.clone())
+        .map(|calls: std::sync::MutexGuard<'_, Vec<Call>>| calls.clone())
         .unwrap_or_default();
     assert_eq!(asked, [Call::Recall(granted.grant.0)]);
 
@@ -245,10 +254,11 @@ fn another_sandbox_is_not_the_owner() -> Result<()> {
     other.session = holder.session;
     assert_eq!(fixture.grant(&mut other).err(), Some(ACCESS));
     // APPLY is not served: refused, never taken.
+    let session = encoded(&wire::SessionId(holder.session))?;
     let applied: Answer<()> = fixture.call(
         &mut holder,
         procedure::APPLY,
-        &wire::SessionId(holder.session),
+        &session,
         &mut Output::default(),
     )?;
     assert_eq!(applied, Answer::Refused(NOTSUPP));
