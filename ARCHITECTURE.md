@@ -757,8 +757,9 @@ authenticated and admitted in the order they arrived.
 A follower counts against the export's 64 workers. One stays while any connection is in the
 set, so that nobody has to be woken to hand the role on; the rest go after a second without
 work. Without a descriptor or a free worker the role is not lent.
-A Kerberos export never lends it, nor does one that lends folders (`--owners`): their
-connections are read as before, by one thread each.
+A Kerberos export never lends it, nor does a connection that has carried an ownership
+call (`--owners`): a holder's connection is read by one thread. Stock clients of the same
+server are lent like any other.
 
 ### Which thread runs a request
 

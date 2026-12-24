@@ -1690,6 +1690,58 @@ fn a_connection_that_ends_while_lent_lets_its_requests_finish() -> Result<()> {
     })
 }
 
+/// ARCHITECTURE, "Who reads a connection": on a server that lends folders a
+/// stock client's reading is lent like any other; a connection that has carried
+/// an ownership call keeps one reader.
+#[test]
+fn an_ownership_call_keeps_its_connection_on_one_reader() -> Result<()> {
+    let mut f = Fixture::new()?;
+    fs::write(f.root.join("big"), vec![7; 4096])?;
+    fs::create_dir(f.root.join("private"))?;
+    f.export.owners = Some(Box::new(super::owners::owners(
+        &f.root.join("private"),
+        &f.root,
+    )?));
+    let session = session_with(&f, 16, 8192)?;
+    for holder in [false, true] {
+        serve(&f, 4, |client, _, staff| {
+            let lent = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&lent);
+            staff.before_rearm(Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }));
+            if holder {
+                client.write_all(&owner_null(1)?)?;
+                assert_eq!(read_reply(client)?.0, 1);
+            }
+            let slots = if holder { 2..4 } else { 0..2 };
+            let mut wire = Vec::new();
+            for slot in slots.clone() {
+                wire.extend(walk(&f, session, (slot + 2, slot, 1))?);
+            }
+            client.write_all(&wire)?;
+            for _ in slots {
+                assert_eq!(read_reply(client)?.1[SEQUENCE_STATUS], 0);
+            }
+            assert_eq!(lent.load(Ordering::SeqCst) == 0, holder, "holder {holder}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The ownership program's NULL procedure, as a record.
+fn owner_null(xid: u32) -> Result<Vec<u8>> {
+    use glidenfs_wire::owner as wire;
+    let mut record = Output::default();
+    record.words(&[0, xid, 0, 2, wire::PROGRAM, wire::VERSION, 0]);
+    // AUTH_SYS as `call` sends it, then an AUTH_NONE verifier.
+    record.words(&[1, 20, 0, 0, 1000, 1000, 0, 0, 0]);
+    let mark = 0x8000_0000 | u32::try_from(record.0.len() - 4).map_err(std::io::Error::other)?;
+    record.patch(0, mark)?;
+    Ok(record.0)
+}
+
 /// The idle timeout and the server's stop are the home's to keep while the
 /// reading is lent.
 #[test]

@@ -28,6 +28,7 @@ pub(super) fn owner_call(
     let mut args = Input(record.get(verified.args..).unwrap_or_default());
     let number = verified.procedure;
     let sys = call.sys;
+    call.bindings().owner_calls = true;
     if crate::owner::rpc::call(
         export,
         call.bindings(),

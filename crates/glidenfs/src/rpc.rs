@@ -533,9 +533,8 @@ pub(crate) fn tcp_connection(
         replies: &replies,
         buffers: &hand.capacity.buffers,
         workers: Some(staff),
-        // A Kerberos export, and one that lends folders, keeps one reader per
-        // connection, unchanged.
-        lends: !hand.export.protected() && hand.export.owners.is_none(),
+        // A Kerberos export keeps one reader per connection, unchanged.
+        lends: !hand.export.protected(),
     };
     let followers = &hand.capacity.followers;
     let mut lent = None;
@@ -644,6 +643,7 @@ fn drive<I: Inbound, T: Transport>(
         if serving.lends
             && (backlog != 0 || running)
             && needs.lends()
+            && !role.bindings.owner_calls
             && serving.replies.authenticated()?
         {
             let job = serving.job(taken.admitted, &mut taken.request, &mut taken.out)?;

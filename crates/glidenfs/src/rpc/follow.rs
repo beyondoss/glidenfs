@@ -417,7 +417,9 @@ pub(super) fn home(
 fn turn(role: &mut Role, serving: &Serving<'_, Arc<Socket>>) -> io::Result<Next> {
     let mut first = true;
     loop {
-        if serving.stop.load(Ordering::Acquire) || serving.replies.stalled() {
+        // A holder's connection is read by one thread, its home.
+        let home = role.bindings.owner_calls || serving.replies.stalled();
+        if home || serving.stop.load(Ordering::Acquire) {
             return Ok(Next::Home);
         }
         serving.replies.failure()?;
