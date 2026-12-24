@@ -8,7 +8,13 @@
 //! the parent that serves and mounts; the parent runs it as each worker and as
 //! the program on the mount, because a worker's `exec` would close a file that
 //! the parent held there.
+//!
+//! In a guest made by `mounted-guest.sh` real programs then work on the mount,
+//! the worker killed as before.
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
+#[allow(dead_code, reason = "shared with the client tests")]
+#[path = "../../client/tests/guest/mod.rs"]
+mod guest;
 #[path = "wirefx/port.rs"]
 mod port;
 #[allow(dead_code, reason = "shared with the client tests")]
@@ -35,6 +41,8 @@ const SERVER: &str = "GNFS_MOUNTED_SERVER";
 const SECONDS: &str = "GNFS_MOUNTED_SECONDS";
 /// Longer than a worker must live to count as one that worked.
 const BETWEEN_KILLS: Duration = Duration::from_millis(1300);
+/// The real programs' script, there only in the guest.
+const WORK: &str = "/srv/work.sh";
 
 fn check(what: impl FnOnce() -> String, held: bool) -> io::Result<()> {
     held.then_some(()).ok_or_else(|| io::Error::other(what()))
@@ -365,11 +373,12 @@ fn program(dir: &Path, seconds: u64) -> io::Result<()> {
     let work = PathBuf::from(format!("w{seconds}"));
     let mount = dir.join("mnt").join(&work);
     fs::create_dir(&mount)?;
+    let seed = 0x9e37_79b9_7f4a_7c15 ^ seconds;
     let mut program = Program {
         mount,
         model: Tree::new(),
         held: None,
-        dice: Dice(0x9e37_79b9_7f4a_7c15 ^ seconds),
+        dice: Dice(seed),
         made: 0,
     };
     let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -424,19 +433,17 @@ fn worker(dir: &Path) -> io::Result<()> {
     )
 }
 
-/// Run the program for `seconds`, killing the worker all along if asked.
-fn run(dir: &Path, seconds: u64, kill: bool) -> io::Result<()> {
-    let mut child: Child = again("program")?
-        .env(DIR, dir)
-        .env(SECONDS, seconds.to_string())
-        .spawn()?;
+/// Run `command` on the mount, killing the worker all along if asked: how
+/// often it was killed.
+fn run(dir: &Path, mut command: Command, limit: Duration, kill: bool) -> io::Result<u32> {
+    let mut child: Child = command.spawn()?;
     let began = Instant::now();
     let (mut kills, mut last, mut at) = (0, String::new(), Instant::now());
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if began.elapsed() > Duration::from_secs(seconds + 120) {
+        if began.elapsed() > limit {
             child.kill()?;
             return Err(io::Error::other("the program hangs"));
         }
@@ -457,7 +464,32 @@ fn run(dir: &Path, seconds: u64, kill: bool) -> io::Result<()> {
     };
     println!("MOUNTED kills={kills}");
     check(|| format!("the program ended: {status}"), status.success())?;
-    check(|| format!("only {kills} kills"), !kill || kills >= 10)
+    Ok(kills)
+}
+
+/// The model's program for `seconds`, then the real ones where they are.
+fn programs(dir: &Path, export: &Path) -> io::Result<()> {
+    let model = |seconds: u64, kill| {
+        let mut command = again("program")?;
+        command.env(DIR, dir).env(SECONDS, seconds.to_string());
+        let kills = run(dir, command, Duration::from_secs(seconds + 120), kill)?;
+        check(|| format!("only {kills} kills"), !kill || kills >= 10)
+    };
+    model(15, false)?;
+    model(40, true)?;
+    if !Path::new(WORK).exists() {
+        return Ok(());
+    }
+    for (name, kill) in [("plain", false), ("killed", true)] {
+        let mut command = Command::new("sh");
+        command.arg(WORK).arg(dir.join("mnt").join(name));
+        command.arg(export.join("v000").join(name));
+        let began = Instant::now();
+        let kills = run(dir, command, Duration::from_secs(900), kill)?;
+        check(|| "no worker was killed".into(), !kill || kills >= 1)?;
+        println!("MOUNTED real programs, {name}: {:?}", began.elapsed());
+    }
+    Ok(())
 }
 
 fn parent() -> io::Result<()> {
@@ -490,7 +522,7 @@ fn parent() -> io::Result<()> {
         )?;
         thread::sleep(Duration::from_millis(20));
     }
-    let result = run(&dir, 15, false).and_then(|()| run(&dir, 40, true));
+    let result = programs(&dir, server.root());
     fuse::detach(&target)?;
     let ended = supervisor
         .join()
@@ -513,6 +545,13 @@ fn main() -> io::Result<()> {
             program(&dir()?, seconds.ok_or(io::ErrorKind::InvalidInput)?)
         }
         Ok("parent") => parent(),
+        // The server listens on the loopback, which a bare guest leaves down.
+        _ if guest::is_init() => guest::init(|| {
+            Command::new("ip")
+                .args(["link", "set", "lo", "up"])
+                .status()?;
+            again("parent")
+        }),
         _ => {
             // Fails, never skips, where there is no sudo.
             let status = Command::new("sudo")
