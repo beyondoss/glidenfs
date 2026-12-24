@@ -40,6 +40,11 @@ stateright = "=0.31.0"
 hegeltest = "0.50.4"
 
 # Per-request cost of the COMPOUND path; `cargo bench -p glidenfs --bench compound`.
+# A real mount: it runs itself under sudo, one process a role.
+[[test]]
+name = "mounted"
+harness = false
+
 [[bench]]
 name = "compound"
 harness = false

@@ -1,0 +1,525 @@
+//! The mounted folder against the server binary: programs change files while
+//! the worker is killed again and again, and what they were told is what the
+//! mount shows and what the server's disk holds. A change run twice would
+//! fail its program (the name is there already, or gone) or write bytes the
+//! model does not have.
+//!
+//! One process per role, all this binary: it runs itself under `sudo -n` as
+//! the parent that serves and mounts; the parent runs it as each worker and as
+//! the program on the mount, because a worker's `exec` would close a file that
+//! the parent held there.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
+#[path = "wirefx/port.rs"]
+mod port;
+#[allow(dead_code, reason = "shared with the client tests")]
+#[path = "client/server.rs"]
+mod server;
+
+use glidenfs_client::{fuse, mount, nfs::Route, supervisor};
+use server::Server;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    net::SocketAddr,
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    thread,
+    time::{Duration, Instant},
+};
+
+const ROLE: &str = "GNFS_MOUNTED_ROLE";
+const DIR: &str = "GNFS_MOUNTED_DIR";
+const SERVER: &str = "GNFS_MOUNTED_SERVER";
+const SECONDS: &str = "GNFS_MOUNTED_SECONDS";
+/// Longer than a worker must live to count as one that worked.
+const BETWEEN_KILLS: Duration = Duration::from_millis(1300);
+
+fn check(what: impl FnOnce() -> String, held: bool) -> io::Result<()> {
+    held.then_some(()).ok_or_else(|| io::Error::other(what()))
+}
+
+/// What the program was told is there, by path below the mount.
+#[derive(Debug, Eq, PartialEq)]
+enum Node {
+    Folder,
+    File(Vec<u8>),
+    Link(PathBuf),
+}
+
+type Tree = BTreeMap<PathBuf, Node>;
+
+fn walk(root: &Path, below: &Path, into: &mut Tree) -> io::Result<()> {
+    for entry in fs::read_dir(root.join(below))? {
+        let entry = entry?;
+        let path = below.join(entry.file_name());
+        let kind = entry.file_type()?;
+        let node = if kind.is_dir() {
+            walk(root, &path, into)?;
+            Node::Folder
+        } else if kind.is_symlink() {
+            Node::Link(fs::read_link(entry.path())?)
+        } else {
+            Node::File(fs::read(entry.path())?)
+        };
+        check(|| format!("{} is listed twice", path.display()), {
+            into.insert(path.clone(), node).is_none()
+        })?;
+    }
+    Ok(())
+}
+
+fn same(what: &str, root: &Path, model: &Tree) -> io::Result<()> {
+    let mut found = Tree::new();
+    walk(root, Path::new(""), &mut found)?;
+    for (path, node) in model {
+        check(
+            || format!("{what}: {} is not as written", path.display()),
+            found.get(path) == Some(node),
+        )?;
+    }
+    check(
+        || {
+            let extra: Vec<_> = found.keys().filter(|k| !model.contains_key(*k)).collect();
+            format!("{what}: not written by anyone: {extra:?}")
+        },
+        found.len() == model.len(),
+    )
+}
+
+/// A seeded sequence of numbers (xorshift).
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % n.max(1) as u64).unwrap_or(0)
+    }
+
+    fn bytes(&mut self) -> Vec<u8> {
+        let most = if self.below(20) == 0 { 3 << 20 } else { 5000 };
+        let length = 1 + self.below(most);
+        let first = self.below(251);
+        (0..length)
+            .map(|i| u8::try_from((first + i) % 251).unwrap_or(0))
+            .collect()
+    }
+}
+
+/// A file held open from one step to the next; no path once it is unlinked.
+struct Held {
+    path: Option<PathBuf>,
+    file: File,
+    bytes: Vec<u8>,
+}
+
+struct Program {
+    mount: PathBuf,
+    model: Tree,
+    held: Option<Held>,
+    dice: Dice,
+    made: u32,
+}
+
+impl Program {
+    fn pick(&mut self, wanted: impl Fn(&Node) -> bool) -> Option<PathBuf> {
+        let found: Vec<&PathBuf> = self
+            .model
+            .iter()
+            .filter(|(_, node)| wanted(node))
+            .map(|(path, _)| path)
+            .collect();
+        found
+            .get(self.dice.below(found.len()))
+            .map(|p| (*p).clone())
+    }
+
+    /// A name nothing has, in some folder.
+    fn fresh(&mut self) -> PathBuf {
+        self.made += 1;
+        let folder = match self.dice.below(3) {
+            0 => PathBuf::new(),
+            _ => self.pick(|n| *n == Node::Folder).unwrap_or_default(),
+        };
+        folder.join(format!("n{}", self.made))
+    }
+
+    fn at(&self, path: &Path) -> PathBuf {
+        self.mount.join(path)
+    }
+
+    /// What the file at `path` holds now is also what the held one holds.
+    fn wrote(&mut self, path: &Path, bytes: Vec<u8>) {
+        if let Some(held) = &mut self.held
+            && held.path.as_deref() == Some(path)
+        {
+            held.bytes.clone_from(&bytes);
+        }
+        self.model.insert(path.to_owned(), Node::File(bytes));
+    }
+
+    fn bytes_of(&self, path: &Path) -> Vec<u8> {
+        match self.model.get(path) {
+            Some(Node::File(bytes)) => bytes.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The name `path` no longer names what it did.
+    fn gone(&mut self, path: &Path) {
+        self.model.remove(path);
+        if let Some(held) = &mut self.held
+            && held.path.as_deref() == Some(path)
+        {
+            held.path = None;
+        }
+    }
+
+    fn rename(&mut self) -> io::Result<()> {
+        let Some(from) = self.pick(|_| true) else {
+            return Ok(());
+        };
+        let folder = self.model.get(&from) == Some(&Node::Folder);
+        // Over a file that is there, or to a new name.
+        let over = (!folder && self.dice.below(3) == 0)
+            .then(|| self.pick(|n| matches!(n, Node::File(_))))
+            .flatten()
+            .filter(|to| *to != from);
+        let to = over.unwrap_or_else(|| self.fresh());
+        if to.starts_with(&from) {
+            return Ok(());
+        }
+        fs::rename(self.at(&from), self.at(&to))?;
+        self.gone(&to);
+        let moved: Vec<PathBuf> = self
+            .model
+            .keys()
+            .filter(|k| k.starts_with(&from))
+            .cloned()
+            .collect();
+        for old in moved {
+            let Ok(rest) = old.strip_prefix(&from) else {
+                continue;
+            };
+            let new = if rest.as_os_str().is_empty() {
+                to.clone()
+            } else {
+                to.join(rest)
+            };
+            if let Some(node) = self.model.remove(&old) {
+                self.model.insert(new.clone(), node);
+            }
+            if let Some(held) = &mut self.held
+                && held.path.as_ref() == Some(&old)
+            {
+                held.path = Some(new);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        let Some(path) = self.pick(|_| true) else {
+            return Ok(());
+        };
+        if self.model.get(&path) == Some(&Node::Folder) {
+            if self
+                .model
+                .keys()
+                .any(|k| k != &path && k.starts_with(&path))
+            {
+                return Ok(());
+            }
+            fs::remove_dir(self.at(&path))?;
+        } else {
+            fs::remove_file(self.at(&path))?;
+        }
+        self.gone(&path);
+        Ok(())
+    }
+
+    fn holding(&mut self) -> io::Result<()> {
+        let Some(mut held) = self.held.take() else {
+            let Some(path) = self.pick(|n| matches!(n, Node::File(_))) else {
+                return Ok(());
+            };
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(self.at(&path))?;
+            let bytes = self.bytes_of(&path);
+            self.held = Some(Held {
+                path: Some(path),
+                file,
+                bytes,
+            });
+            return Ok(());
+        };
+        if self.dice.below(8) == 0 {
+            return Ok(());
+        }
+        let more = self.dice.bytes();
+        let at = self.dice.below(held.bytes.len() + 1);
+        held.file.write_all_at(&more, at as u64)?;
+        let end = at + more.len();
+        held.bytes.resize(held.bytes.len().max(end), 0);
+        if let Some(part) = held.bytes.get_mut(at..end) {
+            part.copy_from_slice(&more);
+        }
+        let mut read = vec![0; held.bytes.len()];
+        held.file.read_exact_at(&mut read, 0)?;
+        check(
+            || "the held file reads otherwise".into(),
+            read == held.bytes,
+        )?;
+        if let Some(path) = &held.path {
+            self.model
+                .insert(path.clone(), Node::File(held.bytes.clone()));
+        }
+        self.held = Some(held);
+        Ok(())
+    }
+
+    fn step(&mut self) -> io::Result<()> {
+        match self.dice.below(12) {
+            0 => {
+                let path = self.fresh();
+                fs::create_dir(self.at(&path))?;
+                self.model.insert(path, Node::Folder);
+            }
+            1 => {
+                let (path, bytes) = (self.fresh(), self.dice.bytes());
+                let mut file = File::create_new(self.at(&path))?;
+                file.write_all(&bytes)?;
+                if self.dice.below(4) == 0 {
+                    file.sync_all()?;
+                }
+                self.wrote(&path, bytes);
+            }
+            2 => {
+                if let Some(path) = self.pick(|n| matches!(n, Node::File(_))) {
+                    let more = self.dice.bytes();
+                    let file = OpenOptions::new().append(true).open(self.at(&path));
+                    file?.write_all(&more)?;
+                    let mut bytes = self.bytes_of(&path);
+                    bytes.extend(more);
+                    self.wrote(&path, bytes);
+                }
+            }
+            3 => {
+                if let Some(path) = self.pick(|n| matches!(n, Node::File(_))) {
+                    let mut bytes = self.bytes_of(&path);
+                    let length = self.dice.below(bytes.len() + 100);
+                    let file = OpenOptions::new().write(true).open(self.at(&path))?;
+                    file.set_len(length as u64)?;
+                    bytes.resize(length, 0);
+                    self.wrote(&path, bytes);
+                }
+            }
+            4 => self.rename()?,
+            5 => self.remove()?,
+            6 => {
+                let (path, to) = (self.fresh(), PathBuf::from(format!("t{}", self.made)));
+                std::os::unix::fs::symlink(&to, self.at(&path))?;
+                self.model.insert(path, Node::Link(to));
+            }
+            7 | 8 => self.holding()?,
+            9 => {
+                if let Some(path) = self.pick(|n| matches!(n, Node::File(_))) {
+                    let mut read = Vec::new();
+                    File::open(self.at(&path))?.read_to_end(&mut read)?;
+                    check(
+                        || format!("{} reads otherwise", path.display()),
+                        read == self.bytes_of(&path),
+                    )?;
+                }
+            }
+            10 => {
+                if let Some(path) = self.pick(|_| true) {
+                    let found = fs::symlink_metadata(self.at(&path))?;
+                    let right = match self.model.get(&path) {
+                        Some(Node::File(bytes)) => found.len() == bytes.len() as u64,
+                        Some(Node::Folder) => found.is_dir(),
+                        Some(Node::Link(_)) => found.is_symlink(),
+                        None => false,
+                    };
+                    check(|| format!("stat of {}: {found:?}", path.display()), right)?;
+                }
+            }
+            _ => {
+                // Kept small: every file is read at the end.
+                if self.model.len() > 60 {
+                    self.remove()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The program on the mount, then the same tree asked of the server's disk.
+fn program(dir: &Path, seconds: u64) -> io::Result<()> {
+    let work = PathBuf::from(format!("w{seconds}"));
+    let mount = dir.join("mnt").join(&work);
+    fs::create_dir(&mount)?;
+    let mut program = Program {
+        mount,
+        model: Tree::new(),
+        held: None,
+        dice: Dice(0x9e37_79b9_7f4a_7c15 ^ seconds),
+        made: 0,
+    };
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut steps = 0_u32;
+    while Instant::now() < deadline {
+        program
+            .step()
+            .map_err(|e| io::Error::other(format!("step {steps}: {e}")))?;
+        steps += 1;
+    }
+    program.held = None;
+    same("the mount", &program.mount, &program.model)?;
+    let export = PathBuf::from(fs::read_to_string(dir.join("export"))?);
+    same(
+        "the server",
+        &export.join("v000").join(&work),
+        &program.model,
+    )?;
+    println!(
+        "MOUNTED {steps} steps, {} names at the end",
+        program.model.len()
+    );
+    Ok(())
+}
+
+fn again(role: &str) -> io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.env(ROLE, role);
+    Ok(command)
+}
+
+fn worker(dir: &Path) -> io::Result<()> {
+    let device = fuse::Device::inherited()?;
+    fs::write(dir.join("pid.new"), std::process::id().to_string())?;
+    fs::rename(dir.join("pid.new"), dir.join("pid"))?;
+    let server: SocketAddr = std::env::var(SERVER)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    mount::work(
+        device,
+        &mount::Settings {
+            route: Route {
+                server,
+                privileged_port: false,
+                stall: Duration::from_secs(20),
+            },
+            folder: vec![b"v000".to_vec()],
+            ring: dir.join("ring"),
+            patience: Duration::from_secs(120),
+        },
+    )
+}
+
+/// Run the program for `seconds`, killing the worker all along if asked.
+fn run(dir: &Path, seconds: u64, kill: bool) -> io::Result<()> {
+    let mut child: Child = again("program")?
+        .env(DIR, dir)
+        .env(SECONDS, seconds.to_string())
+        .spawn()?;
+    let began = Instant::now();
+    let (mut kills, mut last, mut at) = (0, String::new(), Instant::now());
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if began.elapsed() > Duration::from_secs(seconds + 120) {
+            child.kill()?;
+            return Err(io::Error::other("the program hangs"));
+        }
+        thread::sleep(Duration::from_millis(10));
+        if !kill || at.elapsed() < BETWEEN_KILLS {
+            continue;
+        }
+        let pid = fs::read_to_string(dir.join("pid"))?;
+        if pid == last {
+            continue;
+        }
+        let found = pid.parse().ok().and_then(rustix::process::Pid::from_raw);
+        rustix::process::kill_process(
+            found.ok_or(io::ErrorKind::InvalidData)?,
+            rustix::process::Signal::KILL,
+        )?;
+        (kills, last, at) = (kills + 1, pid, Instant::now());
+    };
+    println!("MOUNTED kills={kills}");
+    check(|| format!("the program ended: {status}"), status.success())?;
+    check(|| format!("only {kills} kills"), !kill || kills >= 10)
+}
+
+fn parent() -> io::Result<()> {
+    let server = Server::new("mounted")?;
+    let dir = server.root().with_extension("mount");
+    let target = dir.join("mnt");
+    fs::create_dir_all(&target)?;
+    fs::write(
+        dir.join("export"),
+        server.root().as_os_str().as_encoded_bytes(),
+    )?;
+    let address = server.address();
+    let supervisor = {
+        let (dir, target) = (dir.clone(), target.clone());
+        thread::spawn(move || {
+            let device = mount::attach(&target)?;
+            let next = || {
+                let mut command = again("worker")?;
+                command.env(DIR, &dir).env(SERVER, address.to_string());
+                Ok(command)
+            };
+            supervisor::supervise(device, mount::FUSE, next, |_| {})
+        })
+    };
+    let began = Instant::now();
+    while !dir.join("pid").exists() {
+        check(
+            || "no worker".into(),
+            began.elapsed() < Duration::from_secs(30) && !supervisor.is_finished(),
+        )?;
+        thread::sleep(Duration::from_millis(20));
+    }
+    let result = run(&dir, 15, false).and_then(|()| run(&dir, 40, true));
+    fuse::detach(&target)?;
+    let ended = supervisor
+        .join()
+        .map_err(|_| io::Error::other("the supervisor panicked"))?;
+    result?;
+    ended?;
+    fs::remove_dir_all(&dir)
+}
+
+fn main() -> io::Result<()> {
+    let dir = || {
+        std::env::var_os(DIR)
+            .map(PathBuf::from)
+            .ok_or(io::ErrorKind::NotFound)
+    };
+    match std::env::var(ROLE).as_deref() {
+        Ok("worker") => worker(&dir()?),
+        Ok("program") => {
+            let seconds = std::env::var(SECONDS).ok().and_then(|s| s.parse().ok());
+            program(&dir()?, seconds.ok_or(io::ErrorKind::InvalidInput)?)
+        }
+        Ok("parent") => parent(),
+        _ => {
+            // Fails, never skips, where there is no sudo.
+            let status = Command::new("sudo")
+                .args(["-n", "env", &format!("{ROLE}=parent")])
+                .arg(std::env::current_exe()?)
+                .status()?;
+            check(|| format!("the parent failed: {status}"), status.success())
+        }
+    }
+}
