@@ -254,6 +254,8 @@ fn only_another_clients_request_bars_a_grant() {
 /// A request sent to the server before the grant was given may not have run:
 /// until it has, the folder is not read as ours, what depends on it waits, and
 /// the grant is not given back.
+/// Not shown here or by any run: that the mount asks [`holder::changing`] where
+/// it lists a folder and keeps attributes (`mount/own/fill.rs`).
 #[test]
 fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
     let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
