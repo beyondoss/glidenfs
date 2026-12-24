@@ -90,6 +90,10 @@ class Script:
     def path_of(self, node):
         return next((p + n for _, p, n, c in self.entries() if c is node), None)
 
+    def where(self, *nodes):
+        """The paths that now lead to `nodes`: what a LOOKUP places before the change."""
+        return ["" if n is self.root else p for n in nodes for p in [self.path_of(n)] if n is self.root or p is not None]
+
     def inside(self, folder, node):
         return folder is node or any(self.inside(folder, c) for c in node.names.values() if c.kind == "dir")
 
@@ -99,7 +103,7 @@ class Script:
         return self.rng.choice(free) if free else None
 
     def step(self):
-        """One change: (bytes, the path it writes by handle or None), or None."""
+        """One change: (bytes, the paths of what it names, as before it), or None."""
         rng = self.rng
         folders = self.folders()
         files = [e for e in self.entries() if e[3].kind == "file"]
@@ -120,9 +124,10 @@ class Script:
             node = Node(number, kind, mode, f"to-{number}".encode() if kind == "symlink" else b"")
             node.made = number
             change = holder.create(folder.ref(), name.encode(), number, kind, mode, UID, node.target)
+            paths = self.where(folder)
             folder.names[name] = node
             self.made[number] = node
-            return change, None
+            return change, paths
         if what in ("write", "kept-write"):
             pool = [e[3] for e in files] if what == "write" else list(self.kept.values())
             if not pool:
@@ -133,17 +138,17 @@ class Script:
             change = holder.write(node.ref(), offset, data)
             node.data.extend(bytes(max(0, offset + length - len(node.data))))
             node.data[offset:offset + length] = data
-            return change, self.path_of(node)
+            return change, self.where(node)
         if what == "setattr":
             if not files:
                 return None
             node = rng.choice(files)[3]
             if rng.random() < 0.5:
                 node.mode = rng.choice([0o600, 0o640, 0o444, 0o664])
-                return holder.setattr_(node.ref(), mode=node.mode), self.path_of(node)
+                return holder.setattr_(node.ref(), mode=node.mode), self.where(node)
             size = rng.choice([0, 3, 4096, 9000])
             node.data = node.data[:size] + bytes(max(0, size - len(node.data)))
-            return holder.setattr_(node.ref(), size=size), self.path_of(node)
+            return holder.setattr_(node.ref(), size=size), self.where(node)
         if what == "link":
             candidates = [e[3] for e in everything if e[3].kind == "file"]
             name = self.free_name(folder, "f")
@@ -151,8 +156,9 @@ class Script:
                 return None
             node = rng.choice(candidates)
             change = holder.link(node.ref(), folder.ref(), name.encode())
+            paths = self.where(node, folder)
             folder.names[name] = node
-            return change, self.path_of(node)
+            return change, paths
         if what == "rename":
             if not everything:
                 return None
@@ -173,9 +179,10 @@ class Script:
                 keep = self.new_id()
                 self.kept[keep] = over
             change = holder.rename(source.ref(), old.encode(), folder.ref(), new.encode(), keep)
+            paths = self.where(source, folder)
             del source.names[old]
             folder.names[new] = node
-            return change, None
+            return change, paths
         if what in ("remove", "keep"):
             pool = everything if what == "remove" else [e for e in files if self.links(e[3]) == 1]
             if not pool:
@@ -188,13 +195,14 @@ class Script:
                 keep = self.new_id()
                 self.kept[keep] = node
             change = holder.remove(source.ref(), name.encode(), node.kind == "dir", keep)
+            paths = self.where(source)
             del source.names[name]
-            return change, None
+            return change, paths
         if not self.kept:
             return None
         number = rng.choice(sorted(self.kept))
         del self.kept[number]
-        return holder.drop(number), None
+        return holder.drop(number), []
 
     def group(self):
         out = []
@@ -287,14 +295,15 @@ def lookup(client, path):
     return r.opq()
 
 
-def apply(client, grant, seq, change, path, counts):
+def apply(client, grant, seq, change, paths, counts):
     what, made = retry(lambda: client.apply(grant, seq, change))
     if what == "unplaced":
         counts["unplaced"] += 1
-        assert path is not None, f"APPLY {seq} unplaced and nothing to look up"
-        lookup(client, path)
+        assert paths, f"APPLY {seq} unplaced and nothing to look up"
+        for path in paths:
+            lookup(client, path)
         what, made = retry(lambda: client.apply(grant, seq, change))
-        assert what == "taken", f"APPLY {seq} still unplaced after LOOKUP {path}"
+        assert what == "taken", f"APPLY {seq} still unplaced after LOOKUP {paths}"
     return made
 
 
@@ -349,10 +358,10 @@ def record(a, seed, w):
                 continue
             index = len(groups)
             groups.append(dict(last=group[-1][0], expected=script.expected()))
-            entries += [dict(seq=s, change=c.hex(), path=p) for s, c, p in group]
+            entries += [dict(seq=s, change=c.hex(), paths=p) for s, c, p in group]
             mark(f"g{index}")
-            for seq, change, path in group:
-                for made_id, handle in apply(client, grant, seq, change, path, counts).items():
+            for seq, change, paths in group:
+                for made_id, handle in apply(client, grant, seq, change, paths, counts).items():
                     script.made[made_id].handle = handle
                     known = seq
             if script.rng.random() < 0.4:
@@ -452,7 +461,7 @@ def check_cut(a, w, rec, log, sectorsize, c, variant, n, port):
                 # The grant of the recording: the server's numbering starts at 1.
                 grant = 1
                 for e in send:
-                    apply(client, grant, e["seq"], bytes.fromhex(e["change"]), e["path"], res)
+                    apply(client, grant, e["seq"], bytes.fromhex(e["change"]), e["paths"], res)
             if last:
                 retry(lambda: client.sync(max(last, applied), 0))
         got, private = observe(mnt)

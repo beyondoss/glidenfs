@@ -395,7 +395,7 @@ impl<T: Types> State<T> {
         // cannot be full here.
         self.requests
             .insert(key, &payer, req)
-            .map_err(|_| Status::Delay)
+            .map_err(|_full| Status::Delay)
     }
 
     fn bare_running(&self) -> usize {

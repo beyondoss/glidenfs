@@ -33,7 +33,7 @@ impl Volume {
     fn wire_id(&self, id: state::StateId) -> Result<Named> {
         let mut out = Output::default();
         StateId::from_state(id, self.boot).encode(&mut out);
-        out.0.try_into().map_err(|_| SERVERFAULT)
+        out.0.try_into().map_err(|_length: Vec<u8>| SERVERFAULT)
     }
 
     /// Open `file` for the open-owner `open`; `granted` says it lies under the

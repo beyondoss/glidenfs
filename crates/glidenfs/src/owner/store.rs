@@ -145,7 +145,7 @@ fn read_wide(x: &mut Input<'_>) -> Coded<u128> {
 
 pub(super) fn encode(server: &Server) -> Coded<Vec<u8>> {
     let mut out = Output::default();
-    let count = |n: usize| u32::try_from(n).map_err(|_| Malformed);
+    let count = |n: usize| u32::try_from(n).map_err(|_range: std::num::TryFromIntError| Malformed);
     out.word(VERSION);
     out.quad(server.last.0);
     out.quad(server.floor.0);
