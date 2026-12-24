@@ -197,6 +197,44 @@ record! {
     }
 }
 
+/// APPLY's result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Apply<'a> {
+    /// See [`Applied`].
+    Taken(Applied<'a>),
+    /// The server cannot tell which folder a file of this change is in, so it
+    /// did nothing: the holder looks the file up by name, as plain NFS on its
+    /// session, and sends again from here.
+    Unplaced {
+        /// The change that was not taken.
+        at: Position,
+    },
+}
+
+impl<'a> Xdr<'a> for Apply<'a> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
+        match self {
+            Self::Taken(applied) => {
+                out.word(0);
+                applied.encode(out)
+            }
+            Self::Unplaced { at } => {
+                out.word(1);
+                at.encode(out)
+            }
+        }
+    }
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
+        Ok(match x.word()? {
+            0 => Self::Taken(Applied::decode(x)?),
+            1 => Self::Unplaced {
+                at: Position::decode(x)?,
+            },
+            _ => return Err(Malformed),
+        })
+    }
+}
+
 record! {
     /// SYNC: answer when everything up to here is durable.
     #[derive(Copy)]

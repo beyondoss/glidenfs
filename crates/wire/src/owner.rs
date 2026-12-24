@@ -14,7 +14,7 @@ mod messages;
 pub use entry::{Change, Made, New, Object, SetAttr, SetTime};
 pub use list::List;
 pub use messages::{
-    AdoptArgs, AdoptLock, AdoptOpen, Adopted, AdoptedLock, AdoptedOpen, Applied, ApplyArgs,
+    AdoptArgs, AdoptLock, AdoptOpen, Adopted, AdoptedLock, AdoptedOpen, Applied, Apply, ApplyArgs,
     GrantArgs, Granted, Hello, HelloArgs, Known, MetaArgs, Node, Page, Proceed, Recall,
     ReleaseArgs, RenewArgs, Renewed, Room, SyncArgs,
 };
@@ -52,7 +52,7 @@ pub mod procedure {
     pub const GRANT: u32 = 2;
     /// [`super::MetaArgs`] to [`super::Page`].
     pub const META: u32 = 3;
-    /// [`super::ApplyArgs`] to [`super::Applied`].
+    /// [`super::ApplyArgs`] to [`super::Apply`].
     pub const APPLY: u32 = 4;
     /// [`super::SyncArgs`] to [`super::Position`], the durable one.
     pub const SYNC: u32 = 5;

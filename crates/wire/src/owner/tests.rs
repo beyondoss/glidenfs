@@ -196,6 +196,7 @@ fn every_call_and_result_survives() -> Coded<()> {
             handle: Bytes(b"fh"),
         }])?,
     });
+    survives!(Apply::Unplaced { at: AT });
     survives!(SyncArgs {
         session: SESSION,
         upto: AT,
