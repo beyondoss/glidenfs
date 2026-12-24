@@ -8,7 +8,7 @@ mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>
 mkdir -p /dev/shm /dev/pts; mount -t tmpfs shm /dev/shm; mount -t devpts pts /dev/pts
 mount -t tmpfs tmp /tmp; mount -t tmpfs run /run
 ip link set lo up; ip addr add 172.16.0.2/30 dev eth0; ip link set eth0 up; ip route add default via 172.16.0.1
-for arg in $(cat /proc/cmdline); do case $arg in SIDE=*|SERVER=*|TRIAL=*|LOADS=*|DIAG=*) export "$arg" ;; esac; done
+for arg in $(cat /proc/cmdline); do case $arg in SIDE=*|SERVER=*|CLIENT=*|TRIAL=*|LOADS=*|DIAG=*) export "$arg" ;; esac; done
 LOADS=${LOADS:-git,npm,untar,cargo,sqlite,meta,seq}
 S=/srv/speed
 rec() { printf 'R\t%s\t%s\t%s\t%s\t%s\n' "$SIDE" "$TRIAL" "$1" "$2" "$3"; }
@@ -53,6 +53,9 @@ cold() {
   sync; echo 3 >/proc/sys/vm/drop_caches
   if [ "$SIDE" = C ] || [ "$SIDE" = D ]; then mount -t nfs4 -o $opts $SPEC $MNT || die remount; fi
 }
+# The calls the server received from this client, over one load.
+wire_start() { [ -z "$EXPORT" ] || remote sh /root/cs/cap.sh start $CLIENT || die capture; }
+wire_stop() { [ -z "$EXPORT" ] || echo "WIRE $SIDE $TRIAL $1 $(remote sh /root/cs/cap.sh stop)"; }
 busy() { awk '/^cpu /{print ($2+$3+$4+$7+$8+$9)/100}' /proc/stat; }
 srvbusy() { if [ -n "$EXPORT" ]; then remote "awk '/^cpu /{print (\$2+\$3+\$4+\$7+\$8+\$9)/100}' /proc/stat"; else echo 0; fi; }
 cli() { local t=0 p; for p in $(pgrep -x br_mount); do t=$(awk -v t=$t '{print t+($14+$15)/100}' /proc/$p/stat); done; echo $t; }
@@ -61,7 +64,7 @@ sub() { awk "BEGIN{printf \"%.3f\", $1-$2}"; }
 # timed NAME CMD...: NAME the call's time, NAME.durable until it is durable.
 timed() {
   local name=$1 t0 t1 t2 g0 s0 c0; shift
-  durable; ops >/tmp/ops.0; g0=$(busy); s0=$(srvbusy); c0=$(cli)
+  durable; wire_start; ops >/tmp/ops.0; g0=$(busy); s0=$(srvbusy); c0=$(cli)
   t0=$(date +%s.%N)
   "$@" >/tmp/load.out 2>&1 || { rec "$name" FAIL -; echo "GUEST-LOADFAIL $name: $(tail -5 /tmp/load.out)"; return 1; }
   t1=$(date +%s.%N)
@@ -76,6 +79,7 @@ timed() {
     ops | awk 'NR==FNR{a[$1]=$2;next} $2-a[$1]>0{printf "%s=%d ",$1,$2-a[$1]}' /tmp/ops.0 - >/tmp/ops.d
     echo "OPS $SIDE $TRIAL $name $(cat /tmp/ops.d)"
   fi
+  wire_stop $name
 }
 # The server's tree below the load's folder is what this guest sees.
 same() {
@@ -92,7 +96,7 @@ same() {
 }
 has() { case ,$LOADS, in *,$1,*) return 0 ;; esac; return 1; }
 
-grep -q . /proc/net/route; rec ping "$(ping -c 20 -i 0.05 -q $SERVER | awk -F/ '/^rtt/{print $5}')" ms
+rec ping "$(ping -c 20 -i 0.05 -q $SERVER | awk -F/ '/^rtt/{print $5}')" ms
 if has git || has npm; then
   timed git-clone git clone -q --no-local /srv/express.git $W/express
   git -C $W/express checkout -q v5.1.0 || die checkout
@@ -119,7 +123,7 @@ fi
 if has sqlite; then
   for n in 1 16; do
     mkdir $W/sq$n; python3 -I $S/sqlite_load.py init $W/sq$n/db wal || die sqlite-init
-    durable; ops >/tmp/ops.0; g0=$(busy); s0=$(srvbusy); c0=$(cli)
+    durable; wire_start; ops >/tmp/ops.0; g0=$(busy); s0=$(srvbusy); c0=$(cli)
     if v=$(python3 -I $S/sqlite_load.py bench $W/sq$n/db 30 $n 2>/tmp/load.out); then
       commits=$(echo "$v" | sed -n 's/.*commits=\([0-9]*\).*/\1/p')
       rec sqlite-full-$n "$(echo "$v" | sed -n 's/.*per_second=//p')" commits/s
@@ -128,12 +132,13 @@ if has sqlite; then
       [ "$SIDE" != B ] || rec sqlite-full-$n.clientcpu "$(sub $(cli) $c0)" cpu-s
       if [ "$SIDE" = C ] || [ "$SIDE" = D ]; then echo "OPS $SIDE $TRIAL sqlite-$n commits=$commits $(ops | awk 'NR==FNR{a[$1]=$2;next} $2-a[$1]>0{printf "%s=%d ",$1,$2-a[$1]}' /tmp/ops.0 -)"; fi
     else rec sqlite-full-$n FAIL -; echo "GUEST-LOADFAIL sqlite $(tail -5 /tmp/load.out)"; fi
+    durable; wire_stop sqlite-full-$n
     same sq$n
   done
 fi
 if has meta; then
   for p in 1 16; do
-    mkdir $W/meta$p; durable; cold; g0=$(busy); s0=$(srvbusy); c0=$(cli); ops >/tmp/ops.0
+    mkdir $W/meta$p; durable; cold; wire_start; g0=$(busy); s0=$(srvbusy); c0=$(cli); ops >/tmp/ops.0
     t0=$(date +%s.%N)
     if python3 -I $S/meta.py $W/meta$p $p 4000 >/tmp/meta.v 2>/tmp/load.out; then
       t1=$(date +%s.%N)
@@ -145,6 +150,7 @@ if has meta; then
       [ "$SIDE" != B ] || rec meta$p.clientcpu "$(sub $(cli) $c0)" cpu-s
       if [ "$SIDE" = C ] || [ "$SIDE" = D ]; then echo "OPS $SIDE $TRIAL meta$p $(ops | awk 'NR==FNR{a[$1]=$2;next} $2-a[$1]>0{printf "%s=%d ",$1,$2-a[$1]}' /tmp/ops.0 -)"; fi
     else rec meta$p FAIL -; echo "GUEST-LOADFAIL meta $(tail -5 /tmp/load.out)"; fi
+    durable; wire_stop meta$p
     same meta$p
   done
 fi
