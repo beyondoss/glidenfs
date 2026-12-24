@@ -40,6 +40,15 @@ pub mod server;
 
 verus! {
 
+/// Whose grants and log. Typed where it travels beside a grant's number, so
+/// the two cannot be swapped.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct OwnerId(pub u64);
+
+/// A grant's number.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct GrantId(pub u64);
+
 /// The chain of a file or folder from the export root, itself last.
 pub type Node = Vec<u64>;
 

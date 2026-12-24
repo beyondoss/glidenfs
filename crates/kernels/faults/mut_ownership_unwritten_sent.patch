@@ -2,7 +2,7 @@ verus: refused
 tests: scenarios::holder_crash
 --- a/crates/kernels/src/ownership/holder/due.rs
 +++ b/crates/kernels/src/ownership/holder/due.rs
-@@ -99,8 +99,9 @@
+@@ -100,8 +100,9 @@
          due.push(Due::Rejoin { boot: h.boot });
          return due;
      }

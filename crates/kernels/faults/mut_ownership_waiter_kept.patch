@@ -2,7 +2,7 @@ A client that stopped asking keeps the node from ever being owned.
 tests: a_waiter_that_stops_asking_is_forgotten
 --- a/crates/kernels/src/ownership/server/access.rs
 +++ b/crates/kernels/src/ownership/server/access.rs
-@@ -188,7 +188,6 @@
+@@ -191,7 +191,6 @@
          },
          _ => {
              s.cooled = expire(s.cooled, now);

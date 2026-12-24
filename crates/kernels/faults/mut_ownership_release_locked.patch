@@ -13,7 +13,7 @@ tests: scenarios::locks
      let mut h = h;
 --- a/crates/kernels/src/ownership/holder/due.rs
 +++ b/crates/kernels/src/ownership/holder/due.rs
-@@ -151,9 +151,7 @@
+@@ -152,9 +152,7 @@
                  }
                  k += 1;
              }

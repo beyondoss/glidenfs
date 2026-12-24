@@ -81,7 +81,6 @@ fn holder_crash() {
         writes: 2,
         fsyncs: 1,
         crashes: 1,
-        eager: true,
         ..NOTHING
     };
     check(scenario, &[LOCAL, DURABLE, RETURNED, SERVED]);
@@ -218,7 +217,6 @@ fn deaths() {
         writes: 2,
         ticks: 2,
         deaths: 1,
-        eager: true,
         ..NOTHING
     };
     check(scenario, &[LOCAL, DURABLE, SERVED, CUT]);

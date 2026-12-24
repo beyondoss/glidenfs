@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
 use glidenfs_kernels::ownership::{
-    LEASE_MS,
+    GrantId, LEASE_MS, OwnerId,
     holder::{self, Answer, Due, Kind, Saved, Tell},
     server::{self, Reply},
 };
@@ -172,7 +172,7 @@ impl World {
                 self.left.pauses -= 1;
                 self.holders[h].announced = true;
                 self.serve(server::Event::WillSleep {
-                    owner: self.owner(h),
+                    owner: OwnerId(self.owner(h)),
                 });
             }
             Action::Slept(h) => self.holders[h].paused = Paused::Clean,
@@ -209,7 +209,7 @@ impl World {
         if side.announced {
             side.announced = false;
             self.serve(server::Event::Woke {
-                owner: self.owner(h),
+                owner: OwnerId(self.owner(h)),
             });
         }
     }
@@ -288,7 +288,11 @@ impl World {
             self.cut.insert(change.id);
         }
         let errno = (!ran).then_some(5);
-        match self.serve(server::Event::Finished { owner, seq, errno }) {
+        match self.serve(server::Event::Finished {
+            owner: OwnerId(owner),
+            seq,
+            errno,
+        }) {
             Reply::Failed { .. } => self.reply(owner, Msg::Failed { h }),
             _ => {
                 if let Some(log) = self.server.logs.iter().find(|l| l.owner == owner) {
@@ -302,7 +306,10 @@ impl World {
     fn flushed(&mut self, owner: u64, upto: u64, disk: usize) {
         self.flushes.remove(&(owner, upto, disk));
         self.synced = self.synced.max(disk.min(self.disk.len()));
-        if let Reply::Synced { upto } = self.serve(server::Event::SyncDone { owner, upto }) {
+        if let Reply::Synced { upto } = self.serve(server::Event::SyncDone {
+            owner: OwnerId(owner),
+            upto,
+        }) {
             let h = World::holder_of(owner);
             self.reply(owner, Msg::Synced { h, upto });
         }
@@ -310,7 +317,9 @@ impl World {
 
     fn lease_end(&mut self, owner: u64) {
         self.ended.insert(owner);
-        self.serve(server::Event::LeaseEnded { owner });
+        self.serve(server::Event::LeaseEnded {
+            owner: OwnerId(owner),
+        });
     }
 
     /// The server heard from an owner whose lease has not run out.
@@ -397,7 +406,7 @@ impl World {
         let who = self.owner(h);
         let touched = vec![at.node()];
         let access = server::Event::Access {
-            who,
+            who: OwnerId(who),
             touched,
             moves: true,
         };
@@ -425,7 +434,7 @@ impl World {
     /// OPEN, then the lock, over plain NFS.
     fn server_lock(&mut self, h: usize) -> bool {
         let access = server::Event::Access {
-            who: self.owner(h),
+            who: OwnerId(self.owner(h)),
             touched: vec![At::F.node()],
             moves: false,
         };
@@ -507,7 +516,7 @@ impl World {
         // The server is only taken to know the name the request came by.
         let touched = vec![at.node()];
         if self.serve(server::Event::Access {
-            who: PLAIN,
+            who: OwnerId(PLAIN),
             touched,
             moves,
         }) != Reply::Admit
@@ -593,7 +602,7 @@ impl World {
                 }
             }
             Due::Confirm { id, number } => {
-                let owner = self.owner(h);
+                let (owner, number) = (self.owner(h), number.0);
                 self.net.insert(Msg::Confirm { owner, number, id });
             }
             Due::Renew => {
@@ -636,7 +645,10 @@ impl World {
             }
             Msg::Sync { owner, number } => {
                 self.heard(owner);
-                match self.serve(server::Event::Sync { owner, number }) {
+                match self.serve(server::Event::Sync {
+                    owner: OwnerId(owner),
+                    number: GrantId(number),
+                }) {
                     Reply::Flush { upto } => {
                         self.flushes.insert((owner, upto, self.disk.len()));
                     }
@@ -644,7 +656,10 @@ impl World {
                 }
             }
             Msg::Release { owner, number } => {
-                self.serve(server::Event::Release { owner, number });
+                self.serve(server::Event::Release {
+                    owner: OwnerId(owner),
+                    number: GrantId(number),
+                });
             }
             Msg::Renew {
                 owner,
@@ -668,7 +683,10 @@ impl World {
             }
             Msg::Confirm { owner, number, id } => {
                 let h = World::holder_of(owner);
-                match self.serve(server::Event::Renew { owner, number }) {
+                match self.serve(server::Event::Renew {
+                    owner: OwnerId(owner),
+                    number: GrantId(number),
+                }) {
                     Reply::Renewed { .. } => self.reply(owner, Msg::Confirmed { h, id }),
                     reply => self.refuse(owner, reply),
                 }
@@ -676,7 +694,10 @@ impl World {
             Msg::Rejoin { owner, boot } => {
                 self.heard(owner);
                 let h = World::holder_of(owner);
-                match self.serve(server::Event::Rejoin { owner, boot }) {
+                match self.serve(server::Event::Rejoin {
+                    owner: OwnerId(owner),
+                    boot,
+                }) {
                     Reply::Rejoined { boot, upto } => {
                         self.reply(owner, Msg::Rejoined { h, boot, upto });
                     }
@@ -699,9 +720,9 @@ impl World {
             .iter()
             .any(|g| g.owner == owner && g.number == number);
         let event = server::Event::Change {
-            owner,
+            owner: OwnerId(owner),
             boot,
-            number,
+            number: GrantId(number),
             seq,
         };
         match self.serve(event) {
@@ -742,7 +763,7 @@ impl World {
             busy.extend(World::names(s, At::F).0);
         }
         let event = server::Event::Grant {
-            owner,
+            owner: OwnerId(owner),
             boot,
             node: at.node(),
             busy,

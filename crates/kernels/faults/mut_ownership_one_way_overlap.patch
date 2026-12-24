@@ -2,7 +2,7 @@ verus: refused
 tests: scenarios::sharing
 --- a/crates/kernels/src/ownership/mod.rs
 +++ b/crates/kernels/src/ownership/mod.rs
-@@ -91,7 +91,7 @@
+@@ -100,7 +100,7 @@
      ensures
          result == overlapping(a@, b@),
  {

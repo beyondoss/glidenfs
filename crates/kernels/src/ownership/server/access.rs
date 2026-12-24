@@ -174,13 +174,16 @@ pub(super) fn platform(s: Server, event: Event, now: u64) -> (result: (Server, R
     let mut s = s;
     match event {
         Event::WillSleep { owner } => {
+            let owner = owner.0;
             s.sleeping = with(s.sleeping, owner);
             s.recalled = recall_all(&s.grants, s.recalled, owner);
         },
         Event::Woke { owner } => {
+            let owner = owner.0;
             s.sleeping = without(s.sleeping, owner);
         },
         Event::Gone { who } => {
+            let who = who.0;
             s.waiters = forget(s.waiters, who);
         },
         Event::GraceOver => {

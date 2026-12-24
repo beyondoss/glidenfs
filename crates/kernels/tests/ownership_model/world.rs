@@ -542,9 +542,9 @@ impl World {
         let released = matches!(event, server::Event::Release { .. });
         let done_for = match event {
             server::Event::Finished { owner, .. } | server::Event::SyncDone { owner, .. } => {
-                Some(owner)
+                Some(owner.0)
             }
-            server::Event::LeaseEnded { owner } => Some(owner),
+            server::Event::LeaseEnded { owner } => Some(owner.0),
             _ => None,
         };
         let (next, reply) = server::step(self.server.clone(), event, self.now);

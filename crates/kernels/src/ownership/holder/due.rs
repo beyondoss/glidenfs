@@ -11,6 +11,7 @@ use super::inv;
 use super::locks::locked;
 use super::log::unsent;
 use super::{Clock, Holder};
+use crate::ownership::GrantId;
 
 verus! {
 
@@ -42,7 +43,7 @@ pub enum Due {
     /// Take this lock at the server, so that its grant can be given back.
     Establish { id: u64 },
     /// Renew `number` to learn that the taken lock was never unprotected.
-    Confirm { id: u64, number: u64 },
+    Confirm { id: u64, number: GrantId },
     GiveBack { number: u64 },
     /// Renew the lease.
     Renew,
@@ -122,7 +123,7 @@ pub fn due(h: &Holder, clock: Clock) -> (result: Vec<Due>)
     {
         let lock = h.locks[k];
         if lock.taken {
-            due.push(Due::Confirm { id: lock.id, number: lock.number });
+            due.push(Due::Confirm { id: lock.id, number: GrantId(lock.number) });
         }
         k += 1;
     }

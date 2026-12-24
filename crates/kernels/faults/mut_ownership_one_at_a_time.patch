@@ -3,7 +3,7 @@ verus: refused
 tests: scenarios::sharing
 --- a/crates/kernels/src/ownership/holder/due.rs
 +++ b/crates/kernels/src/ownership/holder/due.rs
-@@ -100,7 +100,7 @@
+@@ -101,7 +101,7 @@
          return due;
      }
      if h.applied < h.written {

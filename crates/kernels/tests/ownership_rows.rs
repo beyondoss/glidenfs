@@ -1,13 +1,13 @@
 //! What the server keeps about owners, and what walking its grants costs.
 use glidenfs_kernels::ownership::{
-    LEASE_MS,
+    LEASE_MS, OwnerId,
     server::{Event, MAX_GRANTS, MAX_WAITERS, Reply, Server, step},
 };
 use std::time::{Duration, Instant};
 
 fn ask(server: Server, owner: u64, node: &[u64], now: u64) -> (Server, Reply) {
     let event = Event::Grant {
-        owner,
+        owner: OwnerId(owner),
         boot: 1,
         node: node.to_vec(),
         busy: Vec::new(),
@@ -19,7 +19,7 @@ fn ask(server: Server, owner: u64, node: &[u64], now: u64) -> (Server, Reply) {
 
 fn access(server: Server, who: u64, node: &[u64], now: u64) -> (Server, Reply) {
     let event = Event::Access {
-        who,
+        who: OwnerId(who),
         touched: vec![node.to_vec()],
         moves: false,
     };
@@ -35,10 +35,10 @@ fn nothing_is_kept_about_an_ended_owner() {
     // Owner 1 waits for owner 2, and is asked to give its own back.
     let (server, _) = access(server, 1, &[2], 0);
     let (server, _) = access(server, 2, &[1], 0);
-    let (server, _) = step(server, Event::WillSleep { owner: 1 }, 0);
-    let (server, _) = step(server, Event::LeaseEnded { owner: 1 }, 0);
+    let (server, _) = step(server, Event::WillSleep { owner: OwnerId(1) }, 0);
+    let (server, _) = step(server, Event::LeaseEnded { owner: OwnerId(1) }, 0);
     // The platform's word ends the sleep, not the lease.
-    let (server, _) = step(server, Event::Woke { owner: 1 }, 0);
+    let (server, _) = step(server, Event::Woke { owner: OwnerId(1) }, 0);
     assert!(server.grants.iter().all(|g| g.owner != 1));
     assert!(server.logs.iter().all(|l| l.owner != 1));
     assert!(server.waiters.iter().all(|w| w.who != 1));
@@ -58,7 +58,7 @@ fn a_waiter_that_stops_asking_is_forgotten() {
     let (server, _) = ask(Server::new(), 1, &[1], 0);
     let (server, reply) = access(server, 2, &[1], 0);
     assert_eq!(reply, Reply::Wait);
-    let (server, _) = step(server, Event::LeaseEnded { owner: 1 }, 0);
+    let (server, _) = step(server, Event::LeaseEnded { owner: OwnerId(1) }, 0);
     let (server, _) = step(server, Event::Tick, LEASE_MS);
     assert!(server.waiters.is_empty(), "{:?}", server.waiters);
     assert!(server.cooled.is_empty());

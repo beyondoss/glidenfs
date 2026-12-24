@@ -42,7 +42,7 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::Node;
+use super::{GrantId, Node, OwnerId};
 
 mod access;
 mod grant;
@@ -140,7 +140,7 @@ pub struct Server {
 pub enum Event {
     /// A holder asks to own `node`.
     Grant {
-        owner: u64,
+        owner: OwnerId,
         boot: u64,
         node: Node,
         /// Every node below or at `node` that another client has open,
@@ -157,33 +157,33 @@ pub enum Event {
     /// A client that answers nothing itself, or a holder outside its grants,
     /// is about to read or change these nodes.
     Access {
-        who: u64,
+        who: OwnerId,
         touched: Vec<Node>,
         /// The request moves or removes what it touches.
         moves: bool,
     },
     /// Change number `seq` of `owner`'s log, made under grant `number`.
-    Change { owner: u64, boot: u64, number: u64, seq: u64 },
+    Change { owner: OwnerId, boot: u64, number: GrantId, seq: u64 },
     /// Change `seq` ran, or could not.
-    Finished { owner: u64, seq: u64, errno: Option<u32> },
+    Finished { owner: OwnerId, seq: u64, errno: Option<u32> },
     /// The holder wants what was applied to be durable.
-    Sync { owner: u64, number: u64 },
+    Sync { owner: OwnerId, number: GrantId },
     /// The volume holds everything up to `upto` for good.
-    SyncDone { owner: u64, upto: u64 },
+    SyncDone { owner: OwnerId, upto: u64 },
     /// The holder gives a grant back; all its changes are durable.
-    Release { owner: u64, number: u64 },
+    Release { owner: OwnerId, number: GrantId },
     /// Whether the grant is live.
-    Renew { owner: u64, number: u64 },
+    Renew { owner: OwnerId, number: GrantId },
     /// The guest of `owner` booted again and kept part of its log.
-    Rejoin { owner: u64, boot: u64 },
+    Rejoin { owner: OwnerId, boot: u64 },
     /// The platform: the holder is about to sleep, be copied or snapshotted.
-    WillSleep { owner: u64 },
-    Woke { owner: u64 },
+    WillSleep { owner: OwnerId },
+    Woke { owner: OwnerId },
     /// The owner's lease ran out, or the holder is stopped and will not run
     /// again.
-    LeaseEnded { owner: u64 },
+    LeaseEnded { owner: OwnerId },
     /// A client that was waiting has gone.
-    Gone { who: u64 },
+    Gone { who: OwnerId },
     Restarted,
     GraceOver,
     /// Time passed.
@@ -334,36 +334,36 @@ pub fn step(s: Server, event: Event, now: u64) -> (result: (Server, Reply))
         // F3: nothing frees what a running change writes to.
         // Until its own last change finishes, that is.
         forall|owner: u64|
-            running(s.logs@, owner) && !(event matches Event::Finished { owner: of, .. } && of
+            running(s.logs@, owner) && !(event matches Event::Finished { owner: of, .. } && of.0
                 == owner) ==> #[trigger] has_owner(result.0.grants@, owner),
         // A number that is not live for its sender moves nothing.
-        event matches Event::Change { owner, number, .. } ==> (!live(s, owner, number) ==> result.0 == s
-            && result.1 == (Reply::Stale { number })),
-        event matches Event::Sync { owner, number } ==> (!live(s, owner, number) ==> result.0 == s
-            && result.1 == (Reply::Stale { number })),
-        event matches Event::Renew { owner, number } ==> (!live(s, owner, number) ==> result.0 == s
-            && result.1 == (Reply::Stale { number })),
+        event matches Event::Change { owner, number, .. } ==> (!live(s, owner.0, number.0) ==> result.0 == s
+            && result.1 == (Reply::Stale { number: number.0 })),
+        event matches Event::Sync { owner, number } ==> (!live(s, owner.0, number.0) ==> result.0 == s
+            && result.1 == (Reply::Stale { number: number.0 })),
+        event matches Event::Renew { owner, number } ==> (!live(s, owner.0, number.0) ==> result.0 == s
+            && result.1 == (Reply::Stale { number: number.0 })),
         // A change is told to run only as the next position of a live sender.
         result.1 matches Reply::Apply { seq } ==> (event matches Event::Change {
             owner,
             number,
             boot,
             seq: asked,
-        } && asked == seq && live(s, owner, number) && exists|i: int|
-            0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner
+        } && asked == seq && live(s, owner.0, number.0) && exists|i: int|
+            0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner.0
                 && result.0.logs@[i].boot == boot && result.0.logs@[i].started == seq
                 && result.0.logs@[i].applied < seq),
         // What is reported synced has run.
         result.1 matches Reply::Synced { upto } ==> (event matches Event::SyncDone { owner, .. }
             && exists|i: int|
-            0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner && upto
+            0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner.0 && upto
                 == result.0.logs@[i].durable),
         // An access runs only with no grant in its way.
         result.1 is Admit ==> (event matches Event::Access { who, touched, moves }
             && forall|i: int, t: int|
             0 <= i < s.grants@.len() && 0 <= t < touched@.len() ==> !in_the_way(
                 #[trigger] s.grants@[i],
-                who,
+                who.0,
                 (#[trigger] touched@[t])@,
                 moves,
             )),
@@ -376,18 +376,18 @@ pub fn step(s: Server, event: Event, now: u64) -> (result: (Server, Reply))
     match event {
         Event::Grant { owner, boot, node, busy, revoked, room } => grant(
             s,
-            Ask { owner, boot, node, busy, revoked, room },
+            Ask { owner: owner.0, boot, node, busy, revoked, room },
             now,
         ),
-        Event::Access { who, touched, moves } => access(s, who, touched, moves, now),
-        Event::Change { owner, boot, number, seq } => change(s, owner, boot, number, seq),
-        Event::Finished { owner, seq, errno } => finished(s, owner, seq, errno),
-        Event::Sync { owner, number } => sync(s, owner, number),
-        Event::SyncDone { owner, upto } => sync_done(s, owner, upto),
-        Event::Release { owner, number } => release(s, owner, number),
-        Event::Renew { owner, number } => renew(s, owner, number),
-        Event::Rejoin { owner, boot } => rejoin(s, owner, boot),
-        Event::LeaseEnded { owner } => lease_ended(s, owner),
+        Event::Access { who, touched, moves } => access(s, who.0, touched, moves, now),
+        Event::Change { owner, boot, number, seq } => change(s, owner.0, boot, number.0, seq),
+        Event::Finished { owner, seq, errno } => finished(s, owner.0, seq, errno),
+        Event::Sync { owner, number } => sync(s, owner.0, number.0),
+        Event::SyncDone { owner, upto } => sync_done(s, owner.0, upto),
+        Event::Release { owner, number } => release(s, owner.0, number.0),
+        Event::Renew { owner, number } => renew(s, owner.0, number.0),
+        Event::Rejoin { owner, boot } => rejoin(s, owner.0, boot),
+        Event::LeaseEnded { owner } => lease_ended(s, owner.0),
         Event::Restarted => (restart(s), Reply::Done),
         other => platform(s, other, now),
     }
