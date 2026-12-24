@@ -60,8 +60,10 @@ fn blocker(grants: &Vec<Grant>, who: OwnerId, touched: &Vec<Node>, moves: bool) 
                     0 <= u < t ==> !in_the_way(*grant, who, (#[trigger] touched@[u])@, moves),
             decreases touched.len() - t,
         {
-            if (grant.owner.0 != who.0 && is_covered(&grant.node, &touched[t])) || (moves
-                && is_covered(&touched[t], &grant.node)) {
+            if (grant.owner.0 != who.0 && (touched[t].len() == 0 || is_covered(
+                &grant.node,
+                &touched[t],
+            ))) || (moves && is_covered(&touched[t], &grant.node)) {
                 return Some(i);
             }
             t += 1;

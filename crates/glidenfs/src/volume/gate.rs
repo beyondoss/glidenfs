@@ -272,19 +272,16 @@ impl Volume {
         self.climb_chain(&pin)
     }
 
-    /// The chains of `objects`; `None` when one cannot be placed.
+    /// The chains of `objects`; empty for one that cannot be placed.
     pub(crate) fn chains_of(
         &self,
         core: &Core,
         owners: &Ownership,
         objects: &[ObjectId],
-    ) -> Option<Vec<Node>> {
+    ) -> Vec<Node> {
         objects
             .iter()
-            .map(|id| {
-                let chain = self.chain_of(core, owners, *id).ok()?;
-                (!chain.is_empty()).then_some(chain)
-            })
+            .map(|id| self.chain_of(core, owners, *id).unwrap_or_default())
             .collect()
     }
 

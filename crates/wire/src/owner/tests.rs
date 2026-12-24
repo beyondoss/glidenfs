@@ -153,7 +153,7 @@ fn every_call_and_result_survives() -> Coded<()> {
         applied: AT,
         held: listed(vec![GrantId(1), GrantId(2)])?,
     });
-    survives!(Hello::Unknown { next: AT });
+    survives!(Hello::Unknown);
     survives!(Hello::Version(2));
     survives!(Hello::Restarted {
         applied: AT,

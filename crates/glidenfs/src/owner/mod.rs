@@ -431,9 +431,6 @@ impl Ownership {
                     if nodes.is_empty() || !admitted {
                         continue;
                     }
-                    // A chain that is not known is empty, which no grant
-                    // covers: asked as a move, it is at or below every grant.
-                    let moves = moves || nodes.iter().any(Vec::is_empty);
                     let out = table.step(
                         Event::Access {
                             who,

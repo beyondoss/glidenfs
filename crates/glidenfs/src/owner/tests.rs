@@ -241,7 +241,7 @@ fn owner(fixture: &Fixture, calls: &Arc<Calls>) -> Result<Client> {
     let mut client = fixture.client(1, b"holder")?;
     client.bindings.pusher = Some(Arc::clone(calls) as Arc<dyn Pusher>);
     let answer = fixture.hello(&mut client, OWNER, 1)?;
-    assert!(matches!(answer, Answer::Done(wire::Hello::Unknown { .. })));
+    assert!(matches!(answer, Answer::Done(wire::Hello::Unknown)));
     Ok(client)
 }
 

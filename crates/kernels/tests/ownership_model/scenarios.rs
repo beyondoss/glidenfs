@@ -486,3 +486,36 @@ fn flush_fails() {
     };
     check(scenario, &[LOCAL, SERVED, LOST]);
 }
+
+/// The server does not know which folder the plain client's file is in: a
+/// read of it, or a delegation on it, meets every grant.
+#[test]
+fn unplaced() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Read(At::F), Use::Delegate(At::F)],
+        unplaced: true,
+        asked: 2,
+        writes: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED]);
+}
+
+/// A holder asks for a folder while a plain move of the one above it runs.
+#[test]
+fn running_move() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        files: [&[At::G], &[]],
+        plain: &[Use::Move(At::D)],
+        long_moves: true,
+        asked: 1,
+        writes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED]);
+}

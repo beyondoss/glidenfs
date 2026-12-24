@@ -37,10 +37,7 @@ pub enum Hello {
     },
     /// It holds nothing for this owner: what the holder has of an earlier call
     /// cannot be sent.
-    Unknown {
-        /// Where a new log of this owner would start.
-        next: Position,
-    },
+    Unknown,
     /// It does not speak the holder's version: this is the one it speaks.
     Version(u32),
     /// [`Self::Welcome`] after a restart: the holder sends its name changes
@@ -65,9 +62,9 @@ impl<'a> Xdr<'a> for Hello {
                 out.words(&[1, *version]);
                 Ok(())
             }
-            Self::Unknown { next } => {
+            Self::Unknown => {
                 out.word(2);
-                next.encode(out)
+                Ok(())
             }
             Self::Restarted { applied, held } => {
                 out.word(3);
@@ -83,9 +80,7 @@ impl<'a> Xdr<'a> for Hello {
                 held: List::decode(x)?,
             },
             1 => Self::Version(x.word()?),
-            2 => Self::Unknown {
-                next: Position::decode(x)?,
-            },
+            2 => Self::Unknown,
             3 => Self::Restarted {
                 applied: Position::decode(x)?,
                 held: List::decode(x)?,

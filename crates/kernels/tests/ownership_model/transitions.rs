@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
 use glidenfs_kernels::ownership::{
-    Boot, CrossId, GrantId, LEASE, LockId, Millis, Position, Principal,
+    Boot, CrossId, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
     holder::{self, Answer, Due, Kind, Saved, Tell},
     server::{self, Reply},
 };
@@ -33,7 +33,9 @@ impl World {
             }
             Action::Fsync(h) => {
                 w.left.fsyncs -= 1;
-                w.holders[h].want = holder::log_end(&w.holders[h].h).0;
+                let upto = holder::log_end(&w.holders[h].h);
+                w.holders[h].want = upto.0;
+                w.tell(h, holder::Event::Wanted { upto });
             }
             Action::Pump(h, due) => w.pump(h, due),
             Action::Finish(owner, ran) => w.finish(owner, ran),
@@ -60,6 +62,10 @@ impl World {
                 w.waiting = Some(wanted);
             }
             Action::Try => w.plain(s),
+            Action::Moved => {
+                let at = w.moving.take()?;
+                w.moved(at);
+            }
             Action::Done => {
                 w.delegated = None;
                 w.plain_locked = false;
@@ -423,6 +429,8 @@ impl World {
             *until = self.now + LEASE.0;
         }
         self.known = self.delegated.is_none();
+        // A request running on the old server died with it.
+        self.moving = None;
         self.grace = true;
         // Requests on the old connections are gone; late answers are not, but
         // one that says how far the log got is its connection's.
@@ -653,15 +661,30 @@ impl World {
         revoke
     }
 
+    /// A plain change or move takes effect.
+    fn moved(&mut self, at: At) {
+        self.changed(PLAIN, at);
+        self.append(PLAIN, at);
+    }
+
+    /// The chain the server has for the plain client's file.
+    fn chain(s: &Scenario, at: At) -> Node {
+        if s.unplaced { Node::new() } else { at.node() }
+    }
+
+    /// The plain client makes one request at a time.
     fn plain(&mut self, s: &Scenario) {
-        let Some(wanted) = self.waiting else { return };
+        let (Some(wanted), None) = (self.waiting, self.moving) else {
+            return;
+        };
         let (at, moves) = match wanted {
             Use::Read(at) | Use::Write(at) | Use::Delegate(at) => (at, false),
             Use::Move(at) => (at, true),
             Use::Lock => (At::F, false),
         };
-        // The server is only taken to know the name the request came by.
-        let touched = vec![at.node()];
+        // The server is only taken to know the name the request came by, if
+        // it knows its folder at all.
+        let touched = vec![World::chain(s, at)];
         if self.serve(server::Event::Access {
             who: oid(PLAIN),
             touched,
@@ -683,10 +706,8 @@ impl World {
             }
         }
         match wanted {
-            Use::Write(at) | Use::Move(at) => {
-                self.changed(PLAIN, at);
-                self.append(PLAIN, at);
-            }
+            Use::Move(at) if s.long_moves => self.moving = Some(at),
+            Use::Write(at) | Use::Move(at) => self.moved(at),
             Use::Delegate(at) => self.delegated = Some(at),
             Use::Read(_) => {}
             Use::Lock => {
@@ -972,9 +993,17 @@ impl World {
     fn grant(&mut self, s: &Scenario, owner: u64, boot: u64, at: At, sent: u64, generation: u64) {
         let h = World::holder_of(owner);
         let mut busy = match self.delegated {
+            Some(held) if self.known && s.unplaced => vec![World::chain(s, held)],
             Some(held) if self.known => World::names(s, held).0,
             _ => Vec::new(),
         };
+        // A running move is listed as a use and as a move, as the server does.
+        let moving: Vec<Node> = self
+            .moving
+            .map(|at| World::chain(s, at))
+            .into_iter()
+            .collect();
+        busy.extend(moving.iter().cloned());
         // A lock at the server, another's, is a use of the file.
         if self.plain_locked || self.lock.is_some_and(|by| by != h) {
             busy.extend(World::names(s, At::F).0);
@@ -985,6 +1014,7 @@ impl World {
             boot: Boot(boot),
             chain: at.node(),
             busy,
+            moving,
             revoked: self.holders[h].revoked || self.ended.contains(&owner),
             room: s.room,
         };
