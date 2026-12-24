@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# On the machine: tools, then run.py. usage: remote.sh smoke|full|sizes
+# On the machine: tools, then run.py. usage: remote.sh smoke|full|rest
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 sudo shutdown -c 2>/dev/null || true

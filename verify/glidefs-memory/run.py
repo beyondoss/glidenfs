@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""What one GlideFS disk costs a server. usage: run.py smoke|full|sizes <glidefs> <out>   (root, throwaway machine only)
+"""What one GlideFS disk costs a server. usage: run.py smoke|full|rest <glidefs> <out>   (root, throwaway machine only)
 
 Every number is appended to <out>/raw.jsonl and printed, so a lost machine still leaves the log.
 """
-import collections, glob, json, os, re, shutil, signal, subprocess, sys, threading, time, urllib.error, urllib.request
+import collections, glob, json, os, re, resource, shutil, signal, subprocess, sys, threading, time, urllib.error, urllib.request
 
 MODE, BIN, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
 SMOKE = MODE == "smoke"
-COUNTS = [0, 8] if SMOKE else [0, 1, 32, 128, 256]
+# "rest": the counts the first full run did not reach (it ran under the default 1024 open files), then the sizes axis
+COUNTS = [0, 8] if SMOKE else [32, 128, 256] if MODE == "rest" else [0, 1, 32, 128, 256]
 IDLE_S, LIGHT_S, BUSY_S = (60, 60, 40) if SMOKE else (300, 240, 90)
 GIB_LEVELS = [1] if SMOKE else [1, 10, 50]
 SIZE_GB = 1024  # beyond compute/instd/src/volume/manager.rs:73 DEFAULT_VOLUME_SIZE_GB
@@ -60,8 +61,9 @@ def start(tag, disk_gb, mem_gb, ssd_gb, nr_queues=4):
                 f'access_key_id = "{KEY}"\nsecret_access_key = "{SECRET}"\n\n[servers.nbd]\nmax_s3_uploads = 16\napi_address = "127.0.0.1:9113"\n\n'
                 f'[servers.ublk]\nnr_queues = {nr_queues}\n')
     log = open(f"{OUT}/glidefs-{tag}.log", "a")
-    env = dict(os.environ, RUST_LOG="warn", NO_COLOR="1", _RJEM_MALLOC_CONF="stats_print:true,stats_print_opts:ax" +
-               (",stats_interval:8388608,stats_interval_opts:ax" if MODE == "sizes" else ""))
+    os.makedirs(f"{cache}/tmp")
+    env = dict(os.environ, TMPDIR=f"{cache}/tmp", RUST_LOG="warn", NO_COLOR="1", _RJEM_MALLOC_CONF="stats_print:true,stats_print_opts:ax" +
+               (",stats_interval:8388608,stats_interval_opts:ax" if tag.startswith("s") else ""))
     daemon = subprocess.Popen([BIN, "run", "-c", cfg], stdout=log, stderr=log, env=env)
     for _ in range(600):
         try:
@@ -415,6 +417,7 @@ def sizes():
         one_size(n, size, queues)
 
 def main():
+    resource.setrlimit(resource.RLIMIT_NOFILE, (1 << 20, 1 << 20))  # as the production unit's LimitNOFILE
     os.makedirs(f"{WORK}/mnt", exist_ok=True)
     os.makedirs(f"{WORK}/s3/glide", exist_ok=True)
     rec("host", uname=os.uname().release, cpus=os.cpu_count(), mem_kib=kv("/proc/meminfo")["MemTotal"], glidefs=sh(BIN, "--version").strip(),
@@ -425,13 +428,12 @@ def main():
     time.sleep(2)
     assert gw.poll() is None, read(f"{OUT}/versitygw.log")
     try:
-        if MODE == "sizes":
+        make_blank()
+        for n in COUNTS:
+            scale(n)
+        per_gib()
+        if MODE == "rest":
             sizes()
-        else:
-            make_blank()
-            for n in COUNTS:
-                scale(n)
-            per_gib()
         rec("done")
     finally:
         if daemon and daemon.poll() is None:
