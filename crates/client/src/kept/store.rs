@@ -153,6 +153,7 @@ pub(super) struct OpenRecord {
     cred: Cred,
     access: Access,
     state: OpenState,
+    since: u64,
 }
 
 impl OpenRecord {
@@ -164,6 +165,7 @@ impl OpenRecord {
             cred: open.cred.clone(),
             access: open.access,
             state: open.state,
+            since: open.since,
         }
     }
 
@@ -176,6 +178,7 @@ impl OpenRecord {
             access: self.access,
             state: self.state,
             locks,
+            since: self.since,
         }
     }
 }
@@ -195,6 +198,7 @@ impl<'a> Xdr<'a> for OpenRecord {
             }
             OpenState::Lost => out.word(2),
         }
+        out.quad(self.since);
         Ok(())
     }
 
@@ -216,12 +220,13 @@ impl<'a> Xdr<'a> for OpenRecord {
                 2 => OpenState::Lost,
                 _ => return Err(Malformed),
             },
+            since: x.quad()?,
         })
     }
 }
 
 impl Record for OpenRecord {
-    const CAPACITY: usize = 8 + 8 + HANDLE + CRED + 4 + 4 + 16;
+    const CAPACITY: usize = 8 + 8 + HANDLE + CRED + 4 + 4 + 16 + 8;
 }
 
 /// What one owner of locks holds of one open: one record a range, and one with

@@ -24,7 +24,7 @@ pub(super) struct Later(Sender<(Instant, fuse::Waiting)>);
 
 impl Later {
     /// Start the threads; `run` gets each call whose time has come.
-    pub(super) fn start(run: impl Fn(fuse::Request) + Send + Sync + 'static) -> io::Result<Self> {
+    pub(super) fn start(run: impl Fn(fuse::Waiting) + Send + Sync + 'static) -> io::Result<Self> {
         let (parked, due) = mpsc::channel::<(Instant, fuse::Waiting)>();
         let (ready, taken) = mpsc::channel::<fuse::Waiting>();
         let taken = Arc::new(Mutex::new(taken));
@@ -35,10 +35,7 @@ impl Later {
                 loop {
                     let next = lock(&taken).recv();
                     let Ok(waiting) = next else { break };
-                    // None: its program gave up, and it has been answered.
-                    if let Some(request) = waiting.resume() {
-                        run(request);
-                    }
+                    run(waiting);
                 }
             })?;
         }

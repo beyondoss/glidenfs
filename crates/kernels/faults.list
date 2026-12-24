@@ -71,6 +71,7 @@ mut_ownership_delegation_ignored
 mut_ownership_floor_ignored
 mut_ownership_gap_applied
 mut_ownership_generation_ignored
+mut_ownership_loss_uncounted
 mut_ownership_wake_keeps_copy
 mut_ownership_truncate_uncut
 mut_ownership_grace_grants

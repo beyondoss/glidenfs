@@ -51,7 +51,7 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
     tree.opened(old)?;
     assert!(tree.keeps(old));
 
-    let new = made(Position(1));
+    let new = made(0, Position(1));
     let folder = Object::Held {
         handle: Bytes(&[1; 16]),
     };

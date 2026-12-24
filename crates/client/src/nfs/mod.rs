@@ -47,7 +47,7 @@ use crate::{log, sync::lock};
 use glidenfs_wire::xdr::{Malformed, Status};
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -186,6 +186,8 @@ pub struct Client {
     revoked: AtomicBool,
     /// The open-owners.
     owners: Mutex<open::Owners>,
+    /// The holder's count of losses, once there is a holder.
+    losses: OnceLock<Arc<AtomicU64>>,
     /// What went wrong.
     pub counts: Counts,
 }
@@ -205,6 +207,7 @@ impl Client {
             resumed: Mutex::default(),
             revoked: AtomicBool::new(false),
             owners: Mutex::new(open::Owners::of(&store.opens())),
+            losses: OnceLock::new(),
             counts: Counts::default(),
         };
         // Before anything takes a slot.

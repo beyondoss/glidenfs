@@ -40,9 +40,14 @@ const INO: u64 = 1 << 52;
 /// The most folders above a node: a path of `PATH_MAX`.
 const DEPTH: usize = 2048;
 
-/// The id of the object the entry at `position` makes.
-pub fn made(position: Position) -> NodeId {
-    NodeId(MADE | position.0)
+/// Positions of one log fit below this; the count of losses before it goes
+/// above, because a log begun after a loss numbers its entries anew.
+const LOG: u32 = 41;
+
+/// The id of the object the entry at `position` makes, in the log begun after
+/// `losses` losses.
+pub fn made(losses: u64, position: Position) -> NodeId {
+    NodeId(MADE | (losses % (1 << (51 - LOG))) << LOG | position.0)
 }
 
 /// The number `stat` shows.
@@ -356,6 +361,35 @@ impl Tree {
     /// The node `handle` names, if the kernel was told of one.
     pub fn of_handle(&self, handle: Handle) -> Option<NodeId> {
         self.by_handle.get(&handle).copied()
+    }
+
+    /// Whether no node is kept: the memory file is new.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Changes were lost: nothing they showed is so. Names and attributes are
+    /// the server's to say again.
+    pub fn forget_unsent(&mut self) {
+        for known in self.nodes.values_mut() {
+            known.names = Names::default();
+            known.now = known.record.base;
+        }
+    }
+
+    /// A new log numbers its entries from wherever the server says: no record
+    /// has seen any of them.
+    pub fn new_log(&mut self) -> io::Result<()> {
+        let laid: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|known| known.record.laid > Position(0))
+            .map(|known| known.record.id)
+            .collect();
+        for node in laid {
+            self.record(node, |record| record.laid = Position(0))?;
+        }
+        Ok(())
     }
 
     /// Record that the kernel is being told of `node`, before the reply.

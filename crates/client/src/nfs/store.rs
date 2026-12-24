@@ -120,6 +120,8 @@ pub struct Opened {
     pub state: OpenState,
     /// Its locks.
     pub locks: Vec<Locks>,
+    /// The holder's count of losses when it was made: a later loss takes it.
+    pub since: u64,
 }
 
 /// Why something could not be kept, so the call it was for is not made.

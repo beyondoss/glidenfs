@@ -190,7 +190,7 @@ impl Sandbox {
         for due in self.owned.due(clock(now)) {
             did |= self.pay(server, due, now)?;
         }
-        self.owned.release(None, |_| Ok(()))?;
+        self.owned.release(|_| false, |_| Ok(()))?;
         Ok(did)
     }
 
@@ -383,7 +383,7 @@ fn a_failed_sync_loses_the_holder() -> io::Result<()> {
     // Once a change has waited a second it is synced.
     drain(&mut [&mut a], &mut server, 2_000)?;
     assert_eq!(a.owned.saved(upto), Saved::Lost);
-    assert_eq!(a.write(&root, 11, 3_000)?, Answer::Error);
+    assert_eq!(a.write(&root, 11, 3_000)?, Answer::Server);
     a.restart(3_100)?;
     assert_eq!(a.owned.saved(upto), Saved::Lost);
     assert!(server.table.grants.is_empty());

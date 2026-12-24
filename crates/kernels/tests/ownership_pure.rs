@@ -2,7 +2,10 @@
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
 use glidenfs_kernels::ownership::valid::{Data, From, plan};
-use glidenfs_kernels::ownership::{NodeId, Position};
+use glidenfs_kernels::ownership::holder::{Clock, Event, Holder, gone, step};
+use glidenfs_kernels::ownership::{
+    Boot, CAP_BYTES, CAP_ENTRIES, LEASE, LEND, Millis, NodeId, Position,
+};
 
 /// Each byte of `lo .. hi` as the plan has it.
 fn bytes(log: &[Data], size_then: u64, lo: u64, hi: u64) -> Vec<Option<From>> {
@@ -77,4 +80,21 @@ fn only_a_file_with_one_name_is_remembered() {
     for (links, known) in [(2, Some(chain.clone())), (0, Some(chain)), (1, None)] {
         assert!(touched(links, known).is_empty(), "{links}");
     }
+}
+
+#[test]
+fn a_file_open_at_a_loss_stays_gone() {
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let mut h = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, Boot(1));
+    let since = h.losses;
+    for event in [Event::Failed, Event::Failed, Event::Cleared] {
+        h = step(h, event, clock).0;
+        assert!(gone(since, h.losses), "gone for good");
+    }
+    assert!(!h.lost, "a cleared holder starts again");
+    assert_eq!(h.losses, since + 1, "one loss, however often it is said");
+    assert!(!gone(h.losses, h.losses), "a file opened since is served");
 }

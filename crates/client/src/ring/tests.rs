@@ -88,7 +88,7 @@ fn a_torn_entry_ends_the_log() -> io::Result<()> {
         drop(ring);
         let ring = Ring::open(&folder.0, OWNER)?;
         assert_eq!(ring.last(), Some(Position(3)), "after cut at {cut}");
-        assert_eq!(ring.answered(Boot(1), Mount(2), 30), Some(300));
+        assert_eq!(ring.answered(Boot(1), Mount(2), 30).map(|s| s.result), Some(300));
     }
     Ok(())
 }

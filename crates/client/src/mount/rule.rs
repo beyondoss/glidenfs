@@ -13,8 +13,9 @@ use rustix::io::Errno;
 pub(super) struct Note {
     /// Where the log ended when it must be durable before going.
     pub(super) crossing: Option<(Position, CrossId)>,
-    /// What an fsync waits for.
-    pub(super) fsync: Option<Position>,
+    /// What an fsync waits for, and the holder's count of losses when it
+    /// came.
+    pub(super) fsync: Option<(Position, u64)>,
     /// How often it was refused for now.
     pub(super) tries: u32,
 }
@@ -110,7 +111,7 @@ impl Mount {
             }
             Answer::Wait => Err(Step::Park { seen }),
             // A call from outside is never the holder's to answer.
-            Answer::Error | Answer::Local => Err(Step::fail(Errno::IO)),
+            Answer::Local => Err(Step::fail(Errno::IO)),
         }
     }
 

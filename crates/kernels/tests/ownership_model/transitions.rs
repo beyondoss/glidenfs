@@ -486,8 +486,16 @@ impl World {
                 self.holders[h].history.push(Change { by, epoch, id, at });
                 self.changed(by, at);
             }
-            Answer::Error if !lost => self.broken = Some("a write failed"),
-            _ => {}
+            // A lost holder has no log: its writes are plain NFS.
+            Answer::Server if lost => {
+                self.serve(server::Event::Access {
+                    who: oid(self.owner(h)),
+                    touched: vec![at.node()],
+                    moves: false,
+                });
+            }
+            Answer::Server => self.broken = Some("a write went round the log"),
+            Answer::Wait => {}
         }
     }
 
@@ -516,7 +524,7 @@ impl World {
             Answer::After { id, .. } => {
                 self.tell(h, holder::Event::Crossed { id });
             }
-            Answer::Wait | Answer::Error => {}
+            Answer::Wait => {}
         }
     }
 
@@ -524,7 +532,7 @@ impl World {
         let (next, answer) = self.answer(s, h, At::F, Kind::Read);
         self.holders[h].h = next;
         match answer {
-            Answer::Local => self.holders[h].open = true,
+            Answer::Local => self.opened_here(h),
             Answer::Server => {
                 let access = server::Event::Access {
                     who: oid(self.owner(h)),
@@ -532,12 +540,17 @@ impl World {
                     moves: false,
                 };
                 if self.serve(access) == Reply::Admit {
-                    self.holders[h].open = true;
+                    self.opened_here(h);
                     self.opened[h] = true;
                 }
             }
             _ => {}
         }
+    }
+
+    fn opened_here(&mut self, h: usize) {
+        let side = &mut self.holders[h];
+        (side.open, side.since, side.broke) = (true, side.h.losses, false);
     }
 
     /// A rename or link across the grant's edge goes through the server, after
@@ -552,8 +565,10 @@ impl World {
             kind: Kind::Outside,
         };
         let (next, answer) = holder::call(self.holders[h].h.clone(), call, self.clock(h));
+        let lost = next.lost;
         self.holders[h].h = next;
         self.holders[h].blocked = match answer {
+            Answer::Server if lost => None,
             Answer::Local | Answer::Server => {
                 self.broken = Some("a change across the grant's edge was not held");
                 None
@@ -567,7 +582,6 @@ impl World {
                 Some((at, Some(cross)))
             }
             Answer::Wait => Some((at, None)),
-            Answer::Error => None,
         };
     }
 

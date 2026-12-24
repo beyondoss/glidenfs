@@ -10,7 +10,7 @@ use crate::{
     ring::{Entry, Ring, Stamp},
 };
 use glidenfs_kernels::ownership::{
-    Position,
+    OwnerId, Position,
     holder::{self, Answer, Call, Clock, Due, Event, Holder, Kind, Saved, Tell},
 };
 use glidenfs_wire::{attr::Time, owner::Change};
@@ -72,8 +72,31 @@ impl Owned {
         if resumed {
             owned.rebuild()?;
             owned.event(Event::WorkerRestarted, clock)?;
+        } else {
+            owned.after_guest(clock)?;
         }
         Ok(owned)
+    }
+
+    /// No holder is kept, so the memory file is new: what the ring holds was
+    /// written by a mount whose programs, grants and locks are gone. All of it
+    /// is sent again; the server says where it had got to.
+    fn after_guest(&mut self, clock: Clock) -> io::Result<()> {
+        let mut held = self.ring.stamps().map(|s| s.position);
+        let Some(first) = held.next() else {
+            return Ok(());
+        };
+        let kept = held.next_back().unwrap_or(first);
+        let base = Position(first.0.saturating_sub(1));
+        (self.holder.base, self.holder.applied, self.holder.written) = (base, base, base);
+        self.rebuild()?;
+        crate::log(format_args!(
+            "sending again what the last mount logged, positions {} to {}",
+            first.0, kept.0
+        ));
+        let boot = self.holder.boot;
+        self.event(Event::GuestRestarted { kept, boot }, clock)?;
+        Ok(())
     }
 
     /// The kernel's log from the ring's: what lies past `base`.
@@ -186,28 +209,45 @@ impl Owned {
         self.ring.entry(position)
     }
 
-    /// Let go of what the server holds durably, up to `before` if something
-    /// still needs what follows (a create whose handle has not come). `lay`
-    /// sees each entry before it is unlinked.
+    /// Once no program can be using what was lost: the log is set aside and a
+    /// new one begins. Returns the new owner id, `None` if nothing was lost.
+    pub fn clear(&mut self, clock: Clock) -> io::Result<Option<OwnerId>> {
+        if !self.holder.lost {
+            return Ok(None);
+        }
+        let (losses, unsent) = (self.holder.losses, self.holder.entries.len());
+        crate::log(format_args!(
+            "LOST: {unsent} changes past position {} never reached the server; kept in lost-{losses}",
+            self.holder.base.0
+        ));
+        // The ring first: a death between leaves a lost holder with an empty
+        // log, which is cleared again.
+        let owner = self.ring.set_aside(losses)?;
+        self.event(Event::Cleared, clock)?;
+        Ok(Some(owner))
+    }
+
+    /// Let go of what the server holds durably and `held` does not ask to
+    /// keep, which also keeps what follows it. `lay` sees each entry before it
+    /// is unlinked.
     pub fn release(
         &mut self,
-        before: Option<Position>,
+        held: impl Fn(&Stamp) -> bool,
         mut lay: impl FnMut(&Entry) -> io::Result<()>,
     ) -> io::Result<()> {
         let durable = self.holder.base;
-        let upto = before.map_or(durable, |p| durable.min(Position(p.0.saturating_sub(1))));
         let leaving: Vec<Position> = self
             .ring
             .stamps()
+            .take_while(|s| s.position <= durable && !held(s))
             .map(|s| s.position)
-            .take_while(|p| *p <= upto)
             .collect();
-        for position in leaving {
-            if let Some(entry) = self.ring.entry(position)? {
+        for position in &leaving {
+            if let Some(entry) = self.ring.entry(*position)? {
                 lay(&entry)?;
             }
         }
-        self.ring.release(upto)
+        leaving.last().map_or(Ok(()), |upto| self.ring.release(*upto))
     }
 }
 

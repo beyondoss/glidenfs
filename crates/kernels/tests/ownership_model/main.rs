@@ -349,6 +349,14 @@ fn resendable(w: &World, h: usize) -> bool {
 /// Lost work is never silent: a change not on the server's disk is still in
 /// the log, and the holder either still owns what it was made under or says it
 /// is lost. A sandbox that died took its programs with it.
+/// Whatever happens after, a clearing included, a file that was open when the
+/// holder was lost is refused.
+fn lost_files_gone(_: &Owned, w: &World) -> bool {
+    w.holders
+        .iter()
+        .all(|side| !(side.open && side.broke) || holder::gone(side.since, side.h.losses))
+}
+
 fn never_silent(_: &Owned, w: &World) -> bool {
     w.holders.iter().enumerate().all(|(h, side)| {
         let waiting = side
@@ -554,6 +562,7 @@ impl Model for Owned {
             Property::always("saved is durable and in order", saved_and_ordered),
             Property::always("a running change is its owner's", running_owned),
             Property::always("lost work is never silent", never_silent),
+            Property::always("a file open at a loss stays gone", lost_files_gone),
             Property::always("one lock holder", one_lock),
             Property::always("a lock is never silently gone", lock_never_silent),
             Property::always("an announced sleeper owns nothing", clean_sleep),

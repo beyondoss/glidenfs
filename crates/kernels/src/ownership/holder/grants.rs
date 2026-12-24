@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 use super::Room;
+use super::lose;
 use super::call::held;
 #[cfg(verus_keep_ghost)]
 use super::call::runs_under;
@@ -117,13 +118,15 @@ pub(super) fn refused(h: Holder) -> (result: Holder)
         result.locks == h.locks,
         result.crossings == h.crossings,
         result.lost == (h.lost || h.entries@.len() > 0 || h.locks@.len() > 0),
+        result.losses >= h.losses,
+        !h.lost && result.lost && h.losses < u64::MAX ==> result.losses > h.losses,
 {
     let mut h = h;
-    if h.entries.len() > 0 || h.locks.len() > 0 {
-        h.lost = true;
-    }
     h.grants = Vec::new();
     h.until = Millis(0);
+    if h.entries.len() > 0 || h.locks.len() > 0 {
+        h = lose(h);
+    }
     h
 }
 

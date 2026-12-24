@@ -78,6 +78,7 @@ fn range(lo: u64, hi: u64) -> Range {
 
 fn opened(id: u64) -> Opened {
     Opened {
+        since: 0,
         id: OpenId(id),
         unique: Unique(id + 100),
         handle: Vec::new(),

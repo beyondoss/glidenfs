@@ -304,6 +304,10 @@ pub struct Side {
     pub lent: BTreeMap<At, u64>,
     /// Its program holds `f` open.
     pub open: bool,
+    /// What the holder's count of losses said when it was opened.
+    pub since: u64,
+    /// The holder has been lost while it was open.
+    pub broke: bool,
     /// The server restarted: HELLO comes before anything else.
     pub greet: bool,
     /// Positions a new log at the server started past, none of them ours.
@@ -472,6 +476,8 @@ impl World {
             blocked: None,
             lent: BTreeMap::new(),
             open: false,
+            since: 0,
+            broke: false,
             greet: false,
             skipped: 0,
             want: 0,
@@ -614,7 +620,9 @@ impl World {
 
     pub fn tell(&mut self, h: usize, event: holder::Event) -> Tell {
         let clock = self.clock(h);
+        let was = self.holders[h].h.lost;
         let (next, tell) = holder::step(self.holders[h].h.clone(), event, clock);
+        self.holders[h].broke |= !was && next.lost && self.holders[h].open;
         self.holders[h].h = next;
         if tell == Tell::NewOwner {
             self.new_owner(h);
