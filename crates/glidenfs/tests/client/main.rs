@@ -14,7 +14,7 @@ use glidenfs_wire::{
     status::{EXIST, NOENT},
 };
 use rig::{Server, client, me, relay, volume};
-use std::{error::Error as Failure, sync::atomic::Ordering};
+use std::{error::Error as Failure, path::PathBuf, process::Command, sync::atomic::Ordering};
 
 type Outcome = Result<(), Box<dyn Failure>>;
 
@@ -184,6 +184,84 @@ fn calls_keep_their_connections() -> Outcome {
     // EXCHANGE_ID, CREATE_SESSION and at most one for each of the 8 slots.
     let accepted = faults.accepted.load(Ordering::SeqCst);
     assert!(accepted <= 10, "{accepted} connections");
+    Ok(())
+}
+
+/// Linux's own client on the same export, unmounted when dropped.
+struct Mounted(PathBuf);
+
+impl Mounted {
+    fn new(port: u16) -> Result<Self, Box<dyn Failure>> {
+        let at = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mnt-{port}"));
+        std::fs::create_dir_all(&at)?;
+        // No attribute or name cache: each look asks the server.
+        let options = format!("vers=4.1,proto=tcp,sec=sys,port={port},noac,lookupcache=none");
+        run(Command::new("mount")
+            .args(["-t", "nfs4", "-o", &options, "127.0.0.1:/v000"])
+            .arg(&at))?;
+        Ok(Self(at))
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let _ = run(Command::new("umount").arg("-l").arg(&self.0));
+    }
+}
+
+fn run(command: &mut Command) -> Outcome {
+    let status = command.status()?;
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| format!("{command:?}: {status}").into())
+}
+
+#[test]
+#[ignore = "mounts with Linux's client: needs root and mount.nfs4"]
+fn two_of_our_clients_and_linuxs_share_files() -> Outcome {
+    let server = Server::new("shared")?;
+    let port = server.address().port();
+    let linux = Mounted::new(port)?;
+    let (one, two) = (
+        client(server.address(), "first")?,
+        client(server.address(), "second")?,
+    );
+    let me = me();
+    let root = volume(&one)?;
+    let (open, file) = one.open(&me, &root, b"f", 3, How::Create(0o644))?;
+    one.write(open, 0, b"from ours", true)?;
+    let path = linux.0.join("f");
+    assert_eq!(std::fs::read(&path)?, b"from ours");
+
+    // Linux's flock is a whole-file byte-range lock on NFSv4.
+    let flock = || {
+        run(Command::new("flock")
+            .args(["-n", "-x"])
+            .arg(&path)
+            .arg("true"))
+    };
+    one.lock(open, 1, FIRST_BYTES)?;
+    assert!(flock().is_err(), "Linux takes a lock ours holds");
+    one.unlock(open, 1, FIRST_BYTES)?;
+    flock()?;
+
+    std::fs::write(&path, b"from Linux")?;
+    let (other, _) = two.open_handle(&me, &file.handle, 1)?;
+    let mut back = [0; 32];
+    let n = two.reader(other).read(0, &mut back)?;
+    assert_eq!(back.get(..n), Some(&b"from Linux"[..]));
+
+    two.rename(&me, &root, b"f", &root, b"g")?;
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(linux.0.join("g"))?, b"from Linux");
+    std::fs::remove_file(linux.0.join("g"))?;
+    assert_eq!(
+        one.lookup(&me, &root, b"g").err(),
+        Some(Error::Status(NOENT))
+    );
+    two.close(other)?;
+    one.close(open)?;
     Ok(())
 }
 
