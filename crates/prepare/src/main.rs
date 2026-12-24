@@ -42,7 +42,7 @@ use std::{
 };
 
 /// Room for every export's message before anyone reads them.
-const SEND_BUFFER: usize = 4 << 20;
+const SEND_BUFFER: usize = 64 << 20;
 
 /// One export, ready to hand over.
 struct Prepared<'a> {

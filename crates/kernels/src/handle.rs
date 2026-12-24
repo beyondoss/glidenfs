@@ -53,13 +53,13 @@ pub open spec fn lanes_of_exports(exports: int) -> int {
 
 /// The lanes of each export when `exports` share one process's workers.
 pub fn lanes_of(exports: usize) -> (k: usize)
-    requires 1 <= exports <= 256,
+    requires 1 <= exports <= 4096,
     ensures
         k == lanes_of_exports(exports as int),
         1 <= k <= MAX_LANES,
 {
     assert(1024int / exports as int >= 4) by (nonlinear_arith)
-        requires 1 <= exports <= 256;
+        requires 1 <= exports <= 4096;
     lanes(PROCESS_WORKERS / exports)
 }
 

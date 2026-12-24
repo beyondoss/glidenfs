@@ -16,7 +16,7 @@ thread_local! {
 }
 
 /// Most exports one process serves.
-const MAX_EXPORTS: usize = 256;
+const MAX_EXPORTS: usize = 4096;
 
 /// How much a pool holds and how it is divided.
 #[derive(Clone, Copy)]

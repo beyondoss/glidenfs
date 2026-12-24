@@ -10,7 +10,7 @@ use vstd::prelude::*;
 verus! {
 
 /// Most exports one process serves.
-pub const MAX_EXPORTS: usize = 256;
+pub const MAX_EXPORTS: usize = 4096;
 /// Standard streams, the control pipe and files held briefly at startup.
 pub const STANDING: usize = 8;
 /// A listener, the export root and the revocation marker's directory; an
@@ -84,7 +84,7 @@ pub fn minimum(exports: usize) -> (least: usize)
         requires MIN_TABLE == 26;
     let lanes = lanes_of(exports);
     assert(exports * lanes <= 4096) by (nonlinear_arith)
-        requires exports <= 256, lanes <= 16;
+        requires exports <= 4096, lanes <= 16;
     STANDING + PER_EXPORT * exports + exports * lanes + PER_CONNECTION * connections + exports
         + MIN_TRANSIENT
         + exports * (2 * MIN_TABLE)
