@@ -1,6 +1,9 @@
 """What kill_prepare.py and kill_discard.py share. Root, on a machine that is thrown away."""
 import os, re, select, subprocess, sys, time
 
+# A clean stop that saved state says `clean TOKEN`: the checks read `clean`.
+TOKEN = re.compile(r"^(STOPPED \S+ \S+ clean) [0-9a-f]{64}$")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ip = subprocess.check_output("ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'", shell=True, text=True).strip()
 USER = "5000"
@@ -64,7 +67,7 @@ class Lines:
                 return None
             self.buf += got
         line, self.buf = self.buf.split(b"\n", 1)
-        return line.decode()
+        return TOKEN.sub(r"\1", line.decode())
 
     def until(self, pred, timeout=30):
         end = time.time() + timeout

@@ -8,6 +8,7 @@ MOUNTED_VOLUME_B is a filesystem of its own, so that unmounting it shows the
 server let go of everything.
 """
 import os
+import re
 import select
 import socket
 import subprocess
@@ -44,7 +45,8 @@ def next_line():
         if not byte:
             return "(the server closed its output)"
         said += byte
-    return said.decode().strip()
+    # A clean stop that saved state says `clean TOKEN`: the checks read `clean`.
+    return re.sub(r"^(STOPPED \S+ \S+ clean) [0-9a-f]{64}$", r"\1", said.decode().strip())
 
 
 def expect(name, wanted):
