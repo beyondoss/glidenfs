@@ -1,8 +1,8 @@
 //! The ownership RPC program (`glidenfs_wire::owner`): decode, check, answer.
-use super::calls::{From, Greeting};
+use super::calls::{From, Greeting, Ran};
 use crate::{export::Export, session::Bindings, status::NOTSUPP, xdr::Input, xdr::Output};
 use glidenfs_wire::{
-    codec::Xdr,
+    codec::{Bytes, Xdr},
     owner::{self as wire, Answer, procedure},
     xdr::{Coded, Malformed},
 };
@@ -80,6 +80,21 @@ pub(crate) fn call(
                 Err(status) => answer::<()>(out, Err(status)),
             }
         }
+        procedure::APPLY => {
+            let change = read(args)?;
+            match owners.change(export, &change, &principal, from) {
+                Ok(Ran::Done { upto, made }) => {
+                    let made = made.as_ref().map(|(id, object)| wire::Known {
+                        id: *id,
+                        handle: Bytes(&object[..]),
+                    });
+                    let made = wire::List::new(made.into_iter().collect()).ok_or(Malformed)?;
+                    Answer::Done(wire::Applied { upto, made }).encode(out)
+                }
+                Ok(Ran::Failed { at, status }) => Answer::<()>::Failed { at, status }.encode(out),
+                Err(status) => answer::<()>(out, Err(status)),
+            }
+        }
         procedure::SYNC => {
             let sync = read(args)?;
             match owners.sync(export, &sync, &principal, from) {
@@ -103,7 +118,7 @@ pub(crate) fn call(
                 owners.sleep(export, session, &principal, from, sleeping),
             )
         }
-        // META and APPLY are not served yet: refused, never taken.
+        // META is not served yet: refused.
         _ => answer::<()>(out, Err(NOTSUPP)),
     }
 }

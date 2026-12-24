@@ -10,9 +10,13 @@
 //! then the owner's mark moved, then the kernel told; either failing ends the
 //! owner. The whole file system, so names and data alike are covered.
 //!
-//! Left out so far: APPLY, META, ADOPT and RENEW (an owner is answered
-//! NFS4ERR_NOTSUPP), so a holder cannot yet send what it changed. The program
-//! is off unless the server is started with `--owners`.
+//! APPLY runs one owner's changes one at a time, in position order, each
+//! between the kernel's `Change` and `Finished`.
+//!
+//! Left out so far: META, ADOPT and RENEW (an owner is answered
+//! NFS4ERR_NOTSUPP), and repeating a log after a restart. The program is off
+//! unless the server is started with `--owners`.
+pub(crate) mod applied;
 mod calls;
 mod parents;
 mod push;
@@ -86,6 +90,8 @@ pub(crate) struct Ownership {
     gate: RwLock<()>,
     watched: AtomicBool,
     pub(crate) parents: Parents,
+    /// One lock per owner: its changes run one after another.
+    applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
     /// The export's file system.
     filesystem: File,
     origin: Instant,
@@ -206,6 +212,7 @@ impl Ownership {
             gate: RwLock::new(()),
             watched: AtomicBool::new(watched),
             parents: Parents::default(),
+            applying: Mutex::default(),
             filesystem,
             origin: Instant::now(),
         })

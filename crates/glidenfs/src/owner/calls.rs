@@ -2,9 +2,11 @@
 //! is checked (connection, session, principal) before anything is looked at.
 use super::{Effects, Ownership, Peer, Pusher};
 use crate::{
+    core::ObjectId,
     export::Export,
     status::{ACCESS, BAD_SESSION, DELAY, INVAL, SERVERFAULT, STALE},
     sync::lock,
+    volume::Lent,
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
@@ -51,6 +53,18 @@ pub(super) enum Greeting {
     Unknown {
         owner: OwnerId,
         next: wire::Position,
+    },
+    Failed {
+        at: wire::Position,
+        status: Status,
+    },
+}
+
+/// What became of an APPLY.
+pub(super) enum Ran {
+    Done {
+        upto: wire::Position,
+        made: Option<(wire::Made, ObjectId)>,
     },
     Failed {
         at: wire::Position,
@@ -286,6 +300,91 @@ impl Ownership {
         Ok(())
     }
 
+    /// Run one change of the caller's log, if it is the next one.
+    pub(super) fn change(
+        &self,
+        export: &Export,
+        args: &wire::ApplyArgs<'_>,
+        principal: &glidenfs_kernels::admission::Principal,
+        from: From,
+    ) -> Result<Ran> {
+        let caller = self.caller(export, args.session, principal, from)?;
+        if args.at.boot.0 != caller.boot {
+            return Err(STALE);
+        }
+        let owner = caller.owner;
+        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
+        let mut made = lock(&log)?;
+        let number = GrantId(args.grant.0);
+        let (reply, effects) = self.step(Event::Change {
+            owner,
+            boot: Boot(caller.boot),
+            number,
+            seq: Position(args.at.seq.0),
+        })?;
+        self.apply(&export.core, effects)?;
+        let seq = match reply {
+            Reply::Apply { seq } => seq,
+            // Not the next: the holder sends from what is answered here.
+            Reply::Position { upto } => {
+                return Ok(Ran::Done {
+                    upto: position(caller.boot, upto.0),
+                    made: None,
+                });
+            }
+            Reply::Failed {
+                position: at,
+                errno,
+            } => {
+                return Ok(Ran::Failed {
+                    at: position(caller.boot, at.0),
+                    status: Status(errno),
+                });
+            }
+            Reply::Wait => return Err(DELAY),
+            _ => return Err(STALE),
+        };
+        let folder = lock(&self.table)?
+            .server
+            .grants
+            .iter()
+            .find(|grant| grant.number == number && grant.owner == owner)
+            .map(|grant| grant.node.clone());
+        let ran = folder.ok_or(STALE).and_then(|folder| {
+            let mut lent = Lent {
+                core: &export.core,
+                owners: self,
+                folder: &folder,
+                owner: owner.0,
+                made: &mut made,
+                at: seq.0,
+                time: args.time,
+            };
+            export.volume.enact(&mut lent, &args.change)
+        });
+        if matches!(
+            args.change,
+            wire::Change::Rename { .. } | wire::Change::Remove { .. }
+        ) {
+            // A chain read before this is not granted.
+            lock(&self.table)?.moved += 1;
+        }
+        let errno = ran.as_ref().err().map(|status| status.0);
+        let (_, effects) = self.step(Event::Finished { owner, seq, errno })?;
+        self.apply(&export.core, effects)?;
+        let at = position(caller.boot, seq.0);
+        Ok(match ran {
+            Ok(object) => Ran::Done {
+                upto: at,
+                made: match args.change {
+                    wire::Change::Create { id, .. } => object.map(|object| (id, object)),
+                    _ => None,
+                },
+            },
+            Err(status) => Ran::Failed { at, status },
+        })
+    }
+
     /// Answered once everything up to `args.upto` is on disk and marked.
     pub(super) fn sync(
         &self,
@@ -296,6 +395,9 @@ impl Ownership {
     ) -> Result<wire::Answer<wire::Position>> {
         let caller = self.caller(export, args.session, principal, from)?;
         let owner = caller.owner;
+        if let Some(log) = lock(&self.applying)?.get(&owner) {
+            lock(log)?.known(args.known.0);
+        }
         let upto = Position(args.upto.seq.0);
         let (reply, effects) = self.step(Event::Sync { owner, upto })?;
         let answers = self.apply(&export.core, effects)?;

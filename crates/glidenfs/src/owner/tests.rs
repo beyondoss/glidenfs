@@ -254,11 +254,11 @@ fn another_sandbox_is_not_the_owner() -> Result<()> {
     // The holder's session on the other sandbox's connection.
     other.session = holder.session;
     assert_eq!(fixture.grant(&mut other).err(), Some(ACCESS));
-    // APPLY is not served: refused, never taken.
+    // META is not served: refused.
     let session = encoded(&wire::SessionId(holder.session))?;
     let applied: Answer<()> = fixture.call(
         &mut holder,
-        procedure::APPLY,
+        procedure::META,
         &session,
         &mut Output::default(),
     )?;
@@ -331,5 +331,120 @@ fn a_hello_closes_the_older_connection() -> Result<()> {
     again.bindings.pusher = Some(Arc::new(Calls::default()));
     fixture.hello(&mut again, OWNER, 1)?;
     assert!(old.0.load(std::sync::atomic::Ordering::SeqCst));
+    Ok(())
+}
+
+/// A holder's changes come out as the same calls would on the folder, in
+/// position order, and nothing outside what was lent can be named.
+#[test]
+fn a_log_is_applied_inside_the_lent_folder_only() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let lent = fixture.lent_handle()?;
+    let lent = wire::Object::Held {
+        handle: Bytes(&lent),
+    };
+    let made = |id| wire::Object::Created { id: wire::Made(id) };
+    let create = |parent, name, id, new| wire::Change::Create {
+        parent,
+        name: Bytes(name),
+        id: wire::Made(id),
+        new,
+        mode: 0o755,
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+    };
+    let session = wire::SessionId(holder.session);
+    let mut send = |seq, change| -> Result<bool> {
+        let args = wire::ApplyArgs {
+            session,
+            grant,
+            at: wire::Position {
+                boot: wire::Boot(1),
+                seq: wire::Seq(seq),
+            },
+            time: glidenfs_wire::attr::Time {
+                seconds: 1_000 + seq,
+                nanos: 0,
+            },
+            change,
+        };
+        let mut results = Output::default();
+        let answer: Answer<wire::Applied> = fixture.call(
+            &mut holder,
+            procedure::APPLY,
+            &encoded(&args)?,
+            &mut results,
+        )?;
+        if let Answer::Refused(s) | Answer::Failed { status: s, .. } = &answer {
+            eprintln!("apply {seq}: {s:?}");
+        }
+        Ok(matches!(answer, Answer::Done(applied) if applied.upto.seq.0 == seq))
+    };
+    assert!(send(1, create(lent, b"d", 1, wire::New::Folder {}))?);
+    assert!(send(2, create(made(1), b"f", 2, wire::New::File {}))?);
+    let write = wire::Change::Write {
+        file: made(2),
+        offset: 0,
+        data: Bytes(b"hello"),
+    };
+    assert!(send(3, write)?);
+    let rename = wire::Change::Rename {
+        from: made(1),
+        old: Bytes(b"f"),
+        to: lent,
+        new: Bytes(b"g"),
+        keep: None,
+    };
+    assert!(send(4, rename)?);
+    let remove = wire::Change::Remove {
+        parent: lent,
+        name: Bytes(b"g"),
+        directory: false,
+        keep: Some(wire::Made(3)),
+    };
+    assert!(send(5, remove)?);
+    // Still open in the guest: it takes writes with no name of its own.
+    let write = wire::Change::Write {
+        file: made(2),
+        offset: 5,
+        data: Bytes(b"!"),
+    };
+    assert!(send(6, write)?);
+    let kept = fixture
+        .root
+        .join(".glidenfs-new-kept")
+        .join(format!("{OWNER:032x}-{:016x}", 3));
+    let kept = fs::read(kept)?;
+    assert!(send(7, wire::Change::Drop { id: wire::Made(3) })?);
+    assert!(fixture.root.join("lent/d").is_dir());
+    assert!(!fixture.root.join("lent/g").exists());
+    let folder = fs::metadata(fixture.root.join("lent"))?;
+    assert!(folder.modified()?.elapsed().map_or(0, |d| d.as_secs()) > 1_000_000);
+    assert_eq!(kept, b"hello!");
+    // Had only the folder been lent, its parent could not be named.
+    {
+        let handle = fixture.lent_handle()?;
+        let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+        let chain = fixture
+            .export
+            .volume
+            .folder_chain(&fixture.export.core, &handle)?;
+        let mut table = crate::sync::lock(&owners.table)?;
+        table
+            .server
+            .grants
+            .iter_mut()
+            .for_each(|g| g.node = chain.clone());
+    }
+    let root = fs::File::open(&fixture.root)?;
+    let root = crate::volume::handle_for_test(&fixture.export.volume, &root)?;
+    let root = wire::Object::Held {
+        handle: Bytes(&root),
+    };
+    assert!(!send(8, create(root, b"out", 4, wire::New::File {}))?);
+    assert!(!fixture.root.join("out").exists());
     Ok(())
 }

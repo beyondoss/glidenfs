@@ -178,7 +178,7 @@ impl<'a> Files<'a> {
 
 impl Volume {
     /// A descriptor of `id`, opened again when State has given its own up.
-    fn pin_of(&self, core: &Core, id: ObjectId) -> Result<Arc<data::Descriptor>> {
+    pub(super) fn pin_of(&self, core: &Core, id: ObjectId) -> Result<Arc<data::Descriptor>> {
         if let Some(view) = core.view(id) {
             return Ok(view.pin);
         }
@@ -191,7 +191,7 @@ impl Volume {
     }
 
     /// The fileids from the export root to the directory behind `dir`.
-    fn climb_chain(&self, dir: &File) -> Result<Node> {
+    pub(super) fn climb_chain(&self, dir: &File) -> Result<Node> {
         let server = AsServer::server();
         let mut here = dir.try_clone()?;
         let mut chain = Vec::new();
