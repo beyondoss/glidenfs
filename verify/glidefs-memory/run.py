@@ -60,7 +60,7 @@ def start(tag, disk_gb, mem_gb, ssd_gb):
                 f'access_key_id = "{KEY}"\nsecret_access_key = "{SECRET}"\n\n[servers.nbd]\nmax_s3_uploads = 16\napi_address = "127.0.0.1:9113"\n\n'
                 f'[servers.ublk]\nnr_queues = 4\n')
     log = open(f"{OUT}/glidefs-{tag}.log", "a")
-    env = dict(os.environ, RUST_LOG="warn", NO_COLOR="1", _RJEM_MALLOC_CONF="stats_print:true,stats_print_opts:gmdax")
+    env = dict(os.environ, RUST_LOG="warn", NO_COLOR="1", _RJEM_MALLOC_CONF="stats_print:true,stats_print_opts:ax")
     daemon = subprocess.Popen([BIN, "run", "-c", cfg], stdout=log, stderr=log, env=env)
     for _ in range(600):
         try:
@@ -161,10 +161,10 @@ def cpu_sample():
     p = daemon.pid
     hz = os.sysconf("SC_CLK_TCK")
     f = read(f"/proc/{p}/stat").rsplit(")", 1)[1].split()
-    ctx = 0
+    ctx = {}
     for t in glob.glob(f"/proc/{p}/task/*/status"):
         try:
-            ctx += sum(int(x) for x in re.findall(r"ctxt_switches:\s+(\d+)", read(t)))
+            ctx[t] = sum(int(x) for x in re.findall(r"ctxt_switches:\s+(\d+)", read(t)))
         except OSError:
             pass
     stat = read("/proc/stat")
@@ -179,7 +179,7 @@ def cpu_over(seconds, during=None):
         if during:
             during()
     b, d = cpu_sample(), time.monotonic() - t
-    return dict(cores=round((b[0] - a[0]) / d, 4), switches_per_s=round((b[1] - a[1]) / d, 1),
+    return dict(cores=round((b[0] - a[0]) / d, 4), switches_per_s=round(sum(v - a[1].get(k, 0) for k, v in b[1].items()) / d, 1),
                 system_cores=round((b[2] - a[2]) / d, 4), system_switches_per_s=round((b[3] - a[3]) / d, 1))
 
 def disk_kib(cache):
@@ -205,8 +205,8 @@ def s3_since(mark, label):
         f.write(data[:2_000_000])
     ops = collections.Counter()
     for line in data.splitlines():
-        m = re.search(r"REST\.[A-Z]+\.[A-Z_]+|\b(GET|PUT|HEAD|DELETE|POST) /", line)
-        ops[m[0].rstrip(" /") if m else "?"] += 1
+        m = re.search(r" s3_(\w+) ", line)
+        ops[m[1] if m else "?"] += 1
     return dict(total=sum(ops.values()), ops=dict(ops))
 
 # ---------------------------------------------------------------- load
@@ -318,10 +318,12 @@ def write_gib(mnt, first, last):
             assert os.write(fd, buf) == len(buf)
         os.fsync(fd)
         os.close(fd)
+        if (g + 1) % 5 == 0:  # keep the local dirty set inside the root disk
+            on_export("POST", "big", "/drain")
 
 def per_gib():
     # The clean cache is made small so that growth is block state, not data kept in RAM.
-    cache = start("gib", 40, 0.0625, 1)
+    cache = start("gib", 60, 0.0625, 1)
     dev = create("big", "image:volume-blank-1t")
     mnt = f"{WORK}/mnt/big"
     os.makedirs(mnt)
