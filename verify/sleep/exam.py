@@ -350,7 +350,7 @@ def kills(b, plant, cycles, victims=VICTIMS):
             b.gfs.start()
         L.open_all()
         if victim in ("launcher", "power"):
-            state["L"] = L = b.launcher(list(vols.values()), plant=plant)
+            L.start()  # the same state directory: what it kept is all it knows
         for s, v in vols.items():
             def back(s=s, v=v):
                 v.guest.resume()
@@ -589,8 +589,13 @@ def many(b, plant, cycles, count=256):
             "cgroups equal to the start, memory not grown", run)
 
 
+from cases_krb5 import krb5
+from cases_lent import lent
+from cases_numbers import awake, numbers
+
 CASES = {"data": data, "state": state, "boundaries": boundaries, "packets": packets, "update": update, "kills": kills,
-         "storage": storage, "rivals": rivals, "stranger": stranger, "many": many}
+         "storage": storage, "rivals": rivals, "stranger": stranger, "many": many,
+         "lent": lent, "krb5": krb5, "numbers": numbers, "awake": awake}
 
 
 def main():

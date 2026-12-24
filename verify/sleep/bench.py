@@ -268,8 +268,9 @@ class Bench:
             return not waiting
         wait_for(one, 600, f"guests {list(waiting)} never came", every=0)
 
-    def launcher(self, volumes, hold_ms=2000, plant=None, flags=("--recovery", "--attested"), name="state"):
-        l = Launcher(self, volumes, hold_ms, plant, flags, f"{DURABLE}/{name}")
+    def launcher(self, volumes, hold_ms=2000, plant=None, flags=("--recovery", "--attested"), name=None, binary="glidenfs"):
+        name = name or f"state{len(self.launchers)}"
+        l = Launcher(self, volumes, hold_ms, plant, flags, f"{DURABLE}/{name}", binary)
         self.launchers.append(l)
         l.start()
         return l
@@ -422,7 +423,8 @@ class Volume:
 
 # ---------------------------------------------------------------- the launcher, as its caller sees it
 class Launcher:
-    def __init__(self, bench, volumes, hold_ms, plant, flags, state):
+    def __init__(self, bench, volumes, hold_ms, plant, flags, state, binary):
+        self.binary = binary
         self.bench, self.volumes, self.hold_ms, self.plant, self.flags, self.state = bench, volumes, hold_ms, plant, flags, state
         self.proc, self.lines = None, []  # (microseconds, volume, text)
 
@@ -437,7 +439,7 @@ class Launcher:
         self.write_volumes()
         binary = f"{self.bench.bin}/launcher" + (f"-{self.plant}" if self.plant else "")
         self.proc = subprocess.Popen([binary, "--state", self.state, "--address", HOST, "--api", API,
-                                      "--glidenfs", f"{self.bench.bin}/glidenfs", "--prepare", f"{self.bench.bin}/glidenfs-prepare",
+                                      "--glidenfs", f"{self.bench.bin}/{self.binary}", "--prepare", f"{self.bench.bin}/glidenfs-prepare",
                                       "--cgroup", CG, "--user", str(USER), "--hold-ms", str(self.hold_ms), "--slots", "256",
                                       "--", *self.flags],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=open(f"{self.bench.out}/launcher.err", "a"),
