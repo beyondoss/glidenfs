@@ -480,6 +480,9 @@ fn parent() -> io::Result<()> {
     if wanted("full") {
         full_volume()?;
     }
+    if wanted("ids") {
+        narrow_ids()?;
+    }
     Ok(())
 }
 
@@ -498,9 +501,17 @@ impl SmallVolume {
             .arg(&image)
             .status()?;
         check(|| format!("truncate: {made}"), made.success())?;
-        let made = Command::new("mkfs.ext4").arg("-q").arg("-F").arg(&image).status()?;
+        let made = Command::new("mkfs.ext4")
+            .arg("-q")
+            .arg("-F")
+            .arg(&image)
+            .status()?;
         check(|| format!("mkfs.ext4: {made}"), made.success())?;
-        let mounted = Command::new("mount").args(["-o", "loop"]).arg(&image).arg(volume).status()?;
+        let mounted = Command::new("mount")
+            .args(["-o", "loop"])
+            .arg(&image)
+            .arg(volume)
+            .status()?;
         check(|| format!("mount: {mounted}"), mounted.success())?;
         Ok(Self(volume.to_path_buf()))
     }
@@ -512,10 +523,28 @@ impl Drop for SmallVolume {
     }
 }
 
+/// A holder asks for owner ids the server cannot hold, on a server that holds
+/// one.
+fn narrow_ids() -> io::Result<()> {
+    let mut server = Server::lending_over("lentids", true, |_| Ok(()))?;
+    let dir = server.root().with_extension("mount");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("export"),
+        server.root().as_os_str().as_encoded_bytes(),
+    )?;
+    let a = mounted(&dir, "a", server.address())?;
+    rare::run(&dir, "ids", server.id())?;
+    fuse::detach(&dir.join("a"))?;
+    joined("mount a", a)?;
+    server.kill()?;
+    fs::remove_dir_all(&dir)
+}
+
 /// A holder's changes meet a full volume, on a server of its own.
 fn full_volume() -> io::Result<()> {
     let mut held = None;
-    let mut server = Server::lending_over("lentfull", |volume| {
+    let mut server = Server::lending_over("lentfull", false, |volume| {
         held = Some(SmallVolume::at(volume)?);
         Ok(())
     })?;

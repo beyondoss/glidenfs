@@ -14,15 +14,27 @@ pub(crate) struct Server {
     port: u16,
     child: Child,
     lends: bool,
+    narrow: bool,
 }
 
-fn start(root: &std::path::Path, port: u16, lends: bool) -> Result<Child> {
+/// `narrow`: in a user namespace that maps one id, so that the server holds
+/// no owner or group id but 0.
+fn start(root: &std::path::Path, port: u16, lends: bool, narrow: bool) -> Result<Child> {
     let flags: &[&str] = if lends {
         &["--recovery", "--attested", "--owners"]
     } else {
         &["--recovery"]
     };
-    let mut child = Command::new(env!("CARGO_BIN_EXE_glidenfs"))
+    let mut command = if narrow {
+        let mut command = Command::new("unshare");
+        command
+            .args(["--user", "--map-root-user"])
+            .arg(env!("CARGO_BIN_EXE_glidenfs"));
+        command
+    } else {
+        Command::new(env!("CARGO_BIN_EXE_glidenfs"))
+    };
+    let mut child = command
         .args(flags)
         .args(["127.0.0.1", &port.to_string()])
         .arg(root)
@@ -65,18 +77,19 @@ impl Server {
     #[allow(dead_code, reason = "the lent test fills a volume of its own")]
     pub(crate) fn lending_over(
         name: &str,
+        narrow: bool,
         made: impl FnOnce(&std::path::Path) -> Result<()>,
     ) -> Result<Self> {
-        Self::serving_over(name, true, made)
+        Self::serving_over(name, (true, narrow), made)
     }
 
     fn serving(name: &str, lends: bool) -> Result<Self> {
-        Self::serving_over(name, lends, |_| Ok(()))
+        Self::serving_over(name, (lends, false), |_| Ok(()))
     }
 
     fn serving_over(
         name: &str,
-        lends: bool,
+        (lends, narrow): (bool, bool),
         made: impl FnOnce(&std::path::Path) -> Result<()>,
     ) -> Result<Self> {
         let root = fresh_root(name)?;
@@ -97,12 +110,13 @@ impl Server {
                 .write_all(contents)?;
         }
         let port = free_port()?;
-        let child = start(&root, port, lends)?;
+        let child = start(&root, port, lends, narrow)?;
         Ok(Self {
             root,
             port,
             child,
             lends,
+            narrow,
         })
     }
 
@@ -164,7 +178,7 @@ impl Server {
 
     /// Serve the same volume on the same port again.
     pub(crate) fn restart(&mut self) -> Result<()> {
-        self.child = start(&self.root, self.port, self.lends)?;
+        self.child = start(&self.root, self.port, self.lends, self.narrow)?;
         Ok(())
     }
 }

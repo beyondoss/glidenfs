@@ -505,6 +505,39 @@ fn refused_names(holder: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The server holds no id but 0. A chown to another is the answer of the file
+/// system there: EINVAL (chown(2)); it is given here, and the changes around
+/// it all reach the server (RFC 8881 §6.1: an owner the server cannot map is
+/// NFS4ERR_BADOWNER, which a program sees as EINVAL).
+fn refused_ids(holder: &Path, there: &Path) -> io::Result<()> {
+    use std::os::unix::fs::chown;
+    fs::create_dir(holder)?;
+    borrow(holder)?;
+    let invalid = |what: &str, result: io::Result<()>| {
+        let errno = result.err().and_then(|e| e.raw_os_error());
+        check(
+            || format!("{what}: {errno:?}"),
+            errno == Some(rustix::io::Errno::INVAL.raw_os_error()),
+        )
+    };
+    fs::write(holder.join("one"), b"one")?;
+    chown(holder.join("one"), Some(0), Some(0))?;
+    // The id a tarball names.
+    invalid("chown", chown(holder.join("one"), Some(1_516_583_083), None))?;
+    fs::write(holder.join("two"), b"two")?;
+    invalid("chgrp", chown(holder.join("two"), None, Some(1000)))?;
+    fs::write(holder.join("three"), b"three")?;
+    fs::create_dir(holder.join("four"))?;
+    File::open(holder)?.sync_all()?;
+    same_at_the_server(holder, there)?;
+    // The owner lives: it goes on in the folder.
+    fs::write(holder.join("five"), b"five")?;
+    File::open(holder)?.sync_all()?;
+    same_at_the_server(holder, there)?;
+    println!("LENT ids the server cannot hold are refused here");
+    Ok(())
+}
+
 /// Left free on the volume by [`fill`].
 const SPARE: u64 = 1 << 20;
 /// What a holder writes while the volume is full.
@@ -634,6 +667,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
+        "ids" => refused_ids(&in_a("ids"), &export.join("ids")),
         "full" => delayed_by_a_full_volume(&in_a("full"), &export, &export.join("full")),
         "names" => {
             refused_names(&in_a("names"))?;
