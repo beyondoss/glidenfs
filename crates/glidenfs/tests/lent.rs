@@ -9,11 +9,11 @@
 mod guest;
 #[path = "wirefx/port.rs"]
 mod port;
+#[path = "lent/rare.rs"]
+mod rare;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "client/server.rs"]
 mod server;
-#[path = "lent/rare.rs"]
-mod rare;
 
 use glidenfs_client::{fuse, mount, nfs::Route, supervisor};
 use rustix::process::{Pid, Signal, kill_process};

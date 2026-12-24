@@ -25,7 +25,7 @@ use glidenfs_wire::{
 };
 use record::NodeRecord;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
 };
 
@@ -621,7 +621,8 @@ impl Tree {
     /// Whether a change that takes `node`'s last name must have it kept.
     pub fn keeps(&self, node: NodeId) -> bool {
         self.nodes.get(&node).is_some_and(|known| {
-            !known.opens.is_empty() && (known.now.links == 1 || known.now.kind == FileType::Directory)
+            !known.opens.is_empty()
+                && (known.now.links == 1 || known.now.kind == FileType::Directory)
         })
     }
 

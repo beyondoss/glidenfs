@@ -179,10 +179,7 @@ impl Owner {
         let (cleared, woken) = {
             let mut state = self.state();
             let boot = state.owned.holder().boot;
-            let awaited = {
-                let mut stamps = state.owned.ring().stamps();
-                stamps.any(|s| state.serving.awaits(boot, s))
-            };
+            let awaited = state.awaits(boot);
             let cleared = state.owned.clear(awaited, clock)?.is_some();
             let woken = if cleared {
                 state.tree.new_log()?;
@@ -210,8 +207,7 @@ impl Owner {
             return Ok(false);
         }
         let boot = holder.boot;
-        let mut stamps = state.owned.ring().stamps();
-        if stamps.any(|s| state.serving.awaits(boot, s)) {
+        if state.awaits(boot) {
             return Ok(false);
         }
         // What is left is durable: it was kept for handles the old id's
@@ -396,6 +392,12 @@ impl State {
             probe::at(Point::Shown, draft.stamp.unique);
         }
         Ok(answer)
+    }
+
+    /// Whether a request is still to be answered from an entry of boot `boot`.
+    fn awaits(&self, boot: Boot) -> bool {
+        let mut stamps = self.owned.ring().stamps();
+        stamps.any(|s| self.serving.awaits(boot, s))
     }
 
     /// How many objects made here the server has given no handle for.

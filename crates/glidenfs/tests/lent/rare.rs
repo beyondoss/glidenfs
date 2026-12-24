@@ -58,7 +58,10 @@ pub(crate) fn watch() {
 fn until(what: &str, patience: Duration, mut done: impl FnMut() -> bool) -> io::Result<()> {
     let began = Instant::now();
     while !done() {
-        check(|| format!("{what}: not in time"), began.elapsed() < patience)?;
+        check(
+            || format!("{what}: not in time"),
+            began.elapsed() < patience,
+        )?;
         thread::sleep(Duration::from_millis(20));
     }
     Ok(())
@@ -357,7 +360,10 @@ fn mapped_while_taken_back(holder: &Path, other: &Path) -> io::Result<()> {
             fs::read(other.join("mapped")).map(drop)
         });
         joined("the other mount", elsewhere)?;
-        check(|| "the mapping's writer ended".into(), !writer.is_finished())?;
+        check(
+            || "the mapping's writer ended".into(),
+            !writer.is_finished(),
+        )?;
         thread::sleep(Duration::from_millis(700));
     }
     stop.store(true, Ordering::Release);
@@ -379,7 +385,10 @@ fn eio(result: io::Result<()>) -> bool {
 fn after_the_loss(holder: &Path, dirty: File, idle: File) -> io::Result<()> {
     until("the loss is heard of", LONG, || dirty.sync_all().is_err())?;
     check(|| "dirty: fsync".into(), eio(dirty.sync_all()))?;
-    check(|| "dirty: write".into(), eio(dirty.write_all_at(b"late", 0)))?;
+    check(
+        || "dirty: write".into(),
+        eio(dirty.write_all_at(b"late", 0)),
+    )?;
     check(|| "dirty: fsync again".into(), eio(dirty.sync_all()))?;
     // Never read before, so the kernel has to ask.
     let mut byte = [0; 1];
@@ -422,7 +431,9 @@ fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
     chattr("+i")?;
     // Answered here; the server cannot make it.
     let made = fs::write(holder.join("refused"), b"refused");
-    let told = dirty.write_all_at(b"unsent", 0).and_then(|()| dirty.sync_all());
+    let told = dirty
+        .write_all_at(b"unsent", 0)
+        .and_then(|()| dirty.sync_all());
     chattr("-i")?;
     check(
         || format!("nobody was told: {made:?} {told:?}"),
