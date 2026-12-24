@@ -55,6 +55,7 @@ pub(super) fn error(error: &nfs::Error) -> Errno {
     match error {
         nfs::Error::Status { status, .. } => errno(*status),
         nfs::Error::NotOpen => Errno::BADF,
+        nfs::Error::Interrupted => Errno::INTR,
         nfs::Error::Unkept(nfs::Unkept::Opens) => Errno::NFILE,
         nfs::Error::Unkept(nfs::Unkept::Locks) => Errno::NOLCK,
         nfs::Error::Unkept(nfs::Unkept::Write(_)) => Errno::NOSPC,

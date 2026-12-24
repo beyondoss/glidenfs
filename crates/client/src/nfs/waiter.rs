@@ -1,0 +1,53 @@
+//! The program's side of a call the server goes on putting off. The call is
+//! never given up for the time it takes; it is said once that it takes long,
+//! and a signal to the program ends it.
+use super::Client;
+use crate::log;
+use std::{
+    sync::atomic::{AtomicU8, Ordering},
+    time::Duration,
+};
+
+/// Waiting this long on a server that only says to ask again is said.
+const LONG: Duration = Duration::from_secs(30);
+
+/// Who waits, and for what.
+#[derive(Clone, Copy, Debug)]
+pub struct Waiter {
+    /// The kernel's name for the request.
+    pub unique: u64,
+    /// Its operation, and the node it is on.
+    pub opcode: u32,
+    /// The node's id on this mount.
+    pub node: u64,
+    /// Set by the transport when the program is signalled.
+    pub interrupted: Option<&'static AtomicU8>,
+}
+
+impl Waiter {
+    /// The program was signalled: it is not to be kept waiting.
+    pub(super) fn gave_up(&self) -> bool {
+        self.interrupted
+            .is_some_and(|flag| flag.load(Ordering::Relaxed) != 0)
+    }
+}
+
+impl Client {
+    /// Say and count, once per call, that the server has put it off for long.
+    /// `told` is the call's own memory of having been said.
+    pub fn put_off_for(&self, waiter: &Waiter, waited: Duration, told: &mut bool) {
+        if *told || waited < LONG {
+            return;
+        }
+        *told = true;
+        self.counts.put_off_long.fetch_add(1, Ordering::Relaxed);
+        // The server's answer names no grant.
+        log(format_args!(
+            "the server has only said to wait for {}s: request {}, opcode {}, node {}, grant unknown",
+            waited.as_secs(),
+            waiter.unique,
+            waiter.opcode,
+            waiter.node,
+        ));
+    }
+}

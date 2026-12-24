@@ -173,7 +173,7 @@ impl Mount {
             same.map(|(id, _)| *id).chain([file]).collect()
         };
         for open in opens {
-            match self.client.request(nfs::Unique(asked.unique)).unlock(
+            match self.client.request(nfs::Unique(asked.unique)).for_program(super::waiter(asked.request)).unlock(
                 OpenId(open),
                 LockOwner(owner),
                 ALL,

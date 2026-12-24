@@ -22,6 +22,9 @@ pub(super) struct Note {
     pub(super) settle: Option<(Position, u64)>,
     /// How often it was refused for now.
     pub(super) tries: u32,
+    /// Since when, and whether the length of the wait was said.
+    pub(super) put_off: Option<std::time::Instant>,
+    pub(super) told: bool,
 }
 
 /// Ids in chains that stand for a name, which is what a change of names is

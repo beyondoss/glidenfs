@@ -7,7 +7,7 @@
 //! has its answer a successor can send the same bytes on the same slot and get
 //! the server's cached reply.
 use super::{
-    Class, Client, Cred, Error, OpenState, Opened, Result, Unique,
+    Class, Client, Cred, Error, OpenState, Opened, Result, Unique, Waiter,
     compound::Ops,
     open::{close_ops, opened},
     session::{Answer, Backoff, Finished, Later, Pending},
@@ -34,9 +34,16 @@ pub struct Request<'a> {
     pub(super) unique: Unique,
     /// The last call that was answered, held for its slot.
     answered: Option<Pending>,
+    waiter: Option<Waiter>,
 }
 
 impl Request<'_> {
+    /// Whose request this is, for while the server puts it off.
+    pub fn for_program(mut self, waiter: Waiter) -> Self {
+        self.waiter = Some(waiter);
+        self
+    }
+
     /// Make one call that must not run twice, or finish the one already made
     /// for this request, by this process or an earlier one.
     pub(super) fn once(&mut self, cred: &Cred, build: impl Fn() -> Result<Ops>) -> Result<Answer> {
@@ -46,8 +53,12 @@ impl Request<'_> {
         client.check_revoked();
         // The request the server still runs.
         let mut running: Option<Pending> = None;
-        let deadline = Instant::now() + client.patience;
+        // How long it may go unanswered; an answer to ask again starts it anew.
+        let mut deadline = Instant::now() + client.patience;
         let mut backoff = Backoff::new(client.patience);
+        // Since when the server has only said to ask again, and whether that
+        // was said.
+        let (mut put_off, mut told) = (None, false);
         loop {
             let ops = build()?;
             let mut pending = match running.take().filter(|p| p.sent.request.asks(&ops)) {
@@ -71,20 +82,28 @@ impl Request<'_> {
                     return Ok(answer);
                 }
                 Finished::Later(later) => {
-                    if !backoff.wait() {
-                        return Err(Error::Unreachable(None));
+                    if let Some(waiter) = &self.waiter {
+                        let since = *put_off.get_or_insert_with(Instant::now);
+                        client.put_off_for(waiter, since.elapsed(), &mut told);
+                        // Only one that did not run may be left.
+                        if matches!(later, Later::Rebuild) && waiter.gave_up() {
+                            return Err(Error::Interrupted);
+                        }
                     }
+                    backoff.put_off();
+                    deadline = Instant::now() + client.patience;
                     // Rebuilt: it did not run, and its slot is free again.
                     running = matches!(later, Later::Resend).then_some(pending);
                 }
                 Finished::Gone { old, repeatable } => {
+                    put_off = None;
                     drop(pending);
                     client.recover(old)?;
                     if !repeatable {
                         return Err(Error::Indeterminate);
                     }
                 }
-                Finished::Again => {}
+                Finished::Again => put_off = None,
             }
             if Instant::now() >= deadline {
                 return Err(Error::Unreachable(None));
@@ -100,6 +119,7 @@ impl Client {
             client: self,
             unique,
             answered: None,
+            waiter: None,
         }
     }
 

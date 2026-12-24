@@ -488,17 +488,23 @@ fn parent() -> io::Result<()> {
             rare::run(&dir, phase, server.id())?;
         }
     }
-    if wanted("silence") {
-        let way = through(server.address(), dir.join("cut"))?;
-        let c = mounted(&dir, "c", way)?;
-        rare::run(&dir, "silence", server.id())?;
-        unmounted(&dir, "c", c)?;
-    }
     if wanted("stale") {
         let way = through(server.address(), dir.join("cut"))?;
         let p = mounted(&dir, "p", way)?;
         rare::run(&dir, "stale", server.id())?;
         unmounted(&dir, "p", p)?;
+    }
+    if wanted("silence") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let c = mounted(&dir, "c", way)?;
+        rare::run(&dir, "silence", server.id())?;
+        unmounted(&dir, "c", c)?;
+        // What it was lent stands until its lease ends. A mount made now is
+        // told to wait, and does: it is not dead, and is not given up.
+        let d = mounted(&dir, "d", server.address())?;
+        fs::read_dir(dir.join("d"))?;
+        unmounted(&dir, "d", d)?;
+        println!("LENT a mount made while a silent holder's lease ran came up");
     }
     if wanted("reboot") {
         fs::write(dir.join("boot-g"), "the first boot")?;

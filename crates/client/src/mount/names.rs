@@ -192,7 +192,7 @@ impl Mount {
             asked
                 .once
                 .open(&asked.cred, &folder.0, name, nfs::Access::Write, how)?;
-        self.client.request(nfs::Unique(asked.unique)).close(id)?;
+        self.client.request(nfs::Unique(asked.unique)).for_program(super::waiter(asked.request)).close(id)?;
         let entry = self.found(asked.node, name, &object, mark)?;
         Ok(Reply::Data(entry.to_vec()))
     }

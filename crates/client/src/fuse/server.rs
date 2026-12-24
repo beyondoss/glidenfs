@@ -20,6 +20,12 @@ use std::{
 /// be what kills them.
 const MOST_TRIES: u8 = 3;
 
+/// Tell the supervisor this server has come up, before it asks anything of
+/// another: the start limit is on our own process alone.
+pub fn up(device: &Device) -> io::Result<()> {
+    slots::serving(&device.memory)
+}
+
 /// Serve the mount until it is unmounted. Returns at the first error of any
 /// reader, a panic included: the caller ends the process, and its successor is
 /// the recovery.

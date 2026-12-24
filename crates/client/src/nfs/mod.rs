@@ -25,6 +25,7 @@ mod revoked;
 mod rpc;
 mod session;
 mod store;
+mod waiter;
 
 pub use attr::Usage;
 pub use decide::Class;
@@ -38,6 +39,7 @@ pub use io::{Reader, Written};
 pub use local::Local;
 pub use open::{Access, How};
 pub use request::Request;
+pub use waiter::Waiter;
 pub(crate) use rpc::dial;
 pub use rpc::{Cred, Route};
 pub use store::{
@@ -74,6 +76,9 @@ pub enum Error {
     /// The server says not now: make the call again after a pause. Nothing
     /// waited, and no thread is held.
     Later,
+    /// The program was signalled while the server was putting its call off:
+    /// the call did not run.
+    Interrupted,
     /// The open or its lock could not be reclaimed after a restart.
     Lost,
     /// No open the server has goes by this id.
@@ -106,6 +111,7 @@ impl std::fmt::Display for Error {
             Self::Unreachable(None) => f.write_str("the server did not answer"),
             Self::Unreachable(Some(e)) => write!(f, "the server did not answer: {e}"),
             Self::Later => f.write_str("the server says not now"),
+            Self::Interrupted => f.write_str("the program gave up while the server said to wait"),
             Self::Lost => f.write_str("the file was open when its state was lost"),
             Self::NotOpen => f.write_str("not an open file"),
             Self::Unkept(Unkept::Opens) => f.write_str("too many open files"),
@@ -170,6 +176,8 @@ pub struct Counts {
     pub lost: AtomicU64,
     /// Opens of an earlier process that nobody waited for, and were closed.
     pub orphans: AtomicU64,
+    /// Calls the server put off long enough to be said.
+    pub put_off_long: AtomicU64,
 }
 
 /// A client of one export.

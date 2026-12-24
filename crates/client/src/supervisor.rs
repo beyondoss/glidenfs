@@ -11,7 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A server that has not begun to serve by now is killed.
+/// A server that has not come up by now is killed. Only our own process is timed:
+/// one says it is up before it waits for the server.
 const START_LIMIT: Duration = Duration::from_secs(10);
 /// A server that dies sooner than this after it began did not work: something
 /// other than one request is killing them.

@@ -36,7 +36,7 @@ pub use mount::{Device, attach, detach};
 pub use notify::Notifier;
 pub use refuse::refuse;
 pub use request::{Request, Waiting};
-pub use server::serve;
+pub use server::{serve, up};
 
 /// What both processes must agree on.
 #[derive(Clone, Copy, Debug)]

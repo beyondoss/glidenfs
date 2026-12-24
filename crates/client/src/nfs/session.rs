@@ -252,9 +252,15 @@ impl Backoff {
         if Instant::now() >= self.deadline {
             return false;
         }
+        self.put_off();
+        true
+    }
+
+    /// Pause, however long it has been: a server that says to ask again is
+    /// waited for, as by a hard mount.
+    pub(super) fn put_off(&mut self) {
         std::thread::sleep(self.pause);
         self.pause = (self.pause * 2).min(LONGEST_PAUSE);
-        true
     }
 }
 
@@ -448,7 +454,10 @@ impl Client {
         let mut backoff = Backoff::new(self.patience);
         loop {
             match self.finish(pending)? {
-                Finished::Later(Later::Resend) if backoff.wait() => self.transmit(pending),
+                Finished::Later(Later::Resend) => {
+                    backoff.put_off();
+                    self.transmit(pending);
+                }
                 finished => return Ok(finished),
             }
         }
@@ -460,7 +469,7 @@ impl Client {
         let mut backoff = Backoff::new(self.patience);
         loop {
             match call() {
-                Err(Error::Later) if backoff.wait() => {}
+                Err(Error::Later) => backoff.put_off(),
                 done => return done,
             }
         }

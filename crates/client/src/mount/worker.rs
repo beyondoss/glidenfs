@@ -137,6 +137,8 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
         patience: settings.patience,
         unanswered: unanswered.iter().copied().map(nfs::Unique).collect(),
     };
+    // Up: what it waits for from here on is the server, however long.
+    fuse::up(&device)?;
     let client = Arc::new(Client::connect(config, held).map_err(io::Error::other)?);
     let clock = glidenfs_kernels::ownership::holder::Clock {
         now: Default::default(),

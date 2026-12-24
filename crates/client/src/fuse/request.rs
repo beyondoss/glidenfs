@@ -11,7 +11,10 @@ use rustix::io::Errno;
 use std::{
     collections::HashMap,
     os::fd::{AsFd, OwnedFd},
-    sync::{Arc, Mutex, MutexGuard, atomic::Ordering},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 /// Where a request that has not been answered is.
@@ -191,6 +194,12 @@ impl Request {
     /// The kernel's name for this request, never used twice on one mount.
     pub fn unique(&self) -> u64 {
         self.header.unique
+    }
+
+    /// Set once the program that asked is signalled, for a file system that
+    /// waits on something itself. Good until the request is answered.
+    pub fn interruption(&self) -> Option<&'static AtomicU8> {
+        Some(&self.slot.as_ref()?.notes().interrupted)
     }
 
     /// A process that died held this request: it may have run, and have been

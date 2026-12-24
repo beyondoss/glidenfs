@@ -36,8 +36,6 @@ use std::{
 const PAUSE: Duration = Duration::from_millis(10);
 /// And the longest.
 const LONGEST_PAUSE: Duration = Duration::from_secs(1);
-/// The longest a worker waits for the server to give back its root.
-const ROOT_PATIENCE: Duration = Duration::from_secs(120);
 
 /// What a request is answered with.
 #[derive(Debug)]
@@ -108,6 +106,16 @@ struct Asked<'c, 'r> {
     cred: Cred,
     request: &'r Request,
     once: nfs::Request<'c>,
+}
+
+fn waiter(request: &Request) -> nfs::Waiter {
+    let header = request.header();
+    nfs::Waiter {
+        unique: header.unique,
+        opcode: header.opcode,
+        node: header.nodeid,
+        interrupted: request.interruption(),
+    }
 }
 
 /// One mounted export.
@@ -231,10 +239,21 @@ impl Mount {
             }
             Ok(node)
         };
-        let deadline = Instant::now() + ROOT_PATIENCE;
+        // A server that says to ask again is waited for: whoever holds what it
+        // waits on lets go, or its lease ends.
+        let waiter = nfs::Waiter {
+            unique: 0,
+            opcode: fuse::opcode::LOOKUP,
+            node: ROOT.0,
+            interrupted: None,
+        };
+        let (began, mut told) = (Instant::now(), false);
         let node: nfs::Node = loop {
             match find() {
-                Err(nfs::Error::Later) if Instant::now() < deadline => thread::sleep(PAUSE),
+                Err(nfs::Error::Later) => {
+                    self.client.put_off_for(&waiter, began.elapsed(), &mut told);
+                    thread::sleep(PAUSE);
+                }
                 found => break found.map_err(|e: nfs::Error| io::Error::other(e))?,
             }
         };
@@ -259,7 +278,10 @@ impl Mount {
                 groups: groups_of(header.pid),
             },
             request: &request,
-            once: self.client.request(Unique(unique)),
+            once: self
+                .client
+                .request(Unique(unique))
+                .for_program(waiter(&request)),
         };
         let handled = match self.replayed(&asked, &call) {
             Some(handled) => handled,
@@ -297,8 +319,15 @@ impl Mount {
                 // A call the server still runs is made again on the slot it
                 // is running on, which this request holds.
                 drop(asked);
-                let tries = self.note(unique).tries;
-                self.remember(unique, |note| note.tries = tries.saturating_add(1));
+                let mut note = self.note(unique);
+                let tries = note.tries;
+                let since = *note.put_off.get_or_insert_with(Instant::now);
+                self.client
+                    .put_off_for(&waiter(&request), since.elapsed(), &mut note.told);
+                self.remember(unique, |kept| {
+                    kept.tries = tries.saturating_add(1);
+                    (kept.put_off, kept.told) = (note.put_off, note.told);
+                });
                 let Some(waiting) = request.wait() else {
                     return self.answered(unique);
                 };

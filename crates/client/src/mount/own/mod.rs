@@ -177,7 +177,7 @@ impl Mount {
         }
         self.give_back(GrantId(open.grant))?;
         let handle = held(&self.owner.state(), asked.node)?;
-        let (given, _) = self.client.request(nfs::Unique(asked.unique)).open_handle(
+        let (given, _) = self.client.request(nfs::Unique(asked.unique)).for_program(super::waiter(asked.request)).open_handle(
             &open.cred,
             &handle.0,
             open.access,

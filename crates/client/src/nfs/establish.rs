@@ -53,7 +53,7 @@ fn bare<T>(
                 let mut results = Results { x };
                 match results.status(code)? {
                     OK => return read(&mut results.x),
-                    DELAY if Instant::now() < deadline => {}
+                    DELAY => {}
                     status => return Err(Error::Status { op: code, status }),
                 }
             }
@@ -178,7 +178,8 @@ impl Client {
             let mut pending = self.start(slot, session, ops, cred, class, None)?;
             match self.finish_waiting(&mut pending)? {
                 Finished::Reply(answer) => return Ok(answer),
-                Finished::Again | Finished::Later(Later::Rebuild) if backoff.wait() => {}
+                Finished::Later(Later::Rebuild) => backoff.put_off(),
+                Finished::Again if backoff.wait() => {}
                 Finished::Again | Finished::Later(_) => return Err(Error::Later),
                 Finished::Gone { .. } => return Err(Error::Unreachable(None)),
             }
