@@ -23,7 +23,8 @@ sudo mkfs.ext4 -q -F -d /var/tmp/root /srv/sl/base.img
 mkdir -p "$here/out"
 rc=0
 script=chain.py; [ "$1" != extra ] || script=extra.py; [ "$1" != mount ] || script=mount.py
-sudo python3 -I -u "$here/$script" "$1" "$here" || rc=$?
+[ "$1" != real ] || { script=real.py; sudo apt-get install -y -q python3-boto3 >/dev/null; }
+sudo env GNFS_REAL="${GNFS_REAL:-}" python3 -I -u "$here/$script" "$1" "$here" || rc=$?
 sudo chmod -R a+rX "$here/out"
 sudo gzip -9 "$here"/out/*.pcap "$here"/out/*.console 2>/dev/null || true
 exit $rc

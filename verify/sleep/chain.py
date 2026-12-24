@@ -65,10 +65,13 @@ def must(method, path, body=None):
         raise RuntimeError(f"{method} {path}: {st} {b}")
     return b
 
+LOCAL_STORAGE = (f'[storage]\nurl = "s3://glide/data"\n\n[aws]\nendpoint = "http://127.0.0.1:7070"\nallow_http = "true"\n'
+                 f'region = "us-east-1"\naccess_key_id = "{KEY}"\nsecret_access_key = "{KEYSECRET}"\n\n')
+
 class GlideFS:
     """One GlideFS over `cache`, settings as the lab node with one ublk queue per device."""
     def __init__(self):
-        self.proc, self.cache, self.generation, self.memory_gb = None, None, 0, 1.0
+        self.proc, self.cache, self.generation, self.memory_gb, self.storage = None, None, 0, 1.0, None
 
     def start(self):
         self.generation += 1
@@ -77,8 +80,7 @@ class GlideFS:
         cfg = f"{WORK}/glidefs.toml"
         with open(cfg, "w") as f:
             f.write(f'[cache]\ndir = "{self.cache}"\ndisk_size_gb = 30\nmemory_size_gb = {self.memory_gb}\nssd_cache_size_gb = 10\n\n'
-                    f'[storage]\nurl = "s3://glide/data"\n\n[aws]\nendpoint = "http://127.0.0.1:7070"\nallow_http = "true"\nregion = "us-east-1"\n'
-                    f'access_key_id = "{KEY}"\nsecret_access_key = "{KEYSECRET}"\n\n[servers.nbd]\nmax_s3_uploads = 16\n'
+                    f'{self.storage or LOCAL_STORAGE}[servers.nbd]\nmax_s3_uploads = 16\n'
                     f'api_address = "127.0.0.1:9113"\n\n[servers.ublk]\nnr_queues = 1\n')
         env = dict(os.environ, TMPDIR=f"{self.cache}/tmp", RUST_LOG="warn", NO_COLOR="1")
         log = open(f"{OUT}/glidefs.log", "a")
@@ -113,9 +115,11 @@ def info(name):
     return next(e for e in b["exports"] if e["name"] == name)
 
 def s3_mark():
-    return os.path.getsize(S3LOG)
+    return os.path.getsize(S3LOG) if os.path.exists(S3LOG) else 0
 
 def s3_since(mark):
+    if not os.path.exists(S3LOG):
+        return {}
     with open(S3LOG, "rb") as f:
         f.seek(mark)
         data = f.read().decode(errors="replace")
