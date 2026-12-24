@@ -13,11 +13,14 @@ pub(crate) struct Server {
     root: PathBuf,
     port: u16,
     child: Child,
+    lending: bool,
 }
 
-fn start(root: &std::path::Path, port: u16) -> Result<Child> {
+fn start(root: &std::path::Path, port: u16, lending: bool) -> Result<Child> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_glidenfs"))
-        .args(["--recovery", "127.0.0.1", &port.to_string()])
+        .arg("--recovery")
+        .args(lending.then_some("--owners"))
+        .args(["127.0.0.1", &port.to_string()])
         .arg(root)
         .arg("127.0.0.1")
         .stdin(Stdio::piped())
@@ -44,6 +47,16 @@ pub(crate) fn fresh_root(name: &str) -> Result<PathBuf> {
 
 impl Server {
     pub(crate) fn new(name: &str) -> Result<Self> {
+        Self::serving(name, false)
+    }
+
+    /// A server that lends folders to owners.
+    #[allow(dead_code, reason = "the lent test borrows")]
+    pub(crate) fn lending(name: &str) -> Result<Self> {
+        Self::serving(name, true)
+    }
+
+    fn serving(name: &str, lending: bool) -> Result<Self> {
         let root = fresh_root(name)?;
         // The identity key and epoch a new volume starts from.
         let mut key = [0_u8; 32];
@@ -61,8 +74,13 @@ impl Server {
                 .write_all(contents)?;
         }
         let port = free_port()?;
-        let child = start(&root, port)?;
-        Ok(Self { root, port, child })
+        let child = start(&root, port, lending)?;
+        Ok(Self {
+            root,
+            port,
+            child,
+            lending,
+        })
     }
 
     /// The export's directory on the server's disk.
@@ -75,6 +93,11 @@ impl Server {
         SocketAddr::from(([127, 0, 0, 1], self.port))
     }
 
+    #[allow(dead_code, reason = "the lent test stops it")]
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// SIGKILL: nothing is flushed or said.
     pub(crate) fn kill(&mut self) -> Result<()> {
         self.child.kill()?;
@@ -84,7 +107,7 @@ impl Server {
 
     /// Serve the same volume on the same port again.
     pub(crate) fn restart(&mut self) -> Result<()> {
-        self.child = start(&self.root, self.port)?;
+        self.child = start(&self.root, self.port, self.lending)?;
         Ok(())
     }
 }
