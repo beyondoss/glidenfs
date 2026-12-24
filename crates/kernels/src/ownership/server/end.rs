@@ -50,9 +50,139 @@ fn is_selected(grant: &Grant, owner: OwnerId, which: Which) -> (result: bool)
     }
 }
 
-/// Every grant `waiters` waits on among the dropped is in `told`.
-pub(super) open spec fn heard_of(s: Server, rest: Seq<Grant>, proceed: Seq<OwnerId>) -> bool {
-    told(s, rest, proceed)
+/// `left` is `all` partway through taking the selected grants out: nothing else
+/// has left, and whoever waited on what did is in `proceed`.
+spec fn taking(
+    start: Server,
+    left: Seq<Grant>,
+    already: Seq<OwnerId>,
+    proceed: Seq<OwnerId>,
+    owner: OwnerId,
+    which: Which,
+) -> bool {
+    let all = start.grants@;
+    &&& disjoint(left)
+    &&& kept(left, all)
+    &&& left.len() <= all.len()
+    &&& forall|j: int|
+        0 <= j < all.len() && !selects(#[trigger] all[j], owner, which) ==> left.contains(all[j])
+    &&& (exists|j: int|
+        0 <= j < all.len() && selects(#[trigger] all[j], owner, which) && !left.contains(all[j]))
+        ==> left.len() < all.len()
+    &&& forall|o: OwnerId| already.contains(o) ==> #[trigger] proceed.contains(o)
+    &&& told(start, left, proceed)
+}
+
+/// Taking one more selected grant out, and telling who waited, keeps [`taking`].
+proof fn one_gone(
+    start: Server,
+    rest: Seq<Grant>,
+    already: Seq<OwnerId>,
+    noted: Seq<OwnerId>,
+    proceed: Seq<OwnerId>,
+    owner: OwnerId,
+    which: Which,
+    i: int,
+)
+    requires
+        taking(start, rest, already, noted, owner, which),
+        0 <= i < rest.len(),
+        selects(rest[i], owner, which),
+        forall|k: int| 0 <= k < i ==> !selects(#[trigger] rest[k], owner, which),
+        forall|o: OwnerId| noted.contains(o) ==> #[trigger] proceed.contains(o),
+        forall|w: int|
+            0 <= w < start.waiters@.len() && (#[trigger] start.waiters@[w]).who != rest[i].owner
+                && overlapping(start.waiters@[w].node@, rest[i].node@) ==> proceed.contains(
+                start.waiters@[w].who,
+            ),
+    ensures
+        taking(start, rest.remove(i), already, proceed, owner, which),
+        forall|k: int| 0 <= k < i ==> !selects(#[trigger] rest.remove(i)[k], owner, which),
+{
+    removal(rest, i);
+    let all = start.grants@;
+    let left = rest.remove(i);
+    let gone = rest[i];
+    assert forall|k: int| 0 <= k < left.len() implies all.contains(#[trigger] left[k]) by {
+        assert(rest.contains(left[k]));
+    }
+    // Only `gone` left.
+    assert forall|j: int| 0 <= j < all.len() && rest.contains(#[trigger] all[j]) && all[j] != gone
+        implies left.contains(all[j]) by {
+        let k = choose|k: int| 0 <= k < rest.len() && rest[k] == all[j];
+        let at = if k < i { k } else { k - 1 };
+        assert(left[at] == rest[k]);
+    }
+    assert forall|k: int| 0 <= k < i implies !selects(#[trigger] left[k], owner, which) by {
+        assert(left[k] == rest[k]);
+    }
+    assert forall|j: int, w: int|
+        0 <= j < all.len() && 0 <= w < start.waiters@.len() && !left.contains(#[trigger] all[j]) && (
+        #[trigger] start.waiters@[w]).who != all[j].owner && overlapping(
+            start.waiters@[w].node@,
+            all[j].node@,
+        ) implies proceed.contains(start.waiters@[w].who) by {
+        if rest.contains(all[j]) {
+            assert(all[j] == gone);
+        } else {
+            assert(noted.contains(start.waiters@[w].who));
+        }
+    }
+}
+
+/// The selected grants, out.
+fn take_out(s: Server, owner: OwnerId, which: Which, proceed: Vec<OwnerId>) -> (result: (
+    Server,
+    Vec<OwnerId>,
+))
+    requires
+        disjoint(s.grants@),
+        numbered(s.grants@, s.last),
+    ensures
+        result.0 == (Server { grants: result.0.grants, ..s }),
+        numbered(result.0.grants@, s.last),
+        taking(s, result.0.grants@, proceed@, result.1@, owner, which),
+        forall|k: int|
+            0 <= k < result.0.grants@.len() ==> !selects(#[trigger] result.0.grants@[k], owner, which),
+{
+    let ghost start = s;
+    let ghost all = s.grants@;
+    let ghost already = proceed@;
+    let mut s = s;
+    let mut proceed = proceed;
+    let mut i: usize = 0;
+    assert forall|k: int| 0 <= k < s.grants@.len() implies all.contains(#[trigger] s.grants@[k]) by {
+        assert(all[k] == s.grants@[k]);
+    }
+    assert forall|j: int| 0 <= j < all.len() implies s.grants@.contains(#[trigger] all[j]) by {
+        assert(s.grants@[j] == all[j]);
+    }
+    while i < s.grants.len()
+        invariant
+            i <= s.grants.len(),
+            all == start.grants@,
+            s == (Server { grants: s.grants, ..start }),
+            numbered(s.grants@, s.last),
+            taking(start, s.grants@, already, proceed@, owner, which),
+            forall|k: int| 0 <= k < i ==> !selects(#[trigger] s.grants@[k], owner, which),
+        decreases s.grants.len() - i,
+    {
+        if is_selected(&s.grants[i], owner, which) {
+            let ghost rest = s.grants@;
+            let ghost noted = proceed@;
+            proof {
+                removal(rest, i as int);
+            }
+            let gone = s.grants.remove(i);
+            proceed = woken(&s.waiters, &gone.node, gone.owner, proceed);
+            proof {
+                one_gone(start, rest, already, noted, proceed@, owner, which, i as int);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    (s, proceed)
 }
 
 /// Take the selected grants out, tell who waited, and forget what only they
@@ -97,81 +227,9 @@ pub(super) fn drop_grants(s: Server, owner: OwnerId, which: Which, proceed: Vec<
         forall|o: OwnerId| proceed@.contains(o) ==> #[trigger] result.1@.contains(o),
         told(s, result.0.grants@, result.1@),
 {
-    let ghost start = s;
     let ghost all = s.grants@;
-    let ghost already = proceed@;
-    let mut s = s;
-    let mut proceed = proceed;
-    let mut i: usize = 0;
-    assert forall|k: int| 0 <= k < s.grants@.len() implies all.contains(#[trigger] s.grants@[k]) by {
-        assert(all[k] == s.grants@[k]);
-    }
-    assert forall|j: int| 0 <= j < all.len() implies s.grants@.contains(#[trigger] all[j]) by {
-        assert(s.grants@[j] == all[j]);
-    }
-    while i < s.grants.len()
-        invariant
-            i <= s.grants.len() <= all.len(),
-            s == (Server { grants: s.grants, ..start }),
-            disjoint(s.grants@),
-            numbered(s.grants@, s.last),
-            kept(s.grants@, all),
-            forall|k: int| 0 <= k < i ==> !selects(#[trigger] s.grants@[k], owner, which),
-            forall|j: int|
-                0 <= j < all.len() && !selects(#[trigger] all[j], owner, which)
-                    ==> s.grants@.contains(all[j]),
-            (exists|j: int| 0 <= j < all.len() && selects(#[trigger] all[j], owner, which)
-                && !s.grants@.contains(all[j])) ==> s.grants@.len() < all.len(),
-            forall|o: OwnerId| already.contains(o) ==> #[trigger] proceed@.contains(o),
-            forall|j: int, w: int|
-                0 <= j < all.len() && 0 <= w < start.waiters@.len() && !s.grants@.contains(
-                    #[trigger] all[j],
-                ) && (#[trigger] start.waiters@[w]).who != all[j].owner && overlapping(
-                    start.waiters@[w].node@,
-                    all[j].node@,
-                ) ==> proceed@.contains(start.waiters@[w].who),
-        decreases s.grants.len() - i,
-    {
-        if is_selected(&s.grants[i], owner, which) {
-            let ghost rest = s.grants@;
-            let ghost noted = proceed@;
-            proof {
-                removal(rest, i as int);
-            }
-            let gone = s.grants.remove(i);
-            proceed = woken(&s.waiters, &gone.node, gone.owner, proceed);
-            assert forall|k: int| 0 <= k < s.grants@.len() implies all.contains(#[trigger] s.grants@[k]) by {
-                assert(rest.contains(s.grants@[k]));
-            }
-            // Only `gone` left.
-            assert forall|j: int| 0 <= j < all.len() && rest.contains(#[trigger] all[j]) && all[j]
-                != gone implies s.grants@.contains(all[j]) by {
-                let k = choose|k: int| 0 <= k < rest.len() && rest[k] == all[j];
-                let at = if k < i { k } else { k - 1 };
-                assert(s.grants@[at] == rest[k]);
-            }
-            assert forall|k: int| 0 <= k < i implies !selects(#[trigger] s.grants@[k], owner, which) by {
-                assert(s.grants@[k] == rest[k]);
-            }
-            assert forall|j: int, w: int|
-                0 <= j < all.len() && 0 <= w < start.waiters@.len() && !s.grants@.contains(
-                    #[trigger] all[j],
-                ) && (#[trigger] start.waiters@[w]).who != all[j].owner && overlapping(
-                    start.waiters@[w].node@,
-                    all[j].node@,
-                ) implies proceed@.contains(start.waiters@[w].who) by {
-                if rest.contains(all[j]) {
-                    assert(all[j] == gone);
-                } else {
-                    assert(noted.contains(start.waiters@[w].who));
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
+    let (s, proceed) = take_out(s, owner, which, proceed);
     let ghost rest = s.grants@;
-    assert forall|k: int| 0 <= k < rest.len() implies !selects(#[trigger] rest[k], owner, which) by {}
     assert forall|j: int| 0 <= j < all.len() && selects(#[trigger] all[j], owner, which) implies !rest.contains(
         all[j],
     ) by {
@@ -180,8 +238,7 @@ pub(super) fn drop_grants(s: Server, owner: OwnerId, which: Which, proceed: Vec<
             assert(selects(rest[k], owner, which));
         }
     }
-    let s = settle(s);
-    (s, proceed)
+    (settle(s), proceed)
 }
 
 /// Drop what an ending owner held once nothing of it is running and what ran
@@ -244,38 +301,61 @@ pub(super) fn ended(s: Server, i: usize, proceed: Vec<OwnerId>) -> (result: (Ser
         let g = choose|g: int|
             0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == log.owner;
         assert(selects(before.grants@[g], log.owner, Which::All));
-        assert forall|o: OwnerId| running(before.logs@, o) implies #[trigger] has_owner(
-            after.grants@,
-            o,
-        ) by {
-            let k = choose|k: int|
-                0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
-                    && before.logs@[k].started.0 > before.logs@[k].applied.0;
-            // One row for each owner, and this one's is not running.
-            if k < i {
-                assert(before.logs@[k].owner != before.logs@[i as int].owner);
-            } else if k > i {
-                assert(before.logs@[i as int].owner != before.logs@[k].owner);
-            }
-            assert(o != log.owner);
-            let g = choose|g: int|
-                0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == o;
-            keeps(before.grants@, after.grants@, g, o);
-        }
-        assert forall|o: OwnerId| running(before.logs@, o) implies #[trigger] running(
-            after.logs@,
-            o,
-        ) by {
-            let k = choose|k: int|
-                0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
-                    && before.logs@[k].started.0 > before.logs@[k].applied.0;
-            assert(has_owner(after.grants@, o));
-            assert(after.logs@.contains(before.logs@[k]));
-            let j = choose|j: int| 0 <= j < after.logs@.len() && after.logs@[j] == before.logs@[k];
-            assert(after.logs@[j].owner == o);
-        }
+        others_run_on(before, after, i as int);
     }
     (after, Reply::Done, proceed)
+}
+
+/// Dropping what an owner with nothing running held leaves every running owner
+/// its grants and its row.
+proof fn others_run_on(before: Server, after: Server, i: int)
+    requires
+        0 <= i < before.logs@.len(),
+        unique(before.logs@),
+        before.logs@[i].started.0 <= before.logs@[i].applied.0,
+        forall|o: OwnerId| running(before.logs@, o) ==> #[trigger] has_owner(before.grants@, o),
+        forall|k: int|
+            0 <= k < before.grants@.len() && (#[trigger] before.grants@[k]).owner != before.logs@[i].owner
+                ==> after.grants@.contains(before.grants@[k]),
+        forall|k: int|
+            0 <= k < before.logs@.len() && has_owner(after.grants@, (#[trigger] before.logs@[k]).owner)
+                ==> after.logs@.contains(before.logs@[k]),
+    ensures
+        forall|o: OwnerId| running(before.logs@, o) ==> #[trigger] has_owner(after.grants@, o),
+        forall|o: OwnerId| running(before.logs@, o) ==> #[trigger] running(after.logs@, o),
+{
+    let owner = before.logs@[i].owner;
+    assert forall|o: OwnerId| running(before.logs@, o) implies #[trigger] has_owner(
+        after.grants@,
+        o,
+    ) by {
+        let k = choose|k: int|
+            0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
+                && before.logs@[k].started.0 > before.logs@[k].applied.0;
+        // One row for each owner, and this one's is not running.
+        if k < i {
+            assert(before.logs@[k].owner != before.logs@[i].owner);
+        } else if k > i {
+            assert(before.logs@[i].owner != before.logs@[k].owner);
+        }
+        assert(o != owner);
+        assert(has_owner(before.grants@, o));
+        let g = choose|g: int|
+            0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == o;
+        keeps(before.grants@, after.grants@, g, o);
+    }
+    assert forall|o: OwnerId| running(before.logs@, o) implies #[trigger] running(
+        after.logs@,
+        o,
+    ) by {
+        let k = choose|k: int|
+            0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
+                && before.logs@[k].started.0 > before.logs@[k].applied.0;
+        assert(has_owner(after.grants@, o));
+        assert(after.logs@.contains(before.logs@[k]));
+        let j = choose|j: int| 0 <= j < after.logs@.len() && after.logs@[j] == before.logs@[k];
+        assert(after.logs@[j].owner == o);
+    }
 }
 
 pub(super) proof fn keeps(old_grants: Seq<Grant>, new: Seq<Grant>, g: int, owner: OwnerId)
