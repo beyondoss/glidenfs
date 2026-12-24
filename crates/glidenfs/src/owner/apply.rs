@@ -62,11 +62,10 @@ impl Stopped {
             _ => Cause::Final,
         }
     }
-
 }
 
 /// Stopped by something in the change: part of it may be done.
-impl From<Status> for Stopped {
+impl std::convert::From<Status> for Stopped {
     fn from(status: Status) -> Self {
         Self {
             status,
@@ -253,7 +252,10 @@ impl Ownership {
             self.apply(&export.core, effects)?;
             lock(&self.table)?.postponed.bump(
                 "owner_apply_postponed",
-                &format_args!("owner {:032x} position {}, errno {}", owner.0, seq.0, stopped.status.0),
+                &format_args!(
+                    "owner {:032x} position {}, errno {}",
+                    owner.0, seq.0, stopped.status.0
+                ),
             );
             return Err(DELAY);
         }
@@ -324,7 +326,7 @@ impl Ownership {
                 if let Err(e) = marked {
                     crate::report::report(format_args!("an owner's mark not moved: {e}"));
                     return Err(Stopped {
-                        status: Status::from(e),
+                        status: <Status as std::convert::From<std::io::Error>>::from(e),
                         reached: Reached::Nothing,
                     });
                 }
