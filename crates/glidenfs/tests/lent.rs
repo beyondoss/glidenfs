@@ -304,7 +304,10 @@ fn through(server: SocketAddr, cut: PathBuf) -> io::Result<SocketAddr> {
             while cut.exists() {
                 thread::sleep(Duration::from_millis(50));
             }
-            if to.write_all(buffer.get(..read).unwrap_or_default()).is_err() {
+            if to
+                .write_all(buffer.get(..read).unwrap_or_default())
+                .is_err()
+            {
                 break;
             }
         }
