@@ -218,3 +218,47 @@ fn a_new_object_is_named_by_id_until_its_create_is_durable() {
     assert!(holder::named_by_handle(Some(Position(3)), Position(3)));
     assert!(holder::named_by_handle(None, Position(0)));
 }
+
+/// A change is logged under one grant and the server applies it with that grant
+/// alone: a rename or link from one lent folder into another is the server's.
+#[test]
+fn a_change_across_two_grants_is_not_logged() {
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let room = Room {
+        opens: 8,
+        locks: 8,
+        blocks: 8,
+        inodes: 8,
+    };
+    let mut h = Holder::new(LEASE, LEND, 8, 4096, Boot(1));
+    for (number, node) in [(1, [1, 2]), (2, [1, 3])] {
+        let event = Event::Granted {
+            number: GrantId(number),
+            node: chain(&node),
+            upto: Position(0),
+            sent: Millis(0),
+            generation: 0,
+            room,
+        };
+        h = step(h, event, clock).0;
+    }
+    let change = |names: Vec<Node>| holder::Call {
+        kind: holder::Kind::Change {
+            bytes: 0,
+            inodes: 0,
+        },
+        names,
+        links: 1,
+        opened: None,
+    };
+    let within = change(vec![chain(&[1, 2, 4]), chain(&[1, 2, 5])]);
+    assert_eq!(holder::call(h.clone(), within, clock).1, holder::Answer::Local);
+    let across = change(vec![chain(&[1, 2, 4]), chain(&[1, 3, 4])]);
+    let (after, answer) = holder::call(h, across, clock);
+    // Both grants go back first, and nothing is logged.
+    assert_eq!(answer, holder::Answer::Wait);
+    assert!(after.entries.is_empty());
+}

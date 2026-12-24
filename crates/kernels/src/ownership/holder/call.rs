@@ -125,11 +125,24 @@ pub(super) fn held(grants: &Vec<Held>, number: GrantId) -> (found: Option<usize>
     None
 }
 
+/// The grant `number` is over `node`.
+pub open spec fn under_grant(grants: Seq<Held>, number: GrantId, node: Seq<NodeId>) -> bool {
+    exists|i: int|
+        0 <= i < grants.len() && (#[trigger] grants[i]).number == number && crate::ownership::covers(
+            grants[i].node@,
+            node,
+        )
+}
+
 fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<GrantId>, fresh: bool) -> (result:
     Claim)
     ensures
         result is Alone ==> fresh && names@.len() >= links && forall|k: int|
             0 <= k < names@.len() ==> covered(grants@, (#[trigger] names@[k])@),
+        // A change is logged under one grant, and the server applies it with
+        // that grant alone.
+        result matches Claim::Alone { number } ==> forall|k: int|
+            0 <= k < names@.len() ==> under_grant(grants@, number, (#[trigger] names@[k])@),
 {
     // No name left: what it was opened under still covers it.
     if links == 0 && names.len() == 0 {
@@ -156,17 +169,22 @@ fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<Grant
             k <= names.len(),
             !busy ==> fresh,
             !busy ==> forall|j: int| 0 <= j < k ==> covered(grants@, (#[trigger] names@[j])@),
+            forall|j: int| 0 <= j < k ==> under_grant(grants@, number, (#[trigger] names@[j])@),
         decreases names.len() - k,
     {
         let Some(i) = covering(grants, &names[k]) else {
             return Claim::Elsewhere;
         };
+        if k > 0 && grants[i].number.0 != number.0 {
+            return Claim::Elsewhere;
+        }
         if grants[i].recalled.is_some() {
             busy = true;
         } else {
             assert(covered(grants@, names@[k as int]@));
         }
         number = grants[i].number;
+        assert(under_grant(grants@, number, names@[k as int]@));
         k += 1;
     }
     if busy {
