@@ -202,6 +202,16 @@ fn durable(server: &Server) -> Durable {
 }
 
 impl Table {
+    /// The grants `owner` holds.
+    fn held(&self, owner: OwnerId) -> Vec<glidenfs_wire::owner::GrantId> {
+        self.server
+            .grants
+            .iter()
+            .filter(|grant| grant.owner == owner)
+            .map(|grant| glidenfs_wire::owner::GrantId(grant.number.0))
+            .collect()
+    }
+
     fn step(&mut self, event: Event, now: Millis) -> Out {
         let before = durable(&self.server);
         let asked_for = matches!(event, Event::Release { .. });

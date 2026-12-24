@@ -86,38 +86,29 @@ pub(super) struct Watch<'a> {
     renamed: Vec<ObjectId>,
 }
 
+/// What an operation reaches: what it touches, what it moves and whose
+/// remembered folder it makes wrong.
+struct Placed {
+    touched: Vec<Node>,
+    moved: Vec<Node>,
+    renamed: Vec<ObjectId>,
+}
+
 impl<'a> Files<'a> {
-    /// Ask whether `op` may run. NFS4ERR_DELAY while a grant is in its way.
-    pub(super) fn watch(&mut self, op: &FileOp<'_>) -> Result<Option<Watch<'a>>> {
-        let Some(owners) = self.owners else {
-            return Ok(None);
-        };
-        let touched_by = touch(op);
-        if matches!(touched_by, Touch::Nothing) {
-            return Ok(None);
+    /// The folder the current handle names, when it names an object.
+    fn current_object(&self) -> Option<ObjectId> {
+        match self.current {
+            Some(Handle::Real(id)) => Some(id),
+            Some(Handle::Pseudo) | None => None,
         }
-        let mut pass = owners.enter()?;
-        let Pass::Watched(running) = &mut pass else {
-            return Ok(Some(Watch {
-                owners,
-                _pass: pass,
-                stamp: u64::MAX,
-                folder: None,
-                renamed: Vec::new(),
-            }));
-        };
-        // Placing what is touched asks the disk, and a step may write it.
-        if self.must_not_wait.is_some() {
-            return Err(self.waits());
-        }
-        let stamp = owners.parents.stamp();
+    }
+
+    /// Where what `touched_by` reaches lies, as grants are placed.
+    fn placed(&self, owners: &Ownership, touched_by: Touch<'_>) -> Result<Placed> {
         let mut touched = Vec::new();
         let mut moved = Vec::new();
         let mut renamed = Vec::new();
-        let current = match self.current {
-            Some(Handle::Real(id)) => Some(id),
-            Some(Handle::Pseudo) | None => None,
-        };
+        let current = self.current_object();
         let saved = match self.saved {
             Some((Handle::Real(id), _)) => Some(id),
             Some((Handle::Pseudo, _)) | None => None,
@@ -161,6 +152,44 @@ impl<'a> Files<'a> {
                 }
             }
         }
+        Ok(Placed {
+            touched,
+            moved,
+            renamed,
+        })
+    }
+
+    /// Ask whether `op` may run. NFS4ERR_DELAY while a grant is in its way.
+    pub(super) fn watch(&mut self, op: &FileOp<'_>) -> Result<Option<Watch<'a>>> {
+        let Some(owners) = self.owners else {
+            return Ok(None);
+        };
+        let touched_by = touch(op);
+        if matches!(touched_by, Touch::Nothing) {
+            return Ok(None);
+        }
+        let mut pass = owners.enter()?;
+        let Pass::Watched(running) = &mut pass else {
+            return Ok(Some(Watch {
+                owners,
+                _pass: pass,
+                stamp: u64::MAX,
+                folder: None,
+                renamed: Vec::new(),
+            }));
+        };
+        // Placing what is touched asks the disk, and a step may write it.
+        if self.must_not_wait.is_some() {
+            return Err(self.waits());
+        }
+        let stamp = owners.parents.stamp();
+        let Placed {
+            touched,
+            moved,
+            renamed,
+        } = self.placed(owners, touched_by)?;
+        let current = self.current_object();
+        let core = self.core;
         let client = self.running.client().unwrap_or(ClientId(0));
         owners.access(core, running, client, touched, moved)?;
         let (bytes, inodes) = takes(op);

@@ -48,6 +48,34 @@ pub open spec fn free(
         )
 }
 
+/// Whether contention over anything overlapping `node` is still recent.
+fn is_contended(cooled: &Vec<Cooled>, node: &Node, now: Millis) -> (result: bool)
+    ensures
+        result == !(forall|i: int|
+            0 <= i < cooled@.len() && now.0 < (#[trigger] cooled@[i]).until.0 ==> !overlapping(
+                cooled@[i].node@,
+                node@,
+            )),
+{
+    let mut i: usize = 0;
+    while i < cooled.len()
+        invariant
+            i <= cooled.len(),
+            forall|k: int|
+                0 <= k < i && now.0 < (#[trigger] cooled@[k]).until.0 ==> !overlapping(
+                    cooled@[k].node@,
+                    node@,
+                ),
+        decreases cooled.len() - i,
+    {
+        if now.0 < cooled[i].until.0 && overlaps(&cooled[i].node, node) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_free(
     s: &Server,
     busy: &Vec<Node>,
@@ -112,23 +140,7 @@ fn is_free(
         }
         i += 1;
     }
-    let mut i: usize = 0;
-    while i < s.cooled.len()
-        invariant
-            i <= s.cooled.len(),
-            forall|k: int|
-                0 <= k < i && now.0 < (#[trigger] s.cooled@[k]).until.0 ==> !overlapping(
-                    s.cooled@[k].node@,
-                    node@,
-                ),
-        decreases s.cooled.len() - i,
-    {
-        if now.0 < s.cooled[i].until.0 && overlaps(&s.cooled[i].node, node) {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    !is_contended(&s.cooled, node, now)
 }
 
 /// The first `depth` nodes of `chain`.

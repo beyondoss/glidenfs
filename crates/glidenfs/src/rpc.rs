@@ -501,6 +501,51 @@ enum Step {
     Admitted(crate::nfs::Admitted),
 }
 
+/// Run what SEQUENCE admitted here, or hand it to a worker.
+fn run_admitted<T: Transport>(
+    admitted: crate::nfs::Admitted,
+    placement: &mut Placement,
+    input: &impl Inbound,
+    serving: &Serving<'_, T>,
+    bindings: &mut crate::session::Bindings,
+    (request, out): (&mut Buffer, &mut ReplyFrame),
+) -> io::Result<()> {
+    let thread = placement.place(
+        admitted.needs(),
+        input.backlog(),
+        serving.replies.running()? != 0,
+        out.protects_results(),
+    );
+    let elsewhere = match (thread, serving.workers) {
+        (Thread::Worker, Some(_)) => Some(admitted),
+        (thread, _) => {
+            let conn = crate::nfs::Connection { bindings };
+            make_room(&admitted, out, serving.replies.share());
+            let wait = thread != Thread::ReaderIfCached || serving.workers.is_none();
+            match admitted.run(&request.0, out, serving.export, Some(conn), wait) {
+                Ok(unrun) => {
+                    if unrun.is_none() {
+                        if input.backlog() != 0 {
+                            placement.overlapped();
+                        }
+                        serving.send(out)?;
+                    }
+                    unrun
+                }
+                Err(_) => {
+                    out.garbage_args();
+                    serving.send(out)?;
+                    None
+                }
+            }
+        }
+    };
+    if let (Some(admitted), Some(workers)) = (elsewhere, serving.workers) {
+        serving.hand_over(workers, admitted, request, out)?;
+    }
+    Ok(())
+}
+
 fn drive<T: Transport>(
     mut input: impl Inbound,
     serving: &Serving<'_, T>,
@@ -546,39 +591,8 @@ fn drive<T: Transport>(
             Step::Silent => {}
             Step::Reply => serving.send(&mut out)?,
             Step::Admitted(admitted) => {
-                let thread = placement.place(
-                    admitted.needs(),
-                    input.backlog(),
-                    serving.replies.running()? != 0,
-                    out.protects_results(),
-                );
-                let elsewhere = match (thread, serving.workers) {
-                    (Thread::Worker, Some(_)) => Some(admitted),
-                    (thread, _) => {
-                        let conn = crate::nfs::Connection { bindings };
-                        make_room(&admitted, &mut out, serving.replies.share());
-                        let wait = thread != Thread::ReaderIfCached || serving.workers.is_none();
-                        match admitted.run(&request.0, &mut out, serving.export, Some(conn), wait) {
-                            Ok(unrun) => {
-                                if unrun.is_none() {
-                                    if input.backlog() != 0 {
-                                        placement.overlapped();
-                                    }
-                                    serving.send(&mut out)?;
-                                }
-                                unrun
-                            }
-                            Err(_) => {
-                                out.garbage_args();
-                                serving.send(&mut out)?;
-                                None
-                            }
-                        }
-                    }
-                };
-                if let (Some(admitted), Some(workers)) = (elsewhere, serving.workers) {
-                    serving.hand_over(workers, admitted, &mut request, &mut out)?;
-                }
+                let reply = (&mut request, &mut out);
+                run_admitted(admitted, &mut placement, &input, serving, bindings, reply)?;
             }
         }
     }
