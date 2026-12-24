@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# On the machine: tools, then run.py. usage: remote.sh smoke|full
+# On the machine: tools, then run.py. usage: remote.sh smoke|full|sizes
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 sudo shutdown -c 2>/dev/null || true
@@ -16,5 +16,5 @@ rc=0
 sudo python3 -I "$here/run.py" "$1" "$here/bin/glidefs-linux-ublk-amd64" "$here/out/$1" || rc=$?
 # the allocator tables are at the end of each daemon log; keep them, and drop nothing else
 sudo chmod -R a+rX "$here/out"
-sudo gzip -9 "$here/out/$1"/smaps-* "$here/out/$1"/slabinfo-* 2>/dev/null || true
+sudo gzip -9 "$here/out/$1"/smaps-* "$here/out/$1"/slabinfo-* "$here/out/$1"/live-* 2>/dev/null || true
 exit $rc

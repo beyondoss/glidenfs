@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What one GlideFS disk costs a server. usage: run.py smoke|full <glidefs> <out>   (root, throwaway machine only)
+"""What one GlideFS disk costs a server. usage: run.py smoke|full|sizes <glidefs> <out>   (root, throwaway machine only)
 
 Every number is appended to <out>/raw.jsonl and printed, so a lost machine still leaves the log.
 """
@@ -47,7 +47,7 @@ def api(method, path, body=None, timeout=600):
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode(errors="replace")
 
-def start(tag, disk_gb, mem_gb, ssd_gb):
+def start(tag, disk_gb, mem_gb, ssd_gb, nr_queues=4):
     """A fresh GlideFS with an empty cache directory. Settings as the lab node (/etc/glidefs/glidefs.toml), sizes as given."""
     global daemon, generation
     generation += 1
@@ -58,9 +58,10 @@ def start(tag, disk_gb, mem_gb, ssd_gb):
         f.write(f'[cache]\ndir = "{cache}"\ndisk_size_gb = {disk_gb}\nmemory_size_gb = {mem_gb}\nssd_cache_size_gb = {ssd_gb}\n\n'
                 f'[storage]\nurl = "s3://glide/data"\n\n[aws]\nendpoint = "http://127.0.0.1:7070"\nallow_http = "true"\nregion = "us-east-1"\n'
                 f'access_key_id = "{KEY}"\nsecret_access_key = "{SECRET}"\n\n[servers.nbd]\nmax_s3_uploads = 16\napi_address = "127.0.0.1:9113"\n\n'
-                f'[servers.ublk]\nnr_queues = 4\n')
+                f'[servers.ublk]\nnr_queues = {nr_queues}\n')
     log = open(f"{OUT}/glidefs-{tag}.log", "a")
-    env = dict(os.environ, RUST_LOG="warn", NO_COLOR="1", _RJEM_MALLOC_CONF="stats_print:true,stats_print_opts:ax")
+    env = dict(os.environ, RUST_LOG="warn", NO_COLOR="1", _RJEM_MALLOC_CONF="stats_print:true,stats_print_opts:ax" +
+               (",stats_interval:8388608,stats_interval_opts:ax" if MODE == "sizes" else ""))
     daemon = subprocess.Popen([BIN, "run", "-c", cfg], stdout=log, stderr=log, env=env)
     for _ in range(600):
         try:
@@ -88,8 +89,8 @@ def info(name):
     assert st == 200, (st, b)
     return next(e for e in b["exports"] if e["name"] == name)
 
-def create(name, src=None):
-    body = dict(size_gb=SIZE_GB, transport="ublk")
+def create(name, src=None, size_gb=SIZE_GB):
+    body = dict(size_gb=size_gb, transport="ublk")
     if src:
         body["from"] = src
     st, b = api("PUT", f"/api/exports/{name}?intent=create&holder=1:1&class=instance", body)
@@ -347,6 +348,55 @@ def per_gib():
     sh("umount", mnt)
     stop(cache)
 
+# packer/scripts/build-volume-blanks.sh ALL_TIERS: size in GiB -> inode ratio
+TIERS = {16: ("16g", 16384), 128: ("128g", 32768), 1024: ("1t", 65536)}
+
+def make_tier(size):
+    label, ratio = TIERS[size]
+    cache = start(f"blank{size}", 40, 0.25, 2)
+    name = f"blank{size}"
+    dev = create(name, size_gb=size)
+    sh("mkfs.ext4", "-F", "-q", "-L", f"vol-{label}", "-U", "00000000-0000-0000-0000-000000000000", "-E",
+       "lazy_itable_init=0,lazy_journal_init=0,nodiscard,stride=32,stripe_width=32", "-m", "0", "-O", "sparse_super", "-i", str(ratio), dev)
+    st, b = on_export("POST", name, "/snapshot", {})
+    assert st == 200 and b.get("snapshot_persisted"), (st, b)
+    st, b = on_export("POST", name, "/promote-base", {"base_name": f"volume-blank-{label}", "sequence": b["sequence"]})
+    assert st == 200, (st, b)
+    st, b = on_export("DELETE", name)
+    assert st == 200, (st, b)
+    stop(cache)
+
+def one_size(n, size, queues):
+    """n idle devices of one size: what is per declared size, per queue, or fixed."""
+    tag = f"s{size}-n{n}-q{queues}"
+    cache = start(tag, 20, 1.0, 10, queues)
+    names = [f"w{generation}-{i}" for i in range(n)]
+    k0 = kernel_sample(f"{tag}-nodev")
+    devs = [create(x, f"image:volume-blank-{TIERS[size][0]}", size) for x in names]
+    unmounted = dict(proc=proc_sample(), kernel=kernel_sample(f"{tag}-unmounted"))
+    mounts = []
+    for i, d in enumerate(devs):
+        m = f"{WORK}/mnt/{generation}-{i}"
+        os.makedirs(m)
+        sh("mount", d, m)
+        mounts.append(m)
+    sh("sync")
+    time.sleep(150)
+    rec("size", n=n, size_gib=size, queues=queues, proc=proc_sample(), unmounted=unmounted, kernel_before=k0, kernel=kernel_sample(f"{tag}-idle"))
+    shutil.copy(f"/proc/{daemon.pid}/smaps", f"{OUT}/smaps-{tag}")
+    shutil.copy(f"{OUT}/glidefs-{tag}.log", f"{OUT}/live-{tag}.log")  # the allocator's last table with the devices attached
+    for m in mounts:
+        sh("umount", m)
+    for x in names:
+        on_export("DELETE", x, extra="&purge=true")
+    stop(cache)
+
+def sizes():
+    for size in TIERS:
+        make_tier(size)
+    for n, size, queues in [(0, 1024, 4), (32, 16, 4), (32, 128, 4), (32, 1024, 4), (32, 1024, 1), (0, 1024, 1)]:
+        one_size(n, size, queues)
+
 def main():
     os.makedirs(f"{WORK}/mnt", exist_ok=True)
     os.makedirs(f"{WORK}/s3/glide", exist_ok=True)
@@ -358,10 +408,13 @@ def main():
     time.sleep(2)
     assert gw.poll() is None, read(f"{OUT}/versitygw.log")
     try:
-        make_blank()
-        for n in COUNTS:
-            scale(n)
-        per_gib()
+        if MODE == "sizes":
+            sizes()
+        else:
+            make_blank()
+            for n in COUNTS:
+                scale(n)
+            per_gib()
         rec("done")
     finally:
         if daemon and daemon.poll() is None:
