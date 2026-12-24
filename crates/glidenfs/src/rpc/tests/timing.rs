@@ -1,5 +1,5 @@
 //! Local A/B comparison on the production record reader.
-use super::super::read_record;
+use super::super::{read_record, stream::Deadlined};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -15,6 +15,9 @@ impl Read for Counted<'_> {
         self.calls += 1;
         self.stream.read(buf)
     }
+}
+impl Deadlined for BufReader<&mut Counted<'_>> {
+    fn read_by(&mut self, _: Option<Instant>) {}
 }
 fn trial(buffered: bool, n: usize) -> io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;

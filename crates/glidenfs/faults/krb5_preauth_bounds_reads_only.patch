@@ -1,0 +1,17 @@
+The pre-authentication deadline bounds only reads: a peer that never reads its replies, so
+that the server stops reading it, keeps its slot for the idle timeout.
+krb5: krb5_sources a_peer_that_never_reads_loses_its_pre_auth_slot
+--- a/crates/glidenfs/src/rpc/stream.rs
++++ b/crates/glidenfs/src/rpc/stream.rs
+@@ -390,7 +390,10 @@
+             let outbox = lock_io(&self.outbox)?;
+             (outbox.stalled.is_some(), outbox.expiry(limit))
+         };
+-        let preauth = socket.preauth_left()?.map(|left| now + left);
++        let preauth = match input {
++            true => socket.preauth_left()?.map(|left| now + left),
++            false => None,
++        };
+         let until = [deadline, stall, preauth].into_iter().flatten().min();
+         let mut timeout = until.map(|until| until.saturating_duration_since(now));
+         let mut events = PollFlags::empty();

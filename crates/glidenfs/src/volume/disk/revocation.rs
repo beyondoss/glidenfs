@@ -1,10 +1,12 @@
 //! A terminal cutoff belongs to the storage root, independent of how a
 //! later launcher names, authenticates or addresses the export.
 use super::AsPrivate;
-use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
+use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags};
 use std::{fs::File, io};
 
 const MARKER: &str = ".glidenfs-revoked";
+/// An empty file that becomes the marker, so that a revocation needs no inode.
+const SPARE: &str = ".glidenfs-revoked.spare";
 
 pub(crate) struct Directory {
     file: File,
@@ -80,11 +82,42 @@ impl Directory {
         Ok(())
     }
 
+    /// Make the file a revocation renames into its marker.
+    pub(crate) fn provision(&self) -> io::Result<()> {
+        self.on
+            .run(|| {
+                let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+                let mode = Mode::RUSR | Mode::WUSR;
+                match fs::openat(&self.file, SPARE, flags, mode) {
+                    Ok(spare) => {
+                        fs::fchmod(&spare, mode)?;
+                        File::from(spare).sync_all()?;
+                    }
+                    Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                self.file.sync_all()
+            })
+            .map_err(super::durable::named(SPARE))
+    }
+
     pub(crate) fn persist(&self) -> io::Result<()> {
+        self.mark().map_err(super::durable::named(MARKER))
+    }
+
+    fn mark(&self) -> io::Result<()> {
         self.on.run(|| {
             use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
             let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
             let resolve = ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
+            let replace = RenameFlags::NOREPLACE;
+            match fs::renameat_with(&self.file, SPARE, &self.file, MARKER, replace) {
+                // Test seam: a crash here leaves the marker unsynced.
+                Ok(()) => crate::volume::hit_fault(crate::volume::FaultPoint::MarkerCreated)?,
+                // No spare, or a marker is there: the steps below see to both.
+                Err(rustix::io::Errno::NOENT | rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error.into()),
+            }
             let created = fs::openat2(
                 &self.file,
                 MARKER,

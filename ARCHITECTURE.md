@@ -60,6 +60,25 @@ chown -R 4294967294:4294967294 ROOT/private
 
 A Kerberos export also needs `ROOT/private/keytab` and an `--identity`.
 
+#### A volume its clients filled
+
+A server that restarts has records to write, so clients must not be able to
+take everything. Both parts are kept from them:
+
+- **Blocks.** ext4 keeps some blocks back (`mkfs.ext4`: 5 %). `glidenfs-prepare`
+  gives them to the export's private id (`resuid`, with `resgid` 0), by a
+  remount it repeats every time. No id a client can act as may use them. A
+  volume that keeps back less than 512 KiB is refused, so do not make one with
+  `-m 0`. The records a restart and a new client need take under 128 KiB; a
+  clean stop saves about 200 bytes an open or lock, and when those do not fit
+  the next start has a grace period instead.
+- **Inodes.** ext4 keeps no inode back. The first start makes every private
+  file (`.glidenfs-epoch`, `-clients` and `-state`, each with its `.tmp`, and
+  `.glidenfs-revoked.spare`), and none is removed after that: a save writes the
+  `.tmp` over and exchanges the two names, and a revocation renames the spare. A
+  volume that had no free inode before those files were made does not start,
+  and the error names the file.
+
 `DIR` is a cgroup v2 directory the launcher delegated to the server's user
 (systemd: `Delegate=yes`), with the `cpu`, `io`, `memory` and `pids` controllers.
 The server must be inside it, as the launcher's cgroup of it or a descendant.
@@ -203,7 +222,7 @@ export admits 256 connections (`admission::PER_EXPORT`), whatever the backlog.
 (`glidenfs-prepare --add ... --resume TOKEN`) takes it up. The launcher holds
 the token outside the volume, in memory or wherever it keeps the export's
 settings; without one the restart is the ordinary one below, and costs what it
-did before. Every start reads the file once and removes it before it serves. It
+did before. Every start reads the file once and empties it before it serves. It
 loads it only if the bytes hash to the token, this instance's epoch is the one
 after the writer's (nothing served in between), and the identity settings and
 RPC flavors are the same; a `restored` folder is never resumed. A peer taken
@@ -773,7 +792,7 @@ waits for requests and for callbacks to send (an eventfd wakes it). The reader
 writes again only when `poll` reports room, and waking itself is not part of
 that, so a full socket costs no system calls until it drains. A send that
 makes no progress for the socket's send timeout, a reply in a large buffer that
-has not left `LARGE_RECORD_DEADLINE` after it was queued, or any failed send,
+has not left `RECORD_DEADLINE` after it was queued, or any failed send,
 ends the connection: part of a record may be on the stream, and a client would read
 whatever followed as the rest of it. The stream is marked dead, the socket is
 shut down in both directions and the queue is dropped. Admitted requests still
@@ -810,14 +829,13 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   a large READ comes back short, which RFC 8881 §18.22.3 allows (counted:
   `read_shortened_for_buffers`); it holds its slot, so it never waits. Its
   READs then share one small buffer's data, less a page for the results around
-  them, so the operations after them still fit. A large
-  record must arrive within `LARGE_RECORD_DEADLINE` = 30 s (plus at most one
-  idle timeout) or the connection ends. The reply's room is also bounded by
+  them, so the operations after them still fit. The
+  reply's room is also bounded by
   its buffer's capacity, so no reply grows a buffer. A connection holds up to
   `CONNECTION_LARGE_BUFFERS` = 8, and takes more only while 8 stay free: one
   connection has at most 23, and a second still gets its 8. A peer that stops
   reading therefore keeps at most 23 until its send timeout, and one that reads
-  a little at a time keeps them for at most `LARGE_RECORD_DEADLINE` from each
+  a little at a time keeps them for at most `RECORD_DEADLINE` from each
   reply's queueing. Two such connections can hold all 31, delaying others'
   large transfers, never their small ones. An export is one tenant, so what
   they delay is their own tenant's.
@@ -831,9 +849,15 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   another 64 MiB.
 * **A waiting connection holds no buffer.** A reader takes its two only once a
   record is arriving, so silent connections cost the others nothing, however
-  many an export holds. A peer that sends part of a record on hundreds of
-  connections and stops still holds theirs until their idle timeout, and large
-  records wait meanwhile; it delays its own export alone.
+  many an export holds.
+* **A record has one deadline.** From its first byte all of it must arrive
+  within `RECORD_DEADLINE` = 30 s, whatever its size and however its bytes
+  trickle, or the connection ends and its buffers return. A wait for a large
+  buffer is the server's own, so the time starts again after it. The largest
+  record (1,056,768 bytes) therefore needs about 35 KiB/s (290 kbit/s) on its
+  connection. Between records the 180 s idle timeout applies. A peer that keeps
+  sending parts of records on new connections still occupies buffers, 30 s at a
+  time; it delays its own export alone.
 * **Threads** are one reader per connection (at most 1,088), one for the
   listener, and at most 64 workers, started when a request
   needs one and gone after a second without work, so an idle export holds none.

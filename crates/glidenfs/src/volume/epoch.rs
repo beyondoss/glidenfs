@@ -261,6 +261,7 @@ mod tests {
             let before = fs::read(&file)?;
             assert_eq!(before.len(), WIDTH);
             let temp = dir.join(TEMP);
+            fs::remove_file(&temp)?;
             fs::create_dir(&temp)?;
             assert!(reserve(&File::open(dir)?, &KEY, ROOT, 0).is_err());
             assert_eq!(fs::read(&file)?, before);
@@ -280,7 +281,8 @@ mod tests {
             //# is restarted; however, other events at the server may result in
             //# uncommitted data loss as well.
             assert_eq!(first ^ second, (1 ^ 2) << 40);
-            assert!(!temp.try_exists()?);
+            // The record the second replaced is kept, to be written over.
+            assert_eq!(fs::read(&temp)?, before);
             let third = u64::from_be_bytes(reserve(&File::open(dir)?, &KEY, ROOT, 0)?);
             //= rfc8881.txt#section-18.32.3
             //= type=test

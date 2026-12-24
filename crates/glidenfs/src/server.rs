@@ -448,7 +448,9 @@ fn connection(
     if let Err(e) = handle(&held.socket, preauth, principal, staff)
         && e.kind() != io::ErrorKind::UnexpectedEof
     {
-        if e.get_ref().is_some_and(|why| why.is::<rpc::stream::Idle>()) {
+        if e.get_ref()
+            .is_some_and(|why| why.is::<rpc::stream::Idle>() || why.is::<rpc::stream::Late>())
+        {
             report(format_args!("{e}"));
         } else {
             report(format_args!("connection: {e}"));

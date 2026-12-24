@@ -1,0 +1,14 @@
+The exclusive-create verifier is not stored (18.16.4). The harness retransmits the create only on a cut
+where it is the last acknowledged operation, the 54th of model.workload: the first cut point of this run.
+powercut: --first-op 54 --limit 3
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -233,7 +233,7 @@
+                 verifier: *verifier,
+                 bits: attrs.bits,
+             };
+-            disk::caller::set_mark(who, &staged, &record.name())?;
++            let _ = record.name();
+         }
+         if let Some(size) = attrs.size {
+             staged.set_len(size)?;

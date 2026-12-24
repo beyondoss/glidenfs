@@ -48,7 +48,7 @@ impl Book {
 
     /// Every later write of the records fails, until `clear`.
     fn obstruct(&self) -> Result<()> {
-        fs::create_dir(self.0.root.join(".glidenfs-clients.tmp"))?;
+        obstruct(&self.0.root.join(".glidenfs-clients.tmp"))?;
         Ok(())
     }
 
@@ -330,4 +330,12 @@ fn requests_beside_a_first_opens_record_write_are_not_delayed() -> Result<()> {
     })?;
     assert_eq!(statuses, [0; BESIDE as usize]);
     Ok(())
+}
+
+/// Put a directory where the staging file is, or would be made.
+fn obstruct(path: &std::path::Path) -> std::io::Result<()> {
+    if path.try_exists()? {
+        fs::remove_file(path)?;
+    }
+    fs::create_dir(path)
 }

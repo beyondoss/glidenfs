@@ -48,12 +48,14 @@ duplicate that survives 2^32 operations on one slot.
 A deliberate fault is a patch, `crates/<crate>/faults/<name>.patch`, named in
 that crate's `faults.list`; production source holds none. The runner applies
 each to a copy of the tree and requires what its header names to go red: the
-prover, kernel tests, or a scenario of the state model with the properties and
-witnesses it names.
+prover, kernel tests, tests of glidenfs-prepare, a scenario of the state model with the properties and
+witnesses it names, wire tests, the owners sweep or gate, or the power-cut
+harness. `--check` asks only that each patch applies and compiles.
 
 ```sh
 verify/faults.sh                              # every fault
 verify/faults.sh mut_replay_executes_twice    # one
+verify/faults.sh --check                      # every fault applies and compiles
 ```
 
 `mut_replay_executes_twice` makes a finished request's retry run again.

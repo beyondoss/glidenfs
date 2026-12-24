@@ -1,0 +1,15 @@
+A server record is published without its contents synced: it is overwritten in place, so ext4's
+ordered mode does not flush it with the exchange that names it (RFC 8881 18.32.4). Seen only through a restarted server.
+powercut: --limit 6
+--- a/crates/glidenfs/src/volume/disk/durable.rs
++++ b/crates/glidenfs/src/volume/disk/durable.rs
+@@ -148,8 +148,7 @@
+             crate::seam::site(crate::seam::Site::Staged(std::os::fd::AsFd::as_fd(&file)));
+             private(&file)?;
+             file.write_all(bytes)?;
+-            file.set_len(length)?;
+-            file.sync_all()
++            file.set_len(length)
+         })
+     }
+ 
