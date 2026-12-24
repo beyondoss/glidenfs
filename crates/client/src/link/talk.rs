@@ -4,7 +4,7 @@
 //!
 //! What is out is forgotten with its connection, and asked again from the
 //! kernel's due list. What must not be forgotten (a grant to give back) stays.
-use super::{Adoption, Ended, File, Host, Identity, rpc};
+use super::{Adoption, Ended, File, Host, Identity, restart::Restart, rpc};
 use crate::{log, owner::Owner, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
@@ -14,10 +14,10 @@ use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{
         self as wire, ADOPTS, AdoptArgs, AdoptLock, AdoptOpen, Adopted, Answer, Applied, Apply,
-        ApplyArgs, Boot, GrantArgs, Granted, Hello, HelloArgs, List, Object, ReleaseArgs, Released,
-        RenewArgs, Renewed, Seq, SessionId, SyncArgs, procedure,
+        ApplyArgs, Boot, GrantArgs, Granted, Hello, HelloArgs, List, NamesArgs, NamesMade, Object,
+        ReleaseArgs, Released, RenewArgs, Renewed, Seq, SessionId, SyncArgs, procedure,
     },
-    status::{ACCESS, DELAY, STALE},
+    status::{ACCESS, BAD_SESSION, DEAD_SESSION, DELAY, INVAL, STALE},
     xdr::{Input, Status},
 };
 use std::{
@@ -49,7 +49,8 @@ pub(super) enum Turn {
 
 /// A call that is out.
 enum Asked {
-    Hello,
+    Hello(SessionId),
+    Names,
     /// The change at this position, sent in this pass over the log.
     Apply {
         number: GrantId,
@@ -105,6 +106,8 @@ pub(super) struct Talk {
     ready: Vec<Vec<u8>>,
     hello_said: bool,
     greeted: bool,
+    /// The server restarted: nothing of the log is sent until it has the names.
+    restart: Option<Restart>,
     /// The log is on the wire up to here, on this connection.
     sent: u64,
     /// Rises when the log is sent again from further back: the replies of the
@@ -187,6 +190,7 @@ impl Talk {
             ready: Vec::new(),
             hello_said: false,
             greeted: false,
+            restart: None,
             sent: 0,
             pass: 0,
             applies_out: 0,
@@ -245,6 +249,7 @@ impl Talk {
         self.ready.clear();
         self.hello_said = false;
         self.greeted = false;
+        self.restart = None;
         self.sent = 0;
         self.pass = self.pass.wrapping_add(1);
         self.applies_out = 0;
@@ -341,6 +346,10 @@ impl Talk {
             }
             return Ok(Turn::Send(out));
         }
+        if self.restart.is_some() {
+            self.names(&mut out, owner, session)?;
+            return Ok(Turn::Send(out));
+        }
         for due in owner.due(clock) {
             match due {
                 // Said when the connection is made.
@@ -387,9 +396,68 @@ impl Talk {
             owner: self.identity.owner,
             at,
         };
-        self.call(out, procedure::HELLO, &args, Asked::Hello)?;
+        self.call(out, procedure::HELLO, &args, Asked::Hello(session))?;
         self.hello_said = true;
         Ok(())
+    }
+
+    /// The next page of names a restarted server is owed.
+    fn names(
+        &mut self,
+        out: &mut Vec<Vec<u8>>,
+        owner: &Owner,
+        session: SessionId,
+    ) -> io::Result<()> {
+        let Some(restart) = self.restart.as_mut() else {
+            return Ok(());
+        };
+        let Some(page) = restart.page(owner)? else {
+            return Ok(());
+        };
+        let names = List::new(page.names()?).ok_or_else(|| bad("a page too long"))?;
+        let args = NamesArgs {
+            session,
+            before: page.before,
+            last: page.last,
+            names,
+        };
+        self.call(out, procedure::NAMES, &args, Asked::Names)
+    }
+
+    fn named(
+        &mut self,
+        owner: &Owner,
+        host: &dyn Host,
+        results: &[u8],
+        now: Millis,
+    ) -> io::Result<()> {
+        let Some(restart) = self.restart.as_mut() else {
+            return Ok(());
+        };
+        match answer::<NamesMade<'_>>(results)? {
+            Answer::Done(names) => {
+                if !restart.taken() {
+                    return Ok(());
+                }
+                let hello = Hello::Welcome {
+                    applied: restart.applied,
+                    held: restart.held.clone(),
+                };
+                self.restart = None;
+                self.made(owner, &names.made)?;
+                self.welcomed(owner, host, hello)
+            }
+            Answer::Failed { .. } => self.event(owner, host, Event::Failed),
+            Answer::Refused(status) => {
+                if status == INVAL {
+                    restart.again(owner);
+                } else {
+                    restart.not_taken();
+                }
+                self.refused("NAMES", status, now);
+                Ok(())
+            }
+        }
     }
 
     /// The releases, grants asked for and sleep that are not the kernel's due.
@@ -631,7 +699,8 @@ impl Talk {
     ) -> io::Result<()> {
         let now = host.clock().now;
         match asked {
-            Asked::Hello => match answer::<Hello>(results)? {
+            Asked::Names => self.named(owner, host, results, now),
+            Asked::Hello(session) => match answer::<Hello>(results)? {
                 Answer::Done(hello) => self.welcomed(owner, host, hello),
                 Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                 // NOT_YOURS.
@@ -644,6 +713,9 @@ impl Talk {
                     Ok(())
                 }
                 Answer::Refused(status) => {
+                    if status == BAD_SESSION || status == DEAD_SESSION {
+                        host.session_gone(session);
+                    }
                     self.hello_said = false;
                     self.refused("HELLO", status, now);
                     Ok(())
@@ -795,6 +867,11 @@ impl Talk {
                 self.releasing.clear();
                 self.event(owner, host, Event::Unknown)
             }
+            Hello::Restarted { applied, held } => {
+                self.greeted = true;
+                self.restart = Some(Restart::new(owner, applied, held));
+                Ok(())
+            }
             Hello::Welcome { applied, held } => {
                 self.greeted = true;
                 self.hold_ms = HOLD_MS;
@@ -828,18 +905,29 @@ impl Talk {
         }
     }
 
-    fn applied(&mut self, owner: &Owner, host: &dyn Host, applied: &Applied<'_>) -> io::Result<()> {
-        if !applied.made.is_empty() {
-            let mut made = Vec::with_capacity(applied.made.len());
-            for known in applied.made.iter() {
-                let handle = <[u8; 16]>::try_from(known.handle.0)
-                    .ok()
-                    .ok_or_else(|| bad("a handle of another length"))?;
-                made.push((known.id, Handle(handle)));
-            }
-            let handled = owner.handles(&made)?;
-            self.handled.push_back((handled.upto, handled.end));
+    /// Keep the handles the server gave of what was made here.
+    fn made<const MAX: usize>(
+        &mut self,
+        owner: &Owner,
+        known: &List<wire::Known<'_>, MAX>,
+    ) -> io::Result<()> {
+        if known.is_empty() {
+            return Ok(());
         }
+        let mut made = Vec::with_capacity(known.len());
+        for known in known.iter() {
+            let handle = <[u8; 16]>::try_from(known.handle.0)
+                .ok()
+                .ok_or_else(|| bad("a handle of another length"))?;
+            made.push((known.id, Handle(handle)));
+        }
+        let handled = owner.handles(&made)?;
+        self.handled.push_back((handled.upto, handled.end));
+        Ok(())
+    }
+
+    fn applied(&mut self, owner: &Owner, host: &dyn Host, applied: &Applied<'_>) -> io::Result<()> {
+        self.made(owner, &applied.made)?;
         let upto = Position(applied.upto.seq.0);
         self.event(owner, host, Event::Position { upto })
     }

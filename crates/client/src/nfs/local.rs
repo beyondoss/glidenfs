@@ -161,4 +161,11 @@ impl Client {
     pub fn session_id(&self) -> Option<[u8; 16]> {
         self.session().ok().map(|session| session.id.0)
     }
+
+    /// The server no longer knows session `old`: make another, reclaiming what
+    /// is held. A call of ours would learn it too, but a holder that answers
+    /// everything itself makes none.
+    pub fn session_gone(&self, old: [u8; 16]) -> super::Result<()> {
+        self.recover(super::store::SessionId(old))
+    }
 }

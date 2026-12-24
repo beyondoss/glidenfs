@@ -15,6 +15,8 @@ use std::{io, io::Read};
 const NAME: &str = "ownership";
 const TEMPORARY: &str = "ownership.new";
 const VERSION: u32 = 1;
+/// The attribute of an owner's mark file that holds its mark.
+const MARK: &str = "user.glidenfs.mark";
 /// Above what `MAX_GRANTS` grants with chains of thousands encode to.
 const LARGEST: u64 = 16 << 20;
 
@@ -41,31 +43,38 @@ impl Store {
         Ok(())
     }
 
-    /// Move the mark of `owner` to `reached`, never back.
-    pub(super) fn mark(&self, owner: OwnerId, reached: Position) -> io::Result<()> {
-        let name = format!("mark-{:032x}", owner.0);
-        let old = match self.directory.existing(&name, OFlags::RDONLY)? {
-            Some(mut file) => {
-                let mut position = [0; 8];
-                let mut count = [0; 8];
-                file.read_exact(&mut position)?;
-                file.read_exact(&mut count)?;
-                Mark {
-                    position: Position(u64::from_be_bytes(position)),
-                    count: u64::from_be_bytes(count),
-                }
-            }
-            None => Mark {
+    /// The mark of `owner`; at zero when it has none.
+    pub(super) fn mark_of(&self, owner: OwnerId) -> io::Result<Mark> {
+        let value: Option<[u8; 16]> = self.directory.attribute(&mark_name(owner), MARK)?;
+        Ok(value.map_or(
+            Mark {
                 position: Position(0),
                 count: 0,
             },
-        };
-        let new = redo::marked(old, reached);
+            |value| {
+                let (position, count) = value.split_at(8);
+                let word = |bytes: &[u8]| {
+                    bytes
+                        .iter()
+                        .fold(0, |word, byte| word << 8 | u64::from(*byte))
+                };
+                Mark {
+                    position: Position(word(position)),
+                    count: word(count),
+                }
+            },
+        ))
+    }
+
+    /// Move the mark of `owner` to `reached`, never back. It is on disk before
+    /// any change made after it; `sync` has it there on return.
+    pub(super) fn mark(&self, owner: OwnerId, reached: Position, sync: bool) -> io::Result<()> {
+        let new = redo::marked(self.mark_of(owner)?, reached);
         let mut bytes = [0; 16];
         bytes[..8].copy_from_slice(&new.position.0.to_be_bytes());
         bytes[8..].copy_from_slice(&new.count.to_be_bytes());
         self.directory
-            .replace(&name, &format!("{name}.new"), &bytes)
+            .set_attribute(&mark_name(owner), MARK, &bytes, sync)
     }
 
     /// The saved table after a restart, and whether it holds anything.
@@ -84,6 +93,10 @@ impl Store {
         let (server, _) = server::step(server, Event::Restarted, Millis(0));
         Ok((server, held))
     }
+}
+
+fn mark_name(owner: OwnerId) -> String {
+    format!("mark-{:032x}", owner.0)
 }
 
 fn wide(out: &mut Output, value: u128) {

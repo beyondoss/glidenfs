@@ -13,6 +13,7 @@
 //! copy, the kernel says [`Tell::NewOwner`] and the link ends.
 //!
 //! [`Tell::NewOwner`]: glidenfs_kernels::ownership::holder::Tell::NewOwner
+mod restart;
 mod rpc;
 mod talk;
 
@@ -73,6 +74,8 @@ pub struct Adoption {
 pub trait Host: Send + Sync {
     /// The NFS session the calls are made under, once there is one.
     fn session(&self) -> Option<SessionId>;
+    /// The server no longer knows session `old`: make another.
+    fn session_gone(&self, old: SessionId);
     /// The time and the platform's generation.
     fn clock(&self) -> Clock;
     /// The holder's own chain of the folder the server names by these fileids,

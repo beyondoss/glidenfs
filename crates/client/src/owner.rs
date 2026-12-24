@@ -285,6 +285,12 @@ impl Owner {
         })
     }
 
+    /// The oldest entry the log still has.
+    pub fn first(&self) -> Option<Position> {
+        let state = self.state();
+        state.owned.ring().stamps().next().map(|s| s.position)
+    }
+
     /// The entry at `position`, to send. Read from the ring, under the lock.
     pub fn entry(&self, position: Position) -> io::Result<Option<Entry>> {
         self.state().owned.entry(position)

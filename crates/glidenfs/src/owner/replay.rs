@@ -1,0 +1,408 @@
+//! The name changes of a holder's log: what it sends after a restart, where
+//! they put each object it made, and what each says to `redo`. Nothing here
+//! looks at the disk.
+use crate::{
+    core::ObjectId,
+    status::{BADHANDLE, INVAL},
+    xdr::Result,
+};
+use glidenfs_kernels::ownership::{
+    NodeId,
+    redo::{Class, Name, Touch},
+};
+use glidenfs_wire::owner as wire;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
+};
+
+/// The folder of the names open files keep, which no object handle names.
+const HIDDEN: NodeId = NodeId(u64::MAX);
+
+/// The number [`NodeId`] and [`Name`] give a thing: equal things, equal
+/// numbers, and a collision only ends a batch sooner.
+fn number(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// An object as a change names it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Obj {
+    /// One the holder has the handle of.
+    Held(ObjectId),
+    /// One the holder made, by its id.
+    Made(u64),
+}
+
+impl Obj {
+    fn parse(object: wire::Object<'_>) -> Result<Self> {
+        Ok(match object {
+            wire::Object::Held { handle } => Self::Held(ObjectId::new(handle.0).ok_or(BADHANDLE)?),
+            wire::Object::Created { id } => Self::Made(id.0),
+        })
+    }
+}
+
+/// What a CREATE makes: how a repeat tells its object from another.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Kind {
+    File,
+    Folder,
+    Symlink(Box<[u8]>),
+    Fifo,
+    Socket,
+}
+
+/// One change of names.
+#[derive(Clone, Debug)]
+pub(crate) enum NameChange {
+    Create {
+        parent: Obj,
+        name: Box<[u8]>,
+        id: u64,
+        kind: Kind,
+    },
+    Rename {
+        from: Obj,
+        old: Box<[u8]>,
+        to: Obj,
+        new: Box<[u8]>,
+        keep: Option<u64>,
+    },
+    Link {
+        object: Obj,
+        parent: Obj,
+        name: Box<[u8]>,
+    },
+    Remove {
+        parent: Obj,
+        name: Box<[u8]>,
+        keep: Option<u64>,
+    },
+    Drop {
+        id: u64,
+    },
+}
+
+impl NameChange {
+    /// `None` for a change of data or attributes.
+    pub(crate) fn of(change: &wire::Change<'_>) -> Result<Option<Self>> {
+        use wire::Change as C;
+        Ok(Some(match *change {
+            C::Write { .. } | C::Setattr { .. } => return Ok(None),
+            C::Create {
+                parent,
+                name,
+                id,
+                new,
+                ..
+            } => Self::Create {
+                parent: Obj::parse(parent)?,
+                name: name.0.into(),
+                id: id.0,
+                kind: match new {
+                    wire::New::File {} => Kind::File,
+                    wire::New::Folder {} => Kind::Folder,
+                    wire::New::Symlink { target } => Kind::Symlink(target.0.into()),
+                    wire::New::Fifo {} => Kind::Fifo,
+                    wire::New::Socket {} => Kind::Socket,
+                },
+            },
+            C::Rename {
+                from,
+                old,
+                to,
+                new,
+                keep,
+            } => Self::Rename {
+                from: Obj::parse(from)?,
+                old: old.0.into(),
+                to: Obj::parse(to)?,
+                new: new.0.into(),
+                keep: keep.map(|id| id.0),
+            },
+            C::Link {
+                object,
+                parent,
+                name,
+            } => Self::Link {
+                object: Obj::parse(object)?,
+                parent: Obj::parse(parent)?,
+                name: name.0.into(),
+            },
+            C::Remove {
+                parent, name, keep, ..
+            } => Self::Remove {
+                parent: Obj::parse(parent)?,
+                name: name.0.into(),
+                keep: keep.map(|id| id.0),
+            },
+            C::Drop { id } => Self::Drop { id: id.0 },
+        }))
+    }
+
+    /// What `batch_end` sees of it. `resolve` answers the object an id of this
+    /// owner is, where that is known.
+    pub(crate) fn touch(&self, resolve: impl Fn(u64) -> Option<ObjectId>) -> Touch {
+        let node = |object: &Obj| {
+            NodeId(match *object {
+                Obj::Held(object) => number(object),
+                Obj::Made(id) => resolve(id).map_or_else(|| number(("made", id)), number),
+            })
+        };
+        let name = |folder: &Obj, name: &[u8]| Name {
+            folder: node(folder),
+            name: number(name),
+        };
+        let hidden = |id: u64| Name {
+            folder: HIDDEN,
+            name: id,
+        };
+        let (mut names, mut objects) = (Vec::new(), Vec::new());
+        match self {
+            Self::Create {
+                parent,
+                name: leaf,
+                id,
+                ..
+            } => {
+                names.push(name(parent, leaf));
+                objects.push(NodeId(number(("made", *id))));
+            }
+            Self::Rename {
+                from,
+                old,
+                to,
+                new,
+                keep,
+            } => {
+                names.push(name(from, old));
+                names.push(name(to, new));
+                names.extend(keep.map(hidden));
+            }
+            Self::Link {
+                object,
+                parent,
+                name: leaf,
+            } => {
+                names.push(name(parent, leaf));
+                objects.push(node(object));
+            }
+            Self::Remove {
+                parent,
+                name: leaf,
+                keep,
+            } => {
+                names.push(name(parent, leaf));
+                names.extend(keep.map(hidden));
+            }
+            Self::Drop { id } => names.push(hidden(*id)),
+        }
+        Touch {
+            class: Class::Names,
+            names,
+            objects,
+        }
+    }
+}
+
+/// The pages of NAMES as they come.
+#[derive(Default)]
+pub(crate) struct Names(BTreeMap<u64, NameChange>);
+
+impl Names {
+    /// Take one page: `before` entries came in earlier ones, 0 starting over.
+    /// Places rise, and all of them are at most a holder's cap.
+    pub(crate) fn page(&mut self, before: u32, page: &[wire::Named<'_>]) -> Result<()> {
+        if before == 0 {
+            self.0.clear();
+        }
+        let held = self.0.len();
+        if usize::try_from(before) != Ok(held) || held + page.len() > wire::NAME_ENTRIES {
+            return Err(INVAL);
+        }
+        for named in page {
+            let rises = self
+                .0
+                .last_key_value()
+                .is_none_or(|(at, _)| *at < named.at.0);
+            let change = NameChange::of(&named.change)?.ok_or(INVAL)?;
+            if !rises {
+                return Err(INVAL);
+            }
+            self.0.insert(named.at.0, change);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_entries(self) -> BTreeMap<u64, NameChange> {
+        self.0
+    }
+}
+
+/// Where an object may be found.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum Place {
+    Name {
+        folder: Obj,
+        name: Box<[u8]>,
+    },
+    /// The hidden name of this id.
+    Kept(u64),
+}
+
+/// Which id of the log a name had before an entry that takes it away: what
+/// must be found there. `None`: an object the log did not make.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Expect {
+    pub from: Option<u64>,
+    pub to: Option<u64>,
+}
+
+/// What the names say of the ids the log made.
+#[derive(Default)]
+pub(crate) struct History {
+    /// Every place each id had, oldest first.
+    pub places: HashMap<u64, Vec<Place>>,
+    /// By place in the log.
+    pub expects: HashMap<u64, Expect>,
+    /// Ids with no name left and none kept.
+    pub gone: HashSet<u64>,
+}
+
+/// Go through the entries with the handles of `resolved` standing for their
+/// ids, so that a folder named both ways is one folder.
+pub(crate) fn history(
+    entries: &BTreeMap<u64, NameChange>,
+    resolved: &HashMap<u64, ObjectId>,
+) -> History {
+    let mut walk = Walk {
+        resolved,
+        by_object: resolved.iter().map(|(id, o)| (*o, *id)).collect(),
+        names: HashMap::new(),
+        kept: HashMap::new(),
+        history: History::default(),
+    };
+    for (at, change) in entries {
+        walk.change(*at, change);
+    }
+    walk.end()
+}
+
+/// The names and hidden names the log's ids have, as far as it has been read.
+struct Walk<'a> {
+    resolved: &'a HashMap<u64, ObjectId>,
+    by_object: HashMap<ObjectId, u64>,
+    names: HashMap<(Obj, &'a [u8]), u64>,
+    kept: HashMap<u64, u64>,
+    history: History,
+}
+
+impl<'a> Walk<'a> {
+    fn normal(&self, object: Obj) -> Obj {
+        match object {
+            Obj::Made(id) => self
+                .resolved
+                .get(&id)
+                .map_or(object, |found| Obj::Held(*found)),
+            Obj::Held(_) => object,
+        }
+    }
+
+    fn named(&mut self, folder: Obj, name: &'a [u8], id: u64) {
+        self.names.insert((folder, name), id);
+        self.history
+            .places
+            .entry(id)
+            .or_default()
+            .push(Place::Name {
+                folder,
+                name: name.into(),
+            });
+    }
+
+    fn keep(&mut self, keep: u64, id: u64) {
+        self.kept.insert(keep, id);
+        self.history
+            .places
+            .entry(id)
+            .or_default()
+            .push(Place::Kept(keep));
+    }
+
+    fn change(&mut self, at: u64, change: &'a NameChange) {
+        match change {
+            NameChange::Create {
+                parent, name, id, ..
+            } => self.named(self.normal(*parent), name, *id),
+            NameChange::Rename {
+                from,
+                old,
+                to,
+                new,
+                keep,
+            } => {
+                let (from, to) = (self.normal(*from), self.normal(*to));
+                let moved = self.names.remove(&(from, &**old));
+                let over = self.names.remove(&(to, &**new));
+                let expect = Expect {
+                    from: moved,
+                    to: over,
+                };
+                self.history.expects.insert(at, expect);
+                if let (Some(over), Some(keep)) = (over, keep) {
+                    self.keep(*keep, over);
+                }
+                if let Some(moved) = moved {
+                    self.named(to, new, moved);
+                }
+            }
+            NameChange::Link {
+                object,
+                parent,
+                name,
+            } => {
+                let id = match self.normal(*object) {
+                    Obj::Made(id) => Some(id),
+                    Obj::Held(object) => self.by_object.get(&object).copied(),
+                };
+                if let Some(id) = id {
+                    self.named(self.normal(*parent), name, id);
+                }
+            }
+            NameChange::Remove { parent, name, keep } => {
+                let removed = self.names.remove(&(self.normal(*parent), &**name));
+                let expect = Expect {
+                    from: removed,
+                    to: None,
+                };
+                self.history.expects.insert(at, expect);
+                if let (Some(id), Some(keep)) = (removed, keep) {
+                    self.keep(*keep, id);
+                }
+            }
+            NameChange::Drop { id } => {
+                self.kept.remove(id);
+            }
+        }
+    }
+
+    fn end(self) -> History {
+        let alive: HashSet<u64> = self
+            .names
+            .values()
+            .chain(self.kept.values())
+            .copied()
+            .collect();
+        let mut history = self.history;
+        history.gone = history
+            .places
+            .keys()
+            .filter(|id| !alive.contains(id))
+            .copied()
+            .collect();
+        history
+    }
+}

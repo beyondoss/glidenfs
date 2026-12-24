@@ -122,3 +122,5 @@ mut_ownership_moving_above_lent
 mut_ownership_renew_slept_past
 mut_ownership_awaited_leaves
 mut_ownership_set_aside_awaited
+mut_ownership_redo_stranger
+mut_ownership_two_names_refused

@@ -32,6 +32,14 @@ impl link::Host for Lent {
         self.0.upgrade()?.client.session_id().map(SessionId)
     }
 
+    fn session_gone(&self, old: SessionId) {
+        if let Some(mount) = self.0.upgrade()
+            && let Err(e) = mount.client.session_gone(old.0)
+        {
+            log(format_args!("owner link: no new session: {e}"));
+        }
+    }
+
     fn clock(&self) -> Clock {
         self.0.upgrade().map_or(
             Clock {
@@ -73,7 +81,7 @@ impl Mount {
     /// Borrow folders of the server: run the link of `owner` on its own
     /// connection.
     pub fn lend(self: &Arc<Self>, route: Route, owner: ownership::OwnerId) -> io::Result<()> {
-        self.reconcile_locks()?;
+        self.reconcile()?;
         let mut link = self.line(owner);
         let mount = Arc::downgrade(self);
         let mut spent = owner;
