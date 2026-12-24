@@ -1,3 +1,4 @@
+verus: refused
 --- a/crates/kernels/src/handle.rs
 +++ b/crates/kernels/src/handle.rs
 @@ -17,7 +17,7 @@ pub const FIRST_OPENABLE: u32 = 11;
