@@ -6,8 +6,8 @@
     clippy::indexing_slicing,
     reason = "the test's own log and tables; a bad index fails the test"
 )]
-use crate::owner::parents::Parents;
 use super::*;
+use crate::owner::parents::Parents;
 use crate::status::{EXIST, GRACE, INVAL};
 use std::{collections::HashMap, io::Write as _, os::unix::fs::FileExt as _, path::Path};
 

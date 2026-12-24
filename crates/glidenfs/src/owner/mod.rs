@@ -75,8 +75,8 @@ struct Peer {
     pusher: Arc<dyn Pusher>,
 }
 
-struct Table {
-    server: Server,
+pub(crate) struct Table {
+    pub(crate) server: Server,
     /// Counts the changes of what must be on disk.
     generation: u64,
     peers: HashMap<OwnerId, Peer>,
@@ -84,7 +84,7 @@ struct Table {
     gone: Vec<OwnerId>,
     /// The NFS client of each owner that holds something or is connected, so
     /// that State is told when it holds nothing any more.
-    clients: HashMap<OwnerId, ClientId>,
+    pub(crate) clients: HashMap<OwnerId, ClientId>,
     /// When each owner last called.
     heard: HashMap<OwnerId, Millis>,
     /// The META walk of each live grant that has one.
@@ -115,7 +115,7 @@ enum Walking {
 
 /// One export's ownership.
 pub(crate) struct Ownership {
-    table: Mutex<Table>,
+    pub(crate) table: Mutex<Table>,
     store: Mutex<store::Store>,
     /// Plain requests hold it while no owner has come, so that the first HELLO
     /// can wait for those that did not say what they touch.

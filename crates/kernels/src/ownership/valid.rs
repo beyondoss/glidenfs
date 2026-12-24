@@ -168,6 +168,10 @@ pub open spec fn gaps_unfilled(
 
 /// What `gap` has of the write that is entry `k`, up to `end`, becomes a run
 /// from the ring; the rest of it stays a gap.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "most are what the proof is told, ghost values with no run-time cost"
+)]
 fn fill(
     gap: (u64, u64),
     write: (u64, u64),
@@ -279,6 +283,10 @@ pub open spec fn below_end(x: int, end: u64) -> bool {
 }
 
 /// The gaps left after the write that is entry `k`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "most are what the proof is told, ghost values with no run-time cost"
+)]
 fn overwrite(
     write: (u64, u64),
     k: usize,

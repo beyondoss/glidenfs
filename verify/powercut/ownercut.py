@@ -14,6 +14,7 @@ order of metadata operations that `owner/` rests on.
     ownercut.py --work DIR --server BIN --confined PREPARE [--cuts N] [--seeds 1,2] [--groups N]
 """
 import argparse
+import itertools
 import json
 import os
 import random
@@ -562,7 +563,8 @@ def main():
     host = subprocess.check_output("ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'", shell=True, text=True).strip()
     pc.nfs4.HOST = nfs.server[0] = host
     (pc.CGROUP / "cgroup.subtree_control").write_text("+cpu +io +memory +pids")
-    ports = iter(range(a.port + 100, a.port + 20000))
+    # A port picks the server's host ids, which end near 2^32: a few hundred are used in turn.
+    ports = itertools.cycle(range(a.port + 100, a.port + 600))
     images = red = 0
     for seed in a.seed_list:
         w = Path(a.work) / f"seed{seed}"
