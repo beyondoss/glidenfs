@@ -319,6 +319,9 @@ impl Ownership {
         let owner = caller.owner;
         let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
         let mut made = lock(&log)?;
+        if !made.restored {
+            export.volume.restore_kept(owner.0, &mut made)?;
+        }
         let number = GrantId(args.grant.0);
         let seq = Position(args.at.seq.0);
         // Only the next change is placed: any other the kernel only answers.

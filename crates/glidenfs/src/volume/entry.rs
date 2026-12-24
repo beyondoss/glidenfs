@@ -206,6 +206,26 @@ impl Volume {
         Ok(None)
     }
 
+    /// Take up the files an earlier instance kept for `owner`: their hidden
+    /// names say whose they are and by which id.
+    pub(crate) fn restore_kept(&self, owner: u128, made: &mut Made) -> Result<()> {
+        let server = AsServer::server();
+        let hidden = self.kept_folder()?;
+        let prefix = format!("{owner:032x}-");
+        for name in disk::entry::names(&server, &hidden)? {
+            let id = name
+                .strip_prefix(prefix.as_bytes())
+                .and_then(|id| std::str::from_utf8(id).ok())
+                .and_then(|id| u64::from_str_radix(id, 16).ok());
+            if let Some(id) = id {
+                let pin = disk::server::lookup(&server, &hidden, &name, None)?;
+                made.kept(id, self.identify(pin)?.id);
+            }
+        }
+        made.restored = true;
+        Ok(())
+    }
+
     /// The object `object` names, if it lies under what was lent; `None` when
     /// that is not known.
     fn placed(&self, lent: &Lent<'_>, object: wire::Object<'_>) -> Result<Option<Target>> {

@@ -595,3 +595,57 @@ fn a_file_of_unknown_place_is_looked_up_not_refused() -> Result<()> {
     }
     Ok(())
 }
+
+/// A file kept after its last name is still written after a restart: no look
+/// up could find it.
+#[test]
+fn a_kept_file_is_known_after_a_restart() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fs::write(fixture.root.join("lent/f"), b"")?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let lent = fixture.lent_handle()?;
+    let file = fs::File::open(fixture.root.join("lent/f"))?;
+    let file = crate::volume::handle_for_test(&fixture.export.volume, &file)?;
+    let apply = |fixture: &Fixture, holder: &mut Client, seq, change| -> Result<bool> {
+        let args = wire::ApplyArgs {
+            session: wire::SessionId(holder.session),
+            grant,
+            at: wire::Position {
+                boot: wire::Boot(1),
+                seq: wire::Seq(seq),
+            },
+            time: glidenfs_wire::attr::Time::default(),
+            change,
+        };
+        let mut results = Output::default();
+        let answer: Answer<wire::Apply> =
+            fixture.call(holder, procedure::APPLY, &encoded(&args)?, &mut results)?;
+        Ok(matches!(answer, Answer::Done(wire::Apply::Taken(a)) if a.upto.seq.0 == seq))
+    };
+    let remove = wire::Change::Remove {
+        parent: wire::Object::Held {
+            handle: Bytes(&lent),
+        },
+        name: Bytes(b"f"),
+        directory: false,
+        keep: Some(wire::Made(9)),
+    };
+    assert!(apply(&fixture, &mut holder, 1, remove)?);
+    fixture.export.drain()?;
+    let private = fixture.root.with_extension("private");
+    fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
+    let mut holder = fixture.client(1, b"holder")?;
+    holder.bindings.pusher = Some(Arc::new(Calls::default()));
+    fixture.hello(&mut holder, OWNER, 1)?;
+    let write = wire::Change::Write {
+        file: wire::Object::Held {
+            handle: Bytes(&file),
+        },
+        offset: 0,
+        data: Bytes(b"still"),
+    };
+    assert!(apply(&fixture, &mut holder, 2, write)?);
+    Ok(())
+}

@@ -11,6 +11,8 @@ pub(crate) struct Made {
     /// Files whose last name went while open, by the id that keeps each.
     kept: HashMap<u64, ObjectId>,
     held: HashSet<ObjectId>,
+    /// The kept files an earlier instance left have been taken up.
+    pub(crate) restored: bool,
 }
 
 impl Made {
