@@ -127,15 +127,12 @@ pub(super) fn lost_dirty_pages(m: &Mounts) -> io::Result<()> {
     let (a, b) = m.file("lost-map", &[b'-'; 8192])?;
     let file = open(&a)?;
     let map = Map::new(&file, 8192, true)?;
-    map.write(0, b"unsent");
+    // Refused from the start: the kernel may write back at any time.
     control(&b, "lose")?;
+    map.write(0, b"unsent");
     let synced = map.sync();
     control(&b, "found")?;
-    let at_server = server(&b, "user.server")?;
-    check(
-        &format!("msync gave {synced:?}, server has {:?}", &at_server[..6]),
-        synced.is_err(),
-    )?;
+    check("msync succeeded", synced.is_err())?;
     same("server", &server(&b, "user.server")?[..6], b"------")?;
     // Forgetting the file, as taking it back does, drops what was refused.
     control(&b, "recall")?;

@@ -97,3 +97,77 @@ pub(super) fn appenders(m: &Mounts) -> io::Result<()> {
         lines.len() == want.len() && whole == want.len(),
     )
 }
+
+/// `O_APPEND` under a lock, after another sandbox made the file longer: the
+/// position and the end are right, not only the bytes.
+pub(super) fn append_under_a_lock(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("locked-append", &[b'x'; 5000])?;
+    let mut file = OpenOptions::new().read(true).append(true).open(&a)?;
+    all(&file)?;
+    OpenOptions::new()
+        .append(true)
+        .open(&b)?
+        .write_all(&[b'b'; 5000])?;
+    lock(&file)?;
+    file.write_all(&[b'c'; 100])?;
+    let at = file.stream_position()?;
+    let end = file.seek(io::SeekFrom::End(0))?;
+    unlock(&file)?;
+    let want = [&[b'x'; 5000][..], &[b'b'; 5000], &[b'c'; 100]].concat();
+    same("server", &server(&b, "user.server")?, &want)?;
+    same("same descriptor", &all(&file)?, &want)?;
+    check(
+        &format!("position {at} and end {end}, want 10100"),
+        at == 10100 && end == 10100,
+    )
+}
+
+/// The same after another sandbox cut the file short: the bytes and the length
+/// are right. The position is the one thing still old: a kernel cannot be told
+/// a shorter length.
+pub(super) fn append_after_a_cut(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("locked-cut", &[b'x'; 5000])?;
+    let mut file = OpenOptions::new().read(true).append(true).open(&a)?;
+    all(&file)?;
+    open(&b)?.set_len(10)?;
+    lock(&file)?;
+    file.write_all(&[b'c'; 10])?;
+    let at = file.stream_position()?;
+    unlock(&file)?;
+    println!("NOTE position after an append to a file cut short: {at}, the end is 20");
+    let want = [[b'x'; 10], [b'c'; 10]].concat();
+    same("server", &server(&b, "user.server")?, &want)?;
+    same("same descriptor", &all(&file)?, &want)?;
+    check("length", file.metadata()?.len() == 20)
+}
+
+/// Storing the last byte waits for a read that holds its page; the read is
+/// answered meanwhile, so the lock comes.
+pub(super) fn lock_beside_a_read(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("locked-read", &[b'x'; 5000])?;
+    let file = open(&a)?;
+    file.metadata()?;
+    OpenOptions::new()
+        .append(true)
+        .open(&b)?
+        .write_all(&[b'b'; 100])?;
+    let reader = file.try_clone()?;
+    control(&b, "slow")?;
+    let read = thread::spawn(move || {
+        let mut got = [0; 8];
+        reader.read_exact_at(&mut got, 4992).map(|()| got)
+    });
+    thread::sleep(Duration::from_millis(50));
+    let began = Instant::now();
+    lock(&file)?;
+    let waited = began.elapsed();
+    unlock(&file)?;
+    let got = read
+        .join()
+        .map_err(|_| io::Error::other("reader panicked"))??;
+    same("the read", &got, b"xxxxxxxx")?;
+    check(
+        &format!("the lock came after {waited:?}, not after the read"),
+        waited >= Duration::from_millis(100) && waited < Duration::from_secs(5),
+    )
+}

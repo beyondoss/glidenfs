@@ -68,8 +68,9 @@ pub(super) fn seek_end(m: &Mounts) -> io::Result<()> {
     check(&format!("the end is {end}, want 200"), end == 200)
 }
 
-/// Under the writeback cache a take back does not expire a length the kernel
-/// was told to trust (6.1 `dir.c:1166`, `inode.c:270`): only its time does.
+/// The take back marks the length as old, and without the writeback cache that
+/// is enough for `lseek` to ask. With it only the time does (6.1 `dir.c:1166`,
+/// `inode.c:270`).
 pub(super) fn seek_end_later(m: &Mounts) -> io::Result<()> {
     let mut h = held(m, "old-seek-later", false)?;
     grow(&h.b)?;

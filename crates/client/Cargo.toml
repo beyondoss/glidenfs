@@ -29,7 +29,7 @@ cast_sign_loss = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [dependencies]
-rustix = { version = "1.1.6", features = ["fs", "mm", "mount", "process", "stdio"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "mm", "mount", "process", "stdio"] }
 
 [dev-dependencies]
 rustix = { version = "1.1.6", features = ["system"] }
@@ -48,4 +48,8 @@ harness = false
 
 [[test]]
 name = "waiting"
+harness = false
+
+[[test]]
+name = "supervisor"
 harness = false

@@ -10,6 +10,8 @@
 //! - a lock: forget the file before the program is told it has the lock, and
 //!   again before the server is told it is gone, which writes dirty mapped
 //!   pages back while the lock is still held;
+//! - a lock on a file not owned that has grown: then also store its last byte
+//!   ([`grown`]), so that an `O_APPEND` under the lock starts from the true end;
 //! - a new VMClock generation: forget every file, at the next request and on a
 //!   timer, because reads of resident mapped pages send no request.
 use crate::fuse::{flag, fopen};
@@ -19,8 +21,13 @@ use std::time::Duration;
 /// kernel keeps its own size and mtime for a file it knows, so a change made
 /// elsewhere is never seen. `AUTO_INVAL_DATA` has it drop pages when the size
 /// or mtime we report moved, and ask before a read once attributes expire.
-pub const INIT_FLAGS: u32 =
-    flag::ASYNC_READ | flag::AUTO_INVAL_DATA | flag::POSIX_LOCKS | flag::FLOCK_LOCKS;
+/// `HANDLE_KILLPRIV_V2` saves a round trip before every write and leaves
+/// [`privileges`](crate::privileges) to us.
+pub const INIT_FLAGS: u32 = flag::ASYNC_READ
+    | flag::AUTO_INVAL_DATA
+    | flag::POSIX_LOCKS
+    | flag::FLOCK_LOCKS
+    | flag::HANDLE_KILLPRIV_V2;
 
 /// What every OPEN answers: pages outlive the open. What changed elsewhere is
 /// dropped by the lookup or the read that sees the new size or mtime.
@@ -72,6 +79,22 @@ pub fn shown(before: Option<Told>, now: Told) -> Told {
         _ => (seconds.saturating_add(1), 0),
     };
     Told { mtime, ..now }
+}
+
+/// Where to store the last byte of a file that is `size` bytes long when the
+/// kernel was last told `told`, or `None` if it has not grown. Only the last
+/// byte: it moves the length as far as a whole page would, and lies past every
+/// byte this sandbox's programs can have written to their mappings.
+///
+/// A file that shrank cannot be told this way. The next request for its
+/// attributes is, and until then `lseek(SEEK_CUR)` after an `O_APPEND` write
+/// answers from the old length.
+pub fn grown(told: u64, size: u64) -> Option<u64> {
+    if size > told {
+        size.checked_sub(1)
+    } else {
+        None
+    }
 }
 
 /// Where a WRITE lands in a file that is `end` bytes long. The kernel picks an

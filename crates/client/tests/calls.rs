@@ -257,7 +257,7 @@ const READ: &[&str] = &[
     "2 Listxattr { size: 16 }",
     "2 Removexattr { name: [117, 115, 101, 114, 46, 97] }",
     "1 Create { name: [109, 97, 100, 101]",
-    "2 Write { handle: 7, offset: 100, data: [119, 114, 105, 116, 116, 101, 110], append: false, writeback: false }",
+    "2 Write { handle: 7, offset: 100, data: [119, 114, 105, 116, 116, 101, 110], append: false, writeback: false, kill: false }",
     "2 Read { handle: 7, offset: 200, size: 3 }",
     "2 Fsync { directory: false, handle: 7, data_only: false }",
     "2 Fsync { directory: false, handle: 7, data_only: true }",

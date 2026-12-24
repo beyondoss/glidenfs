@@ -4,3 +4,5 @@
 //! be killed at any instant and replaced without a program seeing an error.
 pub mod cache;
 pub mod fuse;
+pub mod privileges;
+pub mod supervisor;

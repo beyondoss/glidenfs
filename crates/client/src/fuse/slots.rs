@@ -42,6 +42,8 @@ const VERSION: u32 = 1;
 const MAGIC: [u8; 8] = *b"GNFSSLOT";
 /// Magic, version, slots, max_write.
 const PREFIX: usize = 20;
+/// Where the count of servers that have mapped the file is.
+const SERVED: u64 = 24;
 /// Where the notes start.
 const NOTES: usize = 64;
 /// Requests that can be parked (design-client.md section 9).
@@ -133,6 +135,46 @@ fn check(file: BorrowedFd<'_>, config: Config) -> io::Result<()> {
         config.slots,
         config.max_write
     )))
+}
+
+/// How many servers have got as far as serving: what tells a supervisor that
+/// a start worked.
+pub fn served(file: &OwnedFd) -> io::Result<u64> {
+    let mut count = [0; 8];
+    rustix::io::pread(file, &mut count, SERVED)?;
+    Ok(u64::from_ne_bytes(count))
+}
+
+/// Count this server. One runs at a time, so nothing counts beside it.
+pub(super) fn serving(file: &OwnedFd) -> io::Result<()> {
+    let count = served(file)?.wrapping_add(1);
+    rustix::io::pwrite(file, &count.to_ne_bytes(), SERVED)?;
+    Ok(())
+}
+
+/// Hand every request a dead server held to `answer`, and forget it. Only
+/// while no server runs.
+pub(super) fn abandon(
+    file: &OwnedFd,
+    config: Config,
+    answer: &mut impl FnMut(u64) -> rustix::io::Result<()>,
+) -> io::Result<()> {
+    let layout = Layout::of(config)?;
+    check(file.as_fd(), config)?;
+    let slots = (0..config.slots).map(|i| (i, layout.header + i * layout.slot));
+    let parked = (0..PARKED).map(|i| (config.slots + i, layout.locked() + i * PARKED_SIZE));
+    for (index, at) in slots.chain(parked) {
+        let mut header = [0; IN_HEADER];
+        rustix::io::pread(file, &mut header, at as u64)?;
+        let Some(header) = Header::read(&header).filter(|h| h.len != 0) else {
+            continue;
+        };
+        answer(header.unique)?;
+        rustix::io::pwrite(file, &0u32.to_ne_bytes(), at as u64)?;
+        let notes = NOTES + index * size_of::<Notes>();
+        rustix::io::pwrite(file, &[0; size_of::<Notes>()], notes as u64)?;
+    }
+    Ok(())
 }
 
 /// One buffer: a slot, a parked entry, or the spare.

@@ -31,6 +31,8 @@ pub struct Changes {
     pub atime: Option<Time>,
     /// Last change of the data.
     pub mtime: Option<Time>,
+    /// The kernel asks for the set-id bits to go with this.
+    pub kill: bool,
 }
 
 /// A time a SETATTR asks for.
@@ -109,13 +111,15 @@ pub enum Call<'a> {
     },
     /// `append`: the file was opened `O_APPEND`, so `offset` is only what
     /// the kernel believes the end to be. `writeback`: the kernel writes back
-    /// pages of its own cache, and `offset` is where they are.
+    /// pages of its own cache, and `offset` is where they are. `kill`: the
+    /// set-id bits go with this write.
     Write {
         handle: u64,
         offset: u64,
         data: &'a [u8],
         append: bool,
         writeback: bool,
+        kill: bool,
     },
     Readdir {
         handle: u64,
@@ -227,6 +231,9 @@ const LOCK_FLOCK: u32 = 1;
 const DATA_ONLY: u32 = 1;
 /// `FUSE_WRITE_CACHE`, `FUSE_RELEASE_FLOCK_UNLOCK`.
 const WRITE_CACHE: u32 = 1;
+/// `FUSE_WRITE_KILL_SUIDGID`, `FATTR_KILL_SUIDGID`.
+const WRITE_KILL: u32 = 1 << 2;
+const ATTR_KILL: u32 = 1 << 11;
 const FLOCK_UNLOCK: u32 = 2;
 /// `O_APPEND`, in an open file's flags.
 const APPEND: u32 = 0o2000;
@@ -253,6 +260,7 @@ fn setattr<'a>(a: &mut Args<'a>) -> Option<Call<'a>> {
         size: has(3).then_some(size),
         atime: time(4, 7, atime, atime_ns),
         mtime: time(5, 8, mtime, mtime_ns),
+        kill: valid & ATTR_KILL != 0,
     };
     Some(Call::Setattr {
         handle: has(6).then_some(handle),
@@ -382,6 +390,7 @@ impl<'a> Call<'a> {
                         data: a.bytes(size)?,
                         append: flags & APPEND != 0,
                         writeback: kind & WRITE_CACHE != 0,
+                        kill: kind & WRITE_KILL != 0,
                     },
                     _ => Self::Readdir {
                         handle,

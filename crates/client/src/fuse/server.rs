@@ -1,7 +1,7 @@
 //! The loop of a serving process: first what a dead one held, then what the
 //! kernel sends.
 use super::{
-    Config, Device, Filesystem, abi, opcode,
+    Config, Device, Filesystem, opcode,
     request::{Request, Shared},
     slots::{self, Pool, Slot},
 };
@@ -24,6 +24,7 @@ const MOST_TRIES: u8 = 3;
 /// the recovery.
 pub fn serve(device: Device, config: Config, filesystem: Arc<impl Filesystem>) -> io::Result<()> {
     let memory = slots::map(&device.memory, config)?;
+    slots::serving(&device.memory)?;
     let (held, free): (Vec<_>, Vec<_>) =
         memory.slots.into_iter().partition(|s| s.header().is_some());
     let (waited, unused): (Vec<_>, Vec<_>) = memory
@@ -31,18 +32,14 @@ pub fn serve(device: Device, config: Config, filesystem: Arc<impl Filesystem>) -
         .into_iter()
         .partition(|s| s.header().is_some());
     let shared = Arc::new(Shared {
-        device: device.fuse,
+        device: device.fuse.try_clone()?,
         slots: Arc::new(Pool::new(free)),
         parked: Arc::new(Pool::new(unused)),
         spare: Mutex::new(memory.spare),
         room: Mutex::default(),
         count: config.slots,
     });
-    let server = Arc::new(Server {
-        shared,
-        filesystem,
-        config,
-    });
+    let server = Arc::new(Server { shared, filesystem });
     server.recover(held, waited);
     let (ended, first) = mpsc::channel();
     for _ in 0..config.slots {
@@ -60,7 +57,6 @@ pub fn serve(device: Device, config: Config, filesystem: Arc<impl Filesystem>) -
 struct Server<F> {
     shared: Arc<Shared>,
     filesystem: Arc<F>,
-    config: Config,
 }
 
 impl<F: Filesystem> Server<F> {
@@ -122,19 +118,7 @@ impl<F: Filesystem> Server<F> {
             return self.interrupt(slot);
         }
         let request = Request::new(slot, Arc::clone(&self.shared), header, recovered);
-        if header.opcode == opcode::INIT {
-            self.init(request);
-        } else {
-            self.filesystem.handle(request);
-        }
-    }
-
-    fn init(&self, request: Request) {
-        let Some(offer) = abi::InitIn::read(request.body()) else {
-            return request.fail(Errno::PROTO);
-        };
-        let reply: [u8; abi::INIT_OUT] = abi::InitOut::answer(offer, self.config).bytes();
-        request.reply(&reply);
+        self.filesystem.handle(request);
     }
 
     /// INTERRUPT is the transport's: it ends a wait. One that overtook its

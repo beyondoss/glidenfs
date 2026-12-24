@@ -47,6 +47,22 @@ impl Notifier {
         self.send(abi::NOTIFY_INVAL_ENTRY, &body)
     }
 
+    /// Put `data` into the kernel's pages of `node` at `offset`. If that ends
+    /// past the length the kernel holds, the length moves there: the one
+    /// message that moves it, and only up (6.1 `dev.c:1600`). Like
+    /// [`Notifier::inode`] it waits for pages a program is reading.
+    pub fn store(&self, node: u64, offset: u64, data: &[u8]) -> io::Result<()> {
+        let len = u32::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let head: [u8; 24] = abi::packed(&[
+            &node.to_ne_bytes(),
+            &offset.to_ne_bytes(),
+            &len.to_ne_bytes(),
+        ]);
+        let mut body = head.to_vec();
+        body.extend_from_slice(data);
+        self.send(abi::NOTIFY_STORE, &body)
+    }
+
     fn send(&self, code: i32, body: &[u8]) -> io::Result<()> {
         let mut out = vec![0; abi::OUT_HEADER + body.len()];
         told(abi::answer(self.0.as_fd(), &mut out, 0, code, body))

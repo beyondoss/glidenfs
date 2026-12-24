@@ -2,7 +2,8 @@
 //! that serves may die at any instant and a successor finishes what it held.
 //!
 //! Two processes. The parent mounts and keeps the device and a memory file
-//! ([`attach`]); it serves nothing. The child ([`serve`]) reads each request
+//! ([`attach`], [`crate::supervisor`]); it serves nothing while a child can.
+//! The child ([`serve`]) reads each request
 //! into a buffer mapped from the memory file, so the request is outside the
 //! dying process from the moment the kernel has copied it. A successor finds
 //! every unanswered one there and hands it to the file system again, marked
@@ -21,7 +22,9 @@
 //! found by [`Request::unique`].
 mod abi;
 mod call;
+mod mount;
 mod notify;
+mod refuse;
 pub mod reply;
 mod request;
 mod server;
@@ -29,10 +32,12 @@ mod slots;
 
 pub use abi::{Header, flag, fopen, opcode};
 pub use call::{Call, Changes, Lock};
+pub use mount::{Device, attach, detach};
 pub use notify::Notifier;
+pub use refuse::refuse;
 pub use request::{Request, Waiting};
 pub use server::serve;
-use std::{fs::File, io, os::fd::OwnedFd, path::Path};
+pub use slots::served;
 
 /// What both processes must agree on.
 #[derive(Clone, Copy, Debug)]
@@ -43,64 +48,6 @@ pub struct Config {
     pub max_write: u32,
     /// The [`flag`]s asked of the kernel.
     pub flags: u32,
-}
-
-/// What the parent keeps so that a server can be started, and started again.
-pub struct Device {
-    /// `/dev/fuse`, mounted.
-    pub fuse: OwnedFd,
-    /// The request slots.
-    pub memory: OwnedFd,
-}
-
-impl Device {
-    /// The device and slots a parent handed over as stdin and stdout. Stdout
-    /// becomes stderr, so that nothing printed lands in the slots.
-    pub fn inherited() -> io::Result<Self> {
-        let device = Self {
-            fuse: rustix::io::dup(rustix::stdio::stdin())?,
-            memory: rustix::io::dup(rustix::stdio::stdout())?,
-        };
-        rustix::stdio::dup2_stdout(rustix::stdio::stderr())?;
-        Ok(device)
-    }
-}
-
-/// Mount at `target` and make the slots. The caller then opens nothing on the
-/// mount: a successor it starts would close that file while it has no server,
-/// and both would wait for ever. Needs CAP_SYS_ADMIN. Also stops
-/// compaction moving locked memory, for the whole machine.
-pub fn attach(target: &Path, config: Config) -> io::Result<Device> {
-    std::fs::write("/proc/sys/vm/compact_unevictable_allowed", "0")?;
-    let fuse: OwnedFd = File::options()
-        .read(true)
-        .write(true)
-        .open("/dev/fuse")?
-        .into();
-    let memory = slots::memory(config)?;
-    let options = format!(
-        "fd={},rootmode=40000,user_id={},group_id={},allow_other,default_permissions",
-        std::os::fd::AsRawFd::as_raw_fd(&fuse),
-        rustix::process::getuid().as_raw(),
-        rustix::process::getgid().as_raw(),
-    );
-    let options = std::ffi::CString::new(options)?;
-    rustix::mount::mount(
-        "glidenfs",
-        target,
-        "fuse",
-        rustix::mount::MountFlags::NOSUID | rustix::mount::MountFlags::NODEV,
-        options.as_c_str(),
-    )?;
-    Ok(Device { fuse, memory })
-}
-
-/// Unmount what [`attach`] mounted, at once.
-pub fn detach(target: &Path) -> io::Result<()> {
-    Ok(rustix::mount::unmount(
-        target,
-        rustix::mount::UnmountFlags::DETACH,
-    )?)
 }
 
 /// What answers requests.

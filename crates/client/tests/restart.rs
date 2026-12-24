@@ -8,6 +8,8 @@
 //! the device and the slots as stdin and stdout. No test harness: it would
 //! print into the slots.
 #![allow(clippy::indexing_slicing, reason = "fixed buffers of this test")]
+#[allow(dead_code, reason = "each test uses what it needs")]
+mod guest;
 use glidenfs_client::fuse::{self, Config, Device, Filesystem, Request, flag, opcode};
 use std::{
     fs::{File, OpenOptions},
@@ -284,6 +286,7 @@ fn main() -> io::Result<()> {
             let number = std::env::var(WRITER).ok().and_then(|w| w.parse().ok());
             writer(Path::new(&dir), number.ok_or(io::ErrorKind::InvalidInput)?)
         }
+        _ if guest::is_init() => guest::init(|| again("parent")),
         _ => {
             // Fails, never skips, where there is no sudo.
             let status = Command::new("sudo")

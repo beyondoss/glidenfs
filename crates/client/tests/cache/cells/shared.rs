@@ -63,7 +63,7 @@ pub(super) fn shared_dirty_pages(m: &Mounts) -> io::Result<()> {
 }
 
 /// Not a rule: what writing one small file in sixteen writes asks of us, by
-/// opcode (fuse.h). What the writeback cache is wanted for.
+/// opcode (fuse.h). `GETXATTR` (22) once, not before every write.
 pub(super) fn requests_to_write(m: &Mounts) -> io::Result<()> {
     let (_, b) = m.file("counted", b"")?;
     let before = server(&b, "user.asked")?;
@@ -121,8 +121,6 @@ pub(super) fn append_with_an_old_size(m: &Mounts) -> io::Result<()> {
         .open(&b)?
         .write_all(&[b'b'; 100])?;
     file.write_all(&[b'c'; 100])?;
-    // With the writeback cache the bytes are still in the kernel.
-    file.sync_data()?;
     let at = file.stream_position()?;
     let want = [[b'x'; 100], [b'b'; 100], [b'c'; 100]].concat();
     same("server", &server(&b, "user.server")?, &want)?;

@@ -3,26 +3,27 @@
 //!
 //! A test steers it through mount `b` with extended attributes: `user.ctl`
 //! sets what mount `a` holds of a file, `user.server` reads the true bytes.
-use super::model::{Held, Node, Rule, State, UNLOCK, file_of, whole};
+use super::model::{Held, Node, State, UNLOCK};
 use glidenfs_client::{
     cache,
     fuse::{
-        Call, Changes, Filesystem, Lock, Notifier, Request, fopen,
-        reply::{self, Listing, Space},
+        Call, Changes, Notifier, Request,
+        reply::{self, Listing},
     },
+    privileges::SetId,
 };
+mod served;
+
 use rustix::io::Errno;
 use std::{
     collections::BTreeMap,
-    os::fd::OwnedFd,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 pub struct Store {
     state: Mutex<State>,
     notify: [Notifier; 2],
-    /// The devices again, for the notification the client has no use for yet.
-    devices: [OwnedFd; 2],
 }
 
 pub struct Served {
@@ -31,10 +32,9 @@ pub struct Served {
 }
 
 impl Store {
-    pub fn new(notify: [Notifier; 2], devices: [OwnedFd; 2]) -> Self {
+    pub fn new(notify: [Notifier; 2]) -> Self {
         let mut state = State {
             next: 1,
-            rule: Rule::asked(),
             ..State::default()
         };
         let root = Node {
@@ -46,7 +46,6 @@ impl Store {
         Self {
             state: Mutex::new(state),
             notify,
-            devices,
         }
     }
 
@@ -54,58 +53,9 @@ impl Store {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Forget `file` in one kernel, under every node id it has for it. Under
-    /// [`Rule::Push`] one that had not heard of a change is also told the
-    /// length.
-    fn forget(&self, mount: usize, file: u64) {
-        let (wires, rule, last) = {
-            let mut state = self.state();
-            let last = state.nodes.get(&file).and_then(|n| {
-                let at = n.data.len().checked_sub(1)?;
-                Some((at as u64, n.data[at]))
-            });
-            (state.tell(mount, file), state.rule, last)
-        };
-        for (wire, stale) in wires {
-            if let Err(e) = self.notify[mount].inode(wire) {
-                eprintln!("inval inode {wire}: {e}");
-            }
-            if stale
-                && rule == Rule::Push
-                && let Some((at, byte)) = last
-            {
-                self.store(mount, wire, at, byte);
-            }
-        }
-    }
-
-    /// `FUSE_NOTIFY_STORE` of one byte: with the writeback cache it is the one
-    /// message that moves a kernel's `i_size`, and only up
-    /// (6.1 `dev.c:1600-1605`, `file.c:1128`).
-    fn store(&self, mount: usize, wire: u64, at: u64, byte: u8) {
-        let mut out = Vec::new();
-        out.extend_from_slice(&41u32.to_ne_bytes());
-        out.extend_from_slice(&4i32.to_ne_bytes());
-        out.extend_from_slice(&0u64.to_ne_bytes());
-        out.extend_from_slice(&wire.to_ne_bytes());
-        out.extend_from_slice(&at.to_ne_bytes());
-        out.extend_from_slice(&1u32.to_ne_bytes());
-        out.extend_from_slice(&0u32.to_ne_bytes());
-        out.push(byte);
-        match rustix::io::write(&self.devices[mount], &out) {
-            Ok(_) | Err(Errno::NOENT) => {}
-            Err(e) => eprintln!("store into {wire}: {e}"),
-        }
-    }
-
-    /// Before an answer about `wire`, under [`Rule::Push`].
-    fn catch_up(&self, mount: usize, wire: u64) {
-        let behind = {
-            let state = self.state();
-            state.rule == Rule::Push && state.stale(mount, wire)
-        };
-        if behind {
-            self.forget(mount, file_of(wire));
+    fn forget(&self, mount: usize, node: u64) {
+        if let Err(e) = self.notify[mount].inode(node) {
+            eprintln!("inval inode {node}: {e}");
         }
     }
 
@@ -164,7 +114,39 @@ impl Store {
             b"direct" => {
                 self.state().direct.insert(node);
             }
+            b"slow" => {
+                self.state().slow.insert(node);
+            }
             _ => eprintln!("unknown control {value:?}"),
+        }
+    }
+
+    /// Before a program is told it has a lock: forget the file, and if it has
+    /// grown, tell the kernel where it ends now (not for a file `a` owns, where
+    /// nobody else can have grown it).
+    fn granted(&self, mount: usize, node: u64) {
+        let told = self.state().told[mount].get(&node).map(|t| t.size);
+        self.forget(mount, node);
+        let (at, byte) = {
+            let mut state = self.state();
+            if mount == 0 && state.owned.contains(&node) {
+                return;
+            }
+            let Some(n) = state.nodes.get(&node) else {
+                return;
+            };
+            let size = n.data.len() as u64;
+            let Some(at) = told.and_then(|told| cache::grown(told, size)) else {
+                return;
+            };
+            let byte = n.data.last().copied().unwrap_or(0);
+            if let Some(told) = state.told[mount].get_mut(&node) {
+                told.size = size;
+            }
+            (at, byte)
+        };
+        if let Err(e) = self.notify[mount].store(node, at, &[byte]) {
+            eprintln!("store into {node}: {e}");
         }
     }
 
@@ -188,7 +170,7 @@ impl Store {
                 state.take(held);
                 (held, request)
             };
-            self.forget(held.mount, held.node);
+            self.granted(held.mount, held.node);
             request.reply(&[]);
         }
     }
@@ -231,7 +213,7 @@ impl Store {
             state.take(want);
         }
         // What the program reads under the lock comes from the server.
-        self.forget(want.mount, want.node);
+        self.granted(want.mount, want.node);
         request.reply(&[]);
     }
 
@@ -246,7 +228,20 @@ impl Store {
         if let Some(mode) = changes.mode {
             n.mode = mode & 0o7777;
         }
-        state.touch(mount, node);
+        let owner = changes.uid.is_some() || changes.gid.is_some();
+        if owner || changes.size.is_some() {
+            // Judged by the group the file has before the change.
+            let caller = request.header();
+            let member = caller.gid == n.gid || (owner && caller.uid == 0);
+            let set_id = match changes.kill {
+                true => SetId::Clear { member },
+                false => SetId::Keep,
+            };
+            n.uid = changes.uid.unwrap_or(n.uid);
+            n.gid = changes.gid.unwrap_or(n.gid);
+            state.changed_privileges(node, set_id);
+        }
+        state.touch(node);
         let valid = state.valid(mount, node);
         match state.attr(mount, node) {
             Some(attr) => request.reply(&reply::attributes(valid, &attr)),
@@ -254,7 +249,21 @@ impl Store {
         }
     }
 
-    fn read(&self, mount: usize, node: u64, offset: u64, size: u32, request: Request) {
+    fn read(self: &Arc<Self>, mount: usize, node: u64, offset: u64, size: u32, request: Request) {
+        if mount == 0 && self.state().slow.remove(&node) {
+            // It waits, holding its pages locked in the kernel.
+            let Some(waiting) = request.wait() else {
+                return;
+            };
+            let store = Arc::clone(self);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                if let Some(request) = waiting.resume() {
+                    store.read(mount, node, offset, size, request);
+                }
+            });
+            return;
+        }
         let data = {
             let mut state = self.state();
             state.reads += u64::from(mount == 0);
@@ -280,6 +289,7 @@ impl Store {
                 b"user.reads" => Some(state.reads.to_string().into_bytes()),
                 b"user.looks" => Some(state.looks.to_string().into_bytes()),
                 b"user.asked" => Some(format!("{:?}", state.asked).into_bytes()),
+                b"security.capability" => state.nodes.get(&node).and_then(|n| n.capability.clone()),
                 _ => None,
             }
         };
@@ -309,19 +319,6 @@ impl Store {
     }
 
     fn names(&self, mount: usize, node: u64, request: Request) {
-        if let Some(Call::Lookup { name }) = request.call() {
-            let found = {
-                let state = self.state();
-                let child = state.child(node, name);
-                child.map(|c| state.current.get(&(mount, c)).copied().unwrap_or(c))
-            };
-            if let Some(wire) = found {
-                let open = self.state().wires.get(&(mount, wire)).map(|w| w.opens);
-                if open.is_some_and(|o| o > 0) {
-                    self.catch_up(mount, wire);
-                }
-            }
-        }
         let mut state = self.state();
         let Some(call) = request.call() else {
             return request.fail(Errno::NOSYS);
@@ -335,13 +332,13 @@ impl Store {
                     .ok_or(Errno::NOENT)
             }
             Call::Mkdir { name, mode } => state
-                .make(mount, node, name, mode, true)
+                .make(node, name, mode, true)
                 .and_then(|c| state.entry(mount, c))
                 .ok_or(Errno::EXIST),
             Call::Unlink { name } | Call::Rmdir { name } => {
                 let names = state.nodes.get_mut(&node).and_then(|n| n.names.as_mut());
                 let gone = names.and_then(|n| n.remove(name));
-                state.touch(mount, node);
+                state.touch(node);
                 drop(state);
                 return match gone {
                     Some(_) => request.reply(&[]),
@@ -351,15 +348,14 @@ impl Store {
             Call::Rename {
                 name, to, new_name, ..
             } => {
-                let to = file_of(to);
                 let names = state.nodes.get_mut(&node).and_then(|n| n.names.as_mut());
                 let moved = names.and_then(|n| n.remove(name));
                 let into = state.nodes.get_mut(&to).and_then(|n| n.names.as_mut());
                 let done = moved.zip(into).map(|(child, into)| {
                     into.insert(new_name.to_vec(), child);
                 });
-                state.touch(mount, node);
-                state.touch(mount, to);
+                state.touch(node);
+                state.touch(to);
                 drop(state);
                 return match done {
                     Some(()) => request.reply(&[]),
@@ -372,173 +368,6 @@ impl Store {
         match answer {
             Ok(entry) => request.reply(&entry),
             Err(e) => request.fail(e),
-        }
-    }
-}
-
-impl Filesystem for Served {
-    fn handle(&self, request: Request) {
-        let (store, mount) = (&self.store, self.mount);
-        let wire = request.header().nodeid;
-        if mount == 0 {
-            let opcode = request.header().opcode;
-            *store.state().asked.entry(opcode).or_default() += 1;
-        }
-        let node = file_of(wire);
-        let Some(call) = request.call() else {
-            return request.fail(Errno::NOSYS);
-        };
-        match call {
-            Call::Lookup { .. }
-            | Call::Mkdir { .. }
-            | Call::Unlink { .. }
-            | Call::Rmdir { .. }
-            | Call::Rename { .. } => store.names(mount, node, request),
-            Call::Getattr { .. } => {
-                store.catch_up(mount, wire);
-                let mut state = store.state();
-                state.looks += u64::from(mount == 0);
-                let valid = state.valid(mount, node);
-                match state.attr(mount, node) {
-                    Some(attr) => request.reply(&reply::attributes(valid, &attr)),
-                    None => request.fail(Errno::NOENT),
-                }
-            }
-            Call::Setattr { changes, .. } => store.set_attributes(mount, node, changes, request),
-            Call::Create { name, mode, .. } => {
-                let mut state = store.state();
-                let made = state
-                    .child(node, name)
-                    .or_else(|| state.make(mount, node, name, mode, false));
-                match made.and_then(|c| state.entry(mount, c)) {
-                    Some(entry) => {
-                        let made = u64::from_ne_bytes(entry[..8].try_into().unwrap_or_default());
-                        if let Some(w) = state.wires.get_mut(&(mount, made)) {
-                            w.opens += 1;
-                        }
-                        let mut out = entry.to_vec();
-                        out.extend_from_slice(&reply::opened(1, cache::OPEN_FLAGS));
-                        request.reply(&out);
-                    }
-                    None => request.fail(Errno::IO),
-                }
-            }
-            Call::Open { directory, .. } => {
-                let mut flags = 0;
-                if !directory {
-                    let mut state = store.state();
-                    if let Some(w) = state.wires.get_mut(&(mount, wire)) {
-                        w.opens += 1;
-                    }
-                    flags = match state.direct.contains(&node) {
-                        true => fopen::DIRECT_IO,
-                        false => cache::OPEN_FLAGS,
-                    };
-                }
-                request.reply(&reply::opened(1, flags));
-            }
-            Call::Read { offset, size, .. } => store.read(mount, node, offset, size, request),
-            Call::Write {
-                offset,
-                data,
-                append,
-                writeback,
-                ..
-            } => {
-                let mut state = store.state();
-                let Some(n) = state.nodes.get_mut(&node) else {
-                    return request.fail(Errno::NOENT);
-                };
-                let end = n.data.len() as u64;
-                if writeback && state.lost {
-                    return request.fail(Errno::IO);
-                }
-                let at = cache::write_at(offset, append, writeback, end);
-                let Ok(at) = usize::try_from(at) else {
-                    return request.fail(Errno::FBIG);
-                };
-                let Some(n) = state.nodes.get_mut(&node) else {
-                    return request.fail(Errno::NOENT);
-                };
-                if n.data.len() < at + data.len() {
-                    n.data.resize(at + data.len(), 0);
-                }
-                n.data[at..at + data.len()].copy_from_slice(data);
-                let taken = u32::try_from(data.len()).unwrap_or(0);
-                state.touch(mount, node);
-                drop(state);
-                request.reply(&reply::size(taken));
-            }
-            Call::Readdir { offset, size, .. } => store.list(node, offset, size, request),
-            Call::Setlk {
-                owner,
-                lock,
-                flock,
-                wait,
-                ..
-            } => {
-                let want = Held {
-                    mount,
-                    node,
-                    owner,
-                    flock,
-                    lock,
-                };
-                store.set_lock(want, wait, request);
-            }
-            Call::Getlk { owner, lock, .. } => {
-                let want = Held {
-                    mount,
-                    node,
-                    owner,
-                    flock: false,
-                    lock,
-                };
-                let found = store.state().conflict(want).map(|h| h.lock);
-                request.reply(&reply::lock(found.unwrap_or(Lock {
-                    kind: UNLOCK,
-                    ..lock
-                })));
-            }
-            Call::Flush { owner, .. } => {
-                store.unlock(whole(mount, node, owner, false));
-                request.reply(&[]);
-            }
-            Call::Release {
-                flock, directory, ..
-            } => {
-                if !directory && let Some(w) = store.state().wires.get_mut(&(mount, wire)) {
-                    w.opens = w.opens.saturating_sub(1);
-                }
-                if let Some(owner) = flock {
-                    store.unlock(whole(mount, node, owner, true));
-                }
-                request.reply(&[]);
-            }
-            Call::Fsync { .. } => request.reply(&[]),
-            Call::Setxattr { value, .. } => {
-                store.control(node, value);
-                request.reply(&[]);
-            }
-            Call::Getxattr { name, size } => {
-                let name = name.to_vec();
-                store.extended(node, &name, size, request);
-            }
-            Call::Statfs => request.reply(&reply::statfs(Space {
-                blocks: [1 << 20; 3],
-                files: [1 << 20; 2],
-                block: 4096,
-            })),
-            Call::Forget { .. } | Call::BatchForget { .. } => request.done(),
-            _ => request.fail(Errno::NOSYS),
-        }
-        if mount == 0 {
-            // "At the first request that sees the new generation": from another
-            // thread, so that no answer waits for it.
-            let store = std::sync::Arc::clone(store);
-            if store.state().restored {
-                std::thread::spawn(move || store.observe_generation());
-            }
         }
     }
 }

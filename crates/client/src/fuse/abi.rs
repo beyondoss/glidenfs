@@ -60,6 +60,7 @@ pub mod flag {
     pub const WRITEBACK_CACHE: u32 = 1 << 16;
     pub const PARALLEL_DIROPS: u32 = 1 << 18;
     pub const MAX_PAGES: u32 = 1 << 22;
+    pub const HANDLE_KILLPRIV_V2: u32 = 1 << 28;
 }
 
 /// What an OPEN's reply asks for.
@@ -72,6 +73,7 @@ pub mod fopen {
 /// What the server tells the kernel unasked (`enum fuse_notify_code`).
 pub(super) const NOTIFY_INVAL_INODE: i32 = 2;
 pub(super) const NOTIFY_INVAL_ENTRY: i32 = 3;
+pub(super) const NOTIFY_STORE: i32 = 4;
 
 /// The protocol spoken: the newest whose replies are laid out as here.
 const MAJOR: u32 = 7;

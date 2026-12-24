@@ -3,10 +3,12 @@
 mod held;
 mod locked;
 mod old;
+mod privileges;
 mod shared;
 
 use super::{again, map::Map};
 pub use locked::writer;
+pub use privileges::apply;
 use rustix::fs::{FlockOperation, XattrFlags};
 use std::{
     fs::{File, OpenOptions},
@@ -97,86 +99,179 @@ impl Mounts {
 
 type Cell = fn(&Mounts) -> io::Result<()>;
 
-const CELLS: &[(&str, Cell)] = &[
-    ("requests to write a file", shared::requests_to_write),
+/// What a cell does without the writeback cache, and with it.
+#[derive(Clone, Copy)]
+enum Verdict {
+    Holds,
+    Breaks,
+    /// A race under the writeback cache: broken in most runs, not all.
+    Races,
+}
+
+use Verdict::{Breaks, Holds, Races};
+
+const HOLDS: [Verdict; 2] = [Holds, Holds];
+const CACHE_BREAKS: [Verdict; 2] = [Holds, Breaks];
+const CACHE_RACES: [Verdict; 2] = [Holds, Races];
+const NEVER: [Verdict; 2] = [Breaks, Breaks];
+
+/// Design section 5, and test 8b's descriptors opened while owned.
+const CELLS: &[(&str, Cell, [Verdict; 2])] = &[
     (
         "owned: names and attributes",
         held::owned_names_and_attributes,
+        CACHE_BREAKS,
     ),
-    ("owned: clean pages", held::owned_clean_pages),
-    ("owned: dirty mapped pages", held::owned_dirty_pages),
-    ("taken back", held::taken_back),
-    ("taken back under load", held::taken_back_under_load),
+    ("owned: clean pages", held::owned_clean_pages, HOLDS),
+    ("owned: dirty mapped pages", held::owned_dirty_pages, HOLDS),
+    ("taken back", held::taken_back, CACHE_BREAKS),
+    ("taken back under load", held::taken_back_under_load, HOLDS),
     (
         "not owned: names and attributes",
         shared::shared_names_and_attributes,
+        CACHE_BREAKS,
     ),
-    ("not owned: clean pages", shared::shared_clean_pages),
+    (
+        "not owned: clean pages",
+        shared::shared_clean_pages,
+        CACHE_BREAKS,
+    ),
     (
         "not owned: open across a change",
         shared::open_across_a_change,
+        CACHE_BREAKS,
     ),
-    ("not owned: same mtime", shared::same_mtime),
+    ("not owned: same mtime", shared::same_mtime, CACHE_BREAKS),
     (
         "not owned: append with an old size",
         shared::append_with_an_old_size,
+        CACHE_BREAKS,
     ),
-    ("not owned: dirty mapped pages", shared::shared_dirty_pages),
-    ("not owned: mapped reads", shared::mapped_reads),
-    ("locked: fresh and flushed", locked::locked),
-    ("restored: at the first request", held::restored),
-    ("restored: mapping only", held::restored_mapping),
-    ("lost: dirty mapped pages", held::lost_dirty_pages),
-    ("16 writers lock, append, unlock", locked::appenders),
-    ("old fd: flock and read after an append", old::lock_and_read),
-    ("old fd: fstat after an append", old::length),
-    ("old fd: lseek(SEEK_END)", old::seek_end),
+    (
+        "not owned: dirty mapped pages",
+        shared::shared_dirty_pages,
+        HOLDS,
+    ),
+    (
+        "not owned: mapped reads",
+        shared::mapped_reads,
+        CACHE_BREAKS,
+    ),
+    ("locked: fresh and flushed", locked::locked, HOLDS),
+    (
+        "locked: append to a longer file",
+        locked::append_under_a_lock,
+        HOLDS,
+    ),
+    (
+        "locked: append to a file cut short",
+        locked::append_after_a_cut,
+        CACHE_BREAKS,
+    ),
+    (
+        "locked: beside a read of the last page",
+        locked::lock_beside_a_read,
+        HOLDS,
+    ),
+    ("restored: at the first request", held::restored, HOLDS),
+    ("restored: mapping only", held::restored_mapping, HOLDS),
+    ("lost: dirty mapped pages", held::lost_dirty_pages, HOLDS),
+    (
+        "16 writers lock, append, unlock",
+        locked::appenders,
+        CACHE_RACES,
+    ),
+    (
+        "old fd: flock and read after an append",
+        old::lock_and_read,
+        HOLDS,
+    ),
+    ("old fd: fstat after an append", old::length, CACHE_BREAKS),
+    ("old fd: lseek(SEEK_END)", old::seek_end, CACHE_BREAKS),
     (
         "old fd: lseek(SEEK_END) a second later",
         old::seek_end_later,
+        CACHE_BREAKS,
     ),
-    ("old fd: O_APPEND under a lock", old::append),
-    ("old fd: position after O_APPEND", old::position),
-    ("old fd: mmap after fstat", old::mapping),
-    ("old fd: fstat and read after a truncate", old::truncated),
+    ("old fd: O_APPEND under a lock", old::append, HOLDS),
+    // The one false cell without the writeback cache: no lock, no request
+    // before the write, so the kernel takes its own length (6.1 file.c:1356).
+    (
+        "old fd: position after O_APPEND, unlocked",
+        old::position,
+        NEVER,
+    ),
+    ("old fd: mmap after fstat", old::mapping, CACHE_BREAKS),
+    (
+        "old fd: fstat and read after a truncate",
+        old::truncated,
+        CACHE_BREAKS,
+    ),
     (
         "old fd: O_APPEND after a truncate",
         old::append_after_truncate,
+        CACHE_BREAKS,
     ),
-    ("old fd: mtime after a change", old::mtime),
-    ("new open after a truncate", old::new_open),
+    ("old fd: mtime after a change", old::mtime, CACHE_BREAKS),
+    ("new open after a truncate", old::new_open, HOLDS),
     (
         "descriptors from before and after share a mapping",
         old::shared_mapping,
+        HOLDS,
     ),
-    ("MAP_SHARED on a file opened DIRECT_IO", old::direct_mapping),
+    // Why not DIRECT_IO for what is not owned (6.1 file.c:2507).
+    (
+        "MAP_SHARED on a file opened DIRECT_IO",
+        old::direct_mapping,
+        NEVER,
+    ),
+    ("privileges, as ext4", privileges::as_ext4, HOLDS),
+    ("requests to write a file", shared::requests_to_write, HOLDS),
 ];
 
 /// A cell that has not ended by now hangs.
 const LIMIT: Duration = Duration::from_secs(120);
 
 pub fn run(dir: &Path) -> io::Result<()> {
-    let mut failed = 0;
-    for (name, cell) in CELLS {
+    let writeback = usize::from(std::env::var_os(super::WRITEBACK).is_some());
+    let mut wrong = 0;
+    for (name, cell, holds) in CELLS {
         let mounts = Mounts {
             a: dir.join("a"),
             b: dir.join("b"),
         };
         let (done, ended) = std::sync::mpsc::channel();
         let began = Instant::now();
+        let cell = *cell;
         thread::spawn(move || done.send(cell(&mounts)));
-        match ended.recv_timeout(LIMIT) {
-            Ok(Ok(())) => println!("CELL PASS {name} ({} ms)", began.elapsed().as_millis()),
-            Ok(Err(e)) => {
-                failed += 1;
-                println!("CELL FAIL {name}: {e}");
-            }
+        let result = match ended.recv_timeout(LIMIT) {
+            Ok(result) => result,
             Err(e) => {
-                println!("CELL FAIL {name}: hung or panicked ({e})");
+                println!("CELL WRONG {name}: hung or panicked ({e})");
                 std::process::exit(3);
             }
-        }
+        };
+        let expected = holds.get(writeback).copied().unwrap_or(Holds);
+        let as_expected = match expected {
+            Holds => result.is_ok(),
+            Breaks => result.is_err(),
+            Races => true,
+        };
+        wrong += u32::from(!as_expected);
+        let verdict = match (&result, as_expected) {
+            (Ok(()), true) => "PASS",
+            (Err(_), true) => "RED",
+            _ => "WRONG",
+        };
+        let why = result.err().map_or_else(String::new, |e| format!(": {e}"));
+        println!(
+            "CELL {verdict} {name} ({} ms){why}",
+            began.elapsed().as_millis()
+        );
     }
-    println!("CELLS {} run, {failed} failed", CELLS.len());
-    check("a cell failed", failed == 0)
+    println!(
+        "CELLS writeback={writeback}: {} run, {wrong} not as the table says",
+        CELLS.len()
+    );
+    check("a cell is not as the table says", wrong == 0)
 }

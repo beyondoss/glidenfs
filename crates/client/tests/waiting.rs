@@ -4,6 +4,8 @@
 //!
 //! Roles of this binary as in `restart.rs`: the parent mounts, each server is
 //! a child, and each waiting program is one too.
+#[allow(dead_code, reason = "each test uses what it needs")]
+mod guest;
 use glidenfs_client::fuse::{
     self, Call, Config, Device, Filesystem, Request, Waiting, flag,
     reply::{self, Attr},
@@ -119,10 +121,10 @@ fn waiter(dir: &Path) -> io::Result<()> {
     Ok(rustix::fs::flock(&file, FlockOperation::LockExclusive)?)
 }
 
-/// Whether the process is in the kernel's `flock`.
+/// Whether the process is in `flock` (x86-64 system call 73).
 fn blocked(child: &Child) -> bool {
-    let stack = std::fs::read_to_string(format!("/proc/{}/stack", child.id()));
-    stack.is_ok_and(|s| s.contains("flock"))
+    let call = std::fs::read_to_string(format!("/proc/{}/syscall", child.id()));
+    call.is_ok_and(|s| s.starts_with("73 "))
 }
 
 fn until(what: &str, mut done: impl FnMut() -> bool) -> io::Result<()> {
@@ -153,10 +155,7 @@ fn killed(child: Option<Child>) -> io::Result<u128> {
 
 /// Another program's requests are answered while they all wait.
 fn answered(dir: &Path) -> io::Result<()> {
-    let mut stat = Command::new("stat")
-        .arg(dir.join("mnt/f"))
-        .stdout(Stdio::null())
-        .spawn()?;
+    let mut stat = again("stat")?.env(DIR, dir).spawn()?;
     until("a stat beside the waiters", || {
         stat.try_wait().is_ok_and(|s| s.is_some())
     })
@@ -226,7 +225,9 @@ fn main() -> io::Result<()> {
     match std::env::var(ROLE).as_deref() {
         Ok("server") => server(&dir()?),
         Ok("waiter") => waiter(&dir()?),
+        Ok("stat") => std::fs::metadata(dir()?.join("mnt/f")).map(drop),
         Ok("parent") => parent(),
+        _ if guest::is_init() => guest::init(|| again("parent")),
         _ => {
             // Fails, never skips, where there is no sudo.
             let status = Command::new("sudo")
