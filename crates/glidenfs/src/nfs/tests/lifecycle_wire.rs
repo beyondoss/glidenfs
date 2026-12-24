@@ -5,8 +5,8 @@
 use super::principals::{Who, anonymous, who};
 use super::*;
 use crate::status::{
-    BAD_SESSION, BAD_XDR, CLIENTID_BUSY, COMPLETE_ALREADY, INVAL, MISORDERED, NOENT, NOT_SAME,
-    OP_NOT_IN_SESSION, REP_TOO_BIG_TO_CACHE, STALE_CLIENT, TOOSMALL,
+    BAD_SESSION, BAD_XDR, CLIENTID_BUSY, COMPLETE_ALREADY, INVAL, MISORDERED, NO_FH, NOENT,
+    NOT_SAME, OP_NOT_IN_SESSION, REP_TOO_BIG_TO_CACHE, STALE_CLIENT, TOOSMALL,
 };
 
 const OP_EXCHANGE_ID: u32 = 42;
@@ -280,6 +280,31 @@ fn cs_creation_replay_outlives_its_session_and_completion_is_per_client() -> Res
     };
     assert_eq!(complete(1)?, OK);
     assert_eq!(complete(2)?, COMPLETE_ALREADY.0);
+    Ok(())
+}
+
+// Audit row G-17. RFC 8881 §18.51.3: "Presence of a current filehandle is
+// required when rca_one_fs is set to TRUE", and for a file system that is not
+// migrating "the operation returns NFS4_OK and is otherwise ignored": the
+// global completion is still to be done, once.
+#[test]
+fn cs_reclaim_complete_for_one_file_system_needs_a_filehandle_and_changes_nothing() -> Result<()> {
+    const PUTROOTFH: u32 = 24;
+    let f = Fixture::new()?;
+    let mut by = who("alice");
+    let client = pending(&f, &mut by, b"client", 1)?;
+    let (status, session) = f.create_as(&mut by, client, 1)?;
+    assert_eq!(status, OK);
+    let complete = |serial, ops: &[&[u32]]| {
+        f.on_slot(session, (0, serial, 0, false), ops)
+            .map(|(status, ..)| status)
+    };
+    let one_fs: &[u32] = &[OP_RECLAIM_COMPLETE, 1];
+    let global: &[u32] = &[OP_RECLAIM_COMPLETE, 0];
+    assert_eq!(complete(1, &[one_fs])?, NO_FH.0, "no filehandle");
+    assert_eq!(complete(2, &[&[PUTROOTFH], one_fs])?, OK);
+    assert_eq!(complete(3, &[global])?, OK, "not completed by the one_fs form");
+    assert_eq!(complete(4, &[global])?, COMPLETE_ALREADY.0);
     Ok(())
 }
 
