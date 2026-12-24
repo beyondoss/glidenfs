@@ -37,6 +37,10 @@ macro_rules! survives {
     }};
 }
 
+fn listed<T, const MAX: usize>(values: Vec<T>) -> Coded<List<T, MAX>> {
+    List::new(values).ok_or(Malformed)
+}
+
 const SESSION: SessionId = SessionId([2; 16]);
 const AT: Position = Position {
     boot: Boot(3),
@@ -147,8 +151,9 @@ fn every_call_and_result_survives() -> Coded<()> {
     });
     survives!(Hello::Welcome {
         applied: AT,
-        held: vec![GrantId(1), GrantId(2)],
+        held: listed(vec![GrantId(1), GrantId(2)])?,
     });
+    survives!(Hello::Unknown { next: AT });
     survives!(Hello::Version(2));
     survives!(GrantArgs {
         session: SESSION,
@@ -157,7 +162,7 @@ fn every_call_and_result_survives() -> Coded<()> {
     survives!(Some(Granted {
         grant: GrantId(1),
         applied: AT,
-        node: vec![2, 11],
+        node: listed(vec![2, 11])?,
         room: Room {
             opens: 1,
             locks: 2,
@@ -171,7 +176,7 @@ fn every_call_and_result_survives() -> Coded<()> {
         cursor: Cursor(4),
     });
     survives!(Page {
-        nodes: vec![Node {
+        nodes: listed(vec![Node {
             parent: 2,
             name: Bytes(b"n"),
             handle: Bytes(b"fh"),
@@ -181,13 +186,56 @@ fn every_call_and_result_survives() -> Coded<()> {
                 ..Attr::default()
             },
             target: Bytes(b"abc"),
-        }],
+        }])?,
         next: Some(Cursor(8)),
     });
-    survives!(Applied { upto: AT });
+    survives!(Applied {
+        upto: AT,
+        made: listed(vec![Known {
+            id: Made(7),
+            handle: Bytes(b"fh"),
+        }])?,
+    });
     survives!(SyncArgs {
         session: SESSION,
         upto: AT,
+        known: Seq(3),
+    });
+    survives!(AdoptArgs {
+        session: SESSION,
+        grant: GrantId(1),
+        opens: listed(vec![AdoptOpen {
+            id: 5,
+            file: Object::Created { id: Made(7) },
+            access: 3,
+        }])?,
+        locks: listed(vec![AdoptLock {
+            open: 5,
+            owner: 6,
+            offset: 0,
+            length: u64::MAX,
+            write: true,
+        }])?,
+    });
+    survives!(Adopted {
+        opens: listed(vec![AdoptedOpen {
+            id: 5,
+            stateid: [3; 16],
+            change: 9,
+        }])?,
+        locks: listed(vec![AdoptedLock {
+            open: 5,
+            owner: 6,
+            stateid: [4; 16],
+        }])?,
+    });
+    survives!(RenewArgs {
+        session: SESSION,
+        grants: listed(vec![GrantId(1)])?,
+    });
+    survives!(Renewed {
+        recalled: listed(vec![GrantId(1)])?,
+        stale: listed(vec![GrantId(2)])?,
     });
     survives!(ReleaseArgs {
         session: SESSION,
@@ -205,6 +253,18 @@ fn every_call_and_result_survives() -> Coded<()> {
         survives!(answer);
     }
     Ok(())
+}
+
+// A count past the limit is refused before anything is read for it.
+#[test]
+fn a_list_longer_than_its_type_is_neither_built_nor_read() {
+    assert!(List::<u64, 2>::new(vec![1, 2, 3]).is_none());
+    let mut out = Output::default();
+    out.words(&[3, 0, 1, 0, 2, 0, 3]);
+    assert_eq!(
+        List::<u64, 2>::decode(&mut Input(&out.0)).err(),
+        Some(Malformed)
+    );
 }
 
 // A refusal that read back as success or as a lost log would be silent.
