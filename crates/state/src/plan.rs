@@ -303,6 +303,24 @@ pub enum Turn<T: Types> {
     Run(Plan<T>),
 }
 
+/// One thing a change made outside any plan moved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Moved<O> {
+    /// An object's bytes, attributes or link count.
+    Object(O),
+    /// A directory's entries.
+    Directory(O),
+    /// A name of `object` in `dir` went, its last one when `last`.
+    Name {
+        /// Where the name was.
+        dir: O,
+        /// What it named.
+        object: O,
+        /// Whether it was its last name.
+        last: bool,
+    },
+}
+
 /// What one call into State asks of the server.
 #[must_use]
 #[derive(Debug)]

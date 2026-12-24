@@ -102,6 +102,10 @@ pub(crate) fn handle_for_test(volume: &Volume, file: &File) -> io::Result<Vec<u8
     Ok(object::of(&volume.identity_key, file)?.to_vec())
 }
 #[cfg(test)]
+pub(crate) fn object_for_test(handle: &[u8]) -> crate::xdr::Result<ObjectId> {
+    object::parse(handle)
+}
+#[cfg(test)]
 mod persistent_rows;
 mod readdir;
 pub(crate) mod records;

@@ -212,6 +212,7 @@ impl Ownership {
             time: args.time,
             recovery: recovery.as_deref(),
             redo: turn.redo,
+            moved: Vec::new(),
         });
         // Placed before the kernel is told: not knowing where a file is must
         // end nothing.
@@ -352,7 +353,10 @@ impl Ownership {
             | wire::Change::Drop { .. } => self.forget_kept(OwnerId(lent.owner))?,
             wire::Change::Create { .. } | wire::Change::Setattr { .. } => {}
         }
-        Ok(export.volume.enact(lent, &args.change, placed)?)
+        let ran = export.volume.enact(lent, &args.change, placed);
+        // Failed half way too: a plain client looks again at what was touched.
+        export.core.made_outside(&std::mem::take(&mut lent.moved));
+        Ok(ran?)
     }
 }
 
