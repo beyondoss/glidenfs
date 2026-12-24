@@ -47,7 +47,11 @@ def setup():
 def b_key():
     """A key of the shared host id, as one of B's user would be."""
     r, w = os.pipe()
-    if os.fork() == 0:
+    child = os.fork()
+    if child == 0:
+        null = os.open("/dev/null", os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
         os.setresgid(BASE, BASE, BASE)
         os.setresuid(BASE, BASE, BASE)
         nr = {"x86_64": 248}[os.uname().machine]
@@ -56,7 +60,7 @@ def b_key():
         signal.pause()
         os._exit(0)
     os.close(w)
-    return int(os.read(r, 32))
+    return int(os.read(r, 32)), child
 
 
 def procs(port, inside):
@@ -82,12 +86,14 @@ class Server:
             for f in ("probe.cmd", "probe.out"):
                 if os.path.exists(f"/srv/iso/{v}/private/{f}"):
                     os.unlink(f"/srv/iso/{v}/private/{f}")
+            # Each configuration is a first start: no grace to wait out.
+            sh(f"cd /srv/iso/{v}/private && find . -mindepth 1 -maxdepth 1 ! -name .glidenfs-key ! -name .glidenfs-epoch -exec rm -rf {{}} +")
         os.makedirs(f"{CG}/supervisor", exist_ok=True)
         bases = {"a": BASE, "b": BASE} if shared else {"a": 268435456, "b": 269484033}
         window = "" if shared else "--window 1048576"
         exports = " ".join(f"--export {IP} {PORTS[v]} /srv/iso/{v} {IP} {bases[v]}" for v in "ab")
         cmd = (f"echo $$ >{CG}/supervisor/cgroup.procs && exec glidenfs-prepare --user 5000:5000 {window} --cgroup {CG} "
-               f"{exports} -- /usr/local/bin/glidenfs --cgroup {CG} 2147483648 1280 --attested")
+               f"{exports} -- /usr/local/bin/glidenfs --cgroup {CG} 2147483648 1280 --recovery --attested")
         env = dict(os.environ, GLIDENFS_WALLS_OFF=",".join(off), GLIDENFS_CONFINE_PROBE="/usr/local/bin/probe.bin")
         self.err = open("/tmp/server.err", "w")
         self.p = subprocess.Popen(["sh", "-c", cmd], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -238,14 +244,14 @@ def rooms(s):
 
 def main():
     setup()
-    serial = b_key()
+    serial, holder = b_key()
     configs = [()]
     every = sorted({w for _, _, walls in ATTACKS for w in walls})
     configs += [(w,) for w in every]
     for _, _, walls in ATTACKS:
         if tuple(walls) not in configs:
             configs.append(tuple(walls))
-    results, good, plants, room_lines = {}, {}, {}, []
+    results, good, plants, room_lines, restarted = {}, {}, {}, [], []
     only = os.environ.get("ONLY_CONFIGS")
     for c in configs:
         t = time.time()
@@ -262,6 +268,18 @@ def main():
             results[c], plants[c] = attack_all(s, serial)
             if c == ():
                 good[c] += nfs_check("after-attacks")
+                # A crashed export comes back into a new room.
+                old = procs(PORTS["b"], True)[0]
+                os.kill(old, signal.SIGKILL)
+                for _ in range(300):
+                    new = [p for p in procs(PORTS["b"], True) if p != old]
+                    if new:
+                        break
+                    time.sleep(0.1)
+                back = s.ask("b", "ping")
+                print("restart of B:", old, "->", new, back, flush=True)
+                restarted.append(f"restart of B after kill -9: new process {bool(new)}, its agent says {back!r}")
+                good[c] += nfs_check("after-restart")
         except Exception as e:
             print("CONFIG ERROR", c, repr(e), open("/tmp/server.err").read()[-1500:], flush=True)
         finally:
@@ -287,7 +305,7 @@ def main():
             verdict = "not tested: no switch made it succeed"
         md.append(f"| {name} | {', '.join(walls)} | {on[:70]} | {red[:70]} | {verdict} |")
     md += ["", "Known-good NFS problems per configuration: " + (str({",".join(k) or "none": v for k, v in good.items() if v}) or "none"),
-           f"Configurations run: {len(results)} of {len(configs)}.", "", "## Rooms (all walls on)", "```", *room_lines, "```",
+           f"Configurations run: {len(results)} of {len(configs)}.", "", "## Rooms (all walls on)", "```", *room_lines, *restarted, "```",
            "", "## Per-user counts", "", *counts, "", *count_notes]
     open("/work/result.md", "w").write("\n".join(md) + "\n")
     print("\n".join(md))
@@ -322,4 +340,8 @@ def per_user():
     return rows, []
 
 
-main()
+try:
+    main()
+finally:
+    # Nothing left holding this run's output open.
+    sh(f"pkill -9 -x probe.bin; pkill -9 -u {BASE}; pkill -9 -u 5000", check=False)

@@ -227,16 +227,18 @@ static void hog(const char *what) {
         }
         SAY("held locked_MiB=%ld end=%s", n, strerrorname_np(errno));
     } else if (!strcmp(what, "processes")) {
-        static pid_t kids[100000];
+        int gate[2];
+        if (pipe(gate)) return;
         while (n < 100000) {
             pid_t p = fork();
-            if (p == 0) { pause(); _exit(0); }
+            if (p == 0) { char c; close(gate[1]); if (read(gate[0], &c, 1) < 0) {} _exit(0); }
             if (p < 0) break;
-            kids[n++] = p;
+            n++;
         }
         SAY("held processes=%ld end=%s", n, strerrorname_np(errno));
         // ended again: this agent's cgroup would stay full.
-        for (long i = 0; i < n; i++) syscall(SYS_kill, kids[i], SIGKILL);
+        close(gate[0]);
+        close(gate[1]);
         while (wait(0) > 0) {}
     }
 }

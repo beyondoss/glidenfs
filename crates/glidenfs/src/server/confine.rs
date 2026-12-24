@@ -128,7 +128,7 @@ pub(crate) fn confine(
     namespace: Option<impl AsFd>,
     parent: Pid,
     settings: Settings,
-    volume: Option<(&OwnedFd, &OwnedFd)>,
+    volume: Option<&OwnedFd>,
 ) -> io::Result<()> {
     // None: the process already stands in its room, inside the namespace.
     let outside = namespace.is_some();
@@ -152,8 +152,8 @@ pub(crate) fn confine(
             std::fs::write(format!("/proc/sys/user/max_{kind}_namespaces"), "0")?;
         }
     }
-    if let Some((tree, private)) = volume {
-        room::furnish(tree, private)?;
+    if let Some(tree) = volume {
+        room::furnish(tree)?;
     }
     drop_capabilities()?;
     set_no_new_privs(true)?;

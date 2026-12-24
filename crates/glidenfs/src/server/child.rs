@@ -206,7 +206,7 @@ fn opened(owner: Option<Owner>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)
         None::<OwnedFd>,
         owner.supervisor,
         owner.settings,
-        Some((&tree, &private)),
+        Some(&tree),
     )?;
     let mut root = VolumeRoot::within(tree, private)?;
     // Before READY: a helper that does not open what this serves is no export.

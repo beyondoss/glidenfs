@@ -7,8 +7,8 @@
 use nix::sched::{CloneFlags, unshare};
 use rustix::{
     mount::{
-        MountFlags, MountPropagationFlags, MoveMountFlags, UnmountFlags, mount, mount_bind_recursive,
-        mount_change, mount_remount, move_mount, unmount,
+        MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_bind_recursive, mount_change,
+        mount_remount, unmount,
     },
     process::{Pid, Signal, kill_process, pivot_root, set_parent_process_death_signal},
     thread::{
@@ -99,9 +99,11 @@ pub(crate) fn stand_outside(
     }
 }
 
-/// Make the mount namespace hold the volume's two mounts and `/proc`, nothing
-/// else. Needs `CAP_SYS_ADMIN` of the namespace.
-pub(crate) fn furnish(tree: &OwnedFd, private: &OwnedFd) -> io::Result<()> {
+/// Make the mount namespace hold `/proc` and nothing else: the volume is the
+/// two descriptors handed over. Attaching them here would use them up: the
+/// next process of this export gets the same ones. Needs `CAP_SYS_ADMIN` of the
+/// namespace.
+pub(crate) fn furnish(tree: &OwnedFd) -> io::Result<()> {
     if off("mnt") {
         return Ok(());
     }
@@ -115,13 +117,10 @@ pub(crate) fn furnish(tree: &OwnedFd, private: &OwnedFd) -> io::Result<()> {
     let block = fs::read_link(format!("/sys/dev/block/{id}"))?;
     let room = Path::new("/mnt");
     mount("tmpfs", room, "tmpfs", MountFlags::NOSUID | MountFlags::NODEV, None)?;
-    for name in ["proc", "v000", "private", "old", "sys", "sys/dev", "sys/dev/block"] {
+    for name in ["proc", "old", "sys", "sys/dev", "sys/dev/block"] {
         fs::create_dir(room.join(name))?;
     }
     std::os::unix::fs::symlink(block, room.join("sys/dev/block").join(id))?;
-    let flags = MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH;
-    move_mount(tree, "", rustix::fs::CWD, room.join("v000"), flags)?;
-    move_mount(private, "", rustix::fs::CWD, room.join("private"), flags)?;
     if off("pid") {
         // A procfs of the host's processes cannot be made anew: keep it.
         mount_bind_recursive("/proc", room.join("proc"))?;
