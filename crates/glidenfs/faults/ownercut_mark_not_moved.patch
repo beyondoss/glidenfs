@@ -2,12 +2,12 @@ A name change runs past the batch of the mark without moving it.
 ownercut: --seeds 1 --cuts 200 --groups 40 --jobs 8
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
-@@ -324,7 +324,7 @@
+@@ -327,7 +327,7 @@
          };
          if let Some(names) = names {
              let touch = names.touch(|id| lent.made.get(id));
--            if lent.made.batch(touch) {
-+            if lent.made.batch(touch) && lent.at == 0 {
+-            if lent.made.must_mark(&touch) {
++            if lent.made.must_mark(&touch) && lent.at == 0 {
                  let before = Position(lent.at - 1);
-                 // Before the change: nothing of it is done if this fails.
-                 let marked = lock(&self.store)?.mark(OwnerId(lent.owner), before, false);
+                 // Before the change: nothing of it is done if this fails, and
+                 // the batch is as it was.
