@@ -1861,6 +1861,10 @@ entry, so the mount works as plain NFS until there is room. What the log holds
 stays and is sent. The owner id and boot number are written over themselves; a
 worker that finds no block for them starts anyway and writes them before the
 first grant.
+The two names of a log, its owner and boot files, are synced with their folder
+when a worker takes the log up (never per call): under another owner or an older
+boot number the server would refuse what the log still has to send. An emptied
+owner file is read back from the log.
 
 A lock on an owned file is the holder's alone: nobody else can hold one that
 conflicts, because their open recalls the grant first. Adoption hands the

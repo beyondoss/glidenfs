@@ -223,7 +223,7 @@ impl Owned {
         if let Err(e) = self.ring.append(stamp, draft.time, &draft.change) {
             // The change did not happen: the kernel drops what is not written.
             self.event(Event::WorkerRestarted, clock)?;
-            if !ring::no_room(&e) || !self.holder.grants.is_empty() || true {
+            if !ring::no_room(&e) || self.holder.grants.is_empty() {
                 return Err(e);
             }
             self.without_room(&e, clock)?;

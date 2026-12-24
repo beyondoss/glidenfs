@@ -188,3 +188,30 @@ fn a_read_is_the_file_the_changes_make() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Two workers of one log, with a power cut that left `lost` empty between
+/// them, the guest booting again: the second is the same owner, finds what was
+/// logged, and numbers its boot past the first's.
+#[test]
+fn an_emptied_name_does_not_orphan_the_log() -> io::Result<()> {
+    for lost in ["owner", "boot"] {
+        let folder = Folder::new(&format!("emptied-{lost}"))?;
+        let id = folder.0.join("boot-id");
+        std::fs::write(&id, "one")?;
+        identity(&folder.0, OWNER)?;
+        let first = Booted::of(&folder.0, &id, None)?;
+        let mut ring = Ring::open(&folder.0, OWNER)?;
+        write(&mut ring, 1, 0, &[1; 100], 0)?;
+        drop(ring);
+        std::fs::write(folder.0.join(lost), [])?;
+        std::fs::write(&id, "two")?;
+        // What a new mount would take for itself.
+        let owner = identity(&folder.0, OwnerId(8))?;
+        assert_eq!(owner, OWNER, "with {lost} empty");
+        let ring = Ring::open(&folder.0, owner)?;
+        assert_eq!(ring.last(), Some(Position(1)), "with {lost} empty");
+        let second = Booted::of(&folder.0, &id, ring.latest_boot())?;
+        assert!(second.number > first.number, "with {lost} empty");
+    }
+    Ok(())
+}

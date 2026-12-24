@@ -3,8 +3,9 @@
 //!
 //! A queue of segment files, not a cache. Each is preallocated, written in
 //! whole pages and unlinked once the server holds all of it durably, which
-//! drops its dirty pages without writing them. Nothing is ever flushed: the
-//! page cache outlives the worker, and a guest that dies keeps a prefix.
+//! drops its dirty pages without writing them. No entry is ever flushed: the
+//! page cache outlives the worker, and a guest that dies keeps a prefix. Only
+//! what names the log, its owner and boot, is synced.
 //!
 //! The index (where each entry is, and which bytes of which file it holds) is
 //! memory, rebuilt by reading the segments. How much the log may hold is
@@ -146,6 +147,8 @@ pub struct Ring {
     scratch: Vec<u8>,
     /// The boot to keep beside the log.
     boot: Option<Booted>,
+    /// The owner and the boot are on disk.
+    named: bool,
 }
 
 fn name(folder: &Path, first: u64) -> PathBuf {
@@ -188,6 +191,7 @@ impl Ring {
             released: 0,
             scratch: Vec::new(),
             boot: None,
+            named: false,
         };
         let mut over = false;
         for first in found(folder)? {
@@ -280,6 +284,11 @@ impl Ring {
     /// The last entry's position, if the log holds one.
     pub fn last(&self) -> Option<Position> {
         self.entries.back().map(|m| m.stamp.position)
+    }
+
+    /// The boot of the last entry's writer, if the log holds one.
+    pub fn latest_boot(&self) -> Option<Boot> {
+        self.entries.back().map(|m| m.stamp.boot)
     }
 
     /// The owner id the log is under.

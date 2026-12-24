@@ -101,8 +101,8 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     let kept = Kept::open(medium(&device)?, GEOMETRY)?;
     let name = kept.mount()?;
     let owner = ring::identity(&settings.ring, first_owner(name))?;
-    let booted = ring::Booted::of(&settings.ring, &settings.boot_id)?;
     let mut ring = Ring::open(&settings.ring, owner)?;
+    let booted = ring::Booted::of(&settings.ring, &settings.boot_id, ring.latest_boot())?;
     ring.booted(booted);
     let fresh = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, booted.number);
     let tree = Tree::open(&kept)?;
