@@ -3,6 +3,7 @@
 //! locked changes only when the holder's kernel says so, under the state's
 //! lock, which the take back reads them under too.
 use super::{Asked, Mount, Owned, Reply, Step, route::Subject};
+use crate::mount::files::answered;
 use crate::{
     fuse::{Lock, LockKind, reply},
     nfs::{self, LockOwner, OpenId, Range},
@@ -44,16 +45,21 @@ fn unlock(id: LockId, keeps: bool) -> Call {
 }
 
 impl Mount {
-    /// Whether another owner holds a lock of `node` that cannot be had beside
-    /// `asked`: under an open answered here, or under one the server has, which
+    /// A lock another owner holds of `node` that cannot be had beside `asked`:
+    /// under an open answered here, or under one the server has, which
     /// this mount may also have locked through while the file is lent.
-    fn in_the_way(&self, state: &State, node: NodeId, owner: LockOwner, asked: Range) -> bool {
+    fn in_the_way(
+        &self,
+        state: &State,
+        node: NodeId,
+        owner: LockOwner,
+        asked: Range,
+    ) -> Option<Range> {
         let handle = state.named(node);
         let handle = handle.as_ref().map_or(&[][..], |h| &h.0[..]);
-        let mut others = self.client.locks_of(node.0, handle).into_iter();
-        others.any(|locks| {
-            locks.owner != owner && locks.held.iter().any(|held| conflicts(*held, asked))
-        })
+        let all = self.client.locks_of(node.0, handle).into_iter();
+        let mut theirs = all.filter(|locks| locks.owner != owner).flat_map(|l| l.held);
+        theirs.find(|held| conflicts(*held, asked))
     }
 
     /// Let `owner` go of `cut` under `open`.
@@ -119,21 +125,9 @@ impl Mount {
             return self.to_server_after_all(asked, Subject::Object(asked.node));
         }
         let state = self.owner.state();
-        let taken = self.in_the_way(&state, asked.node, LockOwner(owner), range(lock));
+        let held = self.in_the_way(&state, asked.node, LockOwner(owner), range(lock));
         drop(state);
-        let answer = if taken {
-            Lock {
-                start: 0,
-                end: u64::MAX >> 1,
-                kind: LockKind::Write,
-                pid: 0,
-            }
-        } else {
-            Lock {
-                kind: LockKind::Unlock,
-                ..lock
-            }
-        };
+        let answer = answered(lock, held);
         Ok(Some(Reply::Data(reply::lock(answer).to_vec())))
     }
 
@@ -162,7 +156,7 @@ impl Mount {
             drop(state);
             return self.to_server_after_all(asked, Subject::Object(node));
         };
-        if self.in_the_way(&state, node, owner, range(lock)) {
+        if self.in_the_way(&state, node, owner, range(lock)).is_some() {
             return if wait {
                 Err(Step::Again)
             } else {

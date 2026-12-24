@@ -27,10 +27,10 @@ def take(fd, kind, start, length=1):
         raise
 
 
-def held(path):
-    """Hold an exclusive lock until told to go."""
+def held(path, shared=""):
+    """Hold a lock until told to go: exclusive, or shared."""
     fd = os.open(path, os.O_RDWR)
-    if not take(fd, fcntl.LOCK_EX, GUARD):
+    if not take(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX, GUARD):
         sys.exit("the first lock was refused")
     print("held", flush=True)
     sys.stdin.readline()
@@ -39,6 +39,18 @@ def held(path):
 def tried(path):
     fd = os.open(path, os.O_RDWR)
     print("taken" if take(fd, fcntl.LOCK_EX, GUARD) else "refused", flush=True)
+
+
+def ask(path):
+    """What F_GETLK says is in the way of a write and of a read lock."""
+    fd = os.open(path, os.O_RDWR)
+    kinds = {fcntl.F_RDLCK: "read", fcntl.F_WRLCK: "write", fcntl.F_UNLCK: "free"}
+    said = []
+    for wanted in (fcntl.F_WRLCK, fcntl.F_RDLCK):
+        flock = struct.pack("hhqqi4x", wanted, os.SEEK_SET, 0, 8, 0)
+        kind, _, start, length, _ = struct.unpack("hhqqi4x", fcntl.fcntl(fd, fcntl.F_GETLK, flock))
+        said.append(kinds[kind] if kind == fcntl.F_UNLCK else f"{kinds[kind]} {start} {length}")
+    print(", ".join(said), flush=True)
 
 
 def one(path, until):
@@ -180,5 +192,5 @@ def sqlite(path, seconds, number, reconnect):
     sys.exit(1 if bad or wrong or rows != acked or not acked else 0)
 
 
-commands = {"held": held, "try": tried, "storm": storm, "sqlite": sqlite}
+commands = {"held": held, "ask": ask, "try": tried, "storm": storm, "sqlite": sqlite}
 commands[sys.argv[1]](*sys.argv[2:])

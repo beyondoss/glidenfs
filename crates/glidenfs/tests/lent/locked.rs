@@ -67,6 +67,45 @@ fn path(of: &Path) -> io::Result<&str> {
         .ok_or_else(|| io::ErrorKind::InvalidInput.into())
 }
 
+/// What `ask` prints of `file`.
+fn asked(file: &str) -> io::Result<String> {
+    let mut asking = Script::start(&["ask", file])?;
+    let said = asking.line()?;
+    asking.ended("the asker")?;
+    Ok(said)
+}
+
+/// F_GETLK names the lock in the way as it is, a read lock as a read lock:
+/// asked at the server, then here of a lock the server has, then here of one
+/// taken here.
+fn asked_about(folder: &Path, unlent: &Path) -> io::Result<()> {
+    let file = folder.join("asked");
+    fs::write(&file, [0; 4096])?;
+    let file = path(&file)?;
+    let wanted = "read 0 1, free";
+    let hold = || -> io::Result<Script> {
+        let mut holder = Script::start(&["held", file, "shared"])?;
+        let said = holder.line()?;
+        check(|| format!("the holder said {said:?}"), said == "held")?;
+        Ok(holder)
+    };
+    let mut first = hold()?;
+    let at_server = asked(file)?;
+    fs::remove_file(unlent)?;
+    borrow(folder)?;
+    let across = asked(file)?;
+    first.tell()?;
+    first.ended("the first holder")?;
+    let mut second = hold()?;
+    let here = asked(file)?;
+    second.tell()?;
+    second.ended("the second holder")?;
+    check(
+        || format!("in the way, at the server {at_server:?}, across {across:?}, here {here:?}"),
+        [&at_server, &across, &here].iter().all(|said| *said == wanted),
+    )
+}
+
 /// A lock taken through the server's open holds against one taken after the
 /// folder was lent.
 fn across_the_lending(folder: &Path, unlent: &Path) -> io::Result<()> {
@@ -142,7 +181,8 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path) -> io::Result<()> {
     let mut failed = Vec::new();
     fs::write(unlent, b"")?;
     fs::create_dir(a)?;
-    let cases: [(&str, &dyn Fn() -> io::Result<()>); 5] = [
+    let cases: [(&str, &dyn Fn() -> io::Result<()>); 6] = [
+        ("asked", &|| asked_about(&made(a, "asked")?, unlent)),
         ("across", &|| across_the_lending(a, unlent)),
         ("storm", &|| stormed(a, b, unlent)),
         ("sqlite", &|| {
