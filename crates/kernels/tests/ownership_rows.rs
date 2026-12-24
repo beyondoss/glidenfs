@@ -1,4 +1,5 @@
 //! What the server keeps about owners, and what walking its grants costs.
+#![allow(clippy::panic, reason = "a wrong reply fails the test")]
 use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, Millis, NodeId, OwnerId, Position, Principal,
     server::{Event, Grant, MAX_GRANTS, MAX_WAITERS, Reply, Server, step},
