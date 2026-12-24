@@ -7,7 +7,7 @@
 //! handle open are forgotten ([`crate::notices`]).
 use crate::{
     fuse::{fopen, reply},
-    mount::{Asked, Handled, Mount, Reply, Step, attr, own::Owned},
+    mount::{Asked, Handled, Mount, Reply, Step, attr, files::listed, held, own::Owned},
     tree,
 };
 use glidenfs_kernels::ownership::{GrantId, NodeId};
@@ -47,10 +47,27 @@ fn cookie(name: &[u8]) -> u64 {
     (low >> 2) + 3
 }
 
+/// A page from after `offset`, with `.` and `..` where they belong. Every
+/// listing holds these: an empty kept one is never dropped.
+fn after_dots(node: NodeId, offset: u64, size: u32) -> reply::Dirents {
+    let mut out = reply::Dirents::new(size);
+    let folder = attr::entry_type(FileType::Directory);
+    let dots: [(u64, &[u8]); 2] = [(1, b"."), (2, b"..")];
+    for (next, name) in dots {
+        if offset < next && !out.push(tree::ino(node), next, folder, name, None) {
+            break;
+        }
+    }
+    out
+}
+
 impl Mount {
     pub(super) fn opendir(&self, asked: &mut Asked<'_, '_>) -> Handled {
         let node = asked.node;
-        let Some(grant) = self.holding(node) else {
+        // A handle of ours lists in our order for as long as it is open, so
+        // it is one only if every name can be had now.
+        let lent = self.filled(asked, node)?;
+        let Some(grant) = lent else {
             return Ok(Reply::Data(reply::opened(0, 0).to_vec()));
         };
         let mut state = self.owner.state();
@@ -112,10 +129,51 @@ impl Mount {
         {
             return Ok(Some(Reply::Data(data)));
         }
-        // Listed by the server, once it has what was logged: nothing has to
-        // be given back for that.
+        // The grant went in the middle of this listing: the server's names,
+        // once it has what was logged, in the order the listing began in.
         self.settle(asked.unique)?;
-        Ok(None)
+        let data = self.server_names(asked, offset, size)?;
+        Ok(Some(Reply::Data(data)))
+    }
+
+    /// The server's listing of the folder, from after the cookie of ours.
+    fn server_names(&self, asked: &Asked<'_, '_>, offset: u64, size: u32) -> Result<Vec<u8>, Step> {
+        let node = asked.node;
+        let folder = held(&self.owner.state(), node)?;
+        let mut after = Vec::new();
+        let (mut from, mut verifier) = (0, [0; 8]);
+        loop {
+            let page = self
+                .client
+                .readdir(&asked.cred, &folder.0, from, verifier)?;
+            verifier = page.verifier;
+            let last = page.entries.last().map(|entry| entry.cookie);
+            let state = self.owner.state();
+            for entry in page.entries {
+                let at = cookie(&entry.name);
+                if at <= offset {
+                    continue;
+                }
+                let known = match state.tree.find(node, &entry.name) {
+                    tree::Find::Node(known) => Some(known),
+                    tree::Find::Absent | tree::Find::Unknown => None,
+                };
+                let (ino, kind) = listed(known, &entry);
+                after.push((at, entry.name, ino, kind));
+            }
+            match last {
+                Some(last) if !page.end => from = last,
+                _ => break,
+            }
+        }
+        after.sort_unstable_by(|(a, x, ..), (b, y, ..)| (a, x).cmp(&(b, y)));
+        let mut out = after_dots(node, offset, size);
+        for (next, name, ino, kind) in &after {
+            if !out.push(*ino, *next, *kind, name, None) {
+                break;
+            }
+        }
+        Ok(out.bytes().to_vec())
     }
 
     /// The listing from the tree; `None` if it does not have every name.
@@ -129,15 +187,7 @@ impl Mount {
             .filter(|(at, ..)| *at > offset)
             .collect();
         after.sort_unstable_by_key(|(at, name, _)| (*at, *name));
-        let mut out = reply::Dirents::new(size);
-        let folder = attr::entry_type(FileType::Directory);
-        // Every listing holds these: an empty kept one is never dropped.
-        let dots: [(u64, &[u8]); 2] = [(1, b"."), (2, b"..")];
-        for (next, name) in dots {
-            if offset < next && !out.push(tree::ino(node), next, folder, name, None) {
-                return Ok(Some(out.bytes().to_vec()));
-            }
-        }
+        let mut out = after_dots(node, offset, size);
         for (next, name, child) in after {
             let shown = state.tree.attr(child).ok_or(Errno::STALE)?;
             let kind = attr::entry_type(shown.kind);

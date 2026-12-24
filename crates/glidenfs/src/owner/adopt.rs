@@ -126,7 +126,7 @@ impl Ownership {
             }
             args.opens
                 .iter()
-                .map(|open| self.adopt_open(export, &by, &caller, &node, &made, open))
+                .map(|open| self.adopt_open(export, &by, &caller, (number, &node), &made, open))
                 .collect::<Result<Vec<_>>>()?
         };
         // One stateid for each lock-owner under an open: its last.
@@ -165,7 +165,7 @@ impl Ownership {
         export: &Export,
         by: &Adopting<'_>,
         caller: &Caller,
-        node: &Node,
+        (number, node): (GrantId, &Node),
         made: &Made,
         open: &wire::AdoptOpen<'_>,
     ) -> Result<wire::AdoptedOpen> {
@@ -185,6 +185,10 @@ impl Ownership {
         let stateid = export
             .volume
             .adopt_open(by, file, open.id, open.access, granted)?;
+        // Opened under the grant: the holder's later changes of it find it.
+        if granted && let Some(folder) = self.parents.of(file) {
+            self.reached.found(caller.owner, file, (number, folder));
+        }
         Ok(wire::AdoptedOpen {
             id: open.id,
             stateid,

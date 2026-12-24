@@ -120,3 +120,5 @@ mut_ownership_unplaced_admitted
 mut_ownership_unplaced_busy_lent
 mut_ownership_moving_above_lent
 mut_ownership_renew_slept_past
+mut_ownership_redo_stranger
+mut_ownership_two_names_refused

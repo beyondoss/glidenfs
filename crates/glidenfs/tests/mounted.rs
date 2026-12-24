@@ -531,7 +531,9 @@ fn permissions(dir: &Path) -> io::Result<()> {
 }
 
 /// The model's program for `seconds`, then the real ones where they are.
-fn programs(dir: &Path, export: &Path, address: SocketAddr) -> io::Result<()> {
+fn programs(dir: &Path, server: &mut Server) -> io::Result<()> {
+    let (export, address) = (server.root().to_owned(), server.address());
+    let export = export.as_path();
     let model = |seconds: u64, kill| {
         let mut command = again("program")?;
         command.env(DIR, dir).env(SECONDS, seconds.to_string());
@@ -541,6 +543,19 @@ fn programs(dir: &Path, export: &Path, address: SocketAddr) -> io::Result<()> {
     model(15, false)?;
     permissions(dir)?;
     model(40, true)?;
+    // The server dies and comes back under the program: what was answered from
+    // the lent folder is there all the same.
+    thread::scope(|scope| {
+        let restarted = scope.spawn(|| {
+            thread::sleep(Duration::from_secs(5));
+            server.kill()?;
+            server.restart()
+        });
+        model(20, false)?;
+        restarted
+            .join()
+            .map_err(|_| io::Error::other("the restart panicked"))?
+    })?;
     // Last: a folder taken back is not lent again for half a minute.
     taken_back(dir, address, 10)?;
     if !Path::new(WORK).exists() {
@@ -636,7 +651,7 @@ fn taken_back(dir: &Path, address: SocketAddr, seconds: u64) -> io::Result<()> {
 }
 
 fn parent() -> io::Result<()> {
-    let server = Server::lending("mounted")?;
+    let mut server = Server::lending("mounted")?;
     let dir = server.root().with_extension("mount");
     let target = dir.join("mnt");
     fs::create_dir_all(&target)?;
@@ -646,7 +661,7 @@ fn parent() -> io::Result<()> {
     )?;
     let address = server.address();
     let supervisor = mounted(&dir, &target, address)?;
-    let result = programs(&dir, server.root(), address);
+    let result = programs(&dir, &mut server);
     let ended = unmounted(&target, supervisor);
     result?;
     ended?;

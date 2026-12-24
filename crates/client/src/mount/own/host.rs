@@ -28,6 +28,14 @@ impl link::Host for Lent {
         self.0.upgrade()?.client.session_id().map(SessionId)
     }
 
+    fn session_gone(&self, old: SessionId) {
+        if let Some(mount) = self.0.upgrade()
+            && let Err(e) = mount.client.session_gone(old.0)
+        {
+            log(format_args!("owner link: no new session: {e}"));
+        }
+    }
+
     fn clock(&self) -> Clock {
         self.0.upgrade().map_or(
             Clock {

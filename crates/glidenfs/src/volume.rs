@@ -51,12 +51,13 @@ mod disk;
 mod errors;
 mod execute;
 mod fileop;
-pub(crate) use entry::Lent;
+pub(crate) use entry::{Lent, Placed, Placing};
 pub(crate) use fileop::FileOp;
 mod entry;
 mod gate;
 mod handles;
 mod object;
+pub(crate) mod redo;
 pub(crate) use disk::durable::Directory as DurableDirectory;
 /// The fault points, armed by dispatcher tests (`nfs/tests`).
 #[cfg(test)]

@@ -186,3 +186,17 @@ fn a_file_open_at_a_loss_stays_gone() {
     assert_eq!(h.losses, since + 1, "one loss, however often it is said");
     assert!(!gone(h.losses, h.losses), "a file opened since is served");
 }
+
+/// Only a file with one name is in one folder: only it is refused for being in
+/// another, and one with two is looked up, then runs where the owner reached
+/// it.
+#[test]
+fn a_file_with_two_names_is_reached_where_the_owner_found_it() {
+    use glidenfs_kernels::ownership::parents::{Reach, reach};
+    assert_eq!(reach(1, Some(true), false), Reach::Run);
+    assert_eq!(reach(1, Some(false), true), Reach::Refuse);
+    assert_eq!(reach(2, Some(false), false), Reach::Look);
+    assert_eq!(reach(2, Some(false), true), Reach::Run);
+    assert_eq!(reach(2, Some(true), false), Reach::Look);
+    assert_eq!(reach(1, None, false), Reach::Look);
+}

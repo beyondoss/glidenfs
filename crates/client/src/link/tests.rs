@@ -487,6 +487,7 @@ impl Host for Worker {
     fn session(&self) -> Option<SessionId> {
         Some(SessionId([1; 16]))
     }
+    fn session_gone(&self, _old: SessionId) {}
     fn clock(&self) -> Clock {
         Clock {
             now: now(self.origin),
