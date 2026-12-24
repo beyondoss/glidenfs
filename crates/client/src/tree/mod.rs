@@ -251,6 +251,11 @@ impl Tree {
         self.nodes.get(&node).map(|known| known.now)
     }
 
+    /// The server's handle of `node`, if it has one.
+    pub fn handle(&self, node: NodeId) -> Option<Handle> {
+        self.nodes.get(&node)?.record.handle
+    }
+
     /// How a change names `node`.
     pub fn object(&self, node: NodeId) -> io::Result<Object<'_>> {
         let known = self.nodes.get(&node).ok_or_else(unknown)?;
@@ -393,8 +398,15 @@ impl Tree {
         all
     }
 
-    /// Show a change the ring now holds: attributes, and names.
-    pub fn apply(&mut self, object: NodeId, time: Time, change: &Change<'_>) -> io::Result<()> {
+    /// Show the change the ring holds at `position`: attributes, and names. A
+    /// node whose record already has it keeps its attributes.
+    pub fn apply(
+        &mut self,
+        position: Position,
+        object: NodeId,
+        time: Time,
+        change: &Change<'_>,
+    ) -> io::Result<()> {
         if let Change::Create {
             parent,
             name,
@@ -424,7 +436,9 @@ impl Tree {
         for (node, role) in self.roles(object, change) {
             if let Some(known) = self.nodes.get_mut(&node) {
                 // The new node's attributes are already those made.
-                if !(matches!(change, Change::Create { .. }) && node == object) {
+                if known.record.laid < position
+                    && !(matches!(change, Change::Create { .. }) && node == object)
+                {
                     known.now = effect::after(known.now, role, change, time);
                 }
             }

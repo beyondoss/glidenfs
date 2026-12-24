@@ -87,7 +87,7 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
         },
     ];
     for (i, change) in changes.iter().enumerate() {
-        tree.apply(new, at(i as u64 + 1), change)?;
+        tree.apply(Position(i as u64 + 1), new, at(i as u64 + 1), change)?;
     }
     assert_eq!(tree.find(ROOT, b"new"), Find::Absent);
     assert_eq!(tree.find(ROOT, b"old"), Find::Node(new));
@@ -105,8 +105,9 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
         tree.lay(position, new, at(position.0), change)?;
     }
     let mut next = Tree::open(&Kept::open(memory, GEOMETRY)?)?;
-    for (i, change) in changes.iter().enumerate().skip(2) {
-        next.apply(new, at(i as u64 + 1), change)?;
+    // The whole ring over the records: what left is not counted twice.
+    for (i, change) in changes.iter().enumerate() {
+        next.apply(Position(i as u64 + 1), new, at(i as u64 + 1), change)?;
     }
     assert_eq!([next.attr(ROOT), next.attr(new)], shown);
     Ok(())
