@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""manifest.py DIR: one line per entry below DIR: path, kind, permissions, content."""
+"""manifest.py [--owners] DIR: one line per entry below DIR: path, kind,
+permissions, content and, with --owners, user and group."""
 import hashlib, os, stat, sys
 
-root = sys.argv[1]
+owners = sys.argv[1] == "--owners"
+root = sys.argv[-1]
 lines = []
 for base, dirs, files in os.walk(root):
     for name in dirs + files:
@@ -22,4 +24,6 @@ for base, dirs, files in os.walk(root):
             lines.append(f"{rel!r} file {perm} {st.st_size} {h.hexdigest()}")
         else:
             lines.append(f"{rel!r} other {st.st_mode:o}")
+        if owners:
+            lines[-1] += f" {st.st_uid}:{st.st_gid}"
 print("\n".join(sorted(lines)))

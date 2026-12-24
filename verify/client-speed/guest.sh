@@ -133,6 +133,9 @@ if has npm; then
   cp /srv/lock.json $W/express/package-lock.json
   timed npm-ci sh -c "cd $W/express && npm ci --offline --no-audit --no-fund --cache /mnt/local/npmcache"
   same express
+  # The whole tree with its owners, to hold one side against another.
+  python3 -I $S/manifest.py --owners $W/express >/tmp/tree.manifest || die "manifest with owners"
+  remote "cat >/root/br/npmtree-$TRIAL-$LABEL.txt" </tmp/tree.manifest || die "keep the tree"
 fi
 if has untar; then
   mkdir $W/untar
