@@ -314,6 +314,8 @@ def kills(b, plant, cycles, victims=VICTIMS):
             for s, v in vols.items():
                 v.guest.run(f"data = os.urandom(65536); f = open('ack', 'wb'); f.write(data); f.flush(); os.fsync(f.fileno()); f.close()")
                 v.guest.run("os.pwrite(lk, b'held', 0); os.fsync(lk)")
+            for v in vols.values():
+                L.busy(v)
             marks = {s: L.mark() for s in STEPS}
             for s, v in vols.items():
                 L.gate(s, v)
@@ -637,6 +639,8 @@ def main():
                 g.kill()
             time.sleep(5)
             kill_cgroup(CG)
+            if b.gfs.proc.poll() is not None:  # a case ended it
+                b.gfs.start()
             b.put_away()
     finally:
         b.teardown()

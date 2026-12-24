@@ -524,6 +524,15 @@ class Launcher:
         except FileNotFoundError:
             pass
 
+    def busy(self, v, limit=400):
+        """Until the server has said that `v`'s client is connected: before that an export counts as idle."""
+        def now():
+            for _, vol, text in reversed(self.lines):
+                if vol == v.name and "->" in text:
+                    return "-> Awake { idle_since: None }" in text
+            return False
+        wait_for(now, limit, f"{v.name} never busy ({self.phase(v)})")
+
     def arrived(self, point, v, limit=400):
         wait_for(lambda: os.path.exists(f"{self.state}/gates/{point}.at.{v.name}"), limit, f"{v.name} never reached {point} ({self.phase(v)})")
 
