@@ -8,7 +8,7 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::locks::unlocked;
+use super::locks::{lock_at, unlocked};
 #[cfg(verus_keep_ghost)]
 use super::log;
 use super::{Clock, Crossing, Entry, Held, Holder, Lock, Node, Room, is_covered, log_end};
@@ -40,10 +40,13 @@ pub enum Kind {
     Change { bytes: u64, inodes: u64 },
     /// An open of a file, which the server sets aside room for.
     Open,
-    /// A byte-range or whole-file lock, named by the holder.
+    /// A byte-range or whole-file lock, named by the holder. Every further
+    /// lock under a name already listed is asked the same way: what a holder
+    /// locks changes only while the server is not being given it.
     Lock { id: LockId },
-    /// Let such a lock go.
-    Unlock { id: LockId },
+    /// Let such a lock go; `keeps`: only part of what the name covers, so it
+    /// stays listed.
+    Unlock { id: LockId, keeps: bool },
     /// A change that is not an entry: it reaches outside the grants, or the
     /// log has no word for it.
     Outside,
@@ -513,9 +516,9 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         result.1 is Server ==> result.0 == h,
 {
     // Letting go is never refused.
-    if let Kind::Unlock { id } = asked.kind {
+    if let Kind::Unlock { id, keeps } = asked.kind {
         let back = going_back(&h.grants);
-        return unlocked(h, id, back);
+        return unlocked(h, id, keeps, back);
     }
     // There is no log to go after. A file that was open at the loss is refused
     // by the shell, which asks [`super::gone`].
@@ -547,6 +550,16 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         },
     };
     let linked = asked.links > 1;
+    if let Kind::Lock { id } = asked.kind {
+        // Listed already: nothing more to list or to take from the grant,
+        // but a linked file waits as for its first.
+        if lock_at(&h.locks, id).is_some() {
+            if linked && going_back(&h.grants) {
+                return (h, Answer::Wait);
+            }
+            return (h, Answer::Local);
+        }
+    }
     let cost = cost(asked.kind);
     // More than the grant has left: through the server, like the rest.
     let at = held(&h.grants, number);

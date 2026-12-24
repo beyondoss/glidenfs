@@ -1,16 +1,19 @@
-//! Locks of an open the server does not have: nobody else holds one that
-//! conflicts while the file is lent, so they are decided among this mount's.
+//! Locks of an open the server does not have, decided among all this mount
+//! holds of the file: nobody else's conflicts while the file is lent. What is
+//! locked changes only when the holder's kernel says so, under the state's
+//! lock, which the take back reads them under too.
 use super::{Asked, Mount, Owned, Reply, Step, route::Subject};
 use crate::{
     fuse::{Lock, LockKind, reply},
     nfs::{self, LockOwner, OpenId, Range},
+    owner::State,
 };
 use glidenfs_kernels::{
     ownership::{
         LockId, NodeId,
         holder::{Answer, Call, Kind},
     },
-    range::conflicts,
+    range::{conflicts, subtract},
 };
 use rustix::io::Errno;
 
@@ -29,63 +32,79 @@ fn range(lock: Lock) -> Range {
     }
 }
 
-/// The holder's call that unlists lock `id`.
-fn unlock(id: LockId) -> Call {
+/// The holder's call that unlists lock `id`, or with `keeps` lets part of it
+/// go.
+fn unlock(id: LockId, keeps: bool) -> Call {
     Call {
         names: Vec::new(),
         links: 0,
         opened: None,
-        kind: Kind::Unlock { id },
+        kind: Kind::Unlock { id, keeps },
     }
 }
 
 impl Mount {
-    /// Whether a lock of another owner of `node` cannot be had beside `asked`.
-    fn in_the_way(&self, node: NodeId, open: OpenId, owner: LockOwner, asked: Range) -> bool {
-        let others = self
-            .client
-            .locals()
-            .into_iter()
-            .filter(|o| o.node == node.0 && !self.client.lost(o.id));
-        let mut held = others.flat_map(|o| {
-            let id = o.id;
-            o.locks.into_iter().map(move |locks| (id, locks))
-        });
-        held.any(|(id, locks)| {
-            (id, locks.owner) != (open, owner)
-                && locks.held.iter().any(|held| conflicts(*held, asked))
+    /// Whether another owner holds a lock of `node` that cannot be had beside
+    /// `asked`: under an open answered here, or under one the server has, which
+    /// this mount may also have locked through while the file is lent.
+    fn in_the_way(&self, state: &State, node: NodeId, owner: LockOwner, asked: Range) -> bool {
+        let handle = state.named(node);
+        let handle = handle.as_ref().map_or(&[][..], |h| &h.0[..]);
+        let mut others = self.client.locks_of(node.0, handle).into_iter();
+        others.any(|locks| {
+            locks.owner != owner && locks.held.iter().any(|held| conflicts(*held, asked))
         })
     }
 
-    /// Tell the holder that a lock it listed is gone.
-    fn unlisted(&self, id: u64) -> Result<(), Step> {
-        let mut state = self.owner.state();
-        let seen = state.ends();
-        match state.call(unlock(LockId(id)), None, self.owner.clock())? {
-            Answer::Wait => Err(Step::Park { seen }),
-            _ => Ok(()),
-        }
-    }
-
-    /// Let go of all `owner` holds under `open`.
-    pub(super) fn forget_locks(&self, open: &nfs::Local, owner: LockOwner) -> Result<(), Step> {
+    /// Let `owner` go of `cut` under `open`.
+    fn release_locks(
+        &self,
+        state: &mut State,
+        open: &nfs::Local,
+        owner: LockOwner,
+        cut: Range,
+    ) -> Result<(), Step> {
         let Some(locks) = open.locks.iter().find(|locks| locks.owner == owner) else {
             return Ok(());
         };
-        self.unlisted(nfs::Local::held_as(locks))?;
-        self.client.local_unlock(open.id, owner, ALL)?;
+        let keeps = locks
+            .held
+            .iter()
+            .any(|held| subtract(*held, cut) != (None, None));
+        let call = unlock(LockId(nfs::Local::held_as(locks)), keeps);
+        let seen = state.ends();
+        if state.call(call, None, self.owner.clock())? == Answer::Wait {
+            return Err(Step::Park { seen });
+        }
+        self.client.local_unlock(open.id, owner, cut)?;
+        Ok(())
+    }
+
+    /// Let go of all `owner` holds under the open `id`.
+    pub(super) fn forget_locks(&self, id: OpenId, owner: LockOwner) -> Result<(), Step> {
+        let mut state = self.owner.state();
+        match self.client.local(id) {
+            Some(open) => self.release_locks(&mut state, &open, owner, ALL),
+            None => Ok(()),
+        }
+    }
+
+    /// Let `owner` go of `cut` of `node`, through whichever open it was taken:
+    /// a process's locks on a file are one set (POSIX).
+    fn release_of(&self, node: NodeId, owner: LockOwner, cut: Range) -> Result<(), Step> {
+        let mut state = self.owner.state();
+        for open in self.client.locals() {
+            if open.node == node.0 {
+                self.release_locks(&mut state, &open, owner, cut)?;
+            }
+        }
         Ok(())
     }
 
     /// Every `close`: the process's locks on the file go. The server's opens of
     /// it are the served handler's.
     pub(super) fn own_flush(&self, asked: &mut Asked<'_, '_>, owner: u64) -> Owned {
-        let node = asked.node;
-        for open in self.client.locals() {
-            if open.node == node.0 {
-                self.forget_locks(&open, LockOwner(owner))?;
-            }
-        }
+        self.release_of(asked.node, LockOwner(owner), ALL)?;
         Ok(None)
     }
 
@@ -99,7 +118,9 @@ impl Mount {
         if self.client.local(OpenId(file)).is_none() {
             return self.to_server_after_all(asked, Subject::Object(asked.node));
         }
-        let taken = self.in_the_way(asked.node, OpenId(file), LockOwner(owner), range(lock));
+        let state = self.owner.state();
+        let taken = self.in_the_way(&state, asked.node, LockOwner(owner), range(lock));
+        drop(state);
         let answer = if taken {
             Lock {
                 start: 0,
@@ -126,58 +147,46 @@ impl Mount {
         let (node, id, owner) = (asked.node, OpenId(file), LockOwner(owner));
         // A lock under the server's open is the server's: the grant goes back,
         // and every other lock with it.
-        let Some(open) = self.client.local(id) else {
+        if self.client.local(id).is_none() {
             return self.to_server_after_all(asked, Subject::Object(node));
-        };
-        let had = open.locks.iter().find(|locks| locks.owner == owner);
+        }
         if lock.kind == LockKind::Unlock {
-            if let Some(locks) = had {
-                let listed = nfs::Local::held_as(locks);
-                self.client.local_unlock(id, owner, range(lock))?;
-                let left = self.client.local(id);
-                if !left.is_some_and(|o| o.locks.iter().any(|l| l.owner == owner)) {
-                    self.unlisted(listed)?;
-                }
-            }
+            self.release_of(node, owner, range(lock))?;
             return Ok(Some(Reply::Data(Vec::new())));
         }
         // Checked and recorded under one lock, so that two owners cannot both
-        // find the range free.
+        // find the range free, and nothing is added to what is being adopted.
         let mut state = self.owner.state();
-        if self.in_the_way(node, id, owner, range(lock)) {
+        // Given to the server since it was looked at.
+        let Some(open) = self.client.local(id) else {
+            drop(state);
+            return self.to_server_after_all(asked, Subject::Object(node));
+        };
+        if self.in_the_way(&state, node, owner, range(lock)) {
             return if wait {
                 Err(Step::Again)
             } else {
                 Ok(Some(Reply::Fail(Errno::AGAIN)))
             };
         }
-        let listed = match had {
-            Some(locks) => nfs::Local::held_as(locks),
-            None => {
-                let named = self.object_named(&state, node);
-                let call = Call {
-                    names: named.names,
-                    links: named.links,
-                    opened: named.opened,
-                    kind: Kind::Lock {
-                        id: LockId(asked.unique),
-                    },
-                };
-                let seen = state.ends();
-                match state.call(call, None, self.owner.clock())? {
-                    Answer::Local => asked.unique,
-                    Answer::Wait => return Err(Step::Park { seen }),
-                    _ => {
-                        drop(state);
-                        return self.to_server_after_all(asked, Subject::Object(node));
-                    }
-                }
-            }
+        let had = open.locks.iter().find(|locks| locks.owner == owner);
+        let listed = had.map_or(asked.unique, nfs::Local::held_as);
+        let named = self.object_named(&state, node);
+        let call = Call {
+            names: named.names,
+            links: named.links,
+            opened: named.opened,
+            kind: Kind::Lock {
+                id: LockId(listed),
+            },
         };
-        if let Err(e) = self.client.local_lock(id, owner, range(lock), listed) {
+        if !self.answered_here(&mut state, asked.unique, call)? {
             drop(state);
+            return self.to_server_after_all(asked, Subject::Object(node));
+        }
+        if let Err(e) = self.client.local_lock(id, owner, range(lock), listed) {
             if had.is_none() {
-                self.unlisted(listed)?;
+                state.call(unlock(LockId(listed), false), None, self.owner.clock())?;
             }
             return Err(e.into());
         }
@@ -198,7 +207,7 @@ impl Mount {
         for id in listed.into_iter().filter(|id| !recorded.contains(&id.0)) {
             self.owner
                 .state()
-                .call(unlock(id), None, self.owner.clock())?;
+                .call(unlock(id, false), None, self.owner.clock())?;
         }
         Ok(())
     }

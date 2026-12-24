@@ -287,6 +287,11 @@ impl Mount {
             Ok(()) => Ok(Reply::Data(Vec::new())),
             Err(nfs::Error::Status { status, .. }) if status == glidenfs_wire::status::DENIED => {
                 if wait {
+                    // Whoever holds it may have to be asked what this lock is
+                    // about to let go of it.
+                    if let Some((_, id, _)) = self.note(asked.unique).crossing {
+                        self.cross_done(asked.unique, id);
+                    }
                     Err(Step::Again)
                 } else {
                     Ok(Reply::Fail(Errno::AGAIN))

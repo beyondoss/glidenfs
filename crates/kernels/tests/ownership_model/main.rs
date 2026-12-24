@@ -82,6 +82,11 @@ impl Owned {
         }
         if side.locked && !side.revoked {
             out.push(Action::Unlock(h));
+            // Only for a lock taken alone: the server's are not listed.
+            if !side.h.locks.is_empty() {
+                out.push(Action::Relock(h));
+                out.push(Action::Narrow(h));
+            }
         }
         if side.revoked {
             out.push(Action::Heard(h));
