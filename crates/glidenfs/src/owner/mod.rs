@@ -204,13 +204,14 @@ impl Drop for Running<'_> {
 
 /// The part of the table that is durable, to tell whether a step changed it.
 /// Grant numbers only rise, so a count and the last number see every change of
-/// the grants.
+/// the grants. How far a log is durable is not here: the owner's mark holds it,
+/// on disk before the step that says so, and a sync writes no table.
 #[derive(PartialEq, Eq)]
 struct Durable {
     last: u64,
     floor: u64,
     grants: usize,
-    logs: Vec<(u128, u64, u64, u64, bool, bool)>,
+    logs: Vec<(u128, u64, u64, bool, bool)>,
 }
 
 fn durable(server: &Server) -> Durable {
@@ -226,7 +227,6 @@ fn durable(server: &Server) -> Durable {
                     log.owner.0,
                     log.principal.0,
                     log.boot.0,
-                    log.durable.0,
                     log.failed.is_some(),
                     log.unsaved,
                 )
@@ -404,6 +404,12 @@ impl Ownership {
     #[cfg(test)]
     pub(crate) fn pass_for_test(&self, time: Millis) {
         self.skipped.fetch_add(time.0, Ordering::AcqRel);
+    }
+
+    /// The last table written, to tell whether a call wrote one.
+    #[cfg(test)]
+    pub(crate) fn table_written(&self) -> u64 {
+        self.store.lock().map_or(0, |store| store.written())
     }
 
     pub(crate) fn watched(&self) -> bool {

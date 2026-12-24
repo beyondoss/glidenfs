@@ -628,6 +628,102 @@ fn a_planned_restart_forgets_no_change() -> Result<()> {
     Ok(())
 }
 
+/// A sync moves the owner's mark and writes no table, and a restart still
+/// answers what was saved and not what had only run.
+#[test]
+fn what_a_sync_saved_is_in_the_mark() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let lent = fixture.lent_handle()?;
+    let session = wire::SessionId(holder.session);
+    let at = |seq| wire::Position {
+        boot: wire::Boot(1),
+        seq: wire::Seq(seq),
+    };
+    let held = || wire::Object::Held {
+        handle: Bytes(&lent),
+    };
+    let apply = |holder: &mut Client, fixture: &Fixture, seq, change| {
+        let args = wire::ApplyArgs {
+            session,
+            grant,
+            at: at(seq),
+            time: glidenfs_wire::attr::Time::default(),
+            change,
+        };
+        let mut results = Output::default();
+        let answer: Answer<wire::Apply> =
+            fixture.call(holder, procedure::APPLY, &encoded(&args)?, &mut results)?;
+        assert!(matches!(answer, Answer::Done(_)), "apply {seq}: {answer:?}");
+        Ok::<_, Status>(())
+    };
+    let create = |name: &'static [u8], made| wire::Change::Create {
+        parent: held(),
+        name: Bytes(name),
+        id: wire::Made(made),
+        new: wire::New::File {},
+        mode: 0o644,
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+    };
+    let sync = |holder: &mut Client, fixture: &Fixture, seq| {
+        let args = wire::SyncArgs {
+            session,
+            upto: at(seq),
+            known: wire::Seq(0),
+        };
+        let mut results = Output::default();
+        let answer: Answer<wire::Position> =
+            fixture.call(holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
+        assert!(matches!(answer, Answer::Done(_)), "sync {seq}: {answer:?}");
+        Ok::<_, Status>(())
+    };
+    let tables = |fixture: &Fixture| {
+        fixture
+            .export
+            .owners
+            .as_ref()
+            .map(|owners| owners.table_written())
+    };
+    apply(&mut holder, &fixture, 1, create(b"a", 1))?;
+    sync(&mut holder, &fixture, 1)?;
+    let before = tables(&fixture);
+    for seq in 2..=101 {
+        let write = wire::Change::Write {
+            file: wire::Object::Created { id: wire::Made(1) },
+            offset: seq,
+            data: Bytes(b"x"),
+        };
+        apply(&mut holder, &fixture, seq, write)?;
+        sync(&mut holder, &fixture, seq)?;
+    }
+    assert_eq!(tables(&fixture), before, "a sync wrote the table");
+    // A name used twice starts a batch, which moves the mark without a sync.
+    apply(&mut holder, &fixture, 102, create(b"b", 2))?;
+    let rename = wire::Change::Rename {
+        from: held(),
+        old: Bytes(b"b"),
+        to: held(),
+        new: Bytes(b"c"),
+        keep: None,
+    };
+    apply(&mut holder, &fixture, 103, rename)?;
+    fixture.export.drain()?;
+    let private = fixture.root.with_extension("private");
+    fixture.export.owners = None;
+    fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
+    let mut again = fixture.client(1, b"holder")?;
+    again.bindings.pusher = Some(Arc::new(Calls::default()));
+    let answer = fixture.hello(&mut again, OWNER, 1)?;
+    let Answer::Done(wire::Hello::Restarted { applied, .. }) = answer else {
+        return Err(SERVERFAULT);
+    };
+    assert_eq!(applied.seq, wire::Seq(101));
+    Ok(())
+}
+
 /// A restart forgets where every file is. Unsent writes to files known by
 /// their handle only still arrive: the holder is told to look each one up, and
 /// its owner is not ended. So too when few files can be remembered.

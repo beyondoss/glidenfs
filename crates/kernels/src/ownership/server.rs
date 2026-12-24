@@ -21,9 +21,10 @@
 //! late never meets a number that has gone.
 //!
 //! The caller's contract:
-//! * `grants`, `last`, `floor` and each log's `principal`, `boot`, `durable`,
+//! * `grants`, `last`, `floor` and each log's `principal`, `boot`,
 //!   `failed` and `unsaved` are on disk before the reply of the
-//!   step that changed them is sent;
+//!   step that changed them is sent, and so is `durable`, in the table or in
+//!   the owner's mark ([`redo::reloaded`](super::redo::reloaded));
 //! * the first call on a holder's connection is HELLO, under a principal the
 //!   server attests; no other call of an owner is passed on before it, nor
 //!   one of another principal's;
