@@ -1771,6 +1771,9 @@ connection dropped; and an owner identity drawn at random.
 * RENEW keeps the owner known and names the grants wanted back and the gone.
 * META lists a lent folder in pages, a folder before what is in it.
 * RELEASE answers the lent folder's change attribute.
+* A file removed while open keeps a hidden name. ADOPT makes it an ordinary
+  open; the name goes once its owner holds no grant and nobody has the file
+  open (looked at once a second after a grant ends, and after a restart).
 * An owner whose client has lapsed is ended after a day of silence, and the
   longest silent past 128 of them
   ([`expiry`](crates/kernels/src/ownership/expiry.rs), Verus).

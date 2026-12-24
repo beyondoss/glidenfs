@@ -11,7 +11,7 @@ use crate::{
     volume,
     xdr::{Input, Output, Result, Status},
 };
-use glidenfs_kernels::ownership::CAP_BYTES;
+use glidenfs_kernels::ownership::{CAP_BYTES, OwnerId};
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{self as wire, Answer, procedure},
@@ -273,7 +273,7 @@ fn an_owner_that_never_returns_is_ended() -> Result<()> {
     // Grace is one lease: the test's is run out.
     if let Some(owners) = &fixture.export.owners {
         owners.run_grace_out_for_test();
-        owners.tick(&fixture.export.core);
+        owners.tick(&fixture.export);
     }
     assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
     Ok(())
@@ -451,5 +451,74 @@ fn a_lapsed_owner_does_not_make_a_rival_wait() -> Result<()> {
     fixture.export.core.advance_for_test(200);
     let mut rival = fixture.client(2, b"rival")?;
     assert_eq!(fixture.look_into_lent(&mut rival)?, OK);
+    Ok(())
+}
+
+/// A file removed while open keeps a hidden name: adopted, it is an ordinary
+/// open, and the name goes once the grant and the open have.
+#[test]
+fn a_kept_file_is_adopted_and_goes_with_its_last_open() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("lent/gone"), b"x")?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let lent = fixture.lent_handle()?;
+    let remove = wire::ApplyArgs {
+        session: wire::SessionId(holder.session),
+        grant,
+        at: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(1),
+        },
+        time: glidenfs_wire::attr::Time {
+            seconds: 1,
+            nanos: 0,
+        },
+        change: wire::Change::Remove {
+            parent: wire::Object::Held {
+                handle: Bytes(&lent),
+            },
+            name: Bytes(b"gone"),
+            directory: false,
+            keep: Some(wire::Made(7)),
+        },
+    };
+    let mut results = Output::default();
+    let applied: Answer<wire::Apply> =
+        fixture.ask(&mut holder, procedure::APPLY, &remove, &mut results)?;
+    assert!(matches!(applied, Answer::Done(wire::Apply::Taken(_))));
+    let args = wire::AdoptArgs {
+        session: wire::SessionId(holder.session),
+        grant,
+        opens: wire::List::new(vec![wire::AdoptOpen {
+            id: 1,
+            file: wire::Object::Created { id: wire::Made(7) },
+            access: 1,
+        }])
+        .ok_or(BAD_STATE)?,
+        locks: wire::List::new(Vec::new()).ok_or(BAD_STATE)?,
+    };
+    let mut results = Output::default();
+    let adopted: Answer<wire::Adopted> =
+        fixture.ask(&mut holder, procedure::ADOPT, &args, &mut results)?;
+    assert!(matches!(adopted, Answer::Done(_)));
+    fixture.release(&mut holder, grant)?;
+    let kept = fixture
+        .root
+        .join(".glidenfs-new-kept")
+        .join(format!("{OWNER:032x}-{:016x}", 7));
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    owners.tick(&fixture.export);
+    assert!(kept.exists(), "still open");
+    // The holder's client goes, and its open with it.
+    let client = crate::sync::lock(&owners.table)?
+        .clients
+        .get(&OwnerId(OWNER))
+        .copied()
+        .ok_or(BAD_STATE)?;
+    fixture.export.core.forget_for_test(client);
+    owners.tick(&fixture.export);
+    assert!(!kept.exists());
     Ok(())
 }

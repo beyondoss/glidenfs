@@ -8,7 +8,7 @@ use crate::{
     nfs::{Call as Compound, compound},
     random::random,
     session::Bindings,
-    status::{ACCESS, DELAY, NOTSUPP, OK},
+    status::{ACCESS, DELAY, OK},
     volume::{DurableDirectory, Volume},
     xdr::{Input, Output, Result, Status},
 };
@@ -269,7 +269,7 @@ fn a_plain_client_waits_for_the_folder_to_come_back() -> Result<()> {
 fn another_sandbox_is_not_the_owner() -> Result<()> {
     let fixture = Fixture::new()?;
     let calls = Arc::new(Calls::default());
-    let mut holder = owner(&fixture, &calls)?;
+    let holder = owner(&fixture, &calls)?;
     let mut other = fixture.client(2, b"other")?;
     other.bindings.pusher = Some(Arc::clone(&calls) as Arc<dyn Pusher>);
     assert_eq!(
@@ -279,15 +279,6 @@ fn another_sandbox_is_not_the_owner() -> Result<()> {
     // The holder's session on the other sandbox's connection.
     other.session = holder.session;
     assert_eq!(fixture.grant(&mut other).err(), Some(ACCESS));
-    // META is not served: refused.
-    let session = encoded(&wire::SessionId(holder.session))?;
-    let applied: Answer<()> = fixture.call(
-        &mut holder,
-        procedure::META,
-        &session,
-        &mut Output::default(),
-    )?;
-    assert_eq!(applied, Answer::Refused(NOTSUPP));
     Ok(())
 }
 

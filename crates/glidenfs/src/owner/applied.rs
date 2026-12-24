@@ -44,6 +44,17 @@ impl Made {
         self.created.get(&id).map(|(_, object)| *object)
     }
 
+    /// What the holder's own id `id` names: something it made, or keeps.
+    pub(crate) fn named(&self, id: u64) -> Option<ObjectId> {
+        self.get(id).or_else(|| self.kept.get(&id).copied())
+    }
+
+    /// The hidden name of `object` is gone.
+    pub(crate) fn unkept(&mut self, object: ObjectId) {
+        self.kept.retain(|_, kept| *kept != object);
+        self.held.remove(&object);
+    }
+
     pub(crate) fn keeps(&self, object: ObjectId) -> bool {
         self.held.contains(&object)
     }

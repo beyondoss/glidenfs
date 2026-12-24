@@ -226,6 +226,38 @@ impl Volume {
         Ok(())
     }
 
+    /// Every hidden name an open file is kept under, with its owner.
+    pub(crate) fn kept_names(&self) -> Result<Vec<(u128, Vec<u8>, ObjectId)>> {
+        let server = AsServer::server();
+        let hidden = match disk::server::lookup(&server, &self.root.file, &kept_folder_name(), None)
+        {
+            Err(NOENT) => return Ok(Vec::new()),
+            found => found?,
+        };
+        let mut kept = Vec::new();
+        for name in disk::entry::names(&server, &hidden)? {
+            let owner = name
+                .split(|byte| *byte == b'-')
+                .next()
+                .and_then(|owner| std::str::from_utf8(owner).ok())
+                .and_then(|owner| u128::from_str_radix(owner, 16).ok());
+            if let Some(owner) = owner {
+                let pin = disk::server::lookup(&server, &hidden, &name, None)?;
+                kept.push((owner, name, self.identify(pin)?.id));
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Remove a hidden name; its file goes with its last link.
+    pub(crate) fn forget_kept(&self, name: &[u8]) -> Result<()> {
+        let dir = self.kept_folder()?;
+        match disk::server::unlink(&AsServer::server(), &dir, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The object `object` names, if it lies under what was lent; `None` when
     /// that is not known.
     fn placed(&self, lent: &Lent<'_>, object: wire::Object<'_>) -> Result<Option<Target>> {
@@ -313,8 +345,7 @@ impl Volume {
     /// The hidden folder, made when first needed.
     fn kept_folder(&self) -> Result<File> {
         let server = AsServer::server();
-        let mut name = glidenfs_state::STAGED_PREFIX.to_vec();
-        name.extend_from_slice(KEPT);
+        let name = kept_folder_name();
         match disk::server::lookup(&server, &self.root.file, &name, None) {
             Err(NOENT) => {
                 disk::entry::stage(&server, &self.root.file, &name, &Staged::Folder)?;
@@ -352,6 +383,12 @@ impl Volume {
         lent.made.kept(id, object);
         Ok(())
     }
+}
+
+fn kept_folder_name() -> Vec<u8> {
+    let mut name = glidenfs_state::STAGED_PREFIX.to_vec();
+    name.extend_from_slice(KEPT);
+    name
 }
 
 fn kept_name(owner: u128, id: u64) -> Vec<u8> {

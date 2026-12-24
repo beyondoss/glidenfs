@@ -84,6 +84,8 @@ struct Table {
     walks: HashMap<u64, Walking>,
     /// Owners ended for another reason than their own release.
     ended: Counter,
+    /// A kept file may have no owner and no open left.
+    unswept: bool,
     /// The chains plain requests are running on: no grant is made over them.
     running: BTreeMap<u64, Claim>,
     next_running: u64,
@@ -190,6 +192,9 @@ impl Table {
         let asked_for = matches!(event, Event::Release { .. });
         let (server, out) = server::step(std::mem::take(&mut self.server), event, now);
         self.server = server;
+        if self.server.grants.len() < before.grants {
+            self.unswept = true;
+        }
         if !asked_for && self.server.grants.len() < before.grants {
             self.ended.bump(
                 "owner_grants_ended",
@@ -253,6 +258,8 @@ impl Ownership {
                 heard: HashMap::new(),
                 walks: HashMap::new(),
                 ended: Counter::new(),
+                // An earlier instance may have left kept files.
+                unswept: true,
                 running: BTreeMap::new(),
                 next_running: 0,
                 moved: 0,

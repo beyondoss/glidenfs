@@ -3,6 +3,7 @@
 //! them there; a page cut off leaves a grant that can still finish. What State
 //! refuses is answered with its status, never dropped: the pages before it
 //! stand.
+use super::applied::Made;
 use super::{
     Ownership,
     calls::{Caller, From},
@@ -25,6 +26,7 @@ use glidenfs_kernels::{
 use glidenfs_state::Conn;
 use glidenfs_wire::owner as wire;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 impl Ownership {
     pub(super) fn renew(
@@ -116,11 +118,17 @@ impl Ownership {
             credentials: &credentials,
             client: caller.client,
         };
-        let opens = args
-            .opens
-            .iter()
-            .map(|open| self.adopt_open(export, &by, &caller, &node, open))
-            .collect::<Result<Vec<_>>>()?;
+        let opens = {
+            let log = Arc::clone(lock(&self.applying)?.entry(caller.owner).or_default());
+            let mut made = lock(&log)?;
+            if !made.restored {
+                export.volume.restore_kept(caller.owner.0, &mut made)?;
+            }
+            args.opens
+                .iter()
+                .map(|open| self.adopt_open(export, &by, &caller, &node, &made, open))
+                .collect::<Result<Vec<_>>>()?
+        };
         // One stateid for each lock-owner under an open: its last.
         let mut locks = BTreeMap::new();
         for lock in args.locks.iter() {
@@ -158,16 +166,16 @@ impl Ownership {
         by: &Adopting<'_>,
         caller: &Caller,
         node: &Node,
+        made: &Made,
         open: &wire::AdoptOpen<'_>,
     ) -> Result<wire::AdoptedOpen> {
         let file = match &open.file {
             wire::Object::Held { handle } => export.volume.object_of(handle.0)?,
-            // Made by a change whose handle the holder has not heard: it
-            // applies its log first and then names the handle.
-            wire::Object::Created { .. } => return Err(BAD_STATE),
+            wire::Object::Created { id } => made.named(id.0).ok_or(BAD_STATE)?,
         };
+        // A file with no name left is kept for the owner that removed it.
         let chain = export.volume.chain_of(&export.core, self, file)?;
-        let granted = is_covered(node, &chain);
+        let granted = made.keeps(file) || is_covered(node, &chain);
         if !granted {
             if !chain.is_empty() {
                 return Err(ACCESS);
