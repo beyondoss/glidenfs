@@ -13,7 +13,6 @@ use std::{
     process::{Child, ChildStdout, Command, ExitStatus, Stdio},
 };
 
-/// The longest line a server process writes.
 /// The longest line a process says: `SAVED` and a token.
 const LINE_MAX: usize = "SAVED ".len() + 2 * blake3::OUT_LEN;
 

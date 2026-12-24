@@ -18,7 +18,11 @@ use crate::{Recovery, session::Client};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use glidenfs_kernels::{
-    admission::Principal, courtesy::Standing, grace::Kind, range::Range, session_replay::Phase,
+    admission::Principal,
+    courtesy::Standing,
+    grace::{Kind, forfeit},
+    range::Range,
+    session_replay::Phase,
 };
 
 /// The state of one export at a clean stop.
@@ -140,7 +144,8 @@ pub struct Resumed<T: Types> {
     /// The state to serve with.
     pub state: State<T>,
     /// The records to put on disk before serving, in place of what is there:
-    /// each loaded client's name, verifier and kind.
+    /// each loaded client's name, verifier and kind, forfeited if it lost
+    /// state for lack of room.
     pub records: Vec<(Vec<u8>, u64, Kind)>,
     /// Clients not loaded.
     pub dropped: usize,
@@ -197,7 +202,9 @@ impl<T: Types> State<T> {
     /// goes. `open` is asked once for each open, with its file and whether
     /// it read and wrote it. One it cannot give with those descriptors is
     /// loaded revoked, with its lock states: its client is told (§8.5), and
-    /// nobody holds what it held.
+    /// nobody holds what it held. A saved open or lock that finds no room
+    /// within `limits` is lost too, and as its file is still there for
+    /// another to lock, its client may not reclaim after a crash (§8.4.3).
     pub fn resume(
         limits: Limits,
         seed: u64,
@@ -227,16 +234,18 @@ impl<T: Types> State<T> {
             let locked = state.states.get(other).and_then(|h| {
                 Some((
                     matches!(h.held, Held::Lock { .. }),
+                    h.client,
                     state.clients.owner(h.client)?,
                 ))
             });
-            if let Some((true, who)) = locked {
+            if let Some((true, client, who)) = locked {
                 let who = who.clone();
                 // Room was there for it in the instance that stopped. A
                 // range that finds none now takes its client's state down
                 // with it rather than be silently free.
                 if state.ranges.insert((other, range.lo), &who, range).is_err() {
                     state.revoke(&mut crate::state::Ctx::new(image.time), [other].into());
+                    state.forfeit_record(client);
                     revoked += 1;
                 }
             }
@@ -330,6 +339,7 @@ impl<T: Types> State<T> {
                 found.insert(stateid.other, fds);
             } else {
                 out.retired.extend(fds.into_iter().flatten());
+                self.forfeit_record(stateid.client);
             }
         }
         found
@@ -375,12 +385,21 @@ impl<T: Types> State<T> {
         };
         if self.states.insert(image.other, &who, holding).is_ok() {
             self.count(&held);
+        } else if !matches!(held, Held::Revoked { .. }) {
+            self.forfeit_record(image.client);
         }
         newly
     }
 
-    /// §8.4.3: a client that lost state may not reclaim after a crash, so
-    /// its record says so before it is served.
+    fn forfeit_record(&mut self, client: ClientId) {
+        if let Some(c) = self.clients.get_mut(client) {
+            c.record = forfeit(c.record);
+        }
+    }
+
+    /// The record of each loaded client that has one. It is forfeited already
+    /// if the client lost state for lack of room; a file gone at start
+    /// forfeits nothing, as nobody can hold a file that no longer exists.
     fn resumed_records(&mut self) -> Vec<(Vec<u8>, u64, Kind)> {
         let ids: Vec<ClientId> = self.clients.iter().map(|(id, _)| id).collect();
         let mut records = Vec::new();
