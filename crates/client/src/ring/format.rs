@@ -39,8 +39,11 @@ pub(super) fn segment_owner(page: &[u8]) -> Option<OwnerId> {
     let found = page.get(..SEGMENT_HEADER)?;
     let (kind, owner) = found.split_at(SEGMENT_HEADER - 16);
     let ours = segment_header(OwnerId(0));
-    (Some(kind) == ours.get(..kind.len()))
-        .then(|| owner.first_chunk().map(|b| OwnerId(u128::from_le_bytes(*b))))?
+    (Some(kind) == ours.get(..kind.len())).then(|| {
+        owner
+            .first_chunk()
+            .map(|b| OwnerId(u128::from_le_bytes(*b)))
+    })?
 }
 
 /// Refuse a segment of another layout or another owner. `Ok(false)`: the worker
