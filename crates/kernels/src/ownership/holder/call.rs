@@ -429,7 +429,7 @@ fn cross(h: Holder, names: Vec<Node>, now: Millis) -> (result: (Holder, Answer))
 }
 
 /// Someone waits for `upto`: a reason to sync.
-fn wants(h: Holder, upto: Position) -> (result: Holder)
+pub(super) fn wants(h: Holder, upto: Position) -> (result: Holder)
     requires
         inv(h),
     ensures
