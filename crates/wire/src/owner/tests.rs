@@ -294,3 +294,76 @@ fn no_refusal_is_written_as_another_answer() {
         assert_eq!(encoded(&Answer::<()>::Refused(status)), Err(Malformed));
     }
 }
+
+// The one count of what a change takes, which the holder and the server both use.
+#[test]
+fn every_kind_of_change_takes_what_it_makes() {
+    use glidenfs_kernels::ownership::room::Takes;
+    let folder = Object::Created { id: Made(1) };
+    let name = Bytes(b"n".as_slice());
+    let create = |new| Change::Create {
+        parent: folder,
+        name,
+        id: Made(2),
+        new,
+        mode: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let remove = |keep| Change::Remove {
+        parent: folder,
+        name,
+        directory: false,
+        keep,
+    };
+    for (change, takes) in [
+        (
+            Change::Write {
+                file: folder,
+                offset: 7,
+                data: Bytes(b"abc".as_slice()),
+            },
+            Takes::Write { offset: 7, len: 3 },
+        ),
+        (create(New::File {}), Takes::File),
+        (create(New::Fifo {}), Takes::File),
+        (create(New::Socket {}), Takes::File),
+        (create(New::Folder {}), Takes::Folder),
+        (
+            create(New::Symlink {
+                target: Bytes(b"t".as_slice()),
+            }),
+            Takes::Symlink,
+        ),
+        (
+            Change::Rename {
+                from: folder,
+                old: name,
+                to: folder,
+                new: name,
+                keep: None,
+            },
+            Takes::Name,
+        ),
+        (
+            Change::Link {
+                object: folder,
+                parent: folder,
+                name,
+            },
+            Takes::Name,
+        ),
+        (remove(Some(Made(3))), Takes::Name),
+        (remove(None), Takes::Nothing),
+        (
+            Change::Setattr {
+                object: folder,
+                set: SetAttr::default(),
+            },
+            Takes::Nothing,
+        ),
+        (Change::Drop { id: Made(3) }, Takes::Nothing),
+    ] {
+        assert_eq!(change.takes(), takes, "{change:?}");
+    }
+}

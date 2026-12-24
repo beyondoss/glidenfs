@@ -276,7 +276,6 @@ impl Mount {
         let handle = state.named(folder);
         let named = self.subject_named(state, Subject::Name(folder, name));
         let said = Said {
-            cost: (0, 1),
             answers,
             ..Said::of(node)
         };

@@ -3,6 +3,7 @@ use crate::{
     attr::Time,
     codec::{Data, Handle, Name, Target, id, record, union},
 };
+use glidenfs_kernels::ownership::room::Takes;
 
 union! {
     /// A time to set.
@@ -163,5 +164,28 @@ union! {
             /// The name it was kept under.
             id: Made,
         },
+    }
+}
+
+impl Change<'_> {
+    /// What the change takes of the volume. The holder counts it and the
+    /// server takes it, both with this, so the two cannot differ.
+    pub fn takes(&self) -> Takes {
+        match *self {
+            Self::Write { offset, data, .. } => Takes::Write {
+                offset,
+                len: u64::try_from(data.0.len()).unwrap_or(u64::MAX),
+            },
+            Self::Create { new, .. } => match new {
+                New::File {} | New::Fifo {} | New::Socket {} => Takes::File,
+                New::Folder {} => Takes::Folder,
+                New::Symlink { .. } => Takes::Symlink,
+            },
+            Self::Rename { .. } | Self::Link { .. } => Takes::Name,
+            Self::Remove { keep: Some(_), .. } => Takes::Name,
+            Self::Remove { keep: None, .. } | Self::Setattr { .. } | Self::Drop { .. } => {
+                Takes::Nothing
+            }
+        }
     }
 }

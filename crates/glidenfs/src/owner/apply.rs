@@ -17,7 +17,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, OwnerId, Position,
     redo::{self, Cause, Class, Reached, Redo, Replay},
-    room::{Takes, takes},
+    room::takes,
     server::{Event, Reply},
 };
 use glidenfs_wire::owner as wire;
@@ -275,9 +275,7 @@ impl Ownership {
             super::refusal::report_failed(owner, folder, seq.0, &args.change, *status);
         }
         lock(&self.table)?.stuck.remove(&owner);
-        let took = ran
-            .is_ok()
-            .then_some((number, takes(takes_of(&args.change))));
+        let took = ran.is_ok().then_some((number, takes(args.change.takes())));
         let outcome = self.finished(export, owner, seq, &args.change, ran)?;
         // After what it took is taken: until then both are counted.
         if let Some((number, took)) = took {
@@ -387,27 +385,6 @@ impl Ownership {
         // Failed half way too: a plain client looks again at what was touched.
         export.core.made_outside(&std::mem::take(&mut lent.moved));
         Ok(ran?)
-    }
-}
-
-/// What a change takes of the volume, as its holder counted it.
-fn takes_of(change: &wire::Change<'_>) -> Takes {
-    match *change {
-        wire::Change::Write { offset, data, .. } => Takes::Write {
-            offset,
-            len: u64::try_from(data.0.len()).unwrap_or(u64::MAX),
-        },
-        wire::Change::Create { new, .. } => match new {
-            wire::New::File {} | wire::New::Fifo {} | wire::New::Socket {} => Takes::File,
-            wire::New::Folder {} => Takes::Folder,
-            wire::New::Symlink { .. } => Takes::Symlink,
-        },
-        wire::Change::Rename { .. } | wire::Change::Link { .. } => Takes::Name,
-        wire::Change::Remove { keep, .. } => match keep {
-            Some(_) => Takes::Name,
-            None => Takes::Nothing,
-        },
-        wire::Change::Setattr { .. } | wire::Change::Drop { .. } => Takes::Nothing,
     }
 }
 
