@@ -132,6 +132,9 @@ impl Filesystem for Gate {
                 }
             }
             Call::Forget { .. } | Call::BatchForget { .. } => request.done(),
+            // A page is read before a mapping writes to it, and a short answer
+            // would say the file ends there.
+            Call::Read { size, .. } => request.reply(&vec![0; size as usize]),
             // Asked before a write; an empty answer would be refused.
             Call::Getxattr { .. } => request.fail(Errno::NOSYS),
             _ => request.reply(&[]),
@@ -276,6 +279,22 @@ impl Programs {
         each(&self.locking, FLOCK) && each(&self.direct, PWRITE) && each(&self.mapped, MSYNC)
     }
 
+    /// Where each program that does not wait is, for a failure.
+    fn astray(&mut self) -> String {
+        let calls = std::iter::repeat_n(FLOCK, self.locking.len())
+            .chain(std::iter::repeat_n(PWRITE, self.direct.len()))
+            .chain(std::iter::repeat_n(MSYNC, self.mapped.len()));
+        let mut all = String::new();
+        for (n, (program, call)) in self.all().zip(calls.collect::<Vec<_>>()).enumerate() {
+            if !blocked(program, call) {
+                let at = std::fs::read_to_string(format!("/proc/{}/syscall", program.id()));
+                let ended = program.try_wait();
+                all.push_str(&format!("{n}: {call}not {at:?} {ended:?}; "));
+            }
+        }
+        all
+    }
+
     fn all(&mut self) -> impl Iterator<Item = &mut Child> {
         let locking = self.locking.iter_mut();
         locking.chain(&mut self.direct).chain(&mut self.mapped)
@@ -339,7 +358,8 @@ fn cells(
     programs: &mut Programs,
 ) -> io::Result<()> {
     programs.start(dir)?;
-    until("all wait", || programs.all_wait())?;
+    until("all wait", || programs.all_wait())
+        .map_err(|e| io::Error::other(format!("{e}: {}", programs.astray())))?;
     answered(dir)?;
     let first = killed(programs.locking.pop())?;
     // A write that waits is interrupted as a lock is.
