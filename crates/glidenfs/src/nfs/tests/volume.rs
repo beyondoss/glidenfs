@@ -9,6 +9,7 @@ mod attrs;
 mod deep;
 mod escape;
 mod faults;
+mod forged;
 mod free;
 mod handles;
 mod io;

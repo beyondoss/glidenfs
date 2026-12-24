@@ -30,7 +30,10 @@ pub struct Cont {
     current_state: Option<StateId>,
     /// What a LOOKUP opened, with the directory's token, before `found`.
     pub looked: Option<(u64, Entry<M>)>,
-    /// Times this LOOKUP looked.
+    /// An object opened by its handle, with the stamp taken before, waiting
+    /// for `admit_reopened`.
+    pub opened: Option<(u64, Entry<M>)>,
+    /// Times this LOOKUP looked, or this handle was opened again.
     looks: u8,
     /// What a GETATTR was given to report, before it reads.
     pub reading: Option<(u64, bool)>,
@@ -67,6 +70,7 @@ impl Cont {
         self.current = None;
         self.current_state = None;
         self.looked = None;
+        self.opened = None;
         self.looks = 0;
         self.reading = None;
         self.out = false;
@@ -112,6 +116,10 @@ pub struct Out {
     pub plans: Vec<Plan<M>>,
     /// The server refused a user before asking State.
     pub refused: bool,
+    /// An object was admitted by its handle.
+    pub reopened: bool,
+    /// One was not, for a name that may have gone since it was opened.
+    pub reopen_raced: bool,
     pub retired: Vec<u8>,
     /// Attributes a client was sent: object, change value, contents.
     pub read: Vec<(u8, u64, super::world::Content)>,
@@ -362,33 +370,45 @@ fn dirs(op: &Op) -> [Option<u8>; 2] {
     }
 }
 
-/// Resolve a handle that was given up, as PUTFH does.
+/// One step of resolving a handle that was given up, as PUTFH does: the file
+/// is opened with nothing reserved, then `admit_reopened`. Another request can
+/// run between the two, and `None` is the first of them.
 fn resolve_handle(
     state: &mut State<M>,
     disk: &mut Disk,
-    cont: &Cont,
+    cont: &mut Cont,
     file: u8,
     out: &mut Out,
-) -> Status {
+) -> Option<Status> {
+    if let Some((stamp, entry)) = cont.opened.take() {
+        // Admitted for whichever operand asked for it, then `file` is looked at.
+        let object = entry.object;
+        let (admitted, outcome) = state.admit_reopened(&cont.handle, stamp, entry);
+        out.retired.extend(outcome.retired);
+        out.reopened |= admitted.is_ok();
+        out.reopen_raced |= admitted == Err(Status::Delay);
+        match admitted {
+            Err(Status::Delay) if object == file && cont.looks < 2 => cont.looks += 1,
+            _ if object == file => return Some(admitted.err().unwrap_or(Status::Ok)),
+            _ => {}
+        }
+    }
     if state.view(file).is_some() {
-        return Status::Ok;
+        return Some(Status::Ok);
     }
     let Some(kind) = disk.inodes.get(&file).map(|i| i.kind) else {
-        return Status::NoEnt;
+        return Some(Status::NoEnt);
     };
     if file != ROOT && disk.links(file) == 0 {
-        return Status::NoEnt;
+        return Some(Status::NoEnt);
     }
     let entry = Entry {
         object: file,
         kind,
         fd: disk.open(file),
     };
-    let who = super::world::principal(u8::try_from(cont.conn.0).unwrap_or_default());
-    let mut outcome = Outcome::default();
-    let admitted = state.admit_entry(&mut outcome, &who, entry);
-    out.retired.extend(outcome.retired);
-    admitted.err().unwrap_or(Status::Ok)
+    cont.opened = Some((state.stamp(), entry));
+    None
 }
 
 /// One step of a LOOKUP: the look with nothing reserved, or `found`. Another
@@ -456,7 +476,9 @@ fn advance(
         let op = cont.ops[cont.at()].clone();
         match op {
             Op::PutFh { file } => {
-                let status = resolve_handle(state, disk, cont, file, out);
+                let Some(status) = resolve_handle(state, disk, cont, file, out) else {
+                    return;
+                };
                 if status == Status::Ok {
                     cont.set_current(file);
                     cont.results.push(Res::Ok);
@@ -473,8 +495,8 @@ fn advance(
                 continue;
             }
             Op::Lookup { dir, name } => {
-                if cont.looked.is_none() {
-                    let _gone = resolve_handle(state, disk, cont, dir, out);
+                if cont.looked.is_none() && resolve_handle(state, disk, cont, dir, out).is_none() {
+                    return;
                 }
                 lookup(state, disk, cont, (dir, name), out);
                 if cont.looked.is_some() {
@@ -504,7 +526,9 @@ fn advance(
         }
         // The server resolves every handle an operation names, as PUTFH does.
         for dir in dirs(&op).into_iter().flatten() {
-            let _gone = resolve_handle(state, disk, cont, dir, out);
+            if resolve_handle(state, disk, cont, dir, out).is_none() {
+                return;
+            }
         }
         match resolve(cont, op) {
             Err(status) => cont.results.push(Res::Failed(status)),
@@ -597,6 +621,7 @@ fn call(
                     current: None,
                     current_state: None,
                     looked: None,
+                    opened: None,
                     looks: 0,
                     reading: None,
                     out: false,

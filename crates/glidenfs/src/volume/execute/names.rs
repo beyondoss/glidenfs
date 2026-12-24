@@ -1,11 +1,10 @@
 //! Names: publishing, removing, linking and renaming. A directory is opened
 //! for its flush before the change, so the only failure after a change is the
-//! flush's own. The catalog of routes follows each change.
+//! flush's own.
 
 use super::objects::unstage_flags;
 use super::*;
 use crate::status::EXIST;
-use catalog::Route;
 use glidenfs_state::Undo;
 use rustix::io::Errno;
 
@@ -24,45 +23,23 @@ fn parents(a: &At<Server>, b: &At<Server>) -> Result<[Option<File>; 2]> {
     Ok([Some(open(a)?), other])
 }
 
-fn route(at: &At<Server>) -> Route {
-    Route::new(&at.dir, &at.name)
+/// Remove `name`, and with it what an unfinished create left under private
+/// names in the directory it names, which no client was ever told of.
+fn clearing_leftovers<T>(
+    dir: &File,
+    name: &[u8],
+    mut change: impl FnMut() -> std::result::Result<T, Errno>,
+) -> std::result::Result<T, Errno> {
+    match change() {
+        Err(Errno::NOTEMPTY) => {
+            disk::server::remove_private(&AsServer::server(), dir, name)?;
+            change()
+        }
+        done => done,
+    }
 }
 
 impl Volume {
-    // The steps after a namespace change took effect: fault seam and catalog
-    // updates. The change is on the file system and cannot be taken back, so an
-    // error reply would tell the client it did not happen, and a retry would act
-    // on a changed namespace (fail loud: it happened exactly once, or it failed
-    // and was cleaned up). The catalog is a cache of routes for cold handles. If
-    // its update failed it may disagree with the disk, so the entries of the
-    // `affected` objects are dropped: the next LOOKUP registers the routes it
-    // reads from the disk, and a cold handle of one is STALE until then. The
-    // failure is reported with a count (`catalog_repairs`), never returned.
-    pub(super) fn after_effect(
-        &self,
-        op: &str,
-        affected: &[ObjectId],
-        steps: impl FnOnce(&mut catalog::Catalog) -> Result<()>,
-        point: Option<durable::fault::Point>,
-    ) {
-        let fault = point.map_or(Ok(()), |point| {
-            durable::fault::hit(point).map_err(Status::from)
-        });
-        let result = fault.and_then(|()| steps(&mut *lock(&self.catalog)?));
-        let Err(status) = result else { return };
-        let repaired = lock(&self.catalog).map(|mut catalog| {
-            for id in affected {
-                catalog.forget(id);
-            }
-        });
-        let count = self.catalog_repairs.fetch_add(1, Ordering::Relaxed) + 1;
-        crate::report::report(format_args!(
-            "catalog_repairs={count}: {op} took effect; the handle catalog was not updated \
-             ({status:?}); entries dropped: {}",
-            repaired.is_ok()
-        ));
-    }
-
     /// Give a built object its name, never replacing one.
     pub(super) fn publish(
         &self,
@@ -70,27 +47,14 @@ impl Volume {
         at: &At<Server>,
         staged: Option<&[u8]>,
         data: Option<&data::Descriptor>,
-        args: &mut Args<'_, '_>,
     ) -> Outcome {
         let flushable = disk::server::flushable(&AsServer::server(), &at.pin)?;
-        let (id, inode) = match args {
-            Args::Create(make) => make.made,
-            Args::Open(opening) => opening.made,
-            _ => None,
-        }
-        .ok_or(SERVERFAULT)?;
-        let name = route(at);
-        lock(&self.catalog)?.reserve(name.clone())?;
         let made = match (staged, data) {
             (Some(staged), _) => disk::caller::rename_new(who, &at.pin, staged, &at.name),
             (None, Some(data)) => disk::caller::link(who, data, &at.pin, &at.name),
             (None, None) => Err(Errno::IO),
         };
-        if let Err(e) = made {
-            lock(&self.catalog)?.unreserve(&name);
-            return Err(e.into());
-        }
-        self.after_effect("CREATE", &[id], |c| c.remember(&id, inode, name), None);
+        made?;
         self.writeback.sync(&flushable)?;
         Ok(Done::Ok)
     }
@@ -107,27 +71,12 @@ impl Volume {
         match undo {
             Undo::Unlink { at, directory } => {
                 let flushable = disk::server::flushable(server, &at.pin)?;
-                let made = disk::server::lookup(server, &at.pin, &at.name, None)?;
-                let made = self.identify(made)?.id;
                 disk::server::unlink(server, &at.pin, &at.name, unstage_flags(*directory))?;
-                self.after_effect("undo", &[made], |c| c.unlink(&made, &route(at)), None);
                 self.writeback.sync(&flushable)?;
             }
             Undo::RenameBack { now, was } => {
                 let flushable = parents(now, was)?;
-                let moved = disk::server::lookup(server, &now.pin, &now.name, None)?;
-                let moved = self.identify(moved)?;
-                let (id, inode) = (moved.id, moved.metadata.ino());
                 disk::server::rename_back(server, (&now.pin, &now.name), (&was.pin, &was.name))?;
-                self.after_effect(
-                    "undo",
-                    &[id],
-                    |c| {
-                        c.unlink(&id, &route(now))?;
-                        c.remember(&id, inode, route(was))
-                    },
-                    None,
-                );
                 for dir in flushable.iter().flatten() {
                     self.writeback.sync(dir)?;
                 }
@@ -136,22 +85,9 @@ impl Volume {
         Ok(Done::Ok)
     }
 
-    pub(super) fn link(
-        &self,
-        who: &AsCaller<'_>,
-        object: &File,
-        at: &At<Server>,
-        args: &mut Args<'_, '_>,
-    ) -> Outcome {
-        let Args::Link(id) = *args else {
-            return Err(SERVERFAULT.into());
-        };
-        let metadata = object.metadata()?;
+    pub(super) fn link(&self, who: &AsCaller<'_>, object: &File, at: &At<Server>) -> Outcome {
         let flushable = disk::server::flushable(&AsServer::server(), &at.pin)?;
-        let name = route(at);
-        lock(&self.catalog)?.reserve(name.clone())?;
         if let Err(e) = disk::caller::link(who, object, &at.pin, &at.name) {
-            lock(&self.catalog)?.unreserve(&name);
             // The source is held, so ENOENT means its last name is gone: the
             // object no longer exists (RFC 8881 §15.1.2.7).
             return Err(if e == Errno::NOENT {
@@ -160,36 +96,16 @@ impl Volume {
                 e.into()
             });
         }
-        self.after_effect(
-            "LINK",
-            &[id],
-            |c| c.remember(&id, metadata.ino(), name),
-            Some(durable::fault::Point::Linked),
-        );
         self.writeback.sync(&flushable)?;
         Ok(Done::Ok)
     }
 
-    pub(super) fn remove(
-        &self,
-        who: &AsCaller<'_>,
-        at: &At<Server>,
-        directory: bool,
-        args: &mut Args<'_, '_>,
-    ) -> Outcome {
-        let Args::Names(seen) = args else {
-            return Err(SERVERFAULT.into());
-        };
-        let (victim, _) = seen.0[0].ok_or(SERVERFAULT)?;
+    pub(super) fn remove(&self, who: &AsCaller<'_>, at: &At<Server>, directory: bool) -> Outcome {
         let flushable = disk::server::flushable(&AsServer::server(), &at.pin)?;
         let last = last_link(&at.pin, &at.name)?;
-        disk::caller::unlink(who, &at.pin, &at.name, unstage_flags(directory))?;
-        self.after_effect(
-            "REMOVE",
-            &[victim],
-            |c| c.unlink(&victim, &route(at)),
-            Some(durable::fault::Point::Unlinked),
-        );
+        clearing_leftovers(&at.pin, &at.name, || {
+            disk::caller::unlink(who, &at.pin, &at.name, unstage_flags(directory))
+        })?;
         self.writeback.sync(&flushable)?;
         Ok(Done::Gone { last })
     }
@@ -201,38 +117,24 @@ impl Volume {
         to: &At<Server>,
         args: &mut Args<'_, '_>,
     ) -> Outcome {
-        let Args::Names(seen) = args else {
+        let Args::Names { second } = *args else {
             return Err(SERVERFAULT.into());
         };
-        let (moved, inode) = seen.0[0].ok_or(SERVERFAULT)?;
-        let victim = seen.0[1].map(|(id, _)| id);
         let flushable = parents(to, from)?;
-        let replaced = match victim {
-            Some(_) => Some(last_link(&to.pin, &to.name)?),
-            None => None,
+        let replaced = match second {
+            true => Some(last_link(&to.pin, &to.name)?),
+            false => None,
         };
         // Both parents are directories and both names single components, so
         // these errors are an incompatible replacement (§18.26.3).
-        disk::caller::rename(who, (&from.pin, &from.name), (&to.pin, &to.name)).map_err(
-            |e| match e {
-                Errno::ISDIR | Errno::NOTDIR | Errno::NOTEMPTY => Failure::from(EXIST),
-                other => other.into(),
-            },
-        )?;
+        clearing_leftovers(&to.pin, &to.name, || {
+            disk::caller::rename(who, (&from.pin, &from.name), (&to.pin, &to.name))
+        })
+        .map_err(|e| match e {
+            Errno::ISDIR | Errno::NOTDIR | Errno::NOTEMPTY => Failure::from(EXIST),
+            other => other.into(),
+        })?;
         crate::seam::during_rename();
-        let affected = [moved, victim.unwrap_or(moved)];
-        self.after_effect(
-            "RENAME",
-            &affected,
-            |c| {
-                if let Some(victim) = victim {
-                    c.unlink(&victim, &route(to))?;
-                }
-                c.unlink(&moved, &route(from))?;
-                c.remember(&moved, inode, route(to))
-            },
-            Some(durable::fault::Point::Renamed),
-        );
         for dir in flushable.iter().flatten() {
             self.writeback.sync(dir)?;
         }

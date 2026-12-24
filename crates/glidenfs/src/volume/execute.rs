@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::core::Server;
-use crate::status::{DELAY, IO, NOENT, SERVERFAULT, STALE};
+use crate::status::{ACCESS, DELAY, IO, NOENT, SERVERFAULT, STALE};
 use glidenfs_state::{At, Entry, ObjectKind, Work};
 
 mod flush;
@@ -25,10 +25,9 @@ pub(super) use transfer::Reading;
 
 /// What a request asks of the disk beyond what State decides.
 pub(super) enum Args<'r, 'a> {
-    /// Nothing: REMOVE, RENAME, and the operations that plan no work.
-    Names(Seen),
-    /// LINK, of this object.
-    Link(ObjectId),
+    /// REMOVE, RENAME, LINK and the operations that plan no work: whether the
+    /// last lookup found a name at the second place.
+    Names { second: bool },
     /// CREATE.
     Create(Make<'r, 'a>),
     /// OPEN, by name or by handle.
@@ -48,10 +47,6 @@ pub(super) enum Args<'r, 'a> {
     /// COMMIT.
     Commit,
 }
-
-/// What the last lookup of an operation on names found, by name.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Seen(pub(super) [Option<(ObjectId, u64)>; 2]);
 
 /// Why a plan did not end in plain success.
 pub(super) struct Failure {
@@ -108,8 +103,8 @@ pub(super) fn object_kind(metadata: &Metadata) -> ObjectKind {
 }
 
 impl Volume {
-    /// Pin what `name` shows in the directory behind `dir`: the descriptor,
-    /// identity and inode State is told of.
+    /// Pin what `name` shows in the directory behind `dir`: the descriptor and
+    /// identity State is told of.
     #[cfg(test)]
     pub(super) fn pin_name(&self, dir: &File, name: &[u8]) -> Result<Pinned> {
         self.identify(disk::server::lookup(&AsServer::server(), dir, name, None)?)
@@ -118,7 +113,11 @@ impl Volume {
     /// The identity of what `file` pins.
     pub(super) fn identify(&self, file: File) -> Result<Pinned> {
         let metadata = Self::metadata(&file)?;
-        let id = object::of(&self.identity_key, &file, &metadata)?;
+        if let Err(e) = disk::owned_ids(&file, &metadata) {
+            self.outside.bump("object_outside_ids", &e);
+            return Err(ACCESS);
+        }
+        let id = object::of(&self.identity_key, &file)?;
         // The pseudo-root and the root are never a child.
         if *id == *self.pseudo || id == self.root.id {
             return Err(DELAY);
@@ -139,7 +138,7 @@ impl Volume {
             Work::Lookup { first, second } => self.lookup_names(who, &first, second.as_ref(), args),
             Work::Build { dir } => self.build_object(who, &dir, args),
             Work::Publish { at, staged, data } => {
-                self.publish(who, &at, staged.as_deref(), data.as_deref(), args)
+                self.publish(who, &at, staged.as_deref(), data.as_deref())
             }
             Work::Discard { at, directory } => self.discard(&server, &at, directory),
             Work::Undo(undo) => self.undo(&server, &undo),
@@ -152,8 +151,8 @@ impl Volume {
             Work::OpenFile { pin, access, .. } => {
                 self.open_file(who, &pin, access, matches!(args, Args::Reclaim))
             }
-            Work::Link { object, at } => self.link(who, &object, &at, args),
-            Work::Remove { at, directory } => self.remove(who, &at, directory, args),
+            Work::Link { object, at } => self.link(who, &object, &at),
+            Work::Remove { at, directory } => self.remove(who, &at, directory),
             Work::Rename { from, to } => self.rename(who, &from, &to, args),
             Work::SetAttr { pin, fd, size, .. } => {
                 self.set_attr(who, &pin, fd.as_deref(), size, args)
@@ -195,11 +194,7 @@ impl Volume {
         };
         let found = [find(first)?, second.map(find).transpose()?.flatten()];
         match args {
-            Args::Names(seen) => {
-                seen.0 = found
-                    .each_ref()
-                    .map(|p| p.as_ref().map(|p| (p.id, p.metadata.ino())));
-            }
+            Args::Names { second } => *second = found[1].is_some(),
             Args::Open(opening) => {
                 if let Some(refused) = opening.look(who, &first.pin, found[0].as_ref(), self)? {
                     return Ok(Done::Refused(refused));
@@ -207,30 +202,7 @@ impl Volume {
             }
             _ => {}
         }
-        // A handle must still resolve once its descriptor is given up. A name
-        // CREATE or LINK finds in its way is not used.
-        let used = !matches!(args, Args::Create(_) | Args::Link(_));
-        for (pinned, at) in found.iter().zip([Some(first), second]).filter(|_| used) {
-            if let (Some(pinned), Some(at)) = (pinned, at) {
-                self.record_name(&at.dir, &at.pin, &at.name, pinned)?;
-            }
-        }
         Ok(Done::Found(found.map(|p| p.map(Pinned::entry))))
-    }
-
-    /// Record `name` in the directory `dir` as a route to `pinned`.
-    pub(super) fn record_name(
-        &self,
-        dir: &ObjectId,
-        pin: &File,
-        name: &[u8],
-        pinned: &Pinned,
-    ) -> Result<()> {
-        let inode = pinned.metadata.ino();
-        lock(&self.catalog)?.found(&pinned.id, inode, catalog::Route::new(dir, name), || {
-            disk::server::stat(&AsServer::server(), pin, name)
-                .is_ok_and(|stat| stat.st_ino == inode)
-        })
     }
 }
 

@@ -55,7 +55,9 @@ exportfs -u '*:/srv/nfsd-secure'
 
 echo "== glidenfs, an owned export"
 install -m755 "$bin/glidenfs" "$bin/glidenfs-prepare" /usr/local/bin/
+sh "$(dirname "$0")/ext4root.sh" -u /srv/port
 rm -rf /srv/port
+sh "$(dirname "$0")/ext4root.sh" /srv/port/e || exit 1
 mkdir -p /srv/port/e/v000 /srv/port/e/private
 chmod 755 /srv /srv/port /srv/port/e/v000
 chmod 700 /srv/port/e /srv/port/e/private

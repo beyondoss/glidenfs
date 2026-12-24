@@ -23,7 +23,7 @@ ALLOWED = {
     "pool": set(),
     "admission": {"pool"},
     "core": {"session", "volume"},
-    "volume": {"core", "pool", "session"},
+    "volume": {"core", "handover", "pool", "session"},
     "session": {"core", "export", "rpc"},
     "nfs": {"core", "export", "session", "volume"},
     "rpc": {"admission", "export", "nfs", "session"},

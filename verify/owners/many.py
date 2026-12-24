@@ -14,9 +14,11 @@ def sh(c):
 
 
 def volumes():
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ext4root.sh")
+    sh(f"sh {root} -u /srv/many")
     sh("rm -rf /srv/many /var/lib/glidenfs; mkdir -p /srv/many; chmod 755 /srv /srv/many")
     for i in range(257):
-        sh(f"r=/srv/many/e{i}; mkdir -p $r/v000 $r/private; chmod 700 $r $r/private; chmod 755 $r/v000; head -c 32 /dev/urandom >$r/private/.glidenfs-key;"
+        sh(f"r=/srv/many/e{i}; sh {root} $r 16M && mkdir -p $r/v000 $r/private; chmod 700 $r $r/private; chmod 755 $r/v000; head -c 32 /dev/urandom >$r/private/.glidenfs-key;"
            f" printf GNFSNEW1 >$r/private/.glidenfs-epoch; chmod 600 $r/private/.glidenfs-key $r/private/.glidenfs-epoch; chown -R 4294967294:4294967294 $r/private")
 
 

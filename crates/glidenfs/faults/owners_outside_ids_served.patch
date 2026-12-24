@@ -1,7 +1,7 @@
 gate: outside-owner-refused
---- a/crates/glidenfs/src/volume/disk/recovery.rs
-+++ b/crates/glidenfs/src/volume/disk/recovery.rs
-@@ -159,7 +159,7 @@
+--- a/crates/glidenfs/src/volume/disk.rs
++++ b/crates/glidenfs/src/volume/disk.rs
+@@ -46,7 +46,7 @@
              AtFlags::EACCESS,
          )
          .is_err();

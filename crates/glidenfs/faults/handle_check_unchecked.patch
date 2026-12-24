@@ -1,0 +1,11 @@
+server: nfs::tests::volume::forged::a_handle_this_volume_did_not_make_is_refused
+--- a/crates/glidenfs/src/volume/object.rs
++++ b/crates/glidenfs/src/volume/object.rs
+@@ -78,5 +78,6 @@
+     let (native, sum) = id.split_first_chunk::<NATIVE>()?;
+     let sum = u64::from_be_bytes(sum.try_into().ok()?);
+     // One comparison of two words: its time says nothing of where they differ.
+-    (check(key, native) == sum).then_some(*native)
++    let _ = sum;
++    Some(*native)
+ }

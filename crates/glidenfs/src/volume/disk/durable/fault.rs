@@ -32,12 +32,6 @@ pub(crate) enum Point {
     StatVfs,
     /// Before a READDIR entry's child descriptor is opened.
     ReaddirEntry,
-    /// A rename took effect; the steps after it have not run.
-    Renamed,
-    /// A link took effect; the steps after it have not run.
-    Linked,
-    /// An unlink took effect; the steps after it have not run.
-    Unlinked,
     /// The revocation marker exists, created but not yet given its final mode.
     MarkerCreated,
     /// Before ACCESS probes execute permission for a directory or executable.
@@ -84,9 +78,6 @@ mod armed {
                 "epoch-staged" => Point::EpochStaged,
                 "statvfs" => Point::StatVfs,
                 "readdir-entry" => Point::ReaddirEntry,
-                "renamed" => Point::Renamed,
-                "linked" => Point::Linked,
-                "unlinked" => Point::Unlinked,
                 "marker-created" => Point::MarkerCreated,
                 "access-exec" => Point::AccessExec,
                 "access-append" => Point::AccessAppend,

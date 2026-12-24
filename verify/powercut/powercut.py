@@ -114,7 +114,7 @@ def make_base(base):
     mnt.mkdir(exist_ok=True)
     try:
         sh("mount", loop, mnt)
-        root = mnt / "root"
+        root = mnt  # a volume root is the root of its own file system
         (root / "v000" / "d000").mkdir(parents=True)
         private = root if PREPARE is None else root / "private"
         private.mkdir(exist_ok=True)
@@ -165,7 +165,7 @@ class Recorder:
             sh("modprobe", "dm-log-writes")
             sh("dmsetup", "create", DM, "--table", f"0 {sectors} log-writes {ld} {ll}")
             sh("mount", f"/dev/mapper/{DM}", mnt)
-            server = Server(self.a.server, mnt / "root", self.a.port, w / "server.log")
+            server = Server(self.a.server, mnt, self.a.port, w / "server.log")
             c = nfs4.Client(self.a.port, 1)
             c.setup()
             self.mark("start")
@@ -293,7 +293,7 @@ def chain_record(a):
         sh("mount", f"/dev/mapper/{dm}", mnt)
         mark = lambda n: sh("dmsetup", "message", dm, "0", "mark", n)  # noqa: E731
         mark("g2boot")
-        server = Server(a.server, mnt / "root", a.port + 1, w / "server2.log")
+        server = Server(a.server, mnt, a.port + 1, w / "server2.log")
         mark("g2ready")
         c = nfs4.Client(a.port + 1, 77)
         c.setup(reclaim_complete=False)
@@ -442,7 +442,7 @@ class Cutter:
         return res
 
     def observe_fs(self, mnt):
-        base = mnt / "root" / "v000" / "d000"
+        base = mnt / "v000" / "d000"
         obs = {}
         for dp, dn, fn in os.walk(base):
             for name in dn + fn:
@@ -481,7 +481,7 @@ class Cutter:
         res["server"] = True
         with self.lock:
             port = next(self.ports)
-        server = Server(a.server, mnt / "root", port, d / "server.log")
+        server = Server(a.server, mnt, port, d / "server.log")
         try:
             probe = next((p for p, o in obs.items() if o[0] == "f"), None)
             c = self.nfs_ready(port, probe)

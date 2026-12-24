@@ -92,7 +92,7 @@ fn past_the_open_limit_the_answer_ends_and_a_close_makes_room() -> Res<()> {
 }
 
 // A limit too small to serve ends startup, and the message names the least
-// one that does: 96 for one export.
+// one that does: 112 for one export.
 #[test]
 fn a_descriptor_limit_too_small_to_serve_refuses_to_start() -> Res<()> {
     let (mut command, _) = Limited::command("small", 1, (64, 64))?;
@@ -118,7 +118,7 @@ fn a_descriptor_limit_too_small_to_serve_refuses_to_start() -> Res<()> {
         .read_to_string(&mut why)
         .map_err(|e| e.to_string())?;
     let status = child.wait().map_err(|e| e.to_string())?;
-    if status.success() || !why.contains("need at least 96") {
+    if status.success() || !why.contains("need at least 112") {
         return fail(format!("{status}: {why}"));
     }
     Ok(())

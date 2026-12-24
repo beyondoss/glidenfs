@@ -1,0 +1,12 @@
+verus: refused
+--- a/crates/kernels/src/handle.rs
++++ b/crates/kernels/src/handle.rs
+@@ -17,7 +17,7 @@
+ pub fn openable(inode: u32) -> (may: bool)
+     ensures may == (inode >= 11), inode == 2 ==> !may,
+ {
+-    inode >= FIRST_OPENABLE
++    inode >= 2
+ }
+ 
+ /// Most lanes one volume's helper answers: one thread and one socket each, so

@@ -110,6 +110,7 @@ fn a_failed_flush_never_commits_for_either_of_two_owners() -> Result<()> {
     let f = Fixture {
         root: scratch,
         export: crate::testing::export(ext4.attach()?)?,
+        disk: None,
     };
     let (mut a, mut b) = (Owner::new(&f)?, Owner::new(&f)?);
     let (id_a, id_b) = (a.open(&f, true)?, b.open(&f, false)?);

@@ -39,11 +39,7 @@ impl Files<'_> {
             dir,
             name: name.to_vec(),
         };
-        let mut request = Args::Create(Make {
-            new,
-            attrs,
-            made: None,
-        });
+        let mut request = Args::Create(Make { new, attrs });
         let Res::Changed { object, dir } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
@@ -75,7 +71,7 @@ impl Files<'_> {
             dir,
             name: name.to_vec(),
         };
-        let mut request = Args::Names(Default::default());
+        let mut request = Args::Names { second: false };
         let Res::Changed { dir, .. } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
@@ -104,7 +100,7 @@ impl Files<'_> {
             to,
             newname: new.to_vec(),
         };
-        let mut request = Args::Names(Default::default());
+        let mut request = Args::Names { second: false };
         let Res::Renamed { from, to } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
@@ -131,7 +127,7 @@ impl Files<'_> {
             dir,
             name: name.to_vec(),
         };
-        let mut request = Args::Link(object);
+        let mut request = Args::Names { second: false };
         let Res::Changed { dir, .. } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {

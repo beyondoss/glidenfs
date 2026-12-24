@@ -19,6 +19,7 @@ mod checks;
 mod handover;
 mod mounts;
 mod namespace;
+mod opener;
 mod ranges;
 
 use arguments::{Arguments, Request, Then};
@@ -50,16 +51,19 @@ struct Prepared<'a> {
     private: OwnedFd,
     /// The locked claim on its range, which the supervisor keeps.
     claim: File,
+    /// The control socket of the volume's open helper.
+    opener: OwnedFd,
 }
 
 impl Prepared<'_> {
     /// What the supervisor gets, in this order.
-    fn descriptors(&self) -> [BorrowedFd<'_>; 4] {
+    fn descriptors(&self) -> [BorrowedFd<'_>; 5] {
         [
             self.namespace.as_fd(),
             self.tree.as_fd(),
             self.private.as_fd(),
             self.claim.as_fd(),
+            self.opener.as_fd(),
         ]
     }
 }
@@ -69,6 +73,8 @@ fn main() -> ExitCode {
     let result = match args.split_first() {
         Some((first, rest)) if first == namespace::HOLD => namespace::hold(rest),
         Some((first, rest)) if first == mounts::HELPER => mounts::helper(rest),
+        Some((first, rest)) if first == opener::DETACH => opener::detach(rest),
+        Some((first, rest)) if first == opener::HELPER => opener::serve(rest),
         _ => run(&args),
     };
     match result {
@@ -150,7 +156,7 @@ fn hand_to_running(ready: &[Prepared<'_>], asked: usize) -> io::Result<()> {
     }
 }
 
-/// Every export's four descriptors are held until the handover, which for the
+/// Every export's five descriptors are held until the handover, which for the
 /// most a server takes is past the usual soft limit.
 fn open_files_to_the_limit() -> io::Result<()> {
     let mut limit = getrlimit(Resource::Nofile);
@@ -168,9 +174,10 @@ fn prepare<'a>(
     if matches!(args.then, Then::Add) {
         checks::not_revoked(&request.root)?;
     }
+    let cell = args.cgroup.join(format!("export-{}", request.base));
     let claim = claims.claim(&ranges::Wanted {
         root: &request.root,
-        cgroup: &args.cgroup.join(format!("export-{}", request.base)),
+        cgroup: &cell,
         base: request.base,
         window: args.window,
         user: args.user,
@@ -181,12 +188,14 @@ fn prepare<'a>(
         &held.path(),
         &[request.root.join("v000"), request.root.join("private")],
     )?;
+    let opener = opener::start(&tree, &handover::opener_cell(&cell), args.user, args.group)?;
     Ok(Prepared {
         request,
         namespace: held.finish()?,
         tree,
         private,
         claim,
+        opener,
     })
 }
 

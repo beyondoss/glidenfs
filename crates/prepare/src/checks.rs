@@ -16,6 +16,10 @@ const OTHERS_WRITE: u16 = 0o022;
 /// Any access by group or other.
 const OTHERS: u16 = 0o077;
 const ROOT_MODE: u16 = 0o700;
+/// The inode of an ext4 file system's own root directory.
+const EXT4_ROOT: u64 = 2;
+/// `statfs`'s magic number of ext2, ext3 and ext4.
+const EXT4_MAGIC: fs::FsWord = 0xef53;
 /// The one answer for any other layout: none is converted.
 const NOT_A_VOLUME: &str = "not a volume: it needs a directory v000 and a directory private \
      (owned by the private id 4294967294, closed to everyone else), both on the root's own mount; \
@@ -65,9 +69,10 @@ fn directory(parent: impl AsFd, name: &Path, shown: &Path) -> io::Result<(OwnedF
     Ok((fd, stat))
 }
 
-/// `root` is root's, mode 0700, below directories only root can write, and
-/// holds `v000` and a `private` directory of the private id (which no window
-/// holds) closed to everyone else, both on its own mount.
+/// `root` is the root directory of an ext4 file system, root's, mode 0700,
+/// below directories only root can write, and holds `v000` and a `private`
+/// directory of the private id (which no window holds) closed to everyone
+/// else, both on its own mount.
 pub(crate) fn volume_root(root: &Path) -> io::Result<()> {
     let mut components = root.components();
     if components.next() != Some(Component::RootDir) {
@@ -90,6 +95,14 @@ pub(crate) fn volume_root(root: &Path) -> io::Result<()> {
     }
     if stat.stx_uid != 0 || stat.stx_mode & MODE != ROOT_MODE {
         return Err(refused(root, "a volume root is owned by root, mode 0700"));
+    }
+    // One export a file system: the open helper reaches every inode of it, and
+    // two exports of one file system would not exclude each other.
+    if stat.stx_ino != EXT4_ROOT || fs::fstatfs(&here)?.f_type != EXT4_MAGIC {
+        return Err(refused(
+            root,
+            "not a volume: a volume root is the root directory of an ext4 file system of its own",
+        ));
     }
     for (name, private) in [("v000", false), ("private", true)] {
         let path = root.join(name);

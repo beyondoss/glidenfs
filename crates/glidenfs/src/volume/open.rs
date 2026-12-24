@@ -145,7 +145,6 @@ impl Files<'_> {
             fits: &fits,
             first,
             attrset: args.attrs.bits,
-            made: None,
         });
         let Res::Opened { file, stateid, dir } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?
@@ -188,7 +187,7 @@ impl Files<'_> {
         let mut request = if reclaim {
             Args::Reclaim
         } else {
-            Args::Names(Default::default())
+            Args::Names { second: false }
         };
         let Res::Opened { stateid, .. } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?

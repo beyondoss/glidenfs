@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     export::Export,
-    volume::{VolumeRoot, reopen},
+    volume::{Opener, VolumeRoot, reopen},
 };
 use rustix::process::Pid;
 use std::{
@@ -145,10 +145,20 @@ fn opened(owner: Option<Owner>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)
             return Ok((listener, VolumeRoot::open(path)?));
         }
     };
-    let [listener, namespace, tree, private] = receive()?;
+    let (_, fds) = crate::handover::message(io::stdin(), &mut [0])?;
+    let mut fds = fds.into_iter();
+    let (Some(listener), Some(namespace), Some(tree), Some(private)) =
+        (fds.next(), fds.next(), fds.next(), fds.next())
+    else {
+        return Err(crate::invalid("an export's descriptors"));
+    };
+    let opener = Opener::new(fds.collect())?;
     member(&owner.cell)?;
     confine(namespace, owner.supervisor, owner.settings)?;
-    let root = VolumeRoot::within(tree, private)?;
+    let mut root = VolumeRoot::within(tree, private)?;
+    // Before READY: a helper that does not open what this serves is no export.
+    opener.check(&root)?;
+    root.opener = Some(opener);
     // Where a Kerberos export keeps its keytab and replay cache.
     rustix::process::fchdir(&root.private)?;
     #[cfg(feature = "fixture")]

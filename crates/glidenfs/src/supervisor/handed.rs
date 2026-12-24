@@ -37,17 +37,22 @@ pub(super) struct Handed {
     /// The locked claim. It holds the range while this process lives, and no
     /// export's process is ever given it.
     _claim: File,
+    /// The open helper's control socket, until its lanes are made.
+    opener: Option<OwnedFd>,
+    /// This end of each lane, which every process of the export is given. The
+    /// helper ends when the last copy of one goes.
+    pub(super) lanes: Vec<OwnedFd>,
 }
 
 impl Handed {
     /// A folder handed over later, with the line that adds it.
     pub(super) fn of(fds: Vec<OwnedFd>, settings: OsString) -> io::Result<Self> {
-        let fds: [OwnedFd; 4] = fds.try_into().map_err(|_: Vec<OwnedFd>| usage())?;
+        let fds: [OwnedFd; 5] = fds.try_into().map_err(|_: Vec<OwnedFd>| usage())?;
         Self::new(fds, settings)
     }
 
     fn new(
-        [namespace, tree, private, claim]: [OwnedFd; 4],
+        [namespace, tree, private, claim, opener]: [OwnedFd; 5],
         settings: OsString,
     ) -> io::Result<Self> {
         let mut claim = File::from(claim);
@@ -62,7 +67,19 @@ impl Handed {
             settings,
             cgroup: OsStr::from_bytes(cgroup).into(),
             _claim: claim,
+            opener: Some(opener),
+            lanes: Vec::new(),
         })
+    }
+
+    /// Give the open helper `count` lanes.
+    pub(super) fn start_lanes(&mut self, count: usize) -> io::Result<()> {
+        let control = self
+            .opener
+            .take()
+            .ok_or_else(|| crate::invalid("lanes made twice"))?;
+        self.lanes = crate::handover::lanes(&control, count)?;
+        Ok(())
     }
 }
 
@@ -76,6 +93,14 @@ pub(super) enum Volume {
 
 impl Volume {
     pub(super) fn handed(&self) -> Option<&Handed> {
+        match self {
+            #[cfg(any(test, feature = "fixture"))]
+            Self::Path(_) => None,
+            Self::Handed(handed) => Some(handed),
+        }
+    }
+
+    pub(super) fn handed_mut(&mut self) -> Option<&mut Handed> {
         match self {
             #[cfg(any(test, feature = "fixture"))]
             Self::Path(_) => None,

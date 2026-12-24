@@ -111,3 +111,5 @@ mut_ownership_waiter_kept
 mut_ownership_waiter_starved
 mut_place_overfills
 mut_slots_crowd_out
+mut_openable_root
+mut_lanes_uncapped

@@ -96,6 +96,12 @@ impl Scenario {
         if out.refused {
             w.witness(super::world::Witness::Refused);
         }
+        if out.reopened {
+            w.witness(Witness::Reopened);
+        }
+        if out.reopen_raced {
+            w.witness(Witness::ReopenRaced);
+        }
         // Results of requests still running are judged as they appear.
         let running: Vec<(usize, Vec<Res>)> = w
             .conts

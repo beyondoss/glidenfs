@@ -26,3 +26,6 @@ owners_stateid_io_skips_check
 owners_verifier_read_before_the_check
 readdir_cookie_is_an_ordinal
 readdir_verifier_is_the_change_value
+handle_check_unchecked
+handle_opened_object_unchecked
+leftover_names_kept

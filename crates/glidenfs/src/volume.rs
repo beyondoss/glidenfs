@@ -31,8 +31,8 @@ use std::{
     },
     path::Path,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -42,7 +42,6 @@ mod attribute_table;
 mod attrs;
 pub(crate) use attrs::Bitmap;
 mod attributes;
-mod catalog;
 mod creation;
 mod credentials;
 pub(crate) mod data;
@@ -65,10 +64,6 @@ pub(crate) use disk::durable::fault::arm as arm_fault;
 pub(crate) use disk::durable::fault::{Point as FaultPoint, hit as hit_fault};
 mod epoch;
 #[cfg(test)]
-pub(crate) use object::of as object_id;
-#[cfg(test)]
-pub(crate) use recovery::scan_reserving;
-#[cfg(test)]
 pub(crate) mod ext4;
 mod snapshot;
 mod stat;
@@ -80,7 +75,6 @@ pub(crate) use snapshot::discard as discard_records;
 #[cfg(test)]
 pub(crate) use snapshot::{Kind as SnapshotKind, LIMIT as SNAPSHOT_LIMIT, Records, Snapshot};
 #[cfg(all(test, feature = "fixture"))]
-mod fault_rows;
 #[cfg(test)]
 mod gaps;
 mod locks;
@@ -88,6 +82,8 @@ mod namespace;
 #[cfg(test)]
 mod namespace_gaps;
 mod open;
+mod opener;
+pub(crate) use opener::Opener;
 mod permission;
 #[cfg(test)]
 mod persistent_rows;
@@ -165,16 +161,18 @@ pub(crate) struct Volume {
     data_slots: data::Slots,
     /// Recovery records, until `take_records` gives them to `core`.
     records: Option<records::Records>,
-    pseudo: Vec<u8>,
-    catalog: Mutex<catalog::Catalog>,
+    pseudo: ObjectId,
+    /// Opens what State no longer holds (`glidenfs-prepare --open`).
+    opener: OnceLock<Opener>,
     verifier: [u8; 8],
     // First change value of every object in this instance (kernels::change).
     change_seed: u64,
     /// Marks the stateids of this instance (`volume/stateid.rs`).
     boot: [u8; 4],
-    /// Namespace changes whose catalog update failed and was repaired by
-    /// dropping the affected entries (`after_effect`).
-    catalog_repairs: AtomicU64,
+    /// Objects refused because their owners are not the export's.
+    outside: crate::report::Counter,
+    /// Opens the helper did not answer in time.
+    slow_opens: crate::report::Counter,
     /// The unexpected storage errnos of this export's operations.
     pub(crate) errors: errors::Unexpected,
     writeback: execute::Writeback,
@@ -290,24 +288,18 @@ impl Volume {
         if exports == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let (recovery, catalog) = if let Some(private) = private {
-            let (index, catalog) = recovery::Index::load(private, &file, &metadata, exports)?;
-            (Some(index), catalog)
-        } else {
-            (None, catalog::Catalog::new(exports))
+        let recovery = private
+            .map(|private| recovery::Index::load(private, &file))
+            .transpose()?;
+        let (root_id, identity_key) = match &recovery {
+            Some(index) => (index.root, index.key),
+            None => {
+                let identity_key = random()?;
+                // Fails before READY if the file system has no handles.
+                (object::of(&identity_key, &file)?, identity_key)
+            }
         };
-        let (root_id, pseudo, identity_key) = match &recovery {
-            Some(index) => (index.root, index.pseudo.to_vec(), index.key),
-            None => (
-                ObjectId::new(&random::<8>()?).ok_or_else(|| io::Error::other("root handle"))?,
-                random::<16>()?.to_vec(),
-                random()?,
-            ),
-        };
-        // Fail before READY if the filesystem cannot validate cold identities.
-        if recovery.is_none() {
-            object::of(&identity_key, &file, &metadata)?;
-        }
+        let pseudo = object::pseudo(&identity_key)?;
         let (verifier, change_seed) = instance_epoch(recovery.as_ref())?;
         let root = Root {
             id: root_id,
@@ -333,9 +325,10 @@ impl Volume {
             data_slots: data::Slots::new(shares.table),
             records: None,
             pseudo,
-            catalog: Mutex::new(catalog),
+            opener: OnceLock::new(),
             boot: random()?,
-            catalog_repairs: AtomicU64::new(0),
+            outside: crate::report::Counter::new(),
+            slow_opens: crate::report::Counter::new(),
             errors: errors::Unexpected::default(),
             //= rfc8881.txt#section-18.32.3
             //# This cookie MUST be unchanged during a single
@@ -348,6 +341,11 @@ impl Volume {
             commit_fault: Default::default(),
         })
     }
+    /// The helper a confined process was handed.
+    pub(crate) fn use_opener(&mut self, opener: Opener) {
+        self.opener = OnceLock::from(opener);
+    }
+
     pub(crate) fn compound<'a>(
         &'a self,
         core: &'a Core,
@@ -574,7 +572,7 @@ impl<'a> Files<'a> {
         match op {
             FileOp::PutPubFh | FileOp::PutRootFh => self.set(Handle::Pseudo),
             FileOp::PutFh(id) => {
-                self.set(if *id == self.volume.pseudo {
+                self.set(if **id == *self.volume.pseudo {
                     Handle::Pseudo
                 } else {
                     Handle::Real(self.open_handle(id)?)

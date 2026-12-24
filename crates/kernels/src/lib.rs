@@ -14,6 +14,7 @@ pub mod commit;
 pub mod courtesy;
 pub mod descriptors;
 pub mod grace;
+pub mod handle;
 pub mod identity;
 pub mod io_check;
 pub mod opcode;

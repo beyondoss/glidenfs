@@ -177,6 +177,43 @@ impl<T: Types> State<T> {
         (result, out)
     }
 
+    /// Take before asking the file system for an object by its own identity,
+    /// and give it to `admit_reopened` with what came.
+    pub fn stamp(&self) -> u64 {
+        self.unnamings
+    }
+
+    /// Record an object found again by its identity, as a filehandle names it,
+    /// with nothing reserved and no directory. The table takes the pin. DELAY
+    /// means its last name may have gone since `stamp`: ask again. One that is
+    /// resident has been seen by every REMOVE and RENAME since.
+    pub fn admit_reopened(
+        &mut self,
+        handle: &Handle,
+        stamp: u64,
+        entry: Entry<T>,
+    ) -> (Result<(), Status>, Outcome<T>) {
+        let mut out = Outcome::default();
+        let who = self.payer(handle.0.key);
+        let gone = self.nodes.get(entry.object).is_none()
+            && self.forgotten.unnamed_since(&entry.object, stamp);
+        let refusal = if self.failed {
+            Some(Status::Io)
+        } else if gone {
+            Some(Status::Delay)
+        } else {
+            None
+        };
+        let result = match (refusal, who) {
+            (None, Some(who)) => self.admit_entry(&mut out, &who, entry),
+            (refusal, _) => {
+                out.retired.push(entry.fd);
+                Err(refusal.unwrap_or(Status::Inval))
+            }
+        };
+        (result, out)
+    }
+
     /// Whether `object` is one a create in `dir` has made and may still take
     /// back.
     fn unfinished(&self, dir: T::Object, object: T::Object) -> bool {
@@ -394,6 +431,7 @@ impl<T: Types> State<T> {
         if let Some(node) = self.nodes.get_mut(dir) {
             node.unnamed_at = now;
         }
+        self.forgotten.unnamed_at(&object, now);
         self.bump(ctx, object);
         if let Some(node) = self.nodes.get_mut(object) {
             node.detached |= last;

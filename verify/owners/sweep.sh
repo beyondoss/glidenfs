@@ -11,9 +11,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 install -m755 "$bin/glidenfs" "$bin/glidenfs-prepare" /usr/local/bin/
 pkill -x -u 5000 glidenfs 2>/dev/null
+sh "$(dirname "$0")/ext4root.sh" -u /srv/sweep
 rm -rf /srv/sweep /var/lib/glidenfs && mkdir -p /srv/sweep && chmod 755 /srv /srv/sweep
 for n in 1 2 3 4; do
     root=/srv/sweep/e$n
+    sh "$(dirname "$0")/ext4root.sh" "$root" || exit 1
     mkdir -p "$root/v000" "$root/private"
     chmod 700 "$root" "$root/private"
     chmod 755 "$root/v000"

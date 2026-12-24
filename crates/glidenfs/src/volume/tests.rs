@@ -91,11 +91,6 @@ impl Served {
         self.compound(ClientId(7)).child(dir, name)
     }
 
-    /// The object a cold or resident handle names.
-    pub(super) fn resolve(&self, id: ObjectId) -> Result<ObjectId> {
-        self.compound(ClientId(7)).open_handle(&id)
-    }
-
     pub(super) fn resident(&self, id: ObjectId) -> bool {
         self.export.core.view(id).is_some()
     }

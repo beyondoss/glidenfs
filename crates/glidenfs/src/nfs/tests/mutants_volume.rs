@@ -8,9 +8,9 @@ use super::volume::{
 use super::*;
 use crate::status::{
     ACCESS, DELAY, EXIST, FBIG, GRACE, INVAL, IO, ISDIR, NAMETOOLONG, NO_SPACE, NOENT, NOTDIR,
-    PERM, ROFS, SERVERFAULT, STALE, SYMLINK, XDEV,
+    PERM, ROFS, STALE, SYMLINK, XDEV,
 };
-use crate::volume::{LockedRoot, Shares, VolumeRoot, arm_fault, ext4::Ext4};
+use crate::volume::{LockedRoot, Shares, VolumeRoot, ext4::Ext4};
 use rustix::io::Errno;
 use std::path::Path;
 
@@ -298,51 +298,6 @@ fn an_evicted_objects_change_is_the_one_it_had() -> Result<()> {
     Ok(())
 }
 
-// Every name the catalog of routes takes is given back when the object is
-// forgotten: a change that took effect but whose catalog update failed drops
-// the object, with all of its names. A catalog with room for three names
-// holds the three names of one object, refuses a fourth name, and after the
-// object is dropped holds three others. Only a removal frees a name, so the
-// refusal is not DELAY (RFC 8881 §15.1.1.3: "wait and then try the request")
-// but SERVERFAULT (§15.1.1.6: an error that maps to no specific value).
-#[test]
-fn forgetting_an_object_returns_every_name_it_held() -> Result<()> {
-    let f = Fixture::new()?;
-    fs::write(f.root.join("one"), b"")?;
-    fs::hard_link(f.root.join("one"), f.root.join("two"))?;
-    fs::hard_link(f.root.join("one"), f.root.join("three"))?;
-    for name in ["x", "y", "z", "w"] {
-        fs::write(f.root.join(name), b"")?;
-    }
-    f.export.volume.set_name_budget(3)?;
-    let mut p = f.caller(true)?;
-    for name in ["one", "two", "three"] {
-        f.handle_of(&mut p, name.as_bytes())?;
-    }
-    let mut getfh = Output::default();
-    getfh.word(OP_GETFH);
-    assert_eq!(
-        f.at(&mut p, Place::Child(b"x"), &getfh)?.status,
-        SERVERFAULT.0,
-        "full"
-    );
-    {
-        let _armed = arm_fault("unlinked=errno:5")?;
-        let removed = f.at(&mut p, Place::Root, &named(OP_REMOVE, b"one")?)?;
-        assert_eq!(removed.status, 0, "REMOVE took effect");
-    }
-    for name in ["x", "y", "z"] {
-        let got = f.at(&mut p, Place::Child(name.as_bytes()), &getfh)?.status;
-        assert_eq!(got, 0, "LOOKUP {name} after the names came back");
-    }
-    assert_eq!(
-        f.at(&mut p, Place::Child(b"w"), &getfh)?.status,
-        SERVERFAULT.0,
-        "no more than the three that came back"
-    );
-    Ok(())
-}
-
 // A table of two holds two objects and evicts the oldest for a third.
 #[test]
 fn the_resident_table_holds_exactly_its_limit() -> Result<()> {
@@ -412,46 +367,6 @@ fn a_name_made_by_link_finds_the_object_when_the_first_is_gone() -> Result<()> {
     f.handle_of(&mut p, b"second")?;
     let found = f.at(&mut p, Place::Handle(&object), &getattr_change())?;
     assert_eq!(found.status, 0, "the object by the name LINK made");
-    Ok(())
-}
-
-// Removing one of an object's names gives its place in the catalog of routes
-// back (the catalog holds a bounded number of names, SERVERFAULT when full,
-// RFC 8881 §15.1.1.6): a catalog with room for two names holds the object's two,
-// and after one is removed holds one more; the object keeps the name that
-// remains (§4.2.2), so its evicted handle still finds it.
-#[test]
-fn removing_one_of_two_names_gives_its_place_back() -> Result<()> {
-    let f = Fixture::new()?;
-    for name in ["first", "other", "another"] {
-        fs::write(f.root.join(name), b"")?;
-    }
-    f.export.volume.set_name_budget(2)?;
-    f.export.set_handle_limit(1);
-    let mut p = f.caller(true)?;
-    let object = f.handle_of(&mut p, b"first")?;
-    assert_eq!(link_in_root(&f, &mut p, b"first", b"alias")?, 0, "LINK");
-    let mut getfh = Output::default();
-    getfh.word(OP_GETFH);
-    assert_eq!(
-        f.at(&mut p, Place::Child(b"other"), &getfh)?.status,
-        SERVERFAULT.0,
-        "full"
-    );
-    let removed = f.at(&mut p, Place::Root, &named(OP_REMOVE, b"alias")?)?;
-    assert_eq!(removed.status, 0, "REMOVE");
-    assert_eq!(
-        f.at(&mut p, Place::Child(b"other"), &getfh)?.status,
-        0,
-        "one place"
-    );
-    let found = f.at(&mut p, Place::Handle(&object), &getattr_change())?;
-    assert_eq!(found.status, 0, "the object keeps the name that remains");
-    assert_eq!(
-        f.at(&mut p, Place::Child(b"another"), &getfh)?.status,
-        SERVERFAULT.0,
-        "only one"
-    );
     Ok(())
 }
 

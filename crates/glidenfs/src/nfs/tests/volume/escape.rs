@@ -29,7 +29,8 @@ pub(super) struct Escape {
 
 impl Escape {
     pub(super) fn new() -> Result<Self> {
-        let base = std::env::temp_dir().join(format!(
+        let disk = crate::volume::ext4::Ext4::new()?;
+        let base = disk.export().join(format!(
             "glidenfs-escape-{:x}",
             u64::from_be_bytes(random()?)
         ));
@@ -42,7 +43,11 @@ impl Escape {
         Ok(Self {
             base,
             outside,
-            f: Fixture { root, export },
+            f: Fixture {
+                root,
+                export,
+                disk: Some(disk),
+            },
         })
     }
 
@@ -233,6 +238,7 @@ fn nf_09_no_status_change_or_restart_turns_an_issued_handle_into_badhandle() -> 
     let again = Fixture {
         root: e.base.join("scratch"),
         export: crate::testing::export(Volume::new(root)?)?,
+        disk: None,
     };
     let mut q = again.caller(true)?;
     for fh in &handles {

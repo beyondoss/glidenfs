@@ -1,8 +1,7 @@
 //! The fields of an object's status that attributes are encoded from, read
 //! through its pin (GETATTR) or by name under a directory's pin (READDIR).
 use super::*;
-use crate::status::{ACCESS, SERVERFAULT, WRONG_TYPE};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use crate::status::{ACCESS, WRONG_TYPE};
 
 #[derive(Clone, Copy)]
 pub(super) struct Stat {
@@ -37,12 +36,6 @@ impl From<&Metadata> for Stat {
     }
 }
 
-/// A status read by name, with what names the object and its mount.
-pub(super) struct Named {
-    pub(super) stat: Stat,
-    pub(super) created: SystemTime,
-}
-
 /// The mount of the directory behind `dir`.
 pub(super) fn mount_of(dir: &File) -> Result<u64> {
     let stat = disk::held::statx(dir, fs::StatxFlags::MNT_ID)?;
@@ -51,8 +44,8 @@ pub(super) fn mount_of(dir: &File) -> Result<u64> {
 
 /// The status of what `name` shows in `dir`, on the export's own mount: an
 /// entry on another is refused as LOOKUP refuses it.
-pub(super) fn named(who: &AsCaller<'_>, dir: &File, mount: u64, name: &[u8]) -> Result<Named> {
-    let want = fs::StatxFlags::BASIC_STATS | fs::StatxFlags::BTIME | fs::StatxFlags::MNT_ID;
+pub(super) fn named(who: &AsCaller<'_>, dir: &File, mount: u64, name: &[u8]) -> Result<Stat> {
+    let want = fs::StatxFlags::BASIC_STATS | fs::StatxFlags::MNT_ID;
     let x = disk::caller::statx_name(who, dir, name, want)?;
     if x.stx_mnt_id != mount {
         return Err(ACCESS);
@@ -61,28 +54,18 @@ pub(super) fn named(who: &AsCaller<'_>, dir: &File, mount: u64, name: &[u8]) -> 
     if fs::FileType::from_raw_mode(mode) == fs::FileType::Unknown {
         return Err(WRONG_TYPE);
     }
-    if x.stx_mask & fs::StatxFlags::BTIME.bits() == 0 {
-        return Err(SERVERFAULT);
-    }
     let time = |t: fs::StatxTimestamp| (t.tv_sec, i64::from(t.tv_nsec));
-    let born = Duration::new(
-        u64::try_from(x.stx_btime.tv_sec).unwrap_or_default(),
-        x.stx_btime.tv_nsec,
-    );
-    Ok(Named {
-        stat: Stat {
-            mode,
-            len: x.stx_size,
-            ino: x.stx_ino,
-            nlink: u64::from(x.stx_nlink),
-            uid: x.stx_uid,
-            gid: x.stx_gid,
-            rdev: (x.stx_rdev_major, x.stx_rdev_minor),
-            blocks: x.stx_blocks,
-            atime: time(x.stx_atime),
-            mtime: time(x.stx_mtime),
-            ctime: time(x.stx_ctime),
-        },
-        created: UNIX_EPOCH + born,
+    Ok(Stat {
+        mode,
+        len: x.stx_size,
+        ino: x.stx_ino,
+        nlink: u64::from(x.stx_nlink),
+        uid: x.stx_uid,
+        gid: x.stx_gid,
+        rdev: (x.stx_rdev_major, x.stx_rdev_minor),
+        blocks: x.stx_blocks,
+        atime: time(x.stx_atime),
+        mtime: time(x.stx_mtime),
+        ctime: time(x.stx_ctime),
     })
 }

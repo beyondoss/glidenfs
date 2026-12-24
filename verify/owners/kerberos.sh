@@ -35,7 +35,8 @@ kadmin.local ktadd -k /etc/krb5.keytab nfs/krbhost.test@$R >/dev/null
 kadmin.local ktadd -k /tmp/alice.keytab alice@$R >/dev/null
 kadmin.local ktadd -k /tmp/other.keytab other@$R >/dev/null
 root=/srv/krbx/e
-rm -rf /srv/krbx /var/lib/glidenfs; mkdir -p $root/v000 $root/private; chmod 755 /srv /srv/krbx; chmod 700 $root $root/private; chmod 755 $root/v000
+sh "$(dirname "$0")/ext4root.sh" -u /srv/krbx
+rm -rf /srv/krbx /var/lib/glidenfs; sh "$(dirname "$0")/ext4root.sh" $root || exit 1; mkdir -p $root/v000 $root/private; chmod 755 /srv /srv/krbx; chmod 700 $root $root/private; chmod 755 $root/v000
 chown 1000:1000 $root/v000
 head -c 32 /dev/urandom >$root/private/.glidenfs-key; printf GNFSNEW1 >$root/private/.glidenfs-epoch; chmod 600 $root/private/.glidenfs-*
 chown -R 4294967294:4294967294 $root/private

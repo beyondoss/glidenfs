@@ -1,0 +1,14 @@
+model: handle-removed
+red: an open object keeps its handle, an unlinked one leaves with its last open
+--- a/crates/state/src/files/handles.rs
++++ b/crates/state/src/files/handles.rs
+@@ -196,7 +196,8 @@
+         let mut out = Outcome::default();
+         let who = self.payer(handle.0.key);
+         let gone = self.nodes.get(entry.object).is_none()
+-            && self.forgotten.unnamed_since(&entry.object, stamp);
++            && self.forgotten.unnamed_since(&entry.object, stamp)
++            && false;
+         let refusal = if self.failed {
+             Some(Status::Io)
+         } else if gone {

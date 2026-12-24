@@ -541,6 +541,24 @@ impl Core {
         result.map_err(wire)
     }
 
+    /// Take before asking the file system for an object by its handle.
+    pub(crate) fn stamp(&self) -> u64 {
+        self.lock().stamp()
+    }
+
+    /// [`State::admit_reopened`] of what the open helper gave.
+    pub(crate) fn admit_reopened(
+        &self,
+        running: &Running,
+        stamp: u64,
+        entry: Entry<Server>,
+    ) -> Result<()> {
+        let handle = running.handle.as_ref().ok_or(status::SERVERFAULT)?;
+        let (result, outcome) = self.lock().admit_reopened(handle, stamp, entry);
+        drop(outcome);
+        result.map_err(wire)
+    }
+
     /// Admit the export's root, which is never given up.
     pub(crate) fn root(&self, entry: Entry<Server>) -> Result<()> {
         let who = glidenfs_kernels::admission::Principal::Peer(0);

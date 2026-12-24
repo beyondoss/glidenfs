@@ -89,3 +89,4 @@ mut_replay_any_user
 mut_setattr_shares_object
 mut_book_unchecked
 mut_book_keeps_dead
+mut_reopen_unchecked

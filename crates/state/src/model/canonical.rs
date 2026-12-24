@@ -26,9 +26,11 @@ impl<T: Types> State<T> {
         }
     }
 
-    /// With no lookup under way, no token is left to compare against.
+    /// With no lookup or reopening under way, no token or stamp is left to
+    /// compare against.
     pub(crate) fn canonical_tokens(&mut self) {
         self.unnamings = 0;
+        self.forgotten.settle();
         let ids: std::vec::Vec<T::Object> = self.nodes.iter().map(|(id, _)| id).collect();
         for id in ids {
             if let Some(node) = self.nodes.get_mut(id) {

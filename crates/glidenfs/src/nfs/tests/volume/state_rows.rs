@@ -400,6 +400,7 @@ fn st_stateids_of_a_previous_server_instance_are_bad() -> Result<()> {
     let again = Fixture {
         root: f.root.with_extension("again"),
         export: crate::testing::export(Volume::new(&f.root)?)?,
+        disk: None,
     };
     let mut q = again.caller(true)?;
     let new = open_item(&again, &mut q, b"o")?;

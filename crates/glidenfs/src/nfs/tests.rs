@@ -67,6 +67,9 @@ fn reply_space_includes_the_next_error_without_overflow() {
 struct Fixture {
     root: PathBuf,
     export: Export,
+    /// The file system `root` is on, when the fixture made it. After `export`,
+    /// so that it is detached once nothing is served from it.
+    disk: Option<crate::volume::ext4::Ext4>,
 }
 
 impl Drop for Fixture {
@@ -76,8 +79,13 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
+    /// A volume on an ext4 of its own: a handle is opened from the disk only
+    /// there.
     fn new() -> Result<Self> {
-        Self::under(&std::env::temp_dir())
+        let disk = crate::volume::ext4::Ext4::new()?;
+        let mut fixture = Self::under(&disk.export())?;
+        fixture.disk = Some(disk);
+        Ok(fixture)
     }
 
     /// On the disk the sources are on: the temporary directory may be tmpfs,
@@ -103,7 +111,11 @@ impl Fixture {
         ));
         fs::create_dir(&root)?;
         let export = crate::testing::export(Volume::new(&root)?)?;
-        Ok(Self { root, export })
+        Ok(Self {
+            root,
+            export,
+            disk: None,
+        })
     }
     // A confirmed client whose RECLAIM_COMPLETE has been sent.
     fn session(&self, cached: u32) -> Result<[u8; 16]> {
@@ -1133,7 +1145,7 @@ fn readdir_separates_client_maxcount_from_channel_limit() -> Result<()> {
         assert!(80 + reply.len() <= cached as usize);
         if expected == 0 {
             // Exactly one entry plus the following export-root GETFH.
-            assert_eq!(80 + reply.len(), 168);
+            assert_eq!(80 + reply.len(), 176);
         }
     }
     Ok(())

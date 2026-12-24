@@ -1,0 +1,12 @@
+krb5: mkstate namespace::n5_a_directory_left_with_only_private_names_is_removed_and_replaced
+--- a/crates/glidenfs/src/volume/execute/names.rs
++++ b/crates/glidenfs/src/volume/execute/names.rs
+@@ -32,7 +32,7 @@
+ ) -> std::result::Result<T, Errno> {
+     match change() {
+         Err(Errno::NOTEMPTY) => {
+-            disk::server::remove_private(&AsServer::server(), dir, name)?;
++            let _ = (dir, name);
+             change()
+         }
+         done => done,

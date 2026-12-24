@@ -41,14 +41,16 @@ it without root.
 
 ### A volume
 
-`VOLUME_ROOT` is owned by root, mode 0700, every parent root's and writable by
-no one else, no symbolic link on the way. It holds, on its own mount, `v000`
+`VOLUME_ROOT` is the root directory of an ext4 file system of its own, owned by
+root, mode 0700, every parent root's and writable by no one else, no symbolic
+link on the way. It holds, on its own mount, `v000`
 (the files clients see) and `private` (the private id 4294967294, closed to
 everyone else: the key, epoch, recovery records, revocation marker and Kerberos
 `keytab`). Any other layout is refused with one message; nothing converts one.
 The volume's owner makes a new one, as root:
 
 ```sh
+mkfs.ext4 DEVICE && mount DEVICE ROOT
 mkdir -p ROOT/v000 ROOT/private && chmod 700 ROOT ROOT/private && chmod 755 ROOT/v000
 head -c 32 /dev/urandom >ROOT/private/.glidenfs-key
 printf GNFSNEW1 >ROOT/private/.glidenfs-epoch
@@ -464,7 +466,7 @@ names and changes a thread's identity:
 | Token | Made from | Work |
 |---|---|---|
 | `AsCaller` | a request's `Credentials` | `caller`: lookups, opens, listings, ACCESS, every change the user asked for |
-| `AsServer` | nothing | `server`: flushes, the writeback witness, cold handles, undo, staged names, the create verifier, the startup scan |
+| `AsServer` | nothing | `server`: flushes, the writeback witness, containment walks, undo, staged names, the create verifier, leftover private names |
 | `AsPrivate` | nothing | `durable`, `recovery`, `revocation`: the server's own files |
 
 `held` has the calls on held descriptors that ask no permission. In the
@@ -1073,19 +1075,69 @@ during service or shutdown makes the exit unsuccessful. This flushes files
 to the mounted filesystem. Draining GlideFS to object storage remains the
 storage owner's responsibility.
 
+## The open helper
+
+Each volume has one helper (`glidenfs-prepare --open`) that opens an object by
+its ext4 handle, inode and generation. The export's process cannot: the call
+needs `CAP_DAC_READ_SEARCH` in the host's user namespace. The preparation
+program starts it on the export's idmapped `v000` mount, in the cgroup
+`export-BASE.open`, and hands the supervisor its control socket. The supervisor
+gives it one socket pair a lane, `min(16, workers)` of them, and hands every
+process of the export the other ends. One thread answers each lane, one request
+at a time, with a descriptor that only names the object (`O_PATH`). It ends
+when the last copy of any lane closes, never serving with fewer. An export does
+not say `READY` unless the helper opens its `v000`.
+
+The helper runs as the supervisor's user with that one capability, an empty
+bounding set, not dumpable and under a seccomp allowlist. It refuses inodes
+below 11: 2 is the volume root, whose mode a holder could widen, and the rest
+are the file system's own. A compromised export can name anything on its own
+file system from inode 11 up, `private/` and `lost+found` included. That gives
+it nothing new: it holds the `v000` and `private` mounts already, `lost+found`
+holds only that volume's orphans, and `..` leads out of neither mount. It can
+reach no other file system.
+
+A request that needs an object State does not hold waits up to 5 seconds for
+the reply; after that it is answered DELAY and counted as `open_helper_slow`.
+A helper that is gone cannot be replaced by the export: its process ends with
+status 3, the supervisor's report says the open helper is gone, restarts fail
+the check at start, and the export goes down until a launcher adds it again.
+
+## Filehandles
+
+A handle is the object's ext4 handle, inode and generation (8 bytes), and a
+keyed BLAKE3 check of them (8 bytes), under the export's key
+([`object`](crates/glidenfs/src/volume/object.rs)). Rename, link, chmod and
+restart change none of it, so there is nothing to record and no limit on the
+number of files. The pseudo-root's handle is that of inode 0.
+
+PUTFH of a handle State holds reads no disk. Otherwise the export checks the
+MAC (STALE), notes State's stamp, asks the helper, and computes the handle
+again from the descriptor it got: a mismatch, or an object with no name left,
+is STALE. That covers ext4's generation 0, which means any generation, a late
+reply and a wrong helper. State admits the object only if no name went away
+from its hash bucket since the stamp; otherwise the open is made again.
+
+An object is refused with ACCESS, and counted as `object_outside_ids`, when its
+owner is outside the export's ids; READDIR reports it for that entry and lists
+the rest. A directory is proved to lie in the export each time PUTFH resolves
+it. A file is not: the volume is a file system of its own, so a file can leave
+`v000` only by the host's own doing, and a client that already holds its handle
+keeps reaching it.
+
 ## Descriptors
 
 At start the server raises its soft `RLIMIT_NOFILE` to the hard limit and
 divides it (`glidenfs_kernels::descriptors`, Verus). It refuses to start below
-`16 + 62 * exports` for four exports or more (96 for one, 152 for two, 208 for
-three), and
-names the number. The plan proves that everything below, held at once, fits the
+`16 + (62 + lanes) * exports` for four exports or more (112 for one, 184 for two,
+256 for three), where `lanes` is `min(16, 1024 / exports)`, and names the number. The plan proves that everything below, held at once, fits the
 limit.
 
 | Consumer | Descriptors | At most |
 | --- | --- | --- |
 | Standard streams, control pipe, startup files | 8 | 8 |
 | Listener, export root, revocation marker directory | 3 per export | 768 |
+| Lanes to the volume's open helper | `lanes` per export | 1,024 |
 | Connections: socket, reader's eventfd, callback eventfd | 3 each | 512 connections |
 | Writeback witnesses | 1 each | 1,024, 128 per export |
 | Running requests (lookups, reopens, directory handles, staged files) | set aside | 9,216: six for each of 512 readers and 1,024 workers |
@@ -1109,13 +1161,12 @@ record, and the program that holds them may be the one asking, so DELAY, which a
 client retries without end, is wrong. NFS4ERR_RESOURCE is not part of NFSv4.1,
 and RFC 8881 §15.1.1.6 gives SERVERFAULT for an error that maps to no specific
 value; §15.2 lists it for every operation. A Linux client reports
-`EREMOTEIO` ("Remote I/O error") from `open`. A catalog with no name left
-answers the same to the LOOKUP or PUTFH that needs one. Open files never fill
+`EREMOTEIO` ("Remote I/O error") from `open`. Open files never fill
 the resident table, so CLOSE, PUTFH and LOOKUP keep working, and DELAY from that
 table means an entry is busy: in use by a request, or holding unstable writes.
 
-FIFO eviction skips active references, detached nodes, entries without a known
-path and outstanding unstable writes. After a fresh permission check, owners of
+FIFO eviction skips active references, detached nodes, and entries with
+outstanding unstable writes. After a fresh permission check, owners of
 one inode with the same access mode share a data descriptor. Each retains
 independent OPEN state, and in-flight I/O retains the slot after CLOSE or
 expiry. The limit is the machine's, so memory is a bound too: each open file
@@ -1189,8 +1240,8 @@ here.
    * The buffer pool (`buffers.rs`) and the export pools' counts (`pool.rs`).
    * The admission counts (`Counted::held` in `admission.rs`), reached
      under a context or the context table.
-   * The handle catalog (`volume/catalog.rs`), held over one `statat` when a
-     LOOKUP records a name it has not seen.
+   * A lane to the open helper (`volume/opener.rs`), held over one request
+     and its reply.
    * The READDIR checkpoints (`volume/readdir.rs`) and the shared data
      descriptors (`volume/data.rs`).
    * The recovery records (`volume/records.rs`), held over their own fsync.
@@ -1211,13 +1262,8 @@ published.
 The server operates on a mounted filesystem. A separate owner provisions
 GlideFS and mounts ext4 once for all clients of a volume. A filehandle
 identifies an object independently of its resident descriptor. Both
-modes require native file handles and birth times and check the root
-before reporting READY. Both walk the whole tree once at startup to
-record all names, including hard links. The walk retains ancestor
-identities and pending child names, checks parent identities on ascent
-and uses a constant number of open directories regardless of depth.
-An unreadable directory, a link outside the export or a tree exceeding
-the name budget prevents startup. READDIR without a requested filehandle and
+modes require native file handles and check the root before reporting READY,
+and neither reads the tree to start. READDIR without a requested filehandle and
 SECINFO use transient descriptors for name inspection. Component lookup uses Linux openat2 beneath a
 directory descriptor with mount traversal disabled. The server opens regular
 files through its own live descriptors in /proc/self/fd. Changes to a directory
@@ -1229,13 +1275,13 @@ is a mount point return ACCESS (XDEV is not in their RFC 8881 §15.2 lists),
 and READDIR reports such an entry in `rdattr_error` when the client asked for
 it and fails otherwise. LINK of a symlink returns NOTSUPP: `linkat` through the
 pinned descriptor would follow the link and `AT_EMPTY_PATH` needs a capability
-the server does not hold. A wire filehandle is re-proved to lie under the
-export root each time PUTFH resolves it from the cache (two procfs readlinks,
-about 2 µs); an object the host has moved out of the export is STALE. The
-kernel prints no path past `PATH_MAX`: a deeper directory is instead climbed
-`..` by `..` to the export root (one `openat2` a level), and a deeper file is
-looked for under the name it was recorded by, in a directory proved that way.
-A deeper file that was unlinked while open has neither, and is STALE.
+the server does not hold. A directory's wire filehandle is re-proved to lie under the export root each
+time PUTFH resolves it (two procfs readlinks, about 2 µs); one the host has
+moved out of the export is STALE. The kernel prints no path past `PATH_MAX`: a
+deeper directory is instead climbed `..` by `..` to the export root (one
+`openat2` a level). A directory left non-empty only by names an unfinished
+create made under private names, which no client was told of, is emptied of
+them when it is removed or renamed over.
 
 VERIFY followed by SETATTR is two operations with no lock between them. RFC
 8881 §18.30.4 only advises that a server avoid delays between the two, so the
@@ -1434,12 +1480,9 @@ durable data. At shutdown every witness left is flushed
 ## Restart on ext4
 
 The [recovery index](crates/glidenfs/src/volume/disk/recovery.rs) reads an
-explicitly provisioned 32-byte key outside the NFS namespace. A keyed
-BLAKE3 digest of the native Linux handle type, bytes and birth time gives
-a 16-byte object ID. The server uses the safe Rust interface to
-[name_to_handle_at](https://docs.rs/name-to-handle-at/0.1.0/name_to_handle_at/).
-It never passes client handles to the kernel for reopening. Separate
-domains give the pseudoroot and EXCHANGE_ID owner their stable IDs.
+explicitly provisioned 32-byte key outside the NFS namespace, which keys the
+[filehandles](#filehandles) and, in a separate domain, gives the EXCHANGE_ID
+owner its stable ID.
 Client and session IDs are transient. With recovery enabled, each
 attachment [reserves a write verifier](crates/glidenfs/src/volume/epoch.rs)
 under the export lock before serving. Persist the next counter with the
@@ -1483,21 +1526,6 @@ is not in the copy is lost; no verifier brings it back.
 tmpfs, ramfs and `nobarrier` mounts, but a block device that acknowledges
 FLUSH without persisting is not detectable from the server. The operator
 guarantees that the device honors FLUSH and FUA.
-
-At recovery startup, walk the tree under exclusive control. Retain all
-parent IDs and byte names per object. The ordinary fixture learns names
-on demand with a per-boot key. Both modes update the catalog on LINK,
-RENAME and REMOVE while the request holds its directory reservations. Reserve
-name capacity before publication. A failed sync after publication still
-leaves the name charged. Cold PUTFH descends from the nearest resident
-ancestor, rechecking each edge in the catalog, each child's identity, and that no
-name left the directory since it was read. A changed route can restart descent up to three
-times. LOOKUPP verifies the observed parent against the resident table
-or a trusted descent. The catalog allows at most 131,072 names including
-hard links per export and divides a budget
-of 1,048,576 across the invocation. Changing the export count can change
-admission. Directories must remain readable and searchable by the fixture
-owner. The service still reports volatile handles.
 
 The [grace logic](crates/state/src/recovery.rs) follows
 [RFC 8881 §8.4.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.4),
@@ -1588,10 +1616,9 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
   design.
 - Delegation, complete callback error handling, restart recovery and complete operation
   and error coverage remain unfinished.
-- One export holds at most 131,072 open files and 131,072 catalog names, and
-  fewer as [Descriptors](#descriptors) says. The catalog allows 1,048,576 names
-  divided by the export count, capped at 131,072 per export. Aliases count
-  separately. OPEN conflict checks scan the export's opens, so their cost grows
+- One export holds at most 131,072 open files, and fewer as
+  [Descriptors](#descriptors) says. The number of files and names has no limit
+  of the server's own. OPEN conflict checks scan the export's opens, so their cost grows
   with the files held open. See the [churn test](verify/restart.md#descriptor-churn).
 - Namespace changes can hold directory locks over I/O. State's lock is never
   held over I/O. There is no cross-export lock. Slow-storage and overload

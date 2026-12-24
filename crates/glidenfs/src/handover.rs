@@ -2,8 +2,8 @@
 //! preparation program to the supervisor, and the supervisor to the processes
 //! of one export.
 use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recvmsg, sendmsg, socketpair,
 };
 use std::{
     io::{self, IoSlice, IoSliceMut},
@@ -11,9 +11,48 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
-/// The most descriptors one message carries: a listener or a claim, a
-/// namespace and two mounts.
-const MOST: usize = 4;
+/// The most descriptors one message carries: a listener, a namespace, two
+/// mounts and the lanes of an open helper.
+const MOST: usize = 4 + glidenfs_kernels::handle::MAX_LANES;
+
+#[allow(dead_code, reason = "the preparation program compiles this file too")]
+/// The exit status of an export's process whose open helper is gone.
+pub(crate) const HELPER_GONE: i32 = 3;
+
+#[allow(dead_code, reason = "the preparation program compiles this file too")]
+/// A connected pair of the sockets everything here is sent over.
+pub(crate) fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    Ok(socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?)
+}
+
+#[allow(dead_code, reason = "the preparation program compiles this file too")]
+/// Give the open helper behind `control` `count` lanes and keep their ends.
+/// The first brings it where to report to: this process's stderr.
+pub(crate) fn lanes(control: &OwnedFd, count: usize) -> io::Result<Vec<OwnedFd>> {
+    let said = u8::try_from(count).map_err(io::Error::other)?;
+    let errors = io::stderr();
+    let mut kept = Vec::with_capacity(count);
+    for lane in 0..count {
+        let (ours, theirs) = pair()?;
+        let mut fds = vec![theirs.as_fd()];
+        fds.extend((lane == 0).then(|| errors.as_fd()));
+        send(control, &[said], &fds)?;
+        kept.push(ours);
+    }
+    Ok(kept)
+}
+
+/// The cgroup of the open helper of the export whose cgroup is `cell`.
+pub(crate) fn opener_cell(cell: &std::path::Path) -> std::path::PathBuf {
+    let mut name = cell.as_os_str().to_owned();
+    name.push(".open");
+    name.into()
+}
 
 /// The length, the cgroup and the volume root of a claim on host ids, as the
 /// preparation program writes them into the file whose locked descriptor it

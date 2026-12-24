@@ -115,9 +115,11 @@ fn an_object_deeper_than_path_max_is_used_and_removed_by_handle() -> Result<()> 
     Ok(())
 }
 
-// RFC 8881 §15.1.2.7 and §4.2.2: an object the host moved out of the export is
-// not in this file system any more, however long its path is. A deep tree
-// moved out whole, and a deep file moved out alone, answer STALE.
+// RFC 8881 §15.1.2.7 and §4.2.2: a directory the host moved out of the export
+// is not in this file system any more, however long its path is: a deep tree
+// moved out whole answers STALE. A file has no path to test once it is opened
+// by its handle, so one the host moved keeps answering the client that holds
+// its handle (ARCHITECTURE.md, "Filehandles").
 #[test]
 fn a_deep_object_moved_out_of_the_export_is_stale() -> Result<()> {
     let e = Escape::new()?;
@@ -132,7 +134,7 @@ fn a_deep_object_moved_out_of_the_export_is_stale() -> Result<()> {
     let holding = levels.last().ok_or(BAD_XDR)?;
     rfs::renameat(holding, "leaf", &outside, "leaf")?;
     let got = status(f, &mut p, &leaf, &getattr_change())?;
-    assert_eq!(got, STALE.0, "the file moved out");
+    assert_eq!(got, 0, "the file moved out is still the object");
     assert_eq!(
         status(f, &mut p, last, &getattr_change())?,
         0,
@@ -154,15 +156,14 @@ fn a_deep_object_moved_out_of_the_export_is_stale() -> Result<()> {
     Ok(())
 }
 
-// The same guarantee for a handle that has to be resolved again: its parent is
-// still resident and was moved out, so the descent from it must not be taken
-// for one from the root.
+// The same guarantee for a handle that has to be opened again: the directory
+// above it was moved out, and the walk up from it does not reach the export.
 #[test]
 fn a_cold_handle_below_a_moved_out_directory_is_stale() -> Result<()> {
     let e = Escape::new()?;
     let f = &e.f;
     fs::create_dir(f.root.join("dir"))?;
-    fs::write(f.root.join("dir/child"), b"")?;
+    fs::create_dir(f.root.join("dir/child"))?;
     fs::write(f.root.join("other"), b"")?;
     f.export.set_handle_limit(2);
     let mut p = f.caller(true)?;

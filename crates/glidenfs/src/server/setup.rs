@@ -298,12 +298,18 @@ impl<'a> Setup<'a> {
         }
         let state = revocation::Directory::of(&root.private)?;
         // Check under the export lock, including unsigned restarts. Retired
-        // volumes never consume catalog space, keys, GSS contexts or sessions.
+        // volumes never consume keys, GSS contexts or sessions.
         let export = if state.revoked()? {
             self.retired.push(locked);
             None
         } else {
-            Some(self.attach(locked, &root.private, &group.scope, group.grant)?)
+            Some(self.attach(
+                locked,
+                root.opener,
+                &root.private,
+                &group.scope,
+                group.grant,
+            )?)
         };
         #[cfg(feature = "krb5i")]
         if self.flags.controlled() {
@@ -373,6 +379,7 @@ impl<'a> Setup<'a> {
     fn attach(
         &mut self,
         locked: crate::volume::LockedRoot,
+        opener: Option<crate::volume::Opener>,
         private: &File,
         scope: &[u8],
         grant: &str,
@@ -385,6 +392,9 @@ impl<'a> Setup<'a> {
             self.flags.recovery,
             shares,
         )?;
+        if let Some(opener) = opener {
+            volume.use_opener(opener);
+        }
         #[cfg(feature = "krb5i")]
         if self.flags.service.is_some() {
             volume.advertise_protected();

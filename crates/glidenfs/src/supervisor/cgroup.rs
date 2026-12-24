@@ -6,7 +6,13 @@ use std::{
     fs, io,
     net::Ipv4Addr,
     path::{Path, PathBuf},
+    time::Instant,
 };
+
+/// `memory.max` of an export's open helper, which holds nothing that grows.
+const OPENER_MEMORY: u64 = 16 << 20;
+/// How long [`Cell::remove`] waits for a process that is ending.
+const EMPTIES: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// What the launcher asks for every export.
 pub(super) struct Limits {
@@ -51,12 +57,24 @@ impl Limits {
         self.make(cell.into())
     }
 
+    /// Limit the open helper of the export whose claimed cgroup is `cell`: a
+    /// thread a lane. The preparation program made it and put the helper in.
+    pub(super) fn opener(&self, cell: &Path, lanes: usize) -> io::Result<()> {
+        let threads = u32::try_from(lanes).map_err(io::Error::other)?;
+        let cell = crate::handover::opener_cell(cell);
+        self.make_with(cell, OPENER_MEMORY, threads).map(drop)
+    }
+
     fn make(&self, cell: PathBuf) -> io::Result<Cell> {
+        self.make_with(cell, self.memory, self.threads)
+    }
+
+    fn make_with(&self, cell: PathBuf, memory: u64, threads: u32) -> io::Result<Cell> {
         create(&cell)?;
-        write(&cell, "memory.max", &self.memory.to_string())?;
+        write(&cell, "memory.max", &memory.to_string())?;
         // Kill the whole process, not one thread of it.
         write(&cell, "memory.oom.group", "1")?;
-        write(&cell, "pids.max", &self.threads.to_string())?;
+        write(&cell, "pids.max", &threads.to_string())?;
         // Absent where the kernel has no swap accounting.
         if cell.join("memory.swap.max").exists() {
             write(&cell, "memory.swap.max", "0")?;
@@ -75,12 +93,11 @@ impl Cell {
         fs::write(self.0.join("cgroup.procs"), pid.to_string())
     }
 
-    /// The export is gone: so is its cgroup, which holds no process now.
+    /// The export is gone: so is its cgroup, which holds no process now, and
+    /// its open helper's, whose process ends as its lanes close.
     pub(super) fn remove(&self) -> io::Result<()> {
-        match fs::remove_dir(&self.0) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(named(&self.0, &e)),
-            _ => Ok(()),
-        }
+        remove(&self.0)?;
+        remove(&crate::handover::opener_cell(&self.0))
     }
 
     /// Processes the memory limit has killed here, ever.
@@ -90,6 +107,19 @@ impl Cell {
             .find_map(|line| line.strip_prefix("oom_kill "))
             .and_then(|n| n.parse().ok())
             .ok_or_else(|| crate::invalid("memory.events"))
+    }
+}
+
+fn remove(cell: &Path) -> io::Result<()> {
+    let end = Instant::now() + EMPTIES;
+    loop {
+        match fs::remove_dir(cell) {
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy && Instant::now() < end => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(named(cell, &e)),
+            _ => return Ok(()),
+        }
     }
 }
 

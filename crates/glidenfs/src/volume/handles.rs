@@ -1,15 +1,15 @@
-//! Filehandles: what a handle names is in State's table, and a handle that is
-//! not there is found again by its route in the catalog. Lookups run with
-//! nothing reserved: `view` a directory, open the name from its pin, then tell
-//! State what was there, which refuses when a name went away in between.
+//! Filehandles: what a handle names is in State's table, and one that is not
+//! there is opened by the volume's helper. Lookups and opens run with nothing
+//! reserved: take State's token or stamp, ask the file system, then tell State
+//! what was there, which refuses when a name went away in between.
 use super::*;
 use crate::status::{DELAY, NOENT, NOTDIR, STALE, SYMLINK};
 use execute::Pinned;
 use glidenfs_state::{ObjectKind, View};
+use opener::NotOpened;
 use rustix::io::Errno;
-use std::collections::HashSet;
 
-/// Lookups made again because a name went away underneath, before DELAY.
+/// Lookups and opens made again because a name went away underneath, before DELAY.
 const TRIES: usize = 4;
 
 /// RFC 8881 §18.13.4: a symbolic link where a directory is needed is
@@ -23,8 +23,8 @@ pub(super) fn directory_or(kind: ObjectKind, other: Status) -> Result<()> {
 }
 
 impl Files<'_> {
-    /// The pin and kind of `id`, resolved from the catalog when State has
-    /// given its descriptor up.
+    /// The pin and kind of `id`, opened again when State has given its
+    /// descriptor up.
     pub(super) fn view(&self, id: ObjectId) -> Result<View<Server>> {
         match self.core.view(id) {
             Some(view) => Ok(view),
@@ -32,89 +32,39 @@ impl Files<'_> {
         }
     }
 
-    /// The object a wire handle names (PUTFH), proved to lie in the export.
+    /// The object a wire handle names (PUTFH). A directory is proved to lie in
+    /// the export; no path test says anything of a file the helper opened.
     pub(super) fn open_handle(&self, bytes: &[u8]) -> Result<ObjectId> {
-        let id = object::parse(bytes, &self.volume.root.id)?;
-        // A resolved handle is proved too: the descent starts at the nearest
-        // resident directory, which the host may have moved out.
+        let id = object::parse(bytes)?;
+        // A resolved handle is proved too: the host may have moved it out.
         let view = self.view(id)?;
-        if id != self.volume.root.id {
-            self.contained(id, &view)?;
+        if id != self.volume.root.id && view.kind == ObjectKind::Directory {
+            self.volume.contained(&view.pin)?;
         }
         Ok(id)
     }
 
-    /// [`Volume::contained`] for any object: a path too long to print is
-    /// climbed from a directory, and anything else is found again by the name
-    /// it was recorded under, in a directory proved the same way.
-    fn contained(&self, id: ObjectId, view: &View<Server>) -> Result<()> {
-        // One look at the path: this runs for every WRITE, and each look is
-        // two system calls.
-        match self.volume.printed(&view.pin)? {
-            Some(true) => return Ok(()),
-            Some(false) => return Err(STALE),
-            None if view.kind == ObjectKind::Directory => return self.volume.climb(&view.pin),
-            None => {}
-        }
-        let edge = lock(&self.volume.catalog)?
-            .route(&id)
-            .cloned()
-            .ok_or(STALE)?;
-        let parent = ObjectId::new(&edge.parent).ok_or(STALE)?;
-        let dir = self.view(parent)?;
-        self.volume.contained(&dir.pin)?;
-        let named =
-            disk::server::stat(&AsServer::server(), &dir.pin, &edge.name).map_err(|e| match e {
-                Errno::NOENT => STALE,
-                other => other.into(),
-            })?;
-        if Key(named.st_dev, named.st_ino) != Key::from(&view.pin.metadata()?) {
-            return Err(STALE);
-        }
-        Ok(())
-    }
-
+    /// Open the object `id` names and give it to State. STALE if the handle is
+    /// not this export's, the object is gone or has no name left.
     fn resolve(&self, id: ObjectId) -> Result<View<Server>> {
-        'again: for _ in 0..TRIES {
-            let mut route = Vec::new();
-            let mut current = id;
-            let mut seen = HashSet::new();
-            while self.core.view(current).is_none() {
-                if !seen.insert(current) {
-                    return Err(DELAY);
-                }
-                let edge = lock(&self.volume.catalog)?
-                    .route(&current)
-                    .cloned()
-                    .ok_or(STALE)?;
-                let parent = ObjectId::new(&edge.parent).ok_or(STALE)?;
-                route.push((current, parent, edge));
-                current = parent;
+        let native = object::verified(&self.volume.identity_key, &id).ok_or(STALE)?;
+        self.would_wait_for(&id)?;
+        if self.must_not_wait.is_some() {
+            return Err(self.waits());
+        }
+        for _ in 0..TRIES {
+            let stamp = self.core.stamp();
+            let pinned = self.volume.reopen(&native)?;
+            // Generation 0 is any generation to ext4, and a helper may err.
+            if pinned.id != id || pinned.metadata.nlink() == 0 {
+                return Err(STALE);
             }
-            for (expected, parent, edge) in route.into_iter().rev() {
-                if self.core.view(expected).is_some() {
-                    continue;
-                }
-                let Some(dir) = self.core.view(parent) else {
-                    continue 'again;
-                };
-                if lock(&self.volume.catalog)?.route(&expected) != Some(&edge) {
-                    continue 'again;
-                }
-                let pinned = self
-                    .pin_cold(&dir.pin, &edge.name)
-                    .map_err(|e| if e == NOENT { STALE } else { e })?;
-                if pinned.id != expected {
-                    return Err(STALE);
-                }
-                match self
-                    .core
-                    .found(self.running, parent, dir.token, pinned.entry())
-                {
-                    Ok(()) => {}
-                    Err(DELAY) => continue 'again,
-                    Err(e) => return Err(e),
-                }
+            match self
+                .core
+                .admit_reopened(self.running, stamp, pinned.entry())
+            {
+                Ok(()) | Err(DELAY) => {}
+                Err(e) => return Err(e),
             }
             if let Some(view) = self.core.view(id) {
                 return Ok(view);
@@ -123,16 +73,18 @@ impl Files<'_> {
         Err(DELAY)
     }
 
-    /// Tell State what `name` showed in the directory `dir`, seen as `view`,
-    /// and record the route. DELAY: look again.
-    pub(super) fn admit(
-        &self,
-        dir: ObjectId,
-        view: &View<Server>,
-        name: &[u8],
-        pinned: Pinned,
-    ) -> Result<()> {
-        self.volume.record_name(&dir, &view.pin, name, &pinned)?;
+    /// This COMPOUND may not wait and would have to: DELAY here, and its
+    /// reader gives it to a thread that may.
+    fn waits(&self) -> Status {
+        if let Some(waited) = &self.must_not_wait {
+            waited.set(true);
+        }
+        DELAY
+    }
+
+    /// Tell State what a name showed in the directory `dir`, seen as `view`.
+    /// DELAY: look again.
+    pub(super) fn admit(&self, dir: ObjectId, view: &View<Server>, pinned: Pinned) -> Result<()> {
         self.core
             .found(self.running, dir, view.token, pinned.entry())
     }
@@ -163,14 +115,6 @@ impl Files<'_> {
         self.volume.identify(file)
     }
 
-    /// The same, of what a recorded route leads to now, for a cold handle.
-    fn pin_cold(&self, dir: &File, name: &[u8]) -> Result<Pinned> {
-        self.would_wait_for(name)?;
-        let uncached = self.must_not_wait.as_ref();
-        let file = disk::server::lookup(&AsServer::server(), dir, name, uncached)?;
-        self.volume.identify(file)
-    }
-
     /// LOOKUP of `name` in the directory `dir`.
     pub(super) fn child(&self, dir: ObjectId, name: &[u8]) -> Result<ObjectId> {
         for _ in 0..TRIES {
@@ -178,7 +122,7 @@ impl Files<'_> {
             directory_or(view.kind, NOTDIR)?;
             let pinned = self.pin(&view.pin, name)?;
             let id = pinned.id;
-            match self.admit(dir, &view, name, pinned) {
+            match self.admit(dir, &view, pinned) {
                 Ok(()) => return Ok(id),
                 Err(DELAY) => {}
                 Err(e) => return Err(e),
@@ -204,26 +148,19 @@ impl Files<'_> {
         // it: STALE (RFC 8881 §15.1.2.7), never the retryable DELAY that
         // answers a parent this server cannot match.
         self.volume.contained(&view.pin)?;
-        // Never add authority via "..": only match the observed parent against
-        // the root or a verified descent through the catalog.
         let uncached = self.must_not_wait.as_ref();
+        let stamp = self.core.stamp();
         let up = disk::caller::parent(&self.caller(), &view.pin, uncached)?;
-        let key = Key::from(&up.metadata()?);
-        if key == self.volume.root.key {
+        if Key::from(&up.metadata()?) == self.volume.root.key {
             return Ok(Handle::Real(self.volume.root.id));
         }
-        // The directory `..` names, when it has been seen: the host may have
-        // moved `dir` since its route was recorded.
-        let parent = {
-            let catalog = lock(&self.volume.catalog)?;
-            catalog
-                .id_of(key.1)
-                .or_else(|| catalog.route(&dir).map(|edge| &edge.parent[..]))
-                .and_then(ObjectId::new)
-                .ok_or(STALE)?
-        };
-        if Key::from(&self.view(parent)?.pin.metadata()?) != key {
-            return Err(DELAY);
+        // What `..` names, admitted as an object opened by its handle is: it
+        // lies in the export, as `dir` was just proved to.
+        let pinned = self.volume.identify(up)?;
+        let parent = pinned.id;
+        if self.core.view(parent).is_none() {
+            self.core
+                .admit_reopened(self.running, stamp, pinned.entry())?;
         }
         Ok(Handle::Real(parent))
     }
@@ -294,6 +231,45 @@ impl Volume {
             key = up;
         }
         Ok(())
+    }
+
+    /// The object the ext4 handle `native` names now, opened by the helper
+    /// and identified from the descriptor it gave.
+    fn reopen(&self, native: &[u8; object::NATIVE]) -> Result<Pinned> {
+        match self.helper()?.open(native) {
+            Ok(file) => self.identify(file),
+            // No such object, or a reserved inode, which no handle names.
+            Err(NotOpened::Refused(Errno::STALE | Errno::PERM)) => Err(STALE),
+            Err(NotOpened::Refused(e)) => Err(e.into()),
+            Err(NotOpened::Slow) => {
+                self.slow_opens
+                    .bump("open_helper_slow", &"no reply in time");
+                Err(DELAY)
+            }
+            Err(NotOpened::Gone(e)) => match disk::identity::owned() {
+                Some(_) => opener::gone(&e),
+                None => Err(e.into()),
+            },
+        }
+    }
+
+    fn helper(&self) -> Result<&Opener> {
+        if let Some(opener) = self.opener.get() {
+            return Ok(opener);
+        }
+        #[cfg(not(any(test, feature = "fixture")))]
+        return Err(crate::status::SERVERFAULT);
+        #[cfg(any(test, feature = "fixture"))]
+        {
+            let started = opener::fixture::start(&self.root.file)?;
+            Ok(self.opener.get_or_init(|| started))
+        }
+    }
+
+    /// A handle with a good check over any inode and generation.
+    #[cfg(test)]
+    pub(crate) fn seal_for_test(&self, native: [u8; object::NATIVE]) -> Result<Vec<u8>> {
+        Ok(object::seal(&self.identity_key, native)?.to_vec())
     }
 
     /// The root's entry, which State is given once and keeps.

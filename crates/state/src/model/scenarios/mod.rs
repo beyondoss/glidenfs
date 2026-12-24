@@ -294,6 +294,7 @@ fn base(
         recovery: None,
         backchannel: false,
         setup: Vec::new(),
+        cold: &[],
         calls,
         errors: 2,
         crashes: 1,

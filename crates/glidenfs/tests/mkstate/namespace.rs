@@ -240,20 +240,35 @@ fn n4_a_private_name_cannot_be_named_or_seen() -> Res<()> {
     Ok(())
 }
 
-// A create that a crash cut short leaves only its private name. No client ever
-// saw it, so the next instance removes it before it serves.
+// A create that a crash cut short leaves only its private name, which no client
+// ever saw. A directory holding nothing else is empty to its clients, so they
+// can remove it and rename over it (RFC 8881 §§18.25.3, 18.26.3).
 #[test]
-fn n5_startup_removes_what_an_unfinished_create_left() -> Res<()> {
+fn n5_a_directory_left_with_only_private_names_is_removed_and_replaced() -> Res<()> {
     let root = fresh_root("mk-leftover", true)?;
-    // The export is the volume's `v000`; its recovery files sit beside it.
-    let export = root.join("v000");
-    let nested = export.join("deeper");
-    std::fs::create_dir(&nested).map_err(|e| e.to_string())?;
-    leftovers(&export)?;
-    leftovers(&nested)?;
     let server = Server::start(std::slice::from_ref(&root), true)?;
-    assert_eq!(private_names(&export)?, 0, "left in the root");
-    assert_eq!(private_names(&nested)?, 0, "left below the root");
+    let mut c = server.client(0, b"leftover")?;
+    let dir = c.dir.clone();
+    // What a crash would have left, made behind the server's back.
+    let here = c.host_dir();
+    for name in ["gone", "over", "moved"] {
+        std::fs::create_dir(here.join(name)).map_err(|e| e.to_string())?;
+    }
+    leftovers(&here.join("gone"))?;
+    leftovers(&here.join("over"))?;
+    assert_eq!(on(&mut c, &dir, nfs::REMOVE, &names(&[b"gone"]))?, nfs::OK);
+    assert_eq!(
+        pair(
+            &mut c,
+            &dir,
+            &dir,
+            nfs::RENAME,
+            &names(&[b"moved", b"over"])
+        )?,
+        nfs::OK
+    );
+    assert!(!here.join("gone").exists(), "removed");
+    assert_eq!(private_names(&here.join("over"))?, 0, "replaced");
     server.stop()?;
     Ok(())
 }
