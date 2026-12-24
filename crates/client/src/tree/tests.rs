@@ -158,3 +158,37 @@ fn a_full_table_drops_only_what_nothing_uses() -> io::Result<()> {
     assert_eq!(full, Err(io::ErrorKind::OutOfMemory));
     Ok(())
 }
+
+/// An answer asked before a file was written, arriving after the file left the
+/// tree, is one for its folder to ask again.
+#[test]
+fn an_evicted_nodes_last_change_stays_with_its_folder() -> io::Result<()> {
+    let memory = memory()?;
+    let file = Kept::create(Arc::clone(&memory), GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let root = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), root)?;
+    let attr = Attr {
+        links: 1,
+        ..Attr::default()
+    };
+    let child = tree.learn(ROOT, b"child", Handle([2; 16]), attr)?;
+    let asked = tree.mark(Position(0));
+    let write = Change::Write {
+        file: Object::Held {
+            handle: Bytes(&[2; 16]),
+        },
+        offset: 0,
+        data: Bytes(b"abc"),
+    };
+    tree.apply(Position(1), child, at(1), &write)?;
+    tree.lay(Position(1), child, at(1), &write)?;
+    assert!(!tree.changed_since(ROOT, asked));
+    assert!(tree.evict(child)?);
+    assert!(tree.changed_since(ROOT, asked));
+    Ok(())
+}

@@ -613,7 +613,12 @@ impl Tree {
         if !self.unused(node, known) {
             return Ok(false);
         }
-        let Known { slot, record, .. } = *known;
+        let Known {
+            slot,
+            record,
+            changed,
+            ..
+        } = *known;
         self.records.remove(slot)?;
         self.nodes.remove(&node);
         if let Some(handle) = record.handle {
@@ -621,6 +626,10 @@ impl Tree {
         }
         for folder in record.parents {
             if let Some(folder) = self.nodes.get_mut(&folder) {
+                // What it knew of its last change goes with it, so the
+                // folder keeps that: an older answer for the name is not to
+                // be learnt as new.
+                folder.changed = folder.changed.max(changed);
                 folder.names.by_name.retain(|_, id| *id != node);
                 folder.names.complete = false;
             }
