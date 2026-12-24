@@ -575,9 +575,8 @@ fn delayed_by_a_full_volume(
     (export, there): (&Path, &Path),
     other: &Path, // the other mount's root
 ) -> io::Result<()> {
-    let at = |what: &'static str| {
-        move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"))
-    };
+    let at =
+        |what: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
     let note = |what: &str| eprintln!("FULL {what}");
     fs::create_dir(holder).map_err(at("mkdir"))?;
     borrow(holder)?;
@@ -596,7 +595,10 @@ fn delayed_by_a_full_volume(
         || "the big file reached a full volume".into(),
         !fs::metadata(there.join("big")).is_ok_and(|m| m.len() == UNSENT as u64),
     )?;
-    // Another mount frees the room, outside the lent folder.
+    // Another mount frees the room, outside the lent folder. The filler was
+    // made on the disk, not through the server: a look through the mount
+    // lets the server place it, as it does any file it is told of.
+    fs::metadata(other.join("filler")).map_err(at("look at filler"))?;
     let began = Instant::now();
     drop(filler);
     fs::remove_file(other.join("filler")).map_err(at("remove filler"))?;
@@ -642,7 +644,8 @@ fn joined_remove(work: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
         check(|| "the remove never ended".into(), began.elapsed() < LONG)?;
         thread::sleep(Duration::from_millis(100));
     }
-    work.join().map_err(|_| io::Error::other("remove panicked"))?
+    work.join()
+        .map_err(|_| io::Error::other("remove panicked"))?
 }
 
 /// The owner is silent past the lease and another wants its folder.
@@ -724,11 +727,9 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
         "ids" => refused_ids(&in_a("ids"), &export.join("ids")),
-        "full" => delayed_by_a_full_volume(
-            &in_a("full"),
-            (&export, &export.join("full")),
-            &in_b(""),
-        ),
+        "full" => {
+            delayed_by_a_full_volume(&in_a("full"), (&export, &export.join("full")), &in_b(""))
+        }
         "names" => {
             refused_names(&in_a("names"))?;
             same_at_the_server(&in_a("names"), &export.join("names"))

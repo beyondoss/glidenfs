@@ -504,11 +504,7 @@ impl SmallVolume {
             .arg(&image)
             .status()?;
         check(|| format!("truncate: {made}"), made.success())?;
-        let made = tool("mkfs.ext4")
-            .arg("-q")
-            .arg("-F")
-            .arg(&image)
-            .status()?;
+        let made = tool("mkfs.ext4").arg("-q").arg("-F").arg(&image).status()?;
         check(|| format!("mkfs.ext4: {made}"), made.success())?;
         let mounted = Command::new("mount")
             .args(["-o", "loop"])
@@ -522,7 +518,10 @@ impl SmallVolume {
 
 impl Drop for SmallVolume {
     fn drop(&mut self) {
-        let _ = Command::new("umount").env("PATH", "/usr/sbin:/sbin:/usr/bin:/bin").arg(&self.0).status();
+        let _ = Command::new("umount")
+            .env("PATH", "/usr/sbin:/sbin:/usr/bin:/bin")
+            .arg(&self.0)
+            .status();
     }
 }
 
