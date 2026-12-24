@@ -4,6 +4,7 @@
 Each case stands alone, uses the launcher of launcher/ (which runs kernels::sleep) and prints one line per check:
 `RESULT CASE NAME PASS|FAIL what was compared`. Exit status 1 if any check failed. Cases: see CASES at the end."""
 import os, re, signal, sys, threading, time, traceback
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves it out
 from bench import (API, CG, HOST, STRANGER, USER, WORK, Bench, Fail, Mount, check, cgroup_pids, cmdline, kill_cgroup,
                    must, null_call, read, sh, wait_for)
 
