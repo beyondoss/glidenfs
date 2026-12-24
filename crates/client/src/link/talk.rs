@@ -756,6 +756,9 @@ impl Talk {
                 self.releasing.clear();
                 self.event(owner, host, Event::Unknown)
             }
+            // Not built: the client does not yet send its name changes, which
+            // the server wants before any APPLY. Fails loudly until it does.
+            Hello::Restarted { .. } => Err(bad("the server restarted: names not sent")),
             Hello::Welcome { applied, held } => {
                 self.greeted = true;
                 self.hold_ms = HOLD_MS;

@@ -13,24 +13,33 @@
 //! APPLY runs one owner's changes one at a time, in position order, each
 //! between the kernel's `Change` and `Finished`.
 //!
-//! Left out so far: repeating a log after a server crash. The program is off
-//! unless the server is started with `--owners`.
+//! The server moves an owner's mark once per batch of name changes
+//! (`redo::batch_end`), before the first change that does not fit. After a
+//! restart the owner sends its name changes first (NAMES), and each change is
+//! then decided by `redo::step` against the mark. **This rests on ext4 keeping
+//! the order of metadata operations**: what survives a crash is every change up
+//! to the mark and some first ones of the batch after it, the mark's attribute
+//! included, since it is on the same file system as the export.
+//!
+//! The program is off unless the server is started with `--owners`.
 mod adopt;
 #[cfg(test)]
 mod adopt_tests;
 pub(crate) mod applied;
+mod apply;
 mod calls;
 mod ends;
 mod listing;
 mod parents;
 mod push;
+pub(crate) mod replay;
 mod room;
 pub(crate) mod rpc;
 mod store;
 #[cfg(test)]
 mod tests;
 
-use parents::Parents;
+use parents::{Parents, Reached};
 pub(crate) use push::{Pusher, StreamPusher};
 
 use crate::{
@@ -42,12 +51,12 @@ use crate::{
     xdr::Result,
 };
 use glidenfs_kernels::ownership::{
-    Millis, Node, OwnerId, Position, Principal,
+    GrantId, Millis, Node, OwnerId, Position, Principal,
     server::{self, Event, Out, Reply, Server},
 };
 use glidenfs_state::ClientId;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io,
     sync::{
@@ -95,6 +104,9 @@ struct Table {
     recalled: HashMap<u64, Instant>,
     /// What the kernel asked to have made durable and nobody has taken yet.
     flushes: Vec<(OwnerId, Position)>,
+    /// Owners whose log an earlier instance left and of which nothing has
+    /// been applied since: they send their names first.
+    unreplayed: HashSet<OwnerId>,
 }
 
 /// A walk, or the call that has it.
@@ -114,6 +126,7 @@ pub(crate) struct Ownership {
     /// Owners that hold a grant: each has room set aside.
     holders: AtomicU64,
     pub(crate) parents: Parents,
+    pub(crate) reached: Reached,
     /// One lock per owner: its changes run one after another.
     applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
     /// The export's file system.
@@ -232,8 +245,8 @@ struct Effects {
     generation: u64,
     /// Owners to tell to ask again, and recalls to send.
     pushes: Vec<(Arc<dyn Pusher>, push::Call)>,
-    /// Whether each owner's client holds a grant now.
-    holds: Vec<(ClientId, bool)>,
+    /// Whether each owner and its client hold a grant now.
+    holds: Vec<(OwnerId, ClientId, bool)>,
     /// How many owners hold a grant.
     holders: u64,
     flushes: Vec<(OwnerId, Position)>,
@@ -249,6 +262,7 @@ impl Ownership {
         let store = store::Store::new(directory);
         let (server, watched) = store.load(lease)?;
         let holders = holders(&server);
+        let unreplayed = server.logs.iter().map(|log| log.owner).collect();
         Ok(Self {
             table: Mutex::new(Table {
                 server,
@@ -265,12 +279,14 @@ impl Ownership {
                 moved: 0,
                 recalled: HashMap::new(),
                 flushes: Vec::new(),
+                unreplayed,
             }),
             store: Mutex::new(store),
             gate: RwLock::new(()),
             watched: AtomicBool::new(watched),
             holders: AtomicU64::new(holders),
             parents: Parents::default(),
+            reached: Reached::default(),
             applying: Mutex::default(),
             filesystem,
             origin: Instant::now(),
@@ -358,7 +374,7 @@ impl Ownership {
         effects.holds = table
             .clients
             .iter()
-            .map(|(owner, client)| (*client, holding(owner)))
+            .map(|(owner, client)| (*owner, *client, holding(owner)))
             .collect();
         effects.holders = holders(server);
         let peers = &table.peers;
@@ -385,7 +401,10 @@ impl Ownership {
                 lock(&self.table)?.flushes.append(&mut effects.flushes);
                 return Err(status);
             }
-            for (client, holds) in effects.holds.drain(..) {
+            for (owner, client, holds) in effects.holds.drain(..) {
+                if !holds {
+                    self.reached.drop_owner(owner);
+                }
                 core.set_owner(client, holds);
             }
             for (pusher, call) in effects.pushes.drain(..) {
@@ -417,7 +436,7 @@ impl Ownership {
         rustix::fs::syncfs(&self.filesystem)?;
         lock(&self.store)
             .map_err(|_status| io::Error::other("ownership store lock"))?
-            .mark(owner, upto)
+            .mark(owner, upto, true)
     }
 
     fn persist(&self, generation: u64) -> Result<()> {
@@ -576,6 +595,25 @@ impl Ownership {
         };
         self.apply(core, effects)?;
         Ok(())
+    }
+
+    /// The owner `client` is and the folders it is lent, if it is one with a
+    /// grant.
+    pub(crate) fn lent_to(&self, client: ClientId) -> Option<(OwnerId, Vec<(GrantId, Node)>)> {
+        let table = lock(&self.table).ok()?;
+        let owner = *table
+            .peers
+            .iter()
+            .find(|(_, peer)| peer.client == client)?
+            .0;
+        let lent: Vec<(GrantId, Node)> = table
+            .server
+            .grants
+            .iter()
+            .filter(|grant| grant.owner == owner)
+            .map(|grant| (grant.number, grant.node.clone()))
+            .collect();
+        (!lent.is_empty()).then_some((owner, lent))
     }
 
     /// The connection `conn` closed: its owner keeps what it has.

@@ -1,12 +1,18 @@
 //! The ownership RPC program (`glidenfs_wire::owner`): decode, check, answer.
-use super::calls::{From, Greeting, Ran};
+use super::{
+    Ownership,
+    apply::Ran,
+    calls::{From, Greeting},
+};
 use crate::{
     export::Export,
     session::{Bindings, SysCred},
     status::NOTSUPP,
+    volume::redo::Handles,
     xdr::Input,
     xdr::Output,
 };
+use glidenfs_kernels::admission::Principal;
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{self as wire, Answer, procedure},
@@ -15,7 +21,11 @@ use glidenfs_wire::{
 
 /// Whether `number` is a procedure an owner may call.
 pub(crate) fn has(number: u32) -> bool {
-    number <= procedure::WOKE || matches!(number, procedure::ADOPT | procedure::RENEW)
+    number <= procedure::WOKE
+        || matches!(
+            number,
+            procedure::ADOPT | procedure::RENEW | procedure::NAMES
+        )
 }
 
 /// Read the whole of `args`: nothing may follow a message.
@@ -34,6 +44,57 @@ fn answer<'a, T: Xdr<'a>>(
         Err(status) => Answer::Refused(status),
     }
     .encode(out)
+}
+
+/// HELLO: greet the owner and bind it to this connection.
+fn hello(
+    export: &Export,
+    bindings: &mut Bindings,
+    owners: &Ownership,
+    hello: &wire::HelloArgs,
+    (principal, conn): (&Principal, u64),
+    out: &mut Output,
+) -> Coded<()> {
+    if hello.version != wire::VERSION {
+        return Answer::Done(wire::Hello::Version(wire::VERSION)).encode(out);
+    }
+    let Some(pusher) = bindings.pusher.clone() else {
+        return answer::<()>(out, Err(NOTSUPP));
+    };
+    match owners.hello(export, hello, principal, conn, pusher) {
+        Ok(Greeting::Welcome {
+            owner,
+            applied,
+            held,
+            restarted,
+        }) => {
+            bindings.owner = Some(owner);
+            Answer::Done(if restarted {
+                wire::Hello::Restarted { applied, held }
+            } else {
+                wire::Hello::Welcome { applied, held }
+            })
+            .encode(out)
+        }
+        Ok(Greeting::Unknown { owner }) => {
+            bindings.owner = Some(owner);
+            Answer::Done(wire::Hello::Unknown).encode(out)
+        }
+        Ok(Greeting::Failed { at, status }) => Answer::<()>::Failed { at, status }.encode(out),
+        Err(status) => answer::<()>(out, Err(status)),
+    }
+}
+
+fn names_made(out: &mut Output, made: &Handles) -> Coded<()> {
+    let known = made
+        .iter()
+        .map(|(id, object)| wire::Known {
+            id: *id,
+            handle: Bytes(&object[..]),
+        })
+        .collect();
+    let made = wire::List::new(known).ok_or(Malformed)?;
+    Answer::Done(wire::NamesMade { made }).encode(out)
 }
 
 /// The results of one call into `out`. `Malformed`: the arguments do not
@@ -59,34 +120,14 @@ pub(crate) fn call(
     };
     match number {
         procedure::NULL => args.end(),
-        procedure::HELLO => {
-            let hello: wire::HelloArgs = read(args)?;
-            if hello.version != wire::VERSION {
-                let version = wire::Hello::Version(wire::VERSION);
-                return Answer::Done(version).encode(out);
-            }
-            let Some(pusher) = bindings.pusher.clone() else {
-                return answer::<()>(out, Err(NOTSUPP));
-            };
-            match owners.hello(export, &hello, &principal, conn, pusher) {
-                Ok(Greeting::Welcome {
-                    owner,
-                    applied,
-                    held,
-                }) => {
-                    bindings.owner = Some(owner);
-                    Answer::Done(wire::Hello::Welcome { applied, held }).encode(out)
-                }
-                Ok(Greeting::Unknown { owner }) => {
-                    bindings.owner = Some(owner);
-                    Answer::Done(wire::Hello::Unknown).encode(out)
-                }
-                Ok(Greeting::Failed { at, status }) => {
-                    Answer::<()>::Failed { at, status }.encode(out)
-                }
-                Err(status) => answer::<()>(out, Err(status)),
-            }
-        }
+        procedure::HELLO => hello(
+            export,
+            bindings,
+            owners,
+            &read(args)?,
+            (&principal, conn),
+            out,
+        ),
         procedure::APPLY => {
             let change = read(args)?;
             match owners.change(export, &change, &principal, from) {
@@ -100,6 +141,13 @@ pub(crate) fn call(
                 }
                 Ok(Ran::Unplaced { at }) => Answer::Done(wire::Apply::Unplaced { at }).encode(out),
                 Ok(Ran::Failed { at, status }) => Answer::<()>::Failed { at, status }.encode(out),
+                Err(status) => answer::<()>(out, Err(status)),
+            }
+        }
+        procedure::NAMES => {
+            let names = read(args)?;
+            match owners.names(export, &names, &principal, from) {
+                Ok(made) => names_made(out, &made),
                 Err(status) => answer::<()>(out, Err(status)),
             }
         }

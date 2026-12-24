@@ -314,6 +314,62 @@ pub fn keep(linked: bool, taken: bool) -> (left: Keep)
     Keep { link: !linked && !taken, take: !taken }
 }
 
+/// What a name shows, against the object the entry is about.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Shows {
+    Nothing,
+    /// The object the entry made, moved, linked or removed, or one that
+    /// nothing can tell from it.
+    Ours,
+    /// Somebody else's: what the entry would do to it, or did not do, is not
+    /// to be guessed.
+    Other,
+}
+
+/// What a name change that may have run finds in the folder.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Looked {
+    /// A create or a link: the name it makes.
+    Made(Shows),
+    /// A remove: the name it takes.
+    Removed(Shows),
+    /// A rename: the name it had and the name it has.
+    Moved { from: Shows, to: Shows },
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Did {
+    /// It did not: run it.
+    Run,
+    /// It did.
+    Done,
+    /// Neither can be told: loud, never a guess.
+    Stranger,
+}
+
+/// Whether a name change a batch may have made was made. Nothing else in the
+/// batch names what it names ([`batch_end`]), so the folder holds either what
+/// was there before it or what it leaves.
+pub fn done(looked: Looked) -> (result: Did)
+    ensures
+        result is Done <==> (looked == Looked::Made(Shows::Ours) || looked == Looked::Removed(
+            Shows::Nothing,
+        ) || looked == (Looked::Moved { from: Shows::Nothing, to: Shows::Ours })),
+        result is Run <==> (looked == Looked::Made(Shows::Nothing) || looked == Looked::Removed(
+            Shows::Ours,
+        ) || (looked matches Looked::Moved { from, .. } && from is Ours)),
+{
+    match looked {
+        Looked::Made(Shows::Nothing) => Did::Run,
+        Looked::Made(Shows::Ours) => Did::Done,
+        Looked::Removed(Shows::Nothing) => Did::Done,
+        Looked::Removed(Shows::Ours) => Did::Run,
+        Looked::Moved { from: Shows::Ours, .. } => Did::Run,
+        Looked::Moved { from: Shows::Nothing, to: Shows::Ours } => Did::Done,
+        _ => Did::Stranger,
+    }
+}
+
 /// An object a later entry names by an id, looked up when the first entry that
 /// needs it is reached.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

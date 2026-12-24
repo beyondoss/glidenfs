@@ -8,6 +8,29 @@
 //! ([`procedure::PROCEED`]) on the same connection when it may be asked again.
 //! A grant the server wants back it asks for the same way
 //! ([`procedure::RECALL`]), resent until answered.
+//!
+//! # After a server restart
+//!
+//! HELLO answers [`Hello::Restarted`], not [`Hello::Welcome`], to an owner
+//! whose log the server read from its disk. The server may have made name
+//! changes it has no record of, and it has forgotten the ids of what the
+//! holder made, so before any APPLY:
+//! 1. the holder sends the name changes (create, rename, link, remove, drop;
+//!    no writes or attributes) of **every** entry it still has, those at or
+//!    before `applied` too, oldest first, as [`procedure::NAMES`] pages of at
+//!    most [`NAMES`] entries, [`NAME_ENTRIES`] in all, one call at a time.
+//!    [`NamesArgs::before`] says how many went before this page, so a lost or
+//!    repeated page is refused (NFS4ERR_INVAL); `before == 0` starts over. An
+//!    owner with none sends one empty page. The last has
+//!    [`NamesArgs::last`] set;
+//! 2. the last page is answered with the handles of what those entries made
+//!    and the server can find ([`Named`]). A CREATE whose object a later
+//!    entry removes may get none; it needs none;
+//! 3. then APPLY from `applied` + 1 in order, as always; it is refused
+//!    NFS4ERR_GRACE until the last page was taken.
+//!
+//! HELLO keeps answering `Restarted` until the first APPLY after the names is
+//! taken, so a lost reply of the last page is asked again from page one.
 mod entry;
 mod list;
 mod messages;
@@ -15,8 +38,8 @@ pub use entry::{Change, Made, New, Object, SetAttr, SetTime};
 pub use list::List;
 pub use messages::{
     AdoptArgs, AdoptLock, AdoptOpen, Adopted, AdoptedLock, AdoptedOpen, Applied, Apply, ApplyArgs,
-    Changed, GrantArgs, Granted, Hello, HelloArgs, Known, MetaArgs, Node, Page, Proceed, Recall,
-    ReleaseArgs, Released, RenewArgs, Renewed, Room, SyncArgs,
+    Changed, GrantArgs, Granted, Hello, HelloArgs, Known, MetaArgs, Named, NamesArgs, NamesMade,
+    Node, Page, Proceed, Recall, ReleaseArgs, Released, RenewArgs, Renewed, Room, SyncArgs,
 };
 
 use crate::{
@@ -40,6 +63,10 @@ pub const NODES: usize = 8192;
 pub const HANDLES: usize = 256;
 /// The most objects one reply of RELEASE names.
 pub const CHANGED: usize = 4096;
+/// The most name changes in one page of NAMES.
+pub const NAMES: usize = 1024;
+/// The most name changes of one owner: all a holder may have unsent.
+pub const NAME_ENTRIES: usize = 20_000;
 /// The most opens, and the most locks, in one page of ADOPT.
 pub const ADOPTS: usize = 256;
 
@@ -72,6 +99,8 @@ pub mod procedure {
     pub const ADOPT: u32 = 11;
     /// [`super::RenewArgs`] to [`super::Renewed`].
     pub const RENEW: u32 = 12;
+    /// [`super::NamesArgs`] to [`super::NamesMade`].
+    pub const NAMES: u32 = 13;
 }
 
 id! {
