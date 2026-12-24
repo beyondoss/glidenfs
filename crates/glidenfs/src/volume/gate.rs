@@ -6,6 +6,7 @@
 //! came, is not known, and asking for it takes back everything lent.
 use super::*;
 use crate::owner::{Ownership, Pass};
+use crate::status::{NOENT, NOTDIR, STALE};
 use glidenfs_kernels::ownership::{CAP_BYTES, CAP_ENTRIES, Node, NodeId, parents};
 use glidenfs_state::ClientId;
 

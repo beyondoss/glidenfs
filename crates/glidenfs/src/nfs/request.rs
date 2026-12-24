@@ -286,12 +286,10 @@ fn execute(
         too_big,
         ..
     } = *admitted;
-    let mut files = export.volume.compound(
-        &export.core,
-        running,
-        credentials,
-        export.owners.as_deref(),
-    );
+    let mut files =
+        export
+            .volume
+            .compound(&export.core, running, credentials, export.owners.as_deref());
     files.services = export.services();
     files.must_not_wait = (!wait).then(Default::default);
     files.most_read = admitted.most_read(ops, out);

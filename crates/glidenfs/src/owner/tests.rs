@@ -58,7 +58,9 @@ struct Client {
 impl Fixture {
     fn new() -> Result<Self> {
         let disk = crate::volume::ext4::Ext4::new()?;
-        let root = disk.export().join(format!("owners-{:x}", u64::from_be_bytes(random()?)));
+        let root = disk
+            .export()
+            .join(format!("owners-{:x}", u64::from_be_bytes(random()?)));
         fs::create_dir(&root)?;
         fs::create_dir(root.join("lent"))?;
         let private = root.with_extension("private");
@@ -90,7 +92,8 @@ impl Fixture {
         }
         args.words(&[0, 0]);
         let mut reply = Output::default();
-        self.export.create_session(&args.0, &mut reply, &mut bindings)?;
+        self.export
+            .create_session(&args.0, &mut reply, &mut bindings)?;
         let session = Input(&reply.0).fixed()?;
         self.export
             .reclaim_completed(crate::ids::ClientId(client))?;
@@ -203,15 +206,23 @@ fn a_plain_client_waits_for_the_folder_to_come_back() -> Result<()> {
     assert_eq!(granted.node.len(), 1, "alone: the root is lent");
 
     assert_eq!(fixture.look_into_lent(&mut plain)?, DELAY);
-    let asked = calls.0.lock().map(|calls| calls.clone()).unwrap_or_default();
+    let asked = calls
+        .0
+        .lock()
+        .map(|calls| calls.clone())
+        .unwrap_or_default();
     assert_eq!(asked, [Call::Recall(granted.grant.0)]);
 
     let release = wire::ReleaseArgs {
         session: wire::SessionId(holder.session),
         grant: granted.grant,
     };
-    let released: Answer<()> =
-        fixture.call(&mut holder, procedure::RELEASE, &release, &mut Output::default())?;
+    let released: Answer<()> = fixture.call(
+        &mut holder,
+        procedure::RELEASE,
+        &release,
+        &mut Output::default(),
+    )?;
     assert_eq!(released, Answer::Done(()));
     assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
     Ok(())
