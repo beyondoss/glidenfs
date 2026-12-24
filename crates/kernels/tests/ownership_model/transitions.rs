@@ -1073,11 +1073,10 @@ impl World {
                     }
                 }
             }
-            // A HELLO is answered once on a connection, before anything asked
-            // after it.
-            Msg::Greeted { .. } | Msg::Unknown { .. }
-                if !self.holders[h].greet && !self.holders[h].h.rejoining =>
-            {
+            // A late Unknown, after this connection's HELLO was answered. A
+            // second Greeted is taken above as a position, which the kernel
+            // must bear.
+            Msg::Unknown { .. } if !self.holders[h].greet && !self.holders[h].h.rejoining => {
                 return;
             }
             Msg::Unknown { .. } => {

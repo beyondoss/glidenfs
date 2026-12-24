@@ -704,12 +704,4 @@ impl World {
             at,
         });
     }
-
-    /// Every change `h`'s programs made is on the server's disk.
-    pub fn arrived(&self, h: usize) -> bool {
-        self.holders[h]
-            .history
-            .iter()
-            .all(|c| self.disk.contains(c))
-    }
 }
