@@ -17,7 +17,7 @@ use crate::{
 use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, NodeId, OwnerId, Position,
-    holder::{Answer, Call, Clock, Due, Event, Holder, Tell, log_end},
+    holder::{Answer, Call, Clock, Due, Event, Holder, Tell, log_end, named_by_handle},
 };
 use glidenfs_wire::{
     attr::Time,
@@ -431,7 +431,7 @@ impl State {
     pub(crate) fn named(&self, node: NodeId) -> Option<Handle> {
         let create = self.unsynced.get(&node).copied();
         let handle = self.tree.handle(node);
-        handle.filter(|_| holder::named_by_handle(create, self.owned.holder().base))
+        handle.filter(|_| named_by_handle(create, self.owned.holder().base))
     }
 
     /// The id of the object the next entry of the log makes.
