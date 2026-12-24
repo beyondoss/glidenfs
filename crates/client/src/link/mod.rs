@@ -35,7 +35,7 @@ use std::{
 };
 use talk::{Talk, Turn};
 
-/// How often a sleep's caller looks again when nothing woke it.
+/// How often a sleep's or a leave's caller looks again when nothing woke it.
 const TICK: Duration = Duration::from_millis(20);
 /// The first and the longest pause before a connection is opened again.
 const PAUSE: Duration = Duration::from_millis(5);
@@ -197,6 +197,24 @@ impl Link {
                 .owner
                 .holder(|h| h.grants.is_empty() && h.entries.is_empty());
             if slept && given {
+                return true;
+            }
+            if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            seen = self.owner.wait(seen, TICK);
+        }
+    }
+
+    /// The mount is gone: send and SYNC what is unsent, then give every grant
+    /// back. False: `patience` ran out first, and the lease does the rest.
+    pub fn leave(&self, patience: Duration) -> bool {
+        lock(&self.talk).leave();
+        self.owner.poke();
+        let deadline = Instant::now() + patience;
+        let mut seen = 0;
+        loop {
+            if lock(&self.talk).gone(&self.owner) {
                 return true;
             }
             if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) {

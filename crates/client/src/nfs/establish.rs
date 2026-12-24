@@ -1,7 +1,7 @@
 //! The session: made, renewed, and made again after the server lost it, with
 //! the opens and locks reclaimed (RFC 8881 §§8.4.2, 18.35, 18.36, 18.51).
 use super::{
-    Client, ClientId, Cred, Error, Limits, OpenState, Opened, Result, Session, SessionId,
+    Client, ClientId, Cred, Error, Limits, OpenState, Opened, Result, Session, SessionId, Unique,
     compound::{Ops, Results},
     conn::Call,
     decide::Class,
@@ -11,8 +11,8 @@ use crate::log;
 use crate::sync::lock;
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
-    status::{COMPLETE_ALREADY, DELAY, OK},
-    xdr::{Input, Output},
+    status::{BAD_SESSION, COMPLETE_ALREADY, DELAY, OK, STALE_CLIENT},
+    xdr::{Input, Output, Status},
 };
 use std::{
     sync::atomic::Ordering,
@@ -160,6 +160,40 @@ impl Client {
             let granted = x.word()?;
             Ok((id, granted.min(slots).max(1)))
         })
+    }
+
+    /// The mount is gone and holds nothing: the server may forget this client
+    /// now, not at the end of its lease (RFC 8881 §18.37, §18.50).
+    pub fn depart(&self) -> Result<()> {
+        // DESTROY_SESSION is taken only on a connection that carried a
+        // SEQUENCE of that session, which this one may not have yet.
+        self.root(&Cred::default())?;
+        // A RELEASE the kernel had not sent when it unmounted never comes, and
+        // a client with an open is not forgotten.
+        for open in self.store.opens() {
+            if let Err(e) = self.request(Unique(0)).close(open.id) {
+                log(format_args!(
+                    "open {}: not closed at unmount: {e}",
+                    open.id.0
+                ));
+            }
+        }
+        let Some(session) = lock(&self.session).take() else {
+            return Ok(());
+        };
+        // Gone already: the answer to an earlier send was lost.
+        let gone = |done: Result<()>, as_gone: Status| match done {
+            Err(Error::Status { status, .. }) if status == as_gone => Ok(()),
+            done => done,
+        };
+        let mut args = Output::default();
+        args.0.extend_from_slice(&session.id.0);
+        let done = bare(self, OpCode::DestroySession, &args.0, |_| Ok(()));
+        gone(done, BAD_SESSION)?;
+        let mut args = Output::default();
+        args.quad(session.client.0);
+        let done = bare(self, OpCode::DestroyClientid, &args.0, |_| Ok(()));
+        gone(done, STALE_CLIENT)
     }
 
     /// A call on a session still being established: it may not ask for

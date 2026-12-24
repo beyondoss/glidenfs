@@ -9,6 +9,8 @@ mod counts;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
+#[path = "lent/left.rs"]
+mod left;
 #[path = "lent/locked.rs"]
 mod locked;
 #[path = "wirefx/port.rs"]
@@ -527,6 +529,9 @@ fn parent() -> io::Result<()> {
         let l = mounted(&dir, "l", way)?;
         rare::run(&dir, "locked", server.id())?;
         unmounted(&dir, "l", l)?;
+    }
+    if wanted("left") {
+        left::run(&dir, server.id(), server.address())?;
     }
     if wanted("reboot") {
         fs::write(dir.join("boot-g"), "the first boot")?;

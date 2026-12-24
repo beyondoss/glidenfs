@@ -123,6 +123,8 @@ pub(super) struct Talk {
     /// Grants to tell the server are given back, until it says it heard.
     releasing: BTreeSet<GrantId>,
     given: leaving::Given,
+    /// The mount is gone: every grant goes back.
+    leaving: bool,
     released_out: BTreeSet<GrantId>,
     wanted: VecDeque<Handle>,
     sleep: Sleep,
@@ -203,6 +205,7 @@ impl Talk {
             adopting: None,
             releasing: BTreeSet::new(),
             given: leaving::Given::default(),
+            leaving: false,
             released_out: BTreeSet::new(),
             wanted: VecDeque::new(),
             sleep: Sleep::Awake,
@@ -354,6 +357,9 @@ impl Talk {
         if self.restart.is_some() {
             self.names(&mut out, owner, session)?;
             return Ok(Turn::Send(out));
+        }
+        if self.leaving {
+            self.hand_back(owner, host)?;
         }
         for due in owner.due(clock) {
             match due {

@@ -16,13 +16,15 @@ use glidenfs_kernels::ownership::{
 use glidenfs_wire::owner::{AdoptLock, Adopted, Change, Made, Object, OwnerId, SessionId};
 use std::{
     io,
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::Ordering, mpsc},
     thread,
     time::Duration,
 };
 
 /// How often a mount without a link looks whether it may have the next.
 const RENEWAL: Duration = Duration::from_millis(100);
+/// The longest an unmount waits for the server.
+const LEAVE: Duration = Duration::from_secs(10);
 
 /// The link must not keep the mount alive.
 struct Lent(Weak<Mount>);
@@ -130,6 +132,35 @@ impl Mount {
             return Ok(None);
         }
         Ok(Some(self.owner.id()))
+    }
+
+    /// The file system is unmounted: give what is lent back and end the
+    /// session, so that the next mount is answered at once. A server that does
+    /// not answer holds this for [`LEAVE`] at most.
+    pub fn leave(self: &Arc<Self>) {
+        let (done, told) = mpsc::channel();
+        let mount = Arc::clone(self);
+        let left = thread::Builder::new().spawn(move || {
+            let link = lock(&mount.link).clone();
+            if link.is_none_or(|link| link.leave(LEAVE)) {
+                // Nobody listens once the time is up.
+                let _ = done.send(mount.client.depart());
+            }
+        });
+        let why = match left.map(|_thread| told.recv_timeout(LEAVE)) {
+            Ok(Ok(Ok(()))) => return,
+            Ok(Ok(Err(e))) => e.to_string(),
+            Ok(Err(_)) => format!("the server had not taken it all in {LEAVE:?}"),
+            Err(e) => e.to_string(),
+        };
+        self.client
+            .counts
+            .left_unfinished
+            .fetch_add(1, Ordering::Relaxed);
+        log(format_args!(
+            "unmounted without a goodbye ({why}); the lease ends what is held, \
+             and what was not fsynced stays in the log"
+        ));
     }
 
     /// A link for `owner`, which is now the mount's.

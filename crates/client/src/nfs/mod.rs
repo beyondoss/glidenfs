@@ -181,6 +181,8 @@ pub struct Counts {
     pub orphans: AtomicU64,
     /// Calls the server put off long enough to be said.
     pub put_off_long: AtomicU64,
+    /// Unmounts that ended before the server had heard everything.
+    pub left_unfinished: AtomicU64,
 }
 
 /// A client of one export.

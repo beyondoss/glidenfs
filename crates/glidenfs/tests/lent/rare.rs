@@ -694,6 +694,8 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),
+        "left" => super::left::written(&dir.join("e").join("left")),
+        "cut-off" => super::left::cut_off(&dir.join("e").join("cut-off")),
         "before-forgotten" => {
             fs::create_dir(in_a("forgotten"))?;
             borrow(&in_a("forgotten"))?;

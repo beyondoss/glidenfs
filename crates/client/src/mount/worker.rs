@@ -153,5 +153,7 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     let mount = Mount::new(client, owner_state, name, notifier)?;
     mount.lend(settings.route, owner)?;
     mount.find_root(&folder)?;
-    fuse::serve(device, FUSE, mount)
+    fuse::serve(device, FUSE, Arc::clone(&mount))?;
+    mount.leave();
+    Ok(())
 }
