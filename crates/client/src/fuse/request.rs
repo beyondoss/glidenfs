@@ -29,8 +29,6 @@ pub(super) enum Live {
 pub(super) struct Room {
     /// By `unique`.
     pub(super) live: HashMap<u64, Live>,
-    /// Waiting requests too large to leave their slot.
-    in_slots: usize,
 }
 
 /// What requests share.
@@ -41,8 +39,6 @@ pub(super) struct Shared {
     /// For answering a request that left its slot.
     pub(super) spare: Mutex<Slot>,
     pub(super) room: Mutex<Room>,
-    /// Of this many slots, a quarter never hold a waiting request.
-    pub(super) count: usize,
 }
 
 impl Shared {
@@ -55,8 +51,9 @@ impl Shared {
     fn send(&self, slot: &mut Slot, unique: u64, error: i32, data: &[u8]) {
         let device = self.device.as_fd();
         let mut spare;
+        let loose = slot.loose();
         let mut out = slot.after_request();
-        if out.len() < abi::OUT_HEADER + data.len() {
+        if loose || out.len() < abi::OUT_HEADER + data.len() {
             spare = lock(&self.spare);
             out = spare.whole();
         }
@@ -112,7 +109,7 @@ impl Shared {
         match room.live.remove(&unique)? {
             Live::Waiting(slot) => {
                 if slot.is_from(&self.slots) {
-                    room.in_slots -= 1;
+                    self.slots.resumed();
                 }
                 Some(slot)
             }
@@ -123,44 +120,57 @@ impl Shared {
         }
     }
 
-    /// Put the request in `slot` to wait, out of its slot if it fits. The
-    /// error says why it may not.
-    fn park(&self, slot: Slot, unique: u64) -> Result<(), (Slot, Errno)> {
+    /// Put the request in `slot` to wait: in a parked entry if it is small and
+    /// one is free, else where it is, with another buffer made ready for the
+    /// readers. `Err`: its caller has given up.
+    fn park(&self, slot: Slot, unique: u64) -> Result<(), Slot> {
+        let mut in_place = false;
         let mut room = self.room();
         if slot.notes().interrupted.load(Ordering::Relaxed) != 0 {
-            return Err((slot, Errno::INTR));
+            return Err(slot);
         }
-        let fits = slot
-            .header()
-            .is_some_and(|h| h.len as usize <= super::slots::PARKED_SIZE);
-        let kept = if !slot.is_from(&self.slots) {
-            slot
-        } else if fits {
-            let Some(mut entry) = self.parked.try_take() else {
-                log(format_args!(
-                    "the parked area is full; {unique} gets EAGAIN"
-                ));
-                return Err((slot, Errno::AGAIN));
-            };
-            if !entry.copy_from(&slot) {
-                entry.free();
-                return Err((slot, Errno::IO));
+        let kept = match self.entry_for(&slot) {
+            Some(entry) => {
+                slot.free();
+                entry
             }
-            slot.free();
-            entry
-        } else if room.in_slots < self.count - self.count.div_ceil(4) {
-            room.in_slots += 1;
-            slot
-        } else {
-            log(format_args!(
-                "too many large requests wait; {unique} gets EAGAIN"
-            ));
-            return Err((slot, Errno::AGAIN));
+            None => {
+                let mut slot = slot;
+                // A request parked before is where it may stay.
+                if slot.is_from(&self.slots) {
+                    slot.trim();
+                    self.slots.set_aside();
+                    in_place = true;
+                }
+                slot
+            }
         };
         // It waits, so it is not what kills its servers.
         kept.notes().tries.store(0, Ordering::Relaxed);
         room.live.insert(unique, Live::Waiting(kept));
+        drop(room);
+        // Not under the room's lock: it faults a megabyte in.
+        if in_place {
+            self.slots.refill();
+        }
         Ok(())
+    }
+
+    /// A parked entry holding a copy of the request in `slot`.
+    fn entry_for(&self, slot: &Slot) -> Option<Slot> {
+        let small = slot
+            .header()
+            .is_some_and(|h| h.len as usize <= super::slots::PARKED_SIZE);
+        if !small || !slot.is_from(&self.slots) {
+            return None;
+        }
+        let mut entry = self.parked.try_take()?;
+        if entry.copy_from(slot) {
+            Some(entry)
+        } else {
+            entry.free();
+            None
+        }
     }
 }
 
@@ -253,17 +263,17 @@ impl Request {
         }
     }
 
-    /// Let this request wait for something that is not its own to do: it
-    /// leaves its slot, so that whatever ends the wait can still be read. The
-    /// caller keeps the returned ticket.
+    /// Let this request wait for something that is not its own to do, without
+    /// holding up the readers, so that whatever ends the wait can still be
+    /// read. The caller keeps the returned ticket.
     ///
-    /// `None`: it may not wait and has been answered, EINTR if its caller gave
-    /// up, EAGAIN if too many wait already.
+    /// `None`: its caller gave up and it has been answered EINTR. No request
+    /// is refused for want of a place to wait (`slots.rs`).
     pub fn wait(mut self) -> Option<Waiting> {
         let slot = self.slot.take()?;
         let unique = self.header.unique;
-        if let Err((slot, error)) = self.shared.park(slot, unique) {
-            self.shared.refuse(slot, error);
+        if let Err(slot) = self.shared.park(slot, unique) {
+            self.shared.refuse(slot, Errno::INTR);
             return None;
         }
         Some(Waiting {

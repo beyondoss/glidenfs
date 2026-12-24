@@ -3,9 +3,9 @@ verus: refused
 tests: scenarios::copies
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -514,7 +514,7 @@
-         let back = going_back(&h.grants);
-         return unlocked(h, id, back);
+@@ -564,7 +564,7 @@
+     if h.lost {
+         return (h, Answer::Server);
      }
 -    if h.rejoining || clock.generation != h.generation {
 +    if h.rejoining {

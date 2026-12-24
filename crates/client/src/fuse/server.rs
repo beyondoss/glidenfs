@@ -32,22 +32,19 @@ pub fn up(device: &Device) -> io::Result<()> {
 pub fn serve(device: Device, config: Config, filesystem: Arc<impl Filesystem>) -> io::Result<()> {
     let memory = slots::map(&device.memory, config)?;
     slots::serving(&device.memory)?;
-    let (held, free): (Vec<_>, Vec<_>) =
-        memory.slots.into_iter().partition(|s| s.header().is_some());
     let (waited, unused): (Vec<_>, Vec<_>) = memory
         .parked
         .into_iter()
         .partition(|s| s.header().is_some());
     let shared = Arc::new(Shared {
         device: device.fuse.try_clone()?,
-        slots: Arc::new(Pool::new(free)),
-        parked: Arc::new(Pool::new(unused)),
+        slots: Arc::new(Pool::new(memory.free, memory.reserve, memory.held.len())),
+        parked: Arc::new(Pool::fixed(unused)),
         spare: Mutex::new(memory.spare),
         room: Mutex::default(),
-        count: config.slots,
     });
     let server = Arc::new(Server { shared, filesystem });
-    server.recover(held, waited);
+    server.recover(memory.held, waited);
     let (ended, first) = mpsc::channel();
     for _ in 0..config.slots {
         let (server, ended) = (Arc::clone(&server), ended.clone());

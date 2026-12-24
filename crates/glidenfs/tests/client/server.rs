@@ -22,7 +22,12 @@ fn start(root: &std::path::Path, port: u16, lends: bool) -> Result<Child> {
     } else {
         &["--recovery"]
     };
-    let mut child = Command::new(env!("CARGO_BIN_EXE_glidenfs"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
+    // A folder is lent only where ids are taken as claimed.
+    if lends {
+        command.env("GLIDENFS_FIXTURE_AS_CLAIMED", "1");
+    }
+    let mut child = command
         .args(flags)
         .args(["127.0.0.1", &port.to_string()])
         .arg(root)

@@ -28,6 +28,7 @@ use std::{
 };
 
 mod adopt;
+mod changes;
 mod crash;
 mod moved;
 mod overdue;
