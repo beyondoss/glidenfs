@@ -297,6 +297,43 @@ pub(super) struct Memory {
     pub(super) spare: Slot,
 }
 
+/// The slots by what a new server does with them.
+struct Sorted {
+    free: Vec<Slot>,
+    held: Vec<Slot>,
+    reserve: Vec<Slot>,
+}
+
+impl Sorted {
+    /// `slots` with where each is, in order: `readers` of the free ones are
+    /// made ready, and what holds a request is made ready to be answered.
+    fn of(
+        file: &OwnedFd,
+        readers: usize,
+        slots: impl Iterator<Item = (usize, Slot)>,
+    ) -> io::Result<Self> {
+        let used = reached(file)?;
+        let (mut free, mut held, mut reserve) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, (at, mut slot)) in slots.enumerate() {
+            if i < used && request_at(file, at)?.is_some() {
+                slot.hold()?;
+                held.push(slot);
+            } else if free.len() < readers {
+                slot.ready()?;
+                free.push(slot);
+            } else {
+                reserve.push(slot);
+            }
+        }
+        reserve.reverse();
+        Ok(Self {
+            free,
+            held,
+            reserve,
+        })
+    }
+}
+
 /// Claim `file`, map it, and lock what the kernel copies into first, with its
 /// pages present.
 pub(super) fn map(file: &OwnedFd, config: Config) -> io::Result<Memory> {
@@ -342,22 +379,12 @@ pub(super) fn map(file: &OwnedFd, config: Config) -> io::Result<Memory> {
         ..buffer(i, layout.slot_at(i), layout.slot)
     };
     let entry = |i: usize| buffer(layout.slots + i, layout.parked_at(i), PARKED_SIZE);
-    let (mut free, mut held, mut reserve) = (Vec::new(), Vec::new(), Vec::new());
-    let used = reached(file)?;
-    for i in 0..layout.slots {
-        if i < used && request_at(file, layout.slot_at(i))?.is_some() {
-            let mut holding = slot(i);
-            holding.hold()?;
-            held.push(holding);
-        } else if free.len() < config.slots {
-            let mut ready = slot(i);
-            ready.ready()?;
-            free.push(ready);
-        } else {
-            reserve.push(slot(i));
-        }
-    }
-    reserve.reverse();
+    let slots = (0..layout.slots).map(|i| (layout.slot_at(i), slot(i)));
+    let Sorted {
+        free,
+        held,
+        reserve,
+    } = Sorted::of(file, config.slots, slots)?;
     // Never holds a request, so its notes are nobody's.
     let mut spare = Slot {
         reach: None,
