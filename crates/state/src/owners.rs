@@ -28,6 +28,11 @@ impl<T: Types> State<T> {
         self.clients.get(client).is_some_and(|c| c.owner_holds)
     }
 
+    /// Its record is gone: another boot took its place, or it said goodbye.
+    pub fn client_gone(&self, client: ClientId) -> bool {
+        self.clients.get(client).is_none()
+    }
+
     /// Its lease ran out, or its record is gone.
     pub fn client_lapsed(&self, client: ClientId) -> bool {
         self.clients
