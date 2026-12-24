@@ -7,9 +7,9 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::Server;
+use super::{Cooled, Server};
 #[cfg(verus_keep_ghost)]
-use super::{Cooled, Grant, Waiter};
+use super::{Grant, Waiter};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::NodeId;
 use crate::ownership::{Millis, Node, OwnerId, is_covered, overlaps};

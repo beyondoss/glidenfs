@@ -102,7 +102,8 @@ impl Volume {
     ) -> Result<(Vec<Listed>, Option<u64>)> {
         let mut page = Vec::new();
         let mut bytes = 0;
-        let page_number = usize::try_from(cursor).map_err(|_range: std::num::TryFromIntError| INVAL)?;
+        let page_number =
+            usize::try_from(cursor).map_err(|_range: std::num::TryFromIntError| INVAL)?;
         let start = if page_number == 0 {
             let pin = self.pin_of(core, walk.root)?;
             let metadata = Self::metadata(&pin)?;
@@ -174,7 +175,10 @@ impl Volume {
             if page.len() >= glidenfs_wire::owner::NODES || *bytes >= PAGE {
                 return Ok(Some(last));
             }
-            last = Some(u64::try_from(entry.offset()).map_err(|_negative: std::num::TryFromIntError| SERVERFAULT)?);
+            last = Some(
+                u64::try_from(entry.offset())
+                    .map_err(|_negative: std::num::TryFromIntError| SERVERFAULT)?,
+            );
             let file = disk::server::lookup(&server, &pin, name, None)?;
             let metadata = Self::metadata(&file)?;
             let id = object::of(&self.identity_key, &file)?;

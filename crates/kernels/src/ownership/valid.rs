@@ -194,7 +194,8 @@ fn fill(
         forall|x: int| in_gaps(old(left)@, 0, x) ==> #[trigger] in_gaps(final(left)@, 0, x),
         forall|x: int| inside(gap, x) ==> #[trigger] in_runs(final(runs)@, x) || in_gaps(final(left)@, 0, x),
 {
-    let (at, len) = write;
+    let at = write.0;
+    let ghost len = write.1;
     let ghost older = log.take(k as int);
     assert(log.take(k + 1).drop_last() =~= older);
     assert(log.take(k + 1).last() == log[k as int]);

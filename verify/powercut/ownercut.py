@@ -67,6 +67,8 @@ class Script:
         self.seq = 0
         self.kept = {}  # keep id -> node
         self.made = {}  # holder id -> node
+        self.made_at = {}  # holder id -> position of the change that made it
+        self.had = {}  # node number -> every path it has had
 
     def new_id(self):
         self.ids += 1
@@ -90,9 +92,13 @@ class Script:
     def path_of(self, node):
         return next((p + n for _, p, n, c in self.entries() if c is node), None)
 
+    def note(self):
+        for _, path, name, node in self.entries():
+            self.had.setdefault(node.number, set()).add(path + name)
+
     def where(self, *nodes):
-        """The paths that now lead to `nodes`: what a LOOKUP places before the change."""
-        return ["" if n is self.root else p for n in nodes for p in [self.path_of(n)] if n is self.root or p is not None]
+        """The nodes a change names that a LOOKUP may have to place."""
+        return [n.number for n in nodes if n is not self.root]
 
     def inside(self, folder, node):
         return folder is node or any(self.inside(folder, c) for c in node.names.values() if c.kind == "dir")
@@ -127,6 +133,7 @@ class Script:
             paths = self.where(folder)
             folder.names[name] = node
             self.made[number] = node
+            self.made_at[number] = self.seq + 1
             return change, paths
         if what in ("write", "kept-write"):
             pool = [e[3] for e in files] if what == "write" else list(self.kept.values())
@@ -208,6 +215,7 @@ class Script:
         out = []
         for _ in range(self.rng.choice([1, 2, 4, 8, 12, 40])):
             made = self.step()
+            self.note()
             if made:
                 self.seq += 1
                 out.append((self.seq, made[0], made[1]))
@@ -295,15 +303,17 @@ def lookup(client, path):
     return r.opq()
 
 
-def apply(client, grant, seq, change, paths, counts):
+def apply(client, grant, seq, change, refs, had, counts):
     what, made = retry(lambda: client.apply(grant, seq, change))
     if what == "unplaced":
         counts["unplaced"] += 1
+        # The disk may be ahead of this change or behind the holder: every name the object has had.
+        paths = [path for number in refs for path in had.get(str(number), [])]
         assert paths, f"APPLY {seq} unplaced and nothing to look up"
         for path in paths:
-            lookup(client, path)
+            client.call(nfs.ROOT, nfs.walk(f"{LENT}/{path}"))
         what, made = retry(lambda: client.apply(grant, seq, change))
-        assert what == "taken", f"APPLY {seq} still unplaced after LOOKUP {paths}"
+        assert what == "taken", f"APPLY {seq} still unplaced after LOOKUP of {paths}"
     return made
 
 
@@ -358,10 +368,11 @@ def record(a, seed, w):
                 continue
             index = len(groups)
             groups.append(dict(last=group[-1][0], expected=script.expected()))
-            entries += [dict(seq=s, change=c.hex(), paths=p) for s, c, p in group]
+            entries += [dict(seq=s, change=c.hex(), refs=r) for s, c, r in group]
+            had = {str(k): sorted(v) for k, v in script.had.items()}
             mark(f"g{index}")
-            for seq, change, paths in group:
-                for made_id, handle in apply(client, grant, seq, change, paths, counts).items():
+            for seq, change, refs in group:
+                for made_id, handle in apply(client, grant, seq, change, refs, had, counts).items():
                     script.made[made_id].handle = handle
                     known = seq
             if script.rng.random() < 0.4:
@@ -379,7 +390,9 @@ def record(a, seed, w):
     got, _ = observe_image(w, w / "data.img")
     last = groups[-1]["expected"]
     assert not differences(last, got), f"the run without a cut is already wrong: {differences(last, got)[:6]}"
-    json.dump(dict(seed=seed, entries=entries, groups=groups), open(w / "record.json", "w"))
+    made = [[i, script.made_at[i], n.handle.hex()] for i, n in script.made.items() if n.handle is not None]
+    had = {str(k): sorted(v) for k, v in script.had.items()}
+    json.dump(dict(seed=seed, entries=entries, groups=groups, made=made, had=had), open(w / "record.json", "w"))
     print(f"seed {seed}: recorded {len(entries)} changes in {len(groups)} groups, {counts['syncs']} syncs, "
           f"{counts['unplaced']} unplaced", flush=True)
 
@@ -451,9 +464,18 @@ def check_cut(a, w, rec, log, sectorsize, c, variant, n, port):
             res["problems"].append(f"HELLO answered {kind} though a grant had been answered")
         if applied < synced:
             res["problems"].append(f"the server has up to {applied}, a SYNC had answered {synced}")
-        ring = [e for e in rec["entries"] if synced < e["seq"] <= last]
+        # What the holder made since its last SYNC may not be on disk under the handle it was given:
+        # it names that by its id.
+        renamed = [(holder.held(bytes.fromhex(h)), holder.created(i)) for i, at, h in rec["made"] if at > synced]
+        ring = []
+        for e in rec["entries"]:
+            if synced < e["seq"] <= last:
+                change = bytes.fromhex(e["change"])
+                for held, created in renamed:
+                    change = change.replace(held, created)
+                ring.append(dict(seq=e["seq"], change=change, refs=e["refs"]))
         if kind == "restarted":
-            names = [(e["seq"], bytes.fromhex(e["change"])) for e in ring if is_name_change(bytes.fromhex(e["change"]))]
+            names = [(e["seq"], e["change"]) for e in ring if is_name_change(e["change"])]
             client.names(names)
             send = [e for e in ring if e["seq"] > applied]
             res["resent"] = len(send)
@@ -461,7 +483,7 @@ def check_cut(a, w, rec, log, sectorsize, c, variant, n, port):
                 # The grant of the recording: the server's numbering starts at 1.
                 grant = 1
                 for e in send:
-                    apply(client, grant, e["seq"], bytes.fromhex(e["change"]), e["paths"], res)
+                    apply(client, grant, e["seq"], e["change"], e["refs"], rec["had"], res)
             if last:
                 retry(lambda: client.sync(max(last, applied), 0))
         got, private = observe(mnt)
