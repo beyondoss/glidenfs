@@ -260,7 +260,7 @@ impl Mount {
             .tree
             .attr(folder)
             .ok_or_else(|| Step::fail(Errno::STALE))?;
-        let node = tree::made(state.next_position());
+        let node = state.next_made();
         // A set-group-id folder gives its group, and itself to a new folder.
         let inherits = attr.mode & SET_GROUP != 0;
         let gid = if inherits { attr.gid } else { asked.cred.gid };

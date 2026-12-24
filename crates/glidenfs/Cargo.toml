@@ -46,6 +46,10 @@ hegeltest = "0.50.4"
 name = "mounted"
 harness = false
 
+[[test]]
+name = "lent"
+harness = false
+
 [[bench]]
 name = "compound"
 harness = false

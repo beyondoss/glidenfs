@@ -89,7 +89,7 @@ impl Mount {
         };
         let draft = Draft {
             stamp: Stamp {
-                mount: self.stamp,
+                mount: self.mount,
                 unique: said.answers.map_or(0, |_| asked.unique),
                 result: said.answers.unwrap_or(0),
                 node: said.node,
@@ -112,13 +112,16 @@ impl Mount {
             }
             Answer::After { upto, id } => {
                 self.owner.stir(state);
-                self.remember(asked.unique, |note| note.crossing = Some((upto, id)));
+                let losses = state.owned.holder().losses;
+                self.remember(asked.unique, |note| {
+                    note.crossing = Some((upto, id, losses))
+                });
                 match state.owned.saved(upto) {
                     Saved::Yes => Ok(Appended::Elsewhere),
                     _ => Err(Step::Park { seen }),
                 }
             }
-            Answer::Server | Answer::Error => Err(Step::fail(Errno::IO)),
+            Answer::Server => Err(Step::fail(Errno::IO)),
         }
     }
 }

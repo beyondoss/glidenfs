@@ -20,6 +20,7 @@ pub(super) fn worker_restarted(h: Holder) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.losses == h.losses,
         inv(result),
         result.base == h.base,
         result.lost == h.lost,
@@ -41,6 +42,7 @@ pub(super) fn guest_restarted(h: Holder, kept: Position, boot: Boot, generation:
     requires
         inv(h),
     ensures
+        result.losses == h.losses,
         inv(result),
         result.base == h.base,
         !result.lost,
@@ -76,6 +78,7 @@ pub(super) fn rejoined(h: Holder, boot: Boot, upto: Position, now: Millis) -> (r
     requires
         inv(h),
     ensures
+        result.losses == h.losses,
         inv(result),
         result.lost == h.lost,
         result.locks == h.locks,
@@ -107,6 +110,7 @@ fn fresh(h: Holder) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.losses == h.losses,
         inv(result),
         result.base.0 == 0,
         result.entries@.len() == 0,
@@ -133,6 +137,8 @@ pub(super) fn unknown(h: Holder) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
+        !h.lost && result.0.lost && h.losses < u64::MAX ==> result.0.losses > h.losses,
+        result.0.losses >= h.losses,
         inv(result.0),
         h.lost ==> result.0.lost && result.0.base == h.base,
         result.0.base != h.base ==> h.entries@.len() == 0 && result.0.base.0 == 0,
@@ -162,6 +168,8 @@ pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, 
     requires
         inv(h),
     ensures
+        !h.lost && result.0.lost && h.losses < u64::MAX ==> result.0.losses > h.losses,
+        result.0.losses >= h.losses,
         inv(result.0),
         h.lost ==> result.0.lost && result.0.base == h.base,
         result.0.base != h.base ==> h.entries@.len() == 0 && result.0.base.0 == 0,
@@ -192,6 +200,8 @@ pub(super) fn expired(h: Holder, at: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
+        !h.lost && result.lost && h.losses < u64::MAX ==> result.losses > h.losses,
+        result.losses >= h.losses,
         inv(result),
         result.base == h.base,
         result.grants@.len() == 0,
@@ -209,6 +219,7 @@ pub(super) fn cleared(h: Holder) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
+        result.0.losses == h.losses,
         inv(result.0),
         result.0.crossings == h.crossings,
         !h.lost ==> result.0 == h && result.1 is Done,

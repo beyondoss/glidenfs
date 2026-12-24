@@ -5,10 +5,11 @@ use crate::{
     link::{self, Adoption, File, Identity, Link, LocalOpen},
     log,
     nfs::{self, OpenId, Route},
+    sync::lock,
     tree::{Handle, ROOT},
 };
 use glidenfs_kernels::ownership::{
-    GrantId, Node, NodeId, Position,
+    self, GrantId, Node, NodeId, Position,
     holder::{Clock, log_end},
     is_covered,
 };
@@ -67,22 +68,36 @@ impl link::Host for Lent {
 impl Mount {
     /// Borrow folders of the server: run the link of `owner` on its own
     /// connection.
-    pub fn lend(self: &Arc<Self>, route: Route, owner: u128) -> io::Result<()> {
+    pub fn lend(self: &Arc<Self>, route: Route, owner: ownership::OwnerId) -> io::Result<()> {
         self.reconcile_locks()?;
+        let mut link = self.line(owner);
+        let mount = Arc::downgrade(self);
+        thread::Builder::new().spawn(move || {
+            loop {
+                let ended = link.run(&route);
+                log(format_args!("the owner link ended: {ended:?}"));
+                // Only a loss makes a new id here; a link may not go on under
+                // the old one.
+                let Some(mount) = mount.upgrade() else { return };
+                let Some(owner) = lock(&mount.renewed).take() else {
+                    return;
+                };
+                link = mount.line(owner);
+            }
+        })?;
+        Ok(())
+    }
+
+    /// A link for `owner`, which is now the mount's.
+    fn line(self: &Arc<Self>, owner: ownership::OwnerId) -> Arc<Link> {
         let identity = Identity {
-            owner: OwnerId(owner.to_le_bytes()),
+            owner: OwnerId(owner.0.to_le_bytes()),
             cred: nfs::Cred::default(),
         };
         let host = Arc::new(Lent(Arc::downgrade(self)));
         let link = Arc::new(Link::new(Arc::clone(&self.owner), host, identity));
-        let running = Arc::clone(&link);
-        thread::Builder::new().spawn(move || {
-            let ended = running.run(&route);
-            log(format_args!("the owner link ended: {ended:?}"));
-        })?;
-        self.link
-            .set(link)
-            .map_err(|_| io::Error::other("lent twice"))
+        *lock(&self.link) = Some(Arc::clone(&link));
+        link
     }
 
     /// Our chain of the folder the server names by these fileids, the export's
@@ -172,6 +187,9 @@ impl Mount {
         };
         let mut adoption = Adoption::default();
         for open in self.client.locals() {
+            if self.client.lost(open.id) {
+                continue;
+            }
             let of = NodeId(open.node);
             let names = state.tree.named_chains(of);
             // Locks on a file of several names go with the first grant given
@@ -220,7 +238,7 @@ impl Mount {
             self.client
                 .adopted_open(id, open.stateid, &handle.0)
                 .map_err(io::Error::other)?;
-            crate::sync::lock(&self.opens).insert(open.id, NodeId(local.node));
+            lock(&self.opens).insert(open.id, NodeId(local.node));
         }
         for locks in page.locks.iter() {
             self.client

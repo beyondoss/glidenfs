@@ -1,11 +1,12 @@
 //! The small kernels, case by case.
-use glidenfs_kernels::ownership::holder::{self, Clock, Due, Holder, Room};
+use glidenfs_kernels::ownership::holder::{self, Clock, Due, Event, Holder, Room, gone, step};
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
 use glidenfs_kernels::ownership::server::{self, Reply, Server};
 use glidenfs_kernels::ownership::valid::{Data, From, plan};
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId, Position, Principal,
+    Boot, CAP_BYTES, CAP_ENTRIES, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId, Position,
+    Principal,
 };
 
 /// Each byte of `lo .. hi` as the plan has it.
@@ -167,4 +168,21 @@ fn due_lists_the_same_until_the_time_it_says() {
     assert_eq!(holder::due(&holder, at(renew - 1)), []);
     assert_eq!(holder::due(&holder, at(renew)), [Due::Renew]);
     assert_eq!(holder::next_due(&holder, at(renew)), None);
+}
+
+#[test]
+fn a_file_open_at_a_loss_stays_gone() {
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let mut h = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, Boot(1));
+    let since = h.losses;
+    for event in [Event::Failed, Event::Failed, Event::Cleared] {
+        h = step(h, event, clock).0;
+        assert!(gone(since, h.losses), "gone for good");
+    }
+    assert!(!h.lost, "a cleared holder starts again");
+    assert_eq!(h.losses, since + 1, "one loss, however often it is said");
+    assert!(!gone(h.losses, h.losses), "a file opened since is served");
 }

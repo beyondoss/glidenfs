@@ -182,6 +182,9 @@ pub struct Holder {
     pub next: CrossId,
     /// Changes or locks were refused: every call fails until cleared.
     pub lost: bool,
+    /// How often it has been lost: never goes back. A file opened when this
+    /// was lower is gone for good, see [`gone`].
+    pub losses: u64,
     /// The generation the holder was last told about.
     pub generation: u64,
     /// The length of the lease.
@@ -333,6 +336,7 @@ impl Holder {
             crossings: Vec::new(),
             next: CrossId(0),
             lost: false,
+            losses: 0,
             generation: 0,
             lease,
             lend,
@@ -355,6 +359,35 @@ pub fn log_end(h: &Holder) -> (result: Position)
         result.0 == end(*h),
 {
     Position(h.base.0 + h.entries.len() as u64)
+}
+
+/// Whether a file opened when [`Holder::losses`] said `since` is one a loss
+/// took with it: every call through it fails, from the loss on.
+pub fn gone(since: u64, losses: u64) -> (result: bool)
+    ensures
+        result == (since < losses),
+{
+    since < losses
+}
+
+/// Record a loss: calls on files open now fail from here on.
+pub(super) fn lose(h: Holder) -> (result: Holder)
+    requires
+        inv(h),
+        h.grants@.len() == 0,
+    ensures
+        inv(result),
+        result == (Holder { lost: true, losses: result.losses, ..h }),
+        result.losses >= h.losses,
+        !h.lost && h.losses < u64::MAX ==> result.losses > h.losses,
+        h.lost ==> result.losses == h.losses,
+{
+    let mut h = h;
+    if !h.lost && h.losses < u64::MAX {
+        h.losses += 1;
+    }
+    h.lost = true;
+    h
 }
 
 /// Whether an fsync that saw the log end at `upto` may return.
@@ -389,6 +422,10 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
             _ => false,
         },
         h.lost && !(event is Cleared || event is GuestRestarted) ==> result.0.lost,
+        // A file that was gone stays gone, and every new loss takes the files
+        // open at it.
+        result.0.losses >= h.losses,
+        !h.lost && result.0.lost && h.losses < u64::MAX ==> result.0.losses > h.losses,
         // A copy never keeps the original's id.
         event matches Event::Woke { copy } ==> (copy ==> result.1 is NewOwner),
         // A lock leaves the list only when its program lets it go, the server
@@ -449,11 +486,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         } else {
             (h, Tell::Done)
         },
-        Event::Failed => {
-            let mut h = refused(h);
-            h.lost = true;
-            (h, Tell::Done)
-        },
+        Event::Failed => (lose(refused(h)), Tell::Done),
         Event::Greeted { boot, upto } => (rejoined(h, boot, upto, clock.now), Tell::Done),
         Event::Unknown => life::unknown(h),
         Event::Written { upto } => {

@@ -24,13 +24,21 @@ pub use table::{Record, Records, Slot};
 /// A table, and the records of it that are in use.
 pub type Opened<T> = (Records<T>, Vec<(Slot, T)>);
 
-use std::{fs::File, io, os::unix::fs::FileExt, sync::Arc};
+use crate::ring::Mount;
+use std::{
+    fs::File,
+    io::{self, Read},
+    os::unix::fs::FileExt,
+    sync::Arc,
+};
 
 /// The layout's version. A successor that speaks another refuses the file.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAGIC: [u8; 8] = *b"GNFSKEPT";
 /// Magic, version and the four capacities.
 const PREFIX: usize = 28;
+/// Where the mount's name is.
+const MOUNT: u64 = 32;
 /// Where the high-water marks start: one for each table, 8 bytes each.
 const MARKS: u64 = 64;
 /// Where the first table starts.
@@ -93,6 +101,11 @@ impl Kept {
     /// Lay a new file out. `medium` reads as zeros, [`Kept::length`] long.
     pub fn create(medium: Arc<dyn Medium>, geometry: Geometry) -> io::Result<Self> {
         medium.write_at(&prefix(geometry), 0)?;
+        // FUSE numbers its requests from the start at every mount, so what is
+        // logged of one says which mount it was.
+        let mut mount = [0; 8];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut mount)?;
+        medium.write_at(&mount, MOUNT)?;
         Ok(Self { medium, geometry })
     }
 
@@ -112,6 +125,13 @@ impl Kept {
             )));
         }
         Ok(Self { medium, geometry })
+    }
+
+    /// This mount's name, the same for every worker of it.
+    pub fn mount(&self) -> io::Result<Mount> {
+        let mut mount = [0; 8];
+        self.medium.read_at(&mut mount, MOUNT)?;
+        Ok(Mount(u64::from_le_bytes(mount)))
     }
 
     fn place(&self, table: Table) -> Place {

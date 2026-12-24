@@ -12,7 +12,6 @@ use crate::{
     nfs::{self, Access, OpenId},
     owner::State,
     privileges::{self, SetId},
-    tree,
 };
 use glidenfs_kernels::ownership::{
     GrantId, NodeId,
@@ -68,10 +67,13 @@ impl Mount {
             Answer::Wait => return Err(Step::Park { seen }),
             Answer::After { upto, id } => {
                 self.owner.stir(&mut state);
-                self.remember(asked.unique, |note| note.crossing = Some((upto, id)));
+                let losses = state.owned.holder().losses;
+                self.remember(asked.unique, |note| {
+                    note.crossing = Some((upto, id, losses))
+                });
                 return Err(Step::Park { seen });
             }
-            Answer::Server | Answer::Error => return Ok(None),
+            Answer::Server => return Ok(None),
         }
         let handle = state.tree.handle(node);
         let id = self.client.local_open(
@@ -126,7 +128,7 @@ impl Mount {
         // The open is recorded before the entry that makes its file, so that
         // a successor that finds the entry finds the open.
         let mut state = self.owner.state();
-        let node = tree::made(state.next_position());
+        let node = state.next_made();
         let named = self.subject_named(&state, subject);
         let room = Call {
             names: named.names,
@@ -312,6 +314,16 @@ impl Mount {
             self.forget_locks(open, locks.owner)?;
         }
         let mut state = self.owner.state();
+        if self.client.lost(open.id) {
+            // Its changes are lost with it: there is nothing to drop at the
+            // server, and the tree may have forgotten the file.
+            if state.tree.attr(node).is_some() {
+                state.tree.closed(node)?;
+            }
+            drop(state);
+            self.client.local_close(open.id);
+            return Ok(());
+        }
         let unnamed = state.tree.closed(node)?;
         // The server keeps what had this open's name aside, and drops it now.
         if unnamed && held_still(&state, open) {

@@ -97,6 +97,11 @@ impl Server {
         SocketAddr::from(([127, 0, 0, 1], self.port))
     }
 
+    #[allow(dead_code, reason = "the lent test stops it")]
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// SIGKILL: nothing is flushed or said.
     pub(crate) fn kill(&mut self) -> Result<()> {
         self.child.kill()?;

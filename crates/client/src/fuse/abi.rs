@@ -68,6 +68,8 @@ pub mod flag {
 pub mod fopen {
     pub const DIRECT_IO: u32 = 1;
     pub const KEEP_CACHE: u32 = 1 << 1;
+    /// Keep the listing the kernel reads through this handle.
+    pub const CACHE_DIR: u32 = 1 << 3;
 }
 
 /// What the server tells the kernel unasked (`enum fuse_notify_code`).

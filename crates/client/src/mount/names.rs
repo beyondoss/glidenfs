@@ -86,6 +86,7 @@ impl Mount {
     }
 
     pub(super) fn getattr(&self, asked: &mut Asked<'_, '_>) -> Handled {
+        self.not_owned(asked.node);
         let handle = self.target(asked)?;
         let attr = self.client.getattr(&asked.cred, &handle.0)?;
         self.attributes(asked.node, attr)

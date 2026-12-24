@@ -25,7 +25,7 @@ use glidenfs_wire::{
 };
 use record::NodeRecord;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
 };
 
@@ -40,9 +40,14 @@ const INO: u64 = 1 << 52;
 /// The most folders above a node: a path of `PATH_MAX`.
 const DEPTH: usize = 2048;
 
-/// The id of the object the entry at `position` makes.
-pub fn made(position: Position) -> NodeId {
-    NodeId(MADE | position.0)
+/// Positions of one log fit below this; the count of losses before it goes
+/// above, because a log begun after a loss numbers its entries anew.
+const LOG: u32 = 41;
+
+/// The id of the object the entry at `position` makes, in the log begun after
+/// `losses` losses.
+pub fn made(losses: u64, position: Position) -> NodeId {
+    NodeId(MADE | (losses % (1 << (51 - LOG))) << LOG | position.0)
 }
 
 /// The number `stat` shows.
@@ -137,7 +142,13 @@ impl Tree {
     }
 
     fn keep(&mut self, record: NodeRecord) -> io::Result<()> {
-        let slot = self.records.insert(&record)?.ok_or_else(full)?;
+        let slot = match self.records.insert(&record)? {
+            Some(slot) => slot,
+            None => {
+                self.sweep()?;
+                self.records.insert(&record)?.ok_or_else(full)?
+            }
+        };
         self.hold(slot, record);
         Ok(())
     }
@@ -168,6 +179,8 @@ impl Tree {
             base: attr,
             laid: Position(0),
             lookups: 1,
+            listings: 0,
+            listed_under: 0,
         })
     }
 
@@ -190,6 +203,8 @@ impl Tree {
                     base: attr,
                     laid: Position(0),
                     lookups: 0,
+                    listings: 0,
+                    listed_under: 0,
                 })?;
                 self.next += 1;
                 id
@@ -445,6 +460,35 @@ impl Tree {
         self.by_handle.get(&handle).copied()
     }
 
+    /// Whether no node is kept: the memory file is new.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Changes were lost: nothing they showed is so. Names and attributes are
+    /// the server's to say again.
+    pub fn forget_unsent(&mut self) {
+        for known in self.nodes.values_mut() {
+            known.names = Names::default();
+            known.now = known.record.base;
+        }
+    }
+
+    /// A new log numbers its entries from wherever the server says: no record
+    /// has seen any of them.
+    pub fn new_log(&mut self) -> io::Result<()> {
+        let laid: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|known| known.record.laid > Position(0))
+            .map(|known| known.record.id)
+            .collect();
+        for node in laid {
+            self.record(node, |record| record.laid = Position(0))?;
+        }
+        Ok(())
+    }
+
     /// Record that the kernel is being told of `node`, before the reply.
     pub fn looked_up(&mut self, node: NodeId) -> io::Result<()> {
         self.record(node, |record| record.lookups += 1)
@@ -457,13 +501,43 @@ impl Tree {
         })
     }
 
-    /// Drop a node the kernel does not know, that no program has open and that
-    /// no unsent entry is about: its folders are then not fully listed.
+    /// Whether `node` may be forgotten: not one the kernel knows, a program
+    /// has open, or the ring still says something of. One made here without a
+    /// handle yet, or showing more than its record, is the last.
+    fn unused(&self, node: NodeId, known: &Known) -> bool {
+        node != ROOT
+            && known.record.lookups == 0
+            && known.opens == 0
+            && known.record.handle.is_some()
+            && known.now == known.record.base
+    }
+
+    /// Every record is taken: drop those that were forgotten while something
+    /// still needed them. A folder of a node that stays, stays.
+    fn sweep(&mut self) -> io::Result<()> {
+        let parents: HashSet<NodeId> = self
+            .nodes
+            .values()
+            .flat_map(|known| known.record.parents)
+            .collect();
+        let unused: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(node, known)| !parents.contains(node) && self.unused(**node, known))
+            .map(|(node, _)| *node)
+            .collect();
+        for node in unused {
+            self.evict(node)?;
+        }
+        Ok(())
+    }
+
+    /// Drop a node nothing uses: its folders are then not fully listed.
     pub fn evict(&mut self, node: NodeId) -> io::Result<bool> {
         let Some(known) = self.nodes.get(&node) else {
             return Ok(false);
         };
-        if node == ROOT || known.record.lookups > 0 || known.opens > 0 {
+        if !self.unused(node, known) {
             return Ok(false);
         }
         let Known { slot, record, .. } = *known;
@@ -479,6 +553,53 @@ impl Tree {
             }
         }
         Ok(true)
+    }
+
+    /// A directory handle that keeps a listing is about to be answered.
+    pub fn listing_opened(&mut self, node: NodeId) -> io::Result<()> {
+        self.record(node, |record| {
+            record.listings = record.listings.saturating_add(1)
+        })
+    }
+
+    /// Such a handle was released.
+    pub fn listing_closed(&mut self, node: NodeId) -> io::Result<()> {
+        self.record(node, |record| {
+            record.listings = record.listings.saturating_sub(1)
+        })
+    }
+
+    /// The kept listing of `node` was read anew under `grant`.
+    pub fn listing_read(&mut self, node: NodeId, grant: GrantId) -> io::Result<()> {
+        if self.listed_under(node) == Some(grant) {
+            return Ok(());
+        }
+        self.record(node, |record| record.listed_under = grant.0)
+    }
+
+    /// The grant under which `node`'s listing was last read anew.
+    pub fn listed_under(&self, node: NodeId) -> Option<GrantId> {
+        let under = self.nodes.get(&node)?.record.listed_under;
+        (under > 0).then_some(GrantId(under))
+    }
+
+    /// Whether a handle that keeps a listing of `node` may be open.
+    pub fn has_listing(&self, node: NodeId) -> bool {
+        self.nodes
+            .get(&node)
+            .is_some_and(|known| known.record.listings > 0)
+    }
+
+    /// The folders at or below `top` of which a kept listing may be open.
+    pub fn listings_under(&self, top: &[NodeId]) -> impl Iterator<Item = NodeId> {
+        self.nodes
+            .values()
+            .filter(|known| known.record.listings > 0)
+            .map(|known| known.record.id)
+            .filter(move |node| {
+                let chains = self.chains(*node);
+                chains.iter().any(|chain| chain.starts_with(top))
+            })
     }
 
     /// A program opened `node`.
@@ -567,6 +688,8 @@ impl Tree {
                     base,
                     laid: Position(0),
                     lookups: 0,
+                    listings: 0,
+                    listed_under: 0,
                 })?;
                 // Nothing made here has names the tree does not know.
                 self.known(object)?.names.complete = true;

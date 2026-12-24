@@ -8,15 +8,13 @@ use crate::{
     kept::{Geometry, Kept, Medium, NfsStore},
     nfs::{self, Client, Route},
     owner::Owner,
-    ring::Ring,
+    ring::{self, Ring},
     tree::Tree,
 };
-use glidenfs_kernels::ownership::{
-    Boot, CAP_BYTES, CAP_ENTRIES, LEASE, LEND, OwnerId, holder::Holder,
-};
+use glidenfs_kernels::ownership::{Boot, CAP_BYTES, CAP_ENTRIES, LEASE, LEND, holder::Holder};
 use std::{
     fs::File,
-    io::{self, Read},
+    io,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -80,27 +78,6 @@ pub fn attach(target: &Path) -> io::Result<Device> {
     Ok(device)
 }
 
-/// Sixteen bytes of `file`, made once of fresh randomness.
-fn identity(file: &Path) -> io::Result<u128> {
-    match std::fs::read(file) {
-        Ok(found) => {
-            let bytes = found.try_into().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "an owner id of another length")
-            })?;
-            Ok(u128::from_le_bytes(bytes))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut bytes = [0; 16];
-            File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-            let staged = file.with_extension("new");
-            std::fs::write(&staged, bytes)?;
-            std::fs::rename(&staged, file)?;
-            Ok(u128::from_le_bytes(bytes))
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// This boot's name and number: the number rises at every boot the folder has
 /// seen.
 fn boot(folder: &Path) -> io::Result<(u64, Boot)> {
@@ -139,21 +116,21 @@ fn boot(folder: &Path) -> io::Result<(u64, Boot)> {
 /// successor is the recovery.
 pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     std::fs::create_dir_all(&settings.ring)?;
-    let owner = identity(&settings.ring.join("owner"))?;
+    let owner = ring::identity(&settings.ring)?;
     let (verifier, boot) = boot(&settings.ring)?;
     let kept = Kept::open(medium(&device)?, GEOMETRY)?;
-    let ring = Ring::open(&settings.ring, OwnerId(owner))?;
+    let ring = Ring::open(&settings.ring, owner)?;
     let fresh = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, boot);
     let tree = Tree::open(&kept)?;
     let held = Arc::new(NfsStore::open(&kept)?);
     let unanswered = device.unanswered(FUSE)?;
     let config = nfs::Config {
         route: settings.route,
-        owner: [b"glidenfs-", owner.to_le_bytes().as_slice()].concat(),
+        owner: [b"glidenfs-", owner.0.to_le_bytes().as_slice()].concat(),
         verifier,
         slots: GEOMETRY.slots,
         patience: settings.patience,
-        unanswered: unanswered.into_iter().map(nfs::Unique).collect(),
+        unanswered: unanswered.iter().copied().map(nfs::Unique).collect(),
     };
     let client = Arc::new(Client::connect(config, held).map_err(io::Error::other)?);
     let clock = glidenfs_kernels::ownership::holder::Clock {
@@ -162,8 +139,12 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     };
     let owned = Owned::open(&kept, ring, fresh, clock)?;
     let owner_state = Arc::new(Owner::new(owned, tree)?);
+    let name = kept.mount()?;
+    owner_state.resume(name, unanswered);
     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
-    let mount = Mount::new(client, owner_state, &folder)?;
+    let notifier = fuse::Notifier::new(&device)?;
+    let mount = Mount::new(client, owner_state, name, notifier)?;
     mount.lend(settings.route, owner)?;
+    mount.find_root(&folder)?;
     fuse::serve(device, FUSE, mount)
 }

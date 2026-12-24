@@ -4,19 +4,22 @@ use super::{Mount, Step, own::Named};
 use crate::owner::State;
 use glidenfs_kernels::ownership::{
     CrossId, Node, NodeId, Position,
-    holder::{Answer, Call, Event, Kind, Saved},
+    holder::{Answer, Call, Event, Kind, Saved, gone},
 };
 use rustix::io::Errno;
 
 /// What is remembered of a call while it is made, by its `unique`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Note {
-    /// Where the log ended when it must be durable before going.
-    pub(super) crossing: Option<(Position, CrossId)>,
-    /// What an fsync waits for.
-    pub(super) fsync: Option<Position>,
-    /// What the server must have before it is asked about a lent folder.
-    pub(super) settle: Option<Position>,
+    /// Where the log ended when it must be durable before going, and the
+    /// holder's count of losses then.
+    pub(super) crossing: Option<(Position, CrossId, u64)>,
+    /// What an fsync waits for, and the holder's count of losses when it
+    /// came.
+    pub(super) fsync: Option<(Position, u64)>,
+    /// What the server must have before it is asked about a lent folder, and
+    /// the holder's count of losses when that was noted.
+    pub(super) settle: Option<(Position, u64)>,
     /// How often it was refused for now.
     pub(super) tries: u32,
 }
@@ -90,8 +93,14 @@ impl Mount {
         let clock = self.owner.clock();
         let mut state = self.owner.state();
         let seen = state.ends();
-        if let Some((upto, id)) = note.crossing {
-            return match state.owned.saved(upto) {
+        if let Some((upto, id, losses)) = note.crossing {
+            // What it was to go after is lost.
+            let saved = if gone(losses, state.owned.holder().losses) {
+                Saved::Lost
+            } else {
+                state.owned.saved(upto)
+            };
+            return match saved {
                 Saved::Yes => Ok(Ruling::Server),
                 Saved::NotYet => Err(Step::Park { seen }),
                 Saved::Lost => {
@@ -121,9 +130,10 @@ impl Mount {
             Answer::Server => Ok(Ruling::Server),
             Answer::After { upto, id } => {
                 let saved = state.owned.saved(upto);
+                let losses = state.owned.holder().losses;
                 self.owner.stir(&mut state);
                 drop(state);
-                self.remember(unique, |note| note.crossing = Some((upto, id)));
+                self.remember(unique, |note| note.crossing = Some((upto, id, losses)));
                 match saved {
                     Saved::Yes => Ok(Ruling::Server),
                     _ => Err(Step::Park { seen }),
@@ -131,7 +141,6 @@ impl Mount {
             }
             Answer::Wait => Err(Step::Park { seen }),
             Answer::Local => Ok(Ruling::Owned),
-            Answer::Error => Err(Step::fail(Errno::IO)),
         }
     }
 
@@ -145,7 +154,7 @@ impl Mount {
     /// The call `unique` is over: free what it held.
     pub(super) fn ruled(&self, unique: u64) {
         let note = crate::sync::lock(&self.notes).remove(&unique);
-        if let Some((_, id)) = note.and_then(|note| note.crossing)
+        if let Some((_, id, _)) = note.and_then(|note| note.crossing)
             && let Err(e) = self.owner.event(Event::Crossed { id }, self.owner.clock())
         {
             crate::log(format_args!("a finished request could not be kept: {e}"));

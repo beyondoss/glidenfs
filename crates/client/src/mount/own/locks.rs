@@ -46,7 +46,7 @@ impl Mount {
             .client
             .locals()
             .into_iter()
-            .filter(|o| o.node == node.0);
+            .filter(|o| o.node == node.0 && !self.client.lost(o.id));
         let mut held = others.flat_map(|o| {
             let id = o.id;
             o.locks.into_iter().map(move |locks| (id, locks))

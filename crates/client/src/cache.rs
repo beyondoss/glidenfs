@@ -36,8 +36,11 @@ pub const INIT_FLAGS: u32 = flag::ASYNC_READ
 /// dropped by the lookup or the read that sees the new size or mtime.
 pub const OPEN_FLAGS: u32 = fopen::KEEP_CACHE;
 
-/// The longest the kernel is trusted with a name or an attribute.
-pub const LONGEST: Duration = Duration::from_secs(1);
+/// The longest the kernel is trusted with a name or an attribute: half the time
+/// after the last one lent in which a grant may not go
+/// ([`LEND`](glidenfs_kernels::ownership::LEND)), because the kernel counts
+/// from when the program's task takes the reply.
+pub const LONGEST: Duration = Duration::from_millis(250);
 
 /// How long the kernel may trust what it is told of a file. `owned` is what is
 /// left of the local lease, or `None` when the file is not owned, is being
@@ -119,12 +122,7 @@ mod tests {
     #[test]
     fn trust_ends_with_the_lease() {
         let ms = Duration::from_millis;
-        for (owned, expected) in [
-            (None, 0),
-            (Some(0), 0),
-            (Some(300), 300),
-            (Some(9000), 1000),
-        ] {
+        for (owned, expected) in [(None, 0), (Some(0), 0), (Some(200), 200), (Some(9000), 250)] {
             assert_eq!(valid(owned.map(ms)), ms(expected), "{owned:?}");
         }
     }

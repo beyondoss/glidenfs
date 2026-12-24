@@ -5,7 +5,7 @@ use super::{Asked, Mount, Step, held, route::Subject};
 use crate::{mount::rule, nfs, sync::lock, tree::Find};
 use glidenfs_kernels::ownership::{
     GrantId, NodeId,
-    holder::{Event, Saved, log_end},
+    holder::{Event, Saved, gone, log_end},
 };
 use glidenfs_wire::{attr::FileType, status::ACCESS};
 use rustix::io::Errno;
@@ -29,17 +29,23 @@ impl Mount {
     /// so that what it says next is not behind this holder.
     pub(super) fn settle(&self, unique: u64) -> Result<(), Step> {
         let noted = self.note(unique).settle;
-        let (upto, saved, seen) = {
+        let (upto, losses, saved, seen) = {
             let state = self.owner.state();
-            let upto = noted.unwrap_or_else(|| log_end(state.owned.holder()));
-            (upto, state.owned.saved(upto), state.ends())
+            let holder = state.owned.holder();
+            let (upto, losses) = noted.unwrap_or_else(|| (log_end(holder), holder.losses));
+            let saved = if gone(losses, holder.losses) {
+                Saved::Lost
+            } else {
+                state.owned.saved(upto)
+            };
+            (upto, losses, saved, state.ends())
         };
         match saved {
             Saved::Yes => Ok(()),
             Saved::Lost => Err(Step::fail(Errno::IO)),
             Saved::NotYet => {
                 if noted.is_none() {
-                    self.remember(unique, |note| note.settle = Some(upto));
+                    self.remember(unique, |note| note.settle = Some((upto, losses)));
                     self.owner
                         .event(Event::Wanted { upto }, self.owner.clock())?;
                 }
@@ -127,7 +133,9 @@ impl Mount {
     /// Ask for the folder a call that went to the server was about, if nothing
     /// held covers it and it was not asked for just now.
     pub(super) fn want(&self, subject: &Subject<'_>) {
-        let Some(link) = self.link.get() else { return };
+        let Some(link) = lock(&self.link).clone() else {
+            return;
+        };
         let (folder, handle) = {
             let state = self.owner.state();
             let folder = match *subject {

@@ -5,32 +5,38 @@ mod files;
 mod later;
 mod names;
 mod own;
+mod replay;
 mod rule;
 mod worker;
 
 pub use worker::{FUSE, Settings, attach, work};
 
 use crate::{
-    fuse::{self, Call, Request, reply},
+    fuse::{self, Call, Notifier, Request, reply},
     log,
     nfs::{self, Client, Cred, Unique},
     owner::Owner,
+    ring,
     sync::lock,
     tree::{Handle, ROOT},
 };
-use glidenfs_kernels::ownership::NodeId;
+use glidenfs_kernels::ownership::{NodeId, OwnerId};
+use glidenfs_wire::attr::Attr;
 use rustix::io::Errno;
 use std::{
     collections::HashMap,
     io,
     sync::{Arc, Mutex, OnceLock, Weak},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 /// The first pause before a call refused for now is made again.
 const PAUSE: Duration = Duration::from_millis(10);
 /// And the longest.
 const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+/// The longest a worker waits for the server to give back its root.
+const ROOT_PATIENCE: Duration = Duration::from_secs(120);
 
 /// What a request is answered with.
 #[derive(Debug)]
@@ -107,19 +113,21 @@ struct Asked<'c, 'r> {
 pub struct Mount {
     client: Arc<Client>,
     owner: Arc<Owner>,
+    /// This mount's name, which its entries in the ring carry.
+    mount: ring::Mount,
     notes: Mutex<HashMap<u64, rule::Note>>,
     /// The node of each open the server has, by its file handle.
     opens: Mutex<HashMap<u64, NodeId>>,
     /// The verifier of each folder that is being listed.
     listings: Mutex<HashMap<NodeId, [u8; 8]>>,
     later: OnceLock<later::Later>,
-    link: OnceLock<Arc<crate::link::Link>>,
+    link: Mutex<Option<Arc<crate::link::Link>>>,
+    /// The owner id a loss made, for the link that is to use it.
+    renewed: Mutex<Option<OwnerId>>,
     /// Held while a lent folder's names are learnt.
     filling: Mutex<()>,
     /// When each folder was last asked for.
     asked: Mutex<HashMap<NodeId, std::time::Instant>>,
-    /// Which mount wrote an entry of the log.
-    stamp: crate::ring::Mount,
 }
 
 /// The supplementary groups of process `pid`; none if it is gone.
@@ -133,17 +141,15 @@ fn groups_of(pid: u32) -> Vec<u32> {
 }
 
 impl Mount {
-    /// Serve `owner`'s nodes from `client`'s export, whose folder `root` the
-    /// mount's root is.
-    pub fn new(client: Arc<Client>, owner: Arc<Owner>, root: &[&[u8]]) -> io::Result<Arc<Self>> {
-        let cred = Cred::default();
-        let to_io = |e: nfs::Error| io::Error::other(e);
-        let mut node = client.root(&cred).map_err(to_io)?;
-        for name in root {
-            node = client.lookup(&cred, &node.handle, name).map_err(to_io)?;
-        }
-        let handle = handle(&node.handle)?;
-        owner.state().tree.root(handle, node.attr)?;
+    /// Serve `owner`'s nodes from `client`'s export. [`Mount::find_root`] says
+    /// which folder of it, before the first request.
+    pub fn new(
+        client: Arc<Client>,
+        owner: Arc<Owner>,
+        mount: ring::Mount,
+        notifier: Notifier,
+    ) -> io::Result<Arc<Self>> {
+        client.follow_losses(owner.losses());
         // Every request at the server of a worker that died is over or made
         // again under a new name.
         let crossed: Vec<_> = owner.holder(|h| h.crossings.iter().map(|c| c.id).collect());
@@ -155,14 +161,15 @@ impl Mount {
         let mount = Arc::new(Self {
             client,
             owner,
+            mount,
             notes: Mutex::default(),
             opens: Mutex::default(),
             listings: Mutex::default(),
             later: OnceLock::new(),
-            link: OnceLock::new(),
+            link: Mutex::default(),
+            renewed: Mutex::default(),
             filling: Mutex::default(),
             asked: Mutex::default(),
-            stamp: crate::ring::Mount::default(),
         });
         {
             let state = mount.owner.state();
@@ -174,10 +181,25 @@ impl Mount {
                 }
             }
         }
+        let notices = mount.owner.notices();
+        thread::Builder::new().spawn(move || {
+            loop {
+                let node = notices.next();
+                if let Err(e) = notifier.inode(node.0) {
+                    log(format_args!("the kernel kept a listing of {}: {e}", node.0));
+                }
+            }
+        })?;
         let weak: Weak<Self> = Arc::downgrade(&mount);
-        let later = later::Later::start(move |request| {
-            if let Some(mount) = weak.upgrade() {
-                mount.run(request);
+        let later = later::Later::start(move |waiting| {
+            let Some(mount) = weak.upgrade() else {
+                return;
+            };
+            let unique = waiting.unique();
+            match waiting.resume() {
+                Some(request) => mount.run(request),
+                // Its program gave up, and it has been answered.
+                None => mount.answered(unique),
             }
         })?;
         mount
@@ -187,11 +209,39 @@ impl Mount {
         Ok(mount)
     }
 
+    /// Learn which folder the mount's root is, unless a predecessor did. The
+    /// server may hold it lent to this very owner, and then answers once the
+    /// link has given it back: so the link runs first.
+    pub fn find_root(&self, names: &[&[u8]]) -> io::Result<()> {
+        if self.owner.state().tree.handle(ROOT).is_some() {
+            return Ok(());
+        }
+        let cred = Cred::default();
+        let find = || {
+            let mut node = self.client.root(&cred)?;
+            for name in names {
+                node = self.client.lookup(&cred, &node.handle, name)?;
+            }
+            Ok(node)
+        };
+        let deadline = Instant::now() + ROOT_PATIENCE;
+        let node: nfs::Node = loop {
+            match find() {
+                Err(nfs::Error::Later) if Instant::now() < deadline => thread::sleep(PAUSE),
+                found => break found.map_err(|e: nfs::Error| io::Error::other(e))?,
+            }
+        };
+        let handle = handle(&node.handle)?;
+        self.owner.state().tree.root(handle, node.attr)
+    }
+
     fn run(&self, request: Request) {
         let header = request.header();
         let unique = header.unique;
+        self.owner.serving(unique);
         let Some(call) = request.call() else {
-            return request.fail(Errno::NOSYS);
+            request.fail(Errno::NOSYS);
+            return self.answered(unique);
         };
         let mut asked = Asked {
             node: NodeId(header.nodeid),
@@ -204,7 +254,11 @@ impl Mount {
             request: &request,
             once: self.client.request(Unique(unique)),
         };
-        let step = match self.dispatch(&mut asked, call) {
+        let handled = match self.replayed(&asked, &call) {
+            Some(handled) => handled,
+            None => self.dispatch(&mut asked, call),
+        };
+        let step = match handled {
             Ok(reply) => Step::Done(reply),
             Err(step) => step,
         };
@@ -223,6 +277,8 @@ impl Mount {
                     }
                     Reply::Nothing => request.done(),
                 }
+                self.answered(unique);
+                self.clear_if_done();
             }
             Step::Park { seen } => {
                 drop(asked);
@@ -234,7 +290,10 @@ impl Mount {
                 drop(asked);
                 let tries = self.note(unique).tries;
                 self.remember(unique, |note| note.tries = tries.saturating_add(1));
-                if let (Some(waiting), Some(later)) = (request.wait(), self.later.get()) {
+                let Some(waiting) = request.wait() else {
+                    return self.answered(unique);
+                };
+                if let Some(later) = self.later.get() {
                     later.after(pause(tries), waiting);
                 }
             }
@@ -242,17 +301,45 @@ impl Mount {
     }
 
     fn park(&self, request: Request, seen: u64) {
+        let unique = request.unique();
         let Some(later) = self.later.get().cloned() else {
-            return request.fail(Errno::IO);
+            request.fail(Errno::IO);
+            return self.answered(unique);
         };
         let Some(waiting) = request.wait() else {
-            return;
+            return self.answered(unique);
         };
         let again = later.clone();
         let wake = Box::new(move || again.after(Duration::ZERO, waiting));
         let due = self.owner.state().park(seen, wake);
         if let Some(wake) = due {
             wake();
+        }
+    }
+
+    /// The program has its answer to `unique`: its entry may leave the ring.
+    fn answered(&self, unique: u64) {
+        if let Err(e) = self.owner.answered(unique) {
+            log(format_args!(
+                "what the server holds could not be let go: {e}"
+            ));
+        }
+    }
+
+    /// Begin again after a loss, once no file it took is open.
+    fn clear_if_done(&self) {
+        if !self.owner.holder(|h| h.lost) || self.client.any_lost() {
+            return;
+        }
+        match self.owner.clear() {
+            Ok(Some(owner)) => {
+                *lock(&self.renewed) = Some(owner);
+                if let Some(link) = lock(&self.link).as_ref() {
+                    link.renew();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => log(format_args!("a lost log could not be set aside: {e}")),
         }
     }
 
@@ -324,9 +411,12 @@ impl Mount {
                 handle,
                 flock,
             } => self.release(asked, handle, flock)?,
-            Call::Release { .. } | Call::Destroy => Reply::Data(Vec::new()),
+            Call::Release { handle, .. } => self.releasedir(asked.node, handle)?,
+            Call::Destroy => Reply::Data(Vec::new()),
             Call::Flush { handle, owner } => self.flush(asked, handle, owner)?,
-            Call::Fsync { .. } => self.fsync(asked)?,
+            Call::Fsync {
+                directory, handle, ..
+            } => self.fsync(asked, (!directory).then_some(handle))?,
             Call::Statfs => self.statfs(asked)?,
             Call::Getlk {
                 handle,
@@ -370,6 +460,11 @@ fn handle(bytes: &[u8]) -> io::Result<Handle> {
         .try_into()
         .map(Handle)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, why))
+}
+
+/// The attributes of `node` as they are shown, which a reply about it needs.
+fn held_node(state: &crate::owner::State, node: NodeId) -> Result<Attr, Errno> {
+    state.tree.attr(node).ok_or(Errno::STALE)
 }
 
 /// The handle of `node`, which a call that goes to the server needs.

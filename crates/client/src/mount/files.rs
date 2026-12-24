@@ -10,7 +10,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     NodeId,
-    holder::{Event, Saved},
+    holder::{Event, Saved, gone, log_end},
 };
 use glidenfs_wire::attr::Attr;
 use rustix::io::Errno;
@@ -146,7 +146,11 @@ impl Mount {
         flock: Option<u64>,
     ) -> Handled {
         if let Some(owner) = flock {
-            asked.once.unlock(OpenId(file), LockOwner(owner), ALL)?;
+            match asked.once.unlock(OpenId(file), LockOwner(owner), ALL) {
+                // Its close lets the lock go.
+                Ok(()) | Err(nfs::Error::Lost) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         asked.once.close(OpenId(file))?;
         crate::sync::lock(&self.opens).remove(&file);
@@ -169,6 +173,8 @@ impl Mount {
                 ALL,
             ) {
                 Ok(()) | Err(nfs::Error::NotOpen) => {}
+                // Another open of the file is what was lost, not this one.
+                Err(nfs::Error::Lost) if open != file => {}
                 Err(e) => return Err(e.into()),
             }
         }
@@ -176,22 +182,30 @@ impl Mount {
     }
 
     /// Everything logged before the call is durable at the server: what is not
-    /// owned was written stable.
-    pub(super) fn fsync(&self, asked: &mut Asked<'_, '_>) -> Handled {
+    /// owned was written stable. A loss since then, or one that took `file`,
+    /// fails it.
+    pub(super) fn fsync(&self, asked: &mut Asked<'_, '_>, file: Option<u64>) -> Handled {
+        if file.is_some_and(|file| self.client.lost(OpenId(file))) {
+            return Ok(Reply::Fail(Errno::IO));
+        }
         let noted = self.note(asked.unique).fsync;
-        let (upto, saved, seen) = {
+        let (upto, losses, saved, seen) = {
             let state = self.owner.state();
             let holder = state.owned.holder();
-            let upto =
-                noted.unwrap_or_else(|| glidenfs_kernels::ownership::holder::log_end(holder));
-            (upto, state.owned.saved(upto), state.ends())
+            let (upto, losses) = noted.unwrap_or_else(|| (log_end(holder), holder.losses));
+            let saved = if gone(losses, holder.losses) {
+                Saved::Lost
+            } else {
+                state.owned.saved(upto)
+            };
+            (upto, losses, saved, state.ends())
         };
         match saved {
             Saved::Yes => Ok(Reply::Data(Vec::new())),
             Saved::Lost => Ok(Reply::Fail(Errno::IO)),
             Saved::NotYet => {
                 if noted.is_none() {
-                    self.remember(asked.unique, |note| note.fsync = Some(upto));
+                    self.remember(asked.unique, |note| note.fsync = Some((upto, losses)));
                     // Sync now, not when the change is a second old.
                     let wanted = Event::Wanted { upto };
                     self.owner.event(wanted, self.owner.clock())?;

@@ -8,13 +8,14 @@
 //! the calls that may now be answered.
 use crate::{
     holder::{Draft, Owned},
-    ring::Entry,
+    notices::Notices,
+    ring::{Entry, Mount, Stamp},
     sync::lock,
     tree::{Handle, Tree},
 };
 use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
-    NodeId, Position,
+    GrantId, Node, NodeId, OwnerId, Position,
     holder::{Answer, Call, Clock, Due, Event, Holder, Tell, log_end},
 };
 use glidenfs_wire::{
@@ -24,9 +25,9 @@ use glidenfs_wire::{
 use rustix::time::{ClockId, clock_gettime};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io,
-    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -62,6 +63,8 @@ pub struct Owner {
     changed: Condvar,
     /// The platform's generation of this guest.
     generation: AtomicU64,
+    /// What the guest kernel is to forget.
+    notices: Arc<Notices>,
 }
 
 pub(crate) struct State {
@@ -75,11 +78,23 @@ pub(crate) struct State {
     changes: u64,
     /// Counts the events that may end a wait.
     ends: u64,
+    serving: Serving,
+    /// What the holder says it has lost, for those outside the lock.
+    losses: Arc<AtomicU64>,
+}
+
+/// The requests taken from the guest kernel and not yet answered. The ring
+/// keeps the entry one of them wrote, so that a successor finds it.
+#[derive(Default)]
+struct Serving {
+    mount: Mount,
+    requests: HashSet<u64>,
 }
 
 impl Owner {
     /// Take up `owned` and `tree`, laying what the ring holds over the records.
     pub fn new(owned: Owned, tree: Tree) -> io::Result<Self> {
+        let state_losses = owned.holder().losses;
         let mut state = State {
             owned,
             tree,
@@ -87,19 +102,82 @@ impl Owner {
             unhandled: BTreeMap::new(),
             changes: 0,
             ends: 0,
+            serving: Serving::default(),
+            losses: Arc::new(AtomicU64::new(state_losses)),
         };
+        // A new memory file names no node, and lost changes are not so: then
+        // only the handles the ring's creates wait for are kept up with.
+        let shown = !state.tree.is_empty() && !state.owned.holder().lost;
         let held: Vec<Position> = state.owned.ring().stamps().map(|s| s.position).collect();
         for position in held {
             if let Some(entry) = state.owned.entry(position)? {
                 let (time, change) = entry.change()?;
-                state.show(position, entry.stamp.node, time, &change)?;
+                let node = entry.stamp.node;
+                if shown {
+                    state.show(position, node, time, &change)?;
+                } else if matches!(change, Change::Create { .. }) {
+                    state.unhandled.insert(position, node);
+                }
             }
         }
         Ok(Self {
             state: Mutex::new(state),
             changed: Condvar::new(),
             generation: AtomicU64::new(0),
+            notices: Arc::default(),
         })
+    }
+
+    /// What the guest kernel is to forget, for the thread that tells it.
+    pub fn notices(&self) -> Arc<Notices> {
+        Arc::clone(&self.notices)
+    }
+
+    /// The count of losses, kept up with the holder's.
+    pub fn losses(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.state().losses)
+    }
+
+    /// The requests of `mount` an earlier worker did not answer, before any
+    /// message of the server is taken.
+    pub fn resume(&self, mount: Mount, unanswered: impl IntoIterator<Item = u64>) {
+        let mut state = self.state();
+        state.serving.mount = mount;
+        state.serving.requests.extend(unanswered);
+    }
+
+    /// The request `unique` is taken up.
+    pub fn serving(&self, unique: u64) {
+        self.state().serving.requests.insert(unique);
+    }
+
+    /// It has been answered: its entry may go.
+    pub fn answered(&self, unique: u64) -> io::Result<()> {
+        let mut state = self.state();
+        state.serving.requests.remove(&unique);
+        state.release()
+    }
+
+    /// No file a loss took is open: set the lost log aside and begin again
+    /// under a new owner id, which is returned.
+    pub fn clear(&self) -> io::Result<Option<OwnerId>> {
+        let clock = self.clock();
+        let (owner, woken) = {
+            let mut state = self.state();
+            let owner = state.owned.clear(clock)?;
+            let woken = if owner.is_some() {
+                state.tree.new_log()?;
+                state.unhandled.clear();
+                state.ends += 1;
+                self.stir(&mut state);
+                std::mem::take(&mut state.parked)
+            } else {
+                Vec::new()
+            };
+            (owner, woken)
+        };
+        woken.into_iter().for_each(|wake| wake());
+        Ok(owner)
     }
 
     /// The time, and the generation last told with [`Owner::woke`].
@@ -185,7 +263,30 @@ impl Owner {
         );
         let (tell, woken) = {
             let mut state = self.state();
+            let before = state.owned.holder().losses;
+            let had: Vec<(GrantId, Node)> = state
+                .owned
+                .holder()
+                .grants
+                .iter()
+                .map(|g| (g.number, g.node.clone()))
+                .collect();
             let tell = state.owned.event(event, clock)?;
+            let after = state.owned.holder().losses;
+            if after != before {
+                // Said under the lock: a file opened from here on is not one
+                // of the lost.
+                state.losses.store(after, Ordering::Release);
+                state.tree.forget_unsent();
+                state.unhandled.clear();
+            }
+            // What was lent under a grant that is gone, however it went.
+            let grants = &state.owned.holder().grants;
+            for (number, node) in had {
+                if !grants.iter().any(|g| g.number == number) {
+                    self.notices.forget(state.tree.listings_under(&node));
+                }
+            }
             state.release()?;
             self.stir(&mut state);
             let woken = if ends_waits {
@@ -258,6 +359,11 @@ impl State {
         self.unhandled.len() as u64
     }
 
+    /// The id of the object the next entry of the log makes.
+    pub(crate) fn next_made(&self) -> NodeId {
+        crate::tree::made(self.owned.holder().losses, self.next_position())
+    }
+
     /// The position the next entry of the log takes.
     pub(crate) fn next_position(&self) -> Position {
         Position(log_end(self.owned.holder()).0 + 1)
@@ -281,9 +387,17 @@ impl State {
 
     /// Unlink what the server holds durably and nothing here still needs.
     fn release(&mut self) -> io::Result<()> {
-        let before = self.unhandled.keys().next().copied();
+        let waiting = self.unhandled.keys().next().copied();
+        let serving = &self.serving;
+        let boot = self.owned.holder().boot;
+        let held = |stamp: &Stamp| {
+            waiting.is_some_and(|first| stamp.position >= first)
+                || stamp.boot == boot
+                    && stamp.mount == serving.mount
+                    && serving.requests.contains(&stamp.unique)
+        };
         let tree = &mut self.tree;
-        self.owned.release(before, |entry| {
+        self.owned.release(held, |entry| {
             let (time, change) = entry.change()?;
             tree.lay(entry.stamp.position, entry.stamp.node, time, &change)
         })

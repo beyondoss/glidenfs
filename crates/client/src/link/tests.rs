@@ -853,7 +853,7 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
         .root(Handle([1; 16]), Default::default())?;
     a.start();
     a.ask(2)?;
-    let made = tree::made(Position(1));
+    let made = tree::made(0, Position(1));
     let asked = Call {
         names: vec![vec![ROOT, NodeId(2), made]],
         links: 1,

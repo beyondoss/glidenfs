@@ -7,6 +7,7 @@ mod change;
 mod data;
 mod fill;
 mod host;
+mod list;
 mod locks;
 mod names;
 mod route;
@@ -19,6 +20,7 @@ use crate::{
 use glidenfs_kernels::ownership::{GrantId, NodeId, holder::Event};
 use route::About;
 pub(in crate::mount) use route::Named;
+use rustix::io::Errno;
 
 /// The answer made here; `None` when the server is to make it.
 pub(super) type Owned = Result<Option<Reply>, Step>;
@@ -44,6 +46,9 @@ fn through(call: &Call<'_>) -> Option<u64> {
 impl Mount {
     /// Answer `call` here if the kernel says so.
     pub(super) fn own(&self, asked: &mut Asked<'_, '_>, call: &Call<'_>) -> Owned {
+        if let Some(lost) = self.through_lost(asked, call)? {
+            return Ok(Some(lost));
+        }
         let Some(about) = route::about(asked.node, call) else {
             return Ok(None);
         };
@@ -116,16 +121,33 @@ impl Mount {
                 wait,
                 ..
             } => self.own_setlk(asked, handle, (owner, lock), wait),
-            // Listings of a lent folder are not made here yet: the grant goes
-            // back.
-            // Listed by the server, once it has what was logged: nothing has
-            // to be given back for that.
-            Call::Readdir { .. } => {
-                self.settle(asked.unique)?;
-                Ok(None)
-            }
+            Call::Open {
+                directory: true, ..
+            } => self.opendir(asked).map(Some),
+            Call::Readdir {
+                handle,
+                offset,
+                size,
+                plus: false,
+            } => self.list(asked, handle, offset, size),
             _ => self.elsewhere(asked, about),
         }
+    }
+
+    /// A call through an open the server does not have and a loss took: it
+    /// fails, and its close forgets it.
+    fn through_lost(&self, asked: &Asked<'_, '_>, call: &Call<'_>) -> Result<Option<Reply>, Step> {
+        let Some(id) = through(call).map(OpenId) else {
+            return Ok(None);
+        };
+        let Some(open) = self.client.local(id).filter(|_| self.client.lost(id)) else {
+            return Ok(None);
+        };
+        if matches!(call, Call::Release { .. }) {
+            self.drop_local(asked, &open)?;
+            return Ok(Some(Reply::Data(Vec::new())));
+        }
+        Ok(Some(Reply::Fail(Errno::IO)))
     }
 
     /// The server answers. It must have every open this request needs or

@@ -76,8 +76,6 @@ pub enum Answer {
     Wait,
     /// Send it to the server, as plain NFS does.
     Server,
-    /// An error to the program.
-    Error,
 }
 
 /// What the grants say about one object.
@@ -402,6 +400,7 @@ fn cross(h: Holder, names: Vec<Node>, now: Millis) -> (result: (Holder, Answer))
     requires
         inv(h),
     ensures
+        result.0.losses == h.losses,
         inv(result.0),
         result.1 is Wait ==> result.0.crossings == h.crossings,
         result.1 matches Answer::After { upto, id } ==> upto.0 == end(h) && result.0.crossings@
@@ -463,6 +462,7 @@ fn append(h: Holder, entry: Entry) -> (result: Holder)
         end(h) < u64::MAX,
         h.bytes + entry.bytes <= u64::MAX,
     ensures
+        result.losses == h.losses,
         inv(result),
         result.entries@ == h.entries@.push(entry),
         result.base == h.base,
@@ -490,8 +490,11 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         inv(result.0),
         result.0.base == h.base,
         result.0.lost == h.lost,
+        result.0.losses == h.losses,
         same_held(result.0.grants@, h.grants@),
-        h.lost ==> result.1 is Error,
+        // A lost holder holds nothing: what a program does next is the
+        // server's, as for plain NFS.
+        h.lost && !(asked.kind is Unlock) ==> result.1 is Server && result.0 == h,
         result.1 is Local && !(asked.kind is Unlock) ==> !h.lost && !h.rejoining && !(
         asked.kind is Outside) && clock.generation == h.generation && clock.now.0 < h.until.0
             && asked.names@.len() >= asked.links && (forall|k: int|
@@ -503,18 +506,21 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         !(asked.kind is Lock || asked.kind is Unlock) ==> result.0.locks == h.locks,
         // Nothing that changes state goes to the server except held, after
         // the log.
-        !(asked.kind is Read || asked.kind is Unlock) ==> !(result.1 is Server),
+        !h.lost && !(asked.kind is Read || asked.kind is Unlock) ==> !(result.1 is Server),
         result.1 matches Answer::After { upto, id } ==> upto.0 == end(h) && exists|i: int|
             0 <= i < result.0.crossings@.len() && (#[trigger] result.0.crossings@[i]).id == id
                 && result.0.crossings@[i].names == asked.names,
         result.1 is Server ==> result.0 == h,
 {
-    if h.lost {
-        return (h, Answer::Error);
-    }
+    // Letting go is never refused.
     if let Kind::Unlock { id } = asked.kind {
         let back = going_back(&h.grants);
         return unlocked(h, id, back);
+    }
+    // There is no log to go after. A file that was open at the loss is refused
+    // by the shell, which asks [`super::gone`].
+    if h.lost {
+        return (h, Answer::Server);
     }
     if h.rejoining || clock.generation != h.generation {
         return (h, Answer::Wait);

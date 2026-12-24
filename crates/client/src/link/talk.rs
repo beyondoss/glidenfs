@@ -211,6 +211,10 @@ impl Talk {
         self.events
     }
 
+    pub(super) fn renew(&mut self) {
+        self.ended = Some(Ended::NewOwner);
+    }
+
     pub(super) fn ended(&self) -> Option<Ended> {
         self.ended
     }
