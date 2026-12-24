@@ -1,0 +1,14 @@
+A folder is lent while a name in a folder on its way is being taken.
+verus: refused
+tests: nothing_below_a_folder_is_lent_while_a_name_in_it_is_taken scenarios::a_name_that_changes_under_a_move
+--- a/crates/kernels/src/ownership/server/grant.rs
++++ b/crates/kernels/src/ownership/server/grant.rs
+@@ -223,7 +223,7 @@
+     }
+     let unmet = if ask.stale {
+         Some(Reason::Moved)
+-    } else if passed(&ask.taking, &ask.chain) {
++    } else if passed(&ask.taking, &ask.chain) && ask.chain.len() == 0 {
+         // A name is being taken in a folder on the way: what is asked for may
+         // be what it names by now.
+         Some(Reason::Moving)
