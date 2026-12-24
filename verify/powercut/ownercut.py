@@ -40,6 +40,9 @@ LENT = "d000/lent"
 PRIVATE_NAME = ".glidenfs-new-"
 KEPT = PRIVATE_NAME + "kept"
 UID = 1000
+# A port also picks the server's host ids (`powercut.Server`), which end near 2^32: the ports are a few
+# hundred used in turn, below the ephemeral range.
+PORTS = 600
 # A grant sets 200 MiB and 20,000 inodes aside: the volume must have them.
 pc.IMAGE_MB = 768
 
@@ -362,7 +365,7 @@ def record(a, seed, w):
         grant = retry(lambda: client.grant(script.root.handle))
         assert grant is not None, "the grant was refused"
         mark("granted")
-        known = 0
+        known = answered = 0
         for number in range(a.groups):
             group = script.group()
             if not group:
@@ -377,7 +380,8 @@ def record(a, seed, w):
                     script.made[made_id].handle = handle
                     known = seq
             if script.rng.random() < 0.4:
-                retry(lambda: client.sync(group[-1][0], known))
+                retry(lambda: client.sync(group[-1][0], min(known, answered)))
+                answered = group[-1][0]
                 counts["syncs"] += 1
                 mark(f"s{group[-1][0]}")
         mark("end")
@@ -458,7 +462,11 @@ def check_cut(a, w, rec, log, sectorsize, c, variant, n, port):
         mounted = True
         last = rec["groups"][made]["last"] if made >= 0 else 0
         want = rec["groups"][made]["expected"] if made >= 0 else dict(tree={}, kept={})
-        server = pc.Server(a.server, mnt, port, d / "server.log")
+        try:
+            server = pc.Server(a.server, mnt, port, d / "server.log")
+        except (RuntimeError, OSError) as e:  # nothing was checked: a harness error, not a state
+            res["not_run"] = str(e)[:600]
+            return res
         client = holder.Holder(port, OWNER, NAME)
         kind, applied = retry(client.hello)
         if "granted" in marks and kind != "restarted":
@@ -497,7 +505,7 @@ def check_cut(a, w, rec, log, sectorsize, c, variant, n, port):
             rc = server.stop()
             if rc not in (0, None, -signal.SIGTERM):
                 res["problems"].append(f"server exited {rc} on SIGTERM")
-        if res["problems"] and (d / "server.log").exists():
+        if (res["problems"] or "not_run" in res) and (d / "server.log").exists():
             shutil.copy(d / "server.log", a.out / f"{res['tag']}.server.log")
         if mounted:
             subprocess.run(["umount", str(mnt)], check=False)
@@ -531,14 +539,17 @@ def cuts(a, seed, w, ports):
             if r is None:
                 continue
             results.append(r)
-            if r["problems"]:
+            if "not_run" in r:
+                print(f"NOT RUN {r['tag']}: {r['not_run']}", flush=True)
+            elif r["problems"]:
                 print(f"RED {r['tag']} synced={r['synced']} group={r['group']}: " + " | ".join(r["problems"])[:600], flush=True)
     json.dump(results, open(a.out / f"results-{seed}.json", "w"), indent=1)
-    red = sum(1 for r in results if r["problems"])
-    print(f"seed {seed}: {len(results)} images checked in {time.time() - t0:.0f}s, {red} red; "
-          f"{sum(1 for r in results if r['resent'])} resent changes, {sum(r['unplaced'] for r in results)} unplaced, "
-          f"{sum(1 for r in results if r['private'])} left a private name in the folder", flush=True)
-    return len(results), red
+    ran = [r for r in results if "not_run" not in r]
+    red = sum(1 for r in ran if r["problems"])
+    print(f"seed {seed}: {len(ran)} images checked in {time.time() - t0:.0f}s, {red} red, {len(results) - len(ran)} NOT RUN; "
+          f"{sum(1 for r in ran if r['resent'])} resent changes, {sum(r['unplaced'] for r in ran)} unplaced, "
+          f"{sum(1 for r in ran if r['private'])} left a private name in the folder", flush=True)
+    return len(ran), red, len(results) - len(ran)
 
 
 def main():
@@ -555,6 +566,9 @@ def main():
     p.add_argument("--record-only", action="store_true")
     a = p.parse_args()
     a.seed_list = [int(s) for s in a.seeds.split(",")]
+    ephemeral = int(Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split()[0])
+    if a.port + PORTS >= ephemeral:
+        sys.exit(f"ports {a.port}..{a.port + PORTS} reach the ephemeral range from {ephemeral}")
     if os.geteuid():
         sys.exit("run as root")
     os.umask(0o022)
@@ -563,19 +577,18 @@ def main():
     host = subprocess.check_output("ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'", shell=True, text=True).strip()
     pc.nfs4.HOST = nfs.server[0] = host
     (pc.CGROUP / "cgroup.subtree_control").write_text("+cpu +io +memory +pids")
-    # A port picks the server's host ids, which end near 2^32: a few hundred are used in turn.
-    ports = itertools.cycle(range(a.port + 100, a.port + 600))
-    images = red = 0
+    ports = itertools.cycle(range(a.port + 100, a.port + PORTS))
+    images = red = not_run = 0
     for seed in a.seed_list:
         w = Path(a.work) / f"seed{seed}"
         record(a, seed, w)
         shutil.copy(w / "record.json", a.out / f"record-{seed}.json")
         subprocess.run(["zstd", "-q", "-f", "-T0", str(w / "log.img"), "-o", str(a.out / f"log-{seed}.img.zst")], check=False)
         if not a.record_only:
-            n, bad = cuts(a, seed, w, ports)
-            images, red = images + n, red + bad
-    print(f"owner power cut: {images} images, {red} red", flush=True)
-    sys.exit(1 if red or (not images and not a.record_only) else 0)
+            n, bad, missed = cuts(a, seed, w, ports)
+            images, red, not_run = images + n, red + bad, not_run + missed
+    print(f"owner power cut: {images} images, {red} red, {not_run} NOT RUN", flush=True)
+    sys.exit(1 if red or not_run or (not images and not a.record_only) else 0)
 
 
 if __name__ == "__main__":
