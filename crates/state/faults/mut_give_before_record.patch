@@ -2,12 +2,12 @@ model: lock-courtesy
 red: no state lost without a record
 --- a/crates/state/src/holding/conflict.rs
 +++ b/crates/state/src/holding/conflict.rs
-@@ -43,7 +43,7 @@
+@@ -47,7 +47,7 @@ impl<T: Types> State<T> {
              }
          }
          match record {
 -            Some(client) => Claimants::Record(client),
 +            Some(client) if false => Claimants::Record(client),
-             _ => Claimants::Revoke(holders),
+             _ => Claimants::Revoke(lapsed),
          }
      }

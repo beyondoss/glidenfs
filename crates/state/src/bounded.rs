@@ -212,6 +212,13 @@ impl<K: Copy + Ord, V: Weigh> Bounded<K, V> {
             .filter_map(|(_, k)| *k)
     }
 
+    /// The secondary keys from `start` on, with their keys, in order.
+    pub fn from<'a>(&'a self, start: V::By) -> impl Iterator<Item = (&'a V::By, K)> + 'a {
+        self.index
+            .range((start, None)..)
+            .filter_map(|(b, k)| Some((b, (*k)?)))
+    }
+
     /// Every entry, in key order.
     pub fn iter(&self) -> impl Iterator<Item = (K, &V)> {
         self.entries.iter().map(|(k, (_, v))| (*k, v))

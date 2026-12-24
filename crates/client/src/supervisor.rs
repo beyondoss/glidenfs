@@ -6,7 +6,6 @@ use crate::log;
 use std::{
     collections::VecDeque,
     io,
-    path::Path,
     process::{Child, Command, ExitStatus},
     thread,
     time::{Duration, Instant},
@@ -39,16 +38,15 @@ pub enum Event {
     Working,
 }
 
-/// Mount at `target` and keep a server running until the mount is unmounted.
+/// Keep a server of the mounted `device` running until it is unmounted.
 /// `worker` makes the command of a server, which finds the mount as
 /// [`Device::inherited`] and calls [`fuse::serve`].
 pub fn supervise(
-    target: &Path,
+    device: Device,
     config: Config,
     mut worker: impl FnMut() -> io::Result<Command>,
     mut report: impl FnMut(Event),
 ) -> io::Result<()> {
-    let device = fuse::attach(target, config)?;
     let mut starts = Starts::default();
     let mut restarts = 0;
     let mut broken = false;

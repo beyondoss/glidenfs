@@ -12,6 +12,7 @@ use crate::{
     sync::lock,
     tree::{Handle, Tree},
 };
+use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
     NodeId, Position,
     holder::{Answer, Call, Clock, Due, Event, Holder, Tell, log_end},
@@ -20,6 +21,8 @@ use glidenfs_wire::{
     attr::Time,
     owner::{Change, Made},
 };
+use rustix::time::{ClockId, clock_gettime};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::BTreeMap,
     io,
@@ -57,6 +60,8 @@ pub struct Owner {
     state: Mutex<State>,
     /// Signalled when something may have become due.
     changed: Condvar,
+    /// The platform's generation of this guest.
+    generation: AtomicU64,
 }
 
 pub(crate) struct State {
@@ -68,6 +73,8 @@ pub(crate) struct State {
     unhandled: BTreeMap<Position, NodeId>,
     /// Counts what may have changed what is due.
     changes: u64,
+    /// Counts the events that may end a wait.
+    ends: u64,
 }
 
 impl Owner {
@@ -79,6 +86,7 @@ impl Owner {
             parked: Vec::new(),
             unhandled: BTreeMap::new(),
             changes: 0,
+            ends: 0,
         };
         let held: Vec<Position> = state.owned.ring().stamps().map(|s| s.position).collect();
         for position in held {
@@ -90,7 +98,24 @@ impl Owner {
         Ok(Self {
             state: Mutex::new(state),
             changed: Condvar::new(),
+            generation: AtomicU64::new(0),
         })
+    }
+
+    /// The time, and the generation last told with [`Owner::woke`].
+    pub fn clock(&self) -> Clock {
+        let now = clock_gettime(ClockId::Boottime);
+        let millis = u64::try_from(now.tv_sec).unwrap_or(0) * 1000
+            + u64::try_from(now.tv_nsec).unwrap_or(0) / 1_000_000;
+        Clock {
+            now: Millis(millis),
+            generation: self.generation.load(Ordering::Acquire),
+        }
+    }
+
+    /// The platform says the sandbox may have been stopped or copied since.
+    pub fn woke(&self, generation: u64) {
+        self.generation.store(generation, Ordering::Release);
     }
 
     pub(crate) fn state(&self) -> MutexGuard<'_, State> {
@@ -153,7 +178,10 @@ impl Owner {
         // A position or a write of ours ends no wait, and nor does a recall.
         let ends_waits = !matches!(
             event,
-            Event::Position { .. } | Event::Written { .. } | Event::Recalled { .. }
+            Event::Position { .. }
+                | Event::Written { .. }
+                | Event::Wanted { .. }
+                | Event::Recalled { .. }
         );
         let (tell, woken) = {
             let mut state = self.state();
@@ -161,6 +189,7 @@ impl Owner {
             state.release()?;
             self.stir(&mut state);
             let woken = if ends_waits {
+                state.ends += 1;
                 std::mem::take(&mut state.parked)
             } else {
                 Vec::new()
@@ -224,10 +253,20 @@ impl State {
         Ok(answer)
     }
 
-    /// Have `wake` run at the next event that may end a wait. Called under the
-    /// same lock as the answer that said to wait, so none is missed.
-    pub(crate) fn park(&mut self, wake: Wake) {
-        self.parked.push(wake);
+    /// What to pass to [`State::park`] after an answer that says to wait.
+    pub(crate) fn ends(&self) -> u64 {
+        self.ends
+    }
+
+    /// Have `wake` run at the next event that may end a wait, or give it back
+    /// to be run now if one came since `seen`.
+    pub(crate) fn park(&mut self, seen: u64, wake: Wake) -> Option<Wake> {
+        if self.ends == seen {
+            self.parked.push(wake);
+            None
+        } else {
+            Some(wake)
+        }
     }
 
     /// Unlink what the server holds durably and nothing here still needs.

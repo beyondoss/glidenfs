@@ -662,7 +662,8 @@ fn lk_50_the_lock_owner_table_is_bounded_visibly_and_recovers_after_free_stateid
     let mut p = l.f.caller(true)?;
     let open = l.open(&mut p, b"item", b"o", 3)?;
     let mut ids = Vec::new();
-    for i in 0_u32..4096 {
+    let cap = u32::try_from(glidenfs_state::Limits::export().lock_states).unwrap_or(0);
+    for i in 0..cap {
         ids.push(l.granted(
             &mut p,
             b"item",

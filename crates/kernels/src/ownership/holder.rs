@@ -252,6 +252,8 @@ pub enum Event {
     Unknown,
     /// The data of the changes up to this position is in place.
     Written { upto: Position },
+    /// A program waits for this many changes to be durable.
+    Wanted { upto: Position },
     /// The worker crashed and another took over the same memory.
     WorkerRestarted,
     /// The guest booted again with what its disk kept of the log.
@@ -405,7 +407,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
     // Unannounced: nothing is heard until the platform says which this is.
     let heard = clock.generation == h.generation || matches!(
         event,
-        Event::Woke { .. } | Event::Written { .. } | Event::WorkerRestarted
+        Event::Woke { .. } | Event::Written { .. } | Event::Wanted { .. } | Event::WorkerRestarted
             | Event::GuestRestarted { .. } | Event::Cleared | Event::Crossed { .. }
     );
     if !heard {
@@ -461,6 +463,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
             }
             (h, Tell::Done)
         },
+        Event::Wanted { upto } => (call::wants(h, upto), Tell::Done),
         Event::WorkerRestarted => (worker_restarted(h), Tell::Done),
         Event::GuestRestarted { kept, boot } => (
             guest_restarted(h, kept, boot, clock.generation),

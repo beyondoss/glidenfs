@@ -102,14 +102,14 @@ impl Client {
             reclaiming: !confirmed || unfinished,
             limits: session.and_then(|old| old.limits),
         };
-        self.store.set_session(made);
+        self.store.set_session(made)?;
         if made.reclaiming {
             for open in self.store.opens() {
                 self.reclaim(made, open)?;
             }
             self.complete_reclaim(made)?;
             made.reclaiming = false;
-            self.store.set_session(made);
+            self.store.set_session(made)?;
         }
         *session = Some(made);
         Ok(())
@@ -175,7 +175,7 @@ impl Client {
         loop {
             let ops = build()?;
             let slot = self.slots.wait();
-            let mut pending = self.start(slot, session, ops, cred, class, None);
+            let mut pending = self.start(slot, session, ops, cred, class, None)?;
             match self.finish_waiting(&mut pending)? {
                 Finished::Reply(answer) => return Ok(answer),
                 Finished::Again | Finished::Later(Later::Rebuild) if backoff.wait() => {}
@@ -206,7 +206,7 @@ impl Client {
                         let new = open.locks.iter().find(|l| l.owner == owner.owner);
                         owner.stateid = new.map_or(owner.stateid, |new| new.stateid);
                     }
-                });
+                })?;
             }
             Err(e @ Error::Status { .. }) => {
                 let why = format_args!("not reclaimed: {e}");
@@ -230,7 +230,7 @@ impl Client {
         let mut session = lock(&self.session);
         let made = session.as_mut().ok_or(Error::Unreachable(None))?;
         made.limits = Some(limits);
-        self.store.set_session(*made);
+        self.store.set_session(*made)?;
         Ok(())
     }
 }

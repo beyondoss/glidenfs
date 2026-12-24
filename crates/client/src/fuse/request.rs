@@ -199,6 +199,23 @@ impl Request {
         self.recovered
     }
 
+    /// What [`Request::note`] kept for this request, in this server or one
+    /// that died.
+    pub fn noted(&self) -> Option<u64> {
+        let noted = self.slot.as_ref()?.notes().noted.load(Ordering::Relaxed);
+        noted.checked_sub(1)
+    }
+
+    /// Keep a choice made for this request, before anything that depends on
+    /// it is done.
+    pub fn note(&self, value: u64) {
+        if let Some(slot) = &self.slot {
+            slot.notes()
+                .noted
+                .store(value.saturating_add(1), Ordering::Release);
+        }
+    }
+
     /// The arguments that follow the header.
     pub fn body(&self) -> &[u8] {
         self.slot.as_ref().map_or(&[], Slot::body)

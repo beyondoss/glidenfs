@@ -10,7 +10,7 @@ use super::{
     Class, Client, Cred, Error, OpenState, Opened, Result, Unique,
     compound::Ops,
     open::{close_ops, opened},
-    session::{Answer, Finished, Later, Pending},
+    session::{Answer, Backoff, Finished, Later, Pending},
 };
 use crate::{log, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
@@ -27,23 +27,13 @@ pub(super) struct Resumed {
 
 /// One request of the program.
 ///
-/// A call that answers [`Error::Later`] is made again on the same `Request`:
-/// it may hold the slot the server still runs it on.
+/// A call the server puts off is waited for here: the slot it may still be
+/// running on, and the calls already made for this request, must not be let go.
 pub struct Request<'a> {
     pub(super) client: &'a Client,
     pub(super) unique: Unique,
-    held: Held,
-}
-
-/// The slot a [`Request`] holds.
-#[derive(Default)]
-enum Held {
-    #[default]
-    Nothing,
-    /// The last call was answered.
-    Answered(#[allow(dead_code, reason = "held for its slot")] Pending),
-    /// The server still runs the last call.
-    Running(Pending),
+    /// The last call that was answered, held for its slot.
+    answered: Option<Pending>,
 }
 
 impl Request<'_> {
@@ -52,14 +42,12 @@ impl Request<'_> {
     pub(super) fn once(&mut self, cred: &Cred, build: impl Fn() -> Result<Ops>) -> Result<Answer> {
         let client = self.client;
         // Give the slot back before waiting for one.
-        let mut running = match std::mem::take(&mut self.held) {
-            Held::Running(pending) => Some(pending),
-            Held::Answered(_) | Held::Nothing => None,
-        };
-        if running.is_none() {
-            client.check_revoked();
-        }
+        self.answered = None;
+        client.check_revoked();
+        // The request the server still runs.
+        let mut running: Option<Pending> = None;
         let deadline = Instant::now() + client.patience;
+        let mut backoff = Backoff::new(client.patience);
         loop {
             let ops = build()?;
             let mut pending = match running.take().filter(|p| p.sent.request.asks(&ops)) {
@@ -73,20 +61,22 @@ impl Request<'_> {
                         let session = client.session()?;
                         let slot = client.slots.wait();
                         let keep = Some(self.unique);
-                        client.start(slot, session, ops, cred, Class::Once, keep)
+                        client.start(slot, session, ops, cred, Class::Once, keep)?
                     }
                 },
             };
             match client.finish(&mut pending)? {
                 Finished::Reply(answer) => {
-                    self.held = Held::Answered(pending);
+                    self.answered = Some(pending);
                     return Ok(answer);
                 }
-                Finished::Later(Later::Resend) => {
-                    self.held = Held::Running(pending);
-                    return Err(Error::Later);
+                Finished::Later(later) => {
+                    if !backoff.wait() {
+                        return Err(Error::Unreachable(None));
+                    }
+                    // Rebuilt: it did not run, and its slot is free again.
+                    running = matches!(later, Later::Resend).then_some(pending);
                 }
-                Finished::Later(Later::Rebuild) => return Err(Error::Later),
                 Finished::Gone { old, repeatable } => {
                     drop(pending);
                     client.recover(old)?;
@@ -109,7 +99,7 @@ impl Client {
         Request {
             client: self,
             unique,
-            held: Held::Nothing,
+            answered: None,
         }
     }
 

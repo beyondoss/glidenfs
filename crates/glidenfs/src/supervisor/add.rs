@@ -33,7 +33,7 @@ pub(super) struct Terms {
     /// The server's flags, as given.
     pub(super) flags: Vec<OsString>,
     pub(super) limits: Option<Limits>,
-    /// The exports each process is sized as one of.
+    /// The most exports at once.
     pub(super) slots: usize,
     /// A launcher drives the server.
     pub(super) launched: bool,
@@ -80,7 +80,6 @@ impl Terms {
             .iter()
             .flat_map(|token| [RESUME.into(), token.to_string().into()])
             .collect();
-        argv.push(self.slots.to_string().into());
         argv.extend_from_slice(&self.flags);
         argv.extend_from_slice(group.words);
         let cell = self
@@ -92,8 +91,8 @@ impl Terms {
             })
             .transpose()?;
         if let Some(handed) = volume.handed_mut() {
-            // Each export's process is set up for `slots` exports.
-            let lanes = glidenfs_kernels::handle::lanes_of(self.slots);
+            // Each export has a helper of its own, with every lane.
+            let lanes = glidenfs_kernels::handle::lanes_of(1);
             if let Some(limits) = &self.limits {
                 limits.opener(&handed.cgroup, lanes)?;
             }

@@ -315,7 +315,7 @@ impl Client {
         cred: &Cred,
         class: Class,
         keep: Option<Unique>,
-    ) -> Pending {
+    ) -> Result<Pending> {
         let ticket = Ticket {
             session: session.id,
             slot: slot.index,
@@ -332,10 +332,10 @@ impl Client {
             failure: None,
             unanswered: false,
         };
-        self.record(&sent);
+        self.record(&sent)?;
         let mut pending = Pending { slot, sent };
         self.transmit(&mut pending);
-        pending
+        Ok(pending)
     }
 
     /// A kept request, to be sent again byte for byte on its own slot: the
@@ -369,14 +369,15 @@ impl Client {
     }
 
     /// Write down what is about to be sent.
-    fn record(&self, sent: &Sent) {
+    fn record(&self, sent: &Sent) -> Result<()> {
         let kept = sent.keep.map(|unique| KeptRef {
             unique,
             cred: &sent.cred,
             request: sent.request.bytes(),
         });
         self.store
-            .set_slot(sent.ticket.slot, sent.ticket.sequence, kept);
+            .set_slot(sent.ticket.slot, sent.ticket.sequence, kept)?;
+        Ok(())
     }
 
     /// Take the reply, reconnecting and sending the request again as long as
@@ -473,7 +474,7 @@ impl Client {
         };
         sent.step = step;
         sent.request.set_sequence(sent.ticket.sequence)?;
-        self.record(sent);
+        self.record(sent)?;
         Ok(())
     }
 
@@ -485,7 +486,7 @@ impl Client {
             let session = self.session()?;
             let ops = build()?;
             let slot = self.slots.wait();
-            let mut pending = self.start(slot, session, ops, cred, Class::Repeatable, None);
+            let mut pending = self.start(slot, session, ops, cred, Class::Repeatable, None)?;
             let finished = self.finish(&mut pending)?;
             drop(pending);
             match finished {

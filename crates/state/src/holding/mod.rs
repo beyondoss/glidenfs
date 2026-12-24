@@ -9,7 +9,7 @@ mod open;
 mod stateid;
 
 pub(crate) use conflict::Claimants;
-pub(crate) use lock::Wanted;
+pub(crate) use lock::{Locked, Wanted};
 pub(crate) use stateid::{Named, Wants};
 
 use crate::bounded::Weigh;
@@ -20,10 +20,30 @@ use alloc::vec::Vec;
 use glidenfs_kernels::shares::Modes;
 
 /// What a stateid can be looked up by.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum By<F> {
-    File(F),
+    /// Its file, whether it is a lock state, its client and owner: a prefix of
+    /// these finds the opens of a file, or one lock-owner's states, without
+    /// passing anyone else's.
+    At(F, Kind, ClientId, Vec<u8>),
     Client(ClientId),
+}
+
+/// Opens and lock states are looked for apart: a file may have far more lock
+/// states than opens. A revoked entry stays the kind it was.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Kind {
+    Open,
+    Lock,
+}
+
+impl<T: Types> Held<T> {
+    fn kind(&self) -> Kind {
+        match self {
+            Held::Open { .. } | Held::Revoked { under: None } => Kind::Open,
+            Held::Lock { .. } | Held::Revoked { under: Some(_) } => Kind::Lock,
+        }
+    }
 }
 
 /// The share modes an open-owner was granted, so that OPEN_DOWNGRADE can only
@@ -120,7 +140,8 @@ pub(crate) struct Holding<T: Types> {
 
 impl<T: Types> Holding<T> {
     pub(crate) fn weight_of(owner: &[u8]) -> usize {
-        size_of::<Self>() + owner.len()
+        // The owner's copy in the index is charged too.
+        size_of::<Self>() + 2 * owner.len()
     }
 }
 
@@ -130,16 +151,42 @@ impl<T: Types> Weigh for Holding<T> {
         Self::weight_of(&self.owner)
     }
     fn by(&self) -> [Option<Self::By>; 2] {
-        [Some(By::File(self.file)), Some(By::Client(self.client))]
+        let at = By::At(self.file, self.held.kind(), self.client, self.owner.clone());
+        [Some(at), Some(By::Client(self.client))]
     }
 }
 
 impl<T: Types> State<T> {
-    pub(crate) fn on_file(&self, file: T::Object) -> impl Iterator<Item = (u64, &Holding<T>)> {
-        let by = By::File(file);
-        let ids: Vec<u64> = self.states.by(&by).collect();
-        ids.into_iter()
-            .filter_map(|id| Some((id, self.states.get(id)?)))
+    /// The states of one kind on a file, of `client` alone when one is named.
+    pub(crate) fn on_file(
+        &self,
+        file: T::Object,
+        kind: Kind,
+        client: Option<ClientId>,
+    ) -> impl Iterator<Item = (u64, &Holding<T>)> {
+        let first = client.unwrap_or(ClientId(0));
+        self.states
+            .from(By::At(file, kind, first, Vec::new()))
+            .take_while(move |(by, _)| {
+                matches!(by, By::At(f, k, c, _)
+                    if *f == file && *k == kind && client.is_none_or(|client| *c == client))
+            })
+            .filter_map(|(_, id)| Some((id, self.states.get(id)?)))
+    }
+
+    /// The states of one kind that one owner holds on a file.
+    pub(crate) fn of_owner(
+        &self,
+        file: T::Object,
+        kind: Kind,
+        client: ClientId,
+        owner: &[u8],
+    ) -> impl Iterator<Item = (u64, &Holding<T>)> {
+        let by = By::At(file, kind, client, owner.to_vec());
+        self.states
+            .from(by.clone())
+            .take_while(move |(found, _)| **found == by)
+            .filter_map(|(_, id)| Some((id, self.states.get(id)?)))
     }
 
     /// An entry of `held`'s kind entered the table.

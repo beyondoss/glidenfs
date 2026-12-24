@@ -3,6 +3,7 @@
 use super::{Held, retire};
 use crate::state::{Ctx, State};
 use crate::types::{ClientId, Types};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use glidenfs_kernels::{
     courtesy::{self, Action},
@@ -23,9 +24,12 @@ impl<T: Types> State<T> {
     /// RFC 8881 §8.4.3: "locks associated with an expired lease do not prevent
     /// such a conflicting lock from being granted but MUST be revoked as
     /// necessary".
-    pub(crate) fn claimants(&self, holders: Vec<u64>, now: u64) -> Claimants {
+    pub(crate) fn claimants(&self, holders: impl IntoIterator<Item = u64>, now: u64) -> Claimants {
         let mut record = None;
-        for &id in &holders {
+        let mut lapsed = Vec::new();
+        // Stops at the first live one, however many stand behind it.
+        for id in holders {
+            lapsed.push(id);
             let Some((client, c)) = self
                 .states
                 .get(id)
@@ -44,7 +48,7 @@ impl<T: Types> State<T> {
         }
         match record {
             Some(client) => Claimants::Record(client),
-            _ => Claimants::Revoke(holders),
+            _ => Claimants::Revoke(lapsed),
         }
     }
 
@@ -56,32 +60,33 @@ impl<T: Types> State<T> {
     /// revoked open stateid, but after SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED
     /// it forgets its lock stateids without a FREE_STATEID, so a lock state
     /// revoked alone would leave the flag set for ever.
-    pub(crate) fn revoke(&mut self, ctx: &mut Ctx<T>, ids: Vec<u64>) {
-        for id in ids {
-            let Some(open) = self.open_behind(id) else {
-                continue;
-            };
-            let Some(client) = self.states.get(open).map(|h| h.client) else {
-                continue;
-            };
-            let under: Vec<u64> = self
-                .of_client(client)
-                .into_iter()
-                .filter(|other| {
-                    matches!(self.states.get(*other), Some(h) if matches!(h.held, Held::Lock { open: o } if o == open))
-                })
-                .collect();
-            let locks = under.into_iter().map(|id| (id, Some(open)));
-            for (id, under) in locks.chain([(open, None)]) {
-                self.unlock_all(id);
-                if let Some(holding) = self.states.get_mut(id) {
-                    retire(&holding.held, &mut ctx.out.retired);
-                    let file = holding.file;
-                    let was = core::mem::replace(&mut holding.held, Held::Revoked { under });
-                    self.uncount(&was);
-                    self.count(&Held::Revoked { under });
-                    self.reap(&mut ctx.out, file);
-                }
+    pub(crate) fn revoke(&mut self, ctx: &mut Ctx<T>, ids: &[u64]) {
+        // Each client's states are passed over once, however many of its
+        // holdings conflict.
+        let opens: BTreeSet<u64> = ids.iter().filter_map(|&id| self.open_behind(id)).collect();
+        let clients: BTreeSet<ClientId> = opens
+            .iter()
+            .filter_map(|open| self.states.get(*open).map(|h| h.client))
+            .collect();
+        let mut taken: Vec<(u64, Option<u64>)> = clients
+            .into_iter()
+            .flat_map(|client| self.of_client(client))
+            .filter_map(|id| match self.states.get(id)?.held {
+                Held::Lock { open } if opens.contains(&open) => Some((id, Some(open))),
+                _ => None,
+            })
+            .collect();
+        // A lock state goes before its open.
+        taken.extend(opens.iter().map(|open| (*open, None)));
+        for (id, under) in taken {
+            self.unlock_all(id);
+            if let Some(holding) = self.states.get_mut(id) {
+                retire(&holding.held, &mut ctx.out.retired);
+                let file = holding.file;
+                let was = core::mem::replace(&mut holding.held, Held::Revoked { under });
+                self.uncount(&was);
+                self.count(&Held::Revoked { under });
+                self.reap(&mut ctx.out, file);
             }
         }
     }

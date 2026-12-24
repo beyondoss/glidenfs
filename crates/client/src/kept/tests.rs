@@ -3,7 +3,7 @@
 use super::*;
 use crate::nfs::{
     Access, ClientId, Cred, KeptRef, LockOwner, Locks, OpenId, OpenState, Opened, Range, Session,
-    SessionId, Stateid, Store, Unique,
+    SessionId, Stateid, Store, Unique, Unkept,
 };
 use std::sync::Mutex;
 
@@ -96,7 +96,7 @@ fn locked(open: &mut Opened, stateid: u8, held: &[Range]) {
     }];
 }
 
-type Step = fn(&NfsStore);
+type Step = fn(&NfsStore) -> Result<(), Unkept>;
 
 fn script() -> [Step; 10] {
     [
@@ -107,7 +107,7 @@ fn script() -> [Step; 10] {
                 slots: 2,
                 reclaiming: false,
                 limits: None,
-            });
+            })
         },
         |s| {
             let cred = CRED();
@@ -116,25 +116,26 @@ fn script() -> [Step; 10] {
                 cred: &cred,
                 request: b"rename",
             };
-            s.set_slot(1, 1, Some(kept));
+            s.set_slot(1, 1, Some(kept))
         },
-        |s| {
-            s.add_open(opened(1));
-        },
+        |s| s.add_open(opened(1)).map(drop),
         |s| {
             s.change_open(OpenId(1), &mut |open| {
                 open.handle = vec![7; 16];
                 open.state = OpenState::Open(Stateid([2; 16]));
-            });
+            })
+            .map(drop)
         },
         |s| {
-            s.change_open(OpenId(1), &mut |open| locked(open, 3, &[range(0, 29)]));
+            s.change_open(OpenId(1), &mut |open| locked(open, 3, &[range(0, 29)]))
+                .map(drop)
         },
         // The middle unlocked: one range becomes two.
         |s| {
             s.change_open(OpenId(1), &mut |open| {
                 locked(open, 4, &[range(0, 9), range(20, 29)]);
-            });
+            })
+            .map(drop)
         },
         |s| s.set_slot(1, 2, None),
         |s| {
@@ -144,12 +145,13 @@ fn script() -> [Step; 10] {
                 slots: 2,
                 reclaiming: true,
                 limits: None,
-            });
+            })
         },
+        |s| s.add_open(opened(2)).map(drop),
         |s| {
-            s.add_open(opened(2));
+            s.drop_open(OpenId(1));
+            Ok(())
         },
-        |s| s.drop_open(OpenId(1)),
     ]
 }
 
@@ -185,7 +187,8 @@ fn a_death_at_any_write_keeps_the_old_or_the_new() -> io::Result<()> {
     let created = whole.writes();
     let mut after = vec![(whole.writes(), seen(&store))];
     for step in script() {
-        step(&store);
+        let done = step(&store);
+        assert!(done.is_ok(), "{done:?}");
         after.push((whole.writes(), seen(&store)));
     }
     let writes = whole.writes();
@@ -197,7 +200,8 @@ fn a_death_at_any_write_keeps_the_old_or_the_new() -> io::Result<()> {
         let steps = after.iter().skip(1).position(|(done, _)| *done > death);
         let dies_in = steps.unwrap_or(after.len() - 2);
         for step in script().iter().take(dies_in + 1) {
-            step(&store);
+            let done = step(&store);
+            assert!(done.is_ok(), "{done:?}");
         }
         memory.revive();
         let successor = NfsStore::open(&Kept::open(memory.clone(), GEOMETRY)?)?;
@@ -237,7 +241,8 @@ fn a_death_at_any_write_keeps_the_old_or_the_new() -> io::Result<()> {
         }
         // The successor goes on: the step again, and it is as unbroken.
         if let Some(step) = script().get(dies_in) {
-            step(&successor);
+            let done = step(&successor);
+            assert!(done.is_ok(), "{done:?}");
             let again = seen(&successor);
             for byte in [0, 9, 10, 19, 20, 29] {
                 assert_eq!(

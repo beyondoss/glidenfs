@@ -66,10 +66,16 @@ impl Client {
     /// The open is gone; say so once.
     pub(super) fn mark_lost(&self, open: OpenId, why: Arguments<'_>) {
         let mut newly = false;
-        self.store.change_open(open, &mut |open| {
+        let kept = self.store.change_open(open, &mut |open| {
             newly = open.state != OpenState::Lost;
             open.state = OpenState::Lost;
         });
+        if let Err(e) = kept {
+            log(format_args!(
+                "open {} is lost, and that was not kept: {e:?}",
+                open.0
+            ));
+        }
         if newly {
             self.counts.lost.fetch_add(1, Ordering::Relaxed);
             log(format_args!("lost open {} or its lock: {why}", open.0));

@@ -33,7 +33,9 @@ impl World {
             }
             Action::Fsync(h) => {
                 w.left.fsyncs -= 1;
-                w.holders[h].want = holder::log_end(&w.holders[h].h).0;
+                let upto = holder::log_end(&w.holders[h].h);
+                w.holders[h].want = upto.0;
+                w.tell(h, holder::Event::Wanted { upto });
             }
             Action::Pump(h, due) => w.pump(h, due),
             Action::Finish(owner, ran) => w.finish(owner, ran),

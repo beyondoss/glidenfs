@@ -1,6 +1,8 @@
 //! One cgroup per export under a directory the launcher delegated (cgroup v2):
 //! a memory limit that kills only that export's process, a thread limit, and
-//! an equal CPU weight, so a spinning export gets one export's share.
+//! an equal CPU weight, so a spinning export gets one export's share. The `io`
+//! controller makes writeback the cgroup's own, so what an export dirties is
+//! written out on its account.
 #![allow(clippy::disallowed_methods, reason = "cgroupfs, not an export")]
 use std::{
     fs, io,
@@ -9,8 +11,6 @@ use std::{
     time::Instant,
 };
 
-/// `memory.max` of an export's open helper, which holds nothing that grows.
-const OPENER_MEMORY: u64 = 16 << 20;
 /// How long [`Cell::remove`] waits for a process that is ending.
 const EMPTIES: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -37,7 +37,11 @@ impl Limits {
             create(&leaf)?;
             write(&leaf, "cgroup.procs", &own)?;
         }
-        write(&self.dir, "cgroup.subtree_control", "+cpu +memory +pids")
+        write(
+            &self.dir,
+            "cgroup.subtree_control",
+            "+cpu +io +memory +pids",
+        )
     }
 
     /// The cgroup of an export of no claim, which only a test build serves.
@@ -59,10 +63,13 @@ impl Limits {
 
     /// Limit the open helper of the export whose claimed cgroup is `cell`: a
     /// thread a lane. The preparation program made it and put the helper in.
+    /// Every file it opens is charged to it for as long as the export holds
+    /// that file, so it takes the export's memory: a helper killed for memory
+    /// takes its volume down for good.
     pub(super) fn opener(&self, cell: &Path, lanes: usize) -> io::Result<()> {
         let threads = u32::try_from(lanes).map_err(io::Error::other)?;
         let cell = crate::handover::opener_cell(cell);
-        self.make_with(cell, OPENER_MEMORY, threads).map(drop)
+        self.make_with(cell, self.memory, threads).map(drop)
     }
 
     fn make(&self, cell: PathBuf) -> io::Result<Cell> {

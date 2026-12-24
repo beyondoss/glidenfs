@@ -5,7 +5,7 @@ use crate::{
     log,
     nfs::{
         Access, ClientId, Cred, Kept as KeptRequest, KeptRef, Limits, LockOwner, Locks, OpenId,
-        OpenState, Opened, Range, Session, SessionId, Stateid, Store, Unique,
+        OpenState, Opened, Range, Session, SessionId, Stateid, Store, Unique, Unkept,
     },
     sync::lock,
 };
@@ -313,24 +313,15 @@ struct State {
     serial: u64,
 }
 
-/// The NFS client's kept state. A record that cannot be written ends the
-/// worker: a request must not be sent, nor an open answered, unkept.
+/// The NFS client's kept state. What cannot be written is told to the call it
+/// was for, which is then not made.
 pub struct NfsStore(Mutex<State>);
 
-/// Go on only if the record was written. The successor of a worker that ends
-/// here finds what was kept before and takes it from there.
-fn kept<T>(written: io::Result<T>) -> T {
-    match written {
-        Ok(value) => value,
-        Err(e) => {
-            log(format_args!("a record could not be kept: {e}"));
-            std::process::abort()
-        }
+/// A removal that fails leaves a record a successor finds and ends again.
+fn removed(written: io::Result<()>) {
+    if let Err(e) = written {
+        log(format_args!("a record could not be freed: {e}"));
     }
-}
-
-fn room(slot: Option<Slot>) -> io::Result<Slot> {
-    slot.ok_or_else(|| io::Error::other("every record of a kind is taken"))
 }
 
 impl State {
@@ -368,10 +359,12 @@ impl State {
     }
 
     /// Make the lock records say what `open` holds. Every new piece is written
-    /// before an old one is freed, so that no death loses a range.
-    fn keep_locks(&mut self, open: &Opened) -> io::Result<()> {
+    /// before an old one is freed, so that no death loses a range. When a
+    /// piece has no record, what was held stays as it was.
+    fn keep_locks(&mut self, open: &Opened) -> Result<(), Unkept> {
         let mut old = self.held.remove(&open.id).unwrap_or_default();
         let mut new = Vec::new();
+        let mut made = Vec::new();
         for piece in pieces(open) {
             if let Some(at) = old.iter().position(|(_, held, _)| *held == piece) {
                 new.push(old.swap_remove(at));
@@ -382,11 +375,21 @@ impl State {
                 held: piece,
                 serial: self.serial,
             };
-            let slot = room(self.locks.insert(&record)?)?;
-            new.push((slot, piece, self.serial));
+            match self.locks.insert(&record) {
+                Ok(Some(slot)) => made.push((slot, piece, self.serial)),
+                failed => {
+                    for (slot, ..) in made {
+                        removed(self.locks.remove(slot));
+                    }
+                    old.append(&mut new);
+                    self.held.insert(open.id, old);
+                    return Err(failed.map_or_else(Unkept::Write, |_| Unkept::Locks));
+                }
+            }
         }
+        new.append(&mut made);
         for (slot, ..) in old {
-            self.locks.remove(slot)?;
+            removed(self.locks.remove(slot));
         }
         if !new.is_empty() {
             self.held.insert(open.id, new);
@@ -454,10 +457,16 @@ impl Store for NfsStore {
         lock(&self.0).session.1
     }
 
-    fn set_session(&self, session: Session) {
+    fn set_session(&self, session: Session) -> Result<(), Unkept> {
         let state = &mut *lock(&self.0);
-        kept(state.session.0.put(Slot(0), &SessionRecord(session)));
+        let record = SessionRecord(session);
+        state
+            .session
+            .0
+            .put(Slot(0), &record)
+            .map_err(Unkept::Write)?;
         state.session.1 = Some(session);
+        Ok(())
     }
 
     fn sequence(&self, slot: u32) -> u32 {
@@ -469,7 +478,12 @@ impl Store for NfsStore {
             .map_or(0, |r| r.sequence)
     }
 
-    fn set_slot(&self, slot: u32, sequence: u32, request: Option<KeptRef<'_>>) {
+    fn set_slot(
+        &self,
+        slot: u32,
+        sequence: u32,
+        request: Option<KeptRef<'_>>,
+    ) -> Result<(), Unkept> {
         let state = &mut *lock(&self.0);
         let record = SlotRecord {
             session: state.session.1.map(|s| s.id).unwrap_or_default(),
@@ -480,8 +494,12 @@ impl Store for NfsStore {
                 request: request.request.to_vec(),
             }),
         };
-        kept(state.slots.put(Slot(slot), &record));
+        state
+            .slots
+            .put(Slot(slot), &record)
+            .map_err(Unkept::Write)?;
         state.on.insert(slot, record);
+        Ok(())
     }
 
     fn kept(&self) -> Vec<(u32, KeptRequest)> {
@@ -509,40 +527,47 @@ impl Store for NfsStore {
         opened.map(|open| look(&open)).is_some()
     }
 
-    fn add_open(&self, open: Opened) -> bool {
+    fn add_open(&self, open: Opened) -> Result<bool, Unkept> {
         let state = &mut *lock(&self.0);
         if state.by_id.contains_key(&open.id) {
-            return false;
+            return Ok(false);
         }
         let record = OpenRecord::of(&open);
-        let slot = kept(state.opens.insert(&record).and_then(room));
+        let slot = state
+            .opens
+            .insert(&record)
+            .map_err(Unkept::Write)?
+            .ok_or(Unkept::Opens)?;
+        if let Err(e) = state.keep_locks(&open) {
+            removed(state.opens.remove(slot));
+            return Err(e);
+        }
         state.by_id.insert(open.id, (slot, record));
-        kept(state.keep_locks(&open));
-        true
+        Ok(true)
     }
 
-    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> bool {
+    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> Result<bool, Unkept> {
         let state = &mut *lock(&self.0);
         let Some(mut open) = state.opened(id) else {
-            return false;
+            return Ok(false);
         };
         change(&mut open);
-        kept(state.keep_locks(&open));
+        state.keep_locks(&open)?;
         let record = OpenRecord::of(&open);
         if let Some((slot, held)) = state.by_id.get_mut(&id) {
-            kept(state.opens.write(*slot, &record));
+            state.opens.write(*slot, &record).map_err(Unkept::Write)?;
             *held = record;
         }
-        true
+        Ok(true)
     }
 
     fn drop_open(&self, id: OpenId) {
         let state = &mut *lock(&self.0);
         if let Some((slot, _)) = state.by_id.remove(&id) {
-            kept(state.opens.remove(slot));
+            removed(state.opens.remove(slot));
         }
         for (slot, ..) in state.held.remove(&id).unwrap_or_default() {
-            kept(state.locks.remove(slot));
+            removed(state.locks.remove(slot));
         }
     }
 }

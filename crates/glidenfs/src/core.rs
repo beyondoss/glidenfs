@@ -139,7 +139,7 @@ pub(crate) struct Core {
     clock: crate::seam::Clock,
     /// Digests the tails of this instance's requests.
     digest: Digest,
-    /// OPENs answered SERVERFAULT: the export's open table was full.
+    /// OPENs answered DQUOT: the export's open table was full.
     open_refused: crate::report::Counter,
     /// Refusals by State's other full tables: client places, lock stateids,
     /// ranges.
@@ -255,6 +255,11 @@ impl Core {
                 &self.places_refused,
                 "client_places_refused",
                 "every client record is a client's",
+            ),
+            state::Table::Opens => (
+                &self.open_refused,
+                "open_table_refused",
+                "no record left for an open file",
             ),
             state::Table::LockStates => (
                 &self.locks_refused,
@@ -408,7 +413,6 @@ impl Core {
     ) -> Result<Res<Server>> {
         let handle = running.handle.as_ref().ok_or(status::SERVERFAULT)?;
         let id = handle.id();
-        let opening = matches!(op, Op::Open { .. } | Op::OpenFh { .. });
         let deadline = Instant::now() + PARK_DEADLINE;
         let mut res = self.drive(Some(&mut *disk), Some(id), |state, now| {
             state.operation(now, handle, op)
@@ -433,10 +437,6 @@ impl Core {
         loop {
             match res {
                 Some(Res::Failed(status)) => {
-                    if opening && status == state::Status::ServerFault {
-                        self.open_refused
-                            .bump("open_table_refused", &"no record left for an open file");
-                    }
                     return Err(wire(status));
                 }
                 Some(done) => return Ok(done),
