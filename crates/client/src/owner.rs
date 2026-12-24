@@ -9,13 +9,14 @@
 use crate::{
     holder::{Draft, Owned},
     notices::Notices,
+    probe::{self, Point},
     ring::{Entry, Mount, Stamp},
     sync::lock,
     tree::{Handle, Tree},
 };
 use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
-    GrantId, Node, NodeId, OwnerId, Position,
+    Boot, GrantId, Node, NodeId, OwnerId, Position,
     holder::{Answer, Call, Clock, Due, Event, Holder, Tell, log_end},
 };
 use glidenfs_wire::{
@@ -91,6 +92,13 @@ struct Serving {
     requests: HashSet<u64>,
 }
 
+impl Serving {
+    /// Whether the request that wrote `stamp` in boot `boot` is one of these.
+    fn awaits(&self, boot: Boot, stamp: &Stamp) -> bool {
+        stamp.boot == boot && stamp.mount == self.mount && self.requests.contains(&stamp.unique)
+    }
+}
+
 impl Owner {
     /// Take up `owned` and `tree`, laying what the ring holds over the records.
     pub fn new(owned: Owned, tree: Tree) -> io::Result<Self> {
@@ -158,14 +166,25 @@ impl Owner {
         state.release()
     }
 
+    /// The owner id the log is under: another after a loss or a renewal.
+    pub fn id(&self) -> OwnerId {
+        self.state().owned.ring().owner()
+    }
+
     /// No file a loss took is open: set the lost log aside and begin again
-    /// under a new owner id, which is returned.
-    pub fn clear(&self) -> io::Result<Option<OwnerId>> {
+    /// under a new owner id. False: nothing was lost, or a request is still to
+    /// be answered from the log.
+    pub fn clear(&self) -> io::Result<bool> {
         let clock = self.clock();
-        let (owner, woken) = {
+        let (cleared, woken) = {
             let mut state = self.state();
-            let owner = state.owned.clear(clock)?;
-            let woken = if owner.is_some() {
+            let boot = state.owned.holder().boot;
+            let awaited = {
+                let mut stamps = state.owned.ring().stamps();
+                stamps.any(|s| state.serving.awaits(boot, s))
+            };
+            let cleared = state.owned.clear(awaited, clock)?.is_some();
+            let woken = if cleared {
                 state.tree.new_log()?;
                 state.unhandled.clear();
                 state.ends += 1;
@@ -174,10 +193,34 @@ impl Owner {
             } else {
                 Vec::new()
             };
-            (owner, woken)
+            (cleared, woken)
         };
         woken.into_iter().for_each(|wake| wake());
-        Ok(owner)
+        Ok(cleared)
+    }
+
+    /// With nothing lost and nothing unsent, after a link that ended because
+    /// its id is spent: a new id, and a log that starts again. False:
+    /// something is lost or unsent, or a request is still to be answered from
+    /// the log.
+    pub fn renew(&self) -> io::Result<bool> {
+        let mut state = self.state();
+        let holder = state.owned.holder();
+        if holder.lost || !holder.entries.is_empty() {
+            return Ok(false);
+        }
+        let boot = holder.boot;
+        let mut stamps = state.owned.ring().stamps();
+        if stamps.any(|s| state.serving.awaits(boot, s)) {
+            return Ok(false);
+        }
+        // What is left is durable: it was kept for handles the old id's
+        // server calls would have brought.
+        state.owned.begin_again()?;
+        state.tree.new_log()?;
+        state.unhandled.clear();
+        self.stir(&mut state);
+        Ok(true)
     }
 
     /// The time, and the generation last told with [`Owner::woke`].
@@ -350,6 +393,7 @@ impl State {
         if let (Answer::Local, Some(draft)) = (answer, draft) {
             let position = log_end(self.owned.holder());
             self.show(position, draft.stamp.node, draft.time, &draft.change)?;
+            probe::at(Point::Shown, draft.stamp.unique);
         }
         Ok(answer)
     }
@@ -387,17 +431,12 @@ impl State {
 
     /// Unlink what the server holds durably and nothing here still needs.
     fn release(&mut self) -> io::Result<()> {
-        let waiting = self.unhandled.keys().next().copied();
+        let unhandled = self.unhandled.keys().next().copied();
         let serving = &self.serving;
         let boot = self.owned.holder().boot;
-        let held = |stamp: &Stamp| {
-            waiting.is_some_and(|first| stamp.position >= first)
-                || stamp.boot == boot
-                    && stamp.mount == serving.mount
-                    && serving.requests.contains(&stamp.unique)
-        };
         let tree = &mut self.tree;
-        self.owned.release(held, |entry| {
+        let awaited = |stamp: &Stamp| serving.awaits(boot, stamp);
+        self.owned.release(unhandled, awaited, |entry| {
             let (time, change) = entry.change()?;
             tree.lay(entry.stamp.position, entry.stamp.node, time, &change)
         })

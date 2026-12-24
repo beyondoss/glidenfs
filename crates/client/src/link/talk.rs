@@ -636,6 +636,10 @@ impl Talk {
                 Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                 // NOT_YOURS.
                 Answer::Refused(ACCESS) => {
+                    // Nothing held under this id is ours to send: the kernel
+                    // says what is lost, and the next link has another id.
+                    self.releasing.clear();
+                    self.event(owner, host, Event::Unknown)?;
                     self.ended = Some(Ended::NewOwner);
                     Ok(())
                 }

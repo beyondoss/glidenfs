@@ -12,6 +12,8 @@ mod port;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "client/server.rs"]
 mod server;
+#[path = "lent/rare.rs"]
+mod rare;
 
 use glidenfs_client::{fuse, mount, nfs::Route, supervisor};
 use rustix::process::{Pid, Signal, kill_process};
@@ -230,6 +232,8 @@ fn worker(dir: &Path) -> io::Result<()> {
     fs::write(&staged, std::process::id().to_string())?;
     fs::rename(staged, pid)?;
     let server: SocketAddr = variable(SERVER)?.parse().map_err(io::Error::other)?;
+    rare::watch();
+    let boot = dir.join(format!("boot-{name}"));
     mount::work(
         device,
         &mount::Settings {
@@ -241,6 +245,11 @@ fn worker(dir: &Path) -> io::Result<()> {
             folder: vec![b"v000".to_vec()],
             ring: dir.join(format!("ring-{name}")),
             patience: Duration::from_secs(120),
+            boot_id: if boot.exists() {
+                boot
+            } else {
+                mount::BOOT_ID.into()
+            },
         },
     )
 }
@@ -279,8 +288,70 @@ fn mounted(
     Ok(serving)
 }
 
+/// A way to the server that carries nothing while the file `cut` is there.
+fn through(server: SocketAddr, cut: PathBuf) -> io::Result<SocketAddr> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    fn carry(mut from: TcpStream, mut to: TcpStream, cut: &Path) {
+        let mut buffer = vec![0; 1 << 16];
+        while let Ok(read) = from.read(&mut buffer)
+            && read > 0
+        {
+            while cut.exists() {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if to.write_all(&buffer[..read]).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(Shutdown::Both);
+        let _ = from.shutdown(Shutdown::Both);
+    }
+    thread::spawn(move || {
+        for near in listener.incoming() {
+            let (Ok(near), Ok(far)) = (near, TcpStream::connect(server)) else {
+                continue;
+            };
+            let (Ok(near_back), Ok(far_back)) = (near.try_clone(), far.try_clone()) else {
+                continue;
+            };
+            let (out, back) = (cut.clone(), cut.clone());
+            thread::spawn(move || carry(near, far, &out));
+            thread::spawn(move || carry(far_back, near_back, &back));
+        }
+    });
+    Ok(address)
+}
+
+/// What the server keeps of its owners, wherever under `root` it is.
+fn forget_owners(root: &Path) -> io::Result<u32> {
+    let mut forgotten = 0;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_dir() {
+            forgotten += forget_owners(&entry.path())?;
+        } else if name == "ownership" || name.starts_with("mark-") {
+            fs::remove_file(entry.path())?;
+            forgotten += 1;
+        }
+    }
+    Ok(forgotten)
+}
+
+fn unmounted(dir: &Path, name: &str, serving: JoinHandle<io::Result<()>>) -> io::Result<()> {
+    fuse::detach(&dir.join(name))?;
+    joined(name, serving)?;
+    fs::remove_file(dir.join(format!("pid-{name}")))
+}
+
+/// Whether `test` is to run: all of them, or those `GNFS_LENT_ONLY` names.
+fn wanted(test: &str) -> bool {
+    std::env::var("GNFS_LENT_ONLY").map_or(true, |only| only.split(',').any(|o| o == test))
+}
+
 fn parent() -> io::Result<()> {
-    let server = Server::lending("lent")?;
+    let mut server = Server::lending("lent")?;
     let dir = server.root().with_extension("mount");
     fs::create_dir_all(&dir)?;
     fs::write(
@@ -289,16 +360,48 @@ fn parent() -> io::Result<()> {
     )?;
     let a = mounted(&dir, "a", server.address())?;
     let b = mounted(&dir, "b", server.address())?;
-    let status = again("program")?
-        .env(DIR, &dir)
-        .env(PID, server.id().to_string())
-        .status()?;
+    if wanted("shared") {
+        let status = again("program")?
+            .env(DIR, &dir)
+            .env(PID, server.id().to_string())
+            .status()?;
+        check(|| format!("the program ended: {status}"), status.success())?;
+    }
+    for phase in ["points", "listed", "mapped", "refused"] {
+        if wanted(phase) {
+            rare::run(&dir, phase, server.id())?;
+        }
+    }
+    if wanted("silence") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let c = mounted(&dir, "c", way)?;
+        rare::run(&dir, "silence", server.id())?;
+        unmounted(&dir, "c", c)?;
+    }
+    if wanted("reboot") {
+        fs::write(dir.join("boot-g"), "the first boot")?;
+        let g = mounted(&dir, "g", server.address())?;
+        rare::run(&dir, "before-reboot", server.id())?;
+        unmounted(&dir, "g", g)?;
+        signal(&server.id().to_string(), Signal::CONT)?;
+        fs::write(dir.join("boot-g"), "the second boot")?;
+        let g = mounted(&dir, "g", server.address())?;
+        rare::run(&dir, "after-reboot", server.id())?;
+        unmounted(&dir, "g", g)?;
+    }
+    if wanted("forgotten") {
+        rare::run(&dir, "before-forgotten", server.id())?;
+        server.kill()?;
+        let forgotten = forget_owners(server.root())?;
+        check(|| "the server kept no owners".into(), forgotten > 0)?;
+        server.restart()?;
+        rare::run(&dir, "after-forgotten", server.id())?;
+    }
     for name in ["a", "b"] {
         fuse::detach(&dir.join(name))?;
     }
     joined("mount a", a)?;
     joined("mount b", b)?;
-    check(|| format!("the program ended: {status}"), status.success())?;
     fs::remove_dir_all(&dir)
 }
 
@@ -306,7 +409,10 @@ fn main() -> io::Result<()> {
     let dir = || variable(DIR).map(PathBuf::from);
     match std::env::var(ROLE).as_deref() {
         Ok("worker") => worker(&dir()?),
-        Ok("program") => program(&dir()?),
+        Ok("program") => match std::env::var(rare::PHASE) {
+            Ok(phase) => rare::program(&dir()?, &phase),
+            Err(_) => program(&dir()?),
+        },
         Ok("parent") => parent(),
         _ if guest::is_init() => guest::init(|| {
             Command::new("ip")
@@ -326,6 +432,7 @@ fn main() -> io::Result<()> {
                 "RUSTUP_TOOLCHAIN",
             ]
             .into_iter()
+            .chain(["GNFS_LENT_ONLY"])
             .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)));
             let status = Command::new("sudo")
                 .args(["-n", "env", &format!("{ROLE}=parent")])

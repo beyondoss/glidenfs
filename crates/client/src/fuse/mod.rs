@@ -56,4 +56,8 @@ pub trait Filesystem: Send + Sync + 'static {
     /// does, give the slot back with [`Request::wait`]. INTERRUPT never comes
     /// here.
     fn handle(&self, request: Request);
+
+    /// The transport has answered `unique` itself, which [`Filesystem::handle`]
+    /// will not see: whatever was kept for its answer may go.
+    fn refused(&self, _unique: u64) {}
 }

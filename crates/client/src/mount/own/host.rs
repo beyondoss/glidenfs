@@ -2,7 +2,7 @@
 //! the opens and locks only its grant protects.
 use super::Mount;
 use crate::{
-    link::{self, Adoption, File, Identity, Link, LocalOpen},
+    link::{self, Adoption, Ended, File, Identity, Link, LocalOpen},
     log,
     nfs::{self, OpenId, Route},
     sync::lock,
@@ -18,7 +18,11 @@ use std::{
     io,
     sync::{Arc, Weak},
     thread,
+    time::Duration,
 };
+
+/// How often a mount without a link looks whether it may have the next.
+const RENEWAL: Duration = Duration::from_millis(100);
 
 /// The link must not keep the mount alive.
 struct Lent(Weak<Mount>);
@@ -72,20 +76,43 @@ impl Mount {
         self.reconcile_locks()?;
         let mut link = self.line(owner);
         let mount = Arc::downgrade(self);
+        let mut spent = owner;
         thread::Builder::new().spawn(move || {
             loop {
                 let ended = link.run(&route);
                 log(format_args!("the owner link ended: {ended:?}"));
-                // Only a loss makes a new id here; a link may not go on under
-                // the old one.
-                let Some(mount) = mount.upgrade() else { return };
-                let Some(owner) = lock(&mount.renewed).take() else {
+                // A link may not go on under an id that is spent; another
+                // ending is for good.
+                if ended != Ended::NewOwner {
                     return;
+                }
+                link = loop {
+                    let Some(mount) = mount.upgrade() else { return };
+                    match mount.next_owner(spent) {
+                        Ok(Some(owner)) => {
+                            spent = owner;
+                            break mount.line(owner);
+                        }
+                        Ok(None) => {}
+                        Err(e) => log(format_args!("no new owner id: {e}")),
+                    }
+                    drop(mount);
+                    thread::sleep(RENEWAL);
                 };
-                link = mount.line(owner);
             }
         })?;
         Ok(())
+    }
+
+    /// The id of the next link, after the one of `spent`: the one a loss made,
+    /// once no file it took is open, or with nothing lost a new one at once.
+    /// `None`: not yet.
+    fn next_owner(&self, spent: ownership::OwnerId) -> io::Result<Option<ownership::OwnerId>> {
+        self.clear_if_done();
+        if self.owner.id() == spent && !self.owner.renew()? {
+            return Ok(None);
+        }
+        Ok(Some(self.owner.id()))
     }
 
     /// A link for `owner`, which is now the mount's.

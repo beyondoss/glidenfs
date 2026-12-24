@@ -432,6 +432,7 @@ fn worker(dir: &Path) -> io::Result<()> {
             folder: vec![b"v000".to_vec()],
             ring: dir.join("ring"),
             patience: Duration::from_secs(120),
+            boot_id: mount::BOOT_ID.into(),
         },
     )
 }

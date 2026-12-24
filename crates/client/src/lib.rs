@@ -16,6 +16,7 @@ pub mod mount;
 pub mod nfs;
 pub mod notices;
 pub mod owner;
+pub mod probe;
 pub mod privileges;
 pub mod ring;
 pub mod supervisor;

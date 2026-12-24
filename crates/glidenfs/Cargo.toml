@@ -35,7 +35,7 @@ rustix = { version = "1.1.6", features = ["fs", "event", "net", "process", "thre
 # build the library with `fixture`. Dev-dependencies never reach a release build.
 glidenfs = { path = ".", features = ["fixture"] }
 glidenfs-client = { path = "../client" }
-rustix = { version = "1.1.6", features = ["system"] }
+rustix = { version = "1.1.6", features = ["mm", "system"] }
 glidenfs-state = { path = "../state", features = ["test-util"] }
 stateright = "=0.31.0"
 hegeltest = "0.50.4"

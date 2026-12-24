@@ -154,6 +154,11 @@ impl Mount {
         }
         asked.once.close(OpenId(file))?;
         crate::sync::lock(&self.opens).remove(&file);
+        // Counted if it was answered here and then given to the server.
+        let mut state = self.owner.state();
+        if state.tree.attr(asked.node).is_some() {
+            state.tree.closed(asked.node, file)?;
+        }
         Ok(Reply::Data(Vec::new()))
     }
 

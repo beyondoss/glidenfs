@@ -40,7 +40,12 @@ pub struct Settings {
     pub ring: PathBuf,
     /// How long a call waits for a server that does not answer.
     pub patience: Duration,
+    /// The file that names this boot of the guest: [`BOOT_ID`] but in a test.
+    pub boot_id: PathBuf,
 }
+
+/// Where Linux names the boot.
+pub const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 
 /// The FUSE configuration of every mount.
 pub const FUSE: fuse::Config = fuse::Config {
@@ -80,8 +85,8 @@ pub fn attach(target: &Path) -> io::Result<Device> {
 
 /// This boot's name and number: the number rises at every boot the folder has
 /// seen.
-fn boot(folder: &Path) -> io::Result<(u64, Boot)> {
-    let name = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+fn boot(folder: &Path, id: &Path) -> io::Result<(u64, Boot)> {
+    let name = std::fs::read_to_string(id)?;
     let hash = blake3::hash(name.trim().as_bytes());
     let name = hash
         .as_bytes()
@@ -117,7 +122,7 @@ fn boot(folder: &Path) -> io::Result<(u64, Boot)> {
 pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     std::fs::create_dir_all(&settings.ring)?;
     let owner = ring::identity(&settings.ring)?;
-    let (verifier, boot) = boot(&settings.ring)?;
+    let (verifier, boot) = boot(&settings.ring, &settings.boot_id)?;
     let kept = Kept::open(medium(&device)?, GEOMETRY)?;
     let ring = Ring::open(&settings.ring, owner)?;
     let fresh = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, boot);

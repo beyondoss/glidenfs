@@ -5,6 +5,7 @@ use super::{Asked, Handled, Mount, Reply, attr::stat, held_node};
 use crate::{
     cache,
     fuse::{Call, reply},
+    nfs::OpenId,
     ring::Stamp,
 };
 use rustix::io::Errno;
@@ -22,6 +23,11 @@ impl Mount {
             let stamp = ring.answered(holder.boot, self.mount, asked.unique)?;
             (stamp, holder.lost)
         };
+        // A close has nothing to be told: its open goes, lost or not.
+        if let Call::Release { handle, .. } = *call {
+            self.client.local_close(OpenId(handle));
+            return Some(Ok(Reply::Data(Vec::new())));
+        }
         // Not yet told it was done, and now it never will be.
         Some(if lost {
             Ok(Reply::Fail(Errno::IO))

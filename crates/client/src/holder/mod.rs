@@ -7,6 +7,7 @@
 //! successor reads both and tells the kernel [`Event::WorkerRestarted`].
 use crate::{
     kept::{Held, Kept, Records, Slot},
+    probe::{self, Point},
     ring::{Entry, Ring, Stamp},
 };
 use glidenfs_kernels::ownership::{
@@ -180,7 +181,9 @@ impl Owned {
             self.event(Event::WorkerRestarted, clock)?;
             return Err(e);
         }
+        probe::at(Point::Logged, stamp.unique);
         self.event(Event::Written { upto: position }, clock)?;
+        probe::at(Point::Written, stamp.unique);
         Ok(())
     }
 
@@ -209,9 +212,11 @@ impl Owned {
     }
 
     /// Once no program can be using what was lost: the log is set aside and a
-    /// new one begins. Returns the new owner id, `None` if nothing was lost.
-    pub fn clear(&mut self, clock: Clock) -> io::Result<Option<OwnerId>> {
-        if !self.holder.lost {
+    /// new one begins. Returns the new owner id, `None` if nothing was lost, or
+    /// if a request is still to be answered from an entry of the log
+    /// (`awaited`).
+    pub fn clear(&mut self, awaited: bool, clock: Clock) -> io::Result<Option<OwnerId>> {
+        if !holder::sets_aside(&self.holder, awaited) {
             return Ok(None);
         }
         let (losses, unsent) = (self.holder.losses, self.holder.entries.len());
@@ -226,19 +231,28 @@ impl Owned {
         Ok(Some(owner))
     }
 
-    /// Let go of what the server holds durably and `held` does not ask to
-    /// keep, which also keeps what follows it. `lay` sees each entry before it
-    /// is unlinked.
+    /// Empty the log under a new owner id, which is returned. Only for a log
+    /// of which the holder has no entry: the kernel starts it again from
+    /// nothing.
+    pub fn begin_again(&mut self) -> io::Result<OwnerId> {
+        self.ring.begin_again()
+    }
+
+    /// Let go of the entries the kernel lets leave, oldest first: `awaited`
+    /// says whether an entry's request still has no answer, `unhandled` is the
+    /// first create the server has given no handle for. `lay` sees each entry
+    /// before it is unlinked.
     pub fn release(
         &mut self,
-        held: impl Fn(&Stamp) -> bool,
+        unhandled: Option<Position>,
+        awaited: impl Fn(&Stamp) -> bool,
         mut lay: impl FnMut(&Entry) -> io::Result<()>,
     ) -> io::Result<()> {
         let durable = self.holder.base;
         let leaving: Vec<Position> = self
             .ring
             .stamps()
-            .take_while(|s| s.position <= durable && !held(s))
+            .take_while(|s| holder::leaves(s.position, durable, unhandled, awaited(s)))
             .map(|s| s.position)
             .collect();
         for position in &leaving {

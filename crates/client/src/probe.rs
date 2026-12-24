@@ -1,0 +1,46 @@
+//! The points between logging a change and answering it, for a test that kills
+//! the worker at each of them. Nothing watches them otherwise.
+use std::sync::OnceLock;
+
+/// Where a change is on its way from the log to its program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Point {
+    /// The entry is in the ring; the holder has not heard.
+    Logged,
+    /// The holder has heard; the tree does not show it.
+    Written,
+    /// The tree shows it; the request is not over.
+    Shown,
+    /// The reply is about to be sent.
+    Replying,
+    /// The reply is sent; the ring has not been told.
+    Replied,
+}
+
+impl Point {
+    /// Every point, in the order a change passes them.
+    pub const ALL: [Self; 5] = [
+        Self::Logged,
+        Self::Written,
+        Self::Shown,
+        Self::Replying,
+        Self::Replied,
+    ];
+}
+
+/// What is told of each point, with the FUSE `unique` of the request; 0 for an
+/// entry that does not finish its request.
+pub type Watch = fn(Point, u64);
+
+static WATCH: OnceLock<Watch> = OnceLock::new();
+
+/// Have `watch` run at every point from now on. Only the first call counts.
+pub fn watch(watch: Watch) {
+    let _first = WATCH.set(watch);
+}
+
+pub(crate) fn at(point: Point, unique: u64) {
+    if let Some(watch) = WATCH.get() {
+        watch(point, unique);
+    }
+}
