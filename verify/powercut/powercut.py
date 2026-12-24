@@ -15,6 +15,7 @@ logged bio, and bit rot. It treats the dm-log-writes order (see dmlog.py) as the
 order.
 """
 import argparse
+import errno
 import json
 import os
 import random
@@ -57,6 +58,47 @@ def sh(*args, **kw):
 
 def out(*args):
     return subprocess.run([str(a) for a in args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def holders(loop):
+    """The processes in whose mount namespace `loop` is still mounted."""
+    rdev = os.stat(loop).st_rdev
+    device = f"{os.major(rdev)}:{os.minor(rdev)}"
+    found = []
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if any(line.split()[2] == device for line in (proc / "mountinfo").read_text().splitlines()):
+                command = (proc / "cmdline").read_bytes().replace(bytes(1), b" ").decode(errors="replace")
+                found.append(f"{proc.name} {command.strip()[:160]}")
+        except OSError:  # it has gone
+            pass
+    return found
+
+
+def check_unmounted(res, loop, seconds=60):
+    """e2fsck of `loop`, once no file system holds it. umount returns while a copy of the mount in
+    another mount namespace keeps the file system alive (a parallel cut's server starting is one),
+    and e2fsck then reads something still being written. O_EXCL on a block device is refused for as
+    long as it is held. A device that does not come free was not checked."""
+    who, busy, end = [], False, time.monotonic() + seconds
+    while True:
+        try:
+            os.close(os.open(loop, os.O_RDONLY | os.O_EXCL))
+            break
+        except OSError as e:
+            if e.errno != errno.EBUSY:
+                raise
+        busy, who = True, who or holders(loop)
+        if time.monotonic() > end:
+            res["not_run"] = f"{loop} did not come free: {holders(loop) or who}"
+            return
+        time.sleep(0.05)
+    if busy:  # recorded even when the holder had gone before it was looked for
+        res["held"] = who
+    f = subprocess.run(["e2fsck", "-fn", loop], capture_output=True, text=True)
+    if f.returncode:
+        last = f.stdout.strip().splitlines()[-1] if f.stdout else f.stderr[:100]
+        res["problems"].append(f"e2fsck -fn exit {f.returncode}: {last}")
 
 
 class Server:
@@ -447,9 +489,7 @@ class Cutter:
         finally:
             if mounted:
                 subprocess.run(["umount", str(mnt)], check=False)
-                f = subprocess.run(["e2fsck", "-fn", loop], capture_output=True, text=True)
-                if f.returncode:
-                    res["problems"].append(f"e2fsck -fn exit {f.returncode}: {f.stdout.strip().splitlines()[-1] if f.stdout else f.stderr[:100]}")
+                check_unmounted(res, loop)
             subprocess.run(["losetup", "-d", loop], check=False)
             shutil.rmtree(d, ignore_errors=True)
         return res
@@ -592,7 +632,7 @@ def cuts(a, gen=1):
         pts = pts[::step]
     jobs = [(c, v) for c in pts for v in range(0, a.variants + 1)]
     print(f"{len(cu.entries)} log entries, {len(pts)} cut points, {len(jobs)} images, {a.jobs} parallel", flush=True)
-    results, bad, skipped = [], 0, {}
+    results, bad, not_run, skipped = [], 0, 0, {}
     t0 = time.time()
     with ThreadPoolExecutor(a.jobs) as ex:
         futs = [ex.submit(cu.job, i, c, v, a.seed) for i, (c, v) in enumerate(jobs)]
@@ -602,6 +642,11 @@ def cuts(a, gen=1):
                 skipped[r] = skipped.get(r, 0) + 1
                 continue
             results.append(r)
+            if "held" in r:
+                print(f"HELD {r['tag']}: {r['held']}", flush=True)
+            if "not_run" in r:
+                not_run += 1
+                print(f"NOT RUN {r['tag']}: {r['not_run']}", flush=True)
             if r["problems"]:
                 bad += 1
                 cu.red += 1
@@ -613,12 +658,12 @@ def cuts(a, gen=1):
             key = re.sub(r"[0-9]+", "N", p)[:70]
             kinds[key] = kinds.get(key, 0) + 1
     srv = sum(1 for r in results if r.get("server"))
-    print(f"{len(results)} images checked in {time.time() - t0:.0f}s, {bad} red")
+    print(f"{len(results)} images checked in {time.time() - t0:.0f}s, {bad} red, {not_run} NOT RUN")
     print(f"{len(jobs)} jobs: {len(results)} images ({srv} restarted GlideNFS and read over NFS, {len(results) - srv} filesystem level only), "
           f"{sum(skipped.values())} skipped" + "".join(f"; {n} skipped: {why}" for why, n in sorted(skipped.items())))
     for key, n in sorted(kinds.items(), key=lambda x: -x[1]):
         print(f"  {n:5d}  {key}")
-    return 1 if bad else 0
+    return 1 if bad or not_run else 0
 
 
 def main():

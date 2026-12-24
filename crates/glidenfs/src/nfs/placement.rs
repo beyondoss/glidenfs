@@ -46,6 +46,20 @@ pub(crate) enum Needs {
 }
 
 impl Needs {
+    /// Whether running it may wait for the disk: what a follower runs only
+    /// after the reading has moved on.
+    pub(crate) fn blocks(self) -> bool {
+        matches!(self, Self::Names | Self::Data | Self::Disk)
+    }
+
+    /// Whether an overlapped reader hands the reading to followers for it.
+    /// Names and data are short and mostly cached, so the reader was their
+    /// bottleneck; what may flush already runs beside it on a worker, and
+    /// lending for it bought nothing (randwrite 24k against 26k).
+    pub(crate) fn lends(self) -> bool {
+        matches!(self, Self::Names | Self::Data)
+    }
+
     /// What `op` may wait for. The operations are placed by
     /// [`OpCode::runs_on`], whose match names every one; a READ's data and a
     /// name walk are what the kernel can be asked about first.
@@ -116,6 +130,11 @@ impl Placement {
             Needs::Names | Needs::Data if backlog <= READ_BACKLOG => Thread::ReaderIfCached,
             Needs::Names | Needs::Data | Needs::Disk => Thread::Worker,
         }
+    }
+
+    /// Requests have been coming one at a time.
+    pub(crate) fn calm(&self) -> bool {
+        self.calm >= CALM_REQUESTS
     }
 
     /// The client sent more before it had the reply: requests overlap. The

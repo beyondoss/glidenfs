@@ -67,6 +67,8 @@ pub(crate) struct Bindings {
     pub(crate) pusher: Option<Arc<dyn crate::owner::Pusher>>,
     /// The owner that said HELLO on it.
     pub(crate) owner: Option<glidenfs_kernels::ownership::OwnerId>,
+    /// An ownership call has arrived: one thread reads it from then on.
+    pub(crate) owner_calls: bool,
 }
 
 /// Unit tests act as one principal unless they say otherwise.
@@ -80,6 +82,7 @@ impl Default for Bindings {
             principal: Some(Arc::new(test_principal())),
             pusher: None,
             owner: None,
+            owner_calls: false,
         }
     }
 }

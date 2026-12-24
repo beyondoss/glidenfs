@@ -1,0 +1,14 @@
+A move read before a name was taken is answered from what was read.
+verus: refused
+tests: a_move_read_before_a_name_was_taken_is_read_again scenarios::a_name_that_changes_under_a_move
+--- a/crates/kernels/src/ownership/server/access.rs
++++ b/crates/kernels/src/ownership/server/access.rs
+@@ -438,7 +438,7 @@
+             0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started.0
+                 > s.logs@[k].applied.0;
+     }
+-    if stale {
++    if stale && !moves && moves {
+         return (s, Out { reply: Reply::Again, proceed });
+     }
+     if !moves && clear(&s.grants, &s.waiters, who, &touched) {

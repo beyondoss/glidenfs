@@ -60,6 +60,10 @@ chown -R 4294967294:4294967294 ROOT/private
 
 A Kerberos export also needs `ROOT/private/keytab` and an `--identity`.
 
+One server at a time has a tree: it holds an exclusive `flock` on `v000` and unlocks it
+when it stops, not only by closing its descriptor, since a process another thread is
+starting holds a copy of each descriptor until it execs and would keep the lock.
+
 #### A volume its clients filled
 
 A server that restarts has records to write, so clients must not be able to
@@ -690,10 +694,10 @@ for, whichever granted principal sent it.
 
 ## Requests and replay
 
-A blocking reader thread per admitted connection reads each record and admits it: SEQUENCE
-takes the slot there, so a retry that follows is answered DELAY or from the cache. The
-operations after SEQUENCE run on that reader or on one of the export's workers (below), so
-one connection executes many COMPOUNDs at once. The path from socket to reply is mapped at
+One thread at a time holds a connection's reading side, reads each record and admits it:
+SEQUENCE takes the slot there, so a retry that follows is answered DELAY or from the cache.
+The operations after SEQUENCE run on that thread or on one of the export's workers (below),
+so one connection executes many COMPOUNDs at once. The path from socket to reply is mapped at
 the top of [`rpc.rs`](crates/glidenfs/src/rpc.rs).
 
 [`crates/wire`](crates/wire/src/lib.rs) holds what both ends put on the wire: the XDR
@@ -730,7 +734,40 @@ over a large file, faster than the kernel's periodic writeback and without a
 COMMIT, can still get its export killed there. The export restarts and the client
 sends those writes again.
 
+### Who reads a connection
+
+What one connection costs on one thread (authenticate, admit, run a cheap request) bounds
+it: measured, a single reader was busy 95 % of the time with 16 clients stat-ing over one
+mount, at 25 us a LOOKUP. So the reading side is one owned value, `rpc::Role` (input buffer,
+session bindings, placement, callback path), and [`rpc/follow.rs`](crates/glidenfs/src/rpc/follow.rs)
+moves it between threads. Holding the value is the only way to read, so records are still
+authenticated and admitted in the order they arrived.
+
+* A connection starts with the role on its own thread, its **home**, which reads blocking.
+  A client with one request outstanding never leaves that path.
+* On the first overlap, for a request that may run on a follower (`Needs::lends`: a name
+  walk or a READ), the home hands the request to a worker, leaves the role in the
+  connection's slot, arms the socket one-shot in the export's `epoll` set and sleeps. It
+  runs nothing while the role is lent.
+* A **follower** (a worker waiting in that set) is woken by bytes, takes the role, admits
+  one record, puts the role back, re-arms the socket (`EPOLL_CTL_MOD`, which sees bytes
+  already there) and only then runs the request. Bytes the role has buffered are invisible
+  to the socket, so it arms for room to write too and is woken at once.
+* A follower never waits for the peer. Half a record, a large one, end of stream, a full
+  socket, a callback to send, no room in the connection's budget, a stop, or a connection
+  that is calm again gives the role back to the home, which keeps every deadline and runs
+  the reader's loop unchanged.
+
+A follower counts against the export's 64 workers. One stays while any connection is in the
+set, so that nobody has to be woken to hand the role on; the rest go after a second without
+work. Without a descriptor or a free worker the role is not lent.
+A Kerberos export never lends it, nor does a connection that has carried an ownership
+call (`--owners`): a holder's connection is read by one thread. Stock clients of the same
+server are lent like any other.
+
 ### Which thread runs a request
+
+"The reader" below is whichever thread holds the role.
 
 SEQUENCE's admission leaves one value, `nfs::Admitted` (`nfs/request.rs`), and
 running it is the only way the operations after SEQUENCE execute. Where it runs
@@ -860,7 +897,8 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   time; it delays its own export alone.
 * **Threads** are one reader per connection (at most 1,088), one for the
   listener, and at most 64 workers, started when a request
-  needs one and gone after a second without work, so an idle export holds none.
+  needs one and gone after a second without work, so an idle export holds none, or one
+  follower while a connection has lent its reading side (above).
   `pids.max` of the export's cgroup caps them all.
 * **Memory** of the whole export process, page cache included, is capped by
   `memory.max` of its cgroup: each export is its own process, so one export's
@@ -869,7 +907,8 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
 * **Descriptors.** See [Descriptors](#descriptors). Each export's process has a
   limit of its own and divides all of it.
   A connection that has had a request leave its reader, or carries a callback
-  path, holds an eventfd for each. Without a spare descriptor its reader looks
+  path, holds an eventfd for each. An export that has lent a reading side holds an
+  `epoll` descriptor and one eventfd to end its followers. Without a spare descriptor its reader looks
   again every 10 ms.
 
 Not covered: kernel socket buffers, thread stacks and filesystem state.
@@ -1849,6 +1888,14 @@ once the mark covering its last write is on disk; past 64 held files, those are
 written out early and the next mark covers them. A failed write-out or mark
 ends the owner.
 
+The mark holds how far changes have run and, apart from it, how far they are
+saved. Only the flush moves the second, with the write of the mark on disk
+before the owner is answered; the mark written before a batch of names moves the
+first alone, since the data before it may not be written out. A sync therefore
+writes no ownership table, and after a restart a log is saved as far as the
+larger of the table and the mark say, except after a failed flush, where the
+table's word stands.
+
 **Who may be lent a folder.** Under a grant no permission is asked, so the
 server lends only where plain NFS already takes the client's ids as claimed:
 an export with neither root squash nor a forced identity
@@ -1862,7 +1909,10 @@ request is placed: its object's chain of folders is kept
 ([`parents.rs`](crates/glidenfs/src/owner/parents.rs)) and all of it is dropped
 when anything is renamed, linked or removed. Only a folder has
 anything below it, so removing or renaming another object takes no lent folder
-with it: it is claimed as touched, not moved. A request that moves nothing then
+with it: it is claimed as touched, not moved. A name may show something else
+between being read and being claimed, so a remove or rename that finds one was
+taken meanwhile reads its names again, and while it runs nothing below the
+folder whose name it takes is lent. A request that moves nothing then
 asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
 whether anything is in the way (`server::clear`, proven to be what a step would
 answer) and takes no lock that another such request holds but to note itself as
@@ -1915,6 +1965,11 @@ answers as values; `tests/calls.rs` sends each request through a real mount. `sr
 needs (pre-faulted, locked, not moved by compaction) and what a file system
 must keep elsewhere; `tests/restart.rs` kills the server 2,000 times under
 compaction (needs root).
+
+A write that waits keeps its own buffer, so waiting writes use one 1 MiB buffer
+for each blocked thread and never more than the program itself holds in that
+write; there are at most 32,768 such buffers (`WAITING`, `fuse/slots.rs`), and
+reading stops if one cannot be locked.
 
 ## Client NFS (not wired)
 

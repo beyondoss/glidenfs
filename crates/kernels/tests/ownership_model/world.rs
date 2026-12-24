@@ -88,6 +88,8 @@ pub struct Scenario {
     pub mute: bool,
     /// Changes the server cannot run.
     pub fails: u8,
+    /// Changes the server's machine could not run yet (no room): sent again.
+    pub postpones: u8,
     /// Holder 0's clock falls a third of a lease behind, unannounced.
     pub drifts: u8,
     /// The sandbox dies, holder and log with it.
@@ -127,6 +129,9 @@ pub struct Scenario {
     pub alone: bool,
     /// A plain move is admitted and runs for a while before it lands.
     pub long_moves: bool,
+    /// The plain client's move is read and asked about in two steps, and
+    /// meanwhile another client may put the folder `E` under its name.
+    pub raced: bool,
     /// The plain client makes its requests again and again.
     pub again: bool,
     /// A folder of holder 0's that nobody else touches: it is lent whenever
@@ -166,6 +171,7 @@ pub const NOTHING: Scenario = Scenario {
     reboots: 0,
     mute: false,
     fails: 0,
+    postpones: 0,
     drifts: 0,
     slow: false,
     nonstop: false,
@@ -179,6 +185,7 @@ pub const NOTHING: Scenario = Scenario {
     unplaced: false,
     alone: false,
     long_moves: false,
+    raced: false,
     again: false,
     aside: None,
     pending: false,
@@ -406,6 +413,7 @@ pub struct Left {
     pub crashes: u8,
     pub reboots: u8,
     pub fails: u8,
+    pub postpones: u8,
     pub drifts: u8,
     pub deaths: u8,
     pub restarts: u8,
@@ -430,6 +438,15 @@ pub struct World {
     pub delegated: Option<At>,
     /// What a plain move that was admitted and has not landed is on.
     pub moving: Option<At>,
+    /// The plain client's move has read its name: whether it showed `E` then,
+    /// and how many moves had ended.
+    pub placed: Option<(bool, u8)>,
+    /// Requests that took a name and have ended.
+    pub names_ended: u8,
+    /// The name the plain client moves shows `E`.
+    pub swapped: bool,
+    /// A move was told to read its name again.
+    pub again: bool,
     /// The server knows of the delegation (false after a restart until
     /// reclaimed).
     pub known: bool,
@@ -488,6 +505,9 @@ pub enum Action {
     Pump(usize, holder::Due),
     /// The server runs the oldest change of this holder's, or fails to.
     Finish(u64, bool),
+    /// The server's machine could not run the oldest change of this owner's
+    /// now: it is told to run again.
+    Postpone(u64),
     Flushed(u64, u64, usize, bool),
     Lapse(u64),
     /// A day passes with the owners whose lease ran out saying nothing.
@@ -498,6 +518,8 @@ pub enum Action {
     Open(usize),
     /// A program closes `f`.
     Close(usize),
+    /// Another client renames `E` onto the name the plain client moves.
+    Swap,
     /// The server runs a rename sent beside the log.
     Execute(usize),
     Deliver(Msg),
@@ -576,6 +598,10 @@ impl World {
             recalls: 0,
             delegated: None,
             moving: None,
+            placed: None,
+            names_ended: 0,
+            swapped: false,
+            again: false,
             known: true,
             plain_locked: false,
             net: BTreeSet::new(),
@@ -603,6 +629,7 @@ impl World {
                 crashes: s.crashes,
                 reboots: s.reboots,
                 fails: s.fails,
+                postpones: s.postpones,
                 drifts: s.drifts,
                 deaths: s.deaths,
                 restarts: s.restarts,

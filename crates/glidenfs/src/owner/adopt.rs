@@ -239,6 +239,7 @@ impl Ownership {
             who: owner,
             touched: vec![Vec::new()],
             moves: false,
+            stale: false,
         })?;
         self.apply(core, effects)?;
         match reply {

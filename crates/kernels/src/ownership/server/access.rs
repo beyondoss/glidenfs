@@ -388,7 +388,7 @@ fn fence(s: Server, i: usize, who: OwnerId, now: Millis) -> (result: Server)
 /// An access runs with no grant in its way. A lapsed owner in the way is over,
 /// as is one overdue for a lease; any other is taken back.
 #[verifier::loop_isolation(false)]
-pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, now: Millis) -> (result: (
+pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, stale: bool, now: Millis) -> (result: (
     Server,
     Out,
 ))
@@ -396,12 +396,15 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
         inv(s),
     ensures
         inv(result.0),
-        !moves && clear_of(s.grants@, s.waiters@, who, touched@) ==> result.0 == s
+        // What was read too long ago is read again before anything is decided.
+        stale ==> result.0 == s && result.1.reply is Again && result.1.proceed@.len() == 0,
+        !stale && !moves && clear_of(s.grants@, s.waiters@, who, touched@) ==> result.0 == s
             && result.1.reply is Admit && result.1.proceed@.len() == 0,
         result.0.last == s.last,
         kept(result.0.grants@, s.grants@),
-        result.1.reply is Admit || result.1.reply is Wait || result.1.reply is Flush,
-        explained_at(s, Event::Access { who, touched, moves }, now, result.0.grants@),
+        result.1.reply is Admit || result.1.reply is Wait || result.1.reply is Flush
+            || result.1.reply is Again,
+        explained_at(s, Event::Access { who, touched, moves, stale }, now, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
         result.1.reply is Admit ==> forall|i: int, t: int|
@@ -426,7 +429,7 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
             ) || taken(touched@, moves, node),
 {
     let ghost start = s;
-    let ghost event = Event::Access { who, touched, moves };
+    let ghost event = Event::Access { who, touched, moves, stale };
     let mut s = s;
     let mut proceed = Vec::new();
     assert forall|k: int| 0 <= k < s.grants@.len() implies s.grants@.contains(#[trigger] s.grants@[k]) by {}
@@ -434,6 +437,9 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
         let k = choose|k: int|
             0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started.0
                 > s.logs@[k].applied.0;
+    }
+    if stale {
+        return (s, Out { reply: Reply::Again, proceed });
     }
     if !moves && clear(&s.grants, &s.waiters, who, &touched) {
         return (s, Out { reply: Reply::Admit, proceed });
@@ -446,7 +452,7 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
             s.waiters == start.waiters,
             s.cooled == start.cooled,
             s.lease == start.lease,
-            event == (Event::Access { who, touched, moves }),
+            event == (Event::Access { who, touched, moves, stale }),
             kept(s.grants@, start.grants@),
             explained_at(start, event, now, s.grants@),
             told(start, s.grants@, proceed@),

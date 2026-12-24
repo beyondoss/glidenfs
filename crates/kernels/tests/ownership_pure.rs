@@ -1,7 +1,7 @@
 //! The small kernels, case by case.
 use glidenfs_kernels::ownership::holder::{self, Clock, Due, Event, Holder, Room, gone, step};
 use glidenfs_kernels::ownership::parents::touched;
-use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
+use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked, reloaded};
 use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
 use glidenfs_kernels::ownership::valid::{Data, From, is_source, plan};
 use glidenfs_kernels::ownership::{
@@ -57,11 +57,26 @@ fn a_read_takes_the_newest_write_then_the_server_then_zeros() {
 fn the_mark_never_goes_back_and_always_changes() {
     let old = Mark {
         position: Position(10),
+        saved: Position(6),
         count: 3,
     };
-    for (position, want) in [(4, 10), (10, 10), (12, 12)] {
-        let new = marked(old, Position(position));
-        assert_eq!((new.position.0, new.count), (want, 4), "{position}");
+    for (position, synced, want) in [
+        (4, false, (10, 6)),
+        (4, true, (10, 6)),
+        (10, false, (10, 6)),
+        (8, true, (10, 8)),
+        (12, false, (12, 6)),
+        (12, true, (12, 12)),
+    ] {
+        let new = marked(old, Position(position), synced);
+        assert_eq!(
+            (new.position.0, new.saved.0, new.count),
+            (want.0, want.1, 4),
+            "{position} {synced}"
+        );
+    }
+    for (table, unsaved, want) in [(2, false, 6), (8, false, 8), (2, true, 2)] {
+        assert_eq!(reloaded(Position(table), old, unsaved).0, want);
     }
 }
 
@@ -125,6 +140,7 @@ fn ask(s: Server, nodes: &[u64], busy: Vec<Node>, moving: Vec<Node>) -> (Server,
         busy,
         held: Vec::new(),
         moving,
+        taking: Vec::new(),
         revoked: false,
         stale: false,
         room: 1,
@@ -141,6 +157,7 @@ fn a_file_of_unknown_folder_meets_every_other_grant() {
             who: OwnerId(who),
             touched: vec![Node::new()],
             moves: false,
+            stale: false,
         };
         let (_, out) = server::step(s.clone(), event, Millis(0));
         assert_eq!(out.reply == Reply::Admit, admitted, "{who}");
@@ -213,6 +230,61 @@ fn a_file_with_two_names_is_reached_where_the_owner_found_it() {
     assert_eq!(reach(1, None, false), Reach::Look);
 }
 
+/// A server that crashes can undo a create its holder has the handle of.
+#[test]
+fn a_new_object_is_named_by_id_until_its_create_is_durable() {
+    assert!(!holder::named_by_handle(Some(Position(3)), Position(2)));
+    assert!(holder::named_by_handle(Some(Position(3)), Position(3)));
+    assert!(holder::named_by_handle(None, Position(0)));
+}
+
+/// A holder of nothing, asked for a grant back: the server may be waiting for
+/// it, so it is told at once.
+#[test]
+fn a_grant_the_holder_does_not_have_is_given_back_at_once() {
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let number = GrantId(7);
+    let (_, tell) = holder::step(holder, holder::Event::Recalled { number }, clock);
+    assert_eq!(tell, holder::Tell::Release { number });
+}
+
+/// A request that crosses a grant waits until the grant is given back: sent with
+/// the grant still held, the server would have to take it from under it.
+#[test]
+fn a_crossing_is_not_sent_while_its_own_grant_is_held() {
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let event = holder::Event::Granted {
+        number: GrantId(1),
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        room: Room {
+            opens: 0,
+            locks: 0,
+            blocks: 0,
+            inodes: 0,
+        },
+    };
+    let (holder, _) = holder::step(holder, event, clock);
+    let rename = holder::Call {
+        names: vec![chain(&[1, 2]), chain(&[3, 4])],
+        links: 1,
+        opened: None,
+        kind: holder::Kind::Outside,
+    };
+    let (_, answer) = holder::call(holder, rename, clock);
+    assert_eq!(answer, holder::Answer::Wait);
+}
+
 // Kept: the shell asks `clear` in place of a step, and no wire test reaches a
 // waiter left by one who is let through.
 #[test]
@@ -258,6 +330,7 @@ fn access(s: Server, at: u64) -> (Server, Reply) {
         who: OwnerId(2),
         touched: vec![chain(&[1, 2])],
         moves: false,
+        stale: false,
     };
     let (s, out) = server::step(s, event, Millis(at));
     (s, out.reply)

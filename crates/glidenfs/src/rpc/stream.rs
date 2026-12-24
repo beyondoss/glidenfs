@@ -24,7 +24,7 @@ pub(crate) mod socket;
 use super::ReplyFrame;
 use crate::{
     buffers::{Buffer, Buffers, Share},
-    limits::{CONNECTION_REPLIES, RECORD_DEADLINE},
+    limits::{CONNECTION_REPLIES, RECORD_DEADLINE, SMALL_RECORD},
     session::Bindings,
     sync::lock_io,
     wake::Wake,
@@ -199,6 +199,26 @@ impl<T: Transport> ReplyStream<T> {
             replies: Arc::clone(self),
             counted: true,
         })
+    }
+
+    /// The socket is full: only the home can finish the send.
+    pub(super) fn stalled(&self) -> bool {
+        // A poisoned outbox is reported by `lock_io` and fails the home too.
+        lock_io(&self.outbox).is_ok_and(|outbox| outbox.stalled.is_some())
+    }
+
+    /// Whether [`ReplyStream::wait_for_room`] would return at once.
+    pub(super) fn has_room(&self, buffers: &Buffers) -> io::Result<bool> {
+        let charge = self.charge()?;
+        Ok(charge < CONNECTION_REPLIES && !(charge != 0 && buffers.exhausted()))
+    }
+
+    /// Whether the peer is past its pre-authentication deadline for good.
+    pub(super) fn authenticated(&self) -> io::Result<bool> {
+        match self.transport.socket() {
+            Some(socket) => Ok(socket.preauth_left()?.is_none()),
+            None => Ok(true),
+        }
     }
 
     /// Requests of this connection on workers now.
@@ -627,10 +647,45 @@ fn join(
     (read, replies)
 }
 
+/// What of the next record has arrived.
+pub(super) enum Arrived {
+    Nothing,
+    /// Some of it, or more than a small buffer takes, or in fragments.
+    Part,
+    /// All of one small record: reading it waits for nobody.
+    Record,
+}
+
+/// What of the next record can be read without waiting for the peer.
+pub(super) fn arrived(input: &mut io::BufReader<ReadHalf>) -> io::Result<Arrived> {
+    if input.buffer().is_empty() {
+        if input.get_ref().socket.arrived() == 0 {
+            return Ok(Arrived::Nothing);
+        }
+        // Something is there, so this read returns at once.
+        input.fill_buf()?;
+    }
+    let Some(mark) = input.buffer().first_chunk::<4>() else {
+        return Ok(Arrived::Part);
+    };
+    let mark = u32::from_be_bytes(*mark);
+    let body = (mark & !super::LAST) as usize;
+    let whole = body.saturating_add(4);
+    let last = mark & super::LAST != 0;
+    let here = input.buffer().len();
+    if !last || body > SMALL_RECORD {
+        return Ok(Arrived::Part);
+    }
+    if here >= whole || here + input.get_ref().socket.arrived() >= whole {
+        return Ok(Arrived::Record);
+    }
+    Ok(Arrived::Part)
+}
+
 /// What ends the reader of a peer that sent nothing for the idle timeout: the
 /// server's own decision, not a failure of the connection.
 #[derive(Debug)]
-pub(crate) struct Idle(Duration);
+pub(crate) struct Idle(pub(super) Duration);
 
 impl std::fmt::Display for Idle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
