@@ -20,6 +20,8 @@ mod rare;
 mod server;
 #[path = "lent/stale.rs"]
 mod stale;
+#[path = "lent/waiting.rs"]
+mod waiting;
 
 use glidenfs_client::{fuse, mount, nfs::Route, supervisor};
 use glidenfs_wire::owner::PROGRAM;
@@ -496,6 +498,18 @@ fn parent() -> io::Result<()> {
         rare::run(&dir, "silence", server.id())?;
         unmounted(&dir, "c", c)?;
     }
+    if wanted("waiting") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let w = mounted(&dir, "w", way)?;
+        let mut phase = again("waiting")?;
+        phase.env(DIR, &dir).env(PID, server.id().to_string());
+        let status = phase.status()?;
+        check(
+            || format!("the waiting writers ended: {status}"),
+            status.success(),
+        )?;
+        unmounted(&dir, "w", w)?;
+    }
     if wanted("stale") {
         let way = through(server.address(), dir.join("cut"))?;
         let p = mounted(&dir, "p", way)?;
@@ -544,6 +558,8 @@ fn main() -> io::Result<()> {
             Err(_) => program(&dir()?),
         },
         Ok("parent") => parent(),
+        Ok("writer") => waiting::program(&dir()?),
+        Ok("waiting") => waiting::run(&dir()?),
         _ if guest::is_init() => guest::init(|| {
             Command::new("ip")
                 .args(["link", "set", "lo", "up"])

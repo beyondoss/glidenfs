@@ -31,13 +31,11 @@ pub(super) fn own_identity() -> io::Result<Policy> {
         // Every id but the two the kernel reserves.
         window: u32::MAX,
         root_squash: false,
-        forced: std::env::var_os(AS_CLAIMED)
-            .is_none()
-            .then(|| Credentials {
-                uid: rustix::process::geteuid().as_raw(),
-                gid: rustix::process::getegid().as_raw(),
-                groups: groups.iter().map(|g| g.as_raw()).collect(),
-            }),
+        forced: std::env::var_os(AS_CLAIMED).is_none().then(|| Credentials {
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+            groups: groups.iter().map(|g| g.as_raw()).collect(),
+        }),
     })
 }
 
