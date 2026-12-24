@@ -1,0 +1,188 @@
+//! A small NFSv4.1 client (RFC 8881) for the GlideNFS server, for the files
+//! the sandbox does not own.
+//!
+//! It starts no thread and caches nothing but the reads it was asked to do
+//! ahead. What must survive the process is kept in the caller's [`Store`].
+//! A call that cannot run is told to the caller: a lock held elsewhere is
+//! [`Error::Status`] of NFS4ERR_DENIED, never a wait.
+//!
+//! A connection that fails is opened again and the request resent under its
+//! slot and sequence, so the server runs it once. When the server restarted, a
+//! request that may have run and is not repeatable is
+//! [`Error::Indeterminate`]; everything else is sent again after the opens and
+//! locks were reclaimed.
+mod attr;
+mod compound;
+mod decide;
+mod establish;
+mod files;
+mod io;
+mod locks;
+mod open;
+mod rpc;
+mod session;
+mod store;
+
+pub use attr::SetAttr;
+pub use decide::Class;
+pub use files::{Entry, Listing, Node, Special};
+pub use glidenfs_kernels::range::Range;
+pub use io::{Reader, Written};
+pub use open::How;
+pub use rpc::{Cred, Route};
+pub use store::{Locks, Memory, OpenId, Opened, Session, Store};
+
+use glidenfs_wire::xdr::Status;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+/// Why a call did not do what was asked.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The server said so.
+    Status(Status),
+    /// The server restarted while the request was out: it may or may not have
+    /// run.
+    Indeterminate,
+    /// No answer within the client's patience.
+    Unreachable,
+    /// The open or its lock could not be reclaimed after a restart.
+    Lost,
+    /// A reply that is not one.
+    Protocol(&'static str),
+    /// A thread panicked while it held part of the client.
+    Poisoned,
+}
+
+impl From<Status> for Error {
+    /// A reply that does not decode.
+    fn from(status: Status) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(status) => write!(f, "nfsstat4 {}", status.0),
+            Self::Indeterminate => f.write_str("the server restarted: the outcome is unknown"),
+            Self::Unreachable => f.write_str("the server did not answer"),
+            Self::Lost => f.write_str("state was lost in a server restart"),
+            Self::Protocol(what) => write!(f, "bad reply: {what}"),
+            Self::Poisoned => f.write_str("a thread of the client panicked"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The client's result.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// What a client is made of.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The server.
+    pub route: Route,
+    /// co_ownerid: names this client at the server.
+    pub owner: Vec<u8>,
+    /// co_verifier: the same for every process of one boot of the sandbox, new
+    /// after a reboot, which ends the old boot's opens and locks.
+    pub verifier: u64,
+    /// Slots asked for, and so the most connections.
+    pub slots: u32,
+    /// How long a call waits for the server before it says so.
+    pub patience: Duration,
+}
+
+/// What the server told of itself at the start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The lease: state is kept this long after the last renewal.
+    pub lease: Duration,
+    /// The most bytes of one READ.
+    pub read: u32,
+    /// The most bytes of one WRITE.
+    pub write: u32,
+}
+
+/// What went wrong and was recovered from.
+#[derive(Debug, Default)]
+pub struct Counts {
+    /// Connections that failed.
+    pub connection_errors: AtomicU64,
+    /// Sessions established again.
+    pub recoveries: AtomicU64,
+    /// Opens or locks a restart lost.
+    pub lost: AtomicU64,
+}
+
+/// A client of one export.
+pub struct Client {
+    route: Route,
+    owner: Vec<u8>,
+    verifier: u64,
+    patience: Duration,
+    store: Arc<dyn Store>,
+    slots: session::Slots,
+    /// Held while the session is established again.
+    session: Mutex<Option<Session>>,
+    limits: Mutex<Limits>,
+    /// The last open-owner handed out.
+    last_open: Mutex<u64>,
+    /// What went wrong.
+    pub counts: Counts,
+}
+
+impl Client {
+    /// Connect, resuming the session `store` holds or establishing one.
+    pub fn connect(config: Config, store: Arc<dyn Store>) -> Result<Self> {
+        let resumed = store.session();
+        let client = Self {
+            route: config.route,
+            owner: config.owner,
+            verifier: config.verifier,
+            patience: config.patience,
+            store,
+            slots: session::Slots::new(resumed.map_or(config.slots, |s| s.slots)),
+            session: Mutex::new(resumed),
+            limits: Mutex::new(Limits {
+                lease: Duration::ZERO,
+                read: 1 << 16,
+                write: 1 << 16,
+            }),
+            last_open: Mutex::new(0),
+            counts: Counts::default(),
+        };
+        if resumed.is_none_or(|s| s.reclaiming) {
+            let mut session = client.session.lock().map_err(|_| Error::Poisoned)?;
+            client.establish(&mut session)?;
+        }
+        client.read_limits()?;
+        Ok(client)
+    }
+
+    /// The server's lease and transfer sizes.
+    pub fn limits(&self) -> Result<Limits> {
+        Ok(*self.limits.lock().map_err(|_| Error::Poisoned)?)
+    }
+
+    fn failed(&self, error: &std::io::Error) {
+        self.counts
+            .connection_errors
+            .fetch_add(1, Ordering::Relaxed);
+        tracing_line(format_args!("connection to {}: {error}", self.route.server));
+    }
+}
+
+/// One line for whoever watches the process.
+fn tracing_line(line: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    // Nothing can be done for a line that cannot be written.
+    drop(writeln!(std::io::stderr(), "glidenfs-client: {line}"));
+}
