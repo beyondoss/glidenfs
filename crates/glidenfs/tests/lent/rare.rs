@@ -541,6 +541,9 @@ fn refused_ids(holder: &Path, there: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What a mount writes to be removed when room is wanted.
+const RECLAIM: usize = 8 << 20;
+
 /// Left free on the volume by [`fill`].
 const SPARE: u64 = 64 << 10;
 /// What a holder writes while the volume is full: more than is left, and
@@ -549,9 +552,9 @@ const SPARE: u64 = 64 << 10;
 const UNSENT: usize = 256 << 10;
 
 /// Take all of the export's free space but [`SPARE`] into a file there.
-fn fill(export: &Path) -> io::Result<File> {
+fn fill(export: &Path, name: &str) -> io::Result<File> {
     use rustix::fs::{FallocateFlags, fallocate};
-    let filler = File::create(export.join("filler"))?;
+    let filler = File::create(export.join(name))?;
     let mut size = 0;
     for step in [32 << 20, 1 << 20, 4096] {
         while fallocate(&filler, FallocateFlags::empty(), size, step).is_ok() {
@@ -582,8 +585,12 @@ fn delayed_by_a_full_volume(
     borrow(holder)?;
     fs::write(holder.join("victim"), vec![1_u8; UNSENT]).map_err(at("victim"))?;
     File::open(holder)?.sync_all().map_err(at("sync victim"))?;
+    // Room that a mount made, and so the server placed: what is removed to
+    // free the room.
+    fs::write(other.join("reclaim"), vec![3_u8; RECLAIM]).map_err(at("reclaim"))?;
     note("lent");
-    let filler = fill(export).map_err(at("fill"))?;
+    // The disk is filled behind the server's back (a file it does not know).
+    let filler = fill(export, "filler").map_err(at("fill"))?;
     note("filled");
     let data = vec![7_u8; UNSENT];
     fs::write(holder.join("big"), &data).map_err(at("write big"))?;
@@ -595,13 +602,10 @@ fn delayed_by_a_full_volume(
         || "the big file reached a full volume".into(),
         !fs::metadata(there.join("big")).is_ok_and(|m| m.len() == UNSENT as u64),
     )?;
-    // Another mount frees the room, outside the lent folder. The filler was
-    // made on the disk, not through the server: a look through the mount
-    // lets the server place it, as it does any file it is told of.
-    fs::metadata(other.join("filler")).map_err(at("look at filler"))?;
+    // Another mount frees room, outside the lent folder: the remove gets
+    // through, and the postponed write goes on by itself.
     let began = Instant::now();
-    drop(filler);
-    fs::remove_file(other.join("filler")).map_err(at("remove filler"))?;
+    fs::remove_file(other.join("reclaim")).map_err(at("remove reclaim"))?;
     note(&format!("freed in {:?}", began.elapsed()));
     same_at_the_server(holder, there).map_err(at("same"))?;
     check(
@@ -611,7 +615,7 @@ fn delayed_by_a_full_volume(
     note("same");
     // Full again, and the holder's next write is postponed: a remove inside
     // its folder.
-    let filler = fill(export).map_err(at("fill again"))?;
+    let again = fill(export, "again").map_err(at("fill again"))?;
     fs::write(holder.join("more"), &data).map_err(at("write more"))?;
     thread::sleep(DURABLE);
     let began = Instant::now();
@@ -627,8 +631,10 @@ fn delayed_by_a_full_volume(
         began.elapsed()
     );
     // Room again, so that nothing is left waiting.
-    drop(filler);
-    fs::remove_file(export.join("filler")).map_err(at("remove filler again"))?;
+    drop((filler, again));
+    for name in ["filler", "again"] {
+        fs::remove_file(export.join(name)).map_err(at("remove filler"))?;
+    }
     joined_remove(removing)?;
     same_at_the_server(holder, there).map_err(at("same again"))?;
     println!("LENT changes the full volume could not run arrived after space was freed");
