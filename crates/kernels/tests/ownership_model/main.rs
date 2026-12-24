@@ -125,6 +125,16 @@ impl Owned {
             if let Some(next) = w.apply(s, action) {
                 *w = next;
             }
+            // A writer that never stops never leaves its log empty.
+            for h in 0..2 {
+                if s.nonstop
+                    && !s.files[h].is_empty()
+                    && w.holders[h].h.entries.is_empty()
+                    && let Some(next) = w.apply(s, Action::Write(h, s.files[h][0]))
+                {
+                    *w = next;
+                }
+            }
         };
         for h in 0..2 {
             if w.holders[h].paused != Paused::No || self.unborn(w, h) {
@@ -137,9 +147,6 @@ impl Owned {
                 go(w, Action::Unlock(h));
             }
             go(w, Action::Written(h));
-            if s.nonstop && !s.files[h].is_empty() {
-                go(w, Action::Write(h, s.files[h][0]));
-            }
             for due in owed(&w.holders[h].h, w.clock(h)) {
                 go(w, Action::Pump(h, due));
             }

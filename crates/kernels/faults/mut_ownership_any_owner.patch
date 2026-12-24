@@ -1,5 +1,5 @@
+No honest holder names another's number (a copy takes its own id), so only the proof sees this.
 verus: refused
-tests: scenarios::copies
 --- a/crates/kernels/src/ownership/server/list.rs
 +++ b/crates/kernels/src/ownership/server/list.rs
 @@ -191,7 +191,7 @@

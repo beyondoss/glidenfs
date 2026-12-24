@@ -345,7 +345,12 @@ pub fn step(s: Server, event: Event, now: u64) -> (result: (Server, Reply))
             && result.1 == (Reply::Stale { number: number.0 })),
         event matches Event::Renew { owner, number } ==> (!live(s, owner.0, number.0) ==> result.0 == s
             && result.1 == (Reply::Stale { number: number.0 })),
-        // A change is told to run only as the next position of a live sender.
+        // A change is told to run only as the next position of a live sender,
+        // never past a gap.
+        result.1 matches Reply::Apply { seq } ==> (event matches Event::Change { owner, .. }
+            && exists|i: int|
+            0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner.0 && seq
+                == s.logs@[i].started + 1),
         result.1 matches Reply::Apply { seq } ==> (event matches Event::Change {
             owner,
             number,

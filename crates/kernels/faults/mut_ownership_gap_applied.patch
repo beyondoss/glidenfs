@@ -1,7 +1,7 @@
 verus: refused
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -105,7 +105,7 @@
+@@ -107,7 +107,7 @@
      if boot != log.boot {
          return (s, Reply::Done);
      }

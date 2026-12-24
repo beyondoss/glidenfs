@@ -3,7 +3,7 @@ verus: refused
 tests: scenarios::slow_server
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -133,7 +133,7 @@
+@@ -135,7 +135,7 @@
              0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started
                  > s.logs@[k].applied;
      }

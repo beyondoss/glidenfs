@@ -3,7 +3,7 @@ verus: refused
 tests: scenarios::slow_server
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -108,7 +108,7 @@
+@@ -110,7 +110,7 @@
      if seq == 0 || seq - 1 != log.started {
          return (s, Reply::Position { upto: log.applied });
      }

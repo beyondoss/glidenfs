@@ -3,7 +3,7 @@ verus: refused
 tests: scenarios::guest_and_server
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -102,9 +102,6 @@
+@@ -104,9 +104,6 @@
          return (s, stale);
      }
      // From a guest that has since booted again, or one not yet heard of.

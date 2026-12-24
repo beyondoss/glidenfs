@@ -310,6 +310,8 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
             _ => false,
         },
         h.lost && !(event is Cleared || event is GuestRestarted) ==> result.0.lost,
+        // A copy never keeps the original's id.
+        event matches Event::Woke { copy } ==> (copy ==> result.1 is NewOwner),
         // A lock leaves the list only when its program or the server says so,
         // or everything goes.
         !(event is Confirmed || event is GuestRestarted || event is Woke || event is Cleared)

@@ -14,7 +14,7 @@ tests: scenarios::copies
      if matches!(asked.kind, Kind::Outside) {
 --- a/crates/kernels/src/ownership/holder.rs
 +++ b/crates/kernels/src/ownership/holder.rs
-@@ -316,7 +316,7 @@
+@@ -318,7 +318,7 @@
              ==> result.0.locks@.len() >= h.locks@.len(),
  {
      // Unannounced: nothing is heard until the platform says which this is.

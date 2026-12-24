@@ -2,7 +2,7 @@ verus: refused
 tests: scenarios::server_restart
 --- a/crates/kernels/src/ownership/holder.rs
 +++ b/crates/kernels/src/ownership/holder.rs
-@@ -343,7 +343,7 @@
+@@ -345,7 +345,7 @@
          Event::Position { upto } => {
              let mut h = h;
              if !h.lost && h.base <= upto && upto <= h.written {

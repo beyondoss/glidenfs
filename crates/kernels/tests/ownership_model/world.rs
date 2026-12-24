@@ -254,8 +254,9 @@ pub struct Side {
     /// What its disk kept of the log at the last guest crash, until the
     /// server has said where it got to.
     pub kept: Option<u64>,
-    /// A rename or link waiting for the log to reach this far.
-    pub blocked: Option<(At, u64)>,
+    /// A rename or link not yet made: waiting for the log to reach a position,
+    /// or, with none, to be asked again.
+    pub blocked: Option<(At, Option<u64>)>,
     /// Positions a new log at the server started past, none of them ours.
     pub skipped: u64,
     /// The largest position an fsync asked for.

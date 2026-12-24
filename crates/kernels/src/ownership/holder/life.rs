@@ -156,6 +156,9 @@ pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, 
         !copy && h.grants@.len() == 0 && h.locks@.len() == 0 && h.entries@.len() == 0 ==> result.1 is Done
             && result.0.base == h.base,
         result.1 is Done || result.0.grants@.len() == 0 && result.0.locks@.len() == 0,
+        // A copy, or one that did not sleep clean, is not who it was.
+        copy || h.grants@.len() > 0 || h.locks@.len() > 0 || h.entries@.len() > 0
+            ==> result.1 is NewOwner,
 {
     let mut h = h;
     h.generation = generation;

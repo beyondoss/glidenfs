@@ -3,7 +3,7 @@ verus: refused
 tests: scenarios::copies
 --- a/crates/kernels/src/ownership/holder/life.rs
 +++ b/crates/kernels/src/ownership/holder/life.rs
-@@ -160,7 +160,7 @@
+@@ -163,7 +163,7 @@
      let mut h = h;
      h.generation = generation;
      h.until = 0;

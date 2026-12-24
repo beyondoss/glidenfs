@@ -109,13 +109,14 @@ impl World {
             let Some((at, upto)) = self.holders[h].blocked else {
                 continue;
             };
-            match holder::saved(&self.holders[h].h, upto) {
-                Saved::Yes => {
+            match upto.map(|upto| holder::saved(&self.holders[h].h, upto)) {
+                None => self.border(s, h, at),
+                Some(Saved::Yes) => {
                     self.holders[h].blocked = None;
                     self.cross(s, h, at);
                 }
-                Saved::Lost => self.holders[h].blocked = None,
-                Saved::NotYet => {}
+                Some(Saved::Lost) => self.holders[h].blocked = None,
+                Some(Saved::NotYet) => {}
             }
         }
     }
@@ -386,19 +387,22 @@ impl World {
     fn border(&mut self, s: &Scenario, h: usize, at: At) {
         let (next, answer) = self.answer(s, h, at, Kind::Outside);
         self.holders[h].h = next;
-        match answer {
+        self.holders[h].blocked = match answer {
             Answer::Local => {
                 self.broken = Some("a change across the grant's edge was answered alone");
+                None
             }
-            Answer::After { upto } => self.holders[h].blocked = Some((at, upto)),
+            Answer::After { upto } => Some((at, Some(upto))),
+            Answer::Wait => Some((at, None)),
             Answer::Server => {
                 if !self.arrived(h) {
                     self.broken = Some("a change sent past the log overtook it");
                 }
                 self.cross(s, h, at);
+                None
             }
-            Answer::Wait | Answer::Error => {}
-        }
+            Answer::Error => None,
+        };
     }
 
     fn cross(&mut self, _: &Scenario, h: usize, at: At) {

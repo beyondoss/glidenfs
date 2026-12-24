@@ -82,7 +82,9 @@ pub(super) fn change(s: Server, owner: u64, boot: u64, number: u64, seq: u64) ->
         result.0.grants == s.grants,
         !live(s, owner, number) ==> result.0 == s && result.1 == (Reply::Stale { number }),
         result.1 matches Reply::Apply { seq: told } ==> told == seq && live(s, owner, number)
-            && exists|i: int|
+            && (exists|i: int|
+            0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner && seq
+                == s.logs@[i].started + 1) && exists|i: int|
             0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner
                 && result.0.logs@[i].boot == boot && result.0.logs@[i].started == seq
                 && result.0.logs@[i].applied < seq,
