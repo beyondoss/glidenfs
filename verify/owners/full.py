@@ -34,6 +34,11 @@ def stop_here(name, why):
     check(name, False, why)
     for pid, _ in processes():
         os.kill(int(pid), signal.SIGKILL)
+    # A hard mount of a dead server would hold this script at exit: fail its calls.
+    for line in open("/proc/self/mountinfo"):
+        words = line.split()
+        if words[4] == MNT:
+            sh(f"echo 1 >/sys/fs/nfs/{words[2]}/shutdown")
     sh(f"umount -f -l {MNT}")
     try:
         print(open("/tmp/full.err").read()[-3000:])
