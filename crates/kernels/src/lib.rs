@@ -21,6 +21,7 @@ pub mod opcode;
 pub mod principal;
 pub mod range;
 pub mod reply;
+pub mod resume;
 pub mod session_replay;
 pub mod shares;
 pub mod stateid;

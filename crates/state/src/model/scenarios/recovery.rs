@@ -170,5 +170,63 @@ pub fn scenarios() -> Vec<Scenario> {
     s.errors = 1;
     all.push(s);
 
+    all.extend(resumes());
+    all
+}
+
+/// A planned restart: stop, start with the saved state, and every start that
+/// must not load it. `resume_*.patch`.
+fn resumes() -> Vec<Scenario> {
+    let mut all = Vec::new();
+
+    // Client 0 holds an open that denies writes and a lock, client 1 an
+    // open. After any start, client 1 still cannot write what 0 denied.
+    let mut s = base(
+        "resume",
+        2,
+        vec![
+            call(1, 0, 1, &[PF0, write()]),
+            restarted(call(1, 1, 1, &[open(A, WRITE, 0)])),
+            restarted(call(0, 0, 1, &[PF0, write_as(held(1))])),
+        ],
+        &[
+            Witness::Resumed,
+            Witness::ImageRefused,
+            Witness::ResumeRevoked,
+            Witness::ResumeDropped,
+        ],
+    );
+    s.setup = vec![
+        call(
+            0,
+            0,
+            1,
+            &[open(A, WRITE, WRITE), lock(StateId::CURRENT, 0, 4)],
+        ),
+        call(1, 0, 1, &[open(B, READ, 0)]),
+    ];
+    s.recovery = Some(&[]);
+    s.stops = 2;
+    s.errors = 2;
+    all.push(s);
+
+    // A sleeper stays one across the restart, and loses its state to a
+    // conflict after it as before it.
+    let mut s = base(
+        "resume-courtesy",
+        2,
+        vec![
+            restarted(call(1, 0, 1, &[open(A, WRITE, 0)])),
+            after(1, restarted(call(0, 0, 1, &[PF0, write_as(held(1))]))),
+        ],
+        &[Witness::Resumed, Witness::Courtesy, Revoked, Expired],
+    );
+    s.setup = vec![call(0, 0, 1, &[open(A, WRITE, WRITE)])];
+    s.recovery = Some(&[]);
+    s.ticks = &[10];
+    s.stops = 1;
+    s.errors = 1;
+    all.push(s);
+
     all
 }

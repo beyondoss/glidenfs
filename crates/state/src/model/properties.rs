@@ -66,6 +66,11 @@ broken! {
     BEFORE_OBSERVED = 38, "a change's before is the value its directory had when it ran";
     WITHDRAWN = 39, "a withdrawal takes only a waiting request and leaves nothing of it";
     FORBIDDEN_IO = 40, "only a permitted user moves bytes";
+    STALE_LOADED = 41, "a saved state is loaded only if nothing was served since";
+    POLICY_LOADED = 42, "a saved state is loaded only under its own policy";
+    NOT_RESUMED = 43, "a resumed client connects with the client ID it has";
+    REUSED_OTHER = 44, "a stateid's other is given out once";
+    RESUMED_OTHERWISE = 45, "what was held is held after a resume, or revoked for cause";
 }
 
 /// What has to be read before a step to judge it.
@@ -428,8 +433,11 @@ impl Scenario {
             let recorded = w.lost(t.client)
                 || w.disk.replaced & bit(t.client) != 0
                 || recovery && w.disk.records[usize::from(t.client)] != Some(Kind::Eligible);
-            match w.state.states.get(t.id).map(|h| h.held.clone()) {
-                Some(Held::Revoked { .. }) => recovery && !recorded,
+            match w.state.states.get(t.id) {
+                // Nothing can reclaim a file that is gone.
+                Some(h) if matches!(h.held, Held::Revoked { .. }) => {
+                    recovery && !recorded && w.disk.links(h.file) > 0
+                }
                 Some(_) => false,
                 None => !recorded,
             }
@@ -481,7 +489,8 @@ fn broken_properties() -> impl Iterator<Item = Property<Scenario>> {
     }
     // The length is checked: a new bit without its property does not compile.
     let holds: [fn(&Scenario, &World) -> bool; BROKEN.len()] = table!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
-            32 33 34 35 36 37 38 39 40);
+            32 33 34 35 36 37 38 39 40 41 42
+            43 44 45);
     BROKEN
         .iter()
         .zip(holds)

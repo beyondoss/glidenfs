@@ -195,6 +195,19 @@ which covers 1,024 clients of up to 4 connections each. A backlog too small
 refuses nobody either, but drops the SYN, and TCP sends it again only 1 s
 later.
 
+**What State keeps** (not yet written by the server). `State::image` is the
+clients, their sessions' CREATE_SESSION replay, stateids and lock ranges of an
+export at rest: nothing running or waiting, no record write, no grace period,
+nothing failed. `State::resume` loads it: a peer no longer admitted is not
+loaded, an open whose file is gone is loaded revoked with its lock states (no
+record changes: nothing can reclaim an unlinked file), a courtesy client keeps
+its age, and no stateid `other` is given out again. Sessions and slots are not
+kept: the client gets BADSESSION and sends CREATE_SESSION on the client ID it
+has. `kernels::resume::admit` loads it only if it is what the last stop wrote,
+no instance started since, and the export acts for callers as it did. The
+model stops and resumes with the real `image`, `resume` and `admit`
+(`model/restart.rs`, `mut_resume_*`).
+
 ## Real file owners
 
 Each request acts as the user its AUTH_SYS body names, and the Linux kernel
