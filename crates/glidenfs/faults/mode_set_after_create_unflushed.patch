@@ -1,0 +1,17 @@
+A plain create whose mode was set after its name syncs only the folder: the
+mode may be in a later journal transaction, so a power cut can take it back
+from an answered OPEN.
+server: nfs::tests::volume::open::a_mode_set_after_the_create_is_flushed_with_the_file
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -312,8 +312,8 @@
+                 // made the name. A mode set after that may be in a later
+                 // transaction; syncing the file commits up to its mode, and so
+                 // the name before it.
+-                self.writeback
+-                    .sync(if remoded { &file } else { &flushable })?;
++                let _ = remoded;
++                self.writeback.sync(&flushable)?;
+                 Ok(Done::Named { entry, data })
+             }
+             Err(status) => {

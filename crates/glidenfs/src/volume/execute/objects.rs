@@ -307,8 +307,13 @@ impl Volume {
             Err(e) => return Err(e.into()),
         };
         match self.held(who, &file, mode, request) {
-            Ok((entry, data)) => {
-                self.writeback.sync(&flushable)?;
+            Ok((entry, data, remoded)) => {
+                // Syncing the folder commits the journal up to the change that
+                // made the name. A mode set after that may be in a later
+                // transaction; syncing the file commits up to its mode, and so
+                // the name before it.
+                self.writeback
+                    .sync(if remoded { &file } else { &flushable })?;
                 Ok(Done::Named { entry, data })
             }
             Err(status) => {
@@ -325,11 +330,12 @@ impl Volume {
         file: &File,
         mode: Mode,
         request: &Opening<'_>,
-    ) -> Result<(Entry<Server>, Arc<data::Descriptor>)> {
+    ) -> Result<(Entry<Server>, Arc<data::Descriptor>, bool)> {
         durable::fault::hit(durable::fault::Point::Created)?;
         let pinned = self.identify(disk::caller::pin_staged(who, file)?)?;
         // A directory's default ACL narrows the mode at creation.
-        if Mode::from_raw_mode(pinned.metadata.mode()) != mode {
+        let remoded = Mode::from_raw_mode(pinned.metadata.mode()) != mode;
+        if remoded {
             disk::caller::fchmod(who, file, mode)?;
         }
         let data = self.data_slots.retain_as(
@@ -338,7 +344,7 @@ impl Volume {
             request.access,
             request.asked.mode.is_some_and(|m| m & OWNER_WRITE == 0),
         )?;
-        Ok((pinned.entry(), data))
+        Ok((pinned.entry(), data, remoded))
     }
 
     /// Remove `name` if it still shows `file`, so that a failed OPEN leaves

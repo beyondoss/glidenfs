@@ -1568,7 +1568,7 @@ relies on the mounted file system and the device to honour it
 | WRITE, UNSTABLE4 | none; the batch's witness was opened before its first byte |
 | WRITE, FILE_SYNC4 (also answers DATA_SYNC4) | fsync of the file, and of the witness when a batch was pending |
 | COMMIT | fsync of the whole file |
-| OPEN that creates, CREATE | fsync of the parent directory, which commits the object and its name in one journal transaction (ext4 `data=ordered`; nothing is flushed while the object is still private) |
+| OPEN that creates, CREATE | fsync of the parent directory, which commits the object and its name in one journal transaction (ext4 `data=ordered`; nothing is flushed while the object is still private). A plain create whose mode had to be set again after the name (a folder's default ACL narrowed it) syncs the file instead, which commits the mode and the name before it |
 | Replay of an exclusive create | fsync of the parent directory |
 | OPEN that truncates | fsync of the file |
 | LINK, REMOVE | fsync of the directory |

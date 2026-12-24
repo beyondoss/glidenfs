@@ -363,21 +363,10 @@ fn a_plain_create_ends_with_the_mode_asked() -> Result<()> {
             assert_eq!(fs::read(f.root.join(&name))?, b"data", "{name}");
         }
     }
-    // Default ACL: version 2; owner rwx, group and other nothing.
-    let acl: Vec<u8> = [2u32.to_le_bytes().to_vec()]
-        .into_iter()
-        .chain([(1u16, 7u16), (4, 0), (0x20, 0)].map(|(tag, perm)| {
-            let mut entry = tag.to_le_bytes().to_vec();
-            entry.extend(perm.to_le_bytes());
-            entry.extend(u32::MAX.to_le_bytes());
-            entry
-        }))
-        .flatten()
-        .collect();
     rustix::fs::setxattr(
         &f.root,
         "system.posix_acl_default",
-        &acl,
+        &closing_default_acl(),
         rustix::fs::XattrFlags::empty(),
     )?;
     let create = create_with_mode(0, 2, 0o644, b"narrowed")?;
@@ -385,6 +374,47 @@ fn a_plain_create_ends_with_the_mode_asked() -> Result<()> {
     let shown = fs::metadata(f.root.join("narrowed"))?.permissions().mode();
     assert_eq!(shown & 0o7777, 0o644);
     Ok(())
+}
+
+// RFC 8881 §18.16.3: "the server MUST commit the file to stable storage"
+// before the reply, with the attributes it set. A default ACL narrows the mode
+// ext4 makes the file with; the mode set after that may be in a later journal
+// transaction than the name, which only the file's own flush waits for.
+#[test]
+fn a_mode_set_after_the_create_is_flushed_with_the_file() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new()?;
+    let mut p = f.caller(true)?;
+    rustix::fs::setxattr(
+        &f.root,
+        "system.posix_acl_default",
+        &closing_default_acl(),
+        rustix::fs::XattrFlags::empty(),
+    )?;
+    let flushed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = flushed.clone();
+    f.export.volume.hook_next_sync_for_test(Box::new(move |file| {
+        if let (Ok(mut seen), Ok(metadata)) = (seen.lock(), file.metadata()) {
+            *seen = Some(metadata.ino());
+        }
+        None
+    }));
+    let create = create_with_mode(0, 2, 0o644, b"narrowed")?;
+    f.expect(&mut p, b"", &create, 0, "OPEN CREATE under a default ACL")?;
+    let made = fs::metadata(f.root.join("narrowed"))?.ino();
+    assert_eq!(flushed.lock().ok().and_then(|ino| *ino), Some(made));
+    Ok(())
+}
+
+/// A default ACL: version 2; owner rwx, group and other nothing.
+fn closing_default_acl() -> Vec<u8> {
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm) in [(1u16, 7u16), (4, 0), (0x20, 0)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    acl
 }
 
 // RFC 8881 §18.16.3: a failed OPEN creates nothing. The fault fails the OPEN
