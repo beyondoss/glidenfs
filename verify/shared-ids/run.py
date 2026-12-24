@@ -125,7 +125,7 @@ class Server:
 
     def stop(self):
         for v in "ab":
-            sh(f"umount -l /mnt/{v}", check=False)
+            sh(f"timeout 30 umount /mnt/{v} || umount -f -l /mnt/{v}", check=False)
         os.chmod("/srv/iso/b", 0o700)
         try:
             os.killpg(self.p.pid, signal.SIGTERM)

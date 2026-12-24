@@ -75,6 +75,10 @@ pub(crate) fn stand_outside(
         #[allow(clippy::disallowed_methods, reason = "host settings, not an export")]
         fs::write(format!("/proc/sys/user/max_{kind}_namespaces"), "1024")?;
     }
+    // The pivot moves this process's working directory only if it is the
+    // root: any other would pin the host's whole mount tree, locked mounts and
+    // all, for as long as the export lives.
+    rustix::process::chdir("/")?;
     unshare(flags)?;
     let mut child = Command::new("/proc/self/exe")
         .arg(super::child::FLAG)
