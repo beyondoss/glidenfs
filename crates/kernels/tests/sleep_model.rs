@@ -192,7 +192,9 @@ impl World {
 
     /// An answer to a `STOP` is on its way.
     fn answered(&self) -> bool {
-        self.lines.iter().any(|line| matches!(line, Line::Stopped(..)))
+        self.lines
+            .iter()
+            .any(|line| matches!(line, Line::Stopped(..)))
     }
 
     /// Give the kernel one event, store what it says to keep and do what it
@@ -621,10 +623,13 @@ impl Model for Sleeping {
             Property::always("the launcher never breaks a rule", |_, w: &World| {
                 w.broken.is_none()
             }),
-            Property::always("asleep, nothing runs and no disk is held", |_, w: &World| {
-                !matches!(w.kernel.phase, Phase::Asleep { .. })
-                    || (!w.mounted && w.process == Process::None && w.orphan.is_none())
-            }),
+            Property::always(
+                "asleep, nothing runs and no disk is held",
+                |_, w: &World| {
+                    !matches!(w.kernel.phase, Phase::Asleep { .. })
+                        || (!w.mounted && w.process == Process::None && w.orphan.is_none())
+                },
+            ),
             Property::always("the disk is where the launcher believes", |_, w: &World| {
                 let believed = !matches!(
                     w.kernel.phase,
@@ -743,7 +748,10 @@ fn a_token_is_given_to_one_start() {
     // A refused `ADD` took up nothing.
     let (refused, _) = step(starting, Event::Refused, 0);
     assert_eq!(kept(refused), TOKEN);
-    assert_eq!(step(refused, Event::Tick, 0).1, Action::Start { token: TOKEN });
+    assert_eq!(
+        step(refused, Event::Tick, 0).1,
+        Action::Start { token: TOKEN }
+    );
     for event in [Event::Down, stopped(End::Killed)] {
         let (mut volume, mut action) = step(starting, event, 0);
         if action == Action::Stop {
@@ -767,7 +775,10 @@ fn an_unclean_stop_starts_again_at_once_without_a_token() {
     assert_eq!(step(awake, Event::Down, 0).1, Action::Stop);
     // A launcher that stored no token knows of no clean stop.
     let volume = recover::<Token>(None, true, HOLD);
-    assert_eq!(step(volume, Event::Tick, 0).1, Action::Start { token: None });
+    assert_eq!(
+        step(volume, Event::Tick, 0).1,
+        Action::Start { token: None }
+    );
 }
 
 /// Rule 5.

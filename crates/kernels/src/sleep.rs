@@ -27,7 +27,9 @@
 //! 8. no stop before the hold time has passed without a client.
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
-use crate::supervise::{End, MAX_DELAY_MS, after, delay_ms};
+#[cfg(verus_keep_ghost)]
+use crate::supervise::MAX_DELAY_MS;
+use crate::supervise::{End, after, delay_ms};
 use vstd::prelude::*;
 
 verus! {
