@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What one GlideFS disk costs a server. usage: run.py smoke|full|rest <glidefs> <out>   (root, throwaway machine only)
+"""What one GlideFS disk costs a server. usage: run.py smoke|full|rest|sizes <glidefs> <out>   (root, throwaway machine only)
 
 Every number is appended to <out>/raw.jsonl and printed, so a lost machine still leaves the log.
 """
@@ -428,12 +428,13 @@ def main():
     time.sleep(2)
     assert gw.poll() is None, read(f"{OUT}/versitygw.log")
     try:
-        make_blank()
-        for n in COUNTS:
-            scale(n)
-        per_gib()
-        if MODE == "rest":
+        if MODE == "sizes":  # its own machine: each blank base is promoted into an empty store
             sizes()
+        else:
+            make_blank()
+            for n in COUNTS:
+                scale(n)
+            per_gib()
         rec("done")
     finally:
         if daemon and daemon.poll() is None:
