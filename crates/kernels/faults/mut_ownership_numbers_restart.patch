@@ -2,7 +2,7 @@ verus: refused
 tests: scenarios::server_restart
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -458,7 +458,7 @@
+@@ -462,7 +462,7 @@
          i += 1;
      }
      let result = Server {

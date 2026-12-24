@@ -1,8 +1,8 @@
 M10: a grant the holder forgot is never given back.
-tests: scenarios::reboot_with_a_tail
+tests: scenarios::holder_crash
 --- a/crates/kernels/src/ownership/holder/grants.rs
 +++ b/crates/kernels/src/ownership/holder/grants.rs
-@@ -166,7 +166,7 @@
+@@ -167,7 +167,7 @@
              if h.seen.0 < number.0 {
                  h.seen = number;
              }

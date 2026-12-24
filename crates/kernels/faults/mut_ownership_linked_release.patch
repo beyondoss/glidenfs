@@ -1,5 +1,4 @@
 verus: refused
-tests: scenarios::names
 --- a/crates/kernels/src/ownership/holder/log.rs
 +++ b/crates/kernels/src/ownership/holder/log.rs
 @@ -81,7 +81,7 @@

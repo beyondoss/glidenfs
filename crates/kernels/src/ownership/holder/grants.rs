@@ -8,11 +8,12 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 use super::Room;
-use super::call::blocked;
-use alloc::vec;
+use super::call::under;
 use super::call::held;
 #[cfg(verus_keep_ghost)]
 use super::inv;
+#[cfg(verus_keep_ghost)]
+use super::call::runs_under;
 #[cfg(verus_keep_ghost)]
 use super::locks::binds;
 use super::locks::locked;
@@ -220,6 +221,12 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
         result.0.locks == h.locks,
         result.0.crossings == h.crossings,
         result.0.lost == h.lost,
+        // Nothing the server is running is under it.
+        result.1 is Release ==> exists|i: int|
+            0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number && !runs_under(
+                h.crossings@,
+                h.grants@[i].node@,
+            ),
         result.1 is Release ==> !binds(h.locks@, number) && (forall|i: int|
             0 <= i < h.entries@.len() ==> (#[trigger] h.entries@[i]).number != number
                 && !h.entries@[i].linked) && exists|i: int|
@@ -235,8 +242,7 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
     };
     // A request the server is running under it: one told to wait is said
     // `Crossed` at once, so only a running one is here.
-    let held_by = vec![h.grants[i].node.clone()];
-    if blocked(&h.crossings, &held_by, false) {
+    if under(&h.crossings, &h.grants[i].node) {
         return (h, Tell::Done);
     }
     if !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0

@@ -1,7 +1,7 @@
 tests: scenarios::limits
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -513,7 +513,7 @@
+@@ -560,7 +560,7 @@
      };
      match asked.kind {
          Kind::Change { bytes, inodes: _ } => {

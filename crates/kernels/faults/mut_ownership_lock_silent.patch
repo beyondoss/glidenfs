@@ -2,7 +2,7 @@ verus: refused
 tests: scenarios::locks
 --- a/crates/kernels/src/ownership/holder/grants.rs
 +++ b/crates/kernels/src/ownership/holder/grants.rs
-@@ -118,7 +118,7 @@
+@@ -119,7 +119,7 @@
          result.lost == (h.lost || h.entries@.len() > 0 || h.locks@.len() > 0),
  {
      let mut h = h;

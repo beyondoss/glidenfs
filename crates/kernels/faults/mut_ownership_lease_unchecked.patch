@@ -2,7 +2,7 @@ verus: refused
 tests: scenarios::pauses
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -475,7 +475,7 @@
+@@ -522,7 +522,7 @@
          return (h, Answer::Wait);
      }
      let outside = matches!(asked.kind, Kind::Outside);

@@ -1,5 +1,5 @@
 F5: a failed owner keeps its grants and rivals wait on it.
-tests: scenarios::failures
+tests: a_failed_owner_is_not_waited_for
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
 @@ -164,7 +164,6 @@

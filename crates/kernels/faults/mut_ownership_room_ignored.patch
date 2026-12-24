@@ -1,4 +1,4 @@
-tests: scenarios::limits
+tests: room_is_promised_once
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
 @@ -85,7 +85,7 @@

@@ -1,9 +1,8 @@
 M3: a SYNC covers less than was asked.
 verus: refused
-tests: scenarios::server_restart
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -245,7 +245,7 @@
+@@ -249,7 +249,7 @@
      if !log.heard {
          return (s, Reply::Done);
      }

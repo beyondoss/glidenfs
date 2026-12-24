@@ -12,7 +12,9 @@ use super::locks::unlocked;
 #[cfg(verus_keep_ghost)]
 use super::log;
 use super::{Clock, Crossing, Entry, Held, Holder, Lock, Node, Room, is_covered, log_end};
-use crate::ownership::Millis;
+use crate::ownership::{Millis, NodeId, overlaps};
+#[cfg(verus_keep_ghost)]
+use crate::ownership::overlapping;
 use alloc::vec;
 use crate::ownership::{CrossId, GrantId, LockId, Position};
 #[cfg(verus_keep_ghost)]
@@ -210,7 +212,7 @@ fn blocks(theirs: &Vec<Node>, mine: &Vec<Node>, reads: bool) -> (result: bool)
     false
 }
 
-pub(super) fn blocked(crossings: &Vec<Crossing>, names: &Vec<Node>, reads: bool) -> (result: bool)
+fn blocked(crossings: &Vec<Crossing>, names: &Vec<Node>, reads: bool) -> (result: bool)
     ensures
         result == crossed_by(crossings@, names@, reads),
 {
@@ -223,6 +225,51 @@ pub(super) fn blocked(crossings: &Vec<Crossing>, names: &Vec<Node>, reads: bool)
     {
         if blocks(&crossings[i].names, names, reads) {
             return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Some request at the server is about something at, above or below `node`.
+pub open spec fn runs_under(crossings: Seq<Crossing>, node: Seq<NodeId>) -> bool {
+    exists|i: int, x: int|
+        0 <= i < crossings.len() && 0 <= x < crossings[i].names@.len() && overlapping(
+            (#[trigger] crossings[i].names@[x])@,
+            node,
+        )
+}
+
+pub(super) fn under(crossings: &Vec<Crossing>, node: &Node) -> (result: bool)
+    ensures
+        result == runs_under(crossings@, node@),
+{
+    let mut i: usize = 0;
+    while i < crossings.len()
+        invariant
+            i <= crossings.len(),
+            forall|k: int, x: int|
+                0 <= k < i && 0 <= x < crossings@[k].names@.len() ==> !overlapping(
+                    (#[trigger] crossings@[k].names@[x])@,
+                    node@,
+                ),
+        decreases crossings.len() - i,
+    {
+        let names = &crossings[i].names;
+        let mut x: usize = 0;
+        while x < names.len()
+            invariant
+                i < crossings.len(),
+                names@ == crossings@[i as int].names@,
+                x <= names.len(),
+                forall|y: int| 0 <= y < x ==> !overlapping((#[trigger] names@[y])@, node@),
+            decreases names.len() - x,
+        {
+            if overlaps(&names[x], node) {
+                assert(overlapping(crossings@[i as int].names@[x as int]@, node@));
+                return true;
+            }
+            x += 1;
         }
         i += 1;
     }

@@ -3,7 +3,7 @@ verus: refused
 tests: scenarios::copies
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -467,7 +467,7 @@
+@@ -514,7 +514,7 @@
          let back = going_back(&h.grants);
          return unlocked(h, id, back);
      }

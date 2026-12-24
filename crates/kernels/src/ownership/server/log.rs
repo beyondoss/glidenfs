@@ -230,6 +230,10 @@ pub(super) fn sync(s: Server, owner: OwnerId, upto: Position) -> (result: (Serve
         result.1 is Flush || result.1 is Failed || result.1 is Unknown || result.1 is Wait
             || result.1 is Done,
         result.1 matches Reply::Flush { upto: run, .. } ==> run.0 >= upto.0,
+        // One at a time: a second would find nothing left to write and answer
+        // before the first has committed.
+        result.1 is Flush ==> forall|i: int|
+            0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner ==> !s.logs@[i].flushing,
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
 {
     let Some(i) = find_log(&s.logs, owner) else {

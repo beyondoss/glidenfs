@@ -22,6 +22,12 @@
 //! * the memory and the disk a holder's state is kept in: a worker crash is
 //!   between steps, and a guest's disk keeps all of the log or none of it;
 //! * replies of the old boot reaching the new one (its connection is gone);
+//! * the shell's rule that a HELLO closes its owner's older connections: the
+//!   model takes it as given;
+//! * what an owner does between a change or flush of its failing and hearing
+//!   of it: the model counts that as lost;
+//! * two crossings' order at the server, which runs one at a time under its
+//!   lock;
 //! * whether applying a change and recording its position are atomic (see
 //!   [`redo`]; its batches are tested, not modelled);
 //! * the server's lease itself (State's), and clocks running at different rates

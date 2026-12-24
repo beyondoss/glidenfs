@@ -1,10 +1,9 @@
 A grant goes with changes under it still unsaved.
 verus: refused
-tests: scenarios::sharing
 --- a/crates/kernels/src/ownership/holder/grants.rs
 +++ b/crates/kernels/src/ownership/holder/grants.rs
-@@ -239,7 +239,7 @@
-     if blocked(&h.crossings, &held_by, false) {
+@@ -245,7 +245,7 @@
+     if under(&h.crossings, &h.grants[i].node) {
          return (h, Tell::Done);
      }
 -    if !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0

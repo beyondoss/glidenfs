@@ -1,6 +1,6 @@
 //! What the server keeps about owners, and what walking its grants costs.
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, LEASE, Millis, NodeId, OwnerId, Principal,
+    Boot, GrantId, LEASE, Millis, NodeId, OwnerId, Position, Principal,
     server::{Event, Grant, MAX_GRANTS, MAX_WAITERS, Reply, Server, step},
 };
 use std::time::{Duration, Instant};
@@ -133,4 +133,51 @@ fn an_admitted_request_keeps_the_others_place() {
     let (server, reply) = access(server, 2, &[9], Millis(0));
     assert_eq!(reply, Reply::Admit);
     assert_eq!(server.waiters.len(), 1, "{:?}", server.waiters);
+}
+
+/// The volume has room for so many holders' unsent changes and no more.
+#[test]
+fn room_is_promised_once() {
+    let ask = |server, who, node: &[u64], room| {
+        let event = Event::Grant {
+            owner: owner(who),
+            principal: Principal(who),
+            boot: Boot(1),
+            chain: chain(node),
+            busy: vec![chain(&[1, 9])],
+            revoked: false,
+            room,
+        };
+        run(server, event, Millis(0))
+    };
+    let (server, reply) = ask(new(), 1, &[1, 2], 1);
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
+    let (server, reply) = ask(server, 2, &[1, 3], 1);
+    assert_eq!(reply, Reply::Refused);
+    let (_, reply) = ask(server, 2, &[1, 3], 2);
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
+}
+
+/// F5: an owner whose change failed keeps nothing anyone must wait for.
+#[test]
+fn a_failed_owner_is_not_waited_for() {
+    let (server, reply) = ask(new(), 1, &[1], Millis(0));
+    let Reply::Granted { number, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    let change = Event::Change {
+        owner: owner(1),
+        boot: Boot(1),
+        number,
+        seq: Position(1),
+    };
+    let (server, _) = run(server, change, Millis(0));
+    let failed = Event::Finished {
+        owner: owner(1),
+        seq: Position(1),
+        errno: Some(5),
+    };
+    let (server, _) = run(server, failed, Millis(0));
+    let (_, reply) = access(server, 2, &[1], Millis(0));
+    assert_eq!(reply, Reply::Admit);
 }

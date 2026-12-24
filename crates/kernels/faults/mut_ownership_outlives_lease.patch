@@ -3,7 +3,7 @@ verus: refused
 tests: scenarios::drift
 --- a/crates/kernels/src/ownership/holder/grants.rs
 +++ b/crates/kernels/src/ownership/holder/grants.rs
-@@ -39,7 +39,7 @@
+@@ -40,7 +40,7 @@
  {
      let mut h = h;
      let third = h.lease.0 / 3;

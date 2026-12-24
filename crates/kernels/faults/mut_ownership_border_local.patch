@@ -3,7 +3,7 @@ verus: refused
 tests: scenarios::borders
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -478,7 +478,7 @@
+@@ -525,7 +525,7 @@
      let fresh = clock.now.0 < h.until.0;
      let claim = claim(&h.grants, &asked.names, asked.links, asked.opened, fresh);
      let number = match claim {
