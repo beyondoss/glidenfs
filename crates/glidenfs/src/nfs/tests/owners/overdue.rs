@@ -1,7 +1,7 @@
-//! An owner that lives and does not give a lent folder back: whoever waits for
-//! it goes on after a lease in which it got nowhere, and after five whatever it
-//! does. RFC 8881 §10.4.6: "it may revoke the delegation" when the client does
-//! not return it.
+//! An owner that lives and does not give a lent folder back. After a lease in
+//! which it got nowhere, or five whatever it does, it is renewed no more, and a
+//! lease after that whoever waits goes on. RFC 8881 §10.4.6: "it may revoke
+//! the delegation" when the client does not return it.
 use super::{Calls, Client, Fixture, encoded, owner};
 use crate::{
     status::{ACCESS, DELAY, OK},
@@ -102,29 +102,45 @@ impl Held {
         Ok(taken)
     }
 
-    /// What a holder that is only alive sends: RENEW, and its last change
-    /// again.
-    fn repeat(&mut self) -> Result<()> {
+    /// Whether RENEW says the grant is gone.
+    fn renew(&mut self) -> Result<bool> {
         let args = wire::RenewArgs {
             session: wire::SessionId(self.holder.session),
             grants: wire::List::new(vec![self.grant]).ok_or(ACCESS)?,
         };
         let mut results = Output::default();
-        let _: Answer<wire::Renewed> = self.fixture.call(
+        let answer: Answer<wire::Renewed> = self.fixture.call(
             &mut self.holder,
             procedure::RENEW,
             &encoded(&args)?,
             &mut results,
         )?;
+        Ok(matches!(answer, Answer::Done(renewed) if !renewed.stale.is_empty()))
+    }
+
+    /// What a holder that is only alive sends: RENEW, and its last change
+    /// again.
+    fn repeat(&mut self) -> Result<()> {
+        assert!(!self.renew()?, "not overdue yet");
         if self.seq > 1 {
             self.apply(self.seq, byte(self.seq - 2))?;
         }
         Ok(())
     }
 
-    /// The rival is served, the holder is told it has lost the folder, and
-    /// what was taken is there.
+    /// The rival, asking now, finds the owner overdue: the holder is told so at
+    /// once and has nothing taken from it, and the rival waits out the lease
+    /// the holder may still trust. Then it is served, and what was taken is
+    /// there.
     fn cut(&mut self) -> Result<()> {
+        assert_eq!(self.ask()?, DELAY);
+        assert!(self.renew()?, "an overdue owner is not renewed");
+        assert!(!self.write_on()?, "nor is it progress");
+        self.pass(STEP)?;
+        assert_eq!(self.ask()?, DELAY, "its lease is not over");
+        self.pass(STEP)?;
+        // The first ask may only write out what was taken.
+        let _ = self.ask()?;
         assert_eq!(self.ask()?, OK, "whoever waits goes on");
         assert!(!self.write_on()?, "the owner is over");
         let written = usize::try_from(self.seq - 1).map_err(|_| ACCESS)?;
@@ -151,12 +167,10 @@ fn a_holder_that_never_gives_back_does_not_block_for_ever() -> Result<()> {
     let mut held = Held::new()?;
     assert!(held.write_on()?);
     assert_eq!(held.ask()?, DELAY);
-    for _ in 0..2 {
-        held.pass(STEP)?;
-        held.repeat()?;
-        // The first ask after the lease may only write out what was taken.
-        let _ = held.ask()?;
-    }
+    held.pass(STEP)?;
+    held.repeat()?;
+    assert_eq!(held.ask()?, DELAY);
+    held.pass(STEP)?;
     held.cut()
 }
 
@@ -187,7 +201,6 @@ fn a_trickling_holder_is_cut() -> Result<()> {
         assert_eq!(held.ask()?, DELAY);
     }
     held.pass(STEP)?;
-    let _ = held.ask()?;
     held.cut()
 }
 
@@ -211,12 +224,11 @@ fn a_new_page_of_adopt_is_progress_and_a_repeated_one_is_not() -> Result<()> {
         assert_eq!(held.ask()?, DELAY);
     }
     let (open, file) = &files[0];
-    for _ in 0..2 {
-        held.pass(STEP)?;
-        let page = [(*open, file.as_slice())];
-        held.fixture
-            .adopt(&mut held.holder, held.grant, &page, &[])?;
-        let _ = held.ask()?;
-    }
+    held.pass(STEP)?;
+    let page = [(*open, file.as_slice())];
+    held.fixture
+        .adopt(&mut held.holder, held.grant, &page, &[])?;
+    assert_eq!(held.ask()?, DELAY);
+    held.pass(STEP)?;
     held.cut()
 }

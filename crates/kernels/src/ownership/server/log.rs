@@ -28,6 +28,8 @@ pub(super) fn put(s: Server, i: usize, log: Log) -> (result: Server)
         log.owner == s.logs@[i as int].owner,
         sound(log),
         log.started.0 > log.applied.0 ==> has_owner(s.grants@, log.owner),
+        // There is no way back for an overdue owner.
+        s.logs@[i as int].fenced is Some ==> log.fenced == s.logs@[i as int].fenced,
     ensures
         inv(result),
         result.logs@ == s.logs@.update(i as int, log),
@@ -104,7 +106,7 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
     if let Some(failure) = log.failed {
         return (s, Reply::Failed { position: failure.position, errno: failure.errno });
     }
-    if log.ending {
+    if log.ending || log.fenced.is_some() {
         return (s, stale);
     }
     // From a guest that has since booted again, or one not heard from.
@@ -297,7 +299,7 @@ pub(super) fn adopt(s: Server, owner: OwnerId, number: GrantId) -> (result: (Ser
     if let Some(failure) = log.failed {
         return (s, Reply::Failed { position: failure.position, errno: failure.errno });
     }
-    if log.ending || !log.heard {
+    if log.ending || log.fenced.is_some() || !log.heard {
         return (s, Reply::Stale { number });
     }
     (s, Reply::Adopted { number })
@@ -403,6 +405,7 @@ pub(super) fn renew(s: Server, owner: OwnerId, number: GrantId) -> (result: (Ser
         result.0.last == s.last,
         result.0.grants == s.grants,
         result.0.stalls == s.stalls,
+        result.1 is Renewed ==> !super::fenced(s.logs@, owner),
         result.1 is Renewed || result.1 is Failed || result.1 is Stale,
         !live(s, owner, number) ==> result.0 == s && result.1 == (Reply::Stale { number }),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
@@ -415,8 +418,19 @@ pub(super) fn renew(s: Server, owner: OwnerId, number: GrantId) -> (result: (Ser
     if let Some(failure) = log.failed {
         return (s, Reply::Failed { position: failure.position, errno: failure.errno });
     }
-    if log.ending {
+    if log.ending || log.fenced.is_some() {
         return (s, Reply::Stale { number });
+    }
+    assert(!super::fenced(s.logs@, owner)) by {
+        assert forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner implies s.logs@[k].fenced
+            is None by {
+            if k < i {
+                assert(s.logs@[k].owner != s.logs@[i as int].owner);
+            } else if k > i {
+                assert(s.logs@[i as int].owner != s.logs@[k].owner);
+            }
+        }
     }
     let ghost before = s;
     let s = put(s, i, Log { lapsed: false, ..log });
@@ -465,6 +479,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
                 applied: log.durable,
                 ending: false,
                 lapsed: false,
+                fenced: None,
                 heard: false,
                 asked: Position(0),
                 flushing: false,

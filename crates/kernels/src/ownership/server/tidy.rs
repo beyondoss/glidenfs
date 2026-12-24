@@ -82,8 +82,6 @@ fn drop_stalls(s: Server) -> (result: Server)
                 s.grants@,
                 #[trigger] result.stalls@[k].number,
             ),
-        forall|k: int|
-            0 <= k < result.stalls@.len() ==> s.stalls@.contains(#[trigger] result.stalls@[k]),
         result == (Server { stalls: result.stalls, ..s }),
 {
     let mut s = s;
@@ -94,12 +92,10 @@ fn drop_stalls(s: Server) -> (result: Server)
             i <= s.stalls.len(),
             forall|k: int|
                 0 <= k < stalls@.len() ==> super::numbers(s.grants@, #[trigger] stalls@[k].number),
-            forall|k: int| 0 <= k < stalls@.len() ==> s.stalls@.contains(#[trigger] stalls@[k]),
         decreases s.stalls.len() - i,
     {
         if has_number(&s.grants, s.stalls[i].number) {
             stalls.push(s.stalls[i]);
-            assert(s.stalls@.contains(s.stalls@[i as int]));
         }
         i += 1;
     }
@@ -259,8 +255,6 @@ pub(super) fn settle(s: Server) -> (result: Server)
         result.sleeping == s.sleeping,
         result.cooled == s.cooled,
         result.lease == s.lease,
-        forall|k: int|
-            0 <= k < result.stalls@.len() ==> s.stalls@.contains(#[trigger] result.stalls@[k]),
         result.floor.0 >= s.floor.0,
         forall|i: int| 0 <= i < result.logs@.len() ==> s.logs@.contains(#[trigger] result.logs@[i]),
         forall|i: int|

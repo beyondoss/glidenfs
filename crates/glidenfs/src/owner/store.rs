@@ -222,6 +222,7 @@ fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
             unsaved,
             ending: false,
             lapsed: false,
+            fenced: None,
             heard: false,
             asked: Position(0),
             flushing: false,

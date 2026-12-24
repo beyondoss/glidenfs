@@ -1,7 +1,13 @@
-//! A recalled grant whose owner gets nowhere. Somebody who waits for it goes
-//! on once the owner has made no progress towards giving it back for a lease,
-//! or has had [`OVERDUE_LEASES`] of them whatever it did: a log of 20,000
-//! changes sent one a lease would hold the folder for weeks.
+//! A recalled grant whose owner gets nowhere. An owner is overdue once
+//! somebody waits for the grant and it has made no progress towards giving it
+//! back for a lease, or has had [`OVERDUE_LEASES`] of them whatever it did: a
+//! log of 20,000 changes sent one a lease would hold the folder for weeks.
+//!
+//! An overdue owner lives and may still answer alone, so it is not ended at
+//! once: GRANT and RENEW, the answers that move its own clock, are refused,
+//! and a lease later it is ended as a lapsed one is. There is no way back. So
+//! whoever keeps asking goes on within two leases of an owner that gets
+//! nowhere, and within [`OVERDUE_LEASES`] and one of any.
 //!
 //! Progress is a change of the owner's log that ran, or a page of ADOPT that
 //! handed over something new. The time is the server's and is not saved.
@@ -14,7 +20,7 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::Grant;
 use super::list::find_grant_owner;
-use super::{MAX_GRANTS, Server};
+use super::{Log, MAX_GRANTS, Server};
 use crate::ownership::{GrantId, Millis, OwnerId};
 
 verus! {
@@ -83,6 +89,17 @@ fn is_overdue_stall(stall: Stall, now: Millis, lease: Millis) -> (result: bool)
     let moved = now.0.saturating_sub(stall.moved.0);
     let since = now.0.saturating_sub(stall.since.0);
     asked < lease.0 && (moved >= lease.0 || since / OVERDUE_LEASES >= lease.0)
+}
+
+/// Whether the row has been overdue for a lease.
+pub(super) fn is_over(log: Log, now: Millis, lease: Millis) -> (result: bool)
+    ensures
+        result == super::row_over(log, now, lease),
+{
+    match log.fenced {
+        Some(since) => now.0.saturating_sub(since.0) >= lease.0,
+        None => false,
+    }
 }
 
 /// Whether grant `number` has been waited for too long.

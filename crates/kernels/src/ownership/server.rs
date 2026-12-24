@@ -143,6 +143,10 @@ pub struct Log {
     pub ending: bool,
     /// State's lease of it ran out.
     pub lapsed: bool,
+    /// Since when it is overdue: it is told nothing that lets it answer alone,
+    /// and a lease later it is as one that lapsed. There is no way back. Not
+    /// durable.
+    pub fenced: Option<Millis>,
     /// It has said HELLO since the server started.
     pub heard: bool,
     /// Someone of this owner waits for this much to have run.
@@ -394,6 +398,23 @@ pub open spec fn gone_quiet(logs: Seq<Log>, owner: OwnerId) -> bool {
             || logs[i].ending)
 }
 
+/// `owner` is overdue: nothing renews it.
+pub open spec fn fenced(logs: Seq<Log>, owner: OwnerId) -> bool {
+    exists|i: int|
+        0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && logs[i].fenced is Some
+}
+
+/// The row has been overdue for a lease: whatever its owner was last told has
+/// run out.
+pub open spec fn row_over(log: Log, now: Millis, lease: Millis) -> bool {
+    log.fenced matches Some(since) && overdue::ago(since, now) >= lease.0
+}
+
+pub open spec fn fenced_out(logs: Seq<Log>, owner: OwnerId, now: Millis, lease: Millis) -> bool {
+    exists|i: int|
+        0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && row_over(logs[i], now, lease)
+}
+
 pub open spec fn ending(logs: Seq<Log>, owner: OwnerId) -> bool {
     exists|i: int| 0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && logs[i].ending
 }
@@ -430,11 +451,12 @@ pub open spec fn may_drop(s: Server, event: Event, grant: Grant) -> bool {
     }
 }
 
-/// The third way of a rival's: the owner of `grant` lives, and has had its
-/// time to give back what somebody waits for.
+/// The third way of a rival's: the owner of `grant` lives, has had its time
+/// to give back what somebody waits for, and has not been renewed for a lease
+/// since.
 pub open spec fn may_drop_at(s: Server, event: Event, now: Millis, grant: Grant) -> bool {
     may_drop(s, event, grant) || (event matches Event::Access { who, .. } && grant.owner != who
-        && late(s, grant.owner, now))
+        && fenced_out(s.logs@, grant.owner, now, s.lease))
 }
 
 /// Everybody waiting for something a dropped grant covered is told.
@@ -532,6 +554,16 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
             && result.1.reply == (Reply::Stale { number })),
         // Saying it lives gets an owner no more time.
         event is Renew ==> result.0.stalls == s.stalls,
+        // GRANT and RENEW are the only answers that let a holder answer alone
+        // for longer, and neither is given to an overdue one.
+        result.1.reply is Renewed ==> (event matches Event::Renew { owner, .. } && !fenced(
+            s.logs@,
+            owner,
+        )),
+        result.1.reply is Granted ==> (event matches Event::Grant { owner, .. } && !fenced(
+            s.logs@,
+            owner,
+        )),
         // A change is told to run only as the next position of a live sender,
         // never past a gap.
         result.1.reply matches Reply::Apply { seq } ==> (event matches Event::Change {

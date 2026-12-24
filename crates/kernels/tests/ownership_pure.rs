@@ -207,7 +207,7 @@ fn access(s: Server, at: u64) -> (Server, Reply) {
 
 /// Change `seq` of owner 1 runs.
 fn runs(s: Server, seq: u64, at: u64) -> Server {
-    let number = s.grants.first().map(|g| g.number).unwrap();
+    let number = s.grants.first().map(|g| g.number).unwrap_or_default();
     let change = server::Event::Change {
         owner: OwnerId(1),
         boot: Boot(1),
@@ -223,7 +223,28 @@ fn runs(s: Server, seq: u64, at: u64) -> Server {
     server::step(s, finished, Millis(at)).0
 }
 
-/// Ask until the owner is over, writing out what it is ended with.
+fn renews(s: Server, at: u64) -> (Server, Reply) {
+    let renew = server::Event::Renew {
+        owner: OwnerId(1),
+        number: s.grants.first().map(|g| g.number).unwrap_or_default(),
+    };
+    let (s, out) = server::step(s, renew, Millis(at));
+    (s, out.reply)
+}
+
+/// The ask at `at` finds the owner overdue: it is renewed no more, and whoever
+/// waits goes on a lease later and not before.
+fn cut(s: Server, at: u64) {
+    let (s, reply) = access(s, at);
+    assert_eq!(reply, Reply::Wait);
+    let (s, reply) = renews(s, at);
+    assert!(matches!(reply, Reply::Stale { .. }), "{reply:?}");
+    let (s, reply) = access(s, at + LEASE.0 - 1);
+    assert_eq!(reply, Reply::Wait, "its lease is not over");
+    assert!(served(s, at + LEASE.0));
+}
+
+/// Ask once the owner is over, writing out what it is ended with.
 fn served(s: Server, at: u64) -> bool {
     let (s, reply) = access(s, at);
     match reply {
@@ -237,32 +258,28 @@ fn served(s: Server, at: u64) -> bool {
 }
 
 #[test]
-fn an_owner_that_gets_nowhere_is_over_after_a_lease() {
+fn an_owner_that_gets_nowhere_is_over_two_leases_later() {
     let s = waited_for();
     let (s, reply) = access(s, NOW + STEP);
     assert_eq!(reply, Reply::Wait);
     // Saying it lives, and sending a change again, are not progress.
-    let number = s.grants.first().map(|g| g.number).unwrap();
-    let renew = server::Event::Renew {
-        owner: OwnerId(1),
-        number,
-    };
-    let (s, _) = server::step(s, renew, Millis(NOW + STEP));
+    let (s, reply) = renews(s, NOW + STEP);
+    assert!(matches!(reply, Reply::Renewed { .. }), "{reply:?}");
     let again = server::Event::Change {
         owner: OwnerId(1),
         boot: Boot(1),
-        number,
-        seq: s.logs.first().map(|l| l.applied).unwrap(),
+        number: s.grants.first().map(|g| g.number).unwrap_or_default(),
+        seq: s.logs.first().map(|l| l.applied).unwrap_or_default(),
     };
     let (s, _) = server::step(s, again, Millis(NOW + STEP));
-    assert!(served(s, NOW + LEASE.0));
+    cut(s, NOW + LEASE.0);
 }
 
 #[test]
 fn an_owner_that_moves_on_is_kept_for_five_leases() {
     let mut s = waited_for();
     let mut at = NOW;
-    let mut seq = s.logs.first().map(|l| l.applied.0).unwrap();
+    let mut seq = s.logs.first().map(|l| l.applied.0).unwrap_or_default();
     while at + STEP < NOW + server::OVERDUE_LEASES * LEASE.0 {
         at += STEP;
         seq += 1;
@@ -273,7 +290,7 @@ fn an_owner_that_moves_on_is_kept_for_five_leases() {
     }
     at = NOW + server::OVERDUE_LEASES * LEASE.0;
     s = runs(s, seq + 1, at);
-    assert!(served(s, at));
+    cut(s, at);
 }
 
 #[test]

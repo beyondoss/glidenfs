@@ -53,6 +53,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         result.0.last.0 >= s.last.0,
         result.1 is Refused || result.1 is Granted || result.1 is NotYours,
         !(result.1 is Granted) ==> result.0 == s,
+        result.1 is Granted ==> !super::fenced(s.logs@, ask.owner),
         result.1 matches Reply::Granted { number, depth, .. } ==> number.0 > s.last.0
             && result.0.last == number && live(result.0, ask.owner, number) && !s.grace
             && !ask.revoked && !s.sleeping@.contains(ask.owner) && s.grants@.len() < MAX_GRANTS
@@ -76,14 +77,25 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         #[trigger] s.grants@[i],
     ) by {}
     let row = find_log(&s.logs, ask.owner);
+    assert forall|k: int|
+        0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == ask.owner implies row
+        == Some(k as usize) by {
+        if let Some(i) = row {
+            if k < i {
+                assert(s.logs@[k].owner != s.logs@[i as int].owner);
+            } else if k > i {
+                assert(s.logs@[i as int].owner != s.logs@[k].owner);
+            }
+        }
+    }
     // A log that takes nothing more, or another boot's, is not granted on.
     if let Some(i) = row {
         let log = s.logs[i];
         if log.principal.0 != ask.principal.0 {
             return (s, Reply::NotYours);
         }
-        if log.failed.is_some() || log.unsaved || log.ending || !log.heard || log.boot.0
-            != ask.boot.0 {
+        if log.failed.is_some() || log.unsaved || log.ending || log.fenced.is_some() || !log.heard
+            || log.boot.0 != ask.boot.0 {
             return (s, Reply::Refused);
         }
     }
@@ -157,6 +169,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
                     unsaved: false,
                     ending: false,
                     lapsed: false,
+                    fenced: None,
                     heard: true,
                     asked: Position(0),
                 },

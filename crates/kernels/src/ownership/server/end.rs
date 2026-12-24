@@ -205,8 +205,6 @@ pub(super) fn drop_grants(s: Server, owner: OwnerId, which: Which, proceed: Vec<
         result.0.cooled == s.cooled,
         result.0.grace == s.grace,
         result.0.lease == s.lease,
-        forall|k: int|
-            0 <= k < result.0.stalls@.len() ==> s.stalls@.contains(#[trigger] result.0.stalls@[k]),
         result.0.floor.0 >= s.floor.0,
         kept(result.0.grants@, s.grants@),
         result.0.grants@.len() <= s.grants@.len(),
@@ -255,8 +253,6 @@ pub(super) fn ended(s: Server, i: usize, proceed: Vec<OwnerId>) -> (result: (Ser
         result.0.waiters == s.waiters,
         result.0.sleeping == s.sleeping,
         result.0.lease == s.lease,
-        forall|k: int|
-            0 <= k < result.0.stalls@.len() ==> s.stalls@.contains(#[trigger] result.0.stalls@[k]),
         kept(result.0.grants@, s.grants@),
         result.1 is Done || result.1 is Flush,
         // Only this owner's, and only if it is ending.
@@ -281,7 +277,6 @@ pub(super) fn ended(s: Server, i: usize, proceed: Vec<OwnerId>) -> (result: (Ser
 {
     let log = s.logs[i];
     assert(sound(s.logs@[i as int]));
-    assert forall|k: int| 0 <= k < s.stalls@.len() implies s.stalls@.contains(#[trigger] s.stalls@[k]) by {}
     assert(kept(s.grants@, s.grants@));
     assert forall|o: OwnerId| running(s.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
         let k = choose|k: int|
