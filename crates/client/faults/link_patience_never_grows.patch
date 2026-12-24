@@ -1,0 +1,13 @@
+A call is waited for no longer the next time.
+client: link::tests::a_server_slower_than_the_first_wait_is_waited_for
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -349,7 +349,7 @@
+                 SILENCE.as_secs()
+             ));
+         }
+-        self.patience = (self.patience * 2).min(lease.max(SILENCE));
++        self.patience = SILENCE.min(lease.max(SILENCE));
+     }
+ 
+     /// The server said not now.

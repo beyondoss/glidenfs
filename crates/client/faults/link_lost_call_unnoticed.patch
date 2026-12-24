@@ -1,0 +1,15 @@
+A call lost on the way is noticed only if nothing else is heard either.
+client: link::tests::an_apply_lost_on_the_way_is_sent_again link::tests::a_sync_lost_on_the_way_is_sent_again
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -331,9 +331,7 @@
+     fn silent(&self) -> bool {
+         !self.asked.is_empty()
+             && (self.heard.elapsed() >= self.patience
+-                || self.asked.iter().any(|(xid, call)| {
+-                    after(self.answered, *xid) && call.sent.elapsed() >= self.patience
+-                }))
++)
+     }
+ 
+     pub(super) fn silences(&self) -> u64 {
