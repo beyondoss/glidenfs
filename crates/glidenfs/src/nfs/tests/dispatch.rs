@@ -1554,3 +1554,176 @@ fn a_cold_lookup_of_a_calm_connection_stays_on_its_reader() -> Result<()> {
     assert_eq!(ran.lock().map(|r| r.clone()).unwrap_or_default(), expected);
     Ok(())
 }
+
+/// A connection whose reading has been lent to followers: its first request is
+/// held on the home thread and the second, sent with it, has been answered by
+/// a follower (ARCHITECTURE, "Leader and followers").
+struct Lent {
+    session: SessionId,
+    gate: Arc<Gate>,
+}
+
+/// A LOOKUP, which may wait for the disk, so the reading moves on.
+fn walk(f: &Fixture, session: SessionId, (xid, slot, serial): (u32, u32, u32)) -> Result<Vec<u8>> {
+    let [root, v000, name] = file(b"big");
+    call(f, session, (xid, slot, serial), &[&root, &v000, &name])
+}
+
+fn answered(client: &mut TcpStream, xid: u32) -> Result<()> {
+    let (got, reply) = read_reply(client)?;
+    assert_eq!(got, xid, "{reply:08x?}");
+    assert_eq!((reply[REPLY_STATUS], reply[SEQUENCE_STATUS]), (0, 0));
+    Ok(())
+}
+
+/// Run `body` on a connection in that state; the held request is answered
+/// after it.
+fn lent(
+    body: impl FnOnce(&Fixture, &Lent, &mut TcpStream, &Staff<'_, '_>) -> Result<()>,
+) -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), vec![7; 4096])?;
+    let session = session_with(&f, 16, 8192)?;
+    let gate = Arc::new(Gate::default());
+    let _hold = {
+        let gate = Arc::clone(&gate);
+        seam::arm_before_operations(crate::testing::AsSession::id(session), move |slot, _| {
+            if slot == 0 {
+                gate.wait(WAIT);
+            }
+            Box::new(())
+        })
+    };
+    let held = Arc::clone(&gate);
+    let _release = held.opens_on_drop();
+    let lent = Lent { session, gate };
+    serve(&f, 4, |client, _, staff| {
+        let mut wire = walk(&f, session, (1, 0, 1))?;
+        wire.extend(walk(&f, session, (2, 1, 1))?);
+        client.write_all(&wire)?;
+        answered(client, 2)?;
+        body(&f, &lent, client, staff)
+    })
+}
+
+/// Bytes that arrive between a follower's last read and the re-arm wake the
+/// next one: re-arming looks at readiness.
+#[test]
+fn a_request_that_arrives_before_the_socket_is_armed_again_is_answered() -> Result<()> {
+    lent(|f, lent, client, staff| {
+        let late = walk(f, lent.session, (4, 3, 1))?;
+        let mut writer = client.try_clone()?;
+        let mut late = Some(late);
+        staff.before_rearm(Box::new(move || {
+            if let Some(late) = late.take() {
+                // A failed write leaves the reply missing below.
+                drop(writer.write_all(&late));
+                // Long enough to be in the server's socket.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }));
+        client.write_all(&walk(f, lent.session, (3, 2, 1))?)?;
+        answered(client, 3)?;
+        answered(client, 4)?;
+        lent.gate.open();
+        answered(client, 1)
+    })
+}
+
+/// What the reader already has in its buffer is not on the socket: the next
+/// follower is woken all the same.
+#[test]
+fn requests_that_arrive_together_are_all_answered_by_followers() -> Result<()> {
+    lent(|f, lent, client, _| {
+        let mut wire = Vec::new();
+        for n in 3..11 {
+            wire.extend(walk(f, lent.session, (n, n - 1, 1))?);
+        }
+        client.write_all(&wire)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 3..11 {
+            seen.insert(read_reply(client)?.0);
+        }
+        assert_eq!(seen, (3..11).collect());
+        lent.gate.open();
+        answered(client, 1)
+    })
+}
+
+/// Half a record goes back to the home, which waits for the rest.
+#[test]
+fn a_record_that_arrives_in_two_parts_is_read_whole() -> Result<()> {
+    lent(|f, lent, client, _| {
+        // Inside the record mark, then inside the body.
+        for (n, cut) in [(3, 2), (4, 60)] {
+            let wire = walk(f, lent.session, (n, n - 1, 1))?;
+            client.write_all(&wire[..cut])?;
+            std::thread::sleep(Duration::from_millis(50));
+            client.write_all(&wire[cut..])?;
+            answered(client, n)?;
+        }
+        lent.gate.open();
+        answered(client, 1)
+    })
+}
+
+/// A connection that ends while its requests run: they finish and their
+/// threads come back. `serve` joins the connection's thread.
+#[test]
+fn a_connection_that_ends_while_lent_lets_its_requests_finish() -> Result<()> {
+    lent(|_, lent, client, staff| {
+        client.shutdown(std::net::Shutdown::Both)?;
+        std::thread::sleep(Duration::from_millis(50));
+        lent.gate.open();
+        let deadline = Instant::now() + WAIT;
+        while staff.busy() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(staff.busy(), 0);
+        Ok(())
+    })
+}
+
+/// The idle timeout and the server's stop are the home's to keep while the
+/// reading is lent.
+#[test]
+fn a_lent_connection_still_ends_when_idle_or_stopped() -> Result<()> {
+    for stop_reading in [false, true] {
+        let f = Fixture::new()?;
+        fs::write(f.root.join("big"), vec![7; 4096])?;
+        let session = session_with(&f, 16, 8192)?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (peer, _) = listener.accept()?;
+        client.set_read_timeout(Some(WAIT))?;
+        let socket = Arc::new(Socket::new(peer, false));
+        if !stop_reading {
+            socket.configure(Duration::from_millis(300))?;
+        }
+        with_workers(&f, 4, |staff| {
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    crate::rpc::tcp_connection(
+                        &socket,
+                        None,
+                        Some(Arc::new(test_principal())),
+                        staff,
+                    )
+                });
+                let _close = Close(client.try_clone()?);
+                let mut wire = walk(&f, session, (1, 0, 1))?;
+                wire.extend(walk(&f, session, (2, 1, 1))?);
+                client.write_all(&wire)?;
+                read_reply(&mut client)?;
+                read_reply(&mut client)?;
+                if stop_reading {
+                    socket.stop_reading();
+                }
+                assert_eq!(client.read(&mut [0; 1])?, 0, "still open");
+                drop(server.join());
+                Ok(())
+            })
+        })?;
+    }
+    Ok(())
+}

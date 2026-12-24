@@ -13,13 +13,16 @@
 //! 4. `nfs::compound` decodes the operations. SEQUENCE takes the slot
 //!    (`Session::begin`); a replay is answered from it.
 //! 5. What SEQUENCE admitted is one value, `nfs::Admitted`. It runs here, or
-//!    on one of the export's [`workers`] (`nfs::placement` decides).
+//!    on one of the export's [`workers`] (`nfs::placement` decides). On a
+//!    connection whose requests overlap, the reading moves on to another
+//!    thread first and the request stays ([`follow`]).
 //! 6. `Admitted::run` executes the operations in order (`nfs/request.rs`,
 //!    `volume`), records the reply in the slot and releases the session.
 //! 7. The reply, a [`ReplyFrame`], is posted to the `ReplyStream`: the
 //!    posting thread signs or encrypts it, if its flavor says so, and the
 //!    stream writes it and then drops it: the lease unpins, the buffer
 //!    returns and the revocation barrier opens.
+pub(crate) mod follow;
 mod frame;
 #[cfg(feature = "krb5i")]
 pub(crate) mod krb5i;
@@ -31,13 +34,15 @@ use crate::{
     export::Export,
     limits::{AUTH_BODY_MAX, MAX_RECORD, RECORD_DEADLINE, SMALL_RECORD},
     nfs::placement::{Placement, Thread},
+    sync::lock_io,
     xdr::{BAD_XDR, Input, Output, Result},
 };
+use follow::Followers;
 pub(crate) use frame::ReplyFrame;
 use std::{
     io::{self, Read, Write},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -149,7 +154,16 @@ pub(crate) struct Link<'a> {
 /// starts, shared by its connections.
 pub(crate) struct Capacity {
     buffers: Arc<Buffers>,
-    workers: Workers<Box<Job<Arc<Socket>>>>,
+    workers: Workers<Work>,
+    followers: Followers,
+}
+
+/// What a worker thread is handed.
+pub(super) enum Work {
+    /// One request, away from its reader.
+    Request(Box<Job<Arc<Socket>>>),
+    /// Wait for lent connections and lead them ([`follow`]).
+    Follow,
 }
 
 impl Capacity {
@@ -158,6 +172,7 @@ impl Capacity {
         Self {
             buffers: Arc::default(),
             workers: Workers::new(threads),
+            followers: Followers::default(),
         }
     }
 
@@ -169,17 +184,22 @@ impl Capacity {
         export: &'env Export,
         stop: &'env AtomicBool,
     ) -> Staff<'scope, 'env> {
-        Staff {
+        Staff(Hand {
             capacity: self,
             scope,
             export,
             stop,
-        }
+        })
     }
 }
 
 /// A [`Capacity`] at work: what every connection of one export is served with.
-pub(crate) struct Staff<'scope, 'env> {
+/// Dropping it ends the export's threads.
+pub(crate) struct Staff<'scope, 'env>(Hand<'scope, 'env>);
+
+/// What a [`Staff`] holds, for its own threads to carry.
+#[derive(Clone, Copy)]
+pub(super) struct Hand<'scope, 'env> {
     capacity: &'env Capacity,
     scope: &'scope thread::Scope<'scope, 'env>,
     export: &'env Export,
@@ -188,18 +208,30 @@ pub(crate) struct Staff<'scope, 'env> {
 
 impl Drop for Staff<'_, '_> {
     fn drop(&mut self) {
-        self.capacity.workers.close();
+        self.0.capacity.followers.close();
+        self.0.capacity.workers.close();
     }
 }
 
 #[cfg(test)]
 impl Staff<'_, '_> {
+    /// Workers with a request: a follower waiting for one holds none.
     pub(crate) fn busy(&self) -> usize {
-        self.capacity.workers.busy()
+        let capacity = self.0.capacity;
+        capacity
+            .workers
+            .busy()
+            .saturating_sub(capacity.followers.waiting())
+    }
+
+    pub(crate) fn before_rearm(&self, hook: Box<dyn FnMut() + Send>) {
+        if let Ok(mut armed) = self.0.capacity.followers.before_arm.lock() {
+            *armed = Some(hook);
+        }
     }
 
     pub(crate) fn live(&self) -> usize {
-        self.capacity.workers.live()
+        self.0.capacity.workers.live()
     }
 }
 
@@ -209,16 +241,72 @@ trait Hands<T: Transport> {
     fn offer(&self, job: Box<Job<T>>) -> std::result::Result<(), Box<Job<T>>>;
 }
 
-impl Hands<Arc<Socket>> for Staff<'_, '_> {
-    fn offer(&self, job: Box<Job<Arc<Socket>>>) -> std::result::Result<(), Box<Job<Arc<Socket>>>> {
-        let export = self.export;
+impl<'scope, 'env> Hand<'scope, 'env> {
+    /// Give `work` to a free worker, or give it back.
+    pub(super) fn offer(self, work: Work) -> std::result::Result<(), Work> {
         self.capacity.workers.offer(
             self.scope,
             self.stop,
-            move |job: Box<Job<_>>| job.run(export),
-            job,
+            move |work| match work {
+                Work::Request(job) => job.run(self.export),
+                Work::Follow => self.capacity.followers.follow(self),
+            },
+            work,
         )
     }
+}
+
+impl Hands<Arc<Socket>> for Staff<'_, '_> {
+    fn offer(&self, job: Box<Job<Arc<Socket>>>) -> std::result::Result<(), Box<Job<Arc<Socket>>>> {
+        match self.0.offer(Work::Request(job)) {
+            Ok(()) => Ok(()),
+            Err(Work::Request(job)) => Err(job),
+            // Only what was offered comes back.
+            Err(Work::Follow) => Ok(()),
+        }
+    }
+}
+
+/// The reading side of a connection: whoever has it reads, authenticates and
+/// admits. Owned, so it can move from thread to thread; half a record read is
+/// in `input` and moves with it.
+pub(super) struct Role<I = io::BufReader<stream::ReadHalf>> {
+    input: I,
+    bindings: crate::session::Bindings,
+    placement: Placement,
+    callback: Output,
+    source: Option<std::net::IpAddr>,
+    /// The attested peer, for listeners that admit at accept.
+    principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
+    /// When a record was last read: what the idle timeout counts from.
+    heard: Instant,
+}
+
+impl<I> Role<I> {
+    fn new(
+        input: I,
+        bindings: crate::session::Bindings,
+        source: Option<std::net::IpAddr>,
+        principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
+    ) -> Self {
+        Self {
+            input,
+            bindings,
+            placement: Placement::default(),
+            callback: Output::default(),
+            source,
+            principal,
+            heard: Instant::now(),
+        }
+    }
+}
+
+/// What a connection shares with its export's followers.
+pub(super) struct Conn {
+    slot: Mutex<follow::Slot>,
+    wake: Arc<crate::wake::Wake>,
+    replies: Arc<ReplyStream<Arc<Socket>>>,
+    socket: Arc<Socket>,
 }
 
 /// An admitted request away from its reader: everything it needs to run and
@@ -274,6 +362,8 @@ struct Serving<'a, T: Transport> {
     buffers: &'a Arc<Buffers>,
     /// None: every request runs on the reader.
     workers: Option<&'a dyn Hands<T>>,
+    /// Whether the reader may lend its role to followers.
+    lends: bool,
 }
 
 impl<T: Transport> Serving<'_, T> {
@@ -281,25 +371,27 @@ impl<T: Transport> Serving<'_, T> {
         ReplyFrame::new(self.buffers.take())
     }
 
-    /// Offer the request and its buffers to a worker, leaving fresh ones.
-    fn hand_over(
+    /// The request and its buffers as a job of their own, leaving fresh ones.
+    fn job(
         &self,
-        workers: &dyn Hands<T>,
         admitted: crate::nfs::Admitted,
         record: &mut Buffer,
         out: &mut ReplyFrame,
-    ) -> io::Result<()> {
-        let job = Box::new(Job {
+    ) -> io::Result<Box<Job<T>>> {
+        Ok(Box::new(Job {
             admitted,
             record: std::mem::replace(record, self.buffers.take()),
             reply: std::mem::replace(out, self.frame()),
             running: self.replies.start()?,
-        });
+        }))
+    }
+
+    /// Offer the job to a worker.
+    fn hand_over(&self, workers: &dyn Hands<T>, job: Box<Job<T>>) {
         // No worker is free: this thread runs it.
         if let Err(job) = workers.offer(job) {
             job.run(self.export);
         }
-        Ok(())
     }
 
     /// Read the next record, waiting for a large buffer if it needs one.
@@ -403,7 +495,7 @@ pub(crate) fn tcp_connection(
     principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
     staff: &Staff<'_, '_>,
 ) -> io::Result<()> {
-    let mut bindings = crate::session::Bindings::default();
+    let hand = staff.0;
     let mut slot = preauth;
     let mut authenticated = || -> io::Result<()> {
         if slot.take().is_some() {
@@ -412,28 +504,69 @@ pub(crate) fn tcp_connection(
         Ok(())
     };
     let (reader, replies) = stream::split(Arc::clone(socket));
+    let mut bindings = crate::session::Bindings::default();
     bindings.back.share_wake(replies.wake());
-    let result = drive(
+    let conn = Arc::new(Conn {
+        slot: Mutex::default(),
+        wake: replies.wake(),
+        replies: Arc::clone(&replies),
+        socket: Arc::clone(socket),
+    });
+    let mut role = Some(Box::new(Role::new(
         io::BufReader::with_capacity(8192, reader),
-        &Serving {
-            export: staff.export,
-            stop: staff.stop,
-            replies: &replies,
-            buffers: &staff.capacity.buffers,
-            workers: Some(staff),
-        },
-        &mut bindings,
-        &mut Link {
-            source: socket.peer(),
-            principal,
-            on_auth: &mut authenticated,
-        },
-    );
+        bindings,
+        socket.peer(),
+        principal,
+    )));
+    let serving = Serving {
+        export: hand.export,
+        stop: hand.stop,
+        replies: &replies,
+        buffers: &hand.capacity.buffers,
+        workers: Some(staff),
+        lends: true,
+    };
+    let followers = &hand.capacity.followers;
+    let mut lent = None;
+    let result = (|| -> io::Result<()> {
+        while let Some(home) = role.as_mut() {
+            let Some(job) = drive(home, &serving, &mut authenticated)? else {
+                break;
+            };
+            if lent.is_none() {
+                lent = followers.register(Arc::clone(&conn));
+            }
+            // The home never runs a request while its role is lent: it is
+            // where a follower sends what it may not do itself. So the
+            // request goes to a worker, and without one nothing is lent.
+            let Some(token) = lent.filter(|_| followers.staffed(hand)) else {
+                serving.hand_over(staff, job);
+                continue;
+            };
+            if let Err(job) = Hands::offer(staff, job) {
+                job.run(hand.export);
+                continue;
+            }
+            if let Some(away) = role.take() {
+                followers.lent(&conn, away.heard)?;
+                followers.release(token, &conn, away);
+            }
+            role = Some(followers.park(token, &conn, hand.stop)?);
+        }
+        Ok(())
+    })();
+    // A follower that ended the connection left the role in the slot.
+    if role.is_none() {
+        role = lock_io(&conn.slot)?.role.take();
+    }
+    if let Some(token) = lent {
+        followers.forget(token, &conn);
+    }
     // Whatever ended the reader, what it admitted still finishes and is sent,
     // and only then do the connection's bindings drop.
     let finished = replies.finish();
-    if let Some(conn) = bindings.named() {
-        staff.export.core.closed(conn);
+    if let Some(named) = role.as_ref().and_then(|role| role.bindings.named()) {
+        hand.export.core.closed(named);
     }
     // End the old transport before dropping its bindings can requeue
     // an unacknowledged callback onto a surviving connection.
@@ -455,22 +588,21 @@ pub(crate) fn connection(
     let replies = Arc::new(ReplyStream::new(stream::Memory(std::sync::Mutex::new(
         socket,
     ))));
-    let result = drive(
+    let mut role = Role::new(
         input,
-        &Serving {
-            export,
-            stop,
-            replies: &replies,
-            buffers: &Arc::default(),
-            workers: None,
-        },
-        &mut crate::session::Bindings::default(),
-        &mut Link {
-            source: None,
-            principal: Some(Arc::new(crate::session::test_principal())),
-            on_auth: &mut || Ok(()),
-        },
+        crate::session::Bindings::default(),
+        None,
+        Some(Arc::new(crate::session::test_principal())),
     );
+    let serving = Serving {
+        export,
+        stop,
+        replies: &replies,
+        buffers: &Arc::default(),
+        workers: None,
+        lends: false,
+    };
+    let result = drive(&mut role, &serving, &mut || Ok(())).map(drop);
     replies.failure().and(result)
 }
 
@@ -491,84 +623,202 @@ enum Step {
     Admitted(crate::nfs::Admitted),
 }
 
-fn drive<T: Transport>(
-    mut input: impl Inbound,
+/// The reader's loop, until the connection ends (`None`) or a request has to
+/// run here while another thread reads (`Some`).
+fn drive<I: Inbound, T: Transport>(
+    role: &mut Role<I>,
     serving: &Serving<'_, T>,
-    bindings: &mut crate::session::Bindings,
-    link: &mut Link<'_>,
-) -> io::Result<()> {
-    let mut callback = Output::default();
-    let mut placement = Placement::default();
+    on_auth: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<Option<Box<Job<T>>>> {
     while !serving.stop.load(Ordering::Acquire) {
         serving.replies.failure()?;
-        bindings.back.flush(&mut callback, &mut Records(serving))?;
+        role.bindings
+            .back
+            .flush(&mut role.callback, &mut Records(serving))?;
         serving.replies.wait_for_room(serving.buffers)?;
-        if !input.next_record(bindings)? {
+        if !role.input.next_record(&role.bindings)? {
             continue;
         }
-        // Taken only for a record that is arriving. A connection that is
-        // waiting holds none of the export's buffer bytes, however many wait.
-        let mut request = serving.buffers.take();
-        let mut out = serving.frame();
-        serving.receive(&mut input, &mut request)?;
-        // Admission point. A stop after this check lets this RPC finish,
-        // including its send, but never dispatches another buffered record.
-        if serving.stop.load(Ordering::Acquire) {
-            break;
+        role.heard = Instant::now();
+        let Some(mut taken) = take(role, serving, on_auth)? else {
+            // A stop after the admission point drops what is buffered.
+            continue;
+        };
+        let needs = taken.admitted.needs();
+        let (backlog, running) = (role.input.backlog(), serving.replies.running()? != 0);
+        let thread = role
+            .placement
+            .place(needs, backlog, running, taken.out.protects_results());
+        if serving.lends
+            && (backlog != 0 || running)
+            && needs.lends()
+            && serving.replies.authenticated()?
+        {
+            let job = serving.job(taken.admitted, &mut taken.request, &mut taken.out)?;
+            return Ok(Some(job));
         }
-        let mut x = Input(&request.0);
-        let xid = x.word().map_err(malformed)?;
-        match x.word().map_err(malformed)? {
-            0 => {}
-            1 => {
-                backchannel_reply(xid, x.0, serving.export, bindings)?;
-                continue;
+        let elsewhere = match (thread, serving.workers) {
+            (Thread::Worker, Some(_)) => Some(taken.admitted),
+            (thread, _) => {
+                let wait = thread != Thread::ReaderIfCached || serving.workers.is_none();
+                inline(
+                    role,
+                    serving,
+                    taken.admitted,
+                    &taken.request,
+                    &mut taken.out,
+                    wait,
+                )?
             }
-            _ => return Err(crate::invalid(BAD_RECORD)),
-        }
-        match call_record(&mut request, xid, &mut out, serving, bindings, link)? {
-            // Dropping the frame takes with it the grant entered for a
-            // reply that never comes.
-            Step::Silent => {}
-            Step::Reply => serving.send(&mut out)?,
-            Step::Admitted(admitted) => {
-                let thread = placement.place(
-                    admitted.needs(),
-                    input.backlog(),
-                    serving.replies.running()? != 0,
-                    out.protects_results(),
-                );
-                let elsewhere = match (thread, serving.workers) {
-                    (Thread::Worker, Some(_)) => Some(admitted),
-                    (thread, _) => {
-                        let conn = crate::nfs::Connection { bindings };
-                        make_room(&admitted, &mut out, serving.replies.share());
-                        let wait = thread != Thread::ReaderIfCached || serving.workers.is_none();
-                        match admitted.run(&request.0, &mut out, serving.export, Some(conn), wait) {
-                            Ok(unrun) => {
-                                if unrun.is_none() {
-                                    if input.backlog() != 0 {
-                                        placement.overlapped();
-                                    }
-                                    serving.send(&mut out)?;
-                                }
-                                unrun
-                            }
-                            Err(_) => {
-                                out.garbage_args();
-                                serving.send(&mut out)?;
-                                None
-                            }
-                        }
-                    }
-                };
-                if let (Some(admitted), Some(workers)) = (elsewhere, serving.workers) {
-                    serving.hand_over(workers, admitted, &mut request, &mut out)?;
-                }
-            }
+        };
+        if let (Some(admitted), Some(workers)) = (elsewhere, serving.workers) {
+            let job = serving.job(admitted, &mut taken.request, &mut taken.out)?;
+            serving.hand_over(workers, job);
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// A request a record turned into, not yet run.
+struct Taken {
+    admitted: crate::nfs::Admitted,
+    request: Buffer,
+    out: ReplyFrame,
+}
+
+/// Read one record and take it as far as the reader goes: what is answered at
+/// once is sent here; what SEQUENCE admitted comes back to be run. `None` also
+/// after a stop.
+fn take<I: Inbound, T: Transport>(
+    role: &mut Role<I>,
+    serving: &Serving<'_, T>,
+    on_auth: &mut dyn FnMut() -> io::Result<()>,
+) -> io::Result<Option<Taken>> {
+    // Taken only for a record that is arriving. A connection that is
+    // waiting holds none of the export's buffer bytes, however many wait.
+    let mut request = serving.buffers.take();
+    let mut out = serving.frame();
+    serving.receive(&mut role.input, &mut request)?;
+    // Admission point. A stop after this check lets this RPC finish,
+    // including its send, but never dispatches another buffered record.
+    if serving.stop.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let mut x = Input(&request.0);
+    let xid = x.word().map_err(malformed)?;
+    match x.word().map_err(malformed)? {
+        0 => {}
+        1 => {
+            backchannel_reply(xid, x.0, serving.export, &mut role.bindings)?;
+            return Ok(None);
+        }
+        _ => return Err(crate::invalid(BAD_RECORD)),
+    }
+    let mut link = Link {
+        source: role.source,
+        principal: role.principal.clone(),
+        on_auth,
+    };
+    match call_record(
+        &mut request,
+        xid,
+        &mut out,
+        serving,
+        &mut role.bindings,
+        &mut link,
+    )? {
+        // Dropping the frame takes with it the grant entered for a
+        // reply that never comes.
+        Step::Silent => Ok(None),
+        Step::Reply => serving.send(&mut out).map(|()| None),
+        Step::Admitted(admitted) => Ok(Some(Taken {
+            admitted,
+            request,
+            out,
+        })),
+    }
+}
+
+/// Run an admitted request on the thread that has the role. It comes back if
+/// it may not wait and would have to.
+fn inline<I: Inbound, T: Transport>(
+    role: &mut Role<I>,
+    serving: &Serving<'_, T>,
+    admitted: crate::nfs::Admitted,
+    record: &Buffer,
+    out: &mut ReplyFrame,
+    wait: bool,
+) -> io::Result<Option<crate::nfs::Admitted>> {
+    let conn = crate::nfs::Connection {
+        bindings: &mut role.bindings,
+    };
+    make_room(&admitted, out, serving.replies.share());
+    match admitted.run(&record.0, out, serving.export, Some(conn), wait) {
+        Ok(unrun) => {
+            if unrun.is_none() {
+                if role.input.backlog() != 0 {
+                    role.placement.overlapped();
+                }
+                serving.send(out)?;
+            }
+            Ok(unrun)
+        }
+        Err(_) => {
+            out.garbage_args();
+            serving.send(out)?;
+            Ok(None)
+        }
+    }
+}
+
+/// A follower's turn with the role: requests that cost nothing are run here;
+/// the first that may block is returned, to run once the role has moved on.
+/// Nothing in it waits for the peer.
+fn lead(role: &mut Role, serving: &Serving<'_, Arc<Socket>>) -> io::Result<follow::Next> {
+    let mut first = true;
+    loop {
+        if serving.stop.load(Ordering::Acquire) || serving.replies.stalled() {
+            return Ok(follow::Next::Home);
+        }
+        serving.replies.failure()?;
+        role.bindings
+            .back
+            .flush(&mut role.callback, &mut Records(serving))?;
+        if !serving.replies.has_room(serving.buffers)? {
+            return Ok(follow::Next::Home);
+        }
+        match stream::arrived(&mut role.input)? {
+            stream::Arrived::Record => {}
+            // Woken and nothing there: end of stream, or an error to meet.
+            stream::Arrived::Nothing if !first => return Ok(follow::Next::Release),
+            stream::Arrived::Nothing | stream::Arrived::Part => return Ok(follow::Next::Home),
+        }
+        first = false;
+        role.heard = Instant::now();
+        let Some(mut taken) = take(role, serving, &mut || Ok(()))? else {
+            continue;
+        };
+        let needs = taken.admitted.needs();
+        let (backlog, running) = (role.input.backlog(), serving.replies.running()? != 0);
+        role.placement
+            .place(needs, backlog, running, taken.out.protects_results());
+        if !needs.blocks() {
+            // What only the connection's reader can run has its bindings here.
+            let unrun = inline(
+                role,
+                serving,
+                taken.admitted,
+                &taken.request,
+                &mut taken.out,
+                true,
+            )?;
+            debug_assert!(unrun.is_none(), "a request that may wait came back");
+            continue;
+        }
+        let calm = backlog == 0 && !running && role.placement.calm();
+        let job = serving.job(taken.admitted, &mut taken.request, &mut taken.out)?;
+        return Ok(follow::Next::Run { job, calm });
+    }
 }
 
 /// What the listener's flavor made of one call.

@@ -80,7 +80,7 @@ impl<J: Send> Workers<J> {
         &'env self,
         scope: &'scope thread::Scope<'scope, 'env>,
         stop: &'env AtomicBool,
-        run: impl Fn(J) + Send + 'env,
+        run: impl Fn(J) + Send + 'scope,
         job: J,
     ) -> Result<(), J>
     where

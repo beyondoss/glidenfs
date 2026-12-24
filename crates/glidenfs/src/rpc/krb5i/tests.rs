@@ -1119,6 +1119,7 @@ fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result
             replies: &replies,
             buffers: &buffers,
             workers: None,
+            lends: false,
         },
         &mut Bindings::default(),
         &mut crate::rpc::Link {
