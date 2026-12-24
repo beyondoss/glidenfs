@@ -4,7 +4,7 @@ use super::access::Peers;
 #[cfg(feature = "krb5i")]
 use super::control;
 use super::{
-    Export, Serving,
+    Caller, Export, Serving,
     access::{Access, attested, tenant_path},
     admission, revocation, run_listeners, usage,
 };
@@ -370,7 +370,15 @@ impl<'a> Setup<'a> {
             beat,
             woken: woken.as_ref(),
         };
-        let served = run_listeners(listeners, &serving, &|| {
+        #[cfg(feature = "krb5i")]
+        let caller = if flags.controlled() {
+            Caller::Kept
+        } else {
+            Caller::Serves
+        };
+        #[cfg(not(feature = "krb5i"))]
+        let caller = Caller::Serves;
+        let served = run_listeners(listeners, &serving, caller, &|| {
             ready()?;
             #[cfg(feature = "krb5i")]
             if flags.controlled() {

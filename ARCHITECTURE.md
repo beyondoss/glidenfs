@@ -858,10 +858,13 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   connection. Between records the 180 s idle timeout applies. A peer that keeps
   sending parts of records on new connections still occupies buffers, 30 s at a
   time; it delays its own export alone.
-* **Threads** are one reader per connection (at most 1,088), one for the
-  listener, and at most 64 workers, started when a request
-  needs one and gone after a second without work, so an idle export holds none.
-  `pids.max` of the export's cgroup caps them all.
+* **Threads** are one reader per connection (at most 1,088) and at most 64
+  workers, started when a request needs one and gone after a second without
+  work, so an idle export holds neither. It has two: the main thread, which
+  does no disk work, and the one that opened the volume, which then accepts
+  the connections (under `--control-stdin` that one reads the controller, and
+  the listener has a thread of its own). `pids.max` of the export's cgroup
+  caps them all.
 * **Memory** of the whole export process, page cache included, is capped by
   `memory.max` of its cgroup: each export is its own process, so one export's
   64 MiB of buffers is not another's problem. Without a cgroup limit the worst
