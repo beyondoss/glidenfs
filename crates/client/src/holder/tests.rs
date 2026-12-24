@@ -113,6 +113,7 @@ impl Sandbox {
                 boot: BOOT,
                 chain: chain.clone(),
                 busy,
+                moving: Vec::new(),
                 revoked: false,
                 room: 8,
             },

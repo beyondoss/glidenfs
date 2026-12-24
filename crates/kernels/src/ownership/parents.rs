@@ -1,9 +1,8 @@
 //! Which folder a file is in, as far as the server remembers.
 //!
 //! Only a file with one name is remembered; a link, or a remove or rename of a
-//! file with more names, makes it not known. Not known is the chain of the
-//! volume's root, which overlaps every grant: all that others were lent is
-//! taken back.
+//! file with more names, makes it not known. Not known is the empty chain,
+//! which may be in any folder: all that others were lent is taken back.
 use alloc::vec::Vec;
 use vstd::prelude::*;
 

@@ -31,7 +31,8 @@
 //! * the names given for a call are every name the object has, and for a
 //!   rename or link also the names it makes; `opened` is the grant the file
 //!   was opened under;
-//! * it sends what [`due`] lists until it is answered.
+//! * it sends what [`due`] lists until it is answered, and looks again after
+//!   every event and at [`next_due`], never on a timer of its own.
 //!
 //! What Verus holds it to, with no bound on the history:
 //! * the log is `base` durable changes followed by the entries, with no hole;
@@ -75,7 +76,7 @@ mod log;
 use super::covers;
 
 pub use call::{Answer, BLOCK, CROSSINGS, Call, Kind, call};
-pub use due::{Due, Why, due};
+pub use due::{Due, Why, due, next_due};
 
 use grants::{adopted, give_back, granted, recall, refused, renewed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};

@@ -168,6 +168,7 @@ impl Owned {
         while let Some(&(owner, upto, disk)) = w.flushes.first() {
             go(w, Action::Flushed(owner, upto, disk, true));
         }
+        go(w, Action::Moved);
         for number in w.server.recalled.clone() {
             if let Some(g) = w.server.grants.iter().find(|g| g.number == number) {
                 let h = World::holder_of(id_of(g.owner));
@@ -502,6 +503,9 @@ impl Model for Owned {
                 .enumerate()
                 .filter(|(i, _)| w.todo & (1 << i) != 0);
             out.extend(todo.map(|(_, &u)| Action::Want(u)));
+        }
+        if w.moving.is_some() {
+            out.push(Action::Moved);
         }
         if w.delegated.is_some() || w.plain_locked {
             out.push(Action::Done);

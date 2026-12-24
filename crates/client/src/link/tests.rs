@@ -284,6 +284,7 @@ fn handle(
                 boot,
                 chain: chain.clone(),
                 busy: vec![vec![ROOT, NodeId(other)]],
+                moving: Vec::new(),
                 revoked: false,
                 room: 8,
             };
