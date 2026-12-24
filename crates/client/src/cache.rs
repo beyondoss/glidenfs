@@ -122,12 +122,7 @@ mod tests {
     #[test]
     fn trust_ends_with_the_lease() {
         let ms = Duration::from_millis;
-        for (owned, expected) in [
-            (None, 0),
-            (Some(0), 0),
-            (Some(200), 200),
-            (Some(9000), 250),
-        ] {
+        for (owned, expected) in [(None, 0), (Some(0), 0), (Some(200), 200), (Some(9000), 250)] {
             assert_eq!(valid(owned.map(ms)), ms(expected), "{owned:?}");
         }
     }

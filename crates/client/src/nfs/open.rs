@@ -13,7 +13,10 @@ use glidenfs_kernels::{opcode::OpCode, ownership::holder::gone};
 use glidenfs_wire::xdr::Output;
 use std::{
     collections::HashMap,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// How an open by name treats a missing or an existing file.
@@ -191,7 +194,9 @@ impl Client {
     }
 
     fn losses(&self) -> u64 {
-        self.losses.get().map_or(0, |count| count.load(Ordering::Acquire))
+        self.losses
+            .get()
+            .map_or(0, |count| count.load(Ordering::Acquire))
     }
 
     /// Fail opens made before what `count` says is lost.

@@ -82,11 +82,10 @@ impl Owned {
     /// written by a mount whose programs, grants and locks are gone. All of it
     /// is sent again; the server says where it had got to.
     fn after_guest(&mut self, clock: Clock) -> io::Result<()> {
-        let mut held = self.ring.stamps().map(|s| s.position);
-        let Some(first) = held.next() else {
+        let oldest = self.ring.stamps().next().map(|s| s.position);
+        let (Some(first), Some(kept)) = (oldest, self.ring.last()) else {
             return Ok(());
         };
-        let kept = held.next_back().unwrap_or(first);
         let base = Position(first.0.saturating_sub(1));
         (self.holder.base, self.holder.applied, self.holder.written) = (base, base, base);
         self.rebuild()?;
@@ -247,7 +246,9 @@ impl Owned {
                 lay(&entry)?;
             }
         }
-        leaving.last().map_or(Ok(()), |upto| self.ring.release(*upto))
+        leaving
+            .last()
+            .map_or(Ok(()), |upto| self.ring.release(*upto))
     }
 }
 

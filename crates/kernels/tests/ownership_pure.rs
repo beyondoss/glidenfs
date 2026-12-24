@@ -1,8 +1,8 @@
 //! The small kernels, case by case.
+use glidenfs_kernels::ownership::holder::{Clock, Event, Holder, gone, step};
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
 use glidenfs_kernels::ownership::valid::{Data, From, plan};
-use glidenfs_kernels::ownership::holder::{Clock, Event, Holder, gone, step};
 use glidenfs_kernels::ownership::{
     Boot, CAP_BYTES, CAP_ENTRIES, LEASE, LEND, Millis, NodeId, Position,
 };

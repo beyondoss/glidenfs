@@ -53,10 +53,9 @@ impl Mount {
             Call::Setattr { .. } => held_node(&self.owner.state(), stamp.node).map(|shown| {
                 reply::attributes(cache::valid(None), &stat(stamp.node, &shown)).to_vec()
             }),
-            Call::Mkdir { .. }
-            | Call::Symlink { .. }
-            | Call::Mknod { .. }
-            | Call::Link { .. } => entry().map(|entry| entry.to_vec()),
+            Call::Mkdir { .. } | Call::Symlink { .. } | Call::Mknod { .. } | Call::Link { .. } => {
+                entry().map(|entry| entry.to_vec())
+            }
             Call::Create { .. } => entry().map(|entry| {
                 let mut data = entry.to_vec();
                 data.extend_from_slice(&reply::opened(stamp.result, cache::OPEN_FLAGS));

@@ -470,12 +470,16 @@ impl Tree {
 
     /// A directory handle that keeps a listing is about to be answered.
     pub fn listing_opened(&mut self, node: NodeId) -> io::Result<()> {
-        self.record(node, |record| record.listings = record.listings.saturating_add(1))
+        self.record(node, |record| {
+            record.listings = record.listings.saturating_add(1)
+        })
     }
 
     /// Such a handle was released.
     pub fn listing_closed(&mut self, node: NodeId) -> io::Result<()> {
-        self.record(node, |record| record.listings = record.listings.saturating_sub(1))
+        self.record(node, |record| {
+            record.listings = record.listings.saturating_sub(1)
+        })
     }
 
     /// The kept listing of `node` was read anew under `grant`.

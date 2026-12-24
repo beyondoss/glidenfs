@@ -400,6 +400,7 @@ fn cross(h: Holder, names: Vec<Node>, now: Millis) -> (result: (Holder, Answer))
     requires
         inv(h),
     ensures
+        result.0.losses == h.losses,
         inv(result.0),
         result.1 is Wait ==> result.0.crossings == h.crossings,
         result.1 matches Answer::After { upto, id } ==> upto.0 == end(h) && result.0.crossings@
@@ -461,6 +462,7 @@ fn append(h: Holder, entry: Entry) -> (result: Holder)
         end(h) < u64::MAX,
         h.bytes + entry.bytes <= u64::MAX,
     ensures
+        result.losses == h.losses,
         inv(result),
         result.entries@ == h.entries@.push(entry),
         result.base == h.base,

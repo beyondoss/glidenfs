@@ -7,7 +7,7 @@
 //! handle open are forgotten ([`crate::notices`]).
 use crate::{
     fuse::{fopen, reply},
-    mount::{Asked, Handled, Mount, Reply, attr, rule},
+    mount::{Asked, Handled, Mount, Reply, Step, attr, rule},
     tree,
 };
 use glidenfs_kernels::ownership::{GrantId, NodeId};
@@ -29,7 +29,7 @@ impl Handle {
 
     /// `None`: a handle that keeps nothing, as OPENDIR at the server answers.
     fn of(number: u64) -> Option<Self> {
-        (number > 0).then(|| Self {
+        (number > 0).then_some(Self {
             grant: GrantId(number >> 1),
             dropped: number & 1 == 1,
         })
@@ -106,7 +106,7 @@ impl Mount {
         {
             self.owner.state().tree.listing_read(node, handle.grant)?;
         }
-        if let Some(data) = self.names_held(node, offset, size)? {
+        if let Some(data) = self.names_held(node, offset, size).map_err(Step::fail)? {
             return Ok(Reply::Data(data));
         }
         match self.fsync(asked, None)? {

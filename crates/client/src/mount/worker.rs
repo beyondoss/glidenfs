@@ -11,9 +11,7 @@ use crate::{
     ring::{self, Ring},
     tree::Tree,
 };
-use glidenfs_kernels::ownership::{
-    Boot, CAP_BYTES, CAP_ENTRIES, LEASE, LEND, holder::Holder,
-};
+use glidenfs_kernels::ownership::{Boot, CAP_BYTES, CAP_ENTRIES, LEASE, LEND, holder::Holder};
 use std::{
     fs::File,
     io,

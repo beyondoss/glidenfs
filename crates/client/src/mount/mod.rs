@@ -290,7 +290,9 @@ impl Mount {
     /// The program has its answer to `unique`: its entry may leave the ring.
     fn answered(&self, unique: u64) {
         if let Err(e) = self.owner.answered(unique) {
-            log(format_args!("what the server holds could not be let go: {e}"));
+            log(format_args!(
+                "what the server holds could not be let go: {e}"
+            ));
         }
     }
 

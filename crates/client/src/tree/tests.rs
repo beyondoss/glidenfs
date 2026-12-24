@@ -126,9 +126,7 @@ fn a_full_table_drops_only_what_nothing_uses() -> io::Result<()> {
         ..Attr::default()
     };
     tree.root(Handle([1; 16]), folder)?;
-    let learnt = |tree: &mut Tree, n: u8| {
-        tree.learn(ROOT, &[n], Handle([n; 16]), Attr::default())
-    };
+    let learnt = |tree: &mut Tree, n: u8| tree.learn(ROOT, &[n], Handle([n; 16]), Attr::default());
     let open = learnt(&mut tree, 2)?;
     tree.opened(open)?;
     let changed = learnt(&mut tree, 3)?;
