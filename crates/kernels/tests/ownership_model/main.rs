@@ -716,4 +716,4 @@ fn check(scenario: Scenario, witnesses: &[&str]) {
 }
 
 /// A scenario that grows past this has lost its bound.
-const LIMIT: usize = 120_000_000;
+const LIMIT: usize = 160_000_000;

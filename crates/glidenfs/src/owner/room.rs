@@ -4,7 +4,7 @@
 //! still finds room.
 use super::Ownership;
 use crate::{status::NO_SPACE, sync::lock, xdr::Result};
-use glidenfs_kernels::ownership::room::{BLOCK, Disk, Takes, promised, takes};
+use glidenfs_kernels::ownership::room::{BLOCK, Disk, OWN, Takes, promised, takes};
 use glidenfs_state::ClientId;
 use std::sync::atomic::Ordering;
 
@@ -49,8 +49,8 @@ impl Ownership {
         let need = takes(change);
         let stat = rustix::fs::fstatvfs(&self.filesystem)?;
         let free = stat.f_bavail.saturating_mul(stat.f_frsize) / BLOCK;
-        if free < kept.blocks.saturating_add(need.blocks)
-            || stat.f_favail < kept.inodes.saturating_add(need.inodes)
+        if free < kept.blocks.saturating_add(need.blocks + OWN.blocks)
+            || stat.f_favail < kept.inodes.saturating_add(need.inodes + OWN.inodes)
         {
             return Err(NO_SPACE);
         }

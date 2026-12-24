@@ -1950,7 +1950,9 @@ a second one of the same owner too. No plain request may take it, the holder's
 own included: only a change of the log does, and then that much less is kept.
 Holder and server count a change with one function (`room::takes`): the blocks
 a write touches and its extent tree, a new name's growth of its folder, a new
-folder's block. A holder whose room is spent sends the change to the server
+folder's block. A GRANT and every plain request leave two blocks and two
+inodes over (`room::OWN`) for what the server makes beside a grant: the folder
+of hidden names and an owner's mark file. A holder whose room is spent sends the change to the server
 like any plain request, and its program hears NOSPC there. What the function
 says of ext4 is assumed, not proven. Only a writer on the server's own disk,
 past glidenfs, can then leave a logged change no room: it is tried again, and

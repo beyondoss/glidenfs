@@ -9,7 +9,7 @@ use crate::owner::{Ownership, Pass, Reach, Running};
 use crate::status::{DELAY, NOENT, NOTDIR, STALE};
 use glidenfs_kernels::ownership::{
     Node, NodeId, is_covered, parents,
-    room::{BLOCK, Disk, Takes},
+    room::{BLOCK, Disk, OWN, Takes},
 };
 use glidenfs_state::ClientId;
 
@@ -493,12 +493,14 @@ impl Volume {
             .collect()
     }
 
-    /// What the file system has free for anyone.
+    /// What a GRANT may promise: what the file system has free for anyone,
+    /// less what the server makes for itself.
     pub(crate) fn free_disk(&self) -> Result<Disk> {
         let stat = fs::fstatvfs(&self.root.file)?;
         Ok(Disk {
-            blocks: stat.f_bavail.saturating_mul(stat.f_frsize) / BLOCK,
-            inodes: stat.f_favail,
+            blocks: (stat.f_bavail.saturating_mul(stat.f_frsize) / BLOCK)
+                .saturating_sub(OWN.blocks),
+            inodes: stat.f_favail.saturating_sub(OWN.inodes),
         })
     }
 

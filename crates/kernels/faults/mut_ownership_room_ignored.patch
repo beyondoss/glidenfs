@@ -1,12 +1,12 @@
 tests: room_is_promised_once
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -232,7 +232,7 @@
+@@ -234,7 +234,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
          Some(Reason::Revoked)
      } else if listed(&s.sleeping, ask.owner) {
          Some(Reason::Sleeping)
--    } else if offer(ask.free, promised(&s.grants, &s.rooms, None)).is_none() {
-+    } else if offer(ask.free, promised(&s.grants, &s.rooms, None)).is_none() && ask.free.blocks != ask.free.blocks {
+-    } else if offered.is_none() {
++    } else if offered.is_none() && ask.free.blocks != ask.free.blocks {
          // Every grant has room of its own kept, an owner's second one too: it
          // may answer alone under each.
          Some(Reason::NoRoom)

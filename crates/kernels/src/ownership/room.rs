@@ -49,6 +49,11 @@ pub const SHARE: Disk = Disk {
     inodes: CAP_ENTRIES,
 };
 
+/// What the server makes for itself beside a grant, once, at no request's
+/// count: the folder of hidden names and an owner's mark file. Left free by a
+/// GRANT's offer and by every plain request while room is kept.
+pub const OWN: Disk = Disk { blocks: 2, inodes: 2 };
+
 /// No grant is made with less: it could answer next to nothing.
 pub const LEAST: Disk = Disk { blocks: 1024, inodes: 64 };
 
