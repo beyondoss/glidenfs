@@ -15,9 +15,9 @@ use glidenfs_kernels::ownership::{
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{
-        self as wire, AdoptArgs, AdoptedOpen, Answer, Applied, ApplyArgs, GrantArgs, Granted,
-        Hello, HelloArgs, Known, List, Object, ReleaseArgs, RenewArgs, Renewed, Room, SyncArgs,
-        procedure,
+        self as wire, AdoptArgs, AdoptedOpen, Answer, Applied, Apply, ApplyArgs, GrantArgs,
+        Granted, Hello, HelloArgs, Known, List, Object, ReleaseArgs, Released, RenewArgs, Renewed,
+        Room, SyncArgs, procedure,
     },
     status::{ACCESS, DELAY, STALE},
     xdr::{Input, Output, Status},
@@ -346,10 +346,10 @@ fn handle(
                 id: *id,
                 handle: Bytes(&handle.0),
             });
-            put(Answer::Done(Applied {
+            put(Answer::Done(Apply::Taken(Applied {
                 upto: position(boot, upto),
                 made: List::new(made.collect()).unwrap_or_default(),
-            }))
+            })))
         }
         procedure::SYNC => {
             let Ok(sync) = SyncArgs::decode(&mut x) else {
@@ -372,7 +372,9 @@ fn handle(
             };
             let number = glidenfs_kernels::ownership::GrantId(release.grant.0);
             match step(&mut table, server::Event::Release { owner, number }, at) {
-                Reply::Released { .. } => put(Answer::Done(())),
+                Reply::Released { .. } => put(Answer::Done(Released {
+                    changed: List::default(),
+                })),
                 _ => refused(DELAY),
             }
         }
@@ -505,6 +507,9 @@ impl Host for Worker {
             opens: self.opens.iter().map(open).collect(),
             locks: Vec::new(),
         }
+    }
+    fn place(&self, _: Position) -> io::Result<bool> {
+        Ok(false)
     }
     fn adopted(&self, _: GrantId, page: &Adopted) -> io::Result<()> {
         lock(&self.adopted).extend(page.opens.iter().map(|o| o.id));

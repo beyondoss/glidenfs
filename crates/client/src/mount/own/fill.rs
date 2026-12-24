@@ -27,7 +27,7 @@ impl Mount {
 
     /// Wait until the server has what was logged before this call first asked,
     /// so that what it says next is not behind this holder.
-    fn settle(&self, unique: u64) -> Result<(), Step> {
+    pub(super) fn settle(&self, unique: u64) -> Result<(), Step> {
         let noted = self.note(unique).settle;
         let (upto, saved, seen) = {
             let state = self.owner.state();

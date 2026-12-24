@@ -5,10 +5,14 @@ use crate::{
     link::{self, Adoption, File, Identity, Link, LocalOpen},
     log,
     nfs::{self, OpenId, Route},
-    tree::ROOT,
+    tree::{Handle, ROOT},
 };
-use glidenfs_kernels::ownership::{GrantId, Node, NodeId, holder::Clock, is_covered};
-use glidenfs_wire::owner::{AdoptLock, Adopted, Made, OwnerId, SessionId};
+use glidenfs_kernels::ownership::{
+    GrantId, Node, NodeId, Position,
+    holder::{Clock, log_end},
+    is_covered,
+};
+use glidenfs_wire::owner::{AdoptLock, Adopted, Change, Made, Object, OwnerId, SessionId};
 use std::{
     io,
     sync::{Arc, Weak},
@@ -43,6 +47,13 @@ impl link::Host for Lent {
         self.0
             .upgrade()
             .map_or_else(Adoption::default, |mount| mount.adoption(grant))
+    }
+
+    fn place(&self, at: Position) -> io::Result<bool> {
+        match self.0.upgrade() {
+            Some(mount) => mount.place(at),
+            None => Ok(false),
+        }
     }
 
     fn adopted(&self, _grant: GrantId, page: &Adopted) -> io::Result<()> {
@@ -89,6 +100,68 @@ impl Mount {
             state.tree.of_fileid(*id).unwrap_or(NodeId(0))
         });
         std::iter::once(ROOT).chain(ours).collect()
+    }
+
+    /// Look up the file of the change at `at` where the server, which has the
+    /// log only up to there, may still name it: by the names it has here, and
+    /// by those that later entries take from it.
+    fn place(&self, at: Position) -> io::Result<bool> {
+        let Some(entry) = self.owner.entry(at)? else {
+            return Ok(false);
+        };
+        let node = entry.stamp.node;
+        let (handle, mut names) = {
+            let state = self.owner.state();
+            let Some(handle) = state.tree.handle(node) else {
+                return Ok(false);
+            };
+            let mut names = Vec::new();
+            for chain in state.tree.chains(node) {
+                let Some(folder) = chain.iter().rev().nth(1) else {
+                    continue;
+                };
+                let (Some(at), Some(all)) = (state.tree.handle(*folder), state.tree.names(*folder))
+                else {
+                    continue;
+                };
+                names.extend(
+                    all.filter(|(_, named)| *named == node)
+                        .map(|(name, _)| (at, name.to_vec())),
+                );
+            }
+            (handle, names)
+        };
+        let end = self.owner.holder(log_end);
+        for position in at.0 + 1..=end.0 {
+            if let Some(later) = self.owner.entry(Position(position))? {
+                self.names_taken(&later.change()?.1, &mut names);
+            }
+        }
+        let cred = nfs::Cred::default();
+        Ok(names.iter().any(|(folder, name)| {
+            let found = self.client.lookup(&cred, &folder.0, name);
+            found.is_ok_and(|found| found.handle == handle.0)
+        }))
+    }
+
+    /// The names `change` takes away or gives to something else.
+    fn names_taken(&self, change: &Change<'_>, into: &mut Vec<(Handle, Vec<u8>)>) {
+        let at = |folder: &Object<'_>| match folder {
+            Object::Held { handle } => crate::mount::handle(handle.0).ok(),
+            Object::Created { id } => self.owner.state().tree.handle(NodeId(id.0)),
+        };
+        let taken = match change {
+            Change::Remove { parent, name, .. } => vec![(parent, name)],
+            Change::Rename {
+                from, old, to, new, ..
+            } => vec![(from, old), (to, new)],
+            _ => Vec::new(),
+        };
+        into.extend(
+            taken
+                .into_iter()
+                .filter_map(|(folder, name)| Some((at(folder)?, name.0.to_vec()))),
+        );
     }
 
     fn adoption(&self, number: GrantId) -> Adoption {

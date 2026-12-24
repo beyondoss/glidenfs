@@ -113,6 +113,12 @@ impl Mount {
             } => self.own_setlk(asked, handle, (owner, lock), wait),
             // Listings of a lent folder are not made here yet: the grant goes
             // back.
+            // Listed by the server, once it has what was logged: nothing has
+            // to be given back for that.
+            Call::Readdir { .. } => {
+                self.settle(asked.unique)?;
+                Ok(None)
+            }
             _ => self.elsewhere(asked, about),
         }
     }
