@@ -3,11 +3,11 @@ verus: refused
 tests: an_owner_that_gets_nowhere_is_over_two_leases_later
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -349,9 +349,6 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
-             }
-         }
-     }
--    if let Some(l) = row && s.logs[l].fenced.is_some() {
+@@ -353,9 +353,6 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
+         Some(l) => s.logs[l].fenced.is_some(),
+         None => false,
+     };
+-    if over {
 -        return (s, Out { reply: Reply::Wait, proceed: none });
 -    }
      // The last grant stays while a change runs.

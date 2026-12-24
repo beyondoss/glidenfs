@@ -349,7 +349,11 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
             }
         }
     }
-    if let Some(l) = row && s.logs[l].fenced.is_some() {
+    let over = match row {
+        Some(l) => s.logs[l].fenced.is_some(),
+        None => false,
+    };
+    if over {
         return (s, Out { reply: Reply::Wait, proceed: none });
     }
     // The last grant stays while a change runs.
