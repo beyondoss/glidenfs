@@ -23,21 +23,17 @@
 //!
 //! The program is off unless the server is started with `--owners`.
 mod adopt;
-#[cfg(test)]
-mod adopt_tests;
 pub(crate) mod applied;
 mod apply;
 mod calls;
 mod ends;
 mod listing;
-mod parents;
-mod push;
+pub(crate) mod parents;
+pub(crate) mod push;
 pub(crate) mod replay;
 mod room;
 pub(crate) mod rpc;
 mod store;
-#[cfg(test)]
-mod tests;
 
 use parents::{Parents, Reached};
 pub(crate) use push::{Pusher, StreamPusher};

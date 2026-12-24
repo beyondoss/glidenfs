@@ -1,12 +1,9 @@
 //! The holder's way out of a grant, over the wire: pages of ADOPT cut and
 //! repeated, a holder that lies, an owner that does not come back, a volume
 //! with no room but what is set aside, and META.
-use super::{
-    Pusher,
-    push::Call,
-    tests::{Calls, Client, Fixture, OWNER, encoded, owner, owners},
-};
+use super::{Calls, Client, Fixture, OWNER, encoded, owner, owners};
 use crate::{
+    owner::{Pusher, push::Call},
     status::{ACCESS, BAD_STATE, DELAY, NO_SPACE, OK},
     volume,
     xdr::{Input, Output, Result, Status},

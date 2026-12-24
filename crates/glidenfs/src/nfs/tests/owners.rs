@@ -2,9 +2,9 @@
 //! own encoding and the real COMPOUND path. Each test is something that would
 //! break a promise: a plain client reading under a grant, another sandbox
 //! speaking as an owner, a grant forgotten by a restart.
-use super::{Ownership, Pusher, push::Call, rpc};
 use crate::{
     export::Export,
+    owner::{Ownership, Pusher, push::Call, rpc},
     nfs::{Call as Compound, compound},
     random::random,
     session::Bindings,
@@ -23,6 +23,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod adopt;
 mod crash;
 
 /// What the server called the owner with.
@@ -568,7 +569,7 @@ fn a_file_of_unknown_place_is_looked_up_not_refused() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let private = fixture.root.with_extension("private");
     let mut restarted = owners(&private, &fixture.root)?;
-    restarted.parents = super::parents::Parents::holding(16);
+    restarted.parents = crate::owner::parents::Parents::holding(16);
     fixture.export.owners = Some(Box::new(restarted));
     let mut holder = fixture.client(1, b"holder")?;
     holder.bindings.pusher = Some(Arc::new(Calls::default()));

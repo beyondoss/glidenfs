@@ -12,6 +12,10 @@
     clippy::indexing_slicing,
     reason = "Verus proves every index in bounds"
 )]
+#![allow(
+    clippy::unreachable,
+    reason = "without the prover Verus writes a ghost argument as a closure that is never called"
+)]
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
