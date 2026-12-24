@@ -1,0 +1,19 @@
+A request still running counts as being where its file was before a rename moved it.
+verus: refused
+server: nfs::tests::owners::moved::a_folder_is_not_lent_while_a_request_noted_elsewhere_still_runs
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -40,11 +40,8 @@
+         read_at == now ==> result@ == chain@,
+         read_at != now ==> result@.len() == 0,
+ {
+-    if read_at == now {
+-        chain
+-    } else {
+-        Vec::new()
+-    }
++    let _ = (read_at, now);
++    chain
+ }
+ 
+ /// What becomes of an owner's change of a file.

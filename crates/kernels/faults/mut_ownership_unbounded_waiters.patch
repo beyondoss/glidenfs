@@ -3,12 +3,12 @@ verus: refused
 tests: waiters_are_bounded
 --- a/crates/kernels/src/ownership/server/list.rs
 +++ b/crates/kernels/src/ownership/server/list.rs
-@@ -336,7 +336,7 @@
+@@ -366,7 +366,7 @@
              i += 1;
          }
      }
 -    if waiters.len() < MAX_WAITERS {
 +    if true {
-         waiters.push(Waiter { who, node: node.clone(), until });
-     }
-     waiters
+         let made = Waiter { who, node: prefix(node, node.len()), moves, until };
+         assert(made.node@ =~= node@);
+         waiters.push(made);

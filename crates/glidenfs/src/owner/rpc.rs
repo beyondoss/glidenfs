@@ -97,6 +97,32 @@ fn names_made(out: &mut Output, made: &Handles) -> Coded<()> {
     Answer::Done(wire::NamesMade { made }).encode(out)
 }
 
+fn apply(
+    export: &Export,
+    owners: &Ownership,
+    change: &wire::ApplyArgs<'_>,
+    principal: &Principal,
+    from: From,
+    out: &mut Output,
+) -> Coded<()> {
+    match owners.change(export, change, principal, from) {
+        Ok(Ran::Done { upto, made }) => {
+            let made = made.as_ref().map(|(id, object)| wire::Known {
+                id: *id,
+                handle: Bytes(&object[..]),
+            });
+            let made = wire::List::new(made.into_iter().collect()).ok_or(Malformed)?;
+            Answer::Done(wire::Apply::Taken(wire::Applied { upto, made })).encode(out)
+        }
+        Ok(Ran::Unplaced { at }) => Answer::Done(wire::Apply::Unplaced { at }).encode(out),
+        Ok(Ran::Failed { at, status }) => Answer::<()>::Failed { at, status }.encode(out),
+        Err(status) => {
+            owners.report_refused(from.owner, change, status);
+            answer::<()>(out, Err(status))
+        }
+    }
+}
+
 /// The results of one call into `out`. `Malformed`: the arguments do not
 /// decode (GARBAGE_ARGS).
 pub(crate) fn call(
@@ -128,22 +154,7 @@ pub(crate) fn call(
             (&principal, conn),
             out,
         ),
-        procedure::APPLY => {
-            let change = read(args)?;
-            match owners.change(export, &change, &principal, from) {
-                Ok(Ran::Done { upto, made }) => {
-                    let made = made.as_ref().map(|(id, object)| wire::Known {
-                        id: *id,
-                        handle: Bytes(&object[..]),
-                    });
-                    let made = wire::List::new(made.into_iter().collect()).ok_or(Malformed)?;
-                    Answer::Done(wire::Apply::Taken(wire::Applied { upto, made })).encode(out)
-                }
-                Ok(Ran::Unplaced { at }) => Answer::Done(wire::Apply::Unplaced { at }).encode(out),
-                Ok(Ran::Failed { at, status }) => Answer::<()>::Failed { at, status }.encode(out),
-                Err(status) => answer::<()>(out, Err(status)),
-            }
-        }
+        procedure::APPLY => apply(export, owners, &read(args)?, &principal, from, out),
         procedure::NAMES => {
             let names = read(args)?;
             match owners.names(export, &names, &principal, from) {
@@ -176,10 +187,9 @@ pub(crate) fn call(
         }
         procedure::META => {
             let meta = read(args)?;
-            match owners.meta(export, &meta, &principal, from, out) {
-                Ok(()) => Ok(()),
-                Err(status) => answer::<()>(out, Err(status)),
-            }
+            owners
+                .meta(export, &meta, &principal, from, out)
+                .or_else(|status| answer::<()>(out, Err(status)))
         }
         procedure::ADOPT => {
             let adopt = read(args)?;

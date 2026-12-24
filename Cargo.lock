@@ -290,6 +290,7 @@ dependencies = [
  "glidenfs-kernels",
  "glidenfs-state",
  "glidenfs-wire",
+ "glidenfs-writeout",
  "hegeltest",
  "libc",
  "libgssapi",
@@ -352,6 +353,13 @@ version = "0.1.0"
 dependencies = [
  "glidenfs-kernels",
  "rustix",
+]
+
+[[package]]
+name = "glidenfs-writeout"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

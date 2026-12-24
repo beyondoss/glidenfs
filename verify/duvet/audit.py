@@ -13,6 +13,7 @@ import tempfile
 import tomllib
 from xml.etree import ElementTree
 
+import citations
 import commit_pilot
 import doc_links
 import errata
@@ -495,6 +496,8 @@ def main(argv=None):
 
 def update(args):
     doc_links.check(ROOT)
+    stale = citations.check(ROOT)
+    require(not stale, "audit rows cite what is not in the tree:\n" + "\n".join(stale))
     current = OUT / "worklist.md"
     current.unlink(missing_ok=True)
     if args.record:

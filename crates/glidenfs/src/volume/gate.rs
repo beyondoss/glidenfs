@@ -5,7 +5,7 @@
 //! last found in; a file with several names, or one found before any owner
 //! came, is not known, and asking for it takes back everything lent.
 use super::*;
-use crate::owner::{Ownership, Pass};
+use crate::owner::{Ownership, Pass, Running};
 use crate::status::{NOENT, NOTDIR, STALE};
 use glidenfs_kernels::ownership::{CAP_BYTES, CAP_ENTRIES, Node, NodeId, is_covered, parents};
 use glidenfs_state::ClientId;
@@ -86,7 +86,84 @@ pub(super) struct Watch<'a> {
     renamed: Vec<ObjectId>,
 }
 
+/// What an operation reaches: what it touches, what it moves and whose
+/// remembered folder it makes wrong.
+struct Placed {
+    touched: Vec<Node>,
+    /// Folders whose name goes, with all below them.
+    moved: Vec<Node>,
+    /// Anything else whose name goes.
+    unnamed: Vec<Node>,
+    renamed: Vec<ObjectId>,
+}
+
 impl<'a> Files<'a> {
+    /// The folder the current handle names, when it names an object.
+    fn current_object(&self) -> Option<ObjectId> {
+        match self.current {
+            Some(Handle::Real(id)) => Some(id),
+            Some(Handle::Pseudo) | None => None,
+        }
+    }
+
+    /// Where what `touched_by` reaches lies, as grants are placed.
+    fn placed(&self, owners: &Ownership, touched_by: Touch<'_>) -> Result<Placed> {
+        let mut touched = Vec::new();
+        let mut moved = Vec::new();
+        let mut unnamed = Vec::new();
+        let mut renamed = Vec::new();
+        let current = self.current_object();
+        let saved = match self.saved {
+            Some((Handle::Real(id), _)) => Some(id),
+            Some((Handle::Pseudo, _)) | None => None,
+        };
+        let volume = self.volume;
+        let core = self.core;
+        let place = |id| volume.chain_of(core, owners, id);
+        match touched_by {
+            Touch::Nothing => {}
+            Touch::Current => {
+                if let Some(id) = current {
+                    touched.push(place(id)?);
+                }
+            }
+            Touch::Unlinks(name) => {
+                if let Some(dir) = current {
+                    touched.push(place(dir)?);
+                    if let Some((id, chain, folder)) = volume.named(core, dir, name)? {
+                        if folder { &mut moved } else { &mut unnamed }.push(chain);
+                        renamed.push(id);
+                    }
+                }
+            }
+            Touch::Renames(old, new) => {
+                for (dir, name) in [(saved, old), (current, new)] {
+                    let Some(dir) = dir else { continue };
+                    touched.push(place(dir)?);
+                    if let Some((id, chain, folder)) = volume.named(core, dir, name)? {
+                        if folder { &mut moved } else { &mut unnamed }.push(chain);
+                        renamed.push(id);
+                    }
+                }
+            }
+            Touch::Links => {
+                if let Some(dir) = current {
+                    touched.push(place(dir)?);
+                }
+                if let Some(id) = saved {
+                    touched.push(place(id)?);
+                    renamed.push(id);
+                }
+            }
+        }
+        Ok(Placed {
+            touched,
+            moved,
+            unnamed,
+            renamed,
+        })
+    }
+
     /// Ask whether `op` may run. NFS4ERR_DELAY while a grant is in its way.
     pub(super) fn watch(&mut self, op: &FileOp<'_>) -> Result<Option<Watch<'a>>> {
         let Some(owners) = self.owners else {
@@ -106,63 +183,35 @@ impl<'a> Files<'a> {
                 renamed: Vec::new(),
             }));
         };
-        // Placing what is touched asks the disk, and a step may write it.
+        // Before any chain of this operation is read.
+        running.read_at = owners.parents.stamp();
+        // Placing what is touched asks the disk, and a step may write it: a
+        // request that may not wait goes on only where neither is needed.
         if self.must_not_wait.is_some() {
-            return Err(self.waits());
+            if !self.admit_kept(owners, running, &touched_by, op)? {
+                return Err(self.waits());
+            }
+            return Ok(Some(Watch {
+                owners,
+                stamp: owners.parents.stamp(),
+                folder: self.current_object(),
+                _pass: pass,
+                renamed: Vec::new(),
+            }));
         }
         let stamp = owners.parents.stamp();
-        let mut touched = Vec::new();
-        let mut moved = Vec::new();
-        let mut renamed = Vec::new();
-        let current = match self.current {
-            Some(Handle::Real(id)) => Some(id),
-            Some(Handle::Pseudo) | None => None,
-        };
-        let saved = match self.saved {
-            Some((Handle::Real(id), _)) => Some(id),
-            Some((Handle::Pseudo, _)) | None => None,
-        };
-        let volume = self.volume;
+        let Placed {
+            touched,
+            moved,
+            unnamed,
+            renamed,
+        } = self.placed(owners, touched_by)?;
+        let current = self.current_object();
         let core = self.core;
-        let place = |id| volume.chain_of(core, owners, id);
-        match touched_by {
-            Touch::Nothing => {}
-            Touch::Current => {
-                if let Some(id) = current {
-                    touched.push(place(id)?);
-                }
-            }
-            Touch::Unlinks(name) => {
-                if let Some(dir) = current {
-                    touched.push(place(dir)?);
-                    if let Some((id, chain)) = volume.named(core, dir, name)? {
-                        moved.push(chain);
-                        renamed.push(id);
-                    }
-                }
-            }
-            Touch::Renames(old, new) => {
-                for (dir, name) in [(saved, old), (current, new)] {
-                    let Some(dir) = dir else { continue };
-                    touched.push(place(dir)?);
-                    if let Some((id, chain)) = volume.named(core, dir, name)? {
-                        moved.push(chain);
-                        renamed.push(id);
-                    }
-                }
-            }
-            Touch::Links => {
-                if let Some(dir) = current {
-                    touched.push(place(dir)?);
-                }
-                if let Some(id) = saved {
-                    touched.push(place(id)?);
-                    renamed.push(id);
-                }
-            }
-        }
+        // Before it runs: a chain read meanwhile is not kept past `seen`.
+        renamed.iter().for_each(|id| owners.parents.forget(*id));
         let client = self.running.client().unwrap_or(ClientId(0));
-        owners.access(core, running, client, touched, moved)?;
+        owners.access(core, running, client, touched, moved, unnamed)?;
         let (bytes, inodes) = takes(op);
         if (bytes, inodes) != (0, 0) {
             owners.room_for(self.running.client(), bytes, inodes)?;
@@ -174,6 +223,30 @@ impl<'a> Files<'a> {
             folder: current,
             renamed,
         }))
+    }
+
+    /// Admit an operation on the current object from what is kept alone: its
+    /// chain, and the copy of the grants. False: ask on a thread that may
+    /// wait.
+    fn admit_kept(
+        &self,
+        owners: &Ownership,
+        running: &mut Running<'_>,
+        touched_by: &Touch<'_>,
+        op: &FileOp<'_>,
+    ) -> Result<bool> {
+        if !matches!(touched_by, Touch::Current) || takes(op) != (0, 0) {
+            return Ok(false);
+        }
+        let touched = match self.current_object() {
+            Some(id) => match owners.parents.chain(id) {
+                Some(chain) => vec![chain],
+                None => return Ok(false),
+            },
+            None => Vec::new(),
+        };
+        let client = self.running.client().unwrap_or(ClientId(0));
+        owners.admit_on_copy(running, client, &touched)
     }
 
     /// After the operation: remember where an object was found, and forget
@@ -233,6 +306,12 @@ impl Volume {
         Ok(data::Descriptor::pin(pinned.file))
     }
 
+    /// A descriptor that writes to `id`, for what will be written out.
+    #[allow(clippy::unused_self, reason = "it is the volume's file it opens")]
+    pub(crate) fn writer(&self, pin: &File) -> Result<File> {
+        disk::server::open_allowed(&AsServer::server(), pin, 2)
+    }
+
     /// The fileids from the export root to the directory behind `dir`.
     pub(super) fn climb_chain(&self, dir: &File) -> Result<Node> {
         let server = AsServer::server();
@@ -262,6 +341,16 @@ impl Volume {
 
     /// The chain of `id`, empty when it is not known.
     pub(crate) fn chain_of(&self, core: &Core, owners: &Ownership, id: ObjectId) -> Result<Node> {
+        if let Some(chain) = owners.parents.chain(id) {
+            return Ok(chain);
+        }
+        let stamp = owners.parents.stamp();
+        let chain = self.read_chain(core, owners, id)?;
+        owners.parents.keep_chain(id, &chain, stamp);
+        Ok(chain)
+    }
+
+    fn read_chain(&self, core: &Core, owners: &Ownership, id: ObjectId) -> Result<Node> {
         let pin = self.pin_of(core, id)?;
         let metadata = Self::metadata(&pin)?;
         if metadata.is_dir() {
@@ -277,9 +366,14 @@ impl Volume {
         Ok(parents::touched(metadata.nlink(), remembered))
     }
 
-    /// What `name` shows in the folder `dir`, and its chain; a file with
-    /// several names is not known.
-    fn named(&self, core: &Core, dir: ObjectId, name: &[u8]) -> Result<Option<(ObjectId, Node)>> {
+    /// What `name` shows in the folder `dir`, its chain, and whether it is a
+    /// folder; a file with several names is not known.
+    fn named(
+        &self,
+        core: &Core,
+        dir: ObjectId,
+        name: &[u8],
+    ) -> Result<Option<(ObjectId, Node, bool)>> {
         // A name the operation itself will refuse touches nothing.
         let Ok(name) = component(name) else {
             return Ok(None);
@@ -302,7 +396,7 @@ impl Volume {
         } else {
             parents::touched(metadata.nlink(), Some(chain))
         };
-        Ok(Some((id, chain)))
+        Ok(Some((id, chain, metadata.is_dir())))
     }
 
     /// The object a handle names, as sent by an owner.
@@ -364,9 +458,14 @@ impl Volume {
         Ok((bytes / CAP_BYTES).min(stat.f_favail / CAP_ENTRIES))
     }
 
-    /// A descriptor to write out the export's file system with.
+    /// A descriptor on the export's file system, to ask it for its room.
     pub(crate) fn filesystem(&self) -> Result<File> {
         disk::server::flushable(&AsServer::server(), &self.root.file)
+    }
+
+    /// Fail unless the export lies where an owner's sync can be kept.
+    pub(crate) fn require_ext4(&self) -> io::Result<()> {
+        storage::require_ext4(&self.root.file)
     }
 
     /// Where the server keeps its own files; `None` without recovery.

@@ -54,7 +54,7 @@ impl Mount {
     pub(super) fn lookup(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
         let folder = self.target(asked)?;
         let mark = self.mark();
-        let answer = self.client.lookup(&asked.cred, &folder.0, name);
+        let answer = self.client.lookup(asked.caller.cred(), &folder.0, name);
         // A name made, moved or taken here since: the answer may not say so.
         if self.owner.state().tree.changed_since(asked.node, mark) {
             return Err(self.ask_again(asked.unique));
@@ -104,7 +104,7 @@ impl Mount {
         self.not_owned(asked.node);
         let handle = self.target(asked)?;
         let mark = self.mark();
-        let attr = self.client.getattr(&asked.cred, &handle.0)?;
+        let attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
         self.attributes(asked.node, attr, mark)
     }
 
@@ -114,11 +114,11 @@ impl Mount {
         asked: &mut Asked<'_, '_>,
         handle: Handle,
     ) -> Result<Option<u32>, Step> {
-        let attr = self.client.getattr(&asked.cred, &handle.0)?;
+        let attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
         if attr.kind != FileType::Regular || attr.mode & SET_ID == 0 {
             return Ok(None);
         }
-        let member = attr.gid == asked.cred.gid || asked.cred.groups.contains(&attr.gid);
+        let member = asked.caller.member(attr.gid);
         let mode = privileges::after_change(attr.mode, SetId::Clear { member });
         Ok((mode != attr.mode).then_some(mode))
     }
@@ -140,13 +140,15 @@ impl Mount {
         let mark = self.mark();
         let attr = asked
             .once
-            .setattr(&asked.cred, &handle.0, open.map(OpenId), &set)?;
+            .setattr(asked.caller.cred(), &handle.0, open.map(OpenId), &set)?;
         self.attributes(asked.node, attr, mark)
     }
 
     pub(super) fn readlink(&self, asked: &mut Asked<'_, '_>) -> Handled {
         let handle = self.target(asked)?;
-        Ok(Reply::Data(self.client.readlink(&asked.cred, &handle.0)?))
+        Ok(Reply::Data(
+            self.client.readlink(asked.caller.cred(), &handle.0)?,
+        ))
     }
 
     /// MKDIR, SYMLINK, and MKNOD of anything but a regular file.
@@ -159,7 +161,9 @@ impl Mount {
     ) -> Handled {
         let folder = self.target(asked)?;
         let mark = self.mark();
-        let object = asked.once.make(&asked.cred, &folder.0, name, new, mode)?;
+        let object = asked
+            .once
+            .make(asked.caller.cred(), &folder.0, name, new, mode)?;
         let entry = self.found(asked.node, name, &object, mark)?;
         Ok(Reply::Data(entry.to_vec()))
     }
@@ -188,18 +192,24 @@ impl Mount {
         let folder = self.target(asked)?;
         let how = How::Exclusive(mode, asked.unique.to_be_bytes());
         let mark = self.mark();
-        let (id, object) =
-            asked
-                .once
-                .open(&asked.cred, &folder.0, name, nfs::Access::Write, how)?;
-        self.client.request(nfs::Unique(asked.unique)).for_program(super::waiter(asked.request)).close(id)?;
+        let (id, object) = asked.once.open(
+            asked.caller.cred(),
+            &folder.0,
+            name,
+            nfs::Access::Write,
+            how,
+        )?;
+        self.client
+            .request(nfs::Unique(asked.unique))
+            .for_program(super::waiter(asked.request))
+            .close(id)?;
         let entry = self.found(asked.node, name, &object, mark)?;
         Ok(Reply::Data(entry.to_vec()))
     }
 
     pub(super) fn remove(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
         let folder = self.target(asked)?;
-        asked.once.remove(&asked.cred, &folder.0, name)?;
+        asked.once.remove(asked.caller.cred(), &folder.0, name)?;
         self.owner.state().tree.removed(asked.node, name)?;
         Ok(Reply::Data(Vec::new()))
     }
@@ -222,7 +232,7 @@ impl Mount {
         };
         asked
             .once
-            .rename(&asked.cred, &source.0, name, &target.0, new)?;
+            .rename(asked.caller.cred(), &source.0, name, &target.0, new)?;
         self.owner.state().tree.renamed(from, name, to, new)?;
         Ok(Reply::Data(Vec::new()))
     }
@@ -233,9 +243,11 @@ impl Mount {
             let state = self.owner.state();
             (held(&state, node)?, held(&state, folder)?)
         };
-        asked.once.link(&asked.cred, &object.0, &into.0, name)?;
+        asked
+            .once
+            .link(asked.caller.cred(), &object.0, &into.0, name)?;
         let mark = self.mark();
-        let linked = self.client.lookup(&asked.cred, &into.0, name)?;
+        let linked = self.client.lookup(asked.caller.cred(), &into.0, name)?;
         let entry = self.found(folder, name, &linked, mark)?;
         Ok(Reply::Data(entry.to_vec()))
     }

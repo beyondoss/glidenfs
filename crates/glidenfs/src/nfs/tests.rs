@@ -23,6 +23,7 @@ mod mutants_durable;
 mod mutants_namespace;
 mod mutants_session;
 mod mutants_volume;
+mod owners;
 mod principals;
 mod remainder;
 mod session_rows;

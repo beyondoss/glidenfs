@@ -1,0 +1,12 @@
+SYNC writes out every file the owner wrote but one.
+ownercut: --seeds 1 --cuts 200 --groups 40 --jobs 8
+--- a/crates/glidenfs/src/owner/touched.rs
++++ b/crates/glidenfs/src/owner/touched.rs
+@@ -47,6 +47,7 @@
+ 
+ /// Write out `files`: all are started before any is waited for.
+ pub(super) fn write_out(files: &[Arc<File>]) -> io::Result<()> {
++    let files = files.get(1..).unwrap_or_default();
+     files.iter().try_for_each(glidenfs_writeout::start)?;
+     files.iter().try_for_each(glidenfs_writeout::wait)
+ }

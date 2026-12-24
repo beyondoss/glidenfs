@@ -57,9 +57,10 @@ pub(super) fn lock_at(locks: &Vec<Lock>, id: LockId) -> (found: Option<usize>)
     None
 }
 
-/// Let go of a lock. A listed one is let go here, unless its grant is going
-/// back: then the server is being given it, and the program waits.
-pub(super) fn unlocked(h: Holder, id: LockId, going_back: bool) -> (result: (Holder, Answer))
+/// Let go of a lock, or with `keeps` part of one. A listed one is let go here,
+/// unless a grant is going back: then the server is being given it, and the
+/// program waits.
+pub(super) fn unlocked(h: Holder, id: LockId, keeps: bool, going_back: bool) -> (result: (Holder, Answer))
     requires
         super::inv(h),
     ensures
@@ -71,7 +72,8 @@ pub(super) fn unlocked(h: Holder, id: LockId, going_back: bool) -> (result: (Hol
         result.0.entries == h.entries,
         result.0.crossings == h.crossings,
         result.1 is Local || result.1 is Server || result.1 is Wait,
-        result.1 is Wait || result.1 is Server ==> result.0 == h,
+        result.1 is Wait || result.1 is Server || keeps ==> result.0 == h,
+        going_back ==> !(result.1 is Local),
 {
     match lock_at(&h.locks, id) {
         Some(i) => {
@@ -79,7 +81,9 @@ pub(super) fn unlocked(h: Holder, id: LockId, going_back: bool) -> (result: (Hol
                 return (h, Answer::Wait);
             }
             let mut h = h;
-            let _gone = h.locks.remove(i);
+            if !keeps {
+                let _gone = h.locks.remove(i);
+            }
             (h, Answer::Local)
         },
         None => (h, Answer::Server),

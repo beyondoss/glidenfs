@@ -55,7 +55,7 @@ impl Mount {
         let owned = match self.ruled_about(asked.unique, &about)? {
             Ruling::Owned => self.local(asked, call, &about)?,
             Ruling::Server => {
-                self.want(&about.subject);
+                self.want(asked.unique, &about.subject);
                 None
             }
         };
@@ -140,7 +140,11 @@ impl Mount {
         let Some(id) = through(call).map(OpenId) else {
             return Ok(None);
         };
-        let Some(open) = self.client.local(id).filter(|_| self.client.lost(id)) else {
+        // Asked first: an open is copied out only when there is a loss to tell.
+        if !self.client.lost(id) {
+            return Ok(None);
+        }
+        let Some(open) = self.client.local(id) else {
             return Ok(None);
         };
         if matches!(call, Call::Release { .. }) {
@@ -177,11 +181,11 @@ impl Mount {
         }
         self.give_back(GrantId(open.grant))?;
         let handle = held(&self.owner.state(), asked.node)?;
-        let (given, _) = self.client.request(nfs::Unique(asked.unique)).for_program(super::waiter(asked.request)).open_handle(
-            &open.cred,
-            &handle.0,
-            open.access,
-        )?;
+        let (given, _) = self
+            .client
+            .request(nfs::Unique(asked.unique))
+            .for_program(super::waiter(asked.request))
+            .open_handle(&open.cred, &handle.0, open.access)?;
         self.client.adopt_as(id, given)?;
         Ok(None)
     }
@@ -213,7 +217,7 @@ impl Mount {
         };
         if !recalled {
             self.owner
-                .event(Event::Recalled { number }, self.owner.clock())?;
+                .event(Event::Yield { number }, self.owner.clock())?;
         }
         Err(Step::Park { seen })
     }

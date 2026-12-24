@@ -1,12 +1,9 @@
 //! The holder's way out of a grant, over the wire: pages of ADOPT cut and
 //! repeated, a holder that lies, an owner that does not come back, a volume
 //! with no room but what is set aside, and META.
-use super::{
-    Pusher,
-    push::Call,
-    tests::{Calls, Client, Fixture, OWNER, encoded, owner, owners},
-};
+use super::{Calls, Client, Fixture, OWNER, encoded, owner, owners, untrusting};
 use crate::{
+    owner::{Pusher, push::Call},
     status::{ACCESS, BAD_STATE, DELAY, NO_SPACE, OK},
     volume,
     xdr::{Input, Output, Result, Status},
@@ -57,7 +54,7 @@ impl Fixture {
         Ok((Status(Input(&reply.0).word()?), reply.0))
     }
 
-    fn handle_of(&self, path: &str) -> Result<Vec<u8>> {
+    pub(super) fn handle_of(&self, path: &str) -> Result<Vec<u8>> {
         let file = fs::File::open(self.root.join(path))?;
         Ok(volume::handle_for_test(&self.export.volume, &file)?)
     }
@@ -74,7 +71,7 @@ impl Fixture {
 
     /// ADOPT of one page: an open of each of `files` for the open-owner of its
     /// place in `opens`, then `locks`. The stateids of the opens.
-    fn adopt(
+    pub(super) fn adopt(
         &self,
         client: &mut Client,
         grant: wire::GrantId,
@@ -121,7 +118,7 @@ impl Fixture {
         })
     }
 
-    fn release(&self, client: &mut Client, grant: wire::GrantId) -> Result<usize> {
+    pub(super) fn release(&self, client: &mut Client, grant: wire::GrantId) -> Result<usize> {
         let args = wire::ReleaseArgs {
             session: wire::SessionId(client.session),
             grant,
@@ -289,7 +286,9 @@ fn a_failed_sync_ends_the_owner() -> Result<()> {
     fixture.grant(&mut holder)?.ok_or(ACCESS)?;
     // The mark cannot be written where a folder lies.
     let private = fixture.root.with_extension("private");
-    fs::create_dir(private.join(format!("mark-{OWNER:032x}")))?;
+    let mark = private.join(format!("mark-{OWNER:032x}"));
+    fs::remove_file(&mark)?;
+    fs::create_dir(&mark)?;
     let args = wire::SyncArgs {
         session: wire::SessionId(holder.session),
         upto: wire::Position {
@@ -299,9 +298,13 @@ fn a_failed_sync_ends_the_owner() -> Result<()> {
         known: wire::Seq(0),
     };
     let mut results = Output::default();
+    let from = crate::report::reported();
     let synced: Answer<wire::Position> =
         fixture.ask(&mut holder, procedure::SYNC, &args, &mut results)?;
     assert!(matches!(synced, Answer::Failed { .. }));
+    let said = crate::report::reports_since(from);
+    let why = format!("owner {OWNER:032x} ended, its sync failed: folder ");
+    assert!(said.iter().any(|line| line.contains(&why)), "{said:?}");
     let mut plain = fixture.client(2, b"plain")?;
     assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
     Ok(())
@@ -520,5 +523,27 @@ fn a_kept_file_is_adopted_and_goes_with_its_last_open() -> Result<()> {
     fixture.export.core.forget_for_test(client);
     owners.tick(&fixture.export);
     assert!(!kept.exists());
+    Ok(())
+}
+
+/// Under a grant an open is made without asking permission. Where no folder is
+/// lent there is no grant to make it under: a file nobody may open stays shut.
+#[test]
+fn a_shut_file_is_not_adopted_where_nothing_is_lent() -> Result<()> {
+    for policy in untrusting() {
+        let fixture = Fixture::under(Some(policy))?;
+        fs::write(fixture.root.join("lent/shut"), b"s")?;
+        let handle = fixture.handle_of("lent/shut")?;
+        let none = fs::Permissions::from_mode(0o0);
+        fs::set_permissions(fixture.root.join("lent/shut"), none)?;
+        let calls = Arc::new(Calls::default());
+        let mut holder = owner(&fixture, &calls)?;
+        assert_eq!(fixture.grant(&mut holder)?, None);
+        // The number a first grant would have had.
+        let made_up = wire::GrantId(1);
+        let answer = fixture.adopt(&mut holder, made_up, &[(1, &handle)], &[])?;
+        assert!(matches!(answer, Answer::Refused(_)), "{answer:?}");
+        assert_eq!(fixture.held(), 0);
+    }
     Ok(())
 }

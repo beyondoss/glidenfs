@@ -25,8 +25,10 @@ impl Mount {
         };
         // A close has nothing to be told: its open goes, lost or not.
         if let Call::Release { handle, .. } = *call {
-            self.client.local_close(OpenId(handle));
-            return Some(Ok(Reply::Data(Vec::new())));
+            return Some(match self.close_local(OpenId(handle)) {
+                Ok(()) => Ok(Reply::Data(Vec::new())),
+                Err(step) => Err(step),
+            });
         }
         // Not yet told it was done, and now it never will be.
         Some(if lost {

@@ -40,6 +40,31 @@ fn range(lock: Lock) -> Range {
     }
 }
 
+/// The kernel's largest offset: a lock to the end of the file.
+const OFFSET_MAX: u64 = u64::MAX >> 1;
+
+/// F_GETLK's answer to `asked`: the lock in the way, with its own kind and
+/// bytes, or that there is none. A program that is told of a write lock where
+/// there is a read lock gives up (SQLite opening its shared memory).
+pub(super) fn answered(asked: Lock, held: Option<Range>) -> Lock {
+    match held {
+        Some(held) => Lock {
+            start: held.lo,
+            end: held.hi.min(OFFSET_MAX),
+            kind: if held.write {
+                LockKind::Write
+            } else {
+                LockKind::Read
+            },
+            pid: 0,
+        },
+        None => Lock {
+            kind: LockKind::Unlock,
+            ..asked
+        },
+    }
+}
+
 /// Every byte.
 const ALL: Range = Range {
     lo: 0,
@@ -52,7 +77,7 @@ impl Mount {
         let handle = self.target(asked)?;
         let (id, _) = asked
             .once
-            .open_handle(&asked.cred, &handle.0, access(flags))?;
+            .open_handle(asked.caller.cred(), &handle.0, access(flags))?;
         crate::sync::lock(&self.opens).insert(id.0, asked.node);
         Ok(Reply::Data(reply::opened(id.0, cache::OPEN_FLAGS).to_vec()))
     }
@@ -73,9 +98,10 @@ impl Mount {
             How::Create(mode)
         };
         let mark = self.mark();
-        let (id, object) = asked
-            .once
-            .open(&asked.cred, &folder.0, name, access(flags), how)?;
+        let (id, object) =
+            asked
+                .once
+                .open(asked.caller.cred(), &folder.0, name, access(flags), how)?;
         let entry = self.found(node, name, &object, mark)?;
         let made = self
             .owner
@@ -104,7 +130,7 @@ impl Mount {
             return Ok(chosen);
         }
         let handle = held(&self.owner.state(), asked.node)?;
-        let attr: Attr = self.client.getattr(&asked.cred, &handle.0)?;
+        let attr: Attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
         asked.request.note(attr.size);
         Ok(attr.size)
     }
@@ -127,7 +153,7 @@ impl Mount {
                 };
                 asked
                     .once
-                    .setattr(&asked.cred, &handle.0, Some(OpenId(file)), &set)?;
+                    .setattr(asked.caller.cred(), &handle.0, Some(OpenId(file)), &set)?;
             }
         }
         let at = if append {
@@ -173,11 +199,12 @@ impl Mount {
             same.map(|(id, _)| *id).chain([file]).collect()
         };
         for open in opens {
-            match self.client.request(nfs::Unique(asked.unique)).for_program(super::waiter(asked.request)).unlock(
-                OpenId(open),
-                LockOwner(owner),
-                ALL,
-            ) {
+            match self
+                .client
+                .request(nfs::Unique(asked.unique))
+                .for_program(super::waiter(asked.request))
+                .unlock(OpenId(open), LockOwner(owner), ALL)
+            {
                 Ok(()) | Err(nfs::Error::NotOpen) => {}
                 // Another open of the file is what was lost, not this one.
                 Err(nfs::Error::Lost) if open != file => {}
@@ -223,7 +250,7 @@ impl Mount {
 
     pub(super) fn statfs(&self, asked: &mut Asked<'_, '_>) -> Handled {
         let root = held(&self.owner.state(), tree::ROOT)?;
-        let usage = self.client.space(&asked.cred, &root.0)?;
+        let usage = self.client.space(asked.caller.cred(), &root.0)?;
         let block = 4096u64;
         let [all, free, available] = usage.bytes.map(|bytes| bytes / block);
         let [files, files_free, _] = usage.files;
@@ -246,24 +273,10 @@ impl Mount {
     }
 
     pub(super) fn getlk(&self, file: u64, owner: u64, lock: Lock) -> Handled {
-        let free = self
+        let held = self
             .client
             .test_lock(OpenId(file), LockOwner(owner), range(lock))?;
-        // The server does not say who has it in the way.
-        let answer = if free {
-            Lock {
-                kind: LockKind::Unlock,
-                ..lock
-            }
-        } else {
-            Lock {
-                start: 0,
-                end: u64::MAX >> 1,
-                kind: LockKind::Write,
-                pid: 0,
-            }
-        };
-        Ok(Reply::Data(reply::lock(answer).to_vec()))
+        Ok(Reply::Data(reply::lock(answered(lock, held)).to_vec()))
     }
 
     pub(super) fn setlk(
@@ -283,6 +296,11 @@ impl Mount {
             Ok(()) => Ok(Reply::Data(Vec::new())),
             Err(nfs::Error::Status { status, .. }) if status == glidenfs_wire::status::DENIED => {
                 if wait {
+                    // Whoever holds it may have to be asked what this lock is
+                    // about to let go of it.
+                    if let Some((_, id, _)) = self.note(asked.unique).crossing {
+                        self.cross_done(asked.unique, id);
+                    }
                     Err(Step::Again)
                 } else {
                     Ok(Reply::Fail(Errno::AGAIN))
@@ -325,14 +343,16 @@ impl Mount {
         // successor asks for again.
         let mut verifier = crate::sync::lock(&self.listings).get(&node).copied();
         if cookie != 0 && verifier.is_none() {
-            let first = self.client.readdir(&asked.cred, &handle.0, 0, [0; 8])?;
+            let first = self
+                .client
+                .readdir(asked.caller.cred(), &handle.0, 0, [0; 8])?;
             verifier = Some(first.verifier);
         }
         let mut verifier = verifier.unwrap_or_default();
         while !filling.full {
             let page = self
                 .client
-                .readdir(&asked.cred, &handle.0, cookie, verifier)?;
+                .readdir(asked.caller.cred(), &handle.0, cookie, verifier)?;
             verifier = page.verifier;
             crate::sync::lock(&self.listings).insert(node, verifier);
             let state = self.owner.state();

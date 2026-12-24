@@ -10,7 +10,7 @@ use super::{
     Class, Client, Cred, Error, OpenState, Opened, Result, Unique, Waiter,
     compound::Ops,
     open::{close_ops, opened},
-    session::{Answer, Backoff, Finished, Later, Pending},
+    session::{Answer, Backoff, Finished, Later, Patience, Pending},
 };
 use crate::{log, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
@@ -53,8 +53,7 @@ impl Request<'_> {
         client.check_revoked();
         // The request the server still runs.
         let mut running: Option<Pending> = None;
-        // How long it may go unanswered; an answer to ask again starts it anew.
-        let mut deadline = Instant::now() + client.patience;
+        let mut patience = Patience::new(client.patience);
         let mut backoff = Backoff::new(client.patience);
         // Since when the server has only said to ask again, and whether that
         // was said.
@@ -91,7 +90,9 @@ impl Request<'_> {
                         }
                     }
                     backoff.put_off();
-                    deadline = Instant::now() + client.patience;
+                    // An answer to ask again is an answer: the time for none
+                    // starts anew.
+                    patience.renew();
                     // Rebuilt: it did not run, and its slot is free again.
                     running = matches!(later, Later::Resend).then_some(pending);
                 }
@@ -105,7 +106,7 @@ impl Request<'_> {
                 }
                 Finished::Again => put_off = None,
             }
-            if Instant::now() >= deadline {
+            if patience.out() {
                 return Err(Error::Unreachable(None));
             }
         }

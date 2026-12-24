@@ -33,6 +33,7 @@ impl Ownership {
         if let Ok(mut table) = lock(&self.table) {
             table.server.cooled.push(Cooled {
                 node,
+                whole: true,
                 until: Millis(u64::MAX),
             });
         }
@@ -127,42 +128,15 @@ impl Ownership {
             .map(|(owner, _, since)| Silent { owner, since })
             .collect();
         let now = self.now();
-        let over = expired(&silent, now);
         let effects = {
             let mut table = lock(&self.table)?;
             let mut proceed = Vec::new();
-            for &owner in &over {
+            for owner in expired(&silent, now) {
                 proceed.extend(table.step(Event::OwnerEnded { owner }, now).proceed);
             }
             Self::effects(&mut table, &proceed, true)
         };
         self.apply(core, effects)?;
-        self.forget(&over)
-    }
-
-    /// An owner whose log has gone leaves nothing of it behind: no ids it
-    /// made, no repeat under way, and no names owed. One that comes again
-    /// starts as any new owner.
-    fn forget(&self, over: &[OwnerId]) -> Result<()> {
-        let gone: Vec<OwnerId> = {
-            let mut table = lock(&self.table)?;
-            let table = &mut *table;
-            let logs = &table.server.logs;
-            let gone: Vec<OwnerId> = over
-                .iter()
-                .filter(|owner| !logs.iter().any(|log| log.owner == **owner))
-                .copied()
-                .collect();
-            for owner in &gone {
-                table.unreplayed.remove(owner);
-            }
-            gone
-        };
-        let mut applying = lock(&self.applying)?;
-        for owner in gone {
-            applying.remove(&owner);
-            self.reached.drop_owner(owner);
-        }
         Ok(())
     }
 }

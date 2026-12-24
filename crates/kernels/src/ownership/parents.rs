@@ -31,6 +31,22 @@ pub fn touched(links: u64, remembered: Option<Node>) -> (result: Node)
     }
 }
 
+/// Where a request that is still running counts as being, for a grant: where
+/// its chain said, if nothing was forgotten from `read_at`, when the chain was
+/// about to be read, to `now`. Otherwise a rename may have taken what it has its
+/// hands on anywhere: the empty chain, over which nothing is lent.
+pub fn running_at(chain: Node, read_at: u64, now: u64) -> (result: Node)
+    ensures
+        read_at == now ==> result@ == chain@,
+        read_at != now ==> result@.len() == 0,
+{
+    if read_at == now {
+        chain
+    } else {
+        Vec::new()
+    }
+}
+
 /// What becomes of an owner's change of a file.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Reach {

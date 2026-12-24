@@ -9,6 +9,8 @@ mod counts;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
+#[path = "lent/locked.rs"]
+mod locked;
 #[path = "wirefx/port.rs"]
 mod port;
 #[path = "lent/rare.rs"]
@@ -506,6 +508,12 @@ fn parent() -> io::Result<()> {
         unmounted(&dir, "d", d)?;
         println!("LENT a mount made while a silent holder's lease ran came up");
     }
+    if wanted("locked") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let l = mounted(&dir, "l", way)?;
+        rare::run(&dir, "locked", server.id())?;
+        unmounted(&dir, "l", l)?;
+    }
     if wanted("reboot") {
         fs::write(dir.join("boot-g"), "the first boot")?;
         let g = mounted(&dir, "g", server.address())?;
@@ -560,7 +568,7 @@ fn main() -> io::Result<()> {
                 "RUSTUP_TOOLCHAIN",
             ]
             .into_iter()
-            .chain(["GNFS_LENT_ONLY"])
+            .chain(["GNFS_LENT_ONLY", "GNFS_LOCKED_ONLY"])
             .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)));
             let status = Command::new("sudo")
                 .args(["-n", "env", &format!("{ROLE}=parent")])

@@ -1,6 +1,6 @@
 //! What the owner procedures do: HELLO, GRANT, SYNC, RELEASE, SLEEP and WOKE
 //! (`apply` has NAMES and APPLY). A call is checked (connection, session, principal) before anything is looked at.
-use super::{Effects, Ownership, Peer, Pusher};
+use super::{Effects, Ownership, Peer, Pusher, looks::View};
 use crate::{
     export::Export,
     status::{ACCESS, BAD_SESSION, DELAY, INVAL, SERVERFAULT, STALE},
@@ -9,6 +9,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Position, Principal,
+    parents::running_at,
     server::{Event, Reply},
 };
 use glidenfs_state::{ClientId, SessionId};
@@ -96,7 +97,11 @@ impl Ownership {
         if owner.0 >> 64 == 0 {
             return Err(INVAL);
         }
-        self.watch()?;
+        // Where nothing can be lent, plain requests need not say what they
+        // touch.
+        if self.lends {
+            self.watch()?;
+        }
         self.end_grace(&export.core)?;
         let now = self.now();
         let (reply, held, effects, old, restarted) = {
@@ -127,13 +132,7 @@ impl Ownership {
                 table.heard.insert(owner, now);
                 old = table.peers.insert(owner, peer).filter(|o| o.conn != conn);
             }
-            let held: Vec<wire::GrantId> = table
-                .server
-                .grants
-                .iter()
-                .filter(|grant| grant.owner == owner)
-                .map(|grant| wire::GrantId(grant.number.0))
-                .collect();
+            let held = table.held(owner);
             let effects = Self::effects(&mut table, &out.proceed, true);
             let restarted = table.unreplayed.contains(&owner);
             (out.reply, held, effects, old, restarted)
@@ -189,6 +188,16 @@ impl Ownership {
         })
     }
 
+    /// Every node a request has its hands on: one noted where its file no
+    /// longer is may have it in the folder asked for.
+    fn busy(&self, table: &super::Table) -> Result<Vec<Node>> {
+        let stamp = self.parents.stamp();
+        let placed = |c: &super::Claim| running_at(c.node.clone(), c.read_at, stamp);
+        let mut busy: Vec<Node> = table.running.values().map(placed).collect();
+        busy.extend(self.looks.running(stamp)?);
+        Ok(busy)
+    }
+
     /// `None` when refused: the holder carries on with plain NFS.
     pub(super) fn grant(
         &self,
@@ -198,6 +207,9 @@ impl Ownership {
         from: From,
     ) -> Result<Option<wire::Granted>> {
         let caller = self.caller(export, args.session, principal, from)?;
+        if !self.lends {
+            return Ok(None);
+        }
         self.end_grace(&export.core)?;
         let moved = lock(&self.table)?.moved;
         let chain = export.volume.folder_chain(&export.core, args.handle.0)?;
@@ -209,34 +221,46 @@ impl Ownership {
         let room = export.volume.promisable()?;
         let now = self.now();
         let (reply, effects) = {
+            // Held until the copy says what was decided: a request is either
+            // noted as running by now, or looks after the grant is there.
+            let mut view = self.looks.exclude()?;
             let mut table = lock(&self.table)?;
-            // A chain read before a move that has since ended is stale.
-            if table.moved != moved {
-                return Ok(None);
-            }
-            let moving: Vec<Node> = table
-                .running
-                .values()
-                .filter(|claim| claim.moves)
-                .map(|claim| claim.node.clone())
-                .collect();
+            let moving = table.moving();
             table.step(Event::Tick, now);
-            let mut busy: Vec<Node> = table.running.values().map(|c| c.node.clone()).collect();
-            busy.extend(held);
+            let busy = self.busy(&table)?;
             let event = Event::Grant {
                 owner: caller.owner,
                 principal: caller.principal,
                 boot: Boot(caller.boot),
                 chain: chain.clone(),
                 busy,
+                held,
                 moving,
                 revoked,
+                stale: table.moved != moved,
                 room,
             };
             let out = table.step(event, now);
+            if let Reply::Refused(reason) = out.reply {
+                table.count_refused_grant(caller.owner, reason);
+            }
+            *view = View::of(&table);
             (out.reply, Self::effects(&mut table, &out.proceed, false))
         };
         self.apply(&export.core, effects)?;
+        // The mark's file is made while there may still be room for it, and is
+        // on disk before the holder can send anything.
+        if let Reply::Granted { number, .. } = reply
+            && let Err(e) = lock(&self.store)?.ensure_mark(caller.owner)
+        {
+            crate::report::report(format_args!("grant refused, no mark file: {e}"));
+            let (_, effects) = self.step(Event::Release {
+                owner: caller.owner,
+                number,
+            })?;
+            self.apply(&export.core, effects)?;
+            return Ok(None);
+        }
         match reply {
             Reply::Granted {
                 number,
@@ -354,5 +378,13 @@ pub(super) fn position(boot: u64, seq: u64) -> wire::Position {
     wire::Position {
         boot: wire::Boot(boot),
         seq: wire::Seq(seq),
+    }
+}
+
+impl super::Table {
+    /// Where moves and removes are running.
+    fn moving(&self) -> Vec<Node> {
+        let claims = self.running.values().filter(|claim| claim.moves);
+        claims.map(|claim| claim.node.clone()).collect()
     }
 }

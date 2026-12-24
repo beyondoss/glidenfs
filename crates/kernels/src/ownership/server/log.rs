@@ -12,10 +12,11 @@ use super::end::{Which, drop_grants, ended};
 #[cfg(verus_keep_ghost)]
 use super::list::with;
 use super::list::{find_grant, find_log};
+use super::overdue::moved_on;
 #[cfg(verus_keep_ghost)]
 use super::{Event, ending, explained, has_owner, inv, kept, live, running, sound, told};
 use super::{Failure, Log, Out, Reply, Server};
-use crate::ownership::{Boot, GrantId, OwnerId, Position};
+use crate::ownership::{Boot, GrantId, Millis, OwnerId, Position};
 
 verus! {
 
@@ -27,6 +28,8 @@ pub(super) fn put(s: Server, i: usize, log: Log) -> (result: Server)
         log.owner == s.logs@[i as int].owner,
         sound(log),
         log.started.0 > log.applied.0 ==> has_owner(s.grants@, log.owner),
+        // There is no way back for an overdue owner.
+        s.logs@[i as int].fenced is Some ==> log.fenced == s.logs@[i as int].fenced,
     ensures
         inv(result),
         result.logs@ == s.logs@.update(i as int, log),
@@ -37,6 +40,7 @@ pub(super) fn put(s: Server, i: usize, log: Log) -> (result: Server)
         result.waiters == s.waiters,
         result.cooled == s.cooled,
         result.sleeping == s.sleeping,
+        result.stalls == s.stalls,
         result.grace == s.grace,
         result.lease == s.lease,
 {
@@ -90,7 +94,8 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
                 && result.0.logs@[i].boot == boot && result.0.logs@[i].started == seq
                 && result.0.logs@[i].applied.0 < seq.0,
         !(result.1 is Apply) ==> result.0 == s,
-        !(result.1 is Synced || result.1 is Admit || result.1 is Flush || result.1 is Granted),
+        !(result.1 is Synced || result.1 is Admit || result.1 is Flush || result.1 is Granted
+            || result.1 is Renewed),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
 {
     let stale = Reply::Stale { number };
@@ -102,7 +107,7 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
     if let Some(failure) = log.failed {
         return (s, Reply::Failed { position: failure.position, errno: failure.errno });
     }
-    if log.ending {
+    if log.ending || log.fenced.is_some() {
         return (s, stale);
     }
     // From a guest that has since booted again, or one not heard from.
@@ -124,7 +129,13 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
     (s, Reply::Apply { seq })
 }
 
-pub(super) fn finished(s: Server, owner: OwnerId, seq: Position, errno: Option<u32>) -> (result: (
+pub(super) fn finished(
+    s: Server,
+    owner: OwnerId,
+    seq: Position,
+    errno: Option<u32>,
+    now: Millis,
+) -> (result: (
     Server,
     Out,
 ))
@@ -135,7 +146,7 @@ pub(super) fn finished(s: Server, owner: OwnerId, seq: Position, errno: Option<u
         result.0.last == s.last,
         kept(result.0.grants@, s.grants@),
         !(result.1.reply is Apply || result.1.reply is Synced || result.1.reply is Stale
-            || result.1.reply is Admit || result.1.reply is Granted),
+            || result.1.reply is Admit || result.1.reply is Granted || result.1.reply is Renewed),
         explained(s, Event::Finished { owner, seq, errno }, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) && o != owner ==> #[trigger] has_owner(result.0.grants@, o),
@@ -180,6 +191,8 @@ pub(super) fn finished(s: Server, owner: OwnerId, seq: Position, errno: Option<u
     }
     let ghost before = s;
     let s = put(s, i, next);
+    // The change ran: its owner is getting on with giving back.
+    let s = if errno.is_none() { moved_on(s, owner, now) } else { s };
     let ghost mid = s;
     // Nobody else's change stopped running.
     assert forall|o: OwnerId| running(before.logs@, o) && o != owner implies #[trigger] running(
@@ -287,7 +300,7 @@ pub(super) fn adopt(s: Server, owner: OwnerId, number: GrantId) -> (result: (Ser
     if let Some(failure) = log.failed {
         return (s, Reply::Failed { position: failure.position, errno: failure.errno });
     }
-    if log.ending || !log.heard {
+    if log.ending || log.fenced.is_some() || !log.heard {
         return (s, Reply::Stale { number });
     }
     (s, Reply::Adopted { number })
@@ -302,6 +315,10 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
         result.1.reply is Released || result.1.reply is Wait,
         kept(result.0.grants@, s.grants@),
         result.1.reply is Released ==> !live(result.0, owner, number),
+        // An overdue owner gives nothing back early: names it lent may still be
+        // in use, and it has forgotten what it was told is gone.
+        super::fenced(s.logs@, owner) && live(s, owner, number) ==> result.0 == s
+            && result.1.reply is Wait,
         explained(s, Event::Release { owner, number }, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
@@ -319,6 +336,26 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
         return (s, Out { reply: out, proceed: none });
     };
     let row = find_log(&s.logs, owner);
+    assert(super::fenced(s.logs@, owner) ==> row is Some && s.logs@[row->0 as int].fenced is Some) by {
+        if super::fenced(s.logs@, owner) {
+            let k = choose|k: int|
+                0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner
+                    && s.logs@[k].fenced is Some;
+            let l = row->0 as int;
+            if k < l {
+                assert(s.logs@[k].owner != s.logs@[l].owner);
+            } else if k > l {
+                assert(s.logs@[l].owner != s.logs@[k].owner);
+            }
+        }
+    }
+    let over = match row {
+        Some(l) => s.logs[l].fenced.is_some(),
+        None => false,
+    };
+    if over {
+        return (s, Out { reply: Reply::Wait, proceed: none });
+    }
     // The last grant stays while a change runs.
     if let Some(l) = row {
         let log = s.logs[l];
@@ -392,6 +429,8 @@ pub(super) fn renew(s: Server, owner: OwnerId, number: GrantId) -> (result: (Ser
         inv(result.0),
         result.0.last == s.last,
         result.0.grants == s.grants,
+        result.0.stalls == s.stalls,
+        result.1 is Renewed ==> !super::fenced(s.logs@, owner),
         result.1 is Renewed || result.1 is Failed || result.1 is Stale,
         !live(s, owner, number) ==> result.0 == s && result.1 == (Reply::Stale { number }),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
@@ -404,8 +443,19 @@ pub(super) fn renew(s: Server, owner: OwnerId, number: GrantId) -> (result: (Ser
     if let Some(failure) = log.failed {
         return (s, Reply::Failed { position: failure.position, errno: failure.errno });
     }
-    if log.ending {
+    if log.ending || log.fenced.is_some() {
         return (s, Reply::Stale { number });
+    }
+    assert(!super::fenced(s.logs@, owner)) by {
+        assert forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner implies s.logs@[k].fenced
+            is None by {
+            if k < i {
+                assert(s.logs@[k].owner != s.logs@[i as int].owner);
+            } else if k > i {
+                assert(s.logs@[i as int].owner != s.logs@[k].owner);
+            }
+        }
     }
     let ghost before = s;
     let s = put(s, i, Log { lapsed: false, ..log });
@@ -425,6 +475,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
         result.last == s.last,
         result.grants == s.grants,
         result.grace,
+        result.stalls@.len() == 0,
         result.logs@.len() == s.logs@.len(),
         forall|i: int|
             0 <= i < s.logs@.len() ==> (#[trigger] result.logs@[i]).started == s.logs@[i].durable
@@ -453,6 +504,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
                 applied: log.durable,
                 ending: false,
                 lapsed: false,
+                fenced: None,
                 heard: false,
                 asked: Position(0),
                 flushing: false,
@@ -469,6 +521,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
         recalled: alloc::vec::Vec::new(),
         waiters: alloc::vec::Vec::new(),
         cooled: alloc::vec::Vec::new(),
+        stalls: alloc::vec::Vec::new(),
         sleeping: alloc::vec::Vec::new(),
         grace: true,
         lease: s.lease,

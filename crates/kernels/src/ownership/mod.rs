@@ -32,6 +32,8 @@
 //!   lock;
 //! * whether applying a change and recording its position are atomic (see
 //!   [`redo`]; its batches are tested, not modelled);
+//! * how long the server takes over its own part of a take back (a flush),
+//!   which counts against the owner's time;
 //! * the server's lease itself (State's), and clocks running at different rates
 //!   by more than the third of a lease the holder keeps back;
 //! * the handles a create makes and when the server forgets an id;

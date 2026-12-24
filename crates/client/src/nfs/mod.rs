@@ -6,6 +6,8 @@
 //! A call that cannot run is told to the caller: a lock held elsewhere is
 //! [`Error::Status`] of NFS4ERR_DENIED, never a wait.
 //!
+//! All calls share one connection, matched by xid.
+//!
 //! A connection that fails is opened again and the request resent under its
 //! slot and sequence, so the server runs it once. When the server restarted, a
 //! request that may have run and is not repeatable is
@@ -13,6 +15,7 @@
 //! locks were reclaimed.
 mod attr;
 mod compound;
+mod conn;
 mod decide;
 mod establish;
 mod files;
@@ -39,13 +42,13 @@ pub use io::{Reader, Written};
 pub use local::Local;
 pub use open::{Access, How};
 pub use request::Request;
-pub use waiter::Waiter;
 pub(crate) use rpc::dial;
 pub use rpc::{Cred, Route};
 pub use store::{
     ClientId, Kept, KeptRef, LockOwner, Locks, Memory, OpenId, OpenState, Opened, Session,
     SessionId, Stateid, Store, Unique, Unkept,
 };
+pub use waiter::Waiter;
 
 use crate::{log, sync::lock};
 use glidenfs_wire::xdr::{Malformed, Status};
@@ -145,7 +148,7 @@ pub struct Config {
     /// co_verifier: the same for every process of one boot of the sandbox, new
     /// after a reboot, which ends the old boot's opens and locks.
     pub verifier: u64,
-    /// Slots asked for, and so the most connections.
+    /// Slots asked for, and so the most requests out at once.
     pub slots: u32,
     /// How long a call waits for the server before it says so.
     pub patience: Duration,
@@ -182,7 +185,7 @@ pub struct Counts {
 
 /// A client of one export.
 pub struct Client {
-    route: Route,
+    channel: conn::Channel,
     owner: Vec<u8>,
     verifier: u64,
     patience: Duration,
@@ -207,7 +210,7 @@ impl Client {
     pub fn connect(config: Config, store: Arc<dyn Store>) -> Result<Self> {
         let held = store.session();
         let client = Self {
-            route: config.route,
+            channel: conn::Channel::new(config.route, config.patience),
             owner: config.owner,
             verifier: config.verifier,
             patience: config.patience,
@@ -243,10 +246,15 @@ impl Client {
         Ok(self.session()?.limits.unwrap_or(unread))
     }
 
-    fn failed(&self, error: &std::io::Error) {
+    /// Count and log a connection that failed, once for all its calls.
+    fn failed(&self, lost: &conn::Lost) {
+        if !lost.first {
+            return;
+        }
         self.counts
             .connection_errors
             .fetch_add(1, Ordering::Relaxed);
-        log(format_args!("connection to {}: {error}", self.route.server));
+        let server = self.channel.server();
+        log(format_args!("connection to {server}: {}", lost.error));
     }
 }

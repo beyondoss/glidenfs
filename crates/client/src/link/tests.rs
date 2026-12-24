@@ -284,8 +284,10 @@ fn handle(
                 boot,
                 chain: chain.clone(),
                 busy: vec![vec![ROOT, NodeId(other)]],
+                held: Vec::new(),
                 moving: Vec::new(),
                 revoked: false,
+                stale: false,
                 room: 8,
             };
             let granted = match step(&mut table, event, at) {

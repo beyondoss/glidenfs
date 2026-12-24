@@ -101,7 +101,7 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
 
     one.ask().lock(open, LockOwner(7), FIRST_BYTES)?;
     let (other, _) = two.ask().open_handle(&me, &file.handle, Access::Both)?;
-    assert!(!two.test_lock(other, LockOwner(9), FIRST_BYTES)?);
+    assert!(two.test_lock(other, LockOwner(9), FIRST_BYTES)?.is_some());
     assert!(matches!(
         two.ask().lock(other, LockOwner(9), FIRST_BYTES),
         Err(Error::Status { .. })
@@ -123,7 +123,7 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
         },
     )?;
     assert!(
-        !two.test_lock(other, LockOwner(9), FIRST_BYTES)?,
+        two.test_lock(other, LockOwner(9), FIRST_BYTES)?.is_some(),
         "the rest is held"
     );
     two.ask().close(other)?;
@@ -206,9 +206,8 @@ fn calls_keep_their_connections() -> Outcome {
     for _ in 0..50 {
         one.getattr(&me, &root)?;
     }
-    // EXCHANGE_ID, CREATE_SESSION and at most one for each of the 8 slots.
-    let accepted = faults.accepted.load(Ordering::SeqCst);
-    assert!(accepted <= 10, "{accepted} connections");
+    // EXCHANGE_ID, CREATE_SESSION and every slot's calls on the one.
+    assert_eq!(faults.accepted.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
@@ -315,11 +314,8 @@ fn a_killed_server_gets_the_opens_and_locks_back() -> Outcome {
     assert_ne!(after.verifier, written.verifier, "a new server instance");
     settled(|| two.getattr(&me, &file.handle))?;
     // Refused for grace until both have reclaimed, then for the lock.
-    assert!(!settled(|| two.test_lock(
-        other,
-        LockOwner(2),
-        FIRST_BYTES
-    ))?);
+    let held = settled(|| two.test_lock(other, LockOwner(2), FIRST_BYTES))?;
+    assert!(held.is_some());
     let mut back = [0; 16];
     let mut reader = one.reader(open);
     assert_eq!(settled(|| reader.read(0, &mut back))?, 16);

@@ -1,8 +1,15 @@
 //! What of the table must survive a restart: the grants, the numbers never to
 //! be given again, and who each owner is and how far its log is durable. And
-//! each owner's mark, a file of its own: the position up to which what it sent
-//! is on disk, with a count that never stands still.
-use crate::{invalid, volume::DurableDirectory, xdr::Input, xdr::Output};
+//! each owner's mark, an attribute of a file of its own: the position up to
+//! which what it sent is on disk, with a count that never stands still.
+//!
+//! The clients may leave the volume no room: the table's two files are made
+//! at start and saved by exchange, and an owner's mark file is made before its
+//! first grant is answered, so that no later save needs an inode or a
+//! directory entry.
+use crate::{
+    invalid, report::report, volume::DurableDirectory, volume::NO_RECORD, xdr::Input, xdr::Output,
+};
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
@@ -15,6 +22,7 @@ use std::{io, io::Read};
 const NAME: &str = "ownership";
 const TEMPORARY: &str = "ownership.new";
 const VERSION: u32 = 1;
+const MARK_PREFIX: &str = "mark-";
 /// The attribute of an owner's mark file that holds its mark.
 const MARK: &str = "user.glidenfs.mark";
 /// Above what `MAX_GRANTS` grants with chains of thousands encode to.
@@ -31,6 +39,33 @@ impl Store {
             directory,
             written: 0,
         }
+    }
+
+    /// Make the table's files, if a volume does not have them yet.
+    pub(super) fn provision(&self) -> io::Result<()> {
+        self.directory.provision(NAME, TEMPORARY)
+    }
+
+    /// The file the owner's mark is set on.
+    pub(super) fn ensure_mark(&self, owner: OwnerId) -> io::Result<()> {
+        self.directory.create(&mark_name(owner))
+    }
+
+    /// The owner's log has gone.
+    pub(super) fn remove_mark(&self, owner: OwnerId) -> io::Result<()> {
+        self.directory.remove(&mark_name(owner))
+    }
+
+    /// Every owner that has a mark file.
+    pub(super) fn marked_owners(&self) -> io::Result<Vec<OwnerId>> {
+        Ok(self
+            .directory
+            .names()?
+            .iter()
+            .filter_map(|name| name.strip_prefix(MARK_PREFIX))
+            .filter_map(|owner| u128::from_str_radix(owner, 16).ok())
+            .map(OwnerId)
+            .collect())
     }
 
     pub(super) fn written(&self) -> u64 {
@@ -77,8 +112,10 @@ impl Store {
             .set_attribute(&mark_name(owner), MARK, &bytes, sync)
     }
 
-    /// The saved table after a restart, and whether it holds anything.
-    pub(super) fn load(&self, lease: Millis) -> io::Result<(Server, bool)> {
+    /// The saved table after a restart, and whether it holds anything. Where
+    /// the export no longer `lends`, every grant in it ends here, and that is
+    /// on disk before the table is used.
+    pub(super) fn load(&mut self, lease: Millis, lends: bool) -> io::Result<(Server, bool)> {
         let Some(file) = self.directory.existing(NAME, OFlags::RDONLY)? else {
             return Ok((Server::new(lease), false));
         };
@@ -87,16 +124,36 @@ impl Store {
         if u64::try_from(bytes.len()).map_or(true, |n| n > LARGEST) {
             return Err(invalid("ownership table too large"));
         }
+        if bytes == NO_RECORD {
+            return Ok((Server::new(lease), false));
+        }
         let server =
             decode(&bytes, lease).map_err(|Malformed| invalid("ownership table malformed"))?;
+        let (mut server, _) = server::step(server, Event::Restarted, Millis(0));
+        if !lends && !server.grants.is_empty() {
+            report(format_args!(
+                "the export lends no folder: {} grants end, what their holders had not sent is lost",
+                server.grants.len()
+            ));
+            // Nothing runs just after a restart, so each owner ends at once.
+            while let Some(owner) = server.grants.first().map(|grant| grant.owner) {
+                let held = server.grants.len();
+                (server, _) = server::step(server, Event::OwnerEnded { owner }, Millis(0));
+                if server.grants.len() == held {
+                    return Err(invalid("an owner's grants did not end"));
+                }
+            }
+            let bytes =
+                encode(&server).map_err(|Malformed| invalid("ownership table too large"))?;
+            self.write(0, &bytes)?;
+        }
         let held = !server.grants.is_empty() || !server.logs.is_empty();
-        let (server, _) = server::step(server, Event::Restarted, Millis(0));
         Ok((server, held))
     }
 }
 
 fn mark_name(owner: OwnerId) -> String {
-    format!("mark-{:032x}", owner.0)
+    format!("{MARK_PREFIX}{:032x}", owner.0)
 }
 
 fn wide(out: &mut Output, value: u128) {
@@ -109,7 +166,7 @@ fn read_wide(x: &mut Input<'_>) -> Coded<u128> {
 
 pub(super) fn encode(server: &Server) -> Coded<Vec<u8>> {
     let mut out = Output::default();
-    let count = |n: usize| u32::try_from(n).map_err(|_| Malformed);
+    let count = |n: usize| u32::try_from(n).map_err(|_range: std::num::TryFromIntError| Malformed);
     out.word(VERSION);
     out.quad(server.last.0);
     out.quad(server.floor.0);
@@ -186,6 +243,7 @@ fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
             unsaved,
             ending: false,
             lapsed: false,
+            fenced: None,
             heard: false,
             asked: Position(0),
             flushing: false,

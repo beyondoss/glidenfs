@@ -1,0 +1,17 @@
+The question asked without the table forgets who is remembered as waiting.
+verus: refused
+tests: clear_is_false_where_a_step_would_settle_something
+--- a/crates/kernels/src/ownership/server/access.rs
++++ b/crates/kernels/src/ownership/server/access.rs
+@@ -140,10 +140,7 @@
+             forall|k: int| 0 <= k < w ==> (#[trigger] waiters@[k]).who != who,
+         decreases waiters.len() - w,
+     {
+-        if waiters[w].who.0 == who.0 {
+-            assert(waiters@[w as int].who == who);
+-            return false;
+-        }
++
+         w += 1;
+     }
+     true

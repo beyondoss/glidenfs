@@ -25,8 +25,17 @@ impl World {
             Action::Border(h, at) => w.border(s, h, at),
             Action::Lock(h) => w.lock(s, h),
             Action::Unlock(h) => w.unlock(h),
+            Action::Relock(h) => {
+                let id = LockId(u64::from(w.holders[h].taken));
+                w.relock(s, h, Kind::Lock { id });
+            }
+            Action::Narrow(h) => {
+                let id = LockId(u64::from(w.holders[h].taken));
+                w.relock(s, h, Kind::Unlock { id, keeps: true });
+            }
             Action::Look(h, at) => w.look(s, h, at),
             Action::Open(h) => w.open(s, h),
+            Action::Close(h) => w.close(h),
             Action::Execute(h) => w.execute(s, h),
             Action::Heard(h) => {
                 w.holders[h].locked = false;
@@ -61,7 +70,9 @@ impl World {
             }
             Action::Want(wanted) => {
                 let index = s.plain.iter().position(|u| *u == wanted)?;
-                w.todo &= !(1 << index);
+                if !s.again {
+                    w.todo &= !(1 << index);
+                }
                 w.waiting = Some(wanted);
             }
             Action::Try => w.plain(s),
@@ -77,6 +88,9 @@ impl World {
         }
         w.unblock(s);
         w.trim();
+        if s.alone && w.holders.iter().any(|side| side.h.given.opens_room > 0) {
+            w.broken = Some("a client alone ran out of places for opens");
+        }
         if !s.slow {
             w.settle();
             if s.eager {
@@ -150,13 +164,27 @@ impl World {
         let Some((at, Some(cross))) = self.holders[h].blocked else {
             return;
         };
-        let touched = World::crossing_names(s, h, at);
+        let names = World::crossing_names(s, h, at);
+        // The server may not know the folder of what moves; where it goes it
+        // does know.
+        let touched: Vec<Node> = if s.unplaced {
+            std::iter::once(Node::new())
+                .chain(s.into[h].map(At::node))
+                .collect()
+        } else {
+            names.clone()
+        };
         let access = server::Event::Access {
             who: oid(self.owner(h)),
-            touched: touched.clone(),
-            moves: true,
+            touched,
+            moves: server::moves_below(at.folder()),
         };
-        if self.serve(access) != Reply::Admit {
+        let recalled = self.server.recalled.len();
+        let reply = self.serve(access);
+        if s.alone && self.server.recalled.len() > recalled {
+            self.broken = Some("a client's own request took back its own folder");
+        }
+        if reply != Reply::Admit {
             // D1: one told to wait is said `Crossed` at once and asked again
             // as a new call, so it never holds back a take back.
             self.drop_crossing(h);
@@ -168,7 +196,7 @@ impl World {
             World::names(s, c.at)
                 .0
                 .iter()
-                .any(|n| touched.iter().any(|t| n.starts_with(t)))
+                .any(|n| names.iter().any(|t| n.starts_with(t)))
         });
         if raced {
             self.broken = Some("a local change raced a rename at the server");
@@ -200,6 +228,9 @@ impl World {
             Action::Crash(h) => {
                 self.left.crashes -= 1;
                 self.tell(h, holder::Event::WorkerRestarted);
+                // The successor counts the places again from the opens kept.
+                let held = self.holders[h].under.into_iter().collect();
+                self.tell(h, holder::Event::Opens { held });
                 let written = self.holders[h].h.written.0;
                 let side = &mut self.holders[h];
                 side.history
@@ -247,6 +278,7 @@ impl World {
                 side.blocked = None;
                 side.awaited = None;
                 side.open = false;
+                side.under = None;
                 side.lent.clear();
                 // Its programs died with it: nobody is owed the unsent changes.
                 let unsent = side.history.iter().filter(|c| !self.disk.contains(c));
@@ -341,6 +373,7 @@ impl World {
         side.awaited = None;
         side.blocked = None;
         side.open = false;
+        side.under = None;
         side.greet = false;
         side.lent.clear();
         side.locked = false;
@@ -490,6 +523,13 @@ impl World {
     }
 
     fn ask(&mut self, h: usize, at: At) {
+        // Said from what the program still has at the server, not by the kernel
+        // that decides whether to ask.
+        if let Some((moving, Some(_))) = self.holders[h].blocked
+            && moving.node().starts_with(&at.node())
+        {
+            self.broken = Some("a folder was asked for under a call of its asker's own");
+        }
         let msg = Msg::Ask {
             owner: self.owner(h),
             boot: self.holders[h].h.boot.0,
@@ -583,23 +623,54 @@ impl World {
         }
     }
 
+    /// As the mount does it: an open the holder counts only under a grant
+    /// over the file, any other at the server.
     fn open(&mut self, s: &Scenario, h: usize) {
-        let (next, answer) = self.answer(s, h, At::F, Kind::Read);
+        let node = At::F.node();
+        let over = self.holders[h]
+            .h
+            .grants
+            .iter()
+            .find(|g| node.starts_with(&g.node))
+            .map(|g| g.number);
+        if over.is_none() {
+            self.open_at_server(h);
+            return;
+        }
+        let (next, answer) = self.answer(s, h, At::F, Kind::Open);
         self.holders[h].h = next;
         match answer {
-            Answer::Local => self.opened_here(h),
-            Answer::Server => {
-                let access = server::Event::Access {
-                    who: oid(self.owner(h)),
-                    touched: vec![At::F.node()],
-                    moves: false,
-                };
-                if self.serve(access) == Reply::Admit {
-                    self.opened_here(h);
-                    self.opened[h] = true;
-                }
+            Answer::Local => {
+                self.opened_here(h);
+                self.holders[h].under = over;
             }
-            _ => {}
+            Answer::Server => self.open_at_server(h),
+            // The folder is given up first; then the open goes the plain way.
+            Answer::After { id, .. } => {
+                self.tell(h, holder::Event::Crossed { id });
+            }
+            Answer::Wait => {}
+        }
+    }
+
+    fn open_at_server(&mut self, h: usize) {
+        let access = server::Event::Access {
+            who: oid(self.owner(h)),
+            touched: vec![At::F.node()],
+            moves: false,
+        };
+        if self.serve(access) == Reply::Admit {
+            self.opened_here(h);
+            self.holders[h].under = None;
+            self.opened[h] = true;
+        }
+    }
+
+    fn close(&mut self, h: usize) {
+        self.holders[h].open = false;
+        if let Some(number) = self.holders[h].under.take() {
+            self.closed = true;
+            self.tell(h, holder::Event::Closed { number });
         }
     }
 
@@ -676,13 +747,38 @@ impl World {
         taken
     }
 
+    /// A further lock under the listed name, or a part of it let go: neither
+    /// changes what is listed, and neither is answered while the server is
+    /// being given it.
+    fn relock(&mut self, s: &Scenario, h: usize, kind: Kind) {
+        let listed = self.holders[h].h.locks.len();
+        let (next, answer) = self.answer(s, h, At::F, kind);
+        // A grant that is going back takes the locks taken under it, and every
+        // lock of a file with several names.
+        let back = next.grants.iter().any(|g| {
+            let bound = |l: &holder::Lock| l.number == g.number || l.linked;
+            g.recalled.is_some() && next.locks.iter().any(bound)
+        });
+        if next.locks.len() != listed {
+            self.broken = Some("a change of a listed lock listed or unlisted one");
+        }
+        if answer == Answer::Local && back {
+            self.broken = Some("a lock was changed while the server was being given it");
+        }
+        self.holders[h].h = next;
+        // Nothing is made of an answer that is not Local; what it held is over.
+        if let Answer::After { id, .. } = answer {
+            self.tell(h, holder::Event::Crossed { id });
+        }
+    }
+
     fn unlock(&mut self, h: usize) {
         let id = LockId(u64::from(self.holders[h].taken));
         let call = holder::Call {
             names: Vec::new(),
             links: 1,
             opened: None,
-            kind: Kind::Unlock { id },
+            kind: Kind::Unlock { id, keeps: false },
         };
         let (next, answer) = holder::call(self.holders[h].h.clone(), call, self.clock(h));
         self.holders[h].h = next;
@@ -748,12 +844,16 @@ impl World {
         // The server is only taken to know the name the request came by, if
         // it knows its folder at all.
         let touched = vec![World::chain(s, at)];
-        if self.serve(server::Event::Access {
+        let recalled = self.server.recalled.len();
+        let reply = self.serve(server::Event::Access {
             who: oid(PLAIN),
             touched,
             moves,
-        }) != Reply::Admit
-        {
+        });
+        if s.aside.is_some() && self.server.recalled.len() > recalled {
+            self.recalls = (self.recalls + 1).min(2);
+        }
+        if reply != Reply::Admit {
             return;
         }
         let node = at.node();
@@ -963,6 +1063,11 @@ impl World {
             number: GrantId(number),
         }) {
             Reply::Adopted { .. } => {
+                let new_lock = lock && self.owner(h) == owner && self.lock != Some(h);
+                let new_open = open && self.owner(h) == owner && !self.opened[h];
+                if new_lock || new_open {
+                    self.serve(server::Event::HandedOver { owner: oid(owner) });
+                }
                 if lock && self.owner(h) == owner {
                     let other = self.lock.is_some_and(|by| by != h);
                     if (other || self.plain_locked) && !self.holders[h].revoked {
@@ -1055,11 +1160,12 @@ impl World {
 
     fn grant(&mut self, s: &Scenario, owner: u64, boot: u64, at: At, sent: u64, generation: u64) {
         let h = World::holder_of(owner);
-        let mut busy = match self.delegated {
-            Some(held) if self.known && s.unplaced => vec![World::chain(s, held)],
-            Some(held) if self.known => World::names(s, held).0,
+        let mut held = match self.delegated {
+            Some(at) if self.known && s.unplaced => vec![World::chain(s, at)],
+            Some(at) if self.known => World::names(s, at).0,
             _ => Vec::new(),
         };
+        let mut busy = Vec::new();
         // A running move is listed as a use and as a move, as the server does.
         let moving: Vec<Node> = self
             .moving
@@ -1069,7 +1175,7 @@ impl World {
         busy.extend(moving.iter().cloned());
         // A lock at the server, another's, is a use of the file.
         if self.plain_locked || self.lock.is_some_and(|by| by != h) {
-            busy.extend(World::names(s, At::F).0);
+            held.extend(World::names(s, At::F).0);
         }
         let event = server::Event::Grant {
             owner: oid(owner),
@@ -1077,15 +1183,22 @@ impl World {
             boot: Boot(boot),
             chain: at.node(),
             busy,
+            held,
             moving,
             revoked: self.holders[h].revoked || self.ended.contains(&owner),
+            stale: false,
             room: s.room,
         };
+        let held = self.owns(owner);
+        let reply = self.serve(event);
+        if h == 0 && s.aside == Some(at) && !held && !matches!(reply, Reply::Granted { .. }) {
+            self.broken = Some("the folder beside was not lent at once");
+        }
         if let Reply::Granted {
             number,
             depth,
             upto,
-        } = self.serve(event)
+        } = reply
         {
             if self.issued.insert(number.0, h as u64).is_some() {
                 self.broken = Some("a grant number was given twice");
@@ -1100,6 +1213,7 @@ impl World {
                     depth,
                     sent,
                     generation,
+                    room: s.opens_room,
                 },
             );
         }
@@ -1116,11 +1230,12 @@ impl World {
                 depth,
                 sent,
                 generation,
+                room,
                 ..
             } => holder::Event::Granted {
-                // More than any scenario uses.
+                // Of the rest, more than any scenario uses.
                 room: holder::Room {
-                    opens: 100,
+                    opens: room,
                     locks: 100,
                     blocks: 100,
                     inodes: 100,

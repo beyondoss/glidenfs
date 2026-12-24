@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glidenfs_kernels::ownership::{
-    Boot, CrossId, LEASE, Millis, Node, NodeId, OwnerId, Position,
+    Boot, CrossId, GrantId, LEASE, Millis, Node, NodeId, OwnerId, Position,
     holder::{self, Answer, Call, Clock, Holder, Kind, Tell},
     server::{self, Reply, Server},
 };
@@ -30,6 +30,10 @@ pub enum At {
 
 impl At {
     pub const ALL: [At; 6] = [At::D, At::F, At::E, At::G, At::X, At::Link];
+
+    pub fn folder(self) -> bool {
+        matches!(self, At::D | At::E | At::X)
+    }
 
     pub fn node(self) -> Node {
         let chain: &[u64] = match self {
@@ -79,6 +83,9 @@ pub struct Scenario {
     pub crashes: u8,
     /// The guest crashes and boots again, keeping all of its log or none.
     pub reboots: u8,
+    /// Holder 0 never answers a recall: it lives, sends its changes and
+    /// keeps what it was lent.
+    pub mute: bool,
     /// Changes the server cannot run.
     pub fails: u8,
     /// Holder 0's clock falls a third of a lease behind, unannounced.
@@ -115,11 +122,23 @@ pub struct Scenario {
     pub calm: bool,
     /// The server does not know which folder the plain client's file is in.
     pub unplaced: bool,
+    /// One holder and nobody else wants anything: nothing of its own takes
+    /// anything back, and it keeps what it is lent.
+    pub alone: bool,
     /// A plain move is admitted and runs for a while before it lands.
     pub long_moves: bool,
+    /// The plain client makes its requests again and again.
+    pub again: bool,
+    /// A folder of holder 0's that nobody else touches: it is lent whenever
+    /// holder 0 holds nothing and asks for it.
+    pub aside: Option<At>,
     /// A logged write is answered in a step of its own, and a crash before
     /// it makes the successor answer it from the log or make it again.
     pub pending: bool,
+    /// The places for opens a grant comes with.
+    pub opens_room: u64,
+    /// A program closes `f` again, and may open it again.
+    pub reopens: bool,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -145,6 +164,7 @@ pub const NOTHING: Scenario = Scenario {
     borders: false,
     eager: false,
     reboots: 0,
+    mute: false,
     fails: 0,
     drifts: 0,
     slow: false,
@@ -157,8 +177,13 @@ pub const NOTHING: Scenario = Scenario {
     days: 0,
     calm: false,
     unplaced: false,
+    alone: false,
     long_moves: false,
+    again: false,
+    aside: None,
     pending: false,
+    opens_room: 100,
+    reopens: false,
 };
 
 /// What the plain client does.
@@ -232,6 +257,7 @@ pub enum Msg {
         depth: usize,
         sent: u64,
         generation: u64,
+        room: u64,
     },
     Position {
         h: usize,
@@ -317,6 +343,9 @@ pub struct Side {
     pub lent: BTreeMap<At, u64>,
     /// Its program holds `f` open.
     pub open: bool,
+    /// The grant the holder counts that open under; `None` for one at the
+    /// server.
+    pub under: Option<GrantId>,
     /// What the holder's count of losses said when it was opened.
     pub since: u64,
     /// The holder has been lost while it was open.
@@ -427,10 +456,15 @@ pub struct World {
     pub cut: BTreeSet<u8>,
     /// Which holders have `f` open at the server.
     pub opened: [bool; 2],
+    /// An open the holder counted has been closed.
+    pub closed: bool,
     /// The server restarted and grace is not over.
     pub grace: bool,
     /// The server's lock table: the holder that has `f`.
     pub lock: Option<usize>,
+    /// Take backs a plain request caused, counted up to two, where a folder
+    /// is kept aside.
+    pub recalls: u8,
     pub linked: bool,
     pub next_id: u8,
     pub left: Left,
@@ -445,6 +479,10 @@ pub enum Action {
     Border(usize, At),
     Lock(usize),
     Unlock(usize),
+    /// Another lock under the one listed.
+    Relock(usize),
+    /// Part of the listed lock let go.
+    Narrow(usize),
     Heard(usize),
     Fsync(usize),
     Pump(usize, holder::Due),
@@ -458,6 +496,8 @@ pub enum Action {
     Look(usize, At),
     /// A program opens `f`.
     Open(usize),
+    /// A program closes `f`.
+    Close(usize),
     /// The server runs a rename sent beside the log.
     Execute(usize),
     Deliver(Msg),
@@ -505,6 +545,7 @@ impl World {
             blocked: None,
             lent: BTreeMap::new(),
             open: false,
+            under: None,
             since: 0,
             broke: false,
             greet: false,
@@ -532,6 +573,7 @@ impl World {
             holders: [0, 1].map(side),
             waiting: None,
             todo: (1u8 << s.plain.len()) - 1,
+            recalls: 0,
             delegated: None,
             moving: None,
             known: true,
@@ -547,6 +589,7 @@ impl World {
             issued: BTreeMap::new(),
             cut: BTreeSet::new(),
             opened: [false; 2],
+            closed: false,
             grace: false,
             lock: None,
             linked: s.linked,

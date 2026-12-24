@@ -131,7 +131,11 @@ impl Directory {
             let mut file = if exists {
                 // `temp` may be the file `name` showed before the last
                 // exchange. That exchange must be on disk before its old file
-                // is written over.
+                // is written over. No planted fault: only a server stopped
+                // between an exchange and its directory sync leaves one
+                // unsynced, and seeing that takes a kill there and then a cut
+                // between this data's write and the journal commit, which
+                // verify/powercut does not make.
                 self.file.sync_all()?;
                 File::from(fs::openat(&self.file, temp, flags, Mode::empty())?)
             } else {
@@ -177,10 +181,39 @@ impl Directory {
         })
     }
 
-    /// Set `attribute` of `name`, making an empty file of that name if there is
-    /// none. A file system that keeps the order of its metadata operations, as
-    /// ext4 does, has this before anything done after it; `sync` has it on
-    /// disk on return.
+    /// Make the empty file `name` if it is not there, on disk on return. An
+    /// attribute set on it later needs no inode and no directory entry.
+    pub(crate) fn create(&self, name: &str) -> io::Result<()> {
+        if self.existing(name, OFlags::PATH)?.is_some() {
+            return self.sync();
+        }
+        self.on.run(|| {
+            let mode = Mode::RUSR | Mode::WUSR;
+            let flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            let file = File::from(fs::openat(&self.file, name, flags, mode)?);
+            fs::fchmod(&file, mode)?;
+            file.sync_all()?;
+            self.file.sync_all()
+        })
+    }
+
+    /// Every name in the directory.
+    pub(crate) fn names(&self) -> io::Result<Vec<String>> {
+        self.on.run(|| {
+            let mut names = Vec::new();
+            for entry in fs::Dir::read_from(&self.file)? {
+                if let Ok(name) = entry?.file_name().to_str() {
+                    names.push(name.to_owned());
+                }
+            }
+            Ok(names)
+        })
+    }
+
+    /// Set `attribute` of the file `name`, which is there. A file system that
+    /// keeps the order of its metadata operations, as ext4 does, has this
+    /// before anything done after it; `sync` has it on disk on return.
     pub(crate) fn set_attribute(
         &self,
         name: &str,
@@ -188,15 +221,9 @@ impl Directory {
         value: &[u8],
         sync: bool,
     ) -> io::Result<()> {
-        let file = match self.existing(name, OFlags::RDONLY)? {
-            Some(file) => file,
-            None => {
-                self.write(name, false, &[])?;
-                self.sync()?;
-                self.existing(name, OFlags::RDONLY)?
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?
-            }
-        };
+        let file = self
+            .existing(name, OFlags::RDONLY)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         self.on.run(|| {
             fs::fsetxattr(&file, attribute, value, fs::XattrFlags::empty())?;
             if sync {

@@ -9,7 +9,7 @@ use super::{
 use crate::{
     core::ObjectId,
     export::Export,
-    status::{DELAY, GRACE, INVAL, IO, STALE},
+    status::{DELAY, GRACE, INVAL, IO, SERVERFAULT, STALE},
     sync::lock,
     volume::{Lent, Placed, Placing, redo::Handles, redo::Recovering},
     xdr::{Result, Status},
@@ -219,6 +219,10 @@ impl Ownership {
         if made.repeat.is_some() {
             made.repeat = Some(turn.after);
         }
+        if let Err(status) = &ran {
+            let folder = turn.folder.as_ref();
+            super::refusal::report_failed(owner, folder, seq.0, &args.change, *status);
+        }
         self.finished(export, owner, seq, &args.change, ran)
             .map(|ran| ran.booted(caller.boot))
     }
@@ -263,7 +267,7 @@ impl Ownership {
         planned: Planned,
         names: Option<&NameChange>,
     ) -> Result<Option<ObjectId>> {
-        let placed = match planned {
+        let mut placed = match planned {
             Planned::Run(placed) => placed,
             Planned::Gone => return Ok(None),
             Planned::Skip => {
@@ -284,6 +288,22 @@ impl Ownership {
                         IO
                     })?;
             }
+        }
+        match args.change {
+            // Held before the write, so that its write-out can fail.
+            wire::Change::Write { .. } => {
+                let (id, pin) = placed.first().ok_or(SERVERFAULT)?;
+                let file = self.touching(OwnerId(lent.owner), id, lent.at, || {
+                    export.volume.writer(pin)
+                })?;
+                placed.writes_to(file);
+            }
+            // Before the change: one that fails half way has dropped them too.
+            wire::Change::Rename { .. }
+            | wire::Change::Remove { .. }
+            | wire::Change::Link { .. }
+            | wire::Change::Drop { .. } => self.forget_kept(OwnerId(lent.owner))?,
+            wire::Change::Create { .. } | wire::Change::Setattr { .. } => {}
         }
         export.volume.enact(lent, &args.change, placed)
     }

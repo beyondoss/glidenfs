@@ -74,8 +74,12 @@ pub(crate) struct State {
     unhandled: BTreeMap<Position, NodeId>,
     /// Objects the log made, by the entry that did, until that is durable.
     unsynced: BTreeMap<NodeId, Position>,
+    /// The durable position `unsynced` was last swept to.
+    swept: Position,
     /// Counts what may have changed what is due.
     changes: u64,
+    /// How many are in [`Owner::wait`]: nobody is signalled when none is.
+    waiting: usize,
     /// Counts the events that may end a wait.
     ends: u64,
     serving: Serving,
@@ -108,6 +112,8 @@ impl Owner {
             parked: Vec::new(),
             unhandled: BTreeMap::new(),
             unsynced: BTreeMap::new(),
+            swept: Position(0),
+            waiting: 0,
             changes: 0,
             ends: 0,
             serving: Serving::default(),
@@ -245,7 +251,11 @@ impl Owner {
     /// Tell whoever waits in [`Owner::wait`] that something may be due.
     pub(crate) fn stir(&self, state: &mut State) {
         state.changes += 1;
-        self.changed.notify_all();
+        // A signal is a system call. A waiter counts itself under this lock
+        // and lets go of it only as it sleeps, so none is missed.
+        if state.waiting > 0 {
+            self.changed.notify_all();
+        }
     }
 
     /// What is owed to the server now.
@@ -266,11 +276,13 @@ impl Owner {
     /// Wait until something may be due that was not at `seen`, or `most` has
     /// passed, and say what to pass next.
     pub fn wait(&self, seen: u64, most: Duration) -> u64 {
-        let state = self.state();
-        let (state, _timed_out) = self
+        let mut state = self.state();
+        state.waiting += 1;
+        let (mut state, _timed_out) = self
             .changed
             .wait_timeout_while(state, most, |state| state.changes == seen)
             .unwrap_or_else(PoisonError::into_inner);
+        state.waiting -= 1;
         state.changes
     }
 
@@ -296,7 +308,10 @@ impl Owner {
 
     /// The entry at `position`, to send. Read from the ring, under the lock.
     pub fn entry(&self, position: Position) -> io::Result<Option<Entry>> {
-        self.state().owned.entry(position)
+        // Found under the lock, read and checked outside it: a program's
+        // change does not wait for the sender's read.
+        let found = self.state().owned.locate(position)?;
+        found.map(|found| found.read()).transpose()
     }
 
     /// Take a message of the server or of the platform.
@@ -369,7 +384,12 @@ impl Owner {
                 }
                 state.tree.handled(node, *handle)?;
             }
-            state.unhandled.retain(|_, waiting| *waiting != node);
+            // Its create is found by where it is; only a create already
+            // durable is searched for.
+            match state.unsynced.get(&node).copied() {
+                Some(create) => drop(state.unhandled.remove(&create)),
+                None => state.unhandled.retain(|_, waiting| *waiting != node),
+            }
         }
         let end = log_end(state.owned.holder());
         let waiting = state.unhandled.keys().next();
@@ -473,7 +493,12 @@ impl State {
     /// Unlink what the server holds durably and nothing here still needs.
     fn release(&mut self) -> io::Result<()> {
         let durable = self.owned.holder().base;
-        self.unsynced.retain(|_, create| *create > durable);
+        // Only what became durable can leave, and a create is logged past
+        // what is: looked through when that moved.
+        if self.swept != durable {
+            self.swept = durable;
+            self.unsynced.retain(|_, create| *create > durable);
+        }
         let unhandled = self.unhandled.keys().next().copied();
         let serving = &self.serving;
         let boot = self.owned.holder().boot;

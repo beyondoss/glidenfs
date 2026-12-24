@@ -22,6 +22,9 @@ pub(super) struct Note {
     pub(super) settle: Option<(Position, u64)>,
     /// How often it was refused for now.
     pub(super) tries: u32,
+    /// The folder to ask for once the call is over: not while a request of
+    /// ours under it is at the server.
+    pub(super) wants: Option<NodeId>,
     /// Since when, and whether the length of the wait was said.
     pub(super) put_off: Option<std::time::Instant>,
     pub(super) told: bool,
@@ -147,6 +150,33 @@ impl Mount {
         }
     }
 
+    /// Put a call that no log entry finishes to the holder's kernel: whether
+    /// it is answered here. One held as a request at the server is remembered,
+    /// so that it is ended when the call is, and waits for the log it is to go
+    /// after.
+    pub(super) fn answered_here(
+        &self,
+        state: &mut State,
+        unique: u64,
+        call: Call,
+    ) -> Result<bool, Step> {
+        let seen = state.ends();
+        match state.call(call, None, self.owner.clock())? {
+            Answer::Local => Ok(true),
+            Answer::Server => Ok(false),
+            Answer::Wait => Err(Step::Park { seen }),
+            Answer::After { upto, id } => {
+                self.owner.stir(state);
+                let losses = state.owned.holder().losses;
+                self.remember(unique, |note| note.crossing = Some((upto, id, losses)));
+                match state.owned.saved(upto) {
+                    Saved::Yes => Ok(false),
+                    _ => Err(Step::Park { seen }),
+                }
+            }
+        }
+    }
+
     pub(super) fn cross_done(&self, unique: u64, id: CrossId) {
         self.remember(unique, |note| note.crossing = None);
         if let Err(e) = self.owner.event(Event::Crossed { id }, self.owner.clock()) {
@@ -156,11 +186,17 @@ impl Mount {
 
     /// The call `unique` is over: free what it held.
     pub(super) fn ruled(&self, unique: u64) {
-        let note = crate::sync::lock(&self.notes).remove(&unique);
-        if let Some((_, id, _)) = note.and_then(|note| note.crossing)
+        let Some(note) = crate::sync::lock(&self.notes).remove(&unique) else {
+            return;
+        };
+        if let Some((_, id, _)) = note.crossing
             && let Err(e) = self.owner.event(Event::Crossed { id }, self.owner.clock())
         {
             crate::log(format_args!("a finished request could not be kept: {e}"));
+        }
+        if let Some(folder) = note.wants {
+            // Still not to be asked for: the request in the way wants it too.
+            let _asked = self.ask_for(folder);
         }
     }
 

@@ -1,6 +1,7 @@
 //! The mounted folder: each request of the guest kernel, put to the holder's
 //! kernel and then answered by the server.
 mod attr;
+mod caller;
 mod files;
 mod later;
 mod names;
@@ -10,6 +11,8 @@ mod rule;
 mod worker;
 
 pub use worker::{BOOT_ID, FUSE, Settings, attach, work};
+
+use caller::Caller;
 
 use crate::{
     fuse::{self, Call, Notifier, Request, reply},
@@ -21,7 +24,7 @@ use crate::{
     sync::lock,
     tree::{Handle, ROOT},
 };
-use glidenfs_kernels::ownership::NodeId;
+use glidenfs_kernels::ownership::{GrantId, NodeId};
 use glidenfs_wire::attr::Attr;
 use rustix::io::Errno;
 use std::{
@@ -103,7 +106,7 @@ type Handled = Result<Reply, Step>;
 struct Asked<'c, 'r> {
     node: NodeId,
     unique: u64,
-    cred: Cred,
+    caller: Caller,
     request: &'r Request,
     once: nfs::Request<'c>,
 }
@@ -133,18 +136,9 @@ pub struct Mount {
     link: Mutex<Option<Arc<crate::link::Link>>>,
     /// Held while a lent folder's names are learnt.
     filling: Mutex<()>,
-    /// When each folder was last asked for.
-    asked: Mutex<HashMap<NodeId, std::time::Instant>>,
-}
-
-/// The supplementary groups of process `pid`; none if it is gone.
-fn groups_of(pid: u32) -> Vec<u32> {
-    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
-        return Vec::new();
-    };
-    let line = status.lines().find_map(|line| line.strip_prefix("Groups:"));
-    let groups = line.unwrap_or_default().split_whitespace();
-    groups.filter_map(|g| g.parse().ok()).take(16).collect()
+    /// When each folder was last asked for, and how many grants had been
+    /// given back then.
+    asked: Mutex<HashMap<NodeId, (std::time::Instant, u64)>>,
 }
 
 impl Mount {
@@ -166,6 +160,11 @@ impl Mount {
         }
         let opens = client.opens();
         let locals = client.locals();
+        // Which places its grants have taken is counted again from the opens
+        // kept: a worker may have died between an open and its count.
+        let held = locals.iter().map(|open| GrantId(open.grant)).collect();
+        let event = glidenfs_kernels::ownership::holder::Event::Opens { held };
+        owner.event(event, owner.clock())?;
         let mount = Arc::new(Self {
             client,
             owner,
@@ -272,11 +271,7 @@ impl Mount {
         let mut asked = Asked {
             node: NodeId(header.nodeid),
             unique,
-            cred: Cred {
-                uid: header.uid,
-                gid: header.gid,
-                groups: groups_of(header.pid),
-            },
+            caller: Caller::new(header.pid, header.uid, header.gid),
             request: &request,
             once: self
                 .client

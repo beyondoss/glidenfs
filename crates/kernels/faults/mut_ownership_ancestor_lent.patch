@@ -1,0 +1,14 @@
+A folder above a touched place is lent.
+verus: refused
+tests: only_the_touched_place_is_kept_from_the_holder
+--- a/crates/kernels/src/ownership/server/cooling.rs
++++ b/crates/kernels/src/ownership/server/cooling.rs
+@@ -47,7 +47,7 @@
+     ensures
+         result == claimed(place@, whole, node@),
+ {
+-    place.len() == 0 || is_covered(node, place) || (whole && is_covered(place, node))
++    place.len() == 0 || (is_covered(node, place) && is_covered(place, node)) || (whole && is_covered(place, node))
+ }
+ 
+ pub(super) fn is_contended(cooled: &Vec<Cooled>, node: &Node, now: Millis) -> (result: bool)

@@ -698,7 +698,7 @@ the top of [`rpc.rs`](crates/glidenfs/src/rpc.rs).
 
 [`crates/wire`](crates/wire/src/lib.rs) holds what both ends put on the wire: the XDR
 codec, the status codes with their errnos, and the messages of the
-[ownership program](crates/wire/src/owner.rs), which the server does not serve yet.
+[ownership program](crates/wire/src/owner.rs), which the server serves with `--owners`.
 Each server invocation accepts at most 256 exports. Each is a process of its
 own and takes the whole budget of one: 1,088 connections (one for each of the
 1,024 clients it records for a restart, and 64), 1,024 writeback witnesses
@@ -1464,8 +1464,9 @@ supporting anonymous temporary files, hard links, user extended attributes
 and directory fsync. The server assumes sole control of the backing tree
 and does not expose the verifier attribute over NFS.
 
-The name is `user.glidenfs.create_verifier.v1.<verifier>.<mask>`, using
-16 and 32 lowercase hex digits respectively. Anyone able to list
+The name is `user.glidenfs.excl.v1.<verifier>.<mask>`, using 16 and 32
+lowercase hex digits respectively. It is kept short so that ext4 holds it in
+the inode itself: a create on a volume out of blocks still succeeds. Anyone able to list
 attributes locally can see it. The verifier only identifies a creation.
 Fresh OPENs still need the requested access to the file.
 [Linux user xattr values](https://man7.org/linux/man-pages/man7/xattr.7.html)
@@ -1474,10 +1475,8 @@ enumerate names even for a write-only file. Qualify this property on
 each backend because [listxattr](https://man7.org/linux/man-pages/man2/listxattr.2.html)
 can omit names. Conflicting or malformed records fail with IO.
 
-Existing files with a 24-byte `user.glidenfs.create_verifier` value
-remain readable when permissions allow. Legacy retries can still fail
-with ACCESS if the value is unreadable. There is no implicit migration.
-Older binaries cannot recognize the new records on downgrade. Verify
+A binary reads only its own name for the record, so a retry that spans a
+change of the name answers EXIST. Verify
 [filesystem and cache recovery](verify/linux/persistent.md) separately.
 
 ## Opens, locks and anonymous I/O
@@ -1736,10 +1735,13 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
   durability on the underlying block store. Exclusive creation across
   restart and all lock/recovery interleavings remain unverified.
 
-## Ownership (decisions only, not wired)
+## Ownership
 
-Nothing in the server calls this yet. A holder may be given a folder, answer
-for it without asking, and send its changes later.
+With `--owners` a holder may be given a folder, answer for it without asking,
+and send its changes later. The server's side is
+[`owner/`](crates/glidenfs/src/owner/mod.rs). It is part of the server's one
+module cycle: it applies changes through `volume`, which asks it before a
+plain request runs ([layering test](verify/duvet/test_layering.py)).
 [`ownership`](crates/kernels/src/ownership/mod.rs) has one pure step for the
 server's side and, for the holder's, one function for programs' calls and one
 for messages. Verus proves with no bound that no two grants overlap, a number
@@ -1752,23 +1754,51 @@ functions; what it leaves out is listed in the module's header.
 holder     base <= applied <= written <= end
 server                durable <= applied <= started
 change     Change -> Apply -> Finished -> Position
-saved      Sync -> Flush -> (volume sync, no lock held) -> SyncDone -> Synced
+saved      Sync -> Flush -> (write-out and mark, no lock held) -> SyncDone -> Synced
 ```
 
 The server lends the highest folder of the asked chain that nobody else uses,
-waits for or contended in the last 30 s. A grant says how many opens, locks,
-blocks and inodes it is good for; a call that needs more goes through the
-server. A holder sends its whole written log without waiting; the server says
+waits for or contended in the last 30 s. A refusal names its reason, counted
+as `owner_grant_refused{reason}`. A grant says how many opens it may hold at
+once, a place coming back at each close, and how many locks, blocks and inodes
+it is good for; a call that needs more goes through the server. A holder does
+not ask for a folder that overlaps one it holds, nor for one under which a call
+of its own is at the server. It counts what it gave back by cause
+(`giveback_total{cause}`). A holder sends its whole written log without waiting; the server says
 to run only the next position. One flush is out for an owner at a time.
 
 **When an owner's grants end.** When it releases one; when the sandbox is gone;
 when it is over and what ran is durable; when a change or a flush of it failed;
-or, once State's lease has run out, only if somebody else is in the way. After
+once State's lease has run out, only if somebody else is in the way; or when it
+lives but has kept what somebody waits for too long. After
 a server restart an owner that has not said HELLO by the end of grace is
 lapsed, not ended. A grant made to a lapsed owner makes it live again. The row
 of an owner's log outlives its grants, so a late message still meets the boot
 and position it belongs to; it goes when the owner is over. A server that has
 no row says so, and the holder gives up what it had.
+
+**An owner that does not give back.** Once somebody is told to wait for a
+recalled grant, its owner has one lease to make progress: a change of its log
+that ran, or a page of ADOPT that handed over something new. Progress starts the
+lease again, for at most five leases in all. RENEW, SEQUENCE, a change sent
+again and a repeated page are not progress.
+
+An overdue owner lives and may still answer alone, so it is not ended at once:
+the answers that move its own clock, GRANT and RENEW, are refused (no other
+reply does), its changes and adoptions are answered that the grant is gone, and
+one lease later, when whatever it was last told has run out, it is ended as a
+lapsed owner in the way is. There is no way back: progress after it is overdue
+does not count. Nor does it give anything back early: names it lent may still
+be in use, and it has forgotten what it was told is gone, so RELEASE is told to
+wait. What was applied stays. So whoever keeps asking goes on within
+two leases of an owner that gets nowhere, and within six of any.
+
+The time is kept only while somebody keeps asking (a gap of a lease starts it
+again), not during grace, and not on disk, so a restart starts it again. A
+sleeping sandbox is not exempt: one that is frozen lapses first. A slow holder
+that needs more than five leases (450 s: 200 MB at under 0.45 MB/s) is cut while
+somebody waits. Each owner found overdue is logged with its folder and counted
+as `owners_overdue`.
 
 A holder that hears of a failure is lost. It answers alone for two thirds of a
 lease from the time it sent the request that renewed it. A guest that boots
@@ -1807,11 +1837,48 @@ folders above every file handle; room on the volume for one cap per holder; a
 HELLO that closes its owner's older connections, and replies of a closed
 connection dropped; and an owner identity drawn at random.
 
+**What a sync writes.** The server holds the files an owner wrote since the
+last sync ([`touched`](crates/glidenfs/src/owner/touched.rs)). A flush starts
+the write-out of all of them (`sync_file_range`), waits for all, then replaces
+the owner's mark and syncs it: nothing else on the volume is written out, so a
+plain client's unwritten data does not delay an owner. This rests on ext4 with
+`data=ordered`: the mark's commit carries every earlier name, mode and size,
+and its cache flush the data written before it. A store in another journal mode
+is refused at start, and folders are lent only on ext4. A file is forgotten
+once the mark covering its last write is on disk; past 64 held files, those are
+written out early and the next mark covers them. A failed write-out or mark
+ends the owner.
+
+**Who may be lent a folder.** Under a grant no permission is asked, so the
+server lends only where plain NFS already takes the client's ids as claimed:
+an export with neither root squash nor a forced identity
+([`identity::lends`](crates/kernels/src/identity.rs)). On any other, GRANT
+refuses and the client stays a plain one. An export restarted under such a
+policy ends every grant it had saved before it serves: the holders lose what
+they had not sent.
+
+**What lending costs the others.** While any owner is connected, a plain
+request is placed: its object's chain of folders is kept
+([`parents.rs`](crates/glidenfs/src/owner/parents.rs)) and all of it is dropped
+when anything is renamed, linked or removed. Only a folder has
+anything below it, so removing or renaming another object takes no lent folder
+with it: it is claimed as touched, not moved. A request that moves nothing then
+asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
+whether anything is in the way (`server::clear`, proven to be what a step would
+answer) and takes no lock that another such request holds but to note itself as
+running. GRANT holds the copy to itself while it decides, so it has either seen
+a request or the request sees the grant. Only a conflict, or an object whose
+chain is not kept, goes to the table or to a thread that may wait.
+
+**What an APPLY looks up.** An object found to lie under the folder lent is kept
+for its owner ([`kept.rs`](crates/glidenfs/src/owner/kept.rs)), at most 64,
+until a name in the folder moves or goes or the grant ends.
+
 **The server's side of giving back** ([`owner`](crates/glidenfs/src/owner/mod.rs)).
 
 * ADOPT makes each open and lock in the owner's name, as OPEN and LOCK would.
   For a file under the grant the holder's yes stands: no permission is asked
-  again, also on an export that squashes root. Outside the grant, and for a
+  again. Outside the grant, and for a
   file the server cannot place, the user's own permission is asked, and no
   other owner may hold a grant. A page asked again changes nothing.
 * RENEW keeps the owner known and names the grants wanted back and the gone.
@@ -1875,8 +1942,20 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   is marked lost and counted.
 * **Revoked state** is announced by SEQUENCE's status flags: the client tests
   its stateids, marks the lost opens and frees what was revoked.
-* **Large reads and writes** are split over slots, each with its own TCP
-  connection. Sequential reads fetch ahead, from 128 KiB doubling to 4 MiB.
+* **One connection** carries every slot's calls, matched by xid (the owner
+  link has its own, so a client holds two; while one is replaced the server may
+  briefly count the old one too). There is no thread for it: of those waiting
+  for a reply one reads, leaves the others theirs and passes the reading on. A
+  sender whose socket is full reads meanwhile if nobody else does.
+* **When that connection fails**, every call out on it is unanswered, once, and
+  the next send opens one new connection. It fails when the reader gets no byte
+  for the route's `stall`, when a send makes no progress for as long, or when a
+  call has waited the client's patience: a slow call alone does not fail it
+  while others are answered, as nothing is sent again on the connection it is
+  on. The time for trying again runs from the failure, not from the send.
+* **Large reads and writes** are split over slots, so several parts are at the
+  server at once. Sequential reads fetch ahead, from 128 KiB doubling to
+  4 MiB.
 
 ## What would qualify a release?
 

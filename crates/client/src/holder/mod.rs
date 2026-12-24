@@ -8,11 +8,11 @@
 use crate::{
     kept::{Held, Kept, Records, Slot},
     probe::{self, Point},
-    ring::{Entry, Plan, Ring, Stamp},
+    ring::{Entry, Located, Plan, Ring, Stamp},
 };
 use glidenfs_kernels::ownership::{
     NodeId, OwnerId, Position,
-    holder::{self, Answer, Call, Clock, Due, Event, Holder, Kind, Saved, Tell},
+    holder::{self, Answer, Call, Clock, Due, Event, Given, Holder, Kind, Saved, Tell},
 };
 use glidenfs_wire::{attr::Time, owner::Change};
 use std::io;
@@ -35,6 +35,9 @@ pub struct Owned {
     ring: Ring,
     records: Records<Held>,
     slot: Slot,
+    /// What the record holds, and room to encode the next.
+    recorded: Vec<u8>,
+    encoding: Vec<u8>,
 }
 
 /// A holder with nothing in it, to stand in while the kernel has the real one.
@@ -46,6 +49,21 @@ fn placeholder() -> Holder {
         0,
         Default::default(),
     )
+}
+
+/// One line for each grant begun to be given back, with how many there have
+/// been for that cause.
+fn say_given(before: Given, after: Given) {
+    for (cause, was, is) in [
+        ("opens_room", before.opens_room, after.opens_room),
+        ("other_room", before.other_room, after.other_room),
+        ("own_outside_call", before.own_call, after.own_call),
+        ("server_recall", before.server, after.server),
+    ] {
+        if is > was {
+            crate::log(format_args!("lent: giveback_total{{cause={cause}}} {is}"));
+        }
+    }
 }
 
 impl Owned {
@@ -69,6 +87,8 @@ impl Owned {
             ring,
             records,
             slot,
+            recorded: Vec::new(),
+            encoding: Vec::new(),
         };
         if resumed {
             owned.rebuild()?;
@@ -127,7 +147,9 @@ impl Owned {
 
     fn keep(&mut self) -> io::Result<()> {
         let record = Held(std::mem::replace(&mut self.holder, placeholder()));
-        let written = self.records.write(self.slot, &record);
+        let written =
+            self.records
+                .rewrite(self.slot, &record, &mut self.recorded, &mut self.encoding);
         self.holder = record.0;
         written
     }
@@ -169,9 +191,11 @@ impl Owned {
                 "a change, and only a change, has an entry",
             ));
         }
+        let given = self.holder.given;
         let holder = std::mem::replace(&mut self.holder, placeholder());
         let (holder, answer) = holder::call(holder, asked, clock);
         self.holder = holder;
+        say_given(given, self.holder.given);
         self.keep()?;
         if let (Answer::Local, Some(draft)) = (answer, draft) {
             self.log(draft, clock)?;
@@ -202,9 +226,11 @@ impl Owned {
 
     /// Take a message, and keep what it changed.
     pub fn event(&mut self, event: Event, clock: Clock) -> io::Result<Tell> {
+        let given = self.holder.given;
         let holder = std::mem::replace(&mut self.holder, placeholder());
         let (holder, tell) = holder::step(holder, event, clock);
         self.holder = holder;
+        say_given(given, self.holder.given);
         self.keep()?;
         Ok(tell)
     }
@@ -217,6 +243,11 @@ impl Owned {
     /// Whether an fsync that saw the log end at `upto` may return.
     pub fn saved(&self, upto: Position) -> Saved {
         holder::saved(&self.holder, upto)
+    }
+
+    /// Where the entry at `position` is, to read it to send.
+    pub fn locate(&self, position: Position) -> io::Result<Option<Located>> {
+        self.ring.locate(position)
     }
 
     /// The entry at `position`, to send.

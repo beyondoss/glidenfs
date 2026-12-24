@@ -3,9 +3,9 @@
 use super::{
     Client, ClientId, Cred, Error, Limits, OpenState, Opened, Result, Session, SessionId,
     compound::{Ops, Results},
+    conn::Call,
     decide::Class,
-    rpc::Conn,
-    session::{Answer, Backoff, Finished, Later},
+    session::{Answer, Backoff, Finished, Later, Patience},
 };
 use crate::log;
 use crate::sync::lock;
@@ -34,16 +34,16 @@ fn bare<T>(
     args: &[u8],
     read: impl Fn(&mut Input<'_>) -> Result<T>,
 ) -> Result<T> {
-    let deadline = Instant::now() + client.patience;
+    let mut patience = Patience::new(client.patience);
     let mut request = Output::default();
     request.opaque(&[])?;
     request.words(&[1, 1, code.wire()]);
     request.0.extend_from_slice(args);
     loop {
-        let reply = Conn::open(&client.route).and_then(|mut conn| {
-            conn.send(&Cred::default(), &request.0)?;
-            conn.receive()
-        });
+        let reply = client
+            .channel
+            .send(&Cred::default(), &request.0)
+            .and_then(Call::receive);
         match reply {
             Ok(reply) => {
                 let mut x = Input(reply.body());
@@ -57,10 +57,10 @@ fn bare<T>(
                     status => return Err(Error::Status { op: code, status }),
                 }
             }
-            Err(e) => {
-                client.failed(&e);
-                if Instant::now() >= deadline {
-                    return Err(Error::Unreachable(Some(e)));
+            Err(lost) => {
+                client.failed(&lost);
+                if patience.out() {
+                    return Err(Error::Unreachable(Some(lost.error)));
                 }
             }
         }

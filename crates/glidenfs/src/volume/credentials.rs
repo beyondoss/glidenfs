@@ -10,12 +10,13 @@ use crate::{
     status::ACCESS,
     xdr::{Result, Status},
 };
+use glidenfs_kernels::identity::Policy;
 use glidenfs_kernels::{
     admission::Principal,
     identity::{Credentials, Wire, credentials},
 };
 #[cfg(any(test, feature = "fixture"))]
-use {glidenfs_kernels::identity::Policy, std::io};
+use std::io;
 
 /// The fixture's policy: every caller is the server's own identity.
 #[cfg(any(test, feature = "fixture"))]
@@ -34,6 +35,17 @@ pub(super) fn own_identity() -> io::Result<Policy> {
 }
 
 impl Volume {
+    /// How the export acts for its callers.
+    pub(crate) fn policy(&self) -> &Policy {
+        &self.identity
+    }
+
+    /// Act under `policy`, for a test of what an export's settings decide.
+    #[cfg(test)]
+    pub(crate) fn act_under(&mut self, policy: Policy) {
+        self.identity = policy;
+    }
+
     /// The server's own identity, for a test that runs operations without a
     /// wire credential.
     #[cfg(test)]
