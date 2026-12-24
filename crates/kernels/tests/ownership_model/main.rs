@@ -542,6 +542,9 @@ impl Model for Owned {
             if w.left.fails > 0 {
                 out.push(Action::Finish(owner, false));
             }
+            if w.left.postpones > 0 {
+                out.push(Action::Postpone(owner));
+            }
         }
         for &(owner, upto, disk) in &w.flushes {
             out.push(Action::Flushed(owner, upto, disk, true));

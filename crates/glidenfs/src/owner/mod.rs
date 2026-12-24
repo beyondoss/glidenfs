@@ -108,6 +108,8 @@ pub(crate) struct Table {
     ended: Counter,
     /// APPLYs answered with an error.
     refused: Counter,
+    /// Changes the machine could not run yet: told to run again.
+    postponed: Counter,
     /// Owners found keeping what somebody waited for.
     overdue: Counter,
     /// A kept file may have no owner and no open left.
@@ -363,6 +365,7 @@ impl Ownership {
             walks: HashMap::new(),
             ended: Counter::new(),
             refused: Counter::new(),
+            postponed: Counter::new(),
             overdue: Counter::new(),
             // An earlier instance may have left kept files.
             unswept: true,

@@ -72,6 +72,26 @@ pub enum Redo {
     RunIfThere,
 }
 
+/// Why a change the server was told to run did not complete.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Cause {
+    /// The server's machine is short of room, memory or files: it may pass,
+    /// and says nothing about the change.
+    Passing,
+    /// The change itself is refused, or the disk is broken: sending it again
+    /// ends the same.
+    Final,
+}
+
+/// How much of the change was done when it stopped.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Reached {
+    /// It stopped before its effect: nothing of it is there.
+    Nothing,
+    /// Some of it may be there.
+    Part,
+}
+
 /// One holder's replay.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Replay {
@@ -266,6 +286,27 @@ pub fn step(replay: Replay, class: Class, seq: Position) -> (result: (Replay, Re
                 (replay, Redo::Check)
             } else {
                 (Replay::Over, Redo::Run)
+            },
+        },
+    }
+}
+
+/// Whether a change that stopped is to be told to run again, and its position
+/// not taken, instead of ending the owner. Only where running it once more
+/// ends as running it once: data is written again, the same writes in the
+/// same order ([`step`]), and a name change that stopped before its effect
+/// has done nothing.
+pub fn postpone(class: Class, cause: Cause, reached: Reached) -> (result: bool)
+    ensures
+        result == (cause is Passing && (class is Data || reached is Nothing)),
+{
+    match cause {
+        Cause::Final => false,
+        Cause::Passing => match class {
+            Class::Data => true,
+            Class::Names => match reached {
+                Reached::Nothing => true,
+                Reached::Part => false,
             },
         },
     }
