@@ -129,7 +129,9 @@ impl Mount {
 
     pub(super) fn readlink(&self, asked: &mut Asked<'_, '_>) -> Handled {
         let handle = self.target(asked)?;
-        Ok(Reply::Data(self.client.readlink(asked.caller.cred(), &handle.0)?))
+        Ok(Reply::Data(
+            self.client.readlink(asked.caller.cred(), &handle.0)?,
+        ))
     }
 
     /// MKDIR, SYMLINK, and MKNOD of anything but a regular file.
@@ -141,7 +143,9 @@ impl Mount {
         mode: u32,
     ) -> Handled {
         let folder = self.target(asked)?;
-        let object = asked.once.make(asked.caller.cred(), &folder.0, name, new, mode)?;
+        let object = asked
+            .once
+            .make(asked.caller.cred(), &folder.0, name, new, mode)?;
         Ok(Reply::Data(self.found(asked.node, name, &object)?.to_vec()))
     }
 
@@ -168,10 +172,13 @@ impl Mount {
     fn make_file(&self, asked: &mut Asked<'_, '_>, name: &[u8], mode: u32) -> Handled {
         let folder = self.target(asked)?;
         let how = How::Exclusive(mode, asked.unique.to_be_bytes());
-        let (id, object) =
-            asked
-                .once
-                .open(asked.caller.cred(), &folder.0, name, nfs::Access::Write, how)?;
+        let (id, object) = asked.once.open(
+            asked.caller.cred(),
+            &folder.0,
+            name,
+            nfs::Access::Write,
+            how,
+        )?;
         self.client.request(nfs::Unique(asked.unique)).close(id)?;
         Ok(Reply::Data(self.found(asked.node, name, &object)?.to_vec()))
     }
@@ -212,7 +219,9 @@ impl Mount {
             let state = self.owner.state();
             (held(&state, node)?, held(&state, folder)?)
         };
-        asked.once.link(asked.caller.cred(), &object.0, &into.0, name)?;
+        asked
+            .once
+            .link(asked.caller.cred(), &object.0, &into.0, name)?;
         let linked = self.client.lookup(asked.caller.cred(), &into.0, name)?;
         Ok(Reply::Data(self.found(folder, name, &linked)?.to_vec()))
     }

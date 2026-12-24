@@ -263,7 +263,11 @@ impl Mount {
         let node = state.next_made();
         // A set-group-id folder gives its group, and itself to a new folder.
         let inherits = attr.mode & SET_GROUP != 0;
-        let gid = if inherits { attr.gid } else { asked.caller.gid() };
+        let gid = if inherits {
+            attr.gid
+        } else {
+            asked.caller.gid()
+        };
         let mode = if inherits && matches!(new, New::Folder {}) {
             mode | SET_GROUP
         } else {

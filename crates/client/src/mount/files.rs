@@ -72,9 +72,10 @@ impl Mount {
         } else {
             How::Create(mode)
         };
-        let (id, object) = asked
-            .once
-            .open(asked.caller.cred(), &folder.0, name, access(flags), how)?;
+        let (id, object) =
+            asked
+                .once
+                .open(asked.caller.cred(), &folder.0, name, access(flags), how)?;
         let entry = self.found(node, name, &object)?;
         let made = self
             .owner
@@ -328,7 +329,9 @@ impl Mount {
         // successor asks for again.
         let mut verifier = crate::sync::lock(&self.listings).get(&node).copied();
         if cookie != 0 && verifier.is_none() {
-            let first = self.client.readdir(asked.caller.cred(), &handle.0, 0, [0; 8])?;
+            let first = self
+                .client
+                .readdir(asked.caller.cred(), &handle.0, 0, [0; 8])?;
             verifier = Some(first.verifier);
         }
         let mut verifier = verifier.unwrap_or_default();

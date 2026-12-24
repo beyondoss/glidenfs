@@ -132,12 +132,9 @@ impl Owned {
 
     fn keep(&mut self) -> io::Result<()> {
         let record = Held(std::mem::replace(&mut self.holder, placeholder()));
-        let written = self.records.rewrite(
-            self.slot,
-            &record,
-            &mut self.recorded,
-            &mut self.encoding,
-        );
+        let written =
+            self.records
+                .rewrite(self.slot, &record, &mut self.recorded, &mut self.encoding);
         self.holder = record.0;
         written
     }
