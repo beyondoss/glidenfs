@@ -591,6 +591,7 @@ impl Talk {
             procedure::RECALL => {
                 let recall = coded(wire::Recall::decode(&mut x))?;
                 let number = GrantId(recall.grant.0);
+                log(format_args!("lent: grant {} is asked back", number.0));
                 self.event(owner, host, Event::Recalled { number })?;
             }
             procedure::PROCEED => {
@@ -769,7 +770,7 @@ impl Talk {
                 self.ended = Some(Ended::Version(version));
                 Ok(())
             }
-            Hello::Unknown { .. } => {
+            Hello::Unknown => {
                 self.greeted = true;
                 self.releasing.clear();
                 self.event(owner, host, Event::Unknown)

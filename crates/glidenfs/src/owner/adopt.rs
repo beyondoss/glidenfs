@@ -192,22 +192,18 @@ impl Ownership {
         })
     }
 
-    /// NFS4ERR_DELAY while another owner holds a grant, which is taken back.
+    /// NFS4ERR_DELAY while another owner holds a grant, which is taken back: a
+    /// folder not known is every folder.
     fn nobody_else(&self, core: &crate::core::Core, owner: OwnerId) -> Result<()> {
-        let holds_another = lock(&self.table)?
-            .server
-            .grants
-            .iter()
-            .any(|grant| grant.owner != owner);
-        if !holds_another {
-            return Ok(());
-        }
-        let (_, effects) = self.step(Event::Access {
+        let (reply, effects) = self.step(Event::Access {
             who: owner,
             touched: vec![Vec::new()],
-            moves: true,
+            moves: false,
         })?;
         self.apply(core, effects)?;
-        Err(DELAY)
+        match reply {
+            Reply::Admit => Ok(()),
+            _ => Err(DELAY),
+        }
     }
 }

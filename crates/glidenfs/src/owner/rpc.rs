@@ -77,9 +77,9 @@ pub(crate) fn call(
                     bindings.owner = Some(owner);
                     Answer::Done(wire::Hello::Welcome { applied, held }).encode(out)
                 }
-                Ok(Greeting::Unknown { owner, next }) => {
+                Ok(Greeting::Unknown { owner }) => {
                     bindings.owner = Some(owner);
-                    Answer::Done(wire::Hello::Unknown { next }).encode(out)
+                    Answer::Done(wire::Hello::Unknown).encode(out)
                 }
                 Ok(Greeting::Failed { at, status }) => {
                     Answer::<()>::Failed { at, status }.encode(out)

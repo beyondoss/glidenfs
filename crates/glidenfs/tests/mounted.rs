@@ -31,6 +31,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -469,8 +470,68 @@ fn run(dir: &Path, mut command: Command, limit: Duration, kill: bool) -> io::Res
     Ok(kills)
 }
 
+/// What a sandbox user with one group may and may not do in a folder, one line
+/// a call. `$u` runs a command as that user.
+const PERMISSIONS: &str = r#"
+exec 2>&1
+umask 022
+u="setpriv --reuid=1000 --regid=1000 --groups=2000 --"
+t() { echo "== $*"; $u sh -c "$*" || echo "status $?"; }
+mkdir closed open grp sticky sgid
+chmod 700 closed; chmod 777 open; chgrp 2000 grp; chmod 770 grp
+chmod 1777 sticky; chgrp 2000 sgid; chmod 2775 sgid
+for f in secret group pub open/rootfile sticky/rootfile; do echo data >$f; done
+chmod 600 secret; chgrp 2000 group; chmod 640 group; chmod 666 sticky/rootfile
+t 'cat secret'
+t 'cat group pub'
+t 'echo more >>pub'
+t 'echo more >>group'
+t 'touch closed/x'
+t 'ls closed'
+t 'echo mine >grp/mine; cat grp/mine'
+t 'echo mine >open/mine'
+t 'rm -f open/rootfile; ls open'
+t 'rm -f sticky/rootfile'
+t 'mv sticky/rootfile sticky/moved'
+t 'chmod 600 pub'
+t 'chown 1000 pub'
+t 'chgrp 3000 open/mine'
+t 'chgrp 2000 open/mine'
+t 'chmod 2710 open/mine; stat -c %A open/mine'
+t 'ln secret open/linked'
+t 'echo >sgid/new; mkdir sgid/made; stat -c "%A %g %n" sgid/new sgid/made'
+t 'truncate -s 0 group'
+t 'touch pub'
+t 'touch -d @0 pub'
+t 'ln -s gone open/s; cat open/s'
+t 'mkdir pub/x'
+t 'rmdir grp'
+t "cat $(printf 'n%.0s' $(seq 256))"
+find . | LC_ALL=C sort | xargs stat -c '%A %u %g %h %n'
+"#;
+
+fn permissions_in(folder: &Path) -> io::Result<String> {
+    fs::create_dir(folder)?;
+    let out = Command::new("sh")
+        .args(["-c", PERMISSIONS])
+        .current_dir(folder)
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A user gets in the lent folder exactly what the server's own file system,
+/// which checks a plain request, gives that user.
+fn permissions(dir: &Path) -> io::Result<()> {
+    let lent = permissions_in(&dir.join("mnt").join("permissions"))?;
+    let server = permissions_in(&dir.join("plain"))?;
+    check(
+        || format!("in the lent folder:\n{lent}\nat the server:\n{server}"),
+        lent == server && lent.contains("Permission denied"),
+    )
+}
+
 /// The model's program for `seconds`, then the real ones where they are.
-fn programs(dir: &Path, export: &Path) -> io::Result<()> {
+fn programs(dir: &Path, export: &Path, address: SocketAddr) -> io::Result<()> {
     let model = |seconds: u64, kill| {
         let mut command = again("program")?;
         command.env(DIR, dir).env(SECONDS, seconds.to_string());
@@ -478,7 +539,10 @@ fn programs(dir: &Path, export: &Path) -> io::Result<()> {
         check(|| format!("only {kills} kills"), !kill || kills >= 10)
     };
     model(15, false)?;
+    permissions(dir)?;
     model(40, true)?;
+    // Last: a folder taken back is not lent again for half a minute.
+    taken_back(dir, address, 10)?;
     if !Path::new(WORK).exists() {
         return Ok(());
     }
@@ -494,18 +558,13 @@ fn programs(dir: &Path, export: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn parent() -> io::Result<()> {
-    let server = Server::lending("mounted")?;
-    let dir = server.root().with_extension("mount");
-    let target = dir.join("mnt");
-    fs::create_dir_all(&target)?;
-    fs::write(
-        dir.join("export"),
-        server.root().as_os_str().as_encoded_bytes(),
-    )?;
-    let address = server.address();
+type Supervised = thread::JoinHandle<io::Result<()>>;
+
+/// Mount at `target` with a worker that keeps what it has under `dir`.
+fn mounted(dir: &Path, target: &Path, address: SocketAddr) -> io::Result<Supervised> {
+    fs::create_dir_all(target)?;
     let supervisor = {
-        let (dir, target) = (dir.clone(), target.clone());
+        let (dir, target) = (dir.to_owned(), target.to_owned());
         thread::spawn(move || {
             let device = mount::attach(&target)?;
             let said = OpenOptions::new()
@@ -529,11 +588,66 @@ fn parent() -> io::Result<()> {
         )?;
         thread::sleep(Duration::from_millis(20));
     }
-    let result = programs(&dir, server.root());
-    fuse::detach(&target)?;
-    let ended = supervisor
+    Ok(supervisor)
+}
+
+fn unmounted(target: &Path, supervisor: Supervised) -> io::Result<()> {
+    fuse::detach(target)?;
+    supervisor
         .join()
-        .map_err(|_| io::Error::other("the supervisor panicked"))?;
+        .map_err(|_| io::Error::other("the supervisor panicked"))?
+}
+
+/// The model's program for `seconds` while a second mount reads its folder all
+/// along, which takes it back from the first again and again.
+fn taken_back(dir: &Path, address: SocketAddr, seconds: u64) -> io::Result<()> {
+    let asked_back = || {
+        let said = fs::read_to_string(dir.join("said"))?;
+        io::Result::Ok(said.matches("is asked back").count())
+    };
+    let before = asked_back()?;
+    let other = dir.join("other");
+    let target = other.join("mnt");
+    let supervisor = mounted(&other, &target, address)?;
+    let work = target.join(format!("w{seconds}"));
+    let stop = AtomicBool::new(false);
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                // What it finds is moving under it: only the reading matters.
+                drop(walk(&work, Path::new(""), &mut Tree::new()));
+                thread::sleep(Duration::from_millis(700));
+            }
+        });
+        let mut command = again("program")?;
+        command.env(DIR, dir).env(SECONDS, seconds.to_string());
+        let result = run(dir, command, Duration::from_secs(seconds + 180), false);
+        stop.store(true, Ordering::Relaxed);
+        result
+    });
+    unmounted(&target, supervisor)?;
+    result?;
+    // A folder taken back is not lent again for half a minute, so once is what
+    // there is to see.
+    check(
+        || "nothing was taken back".into(),
+        asked_back()? > before,
+    )
+}
+
+fn parent() -> io::Result<()> {
+    let server = Server::lending("mounted")?;
+    let dir = server.root().with_extension("mount");
+    let target = dir.join("mnt");
+    fs::create_dir_all(&target)?;
+    fs::write(
+        dir.join("export"),
+        server.root().as_os_str().as_encoded_bytes(),
+    )?;
+    let address = server.address();
+    let supervisor = mounted(&dir, &target, address)?;
+    let result = programs(&dir, server.root(), address);
+    let ended = unmounted(&target, supervisor);
     result?;
     ended?;
     let said = fs::read_to_string(dir.join("said"))?;

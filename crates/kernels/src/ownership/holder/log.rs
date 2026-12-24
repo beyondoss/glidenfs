@@ -65,13 +65,17 @@ pub(super) proof fn pushed(entries: Seq<super::Entry>, entry: super::Entry)
     assert(total(tail.subrange(1, 1)) == 0);
 }
 
-/// Whether any change in the log was made under `number`, or to a file that
-/// may also be named under it.
+/// Some change in the log was made under `number`, or to a file that may also
+/// be named under it.
+pub open spec fn has_unsent(entries: Seq<Entry>, number: GrantId) -> bool {
+    exists|i: int|
+        0 <= i < entries.len() && ((#[trigger] entries[i]).number == number || entries[i].linked)
+}
+
+/// Whether [`has_unsent`].
 pub(super) fn unsent(entries: &VecDeque<Entry>, number: GrantId) -> (result: bool)
     ensures
-        !result ==> forall|i: int|
-            0 <= i < entries@.len() ==> (#[trigger] entries@[i]).number != number
-                && !entries@[i].linked,
+        result == has_unsent(entries@, number),
 {
     let mut i: usize = 0;
     while i < entries.len()
