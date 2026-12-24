@@ -42,9 +42,7 @@ pub(super) fn about<'a>(node: NodeId, call: &Call<'a>) -> Option<About<'a>> {
         Call::Lookup { name } => reads(Subject::Name(node, name)),
         Call::Getattr { .. }
         | Call::Readlink
-        | Call::Open {
-            directory: false, ..
-        }
+        | Call::Open { .. }
         | Call::Read { .. }
         | Call::Release {
             directory: false, ..

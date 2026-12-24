@@ -144,6 +144,7 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     let name = kept.mount()?;
     owner.resume(name, unanswered);
     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
-    let mount = Mount::new(client, owner, &folder, name)?;
+    let notifier = fuse::Notifier::new(&device)?;
+    let mount = Mount::new(client, owner, &folder, name, notifier)?;
     fuse::serve(device, FUSE, mount)
 }

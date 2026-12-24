@@ -272,3 +272,23 @@ fn another_layout_is_refused() -> io::Result<()> {
     assert!(refused.is_some_and(|m| m.contains("version 2")));
     Ok(())
 }
+
+/// A full table is told to the call that filled it, as the error a program
+/// knows (`mount::attr::error` maps them): a unit test, the mount's tables
+/// hold tens of thousands.
+#[test]
+fn a_full_table_of_opens_or_locks_says_which() -> io::Result<()> {
+    let memory = Dying::new(usize::MAX);
+    let store = NfsStore::open(&Kept::create(memory, GEOMETRY)?)?;
+    for id in 1..=u64::from(GEOMETRY.opens) {
+        assert!(matches!(store.add_open(opened(id)), Ok(true)));
+    }
+    let more = store.add_open(opened(u64::from(GEOMETRY.opens) + 1));
+    assert!(matches!(more, Err(Unkept::Opens)), "{more:?}");
+    let ranges: Vec<Range> = (0..=u64::from(GEOMETRY.locks))
+        .map(|i| range(2 * i, 2 * i))
+        .collect();
+    let locked = store.change_open(OpenId(1), &mut |open| locked(open, 3, &ranges));
+    assert!(matches!(locked, Err(Unkept::Locks)), "{locked:?}");
+    Ok(())
+}

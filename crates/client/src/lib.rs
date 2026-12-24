@@ -14,6 +14,7 @@ pub mod kept;
 pub mod link;
 pub mod mount;
 pub mod nfs;
+pub mod notices;
 pub mod owner;
 pub mod privileges;
 pub mod ring;

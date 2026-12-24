@@ -3,7 +3,9 @@
 use super::*;
 use crate::{
     kept::Geometry,
+    owner::Owner,
     ring::{Mount, Stamp},
+    tree::Tree,
 };
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, Node, NodeId, OwnerId, Principal,
@@ -448,5 +450,83 @@ fn two_holders_cross_into_each_other() -> io::Result<()> {
     assert_eq!(waiting, [false, false]);
     assert_eq!(server.ran(a.owner), [1]);
     assert_eq!(server.ran(b.owner), [1]);
+    Ok(())
+}
+
+/// The files of `sandbox` as a worker's owner, holding what `unanswered` wrote.
+fn owner_of(sandbox: &Sandbox, unanswered: &[u64]) -> io::Result<Owner> {
+    let owned = worker(&sandbox.memory, &sandbox.folder, sandbox.owner, 10)?;
+    let kept = Kept::open(Arc::new(sandbox.memory.try_clone()?), GEOMETRY)?;
+    let owner = Owner::new(owned, Tree::open(&kept)?)?;
+    owner.resume(Mount(1), unanswered.iter().copied());
+    Ok(owner)
+}
+
+/// A worker dies after logging a change and before answering: its successor
+/// finds the answer, also once the server holds the change durably, and lets
+/// the entry go only when the program has it. A unit test: no run can be
+/// stopped between the append and the reply.
+#[test]
+fn a_logged_and_unanswered_change_outlives_its_worker() -> io::Result<()> {
+    let mut server = Far::new();
+    let mut a = Sandbox::new("unanswered", 5)?;
+    a.hello(&mut server, 0);
+    a.grant(&mut server, vec![ROOT], Vec::new(), 0)?;
+    assert_eq!(a.write(&vec![ROOT], 10, 1)?, Answer::Local);
+    let logged = |owner: &Owner| {
+        let state = owner.state();
+        state.owned.ring().answered(BOOT, Mount(1), 10).is_some()
+    };
+    let synced = Event::Synced { upto: Position(1) };
+    let first = owner_of(&a, &[10])?;
+    first.event(synced, first.clock())?;
+    assert!(logged(&first), "kept while the program waits");
+    let successor = owner_of(&a, &[10])?;
+    assert!(logged(&successor), "its successor answers from it");
+    successor.answered(10)?;
+    assert!(!logged(&successor), "told: it may go");
+    Ok(())
+}
+
+/// A new memory file (the guest, or the mount, began again) sends what the
+/// ring holds: the server is told where the log ends.
+#[test]
+fn a_new_memory_file_sends_the_log_again() -> io::Result<()> {
+    let mut server = Far::new();
+    let mut a = Sandbox::new("rebooted", 6)?;
+    a.hello(&mut server, 0);
+    a.grant(&mut server, vec![ROOT], Vec::new(), 0)?;
+    for name in [10, 11] {
+        assert_eq!(a.write(&vec![ROOT], name, 1)?, Answer::Local);
+    }
+    rustix::fs::ftruncate(&a.memory, 0)?;
+    rustix::fs::ftruncate(&a.memory, Kept::length(GEOMETRY))?;
+    Kept::create(Arc::new(a.memory.try_clone()?), GEOMETRY)?;
+    a.restart(5)?;
+    let holder = a.owned.holder();
+    assert_eq!((holder.entries.len(), holder.grants.len()), (2, 0));
+    let tail = holder::log_end(holder);
+    assert_eq!(a.owned.due(clock(5)), [Due::Hello { boot: BOOT, tail }]);
+    Ok(())
+}
+
+/// A lost log is set aside and the next begins under another owner id, so that
+/// nothing of the old one can reach the server in the new one's name.
+#[test]
+fn a_lost_log_is_set_aside_under_a_new_owner() -> io::Result<()> {
+    let mut server = Far::new();
+    let mut a = Sandbox::new("aside", 7)?;
+    a.hello(&mut server, 0);
+    a.grant(&mut server, vec![ROOT], Vec::new(), 0)?;
+    assert_eq!(a.write(&vec![ROOT], 10, 1)?, Answer::Local);
+    a.owned.event(Event::Failed, clock(2))?;
+    let next = a.owned.clear(clock(3))?;
+    assert!(next.is_some_and(|owner| owner != a.owner));
+    let holder = a.owned.holder();
+    assert!(!holder.lost && holder.entries.is_empty() && holder.losses == 1);
+    assert_eq!(a.owned.ring().stamps().count(), 0);
+    let kept = std::fs::read_dir(a.folder.join("lost-1"))?.count();
+    assert_eq!(kept, 1, "the segment is beside the new log");
+    assert_eq!(a.owned.clear(clock(4))?, None);
     Ok(())
 }

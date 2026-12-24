@@ -8,13 +8,14 @@
 //! the calls that may now be answered.
 use crate::{
     holder::{Draft, Owned},
+    notices::Notices,
     ring::{Entry, Mount, Stamp},
     sync::lock,
     tree::{Handle, Tree},
 };
 use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
-    NodeId, OwnerId, Position,
+    GrantId, Node, NodeId, OwnerId, Position,
     holder::{Answer, Call, Clock, Due, Event, Holder, Tell, log_end},
 };
 use glidenfs_wire::{
@@ -62,6 +63,8 @@ pub struct Owner {
     changed: Condvar,
     /// The platform's generation of this guest.
     generation: AtomicU64,
+    /// What the guest kernel is to forget.
+    notices: Arc<Notices>,
 }
 
 pub(crate) struct State {
@@ -121,7 +124,13 @@ impl Owner {
             state: Mutex::new(state),
             changed: Condvar::new(),
             generation: AtomicU64::new(0),
+            notices: Arc::default(),
         })
+    }
+
+    /// What the guest kernel is to forget, for the thread that tells it.
+    pub fn notices(&self) -> Arc<Notices> {
+        Arc::clone(&self.notices)
     }
 
     /// The count of losses, kept up with the holder's.
@@ -255,6 +264,13 @@ impl Owner {
         let (tell, woken) = {
             let mut state = self.state();
             let before = state.owned.holder().losses;
+            let had: Vec<(GrantId, Node)> = state
+                .owned
+                .holder()
+                .grants
+                .iter()
+                .map(|g| (g.number, g.node.clone()))
+                .collect();
             let tell = state.owned.event(event, clock)?;
             let after = state.owned.holder().losses;
             if after != before {
@@ -263,6 +279,13 @@ impl Owner {
                 state.losses.store(after, Ordering::Release);
                 state.tree.forget_unsent();
                 state.unhandled.clear();
+            }
+            // What was lent under a grant that is gone, however it went.
+            let grants = &state.owned.holder().grants;
+            for (number, node) in had {
+                if !grants.iter().any(|g| g.number == number) {
+                    self.notices.forget(state.tree.listings_under(&node));
+                }
             }
             state.release()?;
             self.stir(&mut state);

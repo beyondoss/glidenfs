@@ -3,6 +3,7 @@
 //!
 //! [`Mount::own`] is the one place a request is put to the holder's kernel.
 //! `None` means the server answers it, and the handlers there ask nothing.
+mod list;
 mod route;
 
 use super::{Asked, Mount, Step, rule::Ruling};
@@ -29,9 +30,22 @@ impl Mount {
     fn local(
         &self,
         asked: &mut Asked<'_, '_>,
-        _call: &Call<'_>,
+        call: &Call<'_>,
     ) -> Result<Option<super::Reply>, Step> {
-        self.give_back(asked.unique)?;
-        Ok(None)
+        match *call {
+            Call::Open {
+                directory: true, ..
+            } => self.opendir(asked).map(Some),
+            Call::Readdir {
+                handle,
+                offset,
+                size,
+                plus: false,
+            } => self.list(asked, handle, offset, size).map(Some),
+            _ => {
+                self.give_back(asked.unique)?;
+                Ok(None)
+            }
+        }
     }
 }

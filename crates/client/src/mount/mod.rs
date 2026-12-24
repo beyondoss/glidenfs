@@ -12,7 +12,7 @@ mod worker;
 pub use worker::{FUSE, Settings, attach, work};
 
 use crate::{
-    fuse::{self, Call, Request, reply},
+    fuse::{self, Call, Notifier, Request, reply},
     log,
     nfs::{self, Client, Cred, Unique},
     owner::Owner,
@@ -27,6 +27,7 @@ use std::{
     collections::HashMap,
     io,
     sync::{Arc, Mutex, OnceLock, Weak},
+    thread,
     time::Duration,
 };
 
@@ -138,6 +139,7 @@ impl Mount {
         owner: Arc<Owner>,
         root: &[&[u8]],
         mount: ring::Mount,
+        notifier: Notifier,
     ) -> io::Result<Arc<Self>> {
         client.follow_losses(owner.losses());
         let cred = Cred::default();
@@ -175,6 +177,15 @@ impl Mount {
                 }
             }
         }
+        let notices = mount.owner.notices();
+        thread::Builder::new().spawn(move || {
+            loop {
+                let node = notices.next();
+                if let Err(e) = notifier.inode(node.0) {
+                    log(format_args!("the kernel kept a listing of {}: {e}", node.0));
+                }
+            }
+        })?;
         let weak: Weak<Self> = Arc::downgrade(&mount);
         let later = later::Later::start(move |waiting| {
             let Some(mount) = weak.upgrade() else {
@@ -361,7 +372,8 @@ impl Mount {
                 handle,
                 flock,
             } => self.release(asked, handle, flock)?,
-            Call::Release { .. } | Call::Destroy => Reply::Data(Vec::new()),
+            Call::Release { handle, .. } => self.releasedir(asked.node, handle)?,
+            Call::Destroy => Reply::Data(Vec::new()),
             Call::Flush { handle, owner } => self.flush(asked, handle, owner)?,
             Call::Fsync {
                 directory, handle, ..
