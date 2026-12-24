@@ -1,3 +1,0 @@
-An entry whose request has no answer leaves the log: a successor makes the change a second time.
-verus: refused
-tests: scenarios::answered_again
