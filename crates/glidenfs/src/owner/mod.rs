@@ -281,6 +281,25 @@ impl Table {
 }
 
 impl Table {
+    /// Remember what `pass` was admitted to, until it is dropped.
+    fn run(&mut self, pass: &mut Running<'_>, touched: &[Node], unnamed: &[Node], moved: &[Node]) {
+        let claims = touched.iter().map(|n| (n, false, false));
+        let unnamed = unnamed.iter().map(|n| (n, false, true));
+        let moved = moved.iter().map(|n| (n, true, true));
+        for (node, folder, renames) in claims.chain(unnamed).chain(moved) {
+            let id = self.next_running;
+            self.next_running += 1;
+            let claim = Claim {
+                node: node.clone(),
+                moves: server::moves_below(folder),
+                renames,
+                read_at: pass.read_at,
+            };
+            self.running.insert(id, claim);
+            pass.ids.push(id);
+        }
+    }
+
     /// The owners that are overdue.
     fn fenced(&self) -> impl Iterator<Item = OwnerId> {
         let logs = self.server.logs.iter();
@@ -743,21 +762,7 @@ impl Ownership {
                     proceed.extend(out.proceed);
                 }
                 if admitted {
-                    let claims = touched.iter().map(|n| (n, false, false));
-                    let unnamed = unnamed.iter().map(|n| (n, false, true));
-                    let moved = moved.iter().map(|n| (n, true, true));
-                    for (node, folder, renames) in claims.chain(unnamed).chain(moved) {
-                        let id = table.next_running;
-                        table.next_running += 1;
-                        let claim = Claim {
-                            node: node.clone(),
-                            moves: server::moves_below(folder),
-                            renames,
-                            read_at: pass.read_at,
-                        };
-                        table.running.insert(id, claim);
-                        pass.ids.push(id);
-                    }
+                    table.run(pass, &touched, &unnamed, &moved);
                 }
                 let holders: Vec<(OwnerId, ClientId)> = if admitted || lapsed_looked_for {
                     Vec::new()
