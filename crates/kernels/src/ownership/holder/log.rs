@@ -4,9 +4,10 @@
     clippy::indexing_slicing,
     reason = "Verus proves every index in bounds"
 )]
+use alloc::collections::VecDeque;
 use vstd::prelude::*;
 
-use super::Holder;
+use super::{Entry, Holder};
 
 verus! {
 
@@ -48,9 +49,116 @@ pub(super) proof fn split(entries: Seq<super::Entry>, k: int)
     }
 }
 
-#[allow(clippy::cast_possible_truncation)] // At most the log's length.
+/// Adding an entry adds its bytes.
+pub(super) proof fn pushed(entries: Seq<super::Entry>, entry: super::Entry)
+    ensures
+        total(entries.push(entry)) == total(entries) + entry.bytes,
+{
+    let after = entries.push(entry);
+    let len = entries.len() as int;
+    split(after, len);
+    assert(after.subrange(0, len) =~= entries);
+    let tail = after.subrange(len, len + 1);
+    assert(tail =~= seq![entry]);
+    assert(tail.subrange(1, 1).len() == 0);
+    assert(total(tail.subrange(1, 1)) == 0);
+}
+
+/// Whether any change in the log was made under `number`, or to a file that
+/// may also be named under it.
+pub(super) fn unsent(entries: &VecDeque<Entry>, number: u64) -> (result: bool)
+    ensures
+        !result ==> forall|i: int|
+            0 <= i < entries@.len() ==> (#[trigger] entries@[i]).number != number
+                && !entries@[i].linked,
+{
+    let mut i: usize = 0;
+    while i < entries.len()
+        invariant
+            i <= entries.len(),
+            forall|j: int|
+                0 <= j < i ==> (#[trigger] entries@[j]).number != number && !entries@[j].linked,
+        decreases entries.len() - i,
+    {
+        if entries[i].number == number || entries[i].linked {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether any change in the log was made under `number`.
+pub(super) fn numbered_in(entries: &VecDeque<Entry>, number: u64) -> bool {
+    let mut i: usize = 0;
+    while i < entries.len()
+        decreases entries.len() - i,
+    {
+        if entries[i].number == number {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Keep the first `keep` entries.
+pub(super) fn truncate(h: Holder, keep: u64) -> (result: Holder)
+    requires
+        super::inv(h),
+        keep <= h.entries@.len(),
+    ensures
+        result.entries@ == h.entries@.subrange(0, keep as int),
+        result.bytes == total(result.entries@),
+        result == (Holder {
+            entries: result.entries,
+            bytes: result.bytes,
+            applied: result.applied,
+            written: result.written,
+            ..h
+        }),
+        result.applied == if h.applied - h.base < keep { h.applied as int } else { h.base + keep },
+        result.written == if h.written - h.base < keep { h.written as int } else { h.base + keep },
+        super::inv(result),
+{
+    let ghost all = h.entries@;
+    let ghost old_h = h;
+    let mut h = h;
+    assert(all.subrange(0, all.len() as int) =~= all);
+    #[allow(clippy::cast_possible_truncation)] // At most the log's length.
+    while h.entries.len() > keep as usize
+        invariant
+            keep <= h.entries@.len() <= all.len(),
+            h.entries@ == all.subrange(0, h.entries@.len() as int),
+            h.bytes == total(h.entries@),
+            h == (Holder { entries: h.entries, bytes: h.bytes, ..old_h }),
+        decreases h.entries@.len(),
+    {
+        let ghost before = h.entries@;
+        let Some(gone) = h.entries.pop_back() else {
+            assert(false);
+            return h;
+        };
+        proof {
+            assert(before =~= h.entries@.push(gone));
+            pushed(h.entries@, gone);
+            split(h.entries@, 0);
+        }
+        h.bytes -= gone.bytes;
+        assert(h.entries@ =~= all.subrange(0, h.entries@.len() as int));
+    }
+    let end = h.base + keep;
+    if h.applied > end {
+        h.applied = end;
+    }
+    if h.written > end {
+        h.written = end;
+    }
+    h
+}
+
 /// The server holds `upto` changes durably, and has applied no more.
-pub(super) fn synced(h: Holder, upto: u64) -> (result: Holder)
+pub(super) fn synced(h: Holder, upto: u64, now: u64) -> (result: Holder)
     requires
         super::inv(h),
     ensures
@@ -58,50 +166,52 @@ pub(super) fn synced(h: Holder, upto: u64) -> (result: Holder)
         result.lost == h.lost,
         result.grants == h.grants,
         result.locks == h.locks,
-        result.base == if h.base <= upto <= super::end(h) { upto as int } else { h.base as int },
-        h.base <= upto <= super::end(h) ==> result.entries@ == h.entries@.subrange(
+        result.base == if h.base <= upto <= h.written { upto as int } else { h.base as int },
+        h.base <= upto <= h.written ==> result.entries@ == h.entries@.subrange(
             upto - h.base,
             h.entries@.len() as int,
         ),
 {
     let mut h = h;
-    let end = super::log_end(&h);
     if upto < h.base {
         // Older than what is known: send again from `base`, which is safe.
         h.applied = h.base;
         return h;
     }
-    if upto > end {
+    if upto > h.written {
         return h;
     }
-    let durable = (upto - h.base) as usize;
     let ghost all = h.entries@;
-    let mut bytes = h.bytes;
-    let mut i: usize = 0;
+    let ghost start = h;
+    let durable = upto - h.base;
+    let mut dropped: u64 = 0;
     assert(all.subrange(0, all.len() as int) =~= all);
-    while i < durable
+    while dropped < durable
         invariant
-            i <= durable <= h.entries.len(),
-            h.entries@ == all,
-            bytes == total(all.subrange(i as int, all.len() as int)),
-        decreases durable - i,
+            dropped <= durable <= all.len(),
+            h.entries@ == all.subrange(dropped as int, all.len() as int),
+            h.bytes == total(h.entries@),
+            h == (Holder { entries: h.entries, bytes: h.bytes, ..start }),
+        decreases durable - dropped,
     {
-        let ghost rest = all.subrange(i as int, all.len() as int);
+        let ghost before = h.entries@;
+        let Some(gone) = h.entries.pop_front() else {
+            assert(false);
+            return h;
+        };
         proof {
-            assert(rest.subrange(1, rest.len() as int) =~= all.subrange(i + 1, all.len() as int));
-            split(rest.subrange(1, rest.len() as int), 0);
+            assert(gone == before[0]);
+            assert(before.subrange(1, before.len() as int) =~= h.entries@);
+            assert(total(before) == before[0].bytes + total(before.subrange(1, before.len() as int)));
+            split(h.entries@, 0);
         }
-        bytes -= h.entries[i].bytes;
-        i += 1;
+        h.bytes -= gone.bytes;
+        dropped += 1;
+        assert(h.entries@ =~= all.subrange(dropped as int, all.len() as int));
     }
-    // One move of what is left, however many are dropped.
-    h.entries = h.entries.split_off(durable);
-    h.bytes = bytes;
     h.base = upto;
     h.applied = upto;
-    if h.journaled < upto {
-        h.journaled = upto;
-    }
+    h.synced_at = now;
     h
 }
 

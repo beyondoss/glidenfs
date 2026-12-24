@@ -259,3 +259,106 @@ fn limits() {
     };
     check(scenario, &[LOCAL, DURABLE, SERVED, FULL]);
 }
+
+/// F3: the server takes its time over changes and syncs while others wait and
+/// a lease runs out.
+#[test]
+fn slow_server() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        ticks: 2,
+        slow: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, SERVED, CUT]);
+}
+
+/// A change the server cannot run.
+#[test]
+fn failures() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        fails: 1,
+        slow: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, LOST]);
+}
+
+/// The worker dies with a lock held, and the server with it.
+#[test]
+fn worker_and_server() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Lock],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        crashes: 1,
+        restarts: 1,
+        locks: [1, 0],
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, SERVED, ALONE]);
+}
+
+/// The guest and the server die, with late requests from the old boot.
+#[test]
+fn guest_and_server() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 3,
+        fsyncs: 1,
+        reboots: 1,
+        restarts: 1,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, SERVED]);
+}
+
+/// A rename behind unsent changes while the program never stops writing.
+#[test]
+fn never_stops() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 1,
+        writes: 3,
+        borders: true,
+        nonstop: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE]);
+}
+
+/// A holder's clock that runs slow.
+#[test]
+fn drift() {
+    let scenario = Scenario {
+        asks: [&[At::F], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        ticks: 2,
+        drifts: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, CUT]);
+}

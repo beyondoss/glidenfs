@@ -2,12 +2,12 @@ A new log starts below a forgotten one, under what its holder counts as saved.
 verus: refused
 --- a/crates/kernels/src/ownership/server/tidy.rs
 +++ b/crates/kernels/src/ownership/server/tidy.rs
-@@ -102,8 +102,6 @@
-         let log = s.logs[i];
+@@ -133,7 +133,7 @@
          if owns(&s.grants, log.owner) {
-             logs.push(log);
--        } else if log.applied > floor {
--            floor = log.applied;
-         }
-         i += 1;
-     }
+             i += 1;
+         } else {
+-            if log.applied > floor {
++            if log.applied > floor && log.applied == 0 {
+                 floor = log.applied;
+             }
+             let ghost old_from = from;

@@ -1,11 +1,11 @@
 verus: refused
 tests: scenarios::unseen_name
---- a/crates/kernels/src/ownership/holder.rs
-+++ b/crates/kernels/src/ownership/holder.rs
-@@ -275,7 +275,7 @@
-         result is Alone ==> names@.len() > 0 && names@.len() >= links && forall|k: int|
-             0 <= k < names@.len() ==> answers(grants@, (#[trigger] names@[k])@, now),
- {
+--- a/crates/kernels/src/ownership/holder/call.rs
++++ b/crates/kernels/src/ownership/holder/call.rs
+@@ -128,7 +128,7 @@
+             Claim::Alone { number }
+         };
+     }
 -    if names.len() == 0 || (names.len() as u64) < links {
 +    if names.len() == 0 {
          return Claim::Elsewhere;

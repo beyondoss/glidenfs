@@ -1,0 +1,14 @@
+F8: a wake keeps the identity whatever it is, or holds.
+verus: refused
+tests: scenarios::copies
+--- a/crates/kernels/src/ownership/holder/life.rs
++++ b/crates/kernels/src/ownership/holder/life.rs
+@@ -160,7 +160,7 @@
+     let mut h = h;
+     h.generation = generation;
+     h.until = 0;
+-    if !copy && h.grants.len() == 0 && h.locks.len() == 0 && h.entries.len() == 0 {
++    if copy || h.grants.len() == 0 {
+         return (h, Tell::Done);
+     }
+     let mut h = refused(h);

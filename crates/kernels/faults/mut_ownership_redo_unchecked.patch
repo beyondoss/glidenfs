@@ -2,7 +2,7 @@ verus: refused
 tests: every_name_change_is_made_exactly_once
 --- a/crates/kernels/src/ownership/redo.rs
 +++ b/crates/kernels/src/ownership/redo.rs
-@@ -72,7 +72,7 @@ pub fn step(replay: Replay, class: Class, seq: u64) -> (result: (Replay, Redo))
+@@ -72,7 +72,7 @@
              Class::Names => if seq <= mark {
                  (replay, Redo::Skip)
              } else {

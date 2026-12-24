@@ -1,8 +1,8 @@
 verus: refused
 tests: scenarios::sharing
---- a/crates/kernels/src/ownership/holder.rs
-+++ b/crates/kernels/src/ownership/holder.rs
-@@ -322,7 +322,7 @@
+--- a/crates/kernels/src/ownership/holder/log.rs
++++ b/crates/kernels/src/ownership/holder/log.rs
+@@ -80,7 +80,7 @@
                  0 <= j < i ==> (#[trigger] entries@[j]).number != number && !entries@[j].linked,
          decreases entries.len() - i,
      {

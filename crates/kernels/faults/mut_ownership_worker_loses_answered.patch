@@ -1,0 +1,14 @@
+F5: a worker crash drops answered changes silently.
+verus: refused
+tests: scenarios::holder_crash
+--- a/crates/kernels/src/ownership/holder/life.rs
++++ b/crates/kernels/src/ownership/holder/life.rs
+@@ -27,7 +27,7 @@
+         end(result) == h.written,
+         result.entries@ == h.entries@.subrange(0, h.written - h.base),
+ {
+-    let keep = h.written - h.base;
++    let keep = h.applied - h.base;
+     truncate(h, keep)
+ }
+ 

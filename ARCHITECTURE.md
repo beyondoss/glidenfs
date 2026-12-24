@@ -1615,21 +1615,41 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 Nothing in the server calls this yet. A holder may be given a file or folder,
 answer for it without asking, and send its changes later.
 [`ownership`](crates/kernels/src/ownership/mod.rs) has one pure step for the
-server's side and one for the holder's, and Verus proves with no bound that no
-two grants overlap, a number is never given twice, a number that is not live
-moves nothing, a holder's log arrives with no gap, and only a synced position
-counts as saved. The [model](crates/kernels/tests/ownership_model/main.rs) runs
-both steps against a plain client, lost and late messages, restarts, pauses,
-copies and sandbox death; its header says what it leaves out.
+server's side and, for the holder's, one function for programs' calls and one
+for messages. Verus proves with no bound that no two grants overlap, a number
+is never given twice, an owner with a change running keeps its grants, a
+change counts as applied only once it has run and as saved only once it is
+durable. The [model](crates/kernels/tests/ownership_model/main.rs) runs these
+functions; what it leaves out is listed in the module's header.
 
-A holder sends its whole journaled log without waiting; the server applies
-only the next position and answers where it is, so a lost or reordered message
-costs a resend. The server keeps a log position only while its owner holds a
-grant and drops recalls with their grants. A new log starts at a floor no
-dropped one had passed, and the grant reply says where: positions never go
-back, so a late reply about an old log moves nothing. A waiter that stops
-asking is forgotten after a lease. One export has at most 1,024 grants, because
-every access walks them.
+```
+holder     base <= applied <= written <= end
+server                durable <= applied <= started
+change     Change -> Apply -> Finished -> Position
+saved      Sync -> Flush -> (volume sync, no lock held) -> SyncDone -> Synced
+```
+
+A holder sends its whole written log without waiting; the server tells the
+shell to run only the next position, and the shell says when it has run. A
+change that fails ends the log: nothing after it runs, and the holder is lost.
+The server has no lease clock. State's lease is the only one; the holder
+answers alone for two thirds of it from the time it sent the request that
+renewed it, and the server ends an owner only when State says so, after the
+last running change has finished and is durable.
+
+A wait names what ends it: a rename across the grant's edge waits for the
+position the log had then, not for an empty log. One sync is asked for per
+owner, with a reason.
+
+Positions are never reused under an owner id the server may still get an old
+change for. So a holder that was lost, woke without sleeping clean, or is a
+copy takes a new id. A guest that boots again keeps its id and part of its
+log, and says so: the server takes the new boot only after the old one's last
+change has finished and is durable, ignores older boots from then on, and says
+where the log stands. The server keeps a log only while its owner holds a
+grant; a new log starts at a floor no dropped one had passed. One export has at
+most 1,024 grants, because every access walks them, and 4,096 waiting
+requests.
 
 A lock on an owned file is the holder's alone: nobody else can hold one that
 conflicts, because their open recalls the grant first. To give the grant back
@@ -1643,11 +1663,11 @@ says which of a holder's resent entries run again: name changes up to the last
 mark do not, the first one past it is checked against the folder, and data is
 written again.
 
-The wiring must provide: a sync before any step that says so; every request of
-a non-holder through the server; a mark after each entry that changes names,
-on a file system that keeps metadata operations in order; the folders above
-every file handle; room on the volume for one cap per holder; and an owner
-identity that a copy of a running sandbox does not share.
+The wiring must provide: the volume sync a `Flush` asks for; every request of a
+non-holder through the server; a mark after each entry that changes names, on a
+file system that keeps metadata operations in order; the folders above every
+file handle; room on the volume for one cap per holder; and an owner identity
+drawn at random.
 
 In a Firecracker guest the holder's generation is `vm_generation_counter` in
 the VMClock page (`/dev/vmclock0`, mapped read-only). On the 6.1.167 guest
@@ -1656,9 +1676,9 @@ and its answer, so the check is the last step before every local answer. A
 pause without a snapshot leaves it unchanged, and every monotonic clock counts
 the paused time, so the lease covers that case; across a snapshot no clock
 counts the time stopped. Sibling copies read the same counter, and a copy runs
-before its address is changed, so a changed counter means a new owner identity,
-drawn from the random generator, with the old grants and unsent entries given
-up as lost.
+before its address is changed, so a changed counter stops every local answer
+and every send until the platform says which this is. Only the one that slept,
+holding nothing, keeps its identity.
 
 ## Client FUSE transport (not wired)
 
