@@ -12,12 +12,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A server that has not begun to serve by now is killed.
+const START_LIMIT: Duration = Duration::from_secs(10);
+/// A server that dies sooner than this after it began did not work: something
+/// other than one request is killing them.
+const LASTS: Duration = Duration::from_secs(1);
 /// This many starts that fail within [`WINDOW`], and programs get EIO.
 const FAILED_STARTS: usize = 5;
 const WINDOW: Duration = Duration::from_secs(60);
 /// Between starts while programs get EIO.
 const RETRY: Duration = Duration::from_secs(10);
-/// How often a server that is starting is looked at.
+/// How often a server that is not yet known to work is looked at.
 const LOOK: Duration = Duration::from_millis(10);
 
 /// What an operator is told.
@@ -30,7 +35,7 @@ pub enum Event {
     },
     /// Servers do not start: every call now gets EIO.
     Broken,
-    /// One started after that.
+    /// One started after that and lasted.
     Working,
 }
 
@@ -49,36 +54,35 @@ pub fn supervise(
     let mut broken = false;
     loop {
         let served = fuse::served(&device.memory)?;
-        let ended = start(&device, worker()).and_then(|mut server| {
-            let status = until_serving(&device, served, &mut server)?;
-            if status.is_some() {
-                return Ok(status);
-            }
-            if std::mem::take(&mut broken) {
-                report(Event::Working);
-            }
-            server.wait().map(Some)
+        let lived = start(&device, worker()).and_then(|mut server| {
+            follow(&device, served, &mut server, || {
+                if std::mem::take(&mut broken) {
+                    report(Event::Working);
+                }
+            })
         });
-        let ready = fuse::served(&device.memory)? != served;
-        let why = match ended {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(status) => format!("{status:?}"),
-            Err(e) => e.to_string(),
+        let (why, life) = match lived {
+            Ok((status, _)) if status.success() => return Ok(()),
+            Ok((status, life)) => (status.to_string(), life),
+            Err(e) => (e.to_string(), Life::Unserved),
         };
         eprintln!("glidenfs-client: the server ended: {why}");
-        if ready {
+        if life != Life::Unserved {
             restarts += 1;
             report(Event::Died { restarts });
-        } else if starts.failed(Instant::now()) {
-            if !std::mem::replace(&mut broken, true) {
-                eprintln!(
-                    "glidenfs-client: {FAILED_STARTS} starts failed in {WINDOW:?}; every call gets EIO"
-                );
-                report(Event::Broken);
-            }
-            if !fuse::refuse(&device, config, RETRY)? {
-                return Ok(());
-            }
+        }
+        if life == Life::Lasting {
+            continue;
+        }
+        if starts.failed(Instant::now()) && !std::mem::replace(&mut broken, true) {
+            eprintln!(
+                "glidenfs-client: {FAILED_STARTS} starts failed in {WINDOW:?}; every call gets EIO"
+            );
+            report(Event::Broken);
+        }
+        // Broken until one lasts, however far apart the failures now are.
+        if broken && !fuse::refuse(&device, config, RETRY)? {
+            return Ok(());
         }
     }
 }
@@ -91,22 +95,49 @@ fn start(device: &Device, command: io::Result<Command>) -> io::Result<Child> {
         .spawn()
 }
 
-/// `None` once the server has mapped the slots and serves; its status if it
-/// ended first.
-fn until_serving(
+/// How far a server got.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Life {
+    /// It never served.
+    Unserved,
+    /// It served and ended within [`LASTS`].
+    Brief,
+    /// It served for at least [`LASTS`].
+    Lasting,
+}
+
+/// Wait for `server` to end, killing one that does not serve within
+/// [`START_LIMIT`]. `lasting` is called once it has served for [`LASTS`].
+fn follow(
     device: &Device,
     before: u64,
     server: &mut Child,
-) -> io::Result<Option<ExitStatus>> {
+    lasting: impl FnOnce(),
+) -> io::Result<(ExitStatus, Life)> {
+    let began = Instant::now();
+    let mut serving = None;
     loop {
-        if fuse::served(&device.memory)? != before {
-            return Ok(None);
+        // Looked at first: a server that has ended counts nothing more.
+        let ended = server.try_wait()?;
+        if serving.is_none() && fuse::served(&device.memory)? != before {
+            serving = Some(Instant::now());
         }
-        if let Some(status) = server.try_wait()? {
-            return Ok(Some(status));
+        let lasted = serving.map(|at| at.elapsed() >= LASTS);
+        match (ended, lasted) {
+            (Some(status), None) => return Ok((status, Life::Unserved)),
+            (Some(status), Some(false)) => return Ok((status, Life::Brief)),
+            (Some(status), Some(true)) => return Ok((status, Life::Lasting)),
+            (None, Some(true)) => break,
+            (None, None) if began.elapsed() >= START_LIMIT => {
+                eprintln!("glidenfs-client: no server after {START_LIMIT:?}; killing it");
+                server.kill()?;
+                return Ok((server.wait()?, Life::Unserved));
+            }
+            (None, _) => thread::sleep(LOOK),
         }
-        thread::sleep(LOOK);
     }
+    lasting();
+    Ok((server.wait()?, Life::Lasting))
 }
 
 /// When the recent failed starts were.

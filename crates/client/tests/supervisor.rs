@@ -1,5 +1,6 @@
 //! The supervisor against servers that die, a request that kills them and
-//! servers that do not start (design-client.md sections 2 and 11).
+//! servers that do not start, hang while starting or die as soon as they serve
+//! (design-client.md sections 2 and 11).
 //!
 //! Roles of this binary as in `restart.rs`. The parent runs the supervisor on
 //! a thread; everything that touches the mount is a child process, because a
@@ -71,10 +72,24 @@ fn again(role: &str, dir: &Path) -> io::Result<Command> {
     Ok(command)
 }
 
-/// Exits without serving while `refuse-start` exists.
+/// Exits without serving while `refuse-start` exists, hangs without serving
+/// while `hang-start` does, and dies soon after it serves while `die-serving`
+/// does.
 fn server(dir: &Path) -> io::Result<()> {
     if dir.join("refuse-start").exists() {
         return Err(io::Error::other("told not to start"));
+    }
+    if dir.join("hang-start").exists() {
+        std::fs::write(dir.join("hung"), "")?;
+        // Longer than any limit; not for ever, so that a failed run ends.
+        thread::sleep(Duration::from_secs(60));
+        return Err(io::Error::other("hung"));
+    }
+    if dir.join("die-serving").exists() {
+        thread::spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            std::process::abort();
+        });
     }
     let device = Device::inherited()?;
     std::fs::write(dir.join("pid.new"), std::process::id().to_string())?;
@@ -156,11 +171,65 @@ fn read_ahead(dir: &Path) -> io::Result<String> {
     std::fs::read_to_string(format!("/sys/class/bdi/{device}/read_ahead_kb"))
 }
 
+/// Let a server live long enough that its death is one of a working server.
+fn settle() {
+    thread::sleep(Duration::from_millis(1500));
+}
+
+fn count(events: &Mutex<Vec<Event>>, want: fn(&Event) -> bool) -> usize {
+    let events = events.lock().unwrap_or_else(PoisonError::into_inner);
+    events.iter().filter(|e| want(e)).count()
+}
+
+/// A start that never serves is ended, and another is made.
+fn hangs(dir: &Path, events: &Mutex<Vec<Event>>) -> io::Result<()> {
+    let pid = server_after(dir, "")?;
+    std::fs::write(dir.join("hang-start"), "")?;
+    settle();
+    kill(&pid)?;
+    until("a start that hangs", Duration::from_secs(5), || {
+        Ok(dir.join("hung").exists())
+    })?;
+    std::fs::remove_file(dir.join("hang-start"))?;
+    let got = stat(dir, "f", Duration::from_secs(20))?;
+    check(&format!("stat ended {got} after a hung start"), got == 0)?;
+    check(
+        "reported broken",
+        count(events, |e| *e == Event::Broken) == 0,
+    )
+}
+
+/// Servers that serve and die at once are not restarted without end: programs
+/// get EIO, and nothing says it works until one lasts.
+fn dies(dir: &Path, events: &Mutex<Vec<Event>>) -> io::Result<()> {
+    let pid = server_after(dir, "")?;
+    std::fs::write(dir.join("die-serving"), "")?;
+    settle();
+    kill(&pid)?;
+    until("reported broken", Duration::from_secs(10), || {
+        Ok(count(events, |e| *e == Event::Broken) == 1)
+    })?;
+    check_stat(dir, "f", EIO)?;
+    // Past the next try, which dies too.
+    thread::sleep(Duration::from_secs(12));
+    check_stat(dir, "f", EIO)?;
+    check(
+        "reported broken again",
+        count(events, |e| *e == Event::Broken) == 1,
+    )?;
+    check(
+        "reported working",
+        count(events, |e| *e == Event::Working) == 0,
+    )?;
+    std::fs::remove_file(dir.join("die-serving"))?;
+    until("reported working", Duration::from_secs(30), || {
+        Ok(count(events, |e| *e == Event::Working) == 1)
+    })?;
+    check_stat(dir, "f", 0)
+}
+
 fn cells(dir: &Path, events: &Mutex<Vec<Event>>) -> io::Result<()> {
-    let count = |want: fn(&Event) -> bool| {
-        let events = events.lock().unwrap_or_else(PoisonError::into_inner);
-        events.iter().filter(|e| want(e)).count()
-    };
+    let count = |want: fn(&Event) -> bool| count(events, want);
     let mut pid = server_after(dir, "")?;
     check_stat(dir, "f", 0)?;
     check(
@@ -173,16 +242,19 @@ fn cells(dir: &Path, events: &Mutex<Vec<Event>>) -> io::Result<()> {
         compaction.trim() == "0",
     )?;
     for _ in 0..3 {
+        settle();
         kill(&pid)?;
         check_stat(dir, "f", 0)?;
         pid = server_after(dir, &pid)?;
     }
+    settle();
     check_stat(dir, "poison", EIO)?;
     check_stat(dir, "f", 0)?;
     let died = count(|e| matches!(e, Event::Died { .. }));
     check(&format!("{died} deaths, want 6"), died == 6)?;
 
     std::fs::write(dir.join("refuse-start"), "")?;
+    settle();
     kill(&server_after(dir, "")?)?;
     check_stat(dir, "f", EIO)?;
     check_stat(dir, "f", EIO)?;
@@ -197,8 +269,30 @@ fn cells(dir: &Path, events: &Mutex<Vec<Event>>) -> io::Result<()> {
     check("reported broken twice", count(|e| *e == Event::Broken) == 1)
 }
 
+type Scenario = fn(&Path, &Mutex<Vec<Event>>) -> io::Result<()>;
+
+/// Each on a mount and a supervisor of its own: failed starts are counted over
+/// a minute.
 fn parent() -> io::Result<()> {
-    let dir = PathBuf::from(format!("/tmp/gnfs-supervisor-{}", std::process::id()));
+    let mut failed = 0;
+    let all: [(&str, Scenario); 3] = [("deaths", cells), ("hangs", hangs), ("dies", dies)];
+    for (name, scenario) in all {
+        match supervised(name, scenario) {
+            Ok(()) => println!("SUPERVISOR {name}: ok"),
+            Err(e) => {
+                println!("SUPERVISOR {name}: {e}");
+                failed += 1;
+            }
+        }
+    }
+    check(&format!("{failed} scenarios failed"), failed == 0)
+}
+
+fn supervised(name: &str, scenario: Scenario) -> io::Result<()> {
+    let dir = PathBuf::from(format!(
+        "/tmp/gnfs-supervisor-{}-{name}",
+        std::process::id()
+    ));
     let mount = dir.join("mnt");
     std::fs::create_dir_all(&mount)?;
     let before = std::fs::read_to_string(COMPACTION)?;
@@ -218,7 +312,7 @@ fn parent() -> io::Result<()> {
             )
         })
     };
-    let result = cells(&dir, &events);
+    let result = scenario(&dir, &events);
     // The server finds the mount gone and ends well, and so does `supervise`.
     fuse::detach(&mount)?;
     let ended = until("the supervisor ends", Duration::from_secs(20), || {
@@ -232,9 +326,7 @@ fn parent() -> io::Result<()> {
         .join()
         .map_err(|_| io::Error::other("the supervisor panicked"))??;
     check("compaction was not put back", restored.trim() == "1")?;
-    std::fs::remove_dir_all(&dir)?;
-    println!("SUPERVISOR 3 kills, a poison request, a server that does not start: ok");
-    Ok(())
+    std::fs::remove_dir_all(&dir)
 }
 
 fn main() -> io::Result<()> {
