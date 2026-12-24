@@ -134,6 +134,13 @@ if has untar; then
   mkdir $W/untar
   timed untar tar -C $W/untar -xf /srv/tree.tar
   same untar
+  # The program's own writes, which decide how many reach a mount without the
+  # write-back cache.
+  if [ $SIDE = A ]; then
+    mkdir $W/untar-traced && strace -f -qq -e signal=none -e trace=write -o /tmp/writes tar -C $W/untar-traced -xf /srv/tree.tar || die strace
+    rec untar-write-calls "$(grep -c ' write(' /tmp/writes)" calls
+    rec untar-files "$(find $W/untar-traced -type f | wc -l)" files
+  fi
 fi
 if has cargo; then
   git clone -q /srv/rg.git -b 14.1.1 $W/rg || die rg
