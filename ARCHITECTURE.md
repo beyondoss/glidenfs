@@ -1732,9 +1732,12 @@ saved      Sync -> Flush -> (volume sync, no lock held) -> SyncDone -> Synced
 ```
 
 The server lends the highest folder of the asked chain that nobody else uses,
-waits for or contended in the last 30 s. A grant says how many opens, locks,
-blocks and inodes it is good for; a call that needs more goes through the
-server. A holder sends its whole written log without waiting; the server says
+waits for or contended in the last 30 s. A grant says how many opens it may
+hold at once, a place coming back at each close, and how many locks, blocks
+and inodes it is good for; a call that needs more goes through the server. A
+holder does not ask for a folder that overlaps one it holds, nor for one under
+which a call of its own is at the server. It counts what it gave back by cause
+(`giveback_total{cause}`). A holder sends its whole written log without waiting; the server says
 to run only the next position. One flush is out for an owner at a time.
 
 **When an owner's grants end.** When it releases one; when the sandbox is gone;

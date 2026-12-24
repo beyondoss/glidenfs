@@ -21,7 +21,7 @@ use crate::{
     sync::lock,
     tree::{Handle, ROOT},
 };
-use glidenfs_kernels::ownership::NodeId;
+use glidenfs_kernels::ownership::{GrantId, NodeId};
 use glidenfs_wire::attr::Attr;
 use rustix::io::Errno;
 use std::{
@@ -126,8 +126,9 @@ pub struct Mount {
     link: Mutex<Option<Arc<crate::link::Link>>>,
     /// Held while a lent folder's names are learnt.
     filling: Mutex<()>,
-    /// When each folder was last asked for.
-    asked: Mutex<HashMap<NodeId, std::time::Instant>>,
+    /// When each folder was last asked for, and how many grants had been
+    /// given back then.
+    asked: Mutex<HashMap<NodeId, (std::time::Instant, u64)>>,
 }
 
 /// The supplementary groups of process `pid`; none if it is gone.
@@ -159,6 +160,11 @@ impl Mount {
         }
         let opens = client.opens();
         let locals = client.locals();
+        // Which places its grants have taken is counted again from the opens
+        // kept: a worker may have died between an open and its count.
+        let held = locals.iter().map(|open| GrantId(open.grant)).collect();
+        let event = glidenfs_kernels::ownership::holder::Event::Opens { held };
+        owner.event(event, owner.clock())?;
         let mount = Arc::new(Self {
             client,
             owner,

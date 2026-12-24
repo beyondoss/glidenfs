@@ -52,7 +52,11 @@
 //! * a grant is given back only with none of its changes unsent, its opens and
 //!   locks adopted, none of its locks still local, and every name lent under
 //!   it run out;
-//! * a grant refused while a lock is listed makes the holder lost.
+//! * a grant refused while a lock is listed makes the holder lost;
+//! * a grant's room for opens limits those held at once: an open takes a place
+//!   and [`Event::Closed`] gives it back, and a successor counts them again
+//!   from the opens it finds kept ([`Event::Opens`]);
+//! * a folder is asked for only when [`may_ask`] says so.
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
 #![allow(
@@ -74,6 +78,7 @@ mod keep;
 mod life;
 mod locks;
 mod log;
+mod room;
 
 #[cfg(verus_keep_ghost)]
 use super::covers;
@@ -81,11 +86,15 @@ use super::covers;
 pub use call::{Answer, BLOCK, CROSSINGS, Call, Kind, call};
 pub use due::{Due, Why, due, next_due};
 pub use keep::{leaves, named_by_handle, sets_aside};
+pub use room::may_ask;
+#[cfg(verus_keep_ghost)]
+pub use room::{askable, held_under};
 
 use grants::{adopted, give_back, granted, recall, refused, renewed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
 use locks::crossed;
 use log::synced;
+use room::{closed, recounted};
 
 verus! {
 
@@ -98,8 +107,53 @@ pub struct Held {
     pub recalled: Option<Millis>,
     /// Its opens and locks are at the server.
     pub adopted: bool,
-    /// What is left of what the server set aside for it.
+    /// What the server set aside for it: the most opens held at once, and of
+    /// the rest what is left.
     pub room: Room,
+    /// Opens held under it now.
+    pub opens: u64,
+}
+
+/// Why a holder began to give a grant back.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Cause {
+    /// It held as many opens as the grant has room for.
+    OpensRoom,
+    /// Another part of its room was used up.
+    OtherRoom,
+    /// A request of its own goes to the server past what is held.
+    OwnCall,
+    /// The server asked for it.
+    Server,
+}
+
+/// How many grants were given back, by [`Cause`].
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct Given {
+    pub opens_room: u64,
+    pub other_room: u64,
+    pub own_call: u64,
+    pub server: u64,
+}
+
+impl Given {
+    /// All of them.
+    pub fn total(&self) -> u64 {
+        self.opens_room.saturating_add(self.other_room).saturating_add(self.own_call).saturating_add(
+            self.server,
+        )
+    }
+
+    fn count(self, cause: Cause) -> Given {
+        let mut given = self;
+        match cause {
+            Cause::OpensRoom => given.opens_room = given.opens_room.saturating_add(1),
+            Cause::OtherRoom => given.other_room = given.other_room.saturating_add(1),
+            Cause::OwnCall => given.own_call = given.own_call.saturating_add(1),
+            Cause::Server => given.server = given.server.saturating_add(1),
+        }
+        given
+    }
 }
 
 /// What a grant is good for. A call that needs more than is left crosses.
@@ -111,11 +165,11 @@ pub struct Room {
     pub inodes: u64,
 }
 
-pub open spec fn enough(have: Room, cost: Room) -> bool {
-    &&& cost.opens <= have.opens
-    &&& cost.locks <= have.locks
-    &&& cost.blocks <= have.blocks
-    &&& cost.inodes <= have.inodes
+pub open spec fn enough(grant: Held, cost: Room) -> bool {
+    &&& grant.opens + cost.opens <= grant.room.opens
+    &&& cost.locks <= grant.room.locks
+    &&& cost.blocks <= grant.room.blocks
+    &&& cost.inodes <= grant.room.inodes
 }
 
 /// The same grants: at most what is left of them, and a take back begun.
@@ -209,6 +263,8 @@ pub struct Holder {
     pub cap_entries: u64,
     /// And at this many bytes.
     pub cap_bytes: u64,
+    /// Grants given back so far.
+    pub given: Given,
 }
 
 /// What the holder reads of time, with every call and event.
@@ -241,6 +297,13 @@ pub enum Event {
     Expired { at: Millis },
     /// The server wants the grant back.
     Recalled { number: GrantId },
+    /// The holder wants the server to have what is open under the grant.
+    Yield { number: GrantId },
+    /// An open taken under the grant is closed: say it once for each.
+    Closed { number: GrantId },
+    /// The grants of every open kept, one entry an open: what a successor
+    /// counts by.
+    Opens { held: Vec<GrantId> },
     /// Give back a recalled grant that has nothing left to do.
     GiveBack { number: GrantId },
     /// The server has the opens and locks under the grant.
@@ -351,6 +414,7 @@ impl Holder {
             rejoining: false,
             cap_entries,
             cap_bytes,
+            given: Given { opens_room: 0, other_room: 0, own_call: 0, server: 0 },
         }
     }
 }
@@ -432,6 +496,20 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         !h.lost && result.0.lost && h.losses < u64::MAX ==> result.0.losses > h.losses,
         // A copy never keeps the original's id.
         event matches Event::Woke { copy } ==> (copy ==> result.1 is NewOwner),
+        // A close frees one place of its grant, and nothing else does.
+        event matches Event::Closed { number } ==> (result.0 == h || exists|i: int|
+            0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number
+                && h.grants@[i].opens > 0 && result.0.grants@ == h.grants@.update(
+                i,
+                Held { opens: (h.grants@[i].opens - 1) as u64, ..h.grants@[i] },
+            )),
+        // A successor's count is that of the opens kept.
+        event matches Event::Opens { held } ==> result.0.grants@.len() == h.grants@.len()
+            && forall|i: int|
+            0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == held_under(
+                held@,
+                h.grants@[i].number,
+            ),
         // A lock leaves the list only when its program lets it go, the server
         // has it, or everything goes.
         !(event is Adopted || event is GuestRestarted || event is Woke || event is Cleared)
@@ -450,6 +528,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
     let heard = clock.generation == h.generation || matches!(
         event,
         Event::Woke { .. } | Event::Written { .. } | Event::Wanted { .. } | Event::WorkerRestarted
+            | Event::Closed { .. } | Event::Opens { .. }
             | Event::GuestRestarted { .. } | Event::Cleared | Event::Crossed { .. }
     );
     if !heard {
@@ -469,7 +548,10 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
             (h, Tell::Done)
         },
         Event::Expired { at } => (expired(h, at), Tell::Done),
-        Event::Recalled { number } => recall(h, number, clock.now),
+        Event::Recalled { number } => recall(h, number, Cause::Server, clock.now),
+        Event::Yield { number } => recall(h, number, Cause::OwnCall, clock.now),
+        Event::Closed { number } => (closed(h, number), Tell::Done),
+        Event::Opens { held } => (recounted(h, held), Tell::Done),
         Event::GiveBack { number } => give_back(h, number, clock.now),
         Event::Adopted { number } => (adopted(h, number), Tell::Done),
         Event::Crossed { id } => (crossed(h, id), Tell::Done),

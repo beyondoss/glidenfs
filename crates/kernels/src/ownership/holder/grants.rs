@@ -19,7 +19,7 @@ use super::locks::binds;
 use super::locks::locked;
 use super::log::{numbered_in, unsent};
 use super::lose;
-use super::{Held, Holder, Node, Tell};
+use super::{Cause, Held, Holder, Node, Tell};
 use crate::ownership::{GrantId, Millis, Position};
 
 verus! {
@@ -88,7 +88,7 @@ pub(super) fn granted(
         h.applied = upto;
         h.written = upto;
     }
-    h.grants.push(Held { number, node, recalled: None, adopted: false, room });
+    h.grants.push(Held { number, node, recalled: None, adopted: false, room, opens: 0 });
     extend(h, sent)
 }
 
@@ -141,7 +141,7 @@ pub(super) fn knows(h: &Holder, number: GrantId) -> bool {
 /// A number the holder does not have is given back at once, and remembered so
 /// that its late grant is ignored; unless the log still has changes under it,
 /// kept from before the guest booted again.
-pub(super) fn recall(h: Holder, number: GrantId, now: Millis) -> (result: (Holder, Tell))
+pub(super) fn recall(h: Holder, number: GrantId, cause: Cause, now: Millis) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
@@ -164,6 +164,7 @@ pub(super) fn recall(h: Holder, number: GrantId, now: Millis) -> (result: (Holde
                 let mut grant = h.grants.remove(i);
                 grant.recalled = Some(now);
                 h.grants.insert(i, grant);
+                h.given = h.given.count(cause);
             }
             (h, Tell::Done)
         },

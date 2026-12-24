@@ -11,7 +11,7 @@ use vstd::prelude::*;
 use super::locks::unlocked;
 #[cfg(verus_keep_ghost)]
 use super::log;
-use super::{Clock, Crossing, Entry, Held, Holder, Lock, Node, Room, is_covered, log_end};
+use super::{Cause, Clock, Crossing, Entry, Held, Holder, Lock, Node, Room, is_covered, log_end};
 #[cfg(verus_keep_ghost)]
 use super::{covered, crossed_by, end, enough, holds_back, inv, same_held};
 #[cfg(verus_keep_ghost)]
@@ -166,7 +166,11 @@ fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<Grant
         } else {
             assert(covered(grants@, names@[k as int]@));
         }
-        number = grants[i].number;
+        // What the call takes is taken of the grant over its first name, which
+        // is the one the shell records an open under.
+        if k == 0 {
+            number = grants[i].number;
+        }
         k += 1;
     }
     if busy {
@@ -293,6 +297,11 @@ pub(super) fn going_back(grants: &Vec<Held>) -> bool {
 /// What one call of this kind uses up.
 fn cost(kind: Kind) -> (result: Room)
     ensures
+        result.opens == if kind is Open {
+            1u64
+        } else {
+            0u64
+        },
         kind is Read || kind is Unlock || kind is Outside ==> result == (Room {
             opens: 0,
             locks: 0,
@@ -313,14 +322,18 @@ fn cost(kind: Kind) -> (result: Room)
     }
 }
 
-/// Take `cost` out of what grant `at` has left, if it is there.
+/// Take `cost` of grant `at`, if it has it: a place for an open until it is
+/// closed, the rest for good.
 fn spend(h: Holder, at: usize, cost: Room) -> (result: (Holder, bool))
     requires
         inv(h),
         at < h.grants@.len(),
     ensures
         inv(result.0),
-        result.1 == enough(h.grants@[at as int].room, cost),
+        result.1 == enough(h.grants@[at as int], cost),
+        result.1 ==> result.0.grants@[at as int].opens == h.grants@[at as int].opens + cost.opens
+            && result.0.grants@[at as int].room.opens == h.grants@[at as int].room.opens
+            && forall|i: int| 0 <= i < h.grants@.len() && i != at ==> #[trigger] result.0.grants@[i] == h.grants@[i],
         !result.1 ==> result.0 == h,
         same_held(result.0.grants@, h.grants@),
         result.0 == (Holder { grants: result.0.grants, ..h }),
@@ -328,12 +341,13 @@ fn spend(h: Holder, at: usize, cost: Room) -> (result: (Holder, bool))
             covered(h.grants@, node) ==> #[trigger] covered(result.0.grants@, node),
 {
     let have = h.grants[at].room;
-    if cost.opens > have.opens || cost.locks > have.locks || cost.blocks > have.blocks
-        || cost.inodes > have.inodes {
+    let taken = h.grants[at].opens;
+    if taken > have.opens || cost.opens > have.opens - taken || cost.locks > have.locks
+        || cost.blocks > have.blocks || cost.inodes > have.inodes {
         return (h, false);
     }
     let room = Room {
-        opens: have.opens - cost.opens,
+        opens: have.opens,
         locks: have.locks - cost.locks,
         blocks: have.blocks - cost.blocks,
         inodes: have.inodes - cost.inodes,
@@ -342,6 +356,7 @@ fn spend(h: Holder, at: usize, cost: Room) -> (result: (Holder, bool))
     let mut h = h;
     let mut grant = h.grants.remove(at);
     grant.room = room;
+    grant.opens = taken + cost.opens;
     h.grants.insert(at, grant);
     assert(h.grants@ =~= before.update(at as int, grant));
     assert forall|node: Seq<super::super::NodeId>| covered(before, node) implies #[trigger] covered(
@@ -357,14 +372,15 @@ fn spend(h: Holder, at: usize, cost: Room) -> (result: (Holder, bool))
 
 /// Give back every grant over either end of a request before it goes: it must
 /// not run beside changes logged under one of them.
-fn give_up(h: Holder, names: &Vec<Node>, now: Millis) -> (result: (Holder, bool))
+fn give_up(h: Holder, names: &Vec<Node>, cause: Cause, now: Millis) -> (result: (Holder, bool))
     requires
         inv(h),
     ensures
         inv(result.0),
-        result.0 == (Holder { grants: result.0.grants, ..h }),
+        result.0 == (Holder { grants: result.0.grants, given: result.0.given, ..h }),
         same_held(result.0.grants@, h.grants@),
         !result.1 ==> result.0.grants@ == h.grants@,
+        forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == h.grants@[i].opens,
 {
     let ghost before = h.grants@;
     let mut h = h;
@@ -375,8 +391,9 @@ fn give_up(h: Holder, names: &Vec<Node>, now: Millis) -> (result: (Holder, bool)
         invariant
             i <= h.grants.len(),
             inv(h),
-            h == (Holder { grants: h.grants, ..start }),
+            h == (Holder { grants: h.grants, given: h.given, ..start }),
             same_held(h.grants@, before),
+            forall|k: int| 0 <= k < before.len() ==> (#[trigger] h.grants@[k]).opens == before[k].opens,
             !any ==> h.grants@ == before,
         decreases h.grants.len() - i,
     {
@@ -387,6 +404,7 @@ fn give_up(h: Holder, names: &Vec<Node>, now: Millis) -> (result: (Holder, bool)
                 let mut grant = h.grants.remove(i);
                 grant.recalled = Some(now);
                 h.grants.insert(i, grant);
+                h.given = h.given.count(cause);
             }
         }
         i += 1;
@@ -396,7 +414,7 @@ fn give_up(h: Holder, names: &Vec<Node>, now: Millis) -> (result: (Holder, bool)
 
 /// To the server, after the log as it stands, holding what it names until it
 /// is done.
-fn cross(h: Holder, names: Vec<Node>, now: Millis) -> (result: (Holder, Answer))
+fn cross(h: Holder, names: Vec<Node>, cause: Cause, now: Millis) -> (result: (Holder, Answer))
     requires
         inv(h),
     ensures
@@ -411,8 +429,9 @@ fn cross(h: Holder, names: Vec<Node>, now: Millis) -> (result: (Holder, Answer))
         result.0.base == h.base,
         same_held(result.0.grants@, h.grants@),
         result.0.lost == h.lost,
+        forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == h.grants@[i].opens,
 {
-    let (h, gave) = give_up(h, &names, now);
+    let (h, gave) = give_up(h, &names, cause, now);
     if gave {
         return (h, Answer::Wait);
     }
@@ -500,6 +519,12 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
             && asked.names@.len() >= asked.links && (forall|k: int|
             0 <= k < asked.names@.len() ==> covered(h.grants@, (#[trigger] asked.names@[k])@))
             && !crossed_by(h.crossings@, asked.names@, asked.kind is Read),
+        // A place for an open is taken only by one answered here, and only
+        // while the grant has one.
+        forall|i: int|
+            0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == h.grants@[i].opens
+                || (asked.kind is Open && result.1 is Local && result.0.grants@[i].opens
+                == h.grants@[i].opens + 1 && result.0.grants@[i].opens <= h.grants@[i].room.opens),
         !((asked.kind is Change) && result.1 is Local) ==> result.0.entries == h.entries,
         asked.kind is Change && result.1 is Local ==> result.0.entries@.len() == h.entries@.len() + 1
             && result.0.entries@.subrange(0, h.entries@.len() as int) == h.entries@,
@@ -541,7 +566,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
                 return (h, Answer::Server);
             }
             let ghost before = h.crossings@;
-            let (h, answer) = cross(h, asked.names, clock.now);
+            let (h, answer) = cross(h, asked.names, Cause::OwnCall, clock.now);
             assert(answer is After ==> h.crossings@[before.len() as int].names == asked.names);
             return (h, answer);
         },
@@ -552,13 +577,19 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
     let at = held(&h.grants, number);
     let h = match at {
         Some(at) => {
+            let grant = &h.grants[at];
+            let short = if grant.opens >= grant.room.opens && cost.opens > 0 {
+                Cause::OpensRoom
+            } else {
+                Cause::OtherRoom
+            };
             let (h, spent) = spend(h, at, cost);
             if !spent {
                 if reads && asked.links <= 1 {
                     return (h, Answer::Server);
                 }
                 let ghost before = h.crossings@;
-                let (h, answer) = cross(h, asked.names, clock.now);
+                let (h, answer) = cross(h, asked.names, short, clock.now);
                 assert(answer is After ==> h.crossings@[before.len() as int].names == asked.names);
                 return (h, answer);
             }

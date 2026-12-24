@@ -27,6 +27,7 @@ impl World {
             Action::Unlock(h) => w.unlock(h),
             Action::Look(h, at) => w.look(s, h, at),
             Action::Open(h) => w.open(s, h),
+            Action::Close(h) => w.close(h),
             Action::Execute(h) => w.execute(s, h),
             Action::Heard(h) => {
                 w.holders[h].locked = false;
@@ -77,6 +78,9 @@ impl World {
         }
         w.unblock(s);
         w.trim();
+        if s.alone && w.holders.iter().any(|side| side.h.given.opens_room > 0) {
+            w.broken = Some("a client alone ran out of places for opens");
+        }
         if !s.slow {
             w.settle();
             if s.eager {
@@ -200,6 +204,9 @@ impl World {
             Action::Crash(h) => {
                 self.left.crashes -= 1;
                 self.tell(h, holder::Event::WorkerRestarted);
+                // The successor counts the places again from the opens kept.
+                let held = self.holders[h].under.into_iter().collect();
+                self.tell(h, holder::Event::Opens { held });
                 let written = self.holders[h].h.written.0;
                 let side = &mut self.holders[h];
                 side.history
@@ -247,6 +254,7 @@ impl World {
                 side.blocked = None;
                 side.awaited = None;
                 side.open = false;
+                side.under = None;
                 side.lent.clear();
                 // Its programs died with it: nobody is owed the unsent changes.
                 let unsent = side.history.iter().filter(|c| !self.disk.contains(c));
@@ -341,6 +349,7 @@ impl World {
         side.awaited = None;
         side.blocked = None;
         side.open = false;
+        side.under = None;
         side.greet = false;
         side.lent.clear();
         side.locked = false;
@@ -490,6 +499,13 @@ impl World {
     }
 
     fn ask(&mut self, h: usize, at: At) {
+        // Said from what the program still has at the server, not by the kernel
+        // that decides whether to ask.
+        if let Some((moving, Some(_))) = self.holders[h].blocked
+            && moving.node().starts_with(&at.node())
+        {
+            self.broken = Some("a folder was asked for under a call of its asker's own");
+        }
         let msg = Msg::Ask {
             owner: self.owner(h),
             boot: self.holders[h].h.boot.0,
@@ -583,23 +599,54 @@ impl World {
         }
     }
 
+    /// As the mount does it: an open the holder counts only under a grant
+    /// over the file, any other at the server.
     fn open(&mut self, s: &Scenario, h: usize) {
-        let (next, answer) = self.answer(s, h, At::F, Kind::Read);
+        let node = At::F.node();
+        let over = self.holders[h]
+            .h
+            .grants
+            .iter()
+            .find(|g| node.starts_with(&g.node))
+            .map(|g| g.number);
+        if over.is_none() {
+            self.open_at_server(h);
+            return;
+        }
+        let (next, answer) = self.answer(s, h, At::F, Kind::Open);
         self.holders[h].h = next;
         match answer {
-            Answer::Local => self.opened_here(h),
-            Answer::Server => {
-                let access = server::Event::Access {
-                    who: oid(self.owner(h)),
-                    touched: vec![At::F.node()],
-                    moves: false,
-                };
-                if self.serve(access) == Reply::Admit {
-                    self.opened_here(h);
-                    self.opened[h] = true;
-                }
+            Answer::Local => {
+                self.opened_here(h);
+                self.holders[h].under = over;
             }
-            _ => {}
+            Answer::Server => self.open_at_server(h),
+            // The folder is given up first; then the open goes the plain way.
+            Answer::After { id, .. } => {
+                self.tell(h, holder::Event::Crossed { id });
+            }
+            Answer::Wait => {}
+        }
+    }
+
+    fn open_at_server(&mut self, h: usize) {
+        let access = server::Event::Access {
+            who: oid(self.owner(h)),
+            touched: vec![At::F.node()],
+            moves: false,
+        };
+        if self.serve(access) == Reply::Admit {
+            self.opened_here(h);
+            self.holders[h].under = None;
+            self.opened[h] = true;
+        }
+    }
+
+    fn close(&mut self, h: usize) {
+        self.holders[h].open = false;
+        if let Some(number) = self.holders[h].under.take() {
+            self.closed = true;
+            self.tell(h, holder::Event::Closed { number });
         }
     }
 
@@ -1100,6 +1147,7 @@ impl World {
                     depth,
                     sent,
                     generation,
+                    room: s.opens_room,
                 },
             );
         }
@@ -1116,11 +1164,12 @@ impl World {
                 depth,
                 sent,
                 generation,
+                room,
                 ..
             } => holder::Event::Granted {
-                // More than any scenario uses.
+                // Of the rest, more than any scenario uses.
                 room: holder::Room {
-                    opens: 100,
+                    opens: room,
                     locks: 100,
                     blocks: 100,
                     inodes: 100,

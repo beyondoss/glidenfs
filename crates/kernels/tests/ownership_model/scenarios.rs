@@ -1,8 +1,8 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ALONE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED,
-    REVOKED, SERVED, STREAMED, TWO, check,
+    ALONE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LENT_AGAIN, LOCAL, LOST, OPEN, REBOOTED,
+    REOPENED, RETURNED, REVOKED, SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -554,4 +554,43 @@ fn answered_again() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, DURABLE, LOST]);
+}
+
+/// One client alone opens a file, closes it and opens it again, its grant with
+/// room for one open at a time: it never gives the folder back for want of
+/// room, a worker's death between or not.
+#[test]
+fn alone_reopens() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 1,
+        writes: 1,
+        crashes: 1,
+        opens: true,
+        reopens: true,
+        opens_room: 1,
+        alone: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[REOPENED]);
+}
+
+/// One client alone renames out of the folder it holds: it asks for it again
+/// only once that call is done, and is lent it again.
+#[test]
+fn alone_after_its_own_call() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 2,
+        writes: 2,
+        borders: true,
+        into: [Some(At::E), None],
+        alone: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, LENT_AGAIN]);
 }

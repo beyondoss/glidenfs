@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glidenfs_kernels::ownership::{
-    Boot, CrossId, LEASE, Millis, Node, NodeId, OwnerId, Position,
+    Boot, CrossId, GrantId, LEASE, Millis, Node, NodeId, OwnerId, Position,
     holder::{self, Answer, Call, Clock, Holder, Kind, Tell},
     server::{self, Reply, Server},
 };
@@ -120,6 +120,12 @@ pub struct Scenario {
     /// A logged write is answered in a step of its own, and a crash before
     /// it makes the successor answer it from the log or make it again.
     pub pending: bool,
+    /// The places for opens a grant comes with.
+    pub opens_room: u64,
+    /// A program closes `f` again, and may open it again.
+    pub reopens: bool,
+    /// Nobody else wants anything: the holder is to keep what it is lent.
+    pub alone: bool,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -159,6 +165,9 @@ pub const NOTHING: Scenario = Scenario {
     unplaced: false,
     long_moves: false,
     pending: false,
+    opens_room: 100,
+    reopens: false,
+    alone: false,
 };
 
 /// What the plain client does.
@@ -232,6 +241,7 @@ pub enum Msg {
         depth: usize,
         sent: u64,
         generation: u64,
+        room: u64,
     },
     Position {
         h: usize,
@@ -317,6 +327,9 @@ pub struct Side {
     pub lent: BTreeMap<At, u64>,
     /// Its program holds `f` open.
     pub open: bool,
+    /// The grant the holder counts that open under; `None` for one at the
+    /// server.
+    pub under: Option<GrantId>,
     /// What the holder's count of losses said when it was opened.
     pub since: u64,
     /// The holder has been lost while it was open.
@@ -427,6 +440,8 @@ pub struct World {
     pub cut: BTreeSet<u8>,
     /// Which holders have `f` open at the server.
     pub opened: [bool; 2],
+    /// An open the holder counted has been closed.
+    pub closed: bool,
     /// The server restarted and grace is not over.
     pub grace: bool,
     /// The server's lock table: the holder that has `f`.
@@ -458,6 +473,8 @@ pub enum Action {
     Look(usize, At),
     /// A program opens `f`.
     Open(usize),
+    /// A program closes `f`.
+    Close(usize),
     /// The server runs a rename sent beside the log.
     Execute(usize),
     Deliver(Msg),
@@ -505,6 +522,7 @@ impl World {
             blocked: None,
             lent: BTreeMap::new(),
             open: false,
+            under: None,
             since: 0,
             broke: false,
             greet: false,
@@ -547,6 +565,7 @@ impl World {
             issued: BTreeMap::new(),
             cut: BTreeSet::new(),
             opened: [false; 2],
+            closed: false,
             grace: false,
             lock: None,
             linked: s.linked,

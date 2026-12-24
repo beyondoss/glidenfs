@@ -55,7 +55,7 @@ impl Mount {
         let owned = match self.ruled_about(asked.unique, &about)? {
             Ruling::Owned => self.local(asked, call, &about)?,
             Ruling::Server => {
-                self.want(&about.subject);
+                self.want(asked.unique, &about.subject);
                 None
             }
         };
@@ -213,7 +213,7 @@ impl Mount {
         };
         if !recalled {
             self.owner
-                .event(Event::Recalled { number }, self.owner.clock())?;
+                .event(Event::Yield { number }, self.owner.clock())?;
         }
         Err(Step::Park { seen })
     }
