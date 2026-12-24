@@ -106,7 +106,7 @@ impl std::fmt::Display for Error {
             Self::Unreachable(None) => f.write_str("the server did not answer"),
             Self::Unreachable(Some(e)) => write!(f, "the server did not answer: {e}"),
             Self::Later => f.write_str("the server says not now"),
-            Self::Lost => f.write_str("state was lost in a server restart"),
+            Self::Lost => f.write_str("the file was open when its state was lost"),
             Self::NotOpen => f.write_str("not an open file"),
             Self::Unkept(Unkept::Opens) => f.write_str("too many open files"),
             Self::Unkept(Unkept::Locks) => f.write_str("too many locks"),
