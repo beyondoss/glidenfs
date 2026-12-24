@@ -15,7 +15,7 @@ use crate::owner::{
 };
 use crate::status::{EXIST, IO, NOENT, STALE};
 use glidenfs_kernels::ownership::{
-    Node, Position, is_covered,
+    GrantId, Node, OwnerId, Position, is_covered,
     redo::{self, Did, Looked, Replay, Shows, batch_end},
 };
 use glidenfs_wire::owner as wire;
@@ -37,7 +37,7 @@ pub(crate) struct Recovering<'a> {
     pub owners: &'a Ownership,
     pub owner: u128,
     /// The folders the owner is lent. Nothing outside them is looked at.
-    pub lent: &'a [Node],
+    pub lent: &'a [(GrantId, Node)],
 }
 
 /// The handles of what the log's CREATEs made, where they can be found.
@@ -83,7 +83,7 @@ impl Volume {
                 break history;
             }
         };
-        self.remember_named(at, entries, &resolved, made)?;
+        self.remember_named(at, entries, &resolved)?;
         let mut handles = Vec::new();
         for (seq, id, _) in &creates {
             if let Some(object) = resolved.get(id) {
@@ -122,7 +122,7 @@ impl Volume {
         at: &Recovering<'_>,
         object: Obj,
         resolved: &HashMap<u64, ObjectId>,
-    ) -> Result<Option<Arc<data::Descriptor>>> {
+    ) -> Result<Option<(Arc<data::Descriptor>, Vec<GrantId>)>> {
         let id = match object {
             Obj::Held(object) => object,
             Obj::Made(id) => match resolved.get(&id) {
@@ -139,11 +139,13 @@ impl Volume {
             return Ok(None);
         }
         let chain = self.climb_chain(&pin)?;
-        Ok(at
+        let under: Vec<GrantId> = at
             .lent
             .iter()
-            .any(|lent| is_covered(lent, &chain))
-            .then_some(pin))
+            .filter(|(_, lent)| is_covered(lent, &chain))
+            .map(|(grant, _)| *grant)
+            .collect();
+        Ok((!under.is_empty()).then_some((pin, under)))
     }
 
     /// The object at `place`, if it is the one `id` was made as.
@@ -158,7 +160,7 @@ impl Volume {
         let server = AsServer::server();
         let found = match place {
             Place::Name { folder, name } => match self.lent_folder(at, *folder, resolved)? {
-                Some(folder) => match component(name) {
+                Some((folder, _)) => match component(name) {
                     Ok(name) => disk::server::lookup(&server, &folder, name, None),
                     Err(_refused_at_apply) => return Ok(None),
                 },
@@ -211,7 +213,6 @@ impl Volume {
         at: &Recovering<'_>,
         entries: &BTreeMap<u64, NameChange>,
         resolved: &HashMap<u64, ObjectId>,
-        made: &mut Made,
     ) -> Result<()> {
         let server = AsServer::server();
         for change in entries.values() {
@@ -229,7 +230,7 @@ impl Volume {
                     Obj::Held(object) => Some(object),
                     Obj::Made(id) => resolved.get(&id).copied(),
                 };
-                let (Some(folder_id), Some(pin)) =
+                let (Some(folder_id), Some((pin, under))) =
                     (folder_id, self.lent_folder(at, folder, resolved)?)
                 else {
                     continue;
@@ -240,10 +241,16 @@ impl Volume {
                 let stamp = at.owners.parents.stamp();
                 match disk::server::lookup(&server, &pin, name, None) {
                     Ok(file) => {
-                        if !Self::metadata(&file)?.is_dir() {
+                        let metadata = Self::metadata(&file)?;
+                        if !metadata.is_dir() {
                             let file = self.identify(file)?.id;
-                            at.owners.parents.remember(file, folder_id, stamp);
-                            made.placed(file, folder_id);
+                            if metadata.nlink() == 1 {
+                                at.owners.parents.remember(file, folder_id, stamp);
+                            }
+                            for grant in under {
+                                let owner = OwnerId(at.owner);
+                                at.owners.reached.found(owner, file, (grant, folder_id));
+                            }
                         }
                     }
                     Err(NOENT) => {}

@@ -10,7 +10,8 @@ use crate::owner::{
 use crate::status::{EXIST, INVAL, NOENT, NOTDIR, SERVERFAULT, STALE};
 use disk::entry::Staged;
 use glidenfs_kernels::ownership::{
-    Node, is_covered,
+    GrantId, Node, OwnerId, is_covered,
+    parents::{Reach, reach},
     redo::{Did, Found, Redo, found},
 };
 use glidenfs_wire::owner as wire;
@@ -52,6 +53,8 @@ pub(crate) struct Lent<'a> {
     pub core: &'a Core,
     pub owners: &'a Ownership,
     pub folder: &'a Node,
+    /// The grant the change was made under.
+    pub grant: GrantId,
     pub owner: u128,
     pub made: &'a mut Made,
     /// The change's position.
@@ -159,9 +162,10 @@ impl Volume {
             }
             wire::Change::Link { name, .. } => {
                 let name = component(name.0)?;
-                let (_, pin) = first()?;
-                let (_, dir) = Self::folder(second()?)?;
+                let (object, pin) = first()?;
+                let (into, dir) = Self::folder(second()?)?;
                 disk::entry::link(&server, &pin, &dir, name)?;
+                Self::linked(lent, object, into);
                 Self::dated(lent, &dir)?;
             }
             wire::Change::Rename { old, new, keep, .. } => {
@@ -169,7 +173,7 @@ impl Volume {
                 let from = Self::folder(first()?)?;
                 let to = Self::folder(second()?)?;
                 let keep = keep.map(|id| id.0);
-                self.move_name(lent, (&from.1, old), (&to, new), keep)?;
+                self.move_name(lent, (&from, old), (&to, new), keep)?;
             }
             wire::Change::Remove {
                 name,
@@ -178,7 +182,7 @@ impl Volume {
                 ..
             } => {
                 let name = component(name.0)?;
-                let (_, dir) = Self::folder(first()?)?;
+                let dir = Self::folder(first()?)?;
                 self.take_name(lent, &dir, name, directory, keep.map(|id| id.0))?;
             }
             wire::Change::Drop { id } => {
@@ -220,7 +224,7 @@ impl Volume {
     fn move_name(
         &self,
         lent: &mut Lent<'_>,
-        (from, old): (&File, &[u8]),
+        ((out, from), old): (&Target, &[u8]),
         ((into, to), new): (&Target, &[u8]),
         keep: Option<u64>,
     ) -> Result<()> {
@@ -229,30 +233,72 @@ impl Volume {
             self.keep(lent, to, new, id, false)?;
         }
         let moved = disk::server::lookup(&server, from, old, None)?;
-        let moved = self.identify(moved)?.id;
+        let over = self.shown(to, new)?;
+        let id = self.identify(moved.try_clone()?)?.id;
         disk::entry::rename(&server, (from, old), (to, new), RenameFlags::empty())?;
-        Self::moved(lent, moved, *into);
+        if let Some(over) = over.filter(|over| *over != id) {
+            Self::unnamed(lent, over, *into);
+        }
+        self.moved(lent, (id, &moved), *out, *into)?;
         Self::dated(lent, from)?;
         Self::dated(lent, to)
     }
 
-    /// Note where a rename put `file`.
-    fn moved(lent: &mut Lent<'_>, file: ObjectId, into: ObjectId) {
+    /// The object `name` shows in `dir`, if any.
+    fn shown(&self, dir: &File, name: &[u8]) -> Result<Option<ObjectId>> {
+        match disk::server::lookup(&AsServer::server(), dir, name, None) {
+            Ok(pin) => Ok(Some(self.identify(pin)?.id)),
+            Err(NOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// After a rename of the file `id` from `out` to `into`. Another client's
+    /// request is placed by it only if it has this one name.
+    fn moved(
+        &self,
+        lent: &mut Lent<'_>,
+        (id, pin): (ObjectId, &File),
+        out: ObjectId,
+        into: ObjectId,
+    ) -> Result<()> {
+        Self::unnamed(lent, id, out);
+        if Self::metadata(pin)?.nlink() == 1 {
+            let stamp = lent.owners.parents.stamp();
+            lent.owners.parents.remember(id, into, stamp);
+        }
+        lent.owners
+            .reached
+            .named(OwnerId(lent.owner), id, (lent.grant, into));
+        Ok(())
+    }
+
+    /// `file` has another name in `into`: it is in no one folder.
+    fn linked(lent: &mut Lent<'_>, file: ObjectId, into: ObjectId) {
         lent.owners.parents.forget(file);
-        let stamp = lent.owners.parents.stamp();
-        lent.owners.parents.remember(file, into, stamp);
-        lent.made.ran_in(file, into);
+        lent.owners
+            .reached
+            .named(OwnerId(lent.owner), file, (lent.grant, into));
+    }
+
+    /// `file` lost a name in `folder`: where any other is, is not known.
+    fn unnamed(lent: &mut Lent<'_>, file: ObjectId, folder: ObjectId) {
+        lent.owners.parents.forget(file);
+        lent.owners
+            .reached
+            .unnamed(OwnerId(lent.owner), file, folder);
     }
 
     fn take_name(
         &self,
         lent: &mut Lent<'_>,
-        dir: &File,
+        (folder, dir): &Target,
         name: &[u8],
         directory: bool,
         keep: Option<u64>,
     ) -> Result<()> {
         let server = AsServer::server();
+        let taken = self.shown(dir, name)?;
         match keep {
             Some(id) if !directory => self.keep(lent, dir, name, id, true)?,
             Some(_) => return Err(INVAL),
@@ -261,6 +307,9 @@ impl Volume {
                 disk::server::unlink(&server, dir, name, AtFlags::REMOVEDIR)?;
             }
             None => disk::server::unlink(&server, dir, name, AtFlags::empty())?,
+        }
+        if let Some(taken) = taken {
+            Self::unnamed(lent, taken, *folder);
         }
         Self::dated(lent, dir)
     }
@@ -276,7 +325,9 @@ impl Volume {
         let made = self.identify(pin)?.id;
         let stamp = lent.owners.parents.stamp();
         lent.owners.parents.remember(made, folder, stamp);
-        lent.made.ran_in(made, folder);
+        lent.owners
+            .reached
+            .named(OwnerId(lent.owner), made, (lent.grant, folder));
         lent.made.created(id, lent.at, made);
         Ok(made)
     }
@@ -300,15 +351,18 @@ impl Volume {
                 return Ok(Some(self.made_at(lent, pin, folder, id.0)?));
             }
             C::Rename { new, .. } => {
-                let (_, from) = Self::folder(placed.first.ok_or(SERVERFAULT)?)?;
+                let (out, from) = Self::folder(placed.first.ok_or(SERVERFAULT)?)?;
                 let (into, to) = Self::folder(placed.second.ok_or(SERVERFAULT)?)?;
                 let moved = disk::server::lookup(&server, &to, component(new.0)?, None)?;
-                Self::moved(lent, self.identify(moved)?.id, into);
+                let id = self.identify(moved.try_clone()?)?.id;
+                self.moved(lent, (id, &moved), out, into)?;
                 Self::dated(lent, &from)?;
                 Self::dated(lent, &to)?;
             }
             C::Link { .. } => {
-                let (_, dir) = Self::folder(placed.second.ok_or(SERVERFAULT)?)?;
+                let (object, _) = placed.first.ok_or(SERVERFAULT)?;
+                let (into, dir) = Self::folder(placed.second.ok_or(SERVERFAULT)?)?;
+                Self::linked(lent, object, into);
                 Self::dated(lent, &dir)?;
             }
             C::Remove { .. } => {
@@ -354,27 +408,39 @@ impl Volume {
             Err(STALE) => return Self::missing(lent, None),
             Err(e) => return Err(e),
         };
-        let chain = if Self::metadata(&pin)?.is_dir() {
-            self.climb_chain(&pin)?
-        } else if lent.made.keeps(id) {
-            return Ok(Located::At((id, pin)));
-        } else {
-            // A file has no `..`: the folder it was last found in places it.
-            let known = lent.owners.parents.of(id);
-            let Some(folder) = known.or_else(|| lent.made.folder_of(id)) else {
-                return Ok(Located::Unplaced);
+        let metadata = Self::metadata(&pin)?;
+        if metadata.is_dir() {
+            return if is_covered(lent.folder, &self.climb_chain(&pin)?) {
+                Ok(Located::At((id, pin)))
+            } else {
+                Err(ACCESS)
             };
-            // One that has gone places nothing.
-            match self.pin_of(lent.core, folder) {
-                Ok(folder) => self.climb_chain(&folder)?,
-                Err(STALE) => return Ok(Located::Unplaced),
-                Err(e) => return Err(e),
-            }
+        }
+        if lent.made.keeps(id) {
+            return Ok(Located::At((id, pin)));
+        }
+        // A file has no `..`: a folder it was found in places it.
+        let known = match lent.owners.parents.of(id) {
+            Some(folder) => self.covers(lent, folder)?,
+            None => None,
         };
-        if is_covered(lent.folder, &chain) {
-            Ok(Located::At((id, pin)))
-        } else {
-            Err(ACCESS)
+        let mut seen = false;
+        for folder in lent.owners.reached.of(OwnerId(lent.owner), id, lent.grant) {
+            seen |= self.covers(lent, folder)? == Some(true);
+        }
+        match reach(metadata.nlink(), known, seen) {
+            Reach::Run => Ok(Located::At((id, pin))),
+            Reach::Look => Ok(Located::Unplaced),
+            Reach::Refuse => Err(ACCESS),
+        }
+    }
+
+    /// Whether `folder` lies under what was lent; `None` when it has gone.
+    fn covers(&self, lent: &Lent<'_>, folder: ObjectId) -> Result<Option<bool>> {
+        match self.pin_of(lent.core, folder) {
+            Ok(folder) => Ok(Some(is_covered(lent.folder, &self.climb_chain(&folder)?))),
+            Err(STALE) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -505,6 +571,7 @@ impl Volume {
                 Err(e) => return Err(e),
             }
         }
+        lent.owners.parents.forget(object);
         lent.made.kept(id, object);
         Ok(())
     }

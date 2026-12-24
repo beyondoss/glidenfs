@@ -67,7 +67,7 @@ impl Ownership {
         from: From,
     ) -> Result<Handles> {
         let owner = self.caller(export, args.session, principal, from)?.owner;
-        let lent: Vec<Node> = {
+        let lent: Vec<(GrantId, Node)> = {
             let table = lock(&self.table)?;
             if !table.unreplayed.contains(&owner) {
                 return Err(INVAL);
@@ -77,7 +77,7 @@ impl Ownership {
                 .grants
                 .iter()
                 .filter(|grant| grant.owner == owner)
-                .map(|grant| grant.node.clone())
+                .map(|grant| (grant.number, grant.node.clone()))
                 .collect()
         };
         let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
@@ -178,6 +178,7 @@ impl Ownership {
             core: &export.core,
             owners: self,
             folder,
+            grant: number,
             owner: owner.0,
             made: &mut made,
             at: seq.0,

@@ -1750,6 +1750,10 @@ last name goes; what to do with an id that has no place.
 of a file with unsent changes still counts, computed from the log.
 [`parents`](crates/kernels/src/ownership/parents.rs): a file's folder is
 remembered only while it has one name; otherwise everything lent is taken back.
+Where an owner may change a file is a second memory, per owner and grant: the
+folders its log made, moved or linked it in, or its own LOOKUP found it in. A
+file with two names is written there and nowhere else; after a restart the
+holder is told to look it up once.
 
 The wiring must provide: the volume sync a `Flush` asks for; every request of a
 non-holder through the server; a mark per owner, written after each batch of

@@ -50,7 +50,11 @@ impl Op {
     }
 }
 
-/// What is there before the log: `old{g}` and `gone{g}` of each group.
+/// Added to the id of `gone{g}` to name `pack{g}`.
+const PACK: u64 = 1 << 32;
+
+/// What is there before the log: `old{g}`, `gone{g}` and `pack{g}` of each
+/// group.
 fn old(group: u64) -> (u64, u64) {
     (group * 2, group * 2 + 1)
 }
@@ -111,6 +115,9 @@ fn log(groups: u64) -> Vec<Op> {
             Rename(Ref::Lent, format!("old{g}"), dir, n("old"), None),
             Write(Ref::Old(kept_old), 3, "er"),
             Remove(Ref::Lent, format!("gone{g}"), false, None),
+            Link(Ref::Old(old(g).1 + PACK), dir, n("final")),
+            Remove(Ref::Lent, format!("pack{g}"), false, None),
+            Write(Ref::Old(old(g).1 + PACK), 0, "packed"),
         ]);
         if g > 0 {
             ops.extend([
@@ -132,6 +139,7 @@ fn setup(root: &Path, groups: u64) -> Result<()> {
     for g in 0..groups {
         fs::write(root.join(format!("old{g}")), b"")?;
         fs::write(root.join(format!("gone{g}")), b"")?;
+        fs::write(root.join(format!("pack{g}")), b"")?;
     }
     Ok(())
 }
@@ -147,6 +155,10 @@ fn plain(root: &Path, ops: &[Op], groups: u64) -> Result<()> {
             .write(true)
             .open(root.join(format!("old{g}")))?;
         held.insert(Ref::Old(id), file);
+        let pack = fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(format!("pack{g}")))?;
+        held.insert(Ref::Old(old(g).1 + PACK), pack);
     }
     for op in ops {
         let canon = |r: Ref| match r {
@@ -187,9 +199,6 @@ fn plain(root: &Path, ops: &[Op], groups: u64) -> Result<()> {
                 fs::rename(at(&held, *from, old), at(&held, *to, new))?;
             }
             Op::Link(file, dir, name) => {
-                let Ref::Made(_) = canon(*file) else {
-                    return Err(INVAL);
-                };
                 use std::os::fd::AsRawFd;
                 let from = format!("/proc/self/fd/{}", held[&canon(*file)].as_raw_fd());
                 rustix::fs::linkat(
@@ -264,6 +273,11 @@ impl<'a> Holder<'a> {
             old_handles.insert(
                 id,
                 crate::volume::handle_for_test(&fixture.export.volume, &file)?,
+            );
+            let pack = fs::File::open(lent_dir.join(format!("pack{g}")))?;
+            old_handles.insert(
+                old(g).1 + PACK,
+                crate::volume::handle_for_test(&fixture.export.volume, &pack)?,
             );
         }
         Ok(Self {
@@ -352,6 +366,7 @@ impl<'a> Holder<'a> {
 
     /// APPLY of entry `seq`, looking a file up when the server cannot place it.
     fn apply(&mut self, seq: usize) -> Result<Answer<()>> {
+        let mut looked = false;
         loop {
             let (session, grant) = (wire::SessionId(self.client.session), self.grant);
             let args = encoded(&wire::ApplyArgs {
@@ -377,12 +392,21 @@ impl<'a> Holder<'a> {
                     return Ok(Answer::Done(()));
                 }
                 Answer::Done(wire::Apply::Unplaced { .. }) => {
-                    // Only a file that was there and never moved: by the name
+                    // Only a file that was there, not yet moved: by the name
                     // it still has.
-                    let Op::Write(Ref::Old(id), ..) = self.ops[seq - 1] else {
+                    let (Op::Write(Ref::Old(id), ..) | Op::Link(Ref::Old(id), ..)) =
+                        self.ops[seq - 1]
+                    else {
                         return Err(STALE);
                     };
-                    let name = format!("old{}", id / 2);
+                    if std::mem::replace(&mut looked, true) {
+                        return Err(SERVERFAULT);
+                    }
+                    let name = if id > PACK {
+                        format!("pack{}", (id - PACK) / 2)
+                    } else {
+                        format!("old{}", id / 2)
+                    };
                     assert_eq!(self.fixture.look_up(&mut self.client, name.as_bytes())?, OK);
                 }
                 Answer::Refused(status) => return Ok(Answer::Refused(status)),
@@ -444,7 +468,12 @@ impl<'a> Holder<'a> {
         let named: Vec<usize> = (1..=self.ops.len())
             .filter(|seq| self.ops[seq - 1].names())
             .collect();
-        for (page, seqs) in named.chunks(PAGE).enumerate() {
+        // With no names to send, one empty page says so.
+        let mut pages: Vec<&[usize]> = named.chunks(PAGE).collect();
+        if pages.is_empty() {
+            pages.push(&[]);
+        }
+        for (page, seqs) in pages.into_iter().enumerate() {
             let mut names = Output::default();
             names.word(u32::try_from(seqs.len()).map_err(|_| INVAL)?);
             for seq in seqs {
@@ -778,5 +807,70 @@ fn hostile_pages_of_names_are_refused() -> Result<()> {
         }
     );
     assert_eq!(fs::read(holder.fixture.root.join("out"))?, b"keep me");
+    Ok(())
+}
+
+/// A file with two names is in no one folder. One lost its name in a folder P
+/// is lent and keeps one that P is not: P's write by handle is not placed
+/// where the file was.
+#[test]
+fn a_name_left_elsewhere_does_not_place_the_file_where_it_was() -> Result<()> {
+    let disk = crate::volume::ext4::Ext4::roomy()?;
+    let n = |name: &str| name.to_string();
+    let ops = vec![
+        Op::Create(Ref::Lent, n("a"), 1, What::Folder),
+        Op::Create(Ref::Lent, n("b"), 2, What::Folder),
+        Op::Create(Ref::Made(1), n("x"), 3, What::File),
+        Op::Link(Ref::Made(3), Ref::Made(2), n("y")),
+        Op::Remove(Ref::Made(1), n("x"), false, None),
+        Op::Write(Ref::Made(3), 0, "two owners"),
+    ];
+    let mut holder = Holder::new(&disk.export(), &ops, 0, EVERY)?;
+    holder.send(1, 5, 0)?;
+    // From here P is lent `a` only, as if `b` were Q's.
+    let a = fs::File::open(holder.fixture.root.join("lent/a"))?;
+    let a = crate::volume::handle_for_test(&holder.fixture.export.volume, &a)?;
+    let chain = holder
+        .fixture
+        .export
+        .volume
+        .folder_chain(&holder.fixture.export.core, &a)?;
+    let owners = holder.fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    crate::sync::lock(&owners.table)?
+        .server
+        .grants
+        .iter_mut()
+        .for_each(|g| g.node = chain.clone());
+    let (session, grant) = (wire::SessionId(holder.client.session), holder.grant);
+    let args = encoded(&wire::ApplyArgs {
+        session,
+        grant,
+        at: at(6),
+        time: glidenfs_wire::attr::Time::default(),
+        change: holder.change(6),
+    })?;
+    let mut results = Output::default();
+    let answer: Answer<wire::Apply> =
+        holder
+            .fixture
+            .call(&mut holder.client, procedure::APPLY, &args, &mut results)?;
+    assert_eq!(answer, Answer::Done(wire::Apply::Unplaced { at: at(6) }));
+    assert_eq!(fs::read(holder.fixture.root.join("lent/b/y"))?, b"");
+    Ok(())
+}
+
+/// After a restart a file with two names, both lent, is looked up once and
+/// then written: the holder is not sent round for ever.
+#[test]
+fn a_file_with_two_names_is_written_after_a_restart() -> Result<()> {
+    let disk = crate::volume::ext4::Ext4::roomy()?;
+    let ops = vec![Op::Write(Ref::Old(0), 0, "both")];
+    let mut holder = Holder::new(&disk.export(), &ops, 1, 16)?;
+    let lent = holder.fixture.root.join("lent");
+    fs::hard_link(lent.join("old0"), lent.join("other"))?;
+    assert_eq!(holder.crash()?, 1);
+    // `Holder::apply` looks `old0` up when told, and fails if told twice.
+    holder.send(1, 1, 0)?;
+    assert_eq!(fs::read(lent.join("other"))?, b"both");
     Ok(())
 }

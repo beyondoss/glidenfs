@@ -168,3 +168,17 @@ fn due_lists_the_same_until_the_time_it_says() {
     assert_eq!(holder::due(&holder, at(renew)), [Due::Renew]);
     assert_eq!(holder::next_due(&holder, at(renew)), None);
 }
+
+/// Only a file with one name is in one folder: only it is refused for being in
+/// another, and one with two is looked up, then runs where the owner reached
+/// it.
+#[test]
+fn a_file_with_two_names_is_reached_where_the_owner_found_it() {
+    use glidenfs_kernels::ownership::parents::{Reach, reach};
+    assert_eq!(reach(1, Some(true), false), Reach::Run);
+    assert_eq!(reach(1, Some(false), true), Reach::Refuse);
+    assert_eq!(reach(2, Some(false), false), Reach::Look);
+    assert_eq!(reach(2, Some(false), true), Reach::Run);
+    assert_eq!(reach(2, Some(true), false), Reach::Look);
+    assert_eq!(reach(1, None, false), Reach::Look);
+}

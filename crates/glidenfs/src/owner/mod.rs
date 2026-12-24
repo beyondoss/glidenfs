@@ -35,7 +35,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use parents::Parents;
+use parents::{Parents, Reached};
 pub(crate) use push::{Pusher, StreamPusher};
 
 use crate::{
@@ -47,7 +47,7 @@ use crate::{
     xdr::Result,
 };
 use glidenfs_kernels::ownership::{
-    Millis, Node, OwnerId, Position, Principal,
+    GrantId, Millis, Node, OwnerId, Position, Principal,
     server::{self, Event, Out, Reply, Server},
 };
 use glidenfs_state::ClientId;
@@ -103,6 +103,7 @@ pub(crate) struct Ownership {
     gate: RwLock<()>,
     watched: AtomicBool,
     pub(crate) parents: Parents,
+    pub(crate) reached: Reached,
     /// One lock per owner: its changes run one after another.
     applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
     /// The export's file system.
@@ -196,8 +197,8 @@ struct Effects {
     generation: u64,
     /// Owners to tell to ask again, and recalls to send.
     pushes: Vec<(Arc<dyn Pusher>, push::Call)>,
-    /// Whether each owner's client holds a grant now.
-    holds: Vec<(ClientId, bool)>,
+    /// Whether each owner and its client hold a grant now.
+    holds: Vec<(OwnerId, ClientId, bool)>,
     flushes: Vec<(OwnerId, Position)>,
 }
 
@@ -227,6 +228,7 @@ impl Ownership {
             gate: RwLock::new(()),
             watched: AtomicBool::new(watched),
             parents: Parents::default(),
+            reached: Reached::default(),
             applying: Mutex::default(),
             filesystem,
             origin: Instant::now(),
@@ -314,7 +316,7 @@ impl Ownership {
             .iter()
             .map(|(owner, peer)| {
                 let holds = table.server.grants.iter().any(|g| g.owner == *owner);
-                (peer.client, holds)
+                (*owner, peer.client, holds)
             })
             .collect();
         effects
@@ -330,7 +332,10 @@ impl Ownership {
                 lock(&self.table)?.flushes.append(&mut effects.flushes);
                 return Err(status);
             }
-            for (client, holds) in effects.holds.drain(..) {
+            for (owner, client, holds) in effects.holds.drain(..) {
+                if !holds {
+                    self.reached.drop_owner(owner);
+                }
                 core.set_owner(client, holds);
             }
             for (pusher, call) in effects.pushes.drain(..) {
@@ -520,6 +525,25 @@ impl Ownership {
         };
         self.apply(core, effects)?;
         Ok(())
+    }
+
+    /// The owner `client` is and the folders it is lent, if it is one with a
+    /// grant.
+    pub(crate) fn lent_to(&self, client: ClientId) -> Option<(OwnerId, Vec<(GrantId, Node)>)> {
+        let table = lock(&self.table).ok()?;
+        let owner = *table
+            .peers
+            .iter()
+            .find(|(_, peer)| peer.client == client)?
+            .0;
+        let lent: Vec<(GrantId, Node)> = table
+            .server
+            .grants
+            .iter()
+            .filter(|grant| grant.owner == owner)
+            .map(|grant| (grant.number, grant.node.clone()))
+            .collect();
+        (!lent.is_empty()).then_some((owner, lent))
     }
 
     /// The connection `conn` closed: its owner keeps what it has.

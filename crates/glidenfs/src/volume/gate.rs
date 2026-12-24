@@ -7,7 +7,7 @@
 use super::*;
 use crate::owner::{Ownership, Pass};
 use crate::status::{NOENT, NOTDIR, STALE};
-use glidenfs_kernels::ownership::{CAP_BYTES, CAP_ENTRIES, Node, NodeId, parents};
+use glidenfs_kernels::ownership::{CAP_BYTES, CAP_ENTRIES, Node, NodeId, is_covered, parents};
 use glidenfs_state::ClientId;
 
 /// How deep a folder can lie and still be lent or placed.
@@ -172,6 +172,33 @@ impl<'a> Files<'a> {
             && folder != id
         {
             watch.owners.parents.remember(id, folder, watch.stamp);
+            self.reached(watch.owners, folder, id);
+        }
+    }
+}
+
+impl Files<'_> {
+    /// An owner's own LOOKUP of a file in a folder it is lent: its changes of
+    /// it may run there, however many names it has.
+    fn reached(&self, owners: &Ownership, folder: ObjectId, file: ObjectId) {
+        let Some(client) = self.running.client() else {
+            return;
+        };
+        let Some((owner, lent)) = owners.lent_to(client) else {
+            return;
+        };
+        // A folder that cannot be placed records nothing: the holder is asked
+        // to look again.
+        let Ok(pin) = self.volume.pin_of(self.core, folder) else {
+            return;
+        };
+        let Ok(chain) = self.volume.climb_chain(&pin) else {
+            return;
+        };
+        for (grant, node) in &lent {
+            if is_covered(node, &chain) {
+                owners.reached.found(owner, file, (*grant, folder));
+            }
         }
     }
 }
