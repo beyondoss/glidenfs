@@ -393,12 +393,14 @@ fn a_mode_set_after_the_create_is_flushed_with_the_file() -> Result<()> {
     )?;
     let flushed = std::sync::Arc::new(std::sync::Mutex::new(None));
     let seen = flushed.clone();
-    f.export.volume.hook_next_sync_for_test(Box::new(move |file| {
-        if let (Ok(mut seen), Ok(metadata)) = (seen.lock(), file.metadata()) {
-            *seen = Some(metadata.ino());
-        }
-        None
-    }));
+    f.export
+        .volume
+        .hook_next_sync_for_test(Box::new(move |file| {
+            if let (Ok(mut seen), Ok(metadata)) = (seen.lock(), file.metadata()) {
+                *seen = Some(metadata.ino());
+            }
+            None
+        }));
     let create = create_with_mode(0, 2, 0o644, b"narrowed")?;
     f.expect(&mut p, b"", &create, 0, "OPEN CREATE under a default ACL")?;
     let made = fs::metadata(f.root.join("narrowed"))?.ino();
