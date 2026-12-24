@@ -182,7 +182,8 @@ try:
             helper = Helper(served, count)
         check(f"every-lane-answers-{count}", every_lane(helper))
         tasks = os.listdir(f"/proc/{helper.pid}/task")
-        check(f"threads-{count}", len(tasks) == count, str(len(tasks)))
+        # One waits, and others for a while after their requests.
+        check(f"threads-{count}", 1 <= len(tasks) <= count, str(len(tasks)))
         for name, want in [("CapEff", "0000000000000004"), ("CapPrm", "0000000000000004"), ("CapBnd", "0" * 16),
                            ("NoNewPrivs", "1"), ("Seccomp", "2")]:
             got = set()
@@ -195,6 +196,12 @@ try:
         owner = os.stat(f"/proc/{helper.pid}/fd").st_uid
         check(f"not-dumpable-{count}", owner == 0, str(owner))
         check(f"ids-{count}", set(status["Uid"].split()) == {str(USER)} and not status["Groups"].strip(), status["Uid"])
+        for _ in range(100):
+            left = len(os.listdir(f"/proc/{helper.pid}/task"))
+            if left == 1:
+                break
+            time.sleep(0.05)
+        check(f"one-thread-when-idle-{count}", left == 1, str(left))
         helper.close()
         status = status_of(helper.pid)
         check(f"ends-cleanly-with-its-peers-{count}", status == 0, str(status))

@@ -564,6 +564,10 @@ impl Core {
         self.lock().set_owner(client, owner);
     }
 
+    pub(crate) fn client_gone(&self, client: ClientId) -> bool {
+        self.lock().client_gone(client)
+    }
+
     /// Its lease ran out, or its record is gone.
     pub(crate) fn client_lapsed(&self, client: ClientId) -> bool {
         self.lock().client_lapsed(client)
