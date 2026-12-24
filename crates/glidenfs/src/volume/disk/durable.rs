@@ -131,7 +131,11 @@ impl Directory {
             let mut file = if exists {
                 // `temp` may be the file `name` showed before the last
                 // exchange. That exchange must be on disk before its old file
-                // is written over.
+                // is written over. No planted fault: only a server stopped
+                // between an exchange and its directory sync leaves one
+                // unsynced, and seeing that takes a kill there and then a cut
+                // between this data's write and the journal commit, which
+                // verify/powercut does not make.
                 self.file.sync_all()?;
                 File::from(fs::openat(&self.file, temp, flags, Mode::empty())?)
             } else {

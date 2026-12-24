@@ -1490,8 +1490,9 @@ supporting anonymous temporary files, hard links, user extended attributes
 and directory fsync. The server assumes sole control of the backing tree
 and does not expose the verifier attribute over NFS.
 
-The name is `user.glidenfs.create_verifier.v1.<verifier>.<mask>`, using
-16 and 32 lowercase hex digits respectively. Anyone able to list
+The name is `user.glidenfs.excl.v1.<verifier>.<mask>`, using 16 and 32
+lowercase hex digits respectively. It is kept short so that ext4 holds it in
+the inode itself: a create on a volume out of blocks still succeeds. Anyone able to list
 attributes locally can see it. The verifier only identifies a creation.
 Fresh OPENs still need the requested access to the file.
 [Linux user xattr values](https://man7.org/linux/man-pages/man7/xattr.7.html)
@@ -1500,10 +1501,8 @@ enumerate names even for a write-only file. Qualify this property on
 each backend because [listxattr](https://man7.org/linux/man-pages/man2/listxattr.2.html)
 can omit names. Conflicting or malformed records fail with IO.
 
-Existing files with a 24-byte `user.glidenfs.create_verifier` value
-remain readable when permissions allow. Legacy retries can still fail
-with ACCESS if the value is unreadable. There is no implicit migration.
-Older binaries cannot recognize the new records on downgrade. Verify
+A binary reads only its own name for the record, so a retry that spans a
+change of the name answers EXIST. Verify
 [filesystem and cache recovery](verify/linux/persistent.md) separately.
 
 ## Opens, locks and anonymous I/O

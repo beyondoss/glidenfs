@@ -44,3 +44,4 @@ powercut_filesync_sync_before_write
 powercut_verifier_static
 powercut_excl_verifier_lost
 powercut_record_nosync
+powercut_publish_nosync
