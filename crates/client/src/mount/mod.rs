@@ -4,6 +4,7 @@ mod attr;
 mod files;
 mod later;
 mod names;
+mod own;
 mod rule;
 mod worker;
 
@@ -244,7 +245,16 @@ impl Mount {
         }
     }
 
+    /// The one place a request goes to the owned answers or to the server.
     fn dispatch(&self, asked: &mut Asked<'_, '_>, call: Call<'_>) -> Handled {
+        match self.own(asked, &call)? {
+            Some(reply) => Ok(reply),
+            None => self.served(asked, call),
+        }
+    }
+
+    /// Answered by the server; the handlers here never ask who owns what.
+    fn served(&self, asked: &mut Asked<'_, '_>, call: Call<'_>) -> Handled {
         Ok(match call {
             Call::Lookup { name } => self.lookup(asked, name)?,
             Call::Forget { lookups } => self.forget([(asked.node, lookups)]),
@@ -283,7 +293,7 @@ impl Mount {
                 handle,
                 offset,
                 size,
-            } => self.read(asked, handle, offset, size)?,
+            } => self.read(handle, offset, size)?,
             Call::Write {
                 handle,
                 offset,

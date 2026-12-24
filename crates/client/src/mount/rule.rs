@@ -49,23 +49,31 @@ pub(super) fn named(state: &State, folder: NodeId, name: &[u8]) -> Vec<Node> {
     names
 }
 
+/// Where the kernel sends a call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Ruling {
+    /// To the server, now.
+    Server,
+    /// Answered here.
+    Owned,
+}
+
 impl Mount {
-    /// Ask whether the call `unique` about `names` may go to the server now.
-    /// One that changes anything is held by the kernel until [`Mount::ruled`]
-    /// ends it.
-    pub(super) fn to_server(
+    /// Ask where the call `unique` about `names` goes. One to the server that
+    /// changes anything is held by the kernel until [`Mount::ruled`] ends it.
+    pub(super) fn rule(
         &self,
         unique: u64,
         names: impl FnOnce(&State) -> Vec<Node>,
         changes: bool,
-    ) -> Result<(), Step> {
+    ) -> Result<Ruling, Step> {
         let note = self.note(unique);
         let clock = self.owner.clock();
         let mut state = self.owner.state();
         let seen = state.ends();
         if let Some((upto, id)) = note.crossing {
             return match state.owned.saved(upto) {
-                Saved::Yes => Ok(()),
+                Saved::Yes => Ok(Ruling::Server),
                 Saved::NotYet => Err(Step::Park { seen }),
                 Saved::Lost => {
                     drop(state);
@@ -74,43 +82,32 @@ impl Mount {
                 }
             };
         }
-        let ask = |names, outside| Call {
-            names,
+        let asked = Call {
+            names: names(&state),
             links: 1,
             opened: None,
-            kind: if outside { Kind::Outside } else { Kind::Read },
+            kind: if changes { Kind::Outside } else { Kind::Read },
         };
-        let first = ask(names(&state), changes);
-        let answer = state
-            .call(first, None, clock)
-            .and_then(|answer| match answer {
-                // Reads of a folder that is lent: until they are answered here,
-                // the grant is given back, as for a change.
-                Answer::Local => {
-                    let all = ask(vec![chain(&state, crate::tree::ROOT)], true);
-                    state.call(all, None, clock)
-                }
-                other => Ok(other),
-            });
+        let answer = state.call(asked, None, clock);
         let answer = match answer {
             Ok(answer) => answer,
             Err(e) => return Err(Step::io(&e)),
         };
         match answer {
-            Answer::Server => Ok(()),
+            Answer::Server => Ok(Ruling::Server),
             Answer::After { upto, id } => {
                 let saved = state.owned.saved(upto);
                 self.owner.stir(&mut state);
                 drop(state);
                 self.remember(unique, |note| note.crossing = Some((upto, id)));
                 match saved {
-                    Saved::Yes => Ok(()),
+                    Saved::Yes => Ok(Ruling::Server),
                     _ => Err(Step::Park { seen }),
                 }
             }
             Answer::Wait => Err(Step::Park { seen }),
-            // A call from outside is never the holder's to answer.
-            Answer::Error | Answer::Local => Err(Step::fail(Errno::IO)),
+            Answer::Local => Ok(Ruling::Owned),
+            Answer::Error => Err(Step::fail(Errno::IO)),
         }
     }
 
