@@ -391,6 +391,8 @@ fn program(dir: &Path, seconds: u64) -> io::Result<()> {
     }
     program.held = None;
     same("the mount", &program.mount, &program.model)?;
+    // What was answered from the lent folder is at the server once fsync says so.
+    File::open(&program.mount)?.sync_all()?;
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?);
     same(
         "the server",
@@ -493,7 +495,7 @@ fn programs(dir: &Path, export: &Path) -> io::Result<()> {
 }
 
 fn parent() -> io::Result<()> {
-    let server = Server::new("mounted")?;
+    let server = Server::lending("mounted")?;
     let dir = server.root().with_extension("mount");
     let target = dir.join("mnt");
     fs::create_dir_all(&target)?;
@@ -506,9 +508,14 @@ fn parent() -> io::Result<()> {
         let (dir, target) = (dir.clone(), target.clone());
         thread::spawn(move || {
             let device = mount::attach(&target)?;
+            let said = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("said"))?;
             let next = || {
                 let mut command = again("worker")?;
                 command.env(DIR, &dir).env(SERVER, address.to_string());
+                command.stderr(said.try_clone()?);
                 Ok(command)
             };
             supervisor::supervise(device, mount::FUSE, next, |_| {})
@@ -529,6 +536,11 @@ fn parent() -> io::Result<()> {
         .map_err(|_| io::Error::other("the supervisor panicked"))?;
     result?;
     ended?;
+    let said = fs::read_to_string(dir.join("said"))?;
+    check(
+        || format!("no folder was lent; the workers said: {said}"),
+        said.contains("lent: grant"),
+    )?;
     fs::remove_dir_all(&dir)
 }
 
@@ -554,8 +566,14 @@ fn main() -> io::Result<()> {
         }),
         _ => {
             // Fails, never skips, where there is no sudo.
+            // A server that lends opens by handle through the helper, which
+            // a fixture builds when it is not there: with the toolchain.
+            let kept = ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"]
+                .into_iter()
+                .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)));
             let status = Command::new("sudo")
                 .args(["-n", "env", &format!("{ROLE}=parent")])
+                .args(kept)
                 .arg(std::env::current_exe()?)
                 .status()?;
             check(|| format!("the parent failed: {status}"), status.success())
