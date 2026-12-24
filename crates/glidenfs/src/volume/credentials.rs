@@ -18,7 +18,12 @@ use glidenfs_kernels::{
 #[cfg(any(test, feature = "fixture"))]
 use std::io;
 
-/// The fixture's policy: every caller is the server's own identity.
+#[cfg(any(test, feature = "fixture"))]
+const AS_CLAIMED: &str = "GLIDENFS_FIXTURE_AS_CLAIMED";
+
+/// The fixture's policy: every caller is the server's own identity, or, with
+/// [`AS_CLAIMED`] set, is taken as it claims to be: the policy under which a
+/// folder may be lent, which a test server run as root can serve.
 #[cfg(any(test, feature = "fixture"))]
 pub(super) fn own_identity() -> io::Result<Policy> {
     let groups = rustix::process::getgroups()?;
@@ -26,11 +31,13 @@ pub(super) fn own_identity() -> io::Result<Policy> {
         // Every id but the two the kernel reserves.
         window: u32::MAX,
         root_squash: false,
-        forced: Some(Credentials {
-            uid: rustix::process::geteuid().as_raw(),
-            gid: rustix::process::getegid().as_raw(),
-            groups: groups.iter().map(|g| g.as_raw()).collect(),
-        }),
+        forced: std::env::var_os(AS_CLAIMED)
+            .is_none()
+            .then(|| Credentials {
+                uid: rustix::process::geteuid().as_raw(),
+                gid: rustix::process::getegid().as_raw(),
+                groups: groups.iter().map(|g| g.as_raw()).collect(),
+            }),
     })
 }
 
