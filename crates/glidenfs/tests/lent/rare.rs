@@ -570,21 +570,28 @@ fn fill(export: &Path) -> io::Result<File> {
 fn delayed_by_a_full_volume(holder: &Path, export: &Path, there: &Path) -> io::Result<()> {
     let at =
         |what: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
+    let note = |what: &str| eprintln!("FULL {what}");
     fs::create_dir(holder).map_err(at("mkdir"))?;
     borrow(holder)?;
+    note("lent");
     let filler = fill(export).map_err(at("fill"))?;
+    note("filled");
     let data = vec![7_u8; UNSENT];
     fs::write(holder.join("big"), &data).map_err(at("write big"))?;
     fs::write(holder.join("after"), b"after").map_err(at("write after"))?;
+    note("written");
     // The server tries for a while and cannot.
     thread::sleep(DURABLE);
     check(
         || "the big file reached a full volume".into(),
         !fs::metadata(there.join("big")).is_ok_and(|m| m.len() == UNSENT as u64),
     )?;
+    note("freeing");
     drop(filler);
     fs::remove_file(export.join("filler")).map_err(at("remove filler"))?;
+    note("freed");
     same_at_the_server(holder, there).map_err(at("same"))?;
+    note("same");
     check(
         || "the bytes at the server".into(),
         fs::read(there.join("big")).map_err(at("read big"))? == data,
