@@ -23,6 +23,7 @@ use glidenfs_wire::{
     owner::{Change, Made, New, SetAttr},
 };
 use rustix::io::Errno;
+use std::cell::OnceCell;
 
 /// `O_ACCMODE` and `O_EXCL`.
 const ACCESS_MODE: u32 = 3;
@@ -78,7 +79,7 @@ impl Mount {
         let handle = state.named(node);
         let opened = self.client.local_open(
             nfs::Unique(asked.unique),
-            &asked.cred,
+            asked.caller.cred(),
             access(flags),
             (node.0, grant.0),
             handle.as_ref().map_or(&[], |h| &h.0),
@@ -150,7 +151,7 @@ impl Mount {
         }
         let opened = self.client.local_open(
             nfs::Unique(asked.unique),
-            &asked.cred,
+            asked.caller.cred(),
             access(flags),
             (node.0, grant.0),
             &[],
@@ -205,10 +206,8 @@ impl Mount {
             return self.to_server_after_all(asked, Subject::Object(node));
         }
         // What the file held at the server is read as who opened it.
-        let cred = match self.client.local(OpenId(file)) {
-            Some(open) => open.cred,
-            None => asked.cred.clone(),
-        };
+        // Looked up once, and only if the server is asked.
+        let opener = OnceCell::new();
         loop {
             let (plan, mut data, handle) = {
                 let state = self.owner.state();
@@ -231,8 +230,12 @@ impl Mount {
                 into.fill(0);
                 // Without a handle the server has none of the file.
                 if let Some(handle) = &handle {
+                    let cred = opener.get_or_init(|| match self.client.local(OpenId(file)) {
+                        Some(open) => open.cred,
+                        None => asked.caller.cred().clone(),
+                    });
                     self.client
-                        .read_handle(&cred, &handle.0, range.start, into)?;
+                        .read_handle(cred, &handle.0, range.start, into)?;
                 }
             }
             if !self.owner.state().owned.ring().stale(&plan) {
@@ -265,7 +268,7 @@ impl Mount {
         }
         let handle = state.named(node);
         if kill && attr.kind == FileType::Regular && attr.mode & SET_ID != 0 {
-            let member = attr.gid == asked.cred.gid || asked.cred.groups.contains(&attr.gid);
+            let member = asked.caller.member(attr.gid);
             let set = SetAttr {
                 mode: Some(privileges::after_change(
                     attr.mode & 0o7777,

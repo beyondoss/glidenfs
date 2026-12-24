@@ -122,7 +122,8 @@ pub struct Scenario {
     pub calm: bool,
     /// The server does not know which folder the plain client's file is in.
     pub unplaced: bool,
-    /// One holder and nobody else: nothing of its own takes anything back.
+    /// One holder and nobody else wants anything: nothing of its own takes
+    /// anything back, and it keeps what it is lent.
     pub alone: bool,
     /// A plain move is admitted and runs for a while before it lands.
     pub long_moves: bool,
@@ -138,8 +139,6 @@ pub struct Scenario {
     pub opens_room: u64,
     /// A program closes `f` again, and may open it again.
     pub reopens: bool,
-    /// Nobody else wants anything: the holder is to keep what it is lent.
-    pub alone: bool,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -185,7 +184,6 @@ pub const NOTHING: Scenario = Scenario {
     pending: false,
     opens_room: 100,
     reopens: false,
-    alone: false,
 };
 
 /// What the plain client does.

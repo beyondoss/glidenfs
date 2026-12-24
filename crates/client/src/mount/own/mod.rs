@@ -140,7 +140,11 @@ impl Mount {
         let Some(id) = through(call).map(OpenId) else {
             return Ok(None);
         };
-        let Some(open) = self.client.local(id).filter(|_| self.client.lost(id)) else {
+        // Asked first: an open is copied out only when there is a loss to tell.
+        if !self.client.lost(id) {
+            return Ok(None);
+        }
+        let Some(open) = self.client.local(id) else {
             return Ok(None);
         };
         if matches!(call, Call::Release { .. }) {

@@ -52,7 +52,7 @@ impl Mount {
         let handle = self.target(asked)?;
         let (id, _) = asked
             .once
-            .open_handle(&asked.cred, &handle.0, access(flags))?;
+            .open_handle(asked.caller.cred(), &handle.0, access(flags))?;
         crate::sync::lock(&self.opens).insert(id.0, asked.node);
         Ok(Reply::Data(reply::opened(id.0, cache::OPEN_FLAGS).to_vec()))
     }
@@ -75,7 +75,7 @@ impl Mount {
         let mark = self.mark();
         let (id, object) = asked
             .once
-            .open(&asked.cred, &folder.0, name, access(flags), how)?;
+            .open(asked.caller.cred(), &folder.0, name, access(flags), how)?;
         let entry = self.found(node, name, &object, mark)?;
         let made = self
             .owner
@@ -104,7 +104,7 @@ impl Mount {
             return Ok(chosen);
         }
         let handle = held(&self.owner.state(), asked.node)?;
-        let attr: Attr = self.client.getattr(&asked.cred, &handle.0)?;
+        let attr: Attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
         asked.request.note(attr.size);
         Ok(attr.size)
     }
@@ -127,7 +127,7 @@ impl Mount {
                 };
                 asked
                     .once
-                    .setattr(&asked.cred, &handle.0, Some(OpenId(file)), &set)?;
+                    .setattr(asked.caller.cred(), &handle.0, Some(OpenId(file)), &set)?;
             }
         }
         let at = if append {
@@ -223,7 +223,7 @@ impl Mount {
 
     pub(super) fn statfs(&self, asked: &mut Asked<'_, '_>) -> Handled {
         let root = held(&self.owner.state(), tree::ROOT)?;
-        let usage = self.client.space(&asked.cred, &root.0)?;
+        let usage = self.client.space(asked.caller.cred(), &root.0)?;
         let block = 4096u64;
         let [all, free, available] = usage.bytes.map(|bytes| bytes / block);
         let [files, files_free, _] = usage.files;
@@ -325,14 +325,16 @@ impl Mount {
         // successor asks for again.
         let mut verifier = crate::sync::lock(&self.listings).get(&node).copied();
         if cookie != 0 && verifier.is_none() {
-            let first = self.client.readdir(&asked.cred, &handle.0, 0, [0; 8])?;
+            let first = self
+                .client
+                .readdir(asked.caller.cred(), &handle.0, 0, [0; 8])?;
             verifier = Some(first.verifier);
         }
         let mut verifier = verifier.unwrap_or_default();
         while !filling.full {
             let page = self
                 .client
-                .readdir(&asked.cred, &handle.0, cookie, verifier)?;
+                .readdir(asked.caller.cred(), &handle.0, cookie, verifier)?;
             verifier = page.verifier;
             crate::sync::lock(&self.listings).insert(node, verifier);
             let state = self.owner.state();

@@ -8,7 +8,7 @@
 use crate::{
     kept::{Held, Kept, Records, Slot},
     probe::{self, Point},
-    ring::{Entry, Plan, Ring, Stamp},
+    ring::{Entry, Located, Plan, Ring, Stamp},
 };
 use glidenfs_kernels::ownership::{
     NodeId, OwnerId, Position,
@@ -35,6 +35,9 @@ pub struct Owned {
     ring: Ring,
     records: Records<Held>,
     slot: Slot,
+    /// What the record holds, and room to encode the next.
+    recorded: Vec<u8>,
+    encoding: Vec<u8>,
 }
 
 /// A holder with nothing in it, to stand in while the kernel has the real one.
@@ -84,6 +87,8 @@ impl Owned {
             ring,
             records,
             slot,
+            recorded: Vec::new(),
+            encoding: Vec::new(),
         };
         if resumed {
             owned.rebuild()?;
@@ -142,7 +147,9 @@ impl Owned {
 
     fn keep(&mut self) -> io::Result<()> {
         let record = Held(std::mem::replace(&mut self.holder, placeholder()));
-        let written = self.records.write(self.slot, &record);
+        let written =
+            self.records
+                .rewrite(self.slot, &record, &mut self.recorded, &mut self.encoding);
         self.holder = record.0;
         written
     }
@@ -236,6 +243,11 @@ impl Owned {
     /// Whether an fsync that saw the log end at `upto` may return.
     pub fn saved(&self, upto: Position) -> Saved {
         holder::saved(&self.holder, upto)
+    }
+
+    /// Where the entry at `position` is, to read it to send.
+    pub fn locate(&self, position: Position) -> io::Result<Option<Located>> {
+        self.ring.locate(position)
     }
 
     /// The entry at `position`, to send.
