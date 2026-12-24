@@ -105,23 +105,23 @@ impl Opener {
         }
     }
 
-    /// A free lane, else the one next in turn.
+    /// The first free lane, else the one next in turn. The first, so that the
+    /// helper has a thread at no more lanes than requests overlap.
     fn lane(&self) -> io::Result<std::sync::MutexGuard<'_, OwnedFd>> {
-        let start = self.next.fetch_add(1, Ordering::Relaxed);
-        let in_turn = |step: usize| {
-            self.lanes
-                .get(start.wrapping_add(step) % self.lanes.len().max(1))
-        };
-        for step in 0..self.lanes.len() {
-            match in_turn(step).map(Mutex::try_lock) {
-                Some(Ok(lane)) => return Ok(lane),
-                Some(Err(TryLockError::Poisoned(_))) => {
+        for lane in &self.lanes {
+            match lane.try_lock() {
+                Ok(lane) => return Ok(lane),
+                Err(TryLockError::Poisoned(_)) => {
                     return Err(io::Error::other("a poisoned lane"));
                 }
-                _ => {}
+                Err(TryLockError::WouldBlock) => {}
             }
         }
-        let lane = in_turn(0).ok_or_else(|| io::Error::other("no lane"))?;
+        let turn = self.next.fetch_add(1, Ordering::Relaxed);
+        let lane = self
+            .lanes
+            .get(turn % self.lanes.len().max(1))
+            .ok_or_else(|| io::Error::other("no lane"))?;
         crate::sync::lock_io(lane)
     }
 }
@@ -136,3 +136,5 @@ fn failed(e: io::Error) -> NotOpened {
 
 #[cfg(any(test, feature = "fixture"))]
 pub(super) mod fixture;
+#[cfg(test)]
+mod tests;

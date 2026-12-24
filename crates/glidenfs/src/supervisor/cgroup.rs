@@ -84,12 +84,13 @@ impl Limits {
     }
 
     /// Limit the open helper of the export whose claimed cgroup is `cell`: a
-    /// thread a lane. The preparation program made it and put the helper in.
+    /// thread a lane, and as many again for those still ending when more are
+    /// made. The preparation program made it and put the helper in.
     /// Every file it opens is charged to it for as long as the export holds
     /// that file, so it takes the export's memory: a helper killed for memory
     /// takes its volume down for good.
     pub(super) fn opener(&self, cell: &Path, lanes: usize) -> io::Result<()> {
-        let threads = u32::try_from(lanes).map_err(io::Error::other)?;
+        let threads = u32::try_from(lanes.saturating_mul(2)).map_err(io::Error::other)?;
         let cell = crate::handover::opener_cell(cell);
         self.make_with(cell, self.memory, threads).map(drop)
     }
