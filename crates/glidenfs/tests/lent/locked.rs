@@ -111,7 +111,9 @@ fn asked_about(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
     second.ended("the second holder")?;
     check(
         || format!("in the way, at the server {at_server:?}, across {across:?}, here {here:?}"),
-        [&at_server, &across, &here].iter().all(|said| *said == wanted),
+        [&at_server, &across, &here]
+            .iter()
+            .all(|said| *said == wanted),
     )
 }
 
@@ -212,7 +214,10 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path) -> io::Result<()> {
     ];
     let only = std::env::var("GNFS_LOCKED_ONLY").ok();
     for (name, case) in cases {
-        if only.as_ref().is_some_and(|o| !o.split(',').any(|o| o == name)) {
+        if only
+            .as_ref()
+            .is_some_and(|o| !o.split(',').any(|o| o == name))
+        {
             continue;
         }
         // A case that fails leaves the others to be seen.

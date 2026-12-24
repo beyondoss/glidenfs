@@ -58,7 +58,9 @@ impl Mount {
         let handle = state.named(node);
         let handle = handle.as_ref().map_or(&[][..], |h| &h.0[..]);
         let all = self.client.locks_of(node.0, handle).into_iter();
-        let mut theirs = all.filter(|locks| locks.owner != owner).flat_map(|l| l.held);
+        let mut theirs = all
+            .filter(|locks| locks.owner != owner)
+            .flat_map(|l| l.held);
         theirs.find(|held| conflicts(*held, asked))
     }
 
@@ -170,9 +172,7 @@ impl Mount {
             names: named.names,
             links: named.links,
             opened: named.opened,
-            kind: Kind::Lock {
-                id: LockId(listed),
-            },
+            kind: Kind::Lock { id: LockId(listed) },
         };
         if !self.answered_here(&mut state, asked.unique, call)? {
             drop(state);

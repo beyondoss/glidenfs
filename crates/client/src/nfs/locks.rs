@@ -110,12 +110,7 @@ impl Opened {
 impl Client {
     /// A lock another owner holds that keeps `owner` from locking `range` of an
     /// open file now, if the server has one.
-    pub fn test_lock(
-        &self,
-        open: OpenId,
-        owner: LockOwner,
-        range: Range,
-    ) -> Result<Option<Range>> {
+    pub fn test_lock(&self, open: OpenId, owner: LockOwner, range: Range) -> Result<Option<Range>> {
         let held = self.target(open)?;
         let answer = self.call(&held.cred, || {
             let mut ops = Ops::on(&held.handle, OpCode::Lockt)?;
@@ -136,7 +131,11 @@ impl Client {
                 // LOCK4denied (§18.10.2): offset, length, locktype, owner.
                 let offset = results.x.quad()?;
                 let length = results.x.quad()?;
-                let write = results.x.word()? != kind(Range { write: false, ..range });
+                let write = results.x.word()?
+                    != kind(Range {
+                        write: false,
+                        ..range
+                    });
                 let held = glidenfs_kernels::range::range(offset, length, write);
                 held.map(Some)
                     .ok_or(Error::Protocol("a lock of no bytes is in the way"))
