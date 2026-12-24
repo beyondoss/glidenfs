@@ -11,6 +11,7 @@
 use super::{Running, Table};
 use glidenfs_kernels::ownership::{
     Node, OwnerId,
+    parents::running_at,
     server::{Grant, Waiter, clear},
 };
 use glidenfs_state::ClientId;
@@ -23,6 +24,13 @@ use crate::{status::SERVERFAULT, sync::lock, xdr::Result};
 
 /// Requests noted here are spread so that they do not wait for one another.
 const SHARDS: usize = 16;
+
+/// One chain a request admitted on the copy has its hands on.
+struct Noted {
+    id: u64,
+    node: Node,
+    read_at: u64,
+}
 
 #[derive(Default, PartialEq)]
 pub(super) struct View {
@@ -61,7 +69,7 @@ impl View {
 #[derive(Default)]
 pub(super) struct Looks {
     view: RwLock<View>,
-    noted: [Mutex<Vec<(u64, Node)>>; SHARDS],
+    noted: [Mutex<Vec<Noted>>; SHARDS],
     next: AtomicU64,
 }
 
@@ -93,14 +101,19 @@ impl Looks {
         }
         for node in touched {
             let id = self.next.fetch_add(1, Ordering::Relaxed);
-            lock(self.shard(id))?.push((id, node.clone()));
+            let noted = Noted {
+                id,
+                node: node.clone(),
+                read_at: pass.read_at,
+            };
+            lock(self.shard(id))?.push(noted);
             pass.noted.push(id);
         }
         Ok(true)
     }
 
     #[allow(clippy::indexing_slicing, reason = "a remainder of the length")]
-    fn shard(&self, id: u64) -> &Mutex<Vec<(u64, Node)>> {
+    fn shard(&self, id: u64) -> &Mutex<Vec<Noted>> {
         let at = usize::try_from(id % SHARDS as u64).unwrap_or(0);
         &self.noted[at]
     }
@@ -108,7 +121,7 @@ impl Looks {
     pub(super) fn drop_noted(&self, ids: &[u64]) {
         for id in ids {
             if let Ok(mut shard) = lock(self.shard(*id))
-                && let Some(at) = shard.iter().position(|(held, _)| held == id)
+                && let Some(at) = shard.iter().position(|noted| noted.id == *id)
             {
                 shard.swap_remove(at);
             }
@@ -123,11 +136,13 @@ impl Looks {
         })
     }
 
-    /// What is noted as running. Only whole while [`Self::exclude`] is held.
-    pub(super) fn running(&self) -> Result<Vec<Node>> {
+    /// Where what is noted as running counts as being, `now` being the
+    /// parents' stamp. Only whole while [`Self::exclude`] is held.
+    pub(super) fn running(&self, now: u64) -> Result<Vec<Node>> {
         let mut nodes = Vec::new();
         for shard in &self.noted {
-            nodes.extend(lock(shard)?.iter().map(|(_, node)| node.clone()));
+            let placed = |n: &Noted| running_at(n.node.clone(), n.read_at, now);
+            nodes.extend(lock(shard)?.iter().map(placed));
         }
         Ok(nodes)
     }

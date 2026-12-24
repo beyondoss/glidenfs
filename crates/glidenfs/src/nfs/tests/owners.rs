@@ -29,6 +29,7 @@ use std::{
 
 mod adopt;
 mod crash;
+mod moved;
 mod overdue;
 
 /// What the server called the owner with.

@@ -2,11 +2,11 @@ SYNC answers before what the owner wrote is on disk.
 ownercut: --seeds 1 --cuts 200 --groups 40 --jobs 8
 --- a/crates/glidenfs/src/owner/mod.rs
 +++ b/crates/glidenfs/src/owner/mod.rs
-@@ -492,7 +492,6 @@
- 
-     /// Write out what the server has applied, then move the owner's mark.
+@@ -586,7 +586,6 @@
+     /// write out what it wrote, then move its mark. A file is forgotten only
+     /// once the mark that covers it is on disk.
      fn make_durable(&self, owner: OwnerId, upto: Position) -> io::Result<()> {
--        rustix::fs::syncfs(&self.filesystem)?;
+-        touched::write_out(&self.touched_by(owner)?)?;
          lock(&self.store)
              .map_err(|_status| io::Error::other("ownership store lock"))?
-             .mark(owner, upto, true)
+             .mark(owner, upto, true)?;

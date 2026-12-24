@@ -587,6 +587,8 @@ impl<'a> Files<'a> {
         budget: Budget,
     ) -> Result<()> {
         let watch = self.watch(op)?;
+        #[cfg(test)]
+        crate::testing::watched(op);
         let result = self.perform(op, out, budget);
         if let Some(watch) = watch {
             self.seen(op, watch, result.is_ok());

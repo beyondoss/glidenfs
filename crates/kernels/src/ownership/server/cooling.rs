@@ -269,40 +269,10 @@ pub(super) fn cool(cooled: Vec<Cooled>, place: &Node, whole: bool, until: Millis
             proof {
                 assert(old.node@ =~= place@);
                 assert(all.contains(old));
-                let j = choose|j: int| 0 <= j < all.len() && all[j] == old;
-                assert forall|node: Seq<NodeId>, now: Millis| contended(all, node, now)
-                    implies #[trigger] contended(cooled@, node, now) || (now.0 < last.0 && claimed(
-                    place@,
-                    whole,
-                    node,
-                )) by {
-                    if contended(before, node, now) {
-                        let k = choose|k: int|
-                            0 <= k < before.len() && hit(#[trigger] before[k], node, now);
-                        if k != i {
-                            let at = if k < i { k } else { k - 1 };
-                            assert(cooled@[at] == before[k]);
-                            assert(hit(cooled@[at], node, now));
-                        }
-                    }
-                }
-                assert forall|node: Seq<NodeId>, now: Millis| #[trigger] contended(cooled@, node, now)
-                    implies contended(all, node, now) by {
-                    let k = choose|k: int|
-                        0 <= k < cooled@.len() && hit(#[trigger] cooled@[k], node, now);
-                    let was_at = if k < i { k } else { k + 1 };
-                    assert(cooled@[k] == before[was_at]);
-                    assert(hit(before[was_at], node, now));
-                    assert(contended(before, node, now));
-                }
+                lemma_removed(all, before, i as int, place@, whole, was, last);
                 if last != was {
+                    let j = choose|j: int| 0 <= j < all.len() && all[j] == old;
                     assert(all[j].until == last);
-                }
-                assert forall|k: int| 0 <= k < cooled@.len() implies all.contains(
-                    #[trigger] cooled@[k],
-                ) by {
-                    let was_at = if k < i { k } else { k + 1 };
-                    assert(cooled@[k] == before[was_at]);
                 }
             }
         } else {
@@ -315,42 +285,140 @@ pub(super) fn cool(cooled: Vec<Cooled>, place: &Node, whole: bool, until: Millis
     cooled.push(made);
     let ghost pushed = cooled@;
     proof {
-        assert forall|node: Seq<NodeId>, now: Millis|
-            now.0 < last.0 && now.0 >= until.0 && claimed(place@, whole, node) implies #[trigger] contended(
-            all,
-            node,
-            now,
-        ) by {
-            let j = choose|j: int|
-                0 <= j < all.len() && (#[trigger] all[j]).until == last && all[j].whole == whole
-                    && all[j].node@ =~= place@;
-            assert(hit(all[j], node, now));
-        }
-        assert forall|node: Seq<NodeId>, now: Millis|
-            contended(all, node, now) || (now.0 < until.0 && claimed(place@, whole, node))
-                implies #[trigger] contended(pushed, node, now) by {
-            if contended(kept, node, now) {
-                let k = choose|k: int| 0 <= k < kept.len() && hit(#[trigger] kept[k], node, now);
-                assert(pushed[k] == kept[k]);
-                assert(hit(pushed[k], node, now));
-            } else {
-                assert(hit(pushed[kept.len() as int], node, now));
-            }
-        }
-        assert forall|node: Seq<NodeId>, now: Millis| #[trigger] contended(pushed, node, now)
-            implies contended(all, node, now) || (now.0 < until.0 && claimed(place@, whole, node)) by {
-            let k = choose|k: int| 0 <= k < pushed.len() && hit(#[trigger] pushed[k], node, now);
-            if k < kept.len() {
-                assert(pushed[k] == kept[k]);
-                assert(hit(kept[k], node, now));
-                assert(contended(kept, node, now));
-            }
-        }
+        lemma_pushed(all, kept, made, place@, whole, until, last);
     }
     if cooled.len() > MAX_COOLED {
         cooled = merged(cooled);
     }
     cooled
+}
+
+/// Taking out an entry for the same claim, its end taken up by `last`, loses
+/// nothing and adds nothing.
+proof fn lemma_removed(
+    all: Seq<Cooled>,
+    before: Seq<Cooled>,
+    i: int,
+    place: Seq<NodeId>,
+    whole: bool,
+    was: Millis,
+    last: Millis,
+)
+    requires
+        0 <= i < before.len(),
+        before[i].whole == whole,
+        before[i].node@ =~= place,
+        last.0 >= was.0,
+        last.0 >= before[i].until.0,
+        forall|node: Seq<NodeId>, now: Millis|
+            contended(all, node, now) ==> #[trigger] contended(before, node, now) || (now.0 < was.0
+                && claimed(place, whole, node)),
+        forall|node: Seq<NodeId>, now: Millis|
+            #[trigger] contended(before, node, now) ==> contended(all, node, now),
+        forall|k: int| 0 <= k < before.len() ==> all.contains(#[trigger] before[k]),
+    ensures
+        forall|node: Seq<NodeId>, now: Millis|
+            contended(all, node, now) ==> #[trigger] contended(before.remove(i), node, now) || (now.0
+                < last.0 && claimed(place, whole, node)),
+        forall|node: Seq<NodeId>, now: Millis|
+            #[trigger] contended(before.remove(i), node, now) ==> contended(all, node, now),
+        forall|k: int|
+            0 <= k < before.remove(i).len() ==> all.contains(#[trigger] before.remove(i)[k]),
+{
+    let after = before.remove(i);
+    assert forall|node: Seq<NodeId>, now: Millis| contended(all, node, now)
+        implies #[trigger] contended(after, node, now) || (now.0 < last.0 && claimed(
+        place,
+        whole,
+        node,
+    )) by {
+        if contended(before, node, now) {
+            let k = choose|k: int| 0 <= k < before.len() && hit(#[trigger] before[k], node, now);
+            if k != i {
+                let at = if k < i { k } else { k - 1 };
+                assert(after[at] == before[k]);
+                assert(hit(after[at], node, now));
+            }
+        }
+    }
+    assert forall|node: Seq<NodeId>, now: Millis| #[trigger] contended(after, node, now)
+        implies contended(all, node, now) by {
+        let k = choose|k: int| 0 <= k < after.len() && hit(#[trigger] after[k], node, now);
+        let was_at = if k < i { k } else { k + 1 };
+        assert(after[k] == before[was_at]);
+        assert(hit(before[was_at], node, now));
+        assert(contended(before, node, now));
+    }
+    assert forall|k: int| 0 <= k < after.len() implies all.contains(#[trigger] after[k]) by {
+        let was_at = if k < i { k } else { k + 1 };
+        assert(after[k] == before[was_at]);
+    }
+}
+
+/// Putting `made`, the claim with the latest end it had or was asked for, back
+/// on what is left keeps all that was contended and adds only what was asked.
+proof fn lemma_pushed(
+    all: Seq<Cooled>,
+    kept: Seq<Cooled>,
+    made: Cooled,
+    place: Seq<NodeId>,
+    whole: bool,
+    until: Millis,
+    last: Millis,
+)
+    requires
+        made.node@ =~= place,
+        made.whole == whole,
+        made.until == last,
+        last.0 >= until.0,
+        forall|node: Seq<NodeId>, now: Millis|
+            contended(all, node, now) ==> #[trigger] contended(kept, node, now) || (now.0 < last.0
+                && claimed(place, whole, node)),
+        forall|node: Seq<NodeId>, now: Millis|
+            #[trigger] contended(kept, node, now) ==> contended(all, node, now),
+        last == until || exists|j: int|
+            0 <= j < all.len() && (#[trigger] all[j]).until == last && all[j].whole == whole
+                && all[j].node@ =~= place,
+    ensures
+        forall|node: Seq<NodeId>, now: Millis|
+            contended(all, node, now) || (now.0 < until.0 && claimed(place, whole, node))
+                ==> #[trigger] contended(kept.push(made), node, now),
+        forall|node: Seq<NodeId>, now: Millis|
+            #[trigger] contended(kept.push(made), node, now) ==> contended(all, node, now) || (now.0
+                < until.0 && claimed(place, whole, node)),
+{
+    let pushed = kept.push(made);
+    assert forall|node: Seq<NodeId>, now: Millis|
+        now.0 < last.0 && now.0 >= until.0 && claimed(place, whole, node) implies #[trigger] contended(
+        all,
+        node,
+        now,
+    ) by {
+        let j = choose|j: int|
+            0 <= j < all.len() && (#[trigger] all[j]).until == last && all[j].whole == whole
+                && all[j].node@ =~= place;
+        assert(hit(all[j], node, now));
+    }
+    assert forall|node: Seq<NodeId>, now: Millis|
+        contended(all, node, now) || (now.0 < until.0 && claimed(place, whole, node))
+            implies #[trigger] contended(pushed, node, now) by {
+        if contended(kept, node, now) {
+            let k = choose|k: int| 0 <= k < kept.len() && hit(#[trigger] kept[k], node, now);
+            assert(pushed[k] == kept[k]);
+            assert(hit(pushed[k], node, now));
+        } else {
+            assert(hit(pushed[kept.len() as int], node, now));
+        }
+    }
+    assert forall|node: Seq<NodeId>, now: Millis| #[trigger] contended(pushed, node, now)
+        implies contended(all, node, now) || (now.0 < until.0 && claimed(place, whole, node)) by {
+        let k = choose|k: int| 0 <= k < pushed.len() && hit(#[trigger] pushed[k], node, now);
+        if k < kept.len() {
+            assert(pushed[k] == kept[k]);
+            assert(hit(kept[k], node, now));
+            assert(contended(kept, node, now));
+        }
+    }
 }
 
 /// What has cooled goes.

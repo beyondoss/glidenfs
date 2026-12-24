@@ -165,6 +165,8 @@ struct Claim {
     node: Node,
     /// It moves or removes what is there: no grant at, above or below.
     moves: bool,
+    /// What had been forgotten when `node` was about to be read.
+    read_at: u64,
 }
 
 /// What a plain request holds while it runs.
@@ -180,6 +182,9 @@ pub(crate) struct Running<'a> {
     ids: Vec<u64>,
     /// Those noted on the copy of the grants, not in the table.
     noted: Vec<u64>,
+    /// The parents' stamp before this request's chains were read. Until it is
+    /// said, any: what such a request touches counts as anywhere.
+    pub(crate) read_at: u64,
 }
 
 impl Drop for Running<'_> {
@@ -416,6 +421,7 @@ impl Ownership {
                 owners: self,
                 ids: Vec::new(),
                 noted: Vec::new(),
+                read_at: u64::MAX,
             }));
         }
         Ok(Pass::Unwatched(guard))
@@ -735,6 +741,7 @@ impl Ownership {
                         let claim = Claim {
                             node: node.clone(),
                             moves,
+                            read_at: pass.read_at,
                         };
                         table.running.insert(id, claim);
                         pass.ids.push(id);

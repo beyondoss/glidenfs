@@ -9,6 +9,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Position, Principal,
+    parents::running_at,
     server::{Event, Reply},
 };
 use glidenfs_state::{ClientId, SessionId};
@@ -187,6 +188,18 @@ impl Ownership {
         })
     }
 
+    /// Every node a request has its hands on: one noted where its file no
+    /// longer is may have it in the folder asked for. `held`: what other
+    /// clients keep.
+    fn busy(&self, table: &super::Table, held: Vec<Node>) -> Result<Vec<Node>> {
+        let stamp = self.parents.stamp();
+        let placed = |c: &super::Claim| running_at(c.node.clone(), c.read_at, stamp);
+        let mut busy: Vec<Node> = table.running.values().map(placed).collect();
+        busy.extend(self.looks.running(stamp)?);
+        busy.extend(held);
+        Ok(busy)
+    }
+
     /// `None` when refused: the holder carries on with plain NFS.
     pub(super) fn grant(
         &self,
@@ -218,16 +231,9 @@ impl Ownership {
             if table.moved != moved {
                 return Ok(None);
             }
-            let moving: Vec<Node> = table
-                .running
-                .values()
-                .filter(|claim| claim.moves)
-                .map(|claim| claim.node.clone())
-                .collect();
+            let moving = table.moving();
             table.step(Event::Tick, now);
-            let mut busy: Vec<Node> = table.running.values().map(|c| c.node.clone()).collect();
-            busy.extend(self.looks.running()?);
-            busy.extend(held);
+            let busy = self.busy(&table, held)?;
             let event = Event::Grant {
                 owner: caller.owner,
                 principal: caller.principal,
@@ -373,5 +379,13 @@ pub(super) fn position(boot: u64, seq: u64) -> wire::Position {
     wire::Position {
         boot: wire::Boot(boot),
         seq: wire::Seq(seq),
+    }
+}
+
+impl super::Table {
+    /// Where moves and removes are running.
+    fn moving(&self) -> Vec<Node> {
+        let claims = self.running.values().filter(|claim| claim.moves);
+        claims.map(|claim| claim.node.clone()).collect()
     }
 }
