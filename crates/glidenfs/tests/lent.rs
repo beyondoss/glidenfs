@@ -64,10 +64,9 @@ fn signal(pid: &str, signal: Signal) -> io::Result<()> {
     )?)
 }
 
-/// Signal the server: its launcher and every process under it, which is where
-/// an export is served.
-fn signal_server(pid: &str, sent: Signal) -> io::Result<()> {
-    let mut all = vec![pid.to_owned()];
+/// The server's launcher and every process under it.
+fn processes(launcher: &str) -> io::Result<Vec<String>> {
+    let mut all = vec![launcher.to_owned()];
     let mut at = 0;
     while let Some(parent) = all.get(at) {
         for task in fs::read_dir(format!("/proc/{parent}/task"))? {
@@ -76,16 +75,30 @@ fn signal_server(pid: &str, sent: Signal) -> io::Result<()> {
         }
         at += 1;
     }
+    Ok(all)
+}
+
+/// Signal the server: its launcher and every process under it, which is where
+/// an export is served.
+fn signal_server(pid: &str, sent: Signal) -> io::Result<()> {
+    let began = Instant::now();
+    let all = loop {
+        let all = processes(pid)?;
+        // Or "with the server stopped" says nothing. After a restart the
+        // export's process is there once a client has come back.
+        if sent != Signal::STOP || all.len() > 1 {
+            break all;
+        }
+        check(
+            || "the export's process was not found".into(),
+            began.elapsed() < PATIENCE,
+        )?;
+        thread::sleep(Duration::from_millis(10));
+    };
     all.iter().try_for_each(|pid| signal(pid, sent))?;
     if sent != Signal::STOP {
         return Ok(());
     }
-    // Or "with the server stopped" says nothing.
-    check(
-        || "the export's process was not found".into(),
-        all.len() > 1,
-    )?;
-    let began = Instant::now();
     for pid in &all {
         while !fs::read_to_string(format!("/proc/{pid}/stat"))?.contains(") T ") {
             check(|| format!("{pid} not stopped"), began.elapsed() < PATIENCE)?;
