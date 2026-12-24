@@ -182,8 +182,8 @@ try:
             helper = Helper(served, count)
         check(f"every-lane-answers-{count}", every_lane(helper))
         tasks = os.listdir(f"/proc/{helper.pid}/task")
-        # One waits, and one more for a while after a request.
-        check(f"threads-{count}", 1 <= len(tasks) <= min(count, 2), str(len(tasks)))
+        # One waits, and others for a while after their requests.
+        check(f"threads-{count}", 1 <= len(tasks) <= count, str(len(tasks)))
         for name, want in [("CapEff", "0000000000000004"), ("CapPrm", "0000000000000004"), ("CapBnd", "0" * 16),
                            ("NoNewPrivs", "1"), ("Seccomp", "2")]:
             got = set()

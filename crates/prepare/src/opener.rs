@@ -9,8 +9,8 @@
 //! the volume's mount. The helper takes its lanes from the control socket: K messages of one byte, K, each with one `SOCK_SEQPACKET`
 //! socket, and with the first one the stderr it reports on. One thread waits for
 //! a request on any of them; a thread that takes one leaves the waiting to
-//! another, made if none waits, so the process has one thread when idle and at
-//! most K while requests overlap. A request on one lane never waits for one
+//! another, made if none waits, and stays at its lane for a moment after it has
+//! replied. So the process has one thread when idle and at most K under load. A request on one lane never waits for one
 //! on another, unless a thread cannot be made. A
 //! request on a lane is the eight bytes of an ext4 handle: inode and
 //! generation, little-endian. The reply is the same eight bytes and an errno,
@@ -26,7 +26,10 @@ use rustix::{
     },
     fs::{self, Mode, OFlags},
     io::Errno,
-    net::{AddressFamily, RecvFlags, SocketFlags, SocketType, recv, socketpair},
+    net::{
+        AddressFamily, RecvFlags, SocketFlags, SocketType, recv, socketpair,
+        sockopt::{Timeout, set_socket_timeout},
+    },
     process::{DumpableBehavior, set_dumpable_behavior},
     thread::{
         CapabilitySet, CapabilitySets, Gid, Uid, remove_capability_from_bounding_set,
@@ -64,6 +67,11 @@ const REQUEST: usize = 8;
 const FLAGS: i32 = libc::O_PATH | libc::O_CLOEXEC;
 /// What makes a lane's next request one event, for one thread.
 const ARMED: EventFlags = EventFlags::IN.union(EventFlags::ONESHOT);
+/// How long a thread that answered stays at its lane for the next request,
+/// before it gives the lane back to the shared wait. Requests that follow on
+/// each other then wake it alone, as fast as a thread a lane did. The kernel
+/// rounds it up to a tick.
+const LINGER: Duration = Duration::from_millis(1);
 /// How long a thread that does not stay waits for a request before it ends.
 const IDLE: Duration = Duration::from_secs(1);
 /// The stack of a thread that is made: it opens one handle and replies.
@@ -214,6 +222,7 @@ impl Desk {
     fn new(mount: OwnedFd, lanes: Vec<OwnedFd>) -> io::Result<Self> {
         let requests = epoll::create(epoll::CreateFlags::CLOEXEC)?;
         for (number, lane) in (0..).zip(&lanes) {
+            set_socket_timeout(lane, Timeout::Recv, Some(LINGER))?;
             epoll::add(&requests, lane, EventData::new_u64(number), ARMED)?;
         }
         Ok(Self {
@@ -293,8 +302,13 @@ fn serve_requests<'scope>(
                 }
             }
         }
-        if !answer(&desk.mount, lane)? {
-            whole(Ok(()));
+        loop {
+            match answer(&desk.mount, lane) {
+                Ok(true) => {}
+                Ok(false) => whole(Ok(())),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
         }
         desk.staff()?.crew.done();
         epoll::modify(&desk.requests, lane, EventData::new_u64(number), ARMED)?;
@@ -431,7 +445,8 @@ fn filter() -> Result<BpfProgram, seccompiler::BackendError> {
     .try_into()
 }
 
-/// Answer the request `socket` has. False when its last other end closed.
+/// Answer the next request on `socket`, waiting [`LINGER`] for it. False when
+/// its last other end closed.
 fn answer(mount: &OwnedFd, socket: &OwnedFd) -> io::Result<bool> {
     // One byte more than a request, so that a longer one is seen.
     let mut request = [0u8; REQUEST + 1];

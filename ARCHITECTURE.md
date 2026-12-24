@@ -1195,8 +1195,11 @@ the last copy of any lane closes, never serving with fewer. An export does not
 say `READY` unless the helper opens its `v000`.
 
 An idle helper has one thread. Every lane is in one epoll set, armed for one
-event, so one thread takes a request and no other is at that lane until it has
-replied. A thread that takes a request while none waits makes another first
+event, so one thread takes a request and no other is at that lane until it
+gives it back. It stays at the lane for a tick after each reply (a request that
+follows wakes it alone; through the shared wait, 16 opens at once had up to
+twice the p95), and the export asks on the first free lane, so the threads
+follow how many requests overlap. A thread that takes a request while none waits makes another first
 (`glidenfs_kernels::handle::Crew`, Verus), so a slow or stuck open delays no
 other lane, and there are never more threads than lanes. A made thread ends
 after 1 s without a request if another still waits; the first request after that
