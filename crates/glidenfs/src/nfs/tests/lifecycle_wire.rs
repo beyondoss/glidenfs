@@ -303,7 +303,11 @@ fn cs_reclaim_complete_for_one_file_system_needs_a_filehandle_and_changes_nothin
     let global: &[u32] = &[OP_RECLAIM_COMPLETE, 0];
     assert_eq!(complete(1, &[one_fs])?, NO_FH.0, "no filehandle");
     assert_eq!(complete(2, &[&[PUTROOTFH], one_fs])?, OK);
-    assert_eq!(complete(3, &[global])?, OK, "not completed by the one_fs form");
+    assert_eq!(
+        complete(3, &[global])?,
+        OK,
+        "not completed by the one_fs form"
+    );
     assert_eq!(complete(4, &[global])?, COMPLETE_ALREADY.0);
     Ok(())
 }
