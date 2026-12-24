@@ -197,7 +197,7 @@ fn client(input: &mut Input<'_>) -> Result<ClientImage> {
         owner: input.opaque(MAX_OWNER)?.to_vec(),
         verifier: input.quad()?,
         principal: principal(input)?,
-        machine: optional(input, |input| input.quad())?,
+        machine: optional(input, |input| Ok(input.quad()?))?,
         created: optional(input, created)?,
         record: match input.word()? {
             RECORD_NONE => None,
@@ -206,7 +206,7 @@ fn client(input: &mut Input<'_>) -> Result<ClientImage> {
             _ => return Err(BAD_XDR),
         },
         complete: input.boolean()?,
-        courtesy: optional(input, |input| input.quad())?,
+        courtesy: optional(input, |input| Ok(input.quad()?))?,
     })
 }
 
@@ -259,7 +259,7 @@ fn stateid(input: &mut Input<'_>) -> Result<StateImage<Object>> {
             open: input.quad()?,
         },
         HELD_REVOKED => HeldImage::Revoked {
-            under: optional(input, |input| input.quad())?,
+            under: optional(input, |input| Ok(input.quad()?))?,
         },
         _ => return Err(BAD_XDR),
     };
