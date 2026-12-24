@@ -1,7 +1,7 @@
 //! The rare paths of a mount: a worker killed at every point between logging a
 //! change and answering it, a guest that boots again, an owner the server ends
 //! or forgets, a mapping written while its folder is taken back.
-use super::{PATIENCE, again, borrow, check, contents, joined, signal_server, variable};
+use super::{PATIENCE, again, counts, borrow, check, contents, joined, signal_server, variable};
 use glidenfs_client::probe::{self, Point};
 use rustix::process::Signal;
 use std::{
@@ -27,6 +27,10 @@ const LONG: Duration = Duration::from_secs(240);
 /// logs the next change.
 pub(crate) fn watch() {
     probe::watch(|point, unique| {
+        let (Ok(dir), Ok(mount)) = (variable(super::DIR), variable("GNFS_LENT_MOUNT")) else {
+            return;
+        };
+        counts::note(Path::new(&dir), &mount, point);
         // The request whose entry this thread logged last, 0 for an entry
         // that answers none (a DROP): then it is the next reply's.
         thread_local!(static LOGGING: Cell<Option<u64>> = const { Cell::new(None) });
@@ -40,9 +44,6 @@ pub(crate) fn watch() {
         if !logged.is_some_and(|logged| logged == unique || logged == 0) {
             return;
         }
-        let (Ok(dir), Ok(mount)) = (variable(super::DIR), variable("GNFS_LENT_MOUNT")) else {
-            return;
-        };
         let armed = Path::new(&dir).join(format!("kill-{mount}"));
         if armed.exists() {
             eprintln!("PROBE {point:?} {unique}");

@@ -5,7 +5,7 @@
 //! What is out is forgotten with its connection, and asked again from the
 //! kernel's due list. What must not be forgotten (a grant to give back) stays.
 use super::{Adoption, Ended, File, Host, Identity, restart::Restart, rpc};
-use crate::{log, owner::Owner, tree::Handle};
+use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{Due, Event, Holder, Room, Tell, log_end, next_due},
@@ -945,6 +945,7 @@ impl Talk {
     fn applied(&mut self, owner: &Owner, host: &dyn Host, applied: &Applied<'_>) -> io::Result<()> {
         self.made(owner, host, &applied.made)?;
         let upto = Position(applied.upto.seq.0);
+        probe::at(probe::Point::Applied, 0);
         self.event(owner, host, Event::Position { upto })
     }
 

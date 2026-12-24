@@ -7,6 +7,8 @@
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
+#[path = "client/counts.rs"]
+mod counts;
 #[path = "wirefx/port.rs"]
 mod port;
 #[path = "lent/rare.rs"]
@@ -95,15 +97,31 @@ fn without_server<T: Send + 'static>(
     Ok(alone.then_some(done))
 }
 
-/// Work in `folder` until it is lent: a file is made with the server stopped.
+/// The mount `folder` is in.
+fn mount_of(dir: &Path, folder: &Path) -> io::Result<String> {
+    let below = folder.strip_prefix(dir).map_err(io::Error::other)?;
+    let name = below.iter().next().ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(name.to_string_lossy().into_owned())
+}
+
+/// Work in `folder` until it is lent: a file is made with the server stopped,
+/// and one written and synced reaches the server by APPLY and no plain way.
 fn borrow(folder: &Path) -> io::Result<()> {
+    let dir = PathBuf::from(variable(DIR)?);
+    let mount = mount_of(&dir, folder)?;
     for attempt in 0..20 {
         let probe = folder.join(format!("probe{attempt}"));
         let made = probe.clone();
         let alone = without_server(move || fs::write(made, b"probe"))?;
-        fs::remove_file(probe)?;
+        fs::remove_file(&probe)?;
         if alone.is_some() {
-            return Ok(());
+            let before = counts::read(&dir, &mount)?;
+            fs::File::create(&probe)?.sync_all()?;
+            fs::remove_file(&probe)?;
+            let after = counts::read(&dir, &mount)?;
+            if after.0 > before.0 && after.1 == before.1 {
+                return Ok(());
+            }
         }
         thread::sleep(Duration::from_millis(500));
     }
@@ -121,10 +139,17 @@ fn contents(folder: &Path) -> io::Result<BTreeSet<(String, Vec<u8>)>> {
         if !name.starts_with("probe") {
             let bytes = fs::read(folder.join(&name))?;
             let listed = (name.clone(), bytes);
-            check(|| format!("{name} is listed twice"), all.insert(listed))?;
+            check(
+                || format!("{name} is listed twice, with {:?}", names(&all)),
+                all.insert(listed),
+            )?;
         }
     }
     Ok(all)
+}
+
+fn names(listed: &BTreeSet<(String, Vec<u8>)>) -> Vec<&str> {
+    listed.iter().map(|(name, _)| name.as_str()).collect()
 }
 
 /// `holder` has the folder and has read all of it; `other` changes it; what
@@ -217,13 +242,12 @@ fn listed_while_changed(one: &Path, other: &Path) -> io::Result<()> {
 fn program(dir: &Path) -> io::Result<()> {
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?);
     let (a, b) = (dir.join("a").join("d"), dir.join("b").join("d"));
-    fs::create_dir(&a)?;
-    // Or "with the server stopped" says nothing below.
-    let unlent = export.join("v000").join("unlent");
-    let made = dir.join("a").join("unlent");
-    let answered = without_server(move || fs::write(made, b"x"))?;
+    // Or "with the server stopped" says nothing below: a folder this mount has
+    // never listed cannot be.
+    let unlisted = dir.join("b");
+    let answered = without_server(move || Ok(fs::read_dir(unlisted)?.count()))?;
     check(|| "a stopped server answers".into(), answered.is_none())?;
-    fs::remove_file(unlent)?;
+    fs::create_dir(&a)?;
     for i in 0..10 {
         fs::write(a.join(format!("f{i}")), format!("a{i}"))?;
     }

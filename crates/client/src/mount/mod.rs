@@ -361,6 +361,21 @@ impl Mount {
 
     /// Answered by the server; the handlers here never ask who owns what.
     fn served(&self, asked: &mut Asked<'_, '_>, call: Call<'_>) -> Handled {
+        if matches!(
+            call,
+            Call::Write { .. }
+                | Call::Create { .. }
+                | Call::Mkdir { .. }
+                | Call::Mknod { .. }
+                | Call::Symlink { .. }
+                | Call::Unlink { .. }
+                | Call::Rmdir { .. }
+                | Call::Rename { .. }
+                | Call::Link { .. }
+                | Call::Setattr { .. }
+        ) {
+            probe::at(Point::Plain, asked.unique);
+        }
         Ok(match call {
             Call::Lookup { name } => self.lookup(asked, name)?,
             Call::Forget { lookups } => self.forget([(asked.node, lookups)]),

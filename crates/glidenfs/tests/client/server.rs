@@ -102,10 +102,38 @@ impl Server {
         self.child.id()
     }
 
-    /// SIGKILL: nothing is flushed or said.
+    /// The launcher and every process under it, which is where an export is
+    /// served.
+    pub(crate) fn processes(&self) -> Result<Vec<u32>> {
+        let mut all = vec![self.child.id()];
+        let mut at = 0;
+        while let Some(parent) = all.get(at) {
+            for task in std::fs::read_dir(format!("/proc/{parent}/task"))? {
+                let children = std::fs::read_to_string(task?.path().join("children"))?;
+                all.extend(children.split_whitespace().filter_map(|c| c.parse::<u32>().ok()));
+            }
+            at += 1;
+        }
+        Ok(all)
+    }
+
+    /// SIGKILL: nothing is flushed or said. No process of it is left to
+    /// serve.
     pub(crate) fn kill(&mut self) -> Result<()> {
+        let all = self.processes()?;
         self.child.kill()?;
         self.child.wait()?;
+        let gone = |pid: &u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map_or(true, |stat| stat.contains(") Z "))
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !all.iter().all(gone) {
+            if Instant::now() > deadline {
+                return Err(std::io::Error::other("a server process outlived its launcher"));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         Ok(())
     }
 
