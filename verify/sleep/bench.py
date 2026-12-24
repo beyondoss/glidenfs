@@ -2,7 +2,7 @@
 Root, on a throwaway machine only. <dir> holds bin/{glidefs,glidenfs,glidenfs-prepare,launcher[-PLANT]},
 kit/{firecracker,vmlinux-x86_64} and out/."""
 import ast, base64, collections, json, os, re, secrets, select, shutil, signal, socket, struct, subprocess, threading, time
-import http.client, urllib.error, urllib.request
+import hashlib, http.client, traceback, urllib.error, urllib.request
 
 WORK = "/srv/sl"                # every parent of a volume root is root's and writable by no one else
 DURABLE = f"{WORK}/durable"     # GlideFS's cache and the launcher's state: the part a power cut may damage
@@ -46,6 +46,76 @@ def wait_for(until, limit, what, every=0.05):
         if time.monotonic() > end:
             raise Fail(f"timed out after {limit} s: {what}")
         time.sleep(every)
+
+
+FAILED = []
+
+
+def result(b, case, name, held, compared):
+    line = f"RESULT {case} {name} {'PASS' if held else 'FAIL'} {compared}"
+    b.rec("result", case=case, name=name, passed=bool(held), compared=compared)
+    with open(f"{b.out}/results", "a") as f:
+        f.write(line + "\n")
+    if not held:
+        FAILED.append(line)
+
+
+def attempt(b, case, name, compared, body):
+    try:
+        extra = body()
+        result(b, case, name, True, compared + (f" ({extra})" if extra else ""))
+        return True
+    except Exception as e:  # one case failing must not hide the others
+        b.rec("error", case=case, name=name, error=repr(e), trace=traceback.format_exc()[-3000:])
+        result(b, case, name, False, f"{compared}: {e!r:.600}")
+        return False
+
+
+class Async:
+    def __init__(self, f, *a, **kw):
+        self.value, self.error = None, None
+
+        def run():
+            try:
+                self.value = f(*a, **kw)
+            except BaseException as e:
+                self.error = e
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def done(self):
+        return not self.thread.is_alive()
+
+    def join(self, limit=600):
+        self.thread.join(limit)
+        check(not self.thread.is_alive(), f"no answer in {limit} s")
+        if self.error:
+            raise self.error
+        return self.value
+
+
+def digest(bytes_):
+    return hashlib.sha256(bytes_).hexdigest()
+
+
+def sha(path):
+    with open(path, "rb") as f:
+        return digest(f.read())
+
+
+def serving(b, L, volumes, limit=600):
+    """Every volume has been served once, so what follows starts from a known state."""
+    for v in volumes:
+        L.wait(v, r"-> Awake", 0, limit)
+
+
+def ungate(L, point, v):
+    """Let `v` alone pass `point`: the file stays, naming the others or nobody."""
+    path = f"{L.state}/gates/{point}"
+    left = [name for name in read(path).split() if name != v.name]
+    with open(path + ".new", "w") as f:
+        f.write("".join(name + "\n" for name in left) or "-\n")
+    os.rename(path + ".new", path)
 
 
 class Bench:

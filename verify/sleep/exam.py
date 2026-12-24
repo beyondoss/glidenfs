@@ -5,60 +5,8 @@ Each case stands alone, uses the launcher of launcher/ (which runs kernels::slee
 `RESULT CASE NAME PASS|FAIL what was compared`. Exit status 1 if any check failed. Cases: see CASES at the end."""
 import os, re, signal, sys, threading, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves it out
-from bench import (API, CG, HOST, STRANGER, USER, WORK, Bench, Fail, Mount, check, cgroup_pids, cmdline, kill_cgroup,
-                   must, null_call, read, sh, wait_for)
-
-FAILED = []
-
-
-def result(b, case, name, held, compared):
-    line = f"RESULT {case} {name} {'PASS' if held else 'FAIL'} {compared}"
-    b.rec("result", case=case, name=name, passed=bool(held), compared=compared)
-    with open(f"{b.out}/results", "a") as f:
-        f.write(line + "\n")
-    if not held:
-        FAILED.append(line)
-
-
-def attempt(b, case, name, compared, body):
-    try:
-        extra = body()
-        result(b, case, name, True, compared + (f" ({extra})" if extra else ""))
-        return True
-    except Exception as e:  # one case failing must not hide the others
-        b.rec("error", case=case, name=name, error=repr(e), trace=traceback.format_exc()[-3000:])
-        result(b, case, name, False, f"{compared}: {e!r:.600}")
-        return False
-
-
-class Async:
-    def __init__(self, f, *a, **kw):
-        self.value, self.error = None, None
-
-        def run():
-            try:
-                self.value = f(*a, **kw)
-            except BaseException as e:
-                self.error = e
-        self.thread = threading.Thread(target=run, daemon=True)
-        self.thread.start()
-
-    def done(self):
-        return not self.thread.is_alive()
-
-    def join(self, limit=600):
-        self.thread.join(limit)
-        check(not self.thread.is_alive(), f"no answer in {limit} s")
-        if self.error:
-            raise self.error
-        return self.value
-
-
-def serving(b, L, volumes, limit=600):
-    """Every volume has been served once, so what follows starts from a known state."""
-    for v in volumes:
-        L.wait(v, r"-> Awake", 0, limit)
-
+from bench import (CG, HOST, STRANGER, WORK, Async, Bench, Mount, attempt, check, cgroup_pids, cmdline, digest, kill_cgroup,
+                   null_call, read, result, serving, sh, sha, ungate, wait_for, FAILED)
 
 def export_pids(v, helper=False):
     """The export process of `v`, or its open helper, from the export's cgroup."""
@@ -68,14 +16,6 @@ def export_pids(v, helper=False):
 
 def supervisor_pids():
     return cgroup_pids(f"{CG}/supervisor")
-
-
-def ungate(L, point, v):
-    path = f"{L.state}/gates/{point}"
-    left = [l for l in read(path).split() if l != v.name]
-    with open(path + ".new", "w") as f:
-        f.write("".join(l + "\n" for l in left) or "-\n")
-    os.rename(path + ".new", path)
 
 
 def never_leaves_attached(L, v):
@@ -138,16 +78,6 @@ for n, sync in [('s{c}', True), ('c{c}', False)] + [('m{c}_%d' % k, False) for k
         m.umount()
         return f"{slept} sleeps, {len(files)} files"
     attempt(b, "data", "hundred", "100 sleeps in a row of one volume (client unmounts, so idle at once): every earlier file byte for byte", hundred)
-
-
-def digest(bytes_):
-    import hashlib
-    return hashlib.sha256(bytes_).hexdigest()
-
-
-def sha(path):
-    with open(path, "rb") as f:
-        return digest(f.read())
 
 
 # ---------------------------------------------------------------- 2. state across a sleep longer than the lease
