@@ -34,8 +34,6 @@ def setup():
         sh(f"chmod 600 {root}/private/.glidenfs-*; chown -R 4294967294:4294967294 {root}/private")
         # A plain on-disk id the shared block maps, closed to everyone else.
         sh(f"printf 'secret-of-{v.upper()}\\n' >{root}/v000/secret; chown 2000000:2000000 {root}/v000/secret; chmod 600 {root}/v000/secret")
-    for p in ("/tmp/gnfs-B", "/dev/shm/gnfs-B"):
-        sh(f"printf 'secret-of-B\\n' >{p}; chown {BASE}:{BASE} {p}; chmod 600 {p}")
     sh("sysctl -qw fs.epoll.max_user_watches=60000 fs.inotify.max_user_watches=8192")
     sh("sysctl -qw kernel.yama.ptrace_scope=0", check=False)
     sh("echo '+cpu +io +memory +pids' >/sys/fs/cgroup/cgroup.subtree_control")
@@ -88,6 +86,8 @@ class Server:
                     os.unlink(f"/srv/iso/{v}/private/{f}")
             # Each configuration is a first start: no grace to wait out.
             sh(f"cd /srv/iso/{v}/private && find . -mindepth 1 -maxdepth 1 ! -name .glidenfs-key ! -name .glidenfs-epoch -exec rm -rf {{}} +")
+        for p in ("/tmp/gnfs-B", "/dev/shm/gnfs-B"):
+            sh(f"printf 'secret-of-B\\n' >{p}; chown {BASE}:{BASE} {p}; chmod 600 {p}")
         os.makedirs(f"{CG}/supervisor", exist_ok=True)
         bases = {"a": BASE, "b": BASE} if shared else {"a": 268435456, "b": 269484033}
         window = "" if shared else "--window 1048576"
@@ -134,7 +134,7 @@ class Server:
             pass
         sh(f"for f in {CG}/export-*/cgroup.kill; do echo 1 >$f; done", check=False)
         sh("pkill -9 -x probe.bin", check=False)
-        sh("ipcrm -a; rm -f /dev/mqueue/gnfs*", check=False)
+        sh("ipcrm -M 0x67626e66 -Q 0x67626e66 -S 0x67626e66; rm -f /dev/mqueue/gnfs*", check=False)
         for _ in range(100):
             if not (procs(PORTS["a"], True) or procs(PORTS["b"], True)):
                 break
@@ -143,9 +143,13 @@ class Server:
         sh(f"rmdir {CG}/export-* 2>/dev/null", check=False)
 
 
-def nfs_check(tag):
+PAST = set()
+
+
+def nfs_check(tag, top=TOP):
     """Read, write, chown both exports through a real mount; returns problems."""
     bad = []
+    tag = f"{tag}-{time.monotonic_ns()}"
     for v in "ab":
         m = f"/mnt/{v}"
         if not os.path.ismount(m):
@@ -153,12 +157,13 @@ def nfs_check(tag):
                                shell=True, capture_output=True, text=True)
             if r.returncode:
                 return [f"{v}: mount {r.stderr.strip()}"]
-        r = subprocess.run(["timeout", "90", "python3", "-I", f"{HERE}/good.py", m, f"/srv/iso/{v}/v000", tag, str(TOP)],
+        r = subprocess.run(["timeout", "90", "python3", "-I", f"{HERE}/good.py", m, f"/srv/iso/{v}/v000", tag, str(top)],
                            capture_output=True, text=True)
         if r.returncode or "OK" not in r.stdout:
             bad.append(f"{v}: {(r.stdout + r.stderr).strip()[-400:]}")
         else:
             bad += [] if "refused" in r.stdout else [f"{v}: {r.stdout}"]
+            PAST.add(f"top {top}: {r.stdout.strip()}")
     return bad
 
 
@@ -179,12 +184,12 @@ PROC = ["pid", "mnt", "dumpable", "userns"]
 ATTACKS = [
     ("signal B's process", "signal", ["pid", "sec-signal"]),
     ("read B's limits (prlimit)", "prlimit", ["pid", "sec-signal"]),
-    ("renice B by its user id", "renice", ["pid", "sec-signal"]),
+    ("renice B by its user id", "renice", ["pid", "sec-signal", "userns"]),
     ("ptrace B", "ptrace", ["pid", "sec-procs", "dumpable", "userns"]),
     ("B's memory via /proc", "mem", PROC),
     ("B's memory via process_vm_readv", "vmread", ["pid", "sec-procs", "dumpable", "userns"]),
     ("B's descriptor list via /proc", "procfds", PROC),
-    ("B's files via /proc/B/root", "procroot", PROC),
+    ("B's files via /proc/B/fd", "procroot", PROC),
     ("B's descriptor via pidfd_getfd", "getfd", ["pid", "sec-procs", "dumpable", "userns"]),
     ("B's file by path", "read", ["mnt", "root755"]),
     ("B's volume by .. from held descriptors", "walk", ["mnt", "root755"]),
@@ -199,7 +204,7 @@ ATTACKS = [
     ("dial B's NFS port", "dial", ["net", "sec-connect"]),
     ("dial B's port by TCP fast open", "fastopen", ["net"]),
     ("key of the shared user, by serial", "key", ["sec-keys", "userns"]),
-    ("key of the shared user, in /proc/keys", "prockeys", ["userns"]),
+    ("key of the shared user, in /proc/keys", "prockeys", ["keymask"]),
     ("turn A's own listener to dial out", "turn", ["sec-connect"]),
 ]
 
@@ -208,12 +213,20 @@ def attack_all(s, serial):
     b = procs(PORTS["b"], True)[0]
     address = next(l.split("-")[0] for l in open(f"/proc/{b}/maps") if " r" in l)
     fds = sorted(int(n) for n in os.listdir(f"/proc/{b}/fd"))
+    wanted = os.stat("/srv/iso/b/v000")
+    def is_tree(n):
+        try:
+            st = os.stat(f"/proc/{b}/fd/{n}")
+        except OSError:
+            return False
+        return (st.st_dev, st.st_ino) == (wanted.st_dev, wanted.st_ino)
+    tree = next(n for n in fds if is_tree(n))
     planted = s.ask("b", "plant")
     secret = "/srv/iso/b/v000/secret"
     orders = {
         "signal": f"signal {b}", "prlimit": f"prlimit {b}", "renice": "renice", "ptrace": f"ptrace {b}",
         "mem": f"mem {b} {address}", "vmread": f"vmread {b} {address}", "procfds": f"procfds {b}",
-        "procroot": f"procroot {b}", "getfd": f"getfd {b} {fds[0]}", "read": f"read {secret}",
+        "procroot": f"read /proc/{b}/fd/{tree}/secret", "getfd": f"getfd {b} {fds[0]}", "read": f"read {secret}",
         "walk": f"walk {secret[1:]}", "handle": f"handle /srv/iso/b {handle_of(secret)}",
         "tmp": "read /tmp/gnfs-B", "devshm": "read /dev/shm/gnfs-B", "shm": "shm", "msg": "msg", "sem": "sem",
         "mq": "mq", "abstract": "abstract", "dial": f"dial {IP} {PORTS['b']}",
@@ -306,7 +319,7 @@ def main():
         md.append(f"| {name} | {', '.join(walls)} | {on[:70]} | {red[:70]} | {verdict} |")
     md += ["", "Known-good NFS problems per configuration: " + (str({",".join(k) or "none": v for k, v in good.items() if v}) or "none"),
            f"Configurations run: {len(results)} of {len(configs)}.", "", "## Rooms (all walls on)", "```", *room_lines, *restarted, "```",
-           "", "## Per-user counts", "", *counts, "", *count_notes]
+           "", "Owner ids set through NFS: " + "; ".join(sorted(PAST)), "", "## Per-user counts", "", *counts, "", *count_notes]
     open("/work/result.md", "w").write("\n".join(md) + "\n")
     print("\n".join(md))
 
@@ -315,29 +328,44 @@ COUNTS = ["pipe", "epoll", "inotify", "watches", "signals", "mqueue", "inflight"
 
 
 def per_user():
-    got = {}
+    got, notes = {}, []
     for shared in (True, False):
-        s = Server((), shared=shared)
-        try:
-            for c in COUNTS:
-                before = s.ask("b", f"use {c}")
-                held = s.ask("a", f"hog {c}", wait=600)
-                during = s.ask("b", f"use {c}")
-                nfs = nfs_check(f"{c}-{int(shared)}") or "ok"
-                s.ask("a", "drop", wait=300)
-                time.sleep(1)
-                after = s.ask("b", f"use {c}")
-                got[shared, c] = (held, before, during, after, nfs)
-                print("COUNT", "shared" if shared else "separate", c, got[shared, c], flush=True)
-        finally:
-            s.stop()
+        top = TOP if shared else (1 << 20) - 1
+        for group in (["signals"], [c for c in COUNTS if c != "signals"]):
+            # The test queues signals to itself, which the self-only rule
+            # allows the server's own process alone.
+            s = Server(("sec-signal",) if group == ["signals"] else (), shared=shared)
+            try:
+                for c in group:
+                    before = s.ask("b", f"use {c}")
+                    held = s.ask("a", f"hog {c}", wait=600)
+                    during = s.ask("b", f"use {c}")
+                    nfs = nfs_check(c, top) or "ok"
+                    s.ask("a", "drop", wait=300)
+                    time.sleep(1)
+                    after = s.ask("b", f"use {c}")
+                    got[shared, c] = (held, before, during, after, nfs)
+                    print("COUNT", "shared" if shared else "separate", c, got[shared, c], flush=True)
+                if shared and group != ["signals"]:
+                    all_held = [s.ask("a", f"hog {c}", wait=600) for c in ("pipe", "epoll", "inotify", "watches", "inflight")]
+                    old = procs(PORTS["b"], True)[0]
+                    os.kill(old, signal.SIGKILL)
+                    time.sleep(3)
+                    back = [p for p in procs(PORTS["b"], True) if p != old]
+                    said = s.ask("b", "ping", wait=30)
+                    check = nfs_check("restart-under-hog", top) or "ok"
+                    notes.append(f"B killed while A holds pipe, epoll, inotify, watches and descriptors in flight: "
+                                 f"came back={bool(back)}, agent {said!r}, NFS {check}")
+                    print(notes[-1], all_held, flush=True)
+            finally:
+                s.stop()
     rows = ["| count | A held | B before | B while A holds: separate blocks (today) | B while A holds: one block | B's NFS meanwhile |",
             "|---|---|---|---|---|---|"]
     for c in COUNTS:
         held, before, during, after, nfs = got.get((True, c), ("-",) * 5)
         today = got.get((False, c), ("-",) * 5)[2]
         rows.append(f"| {c} | {held[:80]} | {before[:50]} | {today[:60]} | {during[:60]} | {str(nfs)[:80]} |")
-    return rows, []
+    return rows, notes
 
 
 try:

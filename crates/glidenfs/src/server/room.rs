@@ -7,7 +7,7 @@
 use nix::sched::{CloneFlags, unshare};
 use rustix::{
     mount::{
-        MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_bind_recursive, mount_change,
+        MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_bind, mount_bind_recursive, mount_change,
         mount_remount, unmount,
     },
     process::{Pid, Signal, kill_process, pivot_root, set_parent_process_death_signal},
@@ -127,6 +127,14 @@ pub(crate) fn furnish(tree: &OwnedFd) -> io::Result<()> {
     } else {
         let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
         mount("proc", room.join("proc"), "proc", flags, None)?;
+    }
+    // The kernel lists a user's keys to every process of that user, whichever
+    // export it serves: nothing here reads the list.
+    if !off("keymask") {
+        fs::write(room.join("empty"), "")?;
+        for list in ["proc/keys", "proc/key-users"] {
+            mount_bind(room.join("empty"), room.join(list))?;
+        }
     }
     pivot_root(room, room.join("old"))?;
     rustix::process::chdir("/")?;

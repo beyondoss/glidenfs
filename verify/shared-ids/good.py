@@ -10,7 +10,7 @@ with open(f"{d}/f", "wb") as f:
     f.write(body)
     os.fsync(f.fileno())
 assert open(f"{d}/f", "rb").read() == body
-for owner in (1000, 1516583083, top):
+for owner in [o for o in (1000, 1516583083) if o <= top] + [top]:
     os.chown(f"{d}/f", owner, owner)
     assert os.stat(f"{d}/f").st_uid == owner, os.stat(f"{d}/f")
     st = os.stat(f"{disk}/{tag}/f")

@@ -214,6 +214,14 @@ fn opened(owner: Option<Owner>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)
     root.opener = Some(opener);
     // Where a Kerberos export keeps its keytab and replay cache.
     rustix::process::fchdir(&root.private)?;
+    // A break-in holds what the server holds: the test's program gets these.
+    #[cfg(feature = "fixture")]
+    if program.is_some() {
+        use std::os::fd::AsFd;
+        for fd in [listener.as_fd(), root.private.as_fd()] {
+            rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())?;
+        }
+    }
     #[cfg(feature = "fixture")]
     probe(program)?;
     Ok((listener, root))
