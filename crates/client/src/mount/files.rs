@@ -1,7 +1,7 @@
 //! Opens, data, listings and locks of files that are not owned. Data is
 //! written stable, so nothing is kept here that a restarted server could lose
 //! and fsync has only the log to wait for.
-use super::{Asked, Handled, Mount, Reply, Step, attr, held, rule};
+use super::{Asked, Handled, Mount, Reply, Step, attr, held};
 use crate::{
     cache,
     fuse::{Lock, LockKind, reply},
@@ -49,7 +49,7 @@ const ALL: Range = Range {
 
 impl Mount {
     pub(super) fn open(&self, asked: &mut Asked<'_, '_>, flags: u32) -> Handled {
-        let handle = self.object(asked, false)?;
+        let handle = self.target(asked)?;
         let (id, _) = asked
             .once
             .open_handle(&asked.cred, &handle.0, access(flags))?;
@@ -65,7 +65,6 @@ impl Mount {
         mode: u32,
     ) -> Handled {
         let node = asked.node;
-        self.to_server(asked.unique, |s| rule::named(s, node, name), true)?;
         let folder = held(&self.owner.state(), node)?;
         let mode = mode & 0o7777;
         let how = if flags & EXCLUSIVE != 0 {
@@ -90,20 +89,7 @@ impl Mount {
         Ok(Reply::Data(data))
     }
 
-    /// The node `file` is open on, once a call about it may go to the server.
-    fn opened(&self, asked: &Asked<'_, '_>, changes: bool) -> Result<(), Step> {
-        let node = asked.node;
-        self.to_server(asked.unique, |s| vec![rule::chain(s, node)], changes)
-    }
-
-    pub(super) fn read(
-        &self,
-        asked: &mut Asked<'_, '_>,
-        file: u64,
-        offset: u64,
-        size: u32,
-    ) -> Handled {
-        self.opened(asked, false)?;
+    pub(super) fn read(&self, file: u64, offset: u64, size: u32) -> Handled {
         let mut data = vec![0; usize::try_from(size.min(MOST_READ)).unwrap_or(0)];
         let read = self.client.read(OpenId(file), offset, &mut data)?;
         data.truncate(read);
@@ -131,7 +117,6 @@ impl Mount {
         append: bool,
         kill: bool,
     ) -> Handled {
-        self.opened(asked, true)?;
         if kill {
             let handle = held(&self.owner.state(), asked.node)?;
             if let Some(mode) = self.kill(asked, handle)? {
@@ -160,7 +145,6 @@ impl Mount {
         file: u64,
         flock: Option<u64>,
     ) -> Handled {
-        self.opened(asked, false)?;
         if let Some(owner) = flock {
             match asked.once.unlock(OpenId(file), LockOwner(owner), ALL) {
                 // Its close lets the lock go.
@@ -307,7 +291,7 @@ struct Filling {
 
 impl Mount {
     pub(super) fn readdir(&self, asked: &mut Asked<'_, '_>, offset: u64, size: u32) -> Handled {
-        let handle = self.object(asked, false)?;
+        let handle = self.target(asked)?;
         let node = asked.node;
         let mut filling = Filling {
             out: reply::Dirents::new(size),

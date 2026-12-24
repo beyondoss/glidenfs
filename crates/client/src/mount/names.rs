@@ -3,7 +3,7 @@
 use super::{
     Asked, Handled, Mount, Reply, Step,
     attr::{split_device, stat},
-    held, rule,
+    held,
 };
 use crate::{
     cache,
@@ -44,23 +44,13 @@ impl Mount {
         Ok(reply::entry(node.0, 0, valid(), &stat(node, &shown)))
     }
 
-    /// The handle of the folder `asked` is about, once a call about `name` of
-    /// it may go to the server.
-    fn folder(&self, asked: &Asked<'_, '_>, name: &[u8], changes: bool) -> Result<Handle, Step> {
-        let node = asked.node;
-        self.to_server(asked.unique, |s| rule::named(s, node, name), changes)?;
-        held(&self.owner.state(), node)
-    }
-
-    /// The handle of the object `asked` is about, once a call about it may go.
-    pub(super) fn object(&self, asked: &Asked<'_, '_>, changes: bool) -> Result<Handle, Step> {
-        let node = asked.node;
-        self.to_server(asked.unique, |s| vec![rule::chain(s, node)], changes)?;
-        held(&self.owner.state(), node)
+    /// The server's handle of what `asked` is about.
+    pub(super) fn target(&self, asked: &Asked<'_, '_>) -> Result<Handle, Step> {
+        held(&self.owner.state(), asked.node)
     }
 
     pub(super) fn lookup(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
-        let folder = self.folder(asked, name, false)?;
+        let folder = self.target(asked)?;
         match self.client.lookup(&asked.cred, &folder.0, name) {
             Ok(object) => Ok(Reply::Data(self.found(asked.node, name, &object)?.to_vec())),
             Err(e) => {
@@ -96,7 +86,7 @@ impl Mount {
     }
 
     pub(super) fn getattr(&self, asked: &mut Asked<'_, '_>) -> Handled {
-        let handle = self.object(asked, false)?;
+        let handle = self.target(asked)?;
         let attr = self.client.getattr(&asked.cred, &handle.0)?;
         self.attributes(asked.node, attr)
     }
@@ -122,7 +112,7 @@ impl Mount {
         open: Option<u64>,
         changes: Changes,
     ) -> Handled {
-        let handle = self.object(asked, true)?;
+        let handle = self.target(asked)?;
         let mut set = SetAttr {
             mode: changes.set.mode.map(|mode| mode & 0o7777),
             ..changes.set
@@ -137,7 +127,7 @@ impl Mount {
     }
 
     pub(super) fn readlink(&self, asked: &mut Asked<'_, '_>) -> Handled {
-        let handle = self.object(asked, false)?;
+        let handle = self.target(asked)?;
         Ok(Reply::Data(self.client.readlink(&asked.cred, &handle.0)?))
     }
 
@@ -149,7 +139,7 @@ impl Mount {
         new: Special<'_>,
         mode: u32,
     ) -> Handled {
-        let folder = self.folder(asked, name, true)?;
+        let folder = self.target(asked)?;
         let object = asked.once.make(&asked.cred, &folder.0, name, new, mode)?;
         Ok(Reply::Data(self.found(asked.node, name, &object)?.to_vec()))
     }
@@ -175,7 +165,7 @@ impl Mount {
 
     /// A regular file made by name: opened and closed.
     fn make_file(&self, asked: &mut Asked<'_, '_>, name: &[u8], mode: u32) -> Handled {
-        let folder = self.folder(asked, name, true)?;
+        let folder = self.target(asked)?;
         let how = How::Exclusive(mode, asked.unique.to_be_bytes());
         let (id, object) =
             asked
@@ -186,7 +176,7 @@ impl Mount {
     }
 
     pub(super) fn remove(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
-        let folder = self.folder(asked, name, true)?;
+        let folder = self.target(asked)?;
         asked.once.remove(&asked.cred, &folder.0, name)?;
         self.owner.state().tree.removed(asked.node, name)?;
         Ok(Reply::Data(Vec::new()))
@@ -204,15 +194,6 @@ impl Mount {
             return Ok(Reply::Fail(Errno::INVAL));
         }
         let from = asked.node;
-        self.to_server(
-            asked.unique,
-            |s| {
-                let mut names = rule::named(s, from, name);
-                names.extend(rule::named(s, to, new));
-                names
-            },
-            true,
-        )?;
         let (source, target) = {
             let state = self.owner.state();
             (held(&state, from)?, held(&state, to)?)
@@ -226,15 +207,6 @@ impl Mount {
 
     pub(super) fn link(&self, asked: &mut Asked<'_, '_>, node: NodeId, name: &[u8]) -> Handled {
         let folder = asked.node;
-        self.to_server(
-            asked.unique,
-            |s| {
-                let mut names = rule::named(s, folder, name);
-                names.push(rule::chain(s, node));
-                names
-            },
-            true,
-        )?;
         let (object, into) = {
             let state = self.owner.state();
             (held(&state, node)?, held(&state, folder)?)
