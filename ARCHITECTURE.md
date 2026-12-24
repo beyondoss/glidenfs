@@ -1827,6 +1827,21 @@ refuses and the client stays a plain one. An export restarted under such a
 policy ends every grant it had saved before it serves: the holders lose what
 they had not sent.
 
+**What lending costs the others.** While any owner is connected, a plain
+request is placed: its object's chain of folders is kept
+([`parents.rs`](crates/glidenfs/src/owner/parents.rs)) and all of it is dropped
+when anything is renamed, linked or removed. A request that moves nothing then
+asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
+whether anything is in the way (`server::clear`, proven to be what a step would
+answer) and takes no lock that another such request holds but to note itself as
+running. GRANT holds the copy to itself while it decides, so it has either seen
+a request or the request sees the grant. Only a conflict, or an object whose
+chain is not kept, goes to the table or to a thread that may wait.
+
+**What an APPLY looks up.** An object found to lie under the folder lent is kept
+for its owner ([`kept.rs`](crates/glidenfs/src/owner/kept.rs)), at most 64,
+until a name in the folder moves or goes or the grant ends.
+
 **The server's side of giving back** ([`owner`](crates/glidenfs/src/owner/mod.rs)).
 
 * ADOPT makes each open and lock in the owner's name, as OPEN and LOCK would.

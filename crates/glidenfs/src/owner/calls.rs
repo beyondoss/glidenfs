@@ -1,6 +1,6 @@
 //! What the owner procedures do: HELLO, GRANT, SYNC, RELEASE, SLEEP and WOKE
 //! (`apply` has NAMES and APPLY). A call is checked (connection, session, principal) before anything is looked at.
-use super::{Effects, Ownership, Peer, Pusher};
+use super::{Effects, Ownership, Peer, Pusher, looks::View};
 use crate::{
     export::Export,
     status::{ACCESS, BAD_SESSION, DELAY, INVAL, SERVERFAULT, STALE},
@@ -216,6 +216,9 @@ impl Ownership {
         let room = export.volume.promisable()?;
         let now = self.now();
         let (reply, effects) = {
+            // Held until the copy says what was decided: a request is either
+            // noted as running by now, or looks after the grant is there.
+            let mut view = self.looks.exclude()?;
             let mut table = lock(&self.table)?;
             // A chain read before a move that has since ended is stale.
             if table.moved != moved {
@@ -229,6 +232,7 @@ impl Ownership {
                 .collect();
             table.step(Event::Tick, now);
             let mut busy: Vec<Node> = table.running.values().map(|c| c.node.clone()).collect();
+            busy.extend(self.looks.running()?);
             busy.extend(held);
             let event = Event::Grant {
                 owner: caller.owner,
@@ -241,6 +245,7 @@ impl Ownership {
                 room,
             };
             let out = table.step(event, now);
+            *view = View::of(&table);
             (out.reply, Self::effects(&mut table, &out.proceed, false))
         };
         self.apply(&export.core, effects)?;

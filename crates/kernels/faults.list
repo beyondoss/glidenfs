@@ -50,6 +50,7 @@ mut_drop_window_group
 mut_window_uid_accepted
 mut_forced_loses
 mut_ownership_lends_squashed
+mut_ownership_clear_ignores_waiters
 mut_approval_ignores_mode
 mut_approval_ignores_groups
 mut_switch_uid_first

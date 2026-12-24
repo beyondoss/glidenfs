@@ -72,6 +72,9 @@ use vstd::prelude::*;
 use super::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal};
 
 mod access;
+pub use access::clear;
+#[cfg(verus_keep_ghost)]
+pub use access::clear_of;
 mod end;
 mod grant;
 mod lend;

@@ -182,3 +182,30 @@ fn a_file_with_two_names_is_reached_where_the_owner_found_it() {
     assert_eq!(reach(2, Some(true), false), Reach::Look);
     assert_eq!(reach(1, None, false), Reach::Look);
 }
+
+// Kept: the shell asks `clear` in place of a step, and no wire test reaches a
+// waiter left by one who is let through.
+#[test]
+fn clear_is_false_where_a_step_would_settle_something() {
+    use glidenfs_kernels::ownership::{
+        GrantId, Millis, NodeId, OwnerId,
+        server::{Grant, Waiter, clear},
+    };
+    let node = |ids: &[u64]| ids.iter().copied().map(NodeId).collect::<Vec<_>>();
+    let grants = vec![Grant {
+        number: GrantId(1),
+        owner: OwnerId(1),
+        node: node(&[1, 2]),
+    }];
+    let waiters = vec![Waiter {
+        who: OwnerId(3),
+        node: node(&[1]),
+        until: Millis(9),
+    }];
+    let ask = |who, ids: &[u64]| clear(&grants, &waiters, OwnerId(who), &vec![node(ids)]);
+    assert!(ask(2, &[1, 4]));
+    assert!(ask(1, &[1, 2, 5]), "its own grant");
+    assert!(!ask(2, &[1, 2, 5]), "under another's grant");
+    assert!(!ask(2, &[]), "not known where");
+    assert!(!ask(3, &[1, 4]), "remembered as waiting");
+}

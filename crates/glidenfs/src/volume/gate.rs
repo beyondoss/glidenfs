@@ -5,7 +5,7 @@
 //! last found in; a file with several names, or one found before any owner
 //! came, is not known, and asking for it takes back everything lent.
 use super::*;
-use crate::owner::{Ownership, Pass};
+use crate::owner::{Ownership, Pass, Running};
 use crate::status::{NOENT, NOTDIR, STALE};
 use glidenfs_kernels::ownership::{CAP_BYTES, CAP_ENTRIES, Node, NodeId, is_covered, parents};
 use glidenfs_state::ClientId;
@@ -106,18 +106,25 @@ impl<'a> Files<'a> {
                 renamed: Vec::new(),
             }));
         };
-        // Placing what is touched asks the disk, and a step may write it.
+        // Placing what is touched asks the disk, and a step may write it: a
+        // request that may not wait goes on only where neither is needed.
         if self.must_not_wait.is_some() {
-            return Err(self.waits());
+            if !self.admit_kept(owners, running, &touched_by, op)? {
+                return Err(self.waits());
+            }
+            return Ok(Some(Watch {
+                owners,
+                stamp: owners.parents.stamp(),
+                folder: self.current_real(),
+                _pass: pass,
+                renamed: Vec::new(),
+            }));
         }
         let stamp = owners.parents.stamp();
         let mut touched = Vec::new();
         let mut moved = Vec::new();
         let mut renamed = Vec::new();
-        let current = match self.current {
-            Some(Handle::Real(id)) => Some(id),
-            Some(Handle::Pseudo) | None => None,
-        };
+        let current = self.current_real();
         let saved = match self.saved {
             Some((Handle::Real(id), _)) => Some(id),
             Some((Handle::Pseudo, _)) | None => None,
@@ -161,6 +168,8 @@ impl<'a> Files<'a> {
                 }
             }
         }
+        // Before it runs: a chain read meanwhile is not kept past `seen`.
+        renamed.iter().for_each(|id| owners.parents.forget(*id));
         let client = self.running.client().unwrap_or(ClientId(0));
         owners.access(core, running, client, touched, moved)?;
         let (bytes, inodes) = takes(op);
@@ -174,6 +183,37 @@ impl<'a> Files<'a> {
             folder: current,
             renamed,
         }))
+    }
+
+    fn current_real(&self) -> Option<ObjectId> {
+        match self.current {
+            Some(Handle::Real(id)) => Some(id),
+            Some(Handle::Pseudo) | None => None,
+        }
+    }
+
+    /// Admit an operation on the current object from what is kept alone: its
+    /// chain, and the copy of the grants. False: ask on a thread that may
+    /// wait.
+    fn admit_kept(
+        &self,
+        owners: &Ownership,
+        running: &mut Running<'_>,
+        touched_by: &Touch<'_>,
+        op: &FileOp<'_>,
+    ) -> Result<bool> {
+        if !matches!(touched_by, Touch::Current) || takes(op) != (0, 0) {
+            return Ok(false);
+        }
+        let touched = match self.current_real() {
+            Some(id) => match owners.parents.chain(id) {
+                Some(chain) => vec![chain],
+                None => return Ok(false),
+            },
+            None => Vec::new(),
+        };
+        let client = self.running.client().unwrap_or(ClientId(0));
+        owners.admit_on_copy(running, client, &touched)
     }
 
     /// After the operation: remember where an object was found, and forget
@@ -234,9 +274,9 @@ impl Volume {
     }
 
     /// A descriptor that writes to `id`, for what will be written out.
-    pub(crate) fn writer(&self, core: &Core, id: ObjectId) -> Result<File> {
-        let pin = self.pin_of(core, id)?;
-        disk::server::open_allowed(&AsServer::server(), &pin, 2)
+    #[allow(clippy::unused_self, reason = "it is the volume's file it opens")]
+    pub(crate) fn writer(&self, pin: &File) -> Result<File> {
+        disk::server::open_allowed(&AsServer::server(), pin, 2)
     }
 
     /// The fileids from the export root to the directory behind `dir`.
@@ -268,6 +308,16 @@ impl Volume {
 
     /// The chain of `id`, empty when it is not known.
     pub(crate) fn chain_of(&self, core: &Core, owners: &Ownership, id: ObjectId) -> Result<Node> {
+        if let Some(chain) = owners.parents.chain(id) {
+            return Ok(chain);
+        }
+        let stamp = owners.parents.stamp();
+        let chain = self.read_chain(core, owners, id)?;
+        owners.parents.keep_chain(id, &chain, stamp);
+        Ok(chain)
+    }
+
+    fn read_chain(&self, core: &Core, owners: &Ownership, id: ObjectId) -> Result<Node> {
         let pin = self.pin_of(core, id)?;
         let metadata = Self::metadata(&pin)?;
         if metadata.is_dir() {

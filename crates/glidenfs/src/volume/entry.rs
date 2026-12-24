@@ -1,6 +1,7 @@
 //! One change of a holder's log, carried out. Everything it names must be
 //! known to lie under the folder that was lent; what cannot be placed there is
 //! refused, never guessed.
+use super::execute::Pinned;
 use super::redo::{MADE, made_value};
 use super::*;
 use crate::owner::{
@@ -28,6 +29,19 @@ type Target = (ObjectId, Arc<data::Descriptor>);
 pub(crate) struct Placed {
     pub(super) first: Option<Target>,
     pub(super) second: Option<Target>,
+    /// For a write: the descriptor held for its write-out.
+    writer: Option<Arc<File>>,
+}
+
+impl Placed {
+    /// The first object named, for what is done to it before the change.
+    pub(crate) fn first(&self) -> Option<(ObjectId, &File)> {
+        self.first.as_ref().map(|(id, pin)| (*id, &***pin))
+    }
+
+    pub(crate) fn writes_to(&mut self, file: Arc<File>) {
+        self.writer = Some(file);
+    }
 }
 
 /// Where what a change names is.
@@ -106,6 +120,7 @@ impl Volume {
         let mut placed = Placed {
             first: None,
             second: None,
+            writer: None,
         };
         for (object, into) in [(first, &mut placed.first), (second, &mut placed.second)] {
             if let Some(object) = object {
@@ -131,13 +146,17 @@ impl Volume {
             return self.settled(lent, change, placed);
         }
         let server = AsServer::server();
-        let Placed { first, second } = placed;
+        let Placed {
+            first,
+            second,
+            writer,
+        } = placed;
         let first = || first.ok_or(SERVERFAULT);
         let second = || second.ok_or(SERVERFAULT);
         match *change {
             wire::Change::Write { offset, data, .. } => {
                 let (_, pin) = first()?;
-                let file = disk::server::open_allowed(&server, &pin, 2)?;
+                let file = writer.ok_or(SERVERFAULT)?;
                 file.write_all_at(data.0, offset)?;
                 Self::dated(lent, &pin)?;
             }
@@ -322,7 +341,10 @@ impl Volume {
         folder: ObjectId,
         id: u64,
     ) -> Result<ObjectId> {
-        let made = self.identify(pin)?.id;
+        let Pinned { file, id: made, .. } = self.identify(pin)?;
+        let pin = data::Descriptor::pin(file);
+        lent.owners
+            .keep(OwnerId(lent.owner), lent.grant, made, &pin)?;
         let stamp = lent.owners.parents.stamp();
         lent.owners.parents.remember(made, folder, stamp);
         lent.owners
@@ -435,6 +457,10 @@ impl Volume {
                 None => return Self::missing(lent, Some(id.0)),
             },
         };
+        let owner = OwnerId(lent.owner);
+        if let Some(pin) = lent.owners.kept(owner, lent.grant, id)? {
+            return Ok(Located::At((id, pin)));
+        }
         let pin = match self.pin_of(lent.core, id) {
             Ok(pin) => pin,
             Err(STALE) => return Self::missing(lent, None),
@@ -442,11 +468,11 @@ impl Volume {
         };
         let metadata = Self::metadata(&pin)?;
         if metadata.is_dir() {
-            return if is_covered(lent.folder, &self.climb_chain(&pin)?) {
-                Ok(Located::At((id, pin)))
-            } else {
-                Err(ACCESS)
-            };
+            if !is_covered(lent.folder, &self.climb_chain(&pin)?) {
+                return Err(ACCESS);
+            }
+            lent.owners.keep(owner, lent.grant, id, &pin)?;
+            return Ok(Located::At((id, pin)));
         }
         if lent.made.keeps(id) {
             return Ok(Located::At((id, pin)));
@@ -457,11 +483,14 @@ impl Volume {
             None => None,
         };
         let mut seen = false;
-        for folder in lent.owners.reached.of(OwnerId(lent.owner), id, lent.grant) {
+        for folder in lent.owners.reached.of(owner, id, lent.grant) {
             seen |= self.covers(lent, folder)? == Some(true);
         }
         match reach(metadata.nlink(), known, seen) {
-            Reach::Run => Ok(Located::At((id, pin))),
+            Reach::Run => {
+                lent.owners.keep(owner, lent.grant, id, &pin)?;
+                Ok(Located::At((id, pin)))
+            }
             Reach::Look => Ok(Located::Unplaced),
             Reach::Refuse => Err(ACCESS),
         }

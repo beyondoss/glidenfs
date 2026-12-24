@@ -9,7 +9,7 @@ use super::{
 use crate::{
     core::ObjectId,
     export::Export,
-    status::{DELAY, GRACE, INVAL, IO, STALE},
+    status::{DELAY, GRACE, INVAL, IO, SERVERFAULT, STALE},
     sync::lock,
     volume::{Lent, Placed, Placing, redo::Handles, redo::Recovering},
     xdr::{Result, Status},
@@ -263,7 +263,7 @@ impl Ownership {
         planned: Planned,
         names: Option<&NameChange>,
     ) -> Result<Option<ObjectId>> {
-        let placed = match planned {
+        let mut placed = match planned {
             Planned::Run(placed) => placed,
             Planned::Gone => return Ok(None),
             Planned::Skip => {
@@ -285,16 +285,21 @@ impl Ownership {
                     })?;
             }
         }
-        // Held before the write, so that its write-out can fail.
-        if let wire::Change::Write { file, .. } = args.change {
-            let id = match file {
-                wire::Object::Held { handle } => export.volume.object_of(handle.0)?,
-                wire::Object::Created { id } => lent.made.get(id.0).ok_or(STALE)?,
-            };
-            let at = lent.at;
-            self.touching(OwnerId(lent.owner), id, at, || {
-                export.volume.writer(&export.core, id)
-            })?;
+        match args.change {
+            // Held before the write, so that its write-out can fail.
+            wire::Change::Write { .. } => {
+                let (id, pin) = placed.first().ok_or(SERVERFAULT)?;
+                let file = self.touching(OwnerId(lent.owner), id, lent.at, || {
+                    export.volume.writer(pin)
+                })?;
+                placed.writes_to(file);
+            }
+            // Before the change: one that fails half way has dropped them too.
+            wire::Change::Rename { .. }
+            | wire::Change::Remove { .. }
+            | wire::Change::Link { .. }
+            | wire::Change::Drop { .. } => self.forget_kept(OwnerId(lent.owner))?,
+            wire::Change::Create { .. } | wire::Change::Setattr { .. } => {}
         }
         export.volume.enact(lent, &args.change, placed)
     }

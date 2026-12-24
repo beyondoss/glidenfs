@@ -18,13 +18,16 @@ pub(super) const HELD: usize = 64;
 pub(super) struct Touched(HashMap<ObjectId, (Arc<File>, u64)>);
 
 impl Touched {
-    /// Change `at` writes to `id`: whether the file is held already.
-    pub(super) fn again(&mut self, id: ObjectId, at: u64) -> bool {
-        self.0.get_mut(&id).map(|held| held.1 = at).is_some()
+    /// Change `at` writes to `id`: the file, if it is held already.
+    pub(super) fn again(&mut self, id: ObjectId, at: u64) -> Option<Arc<File>> {
+        self.0.get_mut(&id).map(|held| {
+            held.1 = at;
+            Arc::clone(&held.0)
+        })
     }
 
-    pub(super) fn hold(&mut self, id: ObjectId, file: File, at: u64) {
-        self.0.insert(id, (Arc::new(file), at));
+    pub(super) fn hold(&mut self, id: ObjectId, file: Arc<File>, at: u64) {
+        self.0.insert(id, (file, at));
     }
 
     pub(super) fn full(&self) -> bool {
@@ -59,12 +62,12 @@ mod tests {
     fn a_file_written_during_a_sync_is_kept() -> io::Result<()> {
         let id = |byte| ObjectId::new(&[byte]).unwrap_or_else(|| unreachable!());
         let mut touched = Touched::default();
-        touched.hold(id(1), File::open("/dev/null")?, 4);
-        touched.hold(id(2), File::open("/dev/null")?, 5);
-        assert!(touched.again(id(1), 7));
+        touched.hold(id(1), Arc::new(File::open("/dev/null")?), 4);
+        touched.hold(id(2), Arc::new(File::open("/dev/null")?), 5);
+        assert!(touched.again(id(1), 7).is_some());
         touched.written(5);
-        assert!(touched.again(id(1), 8));
-        assert!(!touched.again(id(2), 9));
+        assert!(touched.again(id(1), 8).is_some());
+        assert!(touched.again(id(2), 9).is_none());
         Ok(())
     }
 }

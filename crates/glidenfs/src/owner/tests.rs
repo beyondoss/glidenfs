@@ -709,6 +709,85 @@ fn a_kept_file_is_known_after_a_restart() -> Result<()> {
     Ok(())
 }
 
+/// What is kept of an object to spare a look up goes with its name, and with
+/// the grant.
+#[test]
+fn what_is_kept_goes_with_the_name_and_the_grant() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let lent = fixture.lent_handle()?;
+    let lent = wire::Object::Held {
+        handle: Bytes(&lent),
+    };
+    let apply = |holder: &mut Client, grant, seq, change| -> Result<bool> {
+        let args = wire::ApplyArgs {
+            session: wire::SessionId(holder.session),
+            grant,
+            at: wire::Position {
+                boot: wire::Boot(1),
+                seq: wire::Seq(seq),
+            },
+            time: glidenfs_wire::attr::Time::default(),
+            change,
+        };
+        let mut results = Output::default();
+        let answer: Answer<wire::Apply> =
+            fixture.call(holder, procedure::APPLY, &encoded(&args)?, &mut results)?;
+        Ok(matches!(answer, Answer::Done(wire::Apply::Taken(a)) if a.upto.seq.0 == seq))
+    };
+    let create = |name, id| wire::Change::Create {
+        parent: lent,
+        name: Bytes(name),
+        id: wire::Made(id),
+        new: wire::New::File {},
+        mode: 0o644,
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+    };
+    let write = |id| wire::Change::Write {
+        file: wire::Object::Created { id: wire::Made(id) },
+        offset: 0,
+        data: Bytes(b"x"),
+    };
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    assert!(apply(&mut holder, grant, 1, create(b"g", 1))?);
+    assert!(apply(&mut holder, grant, 2, write(1))?);
+    assert!(owners.kept_count()? > 0);
+    let release = wire::ReleaseArgs {
+        session: wire::SessionId(holder.session),
+        grant,
+    };
+    let mut results = Output::default();
+    let answer: Answer<wire::Released> = fixture.call(
+        &mut holder,
+        procedure::RELEASE,
+        &encoded(&release)?,
+        &mut results,
+    )?;
+    assert!(matches!(answer, Answer::Done(_)));
+    assert_eq!(owners.kept_count()?, 0, "the grant has ended");
+
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    assert!(apply(&mut holder, grant, 3, create(b"f", 2))?);
+    assert!(apply(&mut holder, grant, 4, write(2))?);
+    let remove = wire::Change::Remove {
+        parent: lent,
+        name: Bytes(b"f"),
+        directory: false,
+        keep: None,
+    };
+    assert!(apply(&mut holder, grant, 5, remove)?);
+    assert_eq!(owners.kept_count()?, 0, "a name has gone");
+    assert!(
+        !apply(&mut holder, grant, 6, write(2))?,
+        "the file has gone"
+    );
+    Ok(())
+}
+
 /// The policies under which the server could not stand in for the check it
 /// gives up under a grant.
 pub(super) fn untrusting() -> [Policy; 2] {

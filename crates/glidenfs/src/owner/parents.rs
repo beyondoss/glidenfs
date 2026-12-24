@@ -2,8 +2,11 @@
 //! handle can be placed. Bounded; what is not remembered is not known, which
 //! takes back everything lent (`ownership::parents`).
 use crate::{core::ObjectId, sync::lock};
-use glidenfs_kernels::ownership::{GrantId, OwnerId};
-use std::{collections::HashMap, sync::Mutex};
+use glidenfs_kernels::ownership::{GrantId, Node, OwnerId};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, RwLock},
+};
 
 /// The most files remembered: about 40 bytes each.
 const FILES: usize = 1 << 18;
@@ -11,20 +14,23 @@ const FILES: usize = 1 << 18;
 #[derive(Default)]
 struct Map {
     folders: HashMap<ObjectId, ObjectId>,
+    /// Where objects were last found to lie, so that a request on one climbs
+    /// no `..`. Anything forgotten may have moved a folder: all of it goes.
+    chains: HashMap<ObjectId, Node>,
     /// Counts what was forgotten, so that a lookup that began before does not
     /// put back a folder a rename has made wrong.
     forgotten: u64,
 }
 
 pub(crate) struct Parents {
-    map: Mutex<Map>,
+    map: RwLock<Map>,
     most: usize,
 }
 
 impl Default for Parents {
     fn default() -> Self {
         Self {
-            map: Mutex::default(),
+            map: RwLock::default(),
             most: FILES,
         }
     }
@@ -41,11 +47,13 @@ impl Parents {
 
     /// Taken before the name is looked up, and given to [`Self::remember`].
     pub(crate) fn stamp(&self) -> u64 {
-        lock(&self.map).map_or(u64::MAX, |map| map.forgotten)
+        self.map.read().map_or(u64::MAX, |map| map.forgotten)
     }
 
     pub(crate) fn remember(&self, file: ObjectId, folder: ObjectId, stamp: u64) {
-        let Ok(mut map) = lock(&self.map) else { return };
+        let Ok(mut map) = self.map.write() else {
+            return;
+        };
         if map.forgotten != stamp {
             return;
         }
@@ -59,14 +67,38 @@ impl Parents {
     }
 
     pub(crate) fn forget(&self, file: ObjectId) {
-        if let Ok(mut map) = lock(&self.map) {
+        if let Ok(mut map) = self.map.write() {
             map.folders.remove(&file);
+            map.chains.clear();
             map.forgotten += 1;
         }
     }
 
+    /// The chain of `id`, if nothing has been forgotten since it was kept.
+    pub(crate) fn chain(&self, id: ObjectId) -> Option<Node> {
+        self.map.read().ok()?.chains.get(&id).cloned()
+    }
+
+    /// Keep the chain read since `stamp` was taken. One that is not known may
+    /// become known, so it is read again.
+    pub(crate) fn keep_chain(&self, id: ObjectId, chain: &Node, stamp: u64) {
+        if chain.is_empty() {
+            return;
+        }
+        let Ok(mut map) = self.map.write() else {
+            return;
+        };
+        if map.forgotten != stamp {
+            return;
+        }
+        if map.chains.len() >= self.most {
+            map.chains.clear();
+        }
+        map.chains.insert(id, chain.clone());
+    }
+
     pub(crate) fn of(&self, file: ObjectId) -> Option<ObjectId> {
-        lock(&self.map).ok()?.folders.get(&file).copied()
+        self.map.read().ok()?.folders.get(&file).copied()
     }
 }
 
@@ -153,5 +185,27 @@ impl Reached {
         if let Ok(mut owners) = lock(&self.owners) {
             owners.remove(&owner);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Kept: which rename makes a chain wrong is not told apart, and a read that
+    // overlaps one is a race no wire test can time.
+    #[test]
+    #[allow(clippy::unreachable, reason = "one byte is a handle")]
+    fn a_kept_chain_goes_with_anything_forgotten() {
+        let id = |byte| ObjectId::new(&[byte]).unwrap_or_else(|| unreachable!());
+        let parents = Parents::default();
+        let chain = vec![glidenfs_kernels::ownership::NodeId(1)];
+        let before = parents.stamp();
+        parents.keep_chain(id(1), &chain, before);
+        assert!(parents.chain(id(1)).is_some());
+        parents.forget(id(2));
+        assert!(parents.chain(id(1)).is_none());
+        parents.keep_chain(id(1), &chain, before);
+        assert!(parents.chain(id(1)).is_none(), "read before the rename");
     }
 }

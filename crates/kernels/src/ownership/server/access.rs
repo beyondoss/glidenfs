@@ -14,7 +14,7 @@ use super::list::{
     cool, expire, find_log, forget, gave_up, recall_one, served, waiting, with, without,
 };
 use super::log::put;
-use super::{Event, Grant, Log, Out, Reply, Server};
+use super::{Event, Grant, Log, Out, Reply, Server, Waiter};
 #[cfg(verus_keep_ghost)]
 use super::{
     MAX_WAITERS, explained, gone_quiet, has_owner, in_the_way, inv, kept, numbers, running, sound,
@@ -71,6 +71,82 @@ fn blocker(grants: &Vec<Grant>, who: OwnerId, touched: &Vec<Node>, moves: bool) 
         i += 1;
     }
     None
+}
+
+/// Whether an access that moves nothing has nothing to settle: no grant is in
+/// its way and nothing is remembered of who asks. [`access`] then admits it and
+/// changes nothing, so a shell may ask this of a copy of the grants and waiters
+/// instead of taking a step.
+pub open spec fn clear_of(
+    grants: Seq<Grant>,
+    waiters: Seq<Waiter>,
+    who: OwnerId,
+    touched: Seq<Node>,
+) -> bool {
+    &&& forall|i: int, t: int|
+        0 <= i < grants.len() && 0 <= t < touched.len() ==> !in_the_way(
+            #[trigger] grants[i],
+            who,
+            (#[trigger] touched[t])@,
+            false,
+        )
+    &&& forall|w: int| 0 <= w < waiters.len() ==> (#[trigger] waiters[w]).who != who
+}
+
+pub fn clear(grants: &Vec<Grant>, waiters: &Vec<Waiter>, who: OwnerId, touched: &Vec<Node>) -> (result:
+    bool)
+    ensures
+        result == clear_of(grants@, waiters@, who, touched@),
+{
+    let mut i: usize = 0;
+    while i < grants.len()
+        invariant
+            i <= grants.len(),
+            forall|k: int, t: int|
+                0 <= k < i && 0 <= t < touched@.len() ==> !in_the_way(
+                    #[trigger] grants@[k],
+                    who,
+                    (#[trigger] touched@[t])@,
+                    false,
+                ),
+        decreases grants.len() - i,
+    {
+        let grant = &grants[i];
+        let mut t: usize = 0;
+        while t < touched.len()
+            invariant
+                i < grants.len(),
+                *grant == grants@[i as int],
+                t <= touched.len(),
+                forall|u: int|
+                    0 <= u < t ==> !in_the_way(*grant, who, (#[trigger] touched@[u])@, false),
+            decreases touched.len() - t,
+        {
+            if grant.owner.0 != who.0 && (touched[t].len() == 0 || is_covered(
+                &grant.node,
+                &touched[t],
+            )) {
+                assert(in_the_way(grants@[i as int], who, touched@[t as int]@, false));
+                return false;
+            }
+            t += 1;
+        }
+        i += 1;
+    }
+    let mut w: usize = 0;
+    while w < waiters.len()
+        invariant
+            w <= waiters.len(),
+            forall|k: int| 0 <= k < w ==> (#[trigger] waiters@[k]).who != who,
+        decreases waiters.len() - w,
+    {
+        if waiters[w].who.0 == who.0 {
+            assert(waiters@[w as int].who == who);
+            return false;
+        }
+        w += 1;
+    }
+    true
 }
 
 /// Who asked waits, and is remembered.
@@ -147,6 +223,8 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
         inv(s),
     ensures
         inv(result.0),
+        !moves && clear_of(s.grants@, s.waiters@, who, touched@) ==> result.0 == s
+            && result.1.reply is Admit && result.1.proceed@.len() == 0,
         result.0.last == s.last,
         kept(result.0.grants@, s.grants@),
         result.1.reply is Admit || result.1.reply is Wait || result.1.reply is Flush,
@@ -171,9 +249,13 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
             0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started.0
                 > s.logs@[k].applied.0;
     }
+    if !moves && clear(&s.grants, &s.waiters, who, &touched) {
+        return (s, Out { reply: Reply::Admit, proceed });
+    }
     loop
         invariant
             inv(s),
+            !(!moves && clear_of(start.grants@, start.waiters@, who, touched@)),
             s.last == start.last,
             s.waiters == start.waiters,
             event == (Event::Access { who, touched, moves }),
