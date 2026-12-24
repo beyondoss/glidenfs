@@ -4,10 +4,14 @@ use crate::wire::{Boot, Client, Res, fail};
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    io::{BufRead, BufReader, Write},
-    net::TcpStream,
+    io::{BufRead, BufReader, IoSlice, Write},
+    net::{TcpListener, TcpStream},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, PoisonError, mpsc},
     time::{Duration, Instant},
 };
@@ -42,7 +46,8 @@ impl Folder {
 
 pub(crate) struct Launched {
     pub(crate) child: Child,
-    stdin: Option<ChildStdin>,
+    /// A socket, as a launcher's is, so descriptors can go with a line.
+    stdin: Option<UnixStream>,
     lines: mpsc::Receiver<String>,
     said: Arc<Mutex<String>>,
     /// `BUSY` and `IDLE` lines, which come between any others, not yet asked
@@ -63,12 +68,15 @@ impl Launched {
             command.arg(LO).arg(folder.port.to_string());
             command.arg(&folder.root).arg(LO);
         }
+        let (stdin, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
         let mut child = command
-            .stdin(Stdio::piped())
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())?;
+        // The command holds the server's end until it is dropped.
+        drop(command);
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stderr = child.stderr.take().ok_or("no stderr")?;
         let (send, lines) = mpsc::channel();
@@ -87,7 +95,7 @@ impl Launched {
             }
         });
         Ok(Self {
-            stdin: child.stdin.take(),
+            stdin: Some(stdin),
             child,
             lines,
             said,
@@ -100,6 +108,27 @@ impl Launched {
         stdin
             .write_all(format!("{line}\n").as_bytes())
             .map_err(|e| e.to_string())
+    }
+
+    /// `LISTEN`, with the launcher's socket.
+    pub(crate) fn listen(&mut self, folder: &Folder, listener: &TcpListener) -> Res<()> {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        let line = format!("LISTEN {LO} {}\n", folder.port);
+        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut ancillary = SendAncillaryBuffer::new(&mut space);
+        let fds = [listener.as_fd()];
+        if !ancillary.push(SendAncillaryMessage::ScmRights(&fds)) {
+            return fail("no room for the descriptor");
+        }
+        let stdin = self.stdin.as_ref().ok_or("the pipe is closed")?;
+        sendmsg(
+            stdin,
+            &[IoSlice::new(line.as_bytes())],
+            &mut ancillary,
+            SendFlags::NOSIGNAL,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// The launcher goes away.

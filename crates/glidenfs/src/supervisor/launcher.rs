@@ -30,6 +30,9 @@ pub(super) enum Line {
     /// start then requires to be one export's.
     Revoke(Option<Ipv4Addr>, u16),
     Stop(Name),
+    /// The launcher's own listening socket for the next `ADD` of this name,
+    /// sent with the line.
+    Listen(Name),
     Add(Box<Add>),
 }
 
@@ -83,6 +86,13 @@ impl Line {
             return name(&mut text.split(' '))
                 .filter(|_| text.split(' ').count() == 2)
                 .map(Self::Stop)
+                .ok_or_else(usage);
+        }
+        if let Some(rest) = line.strip_prefix(b"LISTEN ").filter(|_| launched) {
+            let text = std::str::from_utf8(rest).map_err(io::Error::other)?;
+            return name(&mut text.split(' '))
+                .filter(|_| text.split(' ').count() == 2)
+                .map(Self::Listen)
                 .ok_or_else(usage);
         }
         if let Some(rest) = line.strip_prefix(b"ADD ").filter(|_| launched) {

@@ -22,7 +22,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     ffi::OsString,
     io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, TcpListener},
     os::fd::{AsFd, OwnedFd},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -85,6 +85,8 @@ struct Supervisor {
     controller: Option<Controller>,
     /// What an export is started with, for one added later.
     terms: add::Terms,
+    /// Listeners `LISTEN` brought, until their `ADD`.
+    waiting: Vec<(launcher::Name, TcpListener)>,
     /// Under `--launcher`: exports are stopped one by one and reported.
     launcher: Option<Launcher>,
     /// An export failed or was down when the server stopped it.
@@ -161,6 +163,7 @@ impl Supervisor {
             tenants,
             controller,
             terms,
+            waiting: Vec::new(),
             launcher,
             failed: false,
             revocable: flags.controlled(),
@@ -372,18 +375,29 @@ impl Supervisor {
             match line {
                 Line::Revoke(address, port) => self.revocation(address, port, now)?,
                 Line::Stop(name) => self.stop(name, now)?,
+                Line::Listen(name) => {
+                    let fds = self.handed();
+                    self.listen(name, fds)?;
+                }
                 Line::Add(add) => {
-                    let handed = self
-                        .controller
-                        .as_mut()
-                        .filter(|_| matches!(add.folder, launcher::Folder::Handed(_)))
-                        .map(|c| std::mem::take(&mut c.handed))
-                        .unwrap_or_default();
+                    let handed = if matches!(add.folder, launcher::Folder::Handed(_)) {
+                        self.handed()
+                    } else {
+                        Vec::new()
+                    };
                     self.add(*add, handed)?;
                 }
             }
         }
         read
+    }
+
+    /// The descriptors that came and are not yet used.
+    fn handed(&mut self) -> Vec<OwnedFd> {
+        self.controller
+            .as_mut()
+            .map(|c| std::mem::take(&mut c.handed))
+            .unwrap_or_default()
     }
 
     /// `REVOKE`, of the export named. Under a launcher it may be gone by now,
@@ -403,6 +417,7 @@ impl Supervisor {
     /// `STOP`: the export alone drains and is reported by [`Self::retire`].
     /// For one already gone the answer it had is repeated.
     fn stop(&mut self, name: launcher::Name, now: u64) -> io::Result<()> {
+        drop(self.waiting_listener(name));
         if let Some(tenant) = self.tenants.iter_mut().find(|t| t.name == name) {
             return tenant.handle(Event::Stop, now);
         }

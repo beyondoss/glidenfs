@@ -4,12 +4,14 @@
 //! client keeps across the server restart a stop is to it.
 use crate::{
     grace::{BOTH, DENY_NONE, reclaim, reclaim_complete},
-    launched::{Folder, LO, Launched, fault, signal},
+    launched::{Folder, LO, Launched, WAIT, fault, signal},
     restored::{commit, write_unstable},
     server::{Turn, fresh_root},
     wire::{How, Open, Res, fail, free_ports},
 };
 use std::{
+    io::{ErrorKind, Read, Write},
+    net::{TcpListener, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -205,6 +207,63 @@ fn a_lost_or_broken_launcher_drains_every_export() -> Res<()> {
 }
 
 /// The percentile `p` of `samples`, which it sorts.
+/// An RPC NULL (RFC 8881 §16.1) with AUTH_NONE on a connection of its own.
+fn null(port: u16) -> Res<TcpStream> {
+    let mut stream = TcpStream::connect((LO, port)).map_err(|e| e.to_string())?;
+    let words = [0x8000_0028, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0];
+    let call: Vec<u8> = words.iter().flat_map(|w: &u32| w.to_be_bytes()).collect();
+    stream.write_all(&call).map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+/// Whether the NULL sent on `stream` is answered within `wait`.
+fn answered(stream: &mut TcpStream, wait: Duration) -> Res<bool> {
+    stream
+        .set_read_timeout(Some(wait))
+        .map_err(|e| e.to_string())?;
+    let mut reply = [0; 28];
+    match stream.read_exact(&mut reply) {
+        Ok(()) => Ok(reply[4..16] == [0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0]),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+// A launcher that owns the listening socket hands it over before each ADD. A
+// planned restart of the server then refuses nobody: a connection made while
+// no server accepts waits in the backlog and the next server answers it.
+// Without LISTEN, STOP closes the listener as before (the first test above).
+// A socket that is not listening on the export's own address is refused.
+#[test]
+fn a_connection_made_between_servers_waits_on_the_launchers_listener() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let folders = folders("launcher-listen", 2)?;
+    let [a, other] = &folders[..] else {
+        return fail("two folders");
+    };
+    let listener = TcpListener::bind((LO, a.port)).map_err(|e| e.to_string())?;
+    let wrong = TcpListener::bind((LO, other.port)).map_err(|e| e.to_string())?;
+    let mut server = Launched::start(1, &[])?;
+    server.ready(&[])?;
+    server.listen(a, &wrong)?;
+    server.expect(&format!("REFUSED LISTEN {LO} {}", a.port))?;
+    server.listen(a, &listener)?;
+    server.serve(a, "")?;
+    assert!(answered(&mut null(a.port)?, WAIT)?);
+    assert_eq!(server.stop(a)?, "clean");
+    let mut between = null(a.port)?;
+    assert!(!answered(&mut between, Duration::from_millis(300))?);
+    // The server is replaced, not only the export.
+    server.terminate()?;
+    assert!(server.exit()?.success());
+    let mut server = Launched::start(1, &[])?;
+    server.ready(&[])?;
+    server.listen(a, &listener)?;
+    server.serve(a, "")?;
+    assert!(answered(&mut between, WAIT)?);
+    Ok(())
+}
+
 fn percentile(samples: &mut [Duration], p: usize) -> Duration {
     samples.sort();
     let at = (samples.len() * p / 100).min(samples.len().saturating_sub(1));

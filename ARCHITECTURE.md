@@ -133,6 +133,8 @@ Without it nothing below is read or written. An export is named
 | --- | --- |
 | `ADD A P ROOT GRANT [restored] [squash] [any-port] [identity=..]` (in) | Start one more export, sent in one message with its four descriptors on a Unix socket (`glidenfs-prepare --add` writes it). `GRANT` is the whole peer list: what the launcher says at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
 | `REFUSED ADD A P REASON` (out) | Nothing started: `exists` (the name or the folder is another's), `stopping`, `full`, `revoked`, `invalid` (stderr says why), `listen` (the address is taken). |
+| `LISTEN A P` (in) | Optional: the launcher's own listening socket for the next `ADD` of `A P`, one descriptor sent with the line. See [a restart nobody waits for](#a-restart-nobody-waits-for). |
+| `REFUSED LISTEN A P` (out) | The descriptor is not a socket listening on exactly `A P`, or more wait than `SLOTS`; stderr says which. |
 | `STOP A P` (in) | End this export alone. |
 | `IDLE A P` / `BUSY A P` (out) | After `READY`, on each change, within 2 s; never after a `STOP` was taken. `BUSY`: a client with a running lease has a session, or grace still waits for one to come back. A courtesy client, whose lease lapsed, does not make an export busy. |
 | `READY A P` (out) | It has served; once, not per restart. The plain `READY` follows when every command-line export is ready or down. |
@@ -159,7 +161,7 @@ prepares a volume as at start and sends that `ADD`; it refuses a revoked one.
 | A process, draining | `STOPPED A P unclean failed` | unmounts; does not treat the folder as clean |
 | `prepare --add`, before it sends | Nothing: the namespace and mounts die with it | runs it again |
 
-A stop closes the listener, lets running requests finish or fail, syncs what
+A stop closes the server's copy of the listener, lets running requests finish or fail, syncs what
 writeback still owes and then the filesystem (`syncfs`), and only then lets go.
 A repeated `STOP` is ignored while the export drains and answered again
 afterwards. A process in uninterruptible IO is not reaped by its kill, and no
@@ -171,6 +173,27 @@ export has it answers `REVOKE_FAILED`. The end of stdin, or a line that is no
 command, drains every export and ends the server. Once the server is stopping
 it reads no more lines. [The tests](crates/glidenfs/tests/wirefx/launcher.rs)
 drive the binary.
+
+#### A restart nobody waits for
+
+A Linux client whose connect is refused waits 3 s before the next try. A
+socket that stays listening refuses nobody: connections made while no server
+accepts wait in its backlog. The supervisor is what an update replaces, so the
+socket has to be the launcher's, as with systemd socket activation.
+
+**What a launcher must do** (optional; without `LISTEN` the server binds and
+closes its own, as described above). For each export create a TCP socket bound
+to `A P`, `listen` on it, and keep it for as long as the export is meant to
+exist, across servers. Before every `ADD` of it, send `LISTEN A P` with that
+descriptor. To move to a new server: `STOP` each export, end the old server,
+start the new one with no export on its command line, then `LISTEN` and `ADD`
+each. Close the socket only when the export is removed for good, or after
+`DOWN`: until then clients wait on it instead of being refused. Give it a
+backlog of at least every connection that may come back at once (clients x
+`nconnect`); the kernel caps it at `net.core.somaxconn`, 4096 by default,
+which covers 1,024 clients of up to 4 connections each. A backlog too small
+refuses nobody either, but drops the SYN, and TCP sends it again only 1 s
+later.
 
 ## Real file owners
 
