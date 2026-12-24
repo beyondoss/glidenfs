@@ -232,8 +232,9 @@ pub(super) fn finished(
     (after, Out { reply, proceed })
 }
 
-/// Change `seq`, told to run, did not and is to be told again: it is no longer
-/// running, and nothing else about the log moves. What ran stays applied.
+/// Change `seq`, the next to run, did not, and is to be told again: nothing
+/// told to run from it on is running, and nothing else about the log moves.
+/// What ran stays applied.
 pub(super) fn postponed(s: Server, owner: OwnerId, seq: Position) -> (result: Server)
     requires
         inv(s),
@@ -247,17 +248,21 @@ pub(super) fn postponed(s: Server, owner: OwnerId, seq: Position) -> (result: Se
             0 <= i < s.logs@.len() ==> (#[trigger] result.logs@[i]).applied == s.logs@[i].applied
                 && result.logs@[i].durable == s.logs@[i].durable && result.logs@[i].owner
                 == s.logs@[i].owner && result.logs@[i].failed == s.logs@[i].failed,
-        // Only the change that was told to run is taken back.
+        // Only the owner's row moves, and only what was told to run.
         forall|i: int|
-            0 <= i < s.logs@.len() && (s.logs@[i].owner != owner || s.logs@[i].started != seq)
-                ==> #[trigger] result.logs@[i] == s.logs@[i],
+            0 <= i < s.logs@.len() && s.logs@[i].owner != owner ==> #[trigger] result.logs@[i]
+                == s.logs@[i],
+        forall|i: int|
+            0 <= i < s.logs@.len() ==> (#[trigger] result.logs@[i]).started.0
+                <= s.logs@[i].started.0 && result.logs@[i].started.0 >= s.logs@[i].applied.0,
 {
     let Some(i) = find_log(&s.logs, owner) else {
         return s;
     };
     let log = s.logs[i];
     assert(sound(s.logs@[i as int]));
-    if log.started.0 != seq.0 || log.started.0 <= log.applied.0 {
+    // Only the next change runs, and only if it was told to.
+    if seq.0 == 0 || seq.0 - 1 != log.applied.0 || log.started.0 < seq.0 {
         return s;
     }
     let ghost before = s;
@@ -271,10 +276,16 @@ pub(super) fn postponed(s: Server, owner: OwnerId, seq: Position) -> (result: Se
         }
     }
     assert forall|k: int|
-        0 <= k < s.logs@.len() && (before.logs@[k].owner != owner || before.logs@[k].started != seq)
-            implies #[trigger] s.logs@[k] == before.logs@[k] by {
+        0 <= k < s.logs@.len() && before.logs@[k].owner != owner implies #[trigger] s.logs@[k]
+        == before.logs@[k] by {
         if k == i as int {
-            assert(before.logs@[k].owner == owner && before.logs@[k].started == seq);
+            assert(before.logs@[k].owner == owner);
+        }
+    }
+    assert forall|k: int| 0 <= k < s.logs@.len() implies (#[trigger] s.logs@[k]).started.0
+        <= before.logs@[k].started.0 && s.logs@[k].started.0 >= before.logs@[k].applied.0 by {
+        if k != i as int {
+            assert(s.logs@[k] == before.logs@[k]);
         }
     }
     s

@@ -361,10 +361,11 @@ impl World {
     /// again after a while, and the position is not taken.
     fn postpone(&mut self, owner: u64) {
         self.left.postpones -= 1;
-        let Some(index) = self.running.iter().position(|(o, _)| *o == owner) else {
+        if !self.running.iter().any(|(o, _)| *o == owner) {
             return;
-        };
-        self.running.remove(index);
+        }
+        // Nothing told to run after it runs either.
+        self.running.retain(|(o, _)| *o != owner);
         let seq = self
             .server
             .logs
