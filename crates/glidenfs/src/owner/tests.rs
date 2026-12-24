@@ -122,6 +122,24 @@ impl Fixture {
         Ok(Status(Input(&reply.0).word()?))
     }
 
+    /// LOOKUP of `name` in the lent folder, as plain NFS.
+    fn look_up(&self, client: &mut Client, name: &[u8]) -> Result<Status> {
+        client.slot_serial += 1;
+        let mut call = Output::default();
+        call.words(&[0, 1, 5, 53]);
+        call.0.extend_from_slice(&client.session);
+        call.words(&[client.slot_serial, 0, 0, 0, 24, 15]);
+        call.opaque(b"v000")?;
+        call.word(15);
+        call.opaque(b"lent")?;
+        call.word(15);
+        call.opaque(name)?;
+        let mut reply = Output::default();
+        let mut context = Compound::new(call.0.len() + 64, &mut client.bindings);
+        compound(&mut Input(&call.0), &mut reply, &self.export, &mut context)?;
+        Ok(Status(Input(&reply.0).word()?))
+    }
+
     fn call<'a, T: Xdr<'a>>(
         &self,
         client: &mut Client,
@@ -372,7 +390,7 @@ fn a_log_is_applied_inside_the_lent_folder_only() -> Result<()> {
             change,
         };
         let mut results = Output::default();
-        let answer: Answer<wire::Applied> = fixture.call(
+        let answer: Answer<wire::Apply> = fixture.call(
             &mut holder,
             procedure::APPLY,
             &encoded(&args)?,
@@ -381,7 +399,7 @@ fn a_log_is_applied_inside_the_lent_folder_only() -> Result<()> {
         if let Answer::Refused(s) | Answer::Failed { status: s, .. } = &answer {
             eprintln!("apply {seq}: {s:?}");
         }
-        Ok(matches!(answer, Answer::Done(applied) if applied.upto.seq.0 == seq))
+        Ok(matches!(answer, Answer::Done(wire::Apply::Taken(applied)) if applied.upto.seq.0 == seq))
     };
     assert!(send(1, create(lent, b"d", 1, wire::New::Folder {}))?);
     assert!(send(2, create(made(1), b"f", 2, wire::New::File {}))?);
@@ -446,5 +464,134 @@ fn a_log_is_applied_inside_the_lent_folder_only() -> Result<()> {
     };
     assert!(!send(8, create(root, b"out", 4, wire::New::File {}))?);
     assert!(!fixture.root.join("out").exists());
+    Ok(())
+}
+
+/// A planned restart keeps every change an owner was told of: the new server
+/// expects the next one.
+#[test]
+fn a_planned_restart_forgets_no_change() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let lent = fixture.lent_handle()?;
+    let args = wire::ApplyArgs {
+        session: wire::SessionId(holder.session),
+        grant,
+        at: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(1),
+        },
+        time: glidenfs_wire::attr::Time::default(),
+        change: wire::Change::Create {
+            parent: wire::Object::Held {
+                handle: Bytes(&lent),
+            },
+            name: Bytes(b"f"),
+            id: wire::Made(1),
+            new: wire::New::File {},
+            mode: 0o644,
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        },
+    };
+    let mut results = Output::default();
+    let answer: Answer<wire::Apply> = fixture.call(
+        &mut holder,
+        procedure::APPLY,
+        &encoded(&args)?,
+        &mut results,
+    )?;
+    assert!(matches!(answer, Answer::Done(_)));
+    fixture.export.drain()?;
+    let private = fixture.root.with_extension("private");
+    fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
+    let mut again = fixture.client(1, b"holder")?;
+    again.bindings.pusher = Some(Arc::new(Calls::default()));
+    let answer = fixture.hello(&mut again, OWNER, 1)?;
+    assert!(matches!(
+        answer,
+        Answer::Done(wire::Hello::Welcome { applied, .. }) if applied.seq == wire::Seq(1)
+    ));
+    Ok(())
+}
+
+/// A restart forgets where every file is. Unsent writes to files known by
+/// their handle only still arrive: the holder is told to look each one up, and
+/// its owner is not ended. So too when few files can be remembered.
+#[test]
+fn a_file_of_unknown_place_is_looked_up_not_refused() -> Result<()> {
+    const FILES: u64 = 1000;
+    let mut fixture = Fixture::new()?;
+    for n in 0..FILES {
+        fs::write(fixture.root.join(format!("lent/{n}")), b"")?;
+    }
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let handles = (0..FILES)
+        .map(|n| {
+            let file = fs::File::open(fixture.root.join(format!("lent/{n}")))?;
+            Ok(crate::volume::handle_for_test(
+                &fixture.export.volume,
+                &file,
+            )?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let private = fixture.root.with_extension("private");
+    let mut restarted = owners(&private, &fixture.root)?;
+    restarted.parents = super::parents::Parents::holding(16);
+    fixture.export.owners = Some(Box::new(restarted));
+    let mut holder = fixture.client(1, b"holder")?;
+    holder.bindings.pusher = Some(Arc::new(Calls::default()));
+    fixture.hello(&mut holder, OWNER, 1)?;
+    let mut unplaced = 0;
+    for (n, handle) in (0..FILES).zip(&handles) {
+        let name = n.to_string();
+        let args = wire::ApplyArgs {
+            session: wire::SessionId(holder.session),
+            grant,
+            at: wire::Position {
+                boot: wire::Boot(1),
+                seq: wire::Seq(n + 1),
+            },
+            time: glidenfs_wire::attr::Time::default(),
+            change: wire::Change::Write {
+                file: wire::Object::Held {
+                    handle: Bytes(handle),
+                },
+                offset: 0,
+                data: Bytes(name.as_bytes()),
+            },
+        };
+        loop {
+            let mut results = Output::default();
+            let answer: Answer<wire::Apply> = fixture.call(
+                &mut holder,
+                procedure::APPLY,
+                &encoded(&args)?,
+                &mut results,
+            )?;
+            match answer {
+                Answer::Done(wire::Apply::Taken(_)) => break,
+                Answer::Done(wire::Apply::Unplaced { .. }) => {
+                    unplaced += 1;
+                    assert_eq!(fixture.look_up(&mut holder, name.as_bytes())?, OK);
+                }
+                other => {
+                    eprintln!("change {n}: {other:?}");
+                    return Err(ACCESS);
+                }
+            }
+        }
+    }
+    assert_eq!(unplaced, FILES, "none was remembered");
+    for n in 0..FILES {
+        assert_eq!(
+            fs::read(fixture.root.join(format!("lent/{n}")))?,
+            n.to_string().as_bytes()
+        );
+    }
     Ok(())
 }

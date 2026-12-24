@@ -89,8 +89,9 @@ pub(crate) fn call(
                         handle: Bytes(&object[..]),
                     });
                     let made = wire::List::new(made.into_iter().collect()).ok_or(Malformed)?;
-                    Answer::Done(wire::Applied { upto, made }).encode(out)
+                    Answer::Done(wire::Apply::Taken(wire::Applied { upto, made })).encode(out)
                 }
+                Ok(Ran::Unplaced { at }) => Answer::Done(wire::Apply::Unplaced { at }).encode(out),
                 Ok(Ran::Failed { at, status }) => Answer::<()>::Failed { at, status }.encode(out),
                 Err(status) => answer::<()>(out, Err(status)),
             }

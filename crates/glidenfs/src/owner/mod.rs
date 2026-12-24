@@ -488,6 +488,28 @@ impl Ownership {
         Ok(())
     }
 
+    /// Make durable what every owner's log has applied: before a planned
+    /// restart, which then forgets no change.
+    pub(crate) fn write_out(&self, core: &Core) -> Result<()> {
+        let now = self.now();
+        let effects = {
+            let mut table = lock(&self.table)?;
+            let behind: Vec<(OwnerId, Position)> = table
+                .server
+                .logs
+                .iter()
+                .filter(|log| log.applied.0 > log.durable.0)
+                .map(|log| (log.owner, log.applied))
+                .collect();
+            for (owner, upto) in behind {
+                table.step(Event::Sync { owner, upto }, now);
+            }
+            Self::effects(&mut table, &[], false)
+        };
+        self.apply(core, effects)?;
+        Ok(())
+    }
+
     /// The connection `conn` closed: its owner keeps what it has.
     pub(crate) fn closed(&self, conn: u64) {
         if let Ok(mut table) = lock(&self.table) {

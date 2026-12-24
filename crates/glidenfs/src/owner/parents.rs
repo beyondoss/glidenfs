@@ -15,21 +15,40 @@ struct Map {
     forgotten: u64,
 }
 
-#[derive(Default)]
-pub(crate) struct Parents(Mutex<Map>);
+pub(crate) struct Parents {
+    map: Mutex<Map>,
+    most: usize,
+}
+
+impl Default for Parents {
+    fn default() -> Self {
+        Self {
+            map: Mutex::default(),
+            most: FILES,
+        }
+    }
+}
 
 impl Parents {
+    #[cfg(test)]
+    pub(crate) fn holding(most: usize) -> Self {
+        Self {
+            most,
+            ..Self::default()
+        }
+    }
+
     /// Taken before the name is looked up, and given to [`Self::remember`].
     pub(crate) fn stamp(&self) -> u64 {
-        lock(&self.0).map_or(u64::MAX, |map| map.forgotten)
+        lock(&self.map).map_or(u64::MAX, |map| map.forgotten)
     }
 
     pub(crate) fn remember(&self, file: ObjectId, folder: ObjectId, stamp: u64) {
-        let Ok(mut map) = lock(&self.0) else { return };
+        let Ok(mut map) = lock(&self.map) else { return };
         if map.forgotten != stamp {
             return;
         }
-        if map.folders.len() >= FILES && !map.folders.contains_key(&file) {
+        if map.folders.len() >= self.most && !map.folders.contains_key(&file) {
             // Any one: it is then not known, which is safe.
             if let Some(victim) = map.folders.keys().next().copied() {
                 map.folders.remove(&victim);
@@ -39,13 +58,13 @@ impl Parents {
     }
 
     pub(crate) fn forget(&self, file: ObjectId) {
-        if let Ok(mut map) = lock(&self.0) {
+        if let Ok(mut map) = lock(&self.map) {
             map.folders.remove(&file);
             map.forgotten += 1;
         }
     }
 
     pub(crate) fn of(&self, file: ObjectId) -> Option<ObjectId> {
-        lock(&self.0).ok()?.folders.get(&file).copied()
+        lock(&self.map).ok()?.folders.get(&file).copied()
     }
 }

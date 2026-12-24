@@ -3,7 +3,7 @@
 //! refused, never guessed.
 use super::*;
 use crate::owner::{Ownership, applied::Made};
-use crate::status::{INVAL, NOENT, NOTDIR, STALE};
+use crate::status::{INVAL, NOENT, NOTDIR, SERVERFAULT, STALE};
 use disk::entry::Staged;
 use glidenfs_kernels::ownership::{Node, is_covered};
 use glidenfs_wire::owner as wire;
@@ -12,6 +12,15 @@ use std::os::unix::fs::FileExt;
 
 /// The private folder of the names that open files keep after their last one.
 const KEPT: &[u8] = b"kept";
+
+type Target = (ObjectId, Arc<data::Descriptor>);
+
+/// The objects a change names, found and shown to lie under what was lent:
+/// what [`Volume::enact`] works on, never looked up a second time.
+pub(crate) struct Placed {
+    first: Option<Target>,
+    second: Option<Target>,
+}
 
 /// What one change may touch, and what its owner's log has made.
 pub(crate) struct Lent<'a> {
@@ -52,22 +61,57 @@ impl Volume {
         disk::entry::times(&AsServer::server(), pin, &times)
     }
 
-    /// Carry out `change`. A CREATE answers the handle of what it made.
+    /// Find what `change` names. `None` when the folder of one of its files is
+    /// not known, which is no failure: nothing may be done until it is.
+    pub(crate) fn place(
+        &self,
+        lent: &Lent<'_>,
+        change: &wire::Change<'_>,
+    ) -> Result<Option<Placed>> {
+        use wire::Change as C;
+        let (first, second) = match *change {
+            C::Write { file: object, .. } | C::Setattr { object, .. } => (Some(object), None),
+            C::Create { parent, .. } | C::Remove { parent, .. } => (Some(parent), None),
+            C::Rename { from, to, .. } => (Some(from), Some(to)),
+            C::Link { object, parent, .. } => (Some(object), Some(parent)),
+            C::Drop { .. } => (None, None),
+        };
+        let mut placed = Placed {
+            first: None,
+            second: None,
+        };
+        for (object, into) in [(first, &mut placed.first), (second, &mut placed.second)] {
+            if let Some(object) = object {
+                let Some(target) = self.placed(lent, object)? else {
+                    return Ok(None);
+                };
+                *into = Some(target);
+            }
+        }
+        Ok(Some(placed))
+    }
+
+    /// Carry out `change` on what [`Self::place`] found. A CREATE answers the
+    /// handle of what it made.
     pub(crate) fn enact(
         &self,
         lent: &mut Lent<'_>,
         change: &wire::Change<'_>,
+        placed: Placed,
     ) -> Result<Option<ObjectId>> {
         let server = AsServer::server();
+        let Placed { first, second } = placed;
+        let first = || first.ok_or(SERVERFAULT);
+        let second = || second.ok_or(SERVERFAULT);
         match *change {
-            wire::Change::Write { file, offset, data } => {
-                let (_, pin) = self.placed(lent, file)?;
+            wire::Change::Write { offset, data, .. } => {
+                let (_, pin) = first()?;
                 let file = disk::server::open_allowed(&server, &pin, 2)?;
                 file.write_all_at(data.0, offset)?;
                 Self::dated(lent, &pin)?;
             }
-            wire::Change::Setattr { object, set } => {
-                let (_, pin) = self.placed(lent, object)?;
+            wire::Change::Setattr { set, .. } => {
+                let (_, pin) = first()?;
                 if set.uid.is_some() || set.gid.is_some() {
                     disk::entry::owner(&server, &pin, set.uid, set.gid)?;
                 }
@@ -88,16 +132,16 @@ impl Volume {
                 }
             }
             wire::Change::Create {
-                parent,
                 name,
                 id,
                 new,
                 mode,
                 uid,
                 gid,
+                ..
             } => {
                 let name = component(name.0)?;
-                let (folder, dir) = self.folder(lent, parent)?;
+                let (folder, dir) = Self::folder(first()?)?;
                 lent.made.room()?;
                 let pin = self.create_whole(&dir, name, new, (mode, uid, gid))?;
                 Self::dated(lent, &pin)?;
@@ -108,27 +152,17 @@ impl Volume {
                 lent.made.created(id.0, lent.at, made);
                 return Ok(Some(made));
             }
-            wire::Change::Link {
-                object,
-                parent,
-                name,
-            } => {
+            wire::Change::Link { name, .. } => {
                 let name = component(name.0)?;
-                let (_, pin) = self.placed(lent, object)?;
-                let (_, dir) = self.folder(lent, parent)?;
+                let (_, pin) = first()?;
+                let (_, dir) = Self::folder(second()?)?;
                 disk::entry::link(&server, &pin, &dir, name)?;
                 Self::dated(lent, &dir)?;
             }
-            wire::Change::Rename {
-                from,
-                old,
-                to,
-                new,
-                keep,
-            } => {
+            wire::Change::Rename { old, new, keep, .. } => {
                 let (old, new) = (component(old.0)?, component(new.0)?);
-                let (_, from) = self.folder(lent, from)?;
-                let (into, to) = self.folder(lent, to)?;
+                let (_, from) = Self::folder(first()?)?;
+                let (into, to) = Self::folder(second()?)?;
                 if let Some(id) = keep {
                     self.keep(lent, &to, new, id.0, false)?;
                 }
@@ -142,13 +176,13 @@ impl Volume {
                 Self::dated(lent, &to)?;
             }
             wire::Change::Remove {
-                parent,
                 name,
                 directory,
                 keep,
+                ..
             } => {
                 let name = component(name.0)?;
-                let (_, dir) = self.folder(lent, parent)?;
+                let (_, dir) = Self::folder(first()?)?;
                 match keep {
                     Some(id) if !directory => self.keep(lent, &dir, name, id.0, true)?,
                     Some(_) => return Err(INVAL),
@@ -172,44 +206,38 @@ impl Volume {
         Ok(None)
     }
 
-    /// The object `object` names, if it is known to lie under what was lent.
-    fn placed(
-        &self,
-        lent: &Lent<'_>,
-        object: wire::Object<'_>,
-    ) -> Result<(ObjectId, Arc<data::Descriptor>)> {
+    /// The object `object` names, if it lies under what was lent; `None` when
+    /// that is not known.
+    fn placed(&self, lent: &Lent<'_>, object: wire::Object<'_>) -> Result<Option<Target>> {
         let id = match object {
             wire::Object::Held { handle } => object::parse(handle.0)?,
             wire::Object::Created { id } => lent.made.get(id.0).ok_or(STALE)?,
         };
         let pin = self.pin_of(lent.core, id)?;
         let chain = if Self::metadata(&pin)?.is_dir() {
-            Some(self.climb_chain(&pin)?)
+            self.climb_chain(&pin)?
         } else if lent.made.keeps(id) {
-            return Ok((id, pin));
+            return Ok(Some((id, pin)));
         } else {
             // A file has no `..`: the folder it was last found in places it.
-            lent.owners
-                .parents
-                .of(id)
-                .map(|folder| {
-                    let folder = self.pin_of(lent.core, folder)?;
-                    self.climb_chain(&folder)
-                })
-                .transpose()?
+            let Some(folder) = lent.owners.parents.of(id) else {
+                return Ok(None);
+            };
+            // One that has gone places nothing.
+            match self.pin_of(lent.core, folder) {
+                Ok(folder) => self.climb_chain(&folder)?,
+                Err(STALE) => return Ok(None),
+                Err(e) => return Err(e),
+            }
         };
-        match chain {
-            Some(chain) if is_covered(lent.folder, &chain) => Ok((id, pin)),
-            _ => Err(ACCESS),
+        if is_covered(lent.folder, &chain) {
+            Ok(Some((id, pin)))
+        } else {
+            Err(ACCESS)
         }
     }
 
-    fn folder(
-        &self,
-        lent: &Lent<'_>,
-        object: wire::Object<'_>,
-    ) -> Result<(ObjectId, Arc<data::Descriptor>)> {
-        let (id, pin) = self.placed(lent, object)?;
+    fn folder((id, pin): Target) -> Result<Target> {
         if !Self::metadata(&pin)?.is_dir() {
             return Err(NOTDIR);
         }

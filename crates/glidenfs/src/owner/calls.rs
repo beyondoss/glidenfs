@@ -62,6 +62,10 @@ pub(super) enum Greeting {
 
 /// What became of an APPLY.
 pub(super) enum Ran {
+    /// Nothing was done: where a file is is not known.
+    Unplaced {
+        at: wire::Position,
+    },
     Done {
         upto: wire::Position,
         made: Option<(wire::Made, ObjectId)>,
@@ -316,11 +320,45 @@ impl Ownership {
         let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
         let mut made = lock(&log)?;
         let number = GrantId(args.grant.0);
+        let seq = Position(args.at.seq.0);
+        // Only the next change is placed: any other the kernel only answers.
+        let folder = {
+            let table = lock(&self.table)?;
+            let server = &table.server;
+            let next = server
+                .logs
+                .iter()
+                .any(|log| log.owner == owner && log.applied.0.checked_add(1) == Some(seq.0));
+            server
+                .grants
+                .iter()
+                .find(|grant| next && grant.number == number && grant.owner == owner)
+                .map(|grant| grant.node.clone())
+        };
+        let mut lent = folder.as_ref().map(|folder| Lent {
+            core: &export.core,
+            owners: self,
+            folder,
+            owner: owner.0,
+            made: &mut made,
+            at: seq.0,
+            time: args.time,
+        });
+        // Placed before the kernel is told: not knowing where a file is must
+        // end nothing.
+        let placed = match lent.as_ref() {
+            Some(lent) => match export.volume.place(lent, &args.change) {
+                Ok(None) => return Ok(Ran::Unplaced { at: args.at }),
+                Err(DELAY) => return Err(DELAY),
+                placed => placed.transpose(),
+            },
+            None => None,
+        };
         let (reply, effects) = self.step(Event::Change {
             owner,
             boot: Boot(caller.boot),
             number,
-            seq: Position(args.at.seq.0),
+            seq,
         })?;
         self.apply(&export.core, effects)?;
         let seq = match reply {
@@ -344,24 +382,12 @@ impl Ownership {
             Reply::Wait => return Err(DELAY),
             _ => return Err(STALE),
         };
-        let folder = lock(&self.table)?
-            .server
-            .grants
-            .iter()
-            .find(|grant| grant.number == number && grant.owner == owner)
-            .map(|grant| grant.node.clone());
-        let ran = folder.ok_or(STALE).and_then(|folder| {
-            let mut lent = Lent {
-                core: &export.core,
-                owners: self,
-                folder: &folder,
-                owner: owner.0,
-                made: &mut made,
-                at: seq.0,
-                time: args.time,
-            };
-            export.volume.enact(&mut lent, &args.change)
-        });
+        let ran = match (lent.as_mut(), placed) {
+            (Some(lent), Some(placed)) => {
+                placed.and_then(|placed| export.volume.enact(lent, &args.change, placed))
+            }
+            _ => Err(STALE),
+        };
         if matches!(
             args.change,
             wire::Change::Rename { .. } | wire::Change::Remove { .. }
