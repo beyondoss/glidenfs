@@ -2,7 +2,11 @@
 //! volume, read again before each use (what the launcher says at each `ADD` is
 //! the truth about who is allowed):
 //!
-//! `NAME PORT BASE ROOT POOL INC GRANT [prepare words...]`
+//! `NAME PORT BASE ROOT POOL INC GENERATION GRANT [prepare words...]`
+//!
+//! `POOL`, `INC` and `GENERATION` are the control plane's facts of the disk:
+//! GlideFS refuses an attach whose placement generation is older than one it has
+//! seen, which is what keeps the server a volume left from serving it again.
 
 use std::{
     ffi::OsString,
@@ -78,6 +82,7 @@ pub(crate) struct Spec {
     pub(crate) root: PathBuf,
     pub(crate) pool: String,
     pub(crate) inc: String,
+    pub(crate) generation: u64,
     pub(crate) grant: String,
     /// Passed to `glidenfs-prepare --add` with the export.
     pub(crate) words: Vec<String>,
@@ -100,6 +105,7 @@ impl Volumes {
                     root: next()?.into(),
                     pool: next()?,
                     inc: next()?,
+                    generation: next()?.parse().map_err(io::Error::other)?,
                     grant: next()?,
                     words: words.collect(),
                 })

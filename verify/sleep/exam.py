@@ -595,11 +595,12 @@ def many(b, plant, cycles, count=256):
 
 from cases_krb5 import krb5
 from cases_lent import lent
+from cases_move import move
 from cases_numbers import awake, numbers
 
 CASES = {"data": data, "state": state, "boundaries": boundaries, "packets": packets, "update": update, "kills": kills,
          "storage": storage, "rivals": rivals, "stranger": stranger, "many": many,
-         "lent": lent, "krb5": krb5, "numbers": numbers, "awake": awake}
+         "lent": lent, "krb5": krb5, "numbers": numbers, "awake": awake, "move": move}
 
 
 def main():

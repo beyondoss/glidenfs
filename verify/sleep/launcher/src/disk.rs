@@ -94,7 +94,10 @@ impl Disks {
     /// blank.
     pub(crate) fn attach(&self, spec: &Spec, gates: &Gates) -> io::Result<()> {
         if self.attached(&spec.name)?.is_none() {
-            let body = format!(r#"{{"size_gb":{SIZE_GB},"transport":"ublk","ublk_queues":1}}"#);
+            let body = format!(
+                r#"{{"size_gb":{SIZE_GB},"transport":"ublk","ublk_queues":1,"generation":{}}}"#,
+                spec.generation
+            );
             let path = format!(
                 "/api/exports/{}?intent=attach&{}",
                 spec.name,

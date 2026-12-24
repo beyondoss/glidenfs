@@ -7,10 +7,11 @@ import hashlib, http.client, traceback, urllib.error, urllib.request
 WORK = "/srv/sl"                # every parent of a volume root is root's and writable by no one else
 DURABLE = f"{WORK}/durable"     # GlideFS's cache and the launcher's state: the part a power cut may damage
 CG = "/sys/fs/cgroup/gnfs-sleep"
-API = "http://127.0.0.1:9113"
 KEY, KEYSECRET = "benchkey", "benchsecret0123456789"
 S3LOG = f"{WORK}/s3.access.log"
 HOST = "10.50.0.1"
+API = f"http://{HOST}:9113"       # GlideFS, on an address a launcher in another network namespace reaches too
+CG2 = "/sys/fs/cgroup/gnfs-sleep-b"
 STRANGER = "10.50.3.250"         # a caller no grant names
 USER = 5000
 SIZE_GB = 1024
@@ -123,7 +124,7 @@ class Bench:
         self.dir = directory
         self.out, self.bin, self.kit = f"{directory}/out{os.environ.get('SLEEP_LABEL', '')}", f"{directory}/bin", f"{directory}/kit"
         self.gfs = self.gw = None
-        self.guests, self.launchers, self.volumes = [], [], []
+        self.guests, self.launchers, self.volumes, self.others = [], [], [], []
         self.control = None
 
     def rec(self, kind, **kw):
@@ -153,9 +154,10 @@ class Bench:
             sh("mount", "/dev/mapper/durable", DURABLE)
         with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
             f.write("+cpu +io +memory +pids")
-        os.makedirs(CG, exist_ok=True)
-        for f in ("", "/cgroup.procs", "/cgroup.subtree_control", "/cgroup.threads"):
-            os.chown(CG + f, USER, USER)
+        for cg in (CG, CG2):
+            os.makedirs(cg, exist_ok=True)
+            for f in ("", "/cgroup.procs", "/cgroup.subtree_control", "/cgroup.threads"):
+                os.chown(cg + f, USER, USER)
         self.start_s3()
         self.gfs = GlideFS(self)
         self.gfs.start()
@@ -203,6 +205,9 @@ class Bench:
         for l in self.launchers:
             l.kill()
         kill_cgroup(CG)
+        kill_cgroup(CG2)
+        for g in self.others:
+            g.kill()
         if self.gfs:
             self.gfs.kill()
         if self.gw:
@@ -268,9 +273,9 @@ class Bench:
             return not waiting
         wait_for(one, 600, f"guests {list(waiting)} never came", every=0)
 
-    def launcher(self, volumes, hold_ms=2000, plant=None, flags=("--recovery", "--attested"), name=None, binary="glidenfs"):
+    def launcher(self, volumes, hold_ms=2000, plant=None, flags=("--recovery", "--attested"), name=None, binary="glidenfs", **where):
         name = name or f"state{len(self.launchers)}"
-        l = Launcher(self, volumes, hold_ms, plant, flags, f"{DURABLE}/{name}", binary)
+        l = Launcher(self, volumes, hold_ms, plant, flags, f"{DURABLE}/{name}", binary, **where)
         self.launchers.append(l)
         l.start()
         return l
@@ -296,25 +301,26 @@ def cmdline(pid):
 
 # ---------------------------------------------------------------- GlideFS, settings as the lab node, one ublk queue a device
 class GlideFS:
-    def __init__(self, bench):
-        self.bench, self.proc, self.cache = bench, None, f"{DURABLE}/cache"
+    def __init__(self, bench, suffix="", port=9113):
+        self.bench, self.proc, self.cache = bench, None, f"{DURABLE}/cache{suffix}"
+        self.suffix, self.port, self.url = suffix, port, f"http://{HOST}:{port}"
 
     def start(self):
         os.makedirs(f"{self.cache}/tmp", exist_ok=True)
-        cfg = f"{WORK}/glidefs.toml"
+        cfg = f"{WORK}/glidefs{self.suffix}.toml"
         with open(cfg, "w") as f:
             f.write(f'[cache]\ndir = "{self.cache}"\ndisk_size_gb = 30\nmemory_size_gb = 1.0\nssd_cache_size_gb = 10\n\n'
                     f'[storage]\nurl = "s3://glide/data"\n\n[aws]\nendpoint = "http://127.0.0.1:7070"\nallow_http = "true"\n'
                     f'region = "us-east-1"\naccess_key_id = "{KEY}"\nsecret_access_key = "{KEYSECRET}"\n\n'
-                    f'[servers.nbd]\nmax_s3_uploads = 16\napi_address = "127.0.0.1:9113"\n\n[servers.ublk]\nnr_queues = 1\n')
+                    f'[servers.nbd]\nmax_s3_uploads = 16\napi_address = "{HOST}:{self.port}"\n\n[servers.ublk]\nnr_queues = 1\n')
         env = dict(os.environ, TMPDIR=f"{self.cache}/tmp", RUST_LOG="warn", NO_COLOR="1")
-        log = open(f"{self.bench.out}/glidefs.log", "a")
+        log = open(f"{self.bench.out}/glidefs{self.suffix}.log", "a")
         self.proc = subprocess.Popen([f"{self.bench.bin}/glidefs", "run", "-c", cfg], stdout=log, stderr=log, env=env)
 
         def healthy():
-            check(self.proc.poll() is None, "glidefs ended: " + read(f"{self.bench.out}/glidefs.log")[-3000:])
+            check(self.proc.poll() is None, "glidefs ended: " + read(f"{self.bench.out}/glidefs{self.suffix}.log")[-3000:])
             try:
-                return api("GET", "/health", timeout=2)[0] == 200
+                return api("GET", "/health", timeout=2, base=self.url)[0] == 200
             except OSError:
                 return False
         wait_for(healthy, 120, "glidefs not ready")
@@ -335,7 +341,7 @@ class GlideFS:
         self.start()
 
     def exports(self):
-        return {e["name"]: e for e in must("GET", "/api/exports")["exports"]}
+        return {e["name"]: e for e in must("GET", "/api/exports", base=self.url)["exports"]}
 
     def make_blank(self):
         """ext4 as the 1t tier of Beyond's blanks, but with 0.01 % kept back (glidenfs refuses -m 0)."""
@@ -349,8 +355,8 @@ class GlideFS:
         must("DELETE", f"/api/exports/blank{q}")
 
 
-def api(method, path, body=None, timeout=600):
-    req = urllib.request.Request(API + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+def api(method, path, body=None, timeout=600, base=API):
+    req = urllib.request.Request(base + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"content-type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -360,8 +366,8 @@ def api(method, path, body=None, timeout=600):
         return e.code, e.read().decode(errors="replace")
 
 
-def must(method, path, body=None):
-    st, b = api(method, path, body)
+def must(method, path, body=None, base=API):
+    st, b = api(method, path, body, base=base)
     check(st in (200, 201), f"{method} {path}: {st} {b}")
     return b
 
@@ -375,6 +381,8 @@ class Volume:
         self.extra = list(extra)
         self.grant = [HOST, self.peer]
         self.pool = self.inc = self.guest = None
+        self.generation = 1
+        self.server = HOST  # the address its clients use
         os.makedirs(self.root)
 
     def q(self):
@@ -417,30 +425,42 @@ class Volume:
                 with open(f"{self.root}/v000/files/f{n}", "wb") as f:
                     f.write(b"x" * 64)
 
-    def line(self):
-        return f"{self.name} {self.port} {self.base} {self.root} {self.pool} {self.inc} {','.join(self.grant)} {' '.join(self.extra)}".rstrip()
+    def line(self, suffix=""):
+        return (f"{self.name} {self.port} {self.base} {self.root}{suffix} {self.pool} {self.inc} {self.generation} "
+                f"{','.join(self.grant)} {' '.join(self.extra)}").rstrip()
 
 
 # ---------------------------------------------------------------- the launcher, as its caller sees it
 class Launcher:
-    def __init__(self, bench, volumes, hold_ms, plant, flags, state, binary):
+    def __init__(self, bench, volumes, hold_ms, plant, flags, state, binary, address=HOST, api=API, netns=None, cgroup=CG,
+                 suffix="", tokens=None):
+        """`suffix`: where this server mounts the volumes. `tokens`: what another server handed it, as if it had kept it."""
         self.binary = binary
+        self.address, self.api, self.netns, self.cgroup, self.suffix, self.tokens = address, api, netns, cgroup, suffix, tokens or {}
         self.bench, self.volumes, self.hold_ms, self.plant, self.flags, self.state = bench, volumes, hold_ms, plant, flags, state
         self.proc, self.lines = None, []  # (microseconds, volume, text)
 
     def write_volumes(self):
         with open(f"{self.state}/volumes.new", "w") as f:
-            f.write("".join(v.line() + "\n" for v in self.volumes))
+            f.write("".join(v.line(self.suffix) + "\n" for v in self.volumes))
         os.rename(f"{self.state}/volumes.new", f"{self.state}/volumes")
 
     def start(self):
         os.makedirs(f"{self.state}/gates", exist_ok=True)
         os.makedirs(f"{self.state}/claims", exist_ok=True)
         self.write_volumes()
+        os.makedirs(f"{self.state}/kept", exist_ok=True)
+        for name, token in self.tokens.items():
+            with open(f"{self.state}/kept/{name}", "w") as f:
+                f.write(token)
+        self.tokens = {}
+        for v in self.volumes:
+            os.makedirs(v.root + self.suffix, exist_ok=True)
+        enter = ["nsenter", f"--net=/run/netns/{self.netns}"] if self.netns else []
         binary = f"{self.bench.bin}/launcher" + (f"-{self.plant}" if self.plant else "")
-        self.proc = subprocess.Popen([binary, "--state", self.state, "--address", HOST, "--api", API,
+        self.proc = subprocess.Popen([*enter, binary, "--state", self.state, "--address", self.address, "--api", self.api,
                                       "--glidenfs", f"{self.bench.bin}/{self.binary}", "--prepare", f"{self.bench.bin}/glidenfs-prepare",
-                                      "--cgroup", CG, "--user", str(USER), "--hold-ms", str(self.hold_ms), "--slots", "256",
+                                      "--cgroup", self.cgroup, "--user", str(USER), "--hold-ms", str(self.hold_ms), "--slots", "256",
                                       "--", *self.flags],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=open(f"{self.bench.out}/launcher.err", "a"),
                                      text=True)
@@ -540,7 +560,7 @@ class Guest:
         sh("ip", "link", "set", f"tap{i}", "master", "br0", "up")
         cfg = {"boot-source": {"kernel_image_path": f"{self.bench.kit}/vmlinux-x86_64",
                                "boot_args": "console=ttyS0 reboot=k panic=-1 pci=off root=/dev/vda ro init=/init.sh quiet "
-                                            f"port={v.port} id={i} ip={v.peer}::{HOST}:255.255.0.0:vm{i}:eth0:off"},
+                                            f"srv={v.server} port={v.port} id={i} ip={v.peer}::{HOST}:255.255.0.0:vm{i}:eth0:off"},
                "drives": [{"drive_id": "root", "path_on_host": f"{WORK}/base.img", "is_root_device": True, "is_read_only": True}],
                "network-interfaces": [{"iface_id": "eth0", "host_dev_name": f"tap{i}", "guest_mac": "52:54:00:%02x:%02x:%02x" % (0, i // 256, i % 256)}],
                "machine-config": {"vcpu_count": 1, "mem_size_mib": 192}}
@@ -602,7 +622,7 @@ class Guest:
 
 
 # ---------------------------------------------------------------- callers from the host
-def null_call(port, source=None, limit=200):
+def null_call(port, source=None, limit=200, server=HOST):
     """One NFSv4 NULL call on one connection: True if that connection is answered, False if it is closed or refused.
     A caller that never becomes a client."""
     s = socket.socket()
@@ -610,7 +630,7 @@ def null_call(port, source=None, limit=200):
     try:
         if source:
             s.bind((source, 0))
-        s.connect((HOST, port))
+        s.connect((server, port))
         body = struct.pack(">IIIIIIIIII", 0x1234, 0, 2, 100003, 4, 0, 0, 0, 0, 0)
         s.sendall(struct.pack(">I", 0x80000000 | len(body)) + body)
         got = b""
@@ -631,7 +651,7 @@ class Mount:
     def __init__(self, bench, v, name="probe", opts="soft,timeo=600,retrans=2"):
         self.path = f"{WORK}/{name}{v.i}"
         os.makedirs(self.path, exist_ok=True)
-        sh("mount", "-t", "nfs4", "-o", f"vers=4.1,proto=tcp,sec=sys,{opts},port={v.port}", f"{HOST}:/v000", self.path, timeout=600)
+        sh("mount", "-t", "nfs4", "-o", f"vers=4.1,proto=tcp,sec=sys,{opts},port={v.port}", f"{v.server}:/v000", self.path, timeout=600)
 
     def umount(self):
         sh("umount", self.path)

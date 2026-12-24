@@ -9,7 +9,7 @@ export PATH=$PATH:/usr/sbin:/sbin DEBIAN_FRONTEND=noninteractive
 sudo shutdown -c 2>/dev/null || true
 sudo shutdown -h +110 >/dev/null 2>&1
 test -e /dev/kvm || { sudo modprobe kvm_intel 2>/dev/null || sudo modprobe kvm_amd; test -e /dev/kvm; }
-{ sudo apt-get update -qq; sudo apt-get install -y -qq debootstrap nfs-common curl iproute2 tcpdump e2fsprogs libclang-dev dmsetup krb5-user krb5-kdc krb5-admin-server libkrb5-dev iptables; } >/tmp/apt.log 2>&1 || { tail /tmp/apt.log; exit 1; }
+{ sudo apt-get update -qq; sudo apt-get install -y -qq debootstrap nfs-common curl iproute2 tcpdump e2fsprogs libclang-dev dmsetup krb5-user krb5-kdc krb5-admin-server libkrb5-dev iptables iputils-arping; } >/tmp/apt.log 2>&1 || { tail /tmp/apt.log; exit 1; }
 out="$here/out${SLEEP_LABEL:-}"
 mkdir -p "$out"
 (cd "$here/../.." && cargo build -q --release -p glidenfs --features krb5i && cp /work/target/release/glidenfs "$here/bin/glidenfs-krb5") 2>&1 | tail -5
