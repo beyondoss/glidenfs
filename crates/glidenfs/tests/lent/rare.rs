@@ -523,7 +523,10 @@ fn refused_ids(holder: &Path, there: &Path) -> io::Result<()> {
     fs::write(holder.join("one"), b"one")?;
     chown(holder.join("one"), Some(0), Some(0))?;
     // The id a tarball names.
-    invalid("chown", chown(holder.join("one"), Some(1_516_583_083), None))?;
+    invalid(
+        "chown",
+        chown(holder.join("one"), Some(1_516_583_083), None),
+    )?;
     fs::write(holder.join("two"), b"two")?;
     invalid("chgrp", chown(holder.join("two"), None, Some(1000)))?;
     fs::write(holder.join("three"), b"three")?;
@@ -563,12 +566,15 @@ fn fill(export: &Path) -> io::Result<File> {
 /// ended (RFC 8881 §15.1.1.3: NFS4ERR_DELAY, the client "should wait and then
 /// try the request again").
 fn delayed_by_a_full_volume(holder: &Path, export: &Path, there: &Path) -> io::Result<()> {
-    fs::create_dir(holder)?;
+    let at = |what: &'static str| {
+        move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"))
+    };
+    fs::create_dir(holder).map_err(at("mkdir"))?;
     borrow(holder)?;
-    let filler = fill(export)?;
+    let filler = fill(export).map_err(at("fill"))?;
     let data = vec![7_u8; UNSENT];
-    fs::write(holder.join("big"), &data)?;
-    fs::write(holder.join("after"), b"after")?;
+    fs::write(holder.join("big"), &data).map_err(at("write big"))?;
+    fs::write(holder.join("after"), b"after").map_err(at("write after"))?;
     // The server tries for a while and cannot.
     thread::sleep(DURABLE);
     check(
@@ -576,15 +582,15 @@ fn delayed_by_a_full_volume(holder: &Path, export: &Path, there: &Path) -> io::R
         !fs::metadata(there.join("big")).is_ok_and(|m| m.len() == UNSENT as u64),
     )?;
     drop(filler);
-    fs::remove_file(export.join("filler"))?;
-    same_at_the_server(holder, there)?;
+    fs::remove_file(export.join("filler")).map_err(at("remove filler"))?;
+    same_at_the_server(holder, there).map_err(at("same"))?;
     check(
         || "the bytes at the server".into(),
-        fs::read(there.join("big"))? == data,
+        fs::read(there.join("big")).map_err(at("read big"))? == data,
     )?;
     // The owner lives: it is lent the folder and works in it.
-    fs::write(holder.join("late"), b"late")?;
-    File::open(holder)?.sync_all()?;
+    fs::write(holder.join("late"), b"late").map_err(at("write late"))?;
+    File::open(holder)?.sync_all().map_err(at("sync"))?;
     println!("LENT changes the full volume could not run arrived after space was freed");
     Ok(())
 }
