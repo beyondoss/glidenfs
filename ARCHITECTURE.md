@@ -1917,7 +1917,9 @@ asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
 whether anything is in the way (`server::clear`, proven to be what a step would
 answer) and takes no lock that another such request holds but to note itself as
 running. GRANT holds the copy to itself while it decides, so it has either seen
-a request or the request sees the grant. Only a conflict, or an object whose
+a request or the request sees the grant. One of the client that asks does not bar the
+grant (`server::bars`): it would run under the grant just as well, and a client
+working in a folder would otherwise refuse itself every time. Only a conflict, or an object whose
 chain is not kept, goes to the table or to a thread that may wait.
 
 **What an APPLY looks up.** An object found to lie under the folder lent is kept

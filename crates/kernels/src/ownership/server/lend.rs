@@ -27,6 +27,70 @@ use crate::ownership::{covers, overlapping};
 
 verus! {
 
+/// A plain request at the server that moves nothing, and the client that sent
+/// it.
+#[derive(Debug)]
+pub struct Look {
+    pub client: u64,
+    pub node: Node,
+}
+
+/// Whether `node` is where a request of another client than `asker` is.
+pub open spec fn anothers(looks: Seq<Look>, asker: u64, node: Node) -> bool {
+    exists|i: int|
+        0 <= i < looks.len() && (#[trigger] looks[i]).client != asker && looks[i].node == node
+}
+
+/// The requests that bar lending to `asker`: every one of another client. Its
+/// own do not: whichever of the two is taken first, such a request runs, as
+/// the holder's plain requests under its grant do, and a client that keeps
+/// working in a folder would otherwise always refuse itself.
+pub fn bars(looks: Vec<Look>, asker: u64) -> (nodes: Vec<Node>)
+    ensures
+        forall|k: int| 0 <= k < nodes@.len() ==> anothers(looks@, asker, #[trigger] nodes@[k]),
+        forall|i: int|
+            0 <= i < looks@.len() && (#[trigger] looks@[i]).client != asker ==> nodes@.contains(
+                looks@[i].node,
+            ),
+{
+    let ghost all = looks@;
+    let mut looks = looks;
+    let mut nodes: Vec<Node> = Vec::new();
+    while looks.len() > 0
+        invariant
+            looks.len() <= all.len(),
+            looks@ == all.take(looks@.len() as int),
+            forall|k: int| 0 <= k < nodes@.len() ==> anothers(all, asker, #[trigger] nodes@[k]),
+            forall|i: int|
+                looks@.len() <= i < all.len() && (#[trigger] all[i]).client != asker
+                    ==> nodes@.contains(all[i].node),
+        decreases looks.len(),
+    {
+        let ghost at = looks@.len() - 1;
+        let ghost before = nodes@;
+        let Some(look) = looks.pop() else {
+            break;
+        };
+        assert(look == all[at]);
+        if look.client != asker {
+            nodes.push(look.node);
+            assert(nodes@[before.len() as int] == all[at].node);
+        }
+        assert forall|i: int|
+            looks@.len() <= i < all.len() && (#[trigger] all[i]).client != asker implies nodes@.contains(
+            all[i].node,
+        ) by {
+            if i == at {
+                assert(nodes@[before.len() as int] == all[i].node);
+            } else {
+                let k = choose|k: int| 0 <= k < before.len() && before[k] == all[i].node;
+                assert(nodes@[k] == all[i].node);
+            }
+        }
+    }
+    nodes
+}
+
 /// Whether `node` may be lent to `who`: no grant and no running move at, above
 /// or below it, nobody else using anything at or below it or anything whose
 /// folder is not known, and nobody else waiting for, or recently contending, a

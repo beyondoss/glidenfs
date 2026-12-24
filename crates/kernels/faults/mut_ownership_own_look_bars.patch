@@ -1,0 +1,13 @@
+A client that works in a folder refuses itself the folder every time.
+tests: only_another_clients_request_bars_a_grant
+--- a/crates/kernels/src/ownership/server/lend.rs
++++ b/crates/kernels/src/ownership/server/lend.rs
+@@ -72,7 +72,7 @@
+             break;
+         };
+         assert(look == all[at]);
+-        if look.client != asker {
++        if look.client != asker || asker != 0 {
+             nodes.push(look.node);
+             assert(nodes@[before.len() as int] == all[at].node);
+         }

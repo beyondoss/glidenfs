@@ -238,6 +238,18 @@ fn a_new_object_is_named_by_id_until_its_create_is_durable() {
     assert!(holder::named_by_handle(None, Position(0)));
 }
 
+/// A client that keeps working in a folder asks for it while its own request is
+/// there.
+#[test]
+fn only_another_clients_request_bars_a_grant() {
+    let look = |client, nodes: &[u64]| server::Look {
+        client,
+        node: chain(nodes),
+    };
+    let looks = vec![look(1, &[1, 2]), look(2, &[1, 3]), look(1, &[1])];
+    assert_eq!(server::bars(looks, 1), [chain(&[1, 3])]);
+}
+
 /// A holder of nothing, asked for a grant back: the server may be waiting for
 /// it, so it is told at once.
 #[test]

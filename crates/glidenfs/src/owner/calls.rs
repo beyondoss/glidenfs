@@ -10,7 +10,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Position, Principal,
     parents::running_at,
-    server::{Event, Reply},
+    server::{Event, Reply, bars},
 };
 use glidenfs_state::{ClientId, SessionId};
 use glidenfs_wire::owner as wire;
@@ -188,13 +188,13 @@ impl Ownership {
         })
     }
 
-    /// Every node a request has its hands on: one noted where its file no
-    /// longer is may have it in the folder asked for.
-    fn busy(&self, table: &super::Table) -> Result<Vec<Node>> {
+    /// Every node a request has its hands on that bars `asker`: one noted
+    /// where its file no longer is may have it in the folder asked for.
+    fn busy(&self, table: &super::Table, asker: ClientId) -> Result<Vec<Node>> {
         let stamp = self.parents.stamp();
         let placed = |c: &super::Claim| running_at(c.node.clone(), c.read_at, stamp);
         let mut busy: Vec<Node> = table.running.values().map(placed).collect();
-        busy.extend(self.looks.running(stamp)?);
+        busy.extend(bars(self.looks.running(stamp)?, asker.0));
         Ok(busy)
     }
 
@@ -237,7 +237,7 @@ impl Ownership {
             let mut table = lock(&self.table)?;
             let moving = table.moving();
             table.step(Event::Tick, now);
-            let busy = self.busy(&table)?;
+            let busy = self.busy(&table, caller.client)?;
             let taking = self.taking(&table);
             let event = Event::Grant {
                 owner: caller.owner,

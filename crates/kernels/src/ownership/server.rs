@@ -95,7 +95,7 @@ mod tidy;
 #[cfg(verus_keep_ghost)]
 pub use grant::refused_for;
 pub use grant::{Reason, promised};
-pub use lend::{lend, prefix};
+pub use lend::{Look, bars, lend, prefix};
 pub use overdue::{OVERDUE_LEASES, Stall};
 #[cfg(verus_keep_ghost)]
 pub use overdue::{grant_overdue, late, overdue};
