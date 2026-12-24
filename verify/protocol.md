@@ -964,9 +964,9 @@ Follow the same write verifier into COMMIT. The permit fallback has a
 separate Rust test. These checks cannot establish durability.
 
 **Server durability.** Test recovery before any later COMMIT, including
-overlapping writes and stronger replies (24911–28, 24942–57). Keep
-[reported erratum 6308](https://www.rfc-editor.org/errata/eid6308)
-separate from verified corrections.
+overlapping writes and stronger replies (24911–28, 24942–57).
+[Erratum 6308](https://www.rfc-editor.org/errata/eid6308), verified, reads the
+floor as the level requested, not the level committed.
 
 | WRITE result | Required by the time the server replies |
 | --- | --- |

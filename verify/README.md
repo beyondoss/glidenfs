@@ -21,6 +21,23 @@ server crash and independently check file handles and lock recovery.
 
 The question this loop answers is whether one executable matched a fresh Linux nfsd on **these operations, data and client observations**. A pass cannot guarantee all possible behavior. The protocol authority is [RFC 8881](https://www.rfc-editor.org/rfc/rfc8881.html). A Linux profile difference can be a valid implementation choice. A Linux behavior that conflicts with the RFC needs investigation before copying it.
 
+## Errata
+
+The RFC Editor's list changes on other people's schedule. The landing check
+therefore reads [duvet/errata.json](duvet/errata.json), the reviewed reports of
+RFC 5661, 5662, 8178, 8434 and 8881, pinned by the hash in
+[duvet/errata.py](duvet/errata.py). `python3 -B verify/duvet/audit.py
+--refresh`, for the nightly main gate, compares that file with the live list and
+fails naming each report that was added, removed or changed.
+
+Whoever lands the gate's fix reviews it, and a second person (the lead) approves
+the new hash. Read every changed field of every named report. A newly verified
+RFC 8881 report changes the text rows quote: find the rules it touches, move
+the byte offsets that follow it, and re-pin the inventory and links in
+[duvet/audit.py](duvet/audit.py) only after each quote is the same as before but
+for the report. A report that is not verified does not bind. Then replace the
+file with the live rows and pin its hash.
+
 ## Real-client filesystem suites
 
 `verify/fstests.sh` runs xfstests and Connectathon from a Linux client against a running GlideNFS or Linux nfsd (two exports) and `verify/fstests-diff.py` lists the tests whose verdicts differ. Setup, revisions and the latest table are in [results.md](results.md#real-client-filesystem-suites-xfstests-and-connectathon-at-18371d6).

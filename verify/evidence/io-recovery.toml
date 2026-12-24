@@ -10,7 +10,7 @@ test = "live_ext4_io_recovery"
 [[row]]
 id = "G-16"
 case = "io_recovery"
-offsets = [1447748]
+offsets = [1447753]
 quote = "When rca_one_fs is FALSE, a global RECLAIM_COMPLETE is being done."
 
 [[row.check]]
@@ -20,7 +20,7 @@ expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
 [[row]]
 id = "G-17"
 case = "io_recovery"
-offsets = [1448270]
+offsets = [1448275]
 quote = "Presence of a current filehandle is required when rca_one_fs is set to TRUE."
 
 [[row.check]]
@@ -34,7 +34,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "RECLAIM_COMPLETE:OK"]
 [[row]]
 id = "G-18"
 case = "io_recovery"
-offsets = [1452140]
+offsets = [1452145]
 quote = "If it is done a second time, the error NFS4ERR_COMPLETE_ALREADY will result."
 
 [[row.check]]
@@ -170,7 +170,7 @@ assert = ["res.WRITE.committed >= 1"]
 id = "W-06"
 case = "io_recovery"
 offsets = [1269872]
-quote = "The server MUST commit the data at a level at least as high as that committed."
+quote = "The server MUST commit the data at a level at least as high as that requested."
 
 [[row.check]]
 step = "write-data-sync"
@@ -270,7 +270,7 @@ assert = ["res.GETFH.object == req.PUTFH.object"]
 [[row]]
 id = "G-15"
 case = "io_recovery"
-offsets = [1448679]
+offsets = [1448684]
 quote = "Once the client sends RECLAIM_COMPLETE, the server will"
 
 [[row.check]]
@@ -611,7 +611,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "SETATTR:LOCKED"]
 [[row]]
 id = "G-09"
 case = "io_recovery"
-offsets = [1449112]
+offsets = [1449117]
 quote = "If non-reclaim locking operations are done before"
 
 [[row.check]]
@@ -641,7 +641,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "OPEN:NO_GRACE"]
 [[row]]
 id = "G-21"
 case = "io_recovery"
-offsets = [1448883]
+offsets = [1448888]
 quote = "Whenever a client establishes a new client ID and before it does the"
 
 [[row.check]]
@@ -691,7 +691,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK"]
 [[row]]
 id = "G-20"
 case = "io_recovery_restart"
-offsets = [1452393, 1450385]
+offsets = [1452398, 1450390]
 quote = "When a RECLAIM_COMPLETE is sent, the client effectively acknowledges"
 
 [[row.check]]

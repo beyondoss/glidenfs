@@ -22,6 +22,7 @@ import sys
 import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import errata  # noqa: E402
 import wirecap  # noqa: E402
 
 TABLES = Path(__file__).resolve().parents[1] / "evidence"
@@ -825,15 +826,7 @@ def controls(table, case_data, build, spec=None, outcomes=None, external=None):
 
 def corrected_spec(inputs):
     """RFC 8881 with its verified errata applied, the text Duvet offsets index (audit.py prepare)."""
-    inputs = Path(inputs)
-    text = (inputs / "rfc8881.txt").read_text()
-    for row in json.loads((inputs / "errata.json").read_text()):
-        if row["doc-id"] == "RFC8881" and row["errata_status_code"] == "Verified":
-            old, new = (str(row[k]).strip().replace("\r", "") for k in ("orig_text", "correct_text"))
-            if text.count(old) != 1:
-                raise ValueError(f"ambiguous erratum {row['errata_id']}")
-            text = text.replace(old, new)
-    return text
+    return errata.apply((Path(inputs) / "rfc8881.txt").read_text(), errata.reviewed())[0]
 
 
 def locate(spec, quote):
