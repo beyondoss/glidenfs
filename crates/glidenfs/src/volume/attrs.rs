@@ -361,7 +361,7 @@ mod tests {
             let mut reply = Input(&out.0);
             reply.take(20)?;
             assert_eq!(mask(&mut reply)?, 1 << 33);
-            reply.end()
+            Ok(reply.end()?)
         };
         for kind in [1, 3, 4, 8, 9] {
             assert_eq!(create(&mut ops, kind, b"other"), Err(BADTYPE));

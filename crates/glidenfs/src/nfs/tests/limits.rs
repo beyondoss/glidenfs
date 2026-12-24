@@ -71,7 +71,7 @@ impl Server {
         arg.words(&[0, 0, 0]);
         let mut reply = Output::default();
         self.export.exchange(&arg.0, &mut reply)?;
-        Input(&reply.0).quad()
+        Ok(Input(&reply.0).quad()?)
     }
 
     /// CREATE_SESSION number `sequence` of `id`, asking for `slots`.

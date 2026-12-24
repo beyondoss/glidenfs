@@ -43,7 +43,7 @@ fn create(
     arg.words(&[program, 1, 0]);
     let mut reply = Output::default();
     export.create_session(&arg.0, &mut reply, &mut Bindings::default())?;
-    Input(&reply.0).fixed()
+    Ok(Input(&reply.0).fixed()?)
 }
 
 /// SEQUENCE, BACKCHANNEL_CTL and a sentinel PUTROOTFH, which checks both
@@ -86,7 +86,7 @@ fn control(
         assert_eq!(result.word()?, 24);
         assert_eq!(result.word()?, 0);
     }
-    result.end()
+    Ok(result.end()?)
 }
 
 /// The program and credential stored for `session`.

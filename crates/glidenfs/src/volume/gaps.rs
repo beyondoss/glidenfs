@@ -47,7 +47,7 @@ pub(super) fn write_op(
     args.opaque(data)?;
     let mut out = Output::default();
     files.operation(38, &mut Input(&args.0), &mut out, Budget::UNLIMITED)?;
-    Input(&out.0).word()
+    Ok(Input(&out.0).word()?)
 }
 
 // RFC 8881 Table 12 and 15.1: WRITE may fail with NOSPC, DQUOT, FBIG, ROFS or

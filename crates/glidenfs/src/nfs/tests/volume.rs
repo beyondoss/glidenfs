@@ -456,5 +456,5 @@ pub(super) fn change_of(reply: &Reply) -> Result<u64> {
     for _ in 0..words {
         x.word()?;
     }
-    Input(x.opaque(8)?).quad()
+    Ok(Input(x.opaque(8)?).quad()?)
 }

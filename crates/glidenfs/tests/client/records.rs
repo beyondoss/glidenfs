@@ -5,8 +5,8 @@ use crate::{
     rig::{Ask, Faults, Server, ShortLease, client, client_on, me, relay, settled, volume},
 };
 use glidenfs_client::nfs::{
-    Error, How, Kept, KeptRef, LockOwner, Memory, OpenId, OpenState, Opened, Range, Session,
-    Special, Store, Unique,
+    Access, Error, How, Kept, KeptRef, LockOwner, Memory, OpenId, OpenState, Opened, Range,
+    Session, Special, Store, Unique,
 };
 use glidenfs_wire::status::{NOENT, STALE};
 use std::{
@@ -64,7 +64,9 @@ fn locks_taken_at_once_are_all_recorded() -> Outcome {
     let one = client_on(server.address(), "atonce", store.clone(), &[], patience)?;
     let me = me();
     let root = volume(&one)?;
-    let (open, _) = one.ask().open(&me, &root, b"f", 3, How::Create(0o600))?;
+    let (open, _) = one
+        .ask()
+        .open(&me, &root, b"f", Access::Both, How::Create(0o600))?;
     std::thread::scope(|scope| -> Outcome {
         let locking: Vec<_> = (0..8)
             .map(|n| {
@@ -170,7 +172,9 @@ fn a_successor_closes_an_open_nobody_was_told_of() -> Outcome {
     let me = me();
     let root = volume(&first)?;
     lose_the_server(&faults);
-    let opened = first.ask().open(&me, &root, b"f", 3, How::Create(0o600));
+    let opened = first
+        .ask()
+        .open(&me, &root, b"f", Access::Both, How::Create(0o600));
     let opened = opened.err();
     assert!(
         matches!(opened, Some(Error::Unreachable(Some(_)))),
@@ -205,12 +209,14 @@ fn revoked_state_is_marked_lost_when_the_server_says_so() -> Outcome {
     let one = client(server.address(), "lapses")?;
     let me = me();
     let root = volume(&one)?;
-    let (open, file) = one.ask().open(&me, &root, b"f", 3, How::Create(0o600))?;
+    let (open, file) = one
+        .ask()
+        .open(&me, &root, b"f", Access::Both, How::Create(0o600))?;
     one.ask().lock(open, LockOwner(1), FIRST_BYTES)?;
     std::thread::sleep(Duration::from_secs(5));
     let two = client(server.address(), "takes")?;
     let mut opening = two.ask();
-    let (other, _) = settled(|| opening.open_handle(&me, &file.handle, 3))?;
+    let (other, _) = settled(|| opening.open_handle(&me, &file.handle, Access::Both))?;
     let mut locking = two.ask();
     settled(|| locking.lock(other, LockOwner(2), FIRST_BYTES))?;
 

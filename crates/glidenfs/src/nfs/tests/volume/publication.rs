@@ -315,7 +315,7 @@ fn requests_beside_a_first_opens_record_write_are_not_delayed() -> Result<()> {
                         &f.export,
                         &mut Call::new(call.0.len() + 64, &mut Bindings::default()),
                     )?;
-                    Input(&reply.0).word()
+                    Ok(Input(&reply.0).word()?)
                 })
                 .collect();
             release.send(()).map_err(|_| BAD_XDR)?;

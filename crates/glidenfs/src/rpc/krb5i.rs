@@ -121,6 +121,11 @@ impl From<Status> for Failure {
         Self::Malformed(status)
     }
 }
+impl From<glidenfs_wire::xdr::Malformed> for Failure {
+    fn from(error: glidenfs_wire::xdr::Malformed) -> Self {
+        Self::Malformed(error.into())
+    }
+}
 
 impl Failure {
     /// The `auth_stat` the peer is answered with (RFC 5531 §9, RFC 2203 §5.3.3.3).

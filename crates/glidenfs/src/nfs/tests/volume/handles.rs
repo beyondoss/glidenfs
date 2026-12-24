@@ -243,7 +243,7 @@ fn fh_expire_type(f: &Fixture, p: &mut Peer) -> Result<u32> {
     let mut x = Input(&reply.body);
     x.word()?;
     x.word()?;
-    Input(x.opaque(4)?).word()
+    Ok(Input(x.opaque(4)?).word()?)
 }
 
 // RFC 8881 §4.2.2: persistent handles survive a restart; §4.2.3 volatile

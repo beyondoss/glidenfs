@@ -25,7 +25,7 @@ fn setattr(req: &mut Request, bitmap: [u32; 2], value: &[u8]) -> Result<()> {
     req.op(OP_SETATTR);
     req.body.words(&[0; 4]);
     req.body.words(&[2, bitmap[0], bitmap[1]]);
-    req.body.opaque(value)
+    Ok(req.body.opaque(value)?)
 }
 
 /// The attrlist of time_access_set and/or time_modify_set: a settime4 each.

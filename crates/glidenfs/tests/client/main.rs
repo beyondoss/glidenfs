@@ -9,7 +9,7 @@ mod port;
 mod records;
 mod rig;
 
-use glidenfs_client::nfs::{Error, How, LockOwner, Range, SetAttr, Special};
+use glidenfs_client::nfs::{Access, Error, How, LockOwner, Range, SetAttr, Special};
 use glidenfs_wire::{
     attr::FileType,
     status::{EXIST, NOENT},
@@ -49,13 +49,17 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
     let folder = one
         .ask()
         .make(&me, &root, b"d", Special::Directory, 0o755)?;
-    let (open, file) = one
-        .ask()
-        .open(&me, &folder.handle, b"f", 3, How::Create(0o640))?;
+    let (open, file) =
+        one.ask()
+            .open(&me, &folder.handle, b"f", Access::Both, How::Create(0o640))?;
     assert_eq!(file.attr.mode, 0o640);
-    let again = one
-        .ask()
-        .open(&me, &folder.handle, b"f", 3, How::Exclusive(0o600, [1; 8]));
+    let again = one.ask().open(
+        &me,
+        &folder.handle,
+        b"f",
+        Access::Both,
+        How::Exclusive(0o600, [1; 8]),
+    );
     assert!(refused(&again.err(), EXIST));
 
     one.write(open, 0, b"", false)?;
@@ -95,7 +99,7 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
     assert_eq!(two.getattr(&me, &file.handle)?, attr);
 
     one.ask().lock(open, LockOwner(7), FIRST_BYTES)?;
-    let (other, _) = two.ask().open_handle(&me, &file.handle, 3)?;
+    let (other, _) = two.ask().open_handle(&me, &file.handle, Access::Both)?;
     assert!(!two.test_lock(other, LockOwner(9), FIRST_BYTES)?);
     assert!(matches!(
         two.ask().lock(other, LockOwner(9), FIRST_BYTES),
@@ -165,9 +169,13 @@ fn a_lost_reply_does_not_run_a_request_twice() -> Outcome {
         .make(&me, &root, b"d", Special::Directory, 0o755)?
         .handle;
     lose();
-    let (open, file) = one
-        .ask()
-        .open(&me, &folder, b"f", 3, How::Exclusive(0o600, [2; 8]))?;
+    let (open, file) = one.ask().open(
+        &me,
+        &folder,
+        b"f",
+        Access::Both,
+        How::Exclusive(0o600, [2; 8]),
+    )?;
     lose();
     one.ask().lock(open, LockOwner(1), FIRST_BYTES)?;
     lose();
@@ -245,7 +253,9 @@ fn two_of_our_clients_and_linuxs_share_files() -> Outcome {
     );
     let me = me();
     let root = volume(&one)?;
-    let (open, file) = one.ask().open(&me, &root, b"f", 3, How::Create(0o644))?;
+    let (open, file) = one
+        .ask()
+        .open(&me, &root, b"f", Access::Both, How::Create(0o644))?;
     one.write(open, 0, b"from ours", true)?;
     let path = linux.0.join("f");
     assert_eq!(std::fs::read(&path)?, b"from ours");
@@ -263,7 +273,7 @@ fn two_of_our_clients_and_linuxs_share_files() -> Outcome {
     flock()?;
 
     std::fs::write(&path, b"from Linux")?;
-    let (other, _) = two.ask().open_handle(&me, &file.handle, 1)?;
+    let (other, _) = two.ask().open_handle(&me, &file.handle, Access::Read)?;
     let mut back = [0; 32];
     let n = two.reader(other).read(0, &mut back)?;
     assert_eq!(back.get(..n), Some(&b"from Linux"[..]));
@@ -290,10 +300,12 @@ fn a_killed_server_gets_the_opens_and_locks_back() -> Outcome {
     );
     let me = me();
     let root = volume(&one)?;
-    let (open, file) = one.ask().open(&me, &root, b"f", 3, How::Create(0o600))?;
+    let (open, file) = one
+        .ask()
+        .open(&me, &root, b"f", Access::Both, How::Create(0o600))?;
     let written = one.write(open, 0, b"before", true)?;
     one.ask().lock(open, LockOwner(1), FIRST_BYTES)?;
-    let (other, _) = two.ask().open_handle(&me, &file.handle, 3)?;
+    let (other, _) = two.ask().open_handle(&me, &file.handle, Access::Both)?;
 
     server.kill()?;
     server.restart()?;

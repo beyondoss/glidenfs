@@ -58,7 +58,7 @@ fn create(
 fn granted_flags(body: &[u8]) -> Result<u32> {
     let mut x = Input(body);
     x.take(20)?;
-    x.word()
+    Ok(x.word()?)
 }
 
 /// A client of `by` with its EXCHANGE_ID done and no session yet.

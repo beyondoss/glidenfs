@@ -33,7 +33,7 @@ fn at(volume: &Served, ops: &mut Files<'_>, path: &[&[u8]]) -> Result<()> {
 fn change_of_d(volume: &Served) -> Result<u64> {
     let mut ops = volume.compound(ClientId(1));
     at(volume, &mut ops, &[b"d"])?;
-    Input(&getattr_one(&mut ops, ATTR_CHANGE)?.1).quad()
+    Ok(Input(&getattr_one(&mut ops, ATTR_CHANGE)?.1).quad()?)
 }
 
 /// Make one entry in `d`, a new state of `d`.

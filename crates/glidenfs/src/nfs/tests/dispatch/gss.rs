@@ -181,7 +181,7 @@ fn statuses(results: &[u8]) -> Result<(u32, u32)> {
 }
 
 fn xid_of(reply: &[u8]) -> Result<u32> {
-    Input(reply).word()
+    Ok(Input(reply).word()?)
 }
 
 /// Hold the operations of every request of `session` on slot 0 until the

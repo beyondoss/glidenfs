@@ -312,7 +312,7 @@ impl Export {
                 self,
                 &mut Call::new(call.0.len() + 64, &mut Bindings::default()),
             )?;
-            Input(&reply.0).word()
+            Ok(Input(&reply.0).word()?)
         };
         // WRITE: anonymous stateid, offset 0, UNSTABLE, "fault".
         let write = [38, 0, 0, 0, 0, 0, 0, 0, 5, 0x6661_756c, 0x7400_0000];

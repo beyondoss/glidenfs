@@ -928,7 +928,7 @@ fn a_size_setattr_and_an_open_of_one_file_both_finish_with_a_courtesy_client() -
         let mut open = Output::default();
         open.words(&[OPEN_OP, 0, BOTH_ACCESS, DENY_NONE]);
         open.quad(opener.client.0);
-        let status = open.opaque(b"by-handle").and_then(|()| {
+        let status = open.opaque(b"by-handle").map_err(Status::from).and_then(|()| {
             open.words(&[0, CLAIM_FH]);
             let at = at_file(b"item")?;
             let refs: Vec<&[u32]> = at.iter().map(Vec::as_slice).collect();
