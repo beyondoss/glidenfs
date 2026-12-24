@@ -7,6 +7,7 @@ use crate::{
     ring::{Mount, Stamp},
     tree::Tree,
 };
+use glidenfs_kernels::ownership::room::{Disk as Free, Takes};
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, Node, NodeId, OwnerId, Principal,
     holder::Room,
@@ -120,7 +121,10 @@ impl Sandbox {
                 taking: Vec::new(),
                 revoked: false,
                 stale: false,
-                room: 8,
+                free: Free {
+                    blocks: u64::MAX,
+                    inodes: u64::MAX,
+                },
             },
             now,
         );
@@ -128,6 +132,7 @@ impl Sandbox {
             number,
             depth,
             upto,
+            ..
         } = reply
         else {
             return Err(io::Error::other(format!("no grant: {reply:?}")));
@@ -160,7 +165,7 @@ impl Sandbox {
             opened: None,
             kind: Kind::Change {
                 bytes: 1,
-                inodes: 0,
+                takes: Takes::Write { offset: 0, len: 1 },
             },
         };
         let draft = Draft {
@@ -562,7 +567,10 @@ fn a_lost_log_is_set_aside_under_a_new_owner() -> io::Result<()> {
     let holder = a.owned.holder();
     assert!(!holder.lost && holder.entries.is_empty() && holder.losses == 1);
     assert_eq!(a.owned.ring().stamps().count(), 0);
-    let kept = std::fs::read_dir(a.folder.join("lost-1"))?.count();
+    let kept = std::fs::read_dir(&a.folder)?
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "lost-1"))
+        .count();
     assert_eq!(kept, 1, "the segment is beside the new log");
     assert_eq!(a.owned.clear(false, clock(4))?, None);
     Ok(())

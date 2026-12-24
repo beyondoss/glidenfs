@@ -2,11 +2,18 @@
 #![allow(clippy::panic, reason = "a wrong reply fails the test")]
 use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, Millis, NodeId, OwnerId, Position, Principal,
+    room::{Disk, LEAST, SHARE, Takes, promised, takes},
     server::{
         Event, Grant, MAX_COOLED, MAX_GRANTS, MAX_WAITERS, Reason, Reply, Server, moves_below, step,
     },
 };
 use std::time::{Duration, Instant};
+
+/// A volume that keeps room for any number of grants.
+const PLENTY: Disk = Disk {
+    blocks: u64::MAX,
+    inodes: u64::MAX,
+};
 
 fn owner(n: u64) -> OwnerId {
     OwnerId(u128::from(n))
@@ -33,7 +40,7 @@ fn ask(server: Server, who: u64, node: &[u64], now: Millis) -> (Server, Reply) {
         taking: Vec::new(),
         revoked: false,
         stale: false,
-        room: u64::MAX,
+        free: PLENTY,
     };
     run(server, event, now)
 }
@@ -143,10 +150,13 @@ fn an_admitted_request_keeps_the_others_place() {
     assert_eq!(server.waiters.len(), 1, "{:?}", server.waiters);
 }
 
-/// The volume has room for so many holders' unsent changes and no more.
+/// What is kept for the grants is never more than the volume has free: each
+/// grant has its own, a second one of the same owner too, a smaller one where
+/// less is left and none where that is next to nothing. A change that ran
+/// leaves that much less kept.
 #[test]
 fn room_is_promised_once() {
-    let ask = |server, who, node: &[u64], room| {
+    let ask = |server, who, node: &[u64], free| {
         let event = Event::Grant {
             owner: owner(who),
             principal: Principal(who),
@@ -158,16 +168,38 @@ fn room_is_promised_once() {
             taking: Vec::new(),
             revoked: false,
             stale: false,
-            room,
+            free,
         };
         run(server, event, Millis(0))
     };
-    let (server, reply) = ask(new(), 1, &[1, 2], 1);
-    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
-    let (server, reply) = ask(server, 2, &[1, 3], 1);
-    assert_eq!(reply, Reply::Refused(Reason::NoRoom));
-    let (_, reply) = ask(server, 2, &[1, 3], 2);
-    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
+    let free = |shares: u64, more: u64| Disk {
+        blocks: shares * SHARE.blocks + more,
+        inodes: PLENTY.inodes,
+    };
+    let kept = |server: &Server| promised(&server.grants, &server.rooms, None).blocks;
+    let (server, reply) = ask(new(), 1, &[1, 2], free(1, 0));
+    let Reply::Granted { number, room, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(room, SHARE);
+    // Its own second grant needs room of its own.
+    for who in [1, 2] {
+        let (_, reply) = ask(server.clone(), who, &[1, 3], free(1, LEAST.blocks - 1));
+        assert_eq!(reply, Reply::Refused(Reason::NoRoom), "{who}");
+    }
+    let (two, reply) = ask(server.clone(), 1, &[1, 3], free(1, LEAST.blocks));
+    assert!(
+        matches!(reply, Reply::Granted { room, .. } if room.blocks == LEAST.blocks),
+        "{reply:?}"
+    );
+    assert_eq!(kept(&two), SHARE.blocks + LEAST.blocks);
+    let took = takes(Takes::Write {
+        offset: 1,
+        len: 4096,
+    });
+    assert_eq!(took.blocks, 3, "two blocks and one of the extent tree");
+    let (server, _) = run(server, Event::Spent { number, took }, Millis(0));
+    assert_eq!(kept(&server), SHARE.blocks - took.blocks);
 }
 
 /// F5: an owner whose change failed keeps nothing anyone must wait for.
@@ -305,7 +337,7 @@ fn a_refusal_says_why() {
             taking: Vec::new(),
             revoked: false,
             stale: false,
-            room: u64::MAX,
+            free: PLENTY,
         };
         assert_eq!(run(new(), event, Millis(0)).1, Reply::Refused(reason));
     }
@@ -353,7 +385,7 @@ fn nothing_below_a_folder_is_lent_while_a_name_in_it_is_taken() {
             taking: vec![chain(&[1, 2])],
             revoked: false,
             stale: false,
-            room: u64::MAX,
+            free: PLENTY,
         };
         let reply = run(new(), event, Millis(0)).1;
         match lent {

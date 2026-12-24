@@ -20,8 +20,6 @@ use rustix::{
 pub(super) struct Said {
     /// The node whose data or attributes it changes.
     pub(super) node: NodeId,
-    /// Bytes of data and new objects it takes from the grant.
-    pub(super) cost: (u64, u64),
     /// What a successor tells the request it answered; `None` for an entry
     /// that does not finish its request.
     pub(super) answers: Option<u64>,
@@ -30,12 +28,10 @@ pub(super) struct Said {
 }
 
 impl Said {
-    /// A change of `node` that takes nothing from the grant and finishes its
-    /// request.
+    /// A change of `node` that finishes its request.
     pub(super) fn of(node: NodeId) -> Self {
         Self {
             node,
-            cost: (0, 0),
             answers: Some(0),
             size_before: 0,
         }
@@ -79,13 +75,19 @@ impl Mount {
         said: Said,
         change: Change<'_>,
     ) -> Result<Appended, Step> {
-        let (bytes, inodes) = said.cost;
+        let bytes = match change {
+            Change::Write { data, .. } => u64::try_from(data.0.len()).unwrap_or(u64::MAX),
+            _ => 0,
+        };
         let linked = named.links > 1;
         let call = Call {
             names: named.names,
             links: named.links,
             opened: named.opened,
-            kind: Kind::Change { bytes, inodes },
+            kind: Kind::Change {
+                bytes,
+                takes: change.takes(),
+            },
         };
         let draft = Draft {
             stamp: Stamp {

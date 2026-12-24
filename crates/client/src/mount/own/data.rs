@@ -281,7 +281,6 @@ impl Mount {
         }
         let named = self.object_named(&state, node);
         let said = Said {
-            cost: (length, 0),
             answers: Some(length),
             size_before: attr.size,
             ..Said::of(node)

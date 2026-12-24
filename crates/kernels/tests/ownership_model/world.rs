@@ -454,7 +454,7 @@ pub struct World {
     pub net: BTreeSet<Msg>,
     pub now: u64,
     /// Changes told to run and not yet run, in order.
-    pub running: Vec<(u64, Change)>,
+    pub running: Vec<(u64, u64, Change)>,
     /// Syncs started: the position and how much of the disk each covers.
     pub flushes: BTreeSet<(u64, u64, usize)>,
     /// When the server's lease of each owner ends.

@@ -1,0 +1,205 @@
+//! The guest's disk may be full. What the log needs before it is used, and the
+//! one test of whether an error says there is no room for it.
+use super::{PAGE, Ring, SEGMENT, format, preallocate};
+use crate::log;
+use glidenfs_kernels::ownership::{Boot, OwnerId};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Read},
+    os::unix::fs::FileExt,
+    path::Path,
+};
+
+/// The file of the owner id, in the ring's folder.
+const IDENTITY: &str = "owner";
+/// The file that numbers the guest's boots.
+const BOOT: &str = "boot";
+/// The file [`Ring::room`] tries a segment's room with.
+const PROBE: &str = "room";
+/// The longest entry: a write of the FUSE `max_write` with its header.
+const LARGEST: u64 = (1 << 20) + 2 * PAGE;
+
+/// Whether `e` says the guest's disk has no room, in blocks, inodes or quota.
+/// Never a word about the volume.
+pub fn no_room(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
+fn sync_folder(folder: &Path) -> io::Result<()> {
+    File::open(folder)?.sync_all()
+}
+
+/// Write a record of 16 bytes over itself and put it on disk: a file that has
+/// its block needs no more, and one sector is written whole or not at all.
+///
+/// Unlike the log, what names it must outlive a power cut before the log is
+/// used: under another owner, or an older boot number, the server refuses what
+/// the log still holds. So once when a worker takes the log up, never per call.
+fn keep(folder: &Path, file: &str, record: [u8; 16]) -> io::Result<()> {
+    let kept = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(folder.join(file))?;
+    kept.write_all_at(&record, 0)?;
+    kept.sync_data()?;
+    sync_folder(folder)
+}
+
+/// [`keep`], or carry on without: [`Ring::room`] keeps it before the log is
+/// used. A folder that found no inode is not there.
+fn keep_if_room(folder: &Path, file: &str, record: [u8; 16]) -> io::Result<()> {
+    match keep(folder, file, record) {
+        Err(e) if no_room(&e) || e.kind() == io::ErrorKind::NotFound => {
+            let path = folder.join(file);
+            log(format_args!("{}: not kept yet: {e}", path.display()));
+            Ok(())
+        }
+        done => done,
+    }
+}
+
+/// What `path` holds; `None` if it was never written.
+fn kept(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(found) => Ok((!found.is_empty()).then_some(found)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Make the ring's folder, if the disk has room for one.
+pub fn folder(folder: &Path) -> io::Result<()> {
+    match std::fs::create_dir_all(folder) {
+        Err(e) if no_room(&e) => {
+            log(format_args!("no folder for the log yet: {e}"));
+            Ok(())
+        }
+        done => done,
+    }
+}
+
+/// The owner the oldest segment of the log in `folder` names.
+fn logged_owner(folder: &Path) -> io::Result<Option<OwnerId>> {
+    let Some(&first) = super::found(folder)?.first() else {
+        return Ok(None);
+    };
+    let mut page = Vec::new();
+    File::open(super::name(folder, first))?
+        .take(format::PAGE as u64)
+        .read_to_end(&mut page)?;
+    Ok(format::segment_owner(&page))
+}
+
+/// The owner id kept in `folder`. With none kept it is the log's, so that what
+/// is logged is never another's; `first` if there is no log either.
+pub fn identity(folder: &Path, first: OwnerId) -> io::Result<OwnerId> {
+    let owner = match kept(&folder.join(IDENTITY))? {
+        Some(found) => OwnerId(u128::from_le_bytes(found.try_into().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "an owner id of another length")
+        })?)),
+        None => logged_owner(folder)?.unwrap_or(first),
+    };
+    // Kept again: the worker that wrote it may have died before its sync.
+    keep_if_room(folder, IDENTITY, owner.0.to_le_bytes())?;
+    Ok(owner)
+}
+
+/// Replace the owner id of `folder` with a fresh one.
+pub(super) fn new_identity(folder: &Path) -> io::Result<OwnerId> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    // The segments that left are gone on disk before the new name is.
+    sync_folder(folder)?;
+    keep(folder, IDENTITY, bytes)?;
+    Ok(OwnerId(u128::from_le_bytes(bytes)))
+}
+
+/// This boot of the guest, as the log's folder numbers it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Booted {
+    /// A name no other boot has.
+    pub name: u64,
+    /// Rises at every boot the folder has seen.
+    pub number: Boot,
+}
+
+impl Booted {
+    fn record(self) -> [u8; 16] {
+        let mut record = [0; 16];
+        let both = [self.name.to_le_bytes(), self.number.0.to_le_bytes()];
+        for (to, from) in record.iter_mut().zip(both.into_iter().flatten()) {
+            *to = from;
+        }
+        record
+    }
+
+    /// The boot that the file `id` names, numbered in `folder`, whose log's
+    /// latest entry is of the boot `logged`.
+    pub fn of(folder: &Path, id: &Path, logged: Option<Boot>) -> io::Result<Self> {
+        let name = std::fs::read_to_string(id)?;
+        let hash = blake3::hash(name.trim().as_bytes());
+        let name = hash
+            .as_bytes()
+            .first_chunk()
+            .map_or(0, |b| u64::from_le_bytes(*b));
+        let before = kept(&folder.join(BOOT))?.and_then(|found| {
+            let (last, number) = found.first_chunk::<16>()?.split_at(8);
+            Some(Self {
+                name: u64::from_le_bytes(last.try_into().ok()?),
+                number: Boot(u64::from_le_bytes(number.try_into().ok()?)),
+            })
+        });
+        let now = match before {
+            Some(before) if before.name == name => before,
+            _ => {
+                // Never under a number the log has: the server would ignore it.
+                let last = before.map(|b| b.number).max(logged);
+                let number = Boot(last.map_or(1, |last| last.0 + 1));
+                Self { name, number }
+            }
+        };
+        keep_if_room(folder, BOOT, now.record())?;
+        Ok(now)
+    }
+}
+
+impl Ring {
+    /// The boot this log is written in, to be on disk before the log is used.
+    pub fn booted(&mut self, boot: Booted) {
+        self.boot = Some(boot);
+    }
+
+    /// Whether the log can take the next entry, however long: what names it is
+    /// on disk, and a segment has or can be given the room.
+    pub fn room(&mut self) -> io::Result<bool> {
+        match self.make_room() {
+            Ok(()) => Ok(true),
+            Err(e) if no_room(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn make_room(&mut self) -> io::Result<()> {
+        if !self.named {
+            std::fs::create_dir_all(&self.folder)?;
+            keep(&self.folder, IDENTITY, self.owner.0.to_le_bytes())?;
+            if let Some(boot) = self.boot {
+                keep(&self.folder, BOOT, boot.record())?;
+            }
+            self.named = true;
+        }
+        if !self.segments.is_empty() && self.end + LARGEST <= SEGMENT {
+            return Ok(());
+        }
+        let probe = self.folder.join(PROBE);
+        let tried = File::create(&probe).and_then(|file| preallocate(&file));
+        match std::fs::remove_file(&probe) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => tried,
+        }
+    }
+}

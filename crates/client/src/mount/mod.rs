@@ -68,13 +68,14 @@ impl Step {
         Self::Done(Reply::Fail(error))
     }
 
-    /// A record or the ring could not be read or written.
+    /// A record or the ring could not be read or written. Never ENOSPC: that
+    /// is the volume's to say, and a full disk of the guest is met in the
+    /// holder.
     fn io(error: &io::Error) -> Self {
         log(format_args!("what is kept: {error}"));
         Self::fail(match error.kind() {
             io::ErrorKind::OutOfMemory => Errno::NFILE,
             io::ErrorKind::NotFound => Errno::STALE,
-            io::ErrorKind::StorageFull => Errno::NOSPC,
             _ => Errno::IO,
         })
     }

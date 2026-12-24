@@ -14,6 +14,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
+    room::{Disk, Promise, left_of},
     server::{self, Event, Failure, Grant, Log, Server},
 };
 use glidenfs_wire::xdr::{Coded, Malformed};
@@ -26,7 +27,7 @@ use std::{
 
 const NAME: &str = "ownership";
 const TEMPORARY: &str = "ownership.new";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MARK_PREFIX: &str = "mark-";
 /// The attribute of an owner's mark file that holds its mark.
 const MARK: &str = "user.glidenfs.mark";
@@ -204,6 +205,10 @@ pub(super) fn encode(server: &Server) -> Coded<Vec<u8>> {
         wide(&mut out, grant.owner.0);
         out.word(count(grant.node.len())?);
         grant.node.iter().for_each(|node| out.quad(node.0));
+        // As last saved, so never less than is left of it now.
+        let left = left_of(&server.rooms, grant.number);
+        out.quad(left.blocks);
+        out.quad(left.inodes);
     }
     out.word(count(server.logs.len())?);
     for log in &server.logs {
@@ -245,6 +250,11 @@ fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
             owner,
             node,
         });
+        let left = Disk {
+            blocks: x.quad()?,
+            inodes: x.quad()?,
+        };
+        server.rooms.push(Promise { number, left });
     }
     for _ in 0..x.word()? {
         let owner = OwnerId(read_wide(&mut x)?);

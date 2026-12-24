@@ -12,7 +12,7 @@ use super::{Running, Table};
 use glidenfs_kernels::ownership::{
     Node, OwnerId,
     parents::running_at,
-    server::{Grant, Waiter, clear},
+    server::{Grant, Look, Waiter, clear},
 };
 use glidenfs_state::ClientId;
 use std::sync::{
@@ -28,6 +28,7 @@ const SHARDS: usize = 16;
 /// One chain a request admitted on the copy has its hands on.
 struct Noted {
     id: u64,
+    client: u64,
     node: Node,
     read_at: u64,
 }
@@ -103,6 +104,7 @@ impl Looks {
             let id = self.next.fetch_add(1, Ordering::Relaxed);
             let noted = Noted {
                 id,
+                client: client.0,
                 node: node.clone(),
                 read_at: pass.read_at,
             };
@@ -138,10 +140,13 @@ impl Looks {
 
     /// Where what is noted as running counts as being, `now` being the
     /// parents' stamp. Only whole while [`Self::exclude`] is held.
-    pub(super) fn running(&self, now: u64) -> Result<Vec<Node>> {
+    pub(super) fn running(&self, now: u64) -> Result<Vec<Look>> {
         let mut nodes = Vec::new();
         for shard in &self.noted {
-            let placed = |n: &Noted| running_at(n.node.clone(), n.read_at, now);
+            let placed = |n: &Noted| Look {
+                client: n.client,
+                node: running_at(n.node.clone(), n.read_at, now),
+            };
             nodes.extend(lock(shard)?.iter().map(placed));
         }
         Ok(nodes)

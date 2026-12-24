@@ -147,13 +147,18 @@ class Client:
         head = u32(self.xid, 0, 2, 100003, 4, 1) + auth + u32(0, 0)
         msg = head + compound
         self.sock.sendall(u32(0x80000000 | len(msg)) + msg)
-        out, last = b"", False
-        while not last:
-            mark = struct.unpack(">I", self.exact(4))[0]
-            last, n = mark >> 31, mark & 0x7FFFFFFF
-            out += self.exact(n)
-        r = R(out)
-        assert r.u32() == self.xid and r.u32() == 1, "not the reply"
+        while True:
+            out, last = b"", False
+            while not last:
+                mark = struct.unpack(">I", self.exact(4))[0]
+                last, n = mark >> 31, mark & 0x7FFFFFFF
+                out += self.exact(n)
+            r = R(out)
+            xid, kind = r.u32(), r.u32()
+            # A call of the server's own (a holder is recalled) is passed over.
+            if kind != 0:
+                break
+        assert xid == self.xid and kind == 1, "not the reply"
         if r.u32():
             # MSG_DENIED: reject_stat, then auth_stat (RFC 5531 section 9).
             raise PermissionError(f"rpc denied {r.u32()} {r.u32()}")
