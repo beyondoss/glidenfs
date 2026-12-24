@@ -188,24 +188,24 @@ fn same_object(a: &Vec<NodeId>, b: &Vec<NodeId>) -> (result: bool)
     false
 }
 
-/// Whether `log[at]` clashes with a name change at `from..at`.
-fn clashes(log: &Vec<Touch>, from: usize, at: usize) -> (result: bool)
+/// Whether `change` clashes with a name entry of `log[from..to]`.
+fn clashes(log: &Vec<Touch>, from: usize, to: usize, change: &Touch) -> (result: bool)
     requires
-        from <= at < log@.len(),
+        from <= to <= log@.len(),
     ensures
         result <==> exists|k: int|
-            from <= k < at && (#[trigger] log@[k]).class is Names && clash(log@[k], log@[at as int]),
+            from <= k < to && (#[trigger] log@[k]).class is Names && clash(log@[k], *change),
 {
     let mut k: usize = from;
-    while k < at
+    while k < to
         invariant
-            from <= k <= at < log@.len(),
+            from <= k <= to <= log@.len(),
             forall|j: int|
-                from <= j < k && (#[trigger] log@[j]).class is Names ==> !clash(log@[j], log@[at as int]),
-        decreases at - k,
+                from <= j < k && (#[trigger] log@[j]).class is Names ==> !clash(log@[j], *change),
+        decreases to - k,
     {
-        if matches!(log[k].class, Class::Names) && (same_name(&log[k].names, &log[at].names)
-            || same_object(&log[k].objects, &log[at].objects)) {
+        if matches!(log[k].class, Class::Names) && (same_name(&log[k].names, &change.names)
+            || same_object(&log[k].objects, &change.objects)) {
             return true;
         }
         k += 1;
@@ -244,7 +244,7 @@ pub fn batch_end(log: &Vec<Touch>, from: usize) -> (end: usize)
         decreases log@.len() - at,
     {
         if matches!(log[at].class, Class::Names) {
-            if count == BATCH || clashes(log, from, at) {
+            if count == BATCH || clashes(log, from, at, &log[at]) {
                 return at;
             }
             count += 1;
@@ -252,6 +252,94 @@ pub fn batch_end(log: &Vec<Touch>, from: usize) -> (end: usize)
         at += 1;
     }
     at
+}
+
+/// The name entries run since the last mark: what [`batch_end`] would keep of
+/// them, one change at a time.
+pub struct Batch {
+    names: Vec<Touch>,
+}
+
+impl View for Batch {
+    type V = Seq<Touch>;
+
+    closed spec fn view(&self) -> Seq<Touch> {
+        self.names@
+    }
+}
+
+/// `change` cannot go under the mark that covers `batch`.
+pub open spec fn must_end(batch: Seq<Touch>, change: Touch) -> bool {
+    change.class is Names && (batch.len() == BATCH || exists|k: int|
+        0 <= k < batch.len() && clash(#[trigger] batch[k], change))
+}
+
+impl Batch {
+    #[verifier::type_invariant]
+    closed spec fn well_formed(&self) -> bool {
+        &&& self.names@.len() <= BATCH
+        &&& forall|a: int| 0 <= a < self.names@.len() ==> (#[trigger] self.names@[a]).class is Names
+        &&& forall|a: int, b: int|
+            0 <= a < b < self.names@.len() ==> !clash(
+                #[trigger] self.names@[a],
+                #[trigger] self.names@[b],
+            )
+    }
+
+    pub fn new() -> (result: Batch)
+        ensures
+            result@ == Seq::<Touch>::empty(),
+    {
+        Batch { names: Vec::new() }
+    }
+
+    /// Whether the mark has to move before `change` runs: the batch ends only
+    /// when it must.
+    pub fn ends_before(&self, change: &Touch) -> (result: bool)
+        ensures
+            result == must_end(self@, *change),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        matches!(change.class, Class::Names) && (self.names.len() == BATCH || clashes(
+            &self.names,
+            0,
+            self.names.len(),
+            change,
+        ))
+    }
+
+    /// `change` is about to run, the mark having moved if it had to. A change
+    /// of data is under no mark and is not kept.
+    pub fn join(&mut self, change: Touch)
+        ensures
+            change.class is Data ==> final(self)@ == old(self)@,
+            change.class is Names ==> final(self)@ == if must_end(old(self)@, change) {
+                seq![change]
+            } else {
+                old(self)@.push(change)
+            },
+            final(self)@.len() <= BATCH,
+            forall|a: int, b: int|
+                0 <= a < b < final(self)@.len() ==> !clash(
+                    #[trigger] final(self)@[a],
+                    #[trigger] final(self)@[b],
+                ),
+    {
+        proof {
+            use_type_invariant(&*self);
+        }
+        if matches!(change.class, Class::Names) {
+            if self.ends_before(&change) {
+                self.names.clear();
+            }
+            self.names.push(change);
+        }
+        proof {
+            use_type_invariant(&*self);
+        }
+    }
 }
 
 /// Decide the entry at `seq`. Entries arrive in order, one position at a time.
@@ -459,4 +547,10 @@ pub fn found(placed: bool, removed_later: bool) -> (result: Found)
     }
 }
 
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
