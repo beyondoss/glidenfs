@@ -16,7 +16,7 @@ mod messages;
 pub use entry::{Change, SetAttr, SetTime};
 pub use messages::{
     Applied, ApplyArgs, GrantArgs, Granted, Hello, HelloArgs, MetaArgs, Node, Page, Proceed,
-    Recall, ReleaseArgs, Room, SyncArgs,
+    Recall, ReleaseArgs, SyncArgs,
 };
 
 use crate::{

@@ -125,13 +125,6 @@ fn every_call_and_result_survives() -> Coded<()> {
     survives!(Some(Granted {
         grant: GrantId(1),
         applied: AT,
-        node: vec![2, 11],
-        room: Room {
-            opens: 1,
-            locks: 2,
-            blocks: 3,
-            inodes: 4,
-        },
     }));
     survives!(MetaArgs {
         session: SESSION,
