@@ -6,10 +6,12 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::{Cooled, Grant, Log, MAX_WAITERS, Node, Waiter};
+use super::{Cooled, Grant, Log, MAX_WAITERS, Waiter};
 #[cfg(verus_keep_ghost)]
 use super::{disjoint, has_owner, kept, numbered, numbers};
-use crate::ownership::is_covered;
+use crate::ownership::{GrantId, Millis, Node, OwnerId, is_covered, overlaps};
+#[cfg(verus_keep_ghost)]
+use crate::ownership::overlapping;
 
 verus! {
 
@@ -20,7 +22,7 @@ pub(super) proof fn removal(grants: Seq<Grant>, i: int)
         disjoint(grants),
     ensures
         disjoint(grants.remove(i)),
-        forall|last: u64| numbered(grants, last) ==> #[trigger] numbered(grants.remove(i), last),
+        forall|last: GrantId| numbered(grants, last) ==> #[trigger] numbered(grants.remove(i), last),
         kept(grants.remove(i), grants),
 {
     let rest = grants.remove(i);
@@ -40,8 +42,8 @@ pub(super) proof fn removal(grants: Seq<Grant>, i: int)
         assert(rest[a] == grants[x]);
         assert(rest[b] == grants[y]);
     }
-    assert forall|last: u64| numbered(grants, last) implies #[trigger] numbered(rest, last) by {
-        assert forall|k: int| 0 <= k < rest.len() implies (#[trigger] rest[k]).number <= last by {
+    assert forall|last: GrantId| numbered(grants, last) implies #[trigger] numbered(rest, last) by {
+        assert forall|k: int| 0 <= k < rest.len() implies (#[trigger] rest[k]).number.0 <= last.0 by {
             let x = if k < i { k } else { k + 1 };
             assert(rest[k] == grants[x]);
         }
@@ -51,78 +53,21 @@ pub(super) proof fn removal(grants: Seq<Grant>, i: int)
 /// A new grant takes no row's grant away.
 pub(super) proof fn pushed(grants: Seq<Grant>, made: Grant)
     ensures
-        forall|n: u64| numbers(grants, n) ==> #[trigger] numbers(grants.push(made), n),
-        forall|o: u64| has_owner(grants, o) ==> #[trigger] has_owner(grants.push(made), o),
+        forall|n: GrantId| numbers(grants, n) ==> #[trigger] numbers(grants.push(made), n),
+        forall|o: OwnerId| has_owner(grants, o) ==> #[trigger] has_owner(grants.push(made), o),
 {
     let more = grants.push(made);
-    assert forall|n: u64| numbers(grants, n) implies #[trigger] numbers(more, n) by {
+    assert forall|n: GrantId| numbers(grants, n) implies #[trigger] numbers(more, n) by {
         let i = choose|i: int| 0 <= i < grants.len() && (#[trigger] grants[i]).number == n;
         assert(more[i] == grants[i]);
     }
-    assert forall|o: u64| has_owner(grants, o) implies #[trigger] has_owner(more, o) by {
+    assert forall|o: OwnerId| has_owner(grants, o) implies #[trigger] has_owner(more, o) by {
         let i = choose|i: int| 0 <= i < grants.len() && (#[trigger] grants[i]).owner == o;
         assert(more[i] == grants[i]);
     }
 }
 
-/// Drop every grant of `owner`.
-pub(super) fn end_owner(grants: Vec<Grant>, owner: u64) -> (rest: Vec<Grant>)
-    requires
-        disjoint(grants@),
-    ensures
-        disjoint(rest@),
-        forall|last: u64| numbered(grants@, last) ==> #[trigger] numbered(rest@, last),
-        kept(rest@, grants@),
-        forall|i: int| 0 <= i < rest@.len() ==> (#[trigger] rest@[i]).owner != owner,
-        forall|o: u64| o != owner && has_owner(grants@, o) ==> #[trigger] has_owner(rest@, o),
-{
-    let ghost before = grants@;
-    let mut rest = grants;
-    let mut i: usize = 0;
-    while i < rest.len()
-        invariant
-            i <= rest.len(),
-            disjoint(rest@),
-            forall|last: u64| numbered(before, last) ==> #[trigger] numbered(rest@, last),
-            kept(rest@, before),
-            forall|k: int| 0 <= k < i ==> (#[trigger] rest@[k]).owner != owner,
-            forall|o: u64| o != owner && has_owner(before, o) ==> #[trigger] has_owner(rest@, o),
-        decreases rest.len() - i,
-    {
-        if rest[i].owner == owner {
-            let ghost old_rest = rest@;
-            proof {
-                removal(old_rest, i as int);
-            }
-            let _dropped = rest.remove(i);
-            assert forall|o: u64| o != owner && has_owner(before, o) implies #[trigger] has_owner(
-                rest@,
-                o,
-            ) by {
-                assert(has_owner(old_rest, o));
-                let k = choose|k: int| 0 <= k < old_rest.len() && (#[trigger] old_rest[k]).owner == o;
-                assert(k != i);
-                let at = if k < i { k } else { k - 1 };
-                assert(rest@[at] == old_rest[k]);
-            }
-            assert(kept(rest@, before)) by {
-                assert forall|k: int| 0 <= k < rest@.len() implies before.contains(
-                    #[trigger] rest@[k],
-                ) by {
-                    assert(old_rest.contains(rest@[k]));
-                }
-            }
-            assert forall|k: int| 0 <= k < i implies (#[trigger] rest@[k]).owner != owner by {
-                assert(rest@[k] == old_rest[k]);
-            }
-        } else {
-            i += 1;
-        }
-    }
-    rest
-}
-
-pub(super) fn listed(list: &Vec<u64>, value: u64) -> (result: bool)
+pub(super) fn listed(list: &Vec<OwnerId>, value: OwnerId) -> (result: bool)
     ensures
         result == list@.contains(value),
 {
@@ -133,7 +78,7 @@ pub(super) fn listed(list: &Vec<u64>, value: u64) -> (result: bool)
             forall|k: int| 0 <= k < i ==> #[trigger] list@[k] != value,
         decreases list.len() - i,
     {
-        if list[i] == value {
+        if list[i].0 == value.0 {
             return true;
         }
         i += 1;
@@ -141,23 +86,26 @@ pub(super) fn listed(list: &Vec<u64>, value: u64) -> (result: bool)
     false
 }
 
-pub(super) fn with(list: Vec<u64>, value: u64) -> (result: Vec<u64>)
+/// `list` with `value` in it once.
+pub(super) fn with(list: Vec<OwnerId>, value: OwnerId) -> (result: Vec<OwnerId>)
     ensures
-        forall|k: int|
-            0 <= k < result@.len() ==> list@.contains(#[trigger] result@[k]) || result@[k] == value,
+        result@.contains(value),
+        forall|o: OwnerId| list@.contains(o) ==> #[trigger] result@.contains(o),
 {
     let ghost before = list@;
     let mut list = list;
-    assert forall|k: int| 0 <= k < list@.len() implies before.contains(#[trigger] list@[k]) by {
-        assert(before[k] == list@[k]);
-    }
     if !listed(&list, value) {
         list.push(value);
+        assert(list@[before.len() as int] == value);
+        assert forall|o: OwnerId| before.contains(o) implies #[trigger] list@.contains(o) by {
+            let k = choose|k: int| 0 <= k < before.len() && before[k] == o;
+            assert(list@[k] == o);
+        }
     }
     list
 }
 
-pub(super) fn without(list: Vec<u64>, value: u64) -> Vec<u64> {
+pub(super) fn without(list: Vec<OwnerId>, value: OwnerId) -> Vec<OwnerId> {
     let mut list = list;
     let mut i: usize = 0;
     while i < list.len()
@@ -165,7 +113,7 @@ pub(super) fn without(list: Vec<u64>, value: u64) -> Vec<u64> {
             i <= list.len(),
         decreases list.len() - i,
     {
-        if list[i] == value {
+        if list[i].0 == value.0 {
             let _dropped = list.remove(i);
         } else {
             i += 1;
@@ -174,7 +122,76 @@ pub(super) fn without(list: Vec<u64>, value: u64) -> Vec<u64> {
     list
 }
 
-pub(super) fn find_grant(grants: &Vec<Grant>, owner: u64, number: u64) -> (found: Option<usize>)
+/// `recalled` with a live grant's `number` in it.
+pub(super) fn recall_one(grants: &Vec<Grant>, recalled: Vec<GrantId>, at: usize) -> (result: Vec<GrantId>)
+    requires
+        at < grants@.len(),
+        forall|i: int| 0 <= i < recalled@.len() ==> numbers(grants@, #[trigger] recalled@[i]),
+    ensures
+        forall|i: int| 0 <= i < result@.len() ==> numbers(grants@, #[trigger] result@[i]),
+{
+    let number = grants[at].number;
+    let ghost listed = recalled@;
+    let mut recalled = recalled;
+    let mut i: usize = 0;
+    while i < recalled.len()
+        invariant
+            i <= recalled.len(),
+            recalled@ == listed,
+            forall|k: int| 0 <= k < recalled@.len() ==> numbers(grants@, #[trigger] recalled@[k]),
+        decreases recalled.len() - i,
+    {
+        if recalled[i].0 == number.0 {
+            return recalled;
+        }
+        i += 1;
+    }
+    recalled.push(number);
+    assert forall|k: int| 0 <= k < recalled@.len() implies numbers(grants@, #[trigger] recalled@[k]) by {
+        if k == listed.len() {
+            assert(grants@[at as int].number == number);
+        } else {
+            assert(recalled@[k] == listed[k]);
+        }
+    }
+    recalled
+}
+
+/// Add to `told` everybody but `but` who waits for something overlapping
+/// `node`.
+pub(super) fn woken(waiters: &Vec<Waiter>, node: &Node, but: OwnerId, told: Vec<OwnerId>) -> (result:
+    Vec<OwnerId>)
+    ensures
+        forall|o: OwnerId| told@.contains(o) ==> #[trigger] result@.contains(o),
+        forall|w: int|
+            0 <= w < waiters@.len() && (#[trigger] waiters@[w]).who != but && overlapping(
+                waiters@[w].node@,
+                node@,
+            ) ==> result@.contains(waiters@[w].who),
+{
+    let ghost start = told@;
+    let mut told = told;
+    let mut i: usize = 0;
+    while i < waiters.len()
+        invariant
+            i <= waiters.len(),
+            forall|o: OwnerId| start.contains(o) ==> #[trigger] told@.contains(o),
+            forall|w: int|
+                0 <= w < i && (#[trigger] waiters@[w]).who != but && overlapping(
+                    waiters@[w].node@,
+                    node@,
+                ) ==> told@.contains(waiters@[w].who),
+        decreases waiters.len() - i,
+    {
+        if waiters[i].who.0 != but.0 && overlaps(&waiters[i].node, node) {
+            told = with(told, waiters[i].who);
+        }
+        i += 1;
+    }
+    told
+}
+
+pub(super) fn find_grant(grants: &Vec<Grant>, owner: OwnerId, number: GrantId) -> (found: Option<usize>)
     ensures
         found matches Some(i) ==> i < grants@.len() && grants@[i as int].owner == owner
             && grants@[i as int].number == number,
@@ -191,7 +208,7 @@ pub(super) fn find_grant(grants: &Vec<Grant>, owner: u64, number: u64) -> (found
                     == number),
         decreases grants.len() - i,
     {
-        if grants[i].owner == owner && grants[i].number == number {
+        if grants[i].owner.0 == owner.0 && grants[i].number.0 == number.0 {
             return Some(i);
         }
         i += 1;
@@ -199,7 +216,7 @@ pub(super) fn find_grant(grants: &Vec<Grant>, owner: u64, number: u64) -> (found
     None
 }
 
-pub(super) fn find_log(logs: &Vec<Log>, owner: u64) -> (found: Option<usize>)
+pub(super) fn find_log(logs: &Vec<Log>, owner: OwnerId) -> (found: Option<usize>)
     ensures
         found matches Some(i) ==> i < logs@.len() && logs@[i as int].owner == owner,
         found is None ==> forall|i: int| 0 <= i < logs@.len() ==> (#[trigger] logs@[i]).owner != owner,
@@ -211,7 +228,7 @@ pub(super) fn find_log(logs: &Vec<Log>, owner: u64) -> (found: Option<usize>)
             forall|k: int| 0 <= k < i ==> (#[trigger] logs@[k]).owner != owner,
         decreases logs.len() - i,
     {
-        if logs[i].owner == owner {
+        if logs[i].owner.0 == owner.0 {
             return Some(i);
         }
         i += 1;
@@ -221,7 +238,7 @@ pub(super) fn find_log(logs: &Vec<Log>, owner: u64) -> (found: Option<usize>)
 
 /// `who` was let at `touched`: what it waited for there is served. Its other
 /// requests keep their place.
-pub(super) fn served(waiters: Vec<Waiter>, who: u64, touched: &Vec<Node>) -> (result: Vec<Waiter>)
+pub(super) fn served(waiters: Vec<Waiter>, who: OwnerId, touched: &Vec<Node>) -> (result: Vec<Waiter>)
     ensures
         result@.len() <= waiters@.len(),
 {
@@ -233,7 +250,7 @@ pub(super) fn served(waiters: Vec<Waiter>, who: u64, touched: &Vec<Node>) -> (re
             i <= waiters.len() <= all,
         decreases waiters.len() - i,
     {
-        if waiters[i].who == who && among(&waiters[i].node, touched) {
+        if waiters[i].who.0 == who.0 && among(&waiters[i].node, touched) {
             let _dropped = waiters.remove(i);
         } else {
             i += 1;
@@ -256,21 +273,37 @@ fn among(node: &Node, list: &Vec<Node>) -> bool {
 }
 
 /// `who` is gone.
-pub(super) fn forget(waiters: Vec<Waiter>, who: u64) -> (result: Vec<Waiter>)
+pub(super) fn forget(waiters: Vec<Waiter>, who: OwnerId) -> (result: Vec<Waiter>)
     ensures
         result@.len() <= waiters@.len(),
-
+        forall|w: int|
+            0 <= w < waiters@.len() && (#[trigger] waiters@[w]).who != who ==> result@.contains(
+                waiters@[w],
+            ),
 {
-    let ghost all = waiters@.len();
+    let ghost all = waiters@;
     let mut waiters = waiters;
     let mut i: usize = 0;
+    assert forall|w: int| 0 <= w < all.len() implies waiters@.contains(#[trigger] all[w]) by {
+        assert(waiters@[w] == all[w]);
+    }
     while i < waiters.len()
         invariant
-            i <= waiters.len() <= all,
+            i <= waiters.len() <= all.len(),
+            forall|w: int|
+                0 <= w < all.len() && (#[trigger] all[w]).who != who ==> waiters@.contains(all[w]),
         decreases waiters.len() - i,
     {
-        if waiters[i].who == who {
+        if waiters[i].who.0 == who.0 {
+            let ghost before = waiters@;
             let _dropped = waiters.remove(i);
+            assert forall|w: int| 0 <= w < all.len() && (#[trigger] all[w]).who != who implies waiters@.contains(
+                all[w],
+            ) by {
+                let k = choose|k: int| 0 <= k < before.len() && before[k] == all[w];
+                let at = if k < i { k } else { k - 1 };
+                assert(waiters@[at] == before[k]);
+            }
         } else {
             i += 1;
         }
@@ -280,7 +313,7 @@ pub(super) fn forget(waiters: Vec<Waiter>, who: u64) -> (result: Vec<Waiter>)
 
 /// `who` asked for `node` again. A full table records nobody new: they are
 /// told to wait all the same, and ask again.
-pub(super) fn waiting(waiters: Vec<Waiter>, who: u64, node: &Node, until: u64) -> (result: Vec<Waiter>)
+pub(super) fn waiting(waiters: Vec<Waiter>, who: OwnerId, node: &Node, until: Millis) -> (result: Vec<Waiter>)
     requires
         waiters@.len() <= MAX_WAITERS,
     ensures
@@ -294,7 +327,7 @@ pub(super) fn waiting(waiters: Vec<Waiter>, who: u64, node: &Node, until: u64) -
             i <= waiters.len() <= all <= MAX_WAITERS,
         decreases waiters.len() - i,
     {
-        if waiters[i].who == who && is_covered(&waiters[i].node, node) && is_covered(
+        if waiters[i].who.0 == who.0 && is_covered(&waiters[i].node, node) && is_covered(
             node,
             &waiters[i].node,
         ) {
@@ -310,7 +343,7 @@ pub(super) fn waiting(waiters: Vec<Waiter>, who: u64, node: &Node, until: u64) -
 }
 
 /// Waiters that have stopped asking go.
-pub(super) fn gave_up(waiters: Vec<Waiter>, now: u64) -> (result: Vec<Waiter>)
+pub(super) fn gave_up(waiters: Vec<Waiter>, now: Millis) -> (result: Vec<Waiter>)
     ensures
         result@.len() <= waiters@.len(),
 
@@ -323,7 +356,7 @@ pub(super) fn gave_up(waiters: Vec<Waiter>, now: u64) -> (result: Vec<Waiter>)
             i <= waiters.len() <= all,
         decreases waiters.len() - i,
     {
-        if waiters[i].until <= now {
+        if waiters[i].until.0 <= now.0 {
             let _dropped = waiters.remove(i);
         } else {
             i += 1;
@@ -332,7 +365,7 @@ pub(super) fn gave_up(waiters: Vec<Waiter>, now: u64) -> (result: Vec<Waiter>)
     waiters
 }
 
-pub(super) fn cool(cooled: Vec<Cooled>, node: &Node, until: u64) -> Vec<Cooled> {
+pub(super) fn cool(cooled: Vec<Cooled>, node: &Node, until: Millis) -> Vec<Cooled> {
     let mut cooled = cooled;
     let mut i: usize = 0;
     while i < cooled.len()
@@ -350,7 +383,7 @@ pub(super) fn cool(cooled: Vec<Cooled>, node: &Node, until: u64) -> Vec<Cooled> 
     cooled
 }
 
-pub(super) fn expire(cooled: Vec<Cooled>, now: u64) -> Vec<Cooled> {
+pub(super) fn expire(cooled: Vec<Cooled>, now: Millis) -> Vec<Cooled> {
     let mut cooled = cooled;
     let mut i: usize = 0;
     while i < cooled.len()
@@ -358,7 +391,7 @@ pub(super) fn expire(cooled: Vec<Cooled>, now: u64) -> Vec<Cooled> {
             i <= cooled.len(),
         decreases cooled.len() - i,
     {
-        if cooled[i].until <= now {
+        if cooled[i].until.0 <= now.0 {
             let _dropped = cooled.remove(i);
         } else {
             i += 1;

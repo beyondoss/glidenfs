@@ -1,23 +1,24 @@
-//! A holder's log here: what is told to run, what ran, what of it is durable,
-//! and what ending an owner waits for.
+//! A holder's log here: what is told to run, what ran and what waits.
 #![allow(
     clippy::indexing_slicing,
     reason = "Verus proves every index in bounds"
 )]
+use alloc::vec::Vec;
 use vstd::prelude::*;
 
+use super::end::{Which, drop_grants, ended, same_running};
+use super::list::{find_grant, find_log, with};
+use super::{Failure, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
-use super::list::removal;
-use super::list::{end_owner, find_grant, find_log, forget};
-use super::tidy::settle;
-use super::{Failure, Log, Reply, Server};
-#[cfg(verus_keep_ghost)]
-use super::{has_owner, inv, kept, live, owners_kept, positions, running, sound, unique};
+use super::{
+    Event, ending, explained, has_owner, inv, kept, live, running, sound, told,
+};
+use crate::ownership::{Boot, GrantId, OwnerId, Position};
 
 verus! {
 
 /// Replace row `i`, keeping whose it is.
-fn put(s: Server, i: usize, log: Log) -> (result: Server)
+pub(super) fn put(s: Server, i: usize, log: Log) -> (result: Server)
     requires
         inv(s),
         i < s.logs@.len(),
@@ -34,6 +35,7 @@ fn put(s: Server, i: usize, log: Log) -> (result: Server)
         result.cooled == s.cooled,
         result.sleeping == s.sleeping,
         result.grace == s.grace,
+        result.lease == s.lease,
 {
     let mut s = s;
     let ghost before = s.logs@;
@@ -58,7 +60,7 @@ fn put(s: Server, i: usize, log: Log) -> (result: Server)
 }
 
 /// The row of a live sender.
-fn row(s: &Server, owner: u64, number: u64) -> (found: Option<usize>)
+fn row(s: &Server, owner: OwnerId, number: GrantId) -> (found: Option<usize>)
     ensures
         found matches Some(i) ==> i < s.logs@.len() && s.logs@[i as int].owner == owner && live(
             *s,
@@ -70,7 +72,7 @@ fn row(s: &Server, owner: u64, number: u64) -> (found: Option<usize>)
     find_log(&s.logs, owner)
 }
 
-pub(super) fn change(s: Server, owner: u64, boot: u64, number: u64, seq: u64) -> (result: (
+pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq: Position) -> (result: (
     Server,
     Reply,
 ))
@@ -81,15 +83,16 @@ pub(super) fn change(s: Server, owner: u64, boot: u64, number: u64, seq: u64) ->
         result.0.last == s.last,
         result.0.grants == s.grants,
         !live(s, owner, number) ==> result.0 == s && result.1 == (Reply::Stale { number }),
-        result.1 matches Reply::Apply { seq: told } ==> told == seq && live(s, owner, number)
+        result.1 matches Reply::Apply { seq: run } ==> run == seq && live(s, owner, number)
             && (exists|i: int|
-            0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner && seq
-                == s.logs@[i].started + 1) && exists|i: int|
+            0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner && seq.0
+                == s.logs@[i].started.0 + 1) && exists|i: int|
             0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner
                 && result.0.logs@[i].boot == boot && result.0.logs@[i].started == seq
-                && result.0.logs@[i].applied < seq,
+                && result.0.logs@[i].applied.0 < seq.0,
         !(result.1 is Apply) ==> result.0 == s,
-        !(result.1 is Synced || result.1 is Admit),
+        !(result.1 is Synced || result.1 is Admit || result.1 is Flush),
+        forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
 {
     let stale = Reply::Stale { number };
     let Some(i) = row(&s, owner, number) else {
@@ -103,69 +106,28 @@ pub(super) fn change(s: Server, owner: u64, boot: u64, number: u64, seq: u64) ->
     if log.ending {
         return (s, stale);
     }
-    // From a guest that has since booted again, or one not yet heard of.
-    if boot != log.boot {
+    // From a guest that has since booted again, or one not heard from.
+    if boot.0 != log.boot.0 || !log.heard {
         return (s, Reply::Done);
     }
-    if seq == 0 || seq - 1 != log.started {
+    if seq.0 == 0 || seq.0 - 1 != log.started.0 {
         return (s, Reply::Position { upto: log.applied });
     }
-    let s = put(s, i, Log { started: seq, ..log });
+    let ghost before = s;
+    let s = put(s, i, Log { started: seq, lapsed: false, ..log });
     assert(s.logs@[i as int].owner == owner);
+    assert forall|o: OwnerId| running(before.logs@, o) implies #[trigger] running(s.logs@, o) by {
+        let k = choose|k: int|
+            0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
+                && before.logs@[k].started.0 > before.logs@[k].applied.0;
+        assert(s.logs@[k].owner == o && s.logs@[k].started.0 > s.logs@[k].applied.0);
+    }
     (s, Reply::Apply { seq })
 }
 
-/// Drop what an ending owner held once nothing is left to run or to make
-/// durable.
-fn ended(s: Server, i: usize) -> (result: (Server, Reply))
-    requires
-        inv(s),
-        i < s.logs@.len(),
-    ensures
-        inv(result.0),
-        result.0.last == s.last,
-        kept(result.0.grants@, s.grants@),
-        result.1 is Done || result.1 is Flush,
-        forall|o: u64| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
-{
-    let log = s.logs[i];
-    assert(kept(s.grants@, s.grants@));
-    assert forall|o: u64| running(s.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
-        let k = choose|k: int|
-            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started
-                > s.logs@[k].applied;
-    }
-    if !log.ending || log.started > log.applied {
-        return (s, Reply::Done);
-    }
-    if log.durable < log.applied {
-        return (s, Reply::Flush { upto: log.applied });
-    }
-    let mut s = s;
-    let ghost before = s;
-    s.grants = end_owner(s.grants, log.owner);
-    s = settle(s);
-    assert forall|o: u64| running(before.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
-        let k = choose|k: int|
-            0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
-                && before.logs@[k].started > before.logs@[k].applied;
-        // One row for each owner, and this one's is not running.
-        assert(o != log.owner) by {
-            if k < i {
-                assert(before.logs@[k].owner != before.logs@[i as int].owner);
-            } else if k > i {
-                assert(before.logs@[i as int].owner != before.logs@[k].owner);
-            }
-        }
-        let g = choose|g: int|
-            0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == o;
-    }
-    (s, Reply::Done)
-}
-
-pub(super) fn finished(s: Server, owner: u64, seq: u64, errno: Option<u32>) -> (result: (
+pub(super) fn finished(s: Server, owner: OwnerId, seq: Position, errno: Option<u32>) -> (result: (
     Server,
-    Reply,
+    Out,
 ))
     requires
         inv(s),
@@ -173,69 +135,134 @@ pub(super) fn finished(s: Server, owner: u64, seq: u64, errno: Option<u32>) -> (
         inv(result.0),
         result.0.last == s.last,
         kept(result.0.grants@, s.grants@),
-        !(result.1 is Apply || result.1 is Synced || result.1 is Stale || result.1 is Admit),
-        forall|o: u64| running(s.logs@, o) && o != owner ==> #[trigger] has_owner(result.0.grants@, o),
+        !(result.1.reply is Apply || result.1.reply is Synced || result.1.reply is Stale
+            || result.1.reply is Admit),
+        explained(s, Event::Finished { owner, seq, errno }, result.0.grants@),
+        told(s, result.0.grants@, result.1.proceed@),
+        forall|o: OwnerId| running(s.logs@, o) && o != owner ==> #[trigger] has_owner(result.0.grants@, o),
 {
     assert(kept(s.grants@, s.grants@));
-    assert forall|o: u64| running(s.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
+    assert forall|k: int| 0 <= k < s.grants@.len() implies s.grants@.contains(#[trigger] s.grants@[k]) by {}
+    assert forall|o: OwnerId| running(s.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
         let k = choose|k: int|
-            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started
-                > s.logs@[k].applied;
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started.0
+                > s.logs@[k].applied.0;
     }
+    let mut proceed = Vec::new();
     let Some(i) = find_log(&s.logs, owner) else {
-        return (s, Reply::Done);
+        return (s, Out { reply: Reply::Done, proceed });
     };
     let log = s.logs[i];
     assert(sound(s.logs@[i as int]));
     // In order, and only what was told to run.
-    if seq == 0 || seq - 1 != log.applied || seq > log.started {
-        return (s, Reply::Done);
+    if seq.0 == 0 || seq.0 - 1 != log.applied.0 || seq.0 > log.started.0 {
+        return (s, Out { reply: Reply::Done, proceed });
     }
-    let next = match errno {
+    let mut next = match errno {
         None => Log { applied: seq, ..log },
         // Nothing after it runs.
         Some(errno) => Log {
             started: log.applied,
-            failed: Some(Failure { position: seq, errno }),
+            failed: if log.failed.is_some() {
+                log.failed
+            } else {
+                Some(Failure { position: seq, errno })
+            },
             ..log
         },
     };
+    // Whoever waited for this much hears of it.
+    if next.asked.0 != 0 && (next.applied.0 >= next.asked.0 || next.failed.is_some()) {
+        next.asked = Position(0);
+        proceed.push(owner);
+    }
     let ghost before = s;
     let s = put(s, i, next);
-    // The row just written may still be running; then nothing is dropped.
-    assert forall|o: u64| running(before.logs@, o) implies (#[trigger] running(s.logs@, o)) || (o
-        == owner && next.started == next.applied) by {
+    let ghost mid = s;
+    // Nobody else's change stopped running.
+    assert forall|o: OwnerId| running(before.logs@, o) && o != owner implies #[trigger] running(
+        mid.logs@,
+        o,
+    ) by {
         let k = choose|k: int|
             0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
-                && before.logs@[k].started > before.logs@[k].applied;
-        if k != i {
-            assert(s.logs@[k] == before.logs@[k]);
-        } else if next.started > next.applied {
-            assert(s.logs@[k] == next);
-        }
+                && before.logs@[k].started.0 > before.logs@[k].applied.0;
+        assert(mid.logs@[k] == before.logs@[k]);
     }
-    let ghost mid = s;
-    let (after, reply) = ended(s, i);
-    assert forall|o: u64| running(before.logs@, o) && o != owner implies #[trigger] has_owner(
+    assert forall|o: OwnerId| running(before.logs@, o) && o != owner implies #[trigger] has_owner(
+        mid.grants@,
+        o,
+    ) by {
+        assert(running(mid.logs@, o));
+    }
+    if !next.ending {
+        let reply = match errno {
+            Some(errno) => Reply::Failed { position: seq, errno },
+            None => Reply::Done,
+        };
+        return (s, Out { reply, proceed });
+    }
+    let (after, done, proceed) = ended(s, i, proceed);
+    assert(ending(before.logs@, owner));
+    assert forall|o: OwnerId| running(before.logs@, o) && o != owner implies #[trigger] has_owner(
         after.grants@,
         o,
     ) by {
         assert(running(mid.logs@, o));
     }
-    let reply = match (reply, errno) {
-        (Reply::Done, Some(errno)) => Reply::Failed { position: seq, errno },
-        (other, _) => other,
+    let reply = match errno {
+        Some(errno) if !matches!(done, Reply::Flush { .. }) => Reply::Failed { position: seq, errno },
+        _ => done,
     };
-    (after, reply)
+    (after, Out { reply, proceed })
 }
 
-pub(super) fn sync(s: Server, owner: u64, number: u64) -> (result: (Server, Reply))
+/// Flush only once everything asked for has run.
+pub(super) fn sync(s: Server, owner: OwnerId, upto: Position) -> (result: (Server, Reply))
+    requires
+        inv(s),
+    ensures
+        inv(result.0),
+        result.0.last == s.last,
+        result.0.grants == s.grants,
+        result.1 is Flush || result.1 is Failed || result.1 is Stale || result.1 is Wait
+            || result.1 is Done,
+        result.1 matches Reply::Flush { upto: run, .. } ==> run.0 >= upto.0,
+        forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
+{
+    let Some(i) = find_log(&s.logs, owner) else {
+        return (s, Reply::Stale { number: GrantId(0) });
+    };
+    let log = s.logs[i];
+    assert(sound(s.logs@[i as int]));
+    if let Some(failure) = log.failed {
+        return (s, Reply::Failed { position: failure.position, errno: failure.errno });
+    }
+    if !log.heard {
+        return (s, Reply::Done);
+    }
+    if log.applied.0 >= upto.0 {
+        return (s, Reply::Flush { owner, upto: log.applied });
+    }
+    let asked = if log.asked.0 < upto.0 { upto } else { log.asked };
+    let ghost before = s;
+    let s = put(s, i, Log { asked, ..log });
+    proof {
+        same_running(before.logs@, s.logs@, i as int);
+    }
+    (s, Reply::Wait)
+}
+
+/// The holder hands over the opens and locks under a grant: taken only while
+/// the grant is live, so nothing conflicting was given meanwhile.
+pub(super) fn adopt(s: Server, owner: OwnerId, number: GrantId) -> (result: (Server, Reply))
     requires
         inv(s),
     ensures
         result.0 == s,
-        result.1 is Flush || result.1 is Failed || result.1 is Stale,
+        result.1 is Adopted || result.1 is Failed || result.1 is Stale,
         !live(s, owner, number) ==> result.1 == (Reply::Stale { number }),
+        result.1 is Adopted ==> live(s, owner, number),
 {
     let Some(i) = row(&s, owner, number) else {
         return (s, Reply::Stale { number });
@@ -244,133 +271,97 @@ pub(super) fn sync(s: Server, owner: u64, number: u64) -> (result: (Server, Repl
     if let Some(failure) = log.failed {
         return (s, Reply::Failed { position: failure.position, errno: failure.errno });
     }
-    (s, Reply::Flush { upto: log.applied })
+    if log.ending || !log.heard {
+        return (s, Reply::Stale { number });
+    }
+    (s, Reply::Adopted { number })
 }
 
-pub(super) fn sync_done(s: Server, owner: u64, upto: u64) -> (result: (Server, Reply))
+pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (Server, Out))
     requires
         inv(s),
     ensures
         inv(result.0),
         result.0.last == s.last,
+        result.1.reply is Released || result.1.reply is Wait,
         kept(result.0.grants@, s.grants@),
-        result.1 is Synced || result.1 is Done || result.1 is Flush,
-        result.1 matches Reply::Synced { upto: told } ==> exists|i: int|
-            0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner && told
-                == result.0.logs@[i].durable,
-        forall|o: u64| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
+        result.1.reply is Released ==> !live(result.0, owner, number),
+        explained(s, Event::Release { owner, number }, result.0.grants@),
+        told(s, result.0.grants@, result.1.proceed@),
+        forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
 {
     assert(kept(s.grants@, s.grants@));
-    assert forall|o: u64| running(s.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
+    assert forall|k: int| 0 <= k < s.grants@.len() implies s.grants@.contains(#[trigger] s.grants@[k]) by {}
+    assert forall|o: OwnerId| running(s.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
         let k = choose|k: int|
-            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started
-                > s.logs@[k].applied;
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started.0
+                > s.logs@[k].applied.0;
     }
-    let Some(i) = find_log(&s.logs, owner) else {
-        return (s, Reply::Done);
-    };
-    let log = s.logs[i];
-    assert(sound(s.logs@[i as int]));
-    // Never past what has run.
-    let upto = if upto < log.applied { upto } else { log.applied };
-    let durable = if log.durable < upto { upto } else { log.durable };
-    let ghost before = s;
-    let s = put(s, i, Log { durable, ..log });
-    assert forall|o: u64| running(before.logs@, o) implies #[trigger] running(s.logs@, o) by {
-        let k = choose|k: int|
-            0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
-                && before.logs@[k].started > before.logs@[k].applied;
-        assert(s.logs@[k].owner == o && s.logs@[k].started > s.logs@[k].applied);
-    }
-    if log.ending {
-        return ended(s, i);
-    }
-    assert(s.logs@[i as int].owner == owner);
-    (s, Reply::Synced { upto: durable })
-}
-
-pub(super) fn release(s: Server, owner: u64, number: u64) -> (result: (Server, Reply))
-    requires
-        inv(s),
-    ensures
-        result.1 is Released || result.1 is Wait,
-        inv(result.0),
-        result.0.last == s.last,
-        kept(result.0.grants@, s.grants@),
-        result.1 is Released ==> !live(result.0, owner, number),
-        forall|o: u64| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
-{
     let out = Reply::Released { number };
-    let mut s = s;
-    assert(kept(s.grants@, s.grants@));
-    assert forall|o: u64| running(s.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
-        let k = choose|k: int|
-            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started
-                > s.logs@[k].applied;
-    }
-    let Some(i) = find_grant(&s.grants, owner, number) else {
-        return (s, out);
+    let none = Vec::new();
+    let Some(_) = find_grant(&s.grants, owner, number) else {
+        return (s, Out { reply: out, proceed: none });
     };
     let row = find_log(&s.logs, owner);
     // The last grant stays while a change runs.
     if let Some(l) = row {
         let log = s.logs[l];
-        if log.started > log.applied && !other_grant(&s, owner, i) {
-            return (s, Reply::Wait);
-        }
-    }
-    let ghost old_state = s;
-    let ghost before = s.grants@;
-    proof {
-        removal(before, i as int);
-    }
-    let _dropped = s.grants.remove(i);
-    assert forall|o: u64| running(old_state.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
-        let k = choose|k: int|
-            0 <= k < old_state.logs@.len() && (#[trigger] old_state.logs@[k]).owner == o
-                && old_state.logs@[k].started > old_state.logs@[k].applied;
-        if o == owner {
-            let l = row.unwrap() as int;
-            assert(k == l) by {
-                if k < l {
-                    assert(old_state.logs@[k].owner != old_state.logs@[l].owner);
-                } else if k > l {
-                    assert(old_state.logs@[l].owner != old_state.logs@[k].owner);
+        assert(sound(s.logs@[l as int]));
+        if log.started.0 > log.applied.0 && !other_grant(&s, owner, number) {
+            let ghost before = s;
+            let s = put(s, l, Log { asked: log.started, ..log });
+            proof {
+                same_running(before.logs@, s.logs@, l as int);
+                assert forall|o: OwnerId| running(before.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
+                    assert(running(s.logs@, o));
                 }
             }
-            let g = choose|g: int|
-                0 <= g < before.len() && g != i && (#[trigger] before[g]).owner == owner;
-            let at = if g < i { g } else { g - 1 };
-            assert(s.grants@[at] == before[g]);
-        } else {
-            let g = choose|g: int| 0 <= g < before.len() && (#[trigger] before[g]).owner == o;
-            let at = if g < i { g } else { g - 1 };
-            assert(s.grants@[at] == before[g]);
+            return (s, Out { reply: Reply::Wait, proceed: none });
         }
     }
-    s = settle(s);
-    assert(!live(s, owner, number)) by {
-        assert forall|k: int| 0 <= k < s.grants@.len() implies (#[trigger] s.grants@[k]).number
-            != number by {
-            let x = if k < i { k } else { k + 1 };
-            assert(s.grants@[k] == before[x]);
-            assert(before[i as int].number == number);
+    let ghost before = s;
+    let (after, proceed) = drop_grants(s, owner, Which::One(number), none);
+    proof {
+        assert forall|k: int| 0 <= k < after.grants@.len() implies !((#[trigger] after.grants@[k]).owner
+            == owner && after.grants@[k].number == number) by {
+            assert(!super::end::selects(after.grants@[k], owner, Which::One(number)));
+        }
+        assert forall|o: OwnerId| running(before.logs@, o) implies #[trigger] has_owner(after.grants@, o) by {
+            let k = choose|k: int|
+                0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
+                    && before.logs@[k].started.0 > before.logs@[k].applied.0;
+            let g = if o == owner {
+                let l = row.unwrap() as int;
+                if k < l {
+                    assert(before.logs@[k].owner != before.logs@[l].owner);
+                } else if k > l {
+                    assert(before.logs@[l].owner != before.logs@[k].owner);
+                }
+                choose|g: int|
+                    0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == owner
+                        && before.grants@[g].number != number
+            } else {
+                choose|g: int| 0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == o
+            };
+            assert(!super::end::selects(before.grants@[g], owner, Which::One(number)));
+            super::end::keeps(before.grants@, after.grants@, g, o);
         }
     }
-    (s, out)
+    (after, Out { reply: out, proceed })
 }
 
-/// Whether `owner` has a grant besides the one at `but`.
-fn other_grant(s: &Server, owner: u64, but: usize) -> (result: bool)
+/// Whether `owner` has a grant besides `number`.
+fn other_grant(s: &Server, owner: OwnerId, number: GrantId) -> (result: bool)
     ensures
         result ==> exists|g: int|
-            0 <= g < s.grants@.len() && g != but && (#[trigger] s.grants@[g]).owner == owner,
+            0 <= g < s.grants@.len() && (#[trigger] s.grants@[g]).owner == owner
+                && s.grants@[g].number != number,
 {
     let mut i: usize = 0;
     while i < s.grants.len()
-        decreases s.grants.len() - i,
+        decreases s.grants@.len() - i,
     {
-        if i != but && s.grants[i].owner == owner {
+        if s.grants[i].number.0 != number.0 && s.grants[i].owner.0 == owner.0 {
             return true;
         }
         i += 1;
@@ -378,113 +369,38 @@ fn other_grant(s: &Server, owner: u64, but: usize) -> (result: bool)
     false
 }
 
-pub(super) fn renew(s: Server, owner: u64, number: u64) -> (result: (Server, Reply))
-    requires
-        inv(s),
-    ensures
-        result.0 == s,
-        result.1 is Renewed || result.1 is Failed || result.1 is Stale,
-        !live(s, owner, number) ==> result.1 == (Reply::Stale { number }),
-{
-    let Some(i) = row(&s, owner, number) else {
-        return (s, Reply::Stale { number });
-    };
-    let log = s.logs[i];
-    if let Some(failure) = log.failed {
-        return (s, Reply::Failed { position: failure.position, errno: failure.errno });
-    }
-    if log.ending {
-        return (s, Reply::Stale { number });
-    }
-    (s, Reply::Renewed { number })
-}
-
-/// A new boot is taken only after the old one's last change has finished and
-/// is durable, so the two never share a position.
-pub(super) fn rejoin(s: Server, owner: u64, boot: u64) -> (result: (Server, Reply))
+pub(super) fn renew(s: Server, owner: OwnerId, number: GrantId) -> (result: (Server, Reply))
     requires
         inv(s),
     ensures
         inv(result.0),
         result.0.last == s.last,
         result.0.grants == s.grants,
-        result.1 is Rejoined || result.1 is Wait || result.1 is Flush || result.1 is Done
-            || result.1 is Stale || result.1 is Failed,
+        result.1 is Renewed || result.1 is Failed || result.1 is Stale,
+        !live(s, owner, number) ==> result.0 == s && result.1 == (Reply::Stale { number }),
+        forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
 {
-    // Nothing is held: what it kept cannot be sent.
-    let Some(i) = find_log(&s.logs, owner) else {
-        return (s, Reply::Stale { number: 0 });
+    let Some(i) = row(&s, owner, number) else {
+        return (s, Reply::Stale { number });
     };
     let log = s.logs[i];
     assert(sound(s.logs@[i as int]));
-    // Late, from a boot older than the one already heard of.
-    if boot < log.boot {
-        return (s, Reply::Done);
-    }
     if let Some(failure) = log.failed {
         return (s, Reply::Failed { position: failure.position, errno: failure.errno });
     }
     if log.ending {
-        return (s, Reply::Stale { number: 0 });
+        return (s, Reply::Stale { number });
     }
-    if log.started > log.applied {
-        return (s, Reply::Wait);
-    }
-    if log.durable < log.applied {
-        return (s, Reply::Flush { upto: log.applied });
-    }
-    let s = put(s, i, Log { boot, ..log });
-    (s, Reply::Rejoined { boot, upto: log.applied })
-}
-
-pub(super) fn lease_ended(s: Server, owner: u64) -> (result: (Server, Reply))
-    requires
-        inv(s),
-    ensures
-        inv(result.0),
-        result.0.last == s.last,
-        kept(result.0.grants@, s.grants@),
-        result.1 is Done || result.1 is Flush,
-        forall|o: u64| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
-{
-    let mut s = s;
-    assert forall|o: u64| running(s.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
-        let k = choose|k: int|
-            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == o && s.logs@[k].started
-                > s.logs@[k].applied;
-    }
-    s.waiters = forget(s.waiters, owner);
-    let Some(i) = find_log(&s.logs, owner) else {
-        let mut s = s;
-        let ghost before = s;
-        assert(kept(s.grants@, s.grants@));
-        s.grants = end_owner(s.grants, owner);
-        s = settle(s);
-        assert forall|o: u64| running(before.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
-            let k = choose|k: int|
-                0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
-                    && before.logs@[k].started > before.logs@[k].applied;
-            assert(o != owner);
-            let g = choose|g: int|
-                0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == o;
-        }
-        return (s, Reply::Done);
-    };
-    let log = s.logs[i];
-    assert(sound(s.logs@[i as int]));
     let ghost before = s;
-    let s = put(s, i, Log { ending: true, ..log });
-    assert forall|o: u64| running(before.logs@, o) implies #[trigger] running(s.logs@, o) by {
-        let k = choose|k: int|
-            0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
-                && before.logs@[k].started > before.logs@[k].applied;
-        assert(s.logs@[k].owner == o && s.logs@[k].started > s.logs@[k].applied);
+    let s = put(s, i, Log { lapsed: false, ..log });
+    proof {
+        same_running(before.logs@, s.logs@, i as int);
     }
-    ended(s, i)
+    (s, Reply::Renewed { number })
 }
 
 /// After a restart nothing volatile is left: what ran and was not made durable
-/// is as if it had not.
+/// is as if it had not, and nobody has said HELLO.
 pub(super) fn restart(s: Server) -> (result: Server)
     requires
         inv(s),
@@ -497,7 +413,8 @@ pub(super) fn restart(s: Server) -> (result: Server)
         forall|i: int|
             0 <= i < s.logs@.len() ==> (#[trigger] result.logs@[i]).started == s.logs@[i].durable
                 && result.logs@[i].applied == s.logs@[i].durable && result.logs@[i].durable
-                == s.logs@[i].durable && result.logs@[i].owner == s.logs@[i].owner,
+                == s.logs@[i].durable && result.logs@[i].owner == s.logs@[i].owner
+                && !result.logs@[i].heard,
 {
     let ghost before = s.logs@;
     let mut logs = s.logs;
@@ -508,14 +425,22 @@ pub(super) fn restart(s: Server) -> (result: Server)
             forall|k: int|
                 0 <= k < i ==> (#[trigger] logs@[k]).started == before[k].durable && logs@[k].applied
                     == before[k].durable && logs@[k].durable == before[k].durable && logs@[k].owner
-                    == before[k].owner,
+                    == before[k].owner && !logs@[k].heard,
             forall|k: int| i <= k < logs@.len() ==> #[trigger] logs@[k] == before[k],
         decreases logs.len() - i,
     {
         let log = logs[i];
         logs.set(
             i,
-            Log { started: log.durable, applied: log.durable, ending: false, ..log },
+            Log {
+                started: log.durable,
+                applied: log.durable,
+                ending: false,
+                lapsed: false,
+                heard: false,
+                asked: Position(0),
+                ..log
+            },
         );
         i += 1;
     }
@@ -529,6 +454,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
         cooled: alloc::vec::Vec::new(),
         sleeping: alloc::vec::Vec::new(),
         grace: true,
+        lease: s.lease,
     };
     assert forall|k: int| 0 <= k < result.logs@.len() implies sound(#[trigger] result.logs@[k])
         && has_owner(result.grants@, result.logs@[k].owner) by {

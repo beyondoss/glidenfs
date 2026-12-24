@@ -8,10 +8,9 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::inv;
-use super::locks::locked;
 use super::log::unsent;
-use super::{Clock, Holder};
-use crate::ownership::GrantId;
+use super::{Clock, Holder, log_end};
+use crate::ownership::{Boot, GrantId, Position};
 
 verus! {
 
@@ -34,21 +33,20 @@ pub enum Why {
 /// Something to send.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Due {
+    /// HELLO, with the boot and where its log ends.
+    Hello { boot: Boot, tail: Position },
     /// Send entries `from ..= upto`, in order, each under its own number,
     /// without waiting for replies. The server takes them one position at a
     /// time and answers where it is.
-    Entries { from: u64, upto: u64 },
-    /// One for the owner, under the number of a change not yet durable.
-    Sync { number: u64, why: Why },
-    /// Take this lock at the server, so that its grant can be given back.
-    Establish { id: u64 },
-    /// Renew `number` to learn that the taken lock was never unprotected.
-    Confirm { id: u64, number: GrantId },
-    GiveBack { number: u64 },
+    Entries { from: Position, upto: Position },
+    /// Make everything up to `upto` durable; the server waits until it has
+    /// run.
+    Sync { upto: Position, why: Why },
+    /// Give the server the opens and locks under the grant.
+    Adopt { number: GrantId },
+    GiveBack { number: GrantId },
     /// Renew the lease.
     Renew,
-    /// Tell the server the guest booted again.
-    Rejoin { boot: u64 },
 }
 
 fn returning(h: &Holder) -> bool {
@@ -56,7 +54,7 @@ fn returning(h: &Holder) -> bool {
     while i < h.grants.len()
         decreases h.grants.len() - i,
     {
-        if h.grants[i].returning {
+        if h.grants[i].recalled.is_some() {
             return true;
         }
         i += 1;
@@ -64,22 +62,32 @@ fn returning(h: &Holder) -> bool {
     false
 }
 
-/// Why the log should be made durable now, if it should.
-fn why(h: &Holder, now: u64) -> Option<Why> {
-    if h.wanted > h.base {
-        Some(Why::Wanted)
-    } else if returning(h) {
-        Some(Why::TakeBack)
-    } else if h.entries.len() as u64 >= h.cap_entries / 2 || h.bytes >= h.cap_bytes / 2 {
-        Some(Why::HalfFull)
-    } else if now >= h.synced_at.saturating_add(SYNC_MS) {
-        Some(Why::Old)
-    } else {
-        None
+/// What should be made durable now, if anything.
+fn sync_of(h: &Holder, now: u64) -> (result: Option<Due>)
+    requires
+        inv(*h),
+    ensures
+        result matches Some(due) ==> due matches Due::Sync { upto, .. } && upto.0 <= h.written.0,
+{
+    if h.wanted.0 > h.base.0 {
+        let upto = if h.wanted.0 < h.written.0 { h.wanted } else { h.written };
+        return if upto.0 > h.base.0 { Some(Due::Sync { upto, why: Why::Wanted }) } else { None };
     }
+    if h.applied.0 <= h.base.0 {
+        return None;
+    }
+    let why = if returning(h) {
+        Why::TakeBack
+    } else if h.entries.len() as u64 >= h.cap_entries / 2 || h.bytes >= h.cap_bytes / 2 {
+        Why::HalfFull
+    } else if now >= h.synced_at.0.saturating_add(SYNC_MS) {
+        Why::Old
+    } else {
+        return None;
+    };
+    Some(Due::Sync { upto: h.applied, why })
 }
 
-#[allow(clippy::cast_possible_truncation)] // Verus proves it indexes the log.
 #[allow(clippy::collapsible_if)] // Verus has no let chains.
 /// Everything the holder owes the server. Sent again until answered, so a lost
 /// message needs no record.
@@ -90,42 +98,25 @@ pub fn due(h: &Holder, clock: Clock) -> (result: Vec<Due>)
         h.lost || clock.generation != h.generation ==> result@.len() == 0,
         forall|i: int|
             0 <= i < result@.len() ==> (#[trigger] result@[i] matches Due::Entries { from, upto }
-                ==> from == h.applied + 1 && upto == h.written),
+                ==> from.0 == h.applied.0 + 1 && upto == h.written),
 {
     let mut due = Vec::new();
     if h.lost || clock.generation != h.generation {
         return due;
     }
     if h.rejoining {
-        due.push(Due::Rejoin { boot: h.boot });
+        due.push(Due::Hello { boot: h.boot, tail: log_end(h) });
         return due;
     }
-    if h.applied < h.written {
-        due.push(Due::Entries { from: h.applied + 1, upto: h.written });
+    if h.applied.0 < h.written.0 {
+        due.push(Due::Entries { from: Position(h.applied.0 + 1), upto: h.written });
     }
-    if h.applied > h.base {
-        if let Some(why) = why(h, clock.now) {
-            due.push(Due::Sync { number: h.entries[0].number, why });
-        }
+    if let Some(sync) = sync_of(h, clock.now.0) {
+        due.push(sync);
     }
     // A third of the lease after the request that last extended it.
-    if h.grants.len() > 0 && clock.now.saturating_add(h.lease / 3) >= h.until {
+    if h.grants.len() > 0 && clock.now.0.saturating_add(h.lease.0 / 3) >= h.until.0 {
         due.push(Due::Renew);
-    }
-    let mut k: usize = 0;
-    while k < h.locks.len()
-        invariant
-            k <= h.locks.len(),
-            forall|j: int|
-                0 <= j < due@.len() ==> (#[trigger] due@[j] matches Due::Entries { from, upto }
-                    ==> from == h.applied + 1 && upto == h.written),
-        decreases h.locks.len() - k,
-    {
-        let lock = h.locks[k];
-        if lock.taken {
-            due.push(Due::Confirm { id: lock.id, number: GrantId(lock.number) });
-        }
-        k += 1;
     }
     let mut i: usize = 0;
     while i < h.grants.len()
@@ -133,27 +124,18 @@ pub fn due(h: &Holder, clock: Clock) -> (result: Vec<Due>)
             i <= h.grants.len(),
             forall|k: int|
                 0 <= k < due@.len() ==> (#[trigger] due@[k] matches Due::Entries { from, upto }
-                    ==> from == h.applied + 1 && upto == h.written),
+                    ==> from.0 == h.applied.0 + 1 && upto == h.written),
         decreases h.grants.len() - i,
     {
         let grant = &h.grants[i];
-        if grant.returning && !unsent(&h.entries, grant.number) {
-            let mut k: usize = 0;
-            while k < h.locks.len()
-                invariant
-                    k <= h.locks.len(),
-                    forall|j: int|
-                        0 <= j < due@.len() ==> (#[trigger] due@[j] matches Due::Entries { from, upto }
-                            ==> from == h.applied + 1 && upto == h.written),
-                decreases h.locks.len() - k,
-            {
-                if !h.locks[k].taken && (h.locks[k].number == grant.number || h.locks[k].linked) {
-                    due.push(Due::Establish { id: h.locks[k].id });
+        if let Some(at) = grant.recalled {
+            // Only what the server has can be opened there.
+            if !unsent(&h.entries, grant.number) {
+                if !grant.adopted {
+                    due.push(Due::Adopt { number: grant.number });
+                } else if clock.now.0 >= at.0.saturating_add(h.lend.0) {
+                    due.push(Due::GiveBack { number: grant.number });
                 }
-                k += 1;
-            }
-            if !locked(&h.locks, grant.number) {
-                due.push(Due::GiveBack { number: grant.number });
             }
         }
         i += 1;

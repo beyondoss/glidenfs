@@ -15,51 +15,54 @@ use super::locks::binds;
 use super::locks::locked;
 use super::log::{numbered_in, unsent};
 use super::{Held, Holder, Node, Tell};
+use crate::ownership::{GrantId, Millis, Position};
 
 verus! {
 
 /// Two thirds of the lease after `sent`: the server takes it as ended no
 /// sooner than a whole lease after that.
-pub open spec fn trusted(sent: u64, lease: u64) -> int {
-    sent + lease / 3 * 2
+pub open spec fn trusted(sent: Millis, lease: Millis) -> int {
+    sent.0 + lease.0 / 3 * 2
 }
 
 /// Answer alone until two thirds of a lease after a request sent at `sent`.
-fn extend(h: Holder, sent: u64) -> (result: Holder)
+fn extend(h: Holder, sent: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
         inv(result),
         result == (Holder { until: result.until, ..h }),
-        result.until == h.until || result.until <= trusted(sent, h.lease),
+        result.until == h.until || result.until.0 <= trusted(sent, h.lease),
 {
     let mut h = h;
-    let third = h.lease / 3;
-    let until = sent.saturating_add(third).saturating_add(third);
-    if h.until < until {
-        h.until = until;
+    let third = h.lease.0 / 3;
+    let until = sent.0.saturating_add(third).saturating_add(third);
+    if h.until.0 < until {
+        h.until = Millis(until);
     }
     h
 }
 
 /// The server says where it expects this holder's log: one with an empty log
 /// takes up there, because the server forgets an owner that holds nothing.
-pub(super) fn granted(h: Holder, number: u64, node: Node, upto: u64, sent: u64) -> (result: Holder)
+pub(super) fn granted(h: Holder, number: GrantId, node: Node, upto: Position, sent: Millis) -> (result:
+    Holder)
     requires
         inv(h),
     ensures
         inv(result),
-        result.base == if number > h.seen && !h.lost && !h.rejoining && h.entries@.len() == 0 && upto
-            > h.base {
+        result.base == if number.0 > h.seen.0 && !h.lost && !h.rejoining && h.entries@.len() == 0
+            && upto.0 > h.base.0 {
             upto
         } else {
             h.base
         },
         result.entries == h.entries,
         result.locks == h.locks,
+        result.crossings == h.crossings,
         result.lost == h.lost,
 {
-    if number <= h.seen {
+    if number.0 <= h.seen.0 {
         return h;
     }
     let mut h = h;
@@ -67,16 +70,16 @@ pub(super) fn granted(h: Holder, number: u64, node: Node, upto: u64, sent: u64) 
     if h.lost || h.rejoining {
         return h;
     }
-    if h.entries.len() == 0 && upto > h.base {
+    if h.entries.len() == 0 && upto.0 > h.base.0 {
         h.base = upto;
         h.applied = upto;
         h.written = upto;
     }
-    h.grants.push(Held { number, node, returning: false });
+    h.grants.push(Held { number, node, recalled: None, adopted: false });
     extend(h, sent)
 }
 
-pub(super) fn renewed(h: Holder, sent: u64) -> (result: Holder)
+pub(super) fn renewed(h: Holder, sent: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
@@ -84,6 +87,7 @@ pub(super) fn renewed(h: Holder, sent: u64) -> (result: Holder)
         result.base == h.base,
         result.entries == h.entries,
         result.locks == h.locks,
+        result.crossings == h.crossings,
         result.lost == h.lost,
 {
     extend(h, sent)
@@ -101,6 +105,7 @@ pub(super) fn refused(h: Holder) -> (result: Holder)
         result.entries == h.entries,
         result.grants@.len() == 0,
         result.locks == h.locks,
+        result.crossings == h.crossings,
         result.lost == (h.lost || h.entries@.len() > 0 || h.locks@.len() > 0),
 {
     let mut h = h;
@@ -108,19 +113,19 @@ pub(super) fn refused(h: Holder) -> (result: Holder)
         h.lost = true;
     }
     h.grants = Vec::new();
-    h.until = 0;
+    h.until = Millis(0);
     h
 }
 
 /// Whether the holder still has something under `number`.
-pub(super) fn knows(h: &Holder, number: u64) -> bool {
+pub(super) fn knows(h: &Holder, number: GrantId) -> bool {
     held(&h.grants, number).is_some() || numbered_in(&h.entries, number)
 }
 
 /// A number the holder does not have is given back at once, and remembered so
 /// that its late grant is ignored; unless the log still has changes under it,
 /// kept from before the guest booted again.
-pub(super) fn recall(h: Holder, number: u64) -> (result: (Holder, Tell))
+pub(super) fn recall(h: Holder, number: GrantId, now: Millis) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
@@ -128,6 +133,7 @@ pub(super) fn recall(h: Holder, number: u64) -> (result: (Holder, Tell))
         result.0.base == h.base,
         result.0.entries == h.entries,
         result.0.locks == h.locks,
+        result.0.crossings == h.crossings,
         result.0.lost == h.lost,
         result.1 is Release ==> h.lost || forall|i: int|
             0 <= i < h.entries@.len() ==> (#[trigger] h.entries@[i]).number != number
@@ -136,16 +142,19 @@ pub(super) fn recall(h: Holder, number: u64) -> (result: (Holder, Tell))
     let mut h = h;
     match held(&h.grants, number) {
         Some(i) => {
-            let mut grant = h.grants.remove(i);
-            grant.returning = true;
-            h.grants.insert(i, grant);
+            // Asked again, the time it was first asked holds.
+            if h.grants[i].recalled.is_none() {
+                let mut grant = h.grants.remove(i);
+                grant.recalled = Some(now);
+                h.grants.insert(i, grant);
+            }
             (h, Tell::Done)
         },
         None => {
             if !h.lost && unsent(&h.entries, number) {
                 return (h, Tell::Done);
             }
-            if h.seen < number {
+            if h.seen.0 < number.0 {
                 h.seen = number;
             }
             (h, Tell::Release { number })
@@ -153,7 +162,46 @@ pub(super) fn recall(h: Holder, number: u64) -> (result: (Holder, Tell))
     }
 }
 
-pub(super) fn give_back(h: Holder, number: u64) -> (result: (Holder, Tell))
+/// The server has the opens and locks: the listed ones are its own now.
+pub(super) fn adopted(h: Holder, number: GrantId) -> (result: Holder)
+    requires
+        inv(h),
+    ensures
+        inv(result),
+        result.base == h.base,
+        result.entries == h.entries,
+        result.crossings == h.crossings,
+        result.lost == h.lost,
+{
+    let Some(i) = held(&h.grants, number) else {
+        return h;
+    };
+    if h.lost || h.grants[i].recalled.is_none() || unsent(&h.entries, number) {
+        return h;
+    }
+    let mut h = h;
+    let mut grant = h.grants.remove(i);
+    grant.adopted = true;
+    h.grants.insert(i, grant);
+    let ghost start = h;
+    let mut k: usize = 0;
+    while k < h.locks.len()
+        invariant
+            inv(h),
+            h == (Holder { locks: h.locks, ..start }),
+            k <= h.locks.len(),
+        decreases h.locks.len() - k,
+    {
+        if h.locks[k].number.0 == number.0 || h.locks[k].linked {
+            let _theirs = h.locks.remove(k);
+        } else {
+            k += 1;
+        }
+    }
+    h
+}
+
+pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
@@ -161,17 +209,26 @@ pub(super) fn give_back(h: Holder, number: u64) -> (result: (Holder, Tell))
         result.0.base == h.base,
         result.0.entries == h.entries,
         result.0.locks == h.locks,
+        result.0.crossings == h.crossings,
         result.0.lost == h.lost,
-        result.1 is Release ==> !binds(h.locks@, number) && forall|i: int|
+        result.1 is Release ==> !binds(h.locks@, number) && (forall|i: int|
             0 <= i < h.entries@.len() ==> (#[trigger] h.entries@[i]).number != number
-                && !h.entries@[i].linked,
+                && !h.entries@[i].linked) && exists|i: int|
+            0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number
+                && h.grants@[i].adopted && (h.grants@[i].recalled matches Some(at) && at.0 + h.lend.0
+                <= now.0),
 {
     let Some(i) = held(&h.grants, number) else {
         return (h, Tell::Done);
     };
-    if !h.grants[i].returning || unsent(&h.entries, number) || locked(&h.locks, number) {
+    let Some(at) = h.grants[i].recalled else {
+        return (h, Tell::Done);
+    };
+    if !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0
+        > now.0 || at.0 > now.0 - h.lend.0 {
         return (h, Tell::Done);
     }
+    assert(h.grants@[i as int].number == number);
     let mut h = h;
     let _given = h.grants.remove(i);
     (h, Tell::Release { number })

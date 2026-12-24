@@ -8,80 +8,24 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use super::list::pushed;
+use super::lend::{lend, prefix};
 use super::list::{find_log, listed, with};
 use super::{Grant, Log, MAX_GRANTS, Reply, Server};
+use crate::ownership::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal};
 #[cfg(verus_keep_ghost)]
-use super::{disjoint, has_owner, inv, kept, live, owners_kept};
-use crate::ownership::{Node, is_covered, overlaps};
+use super::{disjoint, has_owner, inv, live};
 
 verus! {
 
-/// Whether any grant is on a node at, above or below `node`.
-fn taken(grants: &Vec<Grant>, node: &Node) -> (result: bool)
-    ensures
-        !result ==> forall|i: int|
-            0 <= i < grants@.len() ==> !crate::ownership::overlapping((#[trigger] grants@[i]).node@, node@),
-{
-    let mut i: usize = 0;
-    while i < grants.len()
-        invariant
-            i <= grants.len(),
-            forall|k: int| 0 <= k < i ==> !crate::ownership::overlapping((#[trigger] grants@[k]).node@, node@),
-        decreases grants.len() - i,
-    {
-        if overlaps(&grants[i].node, node) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Whether someone waits for, or contended, anything overlapping `node`.
-fn contended(s: &Server, node: &Node, now: u64) -> bool {
-    let mut i: usize = 0;
-    while i < s.waiters.len()
-        decreases s.waiters.len() - i,
-    {
-        if overlaps(&s.waiters[i].node, node) {
-            return true;
-        }
-        i += 1;
-    }
-    let mut i: usize = 0;
-    while i < s.cooled.len()
-        decreases s.cooled.len() - i,
-    {
-        if now < s.cooled[i].until && overlaps(&s.cooled[i].node, node) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn in_use(node: &Node, busy: &Vec<Node>) -> bool {
-    let mut i: usize = 0;
-    while i < busy.len()
-        decreases busy.len() - i,
-    {
-        if is_covered(node, &busy[i]) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 /// How many holders' unsent changes the volume has promised room for, not
 /// counting `but`. The caller keeps this much from plain writers.
-pub fn promised(grants: &Vec<Grant>, but: u64) -> u64 {
-    let mut owners: Vec<u64> = Vec::new();
+pub fn promised(grants: &Vec<Grant>, but: OwnerId) -> u64 {
+    let mut owners: Vec<OwnerId> = Vec::new();
     let mut i: usize = 0;
     while i < grants.len()
         decreases grants.len() - i,
     {
-        if grants[i].owner != but {
+        if grants[i].owner.0 != but.0 {
             owners = with(owners, grants[i].owner);
         }
         i += 1;
@@ -90,60 +34,69 @@ pub fn promised(grants: &Vec<Grant>, but: u64) -> u64 {
 }
 
 pub(super) struct Ask {
-    pub(super) owner: u64,
-    pub(super) boot: u64,
-    pub(super) node: Node,
+    pub(super) owner: OwnerId,
+    pub(super) principal: Principal,
+    pub(super) boot: Boot,
+    pub(super) chain: Node,
     pub(super) busy: Vec<Node>,
     pub(super) revoked: bool,
     pub(super) room: u64,
 }
 
-pub(super) fn grant(s: Server, ask: Ask, now: u64) -> (result: (Server, Reply))
+pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply))
     requires
         inv(s),
     ensures
         inv(result.0),
-        result.0.last >= s.last,
-        owners_kept(result.0.grants@, s.grants@),
-        result.1 is Refused || result.1 is Granted,
-        result.1 is Refused ==> result.0 == s,
-        result.1 matches Reply::Granted { number, .. } ==> number > s.last && result.0.last
-            == number && live(result.0, ask.owner, number) && !s.grace && !ask.revoked
-            && !s.sleeping@.contains(ask.owner) && s.grants@.len() < MAX_GRANTS && (forall|i: int|
+        result.0.last.0 >= s.last.0,
+        result.1 is Refused || result.1 is Granted || result.1 is NotYours,
+        !(result.1 is Granted) ==> result.0 == s,
+        result.1 matches Reply::Granted { number, depth, .. } ==> number.0 > s.last.0
+            && result.0.last == number && live(result.0, ask.owner, number) && !s.grace
+            && !ask.revoked && !s.sleeping@.contains(ask.owner) && s.grants@.len() < MAX_GRANTS
+            && 1 <= depth <= ask.chain@.len() && (forall|i: int|
             0 <= i < s.grants@.len() ==> !crate::ownership::overlapping(
                 (#[trigger] s.grants@[i]).node@,
-                ask.node@,
+                ask.chain@.subrange(0, depth as int),
             )),
+        forall|i: int|
+            0 <= i < s.grants@.len() ==> result.0.grants@.contains(#[trigger] s.grants@[i]),
         forall|i: int|
             0 <= i < result.0.grants@.len() ==> s.grants@.contains(
                 #[trigger] result.0.grants@[i],
-            ) || result.0.grants@[i].number > s.last,
+            ) || result.0.grants@[i].number.0 > s.last.0,
 {
-    assert(owners_kept(s.grants@, s.grants@));
-    assert(kept(s.grants@, s.grants@));
+    assert forall|i: int| 0 <= i < s.grants@.len() implies s.grants@.contains(
+        #[trigger] s.grants@[i],
+    ) by {}
     let row = find_log(&s.logs, ask.owner);
     // A log that takes nothing more, or another boot's, is not granted on.
     if let Some(i) = row {
         let log = s.logs[i];
-        if log.failed.is_some() || log.ending || log.boot != ask.boot {
+        if log.principal.0 != ask.principal.0 {
+            return (s, Reply::NotYours);
+        }
+        if log.failed.is_some() || log.unsaved || log.ending || !log.heard || log.boot.0
+            != ask.boot.0 {
             return (s, Reply::Refused);
         }
     }
-    if s.grace || s.last == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(
+    if s.grace || s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(
         &s.sleeping,
         ask.owner,
-    ) || taken(&s.grants, &ask.node) || in_use(&ask.node, &ask.busy) || contended(
-        &s,
-        &ask.node,
-        now,
     ) || promised(&s.grants, ask.owner) >= ask.room {
         return (s, Reply::Refused);
     }
+    let Some(depth) = lend(&s.grants, &ask.busy, &s.waiters, &s.cooled, ask.owner, &ask.chain, now)
+    else {
+        return (s, Reply::Refused);
+    };
+    let node = prefix(&ask.chain, depth);
     let mut s = s;
-    let number = s.last + 1;
+    let number = GrantId(s.last.0 + 1);
     s.last = number;
     let ghost before = s.grants@;
-    let made = Grant { number, owner: ask.owner, node: ask.node };
+    let made = Grant { number, owner: ask.owner, boot: ask.boot, node };
     s.grants.push(made);
     assert(disjoint(s.grants@)) by {
         assert forall|a: int, b: int| 0 <= a < b < s.grants@.len() implies !crate::ownership::overlapping(
@@ -161,10 +114,13 @@ pub(super) fn grant(s: Server, ask: Ask, now: u64) -> (result: (Server, Reply))
     assert(s.grants@[before.len() as int] == made);
     assert forall|i: int| 0 <= i < s.grants@.len() implies before.contains(
         #[trigger] s.grants@[i],
-    ) || s.grants@[i].number > number - 1 by {
+    ) || s.grants@[i].number.0 > number.0 - 1 by {
         if i < before.len() {
             assert(s.grants@[i] == before[i]);
         }
+    }
+    assert forall|i: int| 0 <= i < before.len() implies s.grants@.contains(#[trigger] before[i]) by {
+        assert(s.grants@[i] == before[i]);
     }
     proof {
         pushed(before, made);
@@ -178,18 +134,24 @@ pub(super) fn grant(s: Server, ask: Ask, now: u64) -> (result: (Server, Reply))
             s.logs.push(
                 Log {
                     owner: ask.owner,
+                    principal: ask.principal,
                     boot: ask.boot,
                     started: floor,
                     applied: floor,
                     durable: floor,
+                    tail: floor,
                     failed: None,
+                    unsaved: false,
                     ending: false,
+                    lapsed: false,
+                    heard: true,
+                    asked: Position(0),
                 },
             );
             assert forall|k: int| 0 <= k < logs.len() implies #[trigger] s.logs@[k] == logs[k] by {}
             floor
         },
     };
-    (s, Reply::Granted { number, upto })
+    (s, Reply::Granted { number, depth, upto })
 }
 }
