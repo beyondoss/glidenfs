@@ -510,6 +510,11 @@ impl Core {
         });
     }
 
+    /// [`State::made_outside`], told once the disk has changed.
+    pub(crate) fn made_outside(&self, moved: &[state::Moved<ObjectId>]) {
+        self.drive(None, None, |state, now| state.made_outside(now, moved));
+    }
+
     /// The client of a live session and who made it.
     pub(crate) fn session_client(&self, session: SessionId) -> Option<(ClientId, Principal)> {
         self.lock().session_client(session)

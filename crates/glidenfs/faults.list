@@ -7,6 +7,7 @@ krb_mutual_authentication_required
 krb_permit_left_early
 krb_signed_read_on_reader
 owners_access_uses_real_ids
+owners_apply_silent
 owners_anonymous_read_runs_as_server
 owners_commit_unchecked
 owners_create_runs_as_server

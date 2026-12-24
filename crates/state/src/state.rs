@@ -4,7 +4,7 @@ use crate::bounded::{Bounded, Limit};
 use crate::files::{Forgotten, Node};
 use crate::holding::{Holding, Locked};
 use crate::op::{Op, StateId};
-use crate::plan::{Done, Outcome, Owner, Plan, Ticket, Turn, Work};
+use crate::plan::{Done, Moved, Outcome, Owner, Plan, Ticket, Turn, Work};
 use crate::recovery::{Book, Recovery};
 use crate::reserve::{Reservations, Resource};
 use crate::session::{Client, Request, Session};
@@ -265,6 +265,22 @@ impl<T: Types> State<T> {
     /// A parked request reached its deadline.
     pub fn timeout(&mut self, now: u64, id: RequestId) -> Outcome<T> {
         self.step(now, |state, ctx| state.expire_wait(ctx, id))
+    }
+
+    /// What a change made on the disk outside any plan moved: an owner's.
+    /// Each is noted as the same effect of a plain request is.
+    pub fn made_outside(&mut self, now: u64, moved: &[Moved<T::Object>]) -> Outcome<T> {
+        self.step(now, |state, ctx| {
+            for &moved in moved {
+                match moved {
+                    Moved::Object(object) => state.bump(ctx, object),
+                    Moved::Directory(dir) => {
+                        state.changed(ctx, dir);
+                    }
+                    Moved::Name { dir, object, last } => state.unnamed(ctx, dir, object, last),
+                }
+            }
+        })
     }
 
     /// The periodic scan: leases, courtesy and grace.
