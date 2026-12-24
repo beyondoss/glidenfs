@@ -9,11 +9,12 @@
     clippy::indexing_slicing,
     reason = "Verus proves every index in bounds"
 )]
-use alloc::vec::Vec;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::Grant;
 use super::list::find_grant_owner;
-use super::{Grant, MAX_GRANTS, Server};
+use super::{MAX_GRANTS, Server};
 use crate::ownership::{GrantId, Millis, OwnerId};
 
 verus! {

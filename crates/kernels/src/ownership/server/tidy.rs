@@ -85,7 +85,7 @@ fn drop_stalls(s: Server) -> (result: Server)
         result == (Server { stalls: result.stalls, ..s }),
 {
     let mut s = s;
-    let mut stalls = Vec::new();
+    let mut stalls: Vec<super::Stall> = Vec::new();
     let mut i: usize = 0;
     while i < s.stalls.len()
         invariant

@@ -128,7 +128,10 @@ impl Held {
         assert_eq!(self.ask()?, OK, "whoever waits goes on");
         assert!(!self.write_on()?, "the owner is over");
         let written = usize::try_from(self.seq - 1).map_err(|_| ACCESS)?;
-        assert_eq!(fs::read(self.fixture.root.join("lent/f"))?, vec![b'x'; written]);
+        assert_eq!(
+            fs::read(self.fixture.root.join("lent/f"))?,
+            vec![b'x'; written]
+        );
         Ok(())
     }
 }

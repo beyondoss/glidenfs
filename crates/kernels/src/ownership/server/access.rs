@@ -10,16 +10,16 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::end::chain;
 use super::end::ended;
-use super::overdue::{is_overdue, moved_on, waited};
 use super::list::{
     cool, expire, find_log, forget, gave_up, recall_one, served, waiting, with, without,
 };
 use super::log::put;
+use super::overdue::{is_overdue, moved_on, waited};
 use super::{Event, Grant, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use super::{
-    MAX_WAITERS, explained_at, gone_quiet, has_owner, in_the_way, inv, kept, late, numbers, running,
-    sound, told,
+    MAX_WAITERS, explained_at, gone_quiet, has_owner, in_the_way, inv, kept, late, numbers,
+    running, sound, told,
 };
 use crate::ownership::{COOL_MS, GrantId, Millis, Node, OwnerId, is_covered};
 

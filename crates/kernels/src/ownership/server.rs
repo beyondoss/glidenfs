@@ -85,10 +85,10 @@ mod overdue;
 mod tidy;
 
 pub use grant::promised;
+pub use lend::{lend, prefix};
 pub use overdue::{OVERDUE_LEASES, Stall};
 #[cfg(verus_keep_ghost)]
 pub use overdue::{grant_overdue, late, overdue};
-pub use lend::{lend, prefix};
 
 #[cfg(verus_keep_ghost)]
 pub use lend::free;
