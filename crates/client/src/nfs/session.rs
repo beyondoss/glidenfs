@@ -7,13 +7,13 @@
 use super::{
     Client, Error, Result,
     compound::{Ops, Results},
-    decide::{self, Class, Next, Seen},
+    decide::{self, Class, Next, Seen, Step},
     rpc::{Conn, Cred, Reply},
     store::{Kept, KeptRef, Session, SessionId, Unique},
 };
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
-    status::{MISORDERED, OK},
+    status::OK,
     xdr::{Input, Output, Status},
 };
 use std::{
@@ -139,6 +139,7 @@ struct Sent {
     /// The program's request, if these bytes are kept for a successor.
     keep: Option<Unique>,
     ticket: Ticket,
+    step: Step,
     /// The bytes are on a connection that has not failed.
     on_wire: bool,
     /// A transmission got no answer.
@@ -297,6 +298,7 @@ impl Client {
             class,
             keep,
             ticket,
+            step: Step::AsSent,
             on_wire: false,
             unanswered: false,
         };
@@ -313,6 +315,7 @@ impl Client {
             cred: kept.cred,
             class: Class::Once,
             keep: Some(kept.unique),
+            step: Step::AsSent,
             on_wire: false,
             // The server that had it may have run it.
             unanswered: true,
@@ -371,7 +374,7 @@ impl Client {
                     (Seen::Nothing, None)
                 }
             };
-            let step = decide::next(seen, sent.class);
+            let step = decide::next(seen, sent.class, sent.step);
             match step {
                 Next::Finish => match (seen, reply) {
                     (Seen::Refused(status), _) => return Err(Error::Status(status)),
@@ -385,12 +388,8 @@ impl Client {
                         repeatable: decide::may_repeat(sent.class, sent.unanswered),
                     });
                 }
-                Next::StepBack => {
-                    // Only once: what was never sent cannot be two behind.
-                    if self.stepped_back(sent)? {
-                        return Err(Error::Status(MISORDERED));
-                    }
-                }
+                Next::StepBack => self.resequence(sent, Step::Back)?,
+                Next::StepForward => self.resequence(sent, Step::Forward)?,
                 // Also when it was the server that refused the connection.
                 Next::Reconnect => slot.conn = None,
                 Next::ResendLater | Next::AgainLater => {}
@@ -401,7 +400,7 @@ impl Client {
                     Seen::Refused(status) | Seen::Ran(status) => Error::Status(status),
                 });
             }
-            if step != Next::StepBack {
+            if !matches!(step, Next::StepBack | Next::StepForward) {
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(LONGEST_PAUSE);
             }
@@ -415,20 +414,20 @@ impl Client {
         }
     }
 
-    /// Give `sent` the sequence before its own, and say whether it already had
-    /// stepped back.
-    fn stepped_back(&self, sent: &mut Sent) -> Result<bool> {
-        if sent.ticket.sequence != self.store.sequence(sent.ticket.slot) {
-            return Ok(true);
-        }
-        sent.ticket.sequence = sent.ticket.sequence.wrapping_sub(1);
+    /// Move `sent` to the sequence before or after its own, and write it down.
+    fn resequence(&self, sent: &mut Sent, step: Step) -> Result<()> {
+        sent.ticket.sequence = match step {
+            Step::Back => sent.ticket.sequence.wrapping_sub(1),
+            Step::AsSent | Step::Forward => sent.ticket.sequence.wrapping_add(1),
+        };
+        sent.step = step;
         let bytes = sent
             .arguments
             .get_mut(SEQUENCE_AT..SEQUENCE_AT + 4)
             .ok_or(Error::Protocol("a request too short"))?;
         bytes.copy_from_slice(&sent.ticket.sequence.to_be_bytes());
         self.record(sent);
-        Ok(false)
+        Ok(())
     }
 
     /// Make one call that may be repeated, building it again for each new

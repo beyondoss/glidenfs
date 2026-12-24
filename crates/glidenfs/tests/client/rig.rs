@@ -218,6 +218,10 @@ pub(crate) struct Faults {
     pub(crate) accepted: AtomicU32,
     /// Refuse new connections.
     pub(crate) down: AtomicBool,
+    /// Keep the next request back. It goes to the server, and is answered,
+    /// just before the second request of another connection.
+    pub(crate) hold_next: AtomicBool,
+    held: Mutex<Option<Held>>,
     live: Mutex<Vec<TcpStream>>,
 }
 
@@ -231,21 +235,73 @@ impl Faults {
     }
 }
 
-fn pipe(mut from: TcpStream, mut to: TcpStream, replies: Option<Arc<Faults>>) {
+/// A request kept back, with the way to the server it was on.
+struct Held {
+    request: Vec<u8>,
+    to: TcpStream,
+    /// Set when the server says something on that way.
+    answered: Arc<AtomicBool>,
+}
+
+/// Requests, from the client to the server.
+fn requests(mut from: TcpStream, mut to: TcpStream, faults: &Faults, answered: Arc<AtomicBool>) {
+    let mut bytes = vec![0; 1 << 16];
+    let mut passed = 0_u32;
+    while let Ok(n @ 1..) = from.read(&mut bytes) {
+        let chunk = bytes.get(..n).unwrap_or_default();
+        if faults.hold_next.swap(false, Ordering::SeqCst) {
+            let held = to.try_clone().map(|to| Held {
+                request: chunk.to_vec(),
+                to,
+                answered,
+            });
+            *faults.held.lock().unwrap_or_else(PoisonError::into_inner) = held.ok();
+            // The way to the server stays open for the request kept back.
+            return;
+        }
+        if passed == 1 {
+            faults.deliver_held();
+        }
+        passed += 1;
+        if to.write_all(chunk).is_err() {
+            break;
+        }
+    }
+    let _ = from.shutdown(Shutdown::Both);
+    let _ = to.shutdown(Shutdown::Both);
+}
+
+/// Replies, from the server to the client.
+fn replies(mut from: TcpStream, mut to: TcpStream, faults: &Faults, answered: &AtomicBool) {
     let mut bytes = vec![0; 1 << 16];
     while let Ok(n @ 1..) = from.read(&mut bytes) {
-        let dropped = replies.as_ref().is_some_and(|faults| {
-            faults
-                .drop_replies
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-        });
+        answered.store(true, Ordering::SeqCst);
+        let dropped = faults
+            .drop_replies
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
         if dropped || to.write_all(bytes.get(..n).unwrap_or_default()).is_err() {
             break;
         }
     }
     let _ = from.shutdown(Shutdown::Both);
     let _ = to.shutdown(Shutdown::Both);
+}
+
+impl Faults {
+    /// Send the request kept back and wait for the server's answer to it.
+    fn deliver_held(&self) {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some(mut held) = held else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        if held.to.write_all(&held.request).is_ok() {
+            while !held.answered.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 /// A relay to `server` that lasts as long as the process.
@@ -273,9 +329,11 @@ pub(crate) fn relay(server: SocketAddr) -> Result<(SocketAddr, Arc<Faults>)> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(kept);
-            let faults = Arc::clone(&shared);
-            thread::spawn(move || pipe(near, far, None));
-            thread::spawn(move || pipe(far2, near2, Some(faults)));
+            let (faults, back) = (Arc::clone(&shared), Arc::clone(&shared));
+            let answered = Arc::new(AtomicBool::new(false));
+            let heard = Arc::clone(&answered);
+            thread::spawn(move || requests(near, far, &faults, answered));
+            thread::spawn(move || replies(far2, near2, &back, &heard));
         }
     });
     Ok((address, faults))

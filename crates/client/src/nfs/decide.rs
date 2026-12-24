@@ -1,9 +1,8 @@
 //! What becomes of a call, decided from what came back. No I/O.
 use glidenfs_wire::{
     status::{
-        BAD_HIGH_SLOT, BAD_SESSION, BAD_XDR, BADSLOT, CONN_NOT_BOUND_TO_SESSION, DEAD_SESSION,
-        DELAY, FALSE_RETRY, GRACE, MISORDERED, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE, REQ_TOO_BIG,
-        RETRY_UNCACHED_REP, SEQUENCE_POS, STALE_CLIENT, TOO_MANY_OPS,
+        BAD_SESSION, CONN_NOT_BOUND_TO_SESSION, DEAD_SESSION, DELAY, FALSE_RETRY, GRACE,
+        MISORDERED, RETRY_UNCACHED_REP, STALE_CLIENT,
     },
     xdr::Status,
 };
@@ -29,6 +28,17 @@ pub(super) enum Seen {
     Ran(Status),
 }
 
+/// How a request's sequence relates to the one it was first sent under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    /// Unchanged.
+    AsSent,
+    /// One less: the server said MISORDERED.
+    Back,
+    /// One more again: another request ran under the earlier one.
+    Forward,
+}
+
 /// The next step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Next {
@@ -43,13 +53,16 @@ pub(super) enum Next {
     /// The server expects the sequence before this one: the request that had
     /// it never arrived.
     StepBack,
+    /// After stepping back the server said FALSE_RETRY: another request ran
+    /// under that sequence, and this one did not. Send it under the next.
+    StepForward,
     /// The server no longer has the session.
     Recover,
     /// It ran and the reply was not kept: a repeatable request runs again.
     Unknown,
 }
 
-pub(super) fn next(seen: Seen, class: Class) -> Next {
+pub(super) fn next(seen: Seen, class: Class, step: Step) -> Next {
     // It ran, and its reply was not kept.
     let uncached = match class {
         Class::Repeatable => Next::AgainLater,
@@ -60,7 +73,12 @@ pub(super) fn next(seen: Seen, class: Class) -> Next {
         // Every error RFC 8881 §15.2 lists for SEQUENCE (§18.46.3).
         Seen::Refused(status) => match status {
             DELAY => Next::ResendLater,
-            MISORDERED => Next::StepBack,
+            // Only once: a request that never arrived leaves the server one
+            // behind, not two.
+            MISORDERED if step == Step::AsSent => Next::StepBack,
+            // What ran under the sequence stepped back to was not this
+            // request: it was still on its way when this one was refused.
+            FALSE_RETRY if step == Step::Back => Next::StepForward,
             // A new connection is associated with the session by its first
             // request (§2.10.3.1: the client asks for SP4_NONE).
             CONN_NOT_BOUND_TO_SESSION => Next::Reconnect,
@@ -68,10 +86,8 @@ pub(super) fn next(seen: Seen, class: Class) -> Next {
             // SEQUENCE's list and means the same.
             BAD_SESSION | DEAD_SESSION | STALE_CLIENT => Next::Recover,
             RETRY_UNCACHED_REP => uncached,
-            // The request is one this server will not take: sending it again
-            // would be refused again.
-            BADSLOT | BAD_HIGH_SLOT | BAD_XDR | REP_TOO_BIG | REP_TOO_BIG_TO_CACHE
-            | REQ_TOO_BIG | SEQUENCE_POS | TOO_MANY_OPS | FALSE_RETRY => Next::Finish,
+            // The request is one this server will not take (BADSLOT, BADXDR,
+            // too big and the like): it would be refused again.
             _ => Next::Finish,
         },
         // §8.4.2.1: GRACE and DELAY say the operation did not happen.
@@ -93,7 +109,10 @@ pub(super) fn may_repeat(class: Class, unanswered: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glidenfs_wire::status::{DENIED, NOENT, OK};
+    use glidenfs_wire::status::{
+        BAD_HIGH_SLOT, BAD_XDR, BADSLOT, DENIED, NOENT, OK, REP_TOO_BIG, REP_TOO_BIG_TO_CACHE,
+        REQ_TOO_BIG, SEQUENCE_POS, TOO_MANY_OPS,
+    };
 
     /// A table of RFC 8881 §2.10.6 and §8.4.2: a unit test, as no server can
     /// be made to say most of these on demand.
@@ -136,7 +155,18 @@ mod tests {
             (Seen::Ran(NOENT), Repeatable, Next::Finish),
             (Seen::Ran(OK), Once, Next::Finish),
         ] {
-            assert_eq!(next(seen, class), expected, "{seen:?} {class:?}");
+            let next = next(seen, class, Step::AsSent);
+            assert_eq!(next, expected, "{seen:?} {class:?}");
+        }
+        // One step back, and only after it does FALSE_RETRY say that another
+        // request ran under the sequence.
+        for (refused, step, expected) in [
+            (MISORDERED, Step::Back, Next::Finish),
+            (MISORDERED, Step::Forward, Next::Finish),
+            (FALSE_RETRY, Step::Back, Next::StepForward),
+            (FALSE_RETRY, Step::Forward, Next::Finish),
+        ] {
+            assert_eq!(next(Seen::Refused(refused), Once, step), expected);
         }
         // Only a request that may have run and is not repeatable is in doubt.
         assert!(may_repeat(Once, false) && may_repeat(Repeatable, true));

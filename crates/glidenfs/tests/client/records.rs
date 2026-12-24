@@ -8,7 +8,7 @@ use glidenfs_client::nfs::{
     Error, How, Kept, KeptRef, LockOwner, Memory, OpenId, OpenState, Opened, Range, Session,
     Special, Store, Unique,
 };
-use glidenfs_wire::status::STALE;
+use glidenfs_wire::status::{NOENT, STALE};
 use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -125,6 +125,30 @@ fn a_successor_gets_the_reply_its_predecessor_lost() -> Outcome {
         .request(asked)
         .make(&me, &root, b"d", Special::Directory, 0o755)?;
     assert_eq!(made.handle, there.handle);
+    Ok(())
+}
+
+// RFC 8881 §2.10.6.1: a retry is told from a new request by its sequence, and
+// the server answers NFS4ERR_SEQ_FALSE_RETRY to a sequence it used for another
+// request. One given up on may still arrive: the next on its slot is refused
+// as misordered, steps back, and finds the sequence taken. It did not run, and
+// goes under the next.
+#[test]
+fn a_request_that_arrives_late_does_not_fail_the_next_one() -> Outcome {
+    let server = Server::new("late")?;
+    let (address, faults) = relay(server.address())?;
+    let store = Arc::new(Memory::default());
+    // Gives up before the socket does.
+    let patience = Duration::from_secs(3);
+    let one = client_on(address, "late", store, &[], patience)?;
+    let me = me();
+    let root = volume(&one)?;
+    faults.hold_next.store(true, Ordering::SeqCst);
+    assert_eq!(one.getattr(&me, &root).err(), Some(Error::Unreachable));
+    assert_eq!(
+        one.lookup(&me, &root, b"nothing").err(),
+        Some(Error::Status(NOENT))
+    );
     Ok(())
 }
 
