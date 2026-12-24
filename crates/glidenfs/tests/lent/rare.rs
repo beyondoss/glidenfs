@@ -27,20 +27,26 @@ const LONG: Duration = Duration::from_secs(240);
 /// logs the next change.
 pub(crate) fn watch() {
     probe::watch(|point, unique| {
-        static LOGGING: AtomicU64 = AtomicU64::new(0);
-        if unique == 0 {
-            return;
-        }
+        // The request whose entry this thread logged last, 0 for an entry
+        // that answers none (a DROP): then it is the next reply's.
+        thread_local!(static LOGGING: Cell<Option<u64>> = const { Cell::new(None) });
         if point == Point::Logged {
-            LOGGING.store(unique, Ordering::Relaxed);
+            LOGGING.set(Some(unique));
         }
-        if LOGGING.load(Ordering::Relaxed) != unique {
+        let logged = LOGGING.get();
+        if point == Point::Replied {
+            LOGGING.set(None);
+        }
+        if !logged.is_some_and(|logged| logged == unique || logged == 0) {
             return;
         }
         let (Ok(dir), Ok(mount)) = (variable(super::DIR), variable("GNFS_LENT_MOUNT")) else {
             return;
         };
         let armed = Path::new(&dir).join(format!("kill-{mount}"));
+        if armed.exists() {
+            eprintln!("PROBE {point:?} {unique}");
+        }
         if fs::read_to_string(&armed).is_ok_and(|at| at == format!("{point:?}")) {
             if matches!(point, Point::Replying | Point::Replied) {
                 thread::sleep(DURABLE);
