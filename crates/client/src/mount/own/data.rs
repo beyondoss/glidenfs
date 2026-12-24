@@ -202,8 +202,10 @@ impl Mount {
                 let left = attr.size.saturating_sub(offset);
                 let length = u64::from(size.min(MOST_READ)).min(left);
                 let mut data = vec![0; usize::try_from(length).unwrap_or(0)];
-                let plan = state.owned.ring().read(node, offset, &mut data)?;
-                (plan, data, state.named(node))
+                let handle = state.named(node);
+                let served = handle.is_some();
+                let plan = state.owned.read(node, served, offset, &mut data)?;
+                (plan, data, handle)
             };
             for range in &plan.server {
                 let at = |x: u64| usize::try_from(x - offset).unwrap_or(usize::MAX);
