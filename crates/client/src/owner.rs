@@ -15,7 +15,7 @@ use crate::{
 use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
     NodeId, Position,
-    holder::{Answer, Call, Clock, Due, Event, Holder, Tell},
+    holder::{Answer, Call, Clock, Due, Event, Holder, Tell, log_end},
 };
 use glidenfs_wire::{
     attr::Time,
@@ -43,6 +43,16 @@ pub struct Progress {
     pub applied: Position,
     /// In the ring: these may be sent.
     pub written: Position,
+}
+
+/// How far the handles of creates have come.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Handled {
+    /// Every create at or before this has its handle.
+    pub upto: Position,
+    /// Where the log ended then: an entry up to here may still name such an
+    /// object as made here.
+    pub end: Position,
 }
 
 /// The state of one worker's owner.
@@ -123,6 +133,16 @@ impl Owner {
         self.state().owned.due(clock)
     }
 
+    /// The count [`Owner::wait`] waits to move.
+    pub(crate) fn changes(&self) -> u64 {
+        self.state().changes
+    }
+
+    /// Wake whoever waits in [`Owner::wait`] with nothing changed here.
+    pub(crate) fn poke(&self) {
+        self.stir(&mut self.state());
+    }
+
     /// Wait until something may be due that was not at `seen`, or `most` has
     /// passed, and say what to pass next.
     pub fn wait(&self, seen: u64, most: Duration) -> u64 {
@@ -181,8 +201,8 @@ impl Owner {
     }
 
     /// The server's handles of objects made here. When this returns they are
-    /// kept, so the server may be told that they are known and forget them.
-    pub fn handles(&self, made: &[(Made, Handle)]) -> io::Result<()> {
+    /// kept in the memory file.
+    pub fn handles(&self, made: &[(Made, Handle)]) -> io::Result<Handled> {
         let mut state = self.state();
         for (id, handle) in made {
             let node = NodeId(id.0);
@@ -192,9 +212,12 @@ impl Owner {
             }
             state.unhandled.retain(|_, waiting| *waiting != node);
         }
+        let end = log_end(state.owned.holder());
+        let waiting = state.unhandled.keys().next();
+        let upto = waiting.map_or(end, |p| Position(p.0.saturating_sub(1)));
         state.release()?;
         self.stir(&mut state);
-        Ok(())
+        Ok(Handled { upto, end })
     }
 }
 
@@ -224,7 +247,7 @@ impl State {
     ) -> io::Result<Answer> {
         let answer = self.owned.call(asked, draft, clock)?;
         if let (Answer::Local, Some(draft)) = (answer, draft) {
-            let position = glidenfs_kernels::ownership::holder::log_end(self.owned.holder());
+            let position = log_end(self.owned.holder());
             self.show(position, draft.stamp.node, draft.time, &draft.change)?;
         }
         Ok(answer)

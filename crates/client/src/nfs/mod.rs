@@ -36,6 +36,7 @@ pub use glidenfs_wire::{
 pub use io::{Reader, Written};
 pub use open::{Access, How};
 pub use request::Request;
+pub(crate) use rpc::dial;
 pub use rpc::{Cred, Route};
 pub use store::{
     ClientId, Kept, KeptRef, LockOwner, Locks, Memory, OpenId, OpenState, Opened, Session,

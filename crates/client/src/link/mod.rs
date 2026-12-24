@@ -1,0 +1,305 @@
+//! The holder's line to the server: the ownership program on a connection of
+//! its own.
+//!
+//! What is owed is [`Owner::due`]'s to say and every answer goes back to the
+//! kernel as an event; `talk` turns the one into records and the records into
+//! the other, with no I/O. Nothing is remembered that a new connection, or a
+//! new worker, cannot ask again: a connection that fails is opened again,
+//! HELLO is said, and the log is sent from where the server says it is. A lost
+//! or doubled message therefore changes nothing.
+//!
+//! Nothing is sent in a generation the holder was not told about, so a copy of
+//! the sandbox writes nothing under the original's name; once told it is a
+//! copy, the kernel says [`Tell::NewOwner`] and the link ends.
+//!
+//! [`Tell::NewOwner`]: glidenfs_kernels::ownership::holder::Tell::NewOwner
+mod rpc;
+mod talk;
+
+pub use crate::nfs::{Cred, Route};
+use crate::{log, owner::Owner, sync::lock, tree::Handle};
+use glidenfs_kernels::ownership::{
+    GrantId, Node,
+    holder::{Clock, Event},
+};
+use glidenfs_wire::owner::{AdoptLock, Adopted, Made, OwnerId, SessionId};
+use std::{
+    io::{self, Read, Write},
+    net::Shutdown,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use talk::{Talk, Turn};
+
+/// How often the sender looks again when nothing woke it: the kernel's due
+/// list moves with time.
+const TICK: Duration = Duration::from_millis(20);
+/// The first and the longest pause before a connection is opened again.
+const PAUSE: Duration = Duration::from_millis(5);
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+
+/// A file as ADOPT names it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum File {
+    /// The server's handle.
+    Held(Handle),
+    /// Made here, its handle not yet here.
+    Made(Made),
+}
+
+/// An open answered alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalOpen {
+    /// The NFS client's name for it, which is its open-owner.
+    pub id: u64,
+    /// The file.
+    pub file: File,
+    /// OPEN4_SHARE_ACCESS_*.
+    pub access: u32,
+}
+
+/// What only a grant protects, to be given to the server before it.
+#[derive(Clone, Debug, Default)]
+pub struct Adoption {
+    /// The opens.
+    pub opens: Vec<LocalOpen>,
+    /// The locks, each under one of the opens or one the server already has.
+    pub locks: Vec<AdoptLock>,
+}
+
+/// What the link asks of the worker round it.
+pub trait Host: Send + Sync {
+    /// The NFS session the calls are made under, once there is one.
+    fn session(&self) -> Option<SessionId>;
+    /// The time and the platform's generation.
+    fn clock(&self) -> Clock;
+    /// The holder's own chain of the folder the server names by these fileids,
+    /// the export root first.
+    fn lent(&self, fileids: &[u64]) -> Node;
+    /// What `grant` alone protects.
+    fn adoption(&self, grant: GrantId) -> Adoption;
+    /// The server has a page of it, under these stateids.
+    fn adopted(&self, grant: GrantId, page: &Adopted) -> io::Result<()>;
+}
+
+/// One connection, as its two halves and what ends both.
+pub struct Pipe {
+    /// The server's records.
+    pub read: Box<dyn Read + Send>,
+    /// Ours.
+    pub write: Box<dyn Write + Send>,
+    /// Make both halves fail.
+    pub close: Box<dyn Fn() + Send + Sync>,
+}
+
+/// Where connections come from.
+pub trait Dial: Send + Sync {
+    /// A new connection to the server.
+    fn dial(&self) -> io::Result<Pipe>;
+}
+
+impl Dial for Route {
+    fn dial(&self) -> io::Result<Pipe> {
+        let stream = crate::nfs::dial(self)?;
+        // A quiet connection is not a broken one: the sender bounds waits.
+        stream.set_read_timeout(None)?;
+        let (read, closer) = (stream.try_clone()?, stream.try_clone()?);
+        Ok(Pipe {
+            read: Box::new(read),
+            write: Box::new(stream),
+            close: Box::new(move || drop(closer.shutdown(Shutdown::Both))),
+        })
+    }
+}
+
+/// Who the link speaks for.
+#[derive(Clone, Debug)]
+pub struct Identity {
+    /// The owner, which the ring is made for.
+    pub owner: OwnerId,
+    /// The credential of its calls.
+    pub cred: Cred,
+}
+
+/// Why the link ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ended {
+    /// [`Link::stop`].
+    Stopped,
+    /// What the owner id named is someone else's: a new id and a new ring,
+    /// and a new link.
+    NewOwner,
+    /// The server speaks another version of the program.
+    Version(u32),
+}
+
+/// The line of one owner.
+pub struct Link {
+    owner: Arc<Owner>,
+    host: Arc<dyn Host>,
+    talk: Mutex<Talk>,
+    stop: AtomicBool,
+}
+
+impl Link {
+    /// A link for `owner`, which [`Link::run`] keeps up.
+    pub fn new(owner: Arc<Owner>, host: Arc<dyn Host>, identity: Identity) -> Self {
+        Self {
+            owner,
+            host,
+            talk: Mutex::new(Talk::new(identity)),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    /// End [`Link::run`].
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.owner.poke();
+    }
+
+    /// Ask to own the folder of `handle`. The grant, if one is made, reaches
+    /// the holder as any other answer.
+    pub fn ask(&self, folder: Handle) {
+        lock(&self.talk).ask(folder);
+        self.owner.poke();
+    }
+
+    /// Tell the server the sandbox is about to sleep or be copied, and wait
+    /// until nothing is unsent and no grant is held. False: `patience` ran
+    /// out first.
+    pub fn prepare_sleep(&self, patience: Duration) -> bool {
+        lock(&self.talk).sleep();
+        self.owner.poke();
+        let deadline = Instant::now() + patience;
+        let mut seen = 0;
+        loop {
+            let slept = lock(&self.talk).slept();
+            let given = self
+                .owner
+                .holder(|h| h.grants.is_empty() && h.entries.is_empty());
+            if slept && given {
+                return true;
+            }
+            if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            seen = self.owner.wait(seen, TICK);
+        }
+    }
+
+    /// The platform's word after a resume: this is the sandbox that slept, or
+    /// a copy of it. A copy's link ends without a byte sent under the old id.
+    pub fn woke(&self, copy: bool) -> io::Result<()> {
+        lock(&self.talk).woke(&self.owner, self.host.as_ref(), copy)?;
+        self.owner.poke();
+        Ok(())
+    }
+
+    /// Keep the line up until it is stopped or the owner is over.
+    pub fn run(&self, dial: &dyn Dial) -> Ended {
+        let mut pause = PAUSE;
+        loop {
+            if let Some(ended) = self.ended() {
+                return ended;
+            }
+            match dial.dial() {
+                Ok(pipe) => {
+                    if self.serve(pipe) {
+                        pause = PAUSE;
+                    }
+                }
+                Err(e) => log(format_args!("owner link: cannot connect: {e}")),
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(LONGEST_PAUSE);
+        }
+    }
+
+    fn ended(&self) -> Option<Ended> {
+        if self.stop.load(Ordering::Acquire) {
+            return Some(Ended::Stopped);
+        }
+        lock(&self.talk).ended()
+    }
+
+    /// One connection, until it fails. True if the server answered on it.
+    fn serve(&self, pipe: Pipe) -> bool {
+        let Pipe {
+            mut read,
+            mut write,
+            close,
+        } = pipe;
+        let broken = AtomicBool::new(false);
+        lock(&self.talk).connected();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut answered = false;
+                loop {
+                    let done = rpc::read(&mut *read).and_then(|record| {
+                        lock(&self.talk).received(&self.owner, self.host.as_ref(), &record)
+                    });
+                    if let Err(e) = done {
+                        if !broken.load(Ordering::Acquire) {
+                            log(format_args!("owner link: {e}"));
+                        }
+                        break;
+                    }
+                    answered = true;
+                    self.owner.poke();
+                }
+                broken.store(true, Ordering::Release);
+                self.owner.poke();
+                answered
+            });
+            self.send(&mut *write, &broken);
+            broken.store(true, Ordering::Release);
+            close();
+            reader.join().unwrap_or(false)
+        })
+    }
+
+    fn send(&self, write: &mut dyn Write, broken: &AtomicBool) {
+        while !broken.load(Ordering::Acquire) && self.ended().is_none() {
+            // What moves the count past this and our own events came from
+            // elsewhere, and is looked at before any wait.
+            let before = self.owner.changes();
+            let mut talk = lock(&self.talk);
+            let events = talk.events();
+            let turn = talk.turn(&self.owner, self.host.as_ref());
+            let own = talk.events() - events;
+            drop(talk);
+            let records = match turn {
+                Ok(Turn::Send(records)) => records,
+                Ok(Turn::Silent) => {
+                    log(format_args!("owner link: the server stopped answering"));
+                    return;
+                }
+                Err(e) => {
+                    log(format_args!("owner link: {e}"));
+                    return;
+                }
+            };
+            let sent = records.iter().try_for_each(|r| write.write_all(r));
+            if let Err(e) = sent {
+                log(format_args!("owner link: {e}"));
+                return;
+            }
+            if records.is_empty() {
+                self.owner.wait(before + own, TICK);
+            }
+        }
+    }
+
+    /// The owner's event, for what the worker hears elsewhere (a request that
+    /// crossed, a lock let go).
+    pub fn event(&self, event: Event) -> io::Result<()> {
+        lock(&self.talk).event(&self.owner, self.host.as_ref(), event)
+    }
+}
+
+#[cfg(test)]
+mod tests;
