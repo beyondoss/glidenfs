@@ -34,8 +34,7 @@ use std::{
 };
 use talk::{Talk, Turn};
 
-/// How often the sender looks again when nothing woke it: the kernel's due
-/// list moves with time.
+/// How often a sleep's caller looks again when nothing woke it.
 const TICK: Duration = Duration::from_millis(20);
 /// The first and the longest pause before a connection is opened again.
 const PAUSE: Duration = Duration::from_millis(5);
@@ -281,6 +280,7 @@ impl Link {
             let events = talk.events();
             let turn = talk.turn(&self.owner, self.host.as_ref());
             let own = talk.events() - events;
+            let sleeps = talk.sleeps(&self.owner, self.host.as_ref());
             drop(talk);
             let records = match turn {
                 Ok(Turn::Send(records)) => records,
@@ -298,8 +298,9 @@ impl Link {
                 log(format_args!("owner link: {e}"));
                 return;
             }
-            if records.is_empty() {
-                self.owner.wait(before + own, TICK);
+            // An event of this turn may have made something due at once.
+            if records.is_empty() && own == 0 {
+                self.owner.wait(before, sleeps);
             }
         }
     }
