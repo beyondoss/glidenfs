@@ -6,6 +6,7 @@
 //! our server only. Nothing joins them yet.
 pub mod cache;
 pub mod fuse;
+pub mod kept;
 pub mod nfs;
 pub mod privileges;
 pub mod supervisor;
