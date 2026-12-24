@@ -52,6 +52,23 @@ pub(crate) fn act_as_owners(owned: Owned) -> io::Result<()> {
     Ok(())
 }
 
+/// The volume's user and group ids are `0..ids()`: the namespace's window,
+/// and all but "leave unchanged" where there is none.
+pub(crate) fn ids() -> u32 {
+    if let Some(owned) = OWNED.get() {
+        return owned.policy.window;
+    }
+    // An unconfined fixture server has every id, unless a test gives it fewer.
+    #[cfg(any(test, feature = "fixture"))]
+    if let Some(ids) = std::env::var("GLIDENFS_FIXTURE_IDS")
+        .ok()
+        .and_then(|ids| ids.parse().ok())
+    {
+        return ids;
+    }
+    u32::MAX
+}
+
 /// The export's identity settings, in a confined process.
 pub(crate) fn owned() -> Option<&'static Owned> {
     OWNED.get()

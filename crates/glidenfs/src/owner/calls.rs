@@ -299,6 +299,7 @@ impl Ownership {
                 node: wire::List::new(chain.iter().take(depth).map(|node| node.0).collect())
                     .ok_or(SERVERFAULT)?,
                 room: told(room),
+                ids: crate::identity::ids(),
             })),
             Reply::NotYours => Err(ACCESS),
             _ => Ok(None),

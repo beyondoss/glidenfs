@@ -446,6 +446,45 @@ fn lost_files(holder: &Path) -> io::Result<(File, File)> {
     Ok((dirty, idle))
 }
 
+/// What the server would refuse fails its own call in a lent folder, as it
+/// does on plain NFS: nothing of it is logged, and what follows reaches the
+/// server.
+fn only_what_runs(holder: &Path, export: &Path) -> io::Result<()> {
+    fs::create_dir(holder)?;
+    borrow(holder)?;
+    let file = holder.join("file");
+    fs::write(&file, b"first")?;
+    let outside = Some(super::IDS);
+    // The server's own names start so.
+    let private = holder.join(".glidenfs-new-by-a-program");
+    let calls = [
+        ("chown", std::os::unix::fs::chown(&file, outside, None)),
+        ("chgrp", std::os::unix::fs::chown(&file, None, outside)),
+        ("create", File::create_new(&private).map(drop)),
+        ("mkdir", fs::create_dir(&private)),
+        ("link", fs::hard_link(&file, &private)),
+        ("rename", fs::rename(&file, &private)),
+    ];
+    for (name, ended) in calls {
+        let error = ended.err().and_then(|e| e.raw_os_error());
+        check(
+            || format!("{name} ended {error:?}"),
+            error == Some(Errno::INVAL.raw_os_error()),
+        )?;
+    }
+    std::os::unix::fs::chown(&file, Some(super::IDS - 1), None)?;
+    fs::write(holder.join("later"), b"later")?;
+    File::open(holder)?.sync_all()?;
+    File::open(&file)?.sync_all()?;
+    File::open(holder.join("later"))?.sync_all()?;
+    check(
+        || "what followed did not reach the server".into(),
+        fs::read(export.join("file"))? == b"first"
+            && fs::read(export.join("later"))? == b"later"
+            && fs::metadata(export.join("file"))?.uid() == super::IDS - 1,
+    )
+}
+
 /// The server cannot run a change: the owner ends.
 fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
     let (dirty, idle) = lost_files(holder)?;
@@ -726,6 +765,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "paged" => taken_back_while_listing(&in_a("paged"), &in_b("paged")),
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
+        "answerable" => only_what_runs(&in_a("answerable"), &export.join("answerable")),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
         "loaded" => {
             fs::create_dir(in_a("loaded"))?;

@@ -2001,6 +2001,32 @@ before its address is changed, so a changed counter stops every local answer
 and every send until the platform says which this is. The one that slept keeps
 what it has and renews before it answers alone; a copy takes a new id.
 
+### What a holder answers that the server could refuse
+
+A change a holder has answered and the server then refuses ends its log, so
+every refusal must be stopped before the holder answers. What depends only on
+the change and fixed facts of the volume is one function,
+[`Change::refused`](crates/wire/src/owner/refused.rs), asked by the holder
+before it logs (`mount/own/change.rs`, the one place) and by the server before
+it runs (`volume/entry.rs`). It matches every kind of change by name: a new
+kind does not compile until it has a row here.
+
+| The server would refuse | Who stops it |
+|---|---|
+| a user or group id outside the volume's (chown, create) | `Change::refused`; the grant says how many ids there are |
+| a new name that is `.`, `..`, has `/` or NUL, is empty or too long, or starts with the server's private prefix | `Change::refused`, the check plain NFS names go through |
+| a symlink target too long; a size past the largest file; a size change of what is no file; too many links | the holder (`mount/own/names.rs`, `data.rs`) |
+| EEXIST, ENOENT, ENOTDIR, EISDIR, ENOTEMPTY | the holder, from its copy of the folder |
+| permission, supplementary groups, who may chown, a chmod of a symlink, a rename into its own subtree | the guest kernel (`default_permissions`); the server applies as itself |
+| ids rewritten by root squash or `identity=` | such an export lends nothing (`identity::lends`) |
+| no space or quota | the room a grant reserves; a quota shared with other writers can still beat it |
+
+**Known open row.** More than 40,000 files deleted while open under lent
+folders make the server refuse (`Made::room`, `owner/applied.rs`) and end the
+log. A count in the holder is not enough, because several holders share the
+volume's limit: it has to be reserved with the grant, as room is. It is needed
+before lending is on by default.
+
 ## Client FUSE transport (not wired)
 
 `crates/client` mounts `/dev/fuse` in one process and serves it from another,

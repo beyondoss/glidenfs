@@ -216,6 +216,7 @@ fn due_lists_the_same_until_the_time_it_says() {
         upto: Position(0),
         sent: Millis(0),
         generation: 0,
+        ids: u32::MAX,
         room: Room {
             opens: 0,
             locks: 0,
@@ -298,6 +299,7 @@ fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
         upto: Position(0),
         sent: Millis(0),
         generation: 0,
+        ids: u32::MAX,
         room: Room {
             opens: 8,
             locks: 8,
@@ -345,6 +347,7 @@ fn a_crossing_is_not_sent_while_its_own_grant_is_held() {
         upto: Position(0),
         sent: Millis(0),
         generation: 0,
+        ids: u32::MAX,
         room: Room {
             opens: 0,
             locks: 0,

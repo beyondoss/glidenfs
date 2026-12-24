@@ -1330,6 +1330,7 @@ impl World {
                 ..
             } => holder::Event::Granted {
                 // Of the rest, more than any scenario uses.
+                ids: u32::MAX,
                 room: holder::Room {
                     opens: room,
                     locks: 100,

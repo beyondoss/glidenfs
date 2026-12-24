@@ -1,0 +1,13 @@
+A holder answers a chown to an id the volume lacks, and the server's refusal ends its log.
+lent: answerable
+--- a/crates/wire/src/owner/refused.rs
++++ b/crates/wire/src/owner/refused.rs
+@@ -34,7 +34,7 @@
+     /// Why this cannot be carried out on a volume whose user and group ids are
+     /// `0..ids`.
+     pub fn refused(&self, ids: u32) -> Option<Status> {
+-        let id = |id: u32| (id >= ids).then_some(INVAL);
++        let id = |id: u32| (id > ids).then_some(INVAL);
+         match *self {
+             Self::Setattr { set, .. } => set.uid.and_then(id).or_else(|| set.gid.and_then(id)),
+             Self::Create {

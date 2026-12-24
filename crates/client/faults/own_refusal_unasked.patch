@@ -1,0 +1,13 @@
+A holder answers what the server then refuses, and its log ends.
+lent: answerable
+--- a/crates/client/src/mount/own/change.rs
++++ b/crates/client/src/mount/own/change.rs
+@@ -79,7 +79,7 @@
+         // What the server would refuse is refused here, to this call: a change
+         // answered and then refused would end the log. Every change a holder
+         // answers is logged through here.
+-        if let Some(status) = change.refused(state.owned.holder().ids) {
++        if let Some(status) = change.refused(u32::MAX) {
+             return Err(Step::fail(errno(status)));
+         }
+         let bytes = match change {

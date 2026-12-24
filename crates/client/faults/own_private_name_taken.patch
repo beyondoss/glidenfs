@@ -1,0 +1,13 @@
+A program makes a name the server keeps for itself.
+lent: answerable
+--- a/crates/wire/src/owner/refused.rs
++++ b/crates/wire/src/owner/refused.rs
+@@ -22,7 +22,7 @@
+         || name == b".."
+         || name.contains(&b'/')
+         || name.contains(&0)
+-        || name.starts_with(STAGED_PREFIX)
++        || name == STAGED_PREFIX
+     {
+         Some(BADNAME)
+     } else {

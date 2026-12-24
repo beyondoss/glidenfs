@@ -1,8 +1,8 @@
 //! Each authority holds a pinned volume directory. No client-supplied absolute
 //! paths, process working-directory changes or path concatenation during lookup.
 use crate::status::{
-    ACCESS, BAD_STATE, BADHANDLE, BADNAME, DELAY, INVAL, IO, ISDIR, NAMETOOLONG, NO_FH, NOENT,
-    NOTDIR, ROFS, SYMLINK, WRONG_TYPE, XDEV,
+    ACCESS, BAD_STATE, BADHANDLE, DELAY, IO, ISDIR, NO_FH, NOENT, NOTDIR, ROFS, SYMLINK,
+    WRONG_TYPE, XDEV,
 };
 use crate::{
     budget::Budget,
@@ -456,23 +456,14 @@ impl Files<'_> {
             .is_some_and(std::cell::Cell::get)
     }
 }
-const MAX_NAME: u32 = 255;
+const MAX_NAME: u32 = glidenfs_wire::owner::NAME_MOST;
 
 /// A component4 as decoded: it has no XDR bound, so maxname and the name
 /// rules are checked when the operation runs (RFC 8881 §14.2).
 fn component(name: &[u8]) -> Result<&[u8]> {
-    if name.len() > MAX_NAME as usize {
-        return Err(NAMETOOLONG);
-    }
-    if name.is_empty() {
-        return Err(INVAL);
-    }
-    if name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) || private(name) {
-        return Err(BADNAME);
-    }
-    Ok(name)
+    glidenfs_wire::owner::name_refused(name).map_or(Ok(name), Err)
 }
-/// A name that is the server's own (`glidenfs_state::STAGED_PREFIX`).
+/// A name that is the server's own.
 fn private(name: &[u8]) -> bool {
     name.starts_with(glidenfs_state::STAGED_PREFIX)
 }

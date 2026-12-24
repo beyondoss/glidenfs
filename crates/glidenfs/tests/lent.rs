@@ -28,7 +28,7 @@ mod waiting;
 use glidenfs_client::{fuse, mount, nfs::Route, supervisor};
 use glidenfs_wire::owner::{PROGRAM, procedure};
 use rustix::process::{Pid, Signal, kill_process};
-use server::Server;
+use server::{IDS, Server};
 use std::{
     collections::BTreeSet,
     fs,
@@ -559,7 +559,15 @@ fn parent() -> io::Result<()> {
             .status()?;
         check(|| format!("the program ended: {status}"), status.success())?;
     }
-    for phase in ["paged", "points", "listed", "mapped", "refused", "loaded"] {
+    for phase in [
+        "paged",
+        "points",
+        "listed",
+        "mapped",
+        "answerable",
+        "refused",
+        "loaded",
+    ] {
         if wanted(phase) {
             rare::run(&dir, phase, server.id())?;
         }

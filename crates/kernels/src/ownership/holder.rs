@@ -265,6 +265,8 @@ pub struct Holder {
     pub cap_bytes: u64,
     /// Grants given back so far.
     pub given: Given,
+    /// The volume's user and group ids are `0..ids`, as the last grant said.
+    pub ids: u32,
 }
 
 /// What the holder reads of time, with every call and event.
@@ -290,7 +292,15 @@ pub enum Tell {
 pub enum Event {
     /// The server's grant of `node`, answering a request sent at `sent` in
     /// `generation`.
-    Granted { number: GrantId, node: Node, upto: Position, sent: Millis, generation: u64, room: Room },
+    Granted {
+        number: GrantId,
+        node: Node,
+        upto: Position,
+        sent: Millis,
+        generation: u64,
+        room: Room,
+        ids: u32,
+    },
     /// The lease was renewed by a request sent at `sent` in `generation`.
     Renewed { sent: Millis, generation: u64 },
     /// The lease refuses this holder: it ran out.
@@ -415,6 +425,7 @@ impl Holder {
             cap_entries,
             cap_bytes,
             given: Given { opens_room: 0, other_room: 0, own_call: 0, server: 0 },
+            ids: 0,
         }
     }
 }
@@ -535,11 +546,11 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         return (h, Tell::Done);
     }
     match event {
-        Event::Granted { number, node, upto, sent, generation, room } => {
+        Event::Granted { number, node, upto, sent, generation, room, ids } => {
             if generation != h.generation || sent.0 < h.since.0 {
                 (h, Tell::Done)
             } else {
-                (granted(h, number, node, upto, sent, room), Tell::Done)
+                (Holder { ids, ..granted(h, number, node, upto, sent, room) }, Tell::Done)
             }
         },
         Event::Renewed { sent, generation } => if generation == h.generation {

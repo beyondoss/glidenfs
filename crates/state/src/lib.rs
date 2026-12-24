@@ -43,10 +43,7 @@ mod state;
 mod test_util;
 mod types;
 
-/// The server's private names start with this: an object is made under one
-/// before it is published. Clients can never see, name or create one, and
-/// startup removes what a crash left.
-pub const STAGED_PREFIX: &[u8] = b".glidenfs-new-";
+pub use glidenfs_kernels::STAGED_PREFIX;
 
 pub use bounded::{Bounded, Full, Limit, Weigh};
 pub use drive::{Host, drive};
