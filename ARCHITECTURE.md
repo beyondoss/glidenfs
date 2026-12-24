@@ -1639,8 +1639,8 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 
 ## Ownership (decisions only, not wired)
 
-Nothing in the server calls this yet. A holder may be given a file or folder,
-answer for it without asking, and send its changes later.
+Nothing in the server calls this yet. A holder may be given a folder, answer
+for it without asking, and send its changes later.
 [`ownership`](crates/kernels/src/ownership/mod.rs) has one pure step for the
 server's side and, for the holder's, one function for programs' calls and one
 for messages. Verus proves with no bound that no two grants overlap, a number
@@ -1656,45 +1656,53 @@ change     Change -> Apply -> Finished -> Position
 saved      Sync -> Flush -> (volume sync, no lock held) -> SyncDone -> Synced
 ```
 
-A holder sends its whole written log without waiting; the server tells the
-shell to run only the next position, and the shell says when it has run. A
-change that fails ends the log: nothing after it runs, and the holder is lost.
-The server has no lease clock. State's lease is the only one; the holder
-answers alone for two thirds of it from the time it sent the request that
-renewed it, and the server ends an owner only when State says so, after the
-last running change has finished and is durable.
+The server lends the highest folder of the asked chain that nobody else uses,
+waits for or contended in the last 30 s. A grant says how many opens, locks,
+blocks and inodes it is good for; a call that needs more goes through the
+server. A holder sends its whole written log without waiting; the server says
+to run only the next position. One flush is out for an owner at a time.
 
-A wait names what ends it: a rename across the grant's edge waits for the
-position the log had then, not for an empty log. One sync is asked for per
-owner, with a reason.
+**When an owner's grants end.** When it releases one; when the sandbox is gone;
+when it is over and what ran is durable; when a change or a flush of it failed;
+or, once State's lease has run out, only if somebody else is in the way. After
+a server restart an owner that has not said HELLO by the end of grace is
+lapsed, not ended. A grant made to a lapsed owner makes it live again. The row
+of an owner's log outlives its grants, so a late message still meets the boot
+and position it belongs to; it goes when the owner is over. A server that has
+no row says so, and the holder gives up what it had.
 
-Positions are never reused under an owner id the server may still get an old
-change for. So a holder that was lost, woke without sleeping clean, or is a
-copy takes a new id. A guest that boots again keeps its id and part of its
-log, and says so: the server takes the new boot only after the old one's last
-change has finished and is durable, ignores older boots from then on, and says
-where the log stands. The server keeps a log only while its owner holds a
-grant; a new log starts at a floor no dropped one had passed. One export has at
-most 1,024 grants, because every access walks them, and 4,096 waiting
-requests.
+A holder that hears of a failure is lost. It answers alone for two thirds of a
+lease from the time it sent the request that renewed it. A guest that boots
+again keeps its id and part of its log; the new boot's grants are recalled, and
+a grant with unsent changes under it is not given back until they are sent.
+
+**Changes that are not entries.** A rename or link that reaches outside a grant
+is a crossing: the holder first gives back its own grants over both ends, holds
+local calls on those names, and sends it after its log. One the server tells to
+wait is said done at once and asked again, so it never keeps a grant from
+going back. A grant is given back once its opens and locks are adopted, nothing
+under it is unsaved, no running crossing is under it, and 500 ms have passed
+since it was recalled.
 
 A lock on an owned file is the holder's alone: nobody else can hold one that
-conflicts, because their open recalls the grant first. To give the grant back
-the holder takes each lock at the server, then renews the grant, and only that
-renewal unlists the lock; a grant number never comes back, so the lock was
-never unprotected. A grant refused while a lock is listed makes the holder
-lost, even with nothing unsent.
+conflicts, because their open recalls the grant first. Adoption hands the
+opens and locks to the server before the grant goes.
 
-After a server restart, [`ownership::redo`](crates/kernels/src/ownership/redo.rs)
-says which of a holder's resent entries run again: name changes up to the last
-mark do not, the first one past it is checked against the folder, and data is
-written again.
+**The small kernels.** [`redo`](crates/kernels/src/ownership/redo.rs): where a
+batch of name entries ends and what a repeat does with each after a restart;
+the mark, which only moves forward; what is left of keeping an open file whose
+last name goes; what to do with an id that has no place.
+[`valid`](crates/kernels/src/ownership/valid.rs): how much of the server's copy
+of a file with unsent changes still counts, computed from the log.
+[`parents`](crates/kernels/src/ownership/parents.rs): a file's folder is
+remembered only while it has one name; otherwise everything lent is taken back.
 
 The wiring must provide: the volume sync a `Flush` asks for; every request of a
-non-holder through the server; a mark after each entry that changes names, on a
-file system that keeps metadata operations in order; the folders above every
-file handle; room on the volume for one cap per holder; and an owner identity
-drawn at random.
+non-holder through the server; a mark per owner, written after each batch of
+name entries, on a file system that keeps metadata operations in order; the
+folders above every file handle; room on the volume for one cap per holder; a
+HELLO that closes its owner's older connections, and replies of a closed
+connection dropped; and an owner identity drawn at random.
 
 In a Firecracker guest the holder's generation is `vm_generation_counter` in
 the VMClock page (`/dev/vmclock0`, mapped read-only). On the 6.1.167 guest
@@ -1704,8 +1712,8 @@ pause without a snapshot leaves it unchanged, and every monotonic clock counts
 the paused time, so the lease covers that case; across a snapshot no clock
 counts the time stopped. Sibling copies read the same counter, and a copy runs
 before its address is changed, so a changed counter stops every local answer
-and every send until the platform says which this is. Only the one that slept,
-holding nothing, keeps its identity.
+and every send until the platform says which this is. The one that slept keeps
+what it has and renews before it answers alone; a copy takes a new id.
 
 ## Client FUSE transport (not wired)
 
