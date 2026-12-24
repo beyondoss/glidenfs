@@ -377,6 +377,10 @@ impl Program {
 fn program(dir: &Path, seconds: u64) -> io::Result<()> {
     let work = PathBuf::from(format!("w{seconds}"));
     let mount = dir.join("mnt").join(&work);
+    // A run before this one, of the same length, left its tree.
+    if mount.exists() {
+        fs::remove_dir_all(&mount)?;
+    }
     fs::create_dir(&mount)?;
     let seed = 0x9e37_79b9_7f4a_7c15 ^ seconds;
     let mut program = Program {
@@ -669,17 +673,28 @@ fn taken_back(dir: &Path, address: SocketAddr, seconds: u64) -> io::Result<()> {
                 thread::sleep(Duration::from_millis(700));
             }
         });
-        let mut command = again("program")?;
-        command.env(DIR, dir).env(SECONDS, seconds.to_string());
-        let result = run(dir, command, Duration::from_secs(seconds + 180), false);
+        // The folder may not be lent yet: after a restart, and for half a
+        // minute after a take back. Run until one is seen.
+        let began = Instant::now();
+        let result = (|| {
+            loop {
+                let mut command = again("program")?;
+                command.env(DIR, dir).env(SECONDS, seconds.to_string());
+                run(dir, command, Duration::from_secs(seconds + 180), false)?;
+                if asked_back()? > before {
+                    return Ok(());
+                }
+                check(
+                    || "nothing was taken back".into(),
+                    began.elapsed() < Duration::from_secs(90),
+                )?;
+            }
+        })();
         stop.store(true, Ordering::Relaxed);
         result
     });
     unmounted(&target, supervisor)?;
-    result?;
-    // A folder taken back is not lent again for half a minute, so once is what
-    // there is to see.
-    check(|| "nothing was taken back".into(), asked_back()? > before)
+    result
 }
 
 fn parent() -> io::Result<()> {

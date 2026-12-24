@@ -11,6 +11,10 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -446,17 +450,13 @@ fn lost_files(holder: &Path) -> io::Result<(File, File)> {
 fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
     let (dirty, idle) = lost_files(holder)?;
     dirty.lock()?;
-    let chattr = |flag: &str| {
-        let status = Command::new("chattr").arg(flag).arg(export).status()?;
-        check(|| format!("chattr {flag}: {status}"), status.success())
-    };
-    chattr("+i")?;
+    chattr("+i", export)?;
     // Answered here; the server cannot make it.
     let made = fs::write(holder.join("refused"), b"refused");
     let told = dirty
         .write_all_at(b"unsent", 0)
         .and_then(|()| dirty.sync_all());
-    chattr("-i")?;
+    chattr("-i", export)?;
     check(
         || format!("nobody was told: {made:?} {told:?}"),
         made.is_err() || told.is_err(),
@@ -464,6 +464,134 @@ fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
     after_the_loss(holder, dirty, idle)?;
     println!("LENT lost to a change the server refused");
     Ok(())
+}
+
+/// Programs at work in a lent folder while the server ends the owner.
+const WRITERS: usize = 6;
+/// Files each keeps open, so some are open at any loss.
+const HELD: usize = 24;
+
+/// What one of them is doing, since when, and whether it saw the loss.
+struct Seen {
+    doing: &'static str,
+    since: Instant,
+    lost: bool,
+}
+
+/// One program: every kind of change and look, errors and all, until told to
+/// stop. A call that never returns shows as `doing` standing still.
+fn busy(folder: &Path, id: usize, seen: &Mutex<Seen>, stop: &AtomicBool) {
+    let mut held: Vec<File> = Vec::new();
+    for turn in 0usize.. {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let call = |doing: &'static str, run: &mut dyn FnMut() -> io::Result<()>| {
+            {
+                let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                (seen.doing, seen.since) = (doing, Instant::now());
+            }
+            // A loss fails calls and may take names away: only an EIO tells.
+            if eio(run()) {
+                seen.lock().unwrap_or_else(PoisonError::into_inner).lost = true;
+            }
+        };
+        let name = folder.join(format!("{id}-{turn}"));
+        let moved = folder.join(format!("{id}-{turn}-moved"));
+        call("create", &mut || {
+            let file = File::create(&name)?;
+            file.write_all_at(b"made", 0)?;
+            if held.len() == HELD {
+                held.remove(turn % HELD);
+            }
+            held.push(file);
+            Ok(())
+        });
+        let old = turn % held.len().max(1);
+        call("write", &mut || {
+            held.get(old)
+                .map_or(Ok(()), |f| f.write_all_at(b"again", 4))
+        });
+        call("stat", &mut || fs::symlink_metadata(&name).map(drop));
+        call("read", &mut || fs::read(&name).map(drop));
+        call("rename", &mut || fs::rename(&name, &moved));
+        call("list", &mut || {
+            fs::read_dir(folder)?.try_for_each(|e| e.map(drop))
+        });
+        call("unlink", &mut || fs::remove_file(&moved));
+        if turn % 16 == id {
+            call("fsync", &mut || {
+                held.get(old).map_or(Ok(()), File::sync_all)
+            });
+        }
+    }
+}
+
+/// The owner is ended at another point of its programs' work each round: every
+/// call still returns, and new work goes on.
+fn lost_under_load(holder: &Path, export: &Path) -> io::Result<()> {
+    for round in 0..4u64 {
+        let (folder, there) = (
+            holder.join(format!("r{round}")),
+            export.join(format!("r{round}")),
+        );
+        fs::create_dir_all(&folder)?;
+        borrow(&folder)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|id| {
+                let seen = Arc::new(Mutex::new(Seen {
+                    doing: "start",
+                    since: Instant::now(),
+                    lost: false,
+                }));
+                let (folder, theirs, stop) = (folder.clone(), Arc::clone(&seen), Arc::clone(&stop));
+                let thread = thread::spawn(move || busy(&folder, id, &theirs, &stop));
+                (thread, seen)
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(100 + 700 * round));
+        chattr("+i", &there)?;
+        thread::sleep(Duration::from_secs(2));
+        chattr("-i", &there)?;
+        let went_on = Instant::now() + Duration::from_secs(10);
+        loop {
+            let done = Instant::now() > went_on;
+            stop.store(done, Ordering::Release);
+            for (id, (_, seen)) in writers.iter().enumerate() {
+                let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                check(
+                    || {
+                        format!(
+                            "round {round}: program {id} waits for ever in {}",
+                            seen.doing
+                        )
+                    },
+                    seen.since.elapsed() < PATIENCE,
+                )?;
+            }
+            if done && writers.iter().all(|(thread, _)| thread.is_finished()) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        check(
+            || format!("round {round}: nobody lost anything"),
+            writers
+                .iter()
+                .any(|(_, seen)| seen.lock().unwrap_or_else(PoisonError::into_inner).lost),
+        )?;
+        let fresh = folder.join("after-the-storm");
+        fs::write(&fresh, b"plain")?;
+        check(|| "new work".into(), fs::read(&fresh)? == b"plain")?;
+        println!("LENT round {round}: lost under load, every call returned");
+    }
+    Ok(())
+}
+
+fn chattr(flag: &str, path: &Path) -> io::Result<()> {
+    let status = Command::new("chattr").arg(flag).arg(path).status()?;
+    check(|| format!("chattr {flag}: {status}"), status.success())
 }
 
 /// The owner is silent past the lease and another wants its folder.
@@ -544,6 +672,11 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
+        "loaded" => {
+            fs::create_dir(in_a("loaded"))?;
+            lost_under_load(&in_a("loaded"), &export.join("loaded"))
+        }
+        "stale" => super::stale::run(dir, &dir.join("p"), &export),
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),

@@ -17,7 +17,7 @@ use crate::{
     kept::{Kept, Records, Slot},
 };
 use effect::Role;
-use glidenfs_kernels::ownership::{GrantId, Node as Chain, NodeId, Position};
+use glidenfs_kernels::ownership::{GrantId, Node as Chain, NodeId, Position, valid};
 use glidenfs_wire::{
     attr::{Attr, FileType, Time},
     codec::Bytes,
@@ -66,6 +66,33 @@ pub enum Find {
     Unknown,
 }
 
+/// How far the log was with the server when it was asked: its answer has every
+/// change up to there, and maybe none after.
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    /// Which log: each begins its positions anew.
+    log: u64,
+    durable: Position,
+}
+
+/// What a server's answer did to a node's attributes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refreshed {
+    /// They are the server's now.
+    Laid(Attr),
+    /// Ours stay: the answer is older than what is known here.
+    Kept(Attr),
+}
+
+impl Refreshed {
+    /// What the node shows.
+    pub fn shown(self) -> Attr {
+        match self {
+            Self::Laid(attr) | Self::Kept(attr) => attr,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Names {
     by_name: BTreeMap<Vec<u8>, NodeId>,
@@ -82,6 +109,8 @@ struct Known {
     /// successor may say again what it finds kept.
     opens: BTreeSet<u64>,
     names: Names,
+    /// The last entry of the log that changed it or, a folder, its names.
+    changed: Position,
     /// The grant under which the names of this folder are all here.
     filled: Option<GrantId>,
     /// The grant under which the attributes are the server's and ours.
@@ -96,6 +125,8 @@ pub struct Tree {
     nodes: HashMap<NodeId, Known>,
     by_handle: HashMap<Handle, NodeId>,
     next: u64,
+    /// How many logs there have been.
+    log: u64,
 }
 
 fn full() -> io::Error {
@@ -116,6 +147,7 @@ impl Tree {
             nodes: HashMap::new(),
             by_handle: HashMap::new(),
             next: ROOT.0 + 1,
+            log: 0,
         };
         for (slot, record) in live {
             if record.id.0 < MADE {
@@ -136,6 +168,7 @@ impl Tree {
             now: record.base,
             opens: BTreeSet::new(),
             names: Names::default(),
+            changed: Position(0),
             filled: None,
             fresh: None,
             target: None,
@@ -436,10 +469,42 @@ impl Tree {
         }
     }
 
-    /// The server's attributes of a node with no unsent change, and what to
-    /// show the guest kernel: it notices a change only by size or mtime.
-    pub fn refresh(&mut self, node: NodeId, server: Attr) -> io::Result<Attr> {
+    /// What to keep before the server is asked, with the log durable there up
+    /// to `durable`.
+    pub fn mark(&self, durable: Position) -> Mark {
+        Mark {
+            log: self.log,
+            durable,
+        }
+    }
+
+    /// Whether `node` was changed in a way an answer asked at `mark` may not
+    /// have. The rule of the log's bytes: an entry the server did not hold
+    /// then is still where they come from.
+    pub fn changed_since(&self, node: NodeId, mark: Mark) -> bool {
+        mark.log != self.log
+            || self
+                .nodes
+                .get(&node)
+                .is_some_and(|known| valid::is_source(known.changed, Some(mark.durable)))
+    }
+
+    /// Lay the server's answer over `node`, unless it was asked before a change
+    /// made here, or the node is already up to date under `held`, the grant it
+    /// is held under now. Shown to the guest kernel so that it notices a
+    /// change, which it does only by size or mtime.
+    pub fn refresh(
+        &mut self,
+        node: NodeId,
+        server: Attr,
+        mark: Mark,
+        held: Option<GrantId>,
+    ) -> io::Result<Refreshed> {
+        let stale = self.changed_since(node, mark);
         let known = self.nodes.get(&node).ok_or_else(unknown)?;
+        if stale || held.is_some_and(|grant| known.fresh == Some(grant)) {
+            return Ok(Refreshed::Kept(known.now));
+        }
         let told = |a: &Attr| cache::Told {
             change: a.change,
             size: a.size,
@@ -454,7 +519,7 @@ impl Tree {
             self.record(node, |record| record.base = shown)?;
         }
         self.known(node)?.now = shown;
-        Ok(shown)
+        Ok(Refreshed::Laid(shown))
     }
 
     /// The node `handle` names, if the kernel was told of one.
@@ -473,12 +538,18 @@ impl Tree {
         for known in self.nodes.values_mut() {
             known.names = Names::default();
             known.now = known.record.base;
+            known.changed = Position(0);
         }
+        self.log += 1;
     }
 
     /// A new log numbers its entries from wherever the server says: no record
     /// has seen any of them.
     pub fn new_log(&mut self) -> io::Result<()> {
+        self.log += 1;
+        self.nodes
+            .values_mut()
+            .for_each(|known| known.changed = Position(0));
         let laid: Vec<NodeId> = self
             .nodes
             .values()
@@ -707,6 +778,7 @@ impl Tree {
         }
         for (node, role) in self.roles(object, change) {
             if let Some(known) = self.nodes.get_mut(&node) {
+                known.changed = position;
                 // The new node's attributes are already those made.
                 if known.record.laid < position
                     && !(matches!(change, Change::Create { .. }) && node == object)
@@ -728,6 +800,7 @@ impl Tree {
                         && let Some(known) = self.nodes.get_mut(&over)
                     {
                         known.now.links = known.now.links.saturating_sub(1);
+                        known.changed = position;
                     }
                     self.name(to, new.0, object)?;
                 }

@@ -72,10 +72,11 @@ impl Mount {
         } else {
             How::Create(mode)
         };
+        let mark = self.mark();
         let (id, object) = asked
             .once
             .open(&asked.cred, &folder.0, name, access(flags), how)?;
-        let entry = self.found(node, name, &object)?;
+        let entry = self.found(node, name, &object, mark)?;
         let made = self
             .owner
             .state()
