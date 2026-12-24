@@ -37,14 +37,22 @@ macro_rules! survives {
     }};
 }
 
+fn listed<T, const MAX: usize>(values: Vec<T>) -> Coded<List<T, MAX>> {
+    List::new(values).ok_or(Malformed)
+}
+
 const SESSION: SessionId = SessionId([2; 16]);
 const AT: Position = Position {
     boot: Boot(3),
     seq: Seq(4),
 };
 
-fn changes() -> [Change<'static>; 6] {
-    let (folder, file) = (Bytes(b"folder"), Bytes(b"file"));
+fn changes() -> [Change<'static>; 9] {
+    let held = |handle| Object::Held {
+        handle: Bytes(handle),
+    };
+    let (folder, file) = (held(b"folder"), held(b"file"));
+    let made = Object::Created { id: Made(7) };
     let time = SetTime::Client {
         time: Time {
             seconds: u64::MAX,
@@ -53,7 +61,7 @@ fn changes() -> [Change<'static>; 6] {
     };
     [
         Change::Write {
-            file,
+            file: made,
             offset: u64::MAX - 3,
             data: Bytes(b"abc"),
         },
@@ -71,8 +79,9 @@ fn changes() -> [Change<'static>; 6] {
         Change::Rename {
             from: folder,
             old: Bytes(b"a"),
-            to: folder,
+            to: made,
             new: Bytes(b"b"),
+            keep: Some(Made(3)),
         },
         Change::Link {
             object: file,
@@ -83,12 +92,35 @@ fn changes() -> [Change<'static>; 6] {
             parent: folder,
             name: Bytes(b"gone"),
             directory: true,
+            keep: None,
         },
         Change::Remove {
             parent: folder,
             name: Bytes(b""),
             directory: false,
+            keep: Some(Made(u64::MAX)),
         },
+        Change::Create {
+            parent: folder,
+            name: Bytes(b"s"),
+            id: Made(8),
+            new: New::Symlink {
+                target: Bytes(b"to"),
+            },
+            mode: 0o777,
+            uid: 1,
+            gid: 2,
+        },
+        Change::Create {
+            parent: made,
+            name: Bytes(b"f"),
+            id: Made(9),
+            new: New::File {},
+            mode: 0o600,
+            uid: 0,
+            gid: 0,
+        },
+        Change::Drop { id: Made(3) },
     ]
 }
 
@@ -99,6 +131,10 @@ fn every_change_survives_and_no_torn_one_reads() -> Coded<()> {
             session: SESSION,
             grant: GrantId(1),
             at: AT,
+            time: Time {
+                seconds: 1,
+                nanos: 2
+            },
             change,
         });
     }
@@ -115,8 +151,9 @@ fn every_call_and_result_survives() -> Coded<()> {
     });
     survives!(Hello::Welcome {
         applied: AT,
-        held: vec![GrantId(1), GrantId(2)],
+        held: listed(vec![GrantId(1), GrantId(2)])?,
     });
+    survives!(Hello::Unknown { next: AT });
     survives!(Hello::Version(2));
     survives!(GrantArgs {
         session: SESSION,
@@ -125,6 +162,13 @@ fn every_call_and_result_survives() -> Coded<()> {
     survives!(Some(Granted {
         grant: GrantId(1),
         applied: AT,
+        node: listed(vec![2, 11])?,
+        room: Room {
+            opens: 1,
+            locks: 2,
+            blocks: 3,
+            inodes: 4,
+        },
     }));
     survives!(MetaArgs {
         session: SESSION,
@@ -132,7 +176,7 @@ fn every_call_and_result_survives() -> Coded<()> {
         cursor: Cursor(4),
     });
     survives!(Page {
-        nodes: vec![Node {
+        nodes: listed(vec![Node {
             parent: 2,
             name: Bytes(b"n"),
             handle: Bytes(b"fh"),
@@ -142,13 +186,56 @@ fn every_call_and_result_survives() -> Coded<()> {
                 ..Attr::default()
             },
             target: Bytes(b"abc"),
-        }],
+        }])?,
         next: Some(Cursor(8)),
     });
-    survives!(Applied { upto: AT });
+    survives!(Applied {
+        upto: AT,
+        made: listed(vec![Known {
+            id: Made(7),
+            handle: Bytes(b"fh"),
+        }])?,
+    });
     survives!(SyncArgs {
         session: SESSION,
         upto: AT,
+        known: Seq(3),
+    });
+    survives!(AdoptArgs {
+        session: SESSION,
+        grant: GrantId(1),
+        opens: listed(vec![AdoptOpen {
+            id: 5,
+            file: Object::Created { id: Made(7) },
+            access: 3,
+        }])?,
+        locks: listed(vec![AdoptLock {
+            open: 5,
+            owner: 6,
+            offset: 0,
+            length: u64::MAX,
+            write: true,
+        }])?,
+    });
+    survives!(Adopted {
+        opens: listed(vec![AdoptedOpen {
+            id: 5,
+            stateid: [3; 16],
+            change: 9,
+        }])?,
+        locks: listed(vec![AdoptedLock {
+            open: 5,
+            owner: 6,
+            stateid: [4; 16],
+        }])?,
+    });
+    survives!(RenewArgs {
+        session: SESSION,
+        grants: listed(vec![GrantId(1)])?,
+    });
+    survives!(Renewed {
+        recalled: listed(vec![GrantId(1)])?,
+        stale: listed(vec![GrantId(2)])?,
     });
     survives!(ReleaseArgs {
         session: SESSION,
@@ -166,6 +253,18 @@ fn every_call_and_result_survives() -> Coded<()> {
         survives!(answer);
     }
     Ok(())
+}
+
+// A count past the limit is refused before anything is read for it.
+#[test]
+fn a_list_longer_than_its_type_is_neither_built_nor_read() {
+    assert!(List::<u64, 2>::new(vec![1, 2, 3]).is_none());
+    let mut out = Output::default();
+    out.words(&[3, 0, 1, 0, 2, 0, 3]);
+    assert_eq!(
+        List::<u64, 2>::decode(&mut Input(&out.0)).err(),
+        Some(Malformed)
+    );
 }
 
 // A refusal that read back as success or as a lost log would be silent.

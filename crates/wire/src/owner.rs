@@ -8,15 +8,15 @@
 //! ([`procedure::PROCEED`]) on the same connection when it may be asked again.
 //! A grant the server wants back it asks for the same way
 //! ([`procedure::RECALL`]), resent until answered.
-//!
-//! The message that creates an object is not here yet: how it names the new
-//! object is still being measured.
 mod entry;
+mod list;
 mod messages;
-pub use entry::{Change, SetAttr, SetTime};
+pub use entry::{Change, Made, New, Object, SetAttr, SetTime};
+pub use list::List;
 pub use messages::{
-    Applied, ApplyArgs, GrantArgs, Granted, Hello, HelloArgs, MetaArgs, Node, Page, Proceed,
-    Recall, ReleaseArgs, SyncArgs,
+    AdoptArgs, AdoptLock, AdoptOpen, Adopted, AdoptedLock, AdoptedOpen, Applied, ApplyArgs,
+    GrantArgs, Granted, Hello, HelloArgs, Known, MetaArgs, Node, Page, Proceed, Recall,
+    ReleaseArgs, RenewArgs, Renewed, Room, SyncArgs,
 };
 
 use crate::{
@@ -29,6 +29,17 @@ use crate::{
 pub const PROGRAM: u32 = 0x2047_4e46;
 /// Its one version, which [`HelloArgs`] carries too.
 pub const VERSION: u32 = 1;
+
+/// The most grants one owner is told of: the most one export has.
+pub const GRANTS: usize = 1024;
+/// The longest chain from the export root to a lent folder.
+pub const DEPTH: usize = 4096;
+/// The most names in one page of META; a page is bounded in bytes as well.
+pub const NODES: usize = 8192;
+/// The most handles one reply of APPLY carries.
+pub const HANDLES: usize = 256;
+/// The most opens, and the most locks, in one page of ADOPT.
+pub const ADOPTS: usize = 256;
 
 /// The procedures, as arguments to results.
 pub mod procedure {
@@ -55,6 +66,10 @@ pub mod procedure {
     pub const RECALL: u32 = 9;
     /// Server to holder: [`super::Proceed`] to nothing.
     pub const PROCEED: u32 = 10;
+    /// [`super::AdoptArgs`] to [`super::Adopted`].
+    pub const ADOPT: u32 = 11;
+    /// [`super::RenewArgs`] to [`super::Renewed`].
+    pub const RENEW: u32 = 12;
 }
 
 id! {
@@ -74,7 +89,8 @@ id! {
     Boot(u64)
 }
 id! {
-    /// A change's place in one boot's log: the first is 1.
+    /// A change's place in its owner's log: the first is 1, and it runs on
+    /// across boots.
     Seq(u64)
 }
 id! {
@@ -83,12 +99,13 @@ id! {
 }
 
 record! {
-    /// A place in a holder's log. No two changes ever have the same one.
+    /// A change of a holder's log and the boot that made it. No two changes ever
+    /// have the same place.
     #[derive(Copy, Default, PartialOrd, Ord, Hash)]
     Position {
         /// The boot that made the change.
         boot: Boot,
-        /// Its place in that boot.
+        /// Its place in the owner's log.
         seq: Seq,
     }
 }

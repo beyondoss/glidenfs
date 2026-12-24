@@ -1,7 +1,10 @@
 //! The arguments and results of each procedure.
-use super::{Change, Cursor, GrantId, OwnerId, Position, SessionId};
+use super::{
+    ADOPTS, Change, Cursor, DEPTH, GRANTS, GrantId, HANDLES, List, Made, NODES, Object, OwnerId,
+    Position, Seq, SessionId,
+};
 use crate::{
-    attr::Attr,
+    attr::{Attr, Time},
     codec::{Handle, Name, Target, Xdr, record},
     xdr::{Coded, Input, Malformed, Output},
 };
@@ -24,15 +27,21 @@ record! {
 /// HELLO's result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hello {
-    /// The server speaks the holder's version.
+    /// The server speaks the holder's version and knows this owner.
     Welcome {
         /// The last change of this owner the server applied.
         applied: Position,
         /// Every grant of this owner. One it does not know of came from a
         /// reply it lost: it releases it.
-        held: Vec<GrantId>,
+        held: List<GrantId, GRANTS>,
     },
-    /// It does not: this is the one it speaks.
+    /// It holds nothing for this owner: what the holder has of an earlier call
+    /// cannot be sent.
+    Unknown {
+        /// Where a new log of this owner would start.
+        next: Position,
+    },
+    /// It does not speak the holder's version: this is the one it speaks.
     Version(u32),
 }
 
@@ -48,15 +57,22 @@ impl<'a> Xdr<'a> for Hello {
                 out.words(&[1, *version]);
                 Ok(())
             }
+            Self::Unknown { next } => {
+                out.word(2);
+                next.encode(out)
+            }
         }
     }
     fn decode(x: &mut Input<'a>) -> Coded<Self> {
         Ok(match x.word()? {
             0 => Self::Welcome {
                 applied: Position::decode(x)?,
-                held: Vec::decode(x)?,
+                held: List::decode(x)?,
             },
             1 => Self::Version(x.word()?),
+            2 => Self::Unknown {
+                next: Position::decode(x)?,
+            },
             _ => return Err(Malformed),
         })
     }
@@ -73,13 +89,32 @@ record! {
 }
 
 record! {
-    /// A grant made.
+    /// What a grant is good for. A call that needs more than is left crosses.
     #[derive(Copy)]
+    Room {
+        /// Opens.
+        opens: u64,
+        /// Byte-range and whole-file locks.
+        locks: u64,
+        /// Blocks of 4 KiB.
+        blocks: u64,
+        /// New files and folders.
+        inodes: u64,
+    }
+}
+
+record! {
+    /// A grant made.
     Granted {
         /// The grant.
         grant: GrantId,
         /// The last change of this owner the server applied: the next follows.
         applied: Position,
+        /// The fileids from the export root to the lent folder, both included:
+        /// the server may lend a folder above the one asked for.
+        node: List<u64, DEPTH>,
+        /// What the server set aside for it.
+        room: Room,
     }
 }
 
@@ -117,7 +152,7 @@ record! {
     /// A page of META, at most [`crate::codec::TRANSFER`] bytes.
     Page<'a> {
         /// Names, with their objects.
-        nodes: Vec<Node<'a>>,
+        nodes: List<Node<'a>, NODES>,
         /// Where the next page starts; none after the last.
         next: Option<Cursor>,
     }
@@ -133,17 +168,32 @@ record! {
         grant: GrantId,
         /// Its position.
         at: Position,
+        /// When the program made it, which the object's times are set to.
+        time: Time,
         /// The change.
         change: Change<'a>,
     }
 }
 
 record! {
-    /// The change is taken. APPLY is streamed, so this may name an earlier one.
+    /// The server's handle of an object a CREATE of this owner made.
     #[derive(Copy)]
-    Applied {
+    Known<'a> {
+        /// The name the holder gave it.
+        id: Made,
+        /// Its handle.
+        handle: Handle<'a>,
+    }
+}
+
+record! {
+    /// The change is taken. APPLY is streamed, so this may name an earlier one.
+    Applied<'a> {
         /// The end of the unbroken run of finished changes.
         upto: Position,
+        /// The handles made that the holder has not yet said it knows
+        /// ([`SyncArgs::known`]), oldest first. Repeated until it does.
+        made: List<Known<'a>, HANDLES>,
     }
 }
 
@@ -155,6 +205,9 @@ record! {
         session: SessionId,
         /// The position an fsync, a take back or a full log asks for.
         upto: Position,
+        /// The holder has, in its log, the handle of every object a CREATE at
+        /// or before this made: the server may forget them.
+        known: Seq,
     }
 }
 
@@ -180,10 +233,113 @@ record! {
 
 record! {
     /// PROCEED: a call about this object that was answered NFS4ERR_DELAY may
-    /// be made again.
+    /// be made again. An empty handle: every such call may.
     #[derive(Copy)]
     Proceed<'a> {
         /// The object.
         handle: Handle<'a>,
+    }
+}
+
+record! {
+    /// An open the holder answered alone, to be made at the server.
+    #[derive(Copy)]
+    AdoptOpen<'a> {
+        /// The holder's name for it, which is its open-owner.
+        id: u64,
+        /// The file.
+        file: Object<'a>,
+        /// OPEN4_SHARE_ACCESS_* (RFC 8881 §18.16.1).
+        access: u32,
+    }
+}
+
+record! {
+    /// A lock the holder took alone.
+    #[derive(Copy)]
+    AdoptLock {
+        /// The open it was taken under.
+        open: u64,
+        /// The lock-owner under that open.
+        owner: u64,
+        /// The first byte.
+        offset: u64,
+        /// How many; all ones for the rest of the file.
+        length: u64,
+        /// A write lock.
+        write: bool,
+    }
+}
+
+record! {
+    /// ADOPT: a page of the opens and locks under a grant that is being given
+    /// back. Asking twice changes nothing.
+    AdoptArgs<'a> {
+        /// The caller.
+        session: SessionId,
+        /// The grant.
+        grant: GrantId,
+        /// Opens, before any lock under them.
+        opens: List<AdoptOpen<'a>, ADOPTS>,
+        /// Locks under opens of this or an earlier page.
+        locks: List<AdoptLock, ADOPTS>,
+    }
+}
+
+record! {
+    /// An open as the server has it.
+    #[derive(Copy)]
+    AdoptedOpen {
+        /// [`AdoptOpen::id`].
+        id: u64,
+        /// Its stateid.
+        stateid: [u8; 16],
+        /// The file's change attribute now, so that the holder's own changes
+        /// do not look like someone else's.
+        change: u64,
+    }
+}
+
+record! {
+    /// The locks of one owner as the server has them.
+    #[derive(Copy)]
+    AdoptedLock {
+        /// [`AdoptLock::open`].
+        open: u64,
+        /// [`AdoptLock::owner`].
+        owner: u64,
+        /// The stateid for them.
+        stateid: [u8; 16],
+    }
+}
+
+record! {
+    /// ADOPT's result: what this page named.
+    Adopted {
+        /// Each open.
+        opens: List<AdoptedOpen, ADOPTS>,
+        /// Each lock-owner that was given a lock.
+        locks: List<AdoptedLock, ADOPTS>,
+    }
+}
+
+record! {
+    /// RENEW: the holder lives, and these are its grants.
+    RenewArgs {
+        /// The caller.
+        session: SessionId,
+        /// The grants it has.
+        grants: List<GrantId, GRANTS>,
+    }
+}
+
+record! {
+    /// What of them the server wants back, and what it no longer counts as
+    /// lent.
+    Renewed {
+        /// Give these back.
+        recalled: List<GrantId, GRANTS>,
+        /// These are gone.
+        stale: List<GrantId, GRANTS>,
     }
 }
