@@ -622,6 +622,10 @@ takes the slot there, so a retry that follows is answered DELAY or from the cach
 operations after SEQUENCE run on that reader or on one of the export's workers (below), so
 one connection executes many COMPOUNDs at once. The path from socket to reply is mapped at
 the top of [`rpc.rs`](crates/glidenfs/src/rpc.rs).
+
+[`crates/wire`](crates/wire/src/lib.rs) holds what both ends put on the wire: the XDR
+codec, the status codes with their errnos, and the messages of the
+[ownership program](crates/wire/src/owner.rs), which the server does not serve yet.
 Each server invocation accepts at most 256 exports. An export's process sizes
 its shares as one of that many: a floor of `max(2, 512 / exports)` connection
 slots (at most 256), a fore channel, a back channel and a spare, plus what the
@@ -1714,6 +1718,28 @@ answers as values; `tests/calls.rs` sends each request through a real mount. `sr
 needs (pre-faulted, locked, not moved by compaction) and what a file system
 must keep elsewhere; `tests/restart.rs` kills the server 2,000 times under
 compaction (needs root).
+
+## Client NFS (not wired)
+
+`crates/client/src/nfs` talks NFSv4.1 to our server only: no backchannel, no
+callbacks, no thread that waits for a lock. The XDR codec is the server's
+(`crates/wire`).
+
+* **What a reply means** is decided by `decide::next` and `may_repeat`, which
+  do no I/O. A failed connection sends the same bytes again under the same slot
+  and sequence, so the server's reply cache makes the request run once.
+* **What must outlive a connection** (session, slot sequences, opens and locks)
+  lives behind the caller's `Store`. The client keeps no written data: a caller
+  compares the verifiers of its writes and its commit.
+* **A server restart** gets a new session, and the opens and locks are
+  reclaimed in grace. A request that may have run on the old server and is not
+  harmless to repeat answers `Indeterminate`. An open that cannot be reclaimed
+  is marked lost and counted.
+* **Large reads and writes** are split over slots, each with its own TCP
+  connection. Sequential reads fetch ahead, from 128 KiB doubling to 4 MiB.
+
+Not built: replaying a request that was in flight when the client process
+itself died, which needs the request's slot and sequence stored beside it.
 
 ## What would qualify a release?
 

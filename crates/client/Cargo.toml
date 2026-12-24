@@ -29,7 +29,9 @@ cast_sign_loss = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [dependencies]
-rustix = { version = "1.1.6", features = ["fs", "mm", "mount", "process", "stdio"] }
+glidenfs-kernels = { path = "../kernels" }
+glidenfs-wire = { path = "../wire" }
+rustix = { version = "1.1.6", features = ["fs", "mm", "mount", "net", "process", "stdio"] }
 
 [[test]]
 name = "restart"

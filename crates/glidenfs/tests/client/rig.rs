@@ -1,0 +1,195 @@
+//! The real server binary as its own process, and a TCP relay that drops
+//! replies, so that a request has run and its answer is lost.
+use crate::port::free_port;
+use glidenfs_client::nfs::{Client, Config, Cred, Memory, Route};
+use std::{
+    io::{Read, Result, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(crate) struct Server {
+    root: PathBuf,
+    port: u16,
+    child: Child,
+}
+
+fn start(root: &std::path::Path, port: u16) -> Result<Child> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_glidenfs"))
+        .args(["--recovery", "127.0.0.1", &port.to_string()])
+        .arg(root)
+        .arg("127.0.0.1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        if child.try_wait()?.is_some() || Instant::now() > deadline {
+            return Err(std::io::Error::other("the server did not start"));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(child)
+}
+
+impl Server {
+    pub(crate) fn new(name: &str) -> Result<Self> {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("client-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("v000"))?;
+        // The identity key and epoch a new volume starts from.
+        let mut key = [0_u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+        for (file, contents) in [
+            (".glidenfs-key", &key[..]),
+            (".glidenfs-epoch", b"GNFSNEW1"),
+        ] {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join(file))?
+                .write_all(contents)?;
+        }
+        let port = free_port()?;
+        let child = start(&root, port)?;
+        Ok(Self { root, port, child })
+    }
+
+    pub(crate) fn address(&self) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], self.port))
+    }
+
+    /// SIGKILL: nothing is flushed or said.
+    pub(crate) fn kill(&mut self) -> Result<()> {
+        self.child.kill()?;
+        self.child.wait()?;
+        Ok(())
+    }
+
+    /// Serve the same volume on the same port again.
+    pub(crate) fn restart(&mut self) -> Result<()> {
+        self.child = start(&self.root, self.port)?;
+        Ok(())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.kill();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// A client of the server at `address`, as the user running the test.
+pub(crate) fn client(address: SocketAddr, name: &str) -> Result<Client> {
+    let config = Config {
+        route: Route {
+            server: address,
+            privileged_port: false,
+            stall: Duration::from_secs(20),
+        },
+        owner: format!("{name}-{}", std::process::id()).into_bytes(),
+        verifier: 1,
+        slots: 8,
+        patience: Duration::from_secs(120),
+    };
+    Client::connect(config, Arc::new(Memory::default())).map_err(std::io::Error::other)
+}
+
+pub(crate) fn me() -> Cred {
+    Cred {
+        uid: rustix::process::getuid().as_raw(),
+        gid: rustix::process::getgid().as_raw(),
+        groups: Vec::new(),
+    }
+}
+
+/// The export's volume: PUTROOTFH gives the read-only pseudo root above it.
+pub(crate) fn volume(client: &Client) -> Result<Vec<u8>> {
+    let cred = me();
+    let root = client.root(&cred).map_err(std::io::Error::other)?;
+    let volume = client.lookup(&cred, &root.handle, b"v000");
+    Ok(volume.map_err(std::io::Error::other)?.handle)
+}
+
+/// What the relay does next.
+#[derive(Default)]
+pub(crate) struct Faults {
+    /// Replies still to drop, each with its connection.
+    pub(crate) drop_replies: AtomicU32,
+    /// Connections taken so far.
+    pub(crate) accepted: AtomicU32,
+    /// Refuse new connections.
+    pub(crate) down: AtomicBool,
+    live: Mutex<Vec<TcpStream>>,
+}
+
+impl Faults {
+    /// Cut every connection.
+    pub(crate) fn cut(&self) {
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        for stream in live.drain(..) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+fn pipe(mut from: TcpStream, mut to: TcpStream, replies: Option<Arc<Faults>>) {
+    let mut bytes = vec![0; 1 << 16];
+    while let Ok(n @ 1..) = from.read(&mut bytes) {
+        let dropped = replies.as_ref().is_some_and(|faults| {
+            faults
+                .drop_replies
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        });
+        if dropped || to.write_all(bytes.get(..n).unwrap_or_default()).is_err() {
+            break;
+        }
+    }
+    let _ = from.shutdown(Shutdown::Both);
+    let _ = to.shutdown(Shutdown::Both);
+}
+
+/// A relay to `server` that lasts as long as the process.
+pub(crate) fn relay(server: SocketAddr) -> Result<(SocketAddr, Arc<Faults>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let faults = Arc::new(Faults::default());
+    let shared = Arc::clone(&faults);
+    thread::spawn(move || {
+        for near in listener.incoming().map_while(Result::ok) {
+            if shared.down.load(Ordering::SeqCst) {
+                continue;
+            }
+            let Ok(far) = TcpStream::connect(server) else {
+                continue;
+            };
+            let (Ok(near2), Ok(far2), Ok(kept)) =
+                (near.try_clone(), far.try_clone(), near.try_clone())
+            else {
+                continue;
+            };
+            shared.accepted.fetch_add(1, Ordering::SeqCst);
+            shared
+                .live
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(kept);
+            let faults = Arc::clone(&shared);
+            thread::spawn(move || pipe(near, far, None));
+            thread::spawn(move || pipe(far2, near2, Some(faults)));
+        }
+    });
+    Ok((address, faults))
+}

@@ -286,8 +286,10 @@ dependencies = [
  "blake3",
  "getrandom 0.4.4",
  "glidenfs",
+ "glidenfs-client",
  "glidenfs-kernels",
  "glidenfs-state",
+ "glidenfs-wire",
  "hegeltest",
  "libc",
  "libgssapi",
@@ -302,6 +304,8 @@ dependencies = [
 name = "glidenfs-client"
 version = "0.1.0"
 dependencies = [
+ "glidenfs-kernels",
+ "glidenfs-wire",
  "rustix",
 ]
 
@@ -339,6 +343,14 @@ version = "0.1.0"
 dependencies = [
  "libgssapi",
  "stateright",
+]
+
+[[package]]
+name = "glidenfs-wire"
+version = "0.1.0"
+dependencies = [
+ "glidenfs-kernels",
+ "rustix",
 ]
 
 [[package]]
