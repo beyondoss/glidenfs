@@ -314,7 +314,7 @@ fn postponed() {
         slow: true,
         ..NOTHING
     };
-    check(scenario, &[LOCAL, DURABLE, SERVED, CUT]);
+    check(scenario, &[LOCAL, DURABLE, SERVED]);
 }
 
 /// The worker dies with a lock held, and the server with it.

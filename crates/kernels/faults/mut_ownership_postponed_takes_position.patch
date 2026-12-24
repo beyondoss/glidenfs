@@ -1,6 +1,6 @@
 A change the machine could not run yet is counted as run.
 verus: refused
-tests: postponed
+tests: scenarios::postponed
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
 @@ -261,7 +261,7 @@
