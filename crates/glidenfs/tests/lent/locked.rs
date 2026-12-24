@@ -23,8 +23,9 @@ struct Script {
 
 impl Script {
     fn start(args: &[&str]) -> io::Result<Self> {
-        let mut child = Command::new("python3")
-            .args(["-I", "-c", SCRIPT])
+        // A process stuck on a lock ends the case, and says so.
+        let mut child = Command::new("timeout")
+            .args(["-s", "KILL", "400", "python3", "-I", "-c", SCRIPT])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -112,7 +113,16 @@ fn stormed(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
     storm.ended("the storm")
 }
 
-fn database(folder: &Path, other: &Path, reconnect: &str, taken: bool) -> io::Result<()> {
+fn database(
+    (folder, other, unlent): (&Path, &Path, &Path),
+    reconnect: &str,
+    taken: bool,
+) -> io::Result<()> {
+    // Alone, this case still finds the mount kept from being lent anything.
+    match fs::remove_file(unlent) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     borrow(folder)?;
     let db = folder.join("db");
     let seconds = SQLITE.as_secs().to_string();
@@ -135,12 +145,16 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path) -> io::Result<()> {
     let cases: [(&str, &dyn Fn() -> io::Result<()>); 5] = [
         ("across", &|| across_the_lending(a, unlent)),
         ("storm", &|| stormed(a, b, unlent)),
-        ("sqlite", &|| database(&made(a, "plain")?, b, "0", false)),
+        ("sqlite", &|| {
+            database((&made(a, "plain")?, b, unlent), "0", false)
+        }),
         ("sqlite-taken", &|| {
-            database(&made(a, "taken")?, &b.join("taken"), "0", true)
+            let folder = made(a, "taken")?;
+            database((&folder, &b.join("taken"), unlent), "0", true)
         }),
         ("sqlite-reopened", &|| {
-            database(&made(a, "reopened")?, &b.join("reopened"), "25", true)
+            let folder = made(a, "reopened")?;
+            database((&folder, &b.join("reopened"), unlent), "25", true)
         }),
     ];
     let only = std::env::var("GNFS_LOCKED_ONLY").ok();
