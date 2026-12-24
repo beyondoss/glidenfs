@@ -6,6 +6,8 @@
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #[path = "client/counts.rs"]
 mod counts;
+#[path = "lent/full.rs"]
+mod full;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
@@ -491,6 +493,9 @@ fn parent() -> io::Result<()> {
         if wanted(phase) {
             rare::run(&dir, phase, server.id())?;
         }
+    }
+    if wanted("guestfull") {
+        full::run(&dir, server.address(), server.id())?;
     }
     if wanted("silence") {
         let way = through(server.address(), dir.join("cut"))?;

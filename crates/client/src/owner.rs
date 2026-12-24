@@ -148,6 +148,15 @@ impl Owner {
         Arc::clone(&self.notices)
     }
 
+    /// Whether a folder lent now could be worked in alone: the log has room.
+    pub fn room(&self) -> bool {
+        let room = self.state().owned.room();
+        room.unwrap_or_else(|e| {
+            crate::log(format_args!("the log's disk: {e}"));
+            false
+        })
+    }
+
     /// The count of losses, kept up with the holder's.
     pub fn losses(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.state().losses)

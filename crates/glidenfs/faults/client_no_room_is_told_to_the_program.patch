@@ -1,0 +1,15 @@
+The client has no way out of a full disk of the guest: the program is told of
+it, or the call fails.
+
+lent: guestfull
+--- a/crates/client/src/holder/mod.rs
++++ b/crates/client/src/holder/mod.rs
+@@ -223,7 +223,7 @@
+         if let Err(e) = self.ring.append(stamp, draft.time, &draft.change) {
+             // The change did not happen: the kernel drops what is not written.
+             self.event(Event::WorkerRestarted, clock)?;
+-            if !ring::no_room(&e) || self.holder.grants.is_empty() {
++            if !ring::no_room(&e) || !self.holder.grants.is_empty() || true {
+                 return Err(e);
+             }
+             self.without_room(&e, clock)?;

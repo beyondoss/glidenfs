@@ -5,10 +5,14 @@
 //! spent, a lock taken, a request crossing) is kept first, then the change's
 //! entry is written to the ring, which is the one commit of the change. A
 //! successor reads both and tells the kernel [`Event::WorkerRestarted`].
+//!
+//! An entry the guest's disk has no room for is not made, and its change is not
+//! answered here: every folder is given back, so that the call waits until the
+//! server has the log and then goes to it.
 use crate::{
     kept::{Held, Kept, Records, Slot},
     probe::{self, Point},
-    ring::{Entry, Located, Plan, Ring, Stamp},
+    ring::{self, Entry, Located, Plan, Ring, Stamp},
 };
 use glidenfs_kernels::ownership::{
     NodeId, OwnerId, Position,
@@ -38,6 +42,8 @@ pub struct Owned {
     /// What the record holds, and room to encode the next.
     recorded: Vec<u8>,
     encoding: Vec<u8>,
+    /// Changes the disk had no room for.
+    no_room: u64,
 }
 
 /// A holder with nothing in it, to stand in while the kernel has the real one.
@@ -89,6 +95,7 @@ impl Owned {
             slot,
             recorded: Vec::new(),
             encoding: Vec::new(),
+            no_room: 0,
         };
         if resumed {
             owned.rebuild()?;
@@ -197,14 +204,14 @@ impl Owned {
         self.holder = holder;
         say_given(given, self.holder.given);
         self.keep()?;
-        if let (Answer::Local, Some(draft)) = (answer, draft) {
-            self.log(draft, clock)?;
+        match (answer, draft) {
+            (Answer::Local, Some(draft)) => self.log(draft, clock),
+            _ => Ok(answer),
         }
-        Ok(answer)
     }
 
     /// Write the entry the kernel has just added.
-    fn log(&mut self, draft: Draft<'_>, clock: Clock) -> io::Result<()> {
+    fn log(&mut self, draft: Draft<'_>, clock: Clock) -> io::Result<Answer> {
         let position = holder::log_end(&self.holder);
         let number = self.holder.entries.back().map(|e| e.number);
         let stamp = Stamp {
@@ -216,12 +223,36 @@ impl Owned {
         if let Err(e) = self.ring.append(stamp, draft.time, &draft.change) {
             // The change did not happen: the kernel drops what is not written.
             self.event(Event::WorkerRestarted, clock)?;
-            return Err(e);
+            if !ring::no_room(&e) || self.holder.grants.is_empty() {
+                return Err(e);
+            }
+            self.without_room(&e, clock)?;
+            return Ok(Answer::Wait);
         }
         probe::at(Point::Logged, stamp.unique);
         self.event(Event::Written { upto: position }, clock)?;
         probe::at(Point::Written, stamp.unique);
+        Ok(Answer::Local)
+    }
+
+    /// The one way out of a disk with no room: every grant goes back, and what
+    /// waits for one is woken when it has. What is logged is sent first.
+    fn without_room(&mut self, why: &io::Error, clock: Clock) -> io::Result<()> {
+        self.no_room += 1;
+        crate::log(format_args!(
+            "lent: log_no_room_total={}: {why}; giving every folder back, the server answers until there is room",
+            self.no_room
+        ));
+        let held: Vec<_> = self.holder.grants.iter().map(|g| g.number).collect();
+        for number in held {
+            self.event(Event::Yield { number }, clock)?;
+        }
         Ok(())
+    }
+
+    /// Whether the log has room for another change ([`Ring::room`]).
+    pub fn room(&mut self) -> io::Result<bool> {
+        self.ring.room()
     }
 
     /// Take a message, and keep what it changed.
