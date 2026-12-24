@@ -750,11 +750,13 @@ impl Ownership {
                 let holders: Vec<(OwnerId, ClientId)> = if admitted || lapsed_looked_for {
                     Vec::new()
                 } else {
+                    // Not `peers`: an owner whose connection closed keeps
+                    // its grants, and is over once its client's lease is.
                     table
-                        .peers
+                        .clients
                         .iter()
                         .filter(|(owner, _)| table.server.grants.iter().any(|g| g.owner == **owner))
-                        .map(|(owner, peer)| (*owner, peer.client))
+                        .map(|(owner, client)| (*owner, *client))
                         .collect()
                 };
                 let effects = Self::effects(&mut table, &proceed, !admitted);
