@@ -113,8 +113,11 @@ impl Sandbox {
                 boot: BOOT,
                 chain: chain.clone(),
                 busy,
+                held: Vec::new(),
                 moving: Vec::new(),
+                taking: Vec::new(),
                 revoked: false,
+                stale: false,
                 room: 8,
             },
             now,
@@ -330,6 +333,7 @@ fn take_back_with_a_full_log() -> io::Result<()> {
         who: OwnerId(99),
         touched,
         moves: false,
+        stale: false,
     };
     assert_eq!(server.step(access, 2), Reply::Wait);
     drain(&mut [&mut a], &mut server, 3)?;
@@ -430,6 +434,7 @@ fn two_holders_cross_into_each_other() -> io::Result<()> {
                         who: sandbox.owner,
                         touched: vec![from.clone(), to.clone()],
                         moves: true,
+                        stale: false,
                     };
                     let ready = sandbox.owned.saved(upto) == Saved::Yes;
                     if ready
