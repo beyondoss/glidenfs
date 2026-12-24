@@ -24,7 +24,7 @@ pub(crate) mod socket;
 use super::ReplyFrame;
 use crate::{
     buffers::{Buffer, Buffers, Share},
-    limits::{CONNECTION_REPLIES, LARGE_RECORD_DEADLINE},
+    limits::{CONNECTION_REPLIES, RECORD_DEADLINE},
     session::Bindings,
     sync::lock_io,
     wake::Wake,
@@ -173,7 +173,7 @@ impl<T: Transport> ReplyStream<T> {
             failed: OnceLock::new(),
             wake: Arc::default(),
             share: Arc::default(),
-            large_deadline: LARGE_RECORD_DEADLINE,
+            large_deadline: RECORD_DEADLINE,
         }
     }
 
@@ -549,8 +549,26 @@ fn wait_for(fds: &mut [PollFd<'_>], timeout: Option<Duration>) -> io::Result<()>
     }
 }
 
+/// Reading that can be bounded in total, not only for each read.
+pub(crate) trait Deadlined: Read {
+    /// Reads fail `TimedOut` once they would wait past `deadline`; `None`
+    /// leaves only the idle timeout.
+    fn read_by(&mut self, deadline: Option<Instant>);
+}
+
+impl Deadlined for io::BufReader<ReadHalf> {
+    fn read_by(&mut self, deadline: Option<Instant>) {
+        self.get_mut().record_by = deadline;
+    }
+}
+
+#[cfg(test)]
+impl Deadlined for &[u8] {
+    fn read_by(&mut self, _: Option<Instant>) {}
+}
+
 /// What the RPC layer reads records from.
-pub(crate) trait Inbound: Read {
+pub(crate) trait Inbound: Deadlined {
     /// Wait until a record can be read; `false` to send callbacks first.
     fn next_record(&mut self, bindings: &Bindings) -> io::Result<bool>;
     /// Bytes of the stream that have already arrived behind the last record.
@@ -565,6 +583,8 @@ pub(crate) trait Inbound: Read {
 pub(crate) struct ReadHalf {
     socket: Arc<Socket>,
     replies: Arc<ReplyStream<Arc<Socket>>>,
+    /// When the record being read must be whole.
+    record_by: Option<Instant>,
 }
 
 /// The one socket of a connection, split into what reads it and what writes it.
@@ -602,6 +622,7 @@ fn join(
     let read = ReadHalf {
         socket,
         replies: Arc::clone(&replies),
+        record_by: None,
     };
     (read, replies)
 }
@@ -623,7 +644,33 @@ impl std::fmt::Display for Idle {
 
 impl std::error::Error for Idle {}
 
+/// What ends the reader of a peer whose record did not arrive in time.
+#[derive(Debug)]
+pub(crate) struct Late;
+
+impl std::fmt::Display for Late {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "closed a connection: a record was not whole within {RECORD_DEADLINE:?}"
+        )
+    }
+}
+
+impl std::error::Error for Late {}
+
 impl ReadHalf {
+    /// `error` of a wait while reading, named [`Late`] if it is the record's
+    /// deadline, else as [`ReadHalf::name_idle`] does.
+    fn name_expiry(&self, error: io::Error) -> io::Error {
+        let late = self.record_by.is_some_and(|by| Instant::now() >= by);
+        if late && error.kind() == io::ErrorKind::WouldBlock && self.replies.failure().is_ok() {
+            io::Error::new(io::ErrorKind::TimedOut, Late)
+        } else {
+            self.name_idle(error)
+        }
+    }
+
     /// `error` of a read or a wait for one, named [`Idle`] if it is the idle
     /// timeout: the other way to run out of time, a send that makes no
     /// progress, has failed the stream.
@@ -651,13 +698,18 @@ impl ReadHalf {
 
 impl Read for ReadHalf {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.replies.quiet()? {
+        // A blocking read knows only the idle timeout, which every byte
+        // restarts: under a record's deadline the wait is a `poll`.
+        if self.record_by.is_none() && self.replies.quiet()? {
             return self
                 .socket
                 .read_blocking(buf)
                 .map_err(|e| self.name_idle(e));
         }
-        let deadline = self.idle_deadline();
+        let deadline = [self.idle_deadline(), self.record_by]
+            .into_iter()
+            .flatten()
+            .min();
         loop {
             match self.socket.read_now(buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -665,7 +717,7 @@ impl Read for ReadHalf {
             }
             self.replies
                 .wait(true, deadline)
-                .map_err(|e| self.name_idle(e))?;
+                .map_err(|e| self.name_expiry(e))?;
         }
     }
 }

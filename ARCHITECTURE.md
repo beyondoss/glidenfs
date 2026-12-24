@@ -769,7 +769,7 @@ waits for requests and for callbacks to send (an eventfd wakes it). The reader
 writes again only when `poll` reports room, and waking itself is not part of
 that, so a full socket costs no system calls until it drains. A send that
 makes no progress for the socket's send timeout, a reply in a large buffer that
-has not left `LARGE_RECORD_DEADLINE` after it was queued, or any failed send,
+has not left `RECORD_DEADLINE` after it was queued, or any failed send,
 ends the connection: part of a record may be on the stream, and a client would read
 whatever followed as the rest of it. The stream is marked dead, the socket is
 shut down in both directions and the queue is dropped. Admitted requests still
@@ -803,14 +803,13 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   a large READ comes back short, which RFC 8881 §18.22.3 allows (counted:
   `read_shortened_for_buffers`); it holds its slot, so it never waits. Its
   READs then share one small buffer's data, less a page for the results around
-  them, so the operations after them still fit. A large
-  record must arrive within `LARGE_RECORD_DEADLINE` = 30 s (plus at most one
-  idle timeout) or the connection ends. The reply's room is also bounded by
+  them, so the operations after them still fit. The
+  reply's room is also bounded by
   its buffer's capacity, so no reply grows a buffer. A connection holds up to
   `CONNECTION_LARGE_BUFFERS` = 8, and takes more only while 8 stay free: one
   connection has at most 23, and a second still gets its 8. A peer that stops
   reading therefore keeps at most 23 until its send timeout, and one that reads
-  a little at a time keeps them for at most `LARGE_RECORD_DEADLINE` from each
+  a little at a time keeps them for at most `RECORD_DEADLINE` from each
   reply's queueing. Two such connections can hold all 31, delaying others'
   large transfers, never their small ones. An export is one tenant, so what
   they delay is their own tenant's.
@@ -824,9 +823,15 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   another 64 MiB.
 * **A waiting connection holds no buffer.** A reader takes its two only once a
   record is arriving, so silent connections cost the others nothing, however
-  many an export holds. A peer that sends part of a record on hundreds of
-  connections and stops still holds theirs until their idle timeout, and large
-  records wait meanwhile; it delays its own export alone.
+  many an export holds.
+* **A record has one deadline.** From its first byte all of it must arrive
+  within `RECORD_DEADLINE` = 30 s, whatever its size and however its bytes
+  trickle, or the connection ends and its buffers return. A wait for a large
+  buffer is the server's own, so the time starts again after it. The largest
+  record (1,056,768 bytes) therefore needs about 35 KiB/s (290 kbit/s) on its
+  connection. Between records the 180 s idle timeout applies. A peer that keeps
+  sending parts of records on new connections still occupies buffers, 30 s at a
+  time; it delays its own export alone.
 * **Threads** are one reader per connection (at most 1,088), one for the
   listener, and at most 64 workers, started when a request
   needs one and gone after a second without work, so an idle export holds none.

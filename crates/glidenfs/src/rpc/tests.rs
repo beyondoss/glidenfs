@@ -37,15 +37,14 @@ fn record_limits_precede_allocation() {
     assert!(read(&[0xff; 4]).is_err());
     assert!(read(&[0; 1024]).is_err());
     assert_eq!(record.0.capacity(), crate::limits::BUFFER);
-    // A large record that trickles in ends at its deadline, which a test
-    // cannot wait for on the wire.
+    // A record that trickles in ends at its deadline.
     struct Trickle;
     impl io::Read for Trickle {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             Ok(1.min(buf.len()))
         }
     }
-    let got = read_body(&mut Trickle, &mut [0; 8], Some(Instant::now()));
+    let got = read_body(&mut Trickle, &mut [0; 8], Instant::now());
     assert_eq!(got.map_err(|e| e.kind()), Err(io::ErrorKind::TimedOut));
 }
 

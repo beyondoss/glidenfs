@@ -494,3 +494,141 @@ fn a_full_export_refuses_one_more_and_forgets_only_closed_connections() -> std::
     drop(held);
     Ok(())
 }
+
+/// Stops a server when dropped: a failed assertion must end the test, not
+/// leave it waiting for a server nothing stops.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// A server of one attested export for `127.0.0.2` and `127.0.0.3`, stopped
+/// once `work` returns.
+fn serving<T>(name: &str, work: impl FnOnce(u16) -> std::io::Result<T>) -> std::io::Result<T> {
+    let stop = AtomicBool::new(false);
+    let dir = root(name)?;
+    let port = free_port()?;
+    let args: Vec<OsString> = [
+        "--attested".as_ref(),
+        "127.0.0.1".as_ref(),
+        port.to_string().as_ref(),
+        dir.as_os_str(),
+        "127.0.0.2,127.0.0.3".as_ref(),
+    ]
+    .iter()
+    .map(|a: &&std::ffi::OsStr| (*a).to_owned())
+    .collect();
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| glidenfs::serve_until(&args, &stop));
+        let done = {
+            let _stop = StopOnDrop(&stop);
+            connect(port).and_then(|_| work(port))
+        };
+        let ended = server
+            .join()
+            .map_err(|_| std::io::Error::other("server thread panicked"))?;
+        assert!(ended.is_ok(), "{ended:?}");
+        done
+    })
+}
+
+/// The mark of a last fragment of `size` bytes, then a NULL call's header.
+fn null_start(size: u32) -> Vec<u8> {
+    [0x8000_0000 | size, 7, 0, 2, 100_003, 4, 0, 0, 0, 0, 0]
+        .iter()
+        .flat_map(|w| w.to_be_bytes())
+        .collect()
+}
+
+/// Whether the server has closed `stream`, waiting `patience` to see it.
+fn closed(stream: &mut TcpStream, patience: Duration) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{ConnectionReset, TimedOut, WouldBlock};
+    stream.set_read_timeout(Some(patience))?;
+    match stream.read(&mut [0]) {
+        Ok(0) => Ok(true),
+        Ok(_) => Err(std::io::Error::other("a half-sent record was answered")),
+        Err(e) if e.kind() == ConnectionReset => Ok(true),
+        Err(e) if matches!(e.kind(), WouldBlock | TimedOut) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Attack: a peer begins records and never finishes them, silent or a byte at
+/// a time, so that the export's large buffers (31) stay lent. Guarantee
+/// (ARCHITECTURE.md "A record has one deadline"): each connection is closed 30
+/// s after its record began, and its buffer serves the next request. RFC 8881
+/// has no view on this; the expectation is the design's invariant.
+#[test]
+fn a_record_not_whole_in_time_ends_its_connection_and_frees_its_buffer() -> std::io::Result<()> {
+    use std::{net::Ipv4Addr, time::Instant};
+    const DUE: Duration = Duration::from_secs(30);
+    const EARLY: Duration = Duration::from_secs(28);
+    const LATE: Duration = Duration::from_secs(40);
+    let honest = Ipv4Addr::new(127, 0, 0, 3);
+    serving("iso-record-deadline", |port| {
+        let began = Instant::now();
+        let mut silent = (0..31)
+            .map(|_| {
+                let mut stream = connect_from(Ipv4Addr::new(127, 0, 0, 2), port)?;
+                stream.write_all(&null_start(1 << 19))?;
+                Ok(stream)
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
+        // One byte of a mark, and a small record that keeps arriving.
+        let mut mark = connect_from(honest, port)?;
+        mark.write_all(&[0x80])?;
+        let mut drip = connect_from(honest, port)?;
+        drip.write_all(&null_start(1_000))?;
+        std::thread::sleep(Duration::from_secs(1));
+        // A large record now waits for a buffer until one of the 31 returns.
+        let mut waiting = connect_from(honest, port)?;
+        let served = std::thread::scope(|scope| {
+            let served = scope.spawn(|| {
+                let mut request = null_start(1 << 19);
+                request.resize(4 + (1 << 19), 0);
+                waiting.set_read_timeout(Some(LATE))?;
+                waiting.write_all(&request)?;
+                waiting.read_exact(&mut [0; 4])?;
+                Ok::<_, std::io::Error>(began.elapsed())
+            });
+            while !closed(&mut drip, Duration::from_secs(1))? {
+                assert!(began.elapsed() < LATE, "a dripped record is still read");
+                // Closed between the look and the write is closed too.
+                let _ = drip.write_all(&[0]);
+            }
+            let dripped = began.elapsed();
+            assert!(dripped >= EARLY, "cut after {dripped:?}, due at {DUE:?}");
+            served
+                .join()
+                .map_err(|_| std::io::Error::other("the writer panicked"))?
+        })?;
+        assert!(
+            (EARLY..LATE).contains(&served),
+            "a buffer came back after {served:?}"
+        );
+        for stream in silent.iter_mut().chain([&mut mark]) {
+            assert!(closed(stream, Duration::from_secs(5))?, "a record is held");
+        }
+        Ok(())
+    })
+}
+
+/// An honest peer on a thin link: the largest write, 1 MiB at 50 KiB/s, takes
+/// 20 s, inside the record's 30 s (which allow down to about 35 KiB/s).
+#[test]
+fn a_large_record_at_50_kib_a_second_is_answered() -> std::io::Result<()> {
+    serving("iso-thin-link", |port| {
+        let mut stream = connect_from(std::net::Ipv4Addr::new(127, 0, 0, 2), port)?;
+        let mut request = null_start(1 << 20);
+        request.resize(4 + (1 << 20), 0);
+        for piece in request.chunks(5 * 1024) {
+            stream.write_all(piece)?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.read_exact(&mut [0; 4])
+    })
+}

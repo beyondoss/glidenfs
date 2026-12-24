@@ -66,10 +66,11 @@ pub(crate) const BUFFER: usize = SMALL_RECORD + 4;
 /// A large buffer's capacity: the largest record and its record mark.
 pub(crate) const LARGE_BUFFER: usize = MAX_RECORD + 4;
 
-/// A large record must have arrived this long after its mark, and a reply in a
-/// large buffer have left this long after it was queued (each plus at most one
-/// idle timeout), or the connection ends: it holds one of few large buffers.
-pub(crate) const LARGE_RECORD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// All of a record must have arrived this long after its first byte, however
+/// its bytes trickle, or the connection ends: it holds buffers. The largest
+/// record needs about 35 KiB/s. A reply in a large buffer must likewise have
+/// left this long after it was queued (plus at most one idle timeout).
+pub(crate) const RECORD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Requests one connection may have running or waiting to be sent. At the
 /// limit its reader stops reading. The largest slot grant of one session.

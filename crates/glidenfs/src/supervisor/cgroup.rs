@@ -11,6 +11,9 @@ use std::{
     time::Instant,
 };
 
+/// The controllers an export's limits need.
+const CONTROLLERS: [&str; 4] = ["cpu", "io", "memory", "pids"];
+
 /// How long [`Cell::remove`] waits for a process that is ending.
 const EMPTIES: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -31,17 +34,36 @@ impl Limits {
     /// Enable the controllers below the directory. A directory that holds
     /// processes cannot do that, so this process moves to a child of it first.
     pub(super) fn prepare(&self) -> io::Result<()> {
+        self.passed_on()?;
         let own = std::process::id().to_string();
         if read(&self.dir, "cgroup.procs")?.lines().any(|p| p == own) {
             let leaf = self.dir.join("supervisor");
             create(&leaf)?;
             write(&leaf, "cgroup.procs", &own)?;
         }
-        write(
-            &self.dir,
-            "cgroup.subtree_control",
-            "+cpu +io +memory +pids",
-        )
+        let enable = CONTROLLERS.map(|c| format!("+{c}")).join(" ");
+        write(&self.dir, "cgroup.subtree_control", &enable)
+    }
+
+    /// The directory has only the controllers that the group above passes on.
+    /// Enabling one it lacks fails as a missing file, which names nothing.
+    fn passed_on(&self) -> io::Result<()> {
+        let has = read(&self.dir, "cgroup.controllers")?;
+        let missing: Vec<_> = CONTROLLERS
+            .into_iter()
+            .filter(|c| !has.split_whitespace().any(|h| h == *c))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "cgroup {}: missing controllers: {}: the group above must pass them on (in its cgroup.subtree_control)",
+                self.dir.display(),
+                missing.join(", "),
+            ),
+        ))
     }
 
     /// The cgroup of an export of no claim, which only a test build serves.
