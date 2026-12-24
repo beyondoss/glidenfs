@@ -311,7 +311,7 @@ impl Ownership {
         planned: Planned,
         names: Option<&NameChange>,
     ) -> std::result::Result<Option<ObjectId>, Stopped> {
-        let mut placed = match planned {
+        let placed = match planned {
             Planned::Run(placed) => placed,
             Planned::Gone => return Ok(None),
             Planned::Skip => {
@@ -323,9 +323,10 @@ impl Ownership {
         };
         if let Some(names) = names {
             let touch = names.touch(|id| lent.made.get(id));
-            if lent.made.batch(touch) {
+            if lent.made.must_mark(&touch) {
                 let before = Position(lent.at - 1);
-                // Before the change: nothing of it is done if this fails.
+                // Before the change: nothing of it is done if this fails, and
+                // the batch is as it was.
                 let marked = lock(&self.store)?.mark(OwnerId(lent.owner), before, false);
                 if let Err(e) = marked {
                     crate::report::report(format_args!("an owner's mark not moved: {e}"));
@@ -335,8 +336,24 @@ impl Ownership {
                     });
                 }
             }
+            lent.made.joined(touch);
         }
-        match args.change {
+        let ran = self.enact(export, lent, &args.change, placed);
+        if ran.is_err() && names.is_some() {
+            lent.made.withdrawn();
+        }
+        ran
+    }
+
+    /// What is held before a change, and the change.
+    fn enact(
+        &self,
+        export: &Export,
+        lent: &mut Lent<'_>,
+        change: &wire::Change<'_>,
+        mut placed: Placed,
+    ) -> std::result::Result<Option<ObjectId>, Stopped> {
+        match change {
             // Held before the write, so that its write-out can fail.
             wire::Change::Write { .. } => {
                 let (id, pin) = placed.first().ok_or(SERVERFAULT)?;
@@ -352,7 +369,7 @@ impl Ownership {
             | wire::Change::Drop { .. } => self.forget_kept(OwnerId(lent.owner))?,
             wire::Change::Create { .. } | wire::Change::Setattr { .. } => {}
         }
-        Ok(export.volume.enact(lent, &args.change, placed)?)
+        Ok(export.volume.enact(lent, change, placed)?)
     }
 }
 

@@ -106,15 +106,26 @@ impl Made {
     }
 
     /// Before a name change runs: whether the mark has to move first, past
-    /// everything that ran before it. The change then starts a batch.
-    pub(crate) fn batch(&mut self, change: Touch) -> bool {
+    /// everything that ran before it. Decides only: the batch stays as it is
+    /// until the mark has moved ([`Self::joined`]), so that a mark that fails
+    /// is asked for again by the same change.
+    pub(crate) fn must_mark(&self, change: &Touch) -> bool {
+        let mut next = self.batch.clone();
+        next.push(change.clone());
+        batch_end(&next, 0) < next.len()
+    }
+
+    /// The change is about to run, the mark having moved where it had to: it
+    /// is in the batch, and what the mark covers is not.
+    pub(crate) fn joined(&mut self, change: Touch) {
         self.batch.push(change);
         let end = batch_end(&self.batch, 0);
-        let full = end < self.batch.len();
-        if full {
-            self.batch.drain(..end);
-        }
-        full
+        self.batch.drain(..end);
+    }
+
+    /// The change that was joined did not run: it is not in the batch.
+    pub(crate) fn withdrawn(&mut self) {
+        self.batch.pop();
     }
 
     pub(crate) fn keeps(&self, object: ObjectId) -> bool {
@@ -124,5 +135,57 @@ impl Made {
     /// The holder has written down the handles of everything up to `known`.
     pub(crate) fn known(&mut self, known: u64) {
         self.created.retain(|_, (at, _)| *at > known);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glidenfs_kernels::ownership::{
+        NodeId,
+        redo::{Class, Name},
+    };
+
+    fn touch(names: &[u64], objects: &[u64]) -> Touch {
+        Touch {
+            class: Class::Names,
+            names: names
+                .iter()
+                .map(|n| Name {
+                    folder: NodeId(1),
+                    name: *n,
+                })
+                .collect(),
+            objects: objects.iter().map(|o| NodeId(*o)).collect(),
+        }
+    }
+
+    /// A pure decision of the object level, tested where the mark is not
+    /// involved: a change that needs the mark asks for it until it has
+    /// moved, however often its first ask failed, also a change with no name
+    /// (a Drop) that clashes by its object.
+    #[test]
+    fn a_mark_that_failed_is_asked_for_again() {
+        for next in [touch(&[7], &[]), touch(&[], &[5])] {
+            let mut made = Made::default();
+            let first = touch(&[7], &[5]);
+            assert!(!made.must_mark(&first));
+            made.joined(first);
+            assert!(made.must_mark(&next), "{next:?}");
+            // The mark failed: nothing was changed, so the retry asks again.
+            assert!(made.must_mark(&next), "{next:?}");
+            // It moved: the old batch is behind the mark.
+            made.joined(next.clone());
+            assert!(!made.must_mark(&touch(&[9], &[])));
+            assert_eq!(made.batch.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_change_that_did_not_run_leaves_the_batch() {
+        let mut made = Made::default();
+        made.joined(touch(&[1], &[]));
+        made.withdrawn();
+        assert!(!made.must_mark(&touch(&[1], &[])));
     }
 }
