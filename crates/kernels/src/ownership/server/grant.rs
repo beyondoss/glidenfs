@@ -40,6 +40,7 @@ pub(super) struct Ask {
     pub(super) boot: Boot,
     pub(super) chain: Node,
     pub(super) busy: Vec<Node>,
+    pub(super) moving: Vec<Node>,
     pub(super) revoked: bool,
     pub(super) room: u64,
 }
@@ -59,7 +60,11 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
             0 <= i < s.grants@.len() ==> !crate::ownership::overlapping(
                 (#[trigger] s.grants@[i]).node@,
                 ask.chain@.subrange(0, depth as int),
-            )),
+            )) && (forall|k: int|
+            0 <= k < ask.moving@.len() ==> !crate::ownership::overlapping(
+                (#[trigger] ask.moving@[k])@,
+                ask.chain@.subrange(0, depth as int),
+            )) && (forall|k: int| 0 <= k < ask.busy@.len() ==> (#[trigger] ask.busy@[k])@.len() > 0),
         forall|i: int|
             0 <= i < s.grants@.len() ==> result.0.grants@.contains(#[trigger] s.grants@[i]),
         forall|i: int|
@@ -88,8 +93,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
     ) || promised(&s.grants, ask.owner) >= ask.room {
         return (s, Reply::Refused);
     }
-    let Some(depth) = lend(&s.grants, &ask.busy, &s.waiters, &s.cooled, ask.owner, &ask.chain, now)
-    else {
+    let Some(depth) = lend(&s, &ask.busy, &ask.moving, ask.owner, &ask.chain, now) else {
         return (s, Reply::Refused);
     };
     let node = prefix(&ask.chain, depth);

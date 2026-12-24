@@ -39,6 +39,10 @@
 //!
 //! What Verus holds it to, with no bound on the history:
 //! * no two grants overlap, so no node ever has two owners;
+//! * an access to a node whose folder is not known runs only with no grant
+//!   but the caller's own;
+//! * no folder is lent that a running move or remove is at, above or below, or
+//!   while a node in use has a folder that is not known;
 //! * an owner with a change running keeps its grants, whatever happens;
 //! * a grant goes only for one of the reasons above ([`may_drop`]), and
 //!   everybody waiting for something it covered is told to ask again;
@@ -189,8 +193,12 @@ pub enum Event {
         boot: Boot,
         chain: Node,
         /// Every node that another client has open, locked, delegated or has
-        /// a request running on. The caller may list more.
+        /// a request running on. The caller may list more. One whose folder
+        /// is not known is the empty chain.
         busy: Vec<Node>,
+        /// Every node that a move or remove admitted by [`Event::Access`] is
+        /// still running on.
+        moving: Vec<Node>,
         /// The owner has locks or other state that was revoked and that it
         /// has not freed yet: it must hear of that before it answers alone.
         revoked: bool,
@@ -362,7 +370,8 @@ pub open spec fn live(s: Server, owner: OwnerId, number: GrantId) -> bool {
 /// Whether `grant` stands in the way of `who` reading, changing or moving
 /// `node`.
 pub open spec fn in_the_way(grant: Grant, who: OwnerId, node: Seq<super::NodeId>, moves: bool) -> bool {
-    (grant.owner != who && super::covers(grant.node@, node)) || (moves && super::covers(node, grant.node@))
+    (grant.owner != who && (node.len() == 0 || super::covers(grant.node@, node))) || (moves
+        && super::covers(node, grant.node@))
 }
 
 /// The owner's row says it lapsed, or is already ending.
@@ -514,6 +523,18 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
         } && exists|i: int|
             0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner && upto.0
                 <= s.logs@[i].applied.0),
+        // A folder lent is apart from every running move, and nothing in use
+        // may be anywhere.
+        result.1.reply matches Reply::Granted { depth, .. } ==> (event matches Event::Grant {
+            chain,
+            busy,
+            moving,
+            ..
+        } && (forall|k: int|
+            0 <= k < moving@.len() ==> !super::overlapping(
+                (#[trigger] moving@[k])@,
+                chain@.subrange(0, depth as int),
+            )) && forall|k: int| 0 <= k < busy@.len() ==> (#[trigger] busy@[k])@.len() > 0),
         // An access runs only with no grant in its way.
         result.1.reply is Admit ==> (event matches Event::Access { who, touched, moves }
             && forall|i: int, t: int|
@@ -536,9 +557,23 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
     }
     match event {
         Event::Hello { owner, principal, boot } => hello(s, owner, principal, boot),
-        Event::Grant { owner, principal, boot, chain, busy, revoked, room } => out(
-            grant(s, Ask { owner, principal, boot, chain, busy, revoked, room }, now),
-        ),
+        Event::Grant { owner, principal, boot, chain, busy, moving, revoked, room } => {
+            let ask = Ask { owner, principal, boot, chain, busy, moving, revoked, room };
+            let ghost asked = ask;
+            let made = grant(s, ask, now);
+            proof {
+                if made.1 is Granted {
+                    let lent = asked.chain@.subrange(0, made.1->depth as int);
+                    assert forall|k: int| 0 <= k < asked.moving@.len() implies !super::overlapping(
+                        (#[trigger] asked.moving@[k])@,
+                        lent,
+                    ) by {}
+                    assert forall|k: int| 0 <= k < asked.busy@.len() implies (
+                    #[trigger] asked.busy@[k])@.len() > 0 by {}
+                }
+            }
+            out(made)
+        },
         Event::Access { who, touched, moves } => access(s, who, touched, moves, now),
         Event::Change { owner, boot, number, seq } => out(change(s, owner, boot, number, seq)),
         Event::Finished { owner, seq, errno } => finished(s, owner, seq, errno),

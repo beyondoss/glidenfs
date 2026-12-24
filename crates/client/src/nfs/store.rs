@@ -21,7 +21,7 @@ pub struct SessionId(pub [u8; 16]);
 pub struct Stateid(pub [u8; 16]);
 
 /// The program's name for an owner of locks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LockOwner(pub u64);
 
 /// The caller's name for one request of the program (FUSE's `unique`), the

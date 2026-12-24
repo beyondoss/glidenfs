@@ -78,17 +78,23 @@ fn privileged(server: SocketAddr, stall: Duration) -> io::Result<TcpStream> {
     ))
 }
 
+/// A TCP connection to the server, with its stall bound both ways.
+pub(crate) fn dial(route: &Route) -> io::Result<TcpStream> {
+    let stream = if route.privileged_port {
+        privileged(route.server, route.stall)?
+    } else {
+        let stream = TcpStream::connect_timeout(&route.server, route.stall)?;
+        stream.set_write_timeout(Some(route.stall))?;
+        stream
+    };
+    stream.set_read_timeout(Some(route.stall))?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
 impl Conn {
     pub(super) fn open(route: &Route) -> io::Result<Self> {
-        let stream = if route.privileged_port {
-            privileged(route.server, route.stall)?
-        } else {
-            let stream = TcpStream::connect_timeout(&route.server, route.stall)?;
-            stream.set_write_timeout(Some(route.stall))?;
-            stream
-        };
-        stream.set_read_timeout(Some(route.stall))?;
-        stream.set_nodelay(true)?;
+        let stream = dial(route)?;
         Ok(Self { stream, xid: 0 })
     }
 

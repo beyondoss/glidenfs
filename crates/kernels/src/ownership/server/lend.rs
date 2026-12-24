@@ -7,6 +7,8 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+use super::Server;
+#[cfg(verus_keep_ghost)]
 use super::{Cooled, Grant, Waiter};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::NodeId;
@@ -16,12 +18,14 @@ use crate::ownership::{covers, overlapping};
 
 verus! {
 
-/// Whether `node` may be lent to `who`: no grant at, above or below it, nobody
-/// else using anything at or below it, nobody else waiting for, and no recent
+/// Whether `node` may be lent to `who`: no grant and no running move at, above
+/// or below it, nobody else using anything at or below it or anything whose
+/// folder is not known, nobody else waiting for, and no recent
 /// contention over, anything overlapping it.
 pub open spec fn free(
     grants: Seq<Grant>,
     busy: Seq<Node>,
+    moving: Seq<Node>,
     waiters: Seq<Waiter>,
     cooled: Seq<Cooled>,
     who: OwnerId,
@@ -29,7 +33,9 @@ pub open spec fn free(
     now: Millis,
 ) -> bool {
     &&& forall|i: int| 0 <= i < grants.len() ==> !overlapping((#[trigger] grants[i]).node@, node)
-    &&& forall|i: int| 0 <= i < busy.len() ==> !covers(node, (#[trigger] busy[i])@)
+    &&& forall|i: int|
+        0 <= i < busy.len() ==> (#[trigger] busy[i])@.len() > 0 && !covers(node, busy[i]@)
+    &&& forall|i: int| 0 <= i < moving.len() ==> !overlapping((#[trigger] moving[i])@, node)
     &&& forall|i: int|
         0 <= i < waiters.len() && (#[trigger] waiters[i]).who != who ==> !overlapping(
             waiters[i].node@,
@@ -43,25 +49,24 @@ pub open spec fn free(
 }
 
 fn is_free(
-    grants: &Vec<Grant>,
+    s: &Server,
     busy: &Vec<Node>,
-    waiters: &Vec<Waiter>,
-    cooled: &Vec<Cooled>,
+    moving: &Vec<Node>,
     who: OwnerId,
     node: &Node,
     now: Millis,
 ) -> (result: bool)
     ensures
-        result == free(grants@, busy@, waiters@, cooled@, who, node@, now),
+        result == free(s.grants@, busy@, moving@, s.waiters@, s.cooled@, who, node@, now),
 {
     let mut i: usize = 0;
-    while i < grants.len()
+    while i < s.grants.len()
         invariant
-            i <= grants.len(),
-            forall|k: int| 0 <= k < i ==> !overlapping((#[trigger] grants@[k]).node@, node@),
-        decreases grants.len() - i,
+            i <= s.grants.len(),
+            forall|k: int| 0 <= k < i ==> !overlapping((#[trigger] s.grants@[k]).node@, node@),
+        decreases s.grants.len() - i,
     {
-        if overlaps(&grants[i].node, node) {
+        if overlaps(&s.grants[i].node, node) {
             return false;
         }
         i += 1;
@@ -70,42 +75,55 @@ fn is_free(
     while i < busy.len()
         invariant
             i <= busy.len(),
-            forall|k: int| 0 <= k < i ==> !covers(node@, (#[trigger] busy@[k])@),
+            forall|k: int|
+                0 <= k < i ==> (#[trigger] busy@[k])@.len() > 0 && !covers(node@, busy@[k]@),
         decreases busy.len() - i,
     {
-        if is_covered(node, &busy[i]) {
+        if busy[i].len() == 0 || is_covered(node, &busy[i]) {
             return false;
         }
         i += 1;
     }
     let mut i: usize = 0;
-    while i < waiters.len()
+    while i < moving.len()
         invariant
-            i <= waiters.len(),
-            forall|k: int|
-                0 <= k < i && (#[trigger] waiters@[k]).who != who ==> !overlapping(
-                    waiters@[k].node@,
-                    node@,
-                ),
-        decreases waiters.len() - i,
+            i <= moving.len(),
+            forall|k: int| 0 <= k < i ==> !overlapping((#[trigger] moving@[k])@, node@),
+        decreases moving.len() - i,
     {
-        if waiters[i].who.0 != who.0 && overlaps(&waiters[i].node, node) {
+        if overlaps(&moving[i], node) {
             return false;
         }
         i += 1;
     }
     let mut i: usize = 0;
-    while i < cooled.len()
+    while i < s.waiters.len()
         invariant
-            i <= cooled.len(),
+            i <= s.waiters.len(),
             forall|k: int|
-                0 <= k < i && now.0 < (#[trigger] cooled@[k]).until.0 ==> !overlapping(
-                    cooled@[k].node@,
+                0 <= k < i && (#[trigger] s.waiters@[k]).who != who ==> !overlapping(
+                    s.waiters@[k].node@,
                     node@,
                 ),
-        decreases cooled.len() - i,
+        decreases s.waiters.len() - i,
     {
-        if now.0 < cooled[i].until.0 && overlaps(&cooled[i].node, node) {
+        if s.waiters[i].who.0 != who.0 && overlaps(&s.waiters[i].node, node) {
+            return false;
+        }
+        i += 1;
+    }
+    let mut i: usize = 0;
+    while i < s.cooled.len()
+        invariant
+            i <= s.cooled.len(),
+            forall|k: int|
+                0 <= k < i && now.0 < (#[trigger] s.cooled@[k]).until.0 ==> !overlapping(
+                    s.cooled@[k].node@,
+                    node@,
+                ),
+        decreases s.cooled.len() - i,
+    {
+        if now.0 < s.cooled[i].until.0 && overlaps(&s.cooled[i].node, node) {
             return false;
         }
         i += 1;
@@ -138,30 +156,31 @@ pub fn prefix(chain: &Node, depth: usize) -> (result: Node)
 /// How much of `chain` to lend `who`: the shortest free start of it, that is
 /// the highest free folder. None if even the folder itself is not free.
 pub fn lend(
-    grants: &Vec<Grant>,
+    s: &Server,
     busy: &Vec<Node>,
-    waiters: &Vec<Waiter>,
-    cooled: &Vec<Cooled>,
+    moving: &Vec<Node>,
     who: OwnerId,
     chain: &Node,
     now: Millis,
 ) -> (result: Option<usize>)
     ensures
         result matches Some(d) ==> 1 <= d <= chain@.len() && free(
-            grants@,
+            s.grants@,
             busy@,
-            waiters@,
-            cooled@,
+            moving@,
+            s.waiters@,
+            s.cooled@,
             who,
             chain@.subrange(0, d as int),
             now,
         ),
         forall|d: int|
             1 <= d <= chain@.len() && (result matches Some(found) ==> d < found) ==> !free(
-                grants@,
+                s.grants@,
                 busy@,
-                waiters@,
-                cooled@,
+                moving@,
+                s.waiters@,
+                s.cooled@,
                 who,
                 #[trigger] chain@.subrange(0, d),
                 now,
@@ -173,10 +192,11 @@ pub fn lend(
             depth <= chain@.len(),
             forall|d: int|
                 1 <= d <= depth ==> !free(
-                    grants@,
+                    s.grants@,
                     busy@,
-                    waiters@,
-                    cooled@,
+                    moving@,
+                    s.waiters@,
+                    s.cooled@,
                     who,
                     #[trigger] chain@.subrange(0, d),
                     now,
@@ -185,7 +205,7 @@ pub fn lend(
     {
         depth += 1;
         let node = prefix(chain, depth);
-        if is_free(grants, busy, waiters, cooled, who, &node, now) {
+        if is_free(s, busy, moving, who, &node, now) {
             return Some(depth);
         }
     }

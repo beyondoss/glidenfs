@@ -31,7 +31,8 @@
 //! * the names given for a call are every name the object has, and for a
 //!   rename or link also the names it makes; `opened` is the grant the file
 //!   was opened under;
-//! * it sends what [`due`] lists until it is answered.
+//! * it sends what [`due`] lists until it is answered, and looks again after
+//!   every event and at [`next_due`], never on a timer of its own.
 //!
 //! What Verus holds it to, with no bound on the history:
 //! * the log is `base` durable changes followed by the entries, with no hole;
@@ -75,7 +76,7 @@ mod log;
 use super::covers;
 
 pub use call::{Answer, BLOCK, CROSSINGS, Call, Kind, call};
-pub use due::{Due, Why, due};
+pub use due::{Due, Why, due, next_due};
 
 use grants::{adopted, give_back, granted, recall, refused, renewed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
@@ -252,6 +253,8 @@ pub enum Event {
     Unknown,
     /// The data of the changes up to this position is in place.
     Written { upto: Position },
+    /// A program waits for this many changes to be durable.
+    Wanted { upto: Position },
     /// The worker crashed and another took over the same memory.
     WorkerRestarted,
     /// The guest booted again with what its disk kept of the log.
@@ -405,7 +408,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
     // Unannounced: nothing is heard until the platform says which this is.
     let heard = clock.generation == h.generation || matches!(
         event,
-        Event::Woke { .. } | Event::Written { .. } | Event::WorkerRestarted
+        Event::Woke { .. } | Event::Written { .. } | Event::Wanted { .. } | Event::WorkerRestarted
             | Event::GuestRestarted { .. } | Event::Cleared | Event::Crossed { .. }
     );
     if !heard {
@@ -461,6 +464,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
             }
             (h, Tell::Done)
         },
+        Event::Wanted { upto } => (call::wants(h, upto), Tell::Done),
         Event::WorkerRestarted => (worker_restarted(h), Tell::Done),
         Event::GuestRestarted { kept, boot } => (
             guest_restarted(h, kept, boot, clock.generation),

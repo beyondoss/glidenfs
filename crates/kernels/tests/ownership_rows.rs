@@ -26,6 +26,7 @@ fn ask(server: Server, who: u64, node: &[u64], now: Millis) -> (Server, Reply) {
         boot: Boot(1),
         chain: chain(node),
         busy: Vec::new(),
+        moving: Vec::new(),
         revoked: false,
         room: u64::MAX,
     };
@@ -146,6 +147,7 @@ fn room_is_promised_once() {
             boot: Boot(1),
             chain: chain(node),
             busy: vec![chain(&[1, 9])],
+            moving: Vec::new(),
             revoked: false,
             room,
         };

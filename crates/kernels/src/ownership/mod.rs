@@ -6,7 +6,9 @@
 //! The model in `tests/ownership_model` runs these functions.
 //!
 //! A node is named by its chain from the export root. A grant on a node
-//! covers every node whose chain starts with it.
+//! covers every node whose chain starts with it. An empty chain is a node whose
+//! folder is not known: it may be in any folder, so every grant but the
+//! caller's own is in its way and no folder is lent while it is in use.
 //!
 //! Beside them, pure rules the shells share: [`server::lend`] (which folder is
 //! lent), [`redo`] (batches, and replay after a server crash) and [`valid`]

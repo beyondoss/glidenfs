@@ -1,0 +1,14 @@
+A holder sleeps past the time its lease is to be renewed.
+verus: refused
+tests: due_lists_the_same_until_the_time_it_says
+--- a/crates/kernels/src/ownership/holder/due.rs
++++ b/crates/kernels/src/ownership/holder/due.rs
+@@ -363,7 +363,7 @@
+     }
+     let renew = h.until.0.saturating_sub(h.lease.0 / 3);
+     if h.grants.len() > 0 {
+-        best = sooner(best, renew, now);
++        let _ = renew;
+     }
+     let ghost first = best;
+     let mut i: usize = 0;
