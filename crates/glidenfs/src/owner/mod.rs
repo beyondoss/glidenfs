@@ -171,6 +171,22 @@ struct Claim {
     renames: bool,
     /// What had been forgotten when `node` was about to be read.
     read_at: u64,
+    /// A name is being taken in the folder `node`: nothing below it is lent.
+    takes: bool,
+}
+
+/// What a plain request is about to reach.
+pub(crate) struct Reach {
+    /// Names and objects it reads or changes.
+    pub(crate) touched: Vec<Node>,
+    /// Folders it moves or removes, and all below them.
+    pub(crate) moved: Vec<Node>,
+    /// Anything else it moves or removes, of which only the name goes.
+    pub(crate) unnamed: Vec<Node>,
+    /// The folders in which it takes a name.
+    pub(crate) taking: Vec<Node>,
+    /// [`Ownership::moves_ended`] from before any of it was read.
+    pub(crate) seen: u64,
 }
 
 /// What a plain request holds while it runs.
@@ -698,23 +714,26 @@ impl Ownership {
         Ok(())
     }
 
-    /// A plain request of `client` is about to touch `touched` (names and
-    /// objects it reads or changes) and to move or remove `moved` (folders, and
-    /// all below them) and `unnamed` (anything else, of which only the name
-    /// goes). It runs
-    /// only if no grant is in the way, and is remembered in `pass` until it is
-    /// dropped. NFS4ERR_DELAY otherwise.
+    /// A plain request of `client` is about to reach `reach`. It runs only if
+    /// no grant is in the way, and is remembered in `pass` until it is
+    /// dropped. NFS4ERR_DELAY otherwise. `false`: a name was taken away since
+    /// it was read, and it must be read again.
     pub(crate) fn access(
         &self,
         core: &Core,
         pass: &mut Running<'_>,
         client: ClientId,
-        touched: Vec<Node>,
-        moved: Vec<Node>,
-        unnamed: Vec<Node>,
-    ) -> Result<()> {
-        if moved.is_empty() && unnamed.is_empty() && self.looks.admit(pass, client, &touched)? {
-            return Ok(());
+        reach: Reach,
+    ) -> Result<bool> {
+        let Reach {
+            touched,
+            moved,
+            unnamed,
+            taking,
+            seen,
+        } = reach;
+        if taking.is_empty() && self.looks.admit(pass, client, &touched)? {
+            return Ok(true);
         }
         self.end_grace(core)?;
         // A lapsed owner in the way ends, and only then is the access asked
@@ -724,7 +743,9 @@ impl Ownership {
             let (admitted, effects, holders) = {
                 let mut table = lock(&self.table)?;
                 let who = Self::who(&table, client);
+                let stale = !taking.is_empty() && table.moved != seen;
                 let mut admitted = true;
+                let mut again = false;
                 let mut proceed = Vec::new();
                 for (nodes, folders) in [(&touched, false), (&unnamed, false), (&moved, true)] {
                     let moves = server::moves_below(folders);
@@ -736,10 +757,12 @@ impl Ownership {
                             who,
                             touched: nodes.clone(),
                             moves,
+                            stale,
                         },
                         now,
                     );
                     admitted = matches!(out.reply, Reply::Admit);
+                    again |= matches!(out.reply, Reply::Again);
                     proceed.extend(out.proceed);
                 }
                 if admitted {
@@ -754,6 +777,20 @@ impl Ownership {
                             moves: server::moves_below(folder),
                             renames,
                             read_at: pass.read_at,
+                            takes: false,
+                        };
+                        table.running.insert(id, claim);
+                        pass.ids.push(id);
+                    }
+                    for node in &taking {
+                        let id = table.next_running;
+                        table.next_running += 1;
+                        let claim = Claim {
+                            node: node.clone(),
+                            moves: false,
+                            renames: false,
+                            read_at: pass.read_at,
+                            takes: true,
                         };
                         table.running.insert(id, claim);
                         pass.ids.push(id);
@@ -769,12 +806,16 @@ impl Ownership {
                         .map(|(owner, peer)| (*owner, peer.client))
                         .collect()
                 };
-                let effects = Self::effects(&mut table, &proceed, !admitted);
-                (admitted, effects, holders)
+                let effects = Self::effects(&mut table, &proceed, !admitted && !again);
+                (
+                    admitted.then_some(true).or(again.then_some(false)),
+                    effects,
+                    holders,
+                )
             };
             self.apply(core, effects)?;
-            if admitted {
-                return Ok(());
+            if let Some(admitted) = admitted {
+                return Ok(admitted);
             }
             let lapsed: Vec<OwnerId> = holders
                 .into_iter()
@@ -787,6 +828,11 @@ impl Ownership {
             self.lapse(core, lapsed)?;
         }
         Err(DELAY)
+    }
+
+    /// How many requests that moved or removed something have ended.
+    pub(crate) fn moves_ended(&self) -> Result<u64> {
+        Ok(lock(&self.table)?.moved)
     }
 
     /// [`Self::access`] for a request that moves nothing, answered only if the

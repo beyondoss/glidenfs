@@ -18,9 +18,9 @@ use super::log::put;
 use super::{Grant, Log, MAX_GRANTS, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use super::{disjoint, has_owner, inv, live};
-use crate::ownership::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal};
+use crate::ownership::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal, is_covered};
 #[cfg(verus_keep_ghost)]
-use crate::ownership::{covers, overlapping};
+use crate::ownership::{NodeId, covers, overlapping};
 
 verus! {
 
@@ -114,7 +114,7 @@ pub open spec fn refused_for(s: Server, ask: Ask, reason: Reason, now: Millis) -
         Reason::BusyRunning => used_below(ask.busy@, chain),
         Reason::BusyHeld => used_below(ask.held@, chain),
         Reason::BusyUnplaced => chain.len() == 0 || unplaced(ask.busy@) || unplaced(ask.held@),
-        Reason::Moving => exists|i: int|
+        Reason::Moving => passes(ask.taking@, chain) || exists|i: int|
             0 <= i < ask.moving@.len() && overlapping((#[trigger] ask.moving@[i])@, chain),
         Reason::Waiter => waited_on(s.waiters@, ask.owner, chain),
         Reason::Cooled => contended(s.cooled@, chain, now),
@@ -129,9 +129,38 @@ pub struct Ask {
     pub busy: Vec<Node>,
     pub held: Vec<Node>,
     pub moving: Vec<Node>,
+    pub taking: Vec<Node>,
     pub revoked: bool,
     pub stale: bool,
     pub room: u64,
+}
+
+/// Whether `chain` goes through one of `folders` to something below it.
+pub open spec fn passes(folders: Seq<Node>, chain: Seq<NodeId>) -> bool {
+    exists|i: int|
+        0 <= i < folders.len() && covers((#[trigger] folders[i])@, chain) && folders[i]@.len()
+            < chain.len()
+}
+
+fn passed(folders: &Vec<Node>, chain: &Node) -> (result: bool)
+    ensures
+        result == passes(folders@, chain@),
+{
+    let mut i: usize = 0;
+    while i < folders.len()
+        invariant
+            i <= folders.len(),
+            forall|k: int|
+                0 <= k < i ==> !(covers((#[trigger] folders@[k])@, chain@) && folders@[k]@.len()
+                    < chain@.len()),
+        decreases folders.len() - i,
+    {
+        if folders[i].len() < chain.len() && is_covered(&folders[i], chain) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply))
@@ -148,7 +177,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         result.1 matches Reply::Granted { number, depth, .. } ==> number.0 > s.last.0
             && result.0.last == number && live(result.0, ask.owner, number) && !s.grace
             && !ask.revoked && !s.sleeping@.contains(ask.owner) && s.grants@.len() < MAX_GRANTS
-            && !ask.stale && 1 <= depth <= ask.chain@.len() && (forall|i: int|
+            && !ask.stale && !passes(ask.taking@, ask.chain@) && 1 <= depth <= ask.chain@.len() && (forall|i: int|
             0 <= i < s.grants@.len() ==> !crate::ownership::overlapping(
                 (#[trigger] s.grants@[i]).node@,
                 ask.chain@.subrange(0, depth as int),
@@ -194,6 +223,10 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
     }
     let unmet = if ask.stale {
         Some(Reason::Moved)
+    } else if passed(&ask.taking, &ask.chain) {
+        // A name is being taken in a folder on the way: what is asked for may
+        // be what it names by now.
+        Some(Reason::Moving)
     } else if s.grace {
         Some(Reason::Grace)
     } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS {

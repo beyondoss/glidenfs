@@ -229,6 +229,9 @@ pub enum Event {
         /// Every node that a move or remove admitted by [`Event::Access`] is
         /// still running on.
         moving: Vec<Node>,
+        /// Every folder in which a running request takes a name away. What
+        /// that name shows may change until it has run.
+        taking: Vec<Node>,
         /// The owner has locks or other state that was revoked and that it
         /// has not freed yet: it must hear of that before it answers alone.
         revoked: bool,
@@ -246,6 +249,9 @@ pub enum Event {
         touched: Vec<Node>,
         /// The request moves or removes what it touches.
         moves: bool,
+        /// A name was taken away since `touched` was read: what is moved or
+        /// removed may be something else by now.
+        stale: bool,
     },
     /// Change number `seq` of `owner`'s log, made under grant `number`.
     Change { owner: OwnerId, boot: Boot, number: GrantId, seq: Position },
@@ -292,6 +298,8 @@ pub enum Reply {
     Admit,
     /// NFS4ERR_DELAY.
     Wait,
+    /// Read what the names show again and ask again.
+    Again,
     /// Run change `seq`.
     Apply { seq: Position },
     /// The change is not told to run now; this many have run.
@@ -623,8 +631,8 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
                 chain@.subrange(0, depth as int),
             )) && forall|k: int| 0 <= k < busy@.len() ==> (#[trigger] busy@[k])@.len() > 0),
         // An access runs only with no grant in its way.
-        result.1.reply is Admit ==> (event matches Event::Access { who, touched, moves }
-            && forall|i: int, t: int|
+        result.1.reply is Admit ==> (event matches Event::Access { who, touched, moves, stale }
+            && !stale && forall|i: int, t: int|
             0 <= i < result.0.grants@.len() && 0 <= t < touched@.len() ==> !in_the_way(
                 #[trigger] result.0.grants@[i],
                 who,
@@ -644,8 +652,8 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
     }
     match event {
         Event::Hello { owner, principal, boot } => hello(s, owner, principal, boot),
-        Event::Grant { owner, principal, boot, chain, busy, held, moving, revoked, stale, room } => {
-            let ask = Ask { owner, principal, boot, chain, busy, held, moving, revoked, stale, room };
+        Event::Grant { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, room } => {
+            let ask = Ask { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, room };
             let ghost asked = ask;
             let made = grant(s, ask, now);
             proof {
@@ -663,7 +671,7 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
             }
             out(made)
         },
-        Event::Access { who, touched, moves } => access(s, who, touched, moves, now),
+        Event::Access { who, touched, moves, stale } => access(s, who, touched, moves, stale, now),
         Event::Change { owner, boot, number, seq } => out(change(s, owner, boot, number, seq)),
         Event::Finished { owner, seq, errno } => finished(s, owner, seq, errno, now),
         Event::Sync { owner, upto } => out(sync(s, owner, upto)),

@@ -126,6 +126,9 @@ pub struct Scenario {
     pub alone: bool,
     /// A plain move is admitted and runs for a while before it lands.
     pub long_moves: bool,
+    /// The plain client's move is read and asked about in two steps, and
+    /// meanwhile another client may put the folder `E` under its name.
+    pub raced: bool,
     /// The plain client makes its requests again and again.
     pub again: bool,
     /// A folder of holder 0's that nobody else touches: it is lent whenever
@@ -171,6 +174,7 @@ pub const NOTHING: Scenario = Scenario {
     unplaced: false,
     alone: false,
     long_moves: false,
+    raced: false,
     again: false,
     aside: None,
 };
@@ -405,6 +409,15 @@ pub struct World {
     pub delegated: Option<At>,
     /// What a plain move that was admitted and has not landed is on.
     pub moving: Option<At>,
+    /// The plain client's move has read its name: whether it showed `E` then,
+    /// and how many moves had ended.
+    pub placed: Option<(bool, u8)>,
+    /// Requests that took a name and have ended.
+    pub names_ended: u8,
+    /// The name the plain client moves shows `E`.
+    pub swapped: bool,
+    /// A move was told to read its name again.
+    pub again: bool,
     /// The server knows of the delegation (false after a restart until
     /// reclaimed).
     pub known: bool,
@@ -465,6 +478,8 @@ pub enum Action {
     Look(usize, At),
     /// A program opens `f`.
     Open(usize),
+    /// Another client renames `E` onto the name the plain client moves.
+    Swap,
     /// The server runs a rename sent beside the log.
     Execute(usize),
     Deliver(Msg),
@@ -536,6 +551,10 @@ impl World {
             recalls: 0,
             delegated: None,
             moving: None,
+            placed: None,
+            names_ended: 0,
+            swapped: false,
+            again: false,
             known: true,
             plain_locked: false,
             net: BTreeSet::new(),

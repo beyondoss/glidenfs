@@ -1,8 +1,8 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ACROSS, ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED,
-    RETURNED, REVOKED, SERVED, STREAMED, TWO, check,
+    ACROSS, ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, RACED,
+    REBOOTED, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -590,4 +590,23 @@ fn own_rename_of_an_unplaced_file() {
         ..NOTHING
     };
     check(scenario, &[ACROSS]);
+}
+
+/// A plain move reads what its name shows and asks a step later, and another
+/// client puts a folder under that name meanwhile, while a holder asks for that
+/// folder: the folder is never moved from under a grant.
+#[test]
+fn a_name_that_changes_under_a_move() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        files: [&[At::G], &[]],
+        plain: &[Use::Move(At::F)],
+        long_moves: true,
+        raced: true,
+        asked: 2,
+        writes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[RACED, RUNS_SWAPPED]);
 }

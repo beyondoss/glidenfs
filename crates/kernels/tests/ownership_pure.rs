@@ -97,6 +97,7 @@ fn ask(s: Server, nodes: &[u64], busy: Vec<Node>, moving: Vec<Node>) -> (Server,
         busy,
         held: Vec::new(),
         moving,
+        taking: Vec::new(),
         revoked: false,
         stale: false,
         room: 1,
@@ -113,6 +114,7 @@ fn a_file_of_unknown_folder_meets_every_other_grant() {
             who: OwnerId(who),
             touched: vec![Node::new()],
             moves: false,
+            stale: false,
         };
         let (_, out) = server::step(s.clone(), event, Millis(0));
         assert_eq!(out.reply == Reply::Admit, admitted, "{who}");
@@ -230,6 +232,7 @@ fn access(s: Server, at: u64) -> (Server, Reply) {
         who: OwnerId(2),
         touched: vec![chain(&[1, 2])],
         moves: false,
+        stale: false,
     };
     let (s, out) = server::step(s, event, Millis(at));
     (s, out.reply)

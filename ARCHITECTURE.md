@@ -1860,7 +1860,10 @@ request is placed: its object's chain of folders is kept
 ([`parents.rs`](crates/glidenfs/src/owner/parents.rs)) and all of it is dropped
 when anything is renamed, linked or removed. Only a folder has
 anything below it, so removing or renaming another object takes no lent folder
-with it: it is claimed as touched, not moved. A request that moves nothing then
+with it: it is claimed as touched, not moved. A name may show something else
+between being read and being claimed, so a remove or rename that finds one was
+taken meanwhile reads its names again, and while it runs nothing below the
+folder whose name it takes is lent. A request that moves nothing then
 asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
 whether anything is in the way (`server::clear`, proven to be what a step would
 answer) and takes no lock that another such request holds but to note itself as
