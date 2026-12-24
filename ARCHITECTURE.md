@@ -164,7 +164,7 @@ Without it nothing below is read or written. An export is named
 | `STOPPED A P clean [TOKEN]` (out) | `TOKEN`: the process also saved its clients, opens and locks ([below](#a-restart-nobody-waits-for)). No process and no connection is left, the server holds no descriptor of the folder (it may be unmounted), and the last process synced the filesystem after its last request. |
 | `STOPPED A P unclean REASON` (out) | The same, but no data is promised: `killed` (did not drain in 30 s, or had stopped beating), `failed` (its drain ended in an error), `crashed` (a process that served died and none drained since), `down` (given up), `unknown` (not served here). |
 
-A repeated `ADD` with the same words repeats `READY`. A running server binds
+A repeated `ADD` with the same words repeats `READY`, and `DOWN A P` for an export that was given up. A running server binds
 an added address at once or refuses; it never waits on it. The command line may
 name no export at all.
 
@@ -253,9 +253,10 @@ model stops and resumes with the real `image`, `resume` and `admit`
 
 The server learns nothing about sleeping: to it a sleep is a `STOP` and a wake
 is an `ADD`. A launcher can do both to any volume, then release its disk, and
-keep one listening socket. Until Beyond's instd calls it, the decision core
-[`sleep`](crates/kernels/src/sleep.rs) has no caller in this repository but its
-tests.
+keep one listening socket. The decisions are
+[`sleep`](crates/kernels/src/sleep.rs); in production Beyond's instd will call
+it. The one caller here is the [test launcher](verify/sleep/launcher/src/main.rs),
+written to be read as the example of a real one.
 
 | Who | Does |
 | --- | --- |
@@ -305,13 +306,18 @@ answers a clean one with a start.
 | Launcher dies | Its server drains by itself. A stored token means a clean stop; without one the volume is started again. |
 | Machine dies | A stored token: asleep until a call. None: attached and started at once. |
 
+[`verify/sleep/exam.py`](verify/sleep/exam.py) runs that launcher on GlideFS
+disks with real Linux clients in paused guests (`verify/sleep/remote.sh`, on a
+throwaway machine; needs the GlideFS binary and a Firecracker kit beside it);
+`verify/sleep/faults/` are the launcher's planted bugs.
+
 Verus proves the core's eight rules with no bound, and that with a caller
 waiting and steps that succeed at last the volume is served. A
 [model](crates/kernels/tests/sleep_model.rs) drives the same `step` against a
 server, disk, state file and socket kept apart from what the launcher
 believes, through crashes of all three; `mut_sleep_*` are its planted bugs.
-Not covered: the launcher's own code, the disk layer, and the server's `STOP`
-and `resume`, which have their own tests.
+The model does not cover the launcher's own code or the disk layer, which the
+exam runs, nor the server's `STOP` and `resume`, which have their own tests.
 
 ## Real file owners
 
