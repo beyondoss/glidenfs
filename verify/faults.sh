@@ -217,6 +217,8 @@ for name in $names; do
     fi
     phase=$(sed -n 's/^lent: //p' "$patch")
     if [ -n "$phase" ]; then
+        # A phase run alone must not spend its first call building the open helper.
+        cargo build -q --locked -p glidenfs-prepare
         out=$(GNFS_LENT_ONLY=$phase timeout 900 cargo test --locked -p glidenfs --test lent 2>&1)
         { [ $? -ne 0 ] && grep -q 'the mount test ended' <<<"$out"; } ||
             why+=" the lent phase $phase did not fail;"

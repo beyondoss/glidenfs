@@ -494,9 +494,6 @@ fn parent() -> io::Result<()> {
             rare::run(&dir, phase, server.id())?;
         }
     }
-    if wanted("guestfull") {
-        full::run(&dir, server.address(), server.id())?;
-    }
     if wanted("silence") {
         let way = through(server.address(), dir.join("cut"))?;
         let c = mounted(&dir, "c", way)?;
@@ -545,6 +542,10 @@ fn parent() -> io::Result<()> {
         check(|| "the server kept no owners".into(), forgotten > 0)?;
         server.restart()?;
         rare::run(&dir, "after-forgotten", server.id())?;
+    }
+    // Last: a mount that has gone leaves what it holds to its lease.
+    if wanted("guestfull") {
+        full::run(&dir, server.address(), server.id())?;
     }
     for name in ["a", "b"] {
         fuse::detach(&dir.join(name))?;

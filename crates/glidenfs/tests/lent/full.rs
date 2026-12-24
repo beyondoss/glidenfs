@@ -253,18 +253,19 @@ pub(super) fn from_the_start(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Both mounts, each with a disk of its own for its log.
+/// Two mounts, each with a disk of its own for its log. The first stays up
+/// while the second is made, so that what it holds is asked back and not
+/// waited out.
 pub(super) fn run(dir: &Path, server: SocketAddr, server_id: u32) -> io::Result<()> {
-    let disk = Disk::at(&dir.join("ring-f"))?;
+    let first = Disk::at(&dir.join("ring-f"))?;
     let f = mounted(dir, "f", server)?;
     rare::run(dir, "guestfull", server_id)?;
-    unmounted(dir, "f", f)?;
-    drop(disk);
-    let disk = Disk::at(&dir.join("ring-h"))?;
-    fill_blocks(&disk.0)?;
+    let second = Disk::at(&dir.join("ring-h"))?;
+    fill_blocks(&second.0)?;
     let h = mounted(dir, "h", server)?;
     rare::run(dir, "guestfull-start", server_id)?;
     unmounted(dir, "h", h)?;
-    drop(disk);
+    unmounted(dir, "f", f)?;
+    drop((first, second));
     Ok(())
 }
