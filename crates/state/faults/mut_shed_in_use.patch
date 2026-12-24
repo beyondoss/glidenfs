@@ -2,19 +2,17 @@ model: clients-in-use
 red: a live record with a session or state is never shed
 --- a/crates/state/src/session/client.rs
 +++ b/crates/state/src/session/client.rs
-@@ -204,13 +204,8 @@
-         if let Some(next) = self.make_room(ctx, key, Room::Clients) {
+@@ -209,12 +209,7 @@
              return next;
          }
--        let idle = |id: ClientId, c: &Client<T>| {
+         let idle = |id: ClientId, c: &Client<T>| {
 -            c.busy.is_none()
 -                && c.running == 0
 -                && same_principal(&c.principal, who)
 -                && !self.has_session(id)
 -                && !self.has_state(id)
--        };
-+        let idle =
-+            |id: ClientId, c: &Client<T>| c.busy.is_none() && same_principal(&c.principal, who);
+-                && !c.owner_holds
++            c.busy.is_none() && same_principal(&c.principal, who) && !c.owner_holds
+         };
          let victim = self
              .clients
-             .iter()

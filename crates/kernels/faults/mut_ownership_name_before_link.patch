@@ -11,4 +11,4 @@ tests: a_kept_file_is_safe_before_its_name_goes
 +    Keep { link: false, take: !taken }
  }
  
- /// An object a later entry names by an id, looked up when the first entry that
+ /// What a name shows, against the object the entry is about.

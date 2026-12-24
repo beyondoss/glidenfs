@@ -26,7 +26,7 @@ ALLOWED = {
     "volume": {"core", "handover", "pool", "session"},
     "session": {"core", "export", "rpc"},
     "nfs": {"core", "export", "session", "volume"},
-    "rpc": {"admission", "export", "nfs", "session"},
+    "rpc": {"admission", "export", "nfs", "owner", "session"},
     "export": {"core", "rpc", "volume"},
     "server": {"admission", "descriptors", "export", "handover", "pool", "rpc", "volume"},
     "supervisor": {"descriptors", "handover", "server"},

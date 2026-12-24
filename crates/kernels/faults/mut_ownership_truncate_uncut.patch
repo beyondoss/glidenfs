@@ -2,12 +2,12 @@ verus: refused
 tests: a_truncate_cuts_the_writes_before_it
 --- a/crates/kernels/src/ownership/valid.rs
 +++ b/crates/kernels/src/ownership/valid.rs
-@@ -193,7 +193,7 @@
-             },
-             Data::Write { at, len } => {
-                 let top = at.saturating_add(len);
--                let end = if top < cut { top } else { cut };
-+                let end = top;
-                 let mut left: Vec<(u64, u64)> = Vec::new();
-                 let mut j: usize = 0;
-                 while j < gaps.len()
+@@ -309,7 +309,7 @@
+         forall|x: int| in_gaps(gaps@, 0, x) ==> #[trigger] in_runs(final(runs)@, x) || in_gaps(left@, 0, x),
+ {
+     let top = write.0.saturating_add(write.1);
+-    let end = if top < cut { top } else { cut };
++    let end = top;
+     let mut left: Vec<(u64, u64)> = Vec::new();
+     let mut j: usize = 0;
+     while j < gaps.len()
