@@ -11,6 +11,7 @@ use super::{
 use glidenfs_kernels::opcode::OpCode;
 use crate::sync::lock;
 use glidenfs_wire::xdr::Output;
+use std::collections::HashMap;
 
 /// How an open by name treats a missing or an existing file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,33 @@ pub enum How {
     /// Make it; an existing one is an error. The verifier tells a retry of
     /// this create, also after a restart, from another's file.
     Exclusive(u32, [u8; 8]),
+}
+
+/// The open-owners handed out, so that no OPEN looks through the others.
+#[derive(Default)]
+pub(super) struct Owners {
+    /// The last one given.
+    last: u64,
+    /// Recorded for a request the program has no answer to: by an earlier
+    /// process, or by a call of this one that is to be made again.
+    unanswered: HashMap<Unique, OpenId>,
+}
+
+impl Owners {
+    /// Those recorded by an earlier process.
+    pub(super) fn of(opens: &[Opened]) -> Self {
+        Self {
+            last: opens.iter().map(|open| open.id.0).max().unwrap_or(0),
+            unanswered: opens.iter().map(|open| (open.unique, open.id)).collect(),
+        }
+    }
+}
+
+/// An open as a call names it.
+pub(super) struct Target {
+    pub(super) handle: Vec<u8>,
+    pub(super) stateid: Stateid,
+    pub(super) cred: Cred,
 }
 
 /// Which file.
@@ -112,33 +140,57 @@ pub(super) fn close_ops(handle: &[u8], stateid: Stateid) -> Result<Ops> {
 }
 
 impl Client {
-    /// The open `id` and its stateid, if the server has it.
-    pub(super) fn opened(&self, id: OpenId) -> Result<(Opened, Stateid)> {
-        let open = self.store.open(id).ok_or(Error::NotOpen)?;
-        match open.state {
-            OpenState::Open(stateid) => Ok((open, stateid)),
-            OpenState::Pending => Err(Error::NotOpen),
-            OpenState::Lost => Err(Error::Lost),
-        }
+    /// Lend `look` the open `id` and its stateid, if the server has it.
+    pub(super) fn view<T>(
+        &self,
+        id: OpenId,
+        look: impl FnOnce(&Opened, Stateid) -> T,
+    ) -> Result<T> {
+        let mut look = Some(look);
+        let mut seen = Err(Error::NotOpen);
+        self.store.with_open(id, &mut |open| {
+            seen = match open.state {
+                OpenState::Open(stateid) => look
+                    .take()
+                    .map(|look| look(open, stateid))
+                    .ok_or(Error::NotOpen),
+                OpenState::Pending => Err(Error::NotOpen),
+                OpenState::Lost => Err(Error::Lost),
+            };
+        });
+        seen
+    }
+
+    /// What a call on the open `id` names it by.
+    pub(super) fn target(&self, id: OpenId) -> Result<Target> {
+        self.view(id, |open, stateid| Target {
+            handle: open.handle.clone(),
+            stateid,
+            cred: open.cred.clone(),
+        })
     }
 
     /// The stateid of `open`, or the anonymous one (§8.2.3).
     pub(super) fn stateid(&self, open: Option<OpenId>) -> Result<Stateid> {
-        open.map_or(Ok(Stateid::default()), |id| Ok(self.opened(id)?.1))
+        open.map_or(Ok(Stateid::default()), |id| {
+            self.view(id, |_, stateid| stateid)
+        })
     }
 
-    /// The open-owner of the open `unique` asks for: the one an earlier
-    /// process recorded for it, or a new one, recorded before OPEN is sent.
+    /// The open-owner of the open `unique` asks for: the one already recorded
+    /// for it, or a new one, recorded before OPEN is sent.
     fn pending_open(&self, unique: Unique, cred: &Cred, access: u32) -> Result<OpenId> {
-        let mut last = lock(&self.last_open);
-        let opens = self.store.opens();
-        let earlier = opens.iter().find(|open| open.unique == unique);
-        if let Some(open) = earlier {
-            return Ok(open.id);
+        let mut owners = lock(&self.owners);
+        if let Some(id) = owners.unanswered.remove(&unique) {
+            let mut still = false;
+            self.store
+                .with_open(id, &mut |open| still = open.unique == unique);
+            if still {
+                return Ok(id);
+            }
         }
-        let used = opens.last().map_or(0, |open| open.id.0);
-        let id = OpenId(used.max(*last) + 1);
-        *last = id.0;
+        owners.last += 1;
+        let id = OpenId(owners.last);
         let added = self.store.add_open(Opened {
             id,
             unique,
@@ -226,7 +278,9 @@ impl Request<'_> {
             Err(e) => {
                 // With no answer it may be open at the server: the record
                 // stays for a successor to close.
-                if !matches!(e, Error::Unreachable(_)) {
+                if matches!(e, Error::Unreachable(_) | Error::Later) {
+                    lock(&client.owners).unanswered.insert(self.unique, id);
+                } else {
                     client.store.drop_open(id);
                 }
                 return Err(e);
@@ -243,16 +297,18 @@ impl Request<'_> {
     /// is closed.
     pub fn close(&mut self, id: OpenId) -> Result<()> {
         let client = self.client;
-        let open = match client.opened(id) {
+        let open = match client.target(id) {
             Err(Error::Lost) => {
                 client.store.drop_open(id);
                 return Ok(());
             }
-            Err(_) if client.store.open(id).is_none() => return Ok(()),
-            open => open?.0,
+            Err(_) if !client.store.with_open(id, &mut |_| ()) => return Ok(()),
+            open => open?,
         };
         self.unlock_all(id)?;
-        let answer = self.once(&open.cred, || close_ops(&open.handle, client.opened(id)?.1))?;
+        let answer = self.once(&open.cred, || {
+            close_ops(&open.handle, client.stateid(Some(id))?)
+        })?;
         answer.results().on(OpCode::Close)?;
         client.store.drop_open(id);
         Ok(())

@@ -139,8 +139,9 @@ pub trait Store: Send + Sync {
     fn kept(&self) -> Vec<(u32, Kept)>;
     /// Every open.
     fn opens(&self) -> Vec<Opened>;
-    /// One open.
-    fn open(&self, id: OpenId) -> Option<Opened>;
+    /// Lend one open to `look`, which must not call the store. False if there
+    /// is none.
+    fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool;
     /// Add an open. False, and nothing changes, if its id is taken.
     fn add_open(&self, open: Opened) -> bool;
     /// Change one open in one step: nothing else reads or changes it while
@@ -197,8 +198,8 @@ impl Store for Memory {
     fn opens(&self) -> Vec<Opened> {
         self.with(|s| s.opens.values().cloned().collect())
     }
-    fn open(&self, id: OpenId) -> Option<Opened> {
-        self.with(|s| s.opens.get(&id).cloned())
+    fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool {
+        self.with(|s| s.opens.get(&id).map(look).is_some())
     }
     fn add_open(&self, open: Opened) -> bool {
         self.with(|s| match s.opens.entry(open.id) {

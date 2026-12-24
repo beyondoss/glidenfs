@@ -10,3 +10,10 @@ pub mod nfs;
 pub mod privileges;
 pub mod supervisor;
 mod sync;
+
+/// One line for whoever watches the process.
+pub(crate) fn log(line: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    // Nothing can be done for a line that cannot be written.
+    drop(writeln!(std::io::stderr(), "glidenfs-client: {line}"));
+}

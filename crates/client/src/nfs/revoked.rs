@@ -2,8 +2,8 @@
 //! some was, TEST_STATEID finds which, FREE_STATEID acknowledges the loss.
 use super::{
     Client, Cred, Error, OpenId, OpenState, Result, Stateid, compound::Ops, decide::Class,
-    tracing_line,
 };
+use crate::log;
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{status::OK, xdr::Status};
 use std::{fmt::Arguments, sync::atomic::Ordering};
@@ -21,7 +21,7 @@ impl Client {
             // The call that was told stands; the next one looks again.
             Err(e) => {
                 self.revoked.store(true, Ordering::Release);
-                tracing_line(format_args!("testing for revoked state: {e}"));
+                log(format_args!("testing for revoked state: {e}"));
             }
         }
     }
@@ -72,7 +72,7 @@ impl Client {
         });
         if newly {
             self.counts.lost.fetch_add(1, Ordering::Relaxed);
-            tracing_line(format_args!("lost open {} or its lock: {why}", open.0));
+            log(format_args!("lost open {} or its lock: {why}", open.0));
         }
     }
 
@@ -85,7 +85,7 @@ impl Client {
         })?;
         let status = answer.results().status(OpCode::FreeStateid)?;
         if status != OK {
-            tracing_line(format_args!("FREE_STATEID: nfsstat4 {}", status.0));
+            log(format_args!("FREE_STATEID: nfsstat4 {}", status.0));
         }
         Ok(())
     }

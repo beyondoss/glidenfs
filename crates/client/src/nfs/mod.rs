@@ -38,7 +38,7 @@ pub use store::{
     SessionId, Stateid, Store, Unique,
 };
 
-use crate::sync::lock;
+use crate::{log, sync::lock};
 use glidenfs_wire::xdr::{Malformed, Status};
 use std::{
     sync::{
@@ -64,6 +64,9 @@ pub enum Error {
     /// No answer within the client's patience, and the last thing that went
     /// wrong with a connection, if one did.
     Unreachable(Option<std::io::Error>),
+    /// The server says not now: make the call again after a pause. Nothing
+    /// waited, and no thread is held.
+    Later,
     /// The open or its lock could not be reclaimed after a restart.
     Lost,
     /// No open the server has goes by this id.
@@ -87,6 +90,7 @@ impl std::fmt::Display for Error {
             Self::Indeterminate => f.write_str("the server restarted: the outcome is unknown"),
             Self::Unreachable(None) => f.write_str("the server did not answer"),
             Self::Unreachable(Some(e)) => write!(f, "the server did not answer: {e}"),
+            Self::Later => f.write_str("the server says not now"),
             Self::Lost => f.write_str("state was lost in a server restart"),
             Self::NotOpen => f.write_str("not an open file"),
             Self::Malformed(_) => f.write_str("XDR that does not decode or fit"),
@@ -157,15 +161,15 @@ pub struct Client {
     verifier: u64,
     patience: Duration,
     store: Arc<dyn Store>,
-    slots: session::Slots,
+    slots: Arc<session::Slots>,
     /// Held while the session is established again.
     session: Mutex<Option<Session>>,
     /// What an earlier process left for its successor.
     resumed: Mutex<request::Resumed>,
     /// SEQUENCE said some state is revoked, and it has not been looked at.
     revoked: AtomicBool,
-    /// The last open-owner handed out.
-    last_open: Mutex<u64>,
+    /// The open-owners.
+    owners: Mutex<open::Owners>,
     /// What went wrong.
     pub counts: Counts,
 }
@@ -179,22 +183,22 @@ impl Client {
             owner: config.owner,
             verifier: config.verifier,
             patience: config.patience,
-            store,
-            slots: session::Slots::new(held.map_or(config.slots, |s| s.slots)),
+            store: Arc::clone(&store),
+            slots: Arc::new(session::Slots::new(held.map_or(config.slots, |s| s.slots))),
             session: Mutex::new(held),
             resumed: Mutex::default(),
             revoked: AtomicBool::new(false),
-            last_open: Mutex::new(0),
+            owners: Mutex::new(open::Owners::of(&store.opens())),
             counts: Counts::default(),
         };
         // Before anything takes a slot.
-        client.set_aside(&config.unanswered);
+        client.set_aside(&config.unanswered)?;
         if held.is_none_or(|s| s.reclaiming) {
             let mut session = lock(&client.session);
             client.establish(&mut session)?;
         }
         if client.session()?.limits.is_none() {
-            client.read_limits()?;
+            client.patiently(|| client.read_limits())?;
         }
         client.close_orphans(&config.unanswered)?;
         Ok(client)
@@ -214,13 +218,6 @@ impl Client {
         self.counts
             .connection_errors
             .fetch_add(1, Ordering::Relaxed);
-        tracing_line(format_args!("connection to {}: {error}", self.route.server));
+        log(format_args!("connection to {}: {error}", self.route.server));
     }
-}
-
-/// One line for whoever watches the process.
-fn tracing_line(line: std::fmt::Arguments<'_>) {
-    use std::io::Write;
-    // Nothing can be done for a line that cannot be written.
-    drop(writeln!(std::io::stderr(), "glidenfs-client: {line}"));
 }

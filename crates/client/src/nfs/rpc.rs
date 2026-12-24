@@ -1,9 +1,12 @@
 //! One TCP connection to the server: RFC 5531 record marking, the NFS program
 //! and AUTH_SYS. One request is outstanding on it at a time.
 use glidenfs_wire::xdr::{Input, Output};
-use rustix::net::{AddressFamily, RecvFlags, SocketType, bind, connect, recv, socket};
+use rustix::net::{
+    AddressFamily, RecvFlags, SocketType, bind, connect, recv, socket,
+    sockopt::{Timeout, set_socket_timeout},
+};
 use std::{
-    io::{self, Read, Write},
+    io::{self, IoSlice, Read, Write},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream},
     time::Duration,
 };
@@ -56,13 +59,13 @@ fn privileged(server: SocketAddr, stall: Duration) -> io::Result<TcpStream> {
     let ports = PRIVILEGED.len();
     for port in PRIVILEGED.cycle().skip(usize::from(start)).take(ports) {
         let fd = socket(AddressFamily::INET, SocketType::STREAM, None)?;
+        // Bounds the connect, and every write after it (socket(7)).
+        set_socket_timeout(&fd, Timeout::Send, Some(stall))?;
         let source = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
         let connected = bind(&fd, &source).and_then(|()| connect(&fd, &server));
         match connected {
             Ok(()) => {
-                let stream = TcpStream::from(fd);
-                stream.set_write_timeout(Some(stall))?;
-                return Ok(stream);
+                return Ok(TcpStream::from(fd));
             }
             // The port, or this pair of addresses on it, is taken.
             Err(rustix::io::Errno::ADDRINUSE | rustix::io::Errno::ADDRNOTAVAIL) => {}
@@ -124,8 +127,18 @@ impl Conn {
         let mark = u32::try_from(length).map_err(|_| invalid("request too long"))?;
         head.patch(0, LAST | mark)
             .map_err(|_| invalid("record mark"))?;
-        head.0.extend_from_slice(arguments);
-        self.stream.write_all(&head.0)
+        // Both in one write, without copying the arguments behind the head.
+        let mut both = [IoSlice::new(&head.0), IoSlice::new(arguments)];
+        let mut left = both.as_mut_slice();
+        while !left.is_empty() {
+            match self.stream.write_vectored(left) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => IoSlice::advance_slices(&mut left, n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// The reply to the call sent last, as its COMPOUND4res bytes.

@@ -46,10 +46,12 @@ pub(super) enum Next {
     Finish,
     /// Reconnect and send the same bytes under the same sequence.
     Reconnect,
-    /// Wait, then send the same bytes under the same sequence.
+    /// Later, send the same bytes under the same sequence.
     ResendLater,
-    /// Wait, then send the request under the next sequence.
+    /// The request did not run: send it again, later, under the next sequence.
     AgainLater,
+    /// It ran and the reply was not kept: a repeatable request runs again.
+    Again,
     /// The server expects the sequence before this one: the request that had
     /// it never arrived.
     StepBack,
@@ -65,7 +67,7 @@ pub(super) enum Next {
 pub(super) fn next(seen: Seen, class: Class, step: Step) -> Next {
     // It ran, and its reply was not kept.
     let uncached = match class {
-        Class::Repeatable => Next::AgainLater,
+        Class::Repeatable => Next::Again,
         Class::Once => Next::Unknown,
     };
     match seen {
@@ -136,7 +138,7 @@ mod tests {
             (
                 Seen::Refused(RETRY_UNCACHED_REP),
                 Repeatable,
-                Next::AgainLater,
+                Next::Again,
             ),
             (Seen::Refused(BADSLOT), Once, Next::Finish),
             (Seen::Refused(BAD_HIGH_SLOT), Once, Next::Finish),
@@ -150,7 +152,7 @@ mod tests {
             (Seen::Ran(GRACE), Once, Next::AgainLater),
             (Seen::Ran(DELAY), Repeatable, Next::AgainLater),
             (Seen::Ran(RETRY_UNCACHED_REP), Once, Next::Unknown),
-            (Seen::Ran(RETRY_UNCACHED_REP), Repeatable, Next::AgainLater),
+            (Seen::Ran(RETRY_UNCACHED_REP), Repeatable, Next::Again),
             (Seen::Ran(DENIED), Once, Next::Finish),
             (Seen::Ran(NOENT), Repeatable, Next::Finish),
             (Seen::Ran(OK), Once, Next::Finish),

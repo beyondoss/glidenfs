@@ -2,7 +2,7 @@
 //! process that follows one that died, and when the server takes state away.
 use crate::{
     FIRST_BYTES, Outcome, refused,
-    rig::{Ask, Faults, Server, ShortLease, client, client_on, me, relay, volume},
+    rig::{Ask, Faults, Server, ShortLease, client, client_on, me, relay, settled, volume},
 };
 use glidenfs_client::nfs::{
     Error, How, Kept, KeptRef, LockOwner, Memory, OpenId, OpenState, Opened, Range, Session,
@@ -38,10 +38,10 @@ impl Store for Slow {
     fn opens(&self) -> Vec<Opened> {
         self.0.opens()
     }
-    fn open(&self, id: OpenId) -> Option<Opened> {
-        let read = self.0.open(id);
+    fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool {
+        let found = self.0.with_open(id, look);
         std::thread::sleep(Duration::from_millis(20));
-        read
+        found
     }
     fn add_open(&self, open: Opened) -> bool {
         self.0.add_open(open)
@@ -82,7 +82,8 @@ fn locks_taken_at_once_are_all_recorded() -> Outcome {
         }
         Ok(())
     })?;
-    let recorded = store.0.open(open).ok_or("no open")?;
+    let recorded = store.0.opens().into_iter().find(|o| o.id == open);
+    let recorded = recorded.ok_or("no open")?;
     assert_eq!(recorded.locks.len(), 8, "{:?}", recorded.locks);
     Ok(())
 }
@@ -208,8 +209,10 @@ fn revoked_state_is_marked_lost_when_the_server_says_so() -> Outcome {
     one.ask().lock(open, LockOwner(1), FIRST_BYTES)?;
     std::thread::sleep(Duration::from_secs(5));
     let two = client(server.address(), "takes")?;
-    let (other, _) = two.ask().open_handle(&me, &file.handle, 3)?;
-    two.ask().lock(other, LockOwner(2), FIRST_BYTES)?;
+    let mut opening = two.ask();
+    let (other, _) = settled(|| opening.open_handle(&me, &file.handle, 3))?;
+    let mut locking = two.ask();
+    settled(|| locking.lock(other, LockOwner(2), FIRST_BYTES))?;
 
     one.renew()?;
     assert_eq!(one.counts.lost.load(Ordering::Relaxed), 1);

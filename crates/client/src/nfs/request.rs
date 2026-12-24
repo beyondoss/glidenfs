@@ -1,5 +1,5 @@
 //! The calls that must not run twice, and what a successor does with the ones
-//! its predecessor had on the way (design section 3).
+//! its predecessor had on the way.
 //!
 //! Such a call is made through a [`Request`], named by the program's own
 //! request. It is written down with its bytes before it is sent, and its slot
@@ -7,66 +7,86 @@
 //! has its answer a successor can send the same bytes on the same slot and get
 //! the server's cached reply.
 use super::{
-    Client, Cred, Error, Kept, OpenState, Opened, Result, Unique,
+    Class, Client, Cred, Error, OpenState, Opened, Result, Unique,
     compound::Ops,
-    decide::Class,
     open::{close_ops, opened},
-    session::{Answer, Finished, OPS_AT, Pending, Slot, Take},
-    tracing_line,
+    session::{Answer, Finished, Later, Pending},
 };
+use crate::{log, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
-use crate::sync::lock;
 use std::{collections::HashSet, sync::atomic::Ordering, time::Instant};
 
 /// What an earlier process left.
 #[derive(Default)]
 pub(super) struct Resumed {
     /// Requests it may have sent, each with its slot held for it.
-    kept: Vec<(Slot, Kept)>,
+    kept: Vec<Pending>,
     /// Requests whose session is gone, so that whether they ran is unknown.
     doubtful: HashSet<Unique>,
 }
 
 /// One request of the program.
+///
+/// A call that answers [`Error::Later`] is made again on the same `Request`:
+/// it may hold the slot the server still runs it on.
 pub struct Request<'a> {
     pub(super) client: &'a Client,
     pub(super) unique: Unique,
-    /// The last call answered, which holds its slot.
-    held: Option<Pending<'a>>,
+    held: Held,
 }
 
-impl Drop for Request<'_> {
-    fn drop(&mut self) {
-        self.held = None;
-        self.client.check_revoked();
-    }
+/// The slot a [`Request`] holds.
+#[derive(Default)]
+enum Held {
+    #[default]
+    Nothing,
+    /// The last call was answered.
+    Answered(#[allow(dead_code, reason = "held for its slot")] Pending),
+    /// The server still runs the last call.
+    Running(Pending),
 }
 
-impl<'a> Request<'a> {
-    /// Make one call that must not run twice, or finish the one an earlier
-    /// process made for this request.
+impl Request<'_> {
+    /// Make one call that must not run twice, or finish the one already made
+    /// for this request, by this process or an earlier one.
     pub(super) fn once(&mut self, cred: &Cred, build: impl Fn() -> Result<Ops>) -> Result<Answer> {
         let client = self.client;
         // Give the slot back before waiting for one.
-        self.held = None;
+        let mut running = match std::mem::take(&mut self.held) {
+            Held::Running(pending) => Some(pending),
+            Held::Answered(_) | Held::Nothing => None,
+        };
+        if running.is_none() {
+            client.check_revoked();
+        }
         let deadline = Instant::now() + client.patience;
         loop {
             let ops = build()?;
-            let mut pending = match client.claim(self.unique, &ops)? {
-                Some(resumed) => resumed,
-                None => {
-                    let session = client.session()?;
-                    let keep = Some(self.unique);
-                    let started =
-                        client.start(session, &ops, cred, Class::Once, keep, Take::Wait)?;
-                    started.ok_or(Error::Protocol("no slot"))?
+            let mut pending = match running.take().filter(|p| p.sent.request.asks(&ops)) {
+                Some(mut pending) => {
+                    client.transmit(&mut pending);
+                    pending
                 }
+                None => match client.claim(self.unique, &ops)? {
+                    Some(resumed) => resumed,
+                    None => {
+                        let session = client.session()?;
+                        let slot = client.slots.wait();
+                        let keep = Some(self.unique);
+                        client.start(slot, session, ops, cred, Class::Once, keep)
+                    }
+                },
             };
             match client.finish(&mut pending)? {
                 Finished::Reply(answer) => {
-                    self.held = Some(pending);
+                    self.held = Held::Answered(pending);
                     return Ok(answer);
                 }
+                Finished::Later(Later::Resend) => {
+                    self.held = Held::Running(pending);
+                    return Err(Error::Later);
+                }
+                Finished::Later(Later::Rebuild) => return Err(Error::Later),
                 Finished::Gone { old, repeatable } => {
                     drop(pending);
                     client.recover(old)?;
@@ -89,47 +109,46 @@ impl Client {
         Request {
             client: self,
             unique,
-            held: None,
+            held: Held::Nothing,
         }
     }
 
     /// Hold the slots whose requests the program still waits for.
-    pub(super) fn set_aside(&self, unanswered: &[Unique]) {
+    pub(super) fn set_aside(&self, unanswered: &[Unique]) -> Result<()> {
         let mut resumed = lock(&self.resumed);
         for (index, kept) in self.store.kept() {
             if unanswered.contains(&kept.unique)
                 && let Some(slot) = self.slots.reserve(index)
             {
-                resumed.kept.push((slot, kept));
+                resumed.kept.push(self.kept_request(slot, kept)?);
             }
         }
+        Ok(())
     }
 
     /// The session is being replaced: nothing kept can be answered now.
     pub(super) fn abandon_resumed(&self) {
         let mut resumed = lock(&self.resumed);
-        let abandoned: Vec<_> = resumed.kept.drain(..).collect();
-        for (slot, kept) in abandoned {
-            resumed.doubtful.insert(kept.unique);
-            self.slots.put(slot);
-        }
+        let Resumed { kept, doubtful } = &mut *resumed;
+        doubtful.extend(kept.drain(..).filter_map(|pending| pending.sent.keep));
     }
 
     /// The request kept for `unique` whose operations are exactly `ops`, sent
     /// again. A request whose session is gone answers `Indeterminate`, once.
-    fn claim(&self, unique: Unique, ops: &Ops) -> Result<Option<Pending<'_>>> {
+    fn claim(&self, unique: Unique, ops: &Ops) -> Result<Option<Pending>> {
         let mut resumed = lock(&self.resumed);
         if resumed.doubtful.remove(&unique) {
             return Err(Error::Indeterminate);
         }
-        let at = resumed.kept.iter().position(|(_, kept)| {
-            kept.unique == unique && kept.request.get(OPS_AT..) == Some(&ops.bytes.0[..])
+        let at = resumed.kept.iter().position(|pending| {
+            pending.sent.keep == Some(unique) && pending.sent.request.asks(ops)
         });
-        let Some((slot, kept)) = at.map(|at| resumed.kept.swap_remove(at)) else {
+        let Some(mut pending) = at.map(|at| resumed.kept.swap_remove(at)) else {
             return Ok(None);
         };
         drop(resumed);
-        self.resume(slot, kept).map(Some)
+        self.transmit(&mut pending);
+        Ok(Some(pending))
     }
 
     /// Close the opens an earlier process sent and nobody waits for.
@@ -142,12 +161,12 @@ impl Client {
                     self.counts.orphans.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(false) => {
-                    tracing_line(format_args!("open {}: never answered, dropped", open.id.0));
+                    log(format_args!("open {}: never answered, dropped", open.id.0));
                 }
                 // The server cannot be asked: the record stays.
-                Err(e @ Error::Unreachable(_)) => return Err(e),
+                Err(e @ (Error::Unreachable(_) | Error::Later)) => return Err(e),
                 Err(e) => {
-                    tracing_line(format_args!("open {}: not closed: {e}", open.id.0));
+                    log(format_args!("open {}: not closed: {e}", open.id.0));
                 }
             }
             self.store.drop_open(open.id);
@@ -165,17 +184,18 @@ impl Client {
         let Some(slot) = self.slots.reserve(index) else {
             return Ok(false);
         };
-        let mut pending = self.resume(slot, kept)?;
-        let answer = match self.finish(&mut pending)? {
+        let mut pending = self.kept_request(slot, kept)?;
+        self.transmit(&mut pending);
+        let finished = self.finish_waiting(&mut pending)?;
+        drop(pending);
+        let answer = match finished {
             Finished::Reply(answer) => answer,
             Finished::Gone { old, .. } => {
-                drop(pending);
                 self.recover(old)?;
                 return Err(Error::Indeterminate);
             }
-            Finished::Again => return Err(Error::Indeterminate),
+            Finished::Again | Finished::Later(_) => return Err(Error::Indeterminate),
         };
-        drop(pending);
         let (stateid, node) = opened(&mut answer.results())?;
         let session = self.session()?;
         let closed = self.on_new_session(session, &open.cred, Class::Once, || {

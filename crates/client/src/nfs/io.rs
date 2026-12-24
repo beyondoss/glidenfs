@@ -5,13 +5,13 @@
 //! once a COMMIT answers with the verifier its [`Written`] carries; with
 //! another verifier the server restarted and the bytes must be written again.
 use super::{
-    Client, Error, OpenId, Opened, Result, Session, SessionId, Stateid,
+    Class, Client, Error, OpenId, Result, Session, SessionId,
     compound::Ops,
-    decide::Class,
-    session::{Answer, Finished, Pending, Take},
+    open::Target,
+    session::{Answer, Finished, Pending},
 };
 use glidenfs_kernels::opcode::OpCode;
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 /// The read-ahead of the first sequential read, doubled by each that follows.
 const FIRST_AHEAD: u32 = 128 << 10;
@@ -27,9 +27,9 @@ pub struct Written {
     pub stable: bool,
 }
 
-fn read_ops(open: &Opened, stateid: Stateid, offset: u64, count: u32) -> Result<Ops> {
+fn read_ops(open: &Target, offset: u64, count: u32) -> Result<Ops> {
     let mut ops = Ops::on(&open.handle, OpCode::Read)?;
-    ops.bytes.0.extend_from_slice(&stateid.0);
+    ops.bytes.0.extend_from_slice(&open.stateid.0);
     ops.bytes.quad(offset);
     ops.bytes.word(count);
     Ok(ops)
@@ -56,11 +56,11 @@ fn ahead(before: u32, follows: bool) -> u32 {
 /// The reads of one open file, asked ahead while they follow one another. What
 /// was read ahead is as old as its request: the caller drops the reader
 /// ([`Reader::forget`]) when the file may have changed.
-pub struct Reader<'a> {
-    client: &'a Client,
+pub struct Reader {
+    client: Arc<Client>,
     open: OpenId,
     /// Sent and not yet taken, in file order without a hole.
-    flights: VecDeque<(u64, u32, Pending<'a>)>,
+    flights: VecDeque<(u64, u32, Pending)>,
     /// The next offset to ask for.
     asked: u64,
     /// The reply being handed out, and the offset of its first byte.
@@ -70,7 +70,7 @@ pub struct Reader<'a> {
     ahead: u32,
 }
 
-impl<'a> Reader<'a> {
+impl Reader {
     /// Drop what was read ahead.
     pub fn forget(&mut self) {
         self.flights.clear();
@@ -131,23 +131,27 @@ impl<'a> Reader<'a> {
     /// Send reads until `to` is asked for, or no slot is free. One is sent
     /// whenever none is out: only then may this wait for a slot.
     fn ask(&mut self, to: u64) -> Result<()> {
+        if self.asked >= to {
+            return Ok(());
+        }
         let most = self.client.limits()?.read;
+        let open = self.client.target(self.open)?;
         while self.asked < to {
-            let take = if self.flights.is_empty() {
-                Take::Wait
+            let slot = if self.flights.is_empty() {
+                Some(self.client.slots.wait())
             } else {
-                Take::Spare
+                self.client.slots.spare()
+            };
+            let Some(slot) = slot else {
+                break;
             };
             let count = u32::try_from(to - self.asked).unwrap_or(most).min(most);
             let session = self.client.session()?;
-            let (open, stateid) = self.client.opened(self.open)?;
-            let ops = read_ops(&open, stateid, self.asked, count)?;
-            let sent =
-                self.client
-                    .start(session, &ops, &open.cred, Class::Repeatable, None, take)?;
-            let Some(pending) = sent else {
-                break;
-            };
+            let ops = read_ops(&open, self.asked, count)?;
+            let class = Class::Repeatable;
+            let pending = self
+                .client
+                .start(slot, session, ops, &open.cred, class, None);
             self.flights.push_back((self.asked, count, pending));
             self.asked += u64::from(count);
         }
@@ -172,6 +176,10 @@ impl<'a> Reader<'a> {
                 self.have = Some((offset, answer));
             }
             Finished::Again => self.forget(),
+            Finished::Later(_) => {
+                self.forget();
+                return Err(Error::Later);
+            }
             Finished::Gone { old, .. } => {
                 self.forget();
                 self.client.recover(old)?;
@@ -187,10 +195,10 @@ struct Part<'a> {
     data: &'a [u8],
 }
 
-fn write_ops(open: &Opened, stateid: Stateid, part: &Part<'_>, stable: bool) -> Result<Ops> {
+fn write_ops(open: &Target, part: &Part<'_>, stable: bool) -> Result<Ops> {
     let mut ops = Ops::on(&open.handle, OpCode::Write)?;
     ops.bytes.0.reserve(part.data.len() + 64);
-    ops.bytes.0.extend_from_slice(&stateid.0);
+    ops.bytes.0.extend_from_slice(&open.stateid.0);
     ops.bytes.quad(part.offset);
     // UNSTABLE4 or FILE_SYNC4.
     ops.bytes.word(if stable { 2 } else { 0 });
@@ -208,9 +216,9 @@ enum Round {
 
 impl Client {
     /// A reader of `open`.
-    pub fn reader(&self, open: OpenId) -> Reader<'_> {
+    pub fn reader(self: &Arc<Self>, open: OpenId) -> Reader {
         Reader {
-            client: self,
+            client: Arc::clone(self),
             open,
             flights: VecDeque::new(),
             asked: 0,
@@ -221,7 +229,8 @@ impl Client {
     }
 
     /// Write `data` at `offset`; on the server's disk when this returns if
-    /// `stable`, else after a [`Client::commit`].
+    /// `stable`, else after a [`Client::commit`]. [`Error::Later`]: write it
+    /// all again after a pause.
     pub fn write(&self, open: OpenId, offset: u64, data: &[u8], stable: bool) -> Result<Written> {
         let deadline = std::time::Instant::now() + self.patience;
         loop {
@@ -243,6 +252,9 @@ impl Client {
         }
     }
 
+    /// The parts of `data`, several in flight. However it ends, no part is
+    /// still on its way to the server when it returns, so that it cannot land
+    /// on a later write.
     fn write_round(
         &self,
         session: Session,
@@ -251,7 +263,25 @@ impl Client {
         data: &[u8],
         stable: bool,
     ) -> Result<Round> {
-        let (open, stateid) = self.opened(open)?;
+        let mut out = VecDeque::new();
+        let round = self.write_parts(&mut out, session, open, offset, data, stable);
+        for (_, mut pending) in out {
+            // What it answers no longer matters.
+            drop(self.finish(&mut pending));
+        }
+        round
+    }
+
+    fn write_parts<'a>(
+        &self,
+        out: &mut VecDeque<(Part<'a>, Pending)>,
+        session: Session,
+        open: OpenId,
+        offset: u64,
+        data: &'a [u8],
+        stable: bool,
+    ) -> Result<Round> {
+        let open = self.target(open)?;
         let most = self.limits()?.write as usize;
         let mut parts: VecDeque<_> = data
             .chunks(most)
@@ -266,22 +296,21 @@ impl Client {
             // whether it may be, and under which verifier.
             parts.push_back(Part { offset, data });
         }
-        let mut out: VecDeque<(Part<'_>, Pending<'_>)> = VecDeque::new();
         let mut written: Option<Written> = None;
         loop {
             while let Some(part) = parts.front() {
-                let take = if out.is_empty() {
-                    Take::Wait
+                let slot = if out.is_empty() {
+                    Some(self.slots.wait())
                 } else {
-                    Take::Spare
+                    // None to spare: the part waits for one of ours.
+                    self.slots.spare()
                 };
-                let ops = write_ops(&open, stateid, part, stable)?;
-                let class = Class::Repeatable;
-                let sent = self.start(session, &ops, &open.cred, class, None, take)?;
-                // No slot to spare: the part waits for one of ours.
-                let Some(pending) = sent else {
+                let Some(slot) = slot else {
                     break;
                 };
+                let ops = write_ops(&open, part, stable)?;
+                let class = Class::Repeatable;
+                let pending = self.start(slot, session, ops, &open.cred, class, None);
                 if let Some(part) = parts.pop_front() {
                     out.push_back((part, pending));
                 }
@@ -294,6 +323,7 @@ impl Client {
             let answer = match finished {
                 Finished::Reply(answer) => answer,
                 Finished::Again => return Ok(Round::Again(None)),
+                Finished::Later(_) => return Err(Error::Later),
                 Finished::Gone { old, .. } => return Ok(Round::Again(Some(old))),
             };
             let (count, this) = write_result(&answer)?;
@@ -322,7 +352,7 @@ impl Client {
     /// Make every earlier write of `open`'s file durable, and give the
     /// verifier to compare with theirs.
     pub fn commit(&self, open: OpenId) -> Result<[u8; 8]> {
-        let (held, _) = self.opened(open)?;
+        let held = self.target(open)?;
         let answer = self.call(&held.cred, || {
             let mut ops = Ops::on(&held.handle, OpCode::Commit)?;
             ops.bytes.quad(0);

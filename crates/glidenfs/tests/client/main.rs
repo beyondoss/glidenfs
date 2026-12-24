@@ -15,7 +15,7 @@ use glidenfs_wire::{
     status::{EXIST, NOENT},
     xdr::Status,
 };
-use rig::{Ask, Server, client, me, relay, volume};
+use rig::{Ask, Server, client, me, relay, settled, volume};
 use std::{error::Error as Failure, path::PathBuf, process::Command, sync::atomic::Ordering};
 
 type Outcome = Result<(), Box<dyn Failure>>;
@@ -298,13 +298,14 @@ fn a_killed_server_gets_the_opens_and_locks_back() -> Outcome {
     server.kill()?;
     server.restart()?;
 
-    let after = one.write(open, 6, b" and after", true)?;
+    let after = settled(|| one.write(open, 6, b" and after", true))?;
     assert_ne!(after.verifier, written.verifier, "a new server instance");
-    two.getattr(&me, &file.handle)?;
+    settled(|| two.getattr(&me, &file.handle))?;
     // Refused for grace until both have reclaimed, then for the lock.
-    assert!(!two.test_lock(other, LockOwner(2), FIRST_BYTES)?);
+    assert!(!settled(|| two.test_lock(other, LockOwner(2), FIRST_BYTES))?);
     let mut back = [0; 16];
-    assert_eq!(one.reader(open).read(0, &mut back)?, 16);
+    let mut reader = one.reader(open);
+    assert_eq!(settled(|| reader.read(0, &mut back))?, 16);
     assert_eq!(&back, b"before and after");
     assert_eq!(one.counts.recoveries.load(Ordering::Relaxed), 1);
     assert_eq!(one.counts.lost.load(Ordering::Relaxed), 0);
@@ -325,9 +326,12 @@ fn a_killed_server_gets_the_opens_and_locks_back() -> Outcome {
         Ok(asking.join().map_err(|_| "the call panicked")?)
     })?;
     assert!(matches!(asking, Err(Error::Indeterminate)), "{asking:?}");
-    one.lookup(&me, &root, b"f")?;
-    one.ask().unlock(open, LockOwner(1), FIRST_BYTES)?;
-    one.ask().close(open)?;
-    two.ask().close(other)?;
+    settled(|| one.lookup(&me, &root, b"f"))?;
+    let mut ending = one.ask();
+    settled(|| ending.unlock(open, LockOwner(1), FIRST_BYTES))?;
+    let mut closing = one.ask();
+    settled(|| closing.close(open))?;
+    let mut last = two.ask();
+    settled(|| last.close(other))?;
     Ok(())
 }

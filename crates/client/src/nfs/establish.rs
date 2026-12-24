@@ -5,9 +5,9 @@ use super::{
     compound::{Ops, Results},
     decide::Class,
     rpc::Conn,
-    session::{Answer, Finished, Take},
-    tracing_line,
+    session::{Answer, Backoff, Finished, Later},
 };
+use crate::log;
 use crate::sync::lock;
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
@@ -171,15 +171,16 @@ impl Client {
         class: Class,
         build: impl Fn() -> Result<Ops>,
     ) -> Result<Answer> {
-        let deadline = Instant::now() + self.patience;
+        let mut backoff = Backoff::new(self.patience);
         loop {
             let ops = build()?;
-            let started = self.start(session, &ops, cred, class, None, Take::Wait)?;
-            let mut pending = started.ok_or(Error::Protocol("no slot"))?;
-            match self.finish(&mut pending)? {
+            let slot = self.slots.wait();
+            let mut pending = self.start(slot, session, ops, cred, class, None);
+            match self.finish_waiting(&mut pending)? {
                 Finished::Reply(answer) => return Ok(answer),
-                Finished::Again if Instant::now() < deadline => {}
-                Finished::Again | Finished::Gone { .. } => return Err(Error::Unreachable(None)),
+                Finished::Again | Finished::Later(Later::Rebuild) if backoff.wait() => {}
+                Finished::Again | Finished::Later(_) => return Err(Error::Later),
+                Finished::Gone { .. } => return Err(Error::Unreachable(None)),
             }
         }
     }
@@ -191,7 +192,7 @@ impl Client {
             OpenState::Lost => return Ok(()),
             // Its OPEN was never answered, and the server that had it is gone.
             OpenState::Pending => {
-                tracing_line(format_args!("open {}: dropped unanswered", open.id.0));
+                log(format_args!("open {}: dropped unanswered", open.id.0));
                 self.store.drop_open(open.id);
                 return Ok(());
             }

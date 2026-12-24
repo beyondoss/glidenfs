@@ -1,7 +1,9 @@
 //! The real server binary as its own process, and a TCP relay that drops
 //! replies, so that a request has run and its answer is lost.
 use crate::port::free_port;
-use glidenfs_client::nfs::{Client, Config, Cred, Memory, Request, Route, Store, Unique};
+use glidenfs_client::nfs::{
+    Client, Config, Cred, Error, Memory, Request, Route, Store, Unique,
+};
 use std::{
     io::{Read, Result, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
@@ -152,7 +154,7 @@ impl Drop for Server {
 }
 
 /// A client of the server at `address`, as the user running the test.
-pub(crate) fn client(address: SocketAddr, name: &str) -> Result<Client> {
+pub(crate) fn client(address: SocketAddr, name: &str) -> Result<Arc<Client>> {
     let patience = Duration::from_secs(120);
     client_on(address, name, Arc::new(Memory::default()), &[], patience)
 }
@@ -165,7 +167,7 @@ pub(crate) fn client_on(
     store: Arc<dyn Store>,
     unanswered: &[Unique],
     patience: Duration,
-) -> Result<Client> {
+) -> Result<Arc<Client>> {
     let config = Config {
         route: Route {
             server: address,
@@ -178,7 +180,23 @@ pub(crate) fn client_on(
         patience,
         unanswered: unanswered.to_vec(),
     };
-    Client::connect(config, store).map_err(std::io::Error::other)
+    let client = Client::connect(config, store).map_err(std::io::Error::other)?;
+    Ok(Arc::new(client))
+}
+
+/// What the program's side does with a call the server puts off: ask again.
+pub(crate) fn settled<T>(
+    mut call: impl FnMut() -> std::result::Result<T, Error>,
+) -> std::result::Result<T, Error> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match call() {
+            Err(Error::Later) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
 }
 
 /// A new request of the program.

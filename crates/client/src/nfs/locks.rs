@@ -72,6 +72,12 @@ fn without(held: &[Range], cut: Range) -> Vec<Range> {
 }
 
 impl Opened {
+    /// The stateid of `owner`'s locks, if it took any.
+    fn lock_stateid(&self, owner: LockOwner) -> Option<Stateid> {
+        let locks = self.locks.iter().find(|l| l.owner == owner);
+        locks.map(|l| l.stateid)
+    }
+
     /// `owner` was given `range` under `stateid`.
     fn locked(&mut self, owner: LockOwner, stateid: Stateid, range: Range) {
         let at = self.locks.iter().position(|l| l.owner == owner);
@@ -103,7 +109,7 @@ impl Opened {
 impl Client {
     /// Whether `owner` could lock `range` of an open file now.
     pub fn test_lock(&self, open: OpenId, owner: LockOwner, range: Range) -> Result<bool> {
-        let (held, _) = self.opened(open)?;
+        let held = self.target(open)?;
         let answer = self.call(&held.cred, || {
             let mut ops = Ops::on(&held.handle, OpCode::Lockt)?;
             let (offset, length) = span(range);
@@ -132,14 +138,15 @@ impl Request<'_> {
     /// Lock `range` of an open file for `owner`, the program's name for itself.
     pub fn lock(&mut self, open: OpenId, owner: LockOwner, range: Range) -> Result<()> {
         let client = self.client;
-        let (held, _) = client.opened(open)?;
+        let held = client.target(open)?;
         let answer = self.once(&held.cred, || {
-            let (now, stateid) = client.opened(open)?;
-            let locker = match now.locks.iter().find(|l| l.owner == owner) {
-                Some(locks) => Locker::Existing(locks.stateid),
+            let (stateid, existing) =
+                client.view(open, |now, stateid| (stateid, now.lock_stateid(owner)))?;
+            let locker = match existing {
+                Some(lock) => Locker::Existing(lock),
                 None => Locker::New(stateid, client.session()?.client, owner),
             };
-            lock_ops(&now.handle, range, false, locker)
+            lock_ops(&held.handle, range, false, locker)
         })?;
         let id = stateid(answer.results().on(OpCode::Lock)?)?;
         let recorded = client
@@ -152,15 +159,14 @@ impl Request<'_> {
     /// Release `range` of what `owner` holds under `open`.
     pub fn unlock(&mut self, open: OpenId, owner: LockOwner, range: Range) -> Result<()> {
         let client = self.client;
-        let (held, _) = client.opened(open)?;
-        if !held.locks.iter().any(|l| l.owner == owner) {
+        if client.view(open, |now, _| now.lock_stateid(owner))?.is_none() {
             return Ok(());
         }
+        let held = client.target(open)?;
         let answer = self.once(&held.cred, || {
-            let (now, _) = client.opened(open)?;
-            let locks = now.locks.iter().find(|l| l.owner == owner);
-            let lock = locks.ok_or(Error::NotOpen)?.stateid;
-            let mut ops = Ops::on(&now.handle, OpCode::Locku)?;
+            let lock = client.view(open, |now, _| now.lock_stateid(owner))?;
+            let lock = lock.ok_or(Error::NotOpen)?;
+            let mut ops = Ops::on(&held.handle, OpCode::Locku)?;
             let (offset, length) = span(range);
             let out = &mut ops.bytes;
             out.words(&[kind(range), 0]);
@@ -183,10 +189,12 @@ impl Request<'_> {
             hi: u64::MAX,
             write: false,
         };
-        for locks in self.client.opened(open)?.0.locks {
-            if !locks.held.is_empty() {
-                self.unlock(open, locks.owner, all)?;
-            }
+        let owners: Vec<LockOwner> = self.client.view(open, |now, _| {
+            let holding = now.locks.iter().filter(|locks| !locks.held.is_empty());
+            holding.map(|locks| locks.owner).collect()
+        })?;
+        for owner in owners {
+            self.unlock(open, owner, all)?;
         }
         Ok(())
     }
