@@ -27,6 +27,7 @@ mod limited;
 mod ports;
 mod readonly;
 mod restored;
+mod resume;
 mod session;
 mod tenants;
 

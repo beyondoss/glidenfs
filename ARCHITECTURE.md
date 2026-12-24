@@ -131,14 +131,14 @@ Without it nothing below is read or written. An export is named
 
 | Line | Meaning |
 | --- | --- |
-| `ADD A P ROOT GRANT [restored] [squash] [any-port] [identity=..]` (in) | Start one more export, sent in one message with its four descriptors on a Unix socket (`glidenfs-prepare --add` writes it). `GRANT` is the whole peer list: what the launcher says at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
+| `ADD A P ROOT GRANT [restored] [resume=TOKEN] [squash] [any-port] [identity=..]` (in) | Start one more export, sent in one message with its four descriptors on a Unix socket (`glidenfs-prepare --add` writes it). `GRANT` is the whole peer list: what the launcher says at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
 | `REFUSED ADD A P REASON` (out) | Nothing started: `exists` (the name or the folder is another's), `stopping`, `full`, `revoked`, `invalid` (stderr says why), `listen` (the address is taken). |
 | `LISTEN A P` (in) | Optional: the launcher's own listening socket for the next `ADD` of `A P`, one descriptor sent with the line. See [a restart nobody waits for](#a-restart-nobody-waits-for). |
 | `REFUSED LISTEN A P` (out) | The descriptor is not a socket listening on exactly `A P`, or more wait than `SLOTS`; stderr says which. |
 | `STOP A P` (in) | End this export alone. |
 | `IDLE A P` / `BUSY A P` (out) | After `READY`, on each change, within 2 s; never after a `STOP` was taken. `BUSY`: a client with a running lease has a session, or grace still waits for one to come back. A courtesy client, whose lease lapsed, does not make an export busy. |
 | `READY A P` (out) | It has served; once, not per restart. The plain `READY` follows when every command-line export is ready or down. |
-| `STOPPED A P clean` (out) | No process and no connection is left, the server holds no descriptor of the folder (it may be unmounted), and the last process synced the filesystem after its last request. |
+| `STOPPED A P clean [TOKEN]` (out) | `TOKEN`: the process also saved its clients, opens and locks ([below](#a-restart-nobody-waits-for)). No process and no connection is left, the server holds no descriptor of the folder (it may be unmounted), and the last process synced the filesystem after its last request. |
 | `STOPPED A P unclean REASON` (out) | The same, but no data is promised: `killed` (did not drain in 30 s, or had stopped beating), `failed` (its drain ended in an error), `crashed` (a process that served died and none drained since), `down` (given up), `unknown` (not served here). |
 
 A repeated `ADD` with the same words repeats `READY`. A running server binds
@@ -195,7 +195,23 @@ which covers 1,024 clients of up to 4 connections each. A backlog too small
 refuses nobody either, but drops the SYN, and TCP sends it again only 1 s
 later.
 
-**What State keeps** (not yet written by the server). `State::image` is the
+**What is kept.** A process that drains cleanly writes
+`private/.glidenfs-state`, says its hash to the supervisor (`SAVED`), and
+`STOPPED A P clean` carries it as `TOKEN`. `ADD ... resume=TOKEN`
+(`glidenfs-prepare --add ... --resume TOKEN`) takes it up. The launcher holds
+the token outside the volume, in memory or wherever it keeps the export's
+settings; without one the restart is the ordinary one below, and costs what it
+did before. Every start reads the file once and removes it before it serves. It
+loads it only if the bytes hash to the token, this instance's epoch is the one
+after the writer's (nothing served in between), and the identity settings and
+RPC flavors are the same; a `restored` folder is never resumed. A peer taken
+off the grant is not loaded, and its reclaim record goes; so clients are named
+under a key of the volume, not of the grant. An open whose file cannot be
+opened again for any reason but being gone means a grace period for the whole
+export. State's clock goes on from the stop: time the server was down is
+against nobody's lease.
+
+**What State keeps.** `State::image` is the
 clients, their sessions' CREATE_SESSION replay, stateids and lock ranges of an
 export at rest: nothing running or waiting, no record write, no grace period,
 nothing failed. `State::resume` loads it: a peer no longer admitted is not
@@ -503,7 +519,7 @@ names and changes a thread's identity:
 |---|---|---|
 | `AsCaller` | a request's `Credentials` | `caller`: lookups, opens, listings, ACCESS, every change the user asked for |
 | `AsServer` | nothing | `server`: flushes, the writeback witness, containment walks, undo, staged names, the create verifier, leftover private names |
-| `AsPrivate` | nothing | `durable`, `recovery`, `revocation`: the server's own files |
+| `AsPrivate` | nothing | `durable`, `recovery`, `revocation`: the server's own files, the saved state among them |
 
 `held` has the calls on held descriptors that ask no permission. In the
 unconfined fixture server all three tokens are the process's own identity and

@@ -11,7 +11,7 @@ const USAGE: &str = "expected --user UID:GID [--claims DIR] [--window IDS] --cgr
     (--export ADDRESS PORT VOLUME_ROOT GRANT BASE [--root-squash] [--any-port] \
     [--identity UID:GID[:GID,...]])... -- /PATH/glidenfs [SERVER FLAGS]\n\
     or, to add to a running `glidenfs --launcher` whose socket is stdin: --add ... \
-    (--export ... [--restored])...";
+    (--export ... [--restored] [--resume TOKEN])...";
 
 /// One export to prepare.
 pub(crate) struct Request {
@@ -25,6 +25,8 @@ pub(crate) struct Request {
     pub(crate) settings: Vec<String>,
     /// Under `--add`: the folder is a restored copy.
     pub(crate) restored: bool,
+    /// Under `--add`: the token `STOPPED ... clean` said.
+    pub(crate) resume: Option<String>,
 }
 
 pub(crate) struct Arguments {
@@ -81,6 +83,10 @@ impl Arguments {
                     exports.last_mut().ok_or_else(usage)?.restored = true;
                     rest
                 }
+                [flag, value, rest @ ..] if flag == "--resume" && add => {
+                    exports.last_mut().ok_or_else(usage)?.resume = Some(word(value)?);
+                    rest
+                }
                 [flag, value, rest @ ..] if flag == "--user" => {
                     let (uid, gid) = value
                         .to_str()
@@ -118,6 +124,7 @@ impl Arguments {
                         base: word(base)?,
                         settings: Vec::new(),
                         restored: false,
+                        resume: None,
                     });
                     rest
                 }

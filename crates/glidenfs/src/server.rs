@@ -66,7 +66,7 @@ pub fn serve_until(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     for group in groups {
         let bind = group.address();
         let root = crate::volume::VolumeRoot::open(group.root)?;
-        setup.add(group, root, || TcpListener::bind(bind))?;
+        setup.add(group, root, None, || TcpListener::bind(bind))?;
     }
     let ready = || say(format_args!("READY"));
     setup.run(stop, &ready, &|| {})

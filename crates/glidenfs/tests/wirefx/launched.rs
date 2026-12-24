@@ -53,6 +53,8 @@ pub(crate) struct Launched {
     /// `BUSY` and `IDLE` lines, which come between any others, not yet asked
     /// for.
     words: RefCell<VecDeque<String>>,
+    /// The token of the last `STOPPED ... clean TOKEN`, taken off the line.
+    token: RefCell<Option<String>>,
 }
 
 impl Launched {
@@ -100,6 +102,7 @@ impl Launched {
             lines,
             said,
             words: RefCell::default(),
+            token: RefCell::default(),
         })
     }
 
@@ -141,10 +144,28 @@ impl Launched {
         loop {
             let line = self.next()?;
             if !is_word(&line) {
-                return Ok(line);
+                return Ok(self.without_token(line));
             }
             self.words.borrow_mut().push_back(line);
         }
+    }
+
+    /// `STOPPED ADDRESS PORT clean TOKEN` as the outcome alone, the token kept.
+    fn without_token(&self, line: String) -> String {
+        match line.rsplit_once(' ') {
+            Some((said, token)) if line.starts_with("STOPPED ") && said.ends_with(" clean") => {
+                *self.token.borrow_mut() = Some(token.to_owned());
+                said.to_owned()
+            }
+            _ => line,
+        }
+    }
+
+    /// The words of `ADD` that take up what the last clean stop saved.
+    pub(crate) fn resume(&self) -> Res<String> {
+        let token = self.token.borrow();
+        let token = token.as_ref().ok_or("no token was said")?;
+        Ok(format!(" resume={token}"))
     }
 
     fn next(&self) -> Res<String> {

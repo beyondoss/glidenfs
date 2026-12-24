@@ -235,7 +235,7 @@ impl Volume {
 
     /// The object the ext4 handle `native` names now, opened by the helper
     /// and identified from the descriptor it gave.
-    fn reopen(&self, native: &[u8; object::NATIVE]) -> Result<Pinned> {
+    pub(super) fn reopen(&self, native: &[u8; object::NATIVE]) -> Result<Pinned> {
         match self.helper()?.open(native) {
             Ok(file) => self.identify(file),
             // No such object, or a reserved inode, which no handle names.

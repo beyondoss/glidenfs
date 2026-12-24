@@ -143,7 +143,7 @@ impl Supervisor {
         for group in &groups {
             let handed = handover.claim(group.address());
             let listener = add::bind_at_start(group.address())?;
-            tenants.push(terms.tenant(&flags, group, handed, false, listener)?);
+            tenants.push(terms.tenant(&flags, group, handed, false, None, listener)?);
         }
         let commands = if launcher.is_some() {
             Commands::longest(launcher::LINE_MAX)
@@ -330,6 +330,10 @@ impl Supervisor {
                 now,
             ),
             "DISCARDED" => tenant.handle(Event::Discarded, now),
+            "SAVED" => {
+                tenant.saved = blake3::Hash::from_hex(rest).ok();
+                Ok(())
+            }
             "REVOKED" => {
                 tenant.handle(Event::Revoked, now)?;
                 tenant.answer(true)
@@ -442,10 +446,10 @@ impl Supervisor {
         {
             let tenant = self.tenants.remove(index);
             self.failed |= stopping && (tenant.failed || tenant.state.phase == Phase::GaveUp);
-            let name = tenant.name;
+            let (name, saved) = (tenant.name, tenant.saved);
             // Released first: the launcher may unmount as soon as it reads.
             tenant.release();
-            if let Err(e) = launcher.stopped(name, end) {
+            if let Err(e) = launcher.stopped(name, end, saved) {
                 report(format_args!("export {}: saying it stopped: {e}", name.1));
                 if !stopping {
                     heard = Err(e);

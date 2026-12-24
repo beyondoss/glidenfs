@@ -7,6 +7,7 @@ use super::{
     launcher::{Add, Folder, Name, Refusal},
     tenant::{Identity, Tenant},
 };
+use crate::server::child::RESUME;
 #[cfg(any(test, feature = "fixture"))]
 use crate::server::revocation::Directory;
 use crate::{
@@ -47,6 +48,7 @@ impl Terms {
         group: &server::Group<'_>,
         handed: Option<Handed>,
         restored: bool,
+        resume: Option<blake3::Hash>,
         listener: TcpListener,
     ) -> io::Result<Tenant> {
         let mut asked_with = vec![
@@ -73,7 +75,12 @@ impl Terms {
             #[cfg(not(any(test, feature = "fixture")))]
             None => return Err(server::handed_only()),
         };
-        let mut argv = vec![OsString::from(self.slots.to_string())];
+        // Only a first process can take it up: it removes the file.
+        let mut argv: Vec<OsString> = resume
+            .iter()
+            .flat_map(|token| [RESUME.into(), token.to_string().into()])
+            .collect();
+        argv.push(self.slots.to_string().into());
         argv.extend_from_slice(&self.flags);
         argv.extend_from_slice(group.words);
         let cell = self
@@ -253,7 +260,7 @@ impl Supervisor {
             None => TcpListener::bind(add.name).map_err(|e| (Refusal::Listen, e))?,
         };
         self.terms
-            .tenant(&flags, &group, handed, add.restored, listener)
+            .tenant(&flags, &group, handed, add.restored, add.resume, listener)
             .map_err(invalid)
     }
 }
