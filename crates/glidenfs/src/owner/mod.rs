@@ -130,6 +130,9 @@ pub(crate) struct Ownership {
     /// The export's file system.
     filesystem: File,
     origin: Instant,
+    /// Time a test has made pass.
+    #[cfg(test)]
+    skipped: AtomicU64,
 }
 
 /// What one running request has its hands on.
@@ -314,11 +317,22 @@ impl Ownership {
             applying: Mutex::default(),
             filesystem,
             origin: Instant::now(),
+            #[cfg(test)]
+            skipped: AtomicU64::new(0),
         })
     }
 
     fn now(&self) -> Millis {
-        Millis(u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX))
+        let now = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        let now = now.saturating_add(self.skipped.load(Ordering::Acquire));
+        Millis(now)
+    }
+
+    /// As if `time` had passed for this table. State's clock stands.
+    #[cfg(test)]
+    pub(crate) fn pass_for_test(&self, time: Millis) {
+        self.skipped.fetch_add(time.0, Ordering::AcqRel);
     }
 
     pub(crate) fn watched(&self) -> bool {

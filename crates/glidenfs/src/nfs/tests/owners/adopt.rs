@@ -54,7 +54,7 @@ impl Fixture {
         Ok((Status(Input(&reply.0).word()?), reply.0))
     }
 
-    fn handle_of(&self, path: &str) -> Result<Vec<u8>> {
+    pub(super) fn handle_of(&self, path: &str) -> Result<Vec<u8>> {
         let file = fs::File::open(self.root.join(path))?;
         Ok(volume::handle_for_test(&self.export.volume, &file)?)
     }
@@ -71,7 +71,7 @@ impl Fixture {
 
     /// ADOPT of one page: an open of each of `files` for the open-owner of its
     /// place in `opens`, then `locks`. The stateids of the opens.
-    fn adopt(
+    pub(super) fn adopt(
         &self,
         client: &mut Client,
         grant: wire::GrantId,
@@ -118,7 +118,7 @@ impl Fixture {
         })
     }
 
-    fn release(&self, client: &mut Client, grant: wire::GrantId) -> Result<usize> {
+    pub(super) fn release(&self, client: &mut Client, grant: wire::GrantId) -> Result<usize> {
         let args = wire::ReleaseArgs {
             session: wire::SessionId(client.session),
             grant,
