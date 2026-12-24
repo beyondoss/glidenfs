@@ -549,6 +549,7 @@ fn answered_again() {
         fsyncs: 1,
         crashes: 1,
         fails: 1,
+        slow: true,
         pending: true,
         ..NOTHING
     };

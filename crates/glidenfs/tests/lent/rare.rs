@@ -9,10 +9,9 @@ use std::{
     io::{self, Write},
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -305,72 +304,66 @@ fn listed_after_stat(holder: &Path, other: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The program with the mapping: every page written with the same byte and
+/// synced, a listing held open, until the file `stop` is there. It prints the
+/// last byte. Python, as these tests may hold no `unsafe`.
+const MAPPER: &str = r"
+import mmap, os, sys
+path, folder, stop = sys.argv[1:]
+held = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+with open(path, 'r+b') as file:
+    with mmap.mmap(file.fileno(), 0) as pages:
+        byte = 0
+        while not os.path.exists(stop):
+            byte = byte % 255 + 1
+            for at in range(0, len(pages), 4096):
+                pages[at] = byte
+            pages.flush()
+            os.lseek(held, 0, os.SEEK_SET)
+            os.listdir(held)
+print(byte)
+";
+
 /// A program writes through a mapping, with a listing held open, while the
 /// folder is taken back again and again: both sides finish.
-#[allow(unsafe_code, reason = "a shared mapping of a file of this test")]
-fn mapped_while_taken_back(holder: &Path, other: &Path) -> io::Result<()> {
-    use rustix::mm::{MapFlags, MsyncFlags, ProtFlags, mmap, msync, munmap};
-    const LENGTH: usize = 64 << 12;
+fn mapped_while_taken_back(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
     fs::create_dir(holder)?;
     let path = holder.join("mapped");
-    let theirs = other.join("mapped");
-    fs::write(&path, vec![0_u8; LENGTH])?;
+    fs::write(&path, vec![0_u8; 64 << 12])?;
     borrow_again(holder)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let writer = thread::spawn({
-        let (stop, holder, path) = (Arc::clone(&stop), holder.to_path_buf(), path.clone());
-        move || -> io::Result<u8> {
-            let file = OpenOptions::new().read(true).write(true).open(path)?;
-            // SAFETY: a new mapping of a file of this length, written only here.
-            let base = unsafe {
-                mmap(
-                    std::ptr::null_mut(),
-                    LENGTH,
-                    ProtFlags::READ | ProtFlags::WRITE,
-                    MapFlags::SHARED,
-                    &file,
-                    0,
-                )
-            }?;
-            let listing = File::open(holder)?;
-            let mut byte = 0_u8;
-            while !stop.load(Ordering::Acquire) {
-                byte = byte.wrapping_add(1);
-                for page in 0..LENGTH >> 12 {
-                    // SAFETY: inside the mapping.
-                    unsafe { base.cast::<u8>().add(page << 12).write_volatile(byte) };
-                }
-                // SAFETY: the whole mapping.
-                unsafe { msync(base, LENGTH, MsyncFlags::SYNC) }?;
-                let mut names = rustix::fs::Dir::read_from(&listing)?;
-                while let Some(entry) = names.read() {
-                    entry?;
-                }
-            }
-            // SAFETY: nothing refers to it any more.
-            unsafe { munmap(base, LENGTH) }?;
-            Ok(byte)
-        }
-    });
-    let other = other.to_path_buf();
+    let stop = dir.join("stop-mapping");
+    let mut writer = Command::new("python3")
+        .args(["-c", MAPPER])
+        .args([&path, holder, &stop])
+        .stdout(Stdio::piped())
+        .spawn()?;
     for round in 0..10 {
-        let other = other.clone();
+        let other = other.to_path_buf();
         let elsewhere = thread::spawn(move || {
             fs::write(other.join(format!("beside{round}")), b"b")?;
             fs::read(other.join("mapped")).map(drop)
         });
         joined("the other mount", elsewhere)?;
-        check(
-            || "the mapping's writer ended".into(),
-            !writer.is_finished(),
-        )?;
+        let ended = writer.try_wait()?;
+        check(|| format!("the mapping's writer: {ended:?}"), ended.is_none())?;
         thread::sleep(Duration::from_millis(700));
     }
-    stop.store(true, Ordering::Release);
-    let last = joined("the mapping's writer", writer)?;
+    fs::write(&stop, b"")?;
+    until("the mapping's writer", PATIENCE, || {
+        !matches!(writer.try_wait(), Ok(None))
+    })?;
+    let done = writer.wait_with_output()?;
+    check(
+        || format!("the mapping's writer: {}", done.status),
+        done.status.success(),
+    )?;
+    let last: u8 = String::from_utf8_lossy(&done.stdout)
+        .trim()
+        .parse()
+        .map_err(io::Error::other)?;
     check(
         || "the mapped bytes did not arrive".into(),
-        fs::read(theirs)?.first() == Some(&last),
+        fs::read(other.join("mapped"))?.first() == Some(&last),
     )?;
     println!("LENT a mapping written while taken back");
     Ok(())
@@ -519,7 +512,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             every_point(dir, &in_a("points"), &export.join("points"))
         }
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
-        "mapped" => mapped_while_taken_back(&in_a("mapped"), &in_b("mapped")),
+        "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
