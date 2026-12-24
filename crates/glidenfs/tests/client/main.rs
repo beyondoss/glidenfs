@@ -171,6 +171,22 @@ fn a_lost_reply_does_not_run_a_request_twice() -> Outcome {
     Ok(())
 }
 
+#[test]
+fn calls_keep_their_connections() -> Outcome {
+    let server = Server::new("conns")?;
+    let (address, faults) = relay(server.address())?;
+    let one = client(address, "conns")?;
+    let me = me();
+    let root = volume(&one)?;
+    for _ in 0..50 {
+        one.getattr(&me, &root)?;
+    }
+    // EXCHANGE_ID, CREATE_SESSION and at most one for each of the 8 slots.
+    let accepted = faults.accepted.load(Ordering::SeqCst);
+    assert!(accepted <= 10, "{accepted} connections");
+    Ok(())
+}
+
 // RFC 8881 §8.4.2: after a restart a client reclaims its opens and locks in
 // the grace period, and nobody else takes them.
 #[test]

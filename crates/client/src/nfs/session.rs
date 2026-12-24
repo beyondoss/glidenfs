@@ -132,7 +132,8 @@ impl Drop for Pending<'_> {
     /// request does not overtake this one.
     fn drop(&mut self) {
         if let Some(mut slot) = self.slot.take() {
-            if !(self.sent.on_wire && slot.conn.as_mut().is_some_and(|c| c.receive().is_ok())) {
+            // Still unanswered, and the reply cannot be drained.
+            if self.sent.on_wire && slot.conn.as_mut().is_none_or(|c| c.receive().is_err()) {
                 slot.conn = None;
             }
             self.client.slots.put(slot);
@@ -205,6 +206,9 @@ fn arguments(ticket: Ticket, highest: u32, class: Class, ops: &Ops) -> Result<Ve
 }
 
 fn transmit(client: &Client, slot: &mut Slot, sent: &mut Sent) {
+    if slot.conn.as_ref().is_some_and(Conn::closed) {
+        slot.conn = None;
+    }
     let conn = match &mut slot.conn {
         Some(conn) => Ok(conn),
         empty => Conn::open(&client.route).map(|conn| empty.insert(conn)),

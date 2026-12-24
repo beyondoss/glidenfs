@@ -127,6 +127,8 @@ pub(crate) fn volume(client: &Client) -> Result<Vec<u8>> {
 pub(crate) struct Faults {
     /// Replies still to drop, each with its connection.
     pub(crate) drop_replies: AtomicU32,
+    /// Connections taken so far.
+    pub(crate) accepted: AtomicU32,
     /// Refuse new connections.
     pub(crate) down: AtomicBool,
     live: Mutex<Vec<TcpStream>>,
@@ -178,6 +180,7 @@ pub(crate) fn relay(server: SocketAddr) -> Result<(SocketAddr, Arc<Faults>)> {
             else {
                 continue;
             };
+            shared.accepted.fetch_add(1, Ordering::SeqCst);
             shared
                 .live
                 .lock()

@@ -1,7 +1,7 @@
 //! One TCP connection to the server: RFC 5531 record marking, the NFS program
 //! and AUTH_SYS. One request is outstanding on it at a time.
 use glidenfs_wire::xdr::{Input, Output};
-use rustix::net::{AddressFamily, SocketType, bind, connect, socket};
+use rustix::net::{AddressFamily, RecvFlags, SocketType, bind, connect, recv, socket};
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream},
@@ -87,6 +87,18 @@ impl Conn {
         stream.set_read_timeout(Some(route.stall))?;
         stream.set_nodelay(true)?;
         Ok(Self { stream, xid: 0 })
+    }
+
+    /// Whether the peer closed or reset this idle connection. A request sent
+    /// on it would never arrive, yet count as one that may have run.
+    pub(super) fn closed(&self) -> bool {
+        let mut byte = [0_u8; 1];
+        let flags = RecvFlags::PEEK | RecvFlags::DONTWAIT;
+        // Nothing to read is the one healthy answer: no reply is outstanding.
+        !matches!(
+            recv(&self.stream, &mut byte, flags),
+            Err(rustix::io::Errno::AGAIN)
+        )
     }
 
     /// Send one call of NFSv4's COMPOUND; `arguments` are its bytes.
