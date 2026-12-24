@@ -7,7 +7,7 @@
 
 use super::Flush;
 use crate::bounded::{Full, Weigh};
-use crate::holding::{By, Held};
+use crate::holding::{Held, Kind};
 use crate::op::Op;
 use crate::plan::{Entry, ObjectKind, Outcome};
 use crate::reply::{Change, Status};
@@ -319,11 +319,8 @@ impl<T: Types> State<T> {
 
     /// Whether any open of `object` is live.
     pub(crate) fn open_somewhere(&self, object: T::Object) -> bool {
-        self.states.by(&By::File(object)).any(|id| {
-            self.states
-                .get(id)
-                .is_some_and(|h| matches!(h.held, Held::Open { .. }))
-        })
+        self.on_file(object, Kind::Open, None)
+            .any(|(_, h)| matches!(h.held, Held::Open { .. }))
     }
 
     /// Whether nothing depends on the handle staying.

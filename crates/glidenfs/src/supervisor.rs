@@ -46,6 +46,11 @@ pub fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     }
 }
 
+/// The least `pids.max` of an export: a thread for each of 1,088 connections,
+/// 64 workers, and the rest of the process. Below it a connection is closed
+/// for want of a thread and its mount hangs.
+const MIN_THREADS: u32 = 1280;
+
 /// `--cgroup DIR MEMORY_BYTES THREADS`, before the server's flags.
 fn limits(args: &[OsString]) -> io::Result<(Option<Limits>, &[OsString])> {
     match args {
@@ -55,6 +60,15 @@ fn limits(args: &[OsString]) -> io::Result<(Option<Limits>, &[OsString])> {
                 memory: number(memory)?,
                 threads: number(threads)?,
             };
+            if limits.threads < MIN_THREADS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "--cgroup THREADS is {}: an export needs at least {MIN_THREADS}",
+                        limits.threads
+                    ),
+                ));
+            }
             Ok((Some(limits), rest))
         }
         // Only a test build serves an export that nothing limits.
@@ -115,12 +129,13 @@ impl Supervisor {
             usize::from(launcher.is_none()),
         )?;
         // Raises the descriptor limit, which every process inherits, and
-        // refuses one too small to serve before anything starts.
+        // refuses one too small to serve an export before anything starts.
         let slots = match &launcher {
             Some(launcher) => launcher.slots(groups.len())?,
             None => groups.len(),
         };
-        crate::descriptors::plan(slots)?;
+        // Each export's process has that limit to itself.
+        crate::descriptors::plan(1)?;
         // `REVOKE <port>` must mean one export.
         let mut ports = std::collections::HashSet::new();
         if flags.controlled() && launcher.is_none() && !groups.iter().all(|g| ports.insert(g.port))

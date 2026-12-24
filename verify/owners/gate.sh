@@ -75,7 +75,7 @@ echo "== start under a delegated systemd unit, as uid $user"
 cat >/usr/local/bin/gate-start.sh <<S
 #!/bin/sh
 cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup)
-exec ${prepare[*]} --cgroup "\$cg" ${one[*]} ${two[*]} -- /usr/local/bin/glidenfs --cgroup "\$cg" 536870912 512 --recovery --attested
+exec ${prepare[*]} --cgroup "\$cg" ${one[*]} ${two[*]} -- /usr/local/bin/glidenfs --cgroup "\$cg" 536870912 1280 --recovery --attested
 S
 chmod 755 /usr/local/bin/gate-start.sh
 start() {
@@ -181,10 +181,12 @@ controlled() {
     rm -f $marker /tmp/control /tmp/said /tmp/said.err
     mkfifo /tmp/control
     # With limits, so the marker's writer has to join the export's cgroup.
+    # A directory gets only the controllers that the one above it passes on.
+    echo "+cpu +io +memory +pids" >/sys/fs/cgroup/cgroup.subtree_control || return 1
     local cg; cg=$(mktemp -d /sys/fs/cgroup/gnfs-gate-XXXXXX) || return 1
     sh -c 'echo $$ >"$0/cgroup.procs" && exec "$@"' "$cg" "${prepare[@]}" --cgroup "$cg" --export "$ip" 20491 /srv/owners/e3 alice@GLIDENFS.TEST 270532610 \
         --identity 1000:1000 -- \
-        /usr/local/bin/glidenfs --cgroup "$cg" 536870912 512 --recovery --krb5i nfs/localhost@GLIDENFS.TEST --control-stdin \
+        /usr/local/bin/glidenfs --cgroup "$cg" 536870912 1280 --recovery --krb5i nfs/localhost@GLIDENFS.TEST --control-stdin \
         </tmp/control >/tmp/said 2>/tmp/said.err &
     server_pid=$!
     exec 9>/tmp/control
@@ -226,16 +228,17 @@ bash "$here/port.sh" "$bin" || failed=1
 echo "== a server that limits its exports limits the open helper too"
 # The controllers are on before the export is made, as they are for every
 # export added to a running server: the helper's limit files start as root's.
+echo "+cpu +io +memory +pids" >/sys/fs/cgroup/cgroup.subtree_control
 cg=/sys/fs/cgroup/gnfs-limits
-mkdir -p $cg/supervisor && echo "+memory +pids +cpu" >$cg/cgroup.subtree_control
+mkdir -p $cg/supervisor && echo "+io +memory +pids +cpu" >$cg/cgroup.subtree_control
 # The server runs inside the directory, as a unit's does.
 (echo "$BASHPID" >$cg/supervisor/cgroup.procs && exec /usr/local/bin/glidenfs-prepare --user $user:$user \
     --cgroup $cg --export "$ip" 20502 /srv/sweep/e1 "$ip" 281000000 -- \
-    /usr/local/bin/glidenfs --cgroup $cg 1073741824 256 --recovery --attested) \
+    /usr/local/bin/glidenfs --cgroup $cg 1073741824 1280 --recovery --attested) \
     </dev/null >/tmp/limits.said 2>/tmp/limits.err &
 server_pid=$!
 check limits-starts wait_for grep -qx READY /tmp/limits.said
-check limits-on-the-helper grep -qx 16777216 $cg/export-281000000.open/memory.max
+check limits-on-the-helper grep -qx 1073741824 $cg/export-281000000.open/memory.max
 kill -TERM $server_pid 2>/dev/null; wait $server_pid 2>/dev/null
 
 echo "== a file of an id the export does not have: no client reaches it"

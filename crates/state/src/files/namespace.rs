@@ -5,6 +5,7 @@
 
 use crate::holding::{Claimants, Holding};
 use crate::op::{How, MAX_OWNER, Op, Share};
+use crate::plan::Table;
 use crate::plan::{At, Done, Entry, ObjectKind, Undo, Work};
 use crate::reply::{Change, Res, Status};
 use crate::reserve::{Claim, Resource};
@@ -201,14 +202,14 @@ impl<T: Types> State<T> {
     }
 
     /// No room for another open. DELAY would be told for ever while the opens
-    /// stay, and no other status in OPEN's list says the server's table is
-    /// full, so the answer is SERVERFAULT (§15.1.1.6: "An error occurred on the
-    /// server that does not map to any of the specific legal NFSv4.1 protocol
-    /// error values"), as Linux nfsd answers a full file table.
+    /// stay; §15.2 lists NFS4ERR_DQUOT for OPEN (§15.1.4.2: "The user's
+    /// resource limit on the server has been exceeded"), which a program
+    /// reads as a limit it met.
     fn states_full(&mut self, ctx: &mut Ctx<T>, key: Key) -> Next<T> {
-        let answer = Status::ServerFault;
-        self.make_room(ctx, key, Room::States)
-            .unwrap_or(Next::fail(answer))
+        self.make_room(ctx, key, Room::States).unwrap_or_else(|| {
+            ctx.out.full = Some(Table::Opens);
+            Next::fail(Status::Quota)
+        })
     }
 
     /// The second look. A changed answer releases everything.
@@ -492,7 +493,7 @@ impl<T: Types> State<T> {
             Claimants::Refuse(_) => Some(Next::fail(refusal)),
             Claimants::Record(loser) => Some(self.record_first(ctx, key, loser)),
             Claimants::Revoke(ids) => {
-                self.revoke(ctx, ids);
+                self.revoke(ctx, &ids);
                 None
             }
         }

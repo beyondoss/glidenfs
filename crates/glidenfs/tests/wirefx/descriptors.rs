@@ -5,9 +5,9 @@
 //! What the expectations come from. RFC 8881 §15.1.1.3 (NFS4ERR_DELAY): "The
 //! client should wait and then try the request with a new slot and sequence
 //! value." A request that can only succeed after its own program closes a
-//! file must therefore not get DELAY. §15.1.1.6 (NFS4ERR_SERVERFAULT): "An
-//! error occurred on the server that does not map to any of the specific
-//! legal NFSv4.1 protocol error values."
+//! file must therefore not get DELAY. §15.1.4.2 (NFS4ERR_DQUOT): "Resource
+//! (quota) hard limit exceeded. The user's resource limit on the server has
+//! been exceeded."
 use crate::{
     limited::Limited,
     wire::{Client, How, Res, fail, nfs},
@@ -17,7 +17,7 @@ use std::{
     process::Stdio,
 };
 
-const SERVERFAULT: u32 = 10006;
+const DQUOT: u32 = 69;
 const READ: u32 = 1;
 const DENY_NONE: u32 = 0;
 
@@ -48,14 +48,15 @@ fn one_program_holds_more_than_128_and_more_than_1024_files_open() -> Res<()> {
     Ok(())
 }
 
-// §15.1.1.6, and §15.2 lists NFS4ERR_SERVERFAULT for OPEN. Past the last
+// §15.1.4.2, and §15.2 lists NFS4ERR_DQUOT for OPEN. Past the last
 // record the refusal is the same however often it is asked (never DELAY),
 // the open files stay usable, and a CLOSE makes room for one more. The cap is
 // per export: a neighbour still opens (rows ST-O38, ST-T14).
 #[test]
 fn past_the_open_limit_the_answer_ends_and_a_close_makes_room() -> Res<()> {
     let limit = 512;
-    let opens = glidenfs_kernels::descriptors::plan(limit, 2)
+    // Each export's process has the limit to itself.
+    let opens = glidenfs_kernels::descriptors::plan(limit, 1)
         .ok_or("no plan")?
         .opens;
     let server = Limited::start("past", 2, (limit, limit))?;
@@ -69,7 +70,7 @@ fn past_the_open_limit_the_answer_ends_and_a_close_makes_room() -> Res<()> {
     }
     for _ in 0..3 {
         let refused = open_one(&mut c, opens)?.err();
-        if refused != Some(SERVERFAULT) {
+        if refused != Some(DQUOT) {
             return fail(format!("OPEN past the limit got {refused:?}"));
         }
     }

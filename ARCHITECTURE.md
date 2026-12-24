@@ -61,7 +61,7 @@ chown -R 4294967294:4294967294 ROOT/private
 A Kerberos export also needs `ROOT/private/keytab` and an `--identity`.
 
 `DIR` is a cgroup v2 directory the launcher delegated to the server's user
-(systemd: `Delegate=yes`), with the `cpu`, `memory` and `pids` controllers.
+(systemd: `Delegate=yes`), with the `cpu`, `io`, `memory` and `pids` controllers.
 The server must be inside it, as the launcher's cgroup of it or a descendant.
 `glidenfs-prepare`
 names the same `DIR` (with `--add` too): it records `DIR/export-BASE` in the
@@ -456,7 +456,7 @@ connection that sends an RPC REPLY is closed like one that sends a call.
 Process-wide pools share one rule, `glidenfs_kernels::budget` (Verus), applied
 by `pool::Pool` and nothing else: each export has a floor no neighbour can take
 (`total / exports`, at most the ceiling), never exceeds its ceiling, and is
-refused, never queued, beyond either. Connections (512, ceiling 256, floor at
+refused, never queued, beyond either. Connections (1,088, floor at
 least 2) and writeback witness permits (1024, ceiling 128) use it. A server
 whose floors do not fit a pool refuses to start. Lock ranges are bounded per export
 only. The pool's bookkeeping is the kernel's too
@@ -680,20 +680,36 @@ the top of [`rpc.rs`](crates/glidenfs/src/rpc.rs).
 [`crates/wire`](crates/wire/src/lib.rs) holds what both ends put on the wire: the XDR
 codec, the status codes with their errnos, and the messages of the
 [ownership program](crates/wire/src/owner.rs), which the server does not serve yet.
-Each server invocation accepts at most 256 exports. An export's process sizes
-its shares as one of that many: a floor of `max(2, 512 / exports)` connection
-slots (at most 256), a fore channel, a back channel and a spare, plus what the
-floors leave of 512, never past 256. A small [descriptor limit](#descriptors)
-lowers the 512. The `budget` kernel (Verus) grants those slots. The pools were
-made for one process shared by every export; with one export in each process
-nothing competes for the shared remainder, so the host-wide total is no longer
-512 but at most `exports` times one export's cap. The same holds for the
-writeback and courtesy pools. New connections over the limit close
-without an RPC reply. Transient OS resource failures during poll, accept or
+Each server invocation accepts at most 256 exports. Each is a process of its
+own and takes the whole budget of one: 1,088 connections (one for each of the
+1,024 clients it records for a restart, and 64), 1,024 writeback witnesses
+(128 at most), 64 workers, 16 helper lanes, 64 MiB of sessions and its own
+descriptor table. The `--launcher` slot count limits how many exports run at
+once and divides nothing. A small [descriptor limit](#descriptors) lowers the
+connections. New connections over the cap close without an RPC reply, so a
+mount that meets it waits; it is counted as `connections_refused`. Transient
+OS resource failures during poll, accept or
 connection thread spawn pause that listener for 100 ms. Fatal listener failures
 and worker panics stop that export's process, and the supervisor replaces it. A
 slot reserves neither a descriptor nor OS memory. The supervisor holds two
 descriptors per export and two pipes per running process.
+
+**What the launcher must give.** `pids.max` (`THREADS`) of at least 1,280, or
+the server does not start: each connection has a reader thread. `memory.max`
+(`MEMORY_BYTES`) of at least 1 GiB. Measured with one export: 400 KiB idle (and
+720 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
+lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. Writes
+fill the rest with cached pages, up to the limit. The host's
+worst case is `MEMORY_BYTES` times the exports.
+
+A write that is not synced starts its 8 MiB window's writeback once it reaches
+the window's end. Without that a fast writer fills its export's memory with dirty
+pages, and Linux 6.12's multi-generational LRU kills it at `memory.max` without
+writing them out, as it does a plain `dd` in a cgroup of the same size. Writes
+that stay inside a window start nothing: a client that writes small pieces all
+over a large file, faster than the kernel's periodic writeback and without a
+COMMIT, can still get its export killed there. The export restarts and the client
+sends those writes again.
 
 ### Which thread runs a request
 
@@ -805,13 +821,18 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
 * **A connection** has at most `CONNECTION_REPLIES` = 32 requests running or
   waiting to be sent. Its reader then stops reading, and TCP pushes back.
 * **An export's buffers** are bounded by
-  `64 MiB + connections x 2 x 73,732`, at most about 100 MiB with 256
+  `64 MiB + connections x 2 x 73,732`, at most about 220 MiB with 1,088
   connections. Its readers stop at 64 MiB lent; one with nothing outstanding
   still gets a small request, so no connection is starved. Large buffers are
   never lent past the 64 MiB. Returned buffers the pool keeps add at most
   another 64 MiB.
-* **Threads** are one reader per connection (at most 256), one for the
-  listener, and at most `min(64, 1024 / exports)` workers, started when a request
+* **A waiting connection holds no buffer.** A reader takes its two only once a
+  record is arriving, so silent connections cost the others nothing, however
+  many an export holds. A peer that sends part of a record on hundreds of
+  connections and stops still holds theirs until their idle timeout, and large
+  records wait meanwhile; it delays its own export alone.
+* **Threads** are one reader per connection (at most 1,088), one for the
+  listener, and at most 64 workers, started when a request
   needs one and gone after a second without work, so an idle export holds none.
   `pids.max` of the export's cgroup caps them all.
 * **Memory** of the whole export process, page cache included, is capped by
@@ -819,7 +840,7 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   64 MiB of buffers is not another's problem. Without a cgroup limit the worst
   case across exports is exports x 64 MiB (16 GiB at 256 exports).
 * **Descriptors.** See [Descriptors](#descriptors). Each export's process has a
-  limit of its own and divides it as one process serving all the exports would.
+  limit of its own and divides all of it.
   A connection that has had a request leave its reader, or carries a callback
   path, holds an eventfd for each. Without a spare descriptor its reader looks
   again every 10 ms.
@@ -1187,41 +1208,38 @@ keeps reaching it.
 
 At start the server raises its soft `RLIMIT_NOFILE` to the hard limit and
 divides it (`glidenfs_kernels::descriptors`, Verus). It refuses to start below
-`16 + (62 + lanes) * exports` for four exports or more (112 for one, 184 for two,
-256 for three), where `lanes` is `min(16, 1024 / exports)`, and names the number. The plan proves that everything below, held at once, fits the
-limit.
+112, what one export needs, and names the number. The plan proves that
+everything below, held at once, fits the limit.
 
 | Consumer | Descriptors | At most |
 | --- | --- | --- |
 | Standard streams, control pipe, startup files | 8 | 8 |
-| Listener, export root, revocation marker directory | 3 per export | 768 |
-| Lanes to the volume's open helper | `lanes` per export | 1,024 |
-| Connections: socket, reader's eventfd, callback eventfd | 3 each | 512 connections |
-| Writeback witnesses | 1 each | 1,024, 128 per export |
-| Running requests (lookups, reopens, directory handles, staged files) | set aside | 9,216: six for each of 512 readers and 1,024 workers |
-| Resident objects, one pinned descriptor each | per export | 131,073 |
+| Listener, export root, revocation marker directory | 3 | 3 |
+| Lanes to the volume's open helper | 16 | 16 |
+| Connections: socket, reader's eventfd, callback eventfd | 3 each | 1,088 connections |
+| Writeback witnesses | 1 each | 1,024, 128 at once |
+| Running requests (lookups, reopens, directory handles, staged files) | set aside | 12,672: six for each of 1,088 readers and 1,024 workers |
+| Resident objects, one pinned descriptor each | | 131,073 |
 | OPEN data descriptors (the data slots) | as many as resident objects | 131,073 |
 
-Above the minimum, connections, writeback and running requests grow with the
-limit until they reach their maximum; the exports divide the rest equally
-between their two tables. An export holds as many OPEN records as its table,
-less its writeback ceiling and four objects that one request holds. Under
-systemd's default hard limit of 524,288, one export holds 130,941 open files
-and each of two about 128,000.
+Each export's process has the limit to itself. Above the minimum, connections,
+writeback and running requests grow with it until they reach their maximum;
+the rest is split equally between the two tables. An export holds as many OPEN
+records as its table, less its writeback ceiling and four objects that one
+request holds: 130,941 open files under systemd's default hard limit of
+524,288, however many exports the server has.
 
-A limit below about 147,000 sets aside less than every request could need at
+A limit below about 150,000 sets aside less than every request could need at
 once. A request that then finds no descriptor is answered DELAY, and another
 request's end cures it.
 
-**A full table.** OPEN past the export's records is answered
-NFS4ERR_SERVERFAULT, and counted as `open_table_refused`. Only a CLOSE frees a
-record, and the program that holds them may be the one asking, so DELAY, which a
-client retries without end, is wrong. NFS4ERR_RESOURCE is not part of NFSv4.1,
-and RFC 8881 §15.1.1.6 gives SERVERFAULT for an error that maps to no specific
-value; §15.2 lists it for every operation. A Linux client reports
-`EREMOTEIO` ("Remote I/O error") from `open`. Open files never fill
-the resident table, so CLOSE, PUTFH and LOOKUP keep working, and DELAY from that
-table means an entry is busy: in use by a request, or holding unstable writes.
+**A full table.** OPEN past the export's records is answered NFS4ERR_DQUOT
+(§15.2 lists it for OPEN; a Linux client reports `EDQUOT`, "Disk quota
+exceeded"), and counted as `open_table_refused`. Only a CLOSE frees a record,
+and the program that holds them may be the one asking, so DELAY, which a client
+retries without end, is wrong. Open files never fill the resident table, so
+CLOSE, PUTFH and LOOKUP keep working, and DELAY from that table means an entry
+is busy: in use by a request, or holding unstable writes.
 
 FIFO eviction skips active references, detached nodes, and entries with
 outstanding unstable writes. After a fresh permission check, owners of
@@ -1658,17 +1676,17 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 
 ## Limits of this implementation
 
-- An export can hold 4,096 lock states (one per lock owner and file) and
-  65,536 ranges, with up to
-  4,096 ranges per lock state. A LOCK scans every lock state on its file while
-  State is locked, so the first number needs an index by file before it grows. A LOCK that would pass a lock state's bound, or
+- An export can hold 65,536 lock states (one per lock owner and file) and
+  65,536 locked ranges in all, 4,096 per lock state. States are found by file
+  and owner, and ranges by file, length class and first byte, so a LOCK does
+  not pass the locks elsewhere in the file. A LOCK that would pass a lock state's bound, or
   that the export has no room for, answers SERVERFAULT (§15.1.1.6) and changes
   nothing: waiting frees neither. Splitting a range on partial LOCKU can require
   another entry; past either range limit the server preserves the old state and
   returns LOCK_RANGE. The operator sees `lock_table_refused` or
   `range_table_refused`. Check client behavior under saturation before relying on
-  partial unlocks. An OPEN past the export's opens answers SERVERFAULT
-  (§15.1.1.6), which a UNIX client reports as EIO.
+  partial unlocks. An OPEN past the export's opens answers DQUOT
+  (§15.1.4.2), which a Linux client reports as `EDQUOT`.
 - Under Kerberos an export keeps 64 contexts, below the 1,024 clients it
   records, and the peers of a live export cannot be added to. Both need a
   design.

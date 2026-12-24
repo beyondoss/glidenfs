@@ -34,7 +34,7 @@ class Server:
         self.ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         command = ["sh", "-c", 'echo $$ >"$0/supervisor/cgroup.procs" && exec "$@"', served,
                    PREPARE, "--user", f"{USER}:{USER}", "--cgroup", self.dir, "--export", ip, str(port), root, ip, str(base),
-                   "--", SERVER, "--cgroup", served, "536870912", "512", "--launcher", "4", "--recovery", "--attested", *flags]
+                   "--", SERVER, "--cgroup", served, "536870912", "1280", "--launcher", "4", "--recovery", "--attested", *flags]
         with open(self.log, "w") as log:
             self.proc = subprocess.Popen(command, stdin=theirs, stdout=subprocess.PIPE, stderr=log,
                                          env={**os.environ, **(env or {})})
@@ -109,7 +109,7 @@ with open(ORPHAN, "w") as f:
             "        os.closerange(0, 65536)\n        time.sleep(3600)\n    os._exit(0)\nos.wait()\n")
 os.chmod(ORPHAN, 0o755)
 reset()
-sh(f"echo '+cpu +memory +pids' >{GROUPS}/cgroup.subtree_control")
+sh(f"echo '+cpu +io +memory +pids' >{GROUPS}/cgroup.subtree_control")
 roots = [volume(n)[0] for n in (1, 2, 3)]
 one, two, three = roots
 

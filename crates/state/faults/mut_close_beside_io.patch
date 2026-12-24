@@ -2,7 +2,7 @@ model: remove-open
 red: no descriptor closed in use
 --- a/crates/state/src/holding/open.rs
 +++ b/crates/state/src/holding/open.rs
-@@ -146,7 +146,7 @@
+@@ -143,7 +143,7 @@ impl<T: Types> State<T> {
              Ok(open) => open,
              Err(status) => return Next::fail(status),
          };
@@ -10,4 +10,4 @@ red: no descriptor closed in use
 +        if false && !self.acquire(ctx, key, &[Claim::exclusive(Resource::Object(file))]) {
              return Next::Wait;
          }
-         let under: Vec<u64> = self
+         let Some(client) = self.states.get(open).map(|h| h.client) else {
