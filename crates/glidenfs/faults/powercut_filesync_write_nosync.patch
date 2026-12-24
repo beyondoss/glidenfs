@@ -1,0 +1,13 @@
+A FILE_SYNC4/DATA_SYNC4 write replies before its data and metadata are synced (18.32.3).
+powercut: --no-server
+--- a/crates/glidenfs/src/volume/execute/transfer.rs
++++ b/crates/glidenfs/src/volume/execute/transfer.rs
+@@ -124,7 +124,7 @@
+             start_writeback(file, offset, *count)?;
+         }
+         if synced {
+-            self.writeback.sync(file)?;
++            let _ = file;
+             if let Some(drain) = drain {
+                 self.writeback.sync(drain)?;
+             }

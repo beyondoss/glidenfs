@@ -1,0 +1,13 @@
+The exclusive-create verifier is not stored (18.16.4). Seen only through a restarted server.
+powercut: --first-op 52 --limit 3
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -233,7 +233,7 @@
+                 verifier: *verifier,
+                 bits: attrs.bits,
+             };
+-            disk::caller::set_mark(who, &staged, &record.name())?;
++            let _ = record.name();
+         }
+         if let Some(size) = attrs.size {
+             staged.set_len(size)?;

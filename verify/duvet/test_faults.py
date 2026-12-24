@@ -1,13 +1,14 @@
 """The deliberate faults stay applicable: every name has its patch, every patch
 says what must go red, and applies to the source as it is, without fuzz. That
-they still go red is what verify/faults.sh shows."""
+they compile is `verify/faults.sh --check`, and that they still go red is what
+verify/faults.sh shows."""
 from pathlib import Path
 import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 CRATES = [ROOT / "crates/kernels", ROOT / "crates/state", ROOT / "crates/glidenfs"]
-RED = ("verus: refused", "tests: ", "surface: ", "server: ", "krb5: ", "model: ", "sweep: ", "gate: ")
+RED = ("verus: refused", "tests: ", "surface: ", "server: ", "krb5: ", "model: ", "sweep: ", "gate: ", "powercut: ")
 
 
 def patches():

@@ -1,0 +1,14 @@
+Every fsync of the export is a no-op: FILE_SYNC data, COMMIT, SETATTR, directory syncs.
+powercut: --no-server
+--- a/crates/glidenfs/src/volume/execute/flush.rs
++++ b/crates/glidenfs/src/volume/execute/flush.rs
+@@ -54,7 +54,8 @@
+     pub(super) fn sync(&self, file: &File) -> std::result::Result<(), Failure> {
+         let other = self.seam.before_fsync(file);
+         let file = other.as_ref().unwrap_or(file);
+-        self.finish(file.sync_all())
++        let _ = file;
++        self.finish(Ok(()))
+     }
+ 
+     pub(crate) fn sync_filesystem(&self, on: &File) -> std::result::Result<(), Failure> {

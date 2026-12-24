@@ -1,0 +1,13 @@
+COMMIT returns OK without flushing the UNSTABLE data (18.3.3).
+powercut: --no-server
+--- a/crates/glidenfs/src/volume/execute/transfer.rs
++++ b/crates/glidenfs/src/volume/execute/transfer.rs
+@@ -138,7 +138,7 @@
+ 
+     pub(super) fn flush_file(&self, pin: &File, witness: Option<&data::Descriptor>) -> Outcome {
+         match witness {
+-            Some(witness) => self.writeback.sync(witness)?,
++            Some(_) => {}
+             // Nothing is pending. COMMIT has made its access check.
+             None => self
+                 .writeback
