@@ -587,6 +587,7 @@ impl Talk {
             procedure::RECALL => {
                 let recall = coded(wire::Recall::decode(&mut x))?;
                 let number = GrantId(recall.grant.0);
+                log(format_args!("lent: grant {} is asked back", number.0));
                 self.event(owner, host, Event::Recalled { number })?;
             }
             procedure::PROCEED => {

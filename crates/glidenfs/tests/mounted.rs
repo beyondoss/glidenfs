@@ -31,6 +31,7 @@ use std::{
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -530,7 +531,7 @@ fn permissions(dir: &Path) -> io::Result<()> {
 }
 
 /// The model's program for `seconds`, then the real ones where they are.
-fn programs(dir: &Path, export: &Path) -> io::Result<()> {
+fn programs(dir: &Path, export: &Path, address: SocketAddr) -> io::Result<()> {
     let model = |seconds: u64, kill| {
         let mut command = again("program")?;
         command.env(DIR, dir).env(SECONDS, seconds.to_string());
@@ -540,6 +541,8 @@ fn programs(dir: &Path, export: &Path) -> io::Result<()> {
     model(15, false)?;
     permissions(dir)?;
     model(40, true)?;
+    // Last: a folder taken back is not lent again for half a minute.
+    taken_back(dir, address, 10)?;
     if !Path::new(WORK).exists() {
         return Ok(());
     }
@@ -555,18 +558,13 @@ fn programs(dir: &Path, export: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn parent() -> io::Result<()> {
-    let server = Server::lending("mounted")?;
-    let dir = server.root().with_extension("mount");
-    let target = dir.join("mnt");
-    fs::create_dir_all(&target)?;
-    fs::write(
-        dir.join("export"),
-        server.root().as_os_str().as_encoded_bytes(),
-    )?;
-    let address = server.address();
+type Supervised = thread::JoinHandle<io::Result<()>>;
+
+/// Mount at `target` with a worker that keeps what it has under `dir`.
+fn mounted(dir: &Path, target: &Path, address: SocketAddr) -> io::Result<Supervised> {
+    fs::create_dir_all(target)?;
     let supervisor = {
-        let (dir, target) = (dir.clone(), target.clone());
+        let (dir, target) = (dir.to_owned(), target.to_owned());
         thread::spawn(move || {
             let device = mount::attach(&target)?;
             let said = OpenOptions::new()
@@ -590,11 +588,66 @@ fn parent() -> io::Result<()> {
         )?;
         thread::sleep(Duration::from_millis(20));
     }
-    let result = programs(&dir, server.root());
-    fuse::detach(&target)?;
-    let ended = supervisor
+    Ok(supervisor)
+}
+
+fn unmounted(target: &Path, supervisor: Supervised) -> io::Result<()> {
+    fuse::detach(target)?;
+    supervisor
         .join()
-        .map_err(|_| io::Error::other("the supervisor panicked"))?;
+        .map_err(|_| io::Error::other("the supervisor panicked"))?
+}
+
+/// The model's program for `seconds` while a second mount reads its folder all
+/// along, which takes it back from the first again and again.
+fn taken_back(dir: &Path, address: SocketAddr, seconds: u64) -> io::Result<()> {
+    let asked_back = || {
+        let said = fs::read_to_string(dir.join("said"))?;
+        io::Result::Ok(said.matches("is asked back").count())
+    };
+    let before = asked_back()?;
+    let other = dir.join("other");
+    let target = other.join("mnt");
+    let supervisor = mounted(&other, &target, address)?;
+    let work = target.join(format!("w{seconds}"));
+    let stop = AtomicBool::new(false);
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                // What it finds is moving under it: only the reading matters.
+                drop(walk(&work, Path::new(""), &mut Tree::new()));
+                thread::sleep(Duration::from_millis(700));
+            }
+        });
+        let mut command = again("program")?;
+        command.env(DIR, dir).env(SECONDS, seconds.to_string());
+        let result = run(dir, command, Duration::from_secs(seconds + 180), false);
+        stop.store(true, Ordering::Relaxed);
+        result
+    });
+    unmounted(&target, supervisor)?;
+    result?;
+    // A folder taken back is not lent again for half a minute, so once is what
+    // there is to see.
+    check(
+        || "nothing was taken back".into(),
+        asked_back()? > before,
+    )
+}
+
+fn parent() -> io::Result<()> {
+    let server = Server::lending("mounted")?;
+    let dir = server.root().with_extension("mount");
+    let target = dir.join("mnt");
+    fs::create_dir_all(&target)?;
+    fs::write(
+        dir.join("export"),
+        server.root().as_os_str().as_encoded_bytes(),
+    )?;
+    let address = server.address();
+    let supervisor = mounted(&dir, &target, address)?;
+    let result = programs(&dir, server.root(), address);
+    let ended = unmounted(&target, supervisor);
     result?;
     ended?;
     let said = fs::read_to_string(dir.join("said"))?;
