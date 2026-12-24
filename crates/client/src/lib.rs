@@ -9,6 +9,7 @@ pub mod fuse;
 pub mod kept;
 pub mod nfs;
 pub mod privileges;
+pub mod ring;
 pub mod supervisor;
 mod sync;
 
