@@ -1,0 +1,125 @@
+//! Files nobody owns.
+use super::*;
+
+/// Not owned: names and attributes are asked every time.
+pub(super) fn shared_names_and_attributes(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("shared", b"one")?;
+    check("size", std::fs::metadata(&a)?.len() == 3)?;
+    std::fs::write(&b, b"three")?;
+    check("size after write", std::fs::metadata(&a)?.len() == 5)?;
+    std::fs::set_permissions(&b, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    check("mode", std::fs::metadata(&a)?.mode() & 0o777 == 0o600)?;
+    let moved = m.b.join("shared-moved");
+    std::fs::rename(&b, &moved)?;
+    check("renamed away", !a.try_exists()?)?;
+    check("renamed to", m.a.join("shared-moved").try_exists()?)?;
+    std::fs::write(&b, b"a new file")?;
+    check(
+        "another file under the name",
+        std::fs::metadata(&a)?.len() == 10,
+    )?;
+    std::fs::remove_file(&b)?;
+    check("removed", !a.try_exists()?)
+}
+
+/// Not owned: clean pages are kept, and dropped when the file changed.
+pub(super) fn shared_clean_pages(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("shared-pages", &[b'1'; 9000])?;
+    all(&open(&a)?)?;
+    let reads = count(&b, "user.reads")?;
+    all(&open(&a)?)?;
+    check("unchanged, read again", count(&b, "user.reads")? == reads)?;
+    open(&b)?.write_all_at(&[b'2'; 9000], 0)?;
+    same(
+        "after a change and an open",
+        &all(&open(&a)?)?,
+        &[b'2'; 9000],
+    )
+}
+
+/// Not owned: dirty mapped pages reach the server at msync and at close.
+pub(super) fn shared_dirty_pages(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("shared-map", &[b'-'; 8192])?;
+    let file = open(&a)?;
+    let map = Map::new(&file, 8192, true)?;
+    map.write(100, b"by msync");
+    map.sync()?;
+    same("msync", &server(&b, "user.server")?[100..108], b"by msync")?;
+    map.write(5000, b"by close");
+    drop(map);
+    drop(file);
+    same(
+        "close",
+        &server(&b, "user.server")?[5000..5008],
+        b"by close",
+    )?;
+    let looks = count(&b, "user.looks")?;
+    std::fs::metadata(&a)?;
+    println!(
+        "NOTE requests for one stat of a file not owned: {}",
+        count(&b, "user.looks")? - looks
+    );
+    Ok(())
+}
+
+/// Not owned: a program with the file open sees a change at its next read.
+pub(super) fn open_across_a_change(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("held-open", &[b'1'; 5000])?;
+    let file = open(&a)?;
+    all(&file)?;
+    open(&b)?.write_all_at(&[b'2'; 5000], 0)?;
+    same("same size", &all(&file)?, &[b'2'; 5000])?;
+    open(&b)?.write_all_at(&[b'3'; 4000], 5000)?;
+    let longer = all(&file)?;
+    check(
+        "appended to",
+        longer.len() == 9000 && longer[5000..] == [b'3'; 4000],
+    )?;
+    open(&b)?.set_len(10)?;
+    same("cut short", &all(&file)?, &[b'2'; 10])
+}
+
+/// A server whose mtime did not move between two writes of one size.
+pub(super) fn same_mtime(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("coarse", &[b'1'; 5000])?;
+    let file = open(&a)?;
+    all(&file)?;
+    control(&b, "coarse")?;
+    open(&b)?.write_all_at(&[b'2'; 5000], 0)?;
+    let got = all(&file);
+    control(&b, "fine")?;
+    same("same size, same mtime", &got?, &[b'2'; 5000])
+}
+
+/// `O_APPEND` when the kernel's idea of the length is old.
+pub(super) fn append_with_an_old_size(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("append", &[b'x'; 100])?;
+    let mut file = OpenOptions::new().read(true).append(true).open(&a)?;
+    all(&file)?;
+    OpenOptions::new()
+        .append(true)
+        .open(&b)?
+        .write_all(&[b'b'; 100])?;
+    file.write_all(&[b'c'; 100])?;
+    let at = file.stream_position()?;
+    let want = [[b'x'; 100], [b'b'; 100], [b'c'; 100]].concat();
+    same("server", &server(&b, "user.server")?, &want)?;
+    same("same descriptor", &all(&file)?, &want)?;
+    println!(
+        "NOTE position after the append: {at}, the file's end is {}",
+        want.len()
+    );
+    Ok(())
+}
+
+/// A shared mapping that is only read follows once the program asks for the
+/// file's length, as it must before it can know what to map.
+pub(super) fn mapped_reads(m: &Mounts) -> io::Result<()> {
+    let (a, b) = m.file("mapped", &[b'1'; 8192])?;
+    let file = File::open(&a)?;
+    let map = Map::new(&file, 8192, false)?;
+    same("first", &map.read(4096, 4), b"1111")?;
+    open(&b)?.write_all_at(&[b'2'; 8192], 0)?;
+    file.metadata()?;
+    same("after fstat", &map.read(4096, 4), b"2222")
+}

@@ -1,0 +1,102 @@
+//! What the guest kernel may answer without us (design-client.md section 5).
+//!
+//! The kernel caches names, attributes and pages. These are all the choices
+//! the client makes about them; `tests/cache` holds each against a real kernel
+//! while a second sandbox changes the same files.
+//!
+//! The rules that are not a value here, each one a call to
+//! [`Notifier`](crate::fuse::Notifier):
+//! - taking a file back: forget its names and itself before giving it up;
+//! - a lock: forget the file before the program is told it has the lock, and
+//!   again before the server is told it is gone, which writes dirty mapped
+//!   pages back while the lock is still held;
+//! - a new VMClock generation: forget every file, at the next request and on a
+//!   timer, because reads of resident mapped pages send no request.
+use crate::fuse::{flag, fopen};
+use std::time::Duration;
+
+/// What is asked of the kernel at INIT. Never the writeback cache: with it the
+/// kernel keeps its own size and mtime for a file it knows, so a change made
+/// elsewhere is never seen. `AUTO_INVAL_DATA` has it drop pages when the size
+/// or mtime we report moved, and ask before a read once attributes expire.
+pub const INIT_FLAGS: u32 =
+    flag::ASYNC_READ | flag::AUTO_INVAL_DATA | flag::POSIX_LOCKS | flag::FLOCK_LOCKS;
+
+/// What every OPEN answers: pages outlive the open. What changed elsewhere is
+/// dropped by the lookup or the read that sees the new size or mtime.
+pub const OPEN_FLAGS: u32 = fopen::KEEP_CACHE;
+
+/// The longest the kernel is trusted with a name or an attribute.
+pub const LONGEST: Duration = Duration::from_secs(1);
+
+/// How long the kernel may trust what it is told of a file. `owned` is what is
+/// left of the local lease, or `None` when the file is not owned, is being
+/// taken back, or is locked at the server.
+pub fn valid(owned: Option<Duration>) -> Duration {
+    owned.map_or(Duration::ZERO, |left| left.min(LONGEST))
+}
+
+/// What the kernel was last told of a file, and the server's change attribute
+/// then.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Told {
+    /// The server's change attribute.
+    pub change: u64,
+    /// The length.
+    pub size: u64,
+    /// The mtime shown: seconds and nanoseconds.
+    pub mtime: (u64, u32),
+}
+
+/// What to tell the kernel now that the server says `now`.
+///
+/// The kernel notices a change only by size or mtime, and a server's clock is
+/// coarse: two writes can leave both as they were. Then the mtime shown moves
+/// by a nanosecond. A notification cannot do this job: sent before the reply
+/// it makes the kernel drop the reply's attributes, sent after it the program
+/// has already read the old pages.
+pub fn shown(before: Option<Told>, now: Told) -> Told {
+    let Some(before) = before else {
+        return now;
+    };
+    if before.change == now.change && before.size == now.size {
+        // Unchanged: keep showing what was shown.
+        return before;
+    }
+    if before.size != now.size || before.mtime != now.mtime {
+        return now;
+    }
+    let (seconds, nanos) = before.mtime;
+    let mtime = match nanos.checked_add(1) {
+        Some(next) if next < 1_000_000_000 => (seconds, next),
+        _ => (seconds.saturating_add(1), 0),
+    };
+    Told { mtime, ..now }
+}
+
+/// Where a WRITE lands in a file that is `end` bytes long. The kernel picks an
+/// `O_APPEND` offset from its own idea of the length, which may be old; pages
+/// it writes back are where it says.
+pub fn write_at(offset: u64, append: bool, writeback: bool, end: u64) -> u64 {
+    if append && !writeback { end } else { offset }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Design section 5, "timeout = remaining local lease, at most 1 s", and 0
+    /// for a file that is not owned.
+    #[test]
+    fn trust_ends_with_the_lease() {
+        let ms = Duration::from_millis;
+        for (owned, expected) in [
+            (None, 0),
+            (Some(0), 0),
+            (Some(300), 300),
+            (Some(9000), 1000),
+        ] {
+            assert_eq!(valid(owned.map(ms)), ms(expected), "{owned:?}");
+        }
+    }
+}

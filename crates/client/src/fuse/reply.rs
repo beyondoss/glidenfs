@@ -1,5 +1,6 @@
 //! What the kernel reads back, laid out as `fuse.h` has it.
 use super::{Lock, abi::packed};
+use std::time::Duration;
 
 /// `struct fuse_attr`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -49,26 +50,33 @@ fn attr(a: &Attr) -> [u8; 88] {
     ])
 }
 
-/// A name's answer: the node, and for how many seconds the kernel may trust
-/// the name and the attributes.
-pub fn entry(node: u64, generation: u64, valid: u64, a: &Attr) -> [u8; 128] {
+/// A name's answer: the node, and for how long the kernel may trust the name
+/// and the attributes.
+pub fn entry(node: u64, generation: u64, valid: Duration, a: &Attr) -> [u8; 128] {
+    let (seconds, nanos) = (valid.as_secs(), valid.subsec_nanos());
     packed(&[
         &node.to_ne_bytes(),
         &generation.to_ne_bytes(),
-        &valid.to_ne_bytes(),
-        &valid.to_ne_bytes(),
-        &[0; 8],
+        &seconds.to_ne_bytes(),
+        &seconds.to_ne_bytes(),
+        &nanos.to_ne_bytes(),
+        &nanos.to_ne_bytes(),
         &attr(a),
     ])
 }
 
 /// GETATTR's and SETATTR's answer.
-pub fn attributes(valid: u64, a: &Attr) -> [u8; 104] {
-    packed(&[&valid.to_ne_bytes(), &[0; 8], &attr(a)])
+pub fn attributes(valid: Duration, a: &Attr) -> [u8; 104] {
+    packed(&[
+        &valid.as_secs().to_ne_bytes(),
+        &valid.subsec_nanos().to_ne_bytes(),
+        &[0; 4],
+        &attr(a),
+    ])
 }
 
 /// OPEN's answer; CREATE's is [`entry`] and then this. `flags` are
-/// `FOPEN_*`.
+/// [`fopen`](super::fopen)'s.
 pub fn opened(handle: u64, flags: u32) -> [u8; 16] {
     packed(&[&handle.to_ne_bytes(), &flags.to_ne_bytes()])
 }

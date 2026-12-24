@@ -55,11 +55,23 @@ pub mod flag {
     pub const ASYNC_READ: u32 = 1;
     pub const POSIX_LOCKS: u32 = 1 << 1;
     pub const BIG_WRITES: u32 = 1 << 5;
+    pub const AUTO_INVAL_DATA: u32 = 1 << 12;
     pub const FLOCK_LOCKS: u32 = 1 << 10;
     pub const WRITEBACK_CACHE: u32 = 1 << 16;
     pub const PARALLEL_DIROPS: u32 = 1 << 18;
     pub const MAX_PAGES: u32 = 1 << 22;
 }
+
+/// What an OPEN's reply asks for.
+#[allow(missing_docs, reason = "the names are fuse.h's own")]
+pub mod fopen {
+    pub const DIRECT_IO: u32 = 1;
+    pub const KEEP_CACHE: u32 = 1 << 1;
+}
+
+/// What the server tells the kernel unasked (`enum fuse_notify_code`).
+pub(super) const NOTIFY_INVAL_INODE: i32 = 2;
+pub(super) const NOTIFY_INVAL_ENTRY: i32 = 3;
 
 /// The protocol spoken: the newest whose replies are laid out as here.
 const MAJOR: u32 = 7;
@@ -181,7 +193,8 @@ pub(super) fn packed<const N: usize>(fields: &[&[u8]]) -> [u8; N] {
     out
 }
 
-/// Write one reply. ENOENT, the request is no longer waiting, is not an error:
+/// Write one message: a reply to request `unique`, or with `unique` 0 the
+/// notification `error` names. ENOENT, the request is no longer waiting, is not an error:
 /// its caller gave up, or a dead server had answered it.
 pub(super) fn answer(device: BorrowedFd<'_>, unique: u64, error: i32, data: &[u8]) -> Result<()> {
     let len =

@@ -23,12 +23,14 @@
 //! found by [`Request::unique`].
 mod abi;
 mod call;
+mod notify;
 pub mod reply;
 mod slots;
 
-pub use abi::{Header, flag, opcode};
+pub use abi::{Header, flag, fopen, opcode};
 use abi::{INIT_OUT, InitOut};
 pub use call::{Call, Changes, Lock};
+pub use notify::Notifier;
 use slots::{Slot, Slots};
 use std::{
     fs::File,

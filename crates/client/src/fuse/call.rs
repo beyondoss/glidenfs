@@ -107,10 +107,15 @@ pub enum Call<'a> {
         offset: u64,
         size: u32,
     },
+    /// `append`: the file was opened `O_APPEND`, so `offset` is only what
+    /// the kernel believes the end to be. `writeback`: the kernel writes back
+    /// pages of its own cache, and `offset` is where they are.
     Write {
         handle: u64,
         offset: u64,
         data: &'a [u8],
+        append: bool,
+        writeback: bool,
     },
     Readdir {
         handle: u64,
@@ -118,9 +123,11 @@ pub enum Call<'a> {
         size: u32,
         plus: bool,
     },
+    /// `flock`: the owner whose whole-file lock ends with this handle.
     Release {
         directory: bool,
         handle: u64,
+        flock: Option<u64>,
     },
     Flush {
         handle: u64,
@@ -218,6 +225,11 @@ impl<'a> Args<'a> {
 const GETATTR_HANDLE: u32 = 1;
 const LOCK_FLOCK: u32 = 1;
 const DATA_ONLY: u32 = 1;
+/// `FUSE_WRITE_CACHE`, `FUSE_RELEASE_FLOCK_UNLOCK`.
+const WRITE_CACHE: u32 = 1;
+const FLOCK_UNLOCK: u32 = 2;
+/// `O_APPEND`, in an open file's flags.
+const APPEND: u32 = 0o2000;
 
 /// `struct fuse_setattr_in`.
 fn setattr<'a>(a: &mut Args<'a>) -> Option<Call<'a>> {
@@ -356,7 +368,8 @@ impl<'a> Call<'a> {
             // `struct fuse_read_in` and `fuse_write_in`, 40 bytes each.
             op::READ | op::READDIR | op::READDIRPLUS | op::WRITE => {
                 let (handle, offset, size) = (a.long()?, a.long()?, a.word()?);
-                let _rest: [u8; 20] = a.take()?;
+                // For a WRITE: `write_flags`, `lock_owner`, `flags`, padding.
+                let (kind, _owner, flags, _padding) = (a.word()?, a.long()?, a.word()?, a.word()?);
                 match opcode {
                     op::READ => Self::Read {
                         handle,
@@ -367,6 +380,8 @@ impl<'a> Call<'a> {
                         handle,
                         offset,
                         data: a.bytes(size)?,
+                        append: flags & APPEND != 0,
+                        writeback: kind & WRITE_CACHE != 0,
                     },
                     _ => Self::Readdir {
                         handle,
@@ -376,10 +391,15 @@ impl<'a> Call<'a> {
                     },
                 }
             }
-            op::RELEASE | op::RELEASEDIR => Self::Release {
-                directory: opcode == op::RELEASEDIR,
-                handle: a.long()?,
-            },
+            op::RELEASE | op::RELEASEDIR => {
+                let (handle, _open, release) = (a.long()?, a.word()?, a.word()?);
+                let owner = a.long()?;
+                Self::Release {
+                    directory: opcode == op::RELEASEDIR,
+                    handle,
+                    flock: (release & FLOCK_UNLOCK != 0).then_some(owner),
+                }
+            }
             op::FLUSH => {
                 let (handle, _unused, _padding) = (a.long()?, a.word()?, a.word()?);
                 Self::Flush {
