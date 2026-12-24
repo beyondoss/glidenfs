@@ -1,6 +1,12 @@
 //! The ownership RPC program (`glidenfs_wire::owner`): decode, check, answer.
 use super::calls::{From, Greeting, Ran};
-use crate::{export::Export, session::Bindings, status::NOTSUPP, xdr::Input, xdr::Output};
+use crate::{
+    export::Export,
+    session::{Bindings, SysCred},
+    status::NOTSUPP,
+    xdr::Input,
+    xdr::Output,
+};
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{self as wire, Answer, procedure},
@@ -9,7 +15,7 @@ use glidenfs_wire::{
 
 /// Whether `number` is a procedure an owner may call.
 pub(crate) fn has(number: u32) -> bool {
-    number <= procedure::WOKE
+    number <= procedure::WOKE || matches!(number, procedure::ADOPT | procedure::RENEW)
 }
 
 /// Read the whole of `args`: nothing may follow a message.
@@ -35,6 +41,7 @@ fn answer<'a, T: Xdr<'a>>(
 pub(crate) fn call(
     export: &Export,
     bindings: &mut Bindings,
+    sys: Option<&SysCred>,
     number: u32,
     args: &mut Input<'_>,
     out: &mut Output,
@@ -89,8 +96,9 @@ pub(crate) fn call(
                         handle: Bytes(&object[..]),
                     });
                     let made = wire::List::new(made.into_iter().collect()).ok_or(Malformed)?;
-                    Answer::Done(wire::Applied { upto, made }).encode(out)
+                    Answer::Done(wire::Apply::Taken(wire::Applied { upto, made })).encode(out)
                 }
+                Ok(Ran::Unplaced { at }) => Answer::Done(wire::Apply::Unplaced { at }).encode(out),
                 Ok(Ran::Failed { at, status }) => Answer::<()>::Failed { at, status }.encode(out),
                 Err(status) => answer::<()>(out, Err(status)),
             }
@@ -118,7 +126,24 @@ pub(crate) fn call(
                 owners.sleep(export, session, &principal, from, sleeping),
             )
         }
-        // META is not served yet: refused.
+        procedure::META => {
+            let meta = read(args)?;
+            match owners.meta(export, &meta, &principal, from, out) {
+                Ok(()) => Ok(()),
+                Err(status) => answer::<()>(out, Err(status)),
+            }
+        }
+        procedure::ADOPT => {
+            let adopt = read(args)?;
+            match owners.adopt(export, &adopt, &principal, sys, from) {
+                Ok(answered) => answered.encode(out),
+                Err(status) => answer::<()>(out, Err(status)),
+            }
+        }
+        procedure::RENEW => {
+            let renew = read(args)?;
+            answer(out, owners.renew(export, &renew, &principal, from))
+        }
         _ => answer::<()>(out, Err(NOTSUPP)),
     }
 }

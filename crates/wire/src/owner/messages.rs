@@ -1,7 +1,7 @@
 //! The arguments and results of each procedure.
 use super::{
-    ADOPTS, Change, Cursor, DEPTH, GRANTS, GrantId, HANDLES, List, Made, NODES, Object, OwnerId,
-    Position, Seq, SessionId,
+    ADOPTS, CHANGED, Change, Cursor, DEPTH, GRANTS, GrantId, HANDLES, List, Made, NODES, Object,
+    OwnerId, Position, Seq, SessionId,
 };
 use crate::{
     attr::{Attr, Time},
@@ -197,6 +197,44 @@ record! {
     }
 }
 
+/// APPLY's result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Apply<'a> {
+    /// See [`Applied`].
+    Taken(Applied<'a>),
+    /// The server cannot tell which folder a file of this change is in, so it
+    /// did nothing: the holder looks the file up by name, as plain NFS on its
+    /// session, and sends again from here.
+    Unplaced {
+        /// The change that was not taken.
+        at: Position,
+    },
+}
+
+impl<'a> Xdr<'a> for Apply<'a> {
+    fn encode(&self, out: &mut Output) -> Coded<()> {
+        match self {
+            Self::Taken(applied) => {
+                out.word(0);
+                applied.encode(out)
+            }
+            Self::Unplaced { at } => {
+                out.word(1);
+                at.encode(out)
+            }
+        }
+    }
+    fn decode(x: &mut Input<'a>) -> Coded<Self> {
+        Ok(match x.word()? {
+            0 => Self::Taken(Applied::decode(x)?),
+            1 => Self::Unplaced {
+                at: Position::decode(x)?,
+            },
+            _ => return Err(Malformed),
+        })
+    }
+}
+
 record! {
     /// SYNC: answer when everything up to here is durable.
     #[derive(Copy)]
@@ -219,6 +257,28 @@ record! {
         session: SessionId,
         /// The grant.
         grant: GrantId,
+    }
+}
+
+record! {
+    /// An object as it is after what was done under a grant.
+    #[derive(Copy)]
+    Changed {
+        /// Its inode number.
+        fileid: u64,
+        /// Its change attribute (§5.8.1.4).
+        change: u64,
+    }
+}
+
+record! {
+    /// RELEASE's result: the change attributes of the lent folder, first, and
+    /// of what the holder changed, so that it does not take its own changes for
+    /// another's. What does not fit is left out, and is read again. Empty when
+    /// the grant had already gone.
+    Released {
+        /// Each object.
+        changed: List<Changed, CHANGED>,
     }
 }
 

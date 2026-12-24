@@ -269,6 +269,16 @@ fn exclusive(m: &Owned, w: &World) -> bool {
     })
 }
 
+/// Owners whose lease has run out and who still hold something.
+fn silent(w: &World) -> BTreeSet<u64> {
+    w.server
+        .grants
+        .iter()
+        .map(|g| id_of(g.owner))
+        .filter(|o| w.lease.get(o).is_none_or(|&until| w.now >= until))
+        .collect()
+}
+
 /// Owners whose lease has run out, who still hold something, and whom State
 /// has not yet said so of.
 fn lapsed(w: &World) -> BTreeSet<u64> {
@@ -516,6 +526,9 @@ impl Model for Owned {
             out.push(Action::Drift);
         }
         out.extend(lapsed(w).into_iter().map(Action::Lapse));
+        if w.left.days > 0 && !silent(w).is_empty() {
+            out.push(Action::ADay);
+        }
         if let Some(&(owner, _)) = w.running.first() {
             out.push(Action::Finish(owner, true));
             if w.left.fails > 0 {
@@ -597,6 +610,7 @@ impl Model for Owned {
             Property::sometimes(LAPSED, |_, w: &World| {
                 w.server.logs.iter().any(|l| l.lapsed && !l.ending)
             }),
+            Property::sometimes(ENDED, |m: &Owned, w: &World| w.left.days < m.0.days),
             Property::sometimes(OPEN, |_, w: &World| w.opened[0] && w.holders[0].open),
             Property::sometimes(CROSSED, |_, w: &World| {
                 (0..2).any(|h| w.ready(h)) && !w.holders[0].h.entries.is_empty()
@@ -624,6 +638,7 @@ const ALONE: &str = "a lock is held without the server";
 const HANDED: &str = "a local lock is taken at the server on recall";
 const FULL: &str = "the log reaches its cap";
 const LAPSED: &str = "a lapsed owner keeps what nobody wants";
+const ENDED: &str = "an owner silent for a day is ended";
 const OPEN: &str = "a file open at take back is at the server";
 const CROSSED: &str = "a change is logged beside a rename at the server";
 const REBOOTED: &str = "a new boot holds durable changes";

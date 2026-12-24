@@ -1,0 +1,141 @@
+//! What the server does about owners without being asked: end the grace after a
+//! restart, send again the recalls that were not answered, and end the owners
+//! that have been silent too long (`ownership::expiry`). What the server had
+//! stays; what a holder had not sent is lost, and every end is reported.
+use super::Ownership;
+use crate::{core::Core, sync::lock, xdr::Result};
+use crate::{core::ObjectId, export::Export};
+#[cfg(test)]
+use glidenfs_kernels::ownership::server::Cooled;
+use glidenfs_kernels::ownership::{
+    Millis, OwnerId,
+    expiry::{Silent, expired},
+    server::Event,
+};
+use glidenfs_state::ClientId;
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
+
+impl Ownership {
+    /// As if every lease of the grace after a restart had run out.
+    #[cfg(test)]
+    pub(crate) fn run_grace_out_for_test(&self) {
+        if let Ok(mut table) = lock(&self.table) {
+            table.server.lease = Millis(0);
+        }
+    }
+
+    /// As if others had just contended for `node`, and would for ever.
+    #[cfg(test)]
+    pub(crate) fn contend_for_test(&self, node: glidenfs_kernels::ownership::Node) {
+        if let Ok(mut table) = lock(&self.table) {
+            table.server.cooled.push(Cooled {
+                node,
+                until: Millis(u64::MAX),
+            });
+        }
+    }
+
+    /// Once a second.
+    pub(crate) fn tick(&self, export: &Export) {
+        let core = &export.core;
+        if let Err(status) = self.sweep(export) {
+            crate::report::report(format_args!("kept files not swept: {}", status.0));
+        }
+        if !self.watched() {
+            return;
+        }
+        if let Err(status) = self.look_over(core) {
+            crate::report::report(format_args!("owners not looked over: {}", status.0));
+        }
+    }
+
+    /// Remove the hidden names of files nobody will ask for: their owner
+    /// holds no grant, so has nothing left to adopt, and no open holds them.
+    fn sweep(&self, export: &Export) -> Result<()> {
+        {
+            let mut table = lock(&self.table)?;
+            if table.server.grace || !table.unswept {
+                return Ok(());
+            }
+            table.unswept = false;
+        }
+        let swept = self.sweep_names(export);
+        if !matches!(swept, Ok(false)) {
+            lock(&self.table)?.unswept = true;
+        }
+        swept.map(drop)
+    }
+
+    /// Whether a name that may go later is left.
+    fn sweep_names(&self, export: &Export) -> Result<bool> {
+        let kept = export.volume.kept_names()?;
+        if kept.is_empty() {
+            return Ok(false);
+        }
+        // No client has this id: every open and lock there is.
+        let open: HashSet<ObjectId> = export
+            .core
+            .held_by_others(ClientId(0))
+            .into_iter()
+            .collect();
+        let mut left = false;
+        for (owner, name, object) in kept {
+            let owner = OwnerId(owner);
+            // Held so that no change of this owner's runs meanwhile.
+            let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
+            let mut made = lock(&log)?;
+            let holds = lock(&self.table)?
+                .server
+                .grants
+                .iter()
+                .any(|grant| grant.owner == owner);
+            if holds || open.contains(&object) {
+                left = true;
+                continue;
+            }
+            export.volume.forget_kept(&name)?;
+            made.unkept(object);
+        }
+        Ok(left)
+    }
+
+    fn look_over(&self, core: &Core) -> Result<()> {
+        self.end_grace(core)?;
+        // Who has something here, and the client it speaks through: asked of
+        // State once the table is unlocked.
+        let owners: Vec<(OwnerId, Option<ClientId>, Millis)> = {
+            let table = lock(&self.table)?;
+            let grants = table.server.grants.iter().map(|grant| grant.owner);
+            let logs = table.server.logs.iter().map(|log| log.owner);
+            grants
+                .chain(logs)
+                .collect::<BTreeSet<OwnerId>>()
+                .into_iter()
+                .map(|owner| {
+                    let client = table.peers.get(&owner).map(|peer| peer.client);
+                    let heard = table.heard.get(&owner).copied().unwrap_or(Millis(0));
+                    (owner, client, heard)
+                })
+                .collect()
+        };
+        let silent: Vec<Silent> = owners
+            .into_iter()
+            .filter(|(_, client, _)| client.is_none_or(|client| core.client_lapsed(client)))
+            .map(|(owner, _, since)| Silent { owner, since })
+            .collect();
+        let now = self.now();
+        let effects = {
+            let mut table = lock(&self.table)?;
+            let mut proceed = Vec::new();
+            for owner in expired(&silent, now) {
+                proceed.extend(table.step(Event::OwnerEnded { owner }, now).proceed);
+            }
+            Self::effects(&mut table, &proceed, true)
+        };
+        self.apply(core, effects)?;
+        Ok(())
+    }
+}

@@ -515,6 +515,45 @@ impl Core {
         self.lock().session_client(session)
     }
 
+    /// A request the server makes in `client`'s name, for what an owner's
+    /// call asks of State: it holds the client's lease until dropped.
+    pub(crate) fn admit_own(
+        self: &Arc<Self>,
+        client: ClientId,
+        conn: Conn,
+        caller: state::Caller,
+    ) -> Result<Running> {
+        self.tick_if_due();
+        let arrival = state::Arrival {
+            conn,
+            caller,
+            // Only a slot compares requests.
+            identity: self.identity(&[])?,
+            bytes: 0,
+            ops: 1,
+            sequence: None,
+        };
+        let handle = self.lock().admit_own(client, arrival).map_err(wire)?;
+        Ok(Running {
+            core: Arc::clone(self),
+            handle: Some(handle),
+            admitted: Some(state::Admitted {
+                client,
+                fore: Channel::default(),
+            }),
+            sequence: None,
+        })
+    }
+
+    /// The file and stateid of the open `client` made under `owner`.
+    pub(crate) fn open_under(
+        &self,
+        client: ClientId,
+        owner: &[u8],
+    ) -> Option<(ObjectId, state::StateId)> {
+        self.lock().open_under(client, owner)
+    }
+
     /// Whether `client` holds folders as an owner.
     pub(crate) fn set_owner(&self, client: ClientId, owner: bool) {
         self.lock().set_owner(client, owner);

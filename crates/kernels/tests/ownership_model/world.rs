@@ -88,6 +88,8 @@ pub struct Scenario {
     pub restarts: u8,
     pub pauses: u8,
     pub copies: u8,
+    /// Days an owner can stay silent.
+    pub days: u8,
     /// Replies to a holder arrive at once; elsewhere they are messages that
     /// may be late, lost or repeated.
     pub eager: bool,
@@ -145,6 +147,7 @@ pub const NOTHING: Scenario = Scenario {
     opens: false,
     into: [None, None],
     flush_fails: 0,
+    days: 0,
     calm: false,
 };
 
@@ -360,6 +363,8 @@ pub struct Left {
     pub pauses: u8,
     pub copies: u8,
     pub flush_fails: u8,
+    /// Days an owner can stay silent.
+    pub days: u8,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -425,6 +430,8 @@ pub enum Action {
     Finish(u64, bool),
     Flushed(u64, u64, usize, bool),
     Lapse(u64),
+    /// A day passes with the owners whose lease ran out saying nothing.
+    ADay,
     /// A program looks a file up.
     Look(usize, At),
     /// A program opens `f`.
@@ -528,6 +535,7 @@ impl World {
                 pauses: s.pauses,
                 copies: s.copies,
                 flush_fails: s.flush_fails,
+                days: s.days,
             },
             broken: None,
         }

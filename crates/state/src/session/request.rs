@@ -229,7 +229,8 @@ impl<T: Types> State<T> {
         let Some(op) = req.op.clone() else {
             return Next::Wait;
         };
-        let bare = req.sequence.is_none();
+        // The server's own request has no SEQUENCE and a client.
+        let bare = req.sequence.is_none() && req.pinned.is_none();
         let alone = req.count == 1;
         // RFC 8881 §18.46.3: without SEQUENCE only a session operation may
         // come (§§18.34.3, 18.35.3, 18.37.3, 18.50.3).

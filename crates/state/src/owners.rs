@@ -2,6 +2,8 @@
 //! holding folders: it counts as state of its NFS client, so the record is
 //! kept, and is never replaced by another principal, lapsed or not.
 
+use crate::holding::Held;
+use crate::op::StateId;
 use crate::state::State;
 use crate::types::{ClientId, SessionId, Types};
 use alloc::vec::Vec;
@@ -45,6 +47,21 @@ impl<T: Types> State<T> {
             .filter(|(_, h)| h.client != client && !h.revoked())
             .map(|(_, h)| h.file)
             .collect()
+    }
+
+    /// The file and stateid of the open `client` made under `owner`: an owner
+    /// whose open-owners each name one file has at most one.
+    pub fn open_under(&self, client: ClientId, owner: &[u8]) -> Option<(T::Object, StateId)> {
+        self.of_client(client).into_iter().find_map(|other| {
+            let held = self.states.get(other)?;
+            (held.owner == owner && matches!(held.held, Held::Open { .. })).then_some((
+                held.file,
+                StateId {
+                    seq: held.seq,
+                    other,
+                },
+            ))
+        })
     }
 
     /// Whether clients may still be reclaiming.
