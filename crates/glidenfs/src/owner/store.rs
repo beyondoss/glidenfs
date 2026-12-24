@@ -171,7 +171,9 @@ impl Store {
 
 /// Where an export with no table starts its grant numbers: microseconds since
 /// 1970, which is past every number a lost table gave unless it gave more than
-/// one a microsecond.
+/// one a microsecond. With a clock that stands before the lost table's start
+/// the numbers come out lower: such a holder is then not lent the folder, which
+/// stays plain NFS.
 fn unused_numbers() -> io::Result<GrantId> {
     let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
