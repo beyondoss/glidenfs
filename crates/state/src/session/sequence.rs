@@ -340,6 +340,34 @@ impl<T: Types> State<T> {
                 Err(answer) => return (answer, released),
             },
         };
+        match self.hold(key, pinned, arrival) {
+            Ok(()) => {
+                let handle = Handle(RequestId { key, serial });
+                (Admission::Run(handle, admitted), released)
+            }
+            Err(status) => (Admission::Refused(status), released),
+        }
+    }
+
+    /// A request the server makes itself in `client`'s name, on the
+    /// connection that asked for it: ADOPT. It has no slot and no reply is
+    /// kept; it is run and completed like any other. DELAY while the
+    /// connection has one.
+    pub fn admit_own(&mut self, client: ClientId, arrival: Arrival) -> Result<Handle, Status> {
+        let key = Key::Bare(arrival.conn);
+        if self.requests.get(key).is_some() || self.bare_running() >= self.limits.bare {
+            return Err(Status::Delay);
+        }
+        if self.clients.get(client).is_none() {
+            return Err(Status::Delay);
+        }
+        self.hold(key, Some(client), arrival)?;
+        Ok(Handle(RequestId { key, serial: 0 }))
+    }
+
+    /// Put an admitted request in the table under `key`, holding the lease of
+    /// the client it acts for.
+    fn hold(&mut self, key: Key, pinned: Option<ClientId>, arrival: Arrival) -> Result<(), Status> {
         if let Some(c) = pinned.and_then(|id| self.clients.get_mut(id)) {
             c.running = c.running.saturating_add(1);
         }
@@ -365,11 +393,9 @@ impl<T: Types> State<T> {
         };
         // Bounded by the slots of the sessions and `Limits::bare`: the table
         // cannot be full here.
-        if self.requests.insert(key, &payer, req).is_err() {
-            return (Admission::Refused(Status::Delay), released);
-        }
-        let handle = Handle(RequestId { key, serial });
-        (Admission::Run(handle, admitted), released)
+        self.requests
+            .insert(key, &payer, req)
+            .map_err(|_| Status::Delay)
     }
 
     fn bare_running(&self) -> usize {
