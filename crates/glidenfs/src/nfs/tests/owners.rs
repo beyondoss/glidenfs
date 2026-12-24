@@ -29,6 +29,7 @@ use std::{
 
 mod adopt;
 mod crash;
+mod gone;
 mod moved;
 mod overdue;
 
@@ -99,10 +100,15 @@ impl Fixture {
     }
 
     pub(super) fn client(&self, peer: u32, name: &[u8]) -> Result<Client> {
+        self.client_of_boot(peer, name, 1)
+    }
+
+    /// The NFS client `name` as the boot `verifier` of its machine.
+    pub(super) fn client_of_boot(&self, peer: u32, name: &[u8], verifier: u64) -> Result<Client> {
         let mut bindings = Bindings::default();
         bindings.principal = Some(Arc::new(Principal::Peer(peer)));
         let mut args = Output::default();
-        args.quad(1);
+        args.quad(verifier);
         args.opaque(name)?;
         args.words(&[0, 0, 0]);
         let mut reply = Output::default();
