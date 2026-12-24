@@ -10,9 +10,7 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -345,7 +343,10 @@ fn mapped_while_taken_back(dir: &Path, holder: &Path, other: &Path) -> io::Resul
         });
         joined("the other mount", elsewhere)?;
         let ended = writer.try_wait()?;
-        check(|| format!("the mapping's writer: {ended:?}"), ended.is_none())?;
+        check(
+            || format!("the mapping's writer: {ended:?}"),
+            ended.is_none(),
+        )?;
         thread::sleep(Duration::from_millis(700));
     }
     fs::write(&stop, b"")?;
