@@ -677,7 +677,7 @@ def main():
             names.append(a)
     b = Bench(directory)
     try:
-        b.setup()
+        b.setup(cut=any(n.split(":")[0] == "kills" for n in names))
         for name in names:
             case, _, which = name.partition(":")
             kw = {}

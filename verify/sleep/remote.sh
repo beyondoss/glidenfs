@@ -10,7 +10,8 @@ sudo shutdown -c 2>/dev/null || true
 sudo shutdown -h +110 >/dev/null 2>&1
 test -e /dev/kvm || { sudo modprobe kvm_intel 2>/dev/null || sudo modprobe kvm_amd; test -e /dev/kvm; }
 { sudo apt-get update -qq; sudo apt-get install -y -qq debootstrap nfs-common curl iproute2 tcpdump e2fsprogs libclang-dev dmsetup krb5-user krb5-kdc krb5-admin-server; } >/tmp/apt.log 2>&1 || { tail /tmp/apt.log; exit 1; }
-mkdir -p "$here/out"
+out="$here/out${SLEEP_LABEL:-}"
+mkdir -p "$out"
 (cd "$here/../.." && cargo build -q --release -p glidenfs && cargo build -q --release -p glidenfs-prepare && cargo build -q --release -p glidenfs-sleep-launcher) 2>&1 | tail -5
 cp /work/target/release/glidenfs /work/target/release/glidenfs-prepare "$here/bin/"
 cp /work/target/release/glidenfs-sleep-launcher "$here/bin/launcher"
@@ -30,7 +31,7 @@ sudo mkdir -p /var/tmp/root/mnt/s /srv/sl
 sudo truncate -s 1G /srv/sl/base.img
 sudo mkfs.ext4 -q -F -d /var/tmp/root /srv/sl/base.img
 rc=0
-sudo python3 -I -u "$here/exam.py" "$here" "$@" || rc=$?
-sudo chmod -R a+rX "$here/out"
-sudo gzip -9 "$here"/out/*.pcap "$here"/out/*.console 2>/dev/null || true
+sudo SLEEP_LABEL="${SLEEP_LABEL:-}" python3 -I -u "$here/exam.py" "$here" "$@" || rc=$?
+sudo chmod -R a+rX "$out"
+sudo gzip -9 "$out"/*.pcap "$out"/*.console 2>/dev/null || true
 exit $rc

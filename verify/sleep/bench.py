@@ -51,7 +51,7 @@ def wait_for(until, limit, what, every=0.05):
 class Bench:
     def __init__(self, directory):
         self.dir = directory
-        self.out, self.bin, self.kit = f"{directory}/out", f"{directory}/bin", f"{directory}/kit"
+        self.out, self.bin, self.kit = f"{directory}/out{os.environ.get('SLEEP_LABEL', '')}", f"{directory}/bin", f"{directory}/kit"
         self.gfs = self.gw = None
         self.guests, self.launchers, self.volumes = [], [], []
         self.control = None
@@ -63,21 +63,24 @@ class Bench:
             f.write(line + "\n")
 
     # ------------------------------------------------------------ the machine
-    def setup(self):
+    def setup(self, cut):
+        """`cut`: GlideFS's cache and the launcher's state go on a device a power cut can take writes from. It costs time
+        on every flush, so numbers are taken without it."""
         for d in (f"{WORK}/vol", f"{WORK}/s3/glide", DURABLE, self.out):
             os.makedirs(d, exist_ok=True)
         sh("modprobe", "ublk_drv", "ublks_max=1024")
-        sh("modprobe", "dm-flakey")
         sh("ip", "link", "add", "br0", "type", "bridge")
         for a in (HOST, STRANGER):
             sh("ip", "addr", "add", f"{a}/16", "dev", "br0")
         sh("ip", "link", "set", "br0", "up")
-        sh("truncate", "-s", "40G", f"{WORK}/durable.img")
-        self.loop = sh("losetup", "--find", "--show", f"{WORK}/durable.img").strip()
-        self.sectors = int(sh("blockdev", "--getsz", self.loop))
-        sh("dmsetup", "create", "durable", "--table", f"0 {self.sectors} flakey {self.loop} 0 1 0")
-        sh("mkfs.ext4", "-q", "-F", "/dev/mapper/durable")
-        sh("mount", "/dev/mapper/durable", DURABLE)
+        if cut:
+            sh("modprobe", "dm-flakey")
+            sh("truncate", "-s", "40G", f"{WORK}/durable.img")
+            self.loop = sh("losetup", "--find", "--show", f"{WORK}/durable.img").strip()
+            self.sectors = int(sh("blockdev", "--getsz", self.loop))
+            sh("dmsetup", "create", "durable", "--table", f"0 {self.sectors} flakey {self.loop} 0 1 0")
+            sh("mkfs.ext4", "-q", "-F", "/dev/mapper/durable")
+            sh("mount", "/dev/mapper/durable", DURABLE)
         with open("/sys/fs/cgroup/cgroup.subtree_control", "w") as f:
             f.write("+cpu +io +memory +pids")
         os.makedirs(CG, exist_ok=True)
