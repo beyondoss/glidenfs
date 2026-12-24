@@ -258,8 +258,8 @@ class Traceability(unittest.TestCase):
             audit.report(self.run_dir)
 
     def test_misplaced_link(self):
-        self.change("crates/state/src/holding/open.rs", "self.on_file(file)\n            .filter(|(_, h)| Some(h.client) != own)",
-                    "let _unrelated = ();\n        self.on_file(file)\n            .filter(|(_, h)| Some(h.client) != own)")
+        self.change("crates/state/src/holding/open.rs", "self.on_file(file, Kind::Open, None)\n            .filter(|(_, h)| Some(h.client) != own)",
+                    "let _unrelated = ();\n        self.on_file(file, Kind::Open, None)\n            .filter(|(_, h)| Some(h.client) != own)")
         with self.assertRaisesRegex(ValueError, "changed links"):
             audit.report(self.run_dir)
 

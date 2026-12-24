@@ -6,8 +6,10 @@ use crate::status::DELAY;
 use crate::status::FBIG;
 use crate::xdr::BAD_XDR;
 use glidenfs_kernels::io_check::Access;
+use rustix::fs::{Advice, fadvise};
 use rustix::io::{ReadWriteFlags, preadv2};
 use std::io::IoSliceMut;
+use std::num::NonZeroU64;
 
 /// READ's arguments and the reply it fills.
 pub(crate) struct Reading<'r> {
@@ -118,6 +120,9 @@ impl Volume {
                 return Err(crate::status::IO.into());
             }
         }
+        if !synced {
+            start_writeback(file, offset, *count)?;
+        }
         if synced {
             self.writeback.sync(file)?;
             if let Some(drain) = drain {
@@ -141,6 +146,29 @@ impl Volume {
         }
         Ok(Done::Ok)
     }
+}
+
+/// Unsynced writes start going to disk a window at a time.
+const WRITEBACK_WINDOW: u64 = 8 << 20;
+
+/// A write that ends a window, or passes its end, starts that window's
+/// writeback without waiting. An export's memory is capped, and dirty pages
+/// that nobody is writing out cannot be reclaimed.
+fn start_writeback(file: &File, offset: u64, count: usize) -> std::io::Result<()> {
+    let end = offset.saturating_add(count as u64) / WRITEBACK_WINDOW;
+    if end == offset / WRITEBACK_WINDOW {
+        return Ok(());
+    }
+    let from = (end - 1) * WRITEBACK_WINDOW;
+    // `DONTNEED` starts writeback and keeps the pages under it. A writeback
+    // that fails is reported by the file's fsync, not here.
+    fadvise(
+        file,
+        from,
+        NonZeroU64::new(WRITEBACK_WINDOW),
+        Advice::DontNeed,
+    )?;
+    Ok(())
 }
 
 /// `pread`, or with `uncached` only what is cached: a READ that would have to

@@ -1,6 +1,6 @@
 //! FREE_STATEID and TEST_STATEID (§§18.38, 18.48).
 
-use super::Held;
+use super::{Held, Kind};
 use crate::op::StateId;
 use crate::reply::{Res, Status};
 use crate::session::Next;
@@ -37,7 +37,8 @@ impl<T: Types> State<T> {
         // are valid only while it is (§8.2.4).
         let mut freed = Vec::new();
         if matches!(holding.held, Held::Revoked { under: None }) {
-            freed.extend(self.on_file(holding.file).filter_map(|(other, h)| {
+            let locks = self.on_file(holding.file, Kind::Lock, Some(holding.client));
+            freed.extend(locks.filter_map(|(other, h)| {
                 matches!(h.held, Held::Revoked { under: Some(open) } if open == id.other)
                     .then_some(other)
             }));

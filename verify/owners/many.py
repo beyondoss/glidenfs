@@ -13,17 +13,17 @@ def sh(c):
     return r.stdout
 
 
-def volumes():
+def volumes(count=257, size="16M", sizes={}):
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ext4root.sh")
     sh(f"sh {root} -u /srv/many")
     sh("rm -rf /srv/many /var/lib/glidenfs; mkdir -p /srv/many; chmod 755 /srv /srv/many")
-    for i in range(257):
-        sh(f"r=/srv/many/e{i}; sh {root} $r 16M && mkdir -p $r/v000 $r/private; chmod 700 $r $r/private; chmod 755 $r/v000; head -c 32 /dev/urandom >$r/private/.glidenfs-key;"
+    for i in range(count):
+        sh(f"r=/srv/many/e{i}; sh {root} $r {sizes.get(i, size)} && mkdir -p $r/v000 $r/private; chmod 700 $r $r/private; chmod 755 $r/v000; head -c 32 /dev/urandom >$r/private/.glidenfs-key;"
            f" printf GNFSNEW1 >$r/private/.glidenfs-epoch; chmod 600 $r/private/.glidenfs-key $r/private/.glidenfs-epoch; chown -R 4294967294:4294967294 $r/private")
 
 
-def exports(ids):
-    return " ".join(f"--export {ip} {PORT + i} /srv/many/e{i} {ip} {BASE + i * (WINDOW + 1)}" for i in ids)
+def exports(ids, peers={}):
+    return " ".join(f"--export {ip} {PORT + i} /srv/many/e{i} {peers.get(i, ip)} {BASE + i * (WINDOW + 1)}" for i in ids)
 
 
 def tree():
@@ -57,11 +57,11 @@ def measure(tag):
 
 
 class Server:
-    def __init__(self, ids, extra=""):
+    def __init__(self, ids, extra="", memory=536870912, peers={}):
         sh("systemctl stop gnfs-many 2>/dev/null; systemctl reset-failed gnfs-many 2>/dev/null; rm -f /run/many.sock; true")
         with open("/usr/local/bin/many-start.sh", "w") as f:
-            f.write(f"#!/bin/sh\ncg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\nexec /usr/local/bin/glidenfs-prepare --user 5000:5000 --cgroup \"$cg\" {exports(ids)} -- "
-                    f"/usr/local/bin/glidenfs --cgroup \"$cg\" 536870912 512 --launcher 256 --recovery --attested\n")
+            f.write(f"#!/bin/sh\ncg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)\nexec /usr/local/bin/glidenfs-prepare --user 5000:5000 --cgroup \"$cg\" {exports(ids, peers)} -- "
+                    f"/usr/local/bin/glidenfs --cgroup \"$cg\" {memory} 1280 --launcher 256 --recovery --attested\n")
         os.chmod("/usr/local/bin/many-start.sh", 0o755)
         self.listen = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listen.bind("/run/many.sock")
@@ -129,63 +129,68 @@ def pct(v, p):
     return v[min(len(v) - 1, int(p * len(v)))]
 
 
-volumes()
-all_ids = list(range(256))
-starts, stops = [], []
-for round_ in range(5):
-    sh("sync; echo 3 >/proc/sys/vm/drop_caches")
-    before = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1])
-    s = Server(all_ids)
-    took, ready = s.ready(256)
-    starts.append(took)
-    after = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1])
-    print(f"start {round_}: {ready} READY lines, all ready in {took:.2f} s; host MemAvailable fell {(before - after) // 1024} MiB", flush=True)
+def main():
+    volumes()
+    all_ids = list(range(256))
+    starts, stops = [], []
+    for round_ in range(5):
+        sh("sync; echo 3 >/proc/sys/vm/drop_caches")
+        before = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1])
+        s = Server(all_ids)
+        took, ready = s.ready(256)
+        starts.append(took)
+        after = int(next(l for l in open("/proc/meminfo") if l.startswith("MemAvailable")).split()[1])
+        print(f"start {round_}: {ready} READY lines, all ready in {took:.2f} s; host MemAvailable fell {(before - after) // 1024} MiB", flush=True)
+        time.sleep(3)
+        measure(f"idle {round_}")
+        if round_ == 0:
+            os.makedirs("/mnt/many", exist_ok=True)
+            for i in (0, 128, 255):
+                sh(f"mount -t nfs4 -o vers=4.1,port={PORT + i},proto=tcp,sec=sys,hard {ip}:/v000 /mnt/many && echo hello >/mnt/many/f && cat /mnt/many/f && umount /mnt/many")
+            print("mounted, wrote, read exports 0 128 255", flush=True)
+        half, last, dirty = s.stop_all(all_ids)
+        stops.append(last)
+        print(f"stop all {round_}: half in {half:.2f} s, all in {last:.2f} s, not clean: {dirty[:3]}", flush=True)
+        assert not dirty
+        s.close()
+        assert not tree(), tree()
+    print(f"start-all n=5 median {pct(starts, .5):.2f} max {max(starts):.2f}; stop-all median {pct(stops, .5):.2f} max {max(stops):.2f}", flush=True)
+
+    s = Server(list(range(255)))
+    s.ready(255)
     time.sleep(3)
-    measure(f"idle {round_}")
-    if round_ == 0:
-        os.makedirs("/mnt/many", exist_ok=True)
-        for i in (0, 128, 255):
-            sh(f"mount -t nfs4 -o vers=4.1,port={PORT + i},proto=tcp,sec=sys,hard {ip}:/v000 /mnt/many && echo hello >/mnt/many/f && cat /mnt/many/f && umount /mnt/many")
-        print("mounted, wrote, read exports 0 128 255", flush=True)
+    measure("255 running")
+    CG = "/sys/fs/cgroup/system.slice/gnfs-many.service"
+    add = ["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--cgroup", CG, "--add", *exports([255]).split()]
+    ready_ms, stop_ms = [], []
+    for n in range(CYCLES):
+        t = time.time()
+        p = subprocess.run(add, stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0, p.stderr
+        got = s.line()
+        assert got == f"READY {ip} {PORT + 255}", (n, got, s.journal())
+        ready_ms.append((time.time() - t) * 1000)
+        t = time.time()
+        s.sock.sendall(f"STOP {ip} {PORT + 255}\n".encode())
+        got = s.line()
+        assert got == f"STOPPED {ip} {PORT + 255} clean", (n, got, s.journal())
+        stop_ms.append((time.time() - t) * 1000)
+        if n in (0, 9, CYCLES - 1):
+            measure(f"after cycle {n + 1}")
+    print(f"add->READY n={CYCLES} p50 {pct(ready_ms, .5):.1f} ms p95 {pct(ready_ms, .95):.1f} ms; STOP->STOPPED p50 {pct(stop_ms, .5):.1f} p95 {pct(stop_ms, .95):.1f} ms", flush=True)
+    # the 257th
+    p = subprocess.run(add, stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
+    assert s.line() == f"READY {ip} {PORT + 255}"
+    p = subprocess.run(["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--cgroup", CG, "--add", *exports([256]).split()], stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
+    got = s.line()
+    print(f"the 257th: {got} (prepare rc {p.returncode})", flush=True)
+    assert got and got.startswith("REFUSED ADD ") and got.endswith(" full")
     half, last, dirty = s.stop_all(all_ids)
-    stops.append(last)
-    print(f"stop all {round_}: half in {half:.2f} s, all in {last:.2f} s, not clean: {dirty[:3]}", flush=True)
     assert not dirty
     s.close()
-    assert not tree(), tree()
-print(f"start-all n=5 median {pct(starts, .5):.2f} max {max(starts):.2f}; stop-all median {pct(stops, .5):.2f} max {max(stops):.2f}", flush=True)
+    assert not tree()
+    print("MANY: ALL PASS")
 
-s = Server(list(range(255)))
-s.ready(255)
-time.sleep(3)
-measure("255 running")
-CG = "/sys/fs/cgroup/system.slice/gnfs-many.service"
-add = ["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--cgroup", CG, "--add", *exports([255]).split()]
-ready_ms, stop_ms = [], []
-for n in range(CYCLES):
-    t = time.time()
-    p = subprocess.run(add, stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
-    assert p.returncode == 0, p.stderr
-    got = s.line()
-    assert got == f"READY {ip} {PORT + 255}", (n, got, s.journal())
-    ready_ms.append((time.time() - t) * 1000)
-    t = time.time()
-    s.sock.sendall(f"STOP {ip} {PORT + 255}\n".encode())
-    got = s.line()
-    assert got == f"STOPPED {ip} {PORT + 255} clean", (n, got, s.journal())
-    stop_ms.append((time.time() - t) * 1000)
-    if n in (0, 9, CYCLES - 1):
-        measure(f"after cycle {n + 1}")
-print(f"add->READY n={CYCLES} p50 {pct(ready_ms, .5):.1f} ms p95 {pct(ready_ms, .95):.1f} ms; STOP->STOPPED p50 {pct(stop_ms, .5):.1f} p95 {pct(stop_ms, .95):.1f} ms", flush=True)
-# the 257th
-p = subprocess.run(add, stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
-assert s.line() == f"READY {ip} {PORT + 255}"
-p = subprocess.run(["/usr/local/bin/glidenfs-prepare", "--user", "5000:5000", "--cgroup", CG, "--add", *exports([256]).split()], stdin=s.sock.fileno(), capture_output=True, text=True, timeout=60)
-got = s.line()
-print(f"the 257th: {got} (prepare rc {p.returncode})", flush=True)
-assert got and got.startswith("REFUSED ADD ") and got.endswith(" full")
-half, last, dirty = s.stop_all(all_ids)
-assert not dirty
-s.close()
-assert not tree()
-print("MANY: ALL PASS")
+
+if __name__ == "__main__":
+    main()

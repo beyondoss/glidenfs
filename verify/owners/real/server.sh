@@ -45,7 +45,7 @@ start_owners() { # BINDIR CLIENT_IP IP [IP2]
     local cg=/sys/fs/cgroup/gnfs-real
     mkdir -p $cg/supervisor
     nohup sh -c 'echo $$ >"$0/supervisor/cgroup.procs" && exec "$@"' $cg \
-        "$bin/glidenfs-prepare" --user 5000:5000 --cgroup $cg "${args[@]}" -- "$bin/glidenfs" --cgroup $cg 536870912 512 --recovery --attested \
+        "$bin/glidenfs-prepare" --user 5000:5000 --cgroup $cg "${args[@]}" -- "$bin/glidenfs" --cgroup $cg 536870912 1280 --recovery --attested \
         </dev/null >/var/tmp/glide.out 2>/var/tmp/glide.err &
     for _ in $(seq 100); do grep -qx READY /var/tmp/glide.out && return 0; sleep 0.2; done
     cat /var/tmp/glide.err

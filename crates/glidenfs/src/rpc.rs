@@ -494,21 +494,19 @@ fn drive<T: Transport>(
     bindings: &mut crate::session::Bindings,
     link: &mut Link<'_>,
 ) -> io::Result<()> {
-    let mut request = serving.buffers.take();
-    let mut out = serving.frame();
     let mut callback = Output::default();
     let mut placement = Placement::default();
     while !serving.stop.load(Ordering::Acquire) {
-        // A large buffer is one of few: none is held between records.
-        if request.is_large() {
-            request = serving.buffers.take();
-        }
         serving.replies.failure()?;
         bindings.back.flush(&mut callback, &mut Records(serving))?;
         serving.replies.wait_for_room(serving.buffers)?;
         if !input.next_record(bindings)? {
             continue;
         }
+        // Taken only for a record that is arriving. A connection that is
+        // waiting holds none of the export's buffer bytes, however many wait.
+        let mut request = serving.buffers.take();
+        let mut out = serving.frame();
         serving.receive(&mut input, &mut request)?;
         // Admission point. A stop after this check lets this RPC finish,
         // including its send, but never dispatches another buffered record.
@@ -527,7 +525,9 @@ fn drive<T: Transport>(
         }
         match call_record(&mut request, xid, &mut out, serving, bindings, link)? {
             // Nothing keeps the grant entered for a reply that never comes.
-            Step::Silent => out = serving.frame(),
+            // Dropping the frame takes with it the grant entered for a
+            // reply that never comes.
+            Step::Silent => {}
             Step::Reply => serving.send(&mut out)?,
             Step::Admitted(admitted) => {
                 let thread = placement.place(

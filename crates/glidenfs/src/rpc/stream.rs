@@ -32,6 +32,7 @@ use crate::{
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use socket::Socket;
+use std::io::BufRead as _;
 use std::{
     collections::VecDeque,
     io::{self, IoSlice, Read},
@@ -674,11 +675,13 @@ impl Inbound for io::BufReader<ReadHalf> {
         if !self.buffer().is_empty() {
             return Ok(true);
         }
-        let half = self.get_ref();
         // With nothing else to watch, the read itself does the waiting.
-        if half.replies.quiet()? && !bindings.back.carries() {
+        if self.get_ref().replies.quiet()? && !bindings.back.carries() {
+            // An end of stream is for the record's reader to see.
+            self.fill_buf()?;
             return Ok(true);
         }
+        let half = self.get_ref();
         let deadline = half.idle_deadline();
         while !bindings.back.pending() {
             if half

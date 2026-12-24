@@ -85,7 +85,7 @@ impl Cgroup {
             std::process::id()
         ));
         let script = format!(
-            "echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control && \
+            "echo '+cpu +io +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control && \
              mkdir -p {0}/supervisor && chown -R {1} {0}",
             dir.display(),
             rustix::process::geteuid().as_raw()
@@ -145,7 +145,7 @@ impl Server {
                 ]);
                 shell.arg(&cgroup.0).arg(binary);
                 shell.arg("--cgroup").arg(&cgroup.0);
-                shell.args(["268435456", "512"]);
+                shell.args(["268435456", "1280"]);
                 shell
             }
         };
