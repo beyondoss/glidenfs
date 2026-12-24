@@ -139,12 +139,14 @@ pub(super) fn unknown(h: Holder) -> (result: (Holder, Tell))
         result.0.locks == h.locks,
         result.0.crossings == h.crossings,
 {
-    if !h.rejoining {
+    // It never had anything there to lose.
+    if !h.rejoining && h.entries.len() == 0 && h.grants.len() == 0 && h.locks.len() == 0 {
         return (h, Tell::Done);
     }
+    // Whatever it was granted is gone with the rest.
+    let mut h = refused(h);
+    h.rejoining = false;
     if h.entries.len() > 0 {
-        let mut h = refused(h);
-        h.rejoining = false;
         return (h, Tell::NewOwner);
     }
     if h.lost {
@@ -153,8 +155,9 @@ pub(super) fn unknown(h: Holder) -> (result: (Holder, Tell))
     (fresh(h), Tell::NewOwner)
 }
 
-/// The platform says what this is. The one that slept keeps what it has only
-/// if it slept clean; anything else owns nothing, and takes a new owner id.
+/// The platform says what this is. The one that slept keeps what it has and
+/// renews before it answers alone: the server says if any of it has gone. A
+/// copy owns nothing, and takes a new owner id.
 pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, Tell))
     requires
         inv(h),
@@ -163,17 +166,17 @@ pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, 
         h.lost ==> result.0.lost && result.0.base == h.base,
         result.0.base != h.base ==> h.entries@.len() == 0 && result.0.base.0 == 0,
         result.0.crossings == h.crossings,
-        !copy && h.grants@.len() == 0 && h.locks@.len() == 0 && h.entries@.len() == 0 ==> result.1 is Done
-            && result.0.base == h.base,
-        result.1 is Done || result.0.grants@.len() == 0 && result.0.locks@.len() == 0,
-        // A copy, or one that did not sleep clean, is not who it was.
-        copy || h.grants@.len() > 0 || h.locks@.len() > 0 || h.entries@.len() > 0
-            ==> result.1 is NewOwner,
+        !copy ==> result.1 is Done && result.0 == (Holder {
+            generation,
+            until: Millis(0),
+            ..h
+        }),
+        copy ==> result.1 is NewOwner && result.0.grants@.len() == 0 && result.0.locks@.len() == 0,
 {
     let mut h = h;
     h.generation = generation;
     h.until = Millis(0);
-    if !copy && h.grants.len() == 0 && h.locks.len() == 0 && h.entries.len() == 0 {
+    if !copy {
         return (h, Tell::Done);
     }
     let mut h = refused(h);

@@ -10,6 +10,7 @@ use vstd::prelude::*;
 use super::list::pushed;
 use super::lend::{lend, prefix};
 use super::list::{find_log, listed, with};
+use super::log::put;
 use super::{Grant, Log, MAX_GRANTS, Reply, Server};
 use crate::ownership::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal};
 #[cfg(verus_keep_ghost)]
@@ -92,11 +93,19 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         return (s, Reply::Refused);
     };
     let node = prefix(&ask.chain, depth);
-    let mut s = s;
+    // One that asks is here: what it is given now is not for the taking.
+    let mut s = match row {
+        Some(i) if s.logs[i].lapsed => {
+            assert(super::sound(s.logs@[i as int]));
+            let log = s.logs[i];
+            put(s, i, Log { lapsed: false, ..log })
+        },
+        _ => s,
+    };
     let number = GrantId(s.last.0 + 1);
     s.last = number;
     let ghost before = s.grants@;
-    let made = Grant { number, owner: ask.owner, boot: ask.boot, node };
+    let made = Grant { number, owner: ask.owner, node };
     s.grants.push(made);
     assert(disjoint(s.grants@)) by {
         assert forall|a: int, b: int| 0 <= a < b < s.grants@.len() implies !crate::ownership::overlapping(
@@ -139,7 +148,6 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
                     started: floor,
                     applied: floor,
                     durable: floor,
-                    tail: floor,
                     failed: None,
                     unsaved: false,
                     ending: false,

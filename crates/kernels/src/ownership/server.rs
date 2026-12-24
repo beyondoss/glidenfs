@@ -9,13 +9,16 @@
 //!
 //! Nothing but this takes a grant away: its own release; the platform says the
 //! sandbox is gone ([`Event::OwnerEnded`]); somebody else is in the way of a
-//! lapsed owner; grace ends and it has not said HELLO; or, for the grants of
-//! an old boot alone, that boot's tail is durable. An owner that ends keeps
-//! its grants until no change of it is running and what ran is durable.
+//! lapsed owner; or grace ends and it has not said HELLO. An owner that ends
+//! keeps its grants until no change of it is running and what ran is durable.
+//!
+//! A new boot's grants from before are recalled, not dropped: it releases each
+//! once nothing of its tail is left to send under it, and a change resent
+//! late never meets a number that has gone.
 //!
 //! The caller's contract:
-//! * `grants`, `last`, `floor` and each log's `principal`, `boot`, `tail`,
-//!   `durable`, `failed` and `unsaved` are on disk before the reply of the
+//! * `grants`, `last`, `floor` and each log's `principal`, `boot`, `durable`,
+//!   `failed` and `unsaved` are on disk before the reply of the
 //!   step that changed them is sent;
 //! * the first call on a holder's connection is HELLO, under a principal the
 //!   server attests; no other call of an owner is passed on before it, nor
@@ -96,8 +99,6 @@ pub const MAX_WAITERS: usize = 4096;
 pub struct Grant {
     pub number: GrantId,
     pub owner: OwnerId,
-    /// The boot it was made in: a later one holds none of it.
-    pub boot: Boot,
     pub node: Node,
 }
 
@@ -123,9 +124,6 @@ pub struct Log {
     pub applied: Position,
     /// Ran, and on the volume for good.
     pub durable: Position,
-    /// Where the log ended when this boot said HELLO: what older boots held
-    /// goes once that much is durable.
-    pub tail: Position,
     pub failed: Option<Failure>,
     /// The volume could not be flushed: nothing past `durable` ever will be.
     pub unsaved: bool,
@@ -180,8 +178,8 @@ pub struct Server {
 /// What happened.
 #[derive(Debug)]
 pub enum Event {
-    /// HELLO: who this is, the boot of its guest and where its log ends.
-    Hello { owner: OwnerId, principal: Principal, boot: Boot, tail: Position },
+    /// HELLO: who this is and the boot of its guest.
+    Hello { owner: OwnerId, principal: Principal, boot: Boot },
     /// A holder asks to own the folder `chain` ends in, or one above it.
     Grant {
         owner: OwnerId,
@@ -258,6 +256,8 @@ pub enum Reply {
     Synced { upto: Position },
     /// HELLO taken: this much of the owner's log is here.
     Greeted { boot: Boot, upto: Position },
+    /// HELLO of an owner nothing is held for: a new log would start at `upto`.
+    Unknown { boot: Boot, upto: Position },
     /// The owner is somebody else's.
     NotYours,
     Adopted { number: GrantId },
@@ -304,7 +304,18 @@ pub open spec fn numbers(grants: Seq<Grant>, number: GrantId) -> bool {
 /// Every row about an owner belongs to a live grant.
 pub open spec fn tidy(s: Server) -> bool {
     &&& forall|i: int| 0 <= i < s.recalled@.len() ==> numbers(s.grants@, #[trigger] s.recalled@[i])
-    &&& forall|i: int| 0 <= i < s.logs@.len() ==> has_owner(s.grants@, (#[trigger] s.logs@[i]).owner)
+    // Whoever has a change under way holds something.
+    &&& forall|i: int|
+        0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).started.0 > s.logs@[i].applied.0
+            ==> has_owner(s.grants@, s.logs@[i].owner)
+}
+
+/// A log row outlives its grants: it says which boot the owner is at and how
+/// far its changes got. It goes once the owner is over and what ran is
+/// durable.
+pub open spec fn needed(grants: Seq<Grant>, log: Log) -> bool {
+    has_owner(grants, log.owner) || log.started.0 == log.applied.0 && !(log.ending
+        && log.durable.0 == log.applied.0)
 }
 
 /// What every log row keeps.
@@ -367,17 +378,6 @@ pub open spec fn failed(logs: Seq<Log>, owner: OwnerId) -> bool {
     exists|i: int| 0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && logs[i].failed is Some
 }
 
-pub open spec fn unheard(logs: Seq<Log>, owner: OwnerId) -> bool {
-    exists|i: int| 0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && !logs[i].heard
-}
-
-/// `grant` was made in an earlier boot than its owner's row is in.
-pub open spec fn of_old_boot(logs: Seq<Log>, grant: Grant) -> bool {
-    exists|i: int|
-        0 <= i < logs.len() && (#[trigger] logs[i]).owner == grant.owner && grant.boot.0
-            < logs[i].boot.0
-}
-
 /// Somebody else waits for something one of `owner`'s grants covers.
 pub open spec fn rival(s: Server, owner: OwnerId) -> bool {
     exists|g: int, w: int|
@@ -395,15 +395,10 @@ pub open spec fn may_drop(s: Server, event: Event, grant: Grant) -> bool {
         Event::OwnerEnded { owner } => grant.owner == owner,
         Event::Lapsed { owner } => grant.owner == owner && (rival(s, owner) || ending(s.logs@, owner)),
         Event::Access { who, .. } => grant.owner != who && gone_quiet(s.logs@, grant.owner),
-        Event::GraceOver => unheard(s.logs@, grant.owner),
         Event::Finished { owner, .. } => grant.owner == owner && ending(s.logs@, owner),
         Event::SyncFailed { owner } => grant.owner == owner && ending(s.logs@, owner),
-        Event::SyncDone { owner, .. } => grant.owner == owner && (ending(s.logs@, owner)
-            || of_old_boot(s.logs@, grant)),
-        Event::Hello { owner, boot, .. } => grant.owner == owner && (grant.boot.0 < boot.0 || failed(
-            s.logs@,
-            owner,
-        )),
+        Event::SyncDone { owner, .. } => grant.owner == owner && ending(s.logs@, owner),
+        Event::Hello { owner, .. } => grant.owner == owner && failed(s.logs@, owner),
         _ => false,
     }
 }
@@ -535,7 +530,7 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
         ) by {}
     }
     match event {
-        Event::Hello { owner, principal, boot, tail } => hello(s, owner, principal, boot, tail),
+        Event::Hello { owner, principal, boot } => hello(s, owner, principal, boot),
         Event::Grant { owner, principal, boot, chain, busy, revoked, room } => out(
             grant(s, Ask { owner, principal, boot, chain, busy, revoked, room }, now),
         ),

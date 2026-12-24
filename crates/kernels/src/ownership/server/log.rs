@@ -6,7 +6,9 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::end::{Which, drop_grants, ended, same_running};
+#[cfg(verus_keep_ghost)]
+use super::end::same_running;
+use super::end::{Which, drop_grants, ended};
 use super::list::{find_grant, find_log, with};
 use super::{Failure, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
@@ -24,6 +26,7 @@ pub(super) fn put(s: Server, i: usize, log: Log) -> (result: Server)
         i < s.logs@.len(),
         log.owner == s.logs@[i as int].owner,
         sound(log),
+        log.started.0 > log.applied.0 ==> has_owner(s.grants@, log.owner),
     ensures
         inv(result),
         result.logs@ == s.logs@.update(i as int, log),
@@ -41,14 +44,10 @@ pub(super) fn put(s: Server, i: usize, log: Log) -> (result: Server)
     let ghost before = s.logs@;
     s.logs.set(i, log);
     assert(s.logs@ == before.update(i as int, log));
-    assert forall|k: int| 0 <= k < s.logs@.len() implies sound(#[trigger] s.logs@[k]) && has_owner(
-        s.grants@,
-        s.logs@[k].owner,
-    ) by {
+    assert forall|k: int| 0 <= k < s.logs@.len() implies sound(#[trigger] s.logs@[k]) && (
+    s.logs@[k].started.0 > s.logs@[k].applied.0 ==> has_owner(s.grants@, s.logs@[k].owner)) by {
         if k != i {
             assert(s.logs@[k] == before[k]);
-        } else {
-            assert(has_owner(s.grants@, before[k].owner));
         }
     }
     assert forall|a: int, b: int| 0 <= a < b < s.logs@.len() implies (#[trigger] s.logs@[a]).owner
@@ -225,13 +224,15 @@ pub(super) fn sync(s: Server, owner: OwnerId, upto: Position) -> (result: (Serve
         inv(result.0),
         result.0.last == s.last,
         result.0.grants == s.grants,
-        result.1 is Flush || result.1 is Failed || result.1 is Stale || result.1 is Wait
+        result.1 is Flush || result.1 is Failed || result.1 is Unknown || result.1 is Wait
             || result.1 is Done,
         result.1 matches Reply::Flush { upto: run, .. } ==> run.0 >= upto.0,
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
 {
     let Some(i) = find_log(&s.logs, owner) else {
-        return (s, Reply::Stale { number: GrantId(0) });
+        // Nothing of it is here: what it still waits for never will be.
+        let upto = s.floor;
+        return (s, Reply::Unknown { boot: Boot(0), upto });
     };
     let log = s.logs[i];
     assert(sound(s.logs@[i as int]));
@@ -457,9 +458,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
         lease: s.lease,
     };
     assert forall|k: int| 0 <= k < result.logs@.len() implies sound(#[trigger] result.logs@[k])
-        && has_owner(result.grants@, result.logs@[k].owner) by {
-        assert(has_owner(s.grants@, before[k].owner));
-    }
+        && !(result.logs@[k].started.0 > result.logs@[k].applied.0) by {}
     assert forall|a: int, b: int| 0 <= a < b < result.logs@.len() implies (
     #[trigger] result.logs@[a]).owner != (#[trigger] result.logs@[b]).owner by {
         assert(before[a].owner != before[b].owner);

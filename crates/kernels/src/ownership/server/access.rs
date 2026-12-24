@@ -7,7 +7,9 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::end::{chain, ended};
+#[cfg(verus_keep_ghost)]
+use super::end::chain;
+use super::end::ended;
 use super::list::{cool, expire, find_log, forget, gave_up, recall_one, served, waiting, with, without};
 use super::log::put;
 use super::{Event, Grant, Log, Out, Reply, Server};
@@ -251,7 +253,7 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
 
 
 /// Recall everything `owner` holds.
-fn recall_all(grants: &Vec<Grant>, recalled: Vec<GrantId>, owner: OwnerId) -> (result: Vec<GrantId>)
+pub(super) fn recall_all(grants: &Vec<Grant>, recalled: Vec<GrantId>, owner: OwnerId) -> (result: Vec<GrantId>)
     requires
         forall|i: int| 0 <= i < recalled@.len() ==> numbers(grants@, #[trigger] recalled@[i]),
     ensures

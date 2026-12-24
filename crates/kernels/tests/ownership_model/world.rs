@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glidenfs_kernels::ownership::{
-    LEASE_MS, Node,
+    Boot, CrossId, LEASE, Millis, Node, NodeId, OwnerId,
     holder::{self, Answer, Call, Clock, Holder, Kind, Tell},
     server::{self, Reply, Server},
 };
 
 /// One step of the model's clock: two make a lease.
-pub const TICK: u64 = LEASE_MS / 2;
+pub const TICK: u64 = LEASE.0 / 2;
 /// Owner ids of holder `h` are `h` plus multiples of this.
 const IDS: u64 = 16;
 /// The plain client's owner number.
@@ -32,15 +32,26 @@ impl At {
     pub const ALL: [At; 6] = [At::D, At::F, At::E, At::G, At::X, At::Link];
 
     pub fn node(self) -> Node {
-        match self {
-            At::D => vec![0, 1],
-            At::F => vec![0, 1, 2],
-            At::E => vec![0, 1, 3],
-            At::G => vec![0, 1, 3, 4],
-            At::X => vec![0, 5],
-            At::Link => vec![0, 5, 2],
-        }
+        let chain: &[u64] = match self {
+            At::D => &[0, 1],
+            At::F => &[0, 1, 2],
+            At::E => &[0, 1, 3],
+            At::G => &[0, 1, 3, 4],
+            At::X => &[0, 5],
+            At::Link => &[0, 5, 2],
+        };
+        chain.iter().map(|&n| NodeId(n)).collect()
     }
+}
+
+/// An owner id as the kernels type it.
+pub fn oid(owner: u64) -> OwnerId {
+    OwnerId(u128::from(owner))
+}
+
+/// And back.
+pub fn id_of(owner: OwnerId) -> u64 {
+    u64::try_from(owner.0).unwrap_or(u64::MAX)
 }
 
 /// What one scenario contains.
@@ -89,6 +100,17 @@ pub struct Scenario {
     pub slow: bool,
     /// A writer writes again in every round of the fair run.
     pub nonstop: bool,
+    /// How long a name is lent to the guest kernel.
+    pub lend: u64,
+    /// Programs also look things up, and hold `f` open.
+    pub looks: bool,
+    pub opens: bool,
+    /// Where each holder's rename goes, besides the file it moves.
+    pub into: [Option<At>; 2],
+    /// Flushes that fail.
+    pub flush_fails: u8,
+    /// Nothing gives anyone a cause to lose work.
+    pub calm: bool,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -118,6 +140,12 @@ pub const NOTHING: Scenario = Scenario {
     drifts: 0,
     slow: false,
     nonstop: false,
+    lend: 0,
+    looks: false,
+    opens: false,
+    into: [None, None],
+    flush_fails: 0,
+    calm: false,
 };
 
 /// What the plain client does.
@@ -152,7 +180,7 @@ pub enum Msg {
     },
     Sync {
         owner: u64,
-        number: u64,
+        upto: u64,
     },
     Release {
         owner: u64,
@@ -164,25 +192,31 @@ pub enum Msg {
         sent: u64,
         generation: u64,
     },
-    /// A renewal asked for after a lock was taken.
-    Confirm {
+    /// The opens and locks under a grant.
+    Adopt {
         owner: u64,
         number: u64,
-        id: u64,
+        lock: bool,
+        open: bool,
     },
-    Rejoin {
+    Hello {
         owner: u64,
         boot: u64,
     },
-    Confirmed {
+    /// A SYNC answered: the server has no log of this owner.
+    Gone {
         h: usize,
-        id: u64,
+    },
+    Adopted {
+        h: usize,
+        number: u64,
     },
     Granted {
         h: usize,
         number: u64,
         upto: u64,
         at: At,
+        depth: usize,
         sent: u64,
         generation: u64,
     },
@@ -209,7 +243,7 @@ pub enum Msg {
     Failed {
         h: usize,
     },
-    Rejoined {
+    Greeted {
         h: usize,
         boot: u64,
         upto: u64,
@@ -243,6 +277,15 @@ pub enum Paused {
     Cut,
 }
 
+/// A rename sent beside the log.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Cross {
+    pub upto: u64,
+    pub id: CrossId,
+    /// How long its program's history was when the kernel let it go.
+    pub since: usize,
+}
+
 /// One holder, and what its programs have seen.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Side {
@@ -254,9 +297,15 @@ pub struct Side {
     /// What its disk kept of the log at the last guest crash, until the
     /// server has said where it got to.
     pub kept: Option<u64>,
-    /// A rename or link not yet made: waiting for the log to reach a position,
-    /// or, with none, to be asked again.
-    pub blocked: Option<(At, Option<u64>)>,
+    /// A rename or link not yet made: sent beside the log, or, with no
+    /// crossing, to be asked again.
+    pub blocked: Option<(At, Option<Cross>)>,
+    /// Names lent to the guest kernel, and until when.
+    pub lent: BTreeMap<At, u64>,
+    /// Its program holds `f` open.
+    pub open: bool,
+    /// The server restarted: HELLO comes before anything else.
+    pub greet: bool,
     /// Positions a new log at the server started past, none of them ours.
     pub skipped: u64,
     /// The largest position an fsync asked for.
@@ -310,6 +359,7 @@ pub struct Left {
     pub restarts: u8,
     pub pauses: u8,
     pub copies: u8,
+    pub flush_fails: u8,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -345,6 +395,10 @@ pub struct World {
     /// Changes unsent when the server cut their holder off: the holder will
     /// be told, so others need not see them.
     pub cut: BTreeSet<u8>,
+    /// Which holders have `f` open at the server.
+    pub opened: [bool; 2],
+    /// The server restarted and grace is not over.
+    pub grace: bool,
     /// The server's lock table: the holder that has `f`.
     pub lock: Option<usize>,
     pub linked: bool,
@@ -366,8 +420,14 @@ pub enum Action {
     Pump(usize, holder::Due),
     /// The server runs the oldest change of this holder's, or fails to.
     Finish(u64, bool),
-    Flushed(u64, u64, usize),
-    LeaseEnd(u64),
+    Flushed(u64, u64, usize, bool),
+    Lapse(u64),
+    /// A program looks a file up.
+    Look(usize, At),
+    /// A program opens `f`.
+    Open(usize),
+    /// The server runs a rename sent beside the log.
+    Execute(usize),
     Deliver(Msg),
     Dup(Msg),
     Drop(Msg),
@@ -402,11 +462,14 @@ pub enum Action {
 impl World {
     pub fn new(s: &Scenario) -> World {
         let side = |_| Side {
-            h: Holder::new(LEASE_MS, s.cap, u64::MAX, 1),
+            h: Holder::new(LEASE, Millis(s.lend), s.cap, u64::MAX, Boot(1)),
             history: Vec::new(),
             epoch: 0,
             kept: None,
             blocked: None,
+            lent: BTreeMap::new(),
+            open: false,
+            greet: false,
             skipped: 0,
             want: 0,
             paused: Paused::No,
@@ -423,7 +486,7 @@ impl World {
             dead: false,
         };
         World {
-            server: Server::new(),
+            server: Server::new(LEASE),
             disk: Vec::new(),
             synced: 0,
             holders: [0, 1].map(side),
@@ -441,6 +504,8 @@ impl World {
             dirty: BTreeSet::new(),
             issued: BTreeMap::new(),
             cut: BTreeSet::new(),
+            opened: [false; 2],
+            grace: false,
             lock: None,
             linked: s.linked,
             next_id: 0,
@@ -458,6 +523,7 @@ impl World {
                 restarts: s.restarts,
                 pauses: s.pauses,
                 copies: s.copies,
+                flush_fails: s.flush_fails,
             },
             broken: None,
         }
@@ -466,7 +532,7 @@ impl World {
     pub fn clock(&self, h: usize) -> Clock {
         let side = &self.holders[h];
         Clock {
-            now: self.now - side.lag,
+            now: Millis(self.now - side.lag),
             generation: side.generation,
         }
     }
@@ -506,12 +572,22 @@ impl World {
     /// it, and a log that starts again starts its history again.
     pub fn new_owner(&mut self, h: usize) {
         self.holders[h].epoch += 1;
+        self.holders[h].greet = false;
         self.net.retain(|m| m.for_holder() != Some(h));
-        if holder::log_end(&self.holders[h].h) == 0 {
+        if holder::log_end(&self.holders[h].h).0 == 0 {
+            // The shell finishes what it had at the server.
+            self.drop_crossing(h);
             let side = &mut self.holders[h];
             let unsent = side.history.iter().filter(|c| !self.disk.contains(c));
             self.cut.extend(unsent.map(|c| c.id));
             side.start_over();
+        }
+    }
+
+    /// The request holder `h` had at the server is done with.
+    pub fn drop_crossing(&mut self, h: usize) {
+        if let Some((_, Some(cross))) = self.holders[h].blocked.take() {
+            self.tell(h, holder::Event::Crossed { id: cross.id });
         }
     }
 
@@ -539,30 +615,31 @@ impl World {
 
     /// Run one server event and do what its answer says to the world.
     pub fn serve(&mut self, event: server::Event) -> Reply {
-        let owners: BTreeSet<u64> = self.server.grants.iter().map(|g| g.owner).collect();
+        let owners: BTreeSet<OwnerId> = self.server.grants.iter().map(|g| g.owner).collect();
         let released = matches!(event, server::Event::Release { .. });
-        let done_for = match event {
-            server::Event::Finished { owner, .. } | server::Event::SyncDone { owner, .. } => {
-                Some(owner.0)
-            }
-            server::Event::LeaseEnded { owner } => Some(owner.0),
-            _ => None,
-        };
-        let (next, reply) = server::step(self.server.clone(), event, self.now);
+        let (next, out) = server::step(self.server.clone(), event, Millis(self.now));
         self.server = next;
-        if let (Reply::Flush { upto }, Some(owner)) = (reply, done_for) {
-            self.flushes.insert((owner, upto, self.disk.len()));
+        if let Reply::Flush { owner, upto } = out.reply {
+            self.flushes
+                .insert((id_of(owner), upto.0, self.disk.len()));
         }
         if !released {
             for (h, side) in self.holders.iter().enumerate() {
-                let owner = self.owner(h);
+                let owner = oid(self.owner(h));
                 if owners.contains(&owner) && !self.server.grants.iter().any(|g| g.owner == owner) {
                     let unsent = side.history.iter().filter(|c| !self.disk.contains(c));
                     self.cut.extend(unsent.map(|c| c.id));
+                    self.ended.insert(id_of(owner));
+                    self.opened[h] = false;
                 }
             }
         }
-        reply
+        out.reply
+    }
+
+    /// Whether the server has a grant of `owner`'s.
+    pub fn owns(&self, owner: u64) -> bool {
+        self.server.grants.iter().any(|g| g.owner == oid(owner))
     }
 
     /// The file `at` names: both names of a linked file are one.
@@ -585,6 +662,17 @@ impl World {
         for (&number, &owner) in &self.issued {
             if owner != by {
                 self.dirty.extend(below.iter().map(|&a| (number, a)));
+            }
+        }
+        // H1: nobody may still be using a name it was lent once someone else
+        // could change it, unless its owner was ended.
+        for (h, side) in self.holders.iter().enumerate() {
+            let now = self.clock(h).now.0;
+            let stale = below
+                .iter()
+                .any(|a| side.lent.get(a).is_some_and(|&until| until > now));
+            if h as u64 != by && stale && !side.dead && !self.ended.contains(&self.owner(h)) {
+                self.broken = Some("a name lent outlived the take back");
             }
         }
     }
