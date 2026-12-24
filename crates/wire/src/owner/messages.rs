@@ -73,13 +73,32 @@ record! {
 }
 
 record! {
-    /// A grant made.
+    /// What a grant is good for. A call that needs more than is left crosses.
     #[derive(Copy)]
+    Room {
+        /// Opens.
+        opens: u64,
+        /// Byte-range and whole-file locks.
+        locks: u64,
+        /// Blocks of 4 KiB.
+        blocks: u64,
+        /// New files and folders.
+        inodes: u64,
+    }
+}
+
+record! {
+    /// A grant made.
     Granted {
         /// The grant.
         grant: GrantId,
         /// The last change of this owner the server applied: the next follows.
         applied: Position,
+        /// The fileids from the export root to the lent folder, both included:
+        /// the server may lend a folder above the one asked for.
+        node: Vec<u64>,
+        /// What the server set aside for it.
+        room: Room,
     }
 }
 
@@ -180,7 +199,7 @@ record! {
 
 record! {
     /// PROCEED: a call about this object that was answered NFS4ERR_DELAY may
-    /// be made again.
+    /// be made again. An empty handle: every such call may.
     #[derive(Copy)]
     Proceed<'a> {
         /// The object.
