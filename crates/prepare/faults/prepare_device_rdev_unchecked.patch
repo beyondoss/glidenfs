@@ -1,0 +1,14 @@
+A node that is some other block device is read as the volume's: its number is not compared.
+prepare: reserve::tests::only_the_block_device_asked_for_is_taken
+--- a/crates/prepare/src/reserve.rs
++++ b/crates/prepare/src/reserve.rs
+@@ -67,7 +67,8 @@
+ 
+ /// Whether a node that is `block` and stands for `found` is device `wanted`.
+ fn is_that_device(block: bool, found: u64, wanted: u64) -> bool {
+-    block && found == wanted
++    let _ = (found, wanted);
++    block
+ }
+ 
+ /// Block device `device`, opened to read: a node that is another device is
