@@ -12,10 +12,11 @@ const FILE: &str = ".glidenfs-clients";
 const TEMP: &str = ".glidenfs-clients.tmp";
 const LEGACY: &[u8; 8] = b"GNFSCL01";
 const PREVIOUS: &[u8; 8] = b"GNFSCL02";
-const VERSION: &[u8; 8] = b"GNFSCL03";
+const UNGRANTED: &[u8; 8] = b"GNFSCL03";
+const VERSION: &[u8; 8] = b"GNFSCL04";
 const WIDTH: usize = 33;
 pub(crate) const LIMIT: usize = glidenfs_state::RECORDS;
-const MAX_BYTES: usize = VERSION.len() + LIMIT * WIDTH + 8 + blake3::OUT_LEN;
+const MAX_BYTES: usize = VERSION.len() + 32 + LIMIT * WIDTH + 8 + blake3::OUT_LEN;
 pub(crate) type Records = BTreeMap<[u8; 32], Kind>;
 
 pub(crate) use glidenfs_kernels::grace::Kind;
@@ -28,6 +29,9 @@ pub(crate) struct Snapshot {
     key: [u8; 32],
     loaded: Option<u64>,
     epoch: u64,
+    /// Digest of the grant the records were made under: of the file's at load
+    /// (zero for one that names none), of this instance's in later stores.
+    grant: [u8; 32],
 }
 
 const BAD_SNAPSHOT: &str = "invalid recovery client snapshot";
@@ -65,6 +69,14 @@ impl Snapshot {
         self.epoch = epoch;
     }
 
+    /// Whether the file read at startup was written under another grant.
+    /// Later stores name `grant`.
+    pub(crate) fn regrant(&mut self, grant: [u8; 32]) -> bool {
+        let other = self.loaded.is_some() && self.grant != grant;
+        self.grant = grant;
+        other
+    }
+
     pub(crate) fn load(private: &File, key: &[u8; 32]) -> io::Result<(Self, Records)> {
         let dir = Directory::of(private)?;
         let mut snapshot = Self {
@@ -72,6 +84,7 @@ impl Snapshot {
             key: *key,
             loaded: None,
             epoch: 0,
+            grant: [0; 32],
         };
         let Some(file) = snapshot
             .dir
@@ -92,7 +105,18 @@ impl Snapshot {
         if bytes.len() > MAX_BYTES || blake3::keyed_hash(key, body) != *tag {
             return Err(crate::invalid(BAD_SNAPSHOT));
         }
-        let (payload, width) = if let Some(bytes) = body.strip_prefix(VERSION) {
+        let granted = body.strip_prefix(VERSION);
+        let (payload, width) = if let Some(bytes) = granted.or(body.strip_prefix(UNGRANTED)) {
+            let bytes = match granted {
+                Some(_) => {
+                    let (grant, rest) = bytes
+                        .split_first_chunk::<32>()
+                        .ok_or_else(|| crate::invalid(BAD_SNAPSHOT))?;
+                    snapshot.grant = *grant;
+                    rest
+                }
+                None => bytes,
+            };
             let (payload, stamp) = bytes
                 .split_last_chunk::<8>()
                 .ok_or_else(|| crate::invalid(BAD_SNAPSHOT))?;
@@ -134,8 +158,9 @@ impl Snapshot {
         }
         validate(records.keys().map(<[u8; 32]>::as_slice))?;
         let mut bytes =
-            Vec::with_capacity(VERSION.len() + records.len() * WIDTH + 8 + blake3::OUT_LEN);
+            Vec::with_capacity(VERSION.len() + 32 + records.len() * WIDTH + 8 + blake3::OUT_LEN);
         bytes.extend_from_slice(VERSION);
+        bytes.extend_from_slice(&self.grant);
         for (record, kind) in records {
             bytes.extend_from_slice(record);
             bytes.push(*kind as u8);
@@ -194,7 +219,8 @@ mod tests {
                 fs::read(path)?,
                 tagged(
                     [
-                        b"GNFSCL03".as_slice(),
+                        b"GNFSCL04".as_slice(),
+                        &[0; 32],
                         &[1; 32],
                         &[1],
                         &[2; 32],
@@ -218,7 +244,8 @@ mod tests {
                 fs::read(&path)?,
                 tagged(
                     [
-                        b"GNFSCL03".as_slice(),
+                        b"GNFSCL04".as_slice(),
+                        &[0; 32],
                         &[1; 32],
                         &[1],
                         &[2; 32],
@@ -294,10 +321,10 @@ mod tests {
                 [LEGACY.as_slice(), &[1; 32], &[1; 32]].concat(),
                 [LEGACY.as_slice(), &[1; 32], &other].concat(),
                 [LEGACY.as_slice(), &[2; 32], &[1; 32]].concat(),
-                [VERSION.as_slice(), &[1], &[0; 8]].concat(),
-                [VERSION.as_slice(), &[1; 32], &[0; 8]].concat(),
-                [VERSION.as_slice(), &[1; 32], &[2], &[0; 8]].concat(),
-                [VERSION.as_slice(), &[1; 32], &[0], &[1; 32], &[1], &[0; 8]].concat(),
+                [VERSION.as_slice(), &[0; 32], &[1], &[0; 8]].concat(),
+                [VERSION.as_slice(), &[0; 32], &[1; 32], &[0; 8]].concat(),
+                [VERSION.as_slice(), &[0; 32], &[1; 32], &[2], &[0; 8]].concat(),
+                [VERSION.as_slice(), &[0; 32], &[1; 32], &[0], &[1; 32], &[1], &[0; 8]].concat(),
                 [VERSION.as_slice(), &[1; 32], &[1], &other, &[0], &[0; 8]].concat(),
                 [VERSION.as_slice(), &[2; 32], &[0], &[1; 32], &[1], &[0; 8]].concat(),
                 LEGACY

@@ -46,11 +46,18 @@ impl Records {
         private: &File,
         key: Id,
         names: Id,
+        grant: Id,
         bind: impl FnOnce(Option<u64>) -> io::Result<u64>,
     ) -> io::Result<Self> {
-        let (mut snapshot, records) = Snapshot::load(private, &key)?;
+        let (mut snapshot, mut records) = Snapshot::load(private, &key)?;
         let epoch = bind(snapshot.loaded())?;
         snapshot.stamp_with(epoch);
+        // No reclaim crosses grants: another grant's records go, before
+        // anything is served.
+        if snapshot.regrant(grant) {
+            records.clear();
+            snapshot.store(&records)?;
+        }
         Ok(Self {
             names,
             snapshot,
@@ -215,7 +222,7 @@ mod tests {
     fn a_new_incarnation_replaces_the_record_and_a_failed_write_stops_the_book() -> io::Result<()> {
         let root = std::env::temp_dir().join(format!("glidenfs-records-{}", std::process::id()));
         std::fs::create_dir(&root)?;
-        let open = || Records::load(&File::open(&root)?, [7; 32], [7; 32], |_| Ok(1));
+        let open = || Records::load(&File::open(&root)?, [7; 32], [7; 32], [7; 32], |_| Ok(1));
         let checked = (|| -> io::Result<()> {
             let mut book = open()?;
             let owner = book.owner(b"client");
@@ -236,6 +243,29 @@ mod tests {
             // Grace gives up on the record the next start finds (§8.4.2.1).
             assert_eq!(open()?.expire(0), Ok(()));
             assert!(open()?.recovery(0).records.is_empty());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(&root)?;
+        checked
+    }
+
+    /// A peer added to or taken off an export's grant: the export starts, and
+    /// nobody reclaims across the change, nor on the way back.
+    #[test]
+    fn another_grants_records_are_dropped_and_the_export_starts() -> io::Result<()> {
+        let id = getrandom::u64().map_err(io::Error::other)?;
+        let root = std::env::temp_dir().join(format!("glidenfs-regrant-{id:x}"));
+        std::fs::create_dir(&root)?;
+        let under = |grant| Records::load(&File::open(&root)?, [7; 32], [7; 32], grant, |_| Ok(1));
+        let checked = (|| -> io::Result<()> {
+            let mut book = under([1; 32])?;
+            let owner = book.owner(b"client");
+            book.confirm(&owner, 1)
+                .and_then(|()| book.record(&owner, 1, Some(Kind::Eligible)))
+                .map_err(|_refused| io::Error::other("not recorded"))?;
+            assert_eq!(under([1; 32])?.recovery(0).records.len(), 1);
+            assert!(under([2; 32])?.recovery(0).records.is_empty());
+            assert!(under([1; 32])?.recovery(0).records.is_empty());
             Ok(())
         })();
         std::fs::remove_dir_all(&root)?;

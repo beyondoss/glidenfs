@@ -96,13 +96,14 @@ impl Volume {
         let owner = derive(&index.key, b"glidenfs/owner/v1");
         let mut binding = blake3::Hasher::new_keyed(&index.key);
         binding.update(b"glidenfs/reclaims/v1").update(&index.root);
-        binding.update(scope);
+        let grant = *blake3::hash(scope).as_bytes();
         let private = &index.private;
         // A client's name does not change with the grant: what a clean stop
         // saved is found under it after peers were added or removed.
         let names = derive(&index.key, b"glidenfs/client-names/v1");
         let mut counted = 0;
-        let records = records::Records::load(private, binding.finalize().into(), names, |stamp| {
+        let key = binding.finalize().into();
+        let records = records::Records::load(private, key, names, grant, |stamp| {
             counted = epoch::bind(private, &index.key, &index.root, stamp)?;
             Ok(counted)
         })?;

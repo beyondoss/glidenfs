@@ -233,7 +233,9 @@ loads it only if the bytes hash to the token, this instance's epoch is the one
 after the writer's (nothing served in between), and the identity settings and
 RPC flavors are the same; a `restored` folder is never resumed. A peer taken
 off the grant is not loaded, and its reclaim record goes; so clients are named
-under a key of the volume, not of the grant. An open whose file cannot be
+under a key of the volume, not of the grant. The reclaim records name the grant
+they were made under: a start under another drops them before it serves (no
+reclaim crosses grants) and goes on. An open whose file cannot be
 opened again for any reason but being gone means a grace period for the whole
 export. State's clock goes on from the stop: time the server was down is
 against nobody's lease.
