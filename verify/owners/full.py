@@ -322,14 +322,6 @@ if len(words) == 5:
 
 os.close(held)
 sh(f"umount -f -l {MNT}")
-# The cutoff is written on a volume that is still full: its file was made beforehand.
-s = os.statvfs(ROOT)
-ours.sendall(f"REVOKE {ip} {PORT}\n".encode())
-got = said.until(lambda l: l.startswith(("REVOKED", "REVOKE_FAILED")), 60)
-time.sleep(0.5)
-said_why = [l for l in open("/tmp/full.err").read().splitlines() if "status=" not in l]
-check("revoked-while-full", got == f"REVOKED {ip} {PORT}" and os.path.exists(f"{ROOT}/private/.glidenfs-revoked")
-      and (s.f_bavail * s.f_frsize < 8192 if mode == "blocks" else s.f_ffree == 0), f"{got}, volume {free()} {said_why[-8:]}")
 ours.close()
 for pid, _ in processes():
     os.kill(int(pid), signal.SIGKILL)

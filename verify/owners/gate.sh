@@ -223,6 +223,18 @@ echo "REVOKE 20491" >&9
 check revoke-failed-is-reported wait_for grep -qx 'REVOKE_FAILED 20491' /tmp/said
 check failed-by-the-confined-writer grep -q "marker's writer" /tmp/said.err
 finished
+# No inode left on the volume: the marker is the spare file made at start, renamed.
+check krb5-ready-to-fill controlled
+mkdir /srv/owners/e3/v000/fill
+python3 -c 'for n in range(1 << 30): open(f"/srv/owners/e3/v000/fill/{n}", "x").close()' 2>/dev/null
+kill -9 "$(export_pid 270532610)"
+sleep 0.02
+echo "REVOKE 20491" >&9
+check revoked-with-no-inode-free wait_for grep -qx 'REVOKED 20491' /tmp/said
+check no-inode-was-free test "$(stat -f -c %d /srv/owners/e3)" = 0
+check marker-on-the-full-volume test -f $marker
+finished
+rm -rf /srv/owners/e3/v000/fill
 
 echo "== the two-user sweep and the escape test"
 bash "$here/sweep.sh" "$bin" || failed=1
