@@ -1,6 +1,5 @@
 //! What the owner procedures do: HELLO, GRANT, NAMES, APPLY, SYNC, RELEASE,
-//! SLEEP and WOKE. A call
-//! is checked (connection, session, principal) before anything is looked at.
+//! SLEEP and WOKE. A call is checked (connection, session, principal) before anything is looked at.
 use super::{Effects, Ownership, Peer, Pusher, replay::NameChange};
 use crate::{
     core::ObjectId,
@@ -11,12 +10,8 @@ use crate::{
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
-<<<<<<< HEAD
-    Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Position, Principal, overlaps,
-    redo::{self, Class, Redo, Replay},
-=======
     Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Position, Principal,
->>>>>>> origin/thin/server-owner
+    redo::{self, Class, Redo, Replay},
     server::{Event, Reply},
 };
 use glidenfs_state::{ClientId, SessionId};
