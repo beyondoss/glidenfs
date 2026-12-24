@@ -53,7 +53,8 @@
 //! * nothing is kept about an owner that holds nothing: a recalled number is a
 //!   live grant's and a log is a grant holder's (a waiter goes when it is
 //!   served, gone or has stopped asking), and there are at most
-//!   [`MAX_GRANTS`] grants and [`MAX_WAITERS`] waiters;
+//!   [`MAX_GRANTS`] grants, [`MAX_WAITERS`] waiters and [`MAX_COOLED`] places
+//!   contended lately;
 //! * `durable <= applied <= started`: a change counts as applied only once it
 //!   has run, and as saved only once the volume says so;
 //! * a sync asked up to a position is not answered with less;
@@ -76,6 +77,7 @@ use vstd::prelude::*;
 use super::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal};
 
 mod access;
+mod cooling;
 mod end;
 mod grant;
 mod lend;
@@ -106,6 +108,9 @@ pub const MAX_GRANTS: usize = 1024;
 
 /// The most requests remembered as waiting. Past it they wait all the same.
 pub const MAX_WAITERS: usize = 4096;
+/// Places contended lately that are told apart; past that, those closest
+/// together are one folder.
+pub const MAX_COOLED: usize = 64;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Grant {
@@ -160,14 +165,18 @@ pub struct Log {
 pub struct Waiter {
     pub who: OwnerId,
     pub node: Node,
+    /// It waits to move or remove it, and all below it.
+    pub moves: bool,
     /// It has stopped asking if it has not asked again by then.
     pub until: Millis,
 }
 
-/// A node that was contended and is left to plain NFS until `until`.
+/// A place another one touched: no folder that holds it is lent until `until`,
+/// and with `whole` nothing below it either.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Cooled {
     pub node: Node,
+    pub whole: bool,
     pub until: Millis,
 }
 
@@ -369,6 +378,7 @@ pub open spec fn inv(s: Server) -> bool {
     &&& positions(s.logs@)
     &&& unique(s.logs@)
     &&& s.waiters@.len() <= MAX_WAITERS
+    &&& s.cooled@.len() <= MAX_COOLED
 }
 
 /// A change of `owner`'s is running.

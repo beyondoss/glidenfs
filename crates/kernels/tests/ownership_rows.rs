@@ -2,7 +2,7 @@
 #![allow(clippy::panic, reason = "a wrong reply fails the test")]
 use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, Millis, NodeId, OwnerId, Position, Principal,
-    server::{Event, Grant, MAX_GRANTS, MAX_WAITERS, Reply, Server, step},
+    server::{Event, Grant, MAX_COOLED, MAX_GRANTS, MAX_WAITERS, Reply, Server, step},
 };
 use std::time::{Duration, Instant};
 
@@ -183,4 +183,65 @@ fn a_failed_owner_is_not_waited_for() {
     let (server, _) = run(server, failed, Millis(0));
     let (_, reply) = access(server, 2, &[1], Millis(0));
     assert_eq!(reply, Reply::Admit);
+}
+
+/// How deep owner 1 is lent on the chain to `node`.
+fn lent(server: &Server, node: &[u64]) -> Option<usize> {
+    match ask(server.clone(), 1, node, Millis(0)).1 {
+        Reply::Granted { depth, .. } => Some(depth),
+        Reply::Refused => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Owner 1 gives back the root it was lent, after `touched` of others.
+fn taken_back(touched: impl IntoIterator<Item = Vec<u64>>) -> Server {
+    let (mut server, reply) = ask(new(), 1, &[0], Millis(0));
+    let Reply::Granted { number, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    for node in touched {
+        let (next, reply) = access(server, 2, &node, Millis(0));
+        assert_eq!(reply, Reply::Wait);
+        assert!(next.cooled.len() <= MAX_COOLED);
+        server = next;
+    }
+    let release = Event::Release {
+        owner: owner(1),
+        number,
+    };
+    let (server, _) = run(server, release, Millis(0));
+    assert!(server.grants.is_empty());
+    server
+}
+
+/// After a take back only the touched place and the folders above it stay
+/// unlent: what is beside and below it is lent at the next ask.
+#[test]
+fn only_the_touched_place_is_kept_from_the_holder() {
+    let server = taken_back([vec![0, 1, 2]]);
+    // The one who waited is gone: only what it contended is left to say.
+    let (server, _) = run(server, Event::Gone { who: owner(2) }, Millis(0));
+    for above in [&[0][..], &[0, 1], &[0, 1, 2]] {
+        assert_eq!(lent(&server, above), None, "{above:?}");
+    }
+    assert_eq!(lent(&server, &[0, 3]), Some(2));
+    assert_eq!(lent(&server, &[0, 1, 4]), Some(3));
+    assert_eq!(lent(&server, &[0, 1, 2, 9]), Some(4));
+}
+
+/// A client that touches more places than the list holds grows nothing and
+/// frees none of them.
+#[test]
+fn a_full_list_of_places_forgets_none() {
+    let places: Vec<Vec<u64>> = (0..3 * MAX_COOLED as u64)
+        .map(|n| vec![0, 7, 100 + n])
+        .collect();
+    let server = taken_back(places.clone());
+    let (server, _) = run(server, Event::Gone { who: owner(2) }, Millis(0));
+    for place in &places {
+        assert_eq!(lent(&server, place), None, "{place:?}");
+    }
+    assert_eq!(lent(&server, &[0]), None);
+    assert_eq!(lent(&server, &[0, 3]), Some(2));
 }

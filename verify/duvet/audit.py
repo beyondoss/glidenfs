@@ -15,6 +15,7 @@ from xml.etree import ElementTree
 
 import commit_pilot
 import doc_links
+import errata
 import evidence
 from evidence import check_commit_pairs
 
@@ -29,11 +30,10 @@ SOURCES = {
     "rfc8178.txt": "3c4cc4839d5800c436f7d77dc639ee556fa4492c983ca8835b775d72476abd23",
     "rfc8434.txt": "7c30183f31838c69929052f13092886f08018a45e8426001d26bd12a4eb54526",
 }
-ERRATA = "75b9a796763326c69463fddeed107fe81203315a01be5273f5d6aee79a377a30"
 KEYWORD = re.compile(rb"\b(?:MUST|SHALL|REQUIRED|MAY|OPTIONAL|SHOULD|RECOMMENDED)\b")
 SECTION = "rfc8881.txt#section-9.7"
 # Hash the sorted source spans and levels, independent of report ordering.
-INVENTORY = "46345ef412ac169bb560c0fef938aef2bd8d9fafcb2fa2f8b035f22ab29228b5"
+INVENTORY = "0de60586b9b54238750a674444189cdcd388e83f28c0f428172888d6b7fc1a06"
 LINKS = "aac63b9ac705b77de29917f11bb47343f1766cb6332ae699fa0b76bb69c13805"
 
 
@@ -59,22 +59,14 @@ def prepare(run, refresh, offline=False):
         require(sha256(data).hexdigest() == digest, f"unreviewed source {name}")
         (run / name).write_bytes(data)
 
-    # Keep the predecessor's errata visible. Never patch 8881 with 5661 text.
-    keys = ("doc-id", "errata_id", "errata_status_code", "section",
-            "orig_text", "correct_text", "notes")
-    rows = sorted([[row[key] for key in keys] for row in json.loads(fetch("errata.json", refresh, offline))
-                   if row["doc-id"] in {"RFC5661", "RFC5662", "RFC8178", "RFC8434", "RFC8881"}])
-    (run / "errata.json").write_text(json.dumps([dict(zip(keys, row)) for row in rows], indent=2))
-    require(sha256(json.dumps(rows).encode()).hexdigest() == ERRATA, "review changed errata.json")
+    # Keep the predecessor's errata visible. The web list is read only by --refresh.
+    rows = errata.reviewed()
+    if refresh:
+        errata.compare(rows, errata.select(json.loads(fetch("errata.json", refresh, offline))))
+    (run / "errata.json").write_text(json.dumps(rows, indent=2))
     source = run / "rfc8881.txt"
-    original = text = source.read_text()
-    fixes = {}
-    for doc, eid, status, _, old, new, _ in rows:
-        if doc == "RFC8881" and status == "Verified":
-            old, new = (s.strip().replace("\r", "") for s in (old, new))
-            require(text.count(old) == 1, f"ambiguous EID {eid}")
-            text = text.replace(old, new)
-            fixes[old] = new
+    original = source.read_text()
+    text, fixes = errata.apply(original, rows)
     source.write_text(text)
     # Duvet collapses repeated sentences onto their first occurrence.
     # Supply field context from pinned line spans, including unkeyed rules.

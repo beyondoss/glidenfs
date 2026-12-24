@@ -2,12 +2,12 @@ F17.
 tests: an_admitted_request_keeps_the_others_place
 --- a/crates/kernels/src/ownership/server/list.rs
 +++ b/crates/kernels/src/ownership/server/list.rs
-@@ -250,7 +250,7 @@
-             i <= waiters.len() <= all,
+@@ -256,7 +256,7 @@
+             forall|w: int| 0 <= w < waiters@.len() ==> all.contains(#[trigger] waiters@[w]),
          decreases waiters.len() - i,
      {
 -        if waiters[i].who.0 == who.0 && among(&waiters[i].node, touched) {
 +        if waiters[i].who.0 == who.0 {
+             let ghost before = waiters@;
              let _dropped = waiters.remove(i);
-         } else {
-             i += 1;
+             assert forall|w: int| 0 <= w < waiters@.len() implies all.contains(

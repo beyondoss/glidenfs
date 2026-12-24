@@ -6,9 +6,10 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+use super::lend::prefix;
 #[cfg(verus_keep_ghost)]
 use super::overdue::holds;
-use super::{Cooled, Grant, Log, MAX_WAITERS, Waiter};
+use super::{Grant, Log, MAX_WAITERS, Waiter};
 #[cfg(verus_keep_ghost)]
 use super::{disjoint, has_owner, kept, numbered, numbers};
 #[cfg(verus_keep_ghost)]
@@ -243,17 +244,27 @@ pub(super) fn find_log(logs: &Vec<Log>, owner: OwnerId) -> (found: Option<usize>
 pub(super) fn served(waiters: Vec<Waiter>, who: OwnerId, touched: &Vec<Node>) -> (result: Vec<Waiter>)
     ensures
         result@.len() <= waiters@.len(),
+        forall|w: int| 0 <= w < result@.len() ==> waiters@.contains(#[trigger] result@[w]),
 {
-    let ghost all = waiters@.len();
+    let ghost all = waiters@;
     let mut waiters = waiters;
     let mut i: usize = 0;
+    assert forall|w: int| 0 <= w < waiters@.len() implies all.contains(#[trigger] waiters@[w]) by {}
     while i < waiters.len()
         invariant
-            i <= waiters.len() <= all,
+            i <= waiters.len() <= all.len(),
+            forall|w: int| 0 <= w < waiters@.len() ==> all.contains(#[trigger] waiters@[w]),
         decreases waiters.len() - i,
     {
         if waiters[i].who.0 == who.0 && among(&waiters[i].node, touched) {
+            let ghost before = waiters@;
             let _dropped = waiters.remove(i);
+            assert forall|w: int| 0 <= w < waiters@.len() implies all.contains(
+                #[trigger] waiters@[w],
+            ) by {
+                let at = if w < i { w } else { w + 1 };
+                assert(waiters@[w] == before[at]);
+            }
         } else {
             i += 1;
         }
@@ -315,31 +326,50 @@ pub(super) fn forget(waiters: Vec<Waiter>, who: OwnerId) -> (result: Vec<Waiter>
 
 /// `who` asked for `node` again. A full table records nobody new: they are
 /// told to wait all the same, and ask again.
-pub(super) fn waiting(waiters: Vec<Waiter>, who: OwnerId, node: &Node, until: Millis) -> (result: Vec<Waiter>)
+pub(super) fn waiting(
+    waiters: Vec<Waiter>,
+    who: OwnerId,
+    node: &Node,
+    moves: bool,
+    until: Millis,
+) -> (result: Vec<Waiter>)
     requires
         waiters@.len() <= MAX_WAITERS,
     ensures
         result@.len() <= MAX_WAITERS,
+        // Nobody waits for anything that did not before, but `who` for `node`.
+        forall|w: int|
+            0 <= w < result@.len() ==> waiters@.contains(#[trigger] result@[w]) || (result@[w].who
+                == who && result@[w].node@ == node@ && result@[w].moves == moves),
 {
-    let ghost all = waiters@.len();
+    let ghost all = waiters@;
     let mut waiters = waiters;
     let mut i: usize = 0;
+    assert forall|w: int| 0 <= w < waiters@.len() implies all.contains(#[trigger] waiters@[w]) by {}
     while i < waiters.len()
         invariant
-            i <= waiters.len() <= all <= MAX_WAITERS,
+            i <= waiters.len() <= all.len() <= MAX_WAITERS,
+            forall|w: int| 0 <= w < waiters@.len() ==> all.contains(#[trigger] waiters@[w]),
         decreases waiters.len() - i,
     {
-        if waiters[i].who.0 == who.0 && is_covered(&waiters[i].node, node) && is_covered(
-            node,
-            &waiters[i].node,
-        ) {
+        if waiters[i].who.0 == who.0 && waiters[i].moves == moves && is_covered(&waiters[i].node, node)
+            && is_covered(node, &waiters[i].node) {
+            let ghost before = waiters@;
             let _dropped = waiters.remove(i);
+            assert forall|w: int| 0 <= w < waiters@.len() implies all.contains(
+                #[trigger] waiters@[w],
+            ) by {
+                let at = if w < i { w } else { w + 1 };
+                assert(waiters@[w] == before[at]);
+            }
         } else {
             i += 1;
         }
     }
     if waiters.len() < MAX_WAITERS {
-        waiters.push(Waiter { who, node: node.clone(), until });
+        let made = Waiter { who, node: prefix(node, node.len()), moves, until };
+        assert(made.node@ =~= node@);
+        waiters.push(made);
     }
     waiters
 }
@@ -365,41 +395,6 @@ pub(super) fn gave_up(waiters: Vec<Waiter>, now: Millis) -> (result: Vec<Waiter>
         }
     }
     waiters
-}
-
-pub(super) fn cool(cooled: Vec<Cooled>, node: &Node, until: Millis) -> Vec<Cooled> {
-    let mut cooled = cooled;
-    let mut i: usize = 0;
-    while i < cooled.len()
-        invariant
-            i <= cooled.len(),
-        decreases cooled.len() - i,
-    {
-        if is_covered(&cooled[i].node, node) && is_covered(node, &cooled[i].node) {
-            let _dropped = cooled.remove(i);
-        } else {
-            i += 1;
-        }
-    }
-    cooled.push(Cooled { node: node.clone(), until });
-    cooled
-}
-
-pub(super) fn expire(cooled: Vec<Cooled>, now: Millis) -> Vec<Cooled> {
-    let mut cooled = cooled;
-    let mut i: usize = 0;
-    while i < cooled.len()
-        invariant
-            i <= cooled.len(),
-        decreases cooled.len() - i,
-    {
-        if cooled[i].until.0 <= now.0 {
-            let _dropped = cooled.remove(i);
-        } else {
-            i += 1;
-        }
-    }
-    cooled
 }
 
 /// Whether grant `number` is `owner`'s.

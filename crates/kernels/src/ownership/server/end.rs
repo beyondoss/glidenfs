@@ -197,6 +197,7 @@ pub(super) fn drop_grants(s: Server, owner: OwnerId, which: Which, proceed: Vec<
         positions(s.logs@),
         unique(s.logs@),
         s.waiters@.len() <= super::MAX_WAITERS,
+        s.cooled@.len() <= super::MAX_COOLED,
     ensures
         inv(result.0),
         result.0.last == s.last,
@@ -252,6 +253,7 @@ pub(super) fn ended(s: Server, i: usize, proceed: Vec<OwnerId>) -> (result: (Ser
         result.0.last == s.last,
         result.0.waiters == s.waiters,
         result.0.sleeping == s.sleeping,
+        result.0.cooled == s.cooled,
         result.0.lease == s.lease,
         kept(result.0.grants@, s.grants@),
         result.1 is Done || result.1 is Flush,
