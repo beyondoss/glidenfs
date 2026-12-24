@@ -1,0 +1,13 @@
+verus: refused
+tests: a_failed_release_is_tried_again_and_a_call_starts_the_volume the_sleep_kernel_holds_under_every_interleaving
+--- a/crates/kernels/src/sleep.rs
++++ b/crates/kernels/src/sleep.rs
+@@ -436,7 +436,7 @@
+             (Volume { phase: Phase::Asleep { token }, failures: 0, ..v }, Action::Nothing)
+         },
+         (Phase::Releasing { token }, Event::Released { ok: false }) => {
+-            fail(v, Try::Release(token), now)
++            (Volume { phase: Phase::Asleep { token }, ..v }, Action::Nothing)
+         },
+         (Phase::Asleep { token }, Event::Called) => {
+             (Volume { phase: Phase::Attaching { token }, ..v }, Action::Attach)

@@ -1,0 +1,13 @@
+verus: refused
+tests: a_call_always_wakes the_sleep_kernel_holds_under_every_interleaving
+--- a/crates/kernels/src/sleep.rs
++++ b/crates/kernels/src/sleep.rs
+@@ -438,7 +438,7 @@
+         (Phase::Releasing { token }, Event::Released { ok: false }) => {
+             fail(v, Try::Release(token), now)
+         },
+-        (Phase::Asleep { token }, Event::Called) => {
++        (Phase::Asleep { token }, Event::Busy) => {
+             (Volume { phase: Phase::Attaching { token }, ..v }, Action::Attach)
+         },
+         (Phase::Attaching { token }, Event::Attached { ok: true }) => start(v, token),

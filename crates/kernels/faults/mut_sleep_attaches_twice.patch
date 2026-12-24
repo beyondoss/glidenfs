@@ -1,0 +1,14 @@
+verus: refused
+tests: one_attach_release_or_start_at_a_time the_sleep_kernel_holds_under_every_interleaving
+--- a/crates/kernels/src/sleep.rs
++++ b/crates/kernels/src/sleep.rs
+@@ -438,6 +438,9 @@
+         (Phase::Releasing { token }, Event::Released { ok: false }) => {
+             fail(v, Try::Release(token), now)
+         },
++        (Phase::Releasing { token }, Event::Called) => {
++            (Volume { phase: Phase::Attaching { token }, ..v }, Action::Attach)
++        },
+         (Phase::Asleep { token }, Event::Called) => {
+             (Volume { phase: Phase::Attaching { token }, ..v }, Action::Attach)
+         },

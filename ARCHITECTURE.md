@@ -249,6 +249,57 @@ no instance started since, and the export acts for callers as it did. The
 model stops and resumes with the real `image`, `resume` and `admit`
 (`model/restart.rs`, `mut_resume_*`).
 
+#### Sleeping volumes
+
+The server learns nothing about sleeping: to it a sleep is a `STOP` and a wake
+is an `ADD`. A launcher can do both to any volume, then release its disk, and
+keep one listening socket. Until Beyond's instd calls it, the decision core
+[`sleep`](crates/kernels/src/sleep.rs) has no caller in this repository but its
+tests.
+
+| Who | Does |
+| --- | --- |
+| `sleep::step` | decides, one value per volume: what happened in, one action out |
+| Launcher | keeps the socket and `poll`s it (never accepts or reads), tells the time, stores `sleep::kept` before it acts, attaches and releases the disk |
+| Server | `STOP`, `ADD`, `IDLE`/`BUSY`, the state file and its token: all as above |
+
+| Phase | Server | Disk | Leaves it |
+| --- | --- | --- | --- |
+| Awake | serves | mounted | `STOP` after the hold time with no client |
+| Stopping | `STOP` sent | mounted | a clean `STOPPED`: Resting; any other: started again |
+| Resting | none | mounted | a call: Starting; else release |
+| Releasing | none | being released | done: Asleep; failed: Waiting, still mounted |
+| Asleep | none | none | a call: Attaching |
+| Attaching | none | being attached | mounted: Starting |
+| Starting | `ADD` sent | mounted | `READY`: Awake |
+| Waiting | none | as the step needs | when due, the step again; a failed release also on a call |
+
+**What a launcher owes the core.** Store `kept` durably before each action; it
+holds no token once an `ADD` is sent. After its own restart, hand
+`sleep::recover` that token and whether the disk is there; a disk that is
+attached and not mounted, or that still has data to upload, it mounts first and
+calls attached. An attach and a release must be safe to repeat, and a release
+that fails leaves the disk mounted. Have one `STOP` of an export outstanding at
+a time, and map `STOPPED ... unclean unknown` to `End::Down`. A call is level
+triggered: say `Called` for as long as a connection waits.
+
+| Failure | What happens |
+| --- | --- |
+| Upload fails at release | The disk stays; tried again with a doubling delay up to 30 s; a call meanwhile starts the volume. |
+| Attach fails, `ADD` refused | The same, never an empty volume: the server refuses a folder that is not one. |
+| Ten failures in a row | An alert, once; tries go on. |
+| Export given up, or server gone | `STOP`, then a start without the token: a grace period, as for any crash. Nothing is released. |
+| Launcher dies | Its server drains by itself. A stored token means a clean stop; without one the volume is started again. |
+| Machine dies | A stored token: asleep until a call. None: attached and started at once. |
+
+Verus proves the core's eight rules with no bound, and that with a caller
+waiting and steps that succeed at last the volume is served. A
+[model](crates/kernels/tests/sleep_model.rs) drives the same `step` against a
+server, disk, state file and socket kept apart from what the launcher
+believes, through crashes of all three; `mut_sleep_*` are its planted bugs.
+Not covered: the launcher's own code, the disk layer, and the server's `STOP`
+and `resume`, which have their own tests.
+
 ## Real file owners
 
 Each request acts as the user its AUTH_SYS body names, and the Linux kernel

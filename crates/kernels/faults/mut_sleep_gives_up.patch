@@ -1,0 +1,13 @@
+verus: refused
+tests: steps_that_fail_are_tried_for_ever_and_said_once the_sleep_kernel_holds_under_every_interleaving
+--- a/crates/kernels/src/sleep.rs
++++ b/crates/kernels/src/sleep.rs
+@@ -446,7 +446,7 @@
+             fail(v, Try::Attach(token), now)
+         },
+         (Phase::Waiting { next: Try::Release(token), .. }, Event::Called) => start(v, token),
+-        (Phase::Waiting { due, next }, Event::Tick) if now >= due => match next {
++        (Phase::Waiting { due, next }, Event::Tick) if now >= due && v.failures < ALERT_AFTER => match next {
+             Try::Release(token) => {
+                 (Volume { phase: Phase::Releasing { token }, ..v }, Action::Release)
+             },

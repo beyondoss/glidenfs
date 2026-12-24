@@ -1,0 +1,13 @@
+verus: refused
+tests: no_stop_before_the_hold_time_without_a_client the_sleep_kernel_holds_under_every_interleaving
+--- a/crates/kernels/src/sleep.rs
++++ b/crates/kernels/src/sleep.rs
+@@ -408,7 +408,7 @@
+             (Volume { phase: Phase::Awake { idle_since: None }, ..v }, Action::Nothing)
+         },
+         (Phase::Awake { idle_since: Some(since) }, Event::Tick)
+-            if now >= since && now - since >= v.hold_ms => {
++            if now >= since => {
+             (Volume { phase: Phase::Stopping { again: false }, ..v }, Action::Stop)
+         },
+         (Phase::Awake { .. }, Event::Stopped { end, token })
