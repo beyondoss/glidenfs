@@ -631,9 +631,9 @@ impl Model for Owned {
             }),
             Property::sometimes(ASIDE, |m: &Owned, w: &World| {
                 w.recalls == 1
-                    && m.0.aside.is_some_and(|at| {
-                        w.server.grants.iter().any(|g| g.node == at.node())
-                    })
+                    && m.0
+                        .aside
+                        .is_some_and(|at| w.server.grants.iter().any(|g| g.node == at.node()))
             }),
             Property::sometimes(FULL, |m: &Owned, w: &World| {
                 w.holders[0].h.entries.len() as u64 == m.0.cap

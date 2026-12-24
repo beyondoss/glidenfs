@@ -33,6 +33,7 @@ impl Ownership {
         if let Ok(mut table) = lock(&self.table) {
             table.server.cooled.push(Cooled {
                 node,
+                whole: true,
                 until: Millis(u64::MAX),
             });
         }

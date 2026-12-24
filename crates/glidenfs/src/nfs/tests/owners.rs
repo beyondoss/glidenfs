@@ -131,6 +131,22 @@ impl Fixture {
         Ok(Status(Input(&reply.0).word()?))
     }
 
+    /// GETATTR of the export's root, as a mount does.
+    fn stat_root(&self, client: &mut Client) -> Result<Status> {
+        client.slot_serial += 1;
+        let mut call = Output::default();
+        call.words(&[0, 1, 4, 53]);
+        call.0.extend_from_slice(&client.session);
+        call.words(&[client.slot_serial, 0, 0, 0, 24, 15]);
+        call.opaque(b"v000")?;
+        // GETATTR of the type.
+        call.words(&[9, 1, 2]);
+        let mut reply = Output::default();
+        let mut context = Compound::new(call.0.len() + 64, &mut client.bindings);
+        compound(&mut Input(&call.0), &mut reply, &self.export, &mut context)?;
+        Ok(Status(Input(&reply.0).word()?))
+    }
+
     /// LOOKUP of `name` in the lent folder, as plain NFS.
     fn look_up(&self, client: &mut Client, name: &[u8]) -> Result<Status> {
         client.slot_serial += 1;
@@ -285,6 +301,41 @@ fn a_plain_client_waits_for_the_folder_to_come_back() -> Result<()> {
     )?;
     assert!(matches!(released, Answer::Done(released) if released.changed.len() == 1));
     assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
+    Ok(())
+}
+
+/// Another sandbox that looks at the export's root costs the holder of it one
+/// take back: the folder beside is lent again at the holder's next ask, even
+/// before the other has asked again.
+#[test]
+fn looking_at_the_root_leaves_the_folders_below_to_the_holder() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let mut plain = fixture.client(2, b"plain")?;
+    let granted = fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    assert_eq!(granted.node.len(), 1, "alone: the root is lent");
+
+    assert_eq!(fixture.stat_root(&mut plain)?, DELAY);
+    let release = wire::ReleaseArgs {
+        session: wire::SessionId(holder.session),
+        grant: granted.grant,
+    };
+    let mut results = Output::default();
+    let released: Answer<wire::Released> = fixture.call(
+        &mut holder,
+        procedure::RELEASE,
+        &encoded(&release)?,
+        &mut results,
+    )?;
+    assert!(matches!(released, Answer::Done(_)));
+    let again = fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    assert_eq!(
+        again.node.len(),
+        2,
+        "`lent` alone, below what was looked at"
+    );
+    assert_eq!(fixture.stat_root(&mut plain)?, OK);
     Ok(())
 }
 

@@ -8,22 +8,36 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use super::cooling::{claimed, contended, taken};
+use super::cooling::{cool, expire};
+#[cfg(verus_keep_ghost)]
 use super::end::chain;
 use super::end::ended;
-use super::list::{
-    cool, expire, find_log, forget, gave_up, recall_one, served, waiting, with, without,
-};
+#[cfg(verus_keep_ghost)]
+use super::lend::waited_on;
+use super::list::{find_log, forget, gave_up, recall_one, served, waiting, with, without};
 use super::log::put;
 use super::overdue::{is_over, is_overdue, moved_on, waited};
 use super::{Event, Grant, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use super::{
-    MAX_WAITERS, explained_at, fenced_out, gone_quiet, has_owner, in_the_way, inv, kept, late,
-    numbers, row_over, running, sound, told,
+    MAX_COOLED, MAX_WAITERS, explained_at, fenced_out, gone_quiet, has_owner, in_the_way, inv,
+    kept, late, numbers, row_over, running, sound, told,
 };
+#[cfg(verus_keep_ghost)]
+use crate::ownership::NodeId;
 use crate::ownership::{COOL_MS, GrantId, Millis, Node, OwnerId, is_covered};
 
 verus! {
+
+/// When what a take back at `now` contends has cooled.
+pub open spec fn cooled_until(now: Millis) -> int {
+    if now.0 + COOL_MS > u64::MAX {
+        u64::MAX as int
+    } else {
+        now.0 + COOL_MS
+    }
+}
 
 /// The first grant in the way of any of `touched`.
 fn blocker(grants: &Vec<Grant>, who: OwnerId, touched: &Vec<Node>, moves: bool) -> (found: Option<usize>)
@@ -75,12 +89,16 @@ fn blocker(grants: &Vec<Grant>, who: OwnerId, touched: &Vec<Node>, moves: bool) 
 }
 
 /// Who asked waits, and is remembered.
-fn wait_for(s: Server, who: OwnerId, touched: &Vec<Node>, now: Millis) -> (result: Server)
+fn wait_for(s: Server, who: OwnerId, touched: &Vec<Node>, moves: bool, now: Millis) -> (result: Server)
     requires
         inv(s),
     ensures
         inv(result),
         result == (Server { waiters: result.waiters, ..s }),
+        // Only what the access claims is waited for anew.
+        forall|asker: OwnerId, node: Seq<NodeId>|
+            #[trigger] waited_on(result.waiters@, asker, node) ==> waited_on(s.waiters@, asker, node)
+                || taken(touched@, moves, node),
 {
     let ghost start = s;
     let mut s = s;
@@ -91,27 +109,115 @@ fn wait_for(s: Server, who: OwnerId, touched: &Vec<Node>, now: Millis) -> (resul
             t <= touched.len(),
             s == (Server { waiters: s.waiters, ..start }),
             s.waiters@.len() <= MAX_WAITERS,
+            inv(s),
+            forall|asker: OwnerId, node: Seq<NodeId>|
+                #[trigger] waited_on(s.waiters@, asker, node) ==> waited_on(
+                    start.waiters@,
+                    asker,
+                    node,
+                ) || taken(touched@, moves, node),
         decreases touched.len() - t,
     {
-        s.waiters = waiting(s.waiters, who, &touched[t], until);
+        let ghost before = s.waiters@;
+        s.waiters = waiting(s.waiters, who, &touched[t], moves, until);
+        assert forall|asker: OwnerId, node: Seq<NodeId>| #[trigger] waited_on(s.waiters@, asker, node)
+            implies waited_on(start.waiters@, asker, node) || taken(touched@, moves, node) by {
+            let w = choose|w: int|
+                0 <= w < s.waiters@.len() && (#[trigger] s.waiters@[w]).who != asker && claimed(
+                    s.waiters@[w].node@,
+                    s.waiters@[w].moves,
+                    node,
+                );
+            if before.contains(s.waiters@[w]) {
+                let k = choose|k: int| 0 <= k < before.len() && before[k] == s.waiters@[w];
+                assert(before[k].who != asker);
+                assert(waited_on(before, asker, node));
+            } else {
+                assert(claimed(touched@[t as int]@, moves, node));
+            }
+        }
         t += 1;
     }
     s
 }
 
-/// Take back the grant at `i`.
-fn recall(s: Server, i: usize, now: Millis) -> (result: Server)
+/// Take back the grant at `i`: what is contended is what was touched.
+fn recall(s: Server, i: usize, touched: &Vec<Node>, moves: bool, now: Millis) -> (result: Server)
     requires
         inv(s),
         i < s.grants@.len(),
     ensures
         inv(result),
         result == (Server { recalled: result.recalled, cooled: result.cooled, ..s }),
+        forall|node: Seq<NodeId>, at: Millis|
+            contended(s.cooled@, node, at) || (at.0 < cooled_until(now) && taken(
+                touched@,
+                moves,
+                node,
+            )) ==> #[trigger] contended(result.cooled@, node, at),
+        s.cooled@.len() + touched@.len() <= MAX_COOLED ==> forall|node: Seq<NodeId>, at: Millis|
+            #[trigger] contended(result.cooled@, node, at) ==> contended(s.cooled@, node, at)
+                || taken(touched@, moves, node),
 {
+    let ghost start = s;
     let mut s = s;
     let until = Millis(now.0.saturating_add(COOL_MS));
-    s.cooled = cool(s.cooled, &s.grants[i].node, until);
     s.recalled = recall_one(&s.grants, s.recalled, i);
+    let mut t: usize = 0;
+    while t < touched.len()
+        invariant
+            t <= touched.len(),
+            until.0 == cooled_until(now),
+            inv(s),
+            s == (Server { recalled: s.recalled, cooled: s.cooled, ..start }),
+            s.cooled@.len() <= start.cooled@.len() + t,
+            forall|node: Seq<NodeId>, at: Millis|
+                contended(start.cooled@, node, at) || (at.0 < until.0 && taken(
+                    touched@.take(t as int),
+                    moves,
+                    node,
+                )) ==> #[trigger] contended(s.cooled@, node, at),
+            start.cooled@.len() + touched@.len() <= MAX_COOLED ==> forall|
+                node: Seq<NodeId>,
+                at: Millis,
+            |
+                #[trigger] contended(s.cooled@, node, at) ==> contended(start.cooled@, node, at)
+                    || taken(touched@, moves, node),
+        decreases touched.len() - t,
+    {
+        let ghost before = s.cooled@;
+        s.cooled = cool(s.cooled, &touched[t], moves, until);
+        assert forall|node: Seq<NodeId>, at: Millis|
+            contended(start.cooled@, node, at) || (at.0 < until.0 && taken(
+                touched@.take(t + 1),
+                moves,
+                node,
+            )) implies #[trigger] contended(s.cooled@, node, at) by {
+            if !contended(start.cooled@, node, at) {
+                let k = choose|k: int|
+                    0 <= k < t + 1 && claimed((#[trigger] touched@.take(t + 1)[k])@, moves, node);
+                if k < t {
+                    assert(touched@.take(t as int)[k] == touched@.take(t + 1)[k]);
+                    assert(taken(touched@.take(t as int), moves, node));
+                    assert(contended(before, node, at));
+                } else {
+                    assert(claimed(touched@[t as int]@, moves, node));
+                }
+            }
+        }
+        assert forall|node: Seq<NodeId>, at: Millis|
+            start.cooled@.len() + touched@.len() <= MAX_COOLED && #[trigger] contended(
+                s.cooled@,
+                node,
+                at,
+            ) implies contended(start.cooled@, node, at) || taken(touched@, moves, node) by {
+            if !contended(before, node, at) {
+                assert(claimed(touched@[t as int]@, moves, node));
+            }
+        }
+        t += 1;
+    }
+    assert(touched@.take(t as int) =~= touched@);
     s
 }
 
@@ -217,6 +323,19 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
                 (#[trigger] touched@[t])@,
                 moves,
             ),
+        // Fails closed: nothing contended is forgotten.
+        forall|node: Seq<NodeId>, at: Millis|
+            contended(s.cooled@, node, at) ==> #[trigger] contended(result.0.cooled@, node, at),
+        // With room, only what was touched is newly contended or waited for.
+        s.cooled@.len() + touched@.len() <= MAX_COOLED ==> forall|node: Seq<NodeId>, at: Millis|
+            #[trigger] contended(result.0.cooled@, node, at) ==> contended(s.cooled@, node, at)
+                || taken(touched@, moves, node),
+        forall|asker: OwnerId, node: Seq<NodeId>|
+            #[trigger] waited_on(result.0.waiters@, asker, node) ==> waited_on(
+                s.waiters@,
+                asker,
+                node,
+            ) || taken(touched@, moves, node),
 {
     let ghost start = s;
     let ghost event = Event::Access { who, touched, moves };
@@ -233,6 +352,7 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
             inv(s),
             s.last == start.last,
             s.waiters == start.waiters,
+            s.cooled == start.cooled,
             s.lease == start.lease,
             event == (Event::Access { who, touched, moves }),
             kept(s.grants@, start.grants@),
@@ -248,7 +368,19 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
         decreases s.grants@.len(),
     {
         let Some(i) = blocker(&s.grants, who, &touched, moves) else {
+            let ghost before = s.waiters@;
             s.waiters = served(s.waiters, who, &touched);
+            assert forall|asker: OwnerId, node: Seq<NodeId>| #[trigger] waited_on(s.waiters@, asker, node)
+                implies waited_on(before, asker, node) by {
+                let w = choose|w: int|
+                    0 <= w < s.waiters@.len() && (#[trigger] s.waiters@[w]).who != asker && claimed(
+                        s.waiters@[w].node@,
+                        s.waiters@[w].moves,
+                        node,
+                    );
+                let k = choose|k: int| 0 <= k < before.len() && before[k] == s.waiters@[w];
+                assert(before[k].who != asker);
+            }
             return (s, Out { reply: Reply::Admit, proceed });
         };
         let Some(l) = quiet(&s, i, who, now) else {
@@ -257,11 +389,11 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
             assert forall|o: OwnerId| running(start.logs@, o) implies #[trigger] has_owner(s.grants@, o) by {
                 assert(running(here.logs@, o));
             }
-            let s = recall(s, i, now);
+            let s = recall(s, i, &touched, moves, now);
             let number = s.grants[i].number;
             assert(super::numbers(s.grants@, number));
             let s = waited(s, number, now);
-            let s = wait_for(s, who, &touched, now);
+            let s = wait_for(s, who, &touched, moves, now);
             return (s, Out { reply: Reply::Wait, proceed });
         };
         let log = s.logs[l];
@@ -321,7 +453,7 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
         s = after;
         // Still running, or not yet durable: whoever asked comes again.
         if s.grants.len() >= had {
-            let s = wait_for(s, who, &touched, now);
+            let s = wait_for(s, who, &touched, moves, now);
             let reply = if matches!(done, Reply::Flush { .. }) { done } else { Reply::Wait };
             return (s, Out { reply, proceed });
         }
