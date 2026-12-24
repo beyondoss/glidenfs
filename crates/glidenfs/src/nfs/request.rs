@@ -35,7 +35,7 @@ impl Header {
         //# the status of the last operation that was executed within the
         //# COMPOUND procedure.
         out.patch(self.status_at, status)?;
-        out.patch(self.count_at, done)
+        Ok(out.patch(self.count_at, done)?)
     }
 }
 

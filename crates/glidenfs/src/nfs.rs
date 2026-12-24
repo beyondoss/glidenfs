@@ -163,7 +163,7 @@ pub(crate) fn compound(
     };
     match decoded {
         // No operation ran: the results array stays empty.
-        Decoded::Malformed(e) => out.patch(header.status_at, e.0),
+        Decoded::Malformed(e) => Ok(out.patch(header.status_at, e.0)?),
         Decoded::Answered { status, done } => header.patch(out, status, done),
         Decoded::Admitted {
             running,

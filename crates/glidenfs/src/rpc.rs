@@ -672,7 +672,7 @@ fn procedure(
     }
     let mut args = Input(record.get(verified.args..).unwrap_or_default());
     let result = match verified.procedure {
-        0 => args.end(),
+        0 => args.end().map_err(Into::into),
         _ => crate::nfs::compound(&mut args, out, export, call),
     };
     // Dropping an admitted request with a failed reply records that its

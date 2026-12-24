@@ -28,7 +28,7 @@ use crate::{
             SetattrArgs, UnlockArgs, VerifyArgs, WriteArgs,
         },
     },
-    xdr::{BAD_XDR, Input, Result, Status, refusable},
+    xdr::{BAD_XDR, Input, Malformed, Result, Status, refusable},
 };
 use glidenfs_kernels::opcode::{OpCode, Support};
 
@@ -82,7 +82,7 @@ pub(super) fn request<'a>(ops: &mut Ops<'_, 'a>, x: &mut Input<'a>, count: u32) 
             Ok(number) => OpCode::from_wire(number).unwrap_or(OpCode::Illegal),
             // The request ends before the operation's opcode: no operation to
             // name, so the reply names the illegal one.
-            Err(BAD_XDR) if index > 0 && !wide => {
+            Err(Malformed) if index > 0 && !wide => {
                 *slot = Some(Op::Refused {
                     code: OpCode::Illegal,
                     status: BAD_XDR,
@@ -93,11 +93,11 @@ pub(super) fn request<'a>(ops: &mut Ops<'_, 'a>, x: &mut Input<'a>, count: u32) 
             Err(e) if wide => {
                 *slot = Some(Op::Refused {
                     code: OpCode::Illegal,
-                    status: e,
+                    status: e.into(),
                 });
                 return Ok(());
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
         let read = if index == 0 {
             first(code, count, x, slot)
@@ -126,7 +126,7 @@ pub(super) fn request<'a>(ops: &mut Ops<'_, 'a>, x: &mut Input<'a>, count: u32) 
     // arguments do not match the XDR definition (RC13). It answers BADXDR and
     // does not run; the operations before it do.
     match x.end() {
-        Err(BAD_XDR) => {
+        Err(Malformed) => {
             let last = ops.slots.get_mut(count as usize - 1).ok_or(BAD_XDR)?;
             let code = last.as_ref().map_or(OpCode::Illegal, Op::code);
             *last = Some(Op::Refused {
@@ -135,7 +135,7 @@ pub(super) fn request<'a>(ops: &mut Ops<'_, 'a>, x: &mut Input<'a>, count: u32) 
             });
             Ok(())
         }
-        done => done,
+        done => Ok(done?),
     }
 }
 
@@ -317,7 +317,7 @@ fn test_stateid<'a>(x: &mut Input<'a>) -> Result<FileOp<'a>> {
 fn set_ssv(x: &mut Input<'_>) -> Status {
     match x.opaque(usize::MAX).and_then(|_| x.opaque(usize::MAX)) {
         Ok(_) => crate::status::INVAL,
-        Err(e) => e,
+        Err(e) => e.into(),
     }
 }
 
