@@ -1650,15 +1650,21 @@ fn requests_that_arrive_together_are_all_answered_by_followers() -> Result<()> {
     })
 }
 
-/// Half a record goes back to the home, which waits for the rest.
+/// Half a record goes back to the home, which waits for the rest: no follower
+/// waits for the peer, so only the held request has a worker.
 #[test]
 fn a_record_that_arrives_in_two_parts_is_read_whole() -> Result<()> {
-    lent(|f, lent, client, _| {
+    lent(|f, lent, client, staff| {
         // Inside the record mark, then inside the body.
         for (n, cut) in [(3, 2), (4, 60)] {
             let wire = walk(f, lent.session, (n, n - 1, 1))?;
             client.write_all(&wire[..cut])?;
             std::thread::sleep(Duration::from_millis(50));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while staff.busy() != 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(staff.busy(), 1, "a follower waits for the rest");
             client.write_all(&wire[cut..])?;
             answered(client, n)?;
         }
@@ -1688,7 +1694,7 @@ fn a_connection_that_ends_while_lent_lets_its_requests_finish() -> Result<()> {
 /// reading is lent.
 #[test]
 fn a_lent_connection_still_ends_when_idle_or_stopped() -> Result<()> {
-    for stop_reading in [false, true] {
+    for ends_by in ["idle", "socket", "flag"] {
         let f = Fixture::new()?;
         fs::write(f.root.join("big"), vec![7; 4096])?;
         let session = session_with(&f, 16, 8192)?;
@@ -1697,7 +1703,7 @@ fn a_lent_connection_still_ends_when_idle_or_stopped() -> Result<()> {
         let (peer, _) = listener.accept()?;
         client.set_read_timeout(Some(WAIT))?;
         let socket = Arc::new(Socket::new(peer, false));
-        if !stop_reading {
+        if ends_by == "idle" {
             socket.configure(Duration::from_millis(300))?;
         }
         with_workers(&f, 4, |staff| {
@@ -1716,10 +1722,12 @@ fn a_lent_connection_still_ends_when_idle_or_stopped() -> Result<()> {
                 client.write_all(&wire)?;
                 read_reply(&mut client)?;
                 read_reply(&mut client)?;
-                if stop_reading {
-                    socket.stop_reading();
+                match ends_by {
+                    "socket" => socket.stop_reading(),
+                    "flag" => staff.stop(),
+                    _ => {}
                 }
-                assert_eq!(client.read(&mut [0; 1])?, 0, "still open");
+                assert_eq!(client.read(&mut [0; 1])?, 0, "{ends_by}: still open");
                 drop(server.join());
                 Ok(())
             })

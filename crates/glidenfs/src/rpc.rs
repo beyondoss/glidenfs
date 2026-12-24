@@ -215,6 +215,11 @@ impl Drop for Staff<'_, '_> {
 
 #[cfg(test)]
 impl Staff<'_, '_> {
+    /// The server's stop flag alone, with no socket shut.
+    pub(crate) fn stop(&self) {
+        self.0.stop.store(true, Ordering::Release);
+    }
+
     /// Workers with a request: a follower waiting for one holds none.
     pub(crate) fn busy(&self) -> usize {
         let capacity = self.0.capacity;
