@@ -6,7 +6,9 @@ use attribute_table::EXCLUSIVE_ATTRS;
 use attributes::Attributes;
 use execute::Pinned;
 
-const VERIFIER: &str = "user.glidenfs.create_verifier";
+// Short enough that the whole name fits in a 256-byte ext4 inode: a create
+// on a volume out of blocks needs no block for it.
+const VERIFIER: &str = "user.glidenfs.excl";
 
 // Reading a user xattr value requires file read permission. The supported
 // Linux exports can enumerate names even on write-only files. Keep the
@@ -42,26 +44,12 @@ impl Record {
         let mut records = names
             .split(|&b| b == 0)
             .filter_map(|name| name.strip_prefix(VERIFIER.as_bytes()))
-            .filter(|suffix| suffix.is_empty() || suffix.starts_with(b"."));
+            .filter(|suffix| suffix.starts_with(b"."));
         let suffix = records.next().ok_or(EXIST)?;
         if records.next().is_some() {
             return Err(IO);
         }
-        let record = if suffix.is_empty() {
-            // Legacy records have a 24-byte value. Never change permissions
-            // to recover an unreadable one.
-            let mut bytes = [0; 24];
-            if disk::server::attribute(who, file, VERIFIER, &mut bytes)? != bytes.len() {
-                return Err(IO);
-            }
-            let mut fields = Input(&bytes);
-            Self {
-                verifier: fields.fixed()?,
-                bits: u128::from_be_bytes(fields.fixed()?),
-            }
-        } else {
-            Self::decode(suffix)?
-        };
+        let record = Self::decode(suffix)?;
         if record.bits & !EXCLUSIVE_ATTRS != 0 {
             return Err(IO);
         }
@@ -179,20 +167,15 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_legacy_and_ambiguous_records() -> Result<()> {
+    fn exclusive_ambiguous_records() -> Result<()> {
         let file = temporary_inode()?;
         assert_eq!(Record::read(&AsServer::server(), &file).err(), Some(EXIST));
-        let mut legacy = Vec::from(88u64.to_be_bytes());
-        legacy.extend_from_slice(&EXCLUSIVE_ATTRS.to_be_bytes());
-        fs::fsetxattr(&file, VERIFIER, &legacy, fs::XattrFlags::CREATE)?;
-        let record = Record::read(&AsServer::server(), &file)?;
-        assert_eq!(
-            (record.verifier, record.bits),
-            (88u64.to_be_bytes(), EXCLUSIVE_ATTRS)
-        );
+        let record = Record {
+            verifier: 88u64.to_be_bytes(),
+            bits: EXCLUSIVE_ATTRS,
+        };
         fs::fsetxattr(&file, record.name(), &[], fs::XattrFlags::CREATE)?;
-        assert_eq!(Record::read(&AsServer::server(), &file).err(), Some(IO));
-        fs::fremovexattr(&file, VERIFIER)?;
+        assert_eq!(Record::read(&AsServer::server(), &file)?.bits, record.bits);
         let other = Record { bits: 0, ..record };
         fs::fsetxattr(&file, other.name(), &[], fs::XattrFlags::CREATE)?;
         assert_eq!(Record::read(&AsServer::server(), &file).err(), Some(IO));
@@ -213,8 +196,6 @@ mod tests {
             assert_eq!(Record::read(&AsServer::server(), &file).err(), Some(IO));
             fs::fremovexattr(&file, &name)?;
         }
-        fs::fsetxattr(&file, VERIFIER, &[0; 23], fs::XattrFlags::CREATE)?;
-        assert_eq!(Record::read(&AsServer::server(), &file).err(), Some(IO));
         Ok(())
     }
 

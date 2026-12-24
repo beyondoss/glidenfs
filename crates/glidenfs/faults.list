@@ -48,3 +48,4 @@ ownercut_sync_before_durable
 ownercut_one_file_not_written_out
 ownercut_mark_not_moved
 ownercut_resent_change_lost
+powercut_publish_nosync

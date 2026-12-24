@@ -414,6 +414,10 @@ s = os.statvfs(ROOT)
 # ext4 can leave a cluster or two that no request fits.
 check("volume-is-full", (s.f_bavail * s.f_frsize < 8192 if mode == "blocks" else s.f_ffree == 0), free())
 kept_from_clients("running")
+if mode == "blocks":
+    # The Linux client makes this an exclusive create: its verifier fits the inode (creation.rs).
+    got = as_user(CLIENT, lambda: os.close(os.open(f"{MNT}/work/excl", os.O_CREAT | os.O_EXCL | os.O_WRONLY)))[0]
+    check("exclusive-create-needs-no-block", got == "ok", f"{got}, volume {free()}")
 
 # The export's process dies: the supervisor starts it again.
 children = [pid for pid, c in processes() if b"export-child" in c]

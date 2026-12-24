@@ -1,0 +1,15 @@
+A server record is put under its name without its directory synced, so the server answers for a
+record a power cut can still take back (RFC 8881 8.4.3). Seen at the first cut, where the client
+recorded last can no longer reclaim.
+powercut: --limit 1 --no-chain
+--- a/crates/glidenfs/src/volume/disk/durable.rs
++++ b/crates/glidenfs/src/volume/disk/durable.rs
+@@ -183,7 +183,7 @@ impl Directory {
+                     }
+                     done => done?,
+                 }
+-                self.file.sync_all()
++                Ok(())
+             })
+             .map_err(named(name))
+     }

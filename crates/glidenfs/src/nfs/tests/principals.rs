@@ -193,6 +193,8 @@ fn t3_1_another_principal_cannot_replace_a_client_with_live_state() -> Result<()
     }
     assert_eq!(f.answers(session, 1)?, OK, "A's session untouched");
     assert_eq!(f.exchange_as(&mut alice, b"owner", 1, 0)?, (OK, client));
+    // §2.4.3 (audit row CL27): the same verifier "MUST NOT delete state".
+    assert_eq!(f.answers(session, 2)?, OK, "the session outlives the retry");
     let (status, restarted) = f.exchange_as(&mut alice, b"owner", 2, 0)?;
     assert_eq!(status, OK);
     assert_ne!(restarted, client);

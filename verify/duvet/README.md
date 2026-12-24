@@ -27,6 +27,11 @@ mise run verify:requirements -- --strict
   server. Keep the actual gaps visible. A client obligation or license
   clause needs classification, never an invented Rust link.
 
+Every audit run first [checks the citations](citations.py) in `verify/audit/`:
+a `path::name` anywhere, and a test or file named in a row's status, must be in
+the tree. A renamed or deleted test fails the audit until its rows are updated.
+Cite new tests as `path::name`.
+
 ## Automatic worklist
 
 Run `mise run verify:requirements` once per checkout. Each subsequent
