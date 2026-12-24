@@ -317,6 +317,11 @@ fn handle(
                 return Vec::new();
             };
             let seq = Position(apply.at.seq.0);
+            // As the server: a position of another boot than the session's is
+            // refused.
+            if apply.at.boot.0 != boot.0 {
+                return refused(STALE);
+            }
             let event = server::Event::Change {
                 owner,
                 boot,
@@ -570,11 +575,12 @@ impl Sandbox {
         memory: Disk,
         folder: PathBuf,
         generation: u64,
+        boot: Boot,
     ) -> io::Result<Self> {
         let origin = far.origin;
         let kept = Kept::open(Arc::new(memory.try_clone()?), GEOMETRY)?;
         let ring = Ring::open(&folder, KernelOwner(number))?;
-        let fresh = Holder::new(LEASE, Millis(500), 20_000, 200 << 20, BOOT);
+        let fresh = Holder::new(LEASE, Millis(500), 20_000, 200 << 20, boot);
         let clock = Clock {
             now: now(origin),
             generation: 0,
@@ -612,7 +618,7 @@ impl Sandbox {
     fn new(far: &Arc<Far>, name: &str, number: u128) -> io::Result<Self> {
         let folder = scratch(name, number)?;
         let principal = u64::try_from(number).unwrap_or(0);
-        Self::over(far, number, principal, memfd()?, folder, 0)
+        Self::over(far, number, principal, memfd()?, folder, 0, BOOT)
     }
 
     fn start(&mut self) {
@@ -819,6 +825,26 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
     Ok(())
 }
 
+/// The guest dies with changes logged and not sent, and boots again: a new
+/// memory, the same disk. The new boot sends them all.
+#[test]
+fn what_an_earlier_boot_logged_is_sent_after_a_restart() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "restart", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    a.writes(2, 3)?;
+    let disk = std::mem::take(&mut a.folder);
+    drop(a);
+    let mut b = Sandbox::over(&far, 1, 1, memfd()?, disk, 0, Boot(2))?;
+    b.start();
+    until("all three", || far.ran(1) == [1, 2, 3])
+}
+
 /// A sleep gives every grant back with nothing unsent; the one that slept
 /// wakes and goes on.
 #[test]
@@ -940,7 +966,7 @@ fn a_copy_writes_nothing() -> io::Result<()> {
     let folder = scratch("copied", 1)?;
     copy_folder(&a.folder, &folder)?;
     // The copy's platform has moved the generation on.
-    let mut copy = Sandbox::over(&far, 1, 77, copy_memory, folder, 1)?;
+    let mut copy = Sandbox::over(&far, 1, 77, copy_memory, folder, 1, BOOT)?;
     copy.start();
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(copy.wire.heard.load(Ordering::SeqCst), 0);
@@ -955,7 +981,7 @@ fn a_copy_writes_nothing() -> io::Result<()> {
     copy_folder(&a.folder, &folder)?;
     let cold_memory = memfd()?;
     std::os::unix::fs::FileExt::write_all_at(&cold_memory, &bytes, 0)?;
-    let mut cold = Sandbox::over(&far, 1, 78, cold_memory, folder, 0)?;
+    let mut cold = Sandbox::over(&far, 1, 78, cold_memory, folder, 0, BOOT)?;
     cold.start();
     let ended = cold.running.take().map(std::thread::JoinHandle::join);
     assert!(matches!(ended, Some(Ok(Ended::NewOwner))));
