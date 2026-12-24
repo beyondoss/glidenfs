@@ -841,21 +841,25 @@ impl Ownership {
             if let Some(admitted) = admitted {
                 return Ok(admitted);
             }
-            let now = self.now();
-            let lapsed: Vec<OwnerId> = holders
-                .into_iter()
-                .filter(|(_, client, heard)| {
-                    core.client_lapsed(*client)
-                        && holder_over(core.client_gone(*client), *heard, now)
-                })
-                .map(|(owner, _, _)| owner)
-                .collect();
+            let lapsed = self.over_among(core, holders);
             if lapsed.is_empty() {
                 break;
             }
             self.lapse(core, lapsed)?;
         }
         Err(DELAY)
+    }
+
+    /// Those of `holders` whose time is up, to be ended.
+    fn over_among(&self, core: &Core, holders: Vec<(OwnerId, ClientId, Millis)>) -> Vec<OwnerId> {
+        let now = self.now();
+        holders
+            .into_iter()
+            .filter(|(_, client, heard)| {
+                core.client_lapsed(*client) && holder_over(core.client_gone(*client), *heard, now)
+            })
+            .map(|(owner, _, _)| owner)
+            .collect()
     }
 
     /// How many requests that moved or removed something have ended.
