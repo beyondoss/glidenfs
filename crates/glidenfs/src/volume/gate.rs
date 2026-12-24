@@ -207,7 +207,7 @@ impl Volume {
     }
 
     /// The fileids from the export root to the directory behind `dir`.
-    fn climb_chain(&self, dir: &File) -> Result<Node> {
+    pub(super) fn climb_chain(&self, dir: &File) -> Result<Node> {
         let server = AsServer::server();
         let mut here = dir.try_clone()?;
         let mut chain = Vec::new();

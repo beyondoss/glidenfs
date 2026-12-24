@@ -10,12 +10,15 @@
 //! then the owner's mark moved, then the kernel told; either failing ends the
 //! owner. The whole file system, so names and data alike are covered.
 //!
-//! Left out so far: APPLY (an owner is answered NFS4ERR_NOTSUPP), so a holder
-//! cannot yet send what it changed. The program is off unless the server is
-//! started with `--owners`.
+//! APPLY runs one owner's changes one at a time, in position order, each
+//! between the kernel's `Change` and `Finished`.
+//!
+//! Left out so far: repeating a log after a server crash. The program is off
+//! unless the server is started with `--owners`.
 mod adopt;
 #[cfg(test)]
 mod adopt_tests;
+pub(crate) mod applied;
 mod calls;
 mod ends;
 mod listing;
@@ -109,6 +112,8 @@ pub(crate) struct Ownership {
     /// Owners that hold a grant: each has room set aside.
     holders: AtomicU64,
     pub(crate) parents: Parents,
+    /// One lock per owner: its changes run one after another.
+    applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
     /// The export's file system.
     filesystem: File,
     origin: Instant,
@@ -259,6 +264,7 @@ impl Ownership {
             watched: AtomicBool::new(watched),
             holders: AtomicU64::new(holders),
             parents: Parents::default(),
+            applying: Mutex::default(),
             filesystem,
             origin: Instant::now(),
         })
@@ -541,6 +547,28 @@ impl Ownership {
                 proceed.extend(table.step(Event::Lapsed { owner }, now).proceed);
             }
             Self::effects(&mut table, &proceed, false)
+        };
+        self.apply(core, effects)?;
+        Ok(())
+    }
+
+    /// Make durable what every owner's log has applied: before a planned
+    /// restart, which then forgets no change.
+    pub(crate) fn write_out(&self, core: &Core) -> Result<()> {
+        let now = self.now();
+        let effects = {
+            let mut table = lock(&self.table)?;
+            let behind: Vec<(OwnerId, Position)> = table
+                .server
+                .logs
+                .iter()
+                .filter(|log| log.applied.0 > log.durable.0)
+                .map(|log| (log.owner, log.applied))
+                .collect();
+            for (owner, upto) in behind {
+                table.step(Event::Sync { owner, upto }, now);
+            }
+            Self::effects(&mut table, &[], false)
         };
         self.apply(core, effects)?;
         Ok(())

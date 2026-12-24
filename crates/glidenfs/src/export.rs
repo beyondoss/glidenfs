@@ -163,6 +163,11 @@ impl Export {
 
     /// Flush what is still owed, at shutdown.
     pub(crate) fn drain(&self) -> io::Result<()> {
+        if let Some(owners) = self.owners.as_deref() {
+            owners.write_out(&self.core).map_err(|status| {
+                io::Error::other(format!("owners' changes not written out: {status:?}"))
+            })?;
+        }
         self.volume.drain(self.core.unflushed())
     }
 
