@@ -327,14 +327,20 @@ impl Batch {
                     #[trigger] final(self)@[b],
                 ),
     {
-        proof {
-            use_type_invariant(&*self);
-        }
         if matches!(change.class, Class::Names) {
-            if self.ends_before(&change) {
-                self.names.clear();
+            let ends = self.ends_before(&change);
+            // Taken whole: a type with an invariant lends out no field.
+            let mut taken = Batch::new();
+            core::mem::swap(self, &mut taken);
+            proof {
+                use_type_invariant(&taken);
             }
-            self.names.push(change);
+            let mut names = taken.names;
+            if ends {
+                names.clear();
+            }
+            names.push(change);
+            *self = Batch { names };
         }
         proof {
             use_type_invariant(&*self);

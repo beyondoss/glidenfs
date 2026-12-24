@@ -193,13 +193,14 @@ impl Files<'_> {
     fn pin_entry(
         &self,
         pinned: Pinned,
+        name: &[u8],
         range: std::ops::Range<usize>,
         dir: ObjectId,
         out: &mut Output,
     ) -> Result<()> {
         let id = pinned.id;
         let view = self.view(dir)?;
-        match self.admit(dir, &view, pinned) {
+        match self.admit(dir, &view, name, pinned) {
             // A name went away under the listing: the handle still opens
             // while the object has a name.
             Ok(()) | Err(DELAY) => {}
@@ -313,7 +314,7 @@ impl Files<'_> {
             }
             if let Some((pinned, range)) = issue {
                 let (id, _) = dir.as_ref().ok_or(STALE)?;
-                self.pin_entry(pinned, range, *id, out)?;
+                self.pin_entry(pinned, name, range, *id, out)?;
             }
             used += 1;
             Ok(true)

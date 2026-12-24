@@ -86,6 +86,10 @@ pub enum Fate {
     Lost,
     /// A write of no bytes (§18.32.3).
     Empty,
+    /// A create that makes the file under its name, and succeeds.
+    InPlace,
+    /// A create in place that finds its name there.
+    Taken,
 }
 
 impl Disk {
@@ -300,13 +304,20 @@ impl Disk {
     }
 
     pub fn fates(work: &Work<M>, errors: u8) -> Vec<Fate> {
+        use Fate::{Empty, Err, FlushFailed, InPlace, Late, Lost, Taken};
         let mut fates = vec![Fate::Ok];
+        // Which way a plain create goes is the server's arguments' to say.
+        if matches!(work, Work::Build { name: Some(_), .. }) {
+            fates.push(InPlace);
+        }
         if errors == 0 {
             return fates;
         }
-        use Fate::{Empty, Err, FlushFailed, Late, Lost};
         fates.extend_from_slice(match work {
             Work::Lookup { .. } => &[],
+            // In place: taken back with nothing left, the flush, or the name
+            // made by something else.
+            Work::Build { name: Some(_), .. } => &[Err, FlushFailed, Taken],
             Work::Build { .. } | Work::OpenFile { .. } | Work::Read { .. } | Work::List { .. } => {
                 &[Err]
             }
