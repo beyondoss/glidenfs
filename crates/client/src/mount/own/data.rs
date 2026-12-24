@@ -12,7 +12,6 @@ use crate::{
     nfs::{self, Access, OpenId},
     owner::State,
     privileges::{self, SetId},
-    tree,
 };
 use glidenfs_kernels::ownership::{
     GrantId, NodeId,
@@ -68,7 +67,10 @@ impl Mount {
             Answer::Wait => return Err(Step::Park { seen }),
             Answer::After { upto, id } => {
                 self.owner.stir(&mut state);
-                self.remember(asked.unique, |note| note.crossing = Some((upto, id)));
+                let losses = state.owned.holder().losses;
+                self.remember(asked.unique, |note| {
+                    note.crossing = Some((upto, id, losses))
+                });
                 return Err(Step::Park { seen });
             }
             Answer::Server => return Ok(None),

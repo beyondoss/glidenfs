@@ -7,7 +7,10 @@
 //! handle open are forgotten ([`crate::notices`]).
 use crate::{
     fuse::{fopen, reply},
-    mount::{Asked, Handled, Mount, Reply, Step, attr, own::{Owned, route::Subject}},
+    mount::{
+        Asked, Handled, Mount, Reply, Step, attr,
+        own::{Owned, route::Subject},
+    },
     tree,
 };
 use glidenfs_kernels::ownership::{GrantId, NodeId};

@@ -112,7 +112,10 @@ impl Mount {
             }
             Answer::After { upto, id } => {
                 self.owner.stir(state);
-                self.remember(asked.unique, |note| note.crossing = Some((upto, id)));
+                let losses = state.owned.holder().losses;
+                self.remember(asked.unique, |note| {
+                    note.crossing = Some((upto, id, losses))
+                });
                 match state.owned.saved(upto) {
                     Saved::Yes => Ok(Appended::Elsewhere),
                     _ => Err(Step::Park { seen }),
