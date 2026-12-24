@@ -3,19 +3,23 @@
 still starts, old clients reclaim, a new client gets in, a delete makes room
 for a write and a clean stop is clean; no client can use what the server keeps.
 
-    full.py blocks|inodes [--nfsd]
+    full.py blocks|inodes [--nfsd|--owner]
 
 Root, throwaway machine, glidenfs and glidenfs-prepare in /usr/local/bin.
 `blocks` leaves no free block, `inodes` no free inode. With `--nfsd` the same
 volume is served by Linux nfsd and only the calls on a full volume run, to
-compare their answers (lines that begin `CALL`)."""
+compare their answers (lines that begin `CALL`). With `--owner` the server
+serves the ownership program and a scripted holder has a folder lent when the
+volume fills: what it has goes on working, over a restart too, with no new
+block, inode or name for the server's own files, and no new owner gets in."""
 import errno, fcntl, json, os, re, signal, socket, subprocess, sys, time
 
+import holder
 import killlib
 import nfs
 from killlib import USER, Lines, ip, processes, sh
 
-mode, served_by_nfsd = sys.argv[1], "--nfsd" in sys.argv
+mode, served_by_nfsd, owned = sys.argv[1], "--nfsd" in sys.argv, "--owner" in sys.argv
 assert mode in ("blocks", "inodes")
 killlib.TOKEN = re.compile(r"(?!)()")  # this check reads the token a clean stop says
 ROOT, IMG, MNT, PORT, BASE = f"/srv/full/{mode}", f"/srv/full-{mode}.img", "/mnt/full", 20491, 268435456
@@ -55,6 +59,8 @@ def must(command):
 def volume():
     sh(f"umount -f -l {MNT}; umount -l {ROOT}; rm -rf {ROOT} {IMG} /var/lib/glidenfs")
     size, inodes = ("256M", "") if mode == "blocks" else ("64M", "-N 2048")
+    if owned:  # a grant sets 200 MiB and 20,000 inodes aside
+        size, inodes = "768M", "" if mode == "blocks" else "-N 40000"
     must(f"mkdir -p {ROOT} {MNT} && chmod 755 /srv /srv/full && truncate -s {size} {IMG} && mkfs.ext4 -q -F {inodes} {IMG}"
          f" && mount -o loop {IMG} {ROOT} && rmdir {ROOT}/lost+found && mkdir {ROOT}/v000 {ROOT}/private"
          f" && chmod 700 {ROOT} {ROOT}/private && chmod 755 {ROOT}/v000"
@@ -200,6 +206,8 @@ nfs.server[0] = ip
 prepare = ["/usr/local/bin/glidenfs-prepare", "--user", f"{USER}:{USER}", "--cgroup", "/sys/fs/cgroup/gnfs-full"]
 export = ["--export", ip, str(PORT), ROOT, ip, str(BASE)]
 serve = prepare + export + ["--", "/usr/local/bin/glidenfs", "--launcher", "2", "--recovery", "--attested"]
+if owned:
+    serve.append("--owners")
 
 
 def start():
@@ -261,6 +269,116 @@ def kept_from_clients(step):
             got = as_user(uid, lambda: os.close(os.open(f"{MNT}/work/take-{uid}-{step}", os.O_CREAT | os.O_EXCL | os.O_WRONLY)))[0]
         check(f"{step}-uid-{uid}-gets-nothing", got == "ENOSPC", f"{got}, volume {free()} was bavail={before.f_bavail}")
 
+
+def patiently(call):
+    """`call()`, past a grace period or a busy server."""
+    until = time.time() + 120
+    while True:
+        try:
+            return call()
+        except holder.Refused as e:
+            if e.status not in (holder.DELAY, holder.GRACE) or time.time() > until:
+                raise
+            time.sleep(0.5)
+
+
+def handle_of(client, path):
+    st, r = client.call(nfs.ROOT, nfs.walk(path) + [nfs.GETFH])
+    assert st == nfs.OK, f"LOOKUP {path}: {st}"
+    return r.opq()
+
+
+def fill_disk():
+    """On the volume itself and not as root, so that nothing is left to anybody
+    but the reserve: the server holds room back from its plain clients only."""
+    made = 0
+    try:
+        if mode == "inodes":
+            while True:
+                os.close(os.open(f"{ROOT}/v000/filler/{made}", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+                made += 1
+        fd = os.open(f"{ROOT}/v000/filler/all", os.O_WRONLY | os.O_CREAT, 0o644)
+        for size in (1 << 20, 4096):
+            try:
+                while True:
+                    made += os.write(fd, b"f" * size)
+                    os.fsync(fd)
+            except OSError as e:
+                if e.errno != errno.ENOSPC:
+                    raise
+    except OSError as e:
+        if e.errno != errno.ENOSPC:
+            raise
+    return made
+
+
+def with_an_owner():
+    owner, data, new = bytes(range(16)), b"a" * 8192, b"b" * 4096
+    must(f"mkdir -p {ROOT}/v000/work/lent {ROOT}/v000/work/second {ROOT}/v000/filler && chmod 777 {ROOT}/v000/work {ROOT}/v000/work/lent {ROOT}/v000/work/second {ROOT}/v000/filler")
+    ours, server, said = start()
+    client = holder.Holder(PORT, owner, b"full-holder")
+    assert patiently(client.hello)[0] == "unknown"
+    lent = handle_of(client, "work/lent")
+    grant = patiently(lambda: client.grant(lent))
+    if grant is None:
+        stop_here("owner-grant", "a grant on an empty volume was refused")
+    folder = holder.held(lent)
+    what, made = patiently(lambda: client.apply(grant, 1, holder.create(folder, b"kept", 1, "file", 0o644, CLIENT)))
+    assert what == "taken", what
+    file = holder.held(made[1])
+    patiently(lambda: client.apply(grant, 2, holder.write(file, 0, data)))
+    patiently(lambda: client.sync(2, 1))
+
+    print(f"filled: {as_user(CLIENT, fill_disk)} volume {free()}", flush=True)
+    s = os.statvfs(ROOT)
+    check("volume-is-full", (s.f_bavail * s.f_frsize < 8192 if mode == "blocks" else s.f_ffree == 0), free())
+    changes = [(3, holder.write(file, 0, new)), (4, holder.rename(folder, b"kept", folder, b"moved"))]
+    try:
+        for seq, change in changes:
+            patiently(lambda: client.apply(grant, seq, change))
+        patiently(lambda: client.sync(3, 1))
+        check("owner-goes-on", True)
+    except (holder.Refused, AssertionError) as e:
+        check("owner-goes-on", False, repr(e))
+
+    for pid, _ in processes():
+        os.kill(int(pid), signal.SIGKILL)
+    server.wait(30)
+    ours, server, said = start()
+    client = holder.Holder(PORT, owner, b"full-holder")
+    try:
+        kind, applied = patiently(client.hello)
+        check("owner-restarted", kind == "restarted" and applied >= 3, f"{kind} {applied}")
+        patiently(lambda: client.names([c for c in changes if c[0] == 4]))
+        for seq, change in changes:
+            if seq > applied:
+                patiently(lambda: client.apply(grant, seq, change))
+        patiently(lambda: client.sync(4, 1))
+        check("owner-resumes", True)
+    except (holder.Refused, AssertionError) as e:
+        check("owner-resumes", False, repr(e))
+    path = f"{ROOT}/v000/work/lent/moved"
+    got = open(path, "rb").read() if os.path.exists(path) else None
+    check("owner-file", got == new + data[len(new):], "absent" if got is None else f"{len(got)} bytes, {got[:8]!r}")
+
+    late = holder.Holder(PORT, bytes(range(16, 32)), b"full-late")
+    try:
+        assert patiently(late.hello)[0] == "unknown"
+        said_no = patiently(lambda: late.grant(handle_of(late, "work/second"))) is None
+    except holder.Refused:
+        said_no = True
+    check("new-owner-is-refused", said_no, "a grant was made on a full volume")
+
+    for pid, _ in processes():
+        os.kill(int(pid), signal.SIGKILL)
+    server.wait(30)
+    sh(f"umount -l {ROOT}")
+    print(f"{'FAIL' if failed else 'PASS'} full-{mode}-owner", flush=True)
+    sys.exit(1 if failed else 0)
+
+
+if owned:
+    with_an_owner()
 
 ours, server, said = start()
 mount(f"vers=4.1,port={PORT},noac,lookupcache=none")

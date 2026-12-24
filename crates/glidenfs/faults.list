@@ -1,3 +1,4 @@
+krb5_preauth_bounds_reads_only
 krb_serial
 krb_replay_accepted
 krb_ended_context_answers
@@ -29,3 +30,20 @@ readdir_verifier_is_the_change_value
 handle_check_unchecked
 handle_opened_object_unchecked
 leftover_names_kept
+powercut_sync_noop
+powercut_filesync_lie
+powercut_commit_nosync
+powercut_remove_nosync
+powercut_rename_nosync
+powercut_open_create_nosync
+powercut_create_parent_nosync
+powercut_link_nosync
+powercut_setsize_nosync
+powercut_filesync_write_nosync
+powercut_filesync_sync_before_write
+powercut_verifier_static
+powercut_excl_verifier_lost
+powercut_record_nosync
+ownercut_sync_before_durable
+ownercut_mark_not_moved
+ownercut_resent_change_lost

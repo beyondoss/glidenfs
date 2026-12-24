@@ -11,7 +11,7 @@ mod support;
 
 use glidenfs_kernels::admission::{CONNECTIONS_PER_SOURCE, ESTABLISHED_PER_PRINCIPAL};
 use std::{
-    io::{Error, Result, Write},
+    io::{Error, ErrorKind, Result, Write},
     net::{Ipv4Addr, TcpStream},
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -80,6 +80,11 @@ fn a_kerberos_listener_caps_one_source_address() -> Result<()> {
     Ok(())
 }
 
+/// The listener's pre-authentication deadline.
+const DEADLINE: Duration = Duration::from_secs(5);
+/// The soonest a cut at [`DEADLINE`] can be seen, clocks being coarse.
+const CUT_OFF_FROM: Duration = Duration::from_secs(4);
+
 /// Stop the listener and report its own exit error, if any.
 fn finish(server: std::thread::JoinHandle<Result<()>>) -> Result<()> {
     STOP.store(true, Ordering::Release);
@@ -134,6 +139,10 @@ fn null_calls() -> Vec<u8> {
 /// negotiation included) bounds the whole connection, not only its reads: a
 /// peer that never reads loses its slot, and another address then
 /// authenticates.
+///
+/// A flooder attacked if the server stopped taking its bytes: its write
+/// stalled, or, on a machine too slow to show the stall first, the server cut
+/// it off at the deadline.
 #[test]
 fn a_peer_that_never_reads_loses_its_pre_auth_slot() -> Result<()> {
     let _turn = serial();
@@ -142,23 +151,28 @@ fn a_peer_that_never_reads_loses_its_pre_auth_slot() -> Result<()> {
     drop(eventually(port, Duration::from_secs(10))?);
     let flood = null_calls();
     // Four addresses at the per-source cap fill the 16-slot pool.
-    let stalled: Vec<_> = (2..6)
+    let flooders: Vec<_> = (2..6)
         .flat_map(|n| (0..4).map(move |_| n))
         .map(|n| {
             let flood = flood.clone();
             std::thread::spawn(move || -> Result<bool> {
+                let started = Instant::now();
                 let mut stream = connect_from(port, peer(n), Some(4096))?;
                 stream.set_write_timeout(Some(Duration::from_millis(500)))?;
                 // Write until the server stops reading: it is blocked in write.
                 for _ in 0..4096 {
                     if let Err(e) = stream.write_all(&flood) {
-                        let stalled = matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        );
+                        let attacked = match e.kind() {
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut => true,
+                            // Cut off, and not before the deadline.
+                            ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => {
+                                started.elapsed() >= CUT_OFF_FROM
+                            }
+                            _ => false,
+                        };
                         // Hold the connection open, unread, until the test ends.
                         std::thread::sleep(Duration::from_secs(12));
-                        return Ok(stalled);
+                        return Ok(attacked);
                     }
                 }
                 Ok(false)
@@ -168,14 +182,14 @@ fn a_peer_that_never_reads_loses_its_pre_auth_slot() -> Result<()> {
     // Past the 5 second deadline, with every peer still not reading.
     std::thread::sleep(Duration::from_secs(8));
     let victim = Signed::connect(port);
-    let mut filled = true;
-    for flooder in stalled {
-        filled &= flooder
+    let mut attacked = true;
+    for flooder in flooders {
+        attacked &= flooder
             .join()
             .map_err(|_| Error::other("flooder panicked"))??;
     }
     finish(server)?;
-    assert!(filled, "a flooder never filled the server's send buffer");
+    assert!(attacked, "a flooder never held up the server's writes");
     assert!(
         victim.is_ok(),
         "non-reading peers still hold the pool: {:?}",
@@ -249,7 +263,6 @@ fn one_principal_cannot_fill_the_export_with_contexts() -> Result<()> {
 /// connection stays open past it.
 #[test]
 fn a_peer_that_drips_bytes_loses_its_pre_auth_slot() -> Result<()> {
-    const DEADLINE: Duration = Duration::from_secs(5);
     let _turn = serial();
     let port = free_port()?;
     let server = start("krb5-preauth-drip", &[port])?;
@@ -272,7 +285,7 @@ fn a_peer_that_drips_bytes_loses_its_pre_auth_slot() -> Result<()> {
     finish(server)?;
     assert!(cut_off.is_some(), "a dripping peer outlived {took:?}");
     assert!(
-        took >= DEADLINE - Duration::from_secs(1),
+        took >= CUT_OFF_FROM,
         "cut off early: {took:?}"
     );
     assert!(took < 2 * DEADLINE, "cut off late: {took:?}");

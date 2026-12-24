@@ -1,0 +1,13 @@
+LINK replies before the new name is durable (policy).
+powercut: --no-server
+--- a/crates/glidenfs/src/volume/execute/names.rs
++++ b/crates/glidenfs/src/volume/execute/names.rs
+@@ -96,7 +96,7 @@
+                 e.into()
+             });
+         }
+-        self.writeback.sync(&flushable)?;
++        let _ = &flushable;
+         Ok(Done::Ok)
+     }
+ 

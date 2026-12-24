@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # On the disposable AWS host (called by gnfs-powercut-aws.sh): build GlideNFS, run the power-cut harness
-# against it and, with --mutants, against each deliberate durability regression in mutants.py.
+# against it and, with --mutants, against each deliberate durability fault (the patches with a
+# `powercut:` line, run by verify/faults.sh).
 #   aws-run.sh [--variants N] [--jobs N] [--limit N] [--seeds a,b] [--ops N] [--mutants [name,name]] [--only-mutants]
+# --variants, --jobs and --limit shape the baseline and the seeds; each fault carries its own flags.
 # Exit status is the gate: nonzero if the baseline or any seed is red or did not finish, if any mutant stays
 # green (or crashed without a RED line), or if any job (a mutant build, a mutant run) did not run.
 set -euo pipefail
@@ -75,42 +77,13 @@ for sd in $SEEDS; do  # random workloads: every cut restarts GlideNFS and reads 
   sudo rm -rf "/var/tmp/pc-seed$sd" || true
 done
 if [ -n "$MUT" ]; then
-  [ "$MUT" != all ] || MUT=$(python3 verify/powercut/mutants.py list | cut -f1)
-  BUILT=""
-  for m in $MUT; do
-    if python3 verify/powercut/mutants.py apply "$m" . "$HOME/mut/$m" \
-       && ( cd "$HOME/mut/$m" && RUSTFLAGS="--cap-lints allow" "${BUILD[@]}" 2>&1 | tail -n 2 ) \
-       && cp "$CARGO_TARGET_DIR/release/glidenfs" "$OUT/bin/$m"; then
-      BUILT="$BUILT $m"
-    else
-      gate "mutant $m did not build (skipped)"
-    fi
-  done
-  echo "== mutants built:$BUILT"
-  n=0
-  for m in $BUILT; do
-    n=$((n + 1))
-    ( mrc=0
-      $PY all --work "/var/tmp/pc-$m" --server "$OUT/bin/$m" --variants 0 --jobs 8 --excl --max-red 4 --no-chain $(python3 verify/powercut/mutants.py list | awk -F'\t' -v m="$m" '$1==m{print $2}') --port $((26000 + n * 400)) >"$OUT/mutant-$m.log" 2>&1 || mrc=$?
-      echo "exit $mrc" >>"$OUT/mutant-$m.log" ) &
-    # three mutants at a time: each runs 8 grace-waiting jobs
-    while [ "$(jobs -r | wc -l)" -ge 3 ]; do sleep 5; done
-  done
-  wait
-  RED=0 N=0
-  for m in $MUT; do
-    N=$((N + 1))
-    echo "== mutant $m [$(python3 verify/powercut/mutants.py list | awk -F'\t' -v m="$m" '$1==m{print $4}')]: $(python3 verify/powercut/mutants.py list | awk -F'\t' -v m="$m" '$1==m{print $3}')"
-    [ -f "$OUT/mutant-$m.log" ] || { gate "mutant $m never ran"; continue; }
-    command grep -E "^(RED|[0-9]+ images|[0-9]+ jobs|exit|  +[0-9]+ )" "$OUT/mutant-$m.log" | head -12
-    # red = the run exited 1 AND printed at least one RED image (a crash also exits 1: it is not red)
-    if command grep -q "^RED " "$OUT/mutant-$m.log" && command grep -q "^exit 1$" "$OUT/mutant-$m.log" && finished "$OUT/mutant-$m.log"; then
-      RED=$((RED + 1))
-    else
-      gate "mutant $m did not go red"
-    fi
-  done
-  echo "mutants red: $RED of $N"
+  if [ "$MUT" = all ]; then
+    MUT=$(grep -lE '^(powercut|ownercut): ' crates/*/faults/*.patch | sed 's|.*/||; s|\.patch$||')
+  fi
+  [ -n "$MUT" ] || gate "no mutant to run"
+  GNFS_THROWAWAY=1 bash verify/faults.sh $MUT 2>&1 | tee "$OUT/faults.log" || gate "a mutant did not go red"
+  cp target/faults/powercut-*.log "$OUT/" || gate "no mutant left a log"
+  echo "mutants red: $(grep -c '^RED ' "$OUT/faults.log") of $(wc -w <<<"$MUT")"
 fi
 if [ "$FAIL" = 0 ]; then echo "GATE GREEN"; else echo "GATE RED"; fi
 exit "$FAIL"
