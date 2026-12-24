@@ -1,3 +1,4 @@
+krb5_preauth_bounds_reads_only
 krb_serial
 krb_replay_accepted
 krb_ended_context_answers
