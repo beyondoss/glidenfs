@@ -1,0 +1,178 @@
+//! The process that holds the mount (design-client.md section 2): it starts the
+//! server, starts it again whenever it ends, and says so. It opens nothing on
+//! the mount.
+use crate::fuse::{self, Config, Device};
+use std::{
+    collections::VecDeque,
+    io,
+    os::fd::OwnedFd,
+    path::Path,
+    process::{Child, Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// A server that has not begun to serve by now is killed.
+const START_LIMIT: Duration = Duration::from_secs(10);
+/// A server that dies sooner than this after it began did not work: something
+/// other than one request is killing them.
+const LASTS: Duration = Duration::from_secs(1);
+/// This many starts that fail within [`WINDOW`], and programs get EIO.
+const FAILED_STARTS: usize = 5;
+const WINDOW: Duration = Duration::from_secs(60);
+/// Between starts while programs get EIO.
+const RETRY: Duration = Duration::from_secs(10);
+/// How often a server that is not yet known to work is looked at.
+const LOOK: Duration = Duration::from_millis(10);
+
+/// What an operator is told.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    /// A serving server ended and another is being started.
+    Died {
+        /// Servers that have died so.
+        restarts: u64,
+    },
+    /// Servers do not start: every call now gets EIO.
+    Broken,
+    /// One started after that and lasted.
+    Working,
+}
+
+/// Mount at `target` and keep a server running until the mount is unmounted.
+/// `worker` makes the command of a server, which finds the mount as
+/// [`Device::inherited`] and calls [`fuse::serve`].
+pub fn supervise(
+    target: &Path,
+    config: Config,
+    mut worker: impl FnMut() -> io::Result<Command>,
+    mut report: impl FnMut(Event),
+) -> io::Result<()> {
+    let device = fuse::attach(target, config)?;
+    let mut starts = Starts::default();
+    let mut restarts = 0;
+    let mut broken = false;
+    loop {
+        let served = fuse::served(&device.memory)?;
+        let lived = start(&device, worker()).and_then(|mut server| {
+            follow(&device, served, &mut server, || {
+                if std::mem::take(&mut broken) {
+                    report(Event::Working);
+                }
+            })
+        });
+        let (why, life) = match lived {
+            Ok((status, _)) if status.success() => return Ok(()),
+            Ok((status, life)) => (status.to_string(), life),
+            Err(e) => (e.to_string(), Life::Unserved),
+        };
+        eprintln!("glidenfs-client: the server ended: {why}");
+        if life != Life::Unserved {
+            restarts += 1;
+            report(Event::Died { restarts });
+        }
+        if life == Life::Lasting {
+            continue;
+        }
+        if starts.failed(Instant::now()) && !std::mem::replace(&mut broken, true) {
+            eprintln!(
+                "glidenfs-client: {FAILED_STARTS} starts failed in {WINDOW:?}; every call gets EIO"
+            );
+            report(Event::Broken);
+        }
+        // Broken until one lasts, however far apart the failures now are.
+        if broken && !fuse::refuse(&device, config, RETRY)? {
+            return Ok(());
+        }
+    }
+}
+
+fn start(device: &Device, command: io::Result<Command>) -> io::Result<Child> {
+    let pass = |fd: &OwnedFd| fd.try_clone().map(Stdio::from);
+    command?
+        .stdin(pass(&device.fuse)?)
+        .stdout(pass(&device.memory)?)
+        .spawn()
+}
+
+/// How far a server got.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Life {
+    /// It never served.
+    Unserved,
+    /// It served and ended within [`LASTS`].
+    Brief,
+    /// It served for at least [`LASTS`].
+    Lasting,
+}
+
+/// Wait for `server` to end, killing one that does not serve within
+/// [`START_LIMIT`]. `lasting` is called once it has served for [`LASTS`].
+fn follow(
+    device: &Device,
+    before: u64,
+    server: &mut Child,
+    lasting: impl FnOnce(),
+) -> io::Result<(ExitStatus, Life)> {
+    let began = Instant::now();
+    let mut serving = None;
+    loop {
+        // Looked at first: a server that has ended counts nothing more.
+        let ended = server.try_wait()?;
+        if serving.is_none() && fuse::served(&device.memory)? != before {
+            serving = Some(Instant::now());
+        }
+        let lasted = serving.map(|at| at.elapsed() >= LASTS);
+        match (ended, lasted) {
+            (Some(status), None) => return Ok((status, Life::Unserved)),
+            (Some(status), Some(false)) => return Ok((status, Life::Brief)),
+            (Some(status), Some(true)) => return Ok((status, Life::Lasting)),
+            (None, Some(true)) => break,
+            (None, None) if began.elapsed() >= START_LIMIT => {
+                eprintln!("glidenfs-client: no server after {START_LIMIT:?}; killing it");
+                server.kill()?;
+                return Ok((server.wait()?, Life::Unserved));
+            }
+            (None, _) => thread::sleep(LOOK),
+        }
+    }
+    lasting();
+    Ok((server.wait()?, Life::Lasting))
+}
+
+/// When the recent failed starts were.
+#[derive(Default)]
+struct Starts(VecDeque<Instant>);
+
+impl Starts {
+    /// Note a failed start: whether that makes too many.
+    fn failed(&mut self, now: Instant) -> bool {
+        self.0.push_back(now);
+        while self
+            .0
+            .front()
+            .is_some_and(|at| now.duration_since(*at) > WINDOW)
+        {
+            self.0.pop_front();
+        }
+        self.0.len() >= FAILED_STARTS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unit test, because no run waits out the minute of section 11.
+    #[test]
+    fn five_failed_starts_within_a_minute_are_too_many() {
+        let began = Instant::now();
+        let mut starts = Starts::default();
+        let at = |s| began + Duration::from_secs(s);
+        assert!([0, 1, 2, 3].iter().all(|s| !starts.failed(at(*s))));
+        assert!(!starts.failed(at(62)));
+        // Two of the five are now within the minute of the last.
+        assert!(!starts.failed(at(62)));
+        assert!(starts.failed(at(62)));
+    }
+}

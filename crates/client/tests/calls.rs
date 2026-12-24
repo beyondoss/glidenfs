@@ -19,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 const CONFIG: Config = Config {
@@ -69,8 +70,10 @@ fn answer(request: Request) {
     let Some(call) = request.call() else {
         return request.fail(Errno::NOSYS);
     };
-    let entry = |node| reply::entry(node, 0, 0, &attr(node));
+    let entry = |node| reply::entry(node, 0, Duration::ZERO, &attr(node));
     match call {
+        // An error number the kernel will not take.
+        Call::Lookup { name: b"refused" } => request.fail(Errno::from_raw_os_error(524)),
         Call::Lookup { name } => match node(name) {
             Some(n) => request.reply(&entry(n)),
             None => request.fail(Errno::NOENT),
@@ -79,12 +82,12 @@ fn answer(request: Request) {
         Call::Mkdir { .. } => request.reply(&entry(6)),
         Call::Mknod { mode, .. } => {
             let made = Attr { mode, ..attr(5) };
-            request.reply(&reply::entry(5, 0, 0, &made));
+            request.reply(&reply::entry(5, 0, Duration::ZERO, &made));
         }
         Call::Symlink { .. } => request.reply(&entry(4)),
         Call::Link { node, .. } => request.reply(&entry(node)),
         Call::Getattr { .. } | Call::Setattr { .. } => {
-            request.reply(&reply::attributes(0, &attr(at)));
+            request.reply(&reply::attributes(Duration::ZERO, &attr(at)));
         }
         Call::Readlink => request.reply(b"over there"),
         Call::Open { .. } => request.reply(&reply::opened(7, DIRECT)),
@@ -129,7 +132,7 @@ fn answer(request: Request) {
         Call::CopyFileRange { length, .. } => {
             request.reply(&reply::size(u32::try_from(length).unwrap_or(0)));
         }
-        Call::Forget { .. } | Call::BatchForget { .. } | Call::Interrupt { .. } => request.done(),
+        Call::Forget { .. } | Call::BatchForget { .. } => request.done(),
         _ => request.reply(&[]),
     }
 }
@@ -147,10 +150,7 @@ impl Filesystem for Recorder {
 }
 
 fn server() -> io::Result<()> {
-    let device = Device {
-        fuse: rustix::io::dup(rustix::stdio::stdin())?,
-        memory: rustix::io::dup(rustix::stdio::stdout())?,
-    };
+    let device = Device::inherited()?;
     let path = std::env::var_os(LOG).ok_or(io::ErrorKind::NotFound)?;
     let log = Mutex::new(File::create(path)?);
     fuse::serve(device, CONFIG, Arc::new(Recorder { log }))
@@ -193,6 +193,12 @@ fn names(mount: &Path) -> io::Result<()> {
     let got = rustix::fs::listxattr(at("f4"), &mut value)?;
     check("listxattr", value.get(..got) == Some(b"user.\0".as_slice()))?;
     rustix::fs::removexattr(at("f4"), "user.a")?;
+    let refused = std::fs::metadata(at("refused")).err();
+    let answered = refused.and_then(|e| e.raw_os_error());
+    check(
+        "a refused reply",
+        answered == Some(Errno::IO.raw_os_error()),
+    )?;
     let attrs = std::fs::metadata(at("f5"))?;
     check("stat", attrs.len() == 4096)?;
     Ok(())
@@ -244,14 +250,14 @@ const READ: &[&str] = &[
     "1 Rmdir { name: [100, 50] }",
     "1 Open { directory: true",
     "1 Readdir { handle: 7, offset: 0",
-    "1 Release { directory: true, handle: 7 }",
+    "1 Release { directory: true, handle: 7, flock: None }",
     "Statfs",
     "2 Setxattr { name: [117, 115, 101, 114, 46, 97], value: [49, 50, 51, 52, 53], flags: 1 }",
     "2 Getxattr { name: [117, 115, 101, 114, 46, 97], size: 16 }",
     "2 Listxattr { size: 16 }",
     "2 Removexattr { name: [117, 115, 101, 114, 46, 97] }",
     "1 Create { name: [109, 97, 100, 101]",
-    "2 Write { handle: 7, offset: 100, data: [119, 114, 105, 116, 116, 101, 110] }",
+    "2 Write { handle: 7, offset: 100, data: [119, 114, 105, 116, 116, 101, 110], append: false, writeback: false, kill: false }",
     "2 Read { handle: 7, offset: 200, size: 3 }",
     "2 Fsync { directory: false, handle: 7, data_only: false }",
     "2 Fsync { directory: false, handle: 7, data_only: true }",
@@ -264,7 +270,7 @@ const READ: &[&str] = &[
     "kind: 1, pid: ",
     "flock: true",
     "2 Flush { handle: 7",
-    "2 Release { directory: false, handle: 7 }",
+    "2 Release { directory: false, handle: 7, flock: Some(",
 ];
 
 fn parent() -> io::Result<()> {

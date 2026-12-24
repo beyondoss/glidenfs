@@ -8,6 +8,8 @@
 //! the device and the slots as stdin and stdout. No test harness: it would
 //! print into the slots.
 #![allow(clippy::indexing_slicing, reason = "fixed buffers of this test")]
+#[allow(dead_code, reason = "each test uses what it needs")]
+mod guest;
 use glidenfs_client::fuse::{self, Config, Device, Filesystem, Request, flag, opcode};
 use std::{
     fs::{File, OpenOptions},
@@ -28,7 +30,11 @@ const CONFIG: Config = Config {
     max_write: 1 << 20,
     flags: flag::ASYNC_READ,
 };
-const KILLS: u32 = 2000;
+/// `GNFS_KILLS` asks for more (design section 12, test 5: 30,000).
+fn kills() -> u32 {
+    let asked = std::env::var("GNFS_KILLS").ok();
+    asked.and_then(|k| k.parse().ok()).unwrap_or(2000)
+}
 const WRITERS: u64 = 4;
 const CHUNK: usize = 1 << 20;
 const FILE_BYTES: u64 = 16 << 20;
@@ -114,17 +120,14 @@ impl Filesystem for Toy {
                 }
             }
             opcode::FLUSH | opcode::RELEASE => request.reply(&[]),
-            opcode::FORGET | opcode::BATCH_FORGET | opcode::INTERRUPT => request.done(),
+            opcode::FORGET | opcode::BATCH_FORGET => request.done(),
             _ => request.fail(rustix::io::Errno::NOSYS),
         }
     }
 }
 
 fn server() -> io::Result<()> {
-    let device = Device {
-        fuse: rustix::io::dup(rustix::stdio::stdin())?,
-        memory: rustix::io::dup(rustix::stdio::stdout())?,
-    };
+    let device = Device::inherited()?;
     let path = PathBuf::from(std::env::var_os(BACKING).ok_or(io::ErrorKind::NotFound)?);
     let backing = OpenOptions::new().read(true).write(true).open(&path)?;
     let recovered = OpenOptions::new()
@@ -194,11 +197,11 @@ fn rounds(dir: &Path) -> io::Result<u64> {
     Ok(rounds)
 }
 
-/// Kill the server and start another, `KILLS` times. It holds no file on the
+/// Kill the server and start another, [`kills`] times. It holds no file on the
 /// mount: a successor's `exec` would close its copy, which asks the server.
 fn kill_over_and_over(device: &Device, dir: &Path, server: &mut Child) -> io::Result<()> {
     let mut moved = (0, Instant::now());
-    for kill in 0..KILLS {
+    for kill in 0..kills() {
         // Long enough for a successor to map its slots and serve a few.
         thread::sleep(Duration::from_millis(u64::from(8 + (kill * 7919) % 23)));
         server.kill()?;
@@ -258,11 +261,14 @@ fn parent() -> io::Result<()> {
     server.wait()?;
     let rounds = rounds(&dir)?;
     let recovered = std::fs::metadata(dir.join("recovered"))?.len();
-    println!("FUSE kills={KILLS} recovered={recovered} rounds={rounds} failed_writers={failed}");
+    println!(
+        "FUSE kills={} recovered={recovered} rounds={rounds} failed_writers={failed}",
+        kills()
+    );
     let compacted = compaction.join().unwrap_or(false);
     killed?;
     std::fs::remove_dir_all(&dir)?;
-    let thin = rounds < u64::from(KILLS) || recovered < u64::from(KILLS);
+    let thin = rounds < u64::from(kills()) || recovered < u64::from(kills());
     if failed != 0 || !compacted || thin {
         return Err(io::Error::other(
             "a program saw the kills, or the run was too thin",
@@ -280,10 +286,12 @@ fn main() -> io::Result<()> {
             let number = std::env::var(WRITER).ok().and_then(|w| w.parse().ok());
             writer(Path::new(&dir), number.ok_or(io::ErrorKind::InvalidInput)?)
         }
+        _ if guest::is_init() => guest::init(|| again("parent")),
         _ => {
             // Fails, never skips, where there is no sudo.
             let status = Command::new("sudo")
                 .args(["-n", "env", &format!("{ROLE}=parent")])
+                .arg(format!("GNFS_KILLS={}", kills()))
                 .arg(std::env::current_exe()?)
                 .status()?;
             if !status.success() {

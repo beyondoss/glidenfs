@@ -31,7 +31,10 @@ undocumented_unsafe_blocks = "deny"
 [dependencies]
 glidenfs-kernels = { path = "../kernels" }
 glidenfs-wire = { path = "../wire" }
-rustix = { version = "1.1.6", features = ["fs", "mm", "mount", "net", "process", "stdio"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "mm", "mount", "net", "process", "stdio"] }
+
+[dev-dependencies]
+rustix = { version = "1.1.6", features = ["system"] }
 
 [[test]]
 name = "restart"
@@ -39,4 +42,16 @@ harness = false
 
 [[test]]
 name = "calls"
+harness = false
+
+[[test]]
+name = "cache"
+harness = false
+
+[[test]]
+name = "waiting"
+harness = false
+
+[[test]]
+name = "supervisor"
 harness = false
