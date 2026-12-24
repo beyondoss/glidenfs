@@ -683,6 +683,8 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             fs::create_dir(in_a("points"))?;
             every_point(dir, &in_a("points"), &export.join("points"))
         }
+        "guestfull" => super::full::program(dir),
+        "guestfull-start" => super::full::from_the_start(dir),
         "paged" => taken_back_while_listing(&in_a("paged"), &in_b("paged")),
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),

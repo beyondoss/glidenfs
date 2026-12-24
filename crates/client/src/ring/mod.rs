@@ -3,16 +3,22 @@
 //!
 //! A queue of segment files, not a cache. Each is preallocated, written in
 //! whole pages and unlinked once the server holds all of it durably, which
-//! drops its dirty pages without writing them. Nothing is ever flushed: the
-//! page cache outlives the worker, and a guest that dies keeps a prefix.
+//! drops its dirty pages without writing them. No entry is ever flushed: the
+//! page cache outlives the worker, and a guest that dies keeps a prefix. Only
+//! what names the log, its owner and boot, is synced.
 //!
 //! The index (where each entry is, and which bytes of which file it holds) is
 //! memory, rebuilt by reading the segments. How much the log may hold is
 //! [`holder::call`](glidenfs_kernels::ownership::holder)'s to decide, not
 //! this module's.
+//!
+//! The guest's disk may be full: [`no_room`]. Then no entry is made, and what
+//! the log holds stays.
+mod disk;
 mod files;
 mod format;
 
+pub use disk::{Booted, folder, identity, no_room};
 pub use files::Plan;
 
 use glidenfs_kernels::ownership::{Boot, GrantId, NodeId, OwnerId, Position};
@@ -25,7 +31,7 @@ use glidenfs_wire::{
 use std::{
     collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
-    io::{self, Read},
+    io,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -34,8 +40,6 @@ use std::{
 /// The length of one segment. An entry never crosses one.
 const SEGMENT: u64 = 8 << 20;
 const SUFFIX: &str = "ring";
-/// The file of the owner id, in the ring's folder.
-const IDENTITY: &str = "owner";
 /// Where a segment's first entry is.
 const PAGE: u64 = format::PAGE as u64;
 
@@ -141,6 +145,10 @@ pub struct Ring {
     released: u64,
     /// Where the next entry is put together, kept so that none allocates.
     scratch: Vec<u8>,
+    /// The boot to keep beside the log.
+    boot: Option<Booted>,
+    /// The owner and the boot are on disk.
+    named: bool,
 }
 
 fn name(folder: &Path, first: u64) -> PathBuf {
@@ -150,7 +158,12 @@ fn name(folder: &Path, first: u64) -> PathBuf {
 /// The segments of `folder`, oldest first.
 fn found(folder: &Path) -> io::Result<Vec<u64>> {
     let mut all = Vec::new();
-    for entry in std::fs::read_dir(folder)? {
+    let entries = match std::fs::read_dir(folder) {
+        // Not made yet, for want of room.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(all),
+        entries => entries?,
+    };
+    for entry in entries {
         let path = entry?.path();
         if path.extension().is_some_and(|e| e == SUFFIX)
             && let Some(first) = path.file_stem().and_then(|s| s.to_str())
@@ -177,6 +190,8 @@ impl Ring {
             data: HashMap::new(),
             released: 0,
             scratch: Vec::new(),
+            boot: None,
+            named: false,
         };
         let mut over = false;
         for first in found(folder)? {
@@ -234,7 +249,11 @@ impl Ring {
             // What lies past a torn entry must not be read as one once new
             // entries end where it starts.
             file.set_len(at)?;
-            preallocate(&file)?;
+            match preallocate(&file) {
+                // A write that finds no block says so then.
+                Err(e) if no_room(&e) => crate::log(format_args!("no room for the log: {e}")),
+                done => done?,
+            }
         }
         self.segments.push_back((first, Arc::new(file)));
         self.end = at;
@@ -265,6 +284,11 @@ impl Ring {
     /// The last entry's position, if the log holds one.
     pub fn last(&self) -> Option<Position> {
         self.entries.back().map(|m| m.stamp.position)
+    }
+
+    /// The boot of the last entry's writer, if the log holds one.
+    pub fn latest_boot(&self) -> Option<Boot> {
+        self.entries.back().map(|m| m.stamp.boot)
     }
 
     /// The owner id the log is under.
@@ -330,14 +354,20 @@ impl Ring {
     }
 
     fn begin(&mut self, first: u64) -> io::Result<()> {
+        let path = name(&self.folder, first);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
-            .open(name(&self.folder, first))?;
-        preallocate(&file)?;
-        file.write_all_at(&format::segment_header(self.owner), 0)?;
+            .open(&path)?;
+        let made = preallocate(&file)
+            .and_then(|()| file.write_all_at(&format::segment_header(self.owner), 0));
+        if let Err(e) = made {
+            // What it was given of its blocks goes back.
+            std::fs::remove_file(&path)?;
+            return Err(e);
+        }
         self.segments.push_back((first, Arc::new(file)));
         self.end = PAGE;
         Ok(())
@@ -381,27 +411,27 @@ impl Ring {
         newest_first.find(|s| s.boot == boot && s.mount == mount && s.unique == unique)
     }
 
-    /// Where what was lost the `loss`th time is kept.
+    /// The files that keep what was lost the `loss`th time, as a pattern.
     pub fn aside(&self, loss: u64) -> PathBuf {
-        self.folder.join(format!("lost-{loss}"))
+        self.folder.join(format!("*.lost-{loss}"))
     }
 
     /// What this log was lost with is kept beside it, and a new one begins
     /// under a new owner id: the server may still get an old change under the
     /// old one. Returns the new id.
     pub fn set_aside(&mut self, loss: u64) -> io::Result<OwnerId> {
-        let aside = self.aside(loss);
-        std::fs::create_dir_all(&aside)?;
+        // Beside the new one under another suffix: no folder to make on a disk
+        // that may be full.
         // Newest first, so that what a death leaves behind is a prefix.
         while let Some((first, _)) = self.segments.pop_back() {
             let from = name(&self.folder, first);
-            std::fs::rename(&from, name(&aside, first))?;
+            std::fs::rename(&from, from.with_extension(format!("lost-{loss}")))?;
         }
         self.entries.clear();
         self.data.clear();
         self.released += 1;
         self.end = PAGE;
-        self.owner = new_identity(&self.folder)?;
+        self.owner = disk::new_identity(&self.folder)?;
         Ok(self.owner)
     }
 
@@ -416,7 +446,7 @@ impl Ring {
         self.data.clear();
         self.released += 1;
         self.end = PAGE;
-        self.owner = new_identity(&self.folder)?;
+        self.owner = disk::new_identity(&self.folder)?;
         Ok(self.owner)
     }
 
@@ -446,30 +476,6 @@ impl Ring {
         }
         Ok(())
     }
-}
-
-/// The owner id kept in `folder`, made there if it has none.
-pub fn identity(folder: &Path) -> io::Result<OwnerId> {
-    match std::fs::read(folder.join(IDENTITY)) {
-        Ok(found) => {
-            let bytes = found.try_into().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "an owner id of another length")
-            })?;
-            Ok(OwnerId(u128::from_le_bytes(bytes)))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => new_identity(folder),
-        Err(e) => Err(e),
-    }
-}
-
-/// Replace the owner id of `folder` with a fresh one.
-fn new_identity(folder: &Path) -> io::Result<OwnerId> {
-    let mut bytes = [0; 16];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    let staged = folder.join(IDENTITY).with_extension("new");
-    std::fs::write(&staged, bytes)?;
-    std::fs::rename(&staged, folder.join(IDENTITY))?;
-    Ok(OwnerId(u128::from_le_bytes(bytes)))
 }
 
 /// The whole entry at `at`, if one starts there and fits in `most` bytes.

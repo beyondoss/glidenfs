@@ -35,7 +35,10 @@ const HOLD_MS: u64 = 10;
 const LONGEST_HOLD_MS: u64 = 1_000;
 /// Changes unanswered this long after the last reply are sent again.
 const RESEND_MS: u64 = 1_000;
-/// A call unanswered this long means a new connection.
+/// A call unanswered this long, with nothing else heard either or with a call
+/// sent after it answered, means a new connection. Twice as long after each, up
+/// to a lease, until the changes and syncs out are all answered: a server that
+/// is only slow is not asked afresh for ever.
 const SILENCE: Duration = Duration::from_secs(30);
 /// The longest the sender sleeps: what else it watches (silence, the clock's
 /// generation, the session) is coarser than this.
@@ -77,6 +80,17 @@ enum Asked {
     Woke,
 }
 
+/// A call on the wire.
+struct Call {
+    asked: Asked,
+    sent: Instant,
+}
+
+/// Whether xid `a` was given after `b`. Xids wrap.
+fn after(a: u32, b: u32) -> bool {
+    a != b && a.wrapping_sub(b) < 1 << 31
+}
+
 /// A page of opens and locks on its way, and those still to go.
 struct Adopting {
     number: GrantId,
@@ -103,7 +117,13 @@ pub(super) struct Talk {
     identity: Identity,
     ended: Option<Ended>,
     xid: u32,
-    asked: HashMap<u32, Asked>,
+    asked: HashMap<u32, Call>,
+    /// The latest call answered, on this connection.
+    answered: u32,
+    /// How long a call is waited for now.
+    patience: Duration,
+    /// Connections given up because a call went unanswered.
+    silences: u64,
     /// Records ready: answers to the server's calls.
     ready: Vec<Vec<u8>>,
     hello_said: bool,
@@ -192,6 +212,9 @@ impl Talk {
             ended: None,
             xid: 0,
             asked: HashMap::new(),
+            answered: 0,
+            patience: SILENCE,
+            silences: 0,
             ready: Vec::new(),
             hello_said: false,
             greeted: false,
@@ -245,6 +268,7 @@ impl Talk {
     /// A connection was made: nothing is out on it.
     pub(super) fn connected(&mut self) {
         self.asked.clear();
+        self.answered = self.xid;
         self.ready.clear();
         self.hello_said = false;
         self.greeted = false;
@@ -298,8 +322,36 @@ impl Talk {
             procedure,
             args,
         ))?);
-        self.asked.insert(self.xid, asked);
+        let sent = Instant::now();
+        self.asked.insert(self.xid, Call { asked, sent });
         Ok(())
+    }
+
+    /// Whether the server has stopped answering: altogether, or one call that
+    /// it has since answered past. A call lost on the way is noticed only
+    /// here: what it was to do is not asked again while it is out.
+    fn silent(&self) -> bool {
+        !self.asked.is_empty()
+            && (self.heard.elapsed() >= self.patience
+                || self.asked.iter().any(|(xid, call)| {
+                    after(self.answered, *xid) && call.sent.elapsed() >= self.patience
+                }))
+    }
+
+    pub(super) fn silences(&self) -> u64 {
+        self.silences
+    }
+
+    /// The next connection waits longer. Said the first time.
+    fn wait_longer(&mut self, lease: Duration) {
+        self.silences += 1;
+        if self.patience == SILENCE {
+            log(format_args!(
+                "owner link: a call is unanswered after {} s: it is asked again, and waited for longer",
+                SILENCE.as_secs()
+            ));
+        }
+        self.patience = (self.patience * 2).min(lease.max(SILENCE));
     }
 
     /// The server said not now.
@@ -329,7 +381,9 @@ impl Talk {
     }
 
     pub(super) fn turn(&mut self, owner: &Owner, host: &dyn Host) -> io::Result<Turn> {
-        if !self.asked.is_empty() && self.heard.elapsed() >= SILENCE {
+        if self.silent() {
+            let lease = owner.holder(|h| h.lease);
+            self.wait_longer(Duration::from_millis(lease.0));
             return Ok(Turn::Silent);
         }
         let mut out = std::mem::take(&mut self.ready);
@@ -647,7 +701,9 @@ impl Talk {
         if self.asked.is_empty() {
             self.heard = Instant::now();
         }
-        self.asked.insert(self.xid, Asked::Adopt { number });
+        let asked = Asked::Adopt { number };
+        let sent = Instant::now();
+        self.asked.insert(self.xid, Call { asked, sent });
         Ok(())
     }
 
@@ -666,12 +722,21 @@ impl Talk {
             } => self.called(owner, host, xid, procedure, args),
             rpc::Message::Reply { xid, results } => {
                 // A second reply to one call: nothing is waiting for it.
-                let Some(asked) = self.asked.remove(&xid) else {
+                let Some(Call { asked, .. }) = self.asked.remove(&xid) else {
                     return Ok(());
                 };
                 self.heard = Instant::now();
+                if after(xid, self.answered) {
+                    self.answered = xid;
+                }
                 let results = results.ok_or_else(|| bad("a call was not accepted"))?;
-                self.replied(owner, host, asked, results)
+                // The two a busy disk can make slow.
+                let slow = matches!(asked, Asked::Apply { .. } | Asked::Sync);
+                self.replied(owner, host, asked, results)?;
+                if slow && self.applies_out == 0 && !self.syncing {
+                    self.patience = SILENCE;
+                }
+                Ok(())
             }
         }
     }

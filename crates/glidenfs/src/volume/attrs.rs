@@ -2,6 +2,7 @@
 use super::*;
 use crate::status::{ATTRNOTSUPP, INVAL, NOT_SAME, NOTSUPP, SAME, WRONG_TYPE};
 use attribute_table::{EXCLUSIVE_ATTRS, Get, SET_ONLY, SUPPORTED, Space, Wire};
+use glidenfs_kernels::ownership::room::BLOCK;
 use stat::Stat;
 
 // Linux ext4_max_size on the extent + huge_file format used by the
@@ -215,23 +216,23 @@ impl Files<'_> {
             *stats = Some(fs::fstatvfs(&self.volume.root.file)?)
         }
         let st = stats.as_ref().ok_or(BAD_XDR)?;
-        // What is set aside for another's grant counts as used.
-        let aside = self
+        // What is kept for another's grant counts as used.
+        let kept = self
             .owners
-            .map(|owners| owners.aside(self.running.client()))
+            .map(|owners| owners.promised_from(self.running.client()))
             .unwrap_or_default();
         out.quad(match which {
-            Space::FilesAvailable => st.f_favail.saturating_sub(aside.inodes),
-            Space::FilesFree => st.f_ffree.saturating_sub(aside.inodes),
+            Space::FilesAvailable => st.f_favail.saturating_sub(kept.inodes),
+            Space::FilesFree => st.f_ffree.saturating_sub(kept.inodes),
             Space::FilesTotal => st.f_files,
             Space::Available => st
                 .f_bavail
                 .saturating_mul(st.f_frsize)
-                .saturating_sub(aside.bytes),
+                .saturating_sub(kept.blocks.saturating_mul(BLOCK)),
             Space::Free => st
                 .f_bfree
                 .saturating_mul(st.f_frsize)
-                .saturating_sub(aside.bytes),
+                .saturating_sub(kept.blocks.saturating_mul(BLOCK)),
             Space::Total => st.f_blocks.saturating_mul(st.f_frsize),
         });
         Ok(())

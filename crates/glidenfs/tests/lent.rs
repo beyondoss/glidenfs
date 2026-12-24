@@ -6,6 +6,8 @@
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #[path = "client/counts.rs"]
 mod counts;
+#[path = "lent/full.rs"]
+mod full;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
@@ -26,7 +28,7 @@ mod stale;
 mod waiting;
 
 use glidenfs_client::{fuse, mount, nfs::Route, supervisor};
-use glidenfs_wire::owner::PROGRAM;
+use glidenfs_wire::owner::{PROGRAM, procedure};
 use rustix::process::{Pid, Signal, kill_process};
 use server::Server;
 use std::{
@@ -37,7 +39,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -66,10 +68,9 @@ fn signal(pid: &str, signal: Signal) -> io::Result<()> {
     )?)
 }
 
-/// Signal the server: its launcher and every process under it, which is where
-/// an export is served.
-fn signal_server(pid: &str, sent: Signal) -> io::Result<()> {
-    let mut all = vec![pid.to_owned()];
+/// The server's launcher and every process under it.
+fn processes(launcher: &str) -> io::Result<Vec<String>> {
+    let mut all = vec![launcher.to_owned()];
     let mut at = 0;
     while let Some(parent) = all.get(at) {
         for task in fs::read_dir(format!("/proc/{parent}/task"))? {
@@ -78,16 +79,30 @@ fn signal_server(pid: &str, sent: Signal) -> io::Result<()> {
         }
         at += 1;
     }
+    Ok(all)
+}
+
+/// Signal the server: its launcher and every process under it, which is where
+/// an export is served.
+fn signal_server(pid: &str, sent: Signal) -> io::Result<()> {
+    let began = Instant::now();
+    let all = loop {
+        let all = processes(pid)?;
+        // Or "with the server stopped" says nothing. After a restart the
+        // export's process is there once a client has come back.
+        if sent != Signal::STOP || all.len() > 1 {
+            break all;
+        }
+        check(
+            || "the export's process was not found".into(),
+            began.elapsed() < PATIENCE,
+        )?;
+        thread::sleep(Duration::from_millis(10));
+    };
     all.iter().try_for_each(|pid| signal(pid, sent))?;
     if sent != Signal::STOP {
         return Ok(());
     }
-    // Or "with the server stopped" says nothing.
-    check(
-        || "the export's process was not found".into(),
-        all.len() > 1,
-    )?;
-    let began = Instant::now();
     for pid in &all {
         while !fs::read_to_string(format!("/proc/{pid}/stat"))?.contains(") T ") {
             check(|| format!("{pid} not stopped"), began.elapsed() < PATIENCE)?;
@@ -390,6 +405,93 @@ fn asked_for(chunk: &[u8], naming: &[u8]) -> bool {
         && (naming.is_empty() || chunk.windows(naming.len()).any(|w| w == naming))
 }
 
+/// The next record on its way, its mark included.
+fn record(from: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut record = vec![0; 4];
+    from.read_exact(&mut record)?;
+    let mark = record.as_slice().try_into().map_err(io::Error::other)?;
+    let length = u32::from_be_bytes(mark) & 0x7fff_ffff;
+    record.resize(4 + length as usize, 0);
+    from.read_exact(record.get_mut(4..).unwrap_or_default())?;
+    Ok(record)
+}
+
+/// Whether `record` asks to be lent a folder.
+fn asks_to_borrow(record: &[u8]) -> bool {
+    // Mark, xid, call, RPC version, program, version, procedure.
+    let words = [(16, PROGRAM), (24, procedure::GRANT)];
+    words
+        .iter()
+        .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
+}
+
+/// Requests, to the server. A request to borrow is kept back while `unlent`
+/// is there, and only that one: what is already lent is worked in, given back
+/// and renewed over the same connection.
+fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
+    let (hold, held) = (cut.with_file_name("hold"), cut.with_file_name("held"));
+    let unlent = cut.with_file_name("unlent");
+    let to = Arc::new(Mutex::new(to));
+    let send = |to: &Mutex<TcpStream>, record: &[u8]| {
+        let mut to = to.lock().unwrap_or_else(PoisonError::into_inner);
+        to.write_all(record)
+    };
+    while let Ok(chunk) = record(&mut from) {
+        while cut.exists() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if asks_to_borrow(&chunk) && unlent.exists() {
+            let (to, unlent) = (Arc::clone(&to), unlent.clone());
+            thread::spawn(move || {
+                while unlent.exists() {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                // The connection it was asked on may be gone by now.
+                let _ = send(&to, &chunk);
+            });
+            continue;
+        }
+        if fs::read(&hold).is_ok_and(|naming| asked_for(&chunk, &naming)) {
+            // Said before the request leaves, so before any answer to it.
+            kept.store(true, Ordering::Release);
+            if fs::rename(&hold, &held).is_err() {
+                kept.store(false, Ordering::Release);
+            }
+        }
+        if send(&to, &chunk).is_err() {
+            break;
+        }
+    }
+    let to = to.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = to.shutdown(Shutdown::Both);
+    let _ = from.shutdown(Shutdown::Both);
+}
+
+/// Answers, from the server.
+fn answered(mut from: TcpStream, mut to: TcpStream, cut: &Path, kept: &AtomicBool) {
+    let held = cut.with_file_name("held");
+    let mut buffer = vec![0; 1 << 16];
+    while let Ok(read) = from.read(&mut buffer)
+        && read > 0
+    {
+        while cut.exists() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        while kept.load(Ordering::Acquire) && held.exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        kept.store(false, Ordering::Release);
+        if to
+            .write_all(buffer.get(..read).unwrap_or_default())
+            .is_err()
+        {
+            break;
+        }
+    }
+    let _ = to.shutdown(Shutdown::Both);
+    let _ = from.shutdown(Shutdown::Both);
+}
+
 /// A way to the server that carries nothing while the file `cut` is there, asks
 /// it to lend nothing while `unlent` beside it is, and
 /// keeps back the answers of the connection whose request the file `hold` beside
@@ -397,36 +499,6 @@ fn asked_for(chunk: &[u8], naming: &[u8]) -> bool {
 fn through(server: SocketAddr, cut: PathBuf) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
-    fn carry(mut from: TcpStream, mut to: TcpStream, cut: &Path, answers: bool, kept: &AtomicBool) {
-        let (hold, held) = (cut.with_file_name("hold"), cut.with_file_name("held"));
-        let mut buffer = vec![0; 1 << 16];
-        while let Ok(read) = from.read(&mut buffer)
-            && read > 0
-        {
-            let chunk = buffer.get(..read).unwrap_or_default();
-            let lends = chunk.get(16..20) == Some(&PROGRAM.to_be_bytes()[..]);
-            while cut.exists() || (!answers && lends && cut.with_file_name("unlent").exists()) {
-                thread::sleep(Duration::from_millis(50));
-            }
-            if answers {
-                while kept.load(Ordering::Acquire) && held.exists() {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                kept.store(false, Ordering::Release);
-            } else if fs::read(&hold).is_ok_and(|naming| asked_for(chunk, &naming)) {
-                // Said before the request leaves, so before any answer to it.
-                kept.store(true, Ordering::Release);
-                if fs::rename(&hold, &held).is_err() {
-                    kept.store(false, Ordering::Release);
-                }
-            }
-            if to.write_all(chunk).is_err() {
-                break;
-            }
-        }
-        let _ = to.shutdown(Shutdown::Both);
-        let _ = from.shutdown(Shutdown::Both);
-    }
     thread::spawn(move || {
         for near in listener.incoming() {
             let (Ok(near), Ok(far)) = (near, TcpStream::connect(server)) else {
@@ -438,8 +510,8 @@ fn through(server: SocketAddr, cut: PathBuf) -> io::Result<SocketAddr> {
             let (out, back) = (cut.clone(), cut.clone());
             let kept = Arc::new(AtomicBool::new(false));
             let theirs = Arc::clone(&kept);
-            thread::spawn(move || carry(near, far, &out, false, &theirs));
-            thread::spawn(move || carry(far_back, near_back, &back, true, &kept));
+            thread::spawn(move || asked(near, far, &out, &theirs));
+            thread::spawn(move || answered(far_back, near_back, &back, &kept));
         }
     });
     Ok(address)
@@ -551,6 +623,10 @@ fn parent() -> io::Result<()> {
         check(|| "the server kept no owners".into(), forgotten > 0)?;
         server.restart()?;
         rare::run(&dir, "after-forgotten", server.id())?;
+    }
+    // Last: a mount that has gone leaves what it holds to its lease.
+    if wanted("guestfull") {
+        full::run(&dir, server.address(), server.id())?;
     }
     for name in ["a", "b"] {
         fuse::detach(&dir.join(name))?;

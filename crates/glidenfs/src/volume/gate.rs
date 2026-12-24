@@ -7,7 +7,10 @@
 use super::*;
 use crate::owner::{Ownership, Pass, Reach, Running};
 use crate::status::{DELAY, NOENT, NOTDIR, STALE};
-use glidenfs_kernels::ownership::{CAP_BYTES, CAP_ENTRIES, Node, NodeId, is_covered, parents};
+use glidenfs_kernels::ownership::{
+    Node, NodeId, is_covered, parents,
+    room::{BLOCK, Disk, OWN, Takes},
+};
 use glidenfs_state::ClientId;
 
 /// How deep a folder can lie and still be lent or placed.
@@ -68,15 +71,19 @@ fn touch<'a>(op: &'a FileOp<'a>) -> Touch<'a> {
     }
 }
 
-/// The room an operation takes of the file system: bytes, and new files.
-fn takes(op: &FileOp<'_>) -> (u64, u64) {
+/// What a plain operation takes of the volume.
+fn takes(op: &FileOp<'_>) -> Takes {
     match op {
-        FileOp::Write(args) => (u64::try_from(args.data.len()).unwrap_or(u64::MAX), 0),
-        FileOp::Create(_) => (0, 1),
+        FileOp::Write(args) => Takes::Write {
+            offset: args.offset,
+            len: u64::try_from(args.data.len()).unwrap_or(u64::MAX),
+        },
+        // A folder is the dearest of what CREATE makes.
+        FileOp::Create(_) => Takes::Folder,
         FileOp::Open(args) if matches!(&args.create, Ok((create, _)) if !matches!(create, Creation::Existing)) => {
-            (0, 1)
+            Takes::File
         }
-        _ => (0, 0),
+        _ => Takes::Nothing,
     }
 }
 
@@ -247,9 +254,9 @@ impl<'a> Files<'a> {
             return Err(DELAY);
         };
         let current = self.current_object();
-        let (bytes, inodes) = takes(op);
-        if (bytes, inodes) != (0, 0) {
-            owners.room_for(self.running.client(), bytes, inodes)?;
+        match takes(op) {
+            Takes::Nothing => {}
+            change => owners.room_for(change)?,
         }
         Ok(Some(Watch {
             owners,
@@ -270,7 +277,7 @@ impl<'a> Files<'a> {
         touched_by: &Touch<'_>,
         op: &FileOp<'_>,
     ) -> Result<bool> {
-        if !matches!(touched_by, Touch::Current) || takes(op) != (0, 0) {
+        if !matches!(touched_by, Touch::Current) || takes(op) != Takes::Nothing {
             return Ok(false);
         }
         let touched = match self.current_object() {
@@ -486,11 +493,15 @@ impl Volume {
             .collect()
     }
 
-    /// How many holders' worth of unsent changes the file system has room for.
-    pub(crate) fn promisable(&self) -> Result<u64> {
+    /// What a GRANT may promise: what the file system has free for anyone,
+    /// less what the server makes for itself.
+    pub(crate) fn free_disk(&self) -> Result<Disk> {
         let stat = fs::fstatvfs(&self.root.file)?;
-        let bytes = stat.f_bavail.saturating_mul(stat.f_frsize);
-        Ok((bytes / CAP_BYTES).min(stat.f_favail / CAP_ENTRIES))
+        Ok(Disk {
+            blocks: (stat.f_bavail.saturating_mul(stat.f_frsize) / BLOCK)
+                .saturating_sub(OWN.blocks),
+            inodes: stat.f_favail.saturating_sub(OWN.inodes),
+        })
     }
 
     /// A descriptor on the export's file system, to ask it for its room.

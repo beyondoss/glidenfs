@@ -74,6 +74,7 @@
     clippy::ptr_arg,
     reason = "Verus proves every index in bounds and reads `len` and `Vec` directly"
 )]
+use super::room::{Disk, Promise, spent};
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
@@ -92,10 +93,10 @@ mod log;
 mod overdue;
 mod tidy;
 
+pub use grant::Reason;
 #[cfg(verus_keep_ghost)]
 pub use grant::refused_for;
-pub use grant::{Reason, promised};
-pub use lend::{lend, prefix};
+pub use lend::{Look, bars, lend, prefix};
 pub use overdue::{OVERDUE_LEASES, Stall};
 #[cfg(verus_keep_ghost)]
 pub use overdue::{grant_overdue, late, overdue};
@@ -204,6 +205,8 @@ pub struct Server {
     pub cooled: Vec<Cooled>,
     /// The recalled grants somebody waits for. Not durable.
     pub stalls: Vec<Stall>,
+    /// What is left of the room of each grant. A table keeps it.
+    pub rooms: Vec<Promise>,
     /// Owners that announced a sleep.
     pub sleeping: Vec<OwnerId>,
     /// After a restart, until clients have reclaimed their state.
@@ -241,9 +244,8 @@ pub enum Event {
         /// A move or remove ended since `chain` and `held` were read: they
         /// may be where nothing is any more.
         stale: bool,
-        /// How many holders' worth of unsent changes the volume can still
-        /// promise, counting those already promised.
-        room: u64,
+        /// What the volume has free, what is promised included.
+        free: Disk,
     },
     /// A client that answers nothing itself, or a holder outside its grants,
     /// is about to read or change these nodes.
@@ -260,6 +262,9 @@ pub enum Event {
     Change { owner: OwnerId, boot: Boot, number: GrantId, seq: Position },
     /// Change `seq` ran, or could not.
     Finished { owner: OwnerId, seq: Position, errno: Option<u32> },
+    /// A change under grant `number` ran and took `took` of the volume: that
+    /// much less is kept for the grant.
+    Spent { number: GrantId, took: Disk },
     /// Change `seq` was told to run and did not: the server's machine is in
     /// trouble (no room, no memory, no files) and nothing of the change is
     /// done, or running it again is the same as running it once. The position
@@ -299,7 +304,7 @@ pub enum Event {
 pub enum Reply {
     /// The first `depth` nodes of the chain are lent; `upto` is where the
     /// holder's log stands here.
-    Granted { number: GrantId, depth: usize, upto: Position },
+    Granted { number: GrantId, depth: usize, upto: Position, room: Disk },
     /// No grant, for one reason that holds: carry on with plain NFS.
     Refused(Reason),
     /// The access may run.
@@ -543,6 +548,7 @@ impl Server {
             waiters: Vec::new(),
             cooled: Vec::new(),
             stalls: Vec::new(),
+            rooms: Vec::new(),
             sleeping: Vec::new(),
             grace: false,
             lease,
@@ -660,8 +666,8 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
     }
     match event {
         Event::Hello { owner, principal, boot } => hello(s, owner, principal, boot),
-        Event::Grant { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, room } => {
-            let ask = Ask { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, room };
+        Event::Grant { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free } => {
+            let ask = Ask { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free };
             let ghost asked = ask;
             let made = grant(s, ask, now);
             proof {
@@ -683,6 +689,11 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
         Event::Change { owner, boot, number, seq } => out(change(s, owner, boot, number, seq)),
         Event::Finished { owner, seq, errno } => finished(s, owner, seq, errno, now),
         Event::Postponed { owner, seq } => out((postponed(s, owner, seq), Reply::Wait)),
+        Event::Spent { number, took } => {
+            let mut s = s;
+            s.rooms = spent(&s.grants, &s.rooms, number, took);
+            out((s, Reply::Done))
+        },
         Event::Sync { owner, upto } => out(sync(s, owner, upto)),
         Event::SyncDone { owner, upto } => sync_done(s, owner, upto),
         Event::SyncFailed { owner } => sync_failed(s, owner),

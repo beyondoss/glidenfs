@@ -8,22 +8,25 @@ use crate::{
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
-    Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Position, Principal,
+    Boot, GrantId, Node, OwnerId, Position, Principal,
     parents::running_at,
-    server::{Event, Reply},
+    room::Disk,
+    server::{Event, Reply, bars},
 };
 use glidenfs_state::{ClientId, SessionId};
 use glidenfs_wire::owner as wire;
 use std::sync::Arc;
 
-/// What a grant sets aside: a holder's whole cap of unsent changes. Opens and
-/// locks are what one client of State may hold.
-const ROOM: wire::Room = wire::Room {
-    opens: 1024,
-    locks: 4096,
-    blocks: CAP_BYTES / 4096,
-    inodes: CAP_ENTRIES,
-};
+/// What a holder is told it may take under a grant: the disk kept for it, and
+/// the opens and locks one client of State may hold.
+fn told(kept: Disk) -> wire::Room {
+    wire::Room {
+        opens: 1024,
+        locks: 4096,
+        blocks: kept.blocks,
+        inodes: kept.inodes,
+    }
+}
 
 /// The connection a call came on.
 #[derive(Clone, Copy)]
@@ -188,13 +191,13 @@ impl Ownership {
         })
     }
 
-    /// Every node a request has its hands on: one noted where its file no
-    /// longer is may have it in the folder asked for.
-    fn busy(&self, table: &super::Table) -> Result<Vec<Node>> {
+    /// Every node a request has its hands on that bars `asker`: one noted
+    /// where its file no longer is may have it in the folder asked for.
+    fn busy(&self, table: &super::Table, asker: ClientId) -> Result<Vec<Node>> {
         let stamp = self.parents.stamp();
         let placed = |c: &super::Claim| running_at(c.node.clone(), c.read_at, stamp);
         let mut busy: Vec<Node> = table.running.values().map(placed).collect();
-        busy.extend(self.looks.running(stamp)?);
+        busy.extend(bars(self.looks.running(stamp)?, asker.0));
         Ok(busy)
     }
 
@@ -228,7 +231,7 @@ impl Ownership {
         // its chain is empty.
         let held = export.volume.chains_of(&export.core, self, &held);
         let revoked = export.core.client_revoked(caller.client);
-        let room = export.volume.promisable()?;
+        let free = export.volume.free_disk()?;
         let now = self.now();
         let (reply, effects) = {
             // Held until the copy says what was decided: a request is either
@@ -237,7 +240,7 @@ impl Ownership {
             let mut table = lock(&self.table)?;
             let moving = table.moving();
             table.step(Event::Tick, now);
-            let busy = self.busy(&table)?;
+            let busy = self.busy(&table, caller.client)?;
             let taking = self.taking(&table);
             let event = Event::Grant {
                 owner: caller.owner,
@@ -250,7 +253,7 @@ impl Ownership {
                 taking,
                 revoked,
                 stale: table.moved != moved,
-                room,
+                free,
             };
             let out = table.step(event, now);
             if let Reply::Refused(reason) = out.reply {
@@ -278,12 +281,13 @@ impl Ownership {
                 number,
                 depth,
                 upto,
+                room,
             } => Ok(Some(wire::Granted {
                 grant: wire::GrantId(number.0),
                 applied: position(caller.boot, upto.0),
                 node: wire::List::new(chain.iter().take(depth).map(|node| node.0).collect())
                     .ok_or(SERVERFAULT)?,
-                room: ROOM,
+                room: told(room),
             })),
             Reply::NotYours => Err(ACCESS),
             _ => Ok(None),

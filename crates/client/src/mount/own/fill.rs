@@ -11,7 +11,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     GrantId, NodeId,
-    holder::{Event, Saved, gone, log_end, may_ask},
+    holder::{Event, Saved, changing, gone, log_end, may_ask},
 };
 use glidenfs_wire::{attr::FileType, status::ACCESS};
 use rustix::io::Errno;
@@ -70,8 +70,10 @@ impl Mount {
         }
     }
 
-    /// Learn every name of `folder`, held under `grant`. False: this caller may
-    /// not list it, so the server has to answer.
+    /// Learn every name of `folder`, held under `grant`. False: the server has
+    /// to answer, because this caller may not list it, or a request of ours is
+    /// still at the server under it and a listing read now might lack what it
+    /// does.
     pub(super) fn fill(
         &self,
         asked: &Asked<'_, '_>,
@@ -85,6 +87,9 @@ impl Mount {
         let _one = lock(&self.filling);
         if self.owner.state().tree.is_filled(folder, grant) {
             return Ok(true);
+        }
+        if self.changing(folder) {
+            return Ok(false);
         }
         let handle = held(&self.owner.state(), folder)?;
         let mark = self.mark();
@@ -137,6 +142,11 @@ impl Mount {
         }
     }
 
+    fn changing(&self, node: NodeId) -> bool {
+        let state = self.owner.state();
+        changing(state.owned.holder(), &rule::chain(&state, node))
+    }
+
     /// The attributes of `node`, held under `grant`, are the server's and ours.
     pub(super) fn freshen(
         &self,
@@ -156,11 +166,14 @@ impl Mount {
             }
         }
         self.settle(asked.unique)?;
+        let changing = self.changing(node);
         let handle = held(&self.owner.state(), node)?;
         let mark = self.mark();
         let attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
         let mut state = self.owner.state();
         match state.tree.refresh(node, attr, mark, Some(grant))? {
+            // Ask again next time: the request may not have run yet.
+            Refreshed::Laid(_) if changing => {}
             Refreshed::Laid(_) => state.tree.fresh(node, grant)?,
             // Another call has made it so meanwhile.
             Refreshed::Kept(_) if state.tree.is_fresh(node, grant) => {}
@@ -227,7 +240,10 @@ impl Mount {
         last.retain(|_, (at, _)| now - *at < ASKED);
         last.insert(folder, (now, given));
         drop(last);
-        link.ask(handle);
+        // Nothing is borrowed that the log could not take a change of.
+        if self.owner.room() {
+            link.ask(handle);
+        }
         true
     }
 

@@ -41,6 +41,7 @@ pub(super) fn put(s: Server, i: usize, log: Log) -> (result: Server)
         result.cooled == s.cooled,
         result.sleeping == s.sleeping,
         result.stalls == s.stalls,
+        result.rooms == s.rooms,
         result.grace == s.grace,
         result.lease == s.lease,
 {
@@ -581,6 +582,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
         waiters: alloc::vec::Vec::new(),
         cooled: alloc::vec::Vec::new(),
         stalls: alloc::vec::Vec::new(),
+        rooms: s.rooms,
         sleeping: alloc::vec::Vec::new(),
         grace: true,
         lease: s.lease,

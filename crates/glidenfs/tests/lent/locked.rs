@@ -199,7 +199,11 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path) -> io::Result<()> {
         ("across", &|| {
             across_the_lending(&made(a, "across")?, &b.join("across"), unlent)
         }),
-        ("storm", &|| stormed(a, b, unlent)),
+        // Its own folder: what is lent of a folder below keeps the one above
+        // from being lent.
+        ("storm", &|| {
+            stormed(&made(a, "storm")?, &b.join("storm"), unlent)
+        }),
         ("sqlite", &|| {
             database((&made(a, "plain")?, b, unlent), "0", false)
         }),

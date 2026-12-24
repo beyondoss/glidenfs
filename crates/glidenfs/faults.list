@@ -24,6 +24,7 @@ owners_root_mode_unchecked
 owners_lookup_runs_as_server
 owners_open_mode_after_the_owner
 owners_readdir_opens_as_server
+owners_room_own_share
 owners_reclaim_without_the_owner_allowance
 owners_source_port_unchecked
 owners_stateid_io_skips_check
@@ -52,4 +53,5 @@ ownercut_one_file_not_written_out
 ownercut_mark_not_moved
 ownercut_resent_change_lost
 powercut_publish_nosync
+client_no_room_is_told_to_the_program
 mark_saved_is_position

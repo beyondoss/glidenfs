@@ -164,6 +164,11 @@ impl Link {
         }
     }
 
+    /// Connections given up because the server left a call unanswered.
+    pub fn silences(&self) -> u64 {
+        lock(&self.talk).silences()
+    }
+
     /// End [`Link::run`].
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);

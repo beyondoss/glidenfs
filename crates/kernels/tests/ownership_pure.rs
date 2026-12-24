@@ -2,6 +2,7 @@
 use glidenfs_kernels::ownership::holder::{self, Clock, Due, Event, Holder, Room, gone, step};
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked, reloaded};
+use glidenfs_kernels::ownership::room::SHARE;
 use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
 use glidenfs_kernels::ownership::valid::{Data, From, is_source, plan};
 use glidenfs_kernels::ownership::{
@@ -143,7 +144,7 @@ fn ask(s: Server, nodes: &[u64], busy: Vec<Node>, moving: Vec<Node>) -> (Server,
         taking: Vec::new(),
         revoked: false,
         stale: false,
-        room: 1,
+        free: SHARE,
     };
     let (s, out) = server::step(s, event, Millis(0));
     (s, out.reply)
@@ -236,6 +237,66 @@ fn a_new_object_is_named_by_id_until_its_create_is_durable() {
     assert!(!holder::named_by_handle(Some(Position(3)), Position(2)));
     assert!(holder::named_by_handle(Some(Position(3)), Position(3)));
     assert!(holder::named_by_handle(None, Position(0)));
+}
+
+/// A client that keeps working in a folder asks for it while its own request is
+/// there.
+#[test]
+fn only_another_clients_request_bars_a_grant() {
+    let look = |client, nodes: &[u64]| server::Look {
+        client,
+        node: chain(nodes),
+    };
+    let looks = vec![look(1, &[1, 2]), look(2, &[1, 3]), look(1, &[1])];
+    assert_eq!(server::bars(looks, 1), [chain(&[1, 3])]);
+}
+
+/// A request sent to the server before the grant was given may not have run:
+/// until it has, the folder is not read as ours, what depends on it waits, and
+/// the grant is not given back.
+#[test]
+fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let change = |names, kind| holder::Call {
+        names,
+        links: 1,
+        opened: None,
+        kind,
+    };
+    // P: a create of `1/2`, at the server.
+    let (holder, sent) = holder::call(
+        holder,
+        change(vec![chain(&[1, 2])], holder::Kind::Outside),
+        clock,
+    );
+    assert!(matches!(sent, holder::Answer::After { .. }), "{sent:?}");
+    let number = GrantId(1);
+    let event = holder::Event::Granted {
+        number,
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        room: Room {
+            opens: 8,
+            locks: 8,
+            blocks: 8,
+            inodes: 8,
+        },
+    };
+    let (holder, _) = holder::step(holder, event, clock);
+    assert!(holder::changing(&holder, &chain(&[1])));
+    assert!(!holder::changing(&holder, &chain(&[3])));
+    let dependent = change(vec![chain(&[1, 2, 3])], holder::Kind::Outside);
+    let (holder, answer) = holder::call(holder, dependent, clock);
+    assert_eq!(answer, holder::Answer::Wait);
+    let (holder, _) = holder::step(holder, holder::Event::Recalled { number }, clock);
+    let (_, tell) = holder::step(holder, holder::Event::GiveBack { number }, clock);
+    assert_eq!(tell, holder::Tell::Done);
 }
 
 /// A holder of nothing, asked for a grant back: the server may be waiting for

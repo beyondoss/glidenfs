@@ -310,8 +310,9 @@ fn a_failed_sync_ends_the_owner() -> Result<()> {
     Ok(())
 }
 
-/// Room set aside for a grant is not free to anyone else: a plain client reads
-/// less space and gets NOSPC first, and has it back with the grant.
+/// Room set aside for a grant is not free to any plain request: another client
+/// reads less space, nobody makes a file into it, and it comes back with the
+/// grant.
 #[test]
 fn room_set_aside_is_not_a_plain_clients_to_take() -> Result<()> {
     const GETATTR: u32 = 9;
@@ -336,7 +337,8 @@ fn room_set_aside_is_not_a_plain_clients_to_take() -> Result<()> {
         &filler,
         rustix::fs::FallocateFlags::empty(),
         0,
-        theirs.saturating_add(CAP_BYTES / 2),
+        // What is left holds a cap of data, and not what it takes beside.
+        theirs.saturating_add(CAP_BYTES / 5),
     )?;
     // NF4DIR, a name and no attributes.
     let make: (&[u32], &[&[u8]]) = (&[CREATE, 2], &[b"d"]);
@@ -364,6 +366,9 @@ fn room_set_aside_is_not_a_plain_clients_to_take() -> Result<()> {
         Ok(Status(Input(&reply.0).word()?))
     };
     assert_eq!(create(&mut plain)?, NO_SPACE);
+    // The holder's own plain requests are held to the same: what it takes this
+    // way would leave its log no room.
+    assert_eq!(create(&mut holder)?, NO_SPACE);
     fixture.release(&mut holder, grant)?;
     assert_eq!(create(&mut plain)?, OK);
     Ok(())

@@ -17,6 +17,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, OwnerId, Position,
     redo::{self, Cause, Class, Reached, Redo, Replay},
+    room::takes,
     server::{Event, Reply},
 };
 use glidenfs_wire::owner as wire;
@@ -184,7 +185,9 @@ impl Ownership {
     ) -> Result<Ran> {
         let (_, effects) = self.step(Event::Postponed { owner, seq })?;
         self.apply(&export.core, effects)?;
-        lock(&self.table)?.postponed.bump(
+        let mut table = lock(&self.table)?;
+        table.stuck.insert(owner, (seq, status.0));
+        table.postponed.bump(
             "owner_apply_postponed",
             &format_args!(
                 "owner {:032x} position {}, errno {}",
@@ -271,8 +274,15 @@ impl Ownership {
             let folder = turn.folder.as_ref();
             super::refusal::report_failed(owner, folder, seq.0, &args.change, *status);
         }
-        self.finished(export, owner, seq, &args.change, ran)
-            .map(|ran| ran.booted(caller.boot))
+        lock(&self.table)?.stuck.remove(&owner);
+        let took = ran.is_ok().then_some((number, takes(args.change.takes())));
+        let outcome = self.finished(export, owner, seq, &args.change, ran)?;
+        // After what it took is taken: until then both are counted.
+        if let Some((number, took)) = took {
+            let (_, effects) = self.step(Event::Spent { number, took })?;
+            self.apply(&export.core, effects)?;
+        }
+        Ok(outcome.booted(caller.boot))
     }
 
     /// Tell the kernel the change ran, or could not.

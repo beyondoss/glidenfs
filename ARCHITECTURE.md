@@ -1852,6 +1852,20 @@ going back. A grant is given back once its opens and locks are adopted, nothing
 under it is unsaved, no running crossing is under it, and 500 ms have passed
 since it was recalled.
 
+**The guest's disk is full** (blocks, inodes or quota). Each change is one
+entry of the holder's log, and one place writes it: when there is no room the
+entry is not made, every grant is given back, and the call waits until the
+server has the log and then goes to it. No program is told: ENOSPC is the
+volume's to say. No grant is asked for while the log cannot take the longest
+entry, so the mount works as plain NFS until there is room. What the log holds
+stays and is sent. The owner id and boot number are written over themselves; a
+worker that finds no block for them starts anyway and writes them before the
+first grant.
+The two names of a log, its owner and boot files, are synced with their folder
+when a worker takes the log up (never per call): under another owner or an older
+boot number the server would refuse what the log still has to send. An emptied
+owner file is read back from the log.
+
 A lock on an owned file is the holder's alone: nobody else can hold one that
 conflicts, because their open recalls the grant first. Adoption hands the
 opens and locks to the server before the grant goes.
@@ -1872,7 +1886,7 @@ holder is told to look it up once.
 The wiring must provide: the volume sync a `Flush` asks for; every request of a
 non-holder through the server; a mark per owner, written after each batch of
 name entries, on a file system that keeps metadata operations in order; the
-folders above every file handle; room on the volume for one cap per holder; a
+folders above every file handle; the free room of the volume at each GRANT; a
 HELLO that closes its owner's older connections, and replies of a closed
 connection dropped; and an owner identity drawn at random.
 
@@ -1917,7 +1931,14 @@ asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
 whether anything is in the way (`server::clear`, proven to be what a step would
 answer) and takes no lock that another such request holds but to note itself as
 running. GRANT holds the copy to itself while it decides, so it has either seen
-a request or the request sees the grant. Only a conflict, or an object whose
+a request or the request sees the grant. One of the client that asks does not bar the
+grant (`server::bars`): it would run under the grant just as well, and a client
+working in a folder would otherwise refuse itself every time. That request may
+not have run when the grant arrives. The holder has it as a request at the
+server (`crossings`), so it does not ask while one is under the folder, what
+depends on it waits, the grant is not given back before it is done, and until
+then a listing is the server's and no attribute read is kept
+(`holder::changing`). Only a conflict, or an object whose
 chain is not kept, goes to the table or to a thread that may wait.
 
 **What an APPLY looks up.** An object found to lie under the folder lent is kept
@@ -1940,8 +1961,27 @@ until a name in the folder moves or goes or the grant ends.
 * An owner whose client has lapsed is ended after a day of silence, and the
   longest silent past 128 of them
   ([`expiry`](crates/kernels/src/ownership/expiry.rs), Verus).
-* The room a grant sets aside is taken off the free space and inodes that other
-  clients read, and their writes meet NOSPC that much sooner.
+* The room kept for a grant ([`room`](crates/kernels/src/ownership/room.rs),
+  Verus) is taken off the free space and inodes that other clients read, and
+  plain writes meet NOSPC that much sooner.
+
+**The room of a grant.** What a holder answers alone must still find disk when
+it arrives, or its log could never run. So a grant is given room, in blocks and
+inodes of the file system: a share (the cap of data, and the cap of entries at
+what the dearest takes: 434 MiB and 20,000 inodes), or less where less is free
+and not kept for another grant, or none below 4 MiB. Every grant has its own,
+a second one of the same owner too. No plain request may take it, the holder's
+own included: only a change of the log does, and then that much less is kept.
+Holder and server count a change with one function (`room::takes`): the blocks
+a write touches and its extent tree, a new name's growth of its folder, a new
+folder's block. A GRANT and every plain request leave two blocks and two
+inodes over (`room::OWN`) for what the server makes beside a grant: the folder
+of hidden names and an owner's mark file. A holder whose room is spent sends the change to the server
+like any plain request, and its program hears NOSPC there. What the function
+says of ext4 is assumed, not proven. Only a writer on the server's own disk,
+past glidenfs, can then leave a logged change no room: it is tried again, and
+if somebody waits for the folder the owner becomes overdue, which the server's
+line gives as the reason.
 
 In a Firecracker guest the holder's generation is `vm_generation_counter` in
 the VMClock page (`/dev/vmclock0`, mapped read-only). On the 6.1.167 guest
