@@ -1,7 +1,7 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ALONE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED,
+    ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED,
     REVOKED, SERVED, STREAMED, TWO, check,
 };
 
@@ -553,4 +553,23 @@ fn mute() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, SERVED, LOST]);
+}
+
+/// A holder alone on the root, and a client that keeps reading one file of
+/// it: the folder beside that file is lent again at the holder's next ask,
+/// and the reader costs one take back while no time passes.
+#[test]
+fn company() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        files: [&[At::G], &[]],
+        plain: &[Use::Read(At::F)],
+        again: true,
+        aside: Some(At::E),
+        asked: 2,
+        writes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, ASIDE]);
 }
