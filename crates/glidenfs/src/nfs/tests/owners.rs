@@ -8,7 +8,7 @@ use crate::{
     owner::{Ownership, Pusher, push::Call, rpc},
     random::random,
     session::Bindings,
-    status::{ACCESS, DELAY, OK, SERVERFAULT},
+    status::{ACCESS, DELAY, OK},
     volume::{DurableDirectory, Volume},
     xdr::{Input, Output, Result, Status},
 };
@@ -414,7 +414,7 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
     let private = fixture.root.with_extension("private");
     let mark = private.join(format!("mark-{OWNER:032x}"));
     let read_mark = |path: &std::path::Path| -> Result<Vec<u8>> {
-        let mut value = [0; 16];
+        let mut value = [0; 24];
         let file = fs::File::open(path)?;
         let n = rustix::fs::fgetxattr(&file, "user.glidenfs.mark", &mut value)?;
         Ok(value.get(..n).unwrap_or_default().to_vec())
@@ -433,7 +433,7 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
     };
     assert!(matches!(sync(0)?, Answer::Done(at) if at.seq == wire::Seq(0)));
     let first = read_mark(&mark)?;
-    assert_eq!(first.len(), 16);
+    assert_eq!(first.len(), 24);
     assert!(matches!(sync(0)?, Answer::Done(_)));
     assert_ne!(read_mark(&mark)?, first, "the mark never stands still");
     assert_eq!(sync(5)?, Answer::Refused(DELAY));
@@ -710,7 +710,6 @@ fn what_a_sync_saved_is_in_the_mark() -> Result<()> {
         keep: None,
     };
     apply(&mut holder, &fixture, 103, rename)?;
-    fixture.export.drain()?;
     let private = fixture.root.with_extension("private");
     fixture.export.owners = None;
     fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
