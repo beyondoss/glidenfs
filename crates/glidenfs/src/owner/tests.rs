@@ -229,7 +229,7 @@ fn a_plain_client_waits_for_the_folder_to_come_back() -> Result<()> {
     let released: Answer<()> = fixture.call(
         &mut holder,
         procedure::RELEASE,
-        &release,
+        &encoded(&release)?,
         &mut Output::default(),
     )?;
     assert_eq!(released, Answer::Done(()));
