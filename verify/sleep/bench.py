@@ -492,7 +492,8 @@ class Launcher:
 
     def wait(self, v, pattern, since=0, limit=400):
         def found():
-            check(self.proc.poll() is None, "the launcher ended: " + read(f"{self.bench.out}/launcher.log")[-3000:])
+            if self.proc.poll() is not None:
+                raise Fail("the launcher ended: " + read(f"{self.bench.out}/launcher.log")[-3000:])
             return self.seen(v, pattern, since)
         return wait_for(found, limit, f"{v.name} never said {pattern!r}; last: {[x[2] for x in self.lines if x[1] == v.name][-4:]}", every=0.02)
 
