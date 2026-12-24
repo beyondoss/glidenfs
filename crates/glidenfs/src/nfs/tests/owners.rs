@@ -8,7 +8,7 @@ use crate::{
     owner::{Ownership, Pusher, push::Call, rpc},
     random::random,
     session::Bindings,
-    status::{ACCESS, DELAY, OK},
+    status::{ACCESS, DELAY, OK, SERVERFAULT},
     volume::{DurableDirectory, Volume},
     xdr::{Input, Output, Result, Status},
 };
