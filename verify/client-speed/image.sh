@@ -36,7 +36,7 @@ mkdir -p $root/srv/new
 [ ! -e "${bin}_new" ] || cp "${bin}_new" $root/srv/new/br_mount
 [ ! -e "${bin%/*}/br_null" ] || cp "${bin%/*}/br_null" $root/srv/br_null
 install -m 600 "$key" $root/srv/key
-cp $here/manifest.py $here/sqlite_load.py $here/meta.py $here/lat.py $root/srv/speed/
+cp $here/manifest.py $here/sqlite_load.py $here/meta.py $here/lat.py $here/during.py $root/srv/speed/
 install -m 755 $here/guest.sh $root/init
 printf '[safe]\n\tdirectory = *\n' >$root/etc/gitconfig
 rm -f /nvme/root.img; truncate -s 24G /nvme/root.img

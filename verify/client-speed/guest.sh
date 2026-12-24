@@ -190,11 +190,20 @@ if has seq; then
   timed seq-write dd if=/dev/zero of=$W/seq/big bs=1M count=1024 conv=fsync
   cold
   timed seq-read dd if=$W/seq/big of=/dev/null bs=1M
+  cold
+  if v=$(python3 -I $S/during.py $MNT dd if=$W/seq/big of=/dev/null bs=1M 2>/tmp/load.out); then
+    read -r calls p50 p99 max <<<"$v"
+    rec small-during-read.calls "$calls" calls
+    rec small-during-read.p50 "$p50" ms
+    rec small-during-read.p99 "$p99" ms
+    rec small-during-read.max "$max" ms
+  else rec small-during-read FAIL -; echo "GUEST-LOADFAIL during $(tail -3 /tmp/load.out)"; fi
   same seq
 fi
 if [ "$SIDE" = B ]; then
   grep -c . /tmp/client.log | sed 's/^/CLIENTLOG-LINES /'
-  grep -v "lent: grant" /tmp/client.log | head -40 | sed 's/^/CLIENTLOG /'
+  grep -v "lent: grant" /tmp/client.log | head -200 | sed 's/^/CLIENTLOG /'
+  echo "CLIENTLOG-COUNT lost=$(grep -ci 'lost' /tmp/client.log) eio=$(grep -ciE 'EIO|input/output' /tmp/client.log) never-lent=$(grep -c 'never lent' /tmp/client.log)"
 fi
 [ "$SIDE" = A ] || { umount $MNT || echo "GUEST-FAIL umount"; }
 echo GUEST-DONE
