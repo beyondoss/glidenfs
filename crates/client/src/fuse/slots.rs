@@ -60,6 +60,9 @@ const MAGIC: [u8; 8] = *b"GNFSSLOT";
 const PREFIX: usize = 20;
 /// Where the count of servers that have mapped the file is.
 const SERVED: u64 = 24;
+/// Where the number of slots ever made ready is: no request is past them, so
+/// no more are looked at.
+const REACHED: usize = 32;
 /// Where the notes start.
 const NOTES: usize = 64;
 /// Buffers for requests that wait in place, beyond one for each reader:
@@ -129,11 +132,18 @@ impl Layout {
     }
 
     /// Every place a request can be, with the index of its notes.
-    fn places(self) -> impl Iterator<Item = (usize, usize)> {
-        let slots = (0..self.slots).map(move |i| (i, self.slot_at(i)));
+    fn places(self, reached: usize) -> impl Iterator<Item = (usize, usize)> {
+        let slots = (0..reached.min(self.slots)).map(move |i| (i, self.slot_at(i)));
         let parked = (0..PARKED).map(move |i| (self.slots + i, self.parked_at(i)));
         slots.chain(parked)
     }
+}
+
+/// How many slots have ever been made ready.
+fn reached(file: &OwnedFd) -> io::Result<usize> {
+    let mut count = [0; 8];
+    rustix::io::pread(file, &mut count, REACHED as u64)?;
+    Ok(usize::try_from(u64::from_ne_bytes(count)).unwrap_or(usize::MAX))
 }
 
 /// The header of the request at `at`, if one is there. Read through the file:
@@ -227,7 +237,7 @@ pub(super) fn held(file: &OwnedFd, config: Config) -> io::Result<Vec<u64>> {
     let layout = Layout::of(config)?;
     check(file.as_fd(), config)?;
     let mut all = Vec::new();
-    for (_, at) in layout.places() {
+    for (_, at) in layout.places(reached(file)?) {
         all.extend(request_at(file, at)?.map(|h| h.unique));
     }
     Ok(all)
@@ -243,7 +253,7 @@ pub(super) fn abandon(
     let layout = Layout::of(config)?;
     check(file.as_fd(), config)?;
     let _claimed = claim(file)?;
-    for (index, at) in layout.places() {
+    for (index, at) in layout.places(reached(file)?) {
         let Some(header) = request_at(file, at)? else {
             continue;
         };
@@ -263,6 +273,9 @@ pub(super) struct Slot {
     /// Its pages may not all be present and locked: made so before the kernel
     /// copies into it again.
     loose: bool,
+    /// A slot's: the count at [`REACHED`], and what it is once this one is in
+    /// use.
+    reach: Option<(&'static AtomicU64, u64)>,
     /// Where it goes when it is free again.
     pool: Option<Arc<Pool>>,
 }
@@ -316,18 +329,26 @@ pub(super) fn map(file: &OwnedFd, config: Config) -> io::Result<Memory> {
         // mapping is never removed.
         notes: unsafe { base.add(NOTES).cast::<Notes>().add(index).as_ref() },
         loose: false,
+        reach: None,
         pool: None,
     };
+    // SAFETY: an aligned word of the header that only holds this atomic; the
+    // mapping is never removed.
+    let count = unsafe { base.add(REACHED).cast::<AtomicU64>().as_ref() };
     // A slot is loose until made ready; a parked entry is never locked.
     let slot = |i: usize| Slot {
         loose: true,
+        reach: Some((count, i as u64 + 1)),
         ..buffer(i, layout.slot_at(i), layout.slot)
     };
     let entry = |i: usize| buffer(layout.slots + i, layout.parked_at(i), PARKED_SIZE);
     let (mut free, mut held, mut reserve) = (Vec::new(), Vec::new(), Vec::new());
+    let used = reached(file)?;
     for i in 0..layout.slots {
-        if request_at(file, layout.slot_at(i))?.is_some() {
-            held.push(slot(i));
+        if i < used && request_at(file, layout.slot_at(i))?.is_some() {
+            let mut holding = slot(i);
+            holding.hold()?;
+            held.push(holding);
         } else if free.len() < config.slots {
             let mut ready = slot(i);
             ready.ready()?;
@@ -338,7 +359,10 @@ pub(super) fn map(file: &OwnedFd, config: Config) -> io::Result<Memory> {
     }
     reserve.reverse();
     // Never holds a request, so its notes are nobody's.
-    let mut spare = slot(layout.slots);
+    let mut spare = Slot {
+        reach: None,
+        ..slot(layout.slots)
+    };
     spare.ready()?;
     Ok(Memory {
         free,
@@ -382,17 +406,37 @@ impl Slot {
         self.bytes().get(IN_HEADER..end).unwrap_or_default()
     }
 
-    /// Have every page present and locked. Page tables are per process: a
-    /// successor's are empty until this.
-    fn ready(&mut self) -> io::Result<()> {
-        let at = self.at.as_ptr().cast();
-        // SAFETY: the buffer's own range; neither call changes content.
-        unsafe {
-            rustix::mm::madvise(at, self.len, Advice::LinuxPopulateWrite)?;
-            rustix::mm::mlock(at, self.len)?;
+    /// Have the first `len` bytes' pages present and locked. Page tables are
+    /// per process: a successor's are empty until this.
+    fn lock(&mut self, len: usize) -> io::Result<()> {
+        if let Some((count, this)) = self.reach {
+            count.fetch_max(this, Ordering::Release);
         }
-        self.loose = false;
+        let at = self.at.as_ptr().cast();
+        let len = len.next_multiple_of(PAGE).min(self.len);
+        // SAFETY: a range of the buffer's own; neither call changes content.
+        unsafe {
+            rustix::mm::madvise(at, len, Advice::LinuxPopulateWrite)?;
+            rustix::mm::mlock(at, len)?;
+        }
+        self.loose = len < self.len;
         Ok(())
+    }
+
+    /// Ready for the kernel to copy a request into.
+    fn ready(&mut self) -> io::Result<()> {
+        self.lock(self.len)
+    }
+
+    /// Ready to be answered: only what the held request is in.
+    fn hold(&mut self) -> io::Result<()> {
+        let len = self.header().map_or(0, |h| h.len as usize);
+        self.lock(len)
+    }
+
+    /// Whether an answer laid out past the request could meet a missing page.
+    pub(super) fn loose(&self) -> bool {
+        self.loose
     }
 
     /// Give back the memory from the first page past `keep` bytes.

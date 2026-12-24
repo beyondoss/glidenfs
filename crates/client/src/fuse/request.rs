@@ -48,8 +48,9 @@ impl Shared {
     fn send(&self, slot: &mut Slot, unique: u64, error: i32, data: &[u8]) {
         let device = self.device.as_fd();
         let mut spare;
+        let loose = slot.loose();
         let mut out = slot.after_request();
-        if out.len() < abi::OUT_HEADER + data.len() {
+        if loose || out.len() < abi::OUT_HEADER + data.len() {
             spare = lock(&self.spare);
             out = spare.whole();
         }

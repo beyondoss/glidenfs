@@ -226,7 +226,7 @@ fn mapped(dir: &Path, n: usize) -> io::Result<()> {
         rustix::mm::munmap(at, MAPPED_BYTES)?;
         synced?;
     }
-    Ok(file.sync_all()?)
+    file.sync_all()
 }
 
 /// The system calls the programs wait in, on x86-64.
