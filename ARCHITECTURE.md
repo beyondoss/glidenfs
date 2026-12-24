@@ -193,7 +193,9 @@ backlog of at least every connection that may come back at once (clients x
 `nconnect`); the kernel caps it at `net.core.somaxconn`, 4096 by default,
 which covers 1,024 clients of up to 4 connections each. A backlog too small
 refuses nobody either, but drops the SYN, and TCP sends it again only 1 s
-later.
+later. Measured with 40 busy connections: a backlog of 1 cost 1.1 to 2.0 s a
+restart (611 SYNs dropped), a backlog of 4,096 cost 0.22 to 0.30 s (none). One
+export admits 256 connections (`admission::PER_EXPORT`), whatever the backlog.
 
 **What is kept.** A process that drains cleanly writes
 `private/.glidenfs-state`, says its hash to the supervisor (`SAVED`), and
