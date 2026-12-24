@@ -76,7 +76,7 @@ class Pilot(unittest.TestCase):
             "2.4": [57805],
             "2.10.6.5": [153455, 153861],
             "15.1.11.5": [942817],
-            "18.46.4": [1431700, 1432538],
+            "18.46.4": [1431705, 1432543],
             "18.36.3": [1330013, 1332961, 1333403, 1333677, 1334208, 1334446, 1335400, 1335957],
         }.items():
             sections.update(dict.fromkeys(starts, section))
@@ -95,7 +95,7 @@ class Pilot(unittest.TestCase):
         extracted.update(dict.fromkeys([148144, 148815, 149044, 153861], "MAY"))
         extracted.update(dict.fromkeys([135621, 1080503, 1080660, 1082079, 1086830, 1268772,
                                         147679, 148048, 148720, 1332961, 1333403, 1333677, 1334208, 1335400,
-                                        57805, 942817, 1431700, 1432538], "AUTO"))
+                                        57805, 942817, 1431705, 1432543], "AUTO"))
         extracted[148621] = "SHOULD"
         pilot.check_related(locate, extracted)
         for offset in extracted:

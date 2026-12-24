@@ -268,7 +268,7 @@ expect_any = [["SEQUENCE:OK", "PUTFH:OK", "CLOSE:OK"], ["SEQUENCE:OK", "PUTFH:OK
 [[row]]
 id = "LK-46"
 case = "locking"
-offsets = [1353947]
+offsets = [1353952]
 quote = "If there are valid locks (of any kind) associated with the stateid in question"
 
 [[row.check]]
@@ -278,7 +278,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "FREE_STATEID:LOCKS_HELD"]
 [[row]]
 id = "LK-47"
 case = "locking"
-offsets = [1353947, 1354490]
+offsets = [1353952, 1354495]
 quote = "If there are valid locks (of any kind) associated with the stateid in question"
 
 [[row.check]]
@@ -297,7 +297,7 @@ assert = ["res.TEST_STATEID.status_codes == [10025]"]
 [[row]]
 id = "LK-48"
 case = "locking"
-offsets = [1438484]
+offsets = [1438489]
 quote = "For each stateid, the server returns the status code that would be"
 
 [[row.check]]
@@ -450,7 +450,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:BAD_STATEID"]
 [[row]]
 id = "TI-15"
 case = "locking"
-offsets = [1445740]
+offsets = [1445745]
 quote = "If there are sessions (both idle and non-idle), opens, locks, delegations,"
 
 [[row.check]]
@@ -554,7 +554,7 @@ expect_any = [["SEQUENCE:OK", "PUTFH:OK", "LOCKU:OK"], ["SEQUENCE:OK", "PUTFH:OK
 [[row]]
 id = "LK-35"
 case = "locking"
-offsets = [1353700]
+offsets = [1353705]
 quote = "The FREE_STATEID operation is used to free a stateid that no longer"
 
 [[row.check]]
@@ -921,7 +921,7 @@ test = "live_ext4_locking_restart"
 [[row]]
 id = "LK-53"
 case = "locking_restart"
-offsets = [1448679]
+offsets = [1448684]
 quote = "Once the client sends RECLAIM_COMPLETE, the server will not allow the client to do subsequent reclaims"
 
 [[row.check]]
