@@ -1,0 +1,175 @@
+//! What a grant makes true has first to be learnt: every name of a lent folder
+//! and the attributes of what is in it, from the server, which by then has
+//! everything this holder logged before it asked.
+use super::{Asked, Mount, Step, held, route::Subject};
+use crate::{mount::rule, nfs, sync::lock, tree::Find};
+use glidenfs_kernels::ownership::{
+    GrantId, NodeId,
+    holder::{Event, Saved, gone, log_end},
+};
+use glidenfs_wire::{attr::FileType, status::ACCESS};
+use rustix::io::Errno;
+use std::time::{Duration, Instant};
+
+/// A folder is asked for at most once in this long.
+const ASKED: Duration = Duration::from_secs(5);
+
+impl Mount {
+    /// The grant `node` is held under now.
+    pub(super) fn holding(&self, node: NodeId) -> Option<GrantId> {
+        let state = self.owner.state();
+        let named = self.object_named(&state, node);
+        match named.names.first() {
+            Some(chain) => super::route::grant_over(&state, chain),
+            None => named.opened,
+        }
+    }
+
+    /// Wait until the server has what was logged before this call first asked,
+    /// so that what it says next is not behind this holder.
+    fn settle(&self, unique: u64) -> Result<(), Step> {
+        let noted = self.note(unique).settle;
+        let (upto, losses, saved, seen) = {
+            let state = self.owner.state();
+            let holder = state.owned.holder();
+            let (upto, losses) = noted.unwrap_or_else(|| (log_end(holder), holder.losses));
+            let saved = if gone(losses, holder.losses) {
+                Saved::Lost
+            } else {
+                state.owned.saved(upto)
+            };
+            (upto, losses, saved, state.ends())
+        };
+        match saved {
+            Saved::Yes => Ok(()),
+            Saved::Lost => Err(Step::fail(Errno::IO)),
+            Saved::NotYet => {
+                if noted.is_none() {
+                    self.remember(unique, |note| note.settle = Some((upto, losses)));
+                    self.owner
+                        .event(Event::Wanted { upto }, self.owner.clock())?;
+                }
+                Err(Step::Park { seen })
+            }
+        }
+    }
+
+    /// Learn every name of `folder`, held under `grant`. False: this caller may
+    /// not list it, so the server has to answer.
+    pub(super) fn fill(
+        &self,
+        asked: &Asked<'_, '_>,
+        folder: NodeId,
+        grant: GrantId,
+    ) -> Result<bool, Step> {
+        if self.owner.state().tree.is_filled(folder, grant) {
+            return Ok(true);
+        }
+        self.settle(asked.unique)?;
+        let _one = lock(&self.filling);
+        if self.owner.state().tree.is_filled(folder, grant) {
+            return Ok(true);
+        }
+        let handle = held(&self.owner.state(), folder)?;
+        let found = match self.everything(&asked.cred, &handle.0) {
+            Ok(found) => found,
+            Err(nfs::Error::Status { status, .. }) if status == ACCESS => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let mut state = self.owner.state();
+        state.tree.refill(folder)?;
+        for (name, object) in found {
+            let handle = crate::mount::handle(&object.handle)?;
+            let node = state.tree.learn(folder, &name, handle, object.attr)?;
+            state.tree.refresh(node, object.attr)?;
+            state.tree.fresh(node, grant)?;
+        }
+        state.tree.filled(folder, grant)?;
+        Ok(true)
+    }
+
+    /// Every name of `folder` at the server, with its object.
+    fn everything(
+        &self,
+        cred: &nfs::Cred,
+        folder: &[u8],
+    ) -> nfs::Result<Vec<(Vec<u8>, nfs::Node)>> {
+        let mut all = Vec::new();
+        let (mut cookie, mut verifier) = (0, [0; 8]);
+        loop {
+            let page = self.client.readdir(cred, folder, cookie, verifier)?;
+            verifier = page.verifier;
+            let last = page.entries.last().map(|entry| entry.cookie);
+            for entry in page.entries {
+                let object = self.client.lookup(cred, folder, &entry.name)?;
+                all.push((entry.name, object));
+            }
+            match last {
+                Some(last) if !page.end => cookie = last,
+                _ => return Ok(all),
+            }
+        }
+    }
+
+    /// The attributes of `node`, held under `grant`, are the server's and ours.
+    pub(super) fn freshen(
+        &self,
+        asked: &Asked<'_, '_>,
+        node: NodeId,
+        grant: GrantId,
+    ) -> Result<(), Step> {
+        if self.owner.state().tree.is_fresh(node, grant) {
+            return Ok(());
+        }
+        self.settle(asked.unique)?;
+        let handle = held(&self.owner.state(), node)?;
+        let attr = self.client.getattr(&asked.cred, &handle.0)?;
+        let mut state = self.owner.state();
+        state.tree.refresh(node, attr)?;
+        state.tree.fresh(node, grant)?;
+        Ok(())
+    }
+
+    /// Ask for the folder a call that went to the server was about, if nothing
+    /// held covers it and it was not asked for just now.
+    pub(super) fn want(&self, subject: &Subject<'_>) {
+        let Some(link) = lock(&self.link).clone() else {
+            return;
+        };
+        let (folder, handle) = {
+            let state = self.owner.state();
+            let folder = match *subject {
+                Subject::Name(folder, _) => Some(folder),
+                Subject::Renamed { from, .. } => Some(from.0),
+                Subject::Linked { at, .. } => Some(at.0),
+                Subject::Object(node) => match state.tree.attr(node) {
+                    Some(attr) if attr.kind == FileType::Directory => Some(node),
+                    _ => state.tree.parent(node),
+                },
+            };
+            let Some(folder) = folder else { return };
+            if super::route::grant_over(&state, &rule::chain(&state, folder)).is_some() {
+                return;
+            }
+            (folder, state.tree.handle(folder))
+        };
+        let Some(handle) = handle else { return };
+        let mut last = lock(&self.asked);
+        let now = Instant::now();
+        if last.get(&folder).is_some_and(|at| now - *at < ASKED) {
+            return;
+        }
+        last.retain(|_, at| now - *at < ASKED);
+        last.insert(folder, now);
+        drop(last);
+        link.ask(handle);
+    }
+
+    /// What `name` of a filled folder is.
+    pub(super) fn named_in(&self, folder: NodeId, name: &[u8]) -> Option<NodeId> {
+        match self.owner.state().tree.find(folder, name) {
+            Find::Node(node) => Some(node),
+            Find::Absent | Find::Unknown => None,
+        }
+    }
+}

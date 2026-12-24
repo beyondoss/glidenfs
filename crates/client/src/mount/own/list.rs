@@ -7,7 +7,7 @@
 //! handle open are forgotten ([`crate::notices`]).
 use crate::{
     fuse::{fopen, reply},
-    mount::{Asked, Handled, Mount, Reply, Step, attr, rule},
+    mount::{Asked, Handled, Mount, Reply, Step, attr, own::{Owned, route::Subject}},
     tree,
 };
 use glidenfs_kernels::ownership::{GrantId, NodeId};
@@ -48,18 +48,9 @@ fn cookie(name: &[u8]) -> u64 {
 }
 
 impl Mount {
-    /// The grant `node` is under.
-    fn grant_of(&self, node: NodeId) -> Option<GrantId> {
-        let chain = rule::chain(&self.owner.state(), node);
-        self.owner.holder(|h| {
-            let grant = h.grants.iter().find(|g| chain.starts_with(&g.node));
-            grant.map(|g| g.number)
-        })
-    }
-
     pub(super) fn opendir(&self, asked: &mut Asked<'_, '_>) -> Handled {
         let node = asked.node;
-        let Some(grant) = self.grant_of(node) else {
+        let Some(grant) = self.holding(node) else {
             return Ok(Reply::Data(reply::opened(0, 0).to_vec()));
         };
         let mut state = self.owner.state();
@@ -90,29 +81,27 @@ impl Mount {
         }
     }
 
-    /// READDIR of a lent folder: from the tree if it has every name, else from
-    /// the server once the server has everything logged here.
+    /// READDIR of a lent folder, from the tree once it has every name.
     pub(super) fn list(
         &self,
         asked: &mut Asked<'_, '_>,
         handle: u64,
         offset: u64,
         size: u32,
-    ) -> Handled {
+    ) -> Owned {
         let node = asked.node;
         if let Some(handle) = Handle::of(handle)
             && handle.dropped
-            && self.grant_of(node) == Some(handle.grant)
+            && self.holding(node) == Some(handle.grant)
         {
             self.owner.state().tree.listing_read(node, handle.grant)?;
         }
-        if let Some(data) = self.names_held(node, offset, size).map_err(Step::fail)? {
-            return Ok(Reply::Data(data));
+        if self.filled(asked, node)?.is_some()
+            && let Some(data) = self.names_held(node, offset, size).map_err(Step::fail)?
+        {
+            return Ok(Some(Reply::Data(data)));
         }
-        match self.fsync(asked, None)? {
-            Reply::Data(_) => self.readdir(asked, offset, size),
-            failed => Ok(failed),
-        }
+        self.to_server_after_all(asked, Subject::Object(node))
     }
 
     /// The listing from the tree; `None` if it does not have every name.

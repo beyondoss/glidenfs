@@ -1,7 +1,8 @@
 //! What each request is about, in the kernel's words.
-use super::{Mount, Ruling, Step};
-use crate::{fuse::Call, mount::rule, tree::ROOT};
-use glidenfs_kernels::ownership::NodeId;
+use super::{Asked, Mount, Ruling, Step};
+use crate::{fuse::Call, mount::rule, owner::State};
+use glidenfs_kernels::ownership::{GrantId, Node, NodeId, is_covered};
+use glidenfs_wire::attr::FileType;
 
 /// What a request reads or changes.
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +48,9 @@ pub(super) fn about<'a>(node: NodeId, call: &Call<'a>) -> Option<About<'a>> {
         | Call::Release {
             directory: false, ..
         }
+        | Call::Flush { .. }
+        | Call::Getlk { .. }
+        | Call::Setlk { .. }
         | Call::Readdir { plus: false, .. } => reads(Subject::Object(node)),
         Call::Setattr { .. } | Call::Write { .. } => changes(Subject::Object(node)),
         Call::Symlink { name, .. }
@@ -69,33 +73,121 @@ pub(super) fn about<'a>(node: NodeId, call: &Call<'a>) -> Option<About<'a>> {
     }
 }
 
+/// An object as the kernel takes one.
+pub(in crate::mount) struct Named {
+    /// The chain of every name it has that is known.
+    pub(in crate::mount) names: Vec<Node>,
+    /// How many names it has; more than [`Named::names`] when some are not.
+    pub(in crate::mount) links: u64,
+    /// The grant it was opened under, for one left with no name.
+    pub(in crate::mount) opened: Option<GrantId>,
+}
+
+/// The grant under which `chain` is held and not going back.
+pub(super) fn grant_over(state: &State, chain: &Node) -> Option<GrantId> {
+    let grants = &state.owned.holder().grants;
+    let mut covering = grants
+        .iter()
+        .filter(|g| g.recalled.is_none() && is_covered(&g.node, chain));
+    covering.next().map(|g| g.number)
+}
+
 impl Mount {
-    pub(super) fn ruled_about(&self, unique: u64, about: &About<'_>) -> Result<Ruling, Step> {
-        let About { subject, changes } = *about;
-        self.rule(
-            unique,
-            |s| match subject {
-                Subject::Object(node) => vec![rule::chain(s, node)],
-                Subject::Name(folder, name) => rule::named(s, folder, name),
-                Subject::Renamed { from, to } => {
-                    let mut names = rule::named(s, from.0, from.1);
-                    names.extend(rule::named(s, to.0, to.1));
-                    names
-                }
-                Subject::Linked { object, at } => {
-                    let mut names = rule::named(s, at.0, at.1);
-                    names.push(rule::chain(s, object));
-                    names
-                }
-            },
-            changes,
-        )
+    /// The object `node` with all its names.
+    pub(super) fn object_named(&self, state: &State, node: NodeId) -> Named {
+        let attr = state.tree.attr(node);
+        if attr.is_some_and(|a| a.kind == FileType::Directory) {
+            return Named {
+                names: vec![rule::chain(state, node)],
+                links: 1,
+                opened: None,
+            };
+        }
+        let links = attr.map_or(1, |a| u64::from(a.links));
+        if links == 0 {
+            let open = self
+                .client
+                .locals()
+                .into_iter()
+                .find(|open| open.node == node.0);
+            return Named {
+                names: Vec::new(),
+                links,
+                opened: open.map(|open| GrantId(open.grant)),
+            };
+        }
+        let mut names = state.tree.named_chains(node);
+        if names.is_empty() {
+            names.push(rule::chain(state, node));
+        }
+        Named {
+            names,
+            links,
+            opened: None,
+        }
     }
 
-    /// Give back every grant: a call that reaches the whole export from
-    /// outside.
-    pub(super) fn give_back(&self, unique: u64) -> Result<(), Step> {
-        self.rule(unique, |s| vec![rule::chain(s, ROOT)], true)?;
-        Ok(())
+    /// Every chain a call about `subject` touches.
+    pub(super) fn subject_named(&self, state: &State, subject: Subject<'_>) -> Named {
+        let one = |names| Named {
+            names,
+            links: 1,
+            opened: None,
+        };
+        // The names of an object that a name of it is added to or taken from.
+        let with = |mut names: Vec<Node>, object: Option<NodeId>| {
+            let Some(object) = object else {
+                return one(names);
+            };
+            let theirs = self.object_named(state, object);
+            let unknown = (theirs.names.len() as u64) < theirs.links;
+            names.extend(theirs.names);
+            let links = if unknown {
+                names.len() as u64 + 1
+            } else {
+                theirs.links.max(1)
+            };
+            Named {
+                names,
+                links,
+                opened: None,
+            }
+        };
+        let found = |folder, name| match state.tree.find(folder, name) {
+            crate::tree::Find::Node(node) => Some(node),
+            crate::tree::Find::Absent | crate::tree::Find::Unknown => None,
+        };
+        match subject {
+            Subject::Object(node) => self.object_named(state, node),
+            Subject::Name(folder, name) => {
+                with(vec![rule::key(state, folder, name)], found(folder, name))
+            }
+            Subject::Renamed { from, to } => {
+                let mut names = vec![
+                    rule::key(state, from.0, from.1),
+                    rule::key(state, to.0, to.1),
+                ];
+                if let Some(over) = found(to.0, to.1) {
+                    names.push(rule::chain(state, over));
+                }
+                with(names, found(from.0, from.1))
+            }
+            Subject::Linked { object, at } => {
+                with(vec![rule::key(state, at.0, at.1)], Some(object))
+            }
+        }
+    }
+
+    pub(super) fn ruled_about(&self, unique: u64, about: &About<'_>) -> Result<Ruling, Step> {
+        let About { subject, changes } = *about;
+        self.rule(unique, |s| self.subject_named(s, subject), changes)
+    }
+
+    /// Ask that the call go to the server, whatever is held: it reaches past
+    /// the grants or the log has no word for it.
+    pub(super) fn elsewhere(&self, asked: &Asked<'_, '_>, about: &About<'_>) -> super::Owned {
+        let subject = about.subject;
+        self.rule_outside(asked.unique, |s| self.subject_named(s, subject))?;
+        Ok(None)
     }
 }

@@ -20,7 +20,7 @@ use crate::{
     sync::lock,
     tree::{Handle, ROOT},
 };
-use glidenfs_kernels::ownership::NodeId;
+use glidenfs_kernels::ownership::{NodeId, OwnerId};
 use glidenfs_wire::attr::Attr;
 use rustix::io::Errno;
 use std::{
@@ -119,6 +119,13 @@ pub struct Mount {
     /// The verifier of each folder that is being listed.
     listings: Mutex<HashMap<NodeId, [u8; 8]>>,
     later: OnceLock<later::Later>,
+    link: Mutex<Option<Arc<crate::link::Link>>>,
+    /// The owner id a loss made, for the link that is to use it.
+    renewed: Mutex<Option<OwnerId>>,
+    /// Held while a lent folder's names are learnt.
+    filling: Mutex<()>,
+    /// When each folder was last asked for.
+    asked: Mutex<HashMap<NodeId, std::time::Instant>>,
 }
 
 /// The supplementary groups of process `pid`; none if it is gone.
@@ -166,6 +173,10 @@ impl Mount {
             opens: Mutex::default(),
             listings: Mutex::default(),
             later: OnceLock::new(),
+            link: Mutex::default(),
+            renewed: Mutex::default(),
+            filling: Mutex::default(),
+            asked: Mutex::default(),
         });
         {
             let state = mount.owner.state();
@@ -301,8 +312,15 @@ impl Mount {
         if !self.owner.holder(|h| h.lost) || self.client.any_lost() {
             return;
         }
-        if let Err(e) = self.owner.clear() {
-            log(format_args!("a lost log could not be set aside: {e}"));
+        match self.owner.clear() {
+            Ok(Some(owner)) => {
+                *lock(&self.renewed) = Some(owner);
+                if let Some(link) = lock(&self.link).as_ref() {
+                    link.renew();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => log(format_args!("a lost log could not be set aside: {e}")),
         }
     }
 

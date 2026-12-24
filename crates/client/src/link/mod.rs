@@ -161,6 +161,12 @@ impl Link {
         self.owner.poke();
     }
 
+    /// The owner id is spent: end [`Link::run`] with [`Ended::NewOwner`].
+    pub fn renew(&self) {
+        lock(&self.talk).renew();
+        self.owner.poke();
+    }
+
     /// Ask to own the folder of `handle`. The grant, if one is made, reaches
     /// the holder as any other answer.
     pub fn ask(&self, folder: Handle) {

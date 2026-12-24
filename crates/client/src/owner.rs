@@ -354,6 +354,21 @@ impl State {
         Ok(answer)
     }
 
+    /// How many objects made here the server has given no handle for.
+    pub(crate) fn unmade(&self) -> u64 {
+        self.unhandled.len() as u64
+    }
+
+    /// The id of the object the next entry of the log makes.
+    pub(crate) fn next_made(&self) -> NodeId {
+        crate::tree::made(self.owned.holder().losses, self.next_position())
+    }
+
+    /// The position the next entry of the log takes.
+    pub(crate) fn next_position(&self) -> Position {
+        Position(log_end(self.owned.holder()).0 + 1)
+    }
+
     /// What to pass to [`State::park`] after an answer that says to wait.
     pub(crate) fn ends(&self) -> u64 {
         self.ends

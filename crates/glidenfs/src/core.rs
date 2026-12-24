@@ -15,7 +15,10 @@ use crate::{
     volume::{data::Descriptor, records::Records},
     xdr::{Result, Status},
 };
-use glidenfs_kernels::session_replay::{self as replay, IDENTITY_BYTES, Identity};
+use glidenfs_kernels::{
+    admission::Principal,
+    session_replay::{self as replay, IDENTITY_BYTES, Identity},
+};
 use glidenfs_state::{
     self as state, Channel, ClientId, Conn, Done, Entry, Flags, Handle, Host, Limits, Op, Outcome,
     Plan, RequestId, Res, SessionId, State, Turn, View, Work,
@@ -505,6 +508,36 @@ impl Core {
             state.set_lease(crate::lease::lease_units());
             state.tick(now)
         });
+    }
+
+    /// The client of a live session and who made it.
+    pub(crate) fn session_client(&self, session: SessionId) -> Option<(ClientId, Principal)> {
+        self.lock().session_client(session)
+    }
+
+    /// Whether `client` holds folders as an owner.
+    pub(crate) fn set_owner(&self, client: ClientId, owner: bool) {
+        self.lock().set_owner(client, owner);
+    }
+
+    /// Its lease ran out, or its record is gone.
+    pub(crate) fn client_lapsed(&self, client: ClientId) -> bool {
+        self.lock().client_lapsed(client)
+    }
+
+    pub(crate) fn client_revoked(&self, client: ClientId) -> bool {
+        self.lock().client_revoked(client)
+    }
+
+    /// Every object another client than `client` has open or locked.
+    pub(crate) fn held_by_others(&self, client: ClientId) -> Vec<ObjectId> {
+        self.lock().held_by_others(client)
+    }
+
+    /// Whether clients may still be reclaiming.
+    pub(crate) fn in_grace(&self) -> bool {
+        let now = self.now();
+        self.lock().in_grace(now)
     }
 
     /// A CREATE_SESSION made or replayed `session`: give it a callback channel

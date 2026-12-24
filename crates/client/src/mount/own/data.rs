@@ -1,0 +1,348 @@
+//! Files of a lent folder: opened, read from the log and the server, written to
+//! the log.
+use super::{
+    Asked, Mount, Owned, Reply, Step,
+    change::{Appended, Said, object},
+    names::{FILE_MOST, too_long},
+    route::{Named, Subject, grant_over},
+};
+use crate::{
+    cache,
+    fuse::reply,
+    nfs::{self, Access, OpenId},
+    owner::State,
+    privileges::{self, SetId},
+    tree,
+};
+use glidenfs_kernels::ownership::{
+    GrantId, NodeId,
+    holder::{Answer, Call, Kind},
+};
+use glidenfs_wire::{
+    attr::FileType,
+    codec::Bytes,
+    owner::{Change, Made, New, SetAttr},
+};
+use rustix::io::Errno;
+
+/// `O_ACCMODE` and `O_EXCL`.
+const ACCESS_MODE: u32 = 3;
+const EXCLUSIVE: u32 = 0o200;
+/// The most bytes of one READ answered.
+const MOST_READ: u32 = 1 << 20;
+/// The set-user-id and set-group-id bits.
+const SET_ID: u32 = 0o6000;
+
+fn access(flags: u32) -> Access {
+    match flags & ACCESS_MODE {
+        0 => Access::Read,
+        1 => Access::Write,
+        _ => Access::Both,
+    }
+}
+
+impl Mount {
+    /// An open of `node` that the server hears of only if the grant goes back.
+    /// `None` when the grant has no room for it.
+    fn open_here(
+        &self,
+        asked: &Asked<'_, '_>,
+        node: NodeId,
+        flags: u32,
+    ) -> Result<Option<OpenId>, Step> {
+        let mut state = self.owner.state();
+        let named = self.object_named(&state, node);
+        let grant = named.names.first();
+        let Some(grant) = grant.and_then(|chain| grant_over(&state, chain)) else {
+            return Ok(None);
+        };
+        let call = Call {
+            names: named.names,
+            links: named.links,
+            opened: named.opened,
+            kind: Kind::Open,
+        };
+        let seen = state.ends();
+        match state.call(call, None, self.owner.clock())? {
+            Answer::Local => {}
+            Answer::Wait => return Err(Step::Park { seen }),
+            Answer::After { upto, id } => {
+                self.owner.stir(&mut state);
+                self.remember(asked.unique, |note| note.crossing = Some((upto, id)));
+                return Err(Step::Park { seen });
+            }
+            Answer::Server => return Ok(None),
+        }
+        let handle = state.tree.handle(node);
+        let id = self.client.local_open(
+            nfs::Unique(asked.unique),
+            &asked.cred,
+            access(flags),
+            (node.0, grant.0),
+            handle.as_ref().map_or(&[], |h| &h.0),
+        )?;
+        state.tree.opened(node)?;
+        Ok(Some(id))
+    }
+
+    pub(super) fn own_open(&self, asked: &mut Asked<'_, '_>, flags: u32) -> Owned {
+        let node = asked.node;
+        if self.current(asked)?.is_none() {
+            return self.to_server_after_all(asked, Subject::Object(node));
+        }
+        match self.open_here(asked, node, flags)? {
+            Some(id) => Ok(Some(Reply::Data(
+                reply::opened(id.0, cache::OPEN_FLAGS).to_vec(),
+            ))),
+            None => self.to_server_after_all(asked, Subject::Object(node)),
+        }
+    }
+
+    pub(super) fn own_create(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        name: &[u8],
+        flags: u32,
+        mode: u32,
+    ) -> Owned {
+        if too_long(name) {
+            return Ok(Some(Reply::Fail(Errno::NAMETOOLONG)));
+        }
+        let folder = asked.node;
+        let subject = Subject::Name(folder, name);
+        let Some(grant) = self.filled(asked, folder)? else {
+            return self.to_server_after_all(asked, subject);
+        };
+        if let Some(there) = self.named_in(folder, name) {
+            if flags & EXCLUSIVE != 0 {
+                return Ok(Some(Reply::Fail(Errno::EXIST)));
+            }
+            self.freshen(asked, there, grant)?;
+            let Some(id) = self.open_here(asked, there, flags)? else {
+                return self.to_server_after_all(asked, subject);
+            };
+            return self.created(there, id);
+        }
+        // The open is recorded before the entry that makes its file, so that
+        // a successor that finds the entry finds the open.
+        let mut state = self.owner.state();
+        let node = state.next_made();
+        let named = self.subject_named(&state, subject);
+        let room = Call {
+            names: named.names,
+            links: named.links,
+            opened: named.opened,
+            kind: Kind::Open,
+        };
+        if state.call(room, None, self.owner.clock())? != Answer::Local {
+            drop(state);
+            return self.to_server_after_all(asked, subject);
+        }
+        let id = self.client.local_open(
+            nfs::Unique(asked.unique),
+            &asked.cred,
+            access(flags),
+            (node.0, grant.0),
+            &[],
+        )?;
+        let made = self.create_in(
+            asked,
+            &mut state,
+            (folder, name),
+            New::File {},
+            mode & 0o7777,
+            Some(id.0),
+        );
+        let made = match made {
+            Ok(Some(made)) => made,
+            other => {
+                self.client.local_close(id);
+                other?;
+                return Ok(None);
+            }
+        };
+        state.tree.fresh(made, grant)?;
+        state.tree.opened(made)?;
+        drop(state);
+        self.created(made, id)
+    }
+
+    /// CREATE's reply: the entry, then the open.
+    fn created(&self, node: NodeId, id: OpenId) -> Owned {
+        let mut data = self.entry(&mut self.owner.state(), node)?.to_vec();
+        data.extend_from_slice(&reply::opened(id.0, cache::OPEN_FLAGS));
+        Ok(Some(Reply::Data(data)))
+    }
+
+    pub(super) fn own_read(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        file: u64,
+        offset: u64,
+        size: u32,
+    ) -> Owned {
+        let node = asked.node;
+        if self.current(asked)?.is_none() {
+            return self.to_server_after_all(asked, Subject::Object(node));
+        }
+        // What the file held at the server is read as who opened it.
+        let cred = match self.client.local(OpenId(file)) {
+            Some(open) => open.cred,
+            None => asked.cred.clone(),
+        };
+        loop {
+            let (plan, mut data, handle) = {
+                let state = self.owner.state();
+                let attr = state
+                    .tree
+                    .attr(node)
+                    .ok_or_else(|| Step::fail(Errno::STALE))?;
+                let left = attr.size.saturating_sub(offset);
+                let length = u64::from(size.min(MOST_READ)).min(left);
+                let mut data = vec![0; usize::try_from(length).unwrap_or(0)];
+                let plan = state.owned.ring().read(node, offset, &mut data)?;
+                (plan, data, state.tree.handle(node))
+            };
+            for range in &plan.server {
+                let at = |x: u64| usize::try_from(x - offset).unwrap_or(usize::MAX);
+                let into = data.get_mut(at(range.start)..at(range.end));
+                let into = into.ok_or_else(|| Step::fail(Errno::IO))?;
+                into.fill(0);
+                // Without a handle the server has none of the file.
+                if let Some(handle) = &handle {
+                    self.client
+                        .read_handle(&cred, &handle.0, range.start, into)?;
+                }
+            }
+            if !self.owner.state().owned.ring().stale(&plan) {
+                return Ok(Some(Reply::Data(data)));
+            }
+        }
+    }
+
+    pub(super) fn own_write(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        offset: u64,
+        data: &[u8],
+        append: bool,
+        kill: bool,
+    ) -> Owned {
+        let node = asked.node;
+        if self.current(asked)?.is_none() {
+            return self.to_server_after_all(asked, Subject::Object(node));
+        }
+        let mut state = self.owner.state();
+        let attr = state
+            .tree
+            .attr(node)
+            .ok_or_else(|| Step::fail(Errno::STALE))?;
+        let at = cache::write_at(offset, append, false, attr.size);
+        let length = data.len() as u64;
+        if at.checked_add(length).is_none_or(|end| end > FILE_MOST) {
+            return Ok(Some(Reply::Fail(Errno::FBIG)));
+        }
+        let handle = state.tree.handle(node);
+        if kill && attr.kind == FileType::Regular && attr.mode & SET_ID != 0 {
+            let member = attr.gid == asked.cred.gid || asked.cred.groups.contains(&attr.gid);
+            let set = SetAttr {
+                mode: Some(privileges::after_change(
+                    attr.mode & 0o7777,
+                    SetId::Clear { member },
+                )),
+                ..SetAttr::default()
+            };
+            let named = self.object_named(&state, node);
+            let said = Said {
+                answers: None,
+                size_before: attr.size,
+                ..Said::of(node)
+            };
+            let change = Change::Setattr {
+                object: object(&handle, node),
+                set,
+            };
+            if self.append(asked, &mut state, named, said, change)? == Appended::Elsewhere {
+                return Ok(None);
+            }
+        }
+        let named = self.object_named(&state, node);
+        let said = Said {
+            cost: (length, 0),
+            answers: Some(length),
+            size_before: attr.size,
+            ..Said::of(node)
+        };
+        let change = Change::Write {
+            file: object(&handle, node),
+            offset: at,
+            data: Bytes(data),
+        };
+        Ok(match self.append(asked, &mut state, named, said, change)? {
+            Appended::Done => {
+                let written = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                Some(Reply::Data(reply::size(written).to_vec()))
+            }
+            Appended::Elsewhere => None,
+        })
+    }
+
+    pub(super) fn own_release(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        file: u64,
+        flock: Option<u64>,
+    ) -> Owned {
+        let Some(open) = self.client.local(OpenId(file)) else {
+            // The server's open: its CLOSE reaches nothing the log has.
+            return Ok(None);
+        };
+        if let Some(owner) = flock {
+            self.forget_locks(&open, nfs::LockOwner(owner))?;
+        }
+        self.drop_local(asked, &open)?;
+        Ok(Some(Reply::Data(Vec::new())))
+    }
+
+    /// Forget an open the server never had, and drop the file if it has no name
+    /// and this was its last open.
+    pub(super) fn drop_local(&self, asked: &Asked<'_, '_>, open: &nfs::Local) -> Result<(), Step> {
+        let node = asked.node;
+        for locks in &open.locks {
+            self.forget_locks(open, locks.owner)?;
+        }
+        let mut state = self.owner.state();
+        if self.client.lost(open.id) {
+            // Its changes are lost with it: there is nothing to drop at the
+            // server, and the tree may have forgotten the file.
+            if state.tree.attr(node).is_some() {
+                state.tree.closed(node)?;
+            }
+            drop(state);
+            self.client.local_close(open.id);
+            return Ok(());
+        }
+        let unnamed = state.tree.closed(node)?;
+        // The server keeps what had this open's name aside, and drops it now.
+        if unnamed && held_still(&state, open) {
+            let named = Named {
+                names: Vec::new(),
+                links: 0,
+                opened: Some(GrantId(open.grant)),
+            };
+            let change = Change::Drop { id: Made(node.0) };
+            self.append(asked, &mut state, named, Said::of(node), change)?;
+        }
+        drop(state);
+        self.client.local_close(open.id);
+        Ok(())
+    }
+}
+
+/// Whether the grant `open` was made under is still held and not asked back.
+fn held_still(state: &State, open: &nfs::Local) -> bool {
+    let grants = &state.owned.holder().grants;
+    grants
+        .iter()
+        .any(|g| g.number.0 == open.grant && g.recalled.is_none())
+}

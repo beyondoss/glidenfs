@@ -50,7 +50,7 @@ impl<T: Types> State<T> {
             return;
         };
         let confirmed = c.confirmed;
-        if !self.has_state(id) {
+        if !self.has_state(id) && !self.owns(id) {
             // Nothing to keep. A confirmed record also has one on disk.
             if confirmed {
                 self.write_record(ctx, id, None);

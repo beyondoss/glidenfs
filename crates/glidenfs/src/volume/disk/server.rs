@@ -2,11 +2,9 @@
 use super::*;
 use crate::status::ACCESS;
 use rustix::fs::RenameFlags;
-#[cfg(test)]
 use std::cell::Cell;
 
-/// The pin of what `name` shows in `dir`, for a test that names it.
-#[cfg(test)]
+/// The pin of what `name` shows in `dir`.
 pub(in crate::volume) fn lookup(
     who: &AsServer,
     dir: &File,

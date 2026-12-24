@@ -37,6 +37,7 @@ pub(crate) struct Ext4 {
     /// A tmpfs of [`BACKING_BYTES`] holding the image, for a fixture whose
     /// backing store can run out of space.
     backing: Option<PathBuf>,
+    bytes: u64,
 }
 
 /// Run `program args`, as root through `sudo -n` when this process is not
@@ -65,7 +66,12 @@ pub(super) fn privileged(program: &str, args: &[&std::ffi::OsStr]) -> io::Result
 impl Ext4 {
     /// A fresh ext4 mount holding `export/`, the key and the epoch file.
     pub(crate) fn new() -> io::Result<Self> {
-        Self::build(false)
+        Self::build(false, IMAGE_BYTES)
+    }
+
+    /// As [`Self::new`], with room for what a grant sets aside.
+    pub(crate) fn roomy() -> io::Result<Self> {
+        Self::build(false, 2 << 30)
     }
 
     /// As [`Self::new`], with the image on a tmpfs of [`BACKING_BYTES`]. Once
@@ -74,10 +80,10 @@ impl Ext4 {
     /// real EIO (the loop device reports the failed write; ext4 aborts its
     /// journal). No device-mapper or fault injection is needed.
     pub(crate) fn on_small_backing() -> io::Result<Self> {
-        Self::build(true)
+        Self::build(true, IMAGE_BYTES)
     }
 
-    fn build(small_backing: bool) -> io::Result<Self> {
+    fn build(small_backing: bool, bytes: u64) -> io::Result<Self> {
         let dir =
             std::env::temp_dir().join(format!("glidenfs-ext4-{:x}", u64::from_be_bytes(random()?)));
         let mount = dir.join("mount");
@@ -87,6 +93,7 @@ impl Ext4 {
             dir,
             mount,
             backing,
+            bytes,
         };
         this.format_and_mount()
             .map_err(|e| io::Error::other(format!("persistent-mode fixture: {e}")))?;
@@ -135,7 +142,7 @@ impl Ext4 {
             }
             None => self.dir.join("image"),
         };
-        std::fs::File::create(&image)?.set_len(IMAGE_BYTES)?;
+        std::fs::File::create(&image)?.set_len(self.bytes)?;
         privileged(
             "mkfs.ext4",
             &["-q".as_ref(), "-F".as_ref(), image.as_os_str()],

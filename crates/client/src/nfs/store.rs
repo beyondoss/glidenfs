@@ -101,6 +101,15 @@ pub enum OpenState {
     Open(Stateid),
     /// The server revoked it or would not give it back: it is gone.
     Lost,
+    /// Opened under a grant, without the server. Its owners of locks keep
+    /// the holder's name for each in place of a stateid.
+    Local {
+        /// The node it is of.
+        node: u64,
+        /// The grant it was opened under, which a file left with no name is
+        /// still covered by.
+        grant: u64,
+    },
 }
 
 /// One open file.

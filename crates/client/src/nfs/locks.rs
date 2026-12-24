@@ -80,7 +80,7 @@ impl Opened {
     }
 
     /// `owner` was given `range` under `stateid`.
-    fn locked(&mut self, owner: LockOwner, stateid: Stateid, range: Range) {
+    pub(super) fn locked(&mut self, owner: LockOwner, stateid: Stateid, range: Range) {
         let at = self.locks.iter().position(|l| l.owner == owner);
         let at = at.unwrap_or_else(|| {
             self.locks.push(Locks {

@@ -34,6 +34,7 @@ use crate::{
     xdr::{BAD_XDR, Input, Output, Result},
 };
 pub(crate) use frame::ReplyFrame;
+use glidenfs_wire::owner as owner_wire;
 use std::{
     io::{self, Read, Write},
     sync::{
@@ -410,6 +411,12 @@ pub(crate) fn tcp_connection(
     };
     let (reader, replies) = stream::split(Arc::clone(socket));
     bindings.back.share_wake(replies.wake());
+    if staff.export.owners.is_some() {
+        bindings.pusher = Some(Arc::new(crate::owner::StreamPusher::new(
+            Arc::clone(&replies),
+            Arc::clone(&staff.capacity.buffers),
+        )));
+    }
     let result = drive(
         io::BufReader::with_capacity(8192, reader),
         &Serving {
@@ -431,6 +438,9 @@ pub(crate) fn tcp_connection(
     let finished = replies.finish();
     if let Some(conn) = bindings.named() {
         staff.export.core.closed(conn);
+        if let Some(owners) = &staff.export.owners {
+            owners.closed(conn.0);
+        }
     }
     // End the old transport before dropping its bindings can requeue
     // an unacknowledged callback onto a surviving connection.
@@ -518,7 +528,11 @@ fn drive<T: Transport>(
         match x.word().map_err(malformed)? {
             0 => {}
             1 => {
-                backchannel_reply(xid, x.0, serving.export, bindings)?;
+                // What an owner answers to RECALL and PROCEED says nothing:
+                // the release, or the call made again, does.
+                if bindings.owner.is_none() {
+                    backchannel_reply(xid, x.0, serving.export, bindings)?;
+                }
                 continue;
             }
             _ => return Err(crate::invalid(BAD_RECORD)),
@@ -650,6 +664,10 @@ fn procedure(
     export: &crate::export::Export,
     call: &mut crate::nfs::Call<'_>,
 ) -> Step {
+    if verified.program == owner_wire::PROGRAM && export.owners.is_some() {
+        owner_call(record, &verified, out, export, call);
+        return Step::Reply;
+    }
     match (verified.program, verified.version, verified.procedure) {
         (NFS_PROGRAM, NFS_VERSION, 0 | 1) => {}
         (NFS_PROGRAM, NFS_VERSION, _) => {
@@ -685,6 +703,31 @@ fn procedure(
         }
         (Ok(()), Some(admitted)) => Step::Admitted(admitted),
         (Ok(()), None) => Step::Reply,
+    }
+}
+
+/// A call of the ownership program, off unless the server lends folders.
+fn owner_call(
+    record: &[u8],
+    verified: &Verified,
+    out: &mut ReplyFrame,
+    export: &Export,
+    call: &mut crate::nfs::Call<'_>,
+) {
+    if verified.version != owner_wire::VERSION {
+        // PROG_MISMATCH, and the one version served.
+        out.words(&[2, owner_wire::VERSION, owner_wire::VERSION]);
+        return;
+    }
+    if !crate::owner::rpc::has(verified.procedure) {
+        out.word(PROC_UNAVAIL);
+        return;
+    }
+    out.word(0);
+    let mut args = Input(record.get(verified.args..).unwrap_or_default());
+    let number = verified.procedure;
+    if crate::owner::rpc::call(export, call.bindings(), number, &mut args, out).is_err() {
+        out.garbage_args();
     }
 }
 

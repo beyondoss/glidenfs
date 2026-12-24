@@ -80,6 +80,12 @@ struct Known {
     now: Attr,
     opens: u32,
     names: Names,
+    /// The grant under which the names of this folder are all here.
+    filled: Option<GrantId>,
+    /// The grant under which the attributes are the server's and ours.
+    fresh: Option<GrantId>,
+    /// The text of a symbolic link, once known.
+    target: Option<Vec<u8>>,
 }
 
 /// The nodes of one mount.
@@ -128,6 +134,9 @@ impl Tree {
             now: record.base,
             opens: 0,
             names: Names::default(),
+            filled: None,
+            fresh: None,
+            target: None,
         };
         self.nodes.insert(record.id, known);
     }
@@ -262,6 +271,84 @@ impl Tree {
         let names = &self.nodes.get(&folder)?.names;
         let all = || names.by_name.iter().map(|(n, id)| (n.as_slice(), *id));
         names.complete.then(all)
+    }
+
+    /// Whether every name of `folder` is here, as of `grant`.
+    pub fn is_filled(&self, folder: NodeId, grant: GrantId) -> bool {
+        let known = self.nodes.get(&folder);
+        known.is_some_and(|k| k.filled == Some(grant) && k.names.complete)
+    }
+
+    /// Forget the names of `folder`, before they are all learnt again.
+    pub fn refill(&mut self, folder: NodeId) -> io::Result<()> {
+        let names: Vec<Vec<u8>> = self.known(folder)?.names.by_name.keys().cloned().collect();
+        for name in names {
+            self.unname(folder, &name)?;
+        }
+        self.known(folder)?.names.complete = false;
+        Ok(())
+    }
+
+    /// Every name of `folder` is here: it was listed, or made, under `grant`.
+    pub fn filled(&mut self, folder: NodeId, grant: GrantId) -> io::Result<()> {
+        let known = self.known(folder)?;
+        known.names.complete = true;
+        known.filled = Some(grant);
+        Ok(())
+    }
+
+    /// Whether the attributes of `node` were taken or made under `grant`.
+    pub fn is_fresh(&self, node: NodeId, grant: GrantId) -> bool {
+        self.nodes
+            .get(&node)
+            .is_some_and(|k| k.fresh == Some(grant))
+    }
+
+    /// The attributes of `node` are right under `grant`.
+    pub fn fresh(&mut self, node: NodeId, grant: GrantId) -> io::Result<()> {
+        self.known(node)?.fresh = Some(grant);
+        Ok(())
+    }
+
+    /// The text of the symbolic link `node`, if it is known.
+    pub fn target(&self, node: NodeId) -> Option<&[u8]> {
+        self.nodes.get(&node)?.target.as_deref()
+    }
+
+    /// The server's text of the symbolic link `node`.
+    pub fn set_target(&mut self, node: NodeId, target: Vec<u8>) -> io::Result<()> {
+        self.known(node)?.target = Some(target);
+        Ok(())
+    }
+
+    /// The node the server numbers `fileid`.
+    pub fn of_fileid(&self, fileid: u64) -> Option<NodeId> {
+        let mut known = self.nodes.values().filter(|k| k.record.handle.is_some());
+        known
+            .find(|k| k.record.base.fileid == fileid)
+            .map(|k| k.record.id)
+    }
+
+    /// The folder that names `node`, the first of them.
+    pub fn parent(&self, node: NodeId) -> Option<NodeId> {
+        let [first, second] = self.nodes.get(&node)?.record.parents;
+        [first, second].into_iter().find(|p| p.0 != 0)
+    }
+
+    /// The chain of each name of `node` that is known: two names in one folder
+    /// are its chain twice.
+    pub fn named_chains(&self, node: NodeId) -> Vec<Chain> {
+        let mut all = Vec::new();
+        for chain in self.chains(node) {
+            let folder = chain.len().checked_sub(2).and_then(|at| chain.get(at));
+            let names = folder
+                .and_then(|folder| self.nodes.get(folder))
+                .map_or(0, |k| {
+                    k.names.by_name.values().filter(|n| **n == node).count()
+                });
+            all.extend(std::iter::repeat_n(chain, names.max(1)));
+        }
+        all
     }
 
     /// What `node` shows now.
@@ -606,6 +693,9 @@ impl Tree {
                 })?;
                 // Nothing made here has names the tree does not know.
                 self.known(object)?.names.complete = true;
+                if let glidenfs_wire::owner::New::Symlink { target } = new {
+                    self.known(object)?.target = Some(target.0.to_vec());
+                }
             }
             self.name(folder, name.0, object)?;
         }
