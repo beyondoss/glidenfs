@@ -398,7 +398,7 @@ fn program(dir: &Path, seconds: u64) -> io::Result<()> {
         &program.model,
     )?;
     println!(
-        "MOUNTED {steps} steps, {} names at the end",
+        "MOUNTED seed {seed:#x}, {steps} steps, {} names at the end",
         program.model.len()
     );
     Ok(())
