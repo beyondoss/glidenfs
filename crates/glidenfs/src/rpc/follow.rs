@@ -316,6 +316,10 @@ impl Followers {
     pub(super) fn park(&self, token: u64, conn: &Conn, stop: &AtomicBool) -> io::Result<Box<Role>> {
         let fd = conn.wake.fd().ok_or(io::ErrorKind::Other)?;
         let idle = conn.socket.timeouts().0;
+        // Why the home can sleep no longer. A follower may have the role then,
+        // and the home leaves only with it: its connection's bindings are
+        // closed through it.
+        let mut broken = None;
         loop {
             let heard = lock_io(&conn.slot)?.heard;
             let left = match (idle, heard) {
@@ -324,11 +328,13 @@ impl Followers {
             };
             let timeout = Timespec::try_from(left.min(LOOK).max(Duration::from_millis(1))).ok();
             let mut fds = [PollFd::new(fd, PollFlags::IN)];
-            match poll(&mut fds, timeout.as_ref()) {
-                Ok(_) | Err(Errno::INTR) => {}
-                Err(e) => return Err(e.into()),
+            let woken = match poll(&mut fds, timeout.as_ref()) {
+                Ok(_) | Err(Errno::INTR) => conn.wake.drain(),
+                Err(e) => Err(e.into()),
+            };
+            if let Err(e) = woken {
+                broken.get_or_insert(e);
             }
-            conn.wake.drain()?;
             let stalled = conn.replies.stalled();
             let failure = conn.replies.failure().is_err();
             let stopping = stop.load(Ordering::Acquire);
@@ -337,6 +343,7 @@ impl Followers {
                 .zip(slot.heard)
                 .is_some_and(|(idle, heard)| heard.elapsed() >= idle);
             let wanted = slot.called
+                || broken.is_some()
                 || stalled
                 || failure
                 || stopping
@@ -352,21 +359,31 @@ impl Followers {
                 continue;
             };
             slot.called = false;
-            if let Some(e) = slot.failed.take() {
-                slot.role = Some(role);
+            let failed = broken.take().or_else(|| slot.failed.take());
+            drop(slot);
+            let taken = failed.map_or(Ok(()), Err).and_then(|()| {
+                self.take_back(token, conn, idle.filter(|_| expired && !stopping))
+            });
+            if let Err(e) = taken {
+                // Put back: the caller finds it here.
+                lock_io(&conn.slot)?.role = Some(role);
                 return Err(e);
             }
-            drop(slot);
-            // Nobody wakes for bytes the home is about to read itself.
-            self.interest(token, conn, epoll::EventFlags::empty())?;
-            if expired && !stopping && conn.replies.running()? == 0 {
-                lock_io(&conn.slot)?.role = Some(role);
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    stream::Idle(idle.unwrap_or_default()),
-                ));
-            }
             return Ok(role);
+        }
+    }
+
+    /// The home has the role again: disarm the socket, and end a connection
+    /// that was idle for `expired` with nothing running.
+    fn take_back(&self, token: u64, conn: &Conn, expired: Option<Duration>) -> io::Result<()> {
+        // Nobody wakes for bytes the home is about to read itself.
+        self.interest(token, conn, epoll::EventFlags::empty())?;
+        match expired {
+            Some(idle) if conn.replies.running()? == 0 => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                stream::Idle(idle),
+            )),
+            _ => Ok(()),
         }
     }
 }
@@ -402,8 +419,11 @@ pub(super) fn home(
             job.run(hand.export);
             continue;
         }
+        if let Some(heard) = role.as_ref().map(|role| role.heard) {
+            // Before the role leaves `role`, which keeps it if this fails.
+            followers.lent(conn, heard)?;
+        }
         if let Some(away) = role.take() {
-            followers.lent(conn, away.heard)?;
             followers.release(token, conn, away);
         }
         *role = Some(followers.park(token, conn, hand.stop)?);
