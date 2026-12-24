@@ -1,22 +1,41 @@
 //! The small kernels, case by case.
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
-use glidenfs_kernels::ownership::valid::{From, computed, source};
+use glidenfs_kernels::ownership::valid::{Data, From, plan};
 use glidenfs_kernels::ownership::{NodeId, Position};
 
+/// Each byte of `lo .. hi` as the plan has it.
+fn bytes(log: &[Data], size_then: u64, lo: u64, hi: u64) -> Vec<Option<From>> {
+    let runs = plan(&log.to_vec(), size_then, lo, hi);
+    (lo..hi)
+        .map(|x| {
+            let run = runs.iter().find(|r| r.lo <= x && x < r.hi);
+            run.map(|r| r.from)
+        })
+        .collect()
+}
+
 #[test]
-fn valid_is_the_smallest_the_log_has_seen() {
-    for (size, truncates, valid) in [
-        (10, vec![], 10),
-        (10, vec![20], 10),
-        (10, vec![4, 8], 4),
-        (0, vec![5], 0),
-    ] {
-        assert_eq!(computed(size, &truncates), valid, "{size} {truncates:?}");
-    }
-    assert_eq!(source(3, true, 0), From::Ring);
-    assert_eq!(source(3, false, 4), From::Server);
-    assert_eq!(source(4, false, 4), From::Zero);
+fn a_truncate_cuts_the_writes_before_it() {
+    // Write 100 bytes, truncate to 10, grow to 100: byte 50 is a zero.
+    let log = [
+        Data::Write { at: 0, len: 100 },
+        Data::Truncate { size: 10 },
+        Data::Truncate { size: 100 },
+    ];
+    assert_eq!(bytes(&log, 0, 50, 51), [Some(From::Zero)]);
+    assert_eq!(
+        bytes(&log, 200, 9, 11),
+        [Some(From::Ring { entry: 0 }), Some(From::Zero)]
+    );
+}
+
+#[test]
+fn a_read_takes_the_newest_write_then_the_server_then_zeros() {
+    let log = [Data::Write { at: 2, len: 2 }, Data::Write { at: 3, len: 2 }];
+    let (old, new) = (From::Ring { entry: 0 }, From::Ring { entry: 1 });
+    let want = [From::Server, From::Server, old, new, new, From::Zero];
+    assert_eq!(bytes(&log, 2, 0, 6), want.map(Some));
 }
 
 #[test]

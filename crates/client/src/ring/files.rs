@@ -1,9 +1,9 @@
-//! Reading a file that has unsent changes: the ring's bytes, newest first; else
-//! below `valid` the server's; else zeros.
+//! Reading a file that has unsent changes: the kernel says of each byte whether
+//! it is the ring's, the server's or a zero.
 use super::Ring;
 use glidenfs_kernels::ownership::{
     NodeId,
-    valid::{self, From},
+    valid::{self, Data, From},
 };
 use glidenfs_wire::{attr::Time, codec::Xdr, owner::Change, xdr::Input};
 use std::{io, ops::Range, os::unix::fs::FileExt};
@@ -93,63 +93,41 @@ impl Ring {
             }
             return Ok(plan);
         };
-        let metas = || positions.iter().filter_map(|p| self.meta(*p));
-        let size_then = metas().next().map_or(0, |m| m.stamp.size_before);
-        let truncates = metas()
-            .filter_map(|m| match m.effect {
-                Effect::Truncate { size } => Some(size),
-                _ => None,
+        let metas: Vec<_> = positions.iter().filter_map(|p| self.meta(*p)).collect();
+        let size_then = metas.first().map_or(0, |m| m.stamp.size_before);
+        // Positions of this index hold data changes only, so `data` is one for
+        // one with `metas` and the plan's entry numbers index both.
+        let data: Vec<Data> = metas
+            .iter()
+            .map(|m| match m.effect {
+                Effect::Write { offset, length, .. } => Data::Write {
+                    at: offset,
+                    len: length as u64,
+                },
+                Effect::Truncate { size } => Data::Truncate { size },
+                Effect::None => Data::Write { at: 0, len: 0 },
             })
             .collect();
-        let valid = valid::computed(size_then, &truncates);
-
-        // Newest first: each write fills what no newer one did, up to the
-        // shortest length set since it was made.
-        let mut missing: Vec<_> = std::iter::once(offset..end).collect();
-        let mut cut = u64::MAX;
-        for meta in metas().rev() {
-            match meta.effect {
-                Effect::Truncate { size } => cut = cut.min(size),
-                Effect::Write {
-                    offset: at,
-                    length,
-                    from,
-                } => {
-                    let written = at..at.saturating_add(length as u64).min(cut);
-                    let file = self.file(meta.segment)?;
+        for run in valid::plan(&data, size_then, offset, end) {
+            match run.from {
+                From::Ring { entry } => {
+                    let meta = metas.get(entry);
+                    let Some((
+                        meta,
+                        Effect::Write {
+                            offset: at, from, ..
+                        },
+                    )) = meta.map(|m| (m, m.effect))
+                    else {
+                        return Err(io::Error::other("a byte of an entry that writes none"));
+                    };
                     let start = meta.at + (super::format::HEADER + from) as u64;
-                    let mut left = Vec::with_capacity(missing.len() + 1);
-                    for gap in missing {
-                        let lo = gap.start.max(written.start);
-                        let hi = gap.end.min(written.end);
-                        if lo >= hi {
-                            left.push(gap);
-                            continue;
-                        }
-                        let to = part(into, offset, lo..hi)?;
-                        file.read_exact_at(to, start + (lo - at))?;
-                        left.extend(
-                            [gap.start..lo, hi..gap.end]
-                                .into_iter()
-                                .filter(|r| r.start < r.end),
-                        );
-                    }
-                    missing = left;
+                    let to = part(into, offset, run.lo..run.hi)?;
+                    self.file(meta.segment)?
+                        .read_exact_at(to, start + (run.lo - at))?;
                 }
-                Effect::None => {}
-            }
-        }
-        for gap in missing {
-            // What `valid` divides is divided at it.
-            let middle = valid.clamp(gap.start, gap.end);
-            for run in [gap.start..middle, middle..gap.end] {
-                if run.is_empty() {
-                    continue;
-                }
-                match valid::source(run.start, false, valid) {
-                    From::Server => plan.server.push(run),
-                    From::Zero | From::Ring => part(into, offset, run)?.fill(0),
-                }
+                From::Server => plan.server.push(run.lo..run.hi),
+                From::Zero => part(into, offset, run.lo..run.hi)?.fill(0),
             }
         }
         plan.server.sort_by_key(|r| r.start);
