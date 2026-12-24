@@ -6,6 +6,7 @@ use crate::{
     status::{ACCESS, BAD_STATE, DELAY, OK},
     xdr::Result,
 };
+use glidenfs_kernels::ownership::LEASE;
 use glidenfs_wire::owner::{self as wire, Answer};
 use std::sync::Arc;
 
@@ -58,13 +59,39 @@ fn a_holder_back_before_its_lease_ends_keeps_its_grant() -> Result<()> {
     Ok(())
 }
 
-/// The holder's machine came back as another boot: the client that was lent the
-/// folder is gone for good, lease or no lease.
+/// The holder's machine came back as another boot. What its disk kept is still
+/// to come, so a rival waits until the holder is back or its lease is over.
 #[test]
-fn a_holder_whose_client_rebooted_does_not_make_a_rival_wait() -> Result<()> {
+fn a_holder_whose_client_rebooted_has_its_lease_to_come_back() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let (_, grant) = holder_gone(&fixture, &calls)?;
+    let mut again = fixture.client_of_boot(1, b"holder", 2)?;
+    again.bindings.pusher = Some(calls);
+    let mut rival = fixture.client(2, b"rival")?;
+    assert_eq!(
+        fixture.look_into_lent(&mut rival)?,
+        DELAY,
+        "before its HELLO"
+    );
+    let Answer::Done(wire::Hello::Welcome { held, .. }) = fixture.hello(&mut again, OWNER, 2)?
+    else {
+        return Err(BAD_STATE);
+    };
+    assert!(held.iter().eq([&grant]), "what its log is under");
+    Ok(())
+}
+
+/// A second boot that never says HELLO keeps nothing for good.
+#[test]
+fn a_holder_whose_client_rebooted_and_never_came_back_is_ended_with_its_lease() -> Result<()> {
     let fixture = Fixture::new()?;
     holder_gone(&fixture, &Arc::default())?;
     fixture.client_of_boot(1, b"holder", 2)?;
+    fixture.client_of_boot(1, b"holder", 3)?;
+    if let Some(owners) = &fixture.export.owners {
+        owners.pass_for_test(LEASE);
+    }
     let mut rival = fixture.client(2, b"rival")?;
     assert_eq!(fixture.look_into_lent(&mut rival)?, OK);
     Ok(())

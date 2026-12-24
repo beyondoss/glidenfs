@@ -62,6 +62,7 @@ use glidenfs_kernels::{
     identity::{self, Policy},
     ownership::{
         GrantId, Millis, Node, OwnerId, Position, Principal,
+        expiry::holder_over,
         server::{self, Event, Out, Reply, Server},
     },
 };
@@ -168,11 +169,14 @@ impl Table {
     /// The owners that hold a grant, each with its client. Not `peers`: an
     /// owner whose connection closed keeps its grants, and is over once its
     /// client's lease is.
-    fn holders(&self) -> Vec<(OwnerId, ClientId)> {
+    fn holders(&self) -> Vec<(OwnerId, ClientId, Millis)> {
         self.clients
             .iter()
             .filter(|(owner, _)| self.server.grants.iter().any(|g| g.owner == **owner))
-            .map(|(owner, client)| (*owner, *client))
+            .map(|(owner, client)| {
+                let heard = self.heard.get(owner).copied().unwrap_or(Millis(0));
+                (*owner, *client, heard)
+            })
             .collect()
     }
 }
@@ -821,7 +825,7 @@ impl Ownership {
                 if admitted {
                     table.remember(pass, &touched, &unnamed, &moved, &taking);
                 }
-                let holders: Vec<(OwnerId, ClientId)> = if admitted || lapsed_looked_for {
+                let holders: Vec<(OwnerId, ClientId, Millis)> = if admitted || lapsed_looked_for {
                     Vec::new()
                 } else {
                     table.holders()
@@ -837,10 +841,14 @@ impl Ownership {
             if let Some(admitted) = admitted {
                 return Ok(admitted);
             }
+            let now = self.now();
             let lapsed: Vec<OwnerId> = holders
                 .into_iter()
-                .filter(|(_, client)| core.client_lapsed(*client))
-                .map(|(owner, _)| owner)
+                .filter(|(_, client, heard)| {
+                    core.client_lapsed(*client)
+                        && holder_over(core.client_gone(*client), *heard, now)
+                })
+                .map(|(owner, _, _)| owner)
                 .collect();
             if lapsed.is_empty() {
                 break;
