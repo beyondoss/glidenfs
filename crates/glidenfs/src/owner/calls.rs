@@ -3,12 +3,12 @@
 use super::{Effects, Ownership, Peer, Pusher};
 use crate::{
     export::Export,
-    status::{ACCESS, BAD_SESSION, DELAY, INVAL, STALE},
+    status::{ACCESS, BAD_SESSION, DELAY, INVAL, SERVERFAULT, STALE},
     sync::lock,
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
-    Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Principal, overlaps,
+    Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Position, Principal, overlaps,
     server::{Event, Reply},
 };
 use glidenfs_state::{ClientId, SessionId};
@@ -45,7 +45,12 @@ pub(super) enum Greeting {
     Welcome {
         owner: OwnerId,
         applied: wire::Position,
-        held: Vec<wire::GrantId>,
+        held: wire::List<wire::GrantId, { wire::GRANTS }>,
+    },
+    /// Nothing is held for it, as for any owner never granted anything.
+    Unknown {
+        owner: OwnerId,
+        next: wire::Position,
     },
     Failed {
         at: wire::Position,
@@ -134,13 +139,15 @@ impl Ownership {
             old.pusher.close();
         }
         match reply {
-            Reply::Greeted { boot, upto } | Reply::Unknown { boot, upto } => {
-                Ok(Greeting::Welcome {
-                    owner,
-                    applied: position(boot.0, upto.0),
-                    held,
-                })
-            }
+            Reply::Greeted { boot, upto } => Ok(Greeting::Welcome {
+                owner,
+                applied: position(boot.0, upto.0),
+                held: wire::List::new(held).ok_or(SERVERFAULT)?,
+            }),
+            Reply::Unknown { upto, .. } => Ok(Greeting::Unknown {
+                owner,
+                next: position(args.at.boot.0, upto.0),
+            }),
             Reply::Failed {
                 position: at,
                 errno,
@@ -231,7 +238,8 @@ impl Ownership {
             } => Ok(Some(wire::Granted {
                 grant: wire::GrantId(number.0),
                 applied: position(caller.boot, upto.0),
-                node: chain.iter().take(depth).map(|node| node.0).collect(),
+                node: wire::List::new(chain.iter().take(depth).map(|node| node.0).collect())
+                    .ok_or(SERVERFAULT)?,
                 room: ROOM,
             })),
             Reply::NotYours => Err(ACCESS),
@@ -274,7 +282,39 @@ impl Ownership {
         } else {
             Event::Woke { owner }
         })?;
-        self.apply(&export.core, effects)
+        self.apply(&export.core, effects)?;
+        Ok(())
+    }
+
+    /// Answered once everything up to `args.upto` is on disk and marked.
+    pub(super) fn sync(
+        &self,
+        export: &Export,
+        args: &wire::SyncArgs,
+        principal: &glidenfs_kernels::admission::Principal,
+        from: From,
+    ) -> Result<wire::Answer<wire::Position>> {
+        let caller = self.caller(export, args.session, principal, from)?;
+        let owner = caller.owner;
+        let upto = Position(args.upto.seq.0);
+        let (reply, effects) = self.step(Event::Sync { owner, upto })?;
+        let answers = self.apply(&export.core, effects)?;
+        let reply = answers
+            .into_iter()
+            .rfind(|(of, _)| *of == owner)
+            .map_or(reply, |(_, reply)| reply);
+        match reply {
+            Reply::Synced { upto } => Ok(wire::Answer::Done(position(caller.boot, upto.0))),
+            Reply::Failed {
+                position: at,
+                errno,
+            } => Ok(wire::Answer::Failed {
+                at: position(caller.boot, at.0),
+                status: Status(errno),
+            }),
+            Reply::Wait | Reply::Flush { .. } => Err(DELAY),
+            _ => Err(STALE),
+        }
     }
 
     /// One step of the table and what it leaves to do.

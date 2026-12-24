@@ -57,7 +57,7 @@ struct Client {
 
 impl Fixture {
     fn new() -> Result<Self> {
-        let disk = crate::volume::ext4::Ext4::new()?;
+        let disk = crate::volume::ext4::Ext4::roomy()?;
         let root = disk
             .export()
             .join(format!("owners-{:x}", u64::from_be_bytes(random()?)));
@@ -66,7 +66,7 @@ impl Fixture {
         let private = root.with_extension("private");
         fs::create_dir(&private)?;
         let mut export = crate::testing::export(Volume::new(&root)?)?;
-        export.owners = Some(Box::new(owners(&private)?));
+        export.owners = Some(Box::new(owners(&private, &root)?));
         Ok(Self {
             root,
             export,
@@ -189,9 +189,10 @@ fn encoded<'a>(args: &impl Xdr<'a>) -> Result<Output> {
     Ok(out)
 }
 
-fn owners(private: &std::path::Path) -> Result<Ownership> {
+fn owners(private: &std::path::Path, export: &std::path::Path) -> Result<Ownership> {
     let directory = DurableDirectory::of(&fs::File::open(private)?)?;
-    Ok(Ownership::load(directory, Millis(90_000))?)
+    let filesystem = fs::File::open(export)?;
+    Ok(Ownership::load(directory, filesystem, Millis(90_000))?)
 }
 
 /// A client with a pusher, having said HELLO.
@@ -199,7 +200,7 @@ fn owner(fixture: &Fixture, calls: &Arc<Calls>) -> Result<Client> {
     let mut client = fixture.client(1, b"holder")?;
     client.bindings.pusher = Some(Arc::clone(calls) as Arc<dyn Pusher>);
     let answer = fixture.hello(&mut client, OWNER, 1)?;
-    assert!(matches!(answer, Answer::Done(wire::Hello::Welcome { .. })));
+    assert!(matches!(answer, Answer::Done(wire::Hello::Unknown { .. })));
     Ok(client)
 }
 
@@ -272,8 +273,63 @@ fn a_restart_keeps_what_is_lent() -> Result<()> {
     let calls = Arc::new(Calls::default());
     let mut holder = owner(&fixture, &calls)?;
     fixture.grant(&mut holder)?.ok_or(ACCESS)?;
-    fixture.export.owners = Some(Box::new(owners(&fixture.root.with_extension("private"))?));
+    let private = fixture.root.with_extension("private");
+    fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
     let mut plain = fixture.client(2, b"plain")?;
     assert_eq!(fixture.look_into_lent(&mut plain)?, DELAY);
+    Ok(())
+}
+
+/// A sync is answered only after the owner's mark is on disk, and never for a
+/// position the server has not applied.
+#[test]
+fn a_sync_moves_the_mark_first() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    let private = fixture.root.with_extension("private");
+    let mark = private.join(format!("mark-{OWNER:032x}"));
+    let mut sync = |seq| -> Result<Answer<wire::Position>> {
+        let args = wire::SyncArgs {
+            session: wire::SessionId(holder.session),
+            upto: wire::Position {
+                boot: wire::Boot(1),
+                seq: wire::Seq(seq),
+            },
+            known: wire::Seq(0),
+        };
+        let mut results = Output::default();
+        fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)
+    };
+    assert!(matches!(sync(0)?, Answer::Done(at) if at.seq == wire::Seq(0)));
+    let first = fs::read(&mark)?;
+    assert_eq!(first.len(), 16);
+    assert!(matches!(sync(0)?, Answer::Done(_)));
+    assert_ne!(fs::read(&mark)?, first, "the mark never stands still");
+    assert_eq!(sync(5)?, Answer::Refused(DELAY));
+    Ok(())
+}
+
+/// A HELLO closes its owner's older connections.
+#[test]
+fn a_hello_closes_the_older_connection() -> Result<()> {
+    #[derive(Default)]
+    struct Closed(std::sync::atomic::AtomicBool);
+    impl Pusher for Closed {
+        fn push(&self, _: &Call) {}
+        fn close(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let fixture = Fixture::new()?;
+    let old = Arc::new(Closed::default());
+    let mut client = fixture.client(1, b"holder")?;
+    client.bindings.pusher = Some(Arc::clone(&old) as Arc<dyn Pusher>);
+    fixture.hello(&mut client, OWNER, 1)?;
+    let mut again = fixture.client(1, b"holder-again")?;
+    again.bindings.pusher = Some(Arc::new(Calls::default()));
+    fixture.hello(&mut again, OWNER, 1)?;
+    assert!(old.0.load(std::sync::atomic::Ordering::SeqCst));
     Ok(())
 }

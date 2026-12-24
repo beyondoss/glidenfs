@@ -295,6 +295,11 @@ impl Volume {
         Ok((bytes / CAP_BYTES).min(stat.f_favail / CAP_ENTRIES))
     }
 
+    /// A descriptor to write out the export's file system with.
+    pub(crate) fn filesystem(&self) -> Result<File> {
+        disk::server::flushable(&AsServer::server(), &self.root.file)
+    }
+
     /// Where the server keeps its own files; `None` without recovery.
     pub(crate) fn private_directory(&self) -> io::Result<Option<DurableDirectory>> {
         self.recovery

@@ -100,7 +100,11 @@ impl Export {
             io::Error::new(io::ErrorKind::InvalidInput, "--owners needs --recovery")
         })?;
         let lease = Millis(crate::lease::lease_units().saturating_mul(1000));
-        self.owners = Some(Box::new(Ownership::load(directory, lease)?));
+        let filesystem = self
+            .volume
+            .filesystem()
+            .map_err(|status| io::Error::other(format!("export root not opened: {status:?}")))?;
+        self.owners = Some(Box::new(Ownership::load(directory, filesystem, lease)?));
         Ok(())
     }
 

@@ -6,7 +6,11 @@
 //! Lock order: `gate`, then `table`, then `store`; none is held across a call
 //! into `core`, the disk or a connection.
 //!
-//! Left out so far: APPLY, SYNC, META and ADOPT (an owner is answered
+//! Where the kernel answers `Flush`, the export's file system is written out,
+//! then the owner's mark moved, then the kernel told; either failing ends the
+//! owner. The whole file system, so names and data alike are covered.
+//!
+//! Left out so far: APPLY, META, ADOPT and RENEW (an owner is answered
 //! NFS4ERR_NOTSUPP), so a holder cannot yet send what it changed. The program
 //! is off unless the server is started with `--owners`.
 mod calls;
@@ -29,12 +33,13 @@ use crate::{
     xdr::Result,
 };
 use glidenfs_kernels::ownership::{
-    Millis, Node, OwnerId, Principal,
+    Millis, Node, OwnerId, Position, Principal,
     server::{self, Event, Out, Reply, Server},
 };
 use glidenfs_state::ClientId;
 use std::{
     collections::{BTreeMap, HashMap},
+    fs::File,
     io,
     sync::{
         Arc, Mutex, RwLock, RwLockReadGuard,
@@ -68,6 +73,8 @@ struct Table {
     /// that a chain read before one of them is not granted.
     moved: u64,
     recalled: HashMap<u64, Instant>,
+    /// What the kernel asked to have made durable and nobody has taken yet.
+    flushes: Vec<(OwnerId, Position)>,
 }
 
 /// One export's ownership.
@@ -79,6 +86,8 @@ pub(crate) struct Ownership {
     gate: RwLock<()>,
     watched: AtomicBool,
     pub(crate) parents: Parents,
+    /// The export's file system.
+    filesystem: File,
     origin: Instant,
 }
 
@@ -155,6 +164,9 @@ impl Table {
         if before != durable(&self.server) {
             self.generation += 1;
         }
+        if let Reply::Flush { owner, upto } = out.reply {
+            self.flushes.push((owner, upto));
+        }
         out
     }
 }
@@ -167,11 +179,16 @@ struct Effects {
     pushes: Vec<(Arc<dyn Pusher>, push::Call)>,
     /// Whether each owner's client holds a grant now.
     holds: Vec<(ClientId, bool)>,
+    flushes: Vec<(OwnerId, Position)>,
 }
 
 impl Ownership {
     /// The table the last instance left in `directory`, in grace.
-    pub(crate) fn load(directory: DurableDirectory, lease: Millis) -> io::Result<Self> {
+    pub(crate) fn load(
+        directory: DurableDirectory,
+        filesystem: File,
+        lease: Millis,
+    ) -> io::Result<Self> {
         let store = store::Store::new(directory);
         let (server, watched) = store.load(lease)?;
         Ok(Self {
@@ -183,11 +200,13 @@ impl Ownership {
                 next_running: 0,
                 moved: 0,
                 recalled: HashMap::new(),
+                flushes: Vec::new(),
             }),
             store: Mutex::new(store),
             gate: RwLock::new(()),
             watched: AtomicBool::new(watched),
             parents: Parents::default(),
+            filesystem,
             origin: Instant::now(),
         })
     }
@@ -242,6 +261,7 @@ impl Ownership {
     fn effects(table: &mut Table, proceed: &[OwnerId], recall: bool) -> Effects {
         let mut effects = Effects {
             generation: table.generation,
+            flushes: std::mem::take(&mut table.flushes),
             ..Effects::default()
         };
         for owner in proceed {
@@ -278,16 +298,48 @@ impl Ownership {
         effects
     }
 
-    /// Make what a step decided true: on disk before anyone is told.
-    fn apply(&self, core: &Core, effects: Effects) -> Result<()> {
-        self.persist(effects.generation)?;
-        for (client, holds) in effects.holds {
-            core.set_owner(client, holds);
+    /// Make what a step decided true: on disk before anyone is told. The
+    /// answers of the steps that the flushes led to come back, per owner.
+    fn apply(&self, core: &Core, mut effects: Effects) -> Result<Vec<(OwnerId, Reply)>> {
+        let mut answers = Vec::new();
+        loop {
+            if let Err(status) = self.persist(effects.generation) {
+                // Not dropped: the kernel waits for each of them.
+                lock(&self.table)?.flushes.append(&mut effects.flushes);
+                return Err(status);
+            }
+            for (client, holds) in effects.holds.drain(..) {
+                core.set_owner(client, holds);
+            }
+            for (pusher, call) in effects.pushes.drain(..) {
+                pusher.push(&call);
+            }
+            let Some((owner, upto)) = effects.flushes.pop() else {
+                return Ok(answers);
+            };
+            let event = match self.make_durable(owner, upto) {
+                Ok(()) => Event::SyncDone { owner, upto },
+                Err(e) => {
+                    report(format_args!("an owner's changes not written out: {e}"));
+                    Event::SyncFailed { owner }
+                }
+            };
+            let now = self.now();
+            let mut rest = std::mem::take(&mut effects.flushes);
+            let mut table = lock(&self.table)?;
+            let out = table.step(event, now);
+            answers.push((owner, out.reply));
+            effects = Self::effects(&mut table, &out.proceed, true);
+            effects.flushes.append(&mut rest);
         }
-        for (pusher, call) in effects.pushes {
-            pusher.push(&call);
-        }
-        Ok(())
+    }
+
+    /// Write out what the server has applied, then move the owner's mark.
+    fn make_durable(&self, owner: OwnerId, upto: Position) -> io::Result<()> {
+        rustix::fs::syncfs(&self.filesystem)?;
+        lock(&self.store)
+            .map_err(|_status| io::Error::other("ownership store lock"))?
+            .mark(owner, upto)
     }
 
     fn persist(&self, generation: u64) -> Result<()> {
@@ -328,7 +380,8 @@ impl Ownership {
             let out = table.step(Event::GraceOver, now);
             Self::effects(&mut table, &out.proceed, false)
         };
-        self.apply(core, effects)
+        self.apply(core, effects)?;
+        Ok(())
     }
 
     /// A plain request of `client` is about to touch `touched` (names and
@@ -424,7 +477,8 @@ impl Ownership {
             }
             Self::effects(&mut table, &proceed, false)
         };
-        self.apply(core, effects)
+        self.apply(core, effects)?;
+        Ok(())
     }
 
     /// The connection `conn` closed: its owner keeps what it has.

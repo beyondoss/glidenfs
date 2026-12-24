@@ -1,8 +1,11 @@
 //! What of the table must survive a restart: the grants, the numbers never to
-//! be given again, and who each owner is and how far its log is durable.
+//! be given again, and who each owner is and how far its log is durable. And
+//! each owner's mark, a file of its own: the position up to which what it sent
+//! is on disk, with a count that never stands still.
 use crate::{invalid, volume::DurableDirectory, xdr::Input, xdr::Output};
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
+    redo::{self, Mark},
     server::{self, Event, Failure, Grant, Log, Server},
 };
 use glidenfs_wire::xdr::{Coded, Malformed};
@@ -36,6 +39,33 @@ impl Store {
         self.directory.replace(NAME, TEMPORARY, bytes)?;
         self.written = generation;
         Ok(())
+    }
+
+    /// Move the mark of `owner` to `reached`, never back.
+    pub(super) fn mark(&self, owner: OwnerId, reached: Position) -> io::Result<()> {
+        let name = format!("mark-{:032x}", owner.0);
+        let old = match self.directory.existing(&name, OFlags::RDONLY)? {
+            Some(mut file) => {
+                let mut position = [0; 8];
+                let mut count = [0; 8];
+                file.read_exact(&mut position)?;
+                file.read_exact(&mut count)?;
+                Mark {
+                    position: Position(u64::from_be_bytes(position)),
+                    count: u64::from_be_bytes(count),
+                }
+            }
+            None => Mark {
+                position: Position(0),
+                count: 0,
+            },
+        };
+        let new = redo::marked(old, reached);
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&new.position.0.to_be_bytes());
+        bytes[8..].copy_from_slice(&new.count.to_be_bytes());
+        self.directory
+            .replace(&name, &format!("{name}.new"), &bytes)
     }
 
     /// The saved table after a restart, and whether it holds anything.

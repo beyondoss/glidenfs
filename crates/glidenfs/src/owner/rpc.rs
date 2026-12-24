@@ -70,9 +70,20 @@ pub(crate) fn call(
                     bindings.owner = Some(owner);
                     Answer::Done(wire::Hello::Welcome { applied, held }).encode(out)
                 }
+                Ok(Greeting::Unknown { owner, next }) => {
+                    bindings.owner = Some(owner);
+                    Answer::Done(wire::Hello::Unknown { next }).encode(out)
+                }
                 Ok(Greeting::Failed { at, status }) => {
                     Answer::<()>::Failed { at, status }.encode(out)
                 }
+                Err(status) => answer::<()>(out, Err(status)),
+            }
+        }
+        procedure::SYNC => {
+            let sync = read(args)?;
+            match owners.sync(export, &sync, &principal, from) {
+                Ok(answered) => answered.encode(out),
                 Err(status) => answer::<()>(out, Err(status)),
             }
         }
@@ -92,7 +103,7 @@ pub(crate) fn call(
                 owners.sleep(export, session, &principal, from, sleeping),
             )
         }
-        // META, APPLY and SYNC are not served yet: refused, never taken.
+        // META and APPLY are not served yet: refused, never taken.
         _ => answer::<()>(out, Err(NOTSUPP)),
     }
 }
