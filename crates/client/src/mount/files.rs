@@ -40,6 +40,31 @@ fn range(lock: Lock) -> Range {
     }
 }
 
+/// The kernel's largest offset: a lock to the end of the file.
+const OFFSET_MAX: u64 = u64::MAX >> 1;
+
+/// F_GETLK's answer to `asked`: the lock in the way, with its own kind and
+/// bytes, or that there is none. A program that is told of a write lock where
+/// there is a read lock gives up (SQLite opening its shared memory).
+pub(super) fn answered(asked: Lock, held: Option<Range>) -> Lock {
+    match held {
+        Some(held) => Lock {
+            start: held.lo,
+            end: held.hi.min(OFFSET_MAX),
+            kind: if held.write {
+                LockKind::Write
+            } else {
+                LockKind::Read
+            },
+            pid: 0,
+        },
+        None => Lock {
+            kind: LockKind::Unlock,
+            ..asked
+        },
+    }
+}
+
 /// Every byte.
 const ALL: Range = Range {
     lo: 0,
@@ -73,9 +98,10 @@ impl Mount {
             How::Create(mode)
         };
         let mark = self.mark();
-        let (id, object) = asked
-            .once
-            .open(asked.caller.cred(), &folder.0, name, access(flags), how)?;
+        let (id, object) =
+            asked
+                .once
+                .open(asked.caller.cred(), &folder.0, name, access(flags), how)?;
         let entry = self.found(node, name, &object, mark)?;
         let made = self
             .owner
@@ -246,24 +272,10 @@ impl Mount {
     }
 
     pub(super) fn getlk(&self, file: u64, owner: u64, lock: Lock) -> Handled {
-        let free = self
+        let held = self
             .client
             .test_lock(OpenId(file), LockOwner(owner), range(lock))?;
-        // The server does not say who has it in the way.
-        let answer = if free {
-            Lock {
-                kind: LockKind::Unlock,
-                ..lock
-            }
-        } else {
-            Lock {
-                start: 0,
-                end: u64::MAX >> 1,
-                kind: LockKind::Write,
-                pid: 0,
-            }
-        };
-        Ok(Reply::Data(reply::lock(answer).to_vec()))
+        Ok(Reply::Data(reply::lock(answered(lock, held)).to_vec()))
     }
 
     pub(super) fn setlk(
@@ -283,6 +295,11 @@ impl Mount {
             Ok(()) => Ok(Reply::Data(Vec::new())),
             Err(nfs::Error::Status { status, .. }) if status == glidenfs_wire::status::DENIED => {
                 if wait {
+                    // Whoever holds it may have to be asked what this lock is
+                    // about to let go of it.
+                    if let Some((_, id, _)) = self.note(asked.unique).crossing {
+                        self.cross_done(asked.unique, id);
+                    }
                     Err(Step::Again)
                 } else {
                     Ok(Reply::Fail(Errno::AGAIN))

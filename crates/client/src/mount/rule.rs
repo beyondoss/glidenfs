@@ -147,6 +147,33 @@ impl Mount {
         }
     }
 
+    /// Put a call that no log entry finishes to the holder's kernel: whether
+    /// it is answered here. One held as a request at the server is remembered,
+    /// so that it is ended when the call is, and waits for the log it is to go
+    /// after.
+    pub(super) fn answered_here(
+        &self,
+        state: &mut State,
+        unique: u64,
+        call: Call,
+    ) -> Result<bool, Step> {
+        let seen = state.ends();
+        match state.call(call, None, self.owner.clock())? {
+            Answer::Local => Ok(true),
+            Answer::Server => Ok(false),
+            Answer::Wait => Err(Step::Park { seen }),
+            Answer::After { upto, id } => {
+                self.owner.stir(state);
+                let losses = state.owned.holder().losses;
+                self.remember(unique, |note| note.crossing = Some((upto, id, losses)));
+                match state.owned.saved(upto) {
+                    Saved::Yes => Ok(false),
+                    _ => Err(Step::Park { seen }),
+                }
+            }
+        }
+    }
+
     pub(super) fn cross_done(&self, unique: u64, id: CrossId) {
         self.remember(unique, |note| note.crossing = None);
         if let Err(e) = self.owner.event(Event::Crossed { id }, self.owner.clock()) {

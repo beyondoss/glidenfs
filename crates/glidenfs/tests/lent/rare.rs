@@ -677,6 +677,11 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             lost_under_load(&in_a("loaded"), &export.join("loaded"))
         }
         "stale" => super::stale::run(dir, &dir.join("p"), &export),
+        "locked" => super::locked::run(
+            &dir.join("l").join("locked"),
+            &in_b("locked"),
+            &dir.join("unlent"),
+        ),
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),

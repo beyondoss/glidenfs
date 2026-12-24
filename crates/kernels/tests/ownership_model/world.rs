@@ -479,6 +479,10 @@ pub enum Action {
     Border(usize, At),
     Lock(usize),
     Unlock(usize),
+    /// Another lock under the one listed.
+    Relock(usize),
+    /// Part of the listed lock let go.
+    Narrow(usize),
     Heard(usize),
     Fsync(usize),
     Pump(usize, holder::Due),

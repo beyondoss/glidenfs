@@ -1,8 +1,8 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ACROSS, ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LENT_AGAIN, LOCAL, LOST,
-    OPEN, REBOOTED, REOPENED, RETURNED, REVOKED, SERVED, STREAMED, TWO, check,
+    ACROSS, ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LENT_AGAIN, LOCAL, LOST, OPEN,
+    REBOOTED, REOPENED, RETURNED, REVOKED, SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,

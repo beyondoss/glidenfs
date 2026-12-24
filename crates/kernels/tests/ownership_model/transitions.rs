@@ -25,6 +25,14 @@ impl World {
             Action::Border(h, at) => w.border(s, h, at),
             Action::Lock(h) => w.lock(s, h),
             Action::Unlock(h) => w.unlock(h),
+            Action::Relock(h) => {
+                let id = LockId(u64::from(w.holders[h].taken));
+                w.relock(s, h, Kind::Lock { id });
+            }
+            Action::Narrow(h) => {
+                let id = LockId(u64::from(w.holders[h].taken));
+                w.relock(s, h, Kind::Unlock { id, keeps: true });
+            }
             Action::Look(h, at) => w.look(s, h, at),
             Action::Open(h) => w.open(s, h),
             Action::Close(h) => w.close(h),
@@ -739,13 +747,38 @@ impl World {
         taken
     }
 
+    /// A further lock under the listed name, or a part of it let go: neither
+    /// changes what is listed, and neither is answered while the server is
+    /// being given it.
+    fn relock(&mut self, s: &Scenario, h: usize, kind: Kind) {
+        let listed = self.holders[h].h.locks.len();
+        let (next, answer) = self.answer(s, h, At::F, kind);
+        // A grant that is going back takes the locks taken under it, and every
+        // lock of a file with several names.
+        let back = next.grants.iter().any(|g| {
+            let bound = |l: &holder::Lock| l.number == g.number || l.linked;
+            g.recalled.is_some() && next.locks.iter().any(bound)
+        });
+        if next.locks.len() != listed {
+            self.broken = Some("a change of a listed lock listed or unlisted one");
+        }
+        if answer == Answer::Local && back {
+            self.broken = Some("a lock was changed while the server was being given it");
+        }
+        self.holders[h].h = next;
+        // Nothing is made of an answer that is not Local; what it held is over.
+        if let Answer::After { id, .. } = answer {
+            self.tell(h, holder::Event::Crossed { id });
+        }
+    }
+
     fn unlock(&mut self, h: usize) {
         let id = LockId(u64::from(self.holders[h].taken));
         let call = holder::Call {
             names: Vec::new(),
             links: 1,
             opened: None,
-            kind: Kind::Unlock { id },
+            kind: Kind::Unlock { id, keeps: false },
         };
         let (next, answer) = holder::call(self.holders[h].h.clone(), call, self.clock(h));
         self.holders[h].h = next;

@@ -161,7 +161,9 @@ impl Mount {
     ) -> Handled {
         let folder = self.target(asked)?;
         let mark = self.mark();
-        let object = asked.once.make(asked.caller.cred(), &folder.0, name, new, mode)?;
+        let object = asked
+            .once
+            .make(asked.caller.cred(), &folder.0, name, new, mode)?;
         let entry = self.found(asked.node, name, &object, mark)?;
         Ok(Reply::Data(entry.to_vec()))
     }
@@ -190,10 +192,13 @@ impl Mount {
         let folder = self.target(asked)?;
         let how = How::Exclusive(mode, asked.unique.to_be_bytes());
         let mark = self.mark();
-        let (id, object) =
-            asked
-                .once
-                .open(asked.caller.cred(), &folder.0, name, nfs::Access::Write, how)?;
+        let (id, object) = asked.once.open(
+            asked.caller.cred(),
+            &folder.0,
+            name,
+            nfs::Access::Write,
+            how,
+        )?;
         self.client.request(nfs::Unique(asked.unique)).close(id)?;
         let entry = self.found(asked.node, name, &object, mark)?;
         Ok(Reply::Data(entry.to_vec()))
@@ -235,7 +240,9 @@ impl Mount {
             let state = self.owner.state();
             (held(&state, node)?, held(&state, folder)?)
         };
-        asked.once.link(asked.caller.cred(), &object.0, &into.0, name)?;
+        asked
+            .once
+            .link(asked.caller.cred(), &object.0, &into.0, name)?;
         let mark = self.mark();
         let linked = self.client.lookup(asked.caller.cred(), &into.0, name)?;
         let entry = self.found(folder, name, &linked, mark)?;

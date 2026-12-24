@@ -1,6 +1,10 @@
 //! What each request is about, in the kernel's words.
 use super::{Asked, Mount, Ruling, Step};
-use crate::{fuse::Call, mount::rule, owner::State};
+use crate::{
+    fuse::{Call, LockKind},
+    mount::rule,
+    owner::State,
+};
 use glidenfs_kernels::ownership::{GrantId, Node, NodeId, is_covered};
 use glidenfs_wire::attr::FileType;
 
@@ -50,8 +54,11 @@ pub(super) fn about<'a>(node: NodeId, call: &Call<'a>) -> Option<About<'a>> {
         }
         | Call::Flush { .. }
         | Call::Getlk { .. }
-        | Call::Setlk { .. }
         | Call::Readdir { plus: false, .. } => reads(Subject::Object(node)),
+        // A lock on its way to the server holds back one taken here until it
+        // is recorded; letting go holds back nothing.
+        Call::Setlk { lock, .. } if lock.kind == LockKind::Unlock => reads(Subject::Object(node)),
+        Call::Setlk { .. } => changes(Subject::Object(node)),
         Call::Setattr { .. } | Call::Write { .. } => changes(Subject::Object(node)),
         Call::Symlink { name, .. }
         | Call::Mknod { name, .. }

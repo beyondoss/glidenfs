@@ -92,6 +92,18 @@ impl Client {
             .collect()
     }
 
+    /// Every lock this client holds on the file that is `node` to the opens
+    /// answered here and `handle` to the server's.
+    pub fn locks_of(&self, node: u64, handle: &[u8]) -> Vec<Locks> {
+        let mut of = self.store.opens();
+        of.retain(|open| match open.state {
+            OpenState::Local { node: theirs, .. } => theirs == node && !self.lost(open.id),
+            OpenState::Open(_) => open.handle == handle,
+            OpenState::Pending | OpenState::Lost => false,
+        });
+        of.into_iter().flat_map(|open| open.locks).collect()
+    }
+
     /// Forget an open the server never had, with its locks.
     pub fn local_close(&self, id: OpenId) {
         self.store.drop_open(id);

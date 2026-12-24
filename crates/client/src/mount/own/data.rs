@@ -15,7 +15,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     GrantId, NodeId,
-    holder::{Answer, Call, Event, Kind},
+    holder::{Call, Event, Kind},
 };
 use glidenfs_wire::{
     attr::FileType,
@@ -62,19 +62,8 @@ impl Mount {
             opened: named.opened,
             kind: Kind::Open,
         };
-        let seen = state.ends();
-        match state.call(call, None, self.owner.clock())? {
-            Answer::Local => {}
-            Answer::Wait => return Err(Step::Park { seen }),
-            Answer::After { upto, id } => {
-                self.owner.stir(&mut state);
-                let losses = state.owned.holder().losses;
-                self.remember(asked.unique, |note| {
-                    note.crossing = Some((upto, id, losses))
-                });
-                return Err(Step::Park { seen });
-            }
-            Answer::Server => return Ok(None),
+        if !self.answered_here(&mut state, asked.unique, call)? {
+            return Ok(None);
         }
         let handle = state.named(node);
         let opened = self.client.local_open(
@@ -145,7 +134,7 @@ impl Mount {
             opened: named.opened,
             kind: Kind::Open,
         };
-        if state.call(room, None, self.owner.clock())? != Answer::Local {
+        if !self.answered_here(&mut state, asked.unique, room)? {
             drop(state);
             return self.to_server_after_all(asked, subject);
         }
@@ -322,7 +311,7 @@ impl Mount {
             return Ok(None);
         };
         if let Some(owner) = flock {
-            self.forget_locks(&open, nfs::LockOwner(owner))?;
+            self.forget_locks(open.id, nfs::LockOwner(owner))?;
         }
         self.drop_local(asked, &open)?;
         Ok(Some(Reply::Data(Vec::new())))
@@ -333,7 +322,7 @@ impl Mount {
     pub(super) fn drop_local(&self, asked: &Asked<'_, '_>, open: &nfs::Local) -> Result<(), Step> {
         let node = asked.node;
         for locks in &open.locks {
-            self.forget_locks(open, locks.owner)?;
+            self.forget_locks(open.id, locks.owner)?;
         }
         let mut state = self.owner.state();
         if self.client.lost(open.id) {
