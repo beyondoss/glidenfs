@@ -1,4 +1,4 @@
-//! The programs: one check per cell of design section 5. `a` is the sandbox
+//! The programs: one check per cell of what the kernel may answer. `a` is the sandbox
 //! under test, `b` the other one.
 mod held;
 mod locked;
@@ -115,7 +115,7 @@ const CACHE_BREAKS: [Verdict; 2] = [Holds, Breaks];
 const CACHE_RACES: [Verdict; 2] = [Holds, Races];
 const NEVER: [Verdict; 2] = [Breaks, Breaks];
 
-/// Design section 5, and test 8b's descriptors opened while owned.
+/// Descriptors opened while owned.
 const CELLS: &[(&str, Cell, [Verdict; 2])] = &[
     (
         "owned: names and attributes",

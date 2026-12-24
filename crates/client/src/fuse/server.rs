@@ -1,6 +1,8 @@
 //! The loop of a serving process: first what a dead one held, then what the
 //! kernel sends.
+use crate::log;
 use super::{
+    abi,
     Config, Device, Filesystem, opcode,
     request::{Request, Shared},
     slots::{self, Pool, Slot},
@@ -16,7 +18,7 @@ use std::{
 };
 
 /// A request that was in flight this often when its server died is taken to
-/// be what kills them (design-client.md section 11).
+/// be what kills them.
 const MOST_TRIES: u8 = 3;
 
 /// Serve the mount until it is unmounted. Returns at the first error of any
@@ -84,11 +86,9 @@ impl<F: Filesystem> Server<F> {
             if tries >= MOST_TRIES
                 && let Some(header) = slot.header()
             {
-                eprintln!(
-                    "glidenfs-client: request {} (opcode {}) was in flight at {MOST_TRIES} deaths; answering EIO",
-                    header.unique, header.opcode
-                );
-                let failed = Errno::IO.raw_os_error().wrapping_neg();
+                log(format_args!("request {} (opcode {}) was in flight at {MOST_TRIES} deaths; answering EIO", header.unique, header.opcode
+                ));
+                let failed = abi::error_of(Errno::IO);
                 self.shared.answer(slot, failed, &[]);
                 continue;
             }
@@ -128,7 +128,7 @@ impl<F: Filesystem> Server<F> {
         if target.is_some_and(|t| self.shared.interrupt(t)) {
             return slot.free();
         }
-        let again = Errno::AGAIN.raw_os_error().wrapping_neg();
+        let again = abi::error_of(Errno::AGAIN);
         self.shared.answer(slot, again, &[]);
     }
 }

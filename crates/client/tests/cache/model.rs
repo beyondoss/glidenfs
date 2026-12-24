@@ -2,18 +2,17 @@
 use glidenfs_client::{
     cache::{self, Told},
     fuse::{
-        Lock, Waiting,
-        reply::{self, Attr},
+        Lock, LockKind, Waiting,
+        reply::{self, Stat},
     },
     privileges::{self, SetId},
 };
+use glidenfs_wire::attr::Time;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     time::Duration,
 };
 
-pub(super) const SHARED_LOCK: u32 = 0;
-pub(super) const UNLOCK: u32 = 2;
 /// The lease left on what `a` owns: more than the second it may be trusted.
 pub(super) const LEASE: Duration = Duration::from_secs(60);
 
@@ -26,7 +25,7 @@ pub(super) struct Node {
     pub(super) gid: u32,
     pub(super) capability: Option<Vec<u8>>,
     pub(super) change: u64,
-    pub(super) mtime: (u64, u32),
+    pub(super) mtime: Time,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,7 +71,10 @@ impl State {
         if let Some(n) = self.nodes.get_mut(&node) {
             n.change = clock;
             if !coarse {
-                n.mtime = (clock, 0);
+                n.mtime = Time {
+                    seconds: clock,
+                    nanos: 0,
+                };
             }
         }
     }
@@ -80,11 +82,12 @@ impl State {
     /// A write, truncation or change of owner: what it takes from the file.
     pub(super) fn changed_privileges(&mut self, node: u64, set_id: SetId) {
         if let Some(n) = self.nodes.get_mut(&node) {
-            (n.mode, n.capability) = privileges::after_change(n.mode, n.capability.take(), set_id);
+            n.mode = privileges::after_change(n.mode, set_id);
+            n.capability = None;
         }
     }
 
-    pub(super) fn attr(&mut self, mount: usize, node: u64) -> Option<Attr> {
+    pub(super) fn attr(&mut self, mount: usize, node: u64) -> Option<Stat> {
         let n = self.nodes.get(&node)?;
         let now = Told {
             change: n.change,
@@ -99,7 +102,7 @@ impl State {
         let mode = kind | n.mode;
         let told = cache::shown(self.told[mount].get(&node).copied(), now);
         self.told[mount].insert(node, told);
-        Some(Attr {
+        Some(Stat {
             ino: node,
             size: told.size,
             blocks: told.size.div_ceil(512),
@@ -108,7 +111,7 @@ impl State {
             nlink: 1,
             uid: n.uid,
             gid: n.gid,
-            ..Attr::default()
+            ..Stat::default()
         })
     }
 
@@ -161,7 +164,7 @@ impl State {
                 && (h.mount, h.owner) != (want.mount, want.owner)
                 && h.lock.start <= want.lock.end
                 && want.lock.start <= h.lock.end
-                && (h.lock.kind != SHARED_LOCK || want.lock.kind != SHARED_LOCK)
+                && (h.lock.kind != LockKind::Read || want.lock.kind != LockKind::Read)
         })
     }
 
@@ -203,7 +206,7 @@ pub(super) fn whole(mount: usize, node: u64, owner: u64, flock: bool) -> Held {
     let lock = Lock {
         start: 0,
         end: u64::MAX,
-        kind: UNLOCK,
+        kind: LockKind::Unlock,
         pid: 0,
     };
     Held {

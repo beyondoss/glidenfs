@@ -6,7 +6,7 @@ use glidenfs_kernels::range::Range;
 use crate::sync::lock;
 use std::{collections::BTreeMap, sync::Mutex};
 
-use super::{Limits, rpc::Cred};
+use super::{Access, Limits, rpc::Cred};
 
 /// A client ID (RFC 8881 §2.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,8 +114,8 @@ pub struct Opened {
     pub handle: Vec<u8>,
     /// Who opened it.
     pub cred: Cred,
-    /// Share access: 1 read, 2 write, 3 both.
-    pub access: u32,
+    /// Share access.
+    pub access: Access,
     /// Where it stands.
     pub state: OpenState,
     /// Its locks.

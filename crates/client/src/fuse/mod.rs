@@ -31,7 +31,7 @@ mod server;
 mod slots;
 
 pub use abi::{Header, flag, fopen, opcode};
-pub use call::{Call, Changes, Lock};
+pub use call::{Call, Changes, Lock, LockKind};
 pub use mount::{Device, attach, detach};
 pub use notify::Notifier;
 pub use refuse::refuse;

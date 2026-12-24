@@ -1,6 +1,5 @@
 //! The supervisor against servers that die, a request that kills them and
-//! servers that do not start, hang while starting or die as soon as they serve
-//! (design-client.md sections 2 and 11).
+//! servers that do not start, hang while starting or die as soon as they serve.
 //!
 //! Roles of this binary as in `restart.rs`. The parent runs the supervisor on
 //! a thread; everything that touches the mount is a child process, because a
@@ -10,7 +9,7 @@ mod guest;
 use glidenfs_client::{
     fuse::{
         self, Call, Config, Device, Filesystem, Request,
-        reply::{self, Attr},
+        reply::{self, Stat},
     },
     supervisor::{self, Event},
 };
@@ -41,11 +40,11 @@ struct Toy;
 
 impl Filesystem for Toy {
     fn handle(&self, request: Request) {
-        let attr = |ino: u64| Attr {
+        let attr = |ino: u64| Stat {
             ino,
             mode: if ino == 1 { 0o040_777 } else { 0o100_666 },
             nlink: 1,
-            ..Attr::default()
+            ..Stat::default()
         };
         let node = request.header().nodeid;
         let Some(call) = request.call() else {

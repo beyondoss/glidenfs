@@ -1,5 +1,6 @@
 //! A request the kernel waits on: where it is held, how it is answered, and
 //! how it waits without holding a reader's slot.
+use crate::log;
 use super::{
     Header, abi,
     call::Call,
@@ -56,13 +57,13 @@ impl Shared {
             spare = lock(&self.spare);
             out = spare.whole();
         }
-        if let Err(e) = abi::answer(device, out, unique, error, data) {
+        if let Err(e) = abi::reply(device, out, unique, error, data) {
             // The kernel still waits for this request, so answer it with what
             // it cannot refuse, or its program hangs.
-            eprintln!("glidenfs-client: the reply to {unique} was refused: {e}; answering EIO");
-            let failed = Errno::IO.raw_os_error().wrapping_neg();
-            if let Err(e) = abi::answer(device, out, unique, failed, &[]) {
-                eprintln!("glidenfs-client: EIO to {unique} was refused too: {e}");
+            log(format_args!("the reply to {unique} was refused: {e}; answering EIO"));
+            let failed = abi::error_of(Errno::IO);
+            if let Err(e) = abi::reply(device, out, unique, failed, &[]) {
+                log(format_args!("EIO to {unique} was refused too: {e}"));
             }
         }
     }
@@ -78,7 +79,7 @@ impl Shared {
     }
 
     fn refuse(&self, slot: Slot, error: Errno) {
-        self.answer(slot, error.raw_os_error().wrapping_neg(), &[]);
+        self.answer(slot, abi::error_of(error), &[]);
     }
 
     /// The request named `unique` is to stop waiting, or never to start.
@@ -131,7 +132,7 @@ impl Shared {
             slot
         } else if fits {
             let Some(mut entry) = self.parked.try_take() else {
-                eprintln!("glidenfs-client: the parked area is full; {unique} gets EAGAIN");
+                log(format_args!("the parked area is full; {unique} gets EAGAIN"));
                 return Err((slot, Errno::AGAIN));
             };
             if !entry.copy_from(&slot) {
@@ -144,7 +145,7 @@ impl Shared {
             room.in_slots += 1;
             slot
         } else {
-            eprintln!("glidenfs-client: too many large requests wait; {unique} gets EAGAIN");
+            log(format_args!("too many large requests wait; {unique} gets EAGAIN"));
             return Err((slot, Errno::AGAIN));
         };
         // It waits, so it is not what kills its servers.
@@ -209,7 +210,7 @@ impl Request {
 
     /// Answer with an error number.
     pub fn fail(mut self, error: Errno) {
-        self.finish(error.raw_os_error().wrapping_neg(), &[]);
+        self.finish(abi::error_of(error), &[]);
     }
 
     /// The kernel expects no answer (FORGET).
@@ -252,7 +253,7 @@ impl Drop for Request {
         // A file system that loses a request must not leave a program hung.
         // One that panics is replaced, and its successor gets the request.
         if !std::thread::panicking() {
-            self.finish(Errno::IO.raw_os_error().wrapping_neg(), &[]);
+            self.finish(abi::error_of(Errno::IO), &[]);
         }
     }
 }

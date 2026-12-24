@@ -1,12 +1,12 @@
 //! Each request of a mount, to the store.
 use super::{
-    super::model::{Held, UNLOCK, whole},
+    super::model::{Held, whole},
     Served,
 };
 use glidenfs_client::{
     cache,
     fuse::{
-        Call, Filesystem, Lock, Request, fopen,
+        Call, Filesystem, Lock, LockKind, Request, fopen,
         reply::{self, Space},
     },
     privileges::SetId,
@@ -128,7 +128,7 @@ impl Filesystem for Served {
                 };
                 let found = store.state().conflict(want).map(|h| h.lock);
                 request.reply(&reply::lock(found.unwrap_or(Lock {
-                    kind: UNLOCK,
+                    kind: LockKind::Unlock,
                     ..lock
                 })));
             }

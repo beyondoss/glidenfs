@@ -1,6 +1,10 @@
 //! The kernel's requests as values: one layout of `fuse.h` per variant.
 //! `tests/calls.rs` sends each through a real mount.
 use super::opcode as op;
+use glidenfs_wire::{
+    attr::Time,
+    owner::{SetAttr, SetTime},
+};
 
 /// A byte-range or whole-file lock (`struct fuse_file_lock`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9,39 +13,41 @@ pub struct Lock {
     pub start: u64,
     /// The last byte.
     pub end: u64,
-    /// `F_RDLCK`, `F_WRLCK` or `F_UNLCK`.
-    pub kind: u32,
+    /// What is asked or held.
+    pub kind: LockKind,
     /// The process that holds it.
     pub pid: u32,
 }
 
-/// What a SETATTR changes; `None` stays as it is. A time is seconds and
-/// nanoseconds, or `Now`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Changes {
-    /// Permission bits and type.
-    pub mode: Option<u32>,
-    /// Owner.
-    pub uid: Option<u32>,
-    /// Group.
-    pub gid: Option<u32>,
-    /// Length.
-    pub size: Option<u64>,
-    /// Last read.
-    pub atime: Option<Time>,
-    /// Last change of the data.
-    pub mtime: Option<Time>,
-    /// The kernel asks for the set-id bits to go with this.
-    pub kill: bool,
+/// `l_type`: `F_RDLCK`, `F_WRLCK` or `F_UNLCK`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LockKind {
+    /// Shared.
+    Read = 0,
+    /// Exclusive.
+    Write = 1,
+    /// Given up.
+    Unlock = 2,
 }
 
-/// A time a SETATTR asks for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Time {
-    /// The file system's clock.
-    Now,
-    /// This instant.
-    At(u64, u32),
+impl LockKind {
+    fn read(word: u32) -> Option<Self> {
+        match word {
+            0 => Some(Self::Read),
+            1 => Some(Self::Write),
+            2 => Some(Self::Unlock),
+            _ => None,
+        }
+    }
+}
+
+/// What a SETATTR changes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Changes {
+    /// The attributes; the mode still carries the type bits.
+    pub set: SetAttr,
+    /// The kernel asks for the set-id bits to go with this.
+    pub kill: bool,
 }
 
 /// One request. Names have no terminating zero.
@@ -250,16 +256,20 @@ fn setattr<'a>(a: &mut Args<'a>) -> Option<Call<'a>> {
     let has = |bit: u32| valid & (1 << bit) != 0;
     let time = |set, now, seconds, nanos| match (has(set), has(now)) {
         (false, _) => None,
-        (true, true) => Some(Time::Now),
-        (true, false) => Some(Time::At(seconds, nanos)),
+        (true, true) => Some(SetTime::Server {}),
+        (true, false) => Some(SetTime::Client {
+            time: Time { seconds, nanos },
+        }),
     };
     let changes = Changes {
-        mode: has(0).then_some(mode),
-        uid: has(1).then_some(uid),
-        gid: has(2).then_some(gid),
-        size: has(3).then_some(size),
-        atime: time(4, 7, atime, atime_ns),
-        mtime: time(5, 8, mtime, mtime_ns),
+        set: SetAttr {
+            mode: has(0).then_some(mode),
+            uid: has(1).then_some(uid),
+            gid: has(2).then_some(gid),
+            size: has(3).then_some(size),
+            accessed: time(4, 7, atime, atime_ns),
+            modified: time(5, 8, mtime, mtime_ns),
+        },
         kill: valid & ATTR_KILL != 0,
     };
     Some(Call::Setattr {
@@ -274,7 +284,7 @@ fn lock<'a>(a: &mut Args<'a>, opcode: u32) -> Option<Call<'a>> {
     let lock = Lock {
         start: a.long()?,
         end: a.long()?,
-        kind: a.word()?,
+        kind: LockKind::read(a.word()?)?,
         pid: a.word()?,
     };
     let flock = a.word()? & LOCK_FLOCK != 0;

@@ -1,6 +1,7 @@
-//! The process that holds the mount (design-client.md section 2): it starts the
+//! The process that holds the mount: it starts the
 //! server, starts it again whenever it ends, and says so. It opens nothing on
 //! the mount.
+use crate::log;
 use crate::fuse::{self, Config, Device};
 use std::{
     collections::VecDeque,
@@ -65,7 +66,7 @@ pub fn supervise(
             Ok((status, life)) => (status.to_string(), life),
             Err(e) => (e.to_string(), Life::Unserved),
         };
-        eprintln!("glidenfs-client: the server ended: {why}");
+        log(format_args!("the server ended: {why}"));
         if life != Life::Unserved {
             restarts += 1;
             report(Event::Died { restarts });
@@ -74,9 +75,7 @@ pub fn supervise(
             continue;
         }
         if starts.failed(Instant::now()) && !std::mem::replace(&mut broken, true) {
-            eprintln!(
-                "glidenfs-client: {FAILED_STARTS} starts failed in {WINDOW:?}; every call gets EIO"
-            );
+            log(format_args!("{FAILED_STARTS} starts failed in {WINDOW:?}; every call gets EIO"));
             report(Event::Broken);
         }
         // Broken until one lasts, however far apart the failures now are.
@@ -94,7 +93,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         // Both do nothing to one already reaped.
         if let Err(e) = self.0.kill().and_then(|()| self.0.wait().map(drop)) {
-            eprintln!("glidenfs-client: a server could not be ended: {e}");
+            log(format_args!("a server could not be ended: {e}"));
         }
     }
 }
@@ -139,7 +138,7 @@ fn follow(
             (Some(status), Some(true)) => return Ok((status, Life::Lasting)),
             (None, Some(true)) => break,
             (None, None) if began.elapsed() >= START_LIMIT => {
-                eprintln!("glidenfs-client: no server after {START_LIMIT:?}; killing it");
+                log(format_args!("no server after {START_LIMIT:?}; killing it"));
                 server.0.kill()?;
                 return Ok((server.0.wait()?, Life::Unserved));
             }
@@ -173,7 +172,7 @@ impl Starts {
 mod tests {
     use super::*;
 
-    /// A unit test, because no run waits out the minute of section 11.
+    /// A unit test, because no run waits out the minute.
     #[test]
     fn five_failed_starts_within_a_minute_are_too_many() {
         let began = Instant::now();

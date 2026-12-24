@@ -1,6 +1,6 @@
 //! The server is killed thousands of times while programs write, read and look
-//! names up: no program sees an error or a wrong byte, and nothing hangs
-//! (design-thin.md section 1). Memory is compacted throughout, which is what
+//! names up: no program sees an error or a wrong byte, and nothing hangs.
+//! Memory is compacted throughout, which is what
 //! turns a kill into EIO when the server's pages can be moved.
 //!
 //! One process per role, all this binary: it runs itself under `sudo -n` as
@@ -30,7 +30,7 @@ const CONFIG: Config = Config {
     max_write: 1 << 20,
     flags: flag::ASYNC_READ,
 };
-/// `GNFS_KILLS` asks for more (design section 12, test 5: 30,000).
+/// `GNFS_KILLS` asks for more (30,000 is the full run).
 fn kills() -> u32 {
     let asked = std::env::var("GNFS_KILLS").ok();
     asked.and_then(|k| k.parse().ok()).unwrap_or(2000)

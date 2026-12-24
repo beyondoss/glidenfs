@@ -5,7 +5,10 @@ use super::{
     compound::{Ops, Results},
 };
 use glidenfs_kernels::opcode::OpCode;
-use glidenfs_wire::{attr::Attr, xdr::Input};
+use glidenfs_wire::{
+    attr::{Attr, FileType},
+    xdr::Input,
+};
 use std::time::Duration;
 
 /// An object and what it says of itself.
@@ -54,6 +57,19 @@ pub enum Special<'a> {
     Socket,
     /// A named pipe.
     Fifo,
+}
+
+impl Special<'_> {
+    fn kind(self) -> FileType {
+        match self {
+            Self::Directory => FileType::Directory,
+            Self::Symlink(_) => FileType::Symlink,
+            Self::Block(..) => FileType::Block,
+            Self::Character(..) => FileType::Character,
+            Self::Socket => FileType::Socket,
+            Self::Fifo => FileType::Fifo,
+        }
+    }
 }
 
 /// The most bytes of one READDIR reply asked for.
@@ -195,19 +211,16 @@ impl Request<'_> {
         let answer = self.once(cred, || {
             let mut ops = Ops::on(folder, OpCode::Create)?;
             let out = &mut ops.bytes;
+            out.word(new.kind() as u32);
             match new {
-                Special::Symlink(target) => {
-                    out.word(5);
-                    out.opaque(target)?;
+                Special::Symlink(target) => out.opaque(target)?,
+                Special::Block(major, minor) | Special::Character(major, minor) => {
+                    out.words(&[major, minor]);
                 }
-                Special::Block(major, minor) => out.words(&[3, major, minor]),
-                Special::Character(major, minor) => out.words(&[4, major, minor]),
-                Special::Directory => out.word(2),
-                Special::Socket => out.word(6),
-                Special::Fifo => out.word(7),
+                Special::Directory | Special::Socket | Special::Fifo => {}
             }
             out.opaque(name)?;
-            attrs.write(out)?;
+            attr::write_set(out, &attrs)?;
             describe(&mut ops);
             Ok(ops)
         })?;
@@ -231,7 +244,7 @@ impl Request<'_> {
             let stateid = client.stateid(open)?;
             let mut ops = Ops::on(handle, OpCode::Setattr)?;
             ops.bytes.0.extend_from_slice(&stateid.0);
-            set.write(&mut ops.bytes)?;
+            attr::write_set(&mut ops.bytes, set)?;
             attr::wanted(ops.op(OpCode::Getattr));
             Ok(ops)
         })?;

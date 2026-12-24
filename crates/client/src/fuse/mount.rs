@@ -1,5 +1,6 @@
 //! The mount and what only the process holding it does: made once, kept while
 //! servers come and go, and its settings undone when it ends.
+use crate::log;
 use super::{Config, abi};
 use rustix::{
     io::Errno,
@@ -16,8 +17,8 @@ use std::{
 
 /// What the file system is called in the mount table.
 const SOURCE: &str = "glidenfs";
-/// Read-ahead of the mount, in KiB: 16 MiB reads 1.6 times as fast as 4 MiB
-/// (design-client.md section 9).
+/// Read-ahead of the mount, in KiB: 16 MiB was measured to read 1.6 times as
+/// fast as 4 MiB.
 const READ_AHEAD_KIB: u32 = 16 << 10;
 /// Compaction moving locked memory turns a kill into EIO (`slots.rs`).
 const COMPACTION: &str = "/proc/sys/vm/compact_unevictable_allowed";
@@ -71,7 +72,7 @@ impl Drop for Device {
         };
         let others = std::fs::read_to_string(MOUNTS).map_or(true, |m| ours(&m));
         if !others && let Err(e) = std::fs::write(COMPACTION, before) {
-            eprintln!("glidenfs-client: restoring {COMPACTION}: {e}");
+            log(format_args!("restoring {COMPACTION}: {e}"));
         }
     }
 }
@@ -127,7 +128,7 @@ fn stop_compaction() -> Option<String> {
     match stopped {
         Ok(before) => Some(before),
         Err(e) => {
-            eprintln!("glidenfs-client: {COMPACTION} stays as it is: {e}");
+            log(format_args!("{COMPACTION} stays as it is: {e}"));
             None
         }
     }
@@ -148,7 +149,7 @@ fn init(fuse: &OwnedFd, config: Config) -> io::Result<()> {
         return Err(Errno::PROTO.into());
     };
     let reply = abi::InitOut::answer(offer, config).bytes();
-    Ok(abi::answer(fuse.as_fd(), &mut out, unique, 0, &reply)?)
+    Ok(abi::reply(fuse.as_fd(), &mut out, unique, 0, &reply)?)
 }
 
 fn read_ahead(target: &Path) -> io::Result<()> {

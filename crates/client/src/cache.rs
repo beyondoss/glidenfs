@@ -1,4 +1,4 @@
-//! What the guest kernel may answer without us (design-client.md section 5).
+//! What the guest kernel may answer without us.
 //!
 //! The kernel caches names, attributes and pages. These are all the choices
 //! the client makes about them; `tests/cache` holds each against a real kernel
@@ -6,7 +6,9 @@
 //!
 //! The rules that are not a value here, each one a call to
 //! [`Notifier`](crate::fuse::Notifier):
-//! - taking a file back: forget its names and itself before giving it up;
+//! - taking a file back: nothing is dropped, as dropping a name needs a lock a
+//!   waiting program holds; no new name or attribute is lent, and it is given
+//!   up only once all that was lent has run out;
 //! - a lock: forget the file before the program is told it has the lock, and
 //!   again before the server is told it is gone, which writes dirty mapped
 //!   pages back while the lock is still held;
@@ -15,6 +17,7 @@
 //! - a new VMClock generation: forget every file, at the next request and on a
 //!   timer, because reads of resident mapped pages send no request.
 use crate::fuse::{flag, fopen};
+use glidenfs_wire::attr::Time;
 use std::time::Duration;
 
 /// What is asked of the kernel at INIT. Never the writeback cache: with it the
@@ -51,8 +54,8 @@ pub struct Told {
     pub change: u64,
     /// The length.
     pub size: u64,
-    /// The mtime shown: seconds and nanoseconds.
-    pub mtime: (u64, u32),
+    /// The mtime shown.
+    pub mtime: Time,
 }
 
 /// What to tell the kernel now that the server says `now`.
@@ -73,10 +76,13 @@ pub fn shown(before: Option<Told>, now: Told) -> Told {
     if before.size != now.size || before.mtime != now.mtime {
         return now;
     }
-    let (seconds, nanos) = before.mtime;
+    let Time { seconds, nanos } = before.mtime;
     let mtime = match nanos.checked_add(1) {
-        Some(next) if next < 1_000_000_000 => (seconds, next),
-        _ => (seconds.saturating_add(1), 0),
+        Some(nanos) if nanos < 1_000_000_000 => Time { seconds, nanos },
+        _ => Time {
+            seconds: seconds.saturating_add(1),
+            nanos: 0,
+        },
     };
     Told { mtime, ..now }
 }
@@ -108,8 +114,8 @@ pub fn write_at(offset: u64, append: bool, writeback: bool, end: u64) -> u64 {
 mod tests {
     use super::*;
 
-    /// Design section 5, "timeout = remaining local lease, at most 1 s", and 0
-    /// for a file that is not owned.
+    /// The kernel is trusted for what is left of the local lease, at most
+    /// [`LONGEST`], and not at all with a file that is not owned.
     #[test]
     fn trust_ends_with_the_lease() {
         let ms = Duration::from_millis;

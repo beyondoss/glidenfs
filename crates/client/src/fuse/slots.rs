@@ -48,7 +48,7 @@ const PREFIX: usize = 20;
 const SERVED: u64 = 24;
 /// Where the notes start.
 const NOTES: usize = 64;
-/// Requests that can be parked (design-client.md section 9).
+/// Requests that can be parked, so that a waiting program holds no slot.
 pub(super) const PARKED: usize = 4096;
 /// The longest request that can leave its slot: header and two names.
 pub(super) const PARKED_SIZE: usize = 1024;
@@ -419,7 +419,7 @@ mod tests {
         Ok(())
     }
 
-    /// A unit test, design section 3: "a mismatch is refused loudly". A real
+    /// A unit test: a file another layout made is refused loudly, and a real
     /// upgrade needs two builds.
     #[test]
     fn another_layout_is_refused() -> io::Result<()> {

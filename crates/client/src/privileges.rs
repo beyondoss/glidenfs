@@ -22,17 +22,17 @@ pub enum SetId {
     },
 }
 
-/// The mode and capability of a file after a write, truncation or change of
-/// owner that found them as given. A capability never survives, whoever asks.
+/// The mode of a file after a write, truncation or change of owner that found
+/// it as given. Its `security.capability` never survives, whoever asks.
 /// Set-group-id without group execute marks no program, and goes only from a
 /// caller outside the group.
-pub fn after_change<C>(mode: u32, _capability: Option<C>, set_id: SetId) -> (u32, Option<C>) {
+pub fn after_change(mode: u32, set_id: SetId) -> u32 {
     let SetId::Clear { member } = set_id else {
-        return (mode, None);
+        return mode;
     };
     let mut kept = mode & !SET_USER;
     if mode & GROUP_EXECUTE != 0 || !member {
         kept &= !SET_GROUP;
     }
-    (kept, None)
+    kept
 }

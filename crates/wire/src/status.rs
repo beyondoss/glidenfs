@@ -1,7 +1,7 @@
 //! NFS and errno status codes, once. RFC 8881 §15 (and POSIX errno where
 //! RFC 8881 §15.1 reuses it). Name a code here; never write `Status(n)`.
 // Each constant is the NFS4ERR_ or NFS4_ code of its name, RFC 8881 §15.1.
-#![allow(missing_docs)]
+#![allow(missing_docs, reason = "each name is the RFC's, described above")]
 
 use crate::xdr::Status;
 use glidenfs_kernels::status as nfsstat;

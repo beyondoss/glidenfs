@@ -52,6 +52,18 @@ pub(super) struct Target {
     pub(super) cred: Cred,
 }
 
+/// How an open may be used: OPEN4_SHARE_ACCESS_READ, _WRITE and _BOTH
+/// (RFC 8881 §18.16.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Read.
+    Read = 1,
+    /// Write.
+    Write = 2,
+    /// Both.
+    Both = 3,
+}
+
 /// Which file.
 #[derive(Clone, Copy)]
 enum Claim<'a> {
@@ -61,7 +73,7 @@ enum Claim<'a> {
 }
 
 /// PUTFH, OPEN, GETFH, GETATTR.
-fn open_ops(client: ClientId, id: OpenId, access: u32, how: How, claim: Claim<'_>) -> Result<Ops> {
+fn open_ops(client: ClientId, id: OpenId, access: Access, how: How, claim: Claim<'_>) -> Result<Ops> {
     let (current, name) = match claim {
         Claim::Name(folder, name) => (folder, Some(name)),
         Claim::Handle(file) | Claim::Previous(file) => (file, None),
@@ -69,7 +81,7 @@ fn open_ops(client: ClientId, id: OpenId, access: u32, how: How, claim: Claim<'_
     let mut ops = Ops::on(current, OpCode::Open)?;
     let out = &mut ops.bytes;
     // seqid, share access, share deny, the owner.
-    out.words(&[0, access, 0]);
+    out.words(&[0, access as u32, 0]);
     out.quad(client.0);
     out.opaque(&id.0.to_be_bytes())?;
     let mode = |mode| SetAttr {
@@ -80,13 +92,13 @@ fn open_ops(client: ClientId, id: OpenId, access: u32, how: How, claim: Claim<'_
         How::Existing => out.word(0),
         How::Create(bits) => {
             out.words(&[1, 0]);
-            mode(bits).write(out)?;
+            attr::write_set(out, &mode(bits))?;
         }
         How::Exclusive(bits, verifier) => {
             // EXCLUSIVE4_1.
             out.words(&[1, 3]);
             out.0.extend_from_slice(&verifier);
-            mode(bits).write(out)?;
+            attr::write_set(out, &mode(bits))?;
         }
     }
     match (claim, name) {
@@ -179,7 +191,7 @@ impl Client {
 
     /// The open-owner of the open `unique` asks for: the one already recorded
     /// for it, or a new one, recorded before OPEN is sent.
-    fn pending_open(&self, unique: Unique, cred: &Cred, access: u32) -> Result<OpenId> {
+    fn pending_open(&self, unique: Unique, cred: &Cred, access: Access) -> Result<OpenId> {
         let mut owners = lock(&self.owners);
         if let Some(id) = owners.unanswered.remove(&unique) {
             let mut still = false;
@@ -238,13 +250,13 @@ impl Client {
 }
 
 impl Request<'_> {
-    /// Open `name` of `folder`. `access`: 1 read, 2 write, 3 both.
+    /// Open `name` of `folder`.
     pub fn open(
         &mut self,
         cred: &Cred,
         folder: &[u8],
         name: &[u8],
-        access: u32,
+        access: Access,
         how: How,
     ) -> Result<(OpenId, Node)> {
         self.open_as(cred, access, how, Claim::Name(folder, name))
@@ -255,7 +267,7 @@ impl Request<'_> {
         &mut self,
         cred: &Cred,
         handle: &[u8],
-        access: u32,
+        access: Access,
     ) -> Result<(OpenId, Node)> {
         self.open_as(cred, access, How::Existing, Claim::Handle(handle))
     }
@@ -263,7 +275,7 @@ impl Request<'_> {
     fn open_as(
         &mut self,
         cred: &Cred,
-        access: u32,
+        access: Access,
         how: How,
         claim: Claim<'_>,
     ) -> Result<(OpenId, Node)> {

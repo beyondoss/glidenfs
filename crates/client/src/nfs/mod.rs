@@ -25,12 +25,15 @@ mod rpc;
 mod session;
 mod store;
 
-pub use attr::SetAttr;
 pub use decide::Class;
 pub use files::{Entry, Listing, Node, Special};
 pub use glidenfs_kernels::{opcode::OpCode, range::Range};
+pub use glidenfs_wire::{
+    attr::Time,
+    owner::{SetAttr, SetTime},
+};
 pub use io::{Reader, Written};
-pub use open::How;
+pub use open::{Access, How};
 pub use request::Request;
 pub use rpc::{Cred, Route};
 pub use store::{

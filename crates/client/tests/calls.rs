@@ -5,9 +5,10 @@
 //! Roles of this binary as in `restart.rs`: run under `sudo -n` it mounts,
 //! starts a server and makes the calls.
 use glidenfs_client::fuse::{
-    self, Call, Config, Device, Filesystem, Lock, Request, flag,
-    reply::{self, Attr, Listing, Space},
+    self, Call, Config, Device, Filesystem, Lock, LockKind, Request, flag,
+    reply::{self, Dirents, Space, Stat},
 };
+use glidenfs_wire::attr::Time;
 use rustix::{
     fs::{CWD, FallocateFlags, FileType, FlockOperation, Mode, RenameFlags, SeekFrom, XattrFlags},
     io::Errno,
@@ -45,20 +46,20 @@ fn node(name: &[u8]) -> Option<u64> {
     }
 }
 
-fn attr(node: u64) -> Attr {
+fn attr(node: u64) -> Stat {
     let mode = match node {
         1 | 3 | 6 => 0o040_777,
         4 => 0o120_777,
         _ => 0o100_666,
     };
-    Attr {
+    Stat {
         ino: node,
         size: 4096,
         blocks: 8,
-        times: [(11, 1), (22, 2), (33, 3)],
+        times: [(11, 1), (22, 2), (33, 3)].map(|(seconds, nanos)| Time { seconds, nanos }),
         mode,
         nlink: 1,
-        ..Attr::default()
+        ..Stat::default()
     }
 }
 
@@ -81,7 +82,7 @@ fn answer(request: Request) {
         // New nodes, of the kind asked for.
         Call::Mkdir { .. } => request.reply(&entry(6)),
         Call::Mknod { mode, .. } => {
-            let made = Attr { mode, ..attr(5) };
+            let made = Stat { mode, ..attr(5) };
             request.reply(&reply::entry(5, 0, Duration::ZERO, &made));
         }
         Call::Symlink { .. } => request.reply(&entry(4)),
@@ -106,7 +107,7 @@ fn answer(request: Request) {
         Call::Readdir {
             offset, size, plus, ..
         } => {
-            let mut listing = Listing::new(size);
+            let mut listing = Dirents::new(size);
             if offset == 0 {
                 let entry = plus.then(|| entry(2));
                 listing.push(2, 1, 8, b"f", entry.as_ref());
@@ -124,7 +125,7 @@ fn answer(request: Request) {
         Call::Getxattr { .. } => request.reply(b"value!"),
         Call::Listxattr { .. } => request.reply(b"user.\0"),
         Call::Getlk { lock, .. } => request.reply(&reply::lock(Lock {
-            kind: 1,
+            kind: LockKind::Write,
             pid: 0,
             ..lock
         })),
@@ -263,11 +264,11 @@ const READ: &[&str] = &[
     "2 Fsync { directory: false, handle: 7, data_only: true }",
     "size: Some(12)",
     "mode: Some(33216)",
-    "mtime: Some(At(5, 6))",
+    "modified: Some(Client { time: Time { seconds: 5, nanos: 6 } })",
     "2 Fallocate { handle: 7, offset: 8, length: 16, mode: 1 }",
     "2 Lseek { handle: 7, offset: 40, whence: 3 }",
     "2 CopyFileRange { handle: 7, offset: 1, to: 2, to_handle: 7, to_offset: 200, length: 3 }",
-    "kind: 1, pid: ",
+    "kind: Write, pid: ",
     "flock: true",
     "2 Flush { handle: 7",
     "2 Release { directory: false, handle: 7, flock: Some(",

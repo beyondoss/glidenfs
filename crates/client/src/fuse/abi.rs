@@ -1,7 +1,7 @@
 //! The parts of the kernel's `fuse.h` the transport reads and writes itself.
 //! Fields are in the machine's byte order.
 use super::Config;
-use rustix::io::Result;
+use rustix::io::{Errno, Result};
 use std::os::fd::BorrowedFd;
 
 /// Request numbers (`enum fuse_opcode`).
@@ -170,7 +170,7 @@ impl InitOut {
     pub(super) fn bytes(&self) -> [u8; INIT_OUT] {
         let pages = u16::try_from(self.max_write.div_ceil(4096)).unwrap_or(u16::MAX);
         let congestion = MAX_BACKGROUND / 4 * 3;
-        let fields: [&[u8]; 9] = [
+        let fields: [&[u8]; 10] = [
             &MAJOR.to_ne_bytes(),
             &self.minor.to_ne_bytes(),
             &self.max_readahead.to_ne_bytes(),
@@ -181,13 +181,16 @@ impl InitOut {
             // time_gran: nanoseconds.
             &1u32.to_ne_bytes(),
             &pages.to_ne_bytes(),
+            // map_alignment, flags2 and the unused words.
+            &[0; 34],
         ];
         packed(&fields)
     }
 }
 
-/// `fields` one after another, and zeros to the end.
+/// `fields` one after another: all of a layout of `N` bytes, padding too.
 pub(super) fn packed<const N: usize>(fields: &[&[u8]]) -> [u8; N] {
+    debug_assert_eq!(fields.iter().map(|f| f.len()).sum::<usize>(), N);
     let mut out = [0; N];
     for (to, from) in out.iter_mut().zip(fields.iter().copied().flatten()) {
         *to = *from;
@@ -198,11 +201,37 @@ pub(super) fn packed<const N: usize>(fields: &[&[u8]]) -> [u8; N] {
 /// Size of `struct fuse_out_header`.
 pub(super) const OUT_HEADER: usize = 16;
 
-/// Write one message, laid out in `out`: a reply to request `unique`, or with
-/// `unique` 0 the notification `error` names. ENOENT, the request is no longer
-/// waiting, is not an error: its caller gave up, or a dead server had answered
-/// it.
-pub(super) fn answer(
+/// An error number as a reply carries it: negated.
+pub(super) fn error_of(errno: Errno) -> i32 {
+    errno.raw_os_error().wrapping_neg()
+}
+
+/// Reply to request `unique`, laid out in `out`.
+pub(super) fn reply(
+    device: BorrowedFd<'_>,
+    out: &mut [u8],
+    unique: u64,
+    error: i32,
+    data: &[u8],
+) -> Result<()> {
+    write(device, out, unique, error, data)
+}
+
+/// Tell the kernel the notification `code`, laid out in `out`.
+pub(super) fn notify(
+    device: BorrowedFd<'_>,
+    out: &mut [u8],
+    code: i32,
+    data: &[u8],
+) -> Result<()> {
+    // A message that answers no request has `unique` 0 and the code where a
+    // reply has its error.
+    write(device, out, 0, code, data)
+}
+
+/// ENOENT, the request is no longer waiting, is not an error: its caller gave
+/// up, or a dead server had answered it.
+fn write(
     device: BorrowedFd<'_>,
     out: &mut [u8],
     unique: u64,
@@ -210,8 +239,8 @@ pub(super) fn answer(
     data: &[u8],
 ) -> Result<()> {
     let len = OUT_HEADER.saturating_add(data.len());
-    let out = out.get_mut(..len).ok_or(rustix::io::Errno::MSGSIZE)?;
-    let word = u32::try_from(len).map_err(|_| rustix::io::Errno::MSGSIZE)?;
+    let out = out.get_mut(..len).ok_or(Errno::MSGSIZE)?;
+    let word = u32::try_from(len).map_err(|_| Errno::MSGSIZE)?;
     let header: [u8; OUT_HEADER] = packed(&[
         &word.to_ne_bytes(),
         &error.to_ne_bytes(),
@@ -219,11 +248,11 @@ pub(super) fn answer(
     ]);
     let (to_header, to_data) = out
         .split_at_mut_checked(OUT_HEADER)
-        .ok_or(rustix::io::Errno::MSGSIZE)?;
+        .ok_or(Errno::MSGSIZE)?;
     to_header.copy_from_slice(&header);
     to_data.copy_from_slice(data);
     match rustix::io::write(device, out) {
-        Ok(_) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Ok(_) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(e),
     }
 }

@@ -74,33 +74,27 @@ impl From<Errno> for Status {
 /// The errno a program is given for `status`. A status that says something
 /// about the protocol and nothing about the program's call is EIO.
 pub fn errno(status: Status) -> Errno {
-    const TABLE: [(Status, Errno); 23] = [
-        (PERM, Errno::PERM),
-        (NOENT, Errno::NOENT),
-        (NXIO, Errno::NXIO),
-        (ACCESS, Errno::ACCESS),
-        (EXIST, Errno::EXIST),
-        (XDEV, Errno::XDEV),
-        (NOTDIR, Errno::NOTDIR),
-        (ISDIR, Errno::ISDIR),
-        (INVAL, Errno::INVAL),
-        (FBIG, Errno::FBIG),
-        (NO_SPACE, Errno::NOSPC),
-        (ROFS, Errno::ROFS),
-        (MLINK, Errno::MLINK),
-        (NAMETOOLONG, Errno::NAMETOOLONG),
-        (NOTEMPTY, Errno::NOTEMPTY),
-        (DQUOT, Errno::DQUOT),
-        (STALE, Errno::STALE),
-        (SYMLINK, Errno::LOOP),
-        (NOTSUPP, Errno::NOTSUP),
-        (BADNAME, Errno::INVAL),
-        (BADOWNER, Errno::INVAL),
-        (FILE_OPEN, Errno::BUSY),
-        (WRONG_TYPE, Errno::INVAL),
-    ];
-    TABLE
-        .iter()
-        .find(|(s, _)| *s == status)
-        .map_or(Errno::IO, |(_, e)| *e)
+    match status {
+        PERM => Errno::PERM,
+        NOENT => Errno::NOENT,
+        NXIO => Errno::NXIO,
+        ACCESS => Errno::ACCESS,
+        EXIST => Errno::EXIST,
+        XDEV => Errno::XDEV,
+        NOTDIR => Errno::NOTDIR,
+        ISDIR => Errno::ISDIR,
+        INVAL | BADNAME | BADOWNER | WRONG_TYPE => Errno::INVAL,
+        FBIG => Errno::FBIG,
+        NO_SPACE => Errno::NOSPC,
+        ROFS => Errno::ROFS,
+        MLINK => Errno::MLINK,
+        NAMETOOLONG => Errno::NAMETOOLONG,
+        NOTEMPTY => Errno::NOTEMPTY,
+        DQUOT => Errno::DQUOT,
+        STALE => Errno::STALE,
+        SYMLINK => Errno::LOOP,
+        NOTSUPP => Errno::NOTSUP,
+        FILE_OPEN => Errno::BUSY,
+        _ => Errno::IO,
+    }
 }

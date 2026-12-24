@@ -34,14 +34,17 @@ impl Notifier {
     /// Forget `node`'s attributes and every page of it, writing dirty ones
     /// back first.
     pub fn inode(&self, node: u64) -> io::Result<()> {
-        let body: [u8; 24] = abi::packed(&[&node.to_ne_bytes()]);
+        // ino, off and len: 0 and 0 mean every page.
+        let body: [u8; 24] = abi::packed(&[&node.to_ne_bytes(), &[0; 16]]);
         self.send(abi::NOTIFY_INVAL_INODE, &body)
     }
 
     /// Forget what `name` in the folder `parent` names.
     pub fn entry(&self, parent: u64, name: &[u8]) -> io::Result<()> {
         let len = u32::try_from(name.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let mut body = abi::packed::<16>(&[&parent.to_ne_bytes(), &len.to_ne_bytes()]).to_vec();
+        let head: [u8; 16] =
+            abi::packed(&[&parent.to_ne_bytes(), &len.to_ne_bytes(), &[0; 4]]);
+        let mut body = head.to_vec();
         body.extend_from_slice(name);
         body.push(0);
         self.send(abi::NOTIFY_INVAL_ENTRY, &body)
@@ -57,6 +60,7 @@ impl Notifier {
             &node.to_ne_bytes(),
             &offset.to_ne_bytes(),
             &len.to_ne_bytes(),
+            &[0; 4],
         ]);
         let mut body = head.to_vec();
         body.extend_from_slice(data);
@@ -65,6 +69,6 @@ impl Notifier {
 
     fn send(&self, code: i32, body: &[u8]) -> io::Result<()> {
         let mut out = vec![0; abi::OUT_HEADER + body.len()];
-        told(abi::answer(self.0.as_fd(), &mut out, 0, code, body))
+        told(abi::notify(self.0.as_fd(), &mut out, code, body))
     }
 }

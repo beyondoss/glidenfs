@@ -3,12 +3,12 @@
 //!
 //! A test steers it through mount `b` with extended attributes: `user.ctl`
 //! sets what mount `a` holds of a file, `user.server` reads the true bytes.
-use super::model::{Held, Node, State, UNLOCK};
+use super::model::{Held, Node, State};
 use glidenfs_client::{
     cache,
     fuse::{
-        Call, Changes, Notifier, Request,
-        reply::{self, Listing},
+        Call, Changes, LockKind, Notifier, Request,
+        reply::{self, Dirents},
     },
     privileges::SetId,
 };
@@ -59,7 +59,7 @@ impl Store {
         }
     }
 
-    /// Design section 5, last row: forget every file of mount `a`.
+    /// After an unannounced restore: forget every file of mount `a`.
     pub fn observe_generation(&self) {
         let nodes: Vec<u64> = {
             let mut state = self.state();
@@ -193,7 +193,7 @@ impl Store {
     }
 
     fn set_lock(&self, want: Held, wait: bool, request: Request) {
-        if want.lock.kind == UNLOCK {
+        if want.lock.kind == LockKind::Unlock {
             self.unlock(want);
             return request.reply(&[]);
         }
@@ -222,14 +222,14 @@ impl Store {
         let Some(n) = state.nodes.get_mut(&node) else {
             return request.fail(Errno::NOENT);
         };
-        if let Some(size) = changes.size {
+        if let Some(size) = changes.set.size {
             n.data.resize(usize::try_from(size).unwrap_or(0), 0);
         }
-        if let Some(mode) = changes.mode {
+        if let Some(mode) = changes.set.mode {
             n.mode = mode & 0o7777;
         }
-        let owner = changes.uid.is_some() || changes.gid.is_some();
-        if owner || changes.size.is_some() {
+        let owner = changes.set.uid.is_some() || changes.set.gid.is_some();
+        if owner || changes.set.size.is_some() {
             // Judged by the group the file has before the change.
             let caller = request.header();
             let member = caller.gid == n.gid || (owner && caller.uid == 0);
@@ -237,8 +237,8 @@ impl Store {
                 true => SetId::Clear { member },
                 false => SetId::Keep,
             };
-            n.uid = changes.uid.unwrap_or(n.uid);
-            n.gid = changes.gid.unwrap_or(n.gid);
+            n.uid = changes.set.uid.unwrap_or(n.uid);
+            n.gid = changes.set.gid.unwrap_or(n.gid);
             state.changed_privileges(node, set_id);
         }
         state.touch(node);
@@ -304,7 +304,7 @@ impl Store {
     }
 
     fn list(&self, node: u64, offset: u64, size: u32, request: Request) {
-        let mut listing = Listing::new(size);
+        let mut listing = Dirents::new(size);
         {
             let state = self.state();
             let names = state.nodes.get(&node).and_then(|n| n.names.as_ref());

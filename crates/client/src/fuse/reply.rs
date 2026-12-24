@@ -1,10 +1,11 @@
 //! What the kernel reads back, laid out as `fuse.h` has it.
 use super::{Lock, abi::packed};
+use glidenfs_wire::attr::Time;
 use std::time::Duration;
 
 /// `struct fuse_attr`.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Attr {
+pub struct Stat {
     /// The number `stat` shows.
     pub ino: u64,
     /// Length in bytes.
@@ -13,7 +14,7 @@ pub struct Attr {
     pub blocks: u64,
     /// Last read, change of data and change of attributes: seconds and
     /// nanoseconds.
-    pub times: [(u64, u32); 3],
+    pub times: [Time; 3],
     /// Type and permission bits.
     pub mode: u32,
     /// Names.
@@ -29,30 +30,32 @@ pub struct Attr {
 /// The block size `stat` shows.
 const BLOCK: u32 = 4096;
 
-fn attr(a: &Attr) -> [u8; 88] {
+fn attr(a: &Stat) -> [u8; 88] {
     let [atime, mtime, ctime] = a.times;
     packed(&[
         &a.ino.to_ne_bytes(),
         &a.size.to_ne_bytes(),
         &a.blocks.to_ne_bytes(),
-        &atime.0.to_ne_bytes(),
-        &mtime.0.to_ne_bytes(),
-        &ctime.0.to_ne_bytes(),
-        &atime.1.to_ne_bytes(),
-        &mtime.1.to_ne_bytes(),
-        &ctime.1.to_ne_bytes(),
+        &atime.seconds.to_ne_bytes(),
+        &mtime.seconds.to_ne_bytes(),
+        &ctime.seconds.to_ne_bytes(),
+        &atime.nanos.to_ne_bytes(),
+        &mtime.nanos.to_ne_bytes(),
+        &ctime.nanos.to_ne_bytes(),
         &a.mode.to_ne_bytes(),
         &a.nlink.to_ne_bytes(),
         &a.uid.to_ne_bytes(),
         &a.gid.to_ne_bytes(),
         &a.rdev.to_ne_bytes(),
         &BLOCK.to_ne_bytes(),
+        // flags.
+        &[0; 4],
     ])
 }
 
 /// A name's answer: the node, and for how long the kernel may trust the name
 /// and the attributes.
-pub fn entry(node: u64, generation: u64, valid: Duration, a: &Attr) -> [u8; 128] {
+pub fn entry(node: u64, generation: u64, valid: Duration, a: &Stat) -> [u8; 128] {
     let (seconds, nanos) = (valid.as_secs(), valid.subsec_nanos());
     packed(&[
         &node.to_ne_bytes(),
@@ -66,7 +69,7 @@ pub fn entry(node: u64, generation: u64, valid: Duration, a: &Attr) -> [u8; 128]
 }
 
 /// GETATTR's and SETATTR's answer.
-pub fn attributes(valid: Duration, a: &Attr) -> [u8; 104] {
+pub fn attributes(valid: Duration, a: &Stat) -> [u8; 104] {
     packed(&[
         &valid.as_secs().to_ne_bytes(),
         &valid.subsec_nanos().to_ne_bytes(),
@@ -78,12 +81,12 @@ pub fn attributes(valid: Duration, a: &Attr) -> [u8; 104] {
 /// OPEN's answer; CREATE's is [`entry`] and then this. `flags` are
 /// [`fopen`](super::fopen)'s.
 pub fn opened(handle: u64, flags: u32) -> [u8; 16] {
-    packed(&[&handle.to_ne_bytes(), &flags.to_ne_bytes()])
+    packed(&[&handle.to_ne_bytes(), &flags.to_ne_bytes(), &[0; 4]])
 }
 
 /// How much a WRITE or copy took; also how long an extended attribute is.
 pub fn size(size: u32) -> [u8; 8] {
-    packed(&[&size.to_ne_bytes()])
+    packed(&[&size.to_ne_bytes(), &[0; 4]])
 }
 
 /// Where an LSEEK lands.
@@ -96,7 +99,7 @@ pub fn lock(l: Lock) -> [u8; 24] {
     packed(&[
         &l.start.to_ne_bytes(),
         &l.end.to_ne_bytes(),
-        &l.kind.to_ne_bytes(),
+        &(l.kind as u32).to_ne_bytes(),
         &l.pid.to_ne_bytes(),
     ])
 }
@@ -126,11 +129,13 @@ pub fn statfs(s: Space) -> [u8; 80] {
         &s.block.to_ne_bytes(),
         &longest_name.to_ne_bytes(),
         &s.block.to_ne_bytes(),
+        // padding and spare.
+        &[0; 28],
     ])
 }
 
 /// A directory listing being filled, no longer than the kernel asked for.
-pub struct Listing {
+pub struct Dirents {
     bytes: Vec<u8>,
     limit: usize,
 }
@@ -138,7 +143,7 @@ pub struct Listing {
 /// `struct fuse_dirent` without its name.
 const DIRENT: usize = 24;
 
-impl Listing {
+impl Dirents {
     /// An empty listing of at most `size` bytes.
     pub fn new(size: u32) -> Self {
         Self {

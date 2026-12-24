@@ -3,6 +3,8 @@
 use super::{Error, Result};
 use glidenfs_wire::{
     attr::{Attr, FileType, Time},
+    codec::Xdr,
+    owner::{SetAttr, SetTime},
     xdr::{Input, Output},
 };
 
@@ -107,16 +109,7 @@ fn id(x: &mut Input<'_>) -> Result<u32> {
 pub(super) fn read(x: &mut Input<'_>) -> Result<Attr> {
     let mut x = values(x, &WANTED)?;
     let attr = Attr {
-        kind: match x.word()? {
-            1 => FileType::Regular,
-            2 => FileType::Directory,
-            3 => FileType::Block,
-            4 => FileType::Character,
-            5 => FileType::Symlink,
-            6 => FileType::Socket,
-            7 => FileType::Fifo,
-            _ => return Err(Error::Protocol("an unknown file type")),
-        },
+        kind: FileType::decode(&mut x)?,
         change: x.quad()?,
         size: x.quad()?,
         fileid: x.quad()?,
@@ -141,27 +134,10 @@ pub(super) fn read_limits(x: &mut Input<'_>) -> Result<(u32, u64, u64)> {
     Ok((x.word()?, x.quad()?, x.quad()?))
 }
 
-/// The attributes to set; `None` leaves one as it is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SetAttr {
-    /// Permission bits.
-    pub mode: Option<u32>,
-    /// Owner.
-    pub uid: Option<u32>,
-    /// Group.
-    pub gid: Option<u32>,
-    /// Length of the data.
-    pub size: Option<u64>,
-    /// Last access; `Some(None)` is the server's clock.
-    pub accessed: Option<Option<Time>>,
-    /// Last change of data.
-    pub modified: Option<Option<Time>>,
-}
-
-fn set_time(out: &mut Output, to: Option<Time>) {
+fn set_time(out: &mut Output, to: SetTime) {
     match to {
-        None => out.word(0),
-        Some(time) => {
+        SetTime::Server {} => out.word(0),
+        SetTime::Client { time } => {
             out.word(1);
             out.quad(time.seconds);
             out.word(time.nanos);
@@ -169,36 +145,34 @@ fn set_time(out: &mut Output, to: Option<Time>) {
     }
 }
 
-impl SetAttr {
-    /// Append the fattr4: values in the order of their numbers.
-    pub(super) fn write(&self, out: &mut Output) -> Result<()> {
-        let mut bits = Vec::new();
-        let mut values = Output::default();
-        if let Some(size) = self.size {
-            bits.push(SIZE);
-            values.quad(size);
-        }
-        if let Some(mode) = self.mode {
-            bits.push(MODE);
-            values.word(mode);
-        }
-        for (bit, id) in [(OWNER, self.uid), (OWNER_GROUP, self.gid)] {
-            if let Some(id) = id {
-                bits.push(bit);
-                values.opaque(id.to_string().as_bytes())?;
-            }
-        }
-        for (bit, time) in [
-            (TIME_ACCESS_SET, self.accessed),
-            (TIME_MODIFY_SET, self.modified),
-        ] {
-            if let Some(time) = time {
-                bits.push(bit);
-                set_time(&mut values, time);
-            }
-        }
-        bitmap(out, &bits);
-        out.opaque(&values.0)?;
-        Ok(())
+/// Append the fattr4 that sets `set`: values in the order of their numbers.
+pub(super) fn write_set(out: &mut Output, set: &SetAttr) -> Result<()> {
+    let mut bits = Vec::new();
+    let mut values = Output::default();
+    if let Some(size) = set.size {
+        bits.push(SIZE);
+        values.quad(size);
     }
+    if let Some(mode) = set.mode {
+        bits.push(MODE);
+        values.word(mode);
+    }
+    for (bit, id) in [(OWNER, set.uid), (OWNER_GROUP, set.gid)] {
+        if let Some(id) = id {
+            bits.push(bit);
+            values.opaque(id.to_string().as_bytes())?;
+        }
+    }
+    for (bit, time) in [
+        (TIME_ACCESS_SET, set.accessed),
+        (TIME_MODIFY_SET, set.modified),
+    ] {
+        if let Some(time) = time {
+            bits.push(bit);
+            set_time(&mut values, time);
+        }
+    }
+    bitmap(out, &bits);
+    out.opaque(&values.0)?;
+    Ok(())
 }

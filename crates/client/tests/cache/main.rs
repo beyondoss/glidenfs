@@ -1,4 +1,4 @@
-//! Design section 5 on a real kernel: what it may answer without the client,
+//! On a real kernel: what it may answer without the client,
 //! held against it while a second sandbox changes the same files.
 //!
 //! One file system in memory, mounted twice by this process, which opens
@@ -6,7 +6,7 @@
 //! other one, whose changes `a`'s kernel cannot see coming. The programs are
 //! child processes. Every cell says whether it holds without the writeback
 //! cache and with it; both runs must come out as their column says, so what the
-//! cache breaks stays red (audit F1, test 8b). `guest.sh` runs this as PID 1
+//! cache breaks stays red . `guest.sh` runs this as PID 1
 //! of the 6.1 guest.
 #![allow(clippy::indexing_slicing, reason = "fixed buffers of this test")]
 mod cells;

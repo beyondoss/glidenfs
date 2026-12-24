@@ -1,4 +1,4 @@
-//! More programs wait on locks than there are slots (audit F10). Everything
+//! More programs wait on locks than there are slots. Everything
 //! else is still answered, a killed program is gone within a second, a
 //! successor still holds the waiters, and all of them get their lock.
 //!
@@ -8,7 +8,7 @@
 mod guest;
 use glidenfs_client::fuse::{
     self, Call, Config, Device, Filesystem, Request, Waiting, flag,
-    reply::{self, Attr},
+    reply::{self, Stat},
 };
 use rustix::{fs::FlockOperation, io::Errno};
 use std::{
@@ -59,11 +59,11 @@ impl Gate {
 
 impl Filesystem for Gate {
     fn handle(&self, request: Request) {
-        let attr = |ino: u64| Attr {
+        let attr = |ino: u64| Stat {
             ino,
             mode: if ino == 1 { 0o040_777 } else { 0o100_666 },
             nlink: 1,
-            ..Attr::default()
+            ..Stat::default()
         };
         let node = request.header().nodeid;
         let Some(call) = request.call() else {

@@ -1,6 +1,5 @@
-//! Each message survives the wire, and no prefix of it decodes (design-client
-//! §3). The journal keeps changes in this form, so a torn one must never read
-//! as another.
+//! Each message survives the wire, and no prefix of it decodes. The journal
+//! keeps changes in this form, so a torn one must never read as another.
 use super::*;
 use crate::{
     attr::{Attr, FileType, Time},
