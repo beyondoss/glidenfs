@@ -195,11 +195,8 @@ pub(super) fn why(s: &Server, ask: &Ask, _now: Millis) -> (reason: Reason)
         decreases s.grants.len() - i,
     {
         if overlaps(&s.grants[i].node, chain) {
-            return if s.grants[i].owner.0 == ask.owner.0 {
-                Reason::OverlapOwn
-            } else {
-                Reason::OverlapOther
-            };
+            let own = s.grants[i].owner.0 == ask.owner.0;
+            return if own { Reason::OverlapOwn } else { Reason::OverlapOther };
         }
         i += 1;
     }

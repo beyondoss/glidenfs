@@ -133,6 +133,50 @@ pub(crate) struct Table {
     unreplayed: HashSet<OwnerId>,
 }
 
+impl Table {
+    /// Remembers what an admitted request reaches, until `pass` is dropped:
+    /// what it changes, what it takes a name of, the folders it moves, and
+    /// where it takes a name.
+    fn remember(
+        &mut self,
+        pass: &mut Running<'_>,
+        touched: &[Node],
+        unnamed: &[Node],
+        moved: &[Node],
+        taking: &[Node],
+    ) {
+        let touched = touched.iter().map(|n| (n, false, false, false));
+        let unnamed = unnamed.iter().map(|n| (n, false, true, false));
+        let moved = moved.iter().map(|n| (n, true, true, false));
+        let taking = taking.iter().map(|n| (n, false, false, true));
+        let claims = touched.chain(unnamed).chain(moved).chain(taking);
+        for (node, folder, renames, takes) in claims {
+            let id = self.next_running;
+            self.next_running += 1;
+            let claim = Claim {
+                node: node.clone(),
+                moves: server::moves_below(folder),
+                renames,
+                read_at: pass.read_at,
+                takes,
+            };
+            self.running.insert(id, claim);
+            pass.ids.push(id);
+        }
+    }
+
+    /// The owners that hold a grant, each with its client. Not `peers`: an
+    /// owner whose connection closed keeps its grants, and is over once its
+    /// client's lease is.
+    fn holders(&self) -> Vec<(OwnerId, ClientId)> {
+        self.clients
+            .iter()
+            .filter(|(owner, _)| self.server.grants.iter().any(|g| g.owner == **owner))
+            .map(|(owner, client)| (*owner, *client))
+            .collect()
+    }
+}
+
 /// A walk, or the call that has it.
 enum Walking {
     Here(Walk),
@@ -775,47 +819,12 @@ impl Ownership {
                     proceed.extend(out.proceed);
                 }
                 if admitted {
-                    let claims = touched.iter().map(|n| (n, false, false));
-                    let unnamed = unnamed.iter().map(|n| (n, false, true));
-                    let moved = moved.iter().map(|n| (n, true, true));
-                    for (node, folder, renames) in claims.chain(unnamed).chain(moved) {
-                        let id = table.next_running;
-                        table.next_running += 1;
-                        let claim = Claim {
-                            node: node.clone(),
-                            moves: server::moves_below(folder),
-                            renames,
-                            read_at: pass.read_at,
-                            takes: false,
-                        };
-                        table.running.insert(id, claim);
-                        pass.ids.push(id);
-                    }
-                    for node in &taking {
-                        let id = table.next_running;
-                        table.next_running += 1;
-                        let claim = Claim {
-                            node: node.clone(),
-                            moves: false,
-                            renames: false,
-                            read_at: pass.read_at,
-                            takes: true,
-                        };
-                        table.running.insert(id, claim);
-                        pass.ids.push(id);
-                    }
+                    table.remember(pass, &touched, &unnamed, &moved, &taking);
                 }
                 let holders: Vec<(OwnerId, ClientId)> = if admitted || lapsed_looked_for {
                     Vec::new()
                 } else {
-                    // Not `peers`: an owner whose connection closed keeps
-                    // its grants, and is over once its client's lease is.
-                    table
-                        .clients
-                        .iter()
-                        .filter(|(owner, _)| table.server.grants.iter().any(|g| g.owner == **owner))
-                        .map(|(owner, client)| (*owner, *client))
-                        .collect()
+                    table.holders()
                 };
                 let effects = Self::effects(&mut table, &proceed, !admitted && !again);
                 (

@@ -173,6 +173,27 @@ impl Ownership {
         })
     }
 
+    /// A change the machine could not run yet is not taken: the holder sends
+    /// it again, and it runs when the machine can.
+    fn postponed(
+        &self,
+        export: &Export,
+        owner: OwnerId,
+        seq: Position,
+        status: Status,
+    ) -> Result<Ran> {
+        let (_, effects) = self.step(Event::Postponed { owner, seq })?;
+        self.apply(&export.core, effects)?;
+        lock(&self.table)?.postponed.bump(
+            "owner_apply_postponed",
+            &format_args!(
+                "owner {:032x} position {}, errno {}",
+                owner.0, seq.0, status.0
+            ),
+        );
+        Err(DELAY)
+    }
+
     /// Run one change of the caller's log, if it is the next one.
     pub(super) fn change(
         &self,
@@ -193,12 +214,7 @@ impl Ownership {
         }
         let number = GrantId(args.grant.0);
         let seq = Position(args.at.seq.0);
-        // A change that cannot be read fails where it is placed.
-        let names = NameChange::of(&args.change).ok().flatten();
-        let class = match args.change {
-            wire::Change::Write { .. } | wire::Change::Setattr { .. } => Class::Data,
-            _ => Class::Names,
-        };
+        let (names, class) = kind_of(&args.change);
         let turn = self.turn(owner, number, seq, class, &made)?;
         let recovery = made.recovery.clone();
         let mut lent = turn.folder.as_ref().map(|folder| Lent {
@@ -247,23 +263,10 @@ impl Ownership {
         if let Err(stopped) = &ran
             && redo::postpone(class, stopped.cause(), stopped.reached)
         {
-            // Not taken: the holder sends it again, and it runs when the
-            // machine can.
-            let (_, effects) = self.step(Event::Postponed { owner, seq })?;
-            self.apply(&export.core, effects)?;
-            lock(&self.table)?.postponed.bump(
-                "owner_apply_postponed",
-                &format_args!(
-                    "owner {:032x} position {}, errno {}",
-                    owner.0, seq.0, stopped.status.0
-                ),
-            );
-            return Err(DELAY);
+            return self.postponed(export, owner, seq, stopped.status);
         }
         let ran = ran.map_err(|stopped| stopped.status);
-        if made.repeat.is_some() {
-            made.repeat = Some(turn.after);
-        }
+        made.repeat = made.repeat.and(Some(turn.after));
         if let Err(status) = &ran {
             let folder = turn.folder.as_ref();
             super::refusal::report_failed(owner, folder, seq.0, &args.change, *status);
@@ -358,6 +361,16 @@ impl Ownership {
         export.core.made_outside(&std::mem::take(&mut lent.moved));
         Ok(ran?)
     }
+}
+
+/// What a change takes and leaves by name, and how it is run again. One that
+/// cannot be read fails where it is placed.
+fn kind_of(change: &wire::Change<'_>) -> (Option<NameChange>, Class) {
+    let class = match change {
+        wire::Change::Write { .. } | wire::Change::Setattr { .. } => Class::Data,
+        _ => Class::Names,
+    };
+    (NameChange::of(change).ok().flatten(), class)
 }
 
 /// A change that ran, before it is given its boot.
