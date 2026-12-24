@@ -333,7 +333,12 @@ impl Mount {
                 opened: Some(GrantId(open.grant)),
             };
             let change = Change::Drop { id: Made(node.0) };
-            self.append(asked, &mut state, named, Said::of(node), change)?;
+            // Not what answers this request.
+            let said = Said {
+                answers: None,
+                ..Said::of(node)
+            };
+            self.append(asked, &mut state, named, said, change)?;
         }
         drop(state);
         self.client.local_close(open.id);

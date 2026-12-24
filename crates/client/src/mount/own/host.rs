@@ -69,7 +69,7 @@ impl Mount {
     /// Borrow folders of the server: run the link of `owner` on its own
     /// connection.
     pub fn lend(self: &Arc<Self>, route: Route, owner: ownership::OwnerId) -> io::Result<()> {
-        self.reconcile_locks()?;
+        self.reconcile()?;
         let mut link = self.line(owner);
         let mount = Arc::downgrade(self);
         thread::Builder::new().spawn(move || {
