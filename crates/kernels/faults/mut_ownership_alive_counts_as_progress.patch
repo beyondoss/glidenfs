@@ -1,9 +1,9 @@
 RENEW, which gets nothing given back, starts the owner's time again.
 verus: refused
-tests: an_owner_that_gets_nowhere_is_over_after_a_lease
+tests: an_owner_that_gets_nowhere_is_over_two_leases_later
 --- a/crates/kernels/src/ownership/server.rs
 +++ b/crates/kernels/src/ownership/server.rs
-@@ -616,7 +616,10 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
+@@ -648,7 +648,10 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
          Event::SyncFailed { owner } => sync_failed(s, owner),
          Event::Adopt { owner, number } => out(adopt(s, owner, number)),
          Event::Release { owner, number } => release(s, owner, number),

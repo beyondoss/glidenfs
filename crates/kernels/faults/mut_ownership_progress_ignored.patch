@@ -3,7 +3,7 @@ verus: refused
 tests: an_owner_that_moves_on_is_kept_for_five_leases
 --- a/crates/kernels/src/ownership/server/overdue.rs
 +++ b/crates/kernels/src/ownership/server/overdue.rs
-@@ -216,7 +216,7 @@ pub(super) fn moved_on(s: Server, owner: OwnerId, now: Millis) -> (result: Serve
+@@ -237,7 +237,7 @@ pub(super) fn moved_on(s: Server, owner: OwnerId, now: Millis) -> (result: Serve
      {
          let stall = s.stalls[i];
          if find_grant_owner(&s.grants, stall.number, owner) {

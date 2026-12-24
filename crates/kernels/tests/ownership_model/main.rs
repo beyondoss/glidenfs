@@ -10,7 +10,9 @@
 //!
 //! Liveness: from every state where someone waits, a fair run (holders send,
 //! messages arrive, holders ask to own again at once, time passes) serves
-//! them within a bounded number of rounds.
+//! them within a bounded number of rounds. That time passes is the
+//! assumption a holder that never answers a recall (`mute`) needs: it is
+//! overdue a lease after someone waits, and ended a lease later.
 //!
 //! What is left out is listed in `ownership`'s header.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]

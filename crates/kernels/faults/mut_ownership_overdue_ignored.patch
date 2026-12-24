@@ -1,14 +1,14 @@
-An owner that had its time to give a recalled grant back is left standing.
+An owner that had its time to give a recalled grant back is renewed for ever.
 verus: refused
-tests: an_owner_that_gets_nowhere_is_over_after_a_lease
+tests: an_owner_that_gets_nowhere_is_over_two_leases_later
 --- a/crates/kernels/src/ownership/server/access.rs
 +++ b/crates/kernels/src/ownership/server/access.rs
-@@ -134,7 +134,7 @@ fn quiet(s: &Server, i: usize, who: OwnerId, now: Millis) -> (found: Option<usiz
-         return None;
+@@ -180,7 +180,7 @@ fn fence(s: Server, i: usize, who: OwnerId, now: Millis) -> (result: Server)
+             assert(s.logs@[l as int].owner != s.logs@[k].owner);
+         }
      }
-     let l = find_log(&s.logs, owner)?;
--    if s.logs[l].lapsed || s.logs[l].ending || is_overdue(s, s.grants[i].number, now) {
-+    if s.logs[l].lapsed || s.logs[l].ending {
-         assert(late(*s, owner, now) || s.logs@[l as int].lapsed || s.logs@[l as int].ending);
-         Some(l)
-     } else {
+-    if owner.0 == who.0 || log.fenced.is_some() || !is_overdue(&s, s.grants[i].number, now) {
++    if owner.0 == who.0 || log.fenced.is_some() || is_overdue(&s, s.grants[i].number, now) || true {
+         return s;
+     }
+     assert(super::grant_overdue(s, s.grants@[i as int], now));

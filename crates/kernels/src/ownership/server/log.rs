@@ -94,7 +94,8 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
                 && result.0.logs@[i].boot == boot && result.0.logs@[i].started == seq
                 && result.0.logs@[i].applied.0 < seq.0,
         !(result.1 is Apply) ==> result.0 == s,
-        !(result.1 is Synced || result.1 is Admit || result.1 is Flush || result.1 is Granted),
+        !(result.1 is Synced || result.1 is Admit || result.1 is Flush || result.1 is Granted
+            || result.1 is Renewed),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
 {
     let stale = Reply::Stale { number };
@@ -145,7 +146,7 @@ pub(super) fn finished(
         result.0.last == s.last,
         kept(result.0.grants@, s.grants@),
         !(result.1.reply is Apply || result.1.reply is Synced || result.1.reply is Stale
-            || result.1.reply is Admit || result.1.reply is Granted),
+            || result.1.reply is Admit || result.1.reply is Granted || result.1.reply is Renewed),
         explained(s, Event::Finished { owner, seq, errno }, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) && o != owner ==> #[trigger] has_owner(result.0.grants@, o),

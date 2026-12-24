@@ -124,3 +124,5 @@ mut_ownership_two_names_refused
 mut_ownership_overdue_ignored
 mut_ownership_progress_ignored
 mut_ownership_alive_counts_as_progress
+mut_ownership_overdue_renewed
+mut_ownership_overdue_ended_at_once
