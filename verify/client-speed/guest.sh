@@ -11,18 +11,22 @@ ip link set lo up; ip addr add 172.16.0.2/30 dev eth0; ip link set eth0 up; ip r
 for arg in $(cat /proc/cmdline); do case $arg in SIDE=*|SERVER=*|CLIENT=*|TRIAL=*|LOADS=*|DIAG=*) export "$arg" ;; esac; done
 LOADS=${LOADS:-git,npm,untar,cargo,sqlite,meta,seq}
 S=/srv/speed
-rec() { printf 'R\t%s\t%s\t%s\t%s\t%s\n' "$SIDE" "$TRIAL" "$1" "$2" "$3"; }
+# E is B with the client in /srv/new; F is a mount that does nothing.
+LABEL=$SIDE BIN=/srv/br_mount
+if [ "$SIDE" = E ]; then SIDE=B BIN=/srv/new/br_mount; fi
+rec() { printf 'R\t%s\t%s\t%s\t%s\t%s\n' "$LABEL" "$TRIAL" "$1" "$2" "$3"; }
 die() { echo "GUEST-FAIL $*"; sync; reboot -f; }
 remote() { ssh -i /srv/key -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "root@$SERVER" "$@"; }
 
 mkfs.ext4 -q -F /dev/vdb || die mkfs
 mkdir -p /mnt/local /mnt/s /mnt/b && mount /dev/vdb /mnt/local || die local
-cp -r /srv/npmcache /srv/cargo-home /mnt/local/ || die caches
+[ ! -e /srv/npmcache ] || cp -r /srv/npmcache /srv/cargo-home /mnt/local/ || die caches
 sync
 
 opts=vers=4.1,proto=tcp,sec=sys,hard
 case $SIDE in
 A) MNT=/mnt/local; W=/mnt/local/w; EXPORT= ;;
+F) MNT=/mnt/b; W=/mnt/b; EXPORT= ;;
 B) MNT=/mnt/b; W=/mnt/b/w; EXPORT=/data/real/e1/v000 ;;
 C) MNT=/mnt/s; W=/mnt/s/w; EXPORT=/data/real/e1/v000; SPEC=$SERVER:/v000 ;;
 D) MNT=/mnt/s; W=/mnt/s/w; EXPORT=/data/real/e1/v000; SPEC=$SERVER:/data/real/e1/v000 ;;
@@ -30,7 +34,7 @@ esac
 case $SIDE in
 B)
   mkdir -p /mnt/local/ring
-  /srv/br_mount /mnt/b /mnt/local/ring "$SERVER:2049" v000 2>/tmp/client.log &
+  $BIN /mnt/b /mnt/local/ring "$SERVER:2049" v000 2>/tmp/client.log &
   for _ in $(seq 200); do mountpoint -q /mnt/b && break; sleep 0.1; done
   # A folder is lent once something is made in it.
   stat /mnt/b >/dev/null && mkdir $W || die "our mount: $(cat /tmp/client.log)"
@@ -41,6 +45,9 @@ C|D)
   mount -t nfs4 -o $opts $SPEC /mnt/s || die mount
   mkdir $W || die mkdir ;;
 A) mkdir $W ;;
+F) /srv/br_null /mnt/b 2>/tmp/client.log &
+  for _ in $(seq 200); do mountpoint -q /mnt/b && break; sleep 0.1; done
+  mountpoint -q /mnt/b || die "null mount: $(cat /tmp/client.log)" ;;
 esac
 
 # What makes what was done durable.
@@ -88,13 +95,26 @@ same() {
   python3 -I $S/manifest.py $W/$1 >/tmp/guest.manifest || die "guest manifest $1"
   remote python3 -I /root/manifest.py $EXPORT/w/$1 >/tmp/server.manifest || die "server manifest $1"
   if cmp -s /tmp/guest.manifest /tmp/server.manifest; then
-    echo "SAME $SIDE $TRIAL $1 $(wc -l </tmp/guest.manifest) entries"
+    echo "SAME $LABEL $TRIAL $1 $(wc -l </tmp/guest.manifest) entries"
   else
-    echo "DIFFER $SIDE $TRIAL $1"; diff /tmp/guest.manifest /tmp/server.manifest | head -20
+    echo "DIFFER $LABEL $TRIAL $1"; diff /tmp/guest.manifest /tmp/server.manifest | head -20
     die "trees differ after $1"
   fi
 }
 has() { case ,$LOADS, in *,$1,*) return 0 ;; esac; return 1; }
+
+if has lat; then
+  # Creates last: they leave a large folder.
+  for kind in chmod utimes write create; do
+    d=$W/lat-$kind
+    [ $SIDE = F ] && d=$W
+    [ $SIDE = F ] || mkdir $d || die "mkdir lat"
+    v=$(python3 -I $S/lat.py $d $kind 10000 2>/tmp/load.out) || die "lat $kind: $(tail -3 /tmp/load.out)"
+    rec lat-$kind "${v#* }" us
+    [ $SIDE = F ] || { durable || die "sync after lat $kind"; same lat-$kind; }
+  done
+fi
+if [ $SIDE = F ]; then echo GUEST-DONE; sync; reboot -f; fi
 
 rec ping "$(ping -c 20 -i 0.05 -q $SERVER | awk -F/ '/^rtt/{print $5}')" ms
 if has git || has npm; then

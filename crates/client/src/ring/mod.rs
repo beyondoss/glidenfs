@@ -28,6 +28,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// The length of one segment. An entry never crosses one.
@@ -101,13 +102,35 @@ struct Meta {
     effect: files::Effect,
 }
 
+/// Where one entry is. It can be read without the log: a segment is never
+/// written over, and one unlinked since stays readable through this.
+pub struct Located {
+    file: Arc<File>,
+    at: u64,
+    length: usize,
+}
+
+impl Located {
+    /// Read the entry and check it is whole.
+    pub fn read(&self) -> io::Result<Entry> {
+        let mut bytes = vec![0; self.length];
+        self.file.read_exact_at(&mut bytes, self.at)?;
+        let Some((stamp, _)) = format::read(&bytes) else {
+            let why = "an indexed entry is no longer whole";
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        };
+        bytes.drain(..format::HEADER);
+        Ok(Entry { stamp, bytes })
+    }
+}
+
 /// One owner's log.
 pub struct Ring {
     folder: PathBuf,
     owner: OwnerId,
     /// The segments that hold an entry still wanted, oldest first, by the
     /// position of their first entry.
-    segments: VecDeque<(u64, File)>,
+    segments: VecDeque<(u64, Arc<File>)>,
     /// Where the next entry goes in the newest.
     end: u64,
     /// The entries not yet released, oldest first, with no gap.
@@ -116,6 +139,8 @@ pub struct Ring {
     data: HashMap<NodeId, VecDeque<Position>>,
     /// How often entries have left.
     released: u64,
+    /// Where the next entry is put together, kept so that none allocates.
+    scratch: Vec<u8>,
 }
 
 fn name(folder: &Path, first: u64) -> PathBuf {
@@ -151,6 +176,7 @@ impl Ring {
             entries: VecDeque::new(),
             data: HashMap::new(),
             released: 0,
+            scratch: Vec::new(),
         };
         let mut over = false;
         for first in found(folder)? {
@@ -194,7 +220,7 @@ impl Ring {
             if stamp.position.0 != expected {
                 break false;
             }
-            self.index(stamp, first, at, bytes.len(), change)?;
+            self.index(stamp, first, at, bytes.len(), files::Effect::of(change)?);
             expected += 1;
             at += (bytes.len() as u64).next_multiple_of(PAGE);
         };
@@ -210,20 +236,12 @@ impl Ring {
             file.set_len(at)?;
             preallocate(&file)?;
         }
-        self.segments.push_back((first, file));
+        self.segments.push_back((first, Arc::new(file)));
         self.end = at;
         Ok(whole_to_its_end)
     }
 
-    fn index(
-        &mut self,
-        stamp: Stamp,
-        segment: u64,
-        at: u64,
-        length: usize,
-        change: &[u8],
-    ) -> io::Result<()> {
-        let effect = files::Effect::of(change)?;
+    fn index(&mut self, stamp: Stamp, segment: u64, at: u64, length: usize, effect: files::Effect) {
         if effect.is_data() {
             let positions = self.data.entry(stamp.node).or_default();
             positions.push_back(stamp.position);
@@ -235,7 +253,6 @@ impl Ring {
             length,
             effect,
         });
-        Ok(())
     }
 
     /// The position the next entry must have, if the log holds one.
@@ -274,24 +291,42 @@ impl Ring {
                 "a position that is not the next",
             ));
         }
-        let mut out = Output::default();
-        time.encode(&mut out)
-            .and_then(|()| change.encode(&mut out))
+        let mut out = Output(std::mem::take(&mut self.scratch));
+        let written = self.write(&mut out, stamp, time, change);
+        self.scratch = out.0;
+        written
+    }
+
+    /// Put the entry together in `out` and write it.
+    fn write(
+        &mut self,
+        out: &mut Output,
+        stamp: Stamp,
+        time: Time,
+        change: &Change<'_>,
+    ) -> io::Result<()> {
+        out.0.clear();
+        out.0.resize(format::HEADER, 0);
+        time.encode(out)
+            .and_then(|()| change.encode(out))
             .map_err(|_malformed| {
                 io::Error::new(io::ErrorKind::InvalidInput, "a change too long to log")
             })?;
-        let bytes = format::entry(&stamp, &out.0)?;
-        let pages = bytes.len() as u64;
+        let length = out.0.len();
+        let effect = files::Effect::written_as(change, length - format::HEADER);
+        format::seal(&stamp, &mut out.0)?;
+        let pages = out.0.len() as u64;
         if self.segments.is_empty() || self.end + pages > SEGMENT {
             self.begin(stamp.position.0)?;
         }
         let Some((segment, file)) = self.segments.back() else {
             return Err(io::Error::other("no segment to write"));
         };
-        file.write_all_at(&bytes, self.end)?;
+        file.write_all_at(&out.0, self.end)?;
         let (segment, at) = (*segment, self.end);
         self.end += pages;
-        self.index(stamp, segment, at, format::HEADER + out.0.len(), &out.0)
+        self.index(stamp, segment, at, length, effect);
+        Ok(())
     }
 
     fn begin(&mut self, first: u64) -> io::Result<()> {
@@ -303,7 +338,7 @@ impl Ring {
             .open(name(&self.folder, first))?;
         preallocate(&file)?;
         file.write_all_at(&format::segment_header(self.owner), 0)?;
-        self.segments.push_back((first, file));
+        self.segments.push_back((first, Arc::new(file)));
         self.end = PAGE;
         Ok(())
     }
@@ -314,27 +349,29 @@ impl Ring {
         self.entries.get(at)
     }
 
-    fn file(&self, segment: u64) -> io::Result<&File> {
+    fn file(&self, segment: u64) -> io::Result<&Arc<File>> {
         let found = self.segments.iter().find(|(first, _)| *first == segment);
         found
             .map(|(_, file)| file)
             .ok_or_else(|| io::Error::other("the index names a segment that has gone"))
     }
 
-    /// The entry at `position`, if the log holds it.
-    pub fn entry(&self, position: Position) -> io::Result<Option<Entry>> {
+    /// Where the entry at `position` is, if the log holds it.
+    pub fn locate(&self, position: Position) -> io::Result<Option<Located>> {
         let Some(meta) = self.meta(position) else {
             return Ok(None);
         };
-        let mut bytes = vec![0; meta.length];
-        self.file(meta.segment)?
-            .read_exact_at(&mut bytes, meta.at)?;
-        let Some((stamp, _)) = format::read(&bytes) else {
-            let why = "an indexed entry is no longer whole";
-            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
-        };
-        bytes.drain(..format::HEADER);
-        Ok(Some(Entry { stamp, bytes }))
+        Ok(Some(Located {
+            file: Arc::clone(self.file(meta.segment)?),
+            at: meta.at,
+            length: meta.length,
+        }))
+    }
+
+    /// The entry at `position`, if the log holds it.
+    pub fn entry(&self, position: Position) -> io::Result<Option<Entry>> {
+        let found = self.locate(position)?;
+        found.map(|found| found.read()).transpose()
     }
 
     /// The entry that request `unique` of this boot and mount wrote, if it

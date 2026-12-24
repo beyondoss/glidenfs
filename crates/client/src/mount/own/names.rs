@@ -151,7 +151,7 @@ impl Mount {
             None => {
                 // A link's text never changes.
                 let handle = super::held(&self.owner.state(), node)?;
-                let target = self.client.readlink(&asked.cred, &handle.0)?;
+                let target = self.client.readlink(asked.caller.cred(), &handle.0)?;
                 self.owner.state().tree.set_target(node, target.clone())?;
                 target
             }
@@ -263,7 +263,7 @@ impl Mount {
         let node = state.next_made();
         // A set-group-id folder gives its group, and itself to a new folder.
         let inherits = attr.mode & SET_GROUP != 0;
-        let gid = if inherits { attr.gid } else { asked.cred.gid };
+        let gid = if inherits { attr.gid } else { asked.caller.gid() };
         let mode = if inherits && matches!(new, New::Folder {}) {
             mode | SET_GROUP
         } else {
@@ -282,7 +282,7 @@ impl Mount {
             id: Made(node.0),
             new,
             mode,
-            uid: asked.cred.uid,
+            uid: asked.caller.uid(),
             gid,
         };
         Ok(match self.append(asked, state, named, said, change)? {
@@ -471,7 +471,7 @@ fn set_of(asked: &Asked<'_, '_>, attr: &Attr, changes: Changes) -> Result<SetAtt
         mode: changes.set.mode.map(|mode| mode & 0o7777),
         ..changes.set
     };
-    let member = |gid| gid == asked.cred.gid || asked.cred.groups.contains(&gid);
+    let member = |gid| asked.caller.member(gid);
     if let Some(size) = set.size {
         match attr.kind {
             FileType::Regular => {}
@@ -494,7 +494,7 @@ fn set_of(asked: &Asked<'_, '_>, attr: &Attr, changes: Changes) -> Result<SetAtt
     }
     // chmod by one outside the file's group drops set-group-id.
     if let Some(mode) = set.mode
-        && asked.cred.uid != 0
+        && asked.caller.uid() != 0
         && !member(set.gid.unwrap_or(attr.gid))
     {
         set.mode = Some(mode & !SET_GROUP);

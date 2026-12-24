@@ -340,8 +340,14 @@ impl Tree {
     /// The chain of each name of `node` that is known: two names in one folder
     /// are its chain twice.
     pub fn named_chains(&self, node: NodeId) -> Vec<Chain> {
+        let chains = self.chains(node);
+        // An object with one name is in one folder once: nothing to count, and
+        // counting reads every name of the folder.
+        if self.nodes.get(&node).is_some_and(|k| k.now.links <= 1) {
+            return chains;
+        }
         let mut all = Vec::new();
-        for chain in self.chains(node) {
+        for chain in chains {
             let folder = chain.len().checked_sub(2).and_then(|at| chain.get(at));
             let names = folder
                 .and_then(|folder| self.nodes.get(folder))

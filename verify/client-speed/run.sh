@@ -19,7 +19,7 @@ for t in $(seq $from $to); do
   order=$(echo $sides | awk -v t=$t '{for(i=0;i<NF;i++) printf "%s ", $(((i+t-1)%NF)+1)}')
   for side in $order; do
     case $side in
-      B|C) remote bash /root/cs/server.sh start owners /opt/br $CLIENT $SERVER >>$out/server.log 2>&1 || { echo "server start failed $side"; continue; } ;;
+      B|C|E) remote bash /root/cs/server.sh start owners /opt/br $CLIENT $SERVER >>$out/server.log 2>&1 || { echo "server start failed $side"; continue; } ;;
       D) remote bash /root/cs/server.sh start nfsd /opt/br $CLIENT $SERVER >>$out/server.log 2>&1 || { echo "server start failed $side"; continue; } ;;
     esac
     cat >$out/vm.json <<J
@@ -36,7 +36,7 @@ J
     grep -a -E '^(R|OPS|WIRE|SAME|DIFFER|CLIENTLOG|GUEST)' $out/console-$t-$side.log | tr -d '\r' >$out/result-$t-$side.tsv
     grep -a -E '^(GUEST-FAIL|DIFFER)' $out/result-$t-$side.tsv | head -5
     grep -aq GUEST-DONE $out/result-$t-$side.tsv || echo "NOT DONE $t $side"
-    case $side in B|C) remote 'grep -a -E "ERROR|WARN|panic" /var/tmp/glide.err | head -20' >$out/server-$t-$side.err ;; esac
+    case $side in B|C|E) remote 'grep -a -E "ERROR|WARN|panic" /var/tmp/glide.err | head -20' >$out/server-$t-$side.err ;; esac
     grep -aq '^DIFFER' $out/result-$t-$side.tsv && { echo STOP-DIFFER; exit 1; }
   done
 done

@@ -5,8 +5,8 @@
 set -uo pipefail
 HERE=$HOME/.cache/tmp
 . "$HERE/builder-pool/pool-lib.sh"
-EV=$HERE/gnfs-v/thin/br-rig; EVROOT=$EV; mkdir -p $EV
-log() { echo "[br] $*" >&2; }
+EV=${RIG:-$HERE/gnfs-v/thin/br-rig}; EVROOT=$EV; mkdir -p $EV
+log() { echo "[${PFX:-br}] $*" >&2; }
 die() { log "$*"; exit 1; }
 eval "$(sed -n -e '/^SSHO=(/,/^rsshi()/p' -e '/^terminate() {/,/^}/p' -e '/^launch() {/,/^}/p' "$HERE/gnfs-hegel-aws.sh" | sed -e 's/--cpu-options NestedVirtualization=enabled/${NEST:-}/' -e 's/usw2-az1 usw2-az2 usw2-az3 usw2-az4/${AZS:-usw2-az2}/')"
 one() {
@@ -15,7 +15,7 @@ one() {
   IID="" IP="" TORE=0 NEST=""
   [ $side = client ] && NEST="--cpu-options NestedVirtualization=enabled"
   if [ $side = server ]; then TYPES="c8id.2xlarge m8id.2xlarge r8id.2xlarge m6id.2xlarge c6id.2xlarge"; else TYPES="r8id.2xlarge c8id.2xlarge m8id.2xlarge"; fi
-  launch "$(cat $HERE/gnfs-record-aws.d/ami)" 60 "br-$side"
+  launch "$(cat $HERE/gnfs-record-aws.d/ami)" 60 "${PFX:-br}-$side"
   echo "IID=$IID IP=$IP TYPE=$TYPE PRICE=$PRICE AZ=$AZ" >$EV/$side
   aws ec2 create-tags --resources "$IID" --tags "Key=beyond-proof-expires,Value=$(($(date +%s) + 18000))" >/dev/null 2>&1
   rssh "sudo shutdown -h +290" >/dev/null 2>&1

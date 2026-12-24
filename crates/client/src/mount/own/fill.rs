@@ -71,7 +71,7 @@ impl Mount {
             return Ok(true);
         }
         let handle = held(&self.owner.state(), folder)?;
-        let found = match self.everything(&asked.cred, &handle.0) {
+        let found = match self.everything(asked.caller.cred(), &handle.0) {
             Ok(found) => found,
             Err(nfs::Error::Status { status, .. }) if status == ACCESS => return Ok(false),
             Err(e) => return Err(e.into()),
@@ -131,7 +131,7 @@ impl Mount {
         }
         self.settle(asked.unique)?;
         let handle = held(&self.owner.state(), node)?;
-        let attr = self.client.getattr(&asked.cred, &handle.0)?;
+        let attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
         let mut state = self.owner.state();
         state.tree.refresh(node, attr)?;
         state.tree.fresh(node, grant)?;

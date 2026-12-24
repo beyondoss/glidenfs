@@ -85,7 +85,9 @@ impl<'a> Xdr<'a> for Held {
             grants,
             base,
             applied,
-            written,
+            // The ring says it: every change moves it, and a holder taken up
+            // counts it again from the entries there. `applied` stands in.
+            written: _,
             entries: _,
             bytes: _,
             locks,
@@ -109,7 +111,7 @@ impl<'a> Xdr<'a> for Held {
             boot.0,
             base.0,
             applied.0,
-            written.0,
+            applied.0,
             next.0,
             *generation,
             lease.0,

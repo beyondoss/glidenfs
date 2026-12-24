@@ -393,19 +393,28 @@ impl Slot {
 
 /// The free buffers of one kind.
 pub(super) struct Pool {
-    free: Mutex<Vec<Slot>>,
+    free: Mutex<Free>,
     returned: Condvar,
+}
+
+/// The buffers not in use, and how many wait for one.
+struct Free {
+    slots: Vec<Slot>,
+    waiting: usize,
 }
 
 impl Pool {
     pub(super) fn new(free: Vec<Slot>) -> Self {
         Self {
-            free: Mutex::new(free),
+            free: Mutex::new(Free {
+                slots: free,
+                waiting: 0,
+            }),
             returned: Condvar::new(),
         }
     }
 
-    fn free(&self) -> std::sync::MutexGuard<'_, Vec<Slot>> {
+    fn free(&self) -> std::sync::MutexGuard<'_, Free> {
         lock(&self.free)
     }
 
@@ -413,24 +422,32 @@ impl Pool {
     pub(super) fn take(self: &Arc<Self>) -> Slot {
         let mut free = self.free();
         loop {
-            if let Some(slot) = free.pop() {
+            if let Some(slot) = free.slots.pop() {
                 return slot.returning_to(self);
             }
+            free.waiting += 1;
             free = self
                 .returned
                 .wait(free)
                 .unwrap_or_else(PoisonError::into_inner);
+            free.waiting -= 1;
         }
     }
 
     pub(super) fn try_take(self: &Arc<Self>) -> Option<Slot> {
-        let slot = self.free().pop()?;
+        let slot = self.free().slots.pop()?;
         Some(slot.returning_to(self))
     }
 
     fn put(&self, slot: Slot) {
-        self.free().push(slot);
-        self.returned.notify_one();
+        let mut free = self.free();
+        free.slots.push(slot);
+        // A signal is a system call, made for every request if not asked.
+        let waited = free.waiting > 0;
+        drop(free);
+        if waited {
+            self.returned.notify_one();
+        }
     }
 }
 

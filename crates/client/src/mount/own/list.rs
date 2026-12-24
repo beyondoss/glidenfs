@@ -163,7 +163,7 @@ impl Mount {
         loop {
             let page = self
                 .client
-                .readdir(&asked.cred, &folder.0, from, verifier)?;
+                .readdir(asked.caller.cred(), &folder.0, from, verifier)?;
             verifier = page.verifier;
             let last = page.entries.last().map(|entry| entry.cookie);
             let state = self.owner.state();

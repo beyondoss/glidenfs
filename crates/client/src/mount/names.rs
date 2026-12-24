@@ -51,7 +51,7 @@ impl Mount {
 
     pub(super) fn lookup(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
         let folder = self.target(asked)?;
-        match self.client.lookup(&asked.cred, &folder.0, name) {
+        match self.client.lookup(asked.caller.cred(), &folder.0, name) {
             Ok(object) => Ok(Reply::Data(self.found(asked.node, name, &object)?.to_vec())),
             Err(e) => {
                 if attr_missing(&e) {
@@ -88,7 +88,7 @@ impl Mount {
     pub(super) fn getattr(&self, asked: &mut Asked<'_, '_>) -> Handled {
         self.not_owned(asked.node);
         let handle = self.target(asked)?;
-        let attr = self.client.getattr(&asked.cred, &handle.0)?;
+        let attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
         self.attributes(asked.node, attr)
     }
 
@@ -98,11 +98,11 @@ impl Mount {
         asked: &mut Asked<'_, '_>,
         handle: Handle,
     ) -> Result<Option<u32>, Step> {
-        let attr = self.client.getattr(&asked.cred, &handle.0)?;
+        let attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
         if attr.kind != FileType::Regular || attr.mode & SET_ID == 0 {
             return Ok(None);
         }
-        let member = attr.gid == asked.cred.gid || asked.cred.groups.contains(&attr.gid);
+        let member = asked.caller.member(attr.gid);
         let mode = privileges::after_change(attr.mode, SetId::Clear { member });
         Ok((mode != attr.mode).then_some(mode))
     }
@@ -123,13 +123,13 @@ impl Mount {
         }
         let attr = asked
             .once
-            .setattr(&asked.cred, &handle.0, open.map(OpenId), &set)?;
+            .setattr(asked.caller.cred(), &handle.0, open.map(OpenId), &set)?;
         self.attributes(asked.node, attr)
     }
 
     pub(super) fn readlink(&self, asked: &mut Asked<'_, '_>) -> Handled {
         let handle = self.target(asked)?;
-        Ok(Reply::Data(self.client.readlink(&asked.cred, &handle.0)?))
+        Ok(Reply::Data(self.client.readlink(asked.caller.cred(), &handle.0)?))
     }
 
     /// MKDIR, SYMLINK, and MKNOD of anything but a regular file.
@@ -141,7 +141,7 @@ impl Mount {
         mode: u32,
     ) -> Handled {
         let folder = self.target(asked)?;
-        let object = asked.once.make(&asked.cred, &folder.0, name, new, mode)?;
+        let object = asked.once.make(asked.caller.cred(), &folder.0, name, new, mode)?;
         Ok(Reply::Data(self.found(asked.node, name, &object)?.to_vec()))
     }
 
@@ -171,14 +171,14 @@ impl Mount {
         let (id, object) =
             asked
                 .once
-                .open(&asked.cred, &folder.0, name, nfs::Access::Write, how)?;
+                .open(asked.caller.cred(), &folder.0, name, nfs::Access::Write, how)?;
         self.client.request(nfs::Unique(asked.unique)).close(id)?;
         Ok(Reply::Data(self.found(asked.node, name, &object)?.to_vec()))
     }
 
     pub(super) fn remove(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
         let folder = self.target(asked)?;
-        asked.once.remove(&asked.cred, &folder.0, name)?;
+        asked.once.remove(asked.caller.cred(), &folder.0, name)?;
         self.owner.state().tree.removed(asked.node, name)?;
         Ok(Reply::Data(Vec::new()))
     }
@@ -201,7 +201,7 @@ impl Mount {
         };
         asked
             .once
-            .rename(&asked.cred, &source.0, name, &target.0, new)?;
+            .rename(asked.caller.cred(), &source.0, name, &target.0, new)?;
         self.owner.state().tree.renamed(from, name, to, new)?;
         Ok(Reply::Data(Vec::new()))
     }
@@ -212,8 +212,8 @@ impl Mount {
             let state = self.owner.state();
             (held(&state, node)?, held(&state, folder)?)
         };
-        asked.once.link(&asked.cred, &object.0, &into.0, name)?;
-        let linked = self.client.lookup(&asked.cred, &into.0, name)?;
+        asked.once.link(asked.caller.cred(), &object.0, &into.0, name)?;
+        let linked = self.client.lookup(asked.caller.cred(), &into.0, name)?;
         Ok(Reply::Data(self.found(folder, name, &linked)?.to_vec()))
     }
 }

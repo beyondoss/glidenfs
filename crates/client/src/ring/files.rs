@@ -33,21 +33,27 @@ impl Effect {
             |_| io::Error::new(io::ErrorKind::InvalidData, "a whole entry does not decode");
         let mut input = Input(bytes);
         Time::decode(&mut input).map_err(malformed)?;
-        Ok(match Change::decode(&mut input).map_err(malformed)? {
+        let change = Change::decode(&mut input).map_err(malformed)?;
+        Ok(Self::written_as(&change, bytes.len()))
+    }
+
+    /// Of `change`, logged as `length` bytes of XDR.
+    pub(super) fn written_as(change: &Change<'_>, length: usize) -> Self {
+        match *change {
             Change::Write { offset, data, .. } => {
                 // The data is the last field, padded to four bytes.
                 let padded = data.0.len().next_multiple_of(4);
                 Self::Write {
                     offset,
                     length: data.0.len(),
-                    from: bytes.len() - padded,
+                    from: length - padded,
                 }
             }
             Change::Setattr { set, .. } => {
                 set.size.map_or(Self::None, |size| Self::Truncate { size })
             }
             _ => Self::None,
-        })
+        }
     }
 
     /// Bytes of data written.
