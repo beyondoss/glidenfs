@@ -3,7 +3,7 @@
 
 Every number is appended to <out>/raw.jsonl and printed, so a lost machine still leaves the log.
 """
-import collections, glob, json, os, re, shutil, signal, subprocess, sys, threading, time, urllib.error, urllib.request
+import collections, glob, json, mmap, os, re, shutil, signal, subprocess, sys, threading, time, urllib.error, urllib.request
 
 MODE, BIN, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
 SMOKE = MODE == "smoke"
@@ -385,11 +385,132 @@ def one_size(n, size, queues):
     rec("size", n=n, size_gib=size, queues=queues, proc=proc_sample(), unmounted=unmounted, kernel_before=k0, kernel=kernel_sample(f"{tag}-idle"))
     shutil.copy(f"/proc/{daemon.pid}/smaps", f"{OUT}/smaps-{tag}")
     shutil.copy(f"{OUT}/glidefs-{tag}.log", f"{OUT}/live-{tag}.log")  # the allocator's last table with the devices attached
+    if (n, size, queues) == (32, 1024, 4):
+        sleep_cycles(names[0], mounts[0], size, cache)
+        given_back(names, mounts, cache)
+        mounts, names = [], []
     for m in mounts:
         sh("umount", m)
     for x in names:
         on_export("DELETE", x, extra="&purge=true")
     stop(cache)
+
+# ---------------------------------------------------------------- what a sleeping volume costs
+def read4k(path):
+    """One 4 KiB read that reaches the device."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    buf = mmap.mmap(-1, 4096)
+    assert os.preadv(fd, [buf], 0) == 4096
+    os.close(fd)
+
+def one_cycle(name, mnt, size, dirty_mib):
+    if dirty_mib:
+        with open(f"{mnt}/dirty", "wb") as f:
+            for _ in range(dirty_mib):
+                f.write(os.urandom(256) + bytes((1 << 20) - 256))
+            os.fsync(f.fileno())
+    i = info(name)
+    at = f"pool={i['pool']}&inc={i['inc']}"
+    out = {}
+
+    def step(label, fn):
+        mark, t = s3_mark(), time.monotonic()
+        fn()
+        ms = (time.monotonic() - t) * 1000
+        with open(S3LOG, "rb") as f:
+            f.seek(mark)
+            ops = collections.Counter(re.findall(r" s3_(\w+) ", f.read().decode(errors="replace")))
+        out[label] = dict(ms=round(ms, 2), s3=dict(ops))
+
+    def ok(r):
+        assert r[0] in (200, 201), r
+        return r
+
+    step("unmount", lambda: sh("umount", mnt))
+    step("drain", lambda: ok(api("POST", f"/api/exports/{name}/drain?{at}")))
+    step("release", lambda: ok(api("DELETE", f"/api/exports/{name}?{at}")))
+    dev = []
+    step("attach", lambda: dev.append(ok(api("PUT", f"/api/exports/{name}?intent=attach&holder=1:1&class=instance&{at}",
+                                             dict(size_gb=size, transport="ublk")))))
+    device = info(name)["device"]
+    step("mount", lambda: sh("mount", device, mnt))
+    step("first_read", lambda: read4k(f"{mnt}/four"))
+    return out
+
+def cycles(name, mnt, size, dirty_mib, count, netem_ms):
+    rows = [one_cycle(name, mnt, size, dirty_mib) for _ in range(count)]
+    summary = {}
+    for label in rows[0]:
+        ms = sorted(r[label]["ms"] for r in rows)
+        total = collections.Counter()
+        for r in rows:
+            total.update(r[label]["s3"])
+        summary[label] = dict(p50_ms=ms[len(ms) // 2], p95_ms=ms[min(len(ms) - 1, int(len(ms) * 0.95))], max_ms=ms[-1],
+                              s3_per_cycle={k: round(v / count, 2) for k, v in total.items()})
+    rec("cycles", dirty_mib=dirty_mib, count=count, added_delay_ms_each_way=netem_ms, steps=summary)
+    with open(f"{OUT}/cycles-d{dirty_mib}-delay{netem_ms}.json", "w") as f:
+        json.dump(rows, f)
+
+def netem(ms):
+    """Delay only the traffic to and from the store: a step's added time over 2*ms is the S3 round trips it waits for."""
+    sh("tc", "qdisc", "del", "dev", "lo", "root", check=False)
+    if ms:
+        sh("tc", "qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", "4")
+        sh("tc", "qdisc", "add", "dev", "lo", "parent", "1:4", "handle", "40:", "netem", "delay", f"{ms}ms", "limit", "100000")
+        for side in ("dport", "sport"):
+            sh("tc", "filter", "add", "dev", "lo", "parent", "1:", "protocol", "ip", "u32", "match", "ip", side, "7070", "0xffff", "flowid", "1:4")
+
+def warm_after_attach(name, mnt, size, cache):
+    """Does a re-attach on the same machine still serve from local disk?"""
+    with open(f"{mnt}/warm", "wb") as f:
+        for _ in range(64):
+            f.write(os.urandom(256) + bytes((1 << 20) - 256))
+        os.fsync(f.fileno())
+
+    def read_all():
+        with open("/proc/sys/vm/drop_caches", "w") as f:
+            f.write("3")
+        mark, t = s3_mark(), time.monotonic()
+        with open(f"{mnt}/warm", "rb") as f:
+            while f.read(1 << 20):
+                pass
+        return dict(ms=round((time.monotonic() - t) * 1000, 1), s3=s3_since(mark, f"warm-{time.monotonic_ns()}"))
+
+    on_export("POST", name, "/drain")
+    before = dict(read=read_all(), disk_kib=disk_kib(cache))
+    i = info(name)
+    at = f"pool={i['pool']}&inc={i['inc']}"
+    sh("umount", mnt)
+    assert api("DELETE", f"/api/exports/{name}?{at}")[0] == 200
+    released = disk_kib(cache)
+    st, b = api("PUT", f"/api/exports/{name}?intent=attach&holder=1:1&class=instance&{at}", dict(size_gb=size, transport="ublk"))
+    assert st in (200, 201), (st, b)
+    sh("mount", info(name)["device"], mnt)
+    rec("warm", before=before, released_disk_kib=released, after=dict(read=read_all(), disk_kib=disk_kib(cache)))
+
+def sleep_cycles(name, mnt, size, cache):
+    for dirty in (0, 64):
+        cycles(name, mnt, size, dirty, 30, 0)
+    netem(10)
+    try:
+        for dirty in (0, 64):
+            cycles(name, mnt, size, dirty, 8, 10)
+    finally:
+        netem(0)
+    warm_after_attach(name, mnt, size, cache)
+
+def given_back(names, mounts, cache):
+    """Memory with 32 attached, then with all of them released."""
+    time.sleep(60)
+    held = dict(proc=proc_sample(), kernel=kernel_sample("held"))
+    for name, mnt in zip(names, mounts):
+        sh("umount", mnt)
+        i = info(name)
+        assert api("POST", f"/api/exports/{name}/drain?pool={i['pool']}&inc={i['inc']}")[0] == 200
+        assert api("DELETE", f"/api/exports/{name}?pool={i['pool']}&inc={i['inc']}")[0] == 200
+    time.sleep(90)
+    rec("given_back", n=len(names), held=held, released=dict(proc=proc_sample(), kernel=kernel_sample("released")), disk_kib=disk_kib(cache))
+    shutil.copy(f"/proc/{daemon.pid}/smaps", f"{OUT}/smaps-released")
 
 def sizes():
     for size in TIERS:
