@@ -227,6 +227,13 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, n
         let had = s1.grants.len();
         let (after, done, more) = ended(s1, l, proceed);
         proceed = more;
+        assert forall|k: int| 0 <= k < after.stalls@.len() implies start.stalls@.contains(
+            #[trigger] after.stalls@[k],
+        ) by {
+            assert(marked.stalls@.contains(after.stalls@[k]));
+            let j = choose|j: int| 0 <= j < marked.stalls@.len() && marked.stalls@[j] == after.stalls@[k];
+            assert(start.stalls@.contains(here.stalls@[j]));
+        }
         proof {
             chain(start, here, noted, proceed@, after.grants@);
             assert forall|k: int| 0 <= k < after.grants@.len() implies start.grants@.contains(

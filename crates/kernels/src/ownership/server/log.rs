@@ -38,6 +38,7 @@ pub(super) fn put(s: Server, i: usize, log: Log) -> (result: Server)
         result.waiters == s.waiters,
         result.cooled == s.cooled,
         result.sleeping == s.sleeping,
+        result.stalls == s.stalls,
         result.grace == s.grace,
         result.lease == s.lease,
 {

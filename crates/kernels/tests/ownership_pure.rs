@@ -207,7 +207,7 @@ fn access(s: Server, at: u64) -> (Server, Reply) {
 
 /// Change `seq` of owner 1 runs.
 fn runs(s: Server, seq: u64, at: u64) -> Server {
-    let number = s.grants[0].number;
+    let number = s.grants.first().map(|g| g.number).unwrap();
     let change = server::Event::Change {
         owner: OwnerId(1),
         boot: Boot(1),
@@ -242,7 +242,7 @@ fn an_owner_that_gets_nowhere_is_over_after_a_lease() {
     let (s, reply) = access(s, NOW + STEP);
     assert_eq!(reply, Reply::Wait);
     // Saying it lives, and sending a change again, are not progress.
-    let number = s.grants[0].number;
+    let number = s.grants.first().map(|g| g.number).unwrap();
     let renew = server::Event::Renew {
         owner: OwnerId(1),
         number,
@@ -252,7 +252,7 @@ fn an_owner_that_gets_nowhere_is_over_after_a_lease() {
         owner: OwnerId(1),
         boot: Boot(1),
         number,
-        seq: s.logs[0].applied,
+        seq: s.logs.first().map(|l| l.applied).unwrap(),
     };
     let (s, _) = server::step(s, again, Millis(NOW + STEP));
     assert!(served(s, NOW + LEASE.0));
@@ -262,7 +262,7 @@ fn an_owner_that_gets_nowhere_is_over_after_a_lease() {
 fn an_owner_that_moves_on_is_kept_for_five_leases() {
     let mut s = waited_for();
     let mut at = NOW;
-    let mut seq = s.logs[0].applied.0;
+    let mut seq = s.logs.first().map(|l| l.applied.0).unwrap();
     while at + STEP < NOW + server::OVERDUE_LEASES * LEASE.0 {
         at += STEP;
         seq += 1;

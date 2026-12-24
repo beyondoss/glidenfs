@@ -117,6 +117,7 @@ pub(super) fn is_overdue(s: &Server, number: GrantId, now: Millis) -> (result: b
 
 /// Somebody was told to wait for grant `number`. One who had stopped asking
 /// for a lease starts the time again.
+#[verifier::loop_isolation(false)]
 pub(super) fn waited(s: Server, number: GrantId, now: Millis) -> (result: Server)
     requires
         super::inv(s),
@@ -146,11 +147,13 @@ pub(super) fn waited(s: Server, number: GrantId, now: Millis) -> (result: Server
             } else {
                 fresh
             };
+            assert(next.number == start.stalls@[i as int].number);
             s.stalls.set(i, next);
             assert forall|k: int| 0 <= k < s.stalls@.len() implies super::numbers(
                 s.grants@,
                 #[trigger] s.stalls@[k].number,
             ) by {
+                assert(super::numbers(start.grants@, start.stalls@[k].number));
                 assert(s.stalls@[k].number == start.stalls@[k].number);
             }
             return s;

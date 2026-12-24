@@ -81,7 +81,9 @@ fn drop_stalls(s: Server) -> (result: Server)
             0 <= k < result.stalls@.len() ==> super::numbers(
                 s.grants@,
                 #[trigger] result.stalls@[k].number,
-            ) && s.stalls@.contains(result.stalls@[k]),
+            ),
+        forall|k: int|
+            0 <= k < result.stalls@.len() ==> s.stalls@.contains(#[trigger] result.stalls@[k]),
         result == (Server { stalls: result.stalls, ..s }),
 {
     let mut s = s;
@@ -91,8 +93,8 @@ fn drop_stalls(s: Server) -> (result: Server)
         invariant
             i <= s.stalls.len(),
             forall|k: int|
-                0 <= k < stalls@.len() ==> super::numbers(s.grants@, #[trigger] stalls@[k].number)
-                    && s.stalls@.contains(stalls@[k]),
+                0 <= k < stalls@.len() ==> super::numbers(s.grants@, #[trigger] stalls@[k].number),
+            forall|k: int| 0 <= k < stalls@.len() ==> s.stalls@.contains(#[trigger] stalls@[k]),
         decreases s.stalls.len() - i,
     {
         if has_number(&s.grants, s.stalls[i].number) {
