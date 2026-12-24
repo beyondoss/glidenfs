@@ -25,7 +25,9 @@
 //!   one of another principal's;
 //! * [`Reply::Apply`] names one change to run. It runs them one at a time, in
 //!   position order, and says [`Event::Finished`] for each. After one fails it
-//!   runs none of the rest;
+//!   runs none of the rest. One that could not run for the machine's trouble
+//!   is [`Event::Postponed`] instead: it is told to run again when the holder
+//!   sends it again;
 //! * running a change and recording that it finished are one atomic step, or
 //!   the change is idempotent (`redo`);
 //! * on [`Reply::Flush`] it makes the volume durable, outside the table's
@@ -88,7 +90,7 @@ pub use lend::free;
 use access::{access, platform};
 use end::{grace_over, hello, lapsed, owner_ended, sync_done, sync_failed};
 use grant::{Ask, grant};
-use log::{adopt, change, finished, release, renew, restart, sync};
+use log::{adopt, change, finished, postponed, release, renew, restart, sync};
 
 verus! {
 
@@ -218,6 +220,11 @@ pub enum Event {
     Change { owner: OwnerId, boot: Boot, number: GrantId, seq: Position },
     /// Change `seq` ran, or could not.
     Finished { owner: OwnerId, seq: Position, errno: Option<u32> },
+    /// Change `seq` was told to run and did not: the server's machine is in
+    /// trouble (no room, no memory, no files) and nothing of the change is
+    /// done, or running it again is the same as running it once. The position
+    /// is not taken: the holder sends it again.
+    Postponed { owner: OwnerId, seq: Position },
     /// The holder wants everything up to `upto` to be durable.
     Sync { owner: OwnerId, upto: Position },
     /// The volume holds everything up to `upto` for good.
@@ -577,6 +584,7 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
         Event::Access { who, touched, moves } => access(s, who, touched, moves, now),
         Event::Change { owner, boot, number, seq } => out(change(s, owner, boot, number, seq)),
         Event::Finished { owner, seq, errno } => finished(s, owner, seq, errno),
+        Event::Postponed { owner, seq } => out((postponed(s, owner, seq), Reply::Wait)),
         Event::Sync { owner, upto } => out(sync(s, owner, upto)),
         Event::SyncDone { owner, upto } => sync_done(s, owner, upto),
         Event::SyncFailed { owner } => sync_failed(s, owner),

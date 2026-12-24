@@ -1,0 +1,14 @@
+A change the machine could not run yet is counted as run.
+verus: refused
+tests: postponed
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -261,7 +261,7 @@
+         return s;
+     }
+     let ghost before = s;
+-    let s = put(s, i, Log { started: log.applied, ..log });
++    let s = put(s, i, Log { applied: log.started, ..log });
+     assert forall|k: int| 0 <= k < s.logs@.len() implies (#[trigger] s.logs@[k]).applied
+         == before.logs@[k].applied && s.logs@[k].durable == before.logs@[k].durable
+         && s.logs@[k].owner == before.logs@[k].owner && s.logs@[k].failed

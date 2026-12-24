@@ -41,6 +41,7 @@ impl World {
             }
             Action::Pump(h, due) => w.pump(h, due),
             Action::Finish(owner, ran) => w.finish(owner, ran),
+            Action::Postpone(owner) => w.postpone(owner),
             Action::Flushed(owner, upto, disk, ok) => w.flushed(owner, upto, disk, ok),
             Action::Lapse(owner) => w.lapse(owner),
             Action::ADay => w.a_day(),
@@ -375,6 +376,26 @@ impl World {
         if self.owner(h) == owner {
             self.net.insert(msg);
         }
+    }
+
+    /// The change did not run: the holder is answered DELAY, which it sends
+    /// again after a while, and the position is not taken.
+    fn postpone(&mut self, owner: u64) {
+        self.left.postpones -= 1;
+        let Some(index) = self.running.iter().position(|(o, _)| *o == owner) else {
+            return;
+        };
+        self.running.remove(index);
+        let seq = self
+            .server
+            .logs
+            .iter()
+            .find(|l| l.owner == oid(owner))
+            .map_or(0, |l| l.applied.0 + 1);
+        self.serve(server::Event::Postponed {
+            owner: oid(owner),
+            seq: Position(seq),
+        });
     }
 
     fn finish(&mut self, owner: u64, ran: bool) {

@@ -9,14 +9,14 @@ use super::{
 use crate::{
     core::ObjectId,
     export::Export,
-    status::{DELAY, GRACE, INVAL, IO, STALE},
+    status::{DELAY, DQUOT, GRACE, INVAL, IO, NO_SPACE, STALE},
     sync::lock,
     volume::{Lent, Placed, Placing, redo::Handles, redo::Recovering},
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, OwnerId, Position,
-    redo::{self, Class, Redo, Replay},
+    redo::{self, Cause, Class, Reached, Redo, Replay},
     server::{Event, Reply},
 };
 use glidenfs_wire::owner as wire;
@@ -45,6 +45,34 @@ pub(super) enum Ran {
         at: wire::Position,
         status: Status,
     },
+}
+
+/// A change that stopped, and how far it got.
+struct Stopped {
+    status: Status,
+    reached: Reached,
+}
+
+impl Stopped {
+    /// What the machine's trouble is, or that it is none: the file system is
+    /// full or over its quota, or the server has no memory or files left.
+    fn cause(&self) -> Cause {
+        match self.status {
+            NO_SPACE | DQUOT | DELAY => Cause::Passing,
+            _ => Cause::Final,
+        }
+    }
+
+}
+
+/// Stopped by something in the change: part of it may be done.
+impl From<Status> for Stopped {
+    fn from(status: Status) -> Self {
+        Self {
+            status,
+            reached: Reached::Part,
+        }
+    }
 }
 
 /// Where one change of a log falls.
@@ -211,11 +239,25 @@ impl Ownership {
         };
         lock(&self.table)?.unreplayed.remove(&owner);
         let ran = match (lent.as_mut(), planned) {
-            (Some(lent), Some(planned)) => {
-                planned.and_then(|planned| self.run(export, lent, args, planned, names.as_ref()))
-            }
-            _ => Err(STALE),
+            (Some(lent), Some(planned)) => planned
+                .map_err(Stopped::from)
+                .and_then(|planned| self.run(export, lent, args, planned, names.as_ref())),
+            _ => Err(Stopped::from(STALE)),
         };
+        if let Err(stopped) = &ran
+            && redo::postpone(class, stopped.cause(), stopped.reached)
+        {
+            // Not taken: the holder sends it again, and it runs when the
+            // machine can.
+            let (_, effects) = self.step(Event::Postponed { owner, seq })?;
+            self.apply(&export.core, effects)?;
+            lock(&self.table)?.postponed.bump(
+                "owner_apply_postponed",
+                &format_args!("owner {:032x} position {}, errno {}", owner.0, seq.0, stopped.status.0),
+            );
+            return Err(DELAY);
+        }
+        let ran = ran.map_err(|stopped| stopped.status);
         if made.repeat.is_some() {
             made.repeat = Some(turn.after);
         }
@@ -262,7 +304,7 @@ impl Ownership {
         args: &wire::ApplyArgs<'_>,
         planned: Planned,
         names: Option<&NameChange>,
-    ) -> Result<Option<ObjectId>> {
+    ) -> std::result::Result<Option<ObjectId>, Stopped> {
         let placed = match planned {
             Planned::Run(placed) => placed,
             Planned::Gone => return Ok(None),
@@ -277,15 +319,18 @@ impl Ownership {
             let touch = names.touch(|id| lent.made.get(id));
             if lent.made.batch(touch) {
                 let before = Position(lent.at - 1);
-                lock(&self.store)?
-                    .mark(OwnerId(lent.owner), before, false)
-                    .map_err(|e| {
-                        crate::report::report(format_args!("an owner's mark not moved: {e}"));
-                        IO
-                    })?;
+                // Before the change: nothing of it is done if this fails.
+                let marked = lock(&self.store)?.mark(OwnerId(lent.owner), before, false);
+                if let Err(e) = marked {
+                    crate::report::report(format_args!("an owner's mark not moved: {e}"));
+                    return Err(Stopped {
+                        status: Status::from(e),
+                        reached: Reached::Nothing,
+                    });
+                }
             }
         }
-        export.volume.enact(lent, &args.change, placed)
+        Ok(export.volume.enact(lent, &args.change, placed)?)
     }
 }
 

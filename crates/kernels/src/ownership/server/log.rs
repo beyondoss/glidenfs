@@ -219,6 +219,54 @@ pub(super) fn finished(s: Server, owner: OwnerId, seq: Position, errno: Option<u
     (after, Out { reply, proceed })
 }
 
+/// Change `seq`, told to run, did not and is to be told again: it is no longer
+/// running, and nothing else about the log moves. What ran stays applied.
+pub(super) fn postponed(s: Server, owner: OwnerId, seq: Position) -> (result: Server)
+    requires
+        inv(s),
+    ensures
+        inv(result),
+        result.last == s.last,
+        result.grants == s.grants,
+        result.logs@.len() == s.logs@.len(),
+        // The position is never taken: what ran is what ran.
+        forall|i: int|
+            0 <= i < s.logs@.len() ==> (#[trigger] result.logs@[i]).applied == s.logs@[i].applied
+                && result.logs@[i].durable == s.logs@[i].durable && result.logs@[i].owner
+                == s.logs@[i].owner && result.logs@[i].failed == s.logs@[i].failed,
+        // Only the change that was told to run is taken back.
+        forall|i: int|
+            0 <= i < s.logs@.len() && (s.logs@[i].owner != owner || s.logs@[i].started != seq)
+                ==> #[trigger] result.logs@[i] == s.logs@[i],
+{
+    let Some(i) = find_log(&s.logs, owner) else {
+        return s;
+    };
+    let log = s.logs[i];
+    assert(sound(s.logs@[i as int]));
+    if log.started.0 != seq.0 || log.started.0 <= log.applied.0 {
+        return s;
+    }
+    let ghost before = s;
+    let s = put(s, i, Log { started: log.applied, ..log });
+    assert forall|k: int| 0 <= k < s.logs@.len() implies (#[trigger] s.logs@[k]).applied
+        == before.logs@[k].applied && s.logs@[k].durable == before.logs@[k].durable
+        && s.logs@[k].owner == before.logs@[k].owner && s.logs@[k].failed
+        == before.logs@[k].failed by {
+        if k != i as int {
+            assert(s.logs@[k] == before.logs@[k]);
+        }
+    }
+    assert forall|k: int|
+        0 <= k < s.logs@.len() && (before.logs@[k].owner != owner || before.logs@[k].started != seq)
+            implies #[trigger] s.logs@[k] == before.logs@[k] by {
+        if k == i as int {
+            assert(before.logs@[k].owner == owner && before.logs@[k].started == seq);
+        }
+    }
+    s
+}
+
 /// Flush only once everything asked for has run.
 pub(super) fn sync(s: Server, owner: OwnerId, upto: Position) -> (result: (Server, Reply))
     requires
