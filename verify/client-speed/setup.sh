@@ -7,7 +7,7 @@ EV=$HOME/.cache/tmp/gnfs-v/thin/br-rig
 . $EV/server; S=$PRIV; . $EV/client; C=$PRIV
 cd "$repo"
 git ls-files -z | tar --null -T - -cf - | $R on server 'mkdir -p ~/src && tar -C ~/src -xf -'
-$R on server 'sudo sh -c "mkfs.ext4 -q -F /dev/nvme1n1 && mkdir -p /data && mount /dev/nvme1n1 /data && chmod 755 /data && mkdir /data/build && chown admin /data/build && apt-get update -qq >/dev/null && apt-get install -y -qq tcpdump >/dev/null"
+$R on server 'sudo sh -c "{ mountpoint -q /data || { mkfs.ext4 -q -F /dev/nvme1n1 && mkdir -p /data && mount /dev/nvme1n1 /data; }; } && chmod 755 /data && mkdir -p /data/build && chown admin /data/build && apt-get update -qq >/dev/null && apt-get install -y -qq tcpdump >/dev/null"
   cd ~/src && . ~/.cargo/env && export CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_TARGET_DIR=/data/build/tgt &&
   cargo build -q --release --locked -p glidenfs && cargo build -q --release --locked -p glidenfs-prepare &&
   cargo build -q --release --locked -p glidenfs-client --example br_mount &&

@@ -8,7 +8,7 @@ import struct
 import sys
 
 NFS, OWNER = 100003, 0x20474E46
-OWNPROC = {1: "HELLO", 3: "NAMES", 4: "APPLY"}
+OWNPROC = {1: "HELLO", 2: "GRANT", 3: "META", 4: "APPLY", 5: "SYNC", 6: "RELEASE", 11: "ADOPT", 12: "RENEW", 13: "NAMES"}
 OPS = {3: "ACCESS", 4: "CLOSE", 5: "COMMIT", 6: "CREATE", 9: "GETATTR", 10: "GETFH", 11: "LINK", 12: "LOCK",
        13: "LOCKT", 14: "LOCKU", 15: "LOOKUP", 16: "LOOKUPP", 18: "OPEN", 25: "READ", 26: "READDIR",
        27: "READLINK", 28: "REMOVE", 29: "RENAME", 34: "SETATTR", 38: "WRITE"}
