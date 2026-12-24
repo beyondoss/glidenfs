@@ -14,8 +14,9 @@ LEAVES = {
     "status", "sync", "wake", "xdr",
 }
 # Still a cycle: state is reached through `core`, whose files and callback
-# channels call back into it, and a Kerberos export's acceptor runs COMPOUNDs.
-KNOT = {"core", "export", "nfs", "rpc", "session", "volume"}
+# channels call back into it, a Kerberos export's acceptor runs COMPOUNDs, and
+# `owner` applies changes through `volume`, which asks it before it runs one.
+KNOT = {"core", "export", "nfs", "owner", "rpc", "session", "volume"}
 # Bottom up: a module may name the leaves and what is listed for it.
 ALLOWED = {
     "descriptors": set(),
@@ -23,11 +24,12 @@ ALLOWED = {
     "pool": set(),
     "admission": {"pool"},
     "core": {"session", "volume"},
-    "volume": {"core", "handover", "pool", "session"},
-    "session": {"core", "export", "rpc"},
+    "volume": {"core", "handover", "owner", "pool", "session"},
+    "session": {"core", "export", "owner", "rpc"},
     "nfs": {"core", "export", "session", "volume"},
     "rpc": {"admission", "export", "nfs", "owner", "session"},
-    "export": {"core", "rpc", "volume"},
+    "export": {"core", "owner", "rpc", "volume"},
+    "owner": {"core", "export", "rpc", "session", "volume"},
     "server": {"admission", "descriptors", "export", "handover", "pool", "rpc", "volume"},
     "supervisor": {"descriptors", "handover", "server"},
 }

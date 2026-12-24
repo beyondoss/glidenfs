@@ -97,6 +97,10 @@ fn both() -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    // No named tests: a runner that lists finds none, and nothing runs.
+    if std::env::args().any(|arg| arg == "--list") {
+        return Ok(());
+    }
     let dir = || {
         std::env::var_os(DIR)
             .map(PathBuf::from)

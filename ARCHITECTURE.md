@@ -1736,10 +1736,13 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
   durability on the underlying block store. Exclusive creation across
   restart and all lock/recovery interleavings remain unverified.
 
-## Ownership (decisions only, not wired)
+## Ownership
 
-Nothing in the server calls this yet. A holder may be given a folder, answer
-for it without asking, and send its changes later.
+With `--owners` a holder may be given a folder, answer for it without asking,
+and send its changes later. The server's side is
+[`owner/`](crates/glidenfs/src/owner/mod.rs). It is part of the server's one
+module cycle: it applies changes through `volume`, which asks it before a
+plain request runs ([layering test](verify/duvet/test_layering.py)).
 [`ownership`](crates/kernels/src/ownership/mod.rs) has one pure step for the
 server's side and, for the holder's, one function for programs' calls and one
 for messages. Verus proves with no bound that no two grants overlap, a number

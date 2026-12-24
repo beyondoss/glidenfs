@@ -348,10 +348,24 @@ def with_an_owner():
     except (holder.Refused, AssertionError) as e:
         check("owner-goes-on", False, repr(e))
 
-    for pid, _ in processes():
+    # The launcher's end says nothing of the export process under it: wait for
+    # every one of them, or "restarted" could be answered by the old server.
+    def exports():
+        return {pid for pid, c in processes() if b"export-child" in c}
+
+    before = exports()
+    old_server = {pid for pid, _ in processes()}
+    for pid in old_server:
         os.kill(int(pid), signal.SIGKILL)
     server.wait(30)
+    until = time.time() + 30
+    while (left := old_server & {pid for pid, _ in processes()}) and time.time() < until:
+        time.sleep(0.05)
+    check("owner-server-stopped", bool(before) and not left, f"export {before}, still running {left}")
     ours, server, said = start()
+    after = exports()
+    check("owner-server-new", bool(after) and not before & after, f"export before {before}, after {after}")
+    print(f"export process before the restart {sorted(before)}, after {sorted(after)}", flush=True)
     client = holder.Holder(PORT, owner, b"full-holder")
     try:
         kind, applied = patiently(client.hello)
