@@ -298,9 +298,13 @@ fn a_failed_sync_ends_the_owner() -> Result<()> {
         known: wire::Seq(0),
     };
     let mut results = Output::default();
+    let from = crate::report::reported();
     let synced: Answer<wire::Position> =
         fixture.ask(&mut holder, procedure::SYNC, &args, &mut results)?;
     assert!(matches!(synced, Answer::Failed { .. }));
+    let said = crate::report::reports_since(from);
+    let why = format!("owner {OWNER:032x} ended, its sync failed: folder ");
+    assert!(said.iter().any(|line| line.contains(&why)), "{said:?}");
     let mut plain = fixture.client(2, b"plain")?;
     assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
     Ok(())

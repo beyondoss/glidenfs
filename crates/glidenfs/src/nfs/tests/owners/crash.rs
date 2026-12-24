@@ -644,6 +644,7 @@ fn a_strangers_file_is_not_taken_for_ours() -> Result<()> {
     fs::remove_file(&file)?;
     fs::File::create(&file)?.write_all(b"theirs")?;
     assert_eq!(holder.crash()?, 1);
+    let from = crate::report::reported();
     assert_eq!(
         holder.apply(1)?,
         Answer::Failed {
@@ -651,6 +652,9 @@ fn a_strangers_file_is_not_taken_for_ours() -> Result<()> {
             status: EXIST
         }
     );
+    let said = crate::report::reports_since(from);
+    let why = format!("change failed: create at position 1, errno {}", EXIST.0);
+    assert!(said.iter().any(|line| line.contains(&why)), "{said:?}");
     assert_eq!(fs::read(&file)?, b"theirs");
 
     let ops = vec![

@@ -116,7 +116,10 @@ fn apply(
         }
         Ok(Ran::Unplaced { at }) => Answer::Done(wire::Apply::Unplaced { at }).encode(out),
         Ok(Ran::Failed { at, status }) => Answer::<()>::Failed { at, status }.encode(out),
-        Err(status) => answer::<()>(out, Err(status)),
+        Err(status) => {
+            owners.report_refused(from.owner, change, status);
+            answer::<()>(out, Err(status))
+        }
     }
 }
 

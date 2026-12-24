@@ -30,6 +30,7 @@ mod ends;
 mod listing;
 pub(crate) mod parents;
 pub(crate) mod push;
+mod refusal;
 pub(crate) mod replay;
 mod room;
 pub(crate) mod rpc;
@@ -91,6 +92,8 @@ pub(crate) struct Table {
     walks: HashMap<u64, Walking>,
     /// Owners ended for another reason than their own release.
     ended: Counter,
+    /// APPLYs answered with an error.
+    refused: Counter,
     /// Owners found keeping what somebody waited for.
     overdue: Counter,
     /// A kept file may have no owner and no open left.
@@ -216,6 +219,7 @@ impl Table {
     fn step(&mut self, event: Event, now: Millis) -> Out {
         let before = durable(&self.server);
         let asked_for = matches!(event, Event::Release { .. });
+        let (held, cause) = (refusal::held(&self.server), refusal::cause(&event));
         let logs: Vec<OwnerId> = self.server.logs.iter().map(|log| log.owner).collect();
         let fenced: Vec<OwnerId> = self.fenced().collect();
         let (server, out) = server::step(std::mem::take(&mut self.server), event, now);
@@ -230,10 +234,7 @@ impl Table {
             self.unswept = true;
         }
         if !asked_for && self.server.grants.len() < before.grants {
-            self.ended.bump(
-                "owner_grants_ended",
-                &"an owner lost what it had not sent (OwnerEnded)",
-            );
+            refusal::report_ends(&self.ended, &held, &self.server, cause);
         }
         if before != durable(&self.server) {
             self.generation += 1;
@@ -330,6 +331,7 @@ impl Ownership {
                 heard: HashMap::new(),
                 walks: HashMap::new(),
                 ended: Counter::new(),
+                refused: Counter::new(),
                 overdue: Counter::new(),
                 // An earlier instance may have left kept files.
                 unswept: true,
