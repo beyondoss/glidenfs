@@ -115,8 +115,10 @@ def make_blank():
     with open(f"{WORK}/blankmnt/four", "wb") as f:
         f.write(b"f" * 4096)
     sh("umount", f"{WORK}/blankmnt")
-    st, b = on_export("POST", "blank", "/snapshot", {"tag": "blank"})
+    st, b = on_export("POST", "blank", "/snapshot", {})
     assert st == 200 and b.get("snapshot_persisted"), (st, b)
+    st, b = on_export("POST", "blank", "/promote-base", {"base_name": "volume-blank-1t", "sequence": b["sequence"]})
+    assert st == 200, (st, b)
     rec("blank", mkfs_and_snapshot_s=round(time.monotonic() - t, 1), driver=info("blank")["transport"], device=dev)
     st, b = on_export("DELETE", "blank")
     assert st == 200, (st, b)
@@ -244,7 +246,7 @@ def scale(n):
     names = [f"v{generation}-{i}" for i in range(n)]
     before = kernel_sample(f"n{n}-nodev")
     t = time.monotonic()
-    devs = [create(x, "image:blank") for x in names]
+    devs = [create(x, "image:volume-blank-1t") for x in names]
     rec("created", n=n, seconds=round(time.monotonic() - t, 1), proc=proc_sample(), kernel_before=before,
         kernel_unmounted=kernel_sample(f"n{n}-unmounted"))
     mounts = []
@@ -320,7 +322,7 @@ def write_gib(mnt, first, last):
 def per_gib():
     # The clean cache is made small so that growth is block state, not data kept in RAM.
     cache = start("gib", 40, 0.0625, 1)
-    dev = create("big", "image:blank")
+    dev = create("big", "image:volume-blank-1t")
     mnt = f"{WORK}/mnt/big"
     os.makedirs(mnt)
     sh("mount", dev, mnt)
