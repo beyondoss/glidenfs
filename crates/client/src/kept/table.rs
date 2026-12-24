@@ -143,6 +143,9 @@ impl<T: Record> Records<T> {
         *scratch = out.0;
         encoded?;
         if scratch != last {
+            // A commit that fails part way leaves the slot unknown: the next
+            // call writes it whatever it encodes to.
+            last.clear();
             self.commit(slot, scratch)?;
             std::mem::swap(last, scratch);
         }
