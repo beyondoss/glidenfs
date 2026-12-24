@@ -123,7 +123,11 @@ impl Store {
                 else {
                     return;
                 };
-                let (held, request) = state.waiting.remove(at);
+                let (held, waiting) = state.waiting.remove(at);
+                // Gone: its program was interrupted.
+                let Some(request) = waiting.resume() else {
+                    continue;
+                };
                 state.take(held);
                 (held, request)
             };
@@ -158,7 +162,9 @@ impl Store {
             let mut state = self.state();
             if state.conflict(want).is_some() {
                 if wait {
-                    state.waiting.push((want, request));
+                    if let Some(waiting) = request.wait() {
+                        state.waiting.push((want, waiting));
+                    }
                 } else {
                     drop(state);
                     request.fail(Errno::AGAIN);
@@ -170,17 +176,6 @@ impl Store {
         // What the program reads under the lock comes from the server.
         self.forget(want.mount, want.node);
         request.reply(&[]);
-    }
-
-    fn interrupt(&self, unique: u64) {
-        let found = {
-            let mut state = self.state();
-            let at = state.waiting.iter().position(|(_, r)| r.unique() == unique);
-            at.map(|at| state.waiting.remove(at).1)
-        };
-        if let Some(request) = found {
-            request.fail(Errno::INTR);
-        }
     }
 
     fn set_attributes(&self, mount: usize, node: u64, changes: Changes, request: Request) {
@@ -436,10 +431,6 @@ impl Filesystem for Served {
                 files: [1 << 20; 2],
                 block: 4096,
             })),
-            Call::Interrupt { unique } => {
-                store.interrupt(unique);
-                request.done();
-            }
             Call::Forget { .. } | Call::BatchForget { .. } => request.done(),
             _ => request.fail(Errno::NOSYS),
         }

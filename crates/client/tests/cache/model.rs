@@ -2,7 +2,7 @@
 use glidenfs_client::{
     cache::{self, Told},
     fuse::{
-        Lock, Request,
+        Lock, Waiting,
         reply::{self, Attr},
     },
 };
@@ -45,7 +45,7 @@ pub(super) struct State {
     pub(super) owned: HashSet<u64>,
     pub(super) told: [HashMap<u64, Told>; 2],
     pub(super) locks: Vec<Held>,
-    pub(super) waiting: Vec<(Held, Request)>,
+    pub(super) waiting: Vec<(Held, Waiting)>,
     /// A restore that mount `a` has not noticed.
     pub(super) restored: bool,
     /// The sandbox lost its right to write: pages it writes back are refused.

@@ -72,6 +72,8 @@ fn answer(request: Request) {
     };
     let entry = |node| reply::entry(node, 0, Duration::ZERO, &attr(node));
     match call {
+        // An error number the kernel will not take.
+        Call::Lookup { name: b"refused" } => request.fail(Errno::from_raw_os_error(524)),
         Call::Lookup { name } => match node(name) {
             Some(n) => request.reply(&entry(n)),
             None => request.fail(Errno::NOENT),
@@ -130,7 +132,7 @@ fn answer(request: Request) {
         Call::CopyFileRange { length, .. } => {
             request.reply(&reply::size(u32::try_from(length).unwrap_or(0)));
         }
-        Call::Forget { .. } | Call::BatchForget { .. } | Call::Interrupt { .. } => request.done(),
+        Call::Forget { .. } | Call::BatchForget { .. } => request.done(),
         _ => request.reply(&[]),
     }
 }
@@ -148,10 +150,7 @@ impl Filesystem for Recorder {
 }
 
 fn server() -> io::Result<()> {
-    let device = Device {
-        fuse: rustix::io::dup(rustix::stdio::stdin())?,
-        memory: rustix::io::dup(rustix::stdio::stdout())?,
-    };
+    let device = Device::inherited()?;
     let path = std::env::var_os(LOG).ok_or(io::ErrorKind::NotFound)?;
     let log = Mutex::new(File::create(path)?);
     fuse::serve(device, CONFIG, Arc::new(Recorder { log }))
@@ -194,6 +193,12 @@ fn names(mount: &Path) -> io::Result<()> {
     let got = rustix::fs::listxattr(at("f4"), &mut value)?;
     check("listxattr", value.get(..got) == Some(b"user.\0".as_slice()))?;
     rustix::fs::removexattr(at("f4"), "user.a")?;
+    let refused = std::fs::metadata(at("refused")).err();
+    let answered = refused.and_then(|e| e.raw_os_error());
+    check(
+        "a refused reply",
+        answered == Some(Errno::IO.raw_os_error()),
+    )?;
     let attrs = std::fs::metadata(at("f5"))?;
     check("stat", attrs.len() == 4096)?;
     Ok(())

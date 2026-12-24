@@ -45,3 +45,7 @@ harness = false
 [[test]]
 name = "cache"
 harness = false
+
+[[test]]
+name = "waiting"
+harness = false

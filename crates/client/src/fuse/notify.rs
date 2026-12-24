@@ -35,12 +35,7 @@ impl Notifier {
     /// back first.
     pub fn inode(&self, node: u64) -> io::Result<()> {
         let body: [u8; 24] = abi::packed(&[&node.to_ne_bytes()]);
-        told(abi::answer(
-            self.0.as_fd(),
-            0,
-            abi::NOTIFY_INVAL_INODE,
-            &body,
-        ))
+        self.send(abi::NOTIFY_INVAL_INODE, &body)
     }
 
     /// Forget what `name` in the folder `parent` names.
@@ -49,11 +44,11 @@ impl Notifier {
         let mut body = abi::packed::<16>(&[&parent.to_ne_bytes(), &len.to_ne_bytes()]).to_vec();
         body.extend_from_slice(name);
         body.push(0);
-        told(abi::answer(
-            self.0.as_fd(),
-            0,
-            abi::NOTIFY_INVAL_ENTRY,
-            &body,
-        ))
+        self.send(abi::NOTIFY_INVAL_ENTRY, &body)
+    }
+
+    fn send(&self, code: i32, body: &[u8]) -> io::Result<()> {
+        let mut out = vec![0; abi::OUT_HEADER + body.len()];
+        told(abi::answer(self.0.as_fd(), &mut out, 0, code, body))
     }
 }

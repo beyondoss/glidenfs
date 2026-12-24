@@ -1,7 +1,7 @@
 //! The parts of the kernel's `fuse.h` the transport reads and writes itself.
 //! Fields are in the machine's byte order.
 use super::Config;
-use rustix::io::{IoSlice, Result};
+use rustix::io::Result;
 use std::os::fd::BorrowedFd;
 
 /// Request numbers (`enum fuse_opcode`).
@@ -193,18 +193,34 @@ pub(super) fn packed<const N: usize>(fields: &[&[u8]]) -> [u8; N] {
     out
 }
 
-/// Write one message: a reply to request `unique`, or with `unique` 0 the
-/// notification `error` names. ENOENT, the request is no longer waiting, is not an error:
-/// its caller gave up, or a dead server had answered it.
-pub(super) fn answer(device: BorrowedFd<'_>, unique: u64, error: i32, data: &[u8]) -> Result<()> {
-    let len =
-        u32::try_from(data.len().saturating_add(16)).map_err(|_| rustix::io::Errno::MSGSIZE)?;
-    let header: [u8; 16] = packed(&[
-        &len.to_ne_bytes(),
+/// Size of `struct fuse_out_header`.
+pub(super) const OUT_HEADER: usize = 16;
+
+/// Write one message, laid out in `out`: a reply to request `unique`, or with
+/// `unique` 0 the notification `error` names. ENOENT, the request is no longer
+/// waiting, is not an error: its caller gave up, or a dead server had answered
+/// it.
+pub(super) fn answer(
+    device: BorrowedFd<'_>,
+    out: &mut [u8],
+    unique: u64,
+    error: i32,
+    data: &[u8],
+) -> Result<()> {
+    let len = OUT_HEADER.saturating_add(data.len());
+    let out = out.get_mut(..len).ok_or(rustix::io::Errno::MSGSIZE)?;
+    let word = u32::try_from(len).map_err(|_| rustix::io::Errno::MSGSIZE)?;
+    let header: [u8; OUT_HEADER] = packed(&[
+        &word.to_ne_bytes(),
         &error.to_ne_bytes(),
         &unique.to_ne_bytes(),
     ]);
-    match rustix::io::writev(device, &[IoSlice::new(&header), IoSlice::new(data)]) {
+    let (to_header, to_data) = out
+        .split_at_mut_checked(OUT_HEADER)
+        .ok_or(rustix::io::Errno::MSGSIZE)?;
+    to_header.copy_from_slice(&header);
+    to_data.copy_from_slice(data);
+    match rustix::io::write(device, out) {
         Ok(_) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(e) => Err(e),
     }
