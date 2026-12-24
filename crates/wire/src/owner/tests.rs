@@ -155,6 +155,25 @@ fn every_call_and_result_survives() -> Coded<()> {
     });
     survives!(Hello::Unknown { next: AT });
     survives!(Hello::Version(2));
+    survives!(Hello::Restarted {
+        applied: AT,
+        held: listed(vec![GrantId(1)])?,
+    });
+    survives!(NamesArgs {
+        session: SESSION,
+        before: 3,
+        last: true,
+        names: listed(vec![Named {
+            at: Seq(4),
+            change: Change::Drop { id: Made(2) },
+        }])?,
+    });
+    survives!(NamesMade {
+        made: listed(vec![Known {
+            id: Made(2),
+            handle: Bytes(b"h"),
+        }])?,
+    });
     survives!(GrantArgs {
         session: SESSION,
         handle: Bytes(b"h"),

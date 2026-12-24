@@ -1,7 +1,7 @@
 //! The arguments and results of each procedure.
 use super::{
-    ADOPTS, Change, Cursor, DEPTH, GRANTS, GrantId, HANDLES, List, Made, NODES, Object, OwnerId,
-    Position, Seq, SessionId,
+    ADOPTS, Change, Cursor, DEPTH, GRANTS, GrantId, HANDLES, List, Made, NAME_ENTRIES, NAMES,
+    NODES, Object, OwnerId, Position, Seq, SessionId,
 };
 use crate::{
     attr::{Attr, Time},
@@ -43,6 +43,14 @@ pub enum Hello {
     },
     /// It does not speak the holder's version: this is the one it speaks.
     Version(u32),
+    /// [`Self::Welcome`] after a restart: the holder sends its name changes
+    /// ([`super::procedure::NAMES`]) before it applies.
+    Restarted {
+        /// The last change of this owner the server made durable.
+        applied: Position,
+        /// Every grant of this owner, as in `Welcome`.
+        held: List<GrantId, GRANTS>,
+    },
 }
 
 impl<'a> Xdr<'a> for Hello {
@@ -61,6 +69,11 @@ impl<'a> Xdr<'a> for Hello {
                 out.word(2);
                 next.encode(out)
             }
+            Self::Restarted { applied, held } => {
+                out.word(3);
+                applied.encode(out)?;
+                held.encode(out)
+            }
         }
     }
     fn decode(x: &mut Input<'a>) -> Coded<Self> {
@@ -72,6 +85,10 @@ impl<'a> Xdr<'a> for Hello {
             1 => Self::Version(x.word()?),
             2 => Self::Unknown {
                 next: Position::decode(x)?,
+            },
+            3 => Self::Restarted {
+                applied: Position::decode(x)?,
+                held: List::decode(x)?,
             },
             _ => return Err(Malformed),
         })
@@ -232,6 +249,40 @@ impl<'a> Xdr<'a> for Apply<'a> {
             },
             _ => return Err(Malformed),
         })
+    }
+}
+
+record! {
+    /// One name change of a holder's log.
+    #[derive(Copy)]
+    Named<'a> {
+        /// Its place in the log. Places rise, within and across pages.
+        at: Seq,
+        /// A create, rename, link, remove or drop; anything else is refused.
+        change: Change<'a>,
+    }
+}
+
+record! {
+    /// NAMES: a page of the name changes a holder still has, after a restart.
+    NamesArgs<'a> {
+        /// The caller.
+        session: SessionId,
+        /// How many entries went in earlier pages; 0 starts over.
+        before: u32,
+        /// No page follows.
+        last: bool,
+        /// Oldest first.
+        names: List<Named<'a>, NAMES>,
+    }
+}
+
+record! {
+    /// NAMES' result.
+    NamesMade<'a> {
+        /// The handles of what the holder's CREATEs made, on the last page;
+        /// empty on the others.
+        made: List<Known<'a>, NAME_ENTRIES>,
     }
 }
 
