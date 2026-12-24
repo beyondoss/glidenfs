@@ -125,7 +125,7 @@ expect = ["ILLEGAL:OP_ILLEGAL"]
 [[row]]
 id = "SS01"
 case = "remainder"
-offsets = [1433641]
+offsets = [1433646]
 quote = "SET_SSV MUST be preceded by a SEQUENCE operation in the same"
 step = "set-ssv-no-sequence"
 expect = ["SET_SSV:OP_NOT_IN_SESSION"]
@@ -133,7 +133,7 @@ expect = ["SET_SSV:OP_NOT_IN_SESSION"]
 [[row]]
 id = "IL01"
 case = "remainder"
-offsets = [1455172]
+offsets = [1455177]
 quote = "The status field of ILLEGAL4res MUST be set to NFS4ERR_OP_ILLEGAL."
 step = "illegal-in-session"
 expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
@@ -141,7 +141,7 @@ expect = ["SEQUENCE:OK", "ILLEGAL:OP_ILLEGAL"]
 [[row]]
 id = "SN02"
 case = "remainder"
-offsets = [1418267]
+offsets = [1418272]
 quote = "If SECINFO_STYLE4_PARENT is specified and there is no parent"
 step = "secinfo-parent-of-root"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:NOENT"]
@@ -169,7 +169,7 @@ expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "OPENATTR:NOTSUPP"]
 [[row]]
 id = "SS02"
 case = "remainder"
-offsets = [1433716]
+offsets = [1433721]
 quote = "It MUST NOT be used if the client did not opt for SP4_SSV"
 step = "set-ssv-sp4-none"
 expect = ["SEQUENCE:OK", "SET_SSV:INVAL"]
@@ -301,7 +301,7 @@ expect = ["SEQUENCE:OK", "RELEASE_LOCKOWNER:NOTSUPP"]
 [[row]]
 id = "SN04"
 case = "remainder"
-offsets = [1418389]
+offsets = [1418394]
 quote = "On success, the current filehandle is consumed"
 step = "secinfo-consumes-fh"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:OK", "GETFH:NOFILEHANDLE"]
@@ -331,7 +331,7 @@ assert = ["res.EXCHANGE_ID.eir_flags & 458752 in [65536, 131072, 262144, 393216]
 [[row]]
 id = "SN01"
 case = "remainder"
-offsets = [1417234]
+offsets = [1417239]
 quote = "If SECINFO_STYLE4_CURRENT_FH is"
 step = "secinfo-consumes-fh"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:OK", "GETFH:NOFILEHANDLE"]
@@ -432,7 +432,7 @@ assert = ["req.READ.stateid['seqid'] == 1 and req.READ.stateid['other'] == b'\\x
 [[row]]
 id = "SN03"
 case = "remainder"
-offsets = [1417368]
+offsets = [1417373]
 quote = "If SECINFO_STYLE4_PARENT is passed, then SECINFO_NO_NAME is querying for the required security"
 step = "secinfo-parent-of-export-root"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "SECINFO_NO_NAME:OK"]
@@ -671,7 +671,7 @@ assert = [
 [[row]]
 id = "CB01"
 case = "remainder_callbacks"
-offsets = [1456370]
+offsets = [1456375]
 quote = "the server will use CB_NULL to confirm the existence of a path"
 peers = ["glidenfs"]
 solo = "Linux nfsd 6.12 sends no CB_NULL on an NFSv4.1 backchannel (the path is up without a probe, verify/delegation.md), so only GlideNFS has a probe to decode"
@@ -682,7 +682,7 @@ assert = ["req.rpc['proc'] == 0 and req.rpc['vers'] == 1 and req.rpc['prog'] == 
 [[row]]
 id = "CB03"
 case = "remainder_callbacks"
-offsets = [1460735]
+offsets = [1460740]
 quote = "For NFSv4.1, minorversion MUST be set to 1."
 step = "cb-compound"
 expect_any = [["CB_SEQUENCE:OK", "CB_RECALL:OK"], ["CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"]]
@@ -691,7 +691,7 @@ assert = ["req.rpc['minor'] == 1"]
 [[row]]
 id = "CB09"
 case = "remainder_callbacks"
-offsets = [1496100]
+offsets = [1496105]
 quote = "In each CB_COMPOUND request, CB_SEQUENCE MUST appear once and MUST be the first"
 step = "cb-compound"
 expect_any = [["CB_SEQUENCE:OK", "CB_RECALL:OK"], ["CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"]]
@@ -703,7 +703,7 @@ assert = [
 [[row]]
 id = "CB17"
 case = "remainder_callbacks"
-offsets = [1496701]
+offsets = [1496706]
 quote = "The csa_referring_call_lists array is the list of COMPOUND requests,"
 step = "cb-compound"
 expect_any = [["CB_SEQUENCE:OK", "CB_RECALL:OK"], ["CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"]]
@@ -712,7 +712,7 @@ assert = ["len(req.CB_SEQUENCE.csa_referring_call_lists) == 0"]
 [[row]]
 id = "CB21"
 case = "remainder_callbacks"
-offsets = [1493136]
+offsets = [1493141]
 quote = "CB_RECALL_SLOT specifies rsa_target_highest_slotid,"
 peers = ["glidenfs"]
 solo = "Linux nfsd never sends CB_RECALL_SLOT; the row is about the slot target GlideNFS recalls"
@@ -1128,7 +1128,7 @@ assert = ["res.status == 'OP_ILLEGAL'"]
 [[row]]
 id = "SECNN1"
 case = "remainder"
-offsets = [1417234]
+offsets = [1417239]
 quote = "If SECINFO_STYLE4_CURRENT_FH is"
 step = "secinfo-consumes-fh"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:OK", "GETFH:NOFILEHANDLE"]
@@ -1141,7 +1141,7 @@ assert = ["len(res.SECINFO_NO_NAME.body) >= 1"]
 [[row]]
 id = "SECNN2"
 case = "remainder"
-offsets = [1418389]
+offsets = [1418394]
 quote = "On success, the current filehandle is consumed"
 step = "secinfo-consumes-fh"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:OK", "GETFH:NOFILEHANDLE"]
@@ -1149,7 +1149,7 @@ expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:OK", "GETFH:NOFILEHAND
 [[row]]
 id = "SECNN3"
 case = "remainder"
-offsets = [1418267]
+offsets = [1418272]
 quote = "If SECINFO_STYLE4_PARENT is specified and there is no parent"
 step = "secinfo-parent-of-root"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:NOENT"]
@@ -1157,7 +1157,7 @@ expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "SECINFO_NO_NAME:NOENT"]
 [[row]]
 id = "SECNN4"
 case = "remainder"
-offsets = [1417368]
+offsets = [1417373]
 quote = "If SECINFO_STYLE4_PARENT is passed, then SECINFO_NO_NAME is querying for the required security"
 step = "secinfo-parent-of-export-root"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "SECINFO_NO_NAME:OK"]
@@ -1333,7 +1333,7 @@ expect = ["CREATE_SESSION:TOOSMALL"]
 [[row]]
 id = "DESCID7"
 case = "remainder"
-offsets = [1446236]
+offsets = [1446241]
 quote = "If DESTROY_CLIENTID is not prefixed by SEQUENCE"
 step = "destroyclient-not-only"
 expect = ["DESTROY_CLIENTID:NOT_ONLY_OP"]
@@ -1357,7 +1357,7 @@ expect = ["DESTROY_SESSION:NOT_ONLY_OP"]
 [[row]]
 id = "SEQ2"
 case = "remainder"
-offsets = [1420612]
+offsets = [1420617]
 quote = "SEQUENCE MUST appear as the first operation"
 step = "seq-not-first"
 expect = ["SEQUENCE:OK", "SEQUENCE:SEQUENCE_POS"]
@@ -1769,7 +1769,7 @@ expect = ["SEQUENCE:OK", "LOOKUPP:NOFILEHANDLE"]
 [[row]]
 id = "SEQ1"
 case = "remainder"
-offsets = [1421515]
+offsets = [1421520]
 quote = "The sa_slotid argument is the index"
 step = "r3-seq-cached"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
@@ -2070,7 +2070,7 @@ expect = ["SEQUENCE:REP_TOO_BIG_TO_CACHE"]
 [[row]]
 id = "DESCID1"
 case = "remainder_clients"
-offsets = [1445684]
+offsets = [1445689]
 quote = "The DESTROY_CLIENTID operation destroys the client ID."
 step = "d1-destroy"
 expect = ["DESTROY_CLIENTID:OK"]
@@ -2078,7 +2078,7 @@ expect = ["DESTROY_CLIENTID:OK"]
 [[row]]
 id = "DESCID2"
 case = "remainder_clients"
-offsets = [1445965]
+offsets = [1445970]
 quote = "DESTROY_CLIENTID MAY be preceded with a SEQUENCE operation as long as the client ID derived"
 step = "d2-destroy-other"
 expect = ["SEQUENCE:OK", "DESTROY_CLIENTID:OK"]
@@ -2094,7 +2094,7 @@ expect = ["SEQUENCE:OK", "DESTROY_CLIENTID:STALE_CLIENTID"]
 [[row]]
 id = "DESCID5"
 case = "remainder_clients"
-offsets = [1446146]
+offsets = [1446151]
 quote = "If the client IDs are the same, then the server MUST"
 step = "d5-destroy-own"
 expect = ["SEQUENCE:OK", "DESTROY_CLIENTID:CLIENTID_BUSY"]
@@ -2102,7 +2102,7 @@ expect = ["SEQUENCE:OK", "DESTROY_CLIENTID:CLIENTID_BUSY"]
 [[row]]
 id = "DESCID6"
 case = "remainder_clients"
-offsets = [1445740]
+offsets = [1445745]
 quote = "If there are sessions (both idle and non-idle), opens, locks, delegations,"
 step = "d6-destroy-with-session"
 expect = ["DESTROY_CLIENTID:CLIENTID_BUSY"]
@@ -2124,7 +2124,7 @@ expect = ["DESTROY_CLIENTID:STALE_CLIENTID"]
 [[row]]
 id = "RECC1"
 case = "remainder_clients"
-offsets = [1448359, 1447753]
+offsets = [1448364, 1447758]
 quote = "When the current filehandle designates a filehandle in a file"
 
 [[row.check]]
@@ -2138,7 +2138,7 @@ expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:OK"]
 [[row]]
 id = "RECC2"
 case = "remainder_clients"
-offsets = [1448533]
+offsets = [1448538]
 quote = "Once a RECLAIM_COMPLETE is done, there can be no further reclaim"
 step = "r2-reclaim-late"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:NO_GRACE"]
@@ -2146,7 +2146,7 @@ expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "LOOKUP:OK", 
 [[row]]
 id = "RECC3"
 case = "remainder_clients"
-offsets = [1448883]
+offsets = [1448888]
 quote = "Whenever a client establishes a new client ID and before it does the first non-reclaim operation"
 step = "r3-open-before-complete"
 expect = ["SEQUENCE:OK", "PUTROOTFH:OK", "LOOKUP:OK", "LOOKUP:OK", "OPEN:GRACE"]
@@ -2168,7 +2168,7 @@ expect = ["SEQUENCE:OK", "RECLAIM_COMPLETE:COMPLETE_ALREADY"]
 [[row]]
 id = "SEQ11"
 case = "remainder_clients"
-offsets = [1420814]
+offsets = [1420819]
 quote = "Operations other than SEQUENCE, BIND_CONN_TO_SESSION, EXCHANGE_ID"
 step = "q11-putrootfh-first"
 expect = ["PUTROOTFH:OP_NOT_IN_SESSION"]
@@ -2176,7 +2176,7 @@ expect = ["PUTROOTFH:OP_NOT_IN_SESSION"]
 [[row]]
 id = "SEQ12"
 case = "remainder_clients"
-offsets = [1421515]
+offsets = [1421520]
 quote = "The sa_slotid argument is the index"
 step = "q12-slots"
 expect = ["SEQUENCE:OK"]
@@ -2390,7 +2390,7 @@ expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK", "LOCKU:OK"]
 [[row]]
 id = "CSID4"
 case = "remainder"
-offsets = [1353947]
+offsets = [1353952]
 quote = "If there are valid locks"
 step = "r4-lock-write-locku-current"
 expect = ["SEQUENCE:OK", "PUTFH:OK", "LOCK:OK", "WRITE:OK", "LOCKU:OK", "CLOSE:OK"]
@@ -3113,7 +3113,7 @@ expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:
 [[row]]
 id = "REBT4a"
 case = "remainder_reboot_4a"
-offsets = [406943, 412950, 413491, 1448533, 1452021]
+offsets = [406943, 412950, 413491, 1448538, 1452026]
 quote = "any attempt to attach a new session to that invalid client ID"
 
 [[row.check]]
@@ -3215,7 +3215,7 @@ expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:
 [[row]]
 id = "REBT4b"
 case = "remainder_reboot_4b"
-offsets = [406943, 412950, 413491, 1448533, 1452021]
+offsets = [406943, 412950, 413491, 1448538, 1452026]
 quote = "any attempt to attach a new session to that invalid client ID"
 
 [[row.check]]
@@ -3317,7 +3317,7 @@ expect_any = [["SEQUENCE:OK", "PUTFH:OK", "OPEN:GRACE"], ["SEQUENCE:OK", "PUTFH:
 [[row]]
 id = "REBT4c"
 case = "remainder_reboot_4c"
-offsets = [406943, 412950, 413491, 1448533, 1452021]
+offsets = [406943, 412950, 413491, 1448538, 1452026]
 quote = "any attempt to attach a new session to that invalid client ID"
 
 [[row.check]]
