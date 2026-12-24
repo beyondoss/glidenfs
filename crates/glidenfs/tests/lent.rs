@@ -439,9 +439,7 @@ fn parent() -> io::Result<()> {
             .status()?;
         check(|| format!("the program ended: {status}"), status.success())?;
     }
-    for phase in [
-        "paged", "points", "listed", "mapped", "refused", "names", "full",
-    ] {
+    for phase in ["paged", "points", "listed", "mapped", "refused", "names"] {
         if wanted(phase) {
             rare::run(&dir, phase, server.id())?;
         }
@@ -555,9 +553,13 @@ fn full_volume() -> io::Result<()> {
         server.root().as_os_str().as_encoded_bytes(),
     )?;
     let a = mounted(&dir, "a", server.address())?;
+    let b = mounted(&dir, "b", server.address())?;
     rare::run(&dir, "full", server.id())?;
-    fuse::detach(&dir.join("a"))?;
+    for name in ["a", "b"] {
+        fuse::detach(&dir.join(name))?;
+    }
     joined("mount a", a)?;
+    joined("mount b", b)?;
     server.kill()?;
     drop(held);
     fs::remove_dir_all(&dir)

@@ -566,13 +566,23 @@ fn fill(export: &Path) -> io::Result<File> {
 /// A change the server cannot run for want of room is run when there is room:
 /// it is answered DELAY, the position is not taken, and the owner is not
 /// ended (RFC 8881 §15.1.1.3: NFS4ERR_DELAY, the client "should wait and then
-/// try the request again").
-fn delayed_by_a_full_volume(holder: &Path, export: &Path, there: &Path) -> io::Result<()> {
-    let at =
-        |what: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
+/// try the request again"). Another mount removes a file outside the lent
+/// folder, which frees the room: the remove gets through, and the postponed
+/// write arrives by itself. A remove inside the lent folder waits for the
+/// holder, which cannot drain: what it does is printed (CIRCLE).
+fn delayed_by_a_full_volume(
+    holder: &Path,
+    (export, there): (&Path, &Path),
+    other: &Path, // the other mount's root
+) -> io::Result<()> {
+    let at = |what: &'static str| {
+        move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"))
+    };
     let note = |what: &str| eprintln!("FULL {what}");
     fs::create_dir(holder).map_err(at("mkdir"))?;
     borrow(holder)?;
+    fs::write(holder.join("victim"), vec![1_u8; UNSENT]).map_err(at("victim"))?;
+    File::open(holder)?.sync_all().map_err(at("sync victim"))?;
     note("lent");
     let filler = fill(export).map_err(at("fill"))?;
     note("filled");
@@ -586,21 +596,53 @@ fn delayed_by_a_full_volume(holder: &Path, export: &Path, there: &Path) -> io::R
         || "the big file reached a full volume".into(),
         !fs::metadata(there.join("big")).is_ok_and(|m| m.len() == UNSENT as u64),
     )?;
-    note("freeing");
+    // Another mount frees the room, outside the lent folder.
+    let began = Instant::now();
     drop(filler);
-    fs::remove_file(export.join("filler")).map_err(at("remove filler"))?;
-    note("freed");
+    fs::remove_file(other.join("filler")).map_err(at("remove filler"))?;
+    note(&format!("freed in {:?}", began.elapsed()));
     same_at_the_server(holder, there).map_err(at("same"))?;
-    note("same");
     check(
         || "the bytes at the server".into(),
         fs::read(there.join("big")).map_err(at("read big"))? == data,
     )?;
-    // The owner lives: it is lent the folder and works in it.
-    fs::write(holder.join("late"), b"late").map_err(at("write late"))?;
-    File::open(holder)?.sync_all().map_err(at("sync"))?;
+    note("same");
+    // Full again, and the holder's next write is postponed: a remove inside
+    // its folder.
+    let filler = fill(export).map_err(at("fill again"))?;
+    fs::write(holder.join("more"), &data).map_err(at("write more"))?;
+    thread::sleep(DURABLE);
+    let began = Instant::now();
+    let victim = other.join("full").join("victim");
+    let removing = thread::spawn(move || fs::remove_file(victim));
+    while !removing.is_finished() && began.elapsed() < CIRCLE {
+        thread::sleep(Duration::from_millis(100));
+    }
+    let done = removing.is_finished();
+    println!(
+        "LENT CIRCLE a remove inside the lent folder of a holder whose write waits for room: {} after {:?}",
+        if done { "done" } else { "still waiting" },
+        began.elapsed()
+    );
+    // Room again, so that nothing is left waiting.
+    drop(filler);
+    fs::remove_file(export.join("filler")).map_err(at("remove filler again"))?;
+    joined_remove(removing)?;
+    same_at_the_server(holder, there).map_err(at("same again"))?;
     println!("LENT changes the full volume could not run arrived after space was freed");
     Ok(())
+}
+
+/// How long a remove inside a lent folder is given before it is called stuck.
+const CIRCLE: Duration = Duration::from_secs(45);
+
+fn joined_remove(work: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
+    let began = Instant::now();
+    while !work.is_finished() {
+        check(|| "the remove never ended".into(), began.elapsed() < LONG)?;
+        thread::sleep(Duration::from_millis(100));
+    }
+    work.join().map_err(|_| io::Error::other("remove panicked"))?
 }
 
 /// The owner is silent past the lease and another wants its folder.
@@ -682,7 +724,11 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
         "ids" => refused_ids(&in_a("ids"), &export.join("ids")),
-        "full" => delayed_by_a_full_volume(&in_a("full"), &export, &export.join("full")),
+        "full" => delayed_by_a_full_volume(
+            &in_a("full"),
+            (&export, &export.join("full")),
+            &in_b(""),
+        ),
         "names" => {
             refused_names(&in_a("names"))?;
             same_at_the_server(&in_a("names"), &export.join("names"))
