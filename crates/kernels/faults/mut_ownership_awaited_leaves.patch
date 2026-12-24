@@ -2,6 +2,8 @@ An entry whose request has no answer leaves the log: a successor makes the
 change a second time.
 verus: refused
 tests: scenarios::answered_again
+diff --git a/crates/kernels/src/ownership/holder/keep.rs b/crates/kernels/src/ownership/holder/keep.rs
+index 21d385c0..5f4e30e3 100644
 --- a/crates/kernels/src/ownership/holder/keep.rs
 +++ b/crates/kernels/src/ownership/holder/keep.rs
 @@ -21,7 +21,7 @@ pub fn leaves(position: Position, durable: Position, unhandled: Option<Position>
@@ -12,4 +14,4 @@ tests: scenarios::answered_again
 +    position.0 <= durable.0 && handled
  }
  
- /// Whether a lost log may be set aside, which takes every entry with it:
+ /// Whether an object's handle may name it in anything sent. `create` is where
