@@ -49,6 +49,6 @@ impl<T: Types> State<T> {
 
     /// Whether clients may still be reclaiming.
     pub fn in_grace(&self, now: u64) -> bool {
-        now < self.book.deadline && self.book.waiting()
+        self.book.in_grace(now)
     }
 }
