@@ -1,0 +1,13 @@
+No honest holder names another's number, so only the proof sees this.
+verus: refused
+--- a/crates/kernels/src/ownership/server/list.rs
++++ b/crates/kernels/src/ownership/server/list.rs
+@@ -208,7 +208,7 @@
+                     == number),
+         decreases grants.len() - i,
+     {
+-        if grants[i].owner.0 == owner.0 && grants[i].number.0 == number.0 {
++        if grants[i].number.0 == number.0 {
+             return Some(i);
+         }
+         i += 1;

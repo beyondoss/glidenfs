@@ -1,0 +1,741 @@
+//! The world around the two kernels: the server's disk, the network, two
+//! holders, one plain NFS client and the platform. Only the kernels decide;
+//! this file does to the world what their answers say.
+use std::collections::{BTreeMap, BTreeSet};
+
+use glidenfs_kernels::ownership::{
+    Boot, CrossId, LEASE, Millis, Node, NodeId, OwnerId,
+    holder::{self, Answer, Call, Clock, Holder, Kind, Tell},
+    server::{self, Reply, Server},
+};
+
+/// One step of the model's clock: two make a lease.
+pub const TICK: u64 = LEASE.0 / 2;
+/// Owner ids of holder `h` are `h` plus multiples of this.
+const IDS: u64 = 16;
+/// The plain client's owner number.
+pub const PLAIN: u64 = 9;
+
+/// The folders and files. `d` holds `f` and the folder `e`, which holds `g`.
+/// `link` is a second name of `f` in the folder `x`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum At {
+    D,
+    F,
+    E,
+    G,
+    X,
+    Link,
+}
+
+impl At {
+    pub const ALL: [At; 6] = [At::D, At::F, At::E, At::G, At::X, At::Link];
+
+    pub fn node(self) -> Node {
+        let chain: &[u64] = match self {
+            At::D => &[0, 1],
+            At::F => &[0, 1, 2],
+            At::E => &[0, 1, 3],
+            At::G => &[0, 1, 3, 4],
+            At::X => &[0, 5],
+            At::Link => &[0, 5, 2],
+        };
+        chain.iter().map(|&n| NodeId(n)).collect()
+    }
+}
+
+/// An owner id as the kernels type it.
+pub fn oid(owner: u64) -> OwnerId {
+    OwnerId(u128::from(owner))
+}
+
+/// And back.
+pub fn id_of(owner: OwnerId) -> u64 {
+    u64::try_from(owner.0).unwrap_or(u64::MAX)
+}
+
+/// What one scenario contains.
+#[derive(Clone, Copy, Debug)]
+pub struct Scenario {
+    /// What each holder asks to own; empty for an absent holder.
+    pub asks: [&'static [At]; 2],
+    /// The files the programs use.
+    pub files: [&'static [At]; 2],
+    /// What the plain client does.
+    pub plain: &'static [Use],
+    /// `f` has a second name, `link`.
+    pub linked: bool,
+    /// The holders have not seen the second name, only the count of two.
+    pub unseen: bool,
+    pub room: u64,
+    pub cap: u64,
+    pub asked: u8,
+    pub writes: u8,
+    pub fsyncs: u8,
+    pub ticks: u8,
+    pub drops: u8,
+    pub dups: u8,
+    /// The holder process alone restarts from its journal.
+    pub crashes: u8,
+    /// The guest crashes and boots again, keeping all of its log or none.
+    pub reboots: u8,
+    /// Holder 0 never answers a recall: it lives, sends its changes and
+    /// keeps what it was lent.
+    pub mute: bool,
+    /// Changes the server cannot run.
+    pub fails: u8,
+    /// Holder 0's clock falls a third of a lease behind, unannounced.
+    pub drifts: u8,
+    /// The sandbox dies, holder and log with it.
+    pub deaths: u8,
+    pub restarts: u8,
+    pub pauses: u8,
+    pub copies: u8,
+    /// Days an owner can stay silent.
+    pub days: u8,
+    /// Replies to a holder arrive at once; elsewhere they are messages that
+    /// may be late, lost or repeated.
+    pub eager: bool,
+    /// How often each holder's program may lock `f`.
+    pub locks: [u8; 2],
+    /// Holders also rename or link across their edge.
+    pub borders: bool,
+    /// The server takes its time: running a change and making the volume
+    /// durable are steps of their own.
+    pub slow: bool,
+    /// A writer writes again in every round of the fair run.
+    pub nonstop: bool,
+    /// How long a name is lent to the guest kernel.
+    pub lend: u64,
+    /// Programs also look things up, and hold `f` open.
+    pub looks: bool,
+    pub opens: bool,
+    /// Where each holder's rename goes, besides the file it moves.
+    pub into: [Option<At>; 2],
+    /// Flushes that fail.
+    pub flush_fails: u8,
+    /// Nothing gives anyone a cause to lose work.
+    pub calm: bool,
+    /// The server does not know which folder the plain client's file is in.
+    pub unplaced: bool,
+    /// A plain move is admitted and runs for a while before it lands.
+    pub long_moves: bool,
+    /// The plain client makes its requests again and again.
+    pub again: bool,
+    /// A folder of holder 0's that nobody else touches: it is lent whenever
+    /// holder 0 holds nothing and asks for it.
+    pub aside: Option<At>,
+}
+
+pub const NOTHING: Scenario = Scenario {
+    asks: [&[], &[]],
+    files: [&[], &[]],
+    plain: &[],
+    linked: false,
+    unseen: false,
+    room: 2,
+    cap: 3,
+    asked: 0,
+    writes: 0,
+    fsyncs: 0,
+    ticks: 0,
+    drops: 0,
+    dups: 0,
+    crashes: 0,
+    deaths: 0,
+    restarts: 0,
+    pauses: 0,
+    copies: 0,
+    locks: [0, 0],
+    borders: false,
+    eager: false,
+    reboots: 0,
+    mute: false,
+    fails: 0,
+    drifts: 0,
+    slow: false,
+    nonstop: false,
+    lend: 0,
+    looks: false,
+    opens: false,
+    into: [None, None],
+    flush_fails: 0,
+    days: 0,
+    calm: false,
+    unplaced: false,
+    long_moves: false,
+    again: false,
+    aside: None,
+};
+
+/// What the plain client does.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Use {
+    Read(At),
+    Write(At),
+    /// Rename or remove it.
+    Move(At),
+    /// Open with a delegation: it then reads without asking.
+    Delegate(At),
+    /// Lock `f`.
+    Lock,
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Msg {
+    Ask {
+        owner: u64,
+        boot: u64,
+        at: At,
+        sent: u64,
+        generation: u64,
+    },
+    Change {
+        owner: u64,
+        boot: u64,
+        number: u64,
+        seq: u64,
+        id: u8,
+        at: At,
+    },
+    Sync {
+        owner: u64,
+        upto: u64,
+    },
+    Release {
+        owner: u64,
+        number: u64,
+    },
+    /// The lease, renewed.
+    Renew {
+        owner: u64,
+        sent: u64,
+        generation: u64,
+    },
+    /// The opens and locks under a grant.
+    Adopt {
+        owner: u64,
+        number: u64,
+        lock: bool,
+        open: bool,
+    },
+    Hello {
+        owner: u64,
+        boot: u64,
+    },
+    /// A SYNC answered: the server has no log of this owner.
+    Gone {
+        h: usize,
+    },
+    Adopted {
+        h: usize,
+        number: u64,
+    },
+    Granted {
+        h: usize,
+        number: u64,
+        upto: u64,
+        at: At,
+        depth: usize,
+        sent: u64,
+        generation: u64,
+    },
+    Position {
+        h: usize,
+        upto: u64,
+    },
+    Synced {
+        h: usize,
+        upto: u64,
+    },
+    Renewed {
+        h: usize,
+        sent: u64,
+        generation: u64,
+    },
+    Expired {
+        h: usize,
+    },
+    Stale {
+        h: usize,
+        number: u64,
+    },
+    Failed {
+        h: usize,
+    },
+    Greeted {
+        h: usize,
+        boot: u64,
+        upto: u64,
+    },
+    Unknown {
+        h: usize,
+    },
+    Recall {
+        h: usize,
+        number: u64,
+    },
+}
+
+/// One change to the file system.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Change {
+    pub by: u64,
+    /// Which of its logs: a holder that starts over numbers from the start.
+    pub epoch: u8,
+    pub id: u8,
+    pub at: At,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum Paused {
+    #[default]
+    No,
+    /// After an announced pause that gave everything back.
+    Clean,
+    /// Without that: unannounced, or the bound on the wait ran out.
+    Cut,
+}
+
+/// A rename sent beside the log.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Cross {
+    pub upto: u64,
+    pub id: CrossId,
+    /// How long its program's history was when the kernel let it go.
+    pub since: usize,
+}
+
+/// One holder, and what its programs have seen.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Side {
+    pub h: Holder,
+    /// The changes its programs made, in order: change `i` has position
+    /// `skipped + i + 1` in the log.
+    pub history: Vec<Change>,
+    pub epoch: u8,
+    /// What its disk kept of the log at the last guest crash, until the
+    /// server has said where it got to.
+    pub kept: Option<u64>,
+    /// A rename or link not yet made: sent beside the log, or, with no
+    /// crossing, to be asked again.
+    pub blocked: Option<(At, Option<Cross>)>,
+    /// Names lent to the guest kernel, and until when.
+    pub lent: BTreeMap<At, u64>,
+    /// Its program holds `f` open.
+    pub open: bool,
+    /// The server restarted: HELLO comes before anything else.
+    pub greet: bool,
+    /// Positions a new log at the server started past, none of them ours.
+    pub skipped: u64,
+    /// The largest position an fsync asked for.
+    pub want: u64,
+    pub paused: Paused,
+    pub announced: bool,
+    /// The last pause was an announced one that gave everything back.
+    pub clean: bool,
+    /// A copy that has not been told so.
+    pub is_copy: bool,
+    pub generation: u64,
+    /// Time its clock missed while stopped.
+    pub lag: u64,
+    pub asked: u8,
+    /// Its program believes it holds the lock on `f`.
+    pub locked: bool,
+    /// Locks taken so far; the last one's number is its id.
+    pub taken: u8,
+    /// That lock was revoked and the program has not heard.
+    pub revoked: bool,
+    /// Someone else held the lock while this program believed it did.
+    pub stolen: bool,
+    /// The sandbox is gone.
+    pub dead: bool,
+}
+
+impl Side {
+    /// Its log begins again, from nothing.
+    pub fn start_over(&mut self) {
+        self.history.clear();
+        self.skipped = 0;
+        self.want = 0;
+        self.kept = None;
+        self.blocked = None;
+    }
+}
+
+/// What is left of the scenario's budgets.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Left {
+    pub writes: u8,
+    pub fsyncs: u8,
+    pub ticks: u8,
+    pub drops: u8,
+    pub dups: u8,
+    pub crashes: u8,
+    pub reboots: u8,
+    pub fails: u8,
+    pub drifts: u8,
+    pub deaths: u8,
+    pub restarts: u8,
+    pub pauses: u8,
+    pub copies: u8,
+    pub flush_fails: u8,
+    /// Days an owner can stay silent.
+    pub days: u8,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct World {
+    pub server: Server,
+    pub disk: Vec<Change>,
+    /// How much of `disk` survives a crash of the server.
+    pub synced: usize,
+    pub holders: [Side; 2],
+    /// The plain client's request still waiting.
+    pub waiting: Option<Use>,
+    /// Requests of the plain client not yet made, as a bit set.
+    pub todo: u8,
+    pub delegated: Option<At>,
+    /// What a plain move that was admitted and has not landed is on.
+    pub moving: Option<At>,
+    /// The server knows of the delegation (false after a restart until
+    /// reclaimed).
+    pub known: bool,
+    pub plain_locked: bool,
+    pub net: BTreeSet<Msg>,
+    pub now: u64,
+    /// Changes told to run and not yet run, in order.
+    pub running: Vec<(u64, Change)>,
+    /// Syncs started: the position and how much of the disk each covers.
+    pub flushes: BTreeSet<(u64, u64, usize)>,
+    /// When the server's lease of each owner ends.
+    pub lease: BTreeMap<u64, u64>,
+    /// Owners whose lease ran out.
+    pub ended: BTreeSet<u64>,
+    /// Owners the server could not serve as promised. Each learns it at its
+    /// next call; until then what it still does locally is lost with the rest.
+    pub failed: BTreeSet<u64>,
+    /// (grant number, node): changed by someone else since that grant.
+    pub dirty: BTreeSet<(u64, At)>,
+    /// Who each number was given to.
+    pub issued: BTreeMap<u64, u64>,
+    /// Changes unsent when the server cut their holder off: the holder will
+    /// be told, so others need not see them.
+    pub cut: BTreeSet<u8>,
+    /// Which holders have `f` open at the server.
+    pub opened: [bool; 2],
+    /// The server restarted and grace is not over.
+    pub grace: bool,
+    /// The server's lock table: the holder that has `f`.
+    pub lock: Option<usize>,
+    /// Take backs a plain request caused, counted up to two, where a folder
+    /// is kept aside.
+    pub recalls: u8,
+    pub linked: bool,
+    pub next_id: u8,
+    pub left: Left,
+    /// Set when something happened that nothing should allow.
+    pub broken: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum Action {
+    Ask(usize, At),
+    Write(usize, At),
+    Border(usize, At),
+    Lock(usize),
+    Unlock(usize),
+    Heard(usize),
+    Fsync(usize),
+    Pump(usize, holder::Due),
+    /// The server runs the oldest change of this holder's, or fails to.
+    Finish(u64, bool),
+    Flushed(u64, u64, usize, bool),
+    Lapse(u64),
+    /// A day passes with the owners whose lease ran out saying nothing.
+    ADay,
+    /// A program looks a file up.
+    Look(usize, At),
+    /// A program opens `f`.
+    Open(usize),
+    /// The server runs a rename sent beside the log.
+    Execute(usize),
+    Deliver(Msg),
+    Dup(Msg),
+    Drop(Msg),
+    Recall(usize, u64),
+    Want(Use),
+    Try,
+    Done,
+    /// The running plain move lands.
+    Moved,
+    Tick,
+    Crash(usize),
+    /// The guest crashes and boots again, keeping all its log or none.
+    Reboot(usize, bool),
+    Drift,
+    /// The data of every entry is in place.
+    Written(usize),
+    /// The platform says which this is.
+    Wake(usize),
+    /// Every file open at the loss is closed.
+    Clear(usize),
+    Die(usize),
+    /// The platform says a dead sandbox's holder is stopped.
+    Report(usize),
+    Restart,
+    Reclaim,
+    Announce(usize),
+    Slept(usize),
+    Bound(usize),
+    Pause(usize),
+    Resume(usize),
+    Copy,
+}
+
+impl World {
+    pub fn new(s: &Scenario) -> World {
+        let side = |_| Side {
+            h: Holder::new(LEASE, Millis(s.lend), s.cap, u64::MAX, Boot(1)),
+            history: Vec::new(),
+            epoch: 0,
+            kept: None,
+            blocked: None,
+            lent: BTreeMap::new(),
+            open: false,
+            greet: false,
+            skipped: 0,
+            want: 0,
+            paused: Paused::No,
+            announced: false,
+            clean: false,
+            is_copy: false,
+            generation: 0,
+            lag: 0,
+            asked: s.asked,
+            locked: false,
+            taken: 0,
+            revoked: false,
+            stolen: false,
+            dead: false,
+        };
+        World {
+            server: Server::new(LEASE),
+            disk: Vec::new(),
+            synced: 0,
+            holders: [0, 1].map(side),
+            waiting: None,
+            todo: (1u8 << s.plain.len()) - 1,
+            recalls: 0,
+            delegated: None,
+            moving: None,
+            known: true,
+            plain_locked: false,
+            net: BTreeSet::new(),
+            now: 0,
+            running: Vec::new(),
+            flushes: BTreeSet::new(),
+            lease: BTreeMap::new(),
+            ended: BTreeSet::new(),
+            failed: BTreeSet::new(),
+            dirty: BTreeSet::new(),
+            issued: BTreeMap::new(),
+            cut: BTreeSet::new(),
+            opened: [false; 2],
+            grace: false,
+            lock: None,
+            linked: s.linked,
+            next_id: 0,
+            left: Left {
+                writes: s.writes,
+                fsyncs: s.fsyncs,
+                ticks: s.ticks,
+                drops: s.drops,
+                dups: s.dups,
+                crashes: s.crashes,
+                reboots: s.reboots,
+                fails: s.fails,
+                drifts: s.drifts,
+                deaths: s.deaths,
+                restarts: s.restarts,
+                pauses: s.pauses,
+                copies: s.copies,
+                flush_fails: s.flush_fails,
+                days: s.days,
+            },
+            broken: None,
+        }
+    }
+
+    pub fn clock(&self, h: usize) -> Clock {
+        let side = &self.holders[h];
+        Clock {
+            now: Millis(self.now - side.lag),
+            generation: side.generation,
+        }
+    }
+
+    /// The names a program gives for `at`.
+    pub fn names(s: &Scenario, at: At) -> (Vec<Node>, u64) {
+        if s.linked && matches!(at, At::F | At::Link) {
+            (
+                vec![at.node(), if at == At::F { At::Link } else { At::F }.node()],
+                2,
+            )
+        } else {
+            (vec![at.node()], 1)
+        }
+    }
+
+    /// The names a holder has seen for `at`, and the count it was told.
+    pub fn told(s: &Scenario, at: At) -> (Vec<Node>, u64) {
+        let (mut names, links) = World::names(s, at);
+        if s.unseen {
+            names.truncate(1);
+        }
+        (names, links)
+    }
+
+    /// The owner id of holder `h` now.
+    pub fn owner(&self, h: usize) -> u64 {
+        h as u64 + IDS * u64::from(self.holders[h].epoch)
+    }
+
+    /// Which holder an owner id was taken by.
+    pub fn holder_of(owner: u64) -> usize {
+        usize::from(!owner.is_multiple_of(IDS))
+    }
+
+    /// Holder `h` takes a new owner id: nothing sent to the old one reaches
+    /// it, and a log that starts again starts its history again.
+    pub fn new_owner(&mut self, h: usize) {
+        self.holders[h].epoch += 1;
+        self.holders[h].greet = false;
+        self.net.retain(|m| m.for_holder() != Some(h));
+        if holder::log_end(&self.holders[h].h).0 == 0 {
+            // The shell finishes what it had at the server.
+            self.drop_crossing(h);
+            let side = &mut self.holders[h];
+            let unsent = side.history.iter().filter(|c| !self.disk.contains(c));
+            self.cut.extend(unsent.map(|c| c.id));
+            side.start_over();
+        }
+    }
+
+    /// The request holder `h` had at the server is done with.
+    pub fn drop_crossing(&mut self, h: usize) {
+        if let Some((_, Some(cross))) = self.holders[h].blocked.take() {
+            self.tell(h, holder::Event::Crossed { id: cross.id });
+        }
+        // Ids only tell crossings apart: start again once there are none, or
+        // the states never close.
+        if self.holders[h].h.crossings.is_empty() {
+            self.holders[h].h.next = CrossId(0);
+        }
+    }
+
+    /// What holder `h` answers to a call, without doing it.
+    pub fn answer(&self, s: &Scenario, h: usize, at: At, kind: Kind) -> (Holder, Answer) {
+        let (names, links) = World::told(s, at);
+        let call = Call {
+            names,
+            links,
+            opened: None,
+            kind,
+        };
+        holder::call(self.holders[h].h.clone(), call, self.clock(h))
+    }
+
+    pub fn tell(&mut self, h: usize, event: holder::Event) -> Tell {
+        let clock = self.clock(h);
+        let (next, tell) = holder::step(self.holders[h].h.clone(), event, clock);
+        self.holders[h].h = next;
+        if tell == Tell::NewOwner {
+            self.new_owner(h);
+        }
+        tell
+    }
+
+    /// Run one server event and do what its answer says to the world.
+    pub fn serve(&mut self, event: server::Event) -> Reply {
+        let owners: BTreeSet<OwnerId> = self.server.grants.iter().map(|g| g.owner).collect();
+        let released = matches!(event, server::Event::Release { .. });
+        if let server::Event::Finished {
+            owner,
+            errno: Some(_),
+            ..
+        }
+        | server::Event::SyncFailed { owner } = &event
+        {
+            self.failed.insert(id_of(*owner));
+        }
+        let (next, out) = server::step(self.server.clone(), event, Millis(self.now));
+        self.server = next;
+        if let Reply::Flush { owner, upto } = out.reply {
+            self.flushes.insert((id_of(owner), upto.0, self.disk.len()));
+        }
+        if !released {
+            for (h, side) in self.holders.iter().enumerate() {
+                let owner = oid(self.owner(h));
+                if owners.contains(&owner) && !self.server.grants.iter().any(|g| g.owner == owner) {
+                    let unsent = side.history.iter().filter(|c| !self.disk.contains(c));
+                    self.cut.extend(unsent.map(|c| c.id));
+                    self.ended.insert(id_of(owner));
+                    self.opened[h] = false;
+                }
+            }
+        }
+        out.reply
+    }
+
+    /// Whether the server has a grant of `owner`'s.
+    pub fn owns(&self, owner: u64) -> bool {
+        self.server.grants.iter().any(|g| g.owner == oid(owner))
+    }
+
+    /// The file `at` names: both names of a linked file are one.
+    pub fn file(&self, at: At) -> At {
+        if self.linked && at == At::Link {
+            At::F
+        } else {
+            at
+        }
+    }
+
+    /// Someone other than the owner of each grant changed `at` and all below.
+    pub fn changed(&mut self, by: u64, at: At) {
+        let node = at.node();
+        let below: Vec<At> = At::ALL
+            .into_iter()
+            .filter(|a| a.node().starts_with(&node))
+            .map(|a| self.file(a))
+            .collect();
+        for (&number, &owner) in &self.issued {
+            if owner != by {
+                self.dirty.extend(below.iter().map(|&a| (number, a)));
+            }
+        }
+        // H1: nobody may still be using a name it was lent once someone else
+        // could change it, unless its owner was ended.
+        for (h, side) in self.holders.iter().enumerate() {
+            let now = self.clock(h).now.0;
+            let stale = below
+                .iter()
+                .any(|a| side.lent.get(a).is_some_and(|&until| until > now));
+            if h as u64 != by && stale && !side.dead && !self.ended.contains(&self.owner(h)) {
+                self.broken = Some("a name lent outlived the take back");
+            }
+        }
+    }
+
+    pub fn append(&mut self, by: u64, at: At) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.disk.push(Change {
+            by,
+            epoch: 0,
+            id,
+            at,
+        });
+    }
+}

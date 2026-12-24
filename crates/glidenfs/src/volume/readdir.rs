@@ -573,7 +573,7 @@ mod tests {
             assert_eq!(child, volume.child(volume.root_id(), name)?);
             assert!(!x.boolean()?);
             assert!(!x.boolean()?);
-            x.end()
+            Ok(x.end()?)
         };
         let result = run();
         std::fs::remove_dir_all(root)?;

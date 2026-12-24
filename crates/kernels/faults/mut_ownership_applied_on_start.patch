@@ -1,0 +1,14 @@
+F3: a change counts as applied before it has run.
+verus: refused
+tests: scenarios::slow_server
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -113,7 +113,7 @@
+         return (s, Reply::Position { upto: log.applied });
+     }
+     let ghost before = s;
+-    let s = put(s, i, Log { started: seq, lapsed: false, ..log });
++    let s = put(s, i, Log { started: seq, applied: seq, lapsed: false, ..log });
+     assert(s.logs@[i as int].owner == owner);
+     assert forall|o: OwnerId| running(before.logs@, o) implies #[trigger] running(s.logs@, o) by {
+         let k = choose|k: int|

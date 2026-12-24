@@ -34,6 +34,9 @@ pub(super) enum Args<'r, 'a> {
     Open(Opening<'r>),
     /// OPEN with CLAIM_PREVIOUS: the open the client held before a restart.
     Reclaim,
+    /// ADOPT of a file under a grant: the holder has decided that the program
+    /// may, so no permission is asked again.
+    Adopt,
     /// SETATTR.
     SetAttr(Setting<'r>),
     /// READ.
@@ -148,9 +151,10 @@ impl Volume {
                 access,
                 truncate,
             } => self.open_data(who, &object, &parent, access, truncate, args),
-            Work::OpenFile { pin, access, .. } => {
-                self.open_file(who, &pin, access, matches!(args, Args::Reclaim))
-            }
+            Work::OpenFile { pin, access, .. } => match args {
+                Args::Adopt => self.open_adopted(who, &pin, access),
+                _ => self.open_file(who, &pin, access, matches!(args, Args::Reclaim)),
+            },
             Work::Link { object, at } => self.link(who, &object, &at),
             Work::Remove { at, directory } => self.remove(who, &at, directory),
             Work::Rename { from, to } => self.rename(who, &from, &to, args),

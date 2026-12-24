@@ -1,0 +1,14 @@
+F8: a copy that has not been told answers alone beside the original.
+verus: refused
+tests: scenarios::copies
+--- a/crates/kernels/src/ownership/holder/call.rs
++++ b/crates/kernels/src/ownership/holder/call.rs
+@@ -514,7 +514,7 @@
+         let back = going_back(&h.grants);
+         return unlocked(h, id, back);
+     }
+-    if h.rejoining || clock.generation != h.generation {
++    if h.rejoining {
+         return (h, Answer::Wait);
+     }
+     let reads = matches!(asked.kind, Kind::Read);

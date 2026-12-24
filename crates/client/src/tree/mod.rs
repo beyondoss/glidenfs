@@ -1,0 +1,507 @@
+//! The objects the guest kernel knows, and the names of the folders that have
+//! been listed: node ids, attributes with the ring's changes laid over them,
+//! lookup counts.
+//!
+//! A node's record holds its attributes as of the last change that left the
+//! ring; what it shows now is memory, rebuilt by laying the ring over the
+//! records. Names are memory only. The kernel names a node by our id, so a
+//! lookup is recorded before its reply: the count may be too high after a
+//! death, never too low.
+mod effect;
+mod record;
+
+pub use record::Handle;
+
+use crate::kept::{Kept, Records, Slot};
+use effect::Role;
+use glidenfs_kernels::ownership::{Node as Chain, NodeId, Position};
+use glidenfs_wire::{
+    attr::{Attr, FileType, Time},
+    codec::Bytes,
+    owner::{Change, Made, Object},
+};
+use record::NodeRecord;
+use std::{
+    collections::{BTreeMap, HashMap},
+    io,
+};
+
+/// The export's root, as FUSE numbers it.
+pub const ROOT: NodeId = NodeId(1);
+/// Ids of objects made here start here; the rest is the position of the entry
+/// that made it, which is never used again, across mounts and boots too.
+const MADE: u64 = 1 << 51;
+/// What `stat` shows of a node is this and its id: never an ext4 number, and
+/// exact in a double.
+const INO: u64 = 1 << 52;
+/// The most folders above a node: a path of `PATH_MAX`.
+const DEPTH: usize = 2048;
+
+/// The id of the object the entry at `position` makes.
+pub fn made(position: Position) -> NodeId {
+    NodeId(MADE | position.0)
+}
+
+/// The number `stat` shows.
+pub fn ino(node: NodeId) -> u64 {
+    INO | node.0
+}
+
+/// What a folder says of one name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Find {
+    /// It names this.
+    Node(NodeId),
+    /// The folder was listed, and does not have it.
+    Absent,
+    /// The folder's names are not all known.
+    Unknown,
+}
+
+#[derive(Default)]
+struct Names {
+    by_name: BTreeMap<Vec<u8>, NodeId>,
+    /// Every name of the folder is here.
+    complete: bool,
+}
+
+struct Known {
+    slot: Slot,
+    record: NodeRecord,
+    /// The record's attributes with the ring over them.
+    now: Attr,
+    opens: u32,
+    names: Names,
+}
+
+/// The nodes of one mount.
+pub struct Tree {
+    records: Records<NodeRecord>,
+    nodes: HashMap<NodeId, Known>,
+    by_handle: HashMap<Handle, NodeId>,
+    next: u64,
+}
+
+fn full() -> io::Error {
+    io::Error::new(io::ErrorKind::OutOfMemory, "every node record is taken")
+}
+
+fn unknown() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "no such node")
+}
+
+impl Tree {
+    /// Take up the nodes `file` keeps. Their attributes are the records' until
+    /// [`Tree::apply`] has laid the ring's entries over them.
+    pub fn open(file: &Kept) -> io::Result<Self> {
+        let (records, live) = file.nodes::<NodeRecord>()?;
+        let mut tree = Self {
+            records,
+            nodes: HashMap::new(),
+            by_handle: HashMap::new(),
+            next: ROOT.0 + 1,
+        };
+        for (slot, record) in live {
+            if record.id.0 < MADE {
+                tree.next = tree.next.max(record.id.0 + 1);
+            }
+            tree.hold(slot, record);
+        }
+        Ok(tree)
+    }
+
+    fn hold(&mut self, slot: Slot, record: NodeRecord) {
+        if let Some(handle) = record.handle {
+            self.by_handle.insert(handle, record.id);
+        }
+        let known = Known {
+            slot,
+            record,
+            now: record.base,
+            opens: 0,
+            names: Names::default(),
+        };
+        self.nodes.insert(record.id, known);
+    }
+
+    fn keep(&mut self, record: NodeRecord) -> io::Result<()> {
+        let slot = self.records.insert(&record)?.ok_or_else(full)?;
+        self.hold(slot, record);
+        Ok(())
+    }
+
+    fn known(&mut self, node: NodeId) -> io::Result<&mut Known> {
+        self.nodes.get_mut(&node).ok_or_else(unknown)
+    }
+
+    /// Change a node's record and keep it.
+    fn record(&mut self, node: NodeId, change: impl FnOnce(&mut NodeRecord)) -> io::Result<()> {
+        let known = self.nodes.get_mut(&node).ok_or_else(unknown)?;
+        let mut record = known.record;
+        change(&mut record);
+        self.records.write(known.slot, &record)?;
+        known.record = record;
+        Ok(())
+    }
+
+    /// The export's root, once.
+    pub fn root(&mut self, handle: Handle, attr: Attr) -> io::Result<()> {
+        if self.nodes.contains_key(&ROOT) {
+            return Ok(());
+        }
+        self.keep(NodeRecord {
+            id: ROOT,
+            handle: Some(handle),
+            parents: [NodeId(0); 2],
+            base: attr,
+            laid: Position(0),
+            lookups: 1,
+        })
+    }
+
+    /// The server says `name` of `folder` is the object of `handle`.
+    pub fn learn(
+        &mut self,
+        folder: NodeId,
+        name: &[u8],
+        handle: Handle,
+        attr: Attr,
+    ) -> io::Result<NodeId> {
+        let id = match self.by_handle.get(&handle) {
+            Some(id) => *id,
+            None => {
+                let id = NodeId(self.next);
+                self.keep(NodeRecord {
+                    id,
+                    handle: Some(handle),
+                    parents: [folder, NodeId(0)],
+                    base: attr,
+                    laid: Position(0),
+                    lookups: 0,
+                })?;
+                self.next += 1;
+                id
+            }
+        };
+        self.name(folder, name, id)?;
+        Ok(id)
+    }
+
+    /// The names learnt of `folder` are all it has.
+    pub fn listed(&mut self, folder: NodeId) -> io::Result<()> {
+        self.known(folder)?.names.complete = true;
+        Ok(())
+    }
+
+    fn name(&mut self, folder: NodeId, name: &[u8], node: NodeId) -> io::Result<()> {
+        self.known(folder)?
+            .names
+            .by_name
+            .insert(name.to_vec(), node);
+        let parents = self.known(node)?.record.parents;
+        if !parents.contains(&folder) {
+            let free = parents.iter().position(|p| p.0 == 0);
+            self.record(node, |record| {
+                if let Some(parent) = free.and_then(|i| record.parents.get_mut(i)) {
+                    *parent = folder;
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Take `name` out of `folder`, and say what it named.
+    fn unname(&mut self, folder: NodeId, name: &[u8]) -> io::Result<Option<NodeId>> {
+        let names = &mut self.known(folder)?.names;
+        let Some(node) = names.by_name.remove(name) else {
+            return Ok(None);
+        };
+        // Another name in the same folder keeps it a parent.
+        if !names.by_name.values().any(|n| *n == node) && self.nodes.contains_key(&node) {
+            self.record(node, |record| {
+                if let Some(parent) = record.parents.iter_mut().find(|p| **p == folder) {
+                    *parent = NodeId(0);
+                }
+            })?;
+        }
+        Ok(Some(node))
+    }
+
+    /// What `name` of `folder` is.
+    pub fn find(&self, folder: NodeId, name: &[u8]) -> Find {
+        let Some(known) = self.nodes.get(&folder) else {
+            return Find::Unknown;
+        };
+        match known.names.by_name.get(name) {
+            Some(node) => Find::Node(*node),
+            None if known.names.complete => Find::Absent,
+            None => Find::Unknown,
+        }
+    }
+
+    /// The names of a listed folder, in order.
+    pub fn names(&self, folder: NodeId) -> Option<impl Iterator<Item = (&[u8], NodeId)>> {
+        let names = &self.nodes.get(&folder)?.names;
+        let all = || names.by_name.iter().map(|(n, id)| (n.as_slice(), *id));
+        names.complete.then(all)
+    }
+
+    /// What `node` shows now.
+    pub fn attr(&self, node: NodeId) -> Option<Attr> {
+        self.nodes.get(&node).map(|known| known.now)
+    }
+
+    /// The server's handle of `node`, if it has one.
+    pub fn handle(&self, node: NodeId) -> Option<Handle> {
+        self.nodes.get(&node)?.record.handle
+    }
+
+    /// How a change names `node`.
+    pub fn object(&self, node: NodeId) -> io::Result<Object<'_>> {
+        let known = self.nodes.get(&node).ok_or_else(unknown)?;
+        Ok(match &known.record.handle {
+            Some(handle) => Object::Held {
+                handle: Bytes(&handle.0),
+            },
+            None => Object::Created { id: Made(node.0) },
+        })
+    }
+
+    fn lookup_object(&self, object: Object<'_>) -> Option<NodeId> {
+        match object {
+            Object::Held { handle } => {
+                let handle = Handle(handle.0.try_into().ok()?);
+                self.by_handle.get(&handle).copied()
+            }
+            Object::Created { id } => Some(NodeId(id.0)),
+        }
+    }
+
+    /// The chain from the root to `node` through `folder`, one of its parents.
+    fn chain_through(&self, node: NodeId, folder: NodeId) -> Option<Chain> {
+        let mut chain = vec![node];
+        let mut at = folder;
+        while at.0 != 0 && chain.len() <= DEPTH {
+            chain.push(at);
+            at = self.nodes.get(&at)?.record.parents[0];
+        }
+        chain.reverse();
+        (chain.first() == Some(&ROOT)).then_some(chain)
+    }
+
+    /// Every name of `node` as the ownership kernels take one: the chain from
+    /// the root, itself last. A name whose folders are not all known is left
+    /// out, so that the count of names says it is not held.
+    pub fn chains(&self, node: NodeId) -> Vec<Chain> {
+        let Some(known) = self.nodes.get(&node) else {
+            return Vec::new();
+        };
+        if node == ROOT {
+            return vec![vec![ROOT]];
+        }
+        let parents = known.record.parents.into_iter().filter(|p| p.0 != 0);
+        parents
+            .filter_map(|folder| self.chain_through(node, folder))
+            .collect()
+    }
+
+    /// Record that the kernel is being told of `node`, before the reply.
+    pub fn looked_up(&mut self, node: NodeId) -> io::Result<()> {
+        self.record(node, |record| record.lookups += 1)
+    }
+
+    /// FORGET: the kernel drops `count` of what it was told.
+    pub fn forget(&mut self, node: NodeId, count: u64) -> io::Result<()> {
+        self.record(node, |record| {
+            record.lookups = record.lookups.saturating_sub(count);
+        })
+    }
+
+    /// Drop a node the kernel does not know, that no program has open and that
+    /// no unsent entry is about: its folders are then not fully listed.
+    pub fn evict(&mut self, node: NodeId) -> io::Result<bool> {
+        let Some(known) = self.nodes.get(&node) else {
+            return Ok(false);
+        };
+        if node == ROOT || known.record.lookups > 0 || known.opens > 0 {
+            return Ok(false);
+        }
+        let Known { slot, record, .. } = *known;
+        self.records.remove(slot)?;
+        self.nodes.remove(&node);
+        if let Some(handle) = record.handle {
+            self.by_handle.remove(&handle);
+        }
+        for folder in record.parents {
+            if let Some(folder) = self.nodes.get_mut(&folder) {
+                folder.names.by_name.retain(|_, id| *id != node);
+                folder.names.complete = false;
+            }
+        }
+        Ok(true)
+    }
+
+    /// A program opened `node`.
+    pub fn opened(&mut self, node: NodeId) -> io::Result<()> {
+        self.known(node)?.opens += 1;
+        Ok(())
+    }
+
+    /// A program closed it. True: it has no name left and this was its last
+    /// open, so the server's hidden copy may be dropped.
+    pub fn closed(&mut self, node: NodeId) -> io::Result<bool> {
+        let known = self.known(node)?;
+        known.opens = known.opens.saturating_sub(1);
+        Ok(known.opens == 0 && known.now.links == 0)
+    }
+
+    /// Whether a change that takes `node`'s last name must have it kept.
+    pub fn keeps(&self, node: NodeId) -> bool {
+        self.nodes.get(&node).is_some_and(|known| {
+            known.opens > 0 && (known.now.links == 1 || known.now.kind == FileType::Directory)
+        })
+    }
+
+    /// The server's handle of an object made here has come.
+    pub fn handled(&mut self, node: NodeId, handle: Handle) -> io::Result<()> {
+        self.record(node, |record| record.handle = Some(handle))?;
+        self.by_handle.insert(handle, node);
+        Ok(())
+    }
+
+    /// The objects `change` is about, and what each has to do with it. `object`
+    /// is the entry's: what is written, set, moved, linked or removed.
+    fn roles(&self, object: NodeId, change: &Change<'_>) -> Vec<(NodeId, Role)> {
+        let folder = self
+            .nodes
+            .get(&object)
+            .is_some_and(|k| k.now.kind == FileType::Directory);
+        let counted = i8::from(folder);
+        let role = |folder: Object<'_>, folders| {
+            self.lookup_object(folder)
+                .map(|id| (id, Role::Folder { folders }))
+        };
+        let folders = match *change {
+            Change::Rename { from, to, .. } => [role(from, -counted), role(to, counted)],
+            Change::Link { parent, .. } => [role(parent, 0), None],
+            Change::Remove {
+                parent, directory, ..
+            } => [role(parent, -i8::from(directory)), None],
+            Change::Create { parent, new, .. } => {
+                let made = matches!(new, glidenfs_wire::owner::New::Folder {});
+                [role(parent, i8::from(made)), None]
+            }
+            Change::Write { .. } | Change::Setattr { .. } | Change::Drop { .. } => [None, None],
+        };
+        let mut all = vec![(object, Role::Object)];
+        all.extend(folders.into_iter().flatten());
+        all
+    }
+
+    /// Show the change the ring holds at `position`: attributes, and names. A
+    /// node whose record already has it keeps its attributes.
+    pub fn apply(
+        &mut self,
+        position: Position,
+        object: NodeId,
+        time: Time,
+        change: &Change<'_>,
+    ) -> io::Result<()> {
+        if let Change::Create {
+            parent,
+            name,
+            new,
+            mode,
+            uid,
+            gid,
+            ..
+        } = *change
+        {
+            let folder = self.lookup_object(parent).ok_or_else(unknown)?;
+            if !self.nodes.contains_key(&object) {
+                let base = effect::made(ino(object), new, mode, uid, gid, time);
+                self.keep(NodeRecord {
+                    id: object,
+                    handle: None,
+                    parents: [folder, NodeId(0)],
+                    base,
+                    laid: Position(0),
+                    lookups: 0,
+                })?;
+                // Nothing made here has names the tree does not know.
+                self.known(object)?.names.complete = true;
+            }
+            self.name(folder, name.0, object)?;
+        }
+        for (node, role) in self.roles(object, change) {
+            if let Some(known) = self.nodes.get_mut(&node) {
+                // The new node's attributes are already those made.
+                if known.record.laid < position
+                    && !(matches!(change, Change::Create { .. }) && node == object)
+                {
+                    known.now = effect::after(known.now, role, change, time);
+                }
+            }
+        }
+        match *change {
+            Change::Rename {
+                from, old, to, new, ..
+            } => {
+                let (from, to) = (self.lookup_object(from), self.lookup_object(to));
+                if let Some(from) = from {
+                    self.unname(from, old.0)?;
+                }
+                if let Some(to) = to {
+                    if let Some(over) = self.unname(to, new.0)?
+                        && let Some(known) = self.nodes.get_mut(&over)
+                    {
+                        known.now.links = known.now.links.saturating_sub(1);
+                    }
+                    self.name(to, new.0, object)?;
+                }
+            }
+            Change::Link { parent, name, .. } => {
+                if let Some(folder) = self.lookup_object(parent) {
+                    self.name(folder, name.0, object)?;
+                }
+            }
+            Change::Remove { parent, name, .. } => {
+                if let Some(folder) = self.lookup_object(parent) {
+                    self.unname(folder, name.0)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The entry at `position` leaves the ring: its attributes go into the
+    /// records, before it is unlinked. Laid twice, it counts once.
+    pub fn lay(
+        &mut self,
+        position: Position,
+        object: NodeId,
+        time: Time,
+        change: &Change<'_>,
+    ) -> io::Result<()> {
+        for (node, role) in self.roles(object, change) {
+            let Some(known) = self.nodes.get(&node) else {
+                continue;
+            };
+            if known.record.laid >= position {
+                continue;
+            }
+            let creation = matches!(change, Change::Create { .. }) && node == object;
+            self.record(node, |record| {
+                if !creation {
+                    record.base = effect::after(record.base, role, change, time);
+                }
+                record.laid = position;
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

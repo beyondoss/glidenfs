@@ -5,7 +5,7 @@
 /// an export without RPCSEC_GSS advertises (RFC 8881 §§5.8.2.20, 5.8.2.21).
 pub(crate) const MAX_TRANSFER: usize = TRANSFER as usize;
 /// [`MAX_TRANSFER`] as a channel attribute counts it.
-pub(crate) const TRANSFER: u32 = 1 << 20;
+pub(crate) use glidenfs_wire::codec::TRANSFER;
 
 /// The largest fore channel request or reply a session is granted
 /// (`ca_maxrequestsize`, `ca_maxresponsesize`, RFC 8881 §18.36.3): one

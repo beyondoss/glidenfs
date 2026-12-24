@@ -1,0 +1,254 @@
+//! What of the table must survive a restart: the grants, the numbers never to
+//! be given again, and who each owner is and how far its log is durable. And
+//! each owner's mark, an attribute of a file of its own: the position up to
+//! which what it sent is on disk, with a count that never stands still.
+//!
+//! The clients may leave the volume no room: the table's two files are made
+//! at start and saved by exchange, and an owner's mark file is made before its
+//! first grant is answered, so that no later save needs an inode or a
+//! directory entry.
+use crate::{
+    invalid, report::report, volume::DurableDirectory, volume::NO_RECORD, xdr::Input, xdr::Output,
+};
+use glidenfs_kernels::ownership::{
+    Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
+    redo::{self, Mark},
+    server::{self, Event, Failure, Grant, Log, Server},
+};
+use glidenfs_wire::xdr::{Coded, Malformed};
+use rustix::fs::OFlags;
+use std::{io, io::Read};
+
+const NAME: &str = "ownership";
+const TEMPORARY: &str = "ownership.new";
+const VERSION: u32 = 1;
+const MARK_PREFIX: &str = "mark-";
+/// The attribute of an owner's mark file that holds its mark.
+const MARK: &str = "user.glidenfs.mark";
+/// Above what `MAX_GRANTS` grants with chains of thousands encode to.
+const LARGEST: u64 = 16 << 20;
+
+pub(super) struct Store {
+    directory: DurableDirectory,
+    written: u64,
+}
+
+impl Store {
+    pub(super) fn new(directory: DurableDirectory) -> Self {
+        Self {
+            directory,
+            written: 0,
+        }
+    }
+
+    /// Make the table's files, if a volume does not have them yet.
+    pub(super) fn provision(&self) -> io::Result<()> {
+        self.directory.provision(NAME, TEMPORARY)
+    }
+
+    /// The file the owner's mark is set on.
+    pub(super) fn ensure_mark(&self, owner: OwnerId) -> io::Result<()> {
+        self.directory.create(&mark_name(owner))
+    }
+
+    /// The owner's log has gone.
+    pub(super) fn remove_mark(&self, owner: OwnerId) -> io::Result<()> {
+        self.directory.remove(&mark_name(owner))
+    }
+
+    /// Every owner that has a mark file.
+    pub(super) fn marked_owners(&self) -> io::Result<Vec<OwnerId>> {
+        Ok(self
+            .directory
+            .names()?
+            .iter()
+            .filter_map(|name| name.strip_prefix(MARK_PREFIX))
+            .filter_map(|owner| u128::from_str_radix(owner, 16).ok())
+            .map(OwnerId)
+            .collect())
+    }
+
+    pub(super) fn written(&self) -> u64 {
+        self.written
+    }
+
+    pub(super) fn write(&mut self, generation: u64, bytes: &[u8]) -> io::Result<()> {
+        self.directory.replace(NAME, TEMPORARY, bytes)?;
+        self.written = generation;
+        Ok(())
+    }
+
+    /// The mark of `owner`; at zero when it has none.
+    pub(super) fn mark_of(&self, owner: OwnerId) -> io::Result<Mark> {
+        let value: Option<[u8; 16]> = self.directory.attribute(&mark_name(owner), MARK)?;
+        Ok(value.map_or(
+            Mark {
+                position: Position(0),
+                count: 0,
+            },
+            |value| {
+                let (position, count) = value.split_at(8);
+                let word = |bytes: &[u8]| {
+                    bytes
+                        .iter()
+                        .fold(0, |word, byte| word << 8 | u64::from(*byte))
+                };
+                Mark {
+                    position: Position(word(position)),
+                    count: word(count),
+                }
+            },
+        ))
+    }
+
+    /// Move the mark of `owner` to `reached`, never back. It is on disk before
+    /// any change made after it; `sync` has it there on return.
+    pub(super) fn mark(&self, owner: OwnerId, reached: Position, sync: bool) -> io::Result<()> {
+        let new = redo::marked(self.mark_of(owner)?, reached);
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&new.position.0.to_be_bytes());
+        bytes[8..].copy_from_slice(&new.count.to_be_bytes());
+        self.directory
+            .set_attribute(&mark_name(owner), MARK, &bytes, sync)
+    }
+
+    /// The saved table after a restart, and whether it holds anything. Where
+    /// the export no longer `lends`, every grant in it ends here, and that is
+    /// on disk before the table is used.
+    pub(super) fn load(&mut self, lease: Millis, lends: bool) -> io::Result<(Server, bool)> {
+        let Some(file) = self.directory.existing(NAME, OFlags::RDONLY)? else {
+            return Ok((Server::new(lease), false));
+        };
+        let mut bytes = Vec::new();
+        file.take(LARGEST + 1).read_to_end(&mut bytes)?;
+        if u64::try_from(bytes.len()).map_or(true, |n| n > LARGEST) {
+            return Err(invalid("ownership table too large"));
+        }
+        if bytes == NO_RECORD {
+            return Ok((Server::new(lease), false));
+        }
+        let server =
+            decode(&bytes, lease).map_err(|Malformed| invalid("ownership table malformed"))?;
+        let (mut server, _) = server::step(server, Event::Restarted, Millis(0));
+        if !lends && !server.grants.is_empty() {
+            report(format_args!(
+                "the export lends no folder: {} grants end, what their holders had not sent is lost",
+                server.grants.len()
+            ));
+            // Nothing runs just after a restart, so each owner ends at once.
+            while let Some(owner) = server.grants.first().map(|grant| grant.owner) {
+                let held = server.grants.len();
+                (server, _) = server::step(server, Event::OwnerEnded { owner }, Millis(0));
+                if server.grants.len() == held {
+                    return Err(invalid("an owner's grants did not end"));
+                }
+            }
+            let bytes =
+                encode(&server).map_err(|Malformed| invalid("ownership table too large"))?;
+            self.write(0, &bytes)?;
+        }
+        let held = !server.grants.is_empty() || !server.logs.is_empty();
+        Ok((server, held))
+    }
+}
+
+fn mark_name(owner: OwnerId) -> String {
+    format!("{MARK_PREFIX}{:032x}", owner.0)
+}
+
+fn wide(out: &mut Output, value: u128) {
+    out.0.extend_from_slice(&value.to_be_bytes());
+}
+
+fn read_wide(x: &mut Input<'_>) -> Coded<u128> {
+    Ok(u128::from_be_bytes(x.fixed()?))
+}
+
+pub(super) fn encode(server: &Server) -> Coded<Vec<u8>> {
+    let mut out = Output::default();
+    let count = |n: usize| u32::try_from(n).map_err(|_range: std::num::TryFromIntError| Malformed);
+    out.word(VERSION);
+    out.quad(server.last.0);
+    out.quad(server.floor.0);
+    out.word(count(server.grants.len())?);
+    for grant in &server.grants {
+        out.quad(grant.number.0);
+        wide(&mut out, grant.owner.0);
+        out.word(count(grant.node.len())?);
+        grant.node.iter().for_each(|node| out.quad(node.0));
+    }
+    out.word(count(server.logs.len())?);
+    for log in &server.logs {
+        wide(&mut out, log.owner.0);
+        out.quad(log.principal.0);
+        out.quad(log.boot.0);
+        out.quad(log.durable.0);
+        out.word(u32::from(log.unsaved));
+        match log.failed {
+            None => out.word(0),
+            Some(failure) => {
+                out.word(1);
+                out.quad(failure.position.0);
+                out.word(failure.errno);
+            }
+        }
+    }
+    Ok(out.0)
+}
+
+/// Lengths are checked against what is left: nothing is allocated for a count.
+fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
+    let mut x = Input(bytes);
+    if x.word()? != VERSION {
+        return Err(Malformed);
+    }
+    let mut server = Server::new(lease);
+    server.last = GrantId(x.quad()?);
+    server.floor = Position(x.quad()?);
+    for _ in 0..x.word()? {
+        let number = GrantId(x.quad()?);
+        let owner = OwnerId(read_wide(&mut x)?);
+        let mut node = Vec::new();
+        for _ in 0..x.word()? {
+            node.push(NodeId(x.quad()?));
+        }
+        server.grants.push(Grant {
+            number,
+            owner,
+            node,
+        });
+    }
+    for _ in 0..x.word()? {
+        let owner = OwnerId(read_wide(&mut x)?);
+        let principal = Principal(x.quad()?);
+        let boot = Boot(x.quad()?);
+        let durable = Position(x.quad()?);
+        let unsaved = x.boolean()?;
+        let failed = if x.boolean()? {
+            Some(Failure {
+                position: Position(x.quad()?),
+                errno: x.word()?,
+            })
+        } else {
+            None
+        };
+        server.logs.push(Log {
+            owner,
+            principal,
+            boot,
+            started: durable,
+            applied: durable,
+            durable,
+            failed,
+            unsaved,
+            ending: false,
+            lapsed: false,
+            fenced: None,
+            heard: false,
+            asked: Position(0),
+            flushing: false,
+        });
+    }
+    x.end()?;
+    Ok(server)
+}

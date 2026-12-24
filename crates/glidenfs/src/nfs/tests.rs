@@ -23,6 +23,7 @@ mod mutants_durable;
 mod mutants_namespace;
 mod mutants_session;
 mod mutants_volume;
+mod owners;
 mod principals;
 mod remainder;
 mod session_rows;
@@ -1125,7 +1126,7 @@ fn short_read_preserves_space_for_next_error() -> Result<()> {
     assert_eq!(decoded.opaque(8)?, b"abcd");
     assert_eq!(decoded.word()?, 10);
     assert_eq!(decoded.word()?, 10067);
-    decoded.end()
+    Ok(decoded.end()?)
 }
 
 #[test]
@@ -1206,7 +1207,7 @@ fn status(f: &Fixture, bindings: &mut Bindings, request: &Output) -> Result<u32>
     )?;
     let mut x = Input(&out.0);
     x.take(28)?;
-    x.word()
+    Ok(x.word()?)
 }
 
 #[test]

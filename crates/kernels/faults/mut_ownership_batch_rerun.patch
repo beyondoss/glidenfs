@@ -1,0 +1,14 @@
+H6: a change already made is made again.
+verus: refused
+tests: replay_survives_a_second_crash_and_removed_objects
+--- a/crates/kernels/src/ownership/redo.rs
++++ b/crates/kernels/src/ownership/redo.rs
+@@ -263,7 +263,7 @@
+             Class::Names => if seq.0 <= mark.0 {
+                 (replay, Redo::Skip)
+             } else if seq.0 <= end.0 {
+-                (replay, Redo::Check)
++                (replay, Redo::Run)
+             } else {
+                 (Replay::Over, Redo::Run)
+             },

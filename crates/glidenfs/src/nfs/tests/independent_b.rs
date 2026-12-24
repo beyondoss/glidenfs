@@ -74,7 +74,7 @@ impl Request {
         self.body
             .word(u32::try_from(words.len()).map_err(|_| BAD_XDR)?);
         self.body.words(&words);
-        self.body.opaque(value)
+        Ok(self.body.opaque(value)?)
     }
     pub(super) fn getattr(&mut self, attr: u32) -> Result<&mut Self> {
         let words = bitmap_of(attr);
@@ -191,7 +191,7 @@ impl<'a> Wire<'a> {
 }
 
 fn quad(bytes: &[u8]) -> Result<u64> {
-    Input(bytes).quad()
+    Ok(Input(bytes).quad()?)
 }
 
 // RFC 8881 §5.8.1.4: change is "a value created by the server that the client

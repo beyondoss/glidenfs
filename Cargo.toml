@@ -13,6 +13,8 @@ publish = false
 unsafe_code = "forbid"
 unused_must_use = "deny"
 missing_docs = "deny"
+# Set by the prover: the ownership kernels import their spec functions under it.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
 
 [workspace.lints.clippy]
 # Return errors to the caller on invalid input.
@@ -43,6 +45,14 @@ opt-level = 3
 debug = false
 debug-assertions = false
 overflow-checks = true
+
+# The ownership model (crates/kernels/tests/ownership_model) explores millions
+# of states in an ordinary `cargo test`.
+[profile.test.package.glidenfs-kernels]
+opt-level = 3
+
+[profile.test.package.stateright]
+opt-level = 3
 
 [profile.dev]
 debug = "line-tables-only"

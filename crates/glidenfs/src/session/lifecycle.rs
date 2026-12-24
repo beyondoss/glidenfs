@@ -71,7 +71,7 @@ fn create_shaped(
     arg.words(&[program, 1, 0]);
     let mut reply = Output::default();
     export.create_session(&arg.0, &mut reply, bindings)?;
-    Input(&reply.0).fixed()
+    Ok(Input(&reply.0).fixed()?)
 }
 
 fn create_on(
@@ -185,7 +185,7 @@ fn create_session_declines_persistence_even_when_requested() -> Result<()> {
         let mut result = Input(&reply.0);
         result.take(16)?;
         assert_eq!(result.word()?, seq);
-        result.word()
+        Ok(result.word()?)
     };
     //= rfc8881.txt#section-18.36.3
     //= type=test
@@ -607,7 +607,7 @@ fn losing_the_only_back_connection_sets_cb_path_down_session_until_one_is_bound(
         assert_eq!(x.word()?, 0);
         // Tag, result count, SEQUENCE and its status, session and four words.
         x.take(4 + 4 + 8 + 16 + 16)?;
-        x.word()
+        Ok(x.word()?)
     };
     let path_down = callback::CB_PATH_DOWN_SESSION;
     assert_eq!(flags_at(1)? & path_down, 0, "never bound");

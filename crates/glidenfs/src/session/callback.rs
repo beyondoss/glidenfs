@@ -141,7 +141,9 @@ impl Offer {
                         machine,
                         uid,
                         gid,
-                        groups: (0..n).map(|_| x.word()).collect::<Result<_>>()?,
+                        groups: (0..n)
+                            .map(|_| x.word())
+                            .collect::<std::result::Result<_, _>>()?,
                     }
                 }
                 6 => {
@@ -312,7 +314,7 @@ impl Reply {
         if !Callback::accepted(&mut reply, self.sys())? {
             return Err(BAD_XDR);
         }
-        reply.end()
+        Ok(reply.end()?)
     }
 }
 
@@ -440,6 +442,6 @@ impl Callback {
         data.extend_from_slice(&args);
         let tag = peer.mic(&data).ok_or(INVAL)?;
         out.opaque(&data)?;
-        out.opaque(&tag)
+        Ok(out.opaque(&tag)?)
     }
 }

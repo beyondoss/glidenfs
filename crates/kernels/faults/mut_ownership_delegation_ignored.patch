@@ -1,0 +1,13 @@
+A folder another is using is lent.
+verus: refused
+--- a/crates/kernels/src/ownership/server/lend.rs
++++ b/crates/kernels/src/ownership/server/lend.rs
+@@ -79,7 +79,7 @@
+                 0 <= k < i ==> (#[trigger] busy@[k])@.len() > 0 && !covers(node@, busy@[k]@),
+         decreases busy.len() - i,
+     {
+-        if busy[i].len() == 0 || is_covered(node, &busy[i]) {
++        if busy[i].len() == 0 || is_covered(node, &busy[i]) && i > i {
+             return false;
+         }
+         i += 1;

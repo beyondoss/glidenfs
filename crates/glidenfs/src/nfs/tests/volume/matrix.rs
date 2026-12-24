@@ -274,7 +274,7 @@ fn run(op: Op, id: Id) -> Result<u32> {
     if op == Op::Test && reply.status == 0 {
         // tsr_status_codes<> is the last word of the reply: one stateid, one code.
         let tail = reply.results.len().checked_sub(4).ok_or(BAD_XDR)?;
-        return Input(reply.results.get(tail..).ok_or(BAD_XDR)?).word();
+        return Ok(Input(reply.results.get(tail..).ok_or(BAD_XDR)?).word()?);
     }
     Ok(reply.status)
 }

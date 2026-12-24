@@ -1,0 +1,14 @@
+A take back contends the whole folder that was lent, not what was touched.
+verus: refused
+tests: only_the_touched_place_is_kept_from_the_holder scenarios::company
+--- a/crates/kernels/src/ownership/server/access.rs
++++ b/crates/kernels/src/ownership/server/access.rs
+@@ -186,7 +186,7 @@
+         decreases touched.len() - t,
+     {
+         let ghost before = s.cooled@;
+-        s.cooled = cool(s.cooled, &touched[t], moves, until);
++        s.cooled = cool(s.cooled, &s.grants[i].node, true, until);
+         assert forall|node: Seq<NodeId>, at: Millis|
+             contended(start.cooled@, node, at) || (at.0 < until.0 && taken(
+                 touched@.take(t + 1),

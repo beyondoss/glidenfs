@@ -1,0 +1,398 @@
+//! What a server does with a holder's entries after it restarted, and where
+//! the batches end that it marks.
+//!
+//! There is no transaction over applying an entry and recording that it was
+//! applied. The server writes one mark, a metadata operation, per batch of
+//! entries that change names. [`batch_end`] says where a batch ends; the
+//! server uses it when it applies and when it repeats. It may mark sooner
+//! than that (it has no more entries yet), never later.
+//!
+//! The caller's assumption about its file system: metadata operations survive
+//! a crash in the order they were made, so what survives is every name change
+//! up to the mark and some first ones of the batch after it. No two entries of
+//! a batch name the same thing, so whether each took effect can be read from
+//! the folder.
+//!
+//! The server resends nothing itself: it starts again from the holder's
+//! durable position ([`server`](super::server)), and [`step`] says what each
+//! entry it is then handed does.
+// Verus generates undocumented accessors for variants that carry fields.
+#![allow(missing_docs)]
+#![allow(
+    clippy::indexing_slicing,
+    reason = "Verus proves every index in bounds"
+)]
+use alloc::vec::Vec;
+use vstd::prelude::*;
+
+use super::{NodeId, Position};
+
+verus! {
+
+/// The most name entries under one mark (measured: 1.02x at 32, 1.39x at 1).
+pub const BATCH: usize = 32;
+
+/// What an entry changes.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Class {
+    /// A name: create, remove, rename or link.
+    Names,
+    /// What an object holds or says about itself.
+    Data,
+}
+
+/// One name in one folder.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Name {
+    pub folder: NodeId,
+    /// The caller's number for the name's bytes; equal bytes, equal numbers.
+    pub name: u64,
+}
+
+/// What an entry is about: its own names and objects. The folder it is in
+/// does not count.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Touch {
+    pub class: Class,
+    /// Both for a rename.
+    pub names: Vec<Name>,
+    /// What is made, removed, moved or linked.
+    pub objects: Vec<NodeId>,
+}
+
+/// What to do with one entry.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Redo {
+    Run,
+    /// It took effect before the crash.
+    Skip,
+    /// It may have: look, and run it only if it did not.
+    Check,
+    /// Run it again unless its object has been removed since.
+    RunIfThere,
+}
+
+/// One holder's replay.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Replay {
+    /// The server did not restart, or what it may have done is all behind.
+    Over,
+    /// Restarted: the last mark found is for entry `mark`, and the batch after
+    /// it ends with entry `end`.
+    From { mark: Position, end: Position },
+}
+
+pub open spec fn shares_name(a: Seq<Name>, b: Seq<Name>) -> bool {
+    exists|i: int, j: int| 0 <= i < a.len() && 0 <= j < b.len() && #[trigger] a[i] == #[trigger] b[j]
+}
+
+pub open spec fn shares_object(a: Seq<NodeId>, b: Seq<NodeId>) -> bool {
+    exists|i: int, j: int| 0 <= i < a.len() && 0 <= j < b.len() && #[trigger] a[i] == #[trigger] b[j]
+}
+
+/// Two name changes whose effects could not be told apart.
+pub open spec fn clash(a: Touch, b: Touch) -> bool {
+    shares_name(a.names@, b.names@) || shares_object(a.objects@, b.objects@)
+}
+
+/// The name entries among `log[from..to]`.
+pub open spec fn named(log: Seq<Touch>, from: int, to: int) -> int
+    decreases to - from,
+{
+    if to <= from {
+        0
+    } else {
+        named(log, from, to - 1) + if log[to - 1].class is Names { 1int } else { 0int }
+    }
+}
+
+fn same_name(a: &Vec<Name>, b: &Vec<Name>) -> (result: bool)
+    ensures
+        result == shares_name(a@, b@),
+{
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            i <= a.len(),
+            forall|x: int, y: int|
+                0 <= x < i && 0 <= y < b@.len() ==> #[trigger] a@[x] != #[trigger] b@[y],
+        decreases a.len() - i,
+    {
+        let mut j: usize = 0;
+        while j < b.len()
+            invariant
+                i < a.len(),
+                j <= b.len(),
+                forall|y: int| 0 <= y < j ==> a@[i as int] != #[trigger] b@[y],
+            decreases b.len() - j,
+        {
+            if a[i].folder.0 == b[j].folder.0 && a[i].name == b[j].name {
+                assert(a@[i as int] == b@[j as int]);
+                return true;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn same_object(a: &Vec<NodeId>, b: &Vec<NodeId>) -> (result: bool)
+    ensures
+        result == shares_object(a@, b@),
+{
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            i <= a.len(),
+            forall|x: int, y: int|
+                0 <= x < i && 0 <= y < b@.len() ==> #[trigger] a@[x] != #[trigger] b@[y],
+        decreases a.len() - i,
+    {
+        let mut j: usize = 0;
+        while j < b.len()
+            invariant
+                i < a.len(),
+                j <= b.len(),
+                forall|y: int| 0 <= y < j ==> a@[i as int] != #[trigger] b@[y],
+            decreases b.len() - j,
+        {
+            if a[i].0 == b[j].0 {
+                assert(a@[i as int] == b@[j as int]);
+                return true;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `log[at]` clashes with a name change at `from..at`.
+fn clashes(log: &Vec<Touch>, from: usize, at: usize) -> (result: bool)
+    requires
+        from <= at < log@.len(),
+    ensures
+        result <==> exists|k: int|
+            from <= k < at && (#[trigger] log@[k]).class is Names && clash(log@[k], log@[at as int]),
+{
+    let mut k: usize = from;
+    while k < at
+        invariant
+            from <= k <= at < log@.len(),
+            forall|j: int|
+                from <= j < k && (#[trigger] log@[j]).class is Names ==> !clash(log@[j], log@[at as int]),
+        decreases at - k,
+    {
+        if matches!(log[k].class, Class::Names) && (same_name(&log[k].names, &log[at].names)
+            || same_object(&log[k].objects, &log[at].objects)) {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// Where the batch that starts at `log[from]` ends, exclusive.
+pub fn batch_end(log: &Vec<Touch>, from: usize) -> (end: usize)
+    requires
+        from <= log@.len(),
+    ensures
+        from <= end <= log@.len(),
+        from < log@.len() ==> end > from,
+        named(log@, from as int, end as int) <= BATCH,
+        // Nothing in a batch clashes with anything else in it.
+        forall|a: int, b: int|
+            from <= a < b < end && (#[trigger] log@[a]).class is Names && (
+            #[trigger] log@[b]).class is Names ==> !clash(log@[a], log@[b]),
+        // It ends only when it must.
+        end < log@.len() ==> log@[end as int].class is Names && (named(log@, from as int, end as int)
+            == BATCH || exists|k: int|
+            from <= k < end && (#[trigger] log@[k]).class is Names && clash(log@[k], log@[end as int])),
+{
+    let mut at = from;
+    let mut count: usize = 0;
+    while at < log.len()
+        invariant
+            from <= at <= log@.len(),
+            count == named(log@, from as int, at as int),
+            count <= BATCH,
+            from < log@.len() && at == from ==> count == 0,
+            forall|a: int, b: int|
+                from <= a < b < at && (#[trigger] log@[a]).class is Names && (
+                #[trigger] log@[b]).class is Names ==> !clash(log@[a], log@[b]),
+        decreases log@.len() - at,
+    {
+        if matches!(log[at].class, Class::Names) {
+            if count == BATCH || clashes(log, from, at) {
+                return at;
+            }
+            count += 1;
+        }
+        at += 1;
+    }
+    at
+}
+
+/// Decide the entry at `seq`. Entries arrive in order, one position at a time.
+pub fn step(replay: Replay, class: Class, seq: Position) -> (result: (Replay, Redo))
+    ensures
+        replay is Over ==> result == (Replay::Over, Redo::Run),
+        // A name change the mark covers is never made twice; one in the batch
+        // after it is looked at; past that batch nothing was done.
+        replay matches Replay::From { mark, end } ==> (class is Names ==> {
+            &&& seq.0 <= mark.0 ==> result == (replay, Redo::Skip)
+            &&& mark.0 < seq.0 <= end.0 ==> result == (replay, Redo::Check)
+            &&& seq.0 > mark.0 && seq.0 > end.0 ==> result == (Replay::Over, Redo::Run)
+        }),
+        // Data is written again: the same writes in the same order end the
+        // same.
+        replay matches Replay::From { end, .. } ==> (class is Data && seq.0 <= end.0 ==> result == (
+            replay,
+            Redo::RunIfThere,
+        )),
+{
+    match replay {
+        Replay::Over => (Replay::Over, Redo::Run),
+        Replay::From { mark, end } => match class {
+            Class::Data => if seq.0 <= end.0 || seq.0 <= mark.0 {
+                (replay, Redo::RunIfThere)
+            } else {
+                (Replay::Over, Redo::Run)
+            },
+            Class::Names => if seq.0 <= mark.0 {
+                (replay, Redo::Skip)
+            } else if seq.0 <= end.0 {
+                (replay, Redo::Check)
+            } else {
+                (Replay::Over, Redo::Run)
+            },
+        },
+    }
+}
+
+/// The mark of one owner: how far the server has applied, and a counter that
+/// moves at every write, so that writing it always commits something.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Mark {
+    pub position: Position,
+    pub count: u64,
+}
+
+/// What to write over `old` once `position` is reached, under the owner's one
+/// lock: never back, and never the same value twice.
+pub fn marked(old: Mark, position: Position) -> (new: Mark)
+    ensures
+        new.position.0 >= old.position.0,
+        new.position.0 >= position.0,
+        new.position == old.position || new.position == position,
+        new != old || old.count == u64::MAX,
+{
+    let position = if old.position.0 < position.0 { position } else { old.position };
+    let count = if old.count < u64::MAX { old.count + 1 } else { old.count };
+    Mark { position, count }
+}
+
+/// What is left of an entry that takes the last name of an open file: the file
+/// is linked into the hidden folder before the name goes (a remove moves it
+/// there, a rename over it links it and then renames).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Keep {
+    pub link: bool,
+    pub take: bool,
+}
+
+/// What a repeat still has to do, from what it finds: whether the hidden link
+/// is there and whether the name has gone.
+pub fn keep(linked: bool, taken: bool) -> (left: Keep)
+    ensures
+        left.take == !taken,
+        // Never the name before the file is safe.
+        left.take && !linked ==> left.link,
+        linked || taken ==> !left.link,
+{
+    Keep { link: !linked && !taken, take: !taken }
+}
+
+/// What a name shows, against the object the entry is about.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Shows {
+    Nothing,
+    /// The object the entry made, moved, linked or removed, or one that
+    /// nothing can tell from it.
+    Ours,
+    /// Somebody else's: what the entry would do to it, or did not do, is not
+    /// to be guessed.
+    Other,
+}
+
+/// What a name change that may have run finds in the folder.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Looked {
+    /// A create or a link: the name it makes.
+    Made(Shows),
+    /// A remove: the name it takes.
+    Removed(Shows),
+    /// A rename: the name it had and the name it has.
+    Moved { from: Shows, to: Shows },
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Did {
+    /// It did not: run it.
+    Run,
+    /// It did.
+    Done,
+    /// Neither can be told: loud, never a guess.
+    Stranger,
+}
+
+/// Whether a name change a batch may have made was made. Nothing else in the
+/// batch names what it names ([`batch_end`]), so the folder holds either what
+/// was there before it or what it leaves.
+pub fn done(looked: Looked) -> (result: Did)
+    ensures
+        result is Done <==> (looked == Looked::Made(Shows::Ours) || looked == Looked::Removed(
+            Shows::Nothing,
+        ) || looked == (Looked::Moved { from: Shows::Nothing, to: Shows::Ours })),
+        result is Run <==> (looked == Looked::Made(Shows::Nothing) || looked == Looked::Removed(
+            Shows::Ours,
+        ) || (looked matches Looked::Moved { from, .. } && from is Ours)),
+{
+    match looked {
+        Looked::Made(Shows::Nothing) => Did::Run,
+        Looked::Made(Shows::Ours) => Did::Done,
+        Looked::Removed(Shows::Nothing) => Did::Done,
+        Looked::Removed(Shows::Ours) => Did::Run,
+        Looked::Moved { from: Shows::Ours, .. } => Did::Run,
+        Looked::Moved { from: Shows::Nothing, to: Shows::Ours } => Did::Done,
+        _ => Did::Stranger,
+    }
+}
+
+/// An object a later entry names by an id, looked up when the first entry that
+/// needs it is reached.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Found {
+    Use,
+    /// It was removed later: its writes are skipped.
+    Skip,
+    /// No place and no removal: loud, never a skip.
+    Fail,
+}
+
+pub fn found(placed: bool, removed_later: bool) -> (result: Found)
+    ensures
+        result is Use <==> placed,
+        result is Skip <==> !placed && removed_later,
+{
+    if placed {
+        Found::Use
+    } else if removed_later {
+        Found::Skip
+    } else {
+        Found::Fail
+    }
+}
+
+}

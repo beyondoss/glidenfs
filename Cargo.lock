@@ -286,8 +286,11 @@ dependencies = [
  "blake3",
  "getrandom 0.4.4",
  "glidenfs",
+ "glidenfs-client",
  "glidenfs-kernels",
  "glidenfs-state",
+ "glidenfs-wire",
+ "glidenfs-writeout",
  "hegeltest",
  "libc",
  "libgssapi",
@@ -296,6 +299,16 @@ dependencies = [
  "seccompiler",
  "signal-hook",
  "stateright",
+]
+
+[[package]]
+name = "glidenfs-client"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "glidenfs-kernels",
+ "glidenfs-wire",
+ "rustix",
 ]
 
 [[package]]
@@ -332,6 +345,21 @@ version = "0.1.0"
 dependencies = [
  "libgssapi",
  "stateright",
+]
+
+[[package]]
+name = "glidenfs-wire"
+version = "0.1.0"
+dependencies = [
+ "glidenfs-kernels",
+ "rustix",
+]
+
+[[package]]
+name = "glidenfs-writeout"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

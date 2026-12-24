@@ -36,6 +36,9 @@ pub(crate) struct Client<T: Types> {
     pub record: Option<Kind>,
     /// It has sent its global RECLAIM_COMPLETE.
     pub complete: bool,
+    /// It holds folders as an owner of the ownership program. Not saved: the
+    /// owner says HELLO again after a restart.
+    pub owner_holds: bool,
 }
 
 /// What a new client record is made from.
@@ -72,7 +75,7 @@ impl<T: Types> State<T> {
     /// Whether the record has state another principal must not destroy.
     fn in_use(&self, id: ClientId, c: &Client<T>, now: u64) -> bool {
         let leased = now.saturating_sub(c.renewed) < self.limits.lease;
-        c.running > 0 || leased && (self.has_session(id) || self.has_state(id))
+        c.owner_holds || c.running > 0 || leased && (self.has_session(id) || self.has_state(id))
     }
 
     /// RFC 8881 §18.35.4. The principal kernel picks the case.
@@ -119,6 +122,7 @@ impl<T: Types> State<T> {
             running: 0,
             record: None,
             complete: false,
+            owner_holds: false,
         };
         self.add_unconfirmed(ctx, key, fresh, client)
     }
@@ -210,6 +214,7 @@ impl<T: Types> State<T> {
                 && same_principal(&c.principal, who)
                 && !self.has_session(id)
                 && !self.has_state(id)
+                && !c.owner_holds
         };
         let victim = self
             .clients

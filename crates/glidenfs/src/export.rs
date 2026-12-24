@@ -2,10 +2,11 @@
 //! RPC and COMPOUND layers serve, and what the server builds and drains.
 use crate::{
     core::{Core, Server},
+    owner::Ownership,
     random::random,
     volume::{Token, Volume, records::Records},
 };
-use glidenfs_kernels::admission::Principal;
+use glidenfs_kernels::{admission::Principal, ownership::Millis};
 use glidenfs_state::{Limits, State};
 use std::{io, sync::Arc};
 
@@ -40,6 +41,8 @@ pub(crate) struct Export {
     /// The export's protocol state.
     pub core: Arc<Core>,
     pub volume: Arc<crate::volume::Volume>,
+    /// Set when the server lends folders (`--owners`).
+    pub owners: Option<Box<Ownership>>,
     /// EXCHANGE_ID's server owner and scope (RFC 8881 §2.10).
     pub owner: [u8; 18],
     /// The flavors it takes, as a saved state is compared under.
@@ -82,11 +85,30 @@ impl Export {
         Ok(Self {
             core,
             volume: Arc::new(volume),
+            owners: None,
             owner: random()?,
             security: start.security.to_vec(),
             #[cfg(feature = "krb5i")]
             integrity: None,
         })
+    }
+
+    /// Lend folders: the program for owners is served, and plain requests ask
+    /// first. It needs a directory for the server's own files.
+    pub(crate) fn lend(&mut self) -> io::Result<()> {
+        let directory = self.volume.private_directory()?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "--owners needs --recovery")
+        })?;
+        let lease = Millis(crate::lease::lease_units().saturating_mul(1000));
+        self.volume.require_ext4()?;
+        let filesystem = self
+            .volume
+            .filesystem()
+            .map_err(|status| io::Error::other(format!("export root not opened: {status:?}")))?;
+        let policy = self.volume.policy();
+        let owners = Ownership::load(directory, filesystem, lease, policy)?;
+        self.owners = Some(Box::new(owners));
+        Ok(())
     }
 
     /// The core of a resumed State, or the records back when a file cannot be
@@ -144,6 +166,11 @@ impl Export {
 
     /// Flush what is still owed, at shutdown.
     pub(crate) fn drain(&self) -> io::Result<()> {
+        if let Some(owners) = self.owners.as_deref() {
+            owners.write_out(&self.core).map_err(|status| {
+                io::Error::other(format!("owners' changes not written out: {status:?}"))
+            })?;
+        }
         self.volume.drain(self.core.unflushed())
     }
 

@@ -1,0 +1,227 @@
+//! A small NFSv4.1 client (RFC 8881) for the GlideNFS server, for the files
+//! the sandbox does not own.
+//!
+//! It starts no thread and caches nothing but the reads it was asked to do
+//! ahead. What must survive the process is kept in the caller's [`Store`].
+//! A call that cannot run is told to the caller: a lock held elsewhere is
+//! [`Error::Status`] of NFS4ERR_DENIED, never a wait.
+//!
+//! A connection that fails is opened again and the request resent under its
+//! slot and sequence, so the server runs it once. When the server restarted, a
+//! request that may have run and is not repeatable is
+//! [`Error::Indeterminate`]; everything else is sent again after the opens and
+//! locks were reclaimed.
+mod attr;
+mod compound;
+mod decide;
+mod establish;
+mod files;
+mod io;
+mod locks;
+mod open;
+mod request;
+mod revoked;
+mod rpc;
+mod session;
+mod store;
+
+pub use decide::Class;
+pub use files::{Entry, Listing, Node, Special};
+pub use glidenfs_kernels::{opcode::OpCode, range::Range};
+pub use glidenfs_wire::{
+    attr::Time,
+    owner::{SetAttr, SetTime},
+};
+pub use io::{Reader, Written};
+pub use open::{Access, How};
+pub use request::Request;
+pub(crate) use rpc::dial;
+pub use rpc::{Cred, Route};
+pub use store::{
+    ClientId, Kept, KeptRef, LockOwner, Locks, Memory, OpenId, OpenState, Opened, Session,
+    SessionId, Stateid, Store, Unique,
+};
+
+use crate::{log, sync::lock};
+use glidenfs_wire::xdr::{Malformed, Status};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+/// Why a call did not do what was asked.
+#[derive(Debug)]
+pub enum Error {
+    /// The server said so, of this operation.
+    Status {
+        /// The operation it answered.
+        op: OpCode,
+        /// What it said.
+        status: Status,
+    },
+    /// The server restarted while the request was out: it may or may not have
+    /// run.
+    Indeterminate,
+    /// No answer within the client's patience, and the last thing that went
+    /// wrong with a connection, if one did.
+    Unreachable(Option<std::io::Error>),
+    /// The server says not now: make the call again after a pause. Nothing
+    /// waited, and no thread is held.
+    Later,
+    /// The open or its lock could not be reclaimed after a restart.
+    Lost,
+    /// No open the server has goes by this id.
+    NotOpen,
+    /// A reply that does not decode, or a value too long to send.
+    Malformed(Malformed),
+    /// A reply that decodes and makes no sense.
+    Protocol(&'static str),
+}
+
+impl From<Malformed> for Error {
+    fn from(error: Malformed) -> Self {
+        Self::Malformed(error)
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status { op, status } => write!(f, "{op:?}: nfsstat4 {}", status.0),
+            Self::Indeterminate => f.write_str("the server restarted: the outcome is unknown"),
+            Self::Unreachable(None) => f.write_str("the server did not answer"),
+            Self::Unreachable(Some(e)) => write!(f, "the server did not answer: {e}"),
+            Self::Later => f.write_str("the server says not now"),
+            Self::Lost => f.write_str("state was lost in a server restart"),
+            Self::NotOpen => f.write_str("not an open file"),
+            Self::Malformed(_) => f.write_str("XDR that does not decode or fit"),
+            Self::Protocol(what) => write!(f, "bad reply: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unreachable(Some(e)) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// The client's result.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// What a client is made of.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The server.
+    pub route: Route,
+    /// co_ownerid: names this client at the server.
+    pub owner: Vec<u8>,
+    /// co_verifier: the same for every process of one boot of the sandbox, new
+    /// after a reboot, which ends the old boot's opens and locks.
+    pub verifier: u64,
+    /// Slots asked for, and so the most connections.
+    pub slots: u32,
+    /// How long a call waits for the server before it says so.
+    pub patience: Duration,
+    /// The program's requests an earlier process took and did not answer.
+    /// Each is made again, under the same [`Unique`].
+    pub unanswered: Vec<Unique>,
+}
+
+/// What the server told of itself at the start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The lease: state is kept this long after the last renewal.
+    pub lease: Duration,
+    /// The most bytes of one READ.
+    pub read: u32,
+    /// The most bytes of one WRITE.
+    pub write: u32,
+}
+
+/// What went wrong and was recovered from.
+#[derive(Debug, Default)]
+pub struct Counts {
+    /// Connections that failed.
+    pub connection_errors: AtomicU64,
+    /// Sessions established again.
+    pub recoveries: AtomicU64,
+    /// Opens or locks the server revoked or would not give back.
+    pub lost: AtomicU64,
+    /// Opens of an earlier process that nobody waited for, and were closed.
+    pub orphans: AtomicU64,
+}
+
+/// A client of one export.
+pub struct Client {
+    route: Route,
+    owner: Vec<u8>,
+    verifier: u64,
+    patience: Duration,
+    store: Arc<dyn Store>,
+    slots: Arc<session::Slots>,
+    /// Held while the session is established again.
+    session: Mutex<Option<Session>>,
+    /// What an earlier process left for its successor.
+    resumed: Mutex<request::Resumed>,
+    /// SEQUENCE said some state is revoked, and it has not been looked at.
+    revoked: AtomicBool,
+    /// The open-owners.
+    owners: Mutex<open::Owners>,
+    /// What went wrong.
+    pub counts: Counts,
+}
+
+impl Client {
+    /// Connect, resuming the session `store` holds or establishing one.
+    pub fn connect(config: Config, store: Arc<dyn Store>) -> Result<Self> {
+        let held = store.session();
+        let client = Self {
+            route: config.route,
+            owner: config.owner,
+            verifier: config.verifier,
+            patience: config.patience,
+            store: Arc::clone(&store),
+            slots: Arc::new(session::Slots::new(held.map_or(config.slots, |s| s.slots))),
+            session: Mutex::new(held),
+            resumed: Mutex::default(),
+            revoked: AtomicBool::new(false),
+            owners: Mutex::new(open::Owners::of(&store.opens())),
+            counts: Counts::default(),
+        };
+        // Before anything takes a slot.
+        client.set_aside(&config.unanswered)?;
+        if held.is_none_or(|s| s.reclaiming) {
+            let mut session = lock(&client.session);
+            client.establish(&mut session)?;
+        }
+        if client.session()?.limits.is_none() {
+            client.patiently(|| client.read_limits())?;
+        }
+        client.close_orphans(&config.unanswered)?;
+        Ok(client)
+    }
+
+    /// The server's lease and transfer sizes.
+    pub fn limits(&self) -> Result<Limits> {
+        let unread = Limits {
+            lease: Duration::ZERO,
+            read: 1 << 16,
+            write: 1 << 16,
+        };
+        Ok(self.session()?.limits.unwrap_or(unread))
+    }
+
+    fn failed(&self, error: &std::io::Error) {
+        self.counts
+            .connection_errors
+            .fetch_add(1, Ordering::Relaxed);
+        log(format_args!("connection to {}: {error}", self.route.server));
+    }
+}

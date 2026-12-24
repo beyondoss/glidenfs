@@ -644,7 +644,9 @@ fn lk_48_test_stateid_reports_each_lock_stateid() -> Result<()> {
     assert_eq!(reply.status, 0);
     let mut x = Input(&reply.body);
     assert_eq!(x.word()?, 6);
-    let got: Vec<u32> = (0..6).map(|_| x.word()).collect::<Result<_>>()?;
+    let got: Vec<u32> = (0..6)
+        .map(|_| x.word())
+        .collect::<std::result::Result<_, _>>()?;
     assert_eq!(got, [0, 0, OLD_STATEID.0, BAD_STATE.0, BAD_STATE.0, 0]);
     Ok(())
 }

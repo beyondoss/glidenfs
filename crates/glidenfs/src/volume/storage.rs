@@ -7,6 +7,7 @@ use std::{fmt, fs::File, io, os::unix::fs::MetadataExt};
 
 const TMPFS: u64 = 0x0102_1994;
 const RAMFS: u64 = 0x8584_58f6;
+const EXT4: u64 = 0xef53;
 
 /// Why a backing store cannot persist an acknowledged write.
 #[derive(Debug, PartialEq, Eq)]
@@ -15,6 +16,9 @@ pub(crate) enum NotDurable {
     Volatile(&'static str),
     /// Mount option that turns the device flush into a no-op.
     NoFlush(&'static str),
+    /// An ext4 that does not write data before the names and sizes that
+    /// point to it.
+    Unordered,
 }
 
 impl fmt::Display for NotDurable {
@@ -22,6 +26,7 @@ impl fmt::Display for NotDurable {
         match self {
             Self::Volatile(kind) => write!(f, "export is on {kind}, which cannot persist writes"),
             Self::NoFlush(opt) => write!(f, "export mount option {opt} disables device flush"),
+            Self::Unordered => write!(f, "export is on ext4 without data=ordered"),
         }
     }
 }
@@ -47,6 +52,46 @@ pub(crate) fn verdict<'a>(
                 _ => {}
             }
         }
+    }
+    Ok(())
+}
+
+/// Pure decision: `options` as `/proc/fs/ext4` lists them, one a line, every
+/// one in force whether or not it is a default. The server relies on
+/// `data=ordered`: a new object's flush and an owner's sync commit data
+/// written earlier before the metadata that shows it.
+fn ordered(options: &str) -> Result<(), NotDurable> {
+    if options.lines().any(|line| line == "data=ordered") {
+        Ok(())
+    } else {
+        Err(NotDurable::Unordered)
+    }
+}
+
+/// The options in force on the ext4 of device `id` (a "major:minor" id).
+fn ext4_options(id: &str) -> io::Result<String> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a fact about the host, not the export"
+    )]
+    let device = std::fs::read_link(format!("/sys/dev/block/{id}"))?;
+    let name = device
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::other(format!("no name for device {id}")))?;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a fact about the host, not the export"
+    )]
+    let options = std::fs::read_to_string(format!("/proc/fs/ext4/{name}/options"));
+    options
+}
+
+/// Refuse to lend folders of an export that is not on ext4: an owner's sync
+/// rests on the order its journal commits in.
+pub(crate) fn require_ext4(file: &File) -> io::Result<()> {
+    if fs::fstatfs(file)?.f_type.cast_unsigned() != EXT4 {
+        return Err(io::Error::other("--owners needs the export on ext4"));
     }
     Ok(())
 }
@@ -79,11 +124,12 @@ pub(crate) fn require_durable(file: &File) -> io::Result<()> {
     )]
     let info = std::fs::read_to_string("/proc/self/mountinfo")?;
     let options = device_options(&info, &id);
-    verdict(
-        st.f_type.cast_unsigned(),
-        options.iter().map(String::as_str),
-    )
-    .map_err(io::Error::other)
+    let f_type = st.f_type.cast_unsigned();
+    verdict(f_type, options.iter().map(String::as_str)).map_err(io::Error::other)?;
+    if f_type == EXT4 {
+        ordered(&ext4_options(&id)?).map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -112,6 +158,14 @@ mod tests {
             verdict(0xef53, ["rw", "rw,barrier=0"]),
             Err(NotDurable::NoFlush("barrier=0"))
         );
+    }
+
+    // Kept: a pure decision over the listed options; the fixtures mount ordered.
+    #[test]
+    fn only_ordered_journaling_is_taken() {
+        assert_eq!(ordered("rw\ndata=ordered\nbarrier"), Ok(()));
+        assert_eq!(ordered("rw\ndata=writeback"), Err(NotDurable::Unordered));
+        assert_eq!(ordered("rw\ndata=journal"), Err(NotDurable::Unordered));
     }
 
     // Kept: a mountinfo parser edge; no wire path.

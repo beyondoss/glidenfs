@@ -1,0 +1,14 @@
+D6.
+verus: refused
+tests: only_a_file_with_one_name_is_remembered
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -19,7 +19,7 @@
+         !(links == 1 && remembered is Some) ==> result@.len() == 0,
+ {
+     match remembered {
+-        Some(chain) => if links == 1 {
++        Some(chain) => if links >= 1 {
+             chain
+         } else {
+             Vec::new()

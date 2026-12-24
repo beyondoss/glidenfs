@@ -1,0 +1,859 @@
+//! The server's side of ownership for one export: the kernel's table
+//! (`ownership::server`) behind one lock with no I/O under it, what is durable
+//! of it, the connections of the owners, and what each plain request is
+//! touching.
+//!
+//! Lock order: `gate`, then `table`, then `store`; none is held across a call
+//! into `core`, the disk or a connection.
+//!
+//! Where the kernel answers `Flush`, the files the owner wrote are written
+//! out, then its mark moved and synced, then the kernel told ([`touched`]);
+//! either failing ends the owner.
+//!
+//! Under a grant no permission is asked, so a folder is lent only on an export
+//! whose policy leaves every claimed id as it is ([`identity::lends`]). On any
+//! other GRANT refuses, and grants an earlier instance left end when the table
+//! is loaded: their holders lose what they had not sent.
+//!
+//! APPLY runs one owner's changes one at a time, in position order, each
+//! between the kernel's `Change` and `Finished`.
+//!
+//! The server moves an owner's mark once per batch of name changes
+//! (`redo::batch_end`), before the first change that does not fit. After a
+//! restart the owner sends its name changes first (NAMES), and each change is
+//! then decided by `redo::step` against the mark. **This rests on ext4 keeping
+//! the order of metadata operations**: what survives a crash is every change up
+//! to the mark and some first ones of the batch after it, the mark's attribute
+//! included, since it is on the same file system as the export.
+//!
+//! The program is off unless the server is started with `--owners`.
+mod adopt;
+pub(crate) mod applied;
+mod apply;
+mod calls;
+mod ends;
+mod kept;
+mod listing;
+mod looks;
+pub(crate) mod parents;
+pub(crate) mod push;
+mod refusal;
+pub(crate) mod replay;
+mod room;
+pub(crate) mod rpc;
+mod store;
+pub(crate) mod touched;
+
+use kept::Kept;
+use looks::{Looks, View};
+use parents::{Parents, Reached};
+pub(crate) use push::{Pusher, StreamPusher};
+use touched::Touched;
+
+use crate::{
+    core::{Core, ObjectId},
+    report::{Counter, report},
+    status::{DELAY, IO, SERVERFAULT},
+    sync::lock,
+    volume::{DurableDirectory, Walk},
+    xdr::Result,
+};
+use glidenfs_kernels::{
+    identity::{self, Policy},
+    ownership::{
+        GrantId, Millis, Node, OwnerId, Position, Principal,
+        server::{self, Event, Out, Reply, Server},
+    },
+};
+use glidenfs_state::ClientId;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::File,
+    io,
+    sync::{
+        Arc, Mutex, RwLock, RwLockReadGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// How often a recall that was not answered is sent again.
+const RESEND: Duration = Duration::from_secs(1);
+
+/// An owner that said HELLO.
+struct Peer {
+    client: ClientId,
+    principal: Principal,
+    /// The connection its calls must come on.
+    conn: u64,
+    boot: u64,
+    pusher: Arc<dyn Pusher>,
+}
+
+pub(crate) struct Table {
+    pub(crate) server: Server,
+    /// Counts the changes of what must be on disk.
+    generation: u64,
+    peers: HashMap<OwnerId, Peer>,
+    /// Owners whose log a step removed and of which something may be left.
+    gone: Vec<OwnerId>,
+    /// The NFS client of each owner that holds something or is connected, so
+    /// that State is told when it holds nothing any more.
+    pub(crate) clients: HashMap<OwnerId, ClientId>,
+    /// When each owner last called.
+    heard: HashMap<OwnerId, Millis>,
+    /// The META walk of each live grant that has one.
+    walks: HashMap<u64, Walking>,
+    /// Owners ended for another reason than their own release.
+    ended: Counter,
+    /// APPLYs answered with an error.
+    refused: Counter,
+    /// Owners found keeping what somebody waited for.
+    overdue: Counter,
+    /// A kept file may have no owner and no open left.
+    unswept: bool,
+    /// The chains plain requests are running on: no grant is made over them.
+    running: BTreeMap<u64, Claim>,
+    next_running: u64,
+    /// Counts the requests that moved or removed something and have ended, so
+    /// that a chain read before one of them is not granted.
+    moved: u64,
+    recalled: HashMap<u64, Instant>,
+    /// What each owner wrote that no sync covers yet.
+    touched: HashMap<OwnerId, Touched>,
+    kept: Kept,
+    /// What the kernel asked to have made durable and nobody has taken yet.
+    flushes: Vec<(OwnerId, Position)>,
+    /// Owners whose log an earlier instance left and of which nothing has
+    /// been applied since: they send their names first.
+    unreplayed: HashSet<OwnerId>,
+}
+
+/// A walk, or the call that has it.
+enum Walking {
+    Here(Walk),
+    Out,
+}
+
+/// One export's ownership.
+pub(crate) struct Ownership {
+    pub(crate) table: Mutex<Table>,
+    looks: Looks,
+    store: Mutex<store::Store>,
+    /// Plain requests hold it while no owner has come, so that the first HELLO
+    /// can wait for those that did not say what they touch.
+    gate: RwLock<()>,
+    watched: AtomicBool,
+    /// Whether the export's policy lets a folder be lent.
+    lends: bool,
+    /// Owners that hold a grant: each has room set aside.
+    holders: AtomicU64,
+    pub(crate) parents: Parents,
+    pub(crate) reached: Reached,
+    /// One lock per owner: its changes run one after another.
+    applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
+    /// The export's file system.
+    filesystem: File,
+    origin: Instant,
+    /// Time a test has made pass.
+    #[cfg(test)]
+    skipped: AtomicU64,
+}
+
+/// What one running request has its hands on.
+struct Claim {
+    node: Node,
+    /// It moves or removes what is there: no grant at, above or below.
+    moves: bool,
+    /// What had been forgotten when `node` was about to be read.
+    read_at: u64,
+}
+
+/// What a plain request holds while it runs.
+pub(crate) enum Pass<'a> {
+    /// No owner yet: the request is waited for at the first HELLO.
+    Unwatched(#[allow(dead_code, reason = "held until dropped")] RwLockReadGuard<'a, ()>),
+    Watched(Running<'a>),
+}
+
+/// The entry of a request in the running table.
+pub(crate) struct Running<'a> {
+    owners: &'a Ownership,
+    ids: Vec<u64>,
+    /// Those noted on the copy of the grants, not in the table.
+    noted: Vec<u64>,
+    /// The parents' stamp before this request's chains were read. Until it is
+    /// said, any: what such a request touches counts as anywhere.
+    pub(crate) read_at: u64,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.owners.looks.drop_noted(&self.noted);
+        if !self.ids.is_empty()
+            && let Ok(mut table) = lock(&self.owners.table)
+        {
+            for id in &self.ids {
+                if table.running.remove(id).is_some_and(|claim| claim.moves) {
+                    table.moved += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The part of the table that is durable, to tell whether a step changed it.
+/// Grant numbers only rise, so a count and the last number see every change of
+/// the grants.
+#[derive(PartialEq, Eq)]
+struct Durable {
+    last: u64,
+    floor: u64,
+    grants: usize,
+    logs: Vec<(u128, u64, u64, u64, bool, bool)>,
+}
+
+fn durable(server: &Server) -> Durable {
+    Durable {
+        last: server.last.0,
+        floor: server.floor.0,
+        grants: server.grants.len(),
+        logs: server
+            .logs
+            .iter()
+            .map(|log| {
+                (
+                    log.owner.0,
+                    log.principal.0,
+                    log.boot.0,
+                    log.durable.0,
+                    log.failed.is_some(),
+                    log.unsaved,
+                )
+            })
+            .collect(),
+    }
+}
+
+impl Table {
+    /// The grants `owner` holds.
+    fn held(&self, owner: OwnerId) -> Vec<glidenfs_wire::owner::GrantId> {
+        self.server
+            .grants
+            .iter()
+            .filter(|grant| grant.owner == owner)
+            .map(|grant| glidenfs_wire::owner::GrantId(grant.number.0))
+            .collect()
+    }
+
+    fn step(&mut self, event: Event, now: Millis) -> Out {
+        let before = durable(&self.server);
+        let asked_for = matches!(event, Event::Release { .. });
+        let (held, cause) = (refusal::held(&self.server), refusal::cause(&event));
+        let logs: Vec<OwnerId> = self.server.logs.iter().map(|log| log.owner).collect();
+        let fenced: Vec<OwnerId> = self.fenced().collect();
+        let (server, out) = server::step(std::mem::take(&mut self.server), event, now);
+        self.server = server;
+        self.report_overdue(&fenced);
+        let left = &self.server.logs;
+        self.gone.extend(
+            logs.into_iter()
+                .filter(|owner| !left.iter().any(|log| log.owner == *owner)),
+        );
+        if self.server.grants.len() < before.grants {
+            self.unswept = true;
+        }
+        if !asked_for && self.server.grants.len() < before.grants {
+            refusal::report_ends(&self.ended, &held, &self.server, cause);
+        }
+        if before != durable(&self.server) {
+            self.generation += 1;
+        }
+        if let Reply::Flush { owner, upto } = out.reply {
+            self.flushes.push((owner, upto));
+        }
+        out
+    }
+}
+
+impl Table {
+    /// The owners that are overdue.
+    fn fenced(&self) -> impl Iterator<Item = OwnerId> {
+        let logs = self.server.logs.iter();
+        logs.filter(|log| log.fenced.is_some()).map(|log| log.owner)
+    }
+
+    /// Say which owners a step found overdue: those that were not `before`.
+    fn report_overdue(&self, before: &[OwnerId]) {
+        for owner in self.fenced().filter(|owner| !before.contains(owner)) {
+            let folder = self
+                .server
+                .grants
+                .iter()
+                .find(|g| g.owner == owner && self.server.recalled.contains(&g.number))
+                .and_then(|g| g.node.last().copied())
+                .unwrap_or_default();
+            self.overdue.bump(
+                "owners_overdue",
+                &"an owner kept a folder somebody waited for",
+            );
+            report(format_args!(
+                "owner {:032x} overdue: folder {} not given back in time; it is not renewed and is ended",
+                owner.0, folder.0
+            ));
+        }
+    }
+
+    /// Whether the owner that `client` is holds a grant.
+    fn holds(&self, client: ClientId) -> bool {
+        self.clients.iter().any(|(owner, of)| {
+            *of == client && self.server.grants.iter().any(|g| g.owner == *owner)
+        })
+    }
+}
+
+/// How many owners hold a grant.
+fn holders(server: &Server) -> u64 {
+    // Owner ids are never zero in their upper half: nobody is left out.
+    server::promised(&server.grants, OwnerId(0))
+}
+
+/// What a step left to do once the table is unlocked.
+#[derive(Default)]
+struct Effects {
+    generation: u64,
+    /// Owners to tell to ask again, and recalls to send.
+    pushes: Vec<(Arc<dyn Pusher>, push::Call)>,
+    /// Owners of which nothing may be left behind.
+    gone: Vec<OwnerId>,
+    /// Whether each owner and its client hold a grant now.
+    holds: Vec<(OwnerId, ClientId, bool)>,
+    /// How many owners hold a grant.
+    holders: u64,
+    flushes: Vec<(OwnerId, Position)>,
+}
+
+impl Ownership {
+    /// The table the last instance left in `directory`, in grace.
+    pub(crate) fn load(
+        directory: DurableDirectory,
+        filesystem: File,
+        lease: Millis,
+        policy: &Policy,
+    ) -> io::Result<Self> {
+        let lends = identity::lends(policy);
+        let mut store = store::Store::new(directory);
+        store.provision()?;
+        let (server, watched) = store.load(lease, lends)?;
+        // A stop between a log's end and its mark's removal left the file.
+        for owner in store.marked_owners()? {
+            if !server.logs.iter().any(|log| log.owner == owner) {
+                store.remove_mark(owner)?;
+            }
+        }
+        let holders = holders(&server);
+        let unreplayed = server.logs.iter().map(|log| log.owner).collect();
+        let table = Table {
+            server,
+            generation: 0,
+            peers: HashMap::new(),
+            clients: HashMap::new(),
+            gone: Vec::new(),
+            heard: HashMap::new(),
+            walks: HashMap::new(),
+            ended: Counter::new(),
+            refused: Counter::new(),
+            overdue: Counter::new(),
+            // An earlier instance may have left kept files.
+            unswept: true,
+            running: BTreeMap::new(),
+            next_running: 0,
+            moved: 0,
+            recalled: HashMap::new(),
+            touched: HashMap::new(),
+            kept: Kept::default(),
+            flushes: Vec::new(),
+            unreplayed,
+        };
+        Ok(Self {
+            looks: Looks::new(View::of(&table)),
+            table: Mutex::new(table),
+            store: Mutex::new(store),
+            gate: RwLock::new(()),
+            watched: AtomicBool::new(watched),
+            lends,
+            holders: AtomicU64::new(holders),
+            parents: Parents::default(),
+            reached: Reached::default(),
+            applying: Mutex::default(),
+            filesystem,
+            origin: Instant::now(),
+            #[cfg(test)]
+            skipped: AtomicU64::new(0),
+        })
+    }
+
+    fn now(&self) -> Millis {
+        let now = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        let now = now.saturating_add(self.skipped.load(Ordering::Acquire));
+        Millis(now)
+    }
+
+    /// As if `time` had passed for this table. State's clock stands.
+    #[cfg(test)]
+    pub(crate) fn pass_for_test(&self, time: Millis) {
+        self.skipped.fetch_add(time.0, Ordering::AcqRel);
+    }
+
+    pub(crate) fn watched(&self) -> bool {
+        self.watched.load(Ordering::Acquire)
+    }
+
+    /// Before a plain request looks at what it touches.
+    pub(crate) fn enter(&self) -> Result<Pass<'_>> {
+        let guard = self.gate.read().map_err(|e| {
+            crate::sync::poisoned(&e);
+            SERVERFAULT
+        })?;
+        if self.watched() {
+            return Ok(Pass::Watched(Running {
+                owners: self,
+                ids: Vec::new(),
+                noted: Vec::new(),
+                read_at: u64::MAX,
+            }));
+        }
+        Ok(Pass::Unwatched(guard))
+    }
+
+    /// Say from now on what every plain request touches, and wait for the ones
+    /// that did not.
+    fn watch(&self) -> Result<()> {
+        if !self.watched.swap(true, Ordering::AcqRel) {
+            drop(self.gate.write().map_err(|e| {
+                crate::sync::poisoned(&e);
+                SERVERFAULT
+            })?);
+        }
+        Ok(())
+    }
+
+    /// The owner that `client` is, or the name a plain client waits under: an
+    /// owner's id never has a zero upper half (`rpc` refuses one).
+    fn who(table: &Table, client: ClientId) -> OwnerId {
+        table
+            .peers
+            .iter()
+            .find(|(_, peer)| peer.client == client)
+            .map_or(OwnerId(u128::from(client.0)), |(owner, _)| *owner)
+    }
+
+    /// What is left to do after steps that may have changed the grants and
+    /// told `proceed` to ask again.
+    fn effects(table: &mut Table, proceed: &[OwnerId], recall: bool) -> Effects {
+        let mut effects = Effects {
+            generation: table.generation,
+            flushes: std::mem::take(&mut table.flushes),
+            ..Effects::default()
+        };
+        for owner in proceed {
+            if let Some(peer) = table.peers.get(owner) {
+                effects
+                    .pushes
+                    .push((Arc::clone(&peer.pusher), push::Call::Proceed));
+            }
+        }
+        if recall {
+            let now = Instant::now();
+            for grant in &table.server.grants {
+                let due = table.server.recalled.contains(&grant.number)
+                    && table
+                        .recalled
+                        .get(&grant.number.0)
+                        .is_none_or(|sent| now.duration_since(*sent) >= RESEND);
+                if due && let Some(peer) = table.peers.get(&grant.owner) {
+                    table.recalled.insert(grant.number.0, now);
+                    effects
+                        .pushes
+                        .push((Arc::clone(&peer.pusher), push::Call::Recall(grant.number.0)));
+                }
+            }
+        }
+        let server = &table.server;
+        let holding = |owner: &OwnerId| server.grants.iter().any(|g| g.owner == *owner);
+        effects.holds = table
+            .clients
+            .iter()
+            .map(|(owner, client)| (*owner, *client, holding(owner)))
+            .collect();
+        effects.holders = holders(server);
+        effects.gone = std::mem::take(&mut table.gone);
+        table
+            .unreplayed
+            .retain(|owner| server.logs.iter().any(|log| log.owner == *owner));
+        let peers = &table.peers;
+        table
+            .clients
+            .retain(|owner, _| peers.contains_key(owner) || holding(owner));
+        table.heard.retain(|owner, _| {
+            peers.contains_key(owner) || server.logs.iter().any(|l| l.owner == *owner)
+        });
+        table
+            .touched
+            .retain(|owner, _| server.logs.iter().any(|l| l.owner == *owner));
+        table
+            .walks
+            .retain(|number, _| server.grants.iter().any(|g| g.number.0 == *number));
+        table.kept.retain(&server.grants);
+        effects
+    }
+
+    /// Make what a step decided true: on disk before anyone is told. The
+    /// answers of the steps that the flushes led to come back, per owner.
+    fn apply(&self, core: &Core, mut effects: Effects) -> Result<Vec<(OwnerId, Reply)>> {
+        let mut answers = Vec::new();
+        self.holders.store(effects.holders, Ordering::Release);
+        loop {
+            if let Err(status) = self.persist(effects.generation) {
+                // Not dropped: the kernel waits for each of them.
+                let mut table = lock(&self.table)?;
+                table.flushes.append(&mut effects.flushes);
+                table.gone.append(&mut effects.gone);
+                return Err(status);
+            }
+            // After the table that no longer has their logs is on disk.
+            for owner in effects.gone.drain(..) {
+                if let Err(status) = self.forget(owner) {
+                    // The next start removes the mark that was left.
+                    report(format_args!("an ended owner not forgotten: {}", status.0));
+                }
+            }
+            for (owner, client, holds) in effects.holds.drain(..) {
+                if !holds {
+                    self.reached.drop_owner(owner);
+                }
+                core.set_owner(client, holds);
+            }
+            for (pusher, call) in effects.pushes.drain(..) {
+                pusher.push(&call);
+            }
+            let Some((owner, upto)) = effects.flushes.pop() else {
+                self.publish()?;
+                return Ok(answers);
+            };
+            let event = match self.make_durable(owner, upto) {
+                Ok(()) => Event::SyncDone { owner, upto },
+                Err(e) => {
+                    report(format_args!("an owner's changes not written out: {e}"));
+                    Event::SyncFailed { owner }
+                }
+            };
+            let now = self.now();
+            let mut rest = std::mem::take(&mut effects.flushes);
+            let mut table = lock(&self.table)?;
+            let out = table.step(event, now);
+            answers.push((owner, out.reply));
+            effects = Self::effects(&mut table, &out.proceed, true);
+            effects.flushes.append(&mut rest);
+            self.holders.store(effects.holders, Ordering::Release);
+        }
+    }
+
+    /// An owner whose log has gone leaves nothing of it behind: no ids it
+    /// made, no repeat under way, no mark. One that comes again starts as any
+    /// new owner.
+    fn forget(&self, owner: OwnerId) -> Result<()> {
+        lock(&self.applying)?.remove(&owner);
+        self.reached.drop_owner(owner);
+        let store = lock(&self.store)?;
+        // Checked under the store's lock: a new grant makes its file after.
+        let back = lock(&self.table)?
+            .server
+            .logs
+            .iter()
+            .any(|log| log.owner == owner);
+        if !back {
+            store.remove_mark(owner).map_err(|e| {
+                report(format_args!("an owner's mark not removed: {e}"));
+                SERVERFAULT
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Make what the server has applied for `owner` durable up to `upto`:
+    /// write out what it wrote, then move its mark. A file is forgotten only
+    /// once the mark that covers it is on disk.
+    fn make_durable(&self, owner: OwnerId, upto: Position) -> io::Result<()> {
+        touched::write_out(&self.touched_by(owner)?)?;
+        lock(&self.store)
+            .map_err(|_status| io::Error::other("ownership store lock"))?
+            .mark(owner, upto, true)?;
+        if let Some(touched) = lock(&self.table)
+            .map_err(|_status| io::Error::other("ownership table lock"))?
+            .touched
+            .get_mut(&owner)
+        {
+            touched.written(upto.0);
+        }
+        Ok(())
+    }
+
+    fn touched_by(&self, owner: OwnerId) -> io::Result<Vec<Arc<File>>> {
+        let table =
+            lock(&self.table).map_err(|_status| io::Error::other("ownership table lock"))?;
+        Ok(table
+            .touched
+            .get(&owner)
+            .map(Touched::files)
+            .unwrap_or_default())
+    }
+
+    /// Change `at` of `owner` is about to write to `id`: hold the file for the
+    /// next sync, opened by `open` before the write. With [`touched::HELD`]
+    /// held, those are written out first; the next mark covers them.
+    pub(super) fn touching(
+        &self,
+        owner: OwnerId,
+        id: ObjectId,
+        at: u64,
+        open: impl FnOnce() -> Result<File>,
+    ) -> Result<Arc<File>> {
+        let full = {
+            let mut table = lock(&self.table)?;
+            let touched = table.touched.entry(owner).or_default();
+            if let Some(file) = touched.again(id, at) {
+                return Ok(file);
+            }
+            touched.full()
+        };
+        if full {
+            // This owner's changes run one at a time: none of these is being
+            // written.
+            let written = self
+                .touched_by(owner)
+                .and_then(|files| touched::write_out(&files));
+            if let Err(e) = written {
+                report(format_args!("an owner's writes not written out: {e}"));
+                return Err(IO);
+            }
+            if let Some(touched) = lock(&self.table)?.touched.get_mut(&owner) {
+                touched.written(at.saturating_sub(1));
+            }
+        }
+        let file = Arc::new(open()?);
+        lock(&self.table)?
+            .touched
+            .entry(owner)
+            .or_default()
+            .hold(id, Arc::clone(&file), at);
+        Ok(file)
+    }
+
+    fn persist(&self, generation: u64) -> Result<()> {
+        let mut store = lock(&self.store)?;
+        if store.written() >= generation {
+            return Ok(());
+        }
+        let (generation, bytes) = {
+            let table = lock(&self.table)?;
+            (table.generation, store::encode(&table.server))
+        };
+        let bytes = bytes.map_err(|_malformed| SERVERFAULT)?;
+        store.write(generation, &bytes).map_err(|e| {
+            report(format_args!("ownership table not written: {e}"));
+            SERVERFAULT
+        })
+    }
+
+    /// Grace is over once no NFS client is still reclaiming and every owner
+    /// has said HELLO, or has had a lease to do so. State alone does not say:
+    /// a planned restart has no grace of its own. An owner that did not come
+    /// is then lapsed.
+    fn end_grace(&self, core: &Core) -> Result<()> {
+        let now = self.now();
+        {
+            let table = lock(&self.table)?;
+            let server = &table.server;
+            if !server.grace || (now.0 < server.lease.0 && !server.logs.iter().all(|log| log.heard))
+            {
+                return Ok(());
+            }
+        }
+        if core.in_grace() {
+            return Ok(());
+        }
+        let effects = {
+            let mut table = lock(&self.table)?;
+            let out = table.step(Event::GraceOver, now);
+            Self::effects(&mut table, &out.proceed, false)
+        };
+        self.apply(core, effects)?;
+        Ok(())
+    }
+
+    /// A plain request of `client` is about to touch `touched` (names and
+    /// objects it reads or changes) and to move or remove `moved`. It runs
+    /// only if no grant is in the way, and is remembered in `pass` until it is
+    /// dropped. NFS4ERR_DELAY otherwise.
+    pub(crate) fn access(
+        &self,
+        core: &Core,
+        pass: &mut Running<'_>,
+        client: ClientId,
+        touched: Vec<Node>,
+        moved: Vec<Node>,
+    ) -> Result<()> {
+        if moved.is_empty() && self.looks.admit(pass, client, &touched)? {
+            return Ok(());
+        }
+        self.end_grace(core)?;
+        // A lapsed owner in the way ends, and only then is the access asked
+        // again.
+        for lapsed_looked_for in [false, true] {
+            let now = self.now();
+            let (admitted, effects, holders) = {
+                let mut table = lock(&self.table)?;
+                let who = Self::who(&table, client);
+                let mut admitted = true;
+                let mut proceed = Vec::new();
+                for (nodes, moves) in [(&touched, false), (&moved, true)] {
+                    if nodes.is_empty() || !admitted {
+                        continue;
+                    }
+                    let out = table.step(
+                        Event::Access {
+                            who,
+                            touched: nodes.clone(),
+                            moves,
+                        },
+                        now,
+                    );
+                    admitted = matches!(out.reply, Reply::Admit);
+                    proceed.extend(out.proceed);
+                }
+                if admitted {
+                    let claims = touched.iter().map(|n| (n, false));
+                    for (node, moves) in claims.chain(moved.iter().map(|n| (n, true))) {
+                        let id = table.next_running;
+                        table.next_running += 1;
+                        let claim = Claim {
+                            node: node.clone(),
+                            moves,
+                            read_at: pass.read_at,
+                        };
+                        table.running.insert(id, claim);
+                        pass.ids.push(id);
+                    }
+                }
+                let holders: Vec<(OwnerId, ClientId)> = if admitted || lapsed_looked_for {
+                    Vec::new()
+                } else {
+                    table
+                        .peers
+                        .iter()
+                        .filter(|(owner, _)| table.server.grants.iter().any(|g| g.owner == **owner))
+                        .map(|(owner, peer)| (*owner, peer.client))
+                        .collect()
+                };
+                let effects = Self::effects(&mut table, &proceed, !admitted);
+                (admitted, effects, holders)
+            };
+            self.apply(core, effects)?;
+            if admitted {
+                return Ok(());
+            }
+            let lapsed: Vec<OwnerId> = holders
+                .into_iter()
+                .filter(|(_, client)| core.client_lapsed(*client))
+                .map(|(owner, _)| owner)
+                .collect();
+            if lapsed.is_empty() {
+                break;
+            }
+            self.lapse(core, lapsed)?;
+        }
+        Err(DELAY)
+    }
+
+    /// [`Self::access`] for a request that moves nothing, answered only if the
+    /// copy of the grants admits it: never waits for the disk or a step.
+    pub(crate) fn admit_on_copy(
+        &self,
+        pass: &mut Running<'_>,
+        client: ClientId,
+        touched: &Vec<Node>,
+    ) -> Result<bool> {
+        self.looks.admit(pass, client, touched)
+    }
+
+    fn lapse(&self, core: &Core, owners: Vec<OwnerId>) -> Result<()> {
+        let now = self.now();
+        let effects = {
+            let mut table = lock(&self.table)?;
+            let mut proceed = Vec::new();
+            for owner in owners {
+                proceed.extend(table.step(Event::Lapsed { owner }, now).proceed);
+            }
+            Self::effects(&mut table, &proceed, false)
+        };
+        self.apply(core, effects)?;
+        Ok(())
+    }
+
+    /// Make durable what every owner's log has applied: before a planned
+    /// restart, which then forgets no change.
+    pub(crate) fn write_out(&self, core: &Core) -> Result<()> {
+        let now = self.now();
+        let effects = {
+            let mut table = lock(&self.table)?;
+            let behind: Vec<(OwnerId, Position)> = table
+                .server
+                .logs
+                .iter()
+                .filter(|log| log.applied.0 > log.durable.0)
+                .map(|log| (log.owner, log.applied))
+                .collect();
+            for (owner, upto) in behind {
+                table.step(Event::Sync { owner, upto }, now);
+            }
+            Self::effects(&mut table, &[], false)
+        };
+        self.apply(core, effects)?;
+        Ok(())
+    }
+
+    /// The owner `client` is and the folders it is lent, if it is one with a
+    /// grant.
+    pub(crate) fn lent_to(&self, client: ClientId) -> Option<(OwnerId, Vec<(GrantId, Node)>)> {
+        let (owner, lent) = self.looks.lent_to(client)?;
+        let lent = lent.into_iter().map(|g| (g.number, g.node)).collect();
+        Some((owner, lent))
+    }
+
+    /// Bring the copy plain requests look at up to date with the table.
+    fn publish(&self) -> Result<()> {
+        let now = View::of(&*lock(&self.table)?);
+        if self.looks.says(&now) {
+            return Ok(());
+        }
+        // Read again with the copy held, as a grant may have come between.
+        let mut view = self.looks.exclude()?;
+        *view = View::of(&*lock(&self.table)?);
+        Ok(())
+    }
+
+    /// The connection `conn` closed: its owner keeps what it has.
+    pub(crate) fn closed(&self, conn: u64) {
+        if let Ok(mut table) = lock(&self.table) {
+            table.peers.retain(|_, peer| peer.conn != conn);
+        }
+        if let Err(status) = self.publish() {
+            report(format_args!(
+                "a closed connection not forgotten: {}",
+                status.0
+            ));
+        }
+    }
+}

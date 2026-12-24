@@ -319,7 +319,7 @@ impl Export {
                 self,
                 &mut Call::new(call.0.len() + 64, &mut Bindings::default()),
             )?;
-            Input(&reply.0).word()
+            Ok(Input(&reply.0).word()?)
         };
         // WRITE: anonymous stateid, offset 0, UNSTABLE, "fault".
         let write = [38, 0, 0, 0, 0, 0, 0, 0, 5, 0x6661_756c, 0x7400_0000];
@@ -328,4 +328,23 @@ impl Export {
         assert_eq!(run(2, &[5, 0, 0, 0])?, crate::status::IO.0, "COMMIT");
         Ok(())
     }
+}
+
+/// Run once, between a later WRITE of this thread being admitted and its
+/// running.
+pub(crate) fn on_next_write(run: impl FnOnce() + 'static) {
+    ON_WRITE.with(|slot| *slot.borrow_mut() = Some(Box::new(run)));
+}
+
+pub(crate) fn watched(op: &crate::volume::FileOp<'_>) {
+    if matches!(op, crate::volume::FileOp::Write(_))
+        && let Some(run) = ON_WRITE.with(|slot| slot.borrow_mut().take())
+    {
+        run();
+    }
+}
+
+thread_local! {
+    static ON_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }

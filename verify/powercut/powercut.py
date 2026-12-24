@@ -45,6 +45,8 @@ WITNESS, WITNESS_FILE = 9, "v000/witness"
 # --confined PREPARE: the server runs as a release serves, handed over by
 # glidenfs-prepare and confined, instead of the unconfined fixture.
 PREPARE = None
+# The server lends folders to owners (ownercut.py).
+OWNERS = False
 PRIVATE = 4294967294
 CGROUP = Path("/sys/fs/cgroup")
 
@@ -74,7 +76,8 @@ class Server:
             command = ["sh", "-c", 'echo $$ >"$0/cgroup.procs" && exec "$@"', str(self.group),
                        PREPARE, "--user", "5000:5000", "--claims", claims, "--cgroup", str(self.group),
                        "--export", nfs4.HOST, str(port), str(root), nfs4.HOST, str(base), "--any-port", "--",
-                       binary, "--cgroup", str(self.group), "536870912", "1280", *flags, "--attested"]
+                       binary, "--cgroup", str(self.group), "536870912", "1280", *flags, "--attested",
+                       *(["--owners"] if OWNERS else [])]
         self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=open(log, "ab"), text=True)
         line = self.proc.stdout.readline().strip()
         if line != "READY":

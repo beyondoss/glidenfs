@@ -34,6 +34,7 @@ use crate::{
     xdr::{BAD_XDR, Input, Output, Result},
 };
 pub(crate) use frame::ReplyFrame;
+use glidenfs_wire::owner as owner_wire;
 use std::{
     io::{self, Read, Write},
     sync::{
@@ -413,6 +414,12 @@ pub(crate) fn tcp_connection(
     };
     let (reader, replies) = stream::split(Arc::clone(socket));
     bindings.back.share_wake(replies.wake());
+    if staff.export.owners.is_some() {
+        bindings.pusher = Some(Arc::new(crate::owner::StreamPusher::new(
+            Arc::clone(&replies),
+            Arc::clone(&staff.capacity.buffers),
+        )));
+    }
     let result = drive(
         io::BufReader::with_capacity(8192, reader),
         &Serving {
@@ -434,6 +441,9 @@ pub(crate) fn tcp_connection(
     let finished = replies.finish();
     if let Some(conn) = bindings.named() {
         staff.export.core.closed(conn);
+        if let Some(owners) = &staff.export.owners {
+            owners.closed(conn.0);
+        }
     }
     // End the old transport before dropping its bindings can requeue
     // an unacknowledged callback onto a surviving connection.
@@ -491,6 +501,51 @@ enum Step {
     Admitted(crate::nfs::Admitted),
 }
 
+/// Run what SEQUENCE admitted here, or hand it to a worker.
+fn run_admitted<T: Transport>(
+    admitted: crate::nfs::Admitted,
+    placement: &mut Placement,
+    input: &impl Inbound,
+    serving: &Serving<'_, T>,
+    bindings: &mut crate::session::Bindings,
+    (request, out): (&mut Buffer, &mut ReplyFrame),
+) -> io::Result<()> {
+    let thread = placement.place(
+        admitted.needs(),
+        input.backlog(),
+        serving.replies.running()? != 0,
+        out.protects_results(),
+    );
+    let elsewhere = match (thread, serving.workers) {
+        (Thread::Worker, Some(_)) => Some(admitted),
+        (thread, _) => {
+            let conn = crate::nfs::Connection { bindings };
+            make_room(&admitted, out, serving.replies.share());
+            let wait = thread != Thread::ReaderIfCached || serving.workers.is_none();
+            match admitted.run(&request.0, out, serving.export, Some(conn), wait) {
+                Ok(unrun) => {
+                    if unrun.is_none() {
+                        if input.backlog() != 0 {
+                            placement.overlapped();
+                        }
+                        serving.send(out)?;
+                    }
+                    unrun
+                }
+                Err(_) => {
+                    out.garbage_args();
+                    serving.send(out)?;
+                    None
+                }
+            }
+        }
+    };
+    if let (Some(admitted), Some(workers)) = (elsewhere, serving.workers) {
+        serving.hand_over(workers, admitted, request, out)?;
+    }
+    Ok(())
+}
+
 fn drive<T: Transport>(
     mut input: impl Inbound,
     serving: &Serving<'_, T>,
@@ -521,7 +576,11 @@ fn drive<T: Transport>(
         match x.word().map_err(malformed)? {
             0 => {}
             1 => {
-                backchannel_reply(xid, x.0, serving.export, bindings)?;
+                // What an owner answers to RECALL and PROCEED says nothing:
+                // the release, or the call made again, does.
+                if bindings.owner.is_none() {
+                    backchannel_reply(xid, x.0, serving.export, bindings)?;
+                }
                 continue;
             }
             _ => return Err(crate::invalid(BAD_RECORD)),
@@ -532,39 +591,8 @@ fn drive<T: Transport>(
             Step::Silent => {}
             Step::Reply => serving.send(&mut out)?,
             Step::Admitted(admitted) => {
-                let thread = placement.place(
-                    admitted.needs(),
-                    input.backlog(),
-                    serving.replies.running()? != 0,
-                    out.protects_results(),
-                );
-                let elsewhere = match (thread, serving.workers) {
-                    (Thread::Worker, Some(_)) => Some(admitted),
-                    (thread, _) => {
-                        let conn = crate::nfs::Connection { bindings };
-                        make_room(&admitted, &mut out, serving.replies.share());
-                        let wait = thread != Thread::ReaderIfCached || serving.workers.is_none();
-                        match admitted.run(&request.0, &mut out, serving.export, Some(conn), wait) {
-                            Ok(unrun) => {
-                                if unrun.is_none() {
-                                    if input.backlog() != 0 {
-                                        placement.overlapped();
-                                    }
-                                    serving.send(&mut out)?;
-                                }
-                                unrun
-                            }
-                            Err(_) => {
-                                out.garbage_args();
-                                serving.send(&mut out)?;
-                                None
-                            }
-                        }
-                    }
-                };
-                if let (Some(admitted), Some(workers)) = (elsewhere, serving.workers) {
-                    serving.hand_over(workers, admitted, &mut request, &mut out)?;
-                }
+                let reply = (&mut request, &mut out);
+                run_admitted(admitted, &mut placement, &input, serving, bindings, reply)?;
             }
         }
     }
@@ -652,6 +680,10 @@ fn procedure(
     export: &crate::export::Export,
     call: &mut crate::nfs::Call<'_>,
 ) -> Step {
+    if verified.program == owner_wire::PROGRAM && export.owners.is_some() {
+        owner_call(record, &verified, out, export, call);
+        return Step::Reply;
+    }
     match (verified.program, verified.version, verified.procedure) {
         (NFS_PROGRAM, NFS_VERSION, 0 | 1) => {}
         (NFS_PROGRAM, NFS_VERSION, _) => {
@@ -674,7 +706,7 @@ fn procedure(
     }
     let mut args = Input(record.get(verified.args..).unwrap_or_default());
     let result = match verified.procedure {
-        0 => args.end(),
+        0 => args.end().map_err(Into::into),
         _ => crate::nfs::compound(&mut args, out, export, call),
     };
     // Dropping an admitted request with a failed reply records that its
@@ -687,6 +719,41 @@ fn procedure(
         }
         (Ok(()), Some(admitted)) => Step::Admitted(admitted),
         (Ok(()), None) => Step::Reply,
+    }
+}
+
+/// A call of the ownership program, off unless the server lends folders.
+fn owner_call(
+    record: &[u8],
+    verified: &Verified,
+    out: &mut ReplyFrame,
+    export: &Export,
+    call: &mut crate::nfs::Call<'_>,
+) {
+    if verified.version != owner_wire::VERSION {
+        // PROG_MISMATCH, and the one version served.
+        out.words(&[2, owner_wire::VERSION, owner_wire::VERSION]);
+        return;
+    }
+    if !crate::owner::rpc::has(verified.procedure) {
+        out.word(PROC_UNAVAIL);
+        return;
+    }
+    out.word(0);
+    let mut args = Input(record.get(verified.args..).unwrap_or_default());
+    let number = verified.procedure;
+    let sys = call.sys;
+    if crate::owner::rpc::call(
+        export,
+        call.bindings(),
+        sys.as_ref(),
+        number,
+        &mut args,
+        out,
+    )
+    .is_err()
+    {
+        out.garbage_args();
     }
 }
 

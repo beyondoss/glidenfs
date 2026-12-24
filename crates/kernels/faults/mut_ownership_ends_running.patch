@@ -1,0 +1,14 @@
+F3: an owner is ended under a change still running.
+verus: refused
+tests: scenarios::slow_server
+--- a/crates/kernels/src/ownership/server/end.rs
++++ b/crates/kernels/src/ownership/server/end.rs
+@@ -228,7 +228,7 @@
+     }
+     assert forall|k: int| 0 <= k < s.grants@.len() implies s.grants@.contains(#[trigger] s.grants@[k]) by {}
+     assert forall|k: int| 0 <= k < s.logs@.len() implies s.logs@.contains(#[trigger] s.logs@[k]) by {}
+-    if !log.ending || log.started.0 > log.applied.0 {
++    if !log.ending {
+         return (s, Reply::Done, proceed);
+     }
+     if log.durable.0 < log.applied.0 && !log.unsaved {

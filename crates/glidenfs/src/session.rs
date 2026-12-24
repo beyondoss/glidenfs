@@ -63,6 +63,10 @@ pub(crate) struct Bindings {
     /// The caller of the RPC being served, issued by the admission kernel.
     /// Set per RPC: a GSS connection can carry several principals.
     pub(crate) principal: Option<Arc<Principal>>,
+    /// How the ownership program calls this connection back.
+    pub(crate) pusher: Option<Arc<dyn crate::owner::Pusher>>,
+    /// The owner that said HELLO on it.
+    pub(crate) owner: Option<glidenfs_kernels::ownership::OwnerId>,
 }
 
 /// Unit tests act as one principal unless they say otherwise.
@@ -74,6 +78,8 @@ impl Default for Bindings {
             fore: Vec::new(),
             back: callback::Links::default(),
             principal: Some(Arc::new(test_principal())),
+            pusher: None,
+            owner: None,
         }
     }
 }

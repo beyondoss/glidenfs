@@ -1,0 +1,58 @@
+[package]
+name = "glidenfs-client"
+version = "0.1.0"
+description = "The in-sandbox GlideNFS client: a FUSE file system that survives its own crash"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The workspace's lints, except that `unsafe_code` is denied and not forbidden:
+# `fuse::slots` maps the request buffers and is the one module that allows it.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+missing_docs = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+blake3 = "1.8.5"
+glidenfs-kernels = { path = "../kernels" }
+glidenfs-wire = { path = "../wire" }
+rustix = { version = "1.1.6", features = ["event", "fs", "mm", "mount", "net", "process", "stdio"] }
+
+[dev-dependencies]
+rustix = { version = "1.1.6", features = ["system"] }
+
+[[test]]
+name = "restart"
+harness = false
+
+[[test]]
+name = "calls"
+harness = false
+
+[[test]]
+name = "cache"
+harness = false
+
+[[test]]
+name = "waiting"
+harness = false
+
+[[test]]
+name = "supervisor"
+harness = false

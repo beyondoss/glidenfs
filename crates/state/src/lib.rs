@@ -29,6 +29,7 @@ mod image;
 #[cfg(test)]
 mod model;
 mod op;
+mod owners;
 mod plan;
 #[cfg(feature = "probe_extern_std")]
 pub mod probes;

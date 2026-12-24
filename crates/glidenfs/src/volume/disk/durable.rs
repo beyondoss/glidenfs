@@ -157,6 +157,82 @@ impl Directory {
         })
     }
 
+    /// The extended attribute `attribute` of `name`; `None` when either is
+    /// absent or it is not `N` bytes.
+    pub(crate) fn attribute<const N: usize>(
+        &self,
+        name: &str,
+        attribute: &str,
+    ) -> io::Result<Option<[u8; N]>> {
+        let Some(file) = self.existing(name, OFlags::RDONLY)? else {
+            return Ok(None);
+        };
+        self.on.run(|| {
+            let mut value = [0; N];
+            match fs::fgetxattr(&file, attribute, &mut value) {
+                Ok(n) if n == N => Ok(Some(value)),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "an attribute of the wrong length",
+                )),
+                Err(rustix::io::Errno::NODATA) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    /// Make the empty file `name` if it is not there, on disk on return. An
+    /// attribute set on it later needs no inode and no directory entry.
+    pub(crate) fn create(&self, name: &str) -> io::Result<()> {
+        if self.existing(name, OFlags::PATH)?.is_some() {
+            return self.sync();
+        }
+        self.on.run(|| {
+            let mode = Mode::RUSR | Mode::WUSR;
+            let flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            let file = File::from(fs::openat(&self.file, name, flags, mode)?);
+            fs::fchmod(&file, mode)?;
+            file.sync_all()?;
+            self.file.sync_all()
+        })
+    }
+
+    /// Every name in the directory.
+    pub(crate) fn names(&self) -> io::Result<Vec<String>> {
+        self.on.run(|| {
+            let mut names = Vec::new();
+            for entry in fs::Dir::read_from(&self.file)? {
+                if let Ok(name) = entry?.file_name().to_str() {
+                    names.push(name.to_owned());
+                }
+            }
+            Ok(names)
+        })
+    }
+
+    /// Set `attribute` of the file `name`, which is there. A file system that
+    /// keeps the order of its metadata operations, as ext4 does, has this
+    /// before anything done after it; `sync` has it on disk on return.
+    pub(crate) fn set_attribute(
+        &self,
+        name: &str,
+        attribute: &str,
+        value: &[u8],
+        sync: bool,
+    ) -> io::Result<()> {
+        let file = self
+            .existing(name, OFlags::RDONLY)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        self.on.run(|| {
+            fs::fsetxattr(&file, attribute, value, fs::XattrFlags::empty())?;
+            if sync {
+                file.sync_all()?;
+            }
+            Ok(())
+        })
+    }
+
     /// Remove `name` if it is there, then sync the directory either way: an
     /// earlier removal may not have reached the disk.
     pub(crate) fn remove(&self, name: &str) -> io::Result<()> {

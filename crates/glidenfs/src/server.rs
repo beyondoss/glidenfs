@@ -40,7 +40,7 @@ use std::{
 pub(crate) fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected [--recovery] (--krb5i SERVICE | --attested) groups of ADDRESS PORT VOLUME_ROOT GRANT",
+        "expected [--recovery] (--krb5i SERVICE | --attested [--owners]) groups of ADDRESS PORT VOLUME_ROOT GRANT",
     )
 }
 
@@ -268,6 +268,9 @@ impl Gate<'_> {
 pub(crate) fn expire_leases(export: Option<&Export>) {
     if let Some(export) = export {
         export.core.tick_if_due();
+        if let Some(owners) = &export.owners {
+            owners.tick(export);
+        }
     }
 }
 

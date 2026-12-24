@@ -1,0 +1,15 @@
+[package]
+name = "glidenfs-wire"
+version = "0.1.0"
+description = "What GlideNFS's server and in-sandbox client put on the wire"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+glidenfs-kernels = { path = "../kernels" }
+rustix = "1.1.6"
