@@ -202,7 +202,11 @@ fn a_sender_reads_while_the_server_cannot_take_more() {
             reply(&mut stream, xid, &body);
         }
         let (xid, args) = read_call(&mut stream).expect("the large call");
-        reply(&mut stream, xid, args.first_chunk::<4>().expect("four bytes"));
+        reply(
+            &mut stream,
+            xid,
+            args.first_chunk::<4>().expect("four bytes"),
+        );
     });
     let channel = Channel::new(route, Duration::from_secs(20));
     let small: Vec<_> = (0..REPLIES).map(|n| send(&channel, n)).collect();
