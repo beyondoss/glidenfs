@@ -78,7 +78,7 @@ for sd in $SEEDS; do  # random workloads: every cut restarts GlideNFS and reads 
 done
 if [ -n "$MUT" ]; then
   if [ "$MUT" = all ]; then
-    MUT=$(grep -l '^powercut: ' crates/*/faults/*.patch | sed 's|.*/||; s|\.patch$||')
+    MUT=$(grep -lE '^(powercut|ownercut): ' crates/*/faults/*.patch | sed 's|.*/||; s|\.patch$||')
   fi
   [ -n "$MUT" ] || gate "no mutant to run"
   GNFS_THROWAWAY=1 bash verify/faults.sh $MUT 2>&1 | tee "$OUT/faults.log" || gate "a mutant did not go red"
