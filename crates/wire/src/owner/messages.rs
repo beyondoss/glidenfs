@@ -1,7 +1,7 @@
 //! The arguments and results of each procedure.
 use super::{Change, Cursor, GrantId, OwnerId, Position, SessionId};
 use crate::{
-    attr::Attr,
+    attr::{Attr, Time},
     codec::{Handle, Name, Target, Xdr, record},
     xdr::{Coded, Input, Malformed, Output},
 };
@@ -133,6 +133,8 @@ record! {
         grant: GrantId,
         /// Its position.
         at: Position,
+        /// When the program made it, which the object's times are set to.
+        time: Time,
         /// The change.
         change: Change<'a>,
     }

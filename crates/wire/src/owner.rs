@@ -8,12 +8,9 @@
 //! ([`procedure::PROCEED`]) on the same connection when it may be asked again.
 //! A grant the server wants back it asks for the same way
 //! ([`procedure::RECALL`]), resent until answered.
-//!
-//! The message that creates an object is not here yet: how it names the new
-//! object is still being measured.
 mod entry;
 mod messages;
-pub use entry::{Change, SetAttr, SetTime};
+pub use entry::{Change, Made, New, Object, SetAttr, SetTime};
 pub use messages::{
     Applied, ApplyArgs, GrantArgs, Granted, Hello, HelloArgs, MetaArgs, Node, Page, Proceed,
     Recall, ReleaseArgs, SyncArgs,
@@ -74,7 +71,8 @@ id! {
     Boot(u64)
 }
 id! {
-    /// A change's place in one boot's log: the first is 1.
+    /// A change's place in its owner's log: the first is 1, and it runs on
+    /// across boots.
     Seq(u64)
 }
 id! {
@@ -83,12 +81,13 @@ id! {
 }
 
 record! {
-    /// A place in a holder's log. No two changes ever have the same one.
+    /// A change of a holder's log and the boot that made it. No two changes ever
+    /// have the same place.
     #[derive(Copy, Default, PartialOrd, Ord, Hash)]
     Position {
         /// The boot that made the change.
         boot: Boot,
-        /// Its place in that boot.
+        /// Its place in the owner's log.
         seq: Seq,
     }
 }

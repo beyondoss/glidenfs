@@ -1,7 +1,7 @@
 //! One change a holder made, as it sends it and as it keeps it on its disk.
 use crate::{
     attr::Time,
-    codec::{Data, Handle, Name, record, union},
+    codec::{Data, Handle, Name, Target, id, record, union},
 };
 
 union! {
@@ -36,14 +36,59 @@ record! {
     }
 }
 
+id! {
+    /// An object the holder made under a grant, named by it before the server
+    /// has a handle for it: (owner, this).
+    Made(u64)
+}
+
+union! {
+    /// An object a change names.
+    Object<'a> {
+        /// One the holder has the server's handle of.
+        0 = Held {
+            /// The handle.
+            handle: Handle<'a>,
+        },
+        /// One the holder made, whose handle it does not have yet.
+        1 = Created {
+            /// Its name here.
+            id: Made,
+        },
+    }
+}
+
+union! {
+    /// What a CREATE makes.
+    New<'a> {
+        /// A regular file, empty.
+        1 = File {},
+        /// A folder.
+        2 = Folder {},
+        /// A symbolic link.
+        3 = Symlink {
+            /// Its text.
+            target: Target<'a>,
+        },
+        /// A named pipe.
+        4 = Fifo {},
+        /// A socket.
+        5 = Socket {},
+    }
+}
+
 union! {
     /// What a program changed. The server applies it with the grant's
     /// authority: the holder has decided that the program may.
+    ///
+    /// `keep`: the change takes the last name of a file that is open, which
+    /// the server keeps under this name until [`Change::Drop`] or the file's
+    /// last close.
     Change<'a> {
         /// Data written.
         1 = Write {
             /// The file.
-            file: Handle<'a>,
+            file: Object<'a>,
             /// Where.
             offset: u64,
             /// The bytes.
@@ -52,38 +97,64 @@ union! {
         /// Attributes set.
         2 = Setattr {
             /// The object.
-            object: Handle<'a>,
+            object: Object<'a>,
             /// What was set.
             set: SetAttr,
         },
         /// A name moved, over whatever had the new one.
         3 = Rename {
             /// The folder that had it.
-            from: Handle<'a>,
+            from: Object<'a>,
             /// The name it had.
             old: Name<'a>,
             /// The folder that has it.
-            to: Handle<'a>,
+            to: Object<'a>,
             /// The name it has.
             new: Name<'a>,
+            /// What had the new name, if it stays open.
+            keep: Option<Made>,
         },
         /// Another name for an object.
         4 = Link {
             /// The object.
-            object: Handle<'a>,
+            object: Object<'a>,
             /// The folder.
-            parent: Handle<'a>,
+            parent: Object<'a>,
             /// The name.
             name: Name<'a>,
         },
         /// A name removed.
         5 = Remove {
             /// The folder.
-            parent: Handle<'a>,
+            parent: Object<'a>,
             /// The name.
             name: Name<'a>,
             /// It named a directory.
             directory: bool,
+            /// The object, if it stays open.
+            keep: Option<Made>,
+        },
+        /// An object made. It has its name only once it is whole.
+        6 = Create {
+            /// The folder.
+            parent: Object<'a>,
+            /// The name.
+            name: Name<'a>,
+            /// What later changes call it.
+            id: Made,
+            /// What it is.
+            new: New<'a>,
+            /// Permission bits.
+            mode: u32,
+            /// Owner.
+            uid: u32,
+            /// Group.
+            gid: u32,
+        },
+        /// A kept file was closed: it goes.
+        7 = Drop {
+            /// The name it was kept under.
+            id: Made,
         },
     }
 }

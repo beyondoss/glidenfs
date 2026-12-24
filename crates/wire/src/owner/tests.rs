@@ -43,8 +43,12 @@ const AT: Position = Position {
     seq: Seq(4),
 };
 
-fn changes() -> [Change<'static>; 6] {
-    let (folder, file) = (Bytes(b"folder"), Bytes(b"file"));
+fn changes() -> [Change<'static>; 9] {
+    let held = |handle| Object::Held {
+        handle: Bytes(handle),
+    };
+    let (folder, file) = (held(b"folder"), held(b"file"));
+    let made = Object::Created { id: Made(7) };
     let time = SetTime::Client {
         time: Time {
             seconds: u64::MAX,
@@ -53,7 +57,7 @@ fn changes() -> [Change<'static>; 6] {
     };
     [
         Change::Write {
-            file,
+            file: made,
             offset: u64::MAX - 3,
             data: Bytes(b"abc"),
         },
@@ -71,8 +75,9 @@ fn changes() -> [Change<'static>; 6] {
         Change::Rename {
             from: folder,
             old: Bytes(b"a"),
-            to: folder,
+            to: made,
             new: Bytes(b"b"),
+            keep: Some(Made(3)),
         },
         Change::Link {
             object: file,
@@ -83,12 +88,35 @@ fn changes() -> [Change<'static>; 6] {
             parent: folder,
             name: Bytes(b"gone"),
             directory: true,
+            keep: None,
         },
         Change::Remove {
             parent: folder,
             name: Bytes(b""),
             directory: false,
+            keep: Some(Made(u64::MAX)),
         },
+        Change::Create {
+            parent: folder,
+            name: Bytes(b"s"),
+            id: Made(8),
+            new: New::Symlink {
+                target: Bytes(b"to"),
+            },
+            mode: 0o777,
+            uid: 1,
+            gid: 2,
+        },
+        Change::Create {
+            parent: made,
+            name: Bytes(b"f"),
+            id: Made(9),
+            new: New::File {},
+            mode: 0o600,
+            uid: 0,
+            gid: 0,
+        },
+        Change::Drop { id: Made(3) },
     ]
 }
 
@@ -99,6 +127,10 @@ fn every_change_survives_and_no_torn_one_reads() -> Coded<()> {
             session: SESSION,
             grant: GrantId(1),
             at: AT,
+            time: Time {
+                seconds: 1,
+                nanos: 2
+            },
             change,
         });
     }
