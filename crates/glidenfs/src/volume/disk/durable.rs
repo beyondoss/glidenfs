@@ -91,7 +91,12 @@ impl Directory {
         })
     }
 
-    pub(crate) fn replace(&self, name: &'static str, temp: &'static str, bytes: &[u8]) -> io::Result<()> {
+    pub(crate) fn replace(
+        &self,
+        name: &'static str,
+        temp: &'static str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
         self.stage(name, temp, bytes)?;
         fault::staged(temp)?;
         self.publish(name, temp)

@@ -173,7 +173,10 @@ fn staged_state_is_created_exclusively_and_its_descriptor_is_not_inherited() -> 
     fs::remove_file(&temp)?;
     dir.replace("state", "state.tmp", b"second")?;
     let inodes = || -> std::io::Result<(u64, u64)> {
-        Ok((fs::metadata(scratch.0.join("state"))?.ino(), fs::metadata(&temp)?.ino()))
+        Ok((
+            fs::metadata(scratch.0.join("state"))?.ino(),
+            fs::metadata(&temp)?.ino(),
+        ))
     };
     let (state, staged) = inodes()?;
     dir.replace("state", "state.tmp", b"3")?;
@@ -188,7 +191,10 @@ fn staged_state_is_created_exclusively_and_its_descriptor_is_not_inherited() -> 
     let spare = fs::metadata(scratch.0.join(".glidenfs-revoked.spare"))?.ino();
     marker.persist()?;
     assert!(marker.revoked()?);
-    assert_eq!(fs::metadata(scratch.0.join(".glidenfs-revoked"))?.ino(), spare);
+    assert_eq!(
+        fs::metadata(scratch.0.join(".glidenfs-revoked"))?.ino(),
+        spare
+    );
     Ok(())
 }
 
