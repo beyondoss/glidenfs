@@ -1033,6 +1033,22 @@ impl Client {
         Ok(status)
     }
 
+    /// CREATE_SESSION on this client ID, with the next sequence id.
+    pub(crate) fn new_session(&mut self) -> Res<()> {
+        let wanted = ReplyLimits {
+            response: self.limits.response,
+            cached: self.limits.cached,
+        };
+        let ops = create_session_op(self.clientid, self.next_session, self.slots(), wanted);
+        let conn = self.conns.first_mut().ok_or("no connection")?;
+        let (session, limits, granted) = session_result(&conn.compound(&ops, 1)?, wanted)?;
+        self.next_session = self.next_session.wrapping_add(1);
+        self.session = session;
+        self.limits = limits;
+        self.seq = vec![0; usize::try_from(granted).map_err(|e| e.to_string())?];
+        Ok(())
+    }
+
     /// End the session and make another for the same client (RFC 8881
     /// §18.37, §18.36): the old session id is then BADSESSION, and the
     /// client's state outlives it (§2.10.3, a session is a connection between
@@ -1047,18 +1063,7 @@ impl Client {
         if gone.sequence != nfs::BADSESSION {
             return fail(format!("a destroyed session answered {}", gone.sequence));
         }
-        let wanted = ReplyLimits {
-            response: self.limits.response,
-            cached: self.limits.cached,
-        };
-        let ops = create_session_op(self.clientid, self.next_session, self.slots(), wanted);
-        let conn = self.conns.first_mut().ok_or("no connection")?;
-        let (session, limits, granted) = session_result(&conn.compound(&ops, 1)?, wanted)?;
-        self.next_session = self.next_session.wrapping_add(1);
-        self.session = session;
-        self.limits = limits;
-        self.seq = vec![0; usize::try_from(granted).map_err(|e| e.to_string())?];
-        Ok(())
+        self.new_session()
     }
 
     /// Another session of this client, left open beside the first: the slots

@@ -85,6 +85,9 @@ mod open;
 mod opener;
 pub(crate) use opener::Opener;
 mod permission;
+mod resume;
+pub(crate) use resume::{Saved, Token};
+pub(crate) const HANDLE_BYTES: usize = object::HANDLE_BYTES;
 #[cfg(test)]
 mod persistent_rows;
 mod readdir;
@@ -165,6 +168,8 @@ pub(crate) struct Volume {
     /// Opens what State no longer holds (`glidenfs-prepare --open`).
     opener: OnceLock<Opener>,
     verifier: [u8; 8],
+    /// The number of this instance among those of its volume, with recovery.
+    epoch: u64,
     // First change value of every object in this instance (kernels::change).
     change_seed: u64,
     /// Marks the stateids of this instance (`volume/stateid.rs`).
@@ -327,6 +332,7 @@ impl Volume {
             pseudo,
             opener: OnceLock::new(),
             boot: random()?,
+            epoch: 0,
             outside: crate::report::Counter::new(),
             slow_opens: crate::report::Counter::new(),
             errors: errors::Unexpected::default(),

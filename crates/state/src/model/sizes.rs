@@ -4,12 +4,15 @@
 use super::wire::M;
 use crate::session::{Admission, Arrival, Sequence, Slot};
 use crate::{
-    Caller, Channel, ClientId, Conn, Done, Handle, Host, Limits, Op, Outcome, RECORD_BYTES,
-    RequestId, Res, SESSION_BYTES, SLOT_BYTES, SLOTS, SessionId, Share, State, Status, Turn, Work,
-    drive,
+    Caller, Channel, ClientId, ClientImage, Conn, Done, Handle, HeldImage, Host, Image, Limits, Op,
+    Opened, Outcome, RECORD_BYTES, RequestId, Res, SESSION_BYTES, SLOT_BYTES, SLOTS, SessionId,
+    Share, State, StateImage, Status, Turn, Work, drive,
 };
 use crate::{Entry, ObjectKind};
-use glidenfs_kernels::{admission::Principal, budget::ASSURED_SLOTS, session_replay::identity};
+use glidenfs_kernels::{
+    admission::Principal, budget::ASSURED_SLOTS, grace::Kind, range::Range,
+    session_replay::identity,
+};
 use std::{println, sync::Arc, vec::Vec};
 
 /// `drive` over a disk that always succeeds.
@@ -314,4 +317,81 @@ fn a_clients_state_is_charged_to_its_principal_whoever_sends() {
     assert_eq!(server.state.states.held(&other), 0);
     assert_eq!(server.state.nodes.held(&other), 0);
     assert_eq!(server.state.nodes.owner(7), Some(&mine));
+}
+
+/// RFC 8881 §8.4.3: once another may be granted a lock a client held, "the
+/// server must reject a reclaim from client A with NFS4ERR_NO_GRACE". A start
+/// with limits too small for what was saved loses state on a file that is
+/// still there, so the client's record may not reclaim.
+#[test]
+fn a_start_without_room_for_a_saved_lock_forfeits_the_record() {
+    let held = |other, held| StateImage {
+        other,
+        client: ClientId(1),
+        file: 7,
+        seq: 1,
+        owner: Vec::from([1]),
+        held,
+    };
+    let open = HeldImage::Open {
+        modes: (1, 0),
+        grants: ([true, false, false], [true, false, false]),
+        fds: [true, false],
+    };
+    let image = Image {
+        time: 1,
+        issued: 2,
+        clients: Vec::from([ClientImage {
+            id: ClientId(1),
+            owner: Vec::from([1]),
+            verifier: 1,
+            principal: Principal::Peer(1),
+            machine: None,
+            created: None,
+            record: Some(Kind::Eligible),
+            complete: true,
+            courtesy: None,
+        }]),
+        stateids: Vec::from([held(1, open), held(2, HeldImage::Lock { open: 1 })]),
+        ranges: Vec::from([(
+            2,
+            Range {
+                lo: 0,
+                hi: 9,
+                write: false,
+            },
+        )]),
+    };
+    type Shrink = fn(&mut Limits);
+    let cases: [(&str, Shrink, Kind); 4] = [
+        ("all fits", |_| {}, Kind::Eligible),
+        ("no range", |l| l.ranges.count = 0, Kind::Participant),
+        ("no lock stateid", |l| l.states.count = 1, Kind::Participant),
+        ("no handle", |l| l.handles.count = 0, Kind::Participant),
+    ];
+    for (case, shrink, kind) in cases {
+        let mut limits = Limits::export();
+        shrink(&mut limits);
+        let resumed = State::<M>::resume(
+            limits,
+            1,
+            image.clone(),
+            |_| true,
+            |object, wanted: [bool; 2]| {
+                Some(Opened {
+                    entry: Entry {
+                        object,
+                        kind: ObjectKind::File,
+                        fd: 1,
+                    },
+                    fds: wanted.map(|wanted| wanted.then_some(2)),
+                })
+            },
+        );
+        assert_eq!(
+            resumed.records,
+            Vec::from([(Vec::from([1]), 1, kind)]),
+            "{case}"
+        );
+    }
 }

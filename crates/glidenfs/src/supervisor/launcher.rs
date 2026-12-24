@@ -30,6 +30,9 @@ pub(super) enum Line {
     /// start then requires to be one export's.
     Revoke(Option<Ipv4Addr>, u16),
     Stop(Name),
+    /// The launcher's own listening socket for the next `ADD` of this name,
+    /// sent with the line.
+    Listen(Name),
     Add(Box<Add>),
 }
 
@@ -42,15 +45,19 @@ pub(super) enum Folder {
     Direct,
 }
 
-/// `ADD ADDRESS PORT ROOT GRANT [restored] [SETTING]...`; a fixture build
-/// also takes `direct` in place of the settings.
+/// `ADD ADDRESS PORT ROOT GRANT [restored] [resume=TOKEN] [SETTING]...`; a
+/// fixture build also takes `direct` in place of the settings.
 pub(super) struct Add {
     pub(super) name: Name,
     pub(super) root: String,
     pub(super) grant: String,
     pub(super) restored: bool,
+    /// What `STOPPED ... clean TOKEN` said, to take that state up again.
+    pub(super) resume: Option<blake3::Hash>,
     pub(super) folder: Folder,
 }
+
+const RESUME: &str = "resume=";
 
 impl Add {
     fn parse(text: &str) -> Option<Self> {
@@ -59,6 +66,10 @@ impl Add {
         let root = words.next().filter(|w| !w.is_empty())?.to_owned();
         let grant = words.next().filter(|w| !w.is_empty())?.to_owned();
         let restored = words.next_if_eq(&"restored").is_some();
+        let resume = match words.next_if(|w| w.starts_with(RESUME)) {
+            Some(word) => Some(blake3::Hash::from_hex(word.strip_prefix(RESUME)?).ok()?),
+            None => None,
+        };
         let folder = match words.collect::<Vec<_>>().as_slice() {
             #[cfg(any(test, feature = "fixture"))]
             ["direct"] => Folder::Direct,
@@ -69,6 +80,7 @@ impl Add {
             root,
             grant,
             restored,
+            resume,
             folder,
         })
     }
@@ -83,6 +95,13 @@ impl Line {
             return name(&mut text.split(' '))
                 .filter(|_| text.split(' ').count() == 2)
                 .map(Self::Stop)
+                .ok_or_else(usage);
+        }
+        if let Some(rest) = line.strip_prefix(b"LISTEN ").filter(|_| launched) {
+            let text = std::str::from_utf8(rest).map_err(io::Error::other)?;
+            return name(&mut text.split(' '))
+                .filter(|_| text.split(' ').count() == 2)
+                .map(Self::Listen)
                 .ok_or_else(usage);
         }
         if let Some(rest) = line.strip_prefix(b"ADD ").filter(|_| launched) {
@@ -155,7 +174,7 @@ impl Refusal {
 pub(super) struct Launcher {
     slots: usize,
     /// Exports stopped, oldest first, with the answer each had.
-    gone: VecDeque<(Name, End)>,
+    gone: VecDeque<(Name, End, Option<blake3::Hash>)>,
 }
 
 impl Launcher {
@@ -187,23 +206,31 @@ impl Launcher {
         }
     }
 
-    /// `name` has stopped and nothing is held for it.
-    pub(super) fn stopped(&mut self, name: Name, end: End) -> io::Result<()> {
-        self.gone.retain(|(other, _)| *other != name);
+    /// `name` has stopped and nothing is held for it. A clean stop that saved
+    /// its state says the token of it.
+    pub(super) fn stopped(
+        &mut self,
+        name: Name,
+        end: End,
+        saved: Option<blake3::Hash>,
+    ) -> io::Result<()> {
+        self.gone.retain(|(other, ..)| *other != name);
         if self.gone.len() == REMEMBERED {
             self.gone.pop_front();
         }
-        self.gone.push_back((name, end));
-        answer(name, outcome(end))
+        self.gone.push_back((name, end, saved));
+        answer(name, end, saved)
     }
 
     /// A `STOP` for an export that is not served.
     pub(super) fn again(&self, name: Name) -> io::Result<()> {
-        let known = self.gone.iter().find(|(other, _)| *other == name);
-        answer(
-            name,
-            known.map_or("unclean unknown", |&(_, end)| outcome(end)),
-        )
+        match self.gone.iter().find(|(other, ..)| *other == name) {
+            Some(&(_, end, saved)) => answer(name, end, saved),
+            None => say(format_args!(
+                "STOPPED {} {} unclean unknown",
+                name.0, name.1
+            )),
+        }
     }
 }
 
@@ -217,6 +244,10 @@ fn outcome(end: End) -> &'static str {
     }
 }
 
-fn answer((address, port): Name, outcome: &str) -> io::Result<()> {
-    say(format_args!("STOPPED {address} {port} {outcome}"))
+fn answer((address, port): Name, end: End, saved: Option<blake3::Hash>) -> io::Result<()> {
+    let outcome = outcome(end);
+    match saved.filter(|_| end == End::Clean) {
+        Some(token) => say(format_args!("STOPPED {address} {port} {outcome} {token}")),
+        None => say(format_args!("STOPPED {address} {port} {outcome}")),
+    }
 }

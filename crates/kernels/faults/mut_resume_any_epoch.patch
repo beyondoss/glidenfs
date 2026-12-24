@@ -1,0 +1,14 @@
+verus: refused
+model: resume
+red: a saved state is loaded only if nothing was served since
+--- a/crates/kernels/src/resume.rs
++++ b/crates/kernels/src/resume.rs
+@@ -34,7 +34,7 @@
+         Some(next) => next == this_epoch,
+         None => false,
+     };
+-    if token && next && same_policy {
++    if token && same_policy {
+         Start::Load
+     } else {
+         Start::Grace

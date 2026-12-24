@@ -1,6 +1,12 @@
 //! One export: its protocol state, its files and who it says it is. What the
 //! RPC and COMPOUND layers serve, and what the server builds and drains.
-use crate::{core::Core, random::random};
+use crate::{
+    core::{Core, Server},
+    random::random,
+    volume::{Token, Volume, records::Records},
+};
+use glidenfs_kernels::admission::Principal;
+use glidenfs_state::{Limits, State};
 use std::{io, sync::Arc};
 
 /// The reply cache memory every export of one server draws on, and the most
@@ -8,42 +14,132 @@ use std::{io, sync::Arc};
 const PROCESS_REPLAY_BYTES: usize = 512 << 20;
 const EXPORT_REPLAY_BYTES: usize = 64 << 20;
 
+/// What a start gives an export to take up where the last one stopped.
+pub(crate) struct Start<'a> {
+    /// The hash of the saved state, as the launcher was told it.
+    pub token: Option<&'a Token>,
+    /// The flavors the export takes.
+    pub security: &'a [u8],
+    /// Whether a client of this principal is still admitted.
+    pub admitted: &'a dyn Fn(&Principal) -> bool,
+}
+
+#[cfg(test)]
+impl Start<'static> {
+    /// A start that takes up nothing.
+    pub(crate) fn fresh() -> Self {
+        Self {
+            token: None,
+            security: b"",
+            admitted: &|_| false,
+        }
+    }
+}
+
 pub(crate) struct Export {
     /// The export's protocol state.
     pub core: Arc<Core>,
     pub volume: Arc<crate::volume::Volume>,
     /// EXCHANGE_ID's server owner and scope (RFC 8881 §2.10).
     pub owner: [u8; 18],
+    /// The flavors it takes, as a saved state is compared under.
+    security: Vec<u8>,
     #[cfg(feature = "krb5i")]
     pub integrity: Option<crate::rpc::krb5i::Acceptor>,
 }
 
 impl Export {
-    /// An export of `volume` that keeps at most `replay_bytes` of sessions.
-    pub(crate) fn new(mut volume: crate::volume::Volume, replay_bytes: usize) -> io::Result<Self> {
+    /// An export of `volume` that keeps at most `replay_bytes` of sessions,
+    /// with the state the last clean stop saved if `start` allows it.
+    pub(crate) fn new(
+        mut volume: Volume,
+        replay_bytes: usize,
+        start: Start<'_>,
+    ) -> io::Result<Self> {
+        // Read, and removed, before anything of this instance is served.
+        let saved = volume.saved(start.token, start.security)?;
         let records = volume.take_records();
-        let volume = Arc::new(volume);
+        let limits = Self::limits(&volume, replay_bytes);
+        let resumed = match (saved, records) {
+            (Some(saved), Some(records)) => {
+                let boot = saved.boot;
+                match Self::resumed(&volume, limits, saved, records, start.admitted)? {
+                    Ok(core) => {
+                        volume.keep_stateids(boot);
+                        Ok(core)
+                    }
+                    Err(records) => Err(Some(records)),
+                }
+            }
+            (_, records) => Err(records),
+        };
+        let core = match resumed {
+            Ok(core) => core,
+            Err(records) => Core::new(limits, records, volume.change_seed(), random()?),
+        };
+        core.root(volume.root_entry()?)
+            .map_err(|status| io::Error::other(format!("export root refused: {}", status.0)))?;
         Ok(Self {
-            core: Self::core(&volume, records, replay_bytes)?,
-            volume,
+            core,
+            volume: Arc::new(volume),
             owner: random()?,
+            security: start.security.to_vec(),
             #[cfg(feature = "krb5i")]
             integrity: None,
         })
     }
 
-    pub(crate) fn core(
-        volume: &Arc<crate::volume::Volume>,
-        records: Option<crate::volume::records::Records>,
-        replay_bytes: usize,
-    ) -> io::Result<Arc<Core>> {
+    /// The core of a resumed State, or the records back when a file cannot be
+    /// opened again: the export then starts with a grace period.
+    fn resumed(
+        volume: &Volume,
+        limits: Limits,
+        saved: crate::volume::Saved,
+        records: Records,
+        admitted: &dyn Fn(&Principal) -> bool,
+    ) -> io::Result<Result<Arc<Core>, Records>> {
+        let since = saved.image.time;
+        let mut refused = None;
+        let resumed = State::<Server>::resume(
+            limits,
+            volume.change_seed(),
+            saved.image,
+            admitted,
+            |object, wanted| match volume.reopen_open(object, wanted) {
+                Ok(opened) => opened,
+                Err(status) => {
+                    refused = Some(status);
+                    None
+                }
+            },
+        );
+        if let Some(status) = refused {
+            crate::report::report(format_args!(
+                "a saved open could not be made again ({}): grace",
+                status.0
+            ));
+            return Ok(Err(records));
+        }
+        match Core::resumed(resumed, records, since, random()?) {
+            Some(core) => Ok(Ok(core)),
+            None => Err(io::Error::other("the resumed records were not written")),
+        }
+    }
+
+    fn limits(volume: &Volume, replay_bytes: usize) -> Limits {
         let mut limits = volume.limits();
         limits.sessions.bytes = replay_bytes;
         limits.lease = crate::lease::lease_units();
-        let core = Core::new(limits, records, volume.change_seed(), random()?);
-        core.root(volume.root_entry()?)
-            .map_err(|status| io::Error::other(format!("export root refused: {}", status.0)))?;
-        Ok(core)
+        limits
+    }
+
+    /// Save the drained export's state for the next instance. `None` when it
+    /// keeps none or is not at rest.
+    pub(crate) fn save(&self) -> io::Result<Option<Token>> {
+        match self.core.image() {
+            Some(image) => self.volume.save(image, &self.security),
+            None => Ok(None),
+        }
     }
 
     /// Flush what is still owed, at shutdown.

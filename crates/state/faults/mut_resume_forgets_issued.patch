@@ -1,0 +1,12 @@
+model: resume
+red: a stateid's other is given out once
+--- a/crates/state/src/image.rs
++++ b/crates/state/src/image.rs
+@@ -210,7 +210,6 @@
+             deadline: image.time,
+         };
+         let mut state = Self::new(limits, Some(recovery), seed);
+-        state.issued = image.issued;
+         let mut outcome = Outcome::default();
+         let mut dropped = 0;
+         for client in &image.clients {

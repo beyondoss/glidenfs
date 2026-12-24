@@ -53,6 +53,8 @@ pub(super) struct Tenant {
     helper_gone: bool,
     /// A ready process did not exit cleanly during shutdown.
     pub(super) failed: bool,
+    /// The token of the state its last process saved as it stopped.
+    pub(super) saved: Option<blake3::Hash>,
 }
 
 impl Tenant {
@@ -89,6 +91,7 @@ impl Tenant {
             memory_kills: memory_kills.unwrap_or(0),
             helper_gone: false,
             failed: false,
+            saved: None,
         })
     }
 

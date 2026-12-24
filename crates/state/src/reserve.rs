@@ -189,7 +189,7 @@ impl<T: Types> Reservations<T> {
         })
     }
 
-    #[cfg(test)]
+    /// Whether nobody holds or waits for anything.
     pub(crate) fn idle(&self) -> bool {
         self.held.is_empty() && self.queued.is_empty()
     }

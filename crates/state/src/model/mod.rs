@@ -12,6 +12,7 @@ mod effects;
 mod judge;
 mod owners;
 mod properties;
+mod restart;
 mod scenarios;
 mod server;
 mod sizes;

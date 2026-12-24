@@ -4,9 +4,10 @@ use super::{
     Supervisor,
     cgroup::Limits,
     handed::{Handed, Volume},
-    launcher::{Add, Folder, Refusal},
+    launcher::{Add, Folder, Name, Refusal},
     tenant::{Identity, Tenant},
 };
+use crate::server::child::RESUME;
 #[cfg(any(test, feature = "fixture"))]
 use crate::server::revocation::Directory;
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
 use std::{
     ffi::OsString,
     io,
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     os::fd::OwnedFd,
     path::PathBuf,
     thread,
@@ -47,6 +48,7 @@ impl Terms {
         group: &server::Group<'_>,
         handed: Option<Handed>,
         restored: bool,
+        resume: Option<blake3::Hash>,
         listener: TcpListener,
     ) -> io::Result<Tenant> {
         let mut asked_with = vec![
@@ -73,7 +75,12 @@ impl Terms {
             #[cfg(not(any(test, feature = "fixture")))]
             None => return Err(server::handed_only()),
         };
-        let mut argv = vec![OsString::from(self.slots.to_string())];
+        // Only a first process can take it up: it removes the file.
+        let mut argv: Vec<OsString> = resume
+            .iter()
+            .flat_map(|token| [RESUME.into(), token.to_string().into()])
+            .collect();
+        argv.push(self.slots.to_string().into());
         argv.extend_from_slice(&self.flags);
         argv.extend_from_slice(group.words);
         let cell = self
@@ -115,11 +122,59 @@ pub(super) fn bind_at_start(address: (Ipv4Addr, u16)) -> io::Result<TcpListener>
     }
 }
 
+/// The launcher's socket is this export's only if it listens on exactly its
+/// address: any other would serve the folder to another tenant's clients.
+fn owned_listener(name: (Ipv4Addr, u16), fds: Vec<OwnedFd>) -> io::Result<TcpListener> {
+    let [fd]: [OwnedFd; 1] = fds
+        .try_into()
+        .map_err(|_: Vec<OwnedFd>| crate::invalid("LISTEN takes one descriptor"))?;
+    let listening = rustix::net::sockopt::socket_acceptconn(&fd)?;
+    let listener = TcpListener::from(fd);
+    if listening && listener.local_addr()? == SocketAddr::from(name) {
+        Ok(listener)
+    } else {
+        Err(crate::invalid("not a socket listening on that address"))
+    }
+}
+
 impl Supervisor {
+    /// `LISTEN`: keep the launcher's socket for the `ADD` that follows. The
+    /// launcher keeps its own copy, so connections made while no server runs
+    /// wait in the backlog. An `Err` is the launcher's pipe.
+    pub(super) fn listen(&mut self, name: Name, fds: Vec<OwnedFd>) -> io::Result<()> {
+        self.waiting.retain(|(other, _)| *other != name);
+        let held = owned_listener(name, fds).and_then(|listener| {
+            if self.waiting.len() < self.terms.slots {
+                Ok(listener)
+            } else {
+                Err(crate::invalid("more listeners than slots"))
+            }
+        });
+        match held {
+            Ok(listener) => {
+                self.waiting.push((name, listener));
+                Ok(())
+            }
+            Err(e) => {
+                report(format_args!("export {}: listener not taken: {e}", name.1));
+                say(format_args!("REFUSED LISTEN {} {}", name.0, name.1))
+            }
+        }
+    }
+
+    /// The listener `LISTEN` left for `name`, if any.
+    pub(super) fn waiting_listener(&mut self, name: Name) -> Option<TcpListener> {
+        let at = self.waiting.iter().position(|(other, _)| *other == name)?;
+        Some(self.waiting.swap_remove(at).1)
+    }
+
     /// `ADD`: start one more export, or say why not. Repeating one that runs
     /// repeats its `READY`. An `Err` is the launcher's pipe.
     pub(super) fn add(&mut self, add: Add, fds: Vec<OwnedFd>) -> io::Result<()> {
         let name = add.name;
+        // Taken whatever becomes of this ADD: a refused one is sent again, in
+        // full.
+        let listener = self.waiting_listener(name);
         let settings = match &add.folder {
             Folder::Handed(settings) => Some(OsString::from(settings)),
             #[cfg(any(test, feature = "fixture"))]
@@ -141,7 +196,7 @@ impl Supervisor {
         if self.tenants.len() >= self.terms.slots {
             return Refusal::Full.say(name);
         }
-        match self.admit(&add, settings, fds) {
+        match self.admit(&add, settings, fds, listener) {
             Ok(tenant) => {
                 self.tenants.push(tenant);
                 Ok(())
@@ -159,6 +214,7 @@ impl Supervisor {
         add: &Add,
         settings: Option<OsString>,
         fds: Vec<OwnedFd>,
+        listener: Option<TcpListener>,
     ) -> Result<Tenant, (Refusal, io::Error)> {
         let invalid = |e| (Refusal::Invalid, e);
         let handed = settings
@@ -198,10 +254,13 @@ impl Supervisor {
                 return Err((Refusal::Revoked, io::Error::other("it is revoked")));
             }
         }
-        // The address is free or it is not: a running server does not wait.
-        let listener = TcpListener::bind(add.name).map_err(|e| (Refusal::Listen, e))?;
+        let listener = match listener {
+            Some(listener) => listener,
+            // The address is free or it is not: a running server does not wait.
+            None => TcpListener::bind(add.name).map_err(|e| (Refusal::Listen, e))?,
+        };
         self.terms
-            .tenant(&flags, &group, handed, add.restored, listener)
+            .tenant(&flags, &group, handed, add.restored, add.resume, listener)
             .map_err(invalid)
     }
 }

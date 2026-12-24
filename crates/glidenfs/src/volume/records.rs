@@ -28,7 +28,8 @@ pub(crate) enum NotWritten {
 }
 
 pub(crate) struct Records {
-    key: [u8; 32],
+    /// What names clients.
+    names: [u8; 32],
     snapshot: Snapshot,
     records: snapshot::Records,
     /// The records found at start, in the order `Work::Expire` names them.
@@ -44,13 +45,14 @@ impl Records {
     pub(crate) fn load(
         private: &File,
         key: Id,
+        names: Id,
         bind: impl FnOnce(Option<u64>) -> io::Result<u64>,
     ) -> io::Result<Self> {
         let (mut snapshot, records) = Snapshot::load(private, &key)?;
         let epoch = bind(snapshot.loaded())?;
         snapshot.stamp_with(epoch);
         Ok(Self {
-            key,
+            names,
             snapshot,
             loaded: records.keys().copied().collect(),
             records,
@@ -61,7 +63,7 @@ impl Records {
 
     /// The name State knows the client of `co_ownerid` by.
     pub(crate) fn owner(&self, co_ownerid: &[u8]) -> Vec<u8> {
-        let hash = blake3::Hasher::new_keyed(&self.key)
+        let hash = blake3::Hasher::new_keyed(&self.names)
             .update(b"glidenfs/client/v1")
             .update(co_ownerid)
             .finalize();
@@ -145,6 +147,19 @@ impl Records {
         Ok(())
     }
 
+    /// The records of what was resumed, in place of what is there: clients
+    /// no longer admitted have none.
+    pub(crate) fn keep(&mut self, kept: &[(Vec<u8>, u64, Kind)]) -> Result<(), NotWritten> {
+        let kept = kept
+            .iter()
+            .map(|(owner, verifier, kind)| Ok((Self::id(owner, *verifier)?, *kind)))
+            .collect::<Result<Vec<_>, NotWritten>>()?;
+        self.write(|records| {
+            records.clear();
+            records.extend(kept);
+        })
+    }
+
     /// A client confirmed: the record of an earlier incarnation goes
     /// (§18.36.4).
     pub(crate) fn confirm(&mut self, owner: &[u8], verifier: u64) -> Result<(), NotWritten> {
@@ -200,7 +215,7 @@ mod tests {
     fn a_new_incarnation_replaces_the_record_and_a_failed_write_stops_the_book() -> io::Result<()> {
         let root = std::env::temp_dir().join(format!("glidenfs-records-{}", std::process::id()));
         std::fs::create_dir(&root)?;
-        let open = || Records::load(&File::open(&root)?, [7; 32], |_| Ok(1));
+        let open = || Records::load(&File::open(&root)?, [7; 32], [7; 32], |_| Ok(1));
         let checked = (|| -> io::Result<()> {
             let mut book = open()?;
             let owner = book.owner(b"client");

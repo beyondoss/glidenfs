@@ -3,7 +3,7 @@
 //! Stdin is a socket: the listener arrives on it (`SCM_RIGHTS`), with it the
 //! namespace and two mounts of a handed-over export, then the controller's
 //! lines. Stdout carries `READY IDENTITY`, `BEAT BUSY` or `BEAT IDLE` and
-//! revocation answers back. The supervisor keeps its own copy of the listener, so a
+//! revocation answers back, and `SAVED TOKEN` as a clean stop ends. The supervisor keeps its own copy of the listener, so a
 //! connection that arrives while no process runs waits instead of being
 //! refused.
 #[cfg(feature = "fixture")]
@@ -12,6 +12,7 @@ mod fault;
 use super::{
     Flags, Setup, confine::confine, group, owned::Settings, revocation::Directory, say, usage,
 };
+use crate::volume::Token;
 use crate::{
     export::Export,
     volume::{Opener, VolumeRoot, reopen},
@@ -36,6 +37,8 @@ pub(crate) const FLAG: &str = "--export-child";
 pub(crate) const OWNED: &str = "--owned";
 /// Before the number of exports, for a folder that is a restored copy.
 pub(crate) const RESTORED: &str = "--restored";
+/// Its argument is the hash of the state the last clean stop saved.
+pub(crate) const RESUME: &str = "--resume";
 /// The first word of the command line of a revocation marker's writer.
 pub(crate) const PERSIST_FLAG: &str = "--persist-child";
 /// What stands for no cgroup on a process's command line.
@@ -71,10 +74,7 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     name()?;
     // Set up before confinement, which leaves a process no way to make one.
     let told = termination()?;
-    let (restored, args) = match args {
-        [flag, rest @ ..] if flag == RESTORED => (true, rest),
-        _ => (false, args),
-    };
+    let (restored, saved, args) = folder_words(args)?;
     let [exports, rest @ ..] = args else {
         return Err(usage());
     };
@@ -99,7 +99,9 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
         if restored {
             setup.restored();
         }
-        setup.add(group, root, || Ok(TcpListener::from(listener)))?;
+        setup.add(group, root, saved.as_ref(), || {
+            Ok(TcpListener::from(listener))
+        })?;
         // Said before anything is served, so a later process keeps what
         // this one's clients write.
         if restored {
@@ -117,12 +119,41 @@ pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
             faults.at_beat();
             heartbeat(&last, stop, export.as_deref());
         };
-        setup.run(stop, &ready, &beat)
+        setup.run(stop, &ready, &beat)?;
+        save(export.as_deref())
     };
     std::thread::scope(|scope| {
         let serving = scope.spawn(serve);
         crate::report::joined("export", serving.join())?
     })
+}
+
+/// `[--restored] [--resume TOKEN]`: what is said of the folder, and the rest.
+fn folder_words(args: &[OsString]) -> io::Result<(bool, Option<Token>, &[OsString])> {
+    let (restored, args) = match args {
+        [flag, rest @ ..] if flag == RESTORED => (true, rest),
+        _ => (false, args),
+    };
+    match args {
+        [flag, token, rest @ ..] if flag == RESUME => {
+            let token = Token::from_hex(token.as_encoded_bytes()).map_err(io::Error::other)?;
+            Ok((restored, Some(token), rest))
+        }
+        _ => Ok((restored, None, args)),
+    }
+}
+
+/// Drained, and nothing runs: what is left is what the next instance may take
+/// up. Failing to save costs that instance a grace period.
+fn save(export: Option<&Export>) -> io::Result<()> {
+    match export.map(Export::save) {
+        Some(Ok(Some(token))) => say(format_args!("SAVED {token}")),
+        Some(Err(e)) => {
+            crate::report::report(format_args!("state not saved: {e}"));
+            Ok(())
+        }
+        Some(Ok(None)) | None => Ok(()),
+    }
 }
 
 /// What a handed-over export's process is confined by.

@@ -76,6 +76,22 @@ impl Access {
         }
     }
 
+    /// Whether state kept for `who` is still an admitted client's. A GSS
+    /// principal is asked again when it makes its context.
+    pub(super) fn still_admits(&self, who: &Principal) -> bool {
+        match (self, who) {
+            (Self::Principals, Principal::Gss(_)) => true,
+            (Self::Attested(Grant::Attested { peers, .. }), Principal::Peer(peer)) => {
+                peers.contains(peer)
+            }
+            #[cfg(feature = "fixture")]
+            (Self::Fixture(allowed), Principal::Peer(peer)) => {
+                allowed.contains(Ipv4Addr::from(*peer))
+            }
+            _ => false,
+        }
+    }
+
     /// Admission before any byte is read. A refused peer gets no reply.
     pub(super) fn admit(&self, stream: &TcpStream, peer: SocketAddr) -> Admitted {
         let grant = match self {
