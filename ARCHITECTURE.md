@@ -716,7 +716,7 @@ descriptors per export and two pipes per running process.
 **What the launcher must give.** `pids.max` (`THREADS`) of at least 1,280, or
 the server does not start: each connection has a reader thread. `memory.max`
 (`MEMORY_BYTES`) of at least 1 GiB. Measured with one export: 400 KiB idle (and
-720 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
+some 220 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
 lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. Writes
 fill the rest with cached pages, up to the limit. The host's
 worst case is `MEMORY_BYTES` times the exports.
