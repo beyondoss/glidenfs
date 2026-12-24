@@ -1,7 +1,8 @@
 //! What of the table must survive a restart: the grants, the numbers never to
-//! be given again, and who each owner is and how far its log is durable. And
-//! each owner's mark, an attribute of a file of its own: the position up to
-//! which what it sent is on disk, with a count that never stands still.
+//! be given again, and who each owner is and whether its log can still be
+//! saved. And each owner's mark, an attribute of a file of its own: how far its
+//! changes have run, how far they are saved, and a count that never stands
+//! still. A sync moves only the mark, so the table's `durable` may be behind.
 //!
 //! The clients may leave the volume no room: the table's two files are made
 //! at start and saved by exchange, and an owner's mark file is made before its
@@ -80,14 +81,16 @@ impl Store {
 
     /// The mark of `owner`; at zero when it has none.
     pub(super) fn mark_of(&self, owner: OwnerId) -> io::Result<Mark> {
-        let value: Option<[u8; 16]> = self.directory.attribute(&mark_name(owner), MARK)?;
+        let value: Option<[u8; 24]> = self.directory.attribute(&mark_name(owner), MARK)?;
         Ok(value.map_or(
             Mark {
                 position: Position(0),
+                saved: Position(0),
                 count: 0,
             },
             |value| {
-                let (position, count) = value.split_at(8);
+                let (position, rest) = value.split_at(8);
+                let (saved, count) = rest.split_at(8);
                 let word = |bytes: &[u8]| {
                     bytes
                         .iter()
@@ -95,6 +98,7 @@ impl Store {
                 };
                 Mark {
                     position: Position(word(position)),
+                    saved: Position(word(saved)),
                     count: word(count),
                 }
             },
@@ -102,12 +106,15 @@ impl Store {
     }
 
     /// Move the mark of `owner` to `reached`, never back. It is on disk before
-    /// any change made after it; `sync` has it there on return.
+    /// any change made after it. With `sync`, for a caller that has written out
+    /// the data up to `reached`, it is on disk on return and says that `reached`
+    /// is saved.
     pub(super) fn mark(&self, owner: OwnerId, reached: Position, sync: bool) -> io::Result<()> {
-        let new = redo::marked(self.mark_of(owner)?, reached);
-        let mut bytes = [0; 16];
+        let new = redo::marked(self.mark_of(owner)?, reached, sync);
+        let mut bytes = [0; 24];
         bytes[..8].copy_from_slice(&new.position.0.to_be_bytes());
-        bytes[8..].copy_from_slice(&new.count.to_be_bytes());
+        bytes[8..16].copy_from_slice(&new.saved.0.to_be_bytes());
+        bytes[16..].copy_from_slice(&new.count.to_be_bytes());
         self.directory
             .set_attribute(&mark_name(owner), MARK, &bytes, sync)
     }
@@ -127,8 +134,13 @@ impl Store {
         if bytes == NO_RECORD {
             return Ok((Server::new(lease), false));
         }
-        let server =
+        let mut server =
             decode(&bytes, lease).map_err(|Malformed| invalid("ownership table malformed"))?;
+        for log in &mut server.logs {
+            let saved = redo::reloaded(log.durable, self.mark_of(log.owner)?, log.unsaved);
+            // Nothing that was running counts until its holder sends it again.
+            (log.started, log.applied, log.durable) = (saved, saved, saved);
+        }
         let (mut server, _) = server::step(server, Event::Restarted, Millis(0));
         if !lends && !server.grants.is_empty() {
             report(format_args!(

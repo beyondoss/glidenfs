@@ -1,12 +1,12 @@
 tests: room_is_promised_once
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -202,8 +202,6 @@
+@@ -235,7 +235,7 @@
          Some(Reason::Revoked)
      } else if listed(&s.sleeping, ask.owner) {
          Some(Reason::Sleeping)
 -    } else if promised(&s.grants, ask.owner) >= ask.room {
--        Some(Reason::NoRoom)
++    } else if promised(&s.grants, ask.owner) >= ask.room && ask.room != ask.room {
+         Some(Reason::NoRoom)
      } else {
          None
-     };

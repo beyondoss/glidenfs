@@ -2,8 +2,8 @@ Every access walks a table with no bound.
 verus: refused
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -196,7 +196,7 @@
-         Some(Reason::Moved)
+@@ -229,7 +229,7 @@
+         Some(Reason::Moving)
      } else if s.grace {
          Some(Reason::Grace)
 -    } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS {
