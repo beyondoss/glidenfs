@@ -1846,6 +1846,14 @@ once the mark covering its last write is on disk; past 64 held files, those are
 written out early and the next mark covers them. A failed write-out or mark
 ends the owner.
 
+The mark holds how far changes have run and, apart from it, how far they are
+saved. Only the flush moves the second, with the write of the mark on disk
+before the owner is answered; the mark written before a batch of names moves the
+first alone, since the data before it may not be written out. A sync therefore
+writes no ownership table, and after a restart a log is saved as far as the
+larger of the table and the mark say, except after a failed flush, where the
+table's word stands.
+
 **Who may be lent a folder.** Under a grant no permission is asked, so the
 server lends only where plain NFS already takes the client's ids as claimed:
 an export with neither root squash nor a forced identity

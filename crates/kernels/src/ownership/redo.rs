@@ -271,26 +271,49 @@ pub fn step(replay: Replay, class: Class, seq: Position) -> (result: (Replay, Re
     }
 }
 
-/// The mark of one owner: how far the server has applied, and a counter that
-/// moves at every write, so that writing it always commits something.
+/// The mark of one owner: how far the server has applied, how far what it
+/// applied is saved, and a counter that moves at every write, so that writing it
+/// always commits something.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Mark {
     pub position: Position,
+    pub saved: Position,
     pub count: u64,
 }
 
 /// What to write over `old` once `position` is reached, under the owner's one
-/// lock: never back, and never the same value twice.
-pub fn marked(old: Mark, position: Position) -> (new: Mark)
+/// lock: never back, and never the same value twice. `synced` says that all the
+/// data up to `position` has been written out and that this write of the mark is
+/// on disk before anyone is told: only then is `position` saved.
+pub fn marked(old: Mark, position: Position, synced: bool) -> (new: Mark)
     ensures
         new.position.0 >= old.position.0,
         new.position.0 >= position.0,
         new.position == old.position || new.position == position,
+        new.saved.0 >= old.saved.0,
+        !synced ==> new.saved == old.saved,
+        synced ==> new.saved.0 >= position.0,
+        new.saved == old.saved || new.saved == position,
+        old.saved.0 <= old.position.0 ==> new.saved.0 <= new.position.0,
         new != old || old.count == u64::MAX,
 {
+    let saved = if synced && old.saved.0 < position.0 { position } else { old.saved };
     let position = if old.position.0 < position.0 { position } else { old.position };
     let count = if old.count < u64::MAX { old.count + 1 } else { old.count };
-    Mark { position, count }
+    Mark { position, saved, count }
+}
+
+/// How far an owner's log is saved after a restart. The table is not written at
+/// every sync, so the mark may be ahead of it. After a failed sync nothing past
+/// what the table says ever will be saved.
+pub fn reloaded(table: Position, mark: Mark, unsaved: bool) -> (durable: Position)
+    ensures
+        durable.0 >= table.0,
+        durable == table || durable == mark.saved,
+        unsaved ==> durable == table,
+        !unsaved ==> durable.0 >= mark.saved.0,
+{
+    if !unsaved && table.0 < mark.saved.0 { mark.saved } else { table }
 }
 
 /// What is left of an entry that takes the last name of an open file: the file
