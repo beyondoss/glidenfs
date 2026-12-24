@@ -177,6 +177,9 @@ fn went_plain(dir: &Path, mount: &str, before: (u64, u64)) -> io::Result<()> {
     )
 }
 
+/// A way to leave the client's disk with no room.
+type Fill = fn(&Path) -> io::Result<()>;
+
 /// The disk fills while a folder is lent to mount `f`.
 pub(super) fn program(dir: &Path) -> io::Result<()> {
     let (disk, folder) = (dir.join("ring-f"), dir.join("f").join("gfull"));
@@ -184,8 +187,7 @@ pub(super) fn program(dir: &Path) -> io::Result<()> {
     fs::create_dir(&folder)?;
     borrow(&folder)?;
     println!("GUESTFULL lent");
-    let fills: [(&str, fn(&Path) -> io::Result<()>); 2] =
-        [("blocks", fill_blocks), ("inodes", fill_inodes)];
+    let fills: [(&str, Fill); 2] = [("blocks", fill_blocks), ("inodes", fill_inodes)];
     for (tag, fill) in fills {
         drained(&disk)?;
         fill(&disk)?;
