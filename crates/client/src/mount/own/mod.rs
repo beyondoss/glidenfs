@@ -16,6 +16,7 @@ use crate::{
     fuse::Call,
     nfs::{self, OpenId},
 };
+use glidenfs_kernels::ownership::{GrantId, NodeId, holder::Event};
 use route::About;
 pub(in crate::mount) use route::Named;
 
@@ -46,12 +47,16 @@ impl Mount {
         let Some(about) = route::about(asked.node, call) else {
             return Ok(None);
         };
-        match self.ruled_about(asked.unique, &about)? {
-            Ruling::Owned => self.local(asked, call, &about),
+        let owned = match self.ruled_about(asked.unique, &about)? {
+            Ruling::Owned => self.local(asked, call, &about)?,
             Ruling::Server => {
                 self.want(&about.subject);
-                self.not_held(asked, call)
+                None
             }
+        };
+        match owned {
+            Some(reply) => Ok(Some(reply)),
+            None => self.at_server(asked, call),
         }
     }
 
@@ -72,11 +77,11 @@ impl Mount {
                 new_name,
                 flags,
             } => {
-                let to = glidenfs_kernels::ownership::NodeId(to);
+                let to = NodeId(to);
                 self.own_rename(asked, name, (to, new_name), flags)
             }
             Call::Link { node, name } => {
-                let node = glidenfs_kernels::ownership::NodeId(node);
+                let node = NodeId(node);
                 self.own_link(asked, node, name)
             }
             Call::Create { name, flags, mode } => self.own_create(asked, name, flags, mode),
@@ -123,19 +128,32 @@ impl Mount {
         }
     }
 
-    /// The server answers. An open it does not have is one whose grant has
-    /// gone: it is opened there first, or forgotten if this closes it.
-    fn not_held(&self, asked: &mut Asked<'_, '_>, call: &Call<'_>) -> Owned {
+    /// The server answers. It must have every open this request needs or
+    /// takes out of what is lent: one it does not have is given to it first,
+    /// with its grant, or forgotten if this closes it.
+    fn at_server(&self, asked: &mut Asked<'_, '_>, call: &Call<'_>) -> Owned {
+        let moved = self.taken(asked.node, call);
+        for open in self.client.locals() {
+            if moved.contains(&Some(NodeId(open.node))) {
+                self.give_back(GrantId(open.grant))?;
+            }
+        }
         let Some(id) = through(call).map(OpenId) else {
             return Ok(None);
         };
         let Some(open) = self.client.local(id) else {
             return Ok(None);
         };
-        if matches!(call, Call::Release { .. }) {
-            self.drop_local(asked, &open)?;
-            return Ok(Some(Reply::Data(Vec::new())));
+        match call {
+            Call::Release { .. } => {
+                self.drop_local(asked, &open)?;
+                return Ok(Some(Reply::Data(Vec::new())));
+            }
+            // The server has nothing of it to flush.
+            Call::Flush { .. } => return Ok(None),
+            _ => {}
         }
+        self.give_back(GrantId(open.grant))?;
         let handle = held(&self.owner.state(), asked.node)?;
         let (given, _) = self.client.request(nfs::Unique(asked.unique)).open_handle(
             &open.cred,
@@ -144,5 +162,37 @@ impl Mount {
         )?;
         self.client.adopt_as(id, given)?;
         Ok(None)
+    }
+
+    /// What `call` moves or takes the name of, which may leave what is lent.
+    fn taken(&self, node: NodeId, call: &Call<'_>) -> [Option<NodeId>; 2] {
+        match *call {
+            Call::Rename {
+                name, to, new_name, ..
+            } => [
+                self.named_in(node, name),
+                self.named_in(NodeId(to), new_name),
+            ],
+            Call::Unlink { name } => [self.named_in(node, name), None],
+            Call::Link { node: object, .. } => [Some(NodeId(object)), None],
+            _ => [None, None],
+        }
+    }
+
+    /// Have the grant `number` given to the server, and wait until it has been:
+    /// only then does the server know the opens and locks under it.
+    fn give_back(&self, number: GrantId) -> Result<(), Step> {
+        let (recalled, seen) = {
+            let state = self.owner.state();
+            let grants = &state.owned.holder().grants;
+            let found = grants.iter().find(|grant| grant.number == number);
+            let Some(grant) = found else { return Ok(()) };
+            (grant.recalled.is_some(), state.ends())
+        };
+        if !recalled {
+            self.owner
+                .event(Event::Recalled { number }, self.owner.clock())?;
+        }
+        Err(Step::Park { seen })
     }
 }

@@ -8,7 +8,7 @@ use super::{Adoption, Ended, File, Host, Identity, rpc};
 use crate::{log, owner::Owner, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
-    holder::{Due, Event, Holder, Room, Tell},
+    holder::{Due, Event, Holder, Room, Tell, next_due},
 };
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
@@ -35,6 +35,9 @@ const LONGEST_HOLD_MS: u64 = 1_000;
 const RESEND_MS: u64 = 1_000;
 /// A call unanswered this long means a new connection.
 const SILENCE: Duration = Duration::from_secs(30);
+/// The longest the sender sleeps: what else it watches (silence, the clock's
+/// generation, the session) is coarser than this.
+const IDLE: Duration = Duration::from_secs(1);
 
 /// What to do with the connection.
 pub(super) enum Turn {
@@ -301,6 +304,19 @@ impl Talk {
     }
 
     /// What is owed now.
+    /// How long the sender may sleep if nothing happens: until the kernel's
+    /// due list or one of the link's own deadlines moves with time.
+    pub(super) fn sleeps(&self, owner: &Owner, host: &dyn Host) -> Duration {
+        let clock = host.clock();
+        let due = owner.holder(|h| next_due(h, clock));
+        let held = (clock.now < self.hold_until).then_some(self.hold_until);
+        let at = due.into_iter().chain(held).min();
+        let left = at.map_or(IDLE, |at| {
+            Duration::from_millis(at.0.saturating_sub(clock.now.0))
+        });
+        left.min(IDLE)
+    }
+
     pub(super) fn turn(&mut self, owner: &Owner, host: &dyn Host) -> io::Result<Turn> {
         if !self.asked.is_empty() && self.heard.elapsed() >= SILENCE {
             return Ok(Turn::Silent);
