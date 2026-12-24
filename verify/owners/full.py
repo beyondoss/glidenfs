@@ -288,16 +288,16 @@ def handle_of(client, path):
     return r.opq()
 
 
-def fill_disk():
+def fill_disk(filler):
     """On the volume itself and not as root, so that nothing is left to anybody
     but the reserve: the server holds room back from its plain clients only."""
     made = 0
     try:
         if mode == "inodes":
             while True:
-                os.close(os.open(f"{ROOT}/v000/filler/{made}", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+                os.close(os.open(str(made), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=filler))
                 made += 1
-        fd = os.open(f"{ROOT}/v000/filler/all", os.O_WRONLY | os.O_CREAT, 0o644)
+        fd = os.open("all", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=filler)
         for size in (1 << 20, 4096):
             try:
                 while True:
@@ -314,11 +314,15 @@ def fill_disk():
 
 def with_an_owner():
     owner, data, new = bytes(range(16)), b"a" * 8192, b"b" * 4096
-    must(f"mkdir -p {ROOT}/v000/work/lent {ROOT}/v000/work/second {ROOT}/v000/filler && chmod 777 {ROOT}/v000/work {ROOT}/v000/work/lent {ROOT}/v000/work/second {ROOT}/v000/filler")
+    must(f"mkdir -p {ROOT}/v000/work/lent {ROOT}/v000/work/second {ROOT}/v000/filler && echo in-use >{ROOT}/v000/work/in-use && chmod 777 {ROOT}/v000/work {ROOT}/v000/work/lent {ROOT}/v000/work/second {ROOT}/v000/filler")
     ours, server, said = start()
     client = holder.Holder(PORT, owner, b"full-holder")
     assert patiently(client.hello)[0] == "unknown"
     lent = handle_of(client, "work/lent")
+    # A plain client with a file of `work` open keeps the grant at `lent`, not above it.
+    plain = newcomer("full-plain")
+    assert open_as(plain, "in-use", 1, 0) == nfs.OK
+    second = handle_of(plain, "work/second")
     grant = patiently(lambda: client.grant(lent))
     if grant is None:
         stop_here("owner-grant", "a grant on an empty volume was refused")
@@ -329,7 +333,10 @@ def with_an_owner():
     patiently(lambda: client.apply(grant, 2, holder.write(file, 0, data)))
     patiently(lambda: client.sync(2, 1))
 
-    print(f"filled: {as_user(CLIENT, fill_disk)} volume {free()}", flush=True)
+    # Opened before the user is dropped: nobody else gets past the root's mode.
+    filler = os.open(f"{ROOT}/v000/filler", os.O_DIRECTORY)
+    print(f"filled: {as_user(CLIENT, lambda: fill_disk(filler))} volume {free()}", flush=True)
+    os.close(filler)
     s = os.statvfs(ROOT)
     check("volume-is-full", (s.f_bavail * s.f_frsize < 8192 if mode == "blocks" else s.f_ffree == 0), free())
     changes = [(3, holder.write(file, 0, new)), (4, holder.rename(folder, b"kept", folder, b"moved"))]
@@ -364,7 +371,7 @@ def with_an_owner():
     late = holder.Holder(PORT, bytes(range(16, 32)), b"full-late")
     try:
         assert patiently(late.hello)[0] == "unknown"
-        said_no = patiently(lambda: late.grant(handle_of(late, "work/second"))) is None
+        said_no = patiently(lambda: late.grant(second)) is None
     except holder.Refused:
         said_no = True
     check("new-owner-is-refused", said_no, "a grant was made on a full volume")
