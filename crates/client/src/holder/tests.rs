@@ -5,6 +5,7 @@ use crate::{
     kept::Geometry,
     ring::{Mount, Stamp},
 };
+use glidenfs_kernels::ownership::room::{Disk as Free, Takes};
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, Node, NodeId, OwnerId, Principal,
     holder::Room,
@@ -118,7 +119,10 @@ impl Sandbox {
                 taking: Vec::new(),
                 revoked: false,
                 stale: false,
-                room: 8,
+                free: Free {
+                    blocks: u64::MAX,
+                    inodes: u64::MAX,
+                },
             },
             now,
         );
@@ -126,6 +130,7 @@ impl Sandbox {
             number,
             depth,
             upto,
+            ..
         } = reply
         else {
             return Err(io::Error::other(format!("no grant: {reply:?}")));
@@ -158,7 +163,7 @@ impl Sandbox {
             opened: None,
             kind: Kind::Change {
                 bytes: 1,
-                inodes: 0,
+                takes: Takes::Write { offset: 0, len: 1 },
             },
         };
         let draft = Draft {

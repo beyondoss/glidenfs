@@ -5,6 +5,7 @@
     clippy::ptr_arg,
     reason = "Verus proves every index in bounds and reads `len` and `Vec` directly"
 )]
+use crate::ownership::room::{Takes, takes};
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
@@ -28,16 +29,14 @@ verus! {
 
 /// The most requests a holder has at the server beside its log.
 pub const CROSSINGS: usize = 64;
-/// What a grant counts data in.
-pub const BLOCK: u64 = 4096;
 
 /// What a program asks for.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Kind {
     Read,
-    /// A change inside the holder's grants: this many bytes, this many new
-    /// objects.
-    Change { bytes: u64, inodes: u64 },
+    /// A change inside the holder's grants: `bytes` of data its log keeps,
+    /// and what it takes of the volume.
+    Change { bytes: u64, takes: Takes },
     /// An open of a file, which the server sets aside room for.
     Open,
     /// A byte-range or whole-file lock, named by the holder.
@@ -303,11 +302,9 @@ fn cost(kind: Kind) -> (result: Room)
         }),
 {
     match kind {
-        Kind::Change { bytes, inodes } => Room {
-            opens: 0,
-            locks: 0,
-            blocks: bytes / BLOCK + if bytes % BLOCK == 0 { 0 } else { 1 },
-            inodes,
+        Kind::Change { bytes: _, takes: change } => {
+            let disk = takes(change);
+            Room { opens: 0, locks: 0, blocks: disk.blocks, inodes: disk.inodes }
         },
         Kind::Open => Room { opens: 1, locks: 0, blocks: 0, inodes: 0 },
         Kind::Lock { id: _ } => Room { opens: 0, locks: 1, blocks: 0, inodes: 0 },
@@ -561,7 +558,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         None => return (h, Answer::Wait),
     };
     match asked.kind {
-        Kind::Change { bytes, inodes: _ } => {
+        Kind::Change { bytes, takes: _ } => {
             if h.entries.len() > 0 && (full(&h, bytes) || log_end(&h).0 == u64::MAX) {
                 if h.base.0 == u64::MAX {
                     return (h, Answer::Wait);

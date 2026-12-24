@@ -62,6 +62,7 @@ use glidenfs_kernels::{
     identity::{self, Policy},
     ownership::{
         GrantId, Millis, Node, OwnerId, Position, Principal,
+        room::{Disk, promised},
         server::{self, Event, Out, Reply, Server},
     },
 };
@@ -112,6 +113,8 @@ pub(crate) struct Table {
     grant_refused: [Counter; refusal::REASONS],
     /// Changes the machine could not run yet: told to run again.
     postponed: Counter,
+    /// The change of each owner that the machine could not run yet, and why.
+    stuck: HashMap<OwnerId, (Position, u32)>,
     /// Owners found keeping what somebody waited for.
     overdue: Counter,
     /// A kept file may have no owner and no open left.
@@ -194,8 +197,10 @@ pub(crate) struct Ownership {
     watched: AtomicBool,
     /// Whether the export's policy lets a folder be lent.
     lends: bool,
-    /// Owners that hold a grant: each has room set aside.
-    holders: AtomicU64,
+    /// What is kept for the grants, for plain requests to read without the
+    /// table.
+    kept_blocks: AtomicU64,
+    kept_inodes: AtomicU64,
     pub(crate) parents: Parents,
     pub(crate) reached: Reached,
     /// One lock per owner: its changes run one after another.
@@ -363,25 +368,27 @@ impl Table {
                 "owners_overdue",
                 &"an owner kept a folder somebody waited for",
             );
+            let why = match self.stuck.get(&owner) {
+                Some((at, errno)) => format!(
+                    "the server could not run its change {}, errno {errno}: that one and all after it are lost",
+                    at.0
+                ),
+                None => "what it has not sent is lost".to_owned(),
+            };
             report(format_args!(
-                "owner {:032x} overdue: folder {} not given back in time; it is not renewed and is ended",
+                "owner {:032x} overdue: folder {} not given back in time; it is not renewed and is ended; {why}",
                 owner.0, folder.0
             ));
         }
     }
 
-    /// Whether the owner that `client` is holds a grant.
-    fn holds(&self, client: ClientId) -> bool {
-        self.clients.iter().any(|(owner, of)| {
-            *of == client && self.server.grants.iter().any(|g| g.owner == *owner)
-        })
+    /// The owner that `client` is.
+    fn owner_of(&self, client: ClientId) -> Option<OwnerId> {
+        let mut clients = self.clients.iter();
+        clients
+            .find(|(_, of)| **of == client)
+            .map(|(owner, _)| *owner)
     }
-}
-
-/// How many owners hold a grant.
-fn holders(server: &Server) -> u64 {
-    // Owner ids are never zero in their upper half: nobody is left out.
-    server::promised(&server.grants, OwnerId(0))
 }
 
 /// What a step left to do once the table is unlocked.
@@ -394,8 +401,8 @@ struct Effects {
     gone: Vec<OwnerId>,
     /// Whether each owner and its client hold a grant now.
     holds: Vec<(OwnerId, ClientId, bool)>,
-    /// How many owners hold a grant.
-    holders: u64,
+    /// What is kept for the grants.
+    kept: Disk,
     flushes: Vec<(OwnerId, Position)>,
 }
 
@@ -417,7 +424,7 @@ impl Ownership {
                 store.remove_mark(owner)?;
             }
         }
-        let holders = holders(&server);
+        let kept_room = promised(&server.grants, &server.rooms, None);
         let unreplayed = server.logs.iter().map(|log| log.owner).collect();
         let table = Table {
             server,
@@ -431,6 +438,7 @@ impl Ownership {
             refused: Counter::new(),
             grant_refused: std::array::from_fn(|_| Counter::new()),
             postponed: Counter::new(),
+            stuck: HashMap::new(),
             overdue: Counter::new(),
             // An earlier instance may have left kept files.
             unswept: true,
@@ -450,7 +458,8 @@ impl Ownership {
             gate: RwLock::new(()),
             watched: AtomicBool::new(watched),
             lends,
-            holders: AtomicU64::new(holders),
+            kept_blocks: AtomicU64::new(kept_room.blocks),
+            kept_inodes: AtomicU64::new(kept_room.inodes),
             parents: Parents::default(),
             reached: Reached::default(),
             applying: Mutex::default(),
@@ -561,7 +570,7 @@ impl Ownership {
             .iter()
             .map(|(owner, client)| (*owner, *client, holding(owner)))
             .collect();
-        effects.holders = holders(server);
+        effects.kept = promised(&server.grants, &server.rooms, None);
         effects.gone = std::mem::take(&mut table.gone);
         table
             .unreplayed
@@ -587,7 +596,7 @@ impl Ownership {
     /// answers of the steps that the flushes led to come back, per owner.
     fn apply(&self, core: &Core, mut effects: Effects) -> Result<Vec<(OwnerId, Reply)>> {
         let mut answers = Vec::new();
-        self.holders.store(effects.holders, Ordering::Release);
+        self.set_promise(effects.kept);
         loop {
             if let Err(status) = self.persist(effects.generation) {
                 // Not dropped: the kernel waits for each of them.
@@ -630,7 +639,7 @@ impl Ownership {
             answers.push((owner, out.reply));
             effects = Self::effects(&mut table, &out.proceed, true);
             effects.flushes.append(&mut rest);
-            self.holders.store(effects.holders, Ordering::Release);
+            self.set_promise(effects.kept);
         }
     }
 

@@ -1,4 +1,5 @@
 //! What each action does to the world.
+use glidenfs_kernels::ownership::room::{Disk, SHARE, Takes, takes};
 use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
@@ -110,7 +111,7 @@ impl World {
     /// A server that does not take its time finishes what it started.
     fn settle(&mut self) {
         loop {
-            if let Some(&(owner, _)) = self.running.first() {
+            if let Some(&(owner, ..)) = self.running.first() {
                 self.finish(owner, true);
             } else if let Some(&(owner, upto, disk)) = self.flushes.first() {
                 self.flushed(owner, upto, disk, true);
@@ -388,11 +389,11 @@ impl World {
     /// again after a while, and the position is not taken.
     fn postpone(&mut self, owner: u64) {
         self.left.postpones -= 1;
-        if !self.running.iter().any(|(o, _)| *o == owner) {
+        if !self.running.iter().any(|(o, ..)| *o == owner) {
             return;
         }
         // Nothing told to run after it runs either.
-        self.running.retain(|(o, _)| *o != owner);
+        self.running.retain(|(o, ..)| *o != owner);
         let seq = self
             .server
             .logs
@@ -407,10 +408,10 @@ impl World {
 
     fn finish(&mut self, owner: u64, ran: bool) {
         let h = World::holder_of(owner);
-        let Some(index) = self.running.iter().position(|(o, _)| *o == owner) else {
+        let Some(index) = self.running.iter().position(|(o, ..)| *o == owner) else {
             return;
         };
-        let (_, change) = self.running.remove(index);
+        let (_, number, change) = self.running.remove(index);
         let seq = self
             .server
             .logs
@@ -422,15 +423,23 @@ impl World {
         } else {
             self.left.fails -= 1;
             // Nothing after it runs.
-            self.running.retain(|(o, _)| *o != owner);
+            self.running.retain(|(o, ..)| *o != owner);
             self.cut.insert(change.id);
         }
         let errno = (!ran).then_some(5);
-        match self.serve(server::Event::Finished {
+        let reply = self.serve(server::Event::Finished {
             owner: oid(owner),
             seq: Position(seq),
             errno,
-        }) {
+        });
+        // The server takes what a change took from what it kept for it.
+        if ran {
+            self.serve(server::Event::Spent {
+                number: GrantId(number),
+                took: takes(Takes::Write { offset: 0, len: 1 }),
+            });
+        }
+        match reply {
             Reply::Failed { .. } => self.reply(owner, Msg::Failed { h }),
             _ => {
                 if let Some(log) = self.server.logs.iter().find(|l| l.owner == oid(owner)) {
@@ -537,7 +546,7 @@ impl World {
             at,
             Kind::Change {
                 bytes: 1,
-                inodes: 0,
+                takes: Takes::Write { offset: 0, len: 1 },
             },
         );
         let lost = next.lost;
@@ -1087,7 +1096,7 @@ impl World {
                     id,
                     at,
                 };
-                self.running.push((owner, change));
+                self.running.push((owner, number, change));
             }
             Reply::Position { upto } => self.reply(owner, Msg::Position { h, upto: upto.0 }),
             reply => self.refuse(owner, reply),
@@ -1145,7 +1154,10 @@ impl World {
             taking,
             revoked: self.holders[h].revoked || self.ended.contains(&owner),
             stale: false,
-            room: s.room,
+            free: Disk {
+                blocks: s.room * SHARE.blocks,
+                inodes: s.room * SHARE.inodes,
+            },
         };
         let held = self.owns(owner);
         let reply = self.serve(event);
@@ -1156,6 +1168,7 @@ impl World {
             number,
             depth,
             upto,
+            ..
         } = reply
         {
             if self.issued.insert(number.0, h as u64).is_some() {

@@ -2,6 +2,7 @@
 use glidenfs_kernels::ownership::holder::{self, Clock, Due, Holder, Room};
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked, reloaded};
+use glidenfs_kernels::ownership::room::SHARE;
 use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
 use glidenfs_kernels::ownership::valid::{Data, From, plan};
 use glidenfs_kernels::ownership::{
@@ -115,7 +116,7 @@ fn ask(s: Server, nodes: &[u64], busy: Vec<Node>, moving: Vec<Node>) -> (Server,
         taking: Vec::new(),
         revoked: false,
         stale: false,
-        room: 1,
+        free: SHARE,
     };
     let (s, out) = server::step(s, event, Millis(0));
     (s, out.reply)

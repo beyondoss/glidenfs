@@ -20,6 +20,8 @@ import nfs
 from killlib import USER, Lines, ip, processes, sh
 
 mode, served_by_nfsd, owned = sys.argv[1], "--nfsd" in sys.argv, "--owner" in sys.argv
+room = sys.argv[sys.argv.index("--room") + 1] if "--room" in sys.argv else None
+owned = owned or room is not None
 assert mode in ("blocks", "inodes")
 killlib.TOKEN = re.compile(r"(?!)()")  # this check reads the token a clean stop says
 ROOT, IMG, MNT, PORT, BASE = f"/srv/full/{mode}", f"/srv/full-{mode}.img", "/mnt/full", 20491, 268435456
@@ -61,6 +63,8 @@ def volume():
     size, inodes = ("256M", "") if mode == "blocks" else ("64M", "-N 2048")
     if owned:  # a grant sets 200 MiB and 20,000 inodes aside
         size, inodes = "768M", "" if mode == "blocks" else "-N 40000"
+    if room:  # room for several grants beside what fills it
+        size, inodes = "1G", "-N 60000" if mode == "blocks" else "-N 30000"
     must(f"mkdir -p {ROOT} {MNT} && chmod 755 /srv /srv/full && truncate -s {size} {IMG} && mkfs.ext4 -q -F {inodes} {IMG}"
          f" && mount -o loop {IMG} {ROOT} && rmdir {ROOT}/lost+found && mkdir {ROOT}/v000 {ROOT}/private"
          f" && chmod 700 {ROOT} {ROOT}/private && chmod 755 {ROOT}/v000"
@@ -133,6 +137,194 @@ def fill():
         if e.errno != errno.ENOSPC:
             raise
     return made
+
+
+MiB = 1 << 20
+CHUNK = MiB // 2
+LEASE = 90
+USERS = nfs.cred(CLIENT, CLIENT)
+
+
+class Filled:
+    """A holder of `work/lent` on a volume that its clients then fill, through
+    NFS only unless a case says otherwise."""
+
+    def __init__(self):
+        must(f"mkdir -p {ROOT}/v000/work/lent {ROOT}/v000/work/two {ROOT}/v000/filler && chmod 777 {ROOT}/v000/work {ROOT}/v000/work/lent {ROOT}/v000/work/two {ROOT}/v000/filler")
+        self.ours, self.server, _ = start()  # closing `ours` stops the server
+        self.a = holder.Holder(PORT, bytes(range(16)), b"room-a")
+        assert patiently(self.a.hello)[0] == "unknown"
+        self.b = newcomer("room-b")
+        # What a plain client has open in `work` keeps every grant below it.
+        must(f"echo in-use >{ROOT}/v000/work/in-use")
+        assert open_as(self.b, "in-use", 1, 0) == nfs.OK
+        lent = handle_of(self.a, "work/lent")
+        self.folder, self.grant = holder.held(lent), patiently(lambda: self.a.grant(lent))
+        if self.grant is None:
+            stop_here("grant", "a grant on an empty volume was refused")
+        self.seq, self.numbers = 0, 0
+
+    def number(self):
+        self.numbers += 1
+        return self.numbers
+
+    def plain(self, client, ops):
+        """One COMPOUND of `client`, past a busy server: status and reader."""
+        until = time.time() + 30
+        while True:
+            st, r = client.call(USERS, ops)
+            if st not in (holder.DELAY, holder.GRACE) or time.time() > until:
+                return st, r
+            time.sleep(0.05)
+
+    def new_file(self, client, name):
+        opening = nfs.opening(name, 3, create=0, clientid=client.clientid)
+        return self.plain(client, nfs.walk("work") + [opening])[0]
+
+    def fill_blocks(self, client, name):
+        """Plain writes until NFS4ERR_NOSPC: the bytes written."""
+        st = self.new_file(client, name)
+        assert st == nfs.OK, f"OPEN {st}"
+        fh, written = handle_of(client, f"work/{name}"), 0
+        for size in (CHUNK, 4096):
+            while (st := self.plain(client, [nfs.putfh(fh), nfs.write(nfs.ANON, b"f" * size, written)])[0]) == nfs.OK:
+                written += size
+            assert st == errno.ENOSPC, f"WRITE {st}"
+        return written
+
+    def fill_inodes(self, client):
+        """Plain symlinks until NFS4ERR_NOSPC: how many were made."""
+        made = 0
+        while (st := self.plain(client, nfs.walk("work") + [nfs.symlink(f"own{made}", "in-use")])[0]) == nfs.OK:
+            made += 1
+        assert st == errno.ENOSPC, f"CREATE {st}"
+        return made
+
+    def log(self, change, grant=None):
+        """The next change of the log. False: postponed for 5 s, or refused."""
+        until = time.time() + 5
+        while True:
+            try:
+                what, made = self.a.apply(grant or self.grant, self.seq + 1, change)
+                assert what == "taken", what
+                self.seq += 1
+                return made
+            except holder.Refused as e:
+                if e.status != holder.DELAY or time.time() > until:
+                    self.said = str(e)
+                    return False
+                time.sleep(0.02)
+
+    def made(self, kind, folder=None, grant=None):
+        number = self.number()
+        change = holder.create(folder or self.folder, b"n%d" % number, number, kind, 0o777, CLIENT)
+        made = self.log(change, grant)
+        return holder.held(made[number]) if made is not False else False
+
+    def data(self, blocks, folder=None, grant=None):
+        """Aligned writes of `blocks` blocks into new files: how many blocks
+        the server took."""
+        done = 0
+        while done < blocks:
+            file = self.made("file", folder, grant)
+            if file is False:
+                break
+            for offset in range(0, 64 * MiB, CHUNK):
+                size = min(CHUNK, (blocks - done) * 4096)
+                if size == 0:
+                    break
+                if self.log(holder.write(file, offset, b"d" * size), grant) is False:
+                    return done
+                done += size // 4096
+        return done
+
+
+def said(name, taken, of, extra=""):
+    s = os.statvfs(ROOT)
+    check(name, taken >= of, f"{taken} of {of} taken, then {extra}; bavail={s.f_bavail} ffree={s.f_ffree}")
+    print(f"ROOM {mode} {name}: {taken} of {of}, bavail={s.f_bavail} bfree={s.f_bfree} ffree={s.f_ffree}", flush=True)
+
+
+def filled_behind_the_back(v):
+    """Only a writer on the server's own disk leaves a logged change no room.
+    Somebody who keeps asking goes on within two leases all the same, and the
+    owner is told off by name."""
+    file = v.made("file")
+    assert file, v.said
+    filler = os.open(f"{ROOT}/v000/filler", os.O_DIRECTORY)
+    print(f"ROOM filled behind the back: {as_user(CLIENT, lambda: fill_disk(filler))} {free()}", flush=True)
+    os.close(filler)
+    stuck = holder.write(file, 0, b"d" * CHUNK)
+    check("outside-postponed", v.log(stuck) is False, "the write was taken")
+    remove = nfs.walk("work/lent") + [nfs.remove("n1")]
+    began, again, served = time.time(), 0, None
+    while time.time() - began < 2 * LEASE + 60:
+        if v.b.call(USERS, remove)[0] == nfs.OK:
+            served = time.time() - began
+            break
+        if time.time() > again:
+            # The holder lives: it renews its lease and sends the change again.
+            v.a.call(nfs.ROOT, [])
+            try:
+                v.a.apply(v.grant, v.seq + 1, stuck)
+            except holder.Refused as e:
+                v.said = str(e)
+            again = time.time() + 5
+        time.sleep(1)
+    check("outside-rm-goes-on", served is not None and served <= 2 * LEASE + 15, f"served after {served}")
+    lines = [line.rstrip() for line in open("/tmp/full.err") if "overdue" in line]
+    check("outside-said", any("errno 28" in line for line in lines), f"{lines}")
+    print(f"ROOM rm served after {served and round(served)} s; holder told: {v.said}", flush=True)
+    for line in lines:
+        print("  server:", line[:300])
+
+
+def with_room(case):
+    """What a grant lets its holder answer alone is what the server then takes,
+    however its clients filled the volume."""
+    blocks, entries = 200 * MiB // 4096, 20_000
+    v = Filled()
+    v.said = "nothing"
+    if case == "own" and mode == "inodes":
+        print(f"ROOM a made {v.fill_inodes(v.a)} files", flush=True)
+        taken = next((n for n in range(entries) if v.made("file") is False), entries)
+        said("own-files", taken, entries, v.said)
+    elif case == "own":
+        print(f"ROOM a wrote {v.fill_blocks(v.a, 'big') // MiB} MiB outside its folder", flush=True)
+        said("own-inside", v.data(blocks), blocks, v.said)
+        # Its own delete, on the volume it filled, is served at once.
+        before = time.time()
+        st, _ = v.plain(v.a, nfs.walk("work") + [nfs.remove("big")])
+        check("own-remove", st == nfs.OK and time.time() - before < 2, f"{st} after {time.time() - before:.1f}s")
+    elif case == "other":
+        print(f"ROOM b wrote {v.fill_blocks(v.b, 'big') // MiB} MiB", flush=True)
+        said("other-data", v.data(blocks), blocks, v.said)
+    elif case == "folders":
+        print(f"ROOM b wrote {v.fill_blocks(v.b, 'big') // MiB} MiB", flush=True)
+        taken = next((n for n in range(entries - 500) if v.made("dir") is False), entries - 500)
+        said("folders", taken, entries - 500, v.said)
+        said("folders-then-data", v.data(blocks), blocks, v.said)
+    elif case == "two":
+        two = handle_of(v.a, "work/two")
+        second = patiently(lambda: v.a.grant(two))
+        assert second is not None, "no second grant"
+        print(f"ROOM b wrote {v.fill_blocks(v.b, 'big') // MiB} MiB", flush=True)
+        said("two-first", v.data(blocks), blocks, v.said)
+        said("two-second", v.data(blocks, holder.held(two), second), blocks, v.said)
+    elif case == "outside":
+        filled_behind_the_back(v)
+    else:
+        sys.exit(f"no case {case}")
+    for pid, _ in processes():
+        os.kill(int(pid), signal.SIGKILL)
+    v.server.wait(30)
+    sh(f"umount -l {ROOT}")
+    for line in open("/tmp/full.err"):
+        if "postponed" in line or "overdue" in line or "ended" in line:
+            print("  server:", line.rstrip()[:200])
+            break
+    print(f"{'FAIL' if failed else 'PASS'} full-{mode}-room-{case}", flush=True)
+    sys.exit(1 if failed else 0)
 
 
 def calls():
@@ -398,6 +590,8 @@ def with_an_owner():
     sys.exit(1 if failed else 0)
 
 
+if room:
+    with_room(room)
 if owned:
     with_an_owner()
 

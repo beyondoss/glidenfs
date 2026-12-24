@@ -75,7 +75,7 @@ mod log;
 #[cfg(verus_keep_ghost)]
 use super::covers;
 
-pub use call::{Answer, BLOCK, CROSSINGS, Call, Kind, call};
+pub use call::{Answer, CROSSINGS, Call, Kind, call};
 pub use due::{Due, Why, due, next_due};
 
 use grants::{adopted, give_back, granted, recall, refused, renewed};

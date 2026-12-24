@@ -25,7 +25,6 @@ mod world;
 use glidenfs_kernels::ownership::{
     Position,
     holder::{self, Answer, Clock, Due, Holder, Kind, Saved},
-    server,
 };
 use stateright::{Checker, Expectation, Model, Property};
 
@@ -164,7 +163,7 @@ impl Owned {
                 go(w, Action::Pump(h, due));
             }
         }
-        while let Some(&(owner, _)) = w.running.first() {
+        while let Some(&(owner, ..)) = w.running.first() {
             go(w, Action::Finish(owner, true));
         }
         while let Some(&(owner, upto, disk)) = w.flushes.first() {
@@ -324,7 +323,7 @@ fn owed(h: &Holder, greet: bool, clock: Clock) -> Vec<Due> {
 
 /// F3: what a running change writes to is still its owner's.
 fn running_owned(m: &Owned, w: &World) -> bool {
-    w.running.iter().all(|(owner, change)| {
+    w.running.iter().all(|(owner, _, change)| {
         let names = World::names(&m.0, change.at).0;
         w.server
             .grants
@@ -430,9 +429,9 @@ fn clean_sleep(_: &Owned, w: &World) -> bool {
         .all(|(h, side)| side.paused != Paused::Clean || !w.owns(w.owner(h)))
 }
 
-/// R8: room was promised for every holder that owns something.
+/// R8: room was promised for every grant.
 fn room(m: &Owned, w: &World) -> bool {
-    server::promised(&w.server.grants, oid(u64::MAX)) <= m.0.room
+    w.server.grants.len() as u64 <= m.0.room
 }
 
 /// The cap slows the writer.
@@ -544,7 +543,7 @@ impl Model for Owned {
         if w.left.days > 0 && !silent(w).is_empty() {
             out.push(Action::ADay);
         }
-        if let Some(&(owner, _)) = w.running.first() {
+        if let Some(&(owner, ..)) = w.running.first() {
             out.push(Action::Finish(owner, true));
             if w.left.fails > 0 {
                 out.push(Action::Finish(owner, false));
@@ -717,4 +716,4 @@ fn check(scenario: Scenario, witnesses: &[&str]) {
 }
 
 /// A scenario that grows past this has lost its bound.
-const LIMIT: usize = 80_000_000;
+const LIMIT: usize = 120_000_000;
