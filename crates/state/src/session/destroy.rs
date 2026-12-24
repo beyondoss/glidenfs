@@ -143,7 +143,7 @@ impl<T: Types> State<T> {
         if c.busy.is_some() {
             return Next::fail(Status::Delay);
         }
-        if c.running > 0 || self.has_session(target) || self.has_state(target) {
+        if c.owner_holds || c.running > 0 || self.has_session(target) || self.has_state(target) {
             return Next::fail(Status::ClientIdBusy);
         }
         if !c.confirmed {

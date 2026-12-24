@@ -139,6 +139,10 @@ pub(crate) struct Holding<T: Types> {
 }
 
 impl<T: Types> Holding<T> {
+    pub(crate) fn revoked(&self) -> bool {
+        matches!(self.held, Held::Revoked { .. })
+    }
+
     pub(crate) fn weight_of(owner: &[u8]) -> usize {
         // The owner's copy in the index is charged too.
         size_of::<Self>() + 2 * owner.len()

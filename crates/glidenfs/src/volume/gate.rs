@@ -1,0 +1,310 @@
+//! Where what a request touches lies, as chains of fileids from the export
+//! root, and the question asked before it runs: is a grant in the way?
+//!
+//! A folder is placed by climbing `..`. A file is placed by the folder it was
+//! last found in; a file with several names, or one found before any owner
+//! came, is not known, and asking for it takes back everything lent.
+use super::*;
+use crate::owner::{Ownership, Pass};
+use crate::status::{NOENT, NOTDIR, STALE};
+use glidenfs_kernels::ownership::{CAP_BYTES, CAP_ENTRIES, Node, NodeId, parents};
+use glidenfs_state::ClientId;
+
+/// How deep a folder can lie and still be lent or placed.
+const DEPTH: usize = 4096;
+
+/// What an operation puts its hands on.
+enum Touch<'a> {
+    /// No name and no object: state of the client's own.
+    Nothing,
+    /// The current object, or names looked up in it.
+    Current,
+    /// REMOVE: the folder, and what the name shows.
+    Unlinks(&'a [u8]),
+    /// RENAME: both folders, what moves and what it lands on.
+    Renames(&'a [u8], &'a [u8]),
+    /// LINK: the folder and the object that gets another name.
+    Links,
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn touch<'a>(op: &'a FileOp<'a>) -> Touch<'a> {
+    match op {
+        FileOp::PutPubFh
+        | FileOp::PutRootFh
+        | FileOp::PutFh(_)
+        | FileOp::SaveFh
+        | FileOp::RestoreFh
+        | FileOp::GetFh
+        | FileOp::Close(_)
+        | FileOp::OpenDowngrade(_)
+        | FileOp::Locku(_)
+        | FileOp::FreeStateid(_)
+        | FileOp::TestStateid(_) => Touch::Nothing,
+        FileOp::Access(_)
+        | FileOp::Commit
+        | FileOp::Create(_)
+        | FileOp::Getattr(_)
+        | FileOp::Lock(_)
+        | FileOp::Lockt(_)
+        | FileOp::Lookup(_)
+        | FileOp::LookupP
+        | FileOp::Open(_)
+        | FileOp::Read(_)
+        | FileOp::Readdir(_)
+        | FileOp::ReadLink
+        | FileOp::Secinfo(_)
+        | FileOp::Setattr(_)
+        | FileOp::Verify(_)
+        | FileOp::Write(_) => Touch::Current,
+        FileOp::Remove(name) => Touch::Unlinks(name),
+        FileOp::Rename { old, new } => Touch::Renames(old, new),
+        FileOp::Link(_) => Touch::Links,
+    }
+}
+
+/// What a request on a watched export holds while it runs one operation.
+pub(super) struct Watch<'a> {
+    owners: &'a Ownership,
+    _pass: Pass<'a>,
+    stamp: u64,
+    /// The folder a name may be found in by this operation.
+    folder: Option<ObjectId>,
+    /// Objects whose remembered folder the operation makes wrong.
+    renamed: Vec<ObjectId>,
+}
+
+impl<'a> Files<'a> {
+    /// Ask whether `op` may run. NFS4ERR_DELAY while a grant is in its way.
+    pub(super) fn watch(&mut self, op: &FileOp<'_>) -> Result<Option<Watch<'a>>> {
+        let Some(owners) = self.owners else {
+            return Ok(None);
+        };
+        let touched_by = touch(op);
+        if matches!(touched_by, Touch::Nothing) {
+            return Ok(None);
+        }
+        let mut pass = owners.enter()?;
+        let Pass::Watched(running) = &mut pass else {
+            return Ok(Some(Watch {
+                owners,
+                _pass: pass,
+                stamp: u64::MAX,
+                folder: None,
+                renamed: Vec::new(),
+            }));
+        };
+        // Placing what is touched asks the disk, and a step may write it.
+        if self.must_not_wait.is_some() {
+            return Err(self.waits());
+        }
+        let stamp = owners.parents.stamp();
+        let mut touched = Vec::new();
+        let mut moved = Vec::new();
+        let mut renamed = Vec::new();
+        let current = match self.current {
+            Some(Handle::Real(id)) => Some(id),
+            Some(Handle::Pseudo) | None => None,
+        };
+        let saved = match self.saved {
+            Some((Handle::Real(id), _)) => Some(id),
+            Some((Handle::Pseudo, _)) | None => None,
+        };
+        let volume = self.volume;
+        let core = self.core;
+        let place = |id| volume.chain_of(core, owners, id);
+        match touched_by {
+            Touch::Nothing => {}
+            Touch::Current => {
+                if let Some(id) = current {
+                    touched.push(place(id)?);
+                }
+            }
+            Touch::Unlinks(name) => {
+                if let Some(dir) = current {
+                    touched.push(place(dir)?);
+                    if let Some((id, chain)) = volume.named(core, dir, name)? {
+                        moved.push(chain);
+                        renamed.push(id);
+                    }
+                }
+            }
+            Touch::Renames(old, new) => {
+                for (dir, name) in [(saved, old), (current, new)] {
+                    let Some(dir) = dir else { continue };
+                    touched.push(place(dir)?);
+                    if let Some((id, chain)) = volume.named(core, dir, name)? {
+                        moved.push(chain);
+                        renamed.push(id);
+                    }
+                }
+            }
+            Touch::Links => {
+                if let Some(dir) = current {
+                    touched.push(place(dir)?);
+                }
+                if let Some(id) = saved {
+                    touched.push(place(id)?);
+                    renamed.push(id);
+                }
+            }
+        }
+        let client = self.running.client().unwrap_or(ClientId(0));
+        owners.access(core, running, client, touched, moved)?;
+        Ok(Some(Watch {
+            owners,
+            _pass: pass,
+            stamp,
+            folder: current,
+            renamed,
+        }))
+    }
+
+    /// After the operation: remember where an object was found, and forget
+    /// where renamed ones were.
+    pub(super) fn seen(&self, op: &FileOp<'_>, watch: Watch<'_>, ran: bool) {
+        for id in &watch.renamed {
+            watch.owners.parents.forget(*id);
+        }
+        let found = matches!(op, FileOp::Lookup(_) | FileOp::Open(_) | FileOp::Create(_));
+        if let (true, true, Some(folder), Some(Handle::Real(id))) =
+            (ran, found, watch.folder, self.current)
+            && folder != id
+        {
+            watch.owners.parents.remember(id, folder, watch.stamp);
+        }
+    }
+}
+
+impl Volume {
+    /// A descriptor of `id`, opened again when State has given its own up.
+    pub(super) fn pin_of(&self, core: &Core, id: ObjectId) -> Result<Arc<data::Descriptor>> {
+        if let Some(view) = core.view(id) {
+            return Ok(view.pin);
+        }
+        let native = object::verified(&self.identity_key, &id).ok_or(STALE)?;
+        let pinned = self.reopen(&native)?;
+        if pinned.id != id {
+            return Err(STALE);
+        }
+        Ok(data::Descriptor::pin(pinned.file))
+    }
+
+    /// The fileids from the export root to the directory behind `dir`.
+    pub(super) fn climb_chain(&self, dir: &File) -> Result<Node> {
+        let server = AsServer::server();
+        let mut here = dir.try_clone()?;
+        let mut chain = Vec::new();
+        loop {
+            let metadata = here.metadata()?;
+            chain.push(NodeId(metadata.ino()));
+            if Key::from(&metadata) == self.root.key {
+                break;
+            }
+            if chain.len() >= DEPTH {
+                return Err(STALE);
+            }
+            here = disk::server::parent(&server, &here).map_err(|e| match e {
+                Errno::XDEV | Errno::NOENT => STALE,
+                other => other.into(),
+            })?;
+            // The file system's root is its own parent: moved out.
+            if Key::from(&here.metadata()?) == Key::from(&metadata) {
+                return Err(STALE);
+            }
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    /// The chain of `id`, empty when it is not known.
+    fn chain_of(&self, core: &Core, owners: &Ownership, id: ObjectId) -> Result<Node> {
+        let pin = self.pin_of(core, id)?;
+        let metadata = Self::metadata(&pin)?;
+        if metadata.is_dir() {
+            return self.climb_chain(&pin);
+        }
+        let remembered = owners.parents.of(id).and_then(|folder| {
+            // A folder that has gone places nothing: not known.
+            let folder = self.pin_of(core, folder).ok()?;
+            let mut chain = self.climb_chain(&folder).ok()?;
+            chain.push(NodeId(metadata.ino()));
+            Some(chain)
+        });
+        Ok(parents::touched(metadata.nlink(), remembered))
+    }
+
+    /// What `name` shows in the folder `dir`, and its chain; a file with
+    /// several names is not known.
+    fn named(&self, core: &Core, dir: ObjectId, name: &[u8]) -> Result<Option<(ObjectId, Node)>> {
+        // A name the operation itself will refuse touches nothing.
+        let Ok(name) = component(name) else {
+            return Ok(None);
+        };
+        let folder = self.pin_of(core, dir)?;
+        if !Self::metadata(&folder)?.is_dir() {
+            return Ok(None);
+        }
+        let file = match disk::server::lookup(&AsServer::server(), &folder, name, None) {
+            Ok(file) => file,
+            Err(NOENT) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let metadata = Self::metadata(&file)?;
+        let id = object::of(&self.identity_key, &file)?;
+        let mut chain = self.climb_chain(&folder)?;
+        chain.push(NodeId(metadata.ino()));
+        let chain = if metadata.is_dir() {
+            chain
+        } else {
+            parents::touched(metadata.nlink(), Some(chain))
+        };
+        Ok(Some((id, chain)))
+    }
+
+    /// The chain of the folder a handle names, for GRANT.
+    pub(crate) fn folder_chain(&self, core: &Core, handle: &[u8]) -> Result<Node> {
+        let id = object::parse(handle)?;
+        let pin = self.pin_of(core, id)?;
+        if !Self::metadata(&pin)?.is_dir() {
+            return Err(NOTDIR);
+        }
+        self.climb_chain(&pin)
+    }
+
+    /// The chains of `objects`; `None` when one cannot be placed.
+    pub(crate) fn chains_of(
+        &self,
+        core: &Core,
+        owners: &Ownership,
+        objects: &[ObjectId],
+    ) -> Option<Vec<Node>> {
+        objects
+            .iter()
+            .map(|id| {
+                let chain = self.chain_of(core, owners, *id).ok()?;
+                (!chain.is_empty()).then_some(chain)
+            })
+            .collect()
+    }
+
+    /// How many holders' worth of unsent changes the file system has room for.
+    pub(crate) fn promisable(&self) -> Result<u64> {
+        let stat = fs::fstatvfs(&self.root.file)?;
+        let bytes = stat.f_bavail.saturating_mul(stat.f_frsize);
+        Ok((bytes / CAP_BYTES).min(stat.f_favail / CAP_ENTRIES))
+    }
+
+    /// A descriptor to write out the export's file system with.
+    pub(crate) fn filesystem(&self) -> Result<File> {
+        disk::server::flushable(&AsServer::server(), &self.root.file)
+    }
+
+    /// Where the server keeps its own files; `None` without recovery.
+    pub(crate) fn private_directory(&self) -> io::Result<Option<DurableDirectory>> {
+        self.recovery
+            .as_ref()
+            .map(|index| DurableDirectory::of(&index.private))
+            .transpose()
+    }
+}
