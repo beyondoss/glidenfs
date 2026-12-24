@@ -80,7 +80,7 @@ def check_unmounted(res, loop, seconds=60):
     another mount namespace keeps the file system alive (a parallel cut's server starting is one),
     and e2fsck then reads something still being written. O_EXCL on a block device is refused for as
     long as it is held. A device that does not come free was not checked."""
-    who, end = [], time.monotonic() + seconds
+    who, busy, end = [], False, time.monotonic() + seconds
     while True:
         try:
             os.close(os.open(loop, os.O_RDONLY | os.O_EXCL))
@@ -88,12 +88,12 @@ def check_unmounted(res, loop, seconds=60):
         except OSError as e:
             if e.errno != errno.EBUSY:
                 raise
-        who = who or holders(loop)
+        busy, who = True, who or holders(loop)
         if time.monotonic() > end:
             res["not_run"] = f"{loop} did not come free: {holders(loop) or who}"
             return
         time.sleep(0.05)
-    if who:
+    if busy:  # recorded even when the holder had gone before it was looked for
         res["held"] = who
     f = subprocess.run(["e2fsck", "-fn", loop], capture_output=True, text=True)
     if f.returncode:
