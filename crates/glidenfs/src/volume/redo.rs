@@ -11,7 +11,7 @@ use super::*;
 use crate::owner::{
     Ownership,
     applied::{Made, Recovery},
-    replay::{Expect, Kind, NameChange, Obj, Place, history},
+    replay::{Kind, NameChange, Obj, Place, history},
 };
 use crate::status::{EXIST, IO, NOENT, STALE};
 use glidenfs_kernels::ownership::{
@@ -83,7 +83,7 @@ impl Volume {
                 break history;
             }
         };
-        self.remember_named(at, entries, &resolved)?;
+        self.remember_named(at, entries, &resolved, made)?;
         let mut handles = Vec::new();
         for (seq, id, _) in &creates {
             if let Some(object) = resolved.get(id) {
@@ -211,6 +211,7 @@ impl Volume {
         at: &Recovering<'_>,
         entries: &BTreeMap<u64, NameChange>,
         resolved: &HashMap<u64, ObjectId>,
+        made: &mut Made,
     ) -> Result<()> {
         let server = AsServer::server();
         for change in entries.values() {
@@ -242,6 +243,7 @@ impl Volume {
                         if !Self::metadata(&file)?.is_dir() {
                             let file = self.identify(file)?.id;
                             at.owners.parents.remember(file, folder_id, stamp);
+                            made.placed(file, folder_id);
                         }
                     }
                     Err(NOENT) => {}
@@ -293,8 +295,13 @@ impl Volume {
                 let object = placed.first.as_ref().ok_or(IO)?.0;
                 Looked::Made(match found {
                     None => Shows::Nothing,
-                    Some(pin) if self.identify(pin)?.id == object => Shows::Ours,
-                    Some(_) => Shows::Other,
+                    Some(pin) => {
+                        if self.identify(pin)?.id == object {
+                            Shows::Ours
+                        } else {
+                            Shows::Other
+                        }
+                    }
                 })
             }
             C::Remove { name, .. } => {

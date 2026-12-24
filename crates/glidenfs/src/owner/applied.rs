@@ -43,6 +43,11 @@ pub(crate) struct Made {
     pub(crate) recovery: Option<Arc<Recovery>>,
     /// Where the repeat stands, while there is one.
     pub(crate) repeat: Option<Replay>,
+    /// file -> folder, for the files a repeat's names show and its changes
+    /// move. The volume's own table may drop them (`parents`), and a holder
+    /// looking one up by name would look for a name a later entry gives it.
+    /// At most two a name entry.
+    folders: HashMap<ObjectId, ObjectId>,
 }
 
 impl Made {
@@ -84,6 +89,21 @@ impl Made {
             self.batch.drain(..end);
         }
         full
+    }
+
+    pub(crate) fn placed(&mut self, file: ObjectId, folder: ObjectId) {
+        self.folders.insert(file, folder);
+    }
+
+    /// As [`Self::placed`], for a change that ran: only a repeat needs it.
+    pub(crate) fn ran_in(&mut self, file: ObjectId, folder: ObjectId) {
+        if self.repeat.is_some() {
+            self.placed(file, folder);
+        }
+    }
+
+    pub(crate) fn folder_of(&self, file: ObjectId) -> Option<ObjectId> {
+        self.folders.get(&file).copied()
     }
 
     pub(crate) fn keeps(&self, object: ObjectId) -> bool {

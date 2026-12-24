@@ -26,14 +26,7 @@ pub(in crate::volume) fn attribute(
     name: &str,
     value: &[u8],
 ) -> Result<()> {
-    who.run(|| {
-        Ok(fs::fsetxattr(
-            file,
-            name,
-            value,
-            fs::XattrFlags::CREATE,
-        )?)
-    })
+    who.run(|| Ok(fs::fsetxattr(file, name, value, fs::XattrFlags::CREATE)?))
 }
 
 /// Make `what` under the server's private `name`.

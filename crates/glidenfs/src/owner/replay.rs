@@ -39,9 +39,7 @@ pub(crate) enum Obj {
 impl Obj {
     fn parse(object: wire::Object<'_>) -> Result<Self> {
         Ok(match object {
-            wire::Object::Held { handle } => {
-                Self::Held(ObjectId::new(handle.0).ok_or(BADHANDLE)?)
-            }
+            wire::Object::Held { handle } => Self::Held(ObjectId::new(handle.0).ok_or(BADHANDLE)?),
             wire::Object::Created { id } => Self::Made(id.0),
         })
     }
@@ -222,9 +220,7 @@ impl Names {
             self.0.clear();
         }
         let held = self.0.len();
-        if usize::try_from(before).map_or(true, |before| before != held)
-            || held + page.len() > wire::NAME_ENTRIES
-        {
+        if usize::try_from(before) != Ok(held) || held + page.len() > wire::NAME_ENTRIES {
             return Err(INVAL);
         }
         for named in page {
@@ -249,7 +245,10 @@ impl Names {
 /// Where an object may be found.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Place {
-    Name { folder: Obj, name: Box<[u8]> },
+    Name {
+        folder: Obj,
+        name: Box<[u8]>,
+    },
     /// The hidden name of this id.
     Kept(u64),
 }
@@ -313,7 +312,13 @@ pub(crate) fn history(
                 let (from, to) = (normal(*from), normal(*to));
                 let moved = names.remove(&(from, old));
                 let over = names.remove(&(to, new));
-                history.expects.insert(*at, Expect { from: moved, to: over });
+                history.expects.insert(
+                    *at,
+                    Expect {
+                        from: moved,
+                        to: over,
+                    },
+                );
                 if let (Some(over), Some(keep)) = (over, keep) {
                     kept.insert(*keep, over);
                     place(&mut history, over, Place::Kept(*keep));

@@ -2,6 +2,10 @@
 //! names and then the log again, and the folder ends as a plain directory
 //! where each entry ran once. The disk keeps what the server did before the
 //! crash and the server keeps nothing else of its own.
+#![allow(
+    clippy::indexing_slicing,
+    reason = "the test's own log and tables; a bad index fails the test"
+)]
 use super::super::parents::Parents;
 use super::*;
 use crate::status::{EXIST, GRACE, INVAL};
@@ -278,7 +282,9 @@ impl<'a> Holder<'a> {
     /// Entry `seq` as the wire has it.
     fn change(&mut self, seq: usize) -> wire::Change<'_> {
         let index = seq - 1;
-        let learned = self.ops[index].refs().any(|r| matches!(r, Ref::Learned(id) if self.known.contains_key(&id)));
+        let learned = self.ops[index]
+            .refs()
+            .any(|r| matches!(r, Ref::Learned(id) if self.known.contains_key(&id)));
         let by_handle = *self.by_handle[index].get_or_insert(learned);
         let object = |r: Ref| match r {
             Ref::Lent => wire::Object::Held {
@@ -338,7 +344,9 @@ impl<'a> Holder<'a> {
                 directory: *directory,
                 keep: keep.map(wire::Made),
             },
-            Op::Drop(id) => wire::Change::Drop { id: wire::Made(*id) },
+            Op::Drop(id) => wire::Change::Drop {
+                id: wire::Made(*id),
+            },
         }
     }
 
@@ -375,10 +383,7 @@ impl<'a> Holder<'a> {
                         return Err(STALE);
                     };
                     let name = format!("old{}", id / 2);
-                    assert_eq!(
-                        self.fixture.look_up(&mut self.client, name.as_bytes())?,
-                        OK
-                    );
+                    assert_eq!(self.fixture.look_up(&mut self.client, name.as_bytes())?, OK);
                 }
                 Answer::Refused(status) => return Ok(Answer::Refused(status)),
                 Answer::Failed { at, status } => return Ok(Answer::Failed { at, status }),
@@ -389,7 +394,12 @@ impl<'a> Holder<'a> {
     fn send(&mut self, from: usize, to: usize, sync_every: usize) -> Result<()> {
         for seq in from..=to {
             let answer = self.apply(seq)?;
-            assert_eq!(answer, Answer::Done(()), "entry {seq}: {:?}", self.ops[seq - 1]);
+            assert_eq!(
+                answer,
+                Answer::Done(()),
+                "entry {seq}: {:?}",
+                self.ops[seq - 1]
+            );
             if sync_every != 0 && seq % sync_every == 0 {
                 self.sync(seq)?;
             }
@@ -543,7 +553,14 @@ fn a_crash_after_any_entry_loses_and_repeats_nothing() -> Result<()> {
     let want = wanted(&disk.export(), &ops, GROUPS)?;
     for first in 0..=ops.len() {
         let sync_every = if first % 2 == 0 { 0 } else { 17 };
-        run(&disk.export(), &ops, &want, (GROUPS, EVERY), (first, None), sync_every)?;
+        run(
+            &disk.export(),
+            &ops,
+            &want,
+            (GROUPS, EVERY),
+            (first, None),
+            sync_every,
+        )?;
     }
     Ok(())
 }
@@ -556,7 +573,14 @@ fn a_second_crash_during_the_resend_is_no_different() -> Result<()> {
     let want = wanted(&disk.export(), &ops, GROUPS)?;
     for first in (0..=ops.len()).step_by(3) {
         for second in (0..=ops.len()).step_by(5) {
-            run(&disk.export(), &ops, &want, (GROUPS, EVERY), (first, Some(second)), 0)?;
+            run(
+                &disk.export(),
+                &ops,
+                &want,
+                (GROUPS, EVERY),
+                (first, Some(second)),
+                0,
+            )?;
         }
     }
     Ok(())
@@ -611,10 +635,16 @@ fn a_strangers_file_is_not_taken_for_ours() -> Result<()> {
     let root = holder.fixture.root.clone();
     let hidden = root.join(".glidenfs-new-kept");
     fs::create_dir_all(&hidden)?;
-    fs::hard_link(root.join("lent/y"), hidden.join(format!("{OWNER:032x}-{:016x}", 9)))?;
+    fs::hard_link(
+        root.join("lent/y"),
+        hidden.join(format!("{OWNER:032x}-{:016x}", 9)),
+    )?;
     let from = holder.crash()?;
     holder.send(from, 4, 0)?;
-    assert_eq!(fs::read(hidden.join(format!("{OWNER:032x}-{:016x}", 9)))?, b"was");
+    assert_eq!(
+        fs::read(hidden.join(format!("{OWNER:032x}-{:016x}", 9)))?,
+        b"was"
+    );
     assert!(!root.join("lent/z").exists());
     assert_eq!(fs::read(root.join("lent/y"))?, b"");
     Ok(())
@@ -627,32 +657,31 @@ fn hostile_pages_of_names_are_refused() -> Result<()> {
     let disk = crate::volume::ext4::Ext4::roomy()?;
     let ops = vec![Op::Create(Ref::Lent, "f".into(), 1, What::File)];
     let mut holder = Holder::new(&disk.export(), &ops, 0, EVERY)?;
-    let page = |holder: &mut Holder<'_>, before: u32, last: bool, changes: &[(u64, wire::Change<'_>)]| {
-        let names = changes
-            .iter()
-            .map(|(at, change)| wire::Named {
-                at: wire::Seq(*at),
-                change: *change,
+    let page =
+        |holder: &mut Holder<'_>, before: u32, last: bool, changes: &[(u64, wire::Change<'_>)]| {
+            let names = changes
+                .iter()
+                .map(|(at, change)| wire::Named {
+                    at: wire::Seq(*at),
+                    change: *change,
+                })
+                .collect();
+            let args = encoded(&wire::NamesArgs {
+                session: wire::SessionId(holder.client.session),
+                before,
+                last,
+                names: wire::List::new(names).ok_or(INVAL)?,
+            })?;
+            let mut results = Output::default();
+            let answer: Answer<wire::NamesMade> =
+                holder
+                    .fixture
+                    .call(&mut holder.client, procedure::NAMES, &args, &mut results)?;
+            Ok::<_, Status>(match answer {
+                Answer::Done(_) => OK,
+                Answer::Refused(status) | Answer::Failed { status, .. } => status,
             })
-            .collect();
-        let args = encoded(&wire::NamesArgs {
-            session: wire::SessionId(holder.client.session),
-            before,
-            last,
-            names: wire::List::new(names).ok_or(INVAL)?,
-        })?;
-        let mut results = Output::default();
-        let answer: Answer<wire::NamesMade> = holder.fixture.call(
-            &mut holder.client,
-            procedure::NAMES,
-            &args,
-            &mut results,
-        )?;
-        Ok::<_, Status>(match answer {
-            Answer::Done(_) => OK,
-            Answer::Refused(status) | Answer::Failed { status, .. } => status,
-        })
-    };
+        };
     let drop = |id| wire::Change::Drop { id: wire::Made(id) };
     // Not restarted: nothing to say.
     assert_eq!(page(&mut holder, 0, true, &[])?, INVAL);
@@ -665,21 +694,29 @@ fn hostile_pages_of_names_are_refused() -> Result<()> {
     assert_eq!(holder.apply(1)?, Answer::Refused(GRACE));
     // A gap, places that do not rise, data, and more than a holder's cap.
     assert_eq!(page(&mut holder, 1, false, &[(2, drop(1))])?, INVAL);
-    assert_eq!(page(&mut holder, 0, false, &[(2, drop(1)), (2, drop(2))])?, INVAL);
+    assert_eq!(
+        page(&mut holder, 0, false, &[(2, drop(1)), (2, drop(2))])?,
+        INVAL
+    );
     let data = wire::Change::Write {
         file: wire::Object::Created { id: wire::Made(1) },
         offset: 0,
         data: Bytes(b"x"),
     };
     assert_eq!(page(&mut holder, 0, false, &[(1, data)])?, INVAL);
-    let full: Vec<(u64, wire::Change<'_>)> = (0..wire::NAMES as u64).map(|n| (n, drop(n))).collect();
+    let full: Vec<(u64, wire::Change<'_>)> =
+        (0..wire::NAMES as u64).map(|n| (n, drop(n))).collect();
     let pages = wire::NAME_ENTRIES / wire::NAMES;
     for p in 0..=pages {
         let start = (p * wire::NAMES) as u64;
         let changes: Vec<_> = full.iter().map(|(n, c)| (start + n, *c)).collect();
         let before = u32::try_from(p * wire::NAMES).map_err(|_| INVAL)?;
         let expected = if p < pages { OK } else { INVAL };
-        assert_eq!(page(&mut holder, before, false, &changes)?, expected, "page {p}");
+        assert_eq!(
+            page(&mut holder, before, false, &changes)?,
+            expected,
+            "page {p}"
+        );
     }
     // A page that says it holds more than a page may is not read at all.
     let mut args = Output::default();

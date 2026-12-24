@@ -197,6 +197,7 @@ impl Volume {
                 lent.owners.parents.forget(moved);
                 let stamp = lent.owners.parents.stamp();
                 lent.owners.parents.remember(moved, into, stamp);
+                lent.made.ran_in(moved, into);
                 Self::dated(lent, &from)?;
                 Self::dated(lent, &to)?;
             }
@@ -242,6 +243,7 @@ impl Volume {
         let made = self.identify(pin)?.id;
         let stamp = lent.owners.parents.stamp();
         lent.owners.parents.remember(made, folder, stamp);
+        lent.made.ran_in(made, folder);
         lent.made.created(id, lent.at, made);
         Ok(made)
     }
@@ -272,6 +274,7 @@ impl Volume {
                 lent.owners.parents.forget(moved);
                 let stamp = lent.owners.parents.stamp();
                 lent.owners.parents.remember(moved, into, stamp);
+                lent.made.ran_in(moved, into);
                 Self::dated(lent, &from)?;
                 Self::dated(lent, &to)?;
             }
@@ -328,7 +331,8 @@ impl Volume {
             return Ok(Located::At((id, pin)));
         } else {
             // A file has no `..`: the folder it was last found in places it.
-            let Some(folder) = lent.owners.parents.of(id) else {
+            let known = lent.owners.parents.of(id);
+            let Some(folder) = known.or_else(|| lent.made.folder_of(id)) else {
                 return Ok(Located::Unplaced);
             };
             // One that has gone places nothing.

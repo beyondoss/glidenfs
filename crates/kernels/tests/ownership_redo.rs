@@ -71,21 +71,21 @@ impl Op {
     }
 
     /// What a repeat finds, and the object that `before` says it is about.
-    fn looked(self, fs: &Fs, before: &Fs) -> Looked {
+    fn looked(self, fs: &Fs, before: &Fs) -> Option<Looked> {
         let shows = |name: &str, id: u8| match fs.names.get(name) {
             None => Shows::Nothing,
             Some(held) if *held == id => Shows::Ours,
             Some(_) => Shows::Other,
         };
-        match self {
+        Some(match self {
             Op::Create(id, name) | Op::Link(id, name) => Looked::Made(shows(name, id)),
             Op::Remove(name) => Looked::Removed(shows(name, before.names[name])),
             Op::Rename(from, to) => Looked::Moved {
                 from: shows(from, before.names[from]),
                 to: shows(to, before.names[from]),
             },
-            Op::Write(..) => unreachable!("data is not looked at"),
-        }
+            Op::Write(..) => return None,
+        })
     }
 }
 
@@ -163,7 +163,7 @@ fn replay(disk: &mut Disk, stop: usize, marked: bool) {
             (Class::Names, Redo::Check) => {
                 let mut before = Fs::default();
                 OPS[..i].iter().for_each(|op| op.run(&mut before));
-                match done(op.looked(&disk.fs, &before)) {
+                match done(op.looked(&disk.fs, &before).expect("a name change")) {
                     Did::Run => op.run(&mut disk.fs),
                     Did::Done => {}
                     Did::Stranger => panic!("entry {i}: {:?}", disk.fs),

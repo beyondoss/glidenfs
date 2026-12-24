@@ -67,8 +67,7 @@ impl Fixture {
 
     /// An export of its own on a disk that is already there.
     fn within(disk: &std::path::Path) -> Result<Self> {
-        let root = disk
-            .join(format!("owners-{:x}", u64::from_be_bytes(random()?)));
+        let root = disk.join(format!("owners-{:x}", u64::from_be_bytes(random()?)));
         fs::create_dir(&root)?;
         fs::create_dir(root.join("lent"))?;
         let private = root.with_extension("private");
@@ -336,7 +335,7 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
         let mut value = [0; 16];
         let file = fs::File::open(path)?;
         let n = rustix::fs::fgetxattr(&file, "user.glidenfs.mark", &mut value)?;
-        Ok(value[..n].to_vec())
+        Ok(value.get(..n).unwrap_or_default().to_vec())
     };
     let mut sync = |seq| -> Result<Answer<wire::Position>> {
         let args = wire::SyncArgs {
