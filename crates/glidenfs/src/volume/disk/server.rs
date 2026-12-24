@@ -150,6 +150,16 @@ pub(in crate::volume) fn attribute_names(
     who.run(|| fs::listxattr(proc_path(file), list))
 }
 
+/// The value of one extended attribute, which needs read permission.
+pub(in crate::volume) fn attribute(
+    who: &AsServer,
+    file: &File,
+    name: &str,
+    value: &mut [u8],
+) -> rustix::io::Result<usize> {
+    who.run(|| fs::getxattr(proc_path(file), name, value))
+}
+
 /// The data of a file its user may not open for this access but may still use:
 /// the owner's allowance, or execute counting as read. The caller's right was
 /// checked first.
