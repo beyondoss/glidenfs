@@ -2,7 +2,7 @@ verus: refused
 tests: a_call_always_wakes the_sleep_kernel_holds_under_every_interleaving
 --- a/crates/kernels/src/sleep.rs
 +++ b/crates/kernels/src/sleep.rs
-@@ -438,7 +438,7 @@
+@@ -467,7 +467,7 @@
          (Phase::Releasing { token }, Event::Released { ok: false }) => {
              fail(v, Try::Release(token), now)
          },

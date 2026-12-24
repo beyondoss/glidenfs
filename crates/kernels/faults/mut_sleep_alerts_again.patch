@@ -2,7 +2,7 @@ verus: refused
 tests: steps_that_fail_are_tried_for_ever_and_said_once the_sleep_kernel_holds_under_every_interleaving
 --- a/crates/kernels/src/sleep.rs
 +++ b/crates/kernels/src/sleep.rs
-@@ -261,7 +261,7 @@
+@@ -275,7 +275,7 @@
  {
      let failures = if v.failures < u32::MAX { v.failures + 1 } else { v.failures };
      let due = after(now, delay_ms(failures));

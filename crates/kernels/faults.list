@@ -148,3 +148,5 @@ mut_sleep_gives_up
 mut_sleep_alerts_again
 mut_sleep_ignores_hold
 mut_sleep_ignores_busy
+mut_sleep_stores_a_refused_token
+mut_sleep_unasked_clean_rests

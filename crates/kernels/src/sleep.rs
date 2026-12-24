@@ -9,22 +9,28 @@
 //!   launcher that restarts gives that back to [`recover`];
 //! * it keeps the listening socket, and while a connection waits on it says
 //!   [`Event::Called`] again and again (`poll`; never `accept` or a read);
+//! * a `STOPPED` it did not ask for says that its server is ending: the
+//!   [`Action::Start`] that follows is held back until the next server reads,
+//!   and no [`Event::Down`] is said for the server that ended;
 //! * an attach brings the disk to attached and mounted, whatever it finds; a
 //!   release that fails leaves it so.
 //!
 //! What Verus holds it to, with no bound on the history, by the number of the
 //! rule in `step`'s contract:
-//! 1. a disk is released only after a clean stop, with no start since;
+//! 1. a disk is released only after a clean stop the core asked for, with no
+//!    start since;
 //! 2. one attach, release or start at a time, and no attach of an attached
 //!    disk;
-//! 3. a token is given to one start: only a refused one hands it back;
+//! 3. a token is given to one start: only a refused one hands it back, to be
+//!    tried again and not stored;
 //! 4. an unclean stop releases nothing and starts again without a token;
 //! 5. a failed release leaves the disk attached and is tried again, and a
 //!    call meanwhile starts the volume;
 //! 6. a call to a resting or sleeping volume starts or attaches it;
 //! 7. with a caller waiting and steps that succeed at last the volume wakes,
 //!    tries never end, and a streak of failures is said once;
-//! 8. no stop before the hold time has passed without a client.
+//! 8. no stop, and so no release, before the hold time has passed without a
+//!    client. A clean stop nobody asked for starts the volume again.
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
 #[cfg(verus_keep_ghost)]
@@ -138,9 +144,15 @@ pub open spec fn held<T>(phase: Phase<T>) -> Option<T> {
 }
 
 /// The token a launcher that restarts may still use. A start under way may
-/// have read the state file, so its token is not stored.
+/// have read the state file, so its token is not stored; nor is one a refused
+/// start handed back, which may be of a stop nobody asked for, and a stored
+/// token is one the disk may be released under.
 pub open spec fn stored<T>(phase: Phase<T>) -> Option<T> {
-    if phase is Starting { None } else { held(phase) }
+    if phase is Starting || (phase is Waiting && phase->next is Start) {
+        None
+    } else {
+        held(phase)
+    }
 }
 
 /// The disk is attached and mounted.
@@ -220,9 +232,9 @@ pub fn kept<T: Copy>(v: Volume<T>) -> (token: Option<T>)
         Phase::Resting { token } | Phase::Releasing { token } | Phase::Asleep { token }
         | Phase::Attaching { token } => token,
         Phase::Waiting { next: Try::Release(token), .. }
-        | Phase::Waiting { next: Try::Attach(token), .. }
-        | Phase::Waiting { next: Try::Start(token), .. } => token,
-        Phase::Awake { .. } | Phase::Stopping { .. } | Phase::Starting { .. } => None,
+        | Phase::Waiting { next: Try::Attach(token), .. } => token,
+        Phase::Waiting { next: Try::Start(_), .. }
+        | Phase::Awake { .. } | Phase::Stopping { .. } | Phase::Starting { .. } => None,
     }
 }
 
@@ -308,12 +320,15 @@ fn start<T: Copy>(v: Volume<T>, token: Option<T>) -> (out: (Volume<T>, Action<T>
 pub fn step<T: Copy>(v: Volume<T>, event: Event<T>, now: u64) -> (out: (Volume<T>, Action<T>))
     ensures
         out.0.hold_ms == v.hold_ms,
-        // 1. Released only after a clean stop, with no start since, so never
-        // while a process may live.
+        // 1. Released only after a clean stop the core asked for, with no
+        // start since, so never while a process may live. A token is stored
+        // only while the disk may be released or is gone.
         out.1 is Release ==> releasable(v.phase) && !served(v.phase),
         releasable(out.0.phase) && !releasable(v.phase) ==>
-            (v.phase is Awake || v.phase == (Phase::<T>::Stopping { again: false }))
+            v.phase == (Phase::<T>::Stopping { again: false })
                 && event is Stopped && event->end == End::Clean,
+        stored(out.0.phase) is Some ==>
+            releasable(out.0.phase) || !mounted(out.0.phase),
         // 2. One operation at a time: what is asked is under way, and only its
         // own end leaves it.
         out.1 is Release ==> out.0.phase is Releasing,
@@ -339,7 +354,9 @@ pub fn step<T: Copy>(v: Volume<T>, event: Event<T>, now: u64) -> (out: (Volume<T
         held(out.0.phase) is Some ==> held(out.0.phase) == held(v.phase)
             || event == (Event::<T>::Stopped { end: End::Clean, token: held(out.0.phase) }),
         out.1 is Start && out.1->Start_token is Some ==>
-            out.1->Start_token == held(v.phase) && !(v.phase is Starting),
+            (out.1->Start_token == held(v.phase)
+                || event == (Event::<T>::Stopped { end: End::Clean, token: out.1->Start_token }))
+                && !(v.phase is Starting),
         out.1 is Start ==> stored(out.0.phase) is None
             && held(out.0.phase) == out.1->Start_token,
         v.phase is Starting && !(event is Refused) && out.0.phase != v.phase
@@ -385,7 +402,13 @@ pub fn step<T: Copy>(v: Volume<T>, event: Event<T>, now: u64) -> (out: (Volume<T
         out.0.failures >= v.failures || out.0.failures == 0,
         out.1 is Alert <==> v.failures < ALERT_AFTER && out.0.failures == ALERT_AFTER,
         // 8. Stopped only after the hold time without a client, which
-        // [`Event::Busy`] starts again.
+        // [`Event::Busy`] starts again. With rule 1, that is also the only way
+        // to a release: a clean stop nobody asked for starts the volume again
+        // with its token.
+        out.0.phase == (Phase::<T>::Stopping { again: false }) && out.0.phase != v.phase ==>
+            out.1 is Stop && !(event is Down),
+        v.phase is Awake && event is Stopped && event->end == End::Clean ==>
+            out.1 == (Action::<T>::Start { token: event->token }),
         out.1 is Stop && !(event is Down) ==> event is Tick
             && (v.phase matches Phase::Awake { idle_since: Some(since) }
                 && now >= since && now - since >= v.hold_ms),
@@ -413,8 +436,12 @@ pub fn step<T: Copy>(v: Volume<T>, event: Event<T>, now: u64) -> (out: (Volume<T
             if now >= since && now - since >= v.hold_ms => {
             (Volume { phase: Phase::Stopping { again: false }, ..v }, Action::Stop)
         },
-        (Phase::Awake { .. }, Event::Stopped { end, token })
-        | (Phase::Stopping { again: false }, Event::Stopped { end, token }) => match end {
+        // Not asked for: its server is ending, and clients may be there.
+        (Phase::Awake { .. }, Event::Stopped { end, token }) => match end {
+            End::Clean => start(v, token),
+            End::Killed | End::Failed | End::Crashed | End::Down => crashed(v, now),
+        },
+        (Phase::Stopping { again: false }, Event::Stopped { end, token }) => match end {
             End::Clean => (Volume { phase: Phase::Resting { token }, ..v }, Action::Nothing),
             End::Killed | End::Failed | End::Crashed | End::Down => crashed(v, now),
         },

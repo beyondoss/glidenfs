@@ -109,6 +109,8 @@ struct World {
     told: Option<bool>,
     /// A connection waits on the socket.
     calls: bool,
+    /// The launcher asked for a stop and has started nothing since.
+    asked: bool,
     /// How long the launcher has not heard of a client, `None` while it has.
     idle_for: Option<u64>,
     /// An alert was raised in this streak of failures.
@@ -176,6 +178,7 @@ impl World {
             busy: false,
             told: None,
             calls: false,
+            asked: false,
             idle_for: None,
             alerted: false,
             resumed: false,
@@ -212,12 +215,15 @@ impl World {
                 if event != Event::Down && self.idle_for != Some(HOLD) {
                     self.broken = Some("8: stopped before the hold time without a client");
                 }
+                self.asked |= event != Event::Down;
                 // One `STOP` at a time: another is not sent before the answer.
                 self.stop = !self.deaf() && !self.answered();
             }
             Action::Release => {
                 if self.process != Process::None || self.orphan.is_some() || self.add.is_some() {
                     self.broken = Some("1: released while a process may live");
+                } else if !self.asked {
+                    self.broken = Some("8: released a volume it did not ask to stop");
                 } else if self.unsynced {
                     self.broken = Some("1: released after an unclean stop");
                 } else if self.disk.is_some() || !self.mounted {
@@ -239,9 +245,9 @@ impl World {
                 } else if self.add.is_some() || self.process != Process::None {
                     self.broken = Some("2: a second start");
                 }
-                if !self.deaf() {
-                    self.add = Some(token);
-                }
+                self.asked = false;
+                // Held back while the server is ending, and sent to the next.
+                self.add = Some(token);
             }
             Action::Alert => {
                 if self.alerted {
@@ -338,7 +344,7 @@ impl World {
             actions.push(Step::Call);
         }
         actions.push(Step::Hold(!self.busy));
-        if self.add.is_some() {
+        if self.add.is_some() && !self.deaf() {
             actions.push(Step::TakeAdd { accept: false });
             // The server checks the folder, and a tree another server has.
             if self.mounted && self.orphan.is_none() {
@@ -489,7 +495,11 @@ impl World {
             }
             Line::Stopped(end, token) => Event::Stopped { end, token },
             Line::Refused => Event::Refused,
-            Line::Down | Line::End => Event::Down,
+            Line::Down => Event::Down,
+            // The `ADD` held back was never that server's: nothing of this
+            // volume ended with it.
+            Line::End if self.add.is_some() => return,
+            Line::End => Event::Down,
         };
         self.tell(event);
     }
@@ -563,7 +573,7 @@ impl World {
             world.calls |= world.process != Process::Serving;
             let next = if world.orphan.is_some() {
                 Step::OrphanEnds { clean: true }
-            } else if world.add.is_some() {
+            } else if world.add.is_some() && !world.deaf() {
                 Step::TakeAdd {
                     accept: world.mounted,
                 }
@@ -667,6 +677,9 @@ impl Model for Sleeping {
                 )
             }),
             Property::sometimes("a long streak is said", |_, w: &World| w.alerted),
+            Property::sometimes("an ADD waits for the next server", |_, w: &World| {
+                w.add.is_some() && w.lines.contains(&Line::End)
+            }),
         ]
     }
 }
@@ -704,6 +717,13 @@ fn a_disk_is_released_only_after_a_clean_stop() {
     let (resting, _) = step(stopping, stopped(End::Clean), 0);
     assert_eq!(resting.phase, Phase::Resting { token: TOKEN });
     assert_eq!(step(resting, Event::Tick, 0).1, Action::Release);
+    // A clean stop nobody asked for starts the volume again with its token.
+    let awake = at(Phase::Awake {
+        idle_since: Some(0),
+    });
+    let (next, action) = step(awake, stopped(End::Clean), 0);
+    assert_eq!(action, Action::Start { token: TOKEN });
+    assert_eq!(step(next, Event::Tick, 0).1, Action::Nothing);
     for end in [End::Killed, End::Failed, End::Crashed, End::Down] {
         let (next, _) = step(stopping, stopped(end), 0);
         assert_ne!(step(next, Event::Tick, 0).1, Action::Release, "{end:?}");
@@ -745,9 +765,9 @@ fn a_token_is_given_to_one_start() {
     assert_eq!(action, Action::Start { token: TOKEN });
     // Not stored while the process may read the file.
     assert_eq!(kept(starting), None);
-    // A refused `ADD` took up nothing.
+    // A refused `ADD` took up nothing: tried again with it, and not stored.
     let (refused, _) = step(starting, Event::Refused, 0);
-    assert_eq!(kept(refused), TOKEN);
+    assert_eq!(kept(refused), None);
     assert_eq!(
         step(refused, Event::Tick, 0).1,
         Action::Start { token: TOKEN }

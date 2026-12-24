@@ -2,7 +2,7 @@ verus: refused
 tests: an_unclean_stop_starts_again_at_once_without_a_token
 --- a/crates/kernels/src/sleep.rs
 +++ b/crates/kernels/src/sleep.rs
-@@ -286,7 +286,7 @@
+@@ -300,7 +300,7 @@
                  Action::<T>::Nothing
              }),
  {

@@ -1,0 +1,17 @@
+verus: refused
+tests: a_token_is_given_to_one_start the_sleep_kernel_holds_under_every_interleaving
+--- a/crates/kernels/src/sleep.rs
++++ b/crates/kernels/src/sleep.rs
+@@ -232,9 +232,9 @@
+         Phase::Resting { token } | Phase::Releasing { token } | Phase::Asleep { token }
+         | Phase::Attaching { token } => token,
+         Phase::Waiting { next: Try::Release(token), .. }
+-        | Phase::Waiting { next: Try::Attach(token), .. } => token,
+-        Phase::Waiting { next: Try::Start(_), .. }
+-        | Phase::Awake { .. } | Phase::Stopping { .. } | Phase::Starting { .. } => None,
++        | Phase::Waiting { next: Try::Attach(token), .. }
++        | Phase::Waiting { next: Try::Start(token), .. } => token,
++        Phase::Awake { .. } | Phase::Stopping { .. } | Phase::Starting { .. } => None,
+     }
+ }
+ 

@@ -265,8 +265,8 @@ tests.
 
 | Phase | Server | Disk | Leaves it |
 | --- | --- | --- | --- |
-| Awake | serves | mounted | `STOP` after the hold time with no client |
-| Stopping | `STOP` sent | mounted | a clean `STOPPED`: Resting; any other: started again |
+| Awake | serves | mounted | `STOP` after the hold time with no client; an unasked clean `STOPPED`: Starting, with its token; an unclean one: started again |
+| Stopping | `STOP` sent | mounted | a clean `STOPPED`: Resting, unless the server had given up; else started again |
 | Resting | none | mounted | a call: Starting; else release |
 | Releasing | none | being released | done: Asleep; failed: Waiting, still mounted |
 | Asleep | none | none | a call: Attaching |
@@ -274,20 +274,33 @@ tests.
 | Starting | `ADD` sent | mounted | `READY`: Awake |
 | Waiting | none | as the step needs | when due, the step again; a failed release also on a call |
 
-**What a launcher owes the core.** Store `kept` durably before each action; it
-holds no token once an `ADD` is sent. After its own restart, hand
-`sleep::recover` that token and whether the disk is there; a disk that is
-attached and not mounted, or that still has data to upload, it mounts first and
-calls attached. An attach and a release must be safe to repeat, and a release
-that fails leaves the disk mounted. Have one `STOP` of an export outstanding at
-a time, and map `STOPPED ... unclean unknown` to `End::Down`. A call is level
-triggered: say `Called` for as long as a connection waits.
+A disk is released only after a stop the core itself asked for. A server that
+ends by itself or is replaced says a `STOPPED` nobody asked for, and the core
+answers a clean one with a start.
+
+**What a launcher owes the core.**
+
+- Store `kept` durably before each action; it holds no token once an `ADD` is
+  sent.
+- A `STOPPED` it did not ask for says its server is ending. Hold the `ADD` back
+  until the next server reads, so the token is not spent on one that will not
+  take it, and report no `Down` for the server that ended. Sent too early, the
+  start costs a grace period and nothing else.
+- After its own restart, hand `sleep::recover` that token and whether the disk
+  is there. A disk that is attached and not mounted, or that still has data to
+  upload, it mounts first and calls attached.
+- An attach and a release must be safe to repeat, and a release that fails
+  leaves the disk mounted.
+- Have one `STOP` of an export outstanding at a time, and map `STOPPED ...
+  unclean unknown` to `End::Down`.
+- A call is level triggered: say `Called` for as long as a connection waits.
 
 | Failure | What happens |
 | --- | --- |
 | Upload fails at release | The disk stays; tried again with a doubling delay up to 30 s; a call meanwhile starts the volume. |
 | Attach fails, `ADD` refused | The same, never an empty volume: the server refuses a folder that is not one. |
 | Ten failures in a row | An alert, once; tries go on. |
+| Server replaced, or ends by itself | Each export says `STOPPED` unasked. A clean one is started on the next server with its token; nothing is released. |
 | Export given up, or server gone | `STOP`, then a start without the token: a grace period, as for any crash. Nothing is released. |
 | Launcher dies | Its server drains by itself. A stored token means a clean stop; without one the volume is started again. |
 | Machine dies | A stored token: asleep until a call. None: attached and started at once. |
