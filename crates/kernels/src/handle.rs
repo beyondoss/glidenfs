@@ -20,9 +20,95 @@ pub fn openable(inode: u32) -> (may: bool)
     inode >= FIRST_OPENABLE
 }
 
-/// Most lanes one volume's helper answers: one thread and one socket each, so
-/// no reply is ever matched across two.
+/// Most lanes one volume's helper answers: one socket each and one request at
+/// a time on it, so no reply is ever matched across two.
 pub const MAX_LANES: usize = 16;
+
+/// The threads of one volume's helper: those waiting for a request on any
+/// lane and those answering one. A lane is answered by at most one thread, so
+/// `lanes` threads are the most that are ever of use. While a lane has no
+/// request, a thread waits for one, unless it could not be made.
+pub struct Crew {
+    /// Threads with no request, waiting for one.
+    pub waiting: usize,
+    /// Threads answering one.
+    pub busy: usize,
+}
+
+/// No more threads than lanes.
+pub open spec fn within(waiting: usize, busy: usize, lanes: usize) -> bool {
+    waiting + busy <= lanes
+}
+
+impl Crew {
+    /// The thread that starts the helper, which never leaves.
+    pub fn starting() -> (crew: Crew)
+        ensures crew.waiting == 1, crew.busy == 0,
+    {
+        Crew { waiting: 1, busy: 0 }
+    }
+
+    /// A waiting thread took a request. Whether to make another, counted here
+    /// as waiting: only if none else waits, so that a request on another lane
+    /// is not left behind this one.
+    pub fn take(&mut self, lanes: usize) -> (make: bool)
+        requires
+            old(self).waiting >= 1,
+            within(old(self).waiting, old(self).busy, lanes),
+        ensures
+            final(self).busy == old(self).busy + 1,
+            make == (old(self).waiting == 1 && old(self).waiting + old(self).busy < lanes),
+            final(self).waiting == old(self).waiting - 1 + if make { 1int } else { 0int },
+            within(final(self).waiting, final(self).busy, lanes),
+            final(self).busy < lanes ==> final(self).waiting >= 1,
+    {
+        self.waiting -= 1;
+        self.busy += 1;
+        let make = self.waiting == 0 && self.busy < lanes;
+        if make {
+            self.waiting += 1;
+        }
+        make
+    }
+
+    /// The thread [`Crew::take`] asked for could not be made.
+    pub fn unmade(&mut self)
+        requires old(self).waiting >= 1,
+        ensures final(self).waiting == old(self).waiting - 1, final(self).busy == old(self).busy,
+    {
+        self.waiting -= 1;
+    }
+
+    /// A thread answered its request and waits again.
+    pub fn done(&mut self)
+        requires
+            old(self).busy >= 1,
+            old(self).waiting + old(self).busy <= usize::MAX,
+        ensures
+            final(self).busy == old(self).busy - 1,
+            final(self).waiting == old(self).waiting + 1,
+    {
+        self.busy -= 1;
+        self.waiting += 1;
+    }
+
+    /// A waiting thread got no request for the idle time. Whether it ends:
+    /// only if another still waits.
+    pub fn idle(&mut self) -> (end: bool)
+        requires old(self).waiting >= 1,
+        ensures
+            end == (old(self).waiting > 1),
+            final(self).waiting == old(self).waiting - if end { 1int } else { 0int },
+            final(self).waiting >= 1,
+            final(self).busy == old(self).busy,
+    {
+        let end = self.waiting > 1;
+        if end {
+            self.waiting -= 1;
+        }
+        end
+    }
+}
 
 /// The lanes of an export with `workers` request workers: more could not be
 /// used.
