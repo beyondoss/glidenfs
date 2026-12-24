@@ -57,7 +57,12 @@ pub(super) struct Lease {
 impl Lease {
     /// Send, after taking the reply nobody took, so that this request does not
     /// overtake that one.
-    fn send(&mut self, client: &Client, cred: &Cred, arguments: &[u8]) -> std::result::Result<(), Lost> {
+    fn send(
+        &mut self,
+        client: &Client,
+        cred: &Cred,
+        arguments: &[u8],
+    ) -> std::result::Result<(), Lost> {
         if let Some(old) = self.unread.take()
             && let Err(lost) = old.receive()
         {

@@ -3,8 +3,8 @@
 use super::{
     Client, ClientId, Cred, Error, Limits, OpenState, Opened, Result, Session, SessionId,
     compound::{Ops, Results},
-    decide::Class,
     conn::Call,
+    decide::Class,
     session::{Answer, Backoff, Finished, Later, Patience},
 };
 use crate::log;

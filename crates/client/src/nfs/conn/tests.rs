@@ -1,5 +1,6 @@
 //! The shared connection against a server that answers as it is told: unit
 //! tests, as no real server can be made to reorder, stall or cut on demand.
+#![allow(clippy::expect_used, reason = "a step that fails is a failed test")]
 use super::{
     super::{Client, ClientId, Config, Limits, Memory, Session, SessionId, Store},
     Call, Channel,
@@ -193,7 +194,9 @@ fn a_sender_reads_while_the_server_cannot_take_more() {
     route.stall = Duration::from_secs(5);
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
-        let calls: Vec<_> = (0..REPLIES).filter_map(|_| read_call(&mut stream)).collect();
+        let calls: Vec<_> = (0..REPLIES)
+            .filter_map(|_| read_call(&mut stream))
+            .collect();
         let body = vec![0; 1 << 20];
         for (xid, _) in calls {
             reply(&mut stream, xid, &body);

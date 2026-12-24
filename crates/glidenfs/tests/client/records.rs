@@ -151,11 +151,14 @@ fn a_request_that_arrives_late_does_not_fail_the_next_one() -> Outcome {
     let me = me();
     let root = volume(&one)?;
     faults.hold_next.store(true, Ordering::SeqCst);
+    // No new connection, or it would be sent again on one and answered.
+    faults.down.store(true, Ordering::SeqCst);
     let given_up = one.getattr(&me, &root).err();
     assert!(
         matches!(given_up, Some(Error::Unreachable(Some(_)))),
         "{given_up:?}"
     );
+    faults.down.store(false, Ordering::SeqCst);
     assert!(refused(&one.lookup(&me, &root, b"nothing").err(), NOENT));
     Ok(())
 }

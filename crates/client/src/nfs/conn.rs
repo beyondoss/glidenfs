@@ -286,10 +286,8 @@ impl Conn {
         let mut next = lock(&conn.writer);
         let xid = *next;
         *next = next.wrapping_add(1);
-        let head = rpc::call_head(xid, cred, arguments.len()).map_err(|error| Lost {
-            error,
-            first: true,
-        })?;
+        let head = rpc::call_head(xid, cred, arguments.len())
+            .map_err(|error| Lost { error, first: true })?;
         {
             let mut inbox = lock(&conn.inbox);
             if inbox.broken.is_some() {
