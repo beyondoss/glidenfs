@@ -235,16 +235,9 @@ impl Ownership {
         });
         // Placed before the kernel is told: not knowing where a file is must
         // end nothing.
-        let planned = match lent.as_ref() {
-            None => None,
-            Some(_) if turn.redo == Redo::Skip => Some(Ok(Planned::Skip)),
-            Some(lent) => match export.volume.place(lent, &args.change) {
-                Ok(Placing::Unplaced) => return Ok(Ran::Unplaced { at: args.at }),
-                Ok(Placing::At(placed)) => Some(Ok(Planned::Run(placed))),
-                Ok(Placing::Gone) => Some(Ok(Planned::Gone)),
-                Err(DELAY) => return Err(DELAY),
-                Err(e) => Some(Err(e)),
-            },
+        let planned = match planned(export, turn.redo, lent.as_ref(), &args.change)? {
+            Where::Unplaced => return Ok(Ran::Unplaced { at: args.at }),
+            Where::Known(planned) => planned,
         };
         let (reply, effects) = self.step(Event::Change {
             owner,
@@ -386,6 +379,34 @@ impl Ownership {
         export.core.made_outside(&std::mem::take(&mut lent.moved));
         Ok(ran?)
     }
+}
+
+/// Where a change's objects are.
+enum Where {
+    /// One of them is not known.
+    Unplaced,
+    /// What is to be done with it; `None` with no folder lent.
+    Known(Option<Result<Planned>>),
+}
+
+fn planned(
+    export: &Export,
+    redo: Redo,
+    lent: Option<&Lent<'_>>,
+    change: &wire::Change<'_>,
+) -> Result<Where> {
+    let planned = match lent {
+        None => None,
+        Some(_) if redo == Redo::Skip => Some(Ok(Planned::Skip)),
+        Some(lent) => match export.volume.place(lent, change) {
+            Ok(Placing::Unplaced) => return Ok(Where::Unplaced),
+            Ok(Placing::At(placed)) => Some(Ok(Planned::Run(placed))),
+            Ok(Placing::Gone) => Some(Ok(Planned::Gone)),
+            Err(DELAY) => return Err(DELAY),
+            Err(e) => Some(Err(e)),
+        },
+    };
+    Ok(Where::Known(planned))
 }
 
 /// What a change takes and leaves by name, and how it is run again. One that

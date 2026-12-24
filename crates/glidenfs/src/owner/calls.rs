@@ -263,6 +263,17 @@ impl Ownership {
             (out.reply, Self::effects(&mut table, &out.proceed, false))
         };
         self.apply(&export.core, effects)?;
+        self.told_of(export, &caller, &chain, reply)
+    }
+
+    /// What the holder is told of a grant decided, once its mark is on disk.
+    fn told_of(
+        &self,
+        export: &Export,
+        caller: &Caller,
+        chain: &[glidenfs_kernels::ownership::NodeId],
+        reply: Reply,
+    ) -> Result<Option<wire::Granted>> {
         // The mark's file is made while there may still be room for it, and is
         // on disk before the holder can send anything.
         if let Reply::Granted { number, .. } = reply
