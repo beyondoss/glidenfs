@@ -5,7 +5,7 @@
 //! once a COMMIT answers with the verifier its [`Written`] carries; with
 //! another verifier the server restarted and the bytes must be written again.
 use super::{
-    Class, Client, Error, OpenId, Result, Session, SessionId,
+    Class, Client, Cred, Error, OpenId, Result, Session, SessionId, Stateid,
     compound::Ops,
     open::Target,
     session::{Answer, Finished, Pending},
@@ -219,12 +219,16 @@ impl Client {
     /// Nothing is read ahead: what is answered is as new as the call.
     pub fn read(&self, open: OpenId, offset: u64, into: &mut [u8]) -> Result<usize> {
         let held = self.target(open)?;
+        self.read_at(&held, offset, into)
+    }
+
+    fn read_at(&self, held: &Target, offset: u64, into: &mut [u8]) -> Result<usize> {
         let most = self.limits()?.read;
         let mut filled = 0;
         while let Some(rest) = into.get_mut(filled..).filter(|rest| !rest.is_empty()) {
             let count = u32::try_from(rest.len()).unwrap_or(most).min(most);
             let at = offset.saturating_add(filled as u64);
-            let answer = self.call(&held.cred, || read_ops(&held, at, count))?;
+            let answer = self.call(&held.cred, || read_ops(held, at, count))?;
             let (data, end) = read_result(&answer)?;
             let copied = data.len().min(rest.len());
             if let (Some(to), Some(from)) = (rest.get_mut(..copied), data.get(..copied)) {
@@ -236,6 +240,23 @@ impl Client {
             }
         }
         Ok(filled)
+    }
+
+    /// Read the file `handle` names as `cred` may, with no open: what a
+    /// file opened under a grant holds at the server.
+    pub fn read_handle(
+        &self,
+        cred: &Cred,
+        handle: &[u8],
+        offset: u64,
+        into: &mut [u8],
+    ) -> Result<usize> {
+        let held = Target {
+            handle: handle.to_vec(),
+            stateid: Stateid::default(),
+            cred: cred.clone(),
+        };
+        self.read_at(&held, offset, into)
     }
 
     /// A reader of `open`.

@@ -161,8 +161,9 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
         generation: 0,
     };
     let owned = Owned::open(&kept, ring, fresh, clock)?;
-    let owner = Arc::new(Owner::new(owned, tree)?);
+    let owner_state = Arc::new(Owner::new(owned, tree)?);
     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
-    let mount = Mount::new(client, owner, &folder)?;
+    let mount = Mount::new(client, owner_state, &folder)?;
+    mount.lend(settings.route, owner)?;
     fuse::serve(device, FUSE, mount)
 }

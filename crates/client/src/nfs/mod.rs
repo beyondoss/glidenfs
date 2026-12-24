@@ -17,6 +17,7 @@ mod decide;
 mod establish;
 mod files;
 mod io;
+mod local;
 mod locks;
 mod open;
 mod request;
@@ -34,6 +35,7 @@ pub use glidenfs_wire::{
     owner::{SetAttr, SetTime},
 };
 pub use io::{Reader, Written};
+pub use local::Local;
 pub use open::{Access, How};
 pub use request::Request;
 pub(crate) use rpc::dial;

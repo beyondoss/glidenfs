@@ -189,7 +189,8 @@ impl Client {
     /// not take back is marked lost, loudly.
     fn reclaim(&self, session: Session, mut open: Opened) -> Result<()> {
         match open.state {
-            OpenState::Lost => return Ok(()),
+            // The server never had it.
+            OpenState::Lost | OpenState::Local { .. } => return Ok(()),
             // Its OPEN was never answered, and the server that had it is gone.
             OpenState::Pending => {
                 log(format_args!("open {}: dropped unanswered", open.id.0));

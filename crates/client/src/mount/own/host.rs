@@ -1,0 +1,163 @@
+//! What the link asks of the mount: the session, where a lent folder is, and
+//! the opens and locks only its grant protects.
+use super::Mount;
+use crate::{
+    link::{self, Adoption, File, Identity, Link, LocalOpen},
+    log,
+    nfs::{self, OpenId, Route},
+    tree::ROOT,
+};
+use glidenfs_kernels::ownership::{GrantId, Node, NodeId, holder::Clock, is_covered};
+use glidenfs_wire::owner::{AdoptLock, Adopted, Made, OwnerId, SessionId};
+use std::{
+    io,
+    sync::{Arc, Weak},
+    thread,
+};
+
+/// The link must not keep the mount alive.
+struct Lent(Weak<Mount>);
+
+impl link::Host for Lent {
+    fn session(&self) -> Option<SessionId> {
+        self.0.upgrade()?.client.session_id().map(SessionId)
+    }
+
+    fn clock(&self) -> Clock {
+        self.0.upgrade().map_or(
+            Clock {
+                now: Default::default(),
+                generation: 0,
+            },
+            |mount| mount.owner.clock(),
+        )
+    }
+
+    fn lent(&self, fileids: &[u64]) -> Node {
+        self.0
+            .upgrade()
+            .map_or_else(Vec::new, |mount| mount.lent_chain(fileids))
+    }
+
+    fn adoption(&self, grant: GrantId) -> Adoption {
+        self.0
+            .upgrade()
+            .map_or_else(Adoption::default, |mount| mount.adoption(grant))
+    }
+
+    fn adopted(&self, _grant: GrantId, page: &Adopted) -> io::Result<()> {
+        match self.0.upgrade() {
+            Some(mount) => mount.adopted(page),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Mount {
+    /// Borrow folders of the server: run the link of `owner` on its own
+    /// connection.
+    pub fn lend(self: &Arc<Self>, route: Route, owner: u128) -> io::Result<()> {
+        self.reconcile_locks()?;
+        let identity = Identity {
+            owner: OwnerId(owner.to_le_bytes()),
+            cred: nfs::Cred::default(),
+        };
+        let host = Arc::new(Lent(Arc::downgrade(self)));
+        let link = Arc::new(Link::new(Arc::clone(&self.owner), host, identity));
+        let running = Arc::clone(&link);
+        thread::Builder::new().spawn(move || {
+            let ended = running.run(&route);
+            log(format_args!("the owner link ended: {ended:?}"));
+        })?;
+        self.link
+            .set(link)
+            .map_err(|_| io::Error::other("lent twice"))
+    }
+
+    /// Our chain of the folder the server names by these fileids, the export's
+    /// root first. A folder above the mount's root covers all of it.
+    fn lent_chain(&self, fileids: &[u64]) -> Node {
+        let state = self.owner.state();
+        let root = state.tree.attr(ROOT).map(|attr| attr.fileid);
+        let below = fileids
+            .iter()
+            .position(|id| Some(*id) == root)
+            .and_then(|at| fileids.get(at + 1..))
+            .unwrap_or_default();
+        let ours = below.iter().map(|id| {
+            // A folder this mount does not know covers nothing it does.
+            state.tree.of_fileid(*id).unwrap_or(NodeId(0))
+        });
+        std::iter::once(ROOT).chain(ours).collect()
+    }
+
+    fn adoption(&self, number: GrantId) -> Adoption {
+        let state = self.owner.state();
+        let grants = &state.owned.holder().grants;
+        let Some(node) = grants.iter().find(|g| g.number == number).map(|g| &g.node) else {
+            return Adoption::default();
+        };
+        let mut adoption = Adoption::default();
+        for open in self.client.locals() {
+            let of = NodeId(open.node);
+            let names = state.tree.named_chains(of);
+            // Locks on a file of several names go with the first grant given
+            // back, and their opens with them.
+            let under = match names.as_slice() {
+                [] => open.grant == number.0,
+                [one] => is_covered(node, one),
+                many => many.iter().any(|chain| is_covered(node, chain)) || !open.locks.is_empty(),
+            };
+            if !under {
+                continue;
+            }
+            let file = state
+                .tree
+                .handle(of)
+                .map_or(File::Made(Made(open.node)), File::Held);
+            adoption.opens.push(LocalOpen {
+                id: open.id.0,
+                file,
+                access: open.access as u32,
+            });
+            for locks in &open.locks {
+                adoption
+                    .locks
+                    .extend(locks.held.iter().map(|range| AdoptLock {
+                        open: open.id.0,
+                        owner: locks.owner.0,
+                        offset: range.lo,
+                        length: (range.hi - range.lo).saturating_add(1),
+                        write: range.write,
+                    }));
+            }
+        }
+        adoption
+    }
+
+    fn adopted(&self, page: &Adopted) -> io::Result<()> {
+        for open in page.opens.iter() {
+            let id = OpenId(open.id);
+            let Some(local) = self.client.local(id) else {
+                continue;
+            };
+            let handle = self.owner.state().tree.handle(NodeId(local.node));
+            let handle =
+                handle.ok_or_else(|| io::Error::other("an adopted file with no handle"))?;
+            self.client
+                .adopted_open(id, open.stateid, &handle.0)
+                .map_err(io::Error::other)?;
+            crate::sync::lock(&self.opens).insert(open.id, NodeId(local.node));
+        }
+        for locks in page.locks.iter() {
+            self.client
+                .adopted_lock(
+                    OpenId(locks.open),
+                    nfs::LockOwner(locks.owner),
+                    locks.stateid,
+                )
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+}

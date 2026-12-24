@@ -36,6 +36,11 @@ pub(super) struct Owners {
 }
 
 impl Owners {
+    /// `unique` has its answer.
+    pub(super) fn unanswered_done(&mut self, unique: Unique) {
+        self.unanswered.remove(&unique);
+    }
+
     /// Those recorded by an earlier process.
     pub(super) fn of(opens: &[Opened]) -> Self {
         Self {
@@ -172,7 +177,7 @@ impl Client {
                     .take()
                     .map(|look| look(open, stateid))
                     .ok_or(Error::NotOpen),
-                OpenState::Pending => Err(Error::NotOpen),
+                OpenState::Pending | OpenState::Local { .. } => Err(Error::NotOpen),
                 OpenState::Lost => Err(Error::Lost),
             };
         });
@@ -204,7 +209,12 @@ impl Client {
 
     /// The open-owner of the open `unique` asks for: the one already recorded
     /// for it, or a new one, recorded before OPEN is sent.
-    fn pending_open(&self, unique: Unique, cred: &Cred, access: Access) -> Result<OpenId> {
+    pub(super) fn pending_open(
+        &self,
+        unique: Unique,
+        cred: &Cred,
+        access: Access,
+    ) -> Result<OpenId> {
         let mut owners = lock(&self.owners);
         if let Some(id) = owners.unanswered.remove(&unique) {
             let mut still = false;

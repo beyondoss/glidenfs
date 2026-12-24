@@ -113,6 +113,13 @@ pub struct Mount {
     /// The verifier of each folder that is being listed.
     listings: Mutex<HashMap<NodeId, [u8; 8]>>,
     later: OnceLock<later::Later>,
+    link: OnceLock<Arc<crate::link::Link>>,
+    /// Held while a lent folder's names are learnt.
+    filling: Mutex<()>,
+    /// When each folder was last asked for.
+    asked: Mutex<HashMap<NodeId, std::time::Instant>>,
+    /// Which mount wrote an entry of the log.
+    stamp: crate::ring::Mount,
 }
 
 /// The supplementary groups of process `pid`; none if it is gone.
@@ -152,6 +159,10 @@ impl Mount {
             opens: Mutex::default(),
             listings: Mutex::default(),
             later: OnceLock::new(),
+            link: OnceLock::new(),
+            filling: Mutex::default(),
+            asked: Mutex::default(),
+            stamp: crate::ring::Mount::default(),
         });
         {
             let state = mount.owner.state();

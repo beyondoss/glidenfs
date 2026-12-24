@@ -207,9 +207,19 @@ impl Mount {
         let block = 4096u64;
         let [all, free, available] = usage.bytes.map(|bytes| bytes / block);
         let [files, files_free, _] = usage.files;
+        // What is logged and not yet at the server is not free.
+        let (bytes, made) = {
+            let state = self.owner.state();
+            (state.owned.holder().bytes, state.unmade())
+        };
+        let taken = bytes.div_ceil(block);
         let space = reply::Space {
-            blocks: [all, free, available],
-            files: [files, files_free],
+            blocks: [
+                all,
+                free.saturating_sub(taken),
+                available.saturating_sub(taken),
+            ],
+            files: [files, files_free.saturating_sub(made)],
             block: 4096,
         };
         Ok(Reply::Data(reply::statfs(space).to_vec()))

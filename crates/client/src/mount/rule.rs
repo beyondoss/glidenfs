@@ -1,6 +1,6 @@
 //! Each call is put to the holder's kernel before it goes anywhere: it may go
 //! to the server, must wait, or is refused.
-use super::{Mount, Step};
+use super::{Mount, Step, own::Named};
 use crate::owner::State;
 use glidenfs_kernels::ownership::{
     CrossId, Node, NodeId, Position,
@@ -15,6 +15,8 @@ pub(super) struct Note {
     pub(super) crossing: Option<(Position, CrossId)>,
     /// What an fsync waits for.
     pub(super) fsync: Option<Position>,
+    /// What the server must have before it is asked about a lent folder.
+    pub(super) settle: Option<Position>,
     /// How often it was refused for now.
     pub(super) tries: u32,
 }
@@ -33,8 +35,8 @@ pub(super) fn chain(state: &State, node: NodeId) -> Node {
         .unwrap_or_else(|| vec![crate::tree::ROOT, node])
 }
 
-/// What a call about `name` of `folder` is about.
-pub(super) fn named(state: &State, folder: NodeId, name: &[u8]) -> Vec<Node> {
+/// The chain that stands for `name` of `folder`.
+pub(super) fn key(state: &State, folder: NodeId, name: &[u8]) -> Node {
     let mut key = chain(state, folder);
     let hash = blake3::hash(name);
     let low = hash
@@ -42,11 +44,7 @@ pub(super) fn named(state: &State, folder: NodeId, name: &[u8]) -> Vec<Node> {
         .first_chunk()
         .map_or(0, |b| u64::from_le_bytes(*b));
     key.push(NodeId(NAME | (low & (NAME - 1))));
-    let mut names = vec![key];
-    if let crate::tree::Find::Node(node) = state.tree.find(folder, name) {
-        names.push(chain(state, node));
-    }
-    names
+    key
 }
 
 /// Where the kernel sends a call.
@@ -64,7 +62,28 @@ impl Mount {
     pub(super) fn rule(
         &self,
         unique: u64,
-        names: impl FnOnce(&State) -> Vec<Node>,
+        named: impl FnOnce(&State) -> Named,
+        changes: bool,
+    ) -> Result<Ruling, Step> {
+        self.decided(unique, named, Kind::Read, changes)
+    }
+
+    /// Have the call `unique` go to the server after the log, giving back what
+    /// is held over its names.
+    pub(super) fn rule_outside(
+        &self,
+        unique: u64,
+        named: impl FnOnce(&State) -> Named,
+    ) -> Result<(), Step> {
+        self.decided(unique, named, Kind::Outside, false)?;
+        Ok(())
+    }
+
+    fn decided(
+        &self,
+        unique: u64,
+        named: impl FnOnce(&State) -> Named,
+        kind: Kind,
         changes: bool,
     ) -> Result<Ruling, Step> {
         let note = self.note(unique);
@@ -82,13 +101,18 @@ impl Mount {
                 }
             };
         }
-        let asked = Call {
-            names: names(&state),
-            links: 1,
-            opened: None,
-            kind: if changes { Kind::Outside } else { Kind::Read },
+        let named = named(&state);
+        let asked = |kind| Call {
+            names: named.names.clone(),
+            links: named.links,
+            opened: named.opened,
+            kind,
         };
-        let answer = state.call(asked, None, clock);
+        let mut answer = state.call(asked(kind), None, clock);
+        // A change to what is not held is held until it is done.
+        if changes && matches!(answer, Ok(Answer::Server)) {
+            answer = state.call(asked(Kind::Outside), None, clock);
+        }
         let answer = match answer {
             Ok(answer) => answer,
             Err(e) => return Err(Step::io(&e)),
@@ -111,7 +135,7 @@ impl Mount {
         }
     }
 
-    fn cross_done(&self, unique: u64, id: CrossId) {
+    pub(super) fn cross_done(&self, unique: u64, id: CrossId) {
         self.remember(unique, |note| note.crossing = None);
         if let Err(e) = self.owner.event(Event::Crossed { id }, self.owner.clock()) {
             crate::log(format_args!("a finished request could not be kept: {e}"));
