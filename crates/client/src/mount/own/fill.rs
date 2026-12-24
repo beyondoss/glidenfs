@@ -118,8 +118,16 @@ impl Mount {
         node: NodeId,
         grant: GrantId,
     ) -> Result<(), Step> {
-        if self.owner.state().tree.is_fresh(node, grant) {
-            return Ok(());
+        {
+            let mut state = self.owner.state();
+            if state.tree.is_fresh(node, grant) {
+                return Ok(());
+            }
+            // Made here and not yet named by the server: nobody else has it.
+            if state.tree.handle(node).is_none() && state.tree.attr(node).is_some() {
+                state.tree.fresh(node, grant)?;
+                return Ok(());
+            }
         }
         self.settle(asked.unique)?;
         let handle = held(&self.owner.state(), node)?;
