@@ -2,7 +2,7 @@
 //! it is the ring's, the server's or a zero.
 use super::Ring;
 use glidenfs_kernels::ownership::{
-    NodeId,
+    NodeId, Position,
     valid::{self, Data, From},
 };
 use glidenfs_wire::{attr::Time, codec::Xdr, owner::Change, xdr::Input};
@@ -80,20 +80,30 @@ impl Ring {
     }
 
     /// Fill `into`, the bytes of `node` from `offset`, with what the log holds
-    /// and with zeros, and say what is the server's to fill.
-    pub fn read(&self, node: NodeId, offset: u64, into: &mut [u8]) -> io::Result<Plan> {
+    /// and with zeros, and say what is the server's to fill. `durable` is up
+    /// to where the server holds the log ([`valid::is_source`]); none for a
+    /// file it cannot be asked about.
+    pub fn read(
+        &self,
+        node: NodeId,
+        offset: u64,
+        into: &mut [u8],
+        durable: Option<Position>,
+    ) -> io::Result<Plan> {
         let end = offset.saturating_add(into.len() as u64);
         let mut plan = Plan {
             server: Vec::new(),
             released: self.released,
         };
-        let Some(positions) = self.data.get(&node) else {
+        let positions = self.data.get(&node).into_iter().flatten();
+        let sources = positions.filter(|p| valid::is_source(**p, durable));
+        let metas: Vec<_> = sources.filter_map(|p| self.meta(*p)).collect();
+        if metas.is_empty() {
             if offset < end {
                 plan.server.push(offset..end);
             }
             return Ok(plan);
-        };
-        let metas: Vec<_> = positions.iter().filter_map(|p| self.meta(*p)).collect();
+        }
         let size_then = metas.first().map_or(0, |m| m.stamp.size_before);
         // Positions of this index hold data changes only, so `data` is one for
         // one with `metas` and the plan's entry numbers index both.

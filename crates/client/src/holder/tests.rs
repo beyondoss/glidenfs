@@ -342,6 +342,37 @@ fn take_back_with_a_full_log() -> io::Result<()> {
     Ok(())
 }
 
+/// A grant goes back, the file is written at the server, and it is lent again,
+/// while the log still keeps the older write (a request is yet to be answered
+/// from it): the read takes the server's bytes, not the log's.
+#[test]
+fn a_write_given_back_is_not_read_from_the_log_again() -> io::Result<()> {
+    let mut server = Far::new();
+    let mut a = Sandbox::new("given", 7)?;
+    a.hello(&mut server, 0);
+    let root = vec![ROOT];
+    a.grant(&mut server, root.clone(), Vec::new(), 0)?;
+    assert_eq!(a.write(&root, 10, 1)?, Answer::Local);
+    let mut into = [0];
+    let plan = a.owned.read(NodeId(10), true, 0, &mut into)?;
+    assert_eq!((plan.server, into), (vec![], *b"x"), "the log has it first");
+    // Sent, synced and given back, with no entry let go.
+    let number = a.owned.holder().grants.first().map(|g| g.number);
+    let number = number.ok_or_else(|| io::Error::other("no grant"))?;
+    a.owned.event(Event::Recalled { number }, clock(2))?;
+    for now in (2_000..20_000).step_by(1_000) {
+        for due in a.owned.due(clock(now)) {
+            a.pay(&mut server, due, now)?;
+        }
+    }
+    assert!(a.owned.holder().grants.is_empty(), "given back");
+    assert!(a.owned.ring().last().is_some(), "and still logged");
+    // The plain write is at the server now, and only there.
+    let plan = a.owned.read(NodeId(10), true, 0, &mut into)?;
+    assert_eq!(plan.server, std::iter::once(0..1).collect::<Vec<_>>());
+    Ok(())
+}
+
 /// A worker dies between writes and sends, over and over: the successor has
 /// every answered change, and the server runs each once.
 #[test]

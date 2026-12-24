@@ -5,7 +5,7 @@
 //! What is out is forgotten with its connection, and asked again from the
 //! kernel's due list. What must not be forgotten (a grant to give back) stays.
 use super::{Adoption, Ended, File, Host, Identity, restart::Restart, rpc};
-use crate::{log, owner::Owner, tree::Handle};
+use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{Due, Event, Holder, Room, Tell, log_end, next_due},
@@ -561,15 +561,7 @@ impl Talk {
         if self.syncing {
             return Ok(());
         }
-        let (base, end) = owner.holder(|h| (h.base, log_end(h)));
-        // A create is named by its id until it is durable, so entries up to
-        // where the log ends when it is may name it so: the server keeps the
-        // id until those are durable too.
-        for (created, until) in &mut self.handled {
-            if *created <= base {
-                until.get_or_insert(end);
-            }
-        }
+        let base = owner.progress().base;
         while let Some((created, Some(until))) = self.handled.front().copied()
             && until <= base
         {
@@ -769,7 +761,9 @@ impl Talk {
                 match answer::<wire::Position>(results)? {
                     Answer::Done(durable) => {
                         let upto = Position(durable.seq.0);
-                        self.event(owner, host, Event::Synced { upto })
+                        self.event(owner, host, Event::Synced { upto })?;
+                        self.durable_creates(owner);
+                        Ok(())
                     }
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                     Answer::Refused(status) => {
@@ -914,6 +908,18 @@ impl Talk {
     }
 
     /// Keep the handles the server gave of what was made here.
+    /// A create is named by its id until it is durable, so entries up to where
+    /// the log ends when it is may name it so: the server keeps the id until
+    /// those are durable too.
+    fn durable_creates(&mut self, owner: &Owner) {
+        let (base, end) = owner.holder(|h| (h.base, log_end(h)));
+        for (created, until) in &mut self.handled {
+            if *created <= base {
+                until.get_or_insert(end);
+            }
+        }
+    }
+
     fn made<const MAX: usize>(
         &mut self,
         owner: &Owner,
@@ -932,12 +938,14 @@ impl Talk {
         }
         let handled = owner.handles(&made, |old, new| host.rehandled(old, new))?;
         self.handled.push_back((handled.upto, None));
+        self.durable_creates(owner);
         Ok(())
     }
 
     fn applied(&mut self, owner: &Owner, host: &dyn Host, applied: &Applied<'_>) -> io::Result<()> {
         self.made(owner, host, &applied.made)?;
         let upto = Position(applied.upto.seq.0);
+        probe::at(probe::Point::Applied, 0);
         self.event(owner, host, Event::Position { upto })
     }
 
