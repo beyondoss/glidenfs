@@ -3,7 +3,7 @@
 use super::{
     Asked, Mount, Owned, Reply, Step,
     change::{Appended, Said, object},
-    names::{FILE_MOST, too_long},
+    names::{FILE_MOST, refused_name},
     route::{Named, Subject, grant_over},
 };
 use crate::{
@@ -107,8 +107,8 @@ impl Mount {
         flags: u32,
         mode: u32,
     ) -> Owned {
-        if too_long(name) {
-            return Ok(Some(Reply::Fail(Errno::NAMETOOLONG)));
+        if let Some(error) = refused_name(name) {
+            return Ok(Some(Reply::Fail(error)));
         }
         let folder = asked.node;
         let subject = Subject::Name(folder, name);

@@ -5,7 +5,7 @@ use crate::status::{ACCESS, EXIST, INVAL};
 use attributes::{Attributes, OWNERSHIP, SET_TIMES};
 use creation::{Creation, Record};
 use glidenfs_kernels::io_check::Access;
-use glidenfs_state::STAGED_PREFIX;
+use glidenfs_wire::STAGED_PREFIX;
 
 /// CREATE never grants set-ID bits; SETATTR does (`apply_mode`).
 const CREATE_MODE_BITS: u32 = 0o1777;

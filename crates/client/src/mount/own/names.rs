@@ -20,6 +20,7 @@ use glidenfs_wire::{
     attr::{Attr, FileType},
     codec::Bytes,
     owner::{Change, Made, New, SetAttr, SetTime},
+    STAGED_PREFIX,
 };
 use rustix::io::Errno;
 use std::time::Duration;
@@ -50,6 +51,18 @@ fn done() -> Owned {
 /// `name` is longer than a folder may hold.
 pub(super) fn too_long(name: &[u8]) -> bool {
     name.len() > NAME_MOST
+}
+
+/// The server's answer to a change that makes `name`, given before the change
+/// is logged: it is too long, or it is one of the server's own names.
+pub(super) fn refused_name(name: &[u8]) -> Option<Errno> {
+    if too_long(name) {
+        Some(Errno::NAMETOOLONG)
+    } else if name.starts_with(STAGED_PREFIX) {
+        Some(Errno::INVAL)
+    } else {
+        None
+    }
 }
 
 impl Mount {
@@ -232,8 +245,8 @@ impl Mount {
     }
 
     fn make_owned(&self, asked: &mut Asked<'_, '_>, name: &[u8], new: New<'_>, mode: u32) -> Owned {
-        if too_long(name) {
-            return fail(Errno::NAMETOOLONG);
+        if let Some(error) = refused_name(name) {
+            return fail(error);
         }
         let folder = asked.node;
         let Some(grant) = self.filled(asked, folder)? else {
@@ -358,8 +371,8 @@ impl Mount {
         if flags & UNSUPPORTED_RENAME != 0 {
             return fail(Errno::INVAL);
         }
-        if too_long(new) {
-            return fail(Errno::NAMETOOLONG);
+        if let Some(error) = refused_name(name).or_else(|| refused_name(new)) {
+            return fail(error);
         }
         let from = asked.node;
         let subject = Subject::Renamed {
@@ -395,6 +408,18 @@ impl Mount {
                 _ => {}
             }
         }
+        // A folder moved into another one is one more name `..` for it: the
+        // file system's limit holds, unless it replaces a folder there.
+        if from != to
+            && is_folder(&state, source)
+            && !over.is_some_and(|over| is_folder(&state, over))
+            && state
+                .tree
+                .attr(to)
+                .is_some_and(|attr| attr.links >= LINKS_MOST)
+        {
+            return fail(Errno::MLINK);
+        }
         let keep = over
             .filter(|over| state.tree.keeps(*over))
             .map(|over| Made(over.0));
@@ -423,8 +448,8 @@ impl Mount {
     }
 
     pub(super) fn own_link(&self, asked: &mut Asked<'_, '_>, node: NodeId, name: &[u8]) -> Owned {
-        if too_long(name) {
-            return fail(Errno::NAMETOOLONG);
+        if let Some(error) = refused_name(name) {
+            return fail(error);
         }
         let folder = asked.node;
         let subject = Subject::Linked {

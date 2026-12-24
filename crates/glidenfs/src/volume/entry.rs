@@ -528,7 +528,7 @@ impl Volume {
             wire::New::Fifo {} => Staged::Special(fs::FileType::Fifo),
             wire::New::Socket {} => Staged::Special(fs::FileType::Socket),
         };
-        let mut staged = glidenfs_state::STAGED_PREFIX.to_vec();
+        let mut staged = glidenfs_wire::STAGED_PREFIX.to_vec();
         staged.extend_from_slice(format!("{:016x}", u64::from_be_bytes(random()?)).as_bytes());
         disk::entry::stage(&server, dir, &staged, &what)?;
         let publish = || {
@@ -609,7 +609,7 @@ impl Volume {
 }
 
 fn kept_folder_name() -> Vec<u8> {
-    let mut name = glidenfs_state::STAGED_PREFIX.to_vec();
+    let mut name = glidenfs_wire::STAGED_PREFIX.to_vec();
     name.extend_from_slice(KEPT);
     name
 }

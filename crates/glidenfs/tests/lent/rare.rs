@@ -466,6 +466,40 @@ fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The server's own names are refused here, and the changes around the
+/// refusals all reach the server.
+///
+/// The server answers BADNAME to a name that starts with its private prefix
+/// (RFC 8881 §15.1.4: BADNAME is for a name the server refuses). A holder that
+/// logged one would end the owner and lose what was logged after the last
+/// durable position.
+fn refused_names(holder: &Path) -> io::Result<()> {
+    fs::create_dir(holder)?;
+    borrow(holder)?;
+    let private = |name: &str| holder.join(format!("{}{name}", glidenfs_wire::STAGED_PREFIX.escape_ascii()));
+    let invalid = |what: &str, result: io::Result<()>| {
+        let errno = result.err().and_then(|e| e.raw_os_error());
+        check(
+            || format!("{what}: {errno:?}"),
+            errno == Some(rustix::io::Errno::INVAL.raw_os_error()),
+        )
+    };
+    fs::write(holder.join("one"), b"one")?;
+    invalid("create", fs::write(private("file"), b"x"))?;
+    fs::write(holder.join("two"), b"two")?;
+    invalid("mkdir", fs::create_dir(private("folder")))?;
+    invalid("symlink", symlink("one", private("link")))?;
+    invalid("link", fs::hard_link(holder.join("one"), private("hard")))?;
+    invalid("rename", fs::rename(holder.join("two"), private("moved")))?;
+    fs::write(holder.join("three"), b"three")?;
+    fs::create_dir(holder.join("four"))?;
+    File::open(holder)?.sync_all()?;
+    let seen = fs::read_dir(holder)?.count();
+    check(|| format!("{seen} names in the folder"), seen == 4)?;
+    println!("LENT names of the server are refused here");
+    Ok(())
+}
+
 /// The owner is silent past the lease and another wants its folder.
 fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
     let (dirty, idle) = lost_files(holder)?;
@@ -544,6 +578,10 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
+        "names" => {
+            refused_names(&in_a("names"))?;
+            same_at_the_server(&in_a("names"), &export.join("names"))
+        }
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),

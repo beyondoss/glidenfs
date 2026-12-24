@@ -454,9 +454,9 @@ fn component(name: &[u8]) -> Result<&[u8]> {
     }
     Ok(name)
 }
-/// A name that is the server's own (`glidenfs_state::STAGED_PREFIX`).
+/// A name that is the server's own (`glidenfs_wire::STAGED_PREFIX`).
 fn private(name: &[u8]) -> bool {
-    name.starts_with(glidenfs_state::STAGED_PREFIX)
+    name.starts_with(glidenfs_wire::STAGED_PREFIX)
 }
 fn change_info(out: &mut Output, before: u64, after: u64) {
     out.word(1);
