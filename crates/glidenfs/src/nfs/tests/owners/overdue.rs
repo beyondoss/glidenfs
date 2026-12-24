@@ -223,7 +223,7 @@ fn a_new_page_of_adopt_is_progress_and_a_repeated_one_is_not() -> Result<()> {
         assert!(matches!(answer, Answer::Done(_)), "{answer:?}");
         assert_eq!(held.ask()?, DELAY);
     }
-    let (open, file) = &files[0];
+    let (open, file) = files.first().ok_or(ACCESS)?;
     held.pass(STEP)?;
     let page = [(*open, file.as_slice())];
     held.fixture

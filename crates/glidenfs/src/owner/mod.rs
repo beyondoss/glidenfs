@@ -249,8 +249,7 @@ impl Table {
     /// The owners that are overdue.
     fn fenced(&self) -> impl Iterator<Item = OwnerId> {
         let logs = self.server.logs.iter();
-        logs.filter(|log| log.fenced.is_some())
-            .map(|log| log.owner)
+        logs.filter(|log| log.fenced.is_some()).map(|log| log.owner)
     }
 
     /// Say which owners a step found overdue: those that were not `before`.
