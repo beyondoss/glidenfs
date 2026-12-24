@@ -527,9 +527,7 @@ def check_cut(a, w, rec, log, sectorsize, c, variant, n, port):
             shutil.copy(d / "server.log", a.out / f"{res['tag']}.server.log")
         if mounted:
             subprocess.run(["umount", str(mnt)], check=False)
-            f = subprocess.run(["e2fsck", "-fn", loop], capture_output=True, text=True)
-            if f.returncode:
-                res["problems"].append(f"e2fsck -fn exit {f.returncode}")
+            pc.check_unmounted(res, loop)
         subprocess.run(["losetup", "-d", loop], check=False)
         shutil.rmtree(d, ignore_errors=True)
     return res
@@ -557,9 +555,11 @@ def cuts(a, seed, w, ports):
             if r is None:
                 continue
             results.append(r)
+            if "held" in r:
+                print(f"HELD {r['tag']}: {r['held']}", flush=True)
             if "not_run" in r:
                 print(f"NOT RUN {r['tag']}: {r['not_run']}", flush=True)
-            elif r["problems"]:
+            if r["problems"]:
                 print(f"RED {r['tag']} synced={r['synced']} group={r['group']}: " + " | ".join(r["problems"])[:600], flush=True)
     json.dump(results, open(a.out / f"results-{seed}.json", "w"), indent=1)
     ran = [r for r in results if "not_run" not in r]
