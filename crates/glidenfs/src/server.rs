@@ -7,6 +7,7 @@ mod confine;
 #[cfg(feature = "krb5i")]
 pub(crate) mod control;
 pub(crate) mod owned;
+mod room;
 mod setup;
 pub(crate) use setup::{Flags, Group, Setup, group, groups};
 #[cfg(test)]

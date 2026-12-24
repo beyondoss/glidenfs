@@ -102,10 +102,21 @@ fn run(args: &[OsString]) -> io::Result<()> {
     open_files_to_the_limit()?;
     checks::apart(&args.exports)?;
     let claims = ranges::Claims::open(&args.claims)?;
-    let mut ready = Vec::with_capacity(args.exports.len());
+    let mut ready: Vec<Prepared<'_>> = Vec::with_capacity(args.exports.len());
     for request in &args.exports {
         match prepare(&args, &claims, request) {
-            Ok(prepared) => ready.push(prepared),
+            Ok(mut prepared) => {
+                // PROTOTYPE, test builds only: the user namespace wall off.
+                #[cfg(feature = "fixture")]
+                if std::env::var("GLIDENFS_WALLS_OFF")
+                    .is_ok_and(|l| l.split(',').any(|w| w == "userns"))
+                    && let Some(first) = ready.first()
+                {
+                    prepared.namespace = first.namespace.try_clone()?;
+                }
+                let _ = &mut prepared;
+                ready.push(prepared);
+            }
             Err(e) => report(format_args!(
                 "export {} {}: not started: {e}",
                 request.address, request.port
@@ -179,7 +190,10 @@ fn prepare<'a>(
     if matches!(args.then, Then::Add) {
         checks::not_revoked(&request.root)?;
     }
-    let cell = args.cgroup.join(format!("export-{}", request.base));
+    // PROTOTYPE: exports share their ids, so the port tells them apart.
+    let cell = args
+        .cgroup
+        .join(format!("export-{}-{}", request.base, request.port));
     let claim = claims.claim(&ranges::Wanted {
         root: &request.root,
         cgroup: &cell,

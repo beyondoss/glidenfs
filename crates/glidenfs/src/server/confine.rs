@@ -3,10 +3,16 @@
 //! a root there could use to reach past the export's two mounts (design: real
 //! file owners, section 4.2). It must run while the process has one thread, so
 //! every later thread inherits all of it.
-use super::owned::{Settings, window};
+use super::{
+    owned::{Settings, window},
+    room,
+};
 use crate::identity::{KEPT, RAISED, act_as_owners};
 use rustix::{
-    process::{Pid, Signal, getppid, set_parent_process_death_signal},
+    process::{
+        DumpableBehavior, Pid, Signal, getpid, getppid, set_dumpable_behavior,
+        set_parent_process_death_signal,
+    },
     thread::{
         CapabilitySet, CapabilitySets, Gid, LinkNameSpaceType, Uid, move_into_link_name_space,
         remove_capability_from_bounding_set, set_capabilities, set_no_new_privs, set_thread_groups,
@@ -14,7 +20,10 @@ use rustix::{
     },
 };
 use seccompiler::sock_filter;
-use std::{io, os::fd::AsFd};
+use std::{
+    io,
+    os::fd::{AsFd, OwnedFd},
+};
 
 /// `CAP_*` numbers end below this; the kernel answers EINVAL past its last.
 const CAPABILITY_BITS: u32 = 64;
@@ -40,21 +49,56 @@ const REFUSED: &[libc::c_long] = &[
     libc::SYS_fsconfig,
     libc::SYS_fsmount,
     libc::SYS_fspick,
-    // Other processes.
-    libc::SYS_ptrace,
-    libc::SYS_process_vm_readv,
-    libc::SYS_process_vm_writev,
     // Large kernel interfaces with a history of holes.
     libc::SYS_bpf,
     libc::SYS_perf_event_open,
     libc::SYS_userfaultfd,
     libc::SYS_io_uring_setup,
+];
+
+/// Refusals with a test switch each (PROTOTYPE).
+const WALLED: &[(&str, &[libc::c_long])] = &[
+    // Other processes' memory and descriptors.
+    (
+        "sec-procs",
+        &[
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_process_madvise,
+            libc::SYS_process_mrelease,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_kcmp,
+        ],
+    ),
     // Opening by handle skips the path, and with it the export's boundary.
-    libc::SYS_open_by_handle_at,
+    ("sec-handle", &[libc::SYS_open_by_handle_at]),
     // Kernel keyrings are not divided by export.
-    libc::SYS_keyctl,
-    libc::SYS_add_key,
-    libc::SYS_request_key,
+    (
+        "sec-keys",
+        &[libc::SYS_keyctl, libc::SYS_add_key, libc::SYS_request_key],
+    ),
+    // The handed-over listener is a socket of the host's network: it must not
+    // be turned round to dial out.
+    ("sec-connect", &[libc::SYS_connect]),
+    // What reaches another process of the same user, with none of its own.
+    (
+        "sec-signal",
+        &[
+            libc::SYS_tkill,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_setpriority,
+            libc::SYS_ioprio_set,
+        ],
+    ),
+];
+
+/// These take a process id first and are allowed on the caller's own only.
+const SELF_ONLY: &[libc::c_long] = &[
+    libc::SYS_kill,
+    libc::SYS_tgkill,
+    libc::SYS_rt_sigqueueinfo,
+    libc::SYS_rt_tgsigqueueinfo,
 ];
 
 /// `clone` with any of these makes a namespace.
@@ -80,8 +124,17 @@ const FIRST_ARGUMENT_AT: u32 = 16;
 
 /// Enter the namespace behind `namespace` and drop to what serving needs.
 /// `parent` is the supervisor: if it has already died, this fails.
-pub(crate) fn confine(namespace: impl AsFd, parent: Pid, settings: Settings) -> io::Result<()> {
-    move_into_link_name_space(namespace.as_fd(), Some(LinkNameSpaceType::User))?;
+pub(crate) fn confine(
+    namespace: Option<impl AsFd>,
+    parent: Pid,
+    settings: Settings,
+    volume: Option<(&OwnedFd, &OwnedFd)>,
+) -> io::Result<()> {
+    // None: the process already stands in its room, inside the namespace.
+    let outside = namespace.is_some();
+    if let Some(namespace) = namespace {
+        move_into_link_name_space(namespace.as_fd(), Some(LinkNameSpaceType::User))?;
+    }
     // The process has one thread here, so the per-thread calls are whole.
     set_thread_groups(&[])?;
     set_thread_res_gid(Gid::ROOT, Gid::ROOT, Gid::ROOT)?;
@@ -91,18 +144,30 @@ pub(crate) fn confine(namespace: impl AsFd, parent: Pid, settings: Settings) -> 
     // caller makes.
     act_as_owners(settings.owned(window()?)?)?;
     rustix::process::umask(rustix::fs::Mode::empty());
-    // While it still may: no namespace below this one.
-    for kind in NAMESPACES {
-        #[allow(clippy::disallowed_methods, reason = "host settings, not an export")]
-        std::fs::write(format!("/proc/sys/user/max_{kind}_namespaces"), "0")?;
+    // While it still may: no namespace below this one. Not where a test has
+    // two exports share the namespace: the second still has its own to make.
+    if !room::off("userns") {
+        for kind in NAMESPACES {
+            #[allow(clippy::disallowed_methods, reason = "host settings, not an export")]
+            std::fs::write(format!("/proc/sys/user/max_{kind}_namespaces"), "0")?;
+        }
+    }
+    if let Some((tree, private)) = volume {
+        room::furnish(tree, private)?;
     }
     drop_capabilities()?;
     set_no_new_privs(true)?;
     seccompiler::apply_filter(&filter()?).map_err(io::Error::other)?;
+    // Said, not left to the id change.
+    if !room::off("dumpable") {
+        set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+    }
     // Last: a change of credentials clears the signal. A parent that died
     // before it was set left this process to another.
     set_parent_process_death_signal(Some(Signal::KILL))?;
-    if getppid() != Some(parent) {
+    // PROTOTYPE: in its room the parent is outside the PID namespace and reads
+    // as none; the parent's own death signal ends it first.
+    if outside && getppid() != Some(parent) {
         return Err(io::Error::other("the supervisor is gone"));
     }
     Ok(())
@@ -169,10 +234,37 @@ fn filter() -> io::Result<Vec<sock_filter>> {
         test(BPF_JEQ, number(libc::SYS_clone3)?, 0, 1)?,
         refuse(libc::ENOSYS).map_err(io::Error::other)?,
     ]);
-    for &call in REFUSED {
+    let walled = WALLED
+        .iter()
+        .filter(|(wall, _)| !room::off(wall))
+        .flat_map(|(_, calls)| calls.iter());
+    for &call in REFUSED.iter().chain(walled) {
         program.extend([
             test(BPF_JEQ, number(call)?, 0, 1)?,
             refuse(libc::EPERM).map_err(io::Error::other)?,
+        ]);
+    }
+    if !room::off("sec-signal") {
+        let own = u32::try_from(getpid().as_raw_nonzero().get()).map_err(io::Error::other)?;
+        let denied = refuse(libc::EPERM).map_err(io::Error::other)?;
+        let allow = step(ret, libc::SECCOMP_RET_ALLOW);
+        for &call in SELF_ONLY {
+            program.extend([
+                test(BPF_JEQ, number(call)?, 0, 4)?,
+                step(load, FIRST_ARGUMENT_AT),
+                test(BPF_JEQ, own, 0, 1)?,
+                allow.clone(),
+                denied.clone(),
+            ]);
+        }
+        // prlimit64 of itself is said as 0 too.
+        program.extend([
+            test(BPF_JEQ, number(libc::SYS_prlimit64)?, 0, 5)?,
+            step(load, FIRST_ARGUMENT_AT),
+            test(BPF_JEQ, 0, 1, 0)?,
+            test(BPF_JEQ, own, 0, 1)?,
+            allow,
+            denied,
         ]);
     }
     let flags = u32::try_from(CLONE_NEW).map_err(io::Error::other)?;

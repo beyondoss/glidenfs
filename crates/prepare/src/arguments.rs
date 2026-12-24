@@ -2,9 +2,10 @@
 use crate::ranges;
 use std::{ffi::OsString, io, net::Ipv4Addr, os::unix::ffi::OsStrExt, path::PathBuf};
 
-/// Ids one export's clients may use unless the launcher says otherwise:
-/// `0..1,048,575`, which holds 65534 and the range containers use.
-const WINDOW: u32 = 1 << 20;
+/// PROTOTYPE: one block of host ids for every export, from 1,048,576 to the
+/// last id Linux takes: `u32::MAX` is "no change" and `u32::MAX - 1` is the
+/// private id's host id.
+const WINDOW: u32 = u32::MAX - 1 - (1 << 20);
 /// Where the claims on host id ranges are kept.
 const CLAIMS: &str = "/var/lib/glidenfs/ranges";
 const USAGE: &str = "expected --user UID:GID [--claims DIR] [--window IDS] --cgroup DIR \

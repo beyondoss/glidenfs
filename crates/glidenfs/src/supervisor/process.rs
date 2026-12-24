@@ -69,6 +69,7 @@ impl Process {
                 rustix::io::ioctl_fionbio(&output, true)?;
                 let given = cell
                     .map_or(Ok(()), |cell| cell.add(child.id()))
+                    .and_then(|()| enter(&control, handed))
                     .and_then(|()| send(&control, listener, handed));
                 match given {
                     // It already ended: reaped like any other exit, with its
@@ -162,6 +163,14 @@ fn own_program(flag: &str) -> Command {
     let mut command = Command::new("/proc/self/exe");
     command.arg0("glidenfs").arg(flag);
     command
+}
+
+/// PROTOTYPE: first the namespace alone, for the process that stands outside
+/// the room (`server::room`).
+fn enter(control: &UnixStream, handed: Option<&Handed>) -> io::Result<()> {
+    handed.map_or(Ok(()), |h| {
+        crate::handover::send(control, b"N", &[h.namespace.as_fd()])
+    })
 }
 
 /// Send one byte carrying the listener and what was handed over for it.

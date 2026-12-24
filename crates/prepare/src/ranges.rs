@@ -90,6 +90,13 @@ impl Claims {
         // Ids of the supervisor's own would let an export write its cgroups.
         claims.extend([user, group].map(one));
         self.exports(&mut claims)?;
+        let own_cgroup = cgroup.as_os_str().as_bytes();
+        // PROTOTYPE: another export on the very same block is meant to be.
+        claims.retain(|c| {
+            !(c.base == base
+                && Some(c.len) == window.checked_add(1)
+                && matches!(&c.holder, Holder::Export { cgroup, .. } if cgroup != own_cgroup))
+        });
         let root = root.as_os_str().as_bytes();
         let cgroup = cgroup.as_os_str().as_bytes();
         if !range_claim(&claims, root, cgroup, base, window) {
@@ -98,7 +105,9 @@ impl Claims {
                 u64::from(base) + u64::from(window)
             )));
         }
-        let path = self.path.join(base.to_string());
+        // PROTOTYPE: one claim a cgroup, its name `export-BASE-PORT`.
+        let name = cgroup_name(wanted.cgroup)?;
+        let path = self.path.join(name);
         // A claim still here at this base is this export's own, as any other
         // would share an id. Its file stays: the holders' locks are on it.
         if !path.try_exists()? {
@@ -129,7 +138,10 @@ impl Claims {
                 continue;
             }
             let path = entry.path();
-            let base = entry.file_name().to_str().and_then(|n| n.parse().ok());
+            let base = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.split('-').nth(1)?.parse().ok());
             let bytes = fs::read(&path)?;
             let (len, cgroup, root) =
                 handover::claim_fields(&bytes).ok_or_else(|| invalid(&path))?;
@@ -165,6 +177,10 @@ impl Claims {
         }
         Ok(())
     }
+}
+
+fn cgroup_name(cgroup: &Path) -> io::Result<&OsStr> {
+    cgroup.file_name().ok_or_else(|| invalid(cgroup))
 }
 
 /// Whether any process is in `cgroup`: the kernel's own count, so one that

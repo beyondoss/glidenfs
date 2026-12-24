@@ -10,7 +10,7 @@
 mod fault;
 
 use super::{
-    Flags, Setup, confine::confine, group, owned::Settings, revocation::Directory, say, usage,
+    Flags, Setup, confine::confine, group, owned::Settings, revocation::Directory, room, say, usage,
 };
 use crate::volume::Token;
 use crate::{
@@ -54,7 +54,24 @@ const BEAT_EVERY: Duration = Duration::from_millis(500);
 /// restored copy are reported gone; then the server's flags and this export's
 /// four words.
 pub(crate) fn serve(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
+    // PROTOTYPE: a handed-over export's process starts twice, outside its
+    // room and inside it (`room`).
     let (owner, args) = match args {
+        [flag, pid, settings, cell, inside, rest @ ..]
+            if flag == OWNED && inside == room::INSIDE =>
+        {
+            let settings = Settings::parse(settings.to_str().ok_or_else(usage)?)?;
+            let owner = Owner {
+                supervisor: process_id(pid)?,
+                settings,
+                cell: cell.clone(),
+            };
+            (Some(owner), rest)
+        }
+        [flag, pid, _, _, rest @ ..] if flag == OWNED => {
+            let owned = args.get(..4).ok_or_else(usage)?;
+            return room::stand_outside(owned, rest, process_id(pid)?, stop);
+        }
         [flag, pid, settings, cell, rest @ ..] if flag == OWNED => {
             let settings = Settings::parse(settings.to_str().ok_or_else(usage)?)?;
             let owner = Owner {
@@ -182,7 +199,15 @@ fn opened(owner: Option<Owner>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)
     };
     let opener = Opener::new(fds.collect())?;
     member(&owner.cell)?;
-    confine(namespace, owner.supervisor, owner.settings)?;
+    drop(namespace);
+    #[cfg(feature = "fixture")]
+    let program = probe_program()?;
+    confine(
+        None::<OwnedFd>,
+        owner.supervisor,
+        owner.settings,
+        Some((&tree, &private)),
+    )?;
     let mut root = VolumeRoot::within(tree, private)?;
     // Before READY: a helper that does not open what this serves is no export.
     opener.check(&root)?;
@@ -190,7 +215,7 @@ fn opened(owner: Option<Owner>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)
     // Where a Kerberos export keeps its keytab and replay cache.
     rustix::process::fchdir(&root.private)?;
     #[cfg(feature = "fixture")]
-    probe()?;
+    probe(program)?;
     Ok((listener, root))
 }
 
@@ -234,7 +259,12 @@ pub(crate) fn persist(args: &[OsString]) -> io::Result<()> {
     name()?;
     let [namespace, private] = receive()?;
     member(cell)?;
-    confine(namespace, process_id(supervisor)?, Settings::default())?;
+    confine(
+        Some(namespace),
+        process_id(supervisor)?,
+        Settings::default(),
+        None,
+    )?;
     let private = reopen(private)?;
     std::thread::scope(|scope| {
         let write = scope.spawn(|| Directory::of(&private)?.persist());
@@ -273,22 +303,28 @@ fn process_id(word: &OsString) -> io::Result<Pid> {
         .ok_or_else(usage)
 }
 
-/// The test of confinement, run as this process's child so that it has
-/// exactly what the server has.
+/// PROTOTYPE: the isolation test's program, `GLIDENFS_CONFINE_PROBE`, opened
+/// while the host's files can still be named.
 #[cfg(feature = "fixture")]
-fn probe() -> io::Result<()> {
-    let Some(program) = std::env::var_os("GLIDENFS_CONFINE_PROBE") else {
+fn probe_program() -> io::Result<Option<std::fs::File>> {
+    #[allow(clippy::disallowed_methods, reason = "a test program, not the export")]
+    let program = std::env::var_os("GLIDENFS_CONFINE_PROBE").map(std::fs::File::open);
+    program.transpose()
+}
+
+/// Start it as this process's child, so that it has exactly what the server
+/// has, and leave it running: it takes its orders from the volume.
+#[cfg(feature = "fixture")]
+fn probe(program: Option<std::fs::File>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let Some(program) = program else {
         return Ok(());
     };
-    let status = std::process::Command::new(program)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::io::stderr())
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("confinement probe: {status}")))
-    }
+    std::process::Command::new(format!("/proc/self/fd/{}", program.as_raw_fd()))
+        .stdin(std::process::Stdio::piped())
+        .stdout(io::stderr())
+        .spawn()
+        .map(drop)
 }
 
 fn hex(bytes: &[u8]) -> String {
