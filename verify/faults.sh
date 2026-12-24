@@ -5,6 +5,7 @@
 # must go red:
 #   verus: refused     the prover reports errors
 #   tests: a b         these kernel tests fail
+#   prepare: a b       these tests of glidenfs-prepare fail
 #   surface: a b       these wire tests fail (crates/glidenfs/tests/surface)
 #   server: a b        these server tests fail, under the disposable Kerberos realm
 #   krb5: target a b   these tests of one integration test binary fail, under that realm
@@ -30,7 +31,9 @@ if [ "${1:-}" = --check ]; then
     check=1
     shift
 fi
-names=${*:-$(cat crates/kernels/faults.list crates/state/faults.list crates/glidenfs/faults.list)}
+lists="crates/kernels/faults.list crates/state/faults.list crates/glidenfs/faults.list"
+# shellcheck disable=SC2086 # three paths and one more
+names=${*:-$(cat $lists crates/prepare/faults.list)}
 work=$root/target/faults
 rm -rf "$work/tree" && mkdir -p "$work/tree" || exit 1
 tar -c --exclude=./target --exclude=./.git . | tar -x -C "$work/tree" || exit 1
@@ -168,6 +171,13 @@ for name in $names; do
     tests=$(sed -n 's/^tests: //p' "$patch")
     if [ -n "$tests" ]; then
         out=$(cargo test --locked -p glidenfs-kernels --tests --no-fail-fast 2>&1)
+        for test in $tests; do
+            grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
+        done
+    fi
+    tests=$(sed -n 's/^prepare: //p' "$patch")
+    if [ -n "$tests" ]; then
+        out=$(cargo test --locked -p glidenfs-prepare --no-fail-fast 2>&1)
         for test in $tests; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
