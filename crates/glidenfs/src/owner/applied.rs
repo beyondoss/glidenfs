@@ -120,7 +120,9 @@ impl Made {
     pub(crate) fn joined(&mut self, change: Touch) {
         self.batch.push(change);
         let end = batch_end(&self.batch, 0);
-        self.batch.drain(..end);
+        if end < self.batch.len() {
+            self.batch.drain(..end);
+        }
     }
 
     /// The change that was joined did not run: it is not in the batch.
