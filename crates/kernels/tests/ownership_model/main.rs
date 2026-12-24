@@ -599,7 +599,7 @@ impl Model for Owned {
             }),
             Property::sometimes(OPEN, |_, w: &World| w.opened[0] && w.holders[0].open),
             Property::sometimes(CROSSED, |_, w: &World| {
-                (0..2).any(|h| w.ready(h)) && w.holders[0].h.entries.len() > 0
+                (0..2).any(|h| w.ready(h)) && !w.holders[0].h.entries.is_empty()
             }),
             Property::sometimes(REBOOTED, |_, w: &World| {
                 w.holders[0].h.boot.0 > 1 && w.holders[0].h.base.0 > 0 && !w.holders[0].h.rejoining
