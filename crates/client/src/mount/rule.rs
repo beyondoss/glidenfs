@@ -22,6 +22,9 @@ pub(super) struct Note {
     pub(super) settle: Option<(Position, u64)>,
     /// How often it was refused for now.
     pub(super) tries: u32,
+    /// The folder to ask for once the call is over: not while a request of
+    /// ours under it is at the server.
+    pub(super) wants: Option<NodeId>,
 }
 
 /// Ids in chains that stand for a name, which is what a change of names is
@@ -153,11 +156,17 @@ impl Mount {
 
     /// The call `unique` is over: free what it held.
     pub(super) fn ruled(&self, unique: u64) {
-        let note = crate::sync::lock(&self.notes).remove(&unique);
-        if let Some((_, id, _)) = note.and_then(|note| note.crossing)
+        let Some(note) = crate::sync::lock(&self.notes).remove(&unique) else {
+            return;
+        };
+        if let Some((_, id, _)) = note.crossing
             && let Err(e) = self.owner.event(Event::Crossed { id }, self.owner.clock())
         {
             crate::log(format_args!("a finished request could not be kept: {e}"));
+        }
+        if let Some(folder) = note.wants {
+            // Still not to be asked for: the request in the way wants it too.
+            let _asked = self.ask_for(folder);
         }
     }
 

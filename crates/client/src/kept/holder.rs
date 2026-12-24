@@ -3,7 +3,7 @@
 use super::Record;
 use glidenfs_kernels::ownership::{
     Boot, CrossId, GrantId, LockId, Millis, Node, NodeId, Position,
-    holder::{self, Crossing, Holder, Lock, Room},
+    holder::{self, Crossing, Given, Holder, Lock, Room},
 };
 use glidenfs_wire::{
     codec::Xdr,
@@ -56,7 +56,7 @@ fn put_grant(grant: &holder::Held, out: &mut Output) -> Coded<()> {
         blocks,
         inodes,
     } = grant.room;
-    [opens, locks, blocks, inodes]
+    [opens, locks, blocks, inodes, grant.opens]
         .into_iter()
         .for_each(|n| out.quad(n));
     Ok(())
@@ -74,6 +74,7 @@ fn grant(x: &mut Input<'_>) -> Coded<holder::Held> {
             blocks: x.quad()?,
             inodes: x.quad()?,
         },
+        opens: x.quad()?,
     })
 }
 
@@ -103,6 +104,7 @@ impl<'a> Xdr<'a> for Held {
             rejoining,
             cap_entries,
             cap_bytes,
+            given,
         } = &self.0;
         for number in [
             seen.0,
@@ -121,6 +123,10 @@ impl<'a> Xdr<'a> for Held {
             *cap_entries,
             *cap_bytes,
             *losses,
+            given.opens_room,
+            given.other_room,
+            given.own_call,
+            given.server,
         ] {
             out.quad(number);
         }
@@ -144,7 +150,7 @@ impl<'a> Xdr<'a> for Held {
     }
 
     fn decode(x: &mut Input<'a>) -> Coded<Self> {
-        let mut numbers = [0; 16];
+        let mut numbers = [0; 20];
         for number in &mut numbers {
             *number = x.quad()?;
         }
@@ -165,6 +171,10 @@ impl<'a> Xdr<'a> for Held {
             cap_entries,
             cap_bytes,
             losses,
+            opens_room,
+            other_room,
+            own_call,
+            server,
         ] = numbers;
         let (lost, rejoining) = (x.boolean()?, x.boolean()?);
         Ok(Self(Holder {
@@ -203,6 +213,12 @@ impl<'a> Xdr<'a> for Held {
             rejoining,
             cap_entries,
             cap_bytes,
+            given: Given {
+                opens_room,
+                other_room,
+                own_call,
+                server,
+            },
         }))
     }
 }

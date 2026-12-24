@@ -269,7 +269,7 @@ fn another_layout_is_refused() -> io::Result<()> {
     assert!(Kept::open(memory.clone(), other).is_err());
     memory.write_at(&(VERSION + 1).to_le_bytes(), 8)?;
     let refused = Kept::open(memory, GEOMETRY).err().map(|e| e.to_string());
-    assert!(refused.is_some_and(|m| m.contains("version 2")));
+    assert!(refused.is_some_and(|m| m.contains("version 3")));
     Ok(())
 }
 

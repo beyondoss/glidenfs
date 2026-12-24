@@ -15,7 +15,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     GrantId, NodeId,
-    holder::{Answer, Call, Kind},
+    holder::{Answer, Call, Event, Kind},
 };
 use glidenfs_wire::{
     attr::FileType,
@@ -76,13 +76,21 @@ impl Mount {
             Answer::Server => return Ok(None),
         }
         let handle = state.named(node);
-        let id = self.client.local_open(
+        let opened = self.client.local_open(
             nfs::Unique(asked.unique),
             &asked.cred,
             access(flags),
             (node.0, grant.0),
             handle.as_ref().map_or(&[], |h| &h.0),
-        )?;
+        );
+        let id = match opened {
+            Ok(id) => id,
+            Err(e) => {
+                drop(state);
+                self.place_back(grant)?;
+                return Err(e.into());
+            }
+        };
         state.tree.opened(node, id.0)?;
         Ok(Some(id))
     }
@@ -140,13 +148,21 @@ impl Mount {
             drop(state);
             return self.to_server_after_all(asked, subject);
         }
-        let id = self.client.local_open(
+        let opened = self.client.local_open(
             nfs::Unique(asked.unique),
             &asked.cred,
             access(flags),
             (node.0, grant.0),
             &[],
-        )?;
+        );
+        let id = match opened {
+            Ok(id) => id,
+            Err(e) => {
+                drop(state);
+                self.place_back(grant)?;
+                return Err(e.into());
+            }
+        };
         let made = self.create_in(
             asked,
             &mut state,
@@ -158,7 +174,8 @@ impl Mount {
         let made = match made {
             Ok(Some(made)) => made,
             other => {
-                self.client.local_close(id);
+                drop(state);
+                self.close_local(id)?;
                 other?;
                 return Ok(None);
             }
@@ -323,8 +340,7 @@ impl Mount {
                 state.tree.closed(node, open.id.0)?;
             }
             drop(state);
-            self.client.local_close(open.id);
-            return Ok(());
+            return self.close_local(open.id);
         }
         let unnamed = state.tree.closed(node, open.id.0)?;
         // The server keeps what had this open's name aside, and drops it now.
@@ -343,7 +359,20 @@ impl Mount {
             self.append(asked, &mut state, named, said, change)?;
         }
         drop(state);
-        self.client.local_close(open.id);
+        self.close_local(open.id)
+    }
+
+    /// Forget the open `id`, if the server never had it, and give its place in
+    /// its grant back. Said once: a second call finds no open.
+    pub(in crate::mount) fn close_local(&self, id: OpenId) -> Result<(), Step> {
+        let open = self.client.local(id);
+        self.client.local_close(id);
+        open.map_or(Ok(()), |open| self.place_back(GrantId(open.grant)))
+    }
+
+    fn place_back(&self, number: GrantId) -> Result<(), Step> {
+        let event = Event::Closed { number };
+        self.owner.event(event, self.owner.clock())?;
         Ok(())
     }
 }

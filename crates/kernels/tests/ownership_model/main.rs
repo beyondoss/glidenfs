@@ -58,7 +58,12 @@ impl Owned {
             return;
         }
         if side.asked > 0 && !side.announced {
-            out.extend(s.asks[h].iter().map(|&at| Action::Ask(h, at)));
+            out.extend(
+                s.asks[h]
+                    .iter()
+                    .filter(|at| holder::may_ask(&side.h, &at.node()))
+                    .map(|&at| Action::Ask(h, at)),
+            );
         }
         for &at in s.files[h] {
             if w.left.writes > 0 {
@@ -75,6 +80,9 @@ impl Owned {
         }
         if s.opens && !side.open && !side.announced {
             out.push(Action::Open(h));
+        }
+        if s.reopens && side.open && !side.announced {
+            out.push(Action::Close(h));
         }
         if w.left.fsyncs > 0 && side.want < holder::log_end(&side.h).0 {
             out.push(Action::Fsync(h));
@@ -639,6 +647,13 @@ impl Model for Owned {
             Property::sometimes(CROSSED, |_, w: &World| {
                 (0..2).any(|h| w.ready(h)) && !w.holders[0].h.entries.is_empty()
             }),
+            Property::sometimes(REOPENED, |_, w: &World| {
+                w.closed && w.holders[0].under.is_some()
+            }),
+            Property::sometimes(LENT_AGAIN, |_, w: &World| {
+                let h = &w.holders[0].h;
+                h.given.own_call > 0 && h.grants.iter().any(|g| g.recalled.is_none())
+            }),
             Property::sometimes(REBOOTED, |_, w: &World| {
                 w.holders[0].h.boot.0 > 1 && w.holders[0].h.base.0 > 0 && !w.holders[0].h.rejoining
             }),
@@ -662,6 +677,8 @@ impl Model for Owned {
     }
 }
 
+const REOPENED: &str = "a place given back is taken again";
+const LENT_AGAIN: &str = "a folder given up for its owner's own call is lent to it again";
 const LOCAL: &str = "a change is answered alone";
 const DURABLE: &str = "a change becomes durable";
 const STREAMED: &str = "two changes are on the wire at once";

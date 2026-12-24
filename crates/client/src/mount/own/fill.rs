@@ -11,7 +11,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     GrantId, NodeId,
-    holder::{Event, Saved, gone, log_end},
+    holder::{Event, Saved, gone, log_end, may_ask},
 };
 use glidenfs_wire::{attr::FileType, status::ACCESS};
 use rustix::io::Errno;
@@ -179,15 +179,12 @@ impl Mount {
         self.settle(unique).err().unwrap_or(Step::Again)
     }
 
-    /// Ask for the folder a call that went to the server was about, if nothing
-    /// held covers it and it was not asked for just now.
-    pub(super) fn want(&self, subject: &Subject<'_>) {
-        let Some(link) = lock(&self.link).clone() else {
-            return;
-        };
-        let (folder, handle) = {
+    /// Ask for the folder a call that went to the server was about: now, or
+    /// once the call `unique` is over if a request of ours is under it.
+    pub(super) fn want(&self, unique: u64, subject: &Subject<'_>) {
+        let folder = {
             let state = self.owner.state();
-            let folder = match *subject {
+            match *subject {
                 Subject::Name(folder, _) => Some(folder),
                 Subject::Renamed { from, .. } => Some(from.0),
                 Subject::Linked { at, .. } => Some(at.0),
@@ -195,23 +192,43 @@ impl Mount {
                     Some(attr) if attr.kind == FileType::Directory => Some(node),
                     _ => state.tree.parent(node),
                 },
-            };
-            let Some(folder) = folder else { return };
-            if super::route::grant_over(&state, &rule::chain(&state, folder)).is_some() {
-                return;
             }
-            (folder, state.named(folder))
         };
-        let Some(handle) = handle else { return };
+        if let Some(folder) = folder
+            && !self.ask_for(folder)
+        {
+            self.remember(unique, |note| note.wants = Some(folder));
+        }
+    }
+
+    /// Ask for `folder` if the kernel says it may be and it was not asked for
+    /// just now with nothing given back since. False: it may not be.
+    pub(in crate::mount) fn ask_for(&self, folder: NodeId) -> bool {
+        let Some(link) = lock(&self.link).clone() else {
+            return true;
+        };
+        let (handle, given) = {
+            let state = self.owner.state();
+            let holder = state.owned.holder();
+            if !may_ask(holder, &rule::chain(&state, folder)) {
+                return false;
+            }
+            (state.named(folder), holder.given.total())
+        };
+        let Some(handle) = handle else { return true };
         let mut last = lock(&self.asked);
         let now = Instant::now();
-        if last.get(&folder).is_some_and(|at| now - *at < ASKED) {
-            return;
+        if last
+            .get(&folder)
+            .is_some_and(|(at, before)| now - *at < ASKED && *before == given)
+        {
+            return true;
         }
-        last.retain(|_, at| now - *at < ASKED);
-        last.insert(folder, now);
+        last.retain(|_, (at, _)| now - *at < ASKED);
+        last.insert(folder, (now, given));
         drop(last);
         link.ask(handle);
+        true
     }
 
     /// What `name` of a filled folder is.

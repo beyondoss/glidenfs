@@ -12,7 +12,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     NodeId, OwnerId, Position,
-    holder::{self, Answer, Call, Clock, Due, Event, Holder, Kind, Saved, Tell},
+    holder::{self, Answer, Call, Clock, Due, Event, Given, Holder, Kind, Saved, Tell},
 };
 use glidenfs_wire::{attr::Time, owner::Change};
 use std::io;
@@ -46,6 +46,21 @@ fn placeholder() -> Holder {
         0,
         Default::default(),
     )
+}
+
+/// One line for each grant begun to be given back, with how many there have
+/// been for that cause.
+fn say_given(before: Given, after: Given) {
+    for (cause, was, is) in [
+        ("opens_room", before.opens_room, after.opens_room),
+        ("other_room", before.other_room, after.other_room),
+        ("own_outside_call", before.own_call, after.own_call),
+        ("server_recall", before.server, after.server),
+    ] {
+        if is > was {
+            crate::log(format_args!("lent: giveback_total{{cause={cause}}} {is}"));
+        }
+    }
 }
 
 impl Owned {
@@ -169,9 +184,11 @@ impl Owned {
                 "a change, and only a change, has an entry",
             ));
         }
+        let given = self.holder.given;
         let holder = std::mem::replace(&mut self.holder, placeholder());
         let (holder, answer) = holder::call(holder, asked, clock);
         self.holder = holder;
+        say_given(given, self.holder.given);
         self.keep()?;
         if let (Answer::Local, Some(draft)) = (answer, draft) {
             self.log(draft, clock)?;
@@ -202,9 +219,11 @@ impl Owned {
 
     /// Take a message, and keep what it changed.
     pub fn event(&mut self, event: Event, clock: Clock) -> io::Result<Tell> {
+        let given = self.holder.given;
         let holder = std::mem::replace(&mut self.holder, placeholder());
         let (holder, tell) = holder::step(holder, event, clock);
         self.holder = holder;
+        say_given(given, self.holder.given);
         self.keep()?;
         Ok(tell)
     }
