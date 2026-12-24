@@ -139,9 +139,10 @@ fn contents(folder: &Path) -> io::Result<BTreeSet<(String, Vec<u8>)>> {
         if !name.starts_with("probe") {
             let bytes = fs::read(folder.join(&name))?;
             let listed = (name.clone(), bytes);
+            let new = all.insert(listed);
             check(
                 || format!("{name} is listed twice, with {:?}", names(&all)),
-                all.insert(listed),
+                new,
             )?;
         }
     }
