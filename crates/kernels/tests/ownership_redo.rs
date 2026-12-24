@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glidenfs_kernels::ownership::redo::{
-    Cause, Class, Did, Looked, Name, Reached, Redo, Replay, Shows, Touch, batch_end, done, postpone,
-    step,
+    Cause, Class, Did, Looked, Name, Reached, Redo, Replay, Shows, Touch, batch_end, done,
+    postpone, step,
 };
 use glidenfs_kernels::ownership::{NodeId, Position};
 
