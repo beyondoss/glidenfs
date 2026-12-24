@@ -95,6 +95,9 @@ impl Owned {
         if side.h.lost && !side.locked {
             out.push(Action::Clear(h));
         }
+        if side.awaited.is_some() && side.paused == Paused::No {
+            out.push(Action::Answer(h));
+        }
         let due = owed(&side.h, side.greet, w.clock(h));
         out.extend(due.into_iter().map(|d| Action::Pump(h, d)));
         if side.paused == Paused::No && w.ready(h) {
@@ -158,6 +161,7 @@ impl Owned {
                 go(w, Action::Unlock(h));
             }
             go(w, Action::Written(h));
+            go(w, Action::Answer(h));
             for due in owed(&w.holders[h].h, w.holders[h].greet, w.clock(h)) {
                 go(w, Action::Pump(h, due));
             }

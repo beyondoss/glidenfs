@@ -76,6 +76,7 @@ impl World {
             other => w.event(other),
         }
         w.unblock(s);
+        w.trim();
         if !s.slow {
             w.settle();
             if s.eager {
@@ -204,7 +205,17 @@ impl World {
                 side.history
                     .truncate(usize::try_from(written - side.skipped).unwrap_or(usize::MAX));
                 side.want = side.want.min(written);
+                // The successor has the request again: a whole entry answers
+                // it; without one it runs, which must only happen to a change
+                // that never was.
+                if let Some(position) = side.awaited.take()
+                    && position <= written
+                    && position < side.kept_from
+                {
+                    self.broken = Some("a change was made a second time");
+                }
             }
+            Action::Answer(h) => self.holders[h].awaited = None,
             Action::Reboot(h, all) => self.reboot(h, all),
             Action::Drift => {
                 self.left.drifts -= 1;
@@ -217,13 +228,24 @@ impl World {
                 self.tell(h, holder::Event::Written { upto });
             }
             Action::Clear(h) => {
-                self.tell(h, holder::Event::Cleared);
+                let side = &mut self.holders[h];
+                let awaited = side.awaited.is_some_and(|p| p >= side.kept_from);
+                if holder::sets_aside(&side.h, awaited) {
+                    if awaited {
+                        self.broken = Some("an unanswered change was dropped from the ring");
+                    }
+                    let side = &mut self.holders[h];
+                    side.kept_from = 1;
+                    side.awaited = None;
+                    self.tell(h, holder::Event::Cleared);
+                }
             }
             Action::Die(h) => {
                 self.left.deaths -= 1;
                 let side = &mut self.holders[h];
                 (side.dead, side.paused) = (true, Paused::Cut);
                 side.blocked = None;
+                side.awaited = None;
                 side.open = false;
                 side.lent.clear();
                 // Its programs died with it: nobody is owed the unsent changes.
@@ -316,6 +338,7 @@ impl World {
         self.cut.extend(unkept.map(|c| c.id));
         let side = &mut self.holders[h];
         side.kept = Some(kept);
+        side.awaited = None;
         side.blocked = None;
         side.open = false;
         side.greet = false;
@@ -480,6 +503,9 @@ impl World {
     }
 
     fn write(&mut self, s: &Scenario, h: usize, at: At) {
+        if self.holders[h].awaited.is_some() {
+            return;
+        }
         let (next, answer) = self.answer(
             s,
             h,
@@ -509,6 +535,10 @@ impl World {
                 let by = h as u64;
                 let epoch = self.holders[h].epoch;
                 self.holders[h].history.push(Change { by, epoch, id, at });
+                if s.pending {
+                    let end = holder::log_end(&self.holders[h].h).0;
+                    self.holders[h].awaited = Some(end);
+                }
                 self.changed(by, at);
             }
             // A lost holder has no log: its writes are plain NFS.
