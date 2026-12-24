@@ -4,10 +4,12 @@ use std::collections::BTreeSet;
 use glidenfs_kernels::courtesy::{self, Standing};
 use glidenfs_kernels::ownership::{
     Boot, CrossId, GrantId, LEASE, LockId, Millis, Position, Principal,
+    expiry::{SILENT_MS, Silent, expired},
     holder::{self, Answer, Due, Kind, Saved, Tell},
     server::{self, Reply},
 };
 
+use crate::silent;
 use crate::world::{
     Action, At, Change, Cross, Msg, PLAIN, Paused, Scenario, TICK, Use, World, oid,
 };
@@ -41,6 +43,7 @@ impl World {
             Action::Finish(owner, ran) => w.finish(owner, ran),
             Action::Flushed(owner, upto, disk, ok) => w.flushed(owner, upto, disk, ok),
             Action::Lapse(owner) => w.lapse(owner),
+            Action::ADay => w.a_day(),
             Action::Deliver(msg) => {
                 w.net.remove(&msg);
                 w.deliver(s, msg);
@@ -409,6 +412,22 @@ impl World {
 
     fn lapse(&mut self, owner: u64) {
         self.serve(server::Event::Lapsed { owner: oid(owner) });
+    }
+
+    /// The server ends the owners it has not heard from for a day.
+    fn a_day(&mut self) {
+        self.left.days -= 1;
+        let silent: Vec<Silent> = silent(self)
+            .into_iter()
+            .map(|owner| Silent {
+                owner: oid(owner),
+                since: Millis(self.lease.get(&owner).map_or(0, |end| end - LEASE.0)),
+            })
+            .collect();
+        let now = silent.iter().map(|one| one.since.0).max().unwrap_or(0) + SILENT_MS;
+        for owner in expired(&silent, Millis(now.max(self.now))) {
+            self.serve(server::Event::OwnerEnded { owner });
+        }
     }
 
     /// The server heard from an owner: State's lease of it runs on.

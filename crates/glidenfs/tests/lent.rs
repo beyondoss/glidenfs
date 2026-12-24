@@ -315,8 +315,14 @@ fn main() -> io::Result<()> {
         }),
         _ => {
             // Fails, never skips, where there is no sudo.
+            // A server that lends opens by handle through the helper, which
+            // a fixture builds when it is not there: with the toolchain.
+            let kept = ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"]
+                .into_iter()
+                .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)));
             let status = Command::new("sudo")
                 .args(["-n", "env", &format!("{ROLE}=parent")])
+                .args(kept)
                 .arg(std::env::current_exe()?)
                 .status()?;
             check(

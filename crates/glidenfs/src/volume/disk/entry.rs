@@ -64,6 +64,21 @@ pub(in crate::volume) fn rename(
     who.run(|| Ok(fs::renameat_with(from, name, to, newname, flags)?))
 }
 
+/// The names in the directory `dir` pins.
+pub(in crate::volume) fn names(who: &AsServer, dir: &File) -> Result<Vec<Vec<u8>>> {
+    let dir = super::server::flushable(who, dir)?;
+    who.run(|| {
+        let mut names = Vec::new();
+        for entry in fs::Dir::read_from(&dir)? {
+            let name = entry?.file_name().to_bytes().to_vec();
+            if name != b"." && name != b".." {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    })
+}
+
 pub(in crate::volume) fn owner(
     who: &AsServer,
     pin: &File,

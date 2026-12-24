@@ -795,6 +795,9 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   69,632 bytes (`SMALL_REQUEST`). A request above its grant is REQ_TOO_BIG, never cut. A
   grant costs no replay memory: a slot keeps a digest, not the request, so
   large channels take no sessions or slots from anyone.
+* **What an owner makes it keep.** The folders above at most 2^18 files, one
+  META walk per grant of at most 2^17 folders, and at most 128 silent owners.
+  All go with their grants.
 * **Record size.** A record above `MAX_REQUEST` plus 4,096 is refused from its
   record mark, before its body is read; before authentication the limit is
   `SMALL_REQUEST` plus 4,096.
@@ -1775,6 +1778,25 @@ name entries, on a file system that keeps metadata operations in order; the
 folders above every file handle; room on the volume for one cap per holder; a
 HELLO that closes its owner's older connections, and replies of a closed
 connection dropped; and an owner identity drawn at random.
+
+**The server's side of giving back** ([`owner`](crates/glidenfs/src/owner/mod.rs)).
+
+* ADOPT makes each open and lock in the owner's name, as OPEN and LOCK would.
+  For a file under the grant the holder's yes stands: no permission is asked
+  again, also on an export that squashes root. Outside the grant, and for a
+  file the server cannot place, the user's own permission is asked, and no
+  other owner may hold a grant. A page asked again changes nothing.
+* RENEW keeps the owner known and names the grants wanted back and the gone.
+* META lists a lent folder in pages, a folder before what is in it.
+* RELEASE answers the lent folder's change attribute.
+* A file removed while open keeps a hidden name. ADOPT makes it an ordinary
+  open; the name goes once its owner holds no grant and nobody has the file
+  open (looked at once a second after a grant ends, and after a restart).
+* An owner whose client has lapsed is ended after a day of silence, and the
+  longest silent past 128 of them
+  ([`expiry`](crates/kernels/src/ownership/expiry.rs), Verus).
+* The room a grant sets aside is taken off the free space and inodes that other
+  clients read, and their writes meet NOSPC that much sooner.
 
 In a Firecracker guest the holder's generation is `vm_generation_counter` in
 the VMClock page (`/dev/vmclock0`, mapped read-only). On the 6.1.167 guest

@@ -54,9 +54,9 @@ pub(super) fn too_long(name: &[u8]) -> bool {
 
 impl Mount {
     /// How long the kernel may trust what it is told of a lent file.
-    fn lent(&self) -> Duration {
+    fn lent(&self, state: &State) -> Duration {
         let now = self.owner.clock().now;
-        let until = self.owner.holder(|h| h.until);
+        let until = state.owned.holder().until;
         let Millis(left) = Millis(until.0.saturating_sub(now.0));
         cache::valid(Some(Duration::from_millis(left).min(LENT)))
     }
@@ -68,14 +68,15 @@ impl Mount {
             .attr(node)
             .ok_or_else(|| Step::fail(Errno::STALE))?;
         state.tree.looked_up(node)?;
-        let valid = self.lent();
+        let valid = self.lent(state);
         Ok(reply::entry(node.0, 0, valid, &stat(node, &attr)))
     }
 
     fn attributes_of(&self, node: NodeId) -> Owned {
-        let attr = self.owner.state().tree.attr(node);
+        let state = self.owner.state();
+        let attr = state.tree.attr(node);
         let attr = attr.ok_or_else(|| Step::fail(Errno::STALE))?;
-        let reply = reply::attributes(self.lent(), &stat(node, &attr));
+        let reply = reply::attributes(self.lent(&state), &stat(node, &attr));
         Ok(Some(Reply::Data(reply.to_vec())))
     }
 

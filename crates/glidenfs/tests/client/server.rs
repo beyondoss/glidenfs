@@ -13,13 +13,17 @@ pub(crate) struct Server {
     root: PathBuf,
     port: u16,
     child: Child,
-    lending: bool,
+    lends: bool,
 }
 
-fn start(root: &std::path::Path, port: u16, lending: bool) -> Result<Child> {
+fn start(root: &std::path::Path, port: u16, lends: bool) -> Result<Child> {
+    let flags: &[&str] = if lends {
+        &["--recovery", "--attested", "--owners"]
+    } else {
+        &["--recovery"]
+    };
     let mut child = Command::new(env!("CARGO_BIN_EXE_glidenfs"))
-        .arg("--recovery")
-        .args(lending.then_some("--owners"))
+        .args(flags)
         .args(["127.0.0.1", &port.to_string()])
         .arg(root)
         .arg("127.0.0.1")
@@ -50,13 +54,13 @@ impl Server {
         Self::serving(name, false)
     }
 
-    /// A server that lends folders to owners.
-    #[allow(dead_code, reason = "the lent test borrows")]
+    /// A server that lends folders.
+    #[allow(dead_code, reason = "the tests of the plain protocol lend none")]
     pub(crate) fn lending(name: &str) -> Result<Self> {
         Self::serving(name, true)
     }
 
-    fn serving(name: &str, lending: bool) -> Result<Self> {
+    fn serving(name: &str, lends: bool) -> Result<Self> {
         let root = fresh_root(name)?;
         // The identity key and epoch a new volume starts from.
         let mut key = [0_u8; 32];
@@ -74,12 +78,12 @@ impl Server {
                 .write_all(contents)?;
         }
         let port = free_port()?;
-        let child = start(&root, port, lending)?;
+        let child = start(&root, port, lends)?;
         Ok(Self {
             root,
             port,
             child,
-            lending,
+            lends,
         })
     }
 
@@ -107,7 +111,7 @@ impl Server {
 
     /// Serve the same volume on the same port again.
     pub(crate) fn restart(&mut self) -> Result<()> {
-        self.child = start(&self.root, self.port, self.lending)?;
+        self.child = start(&self.root, self.port, self.lends)?;
         Ok(())
     }
 }

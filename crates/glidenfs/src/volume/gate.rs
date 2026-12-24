@@ -63,6 +63,18 @@ fn touch<'a>(op: &'a FileOp<'a>) -> Touch<'a> {
     }
 }
 
+/// The room an operation takes of the file system: bytes, and new files.
+fn takes(op: &FileOp<'_>) -> (u64, u64) {
+    match op {
+        FileOp::Write(args) => (u64::try_from(args.data.len()).unwrap_or(u64::MAX), 0),
+        FileOp::Create(_) => (0, 1),
+        FileOp::Open(args) if matches!(&args.create, Ok((create, _)) if !matches!(create, Creation::Existing)) => {
+            (0, 1)
+        }
+        _ => (0, 0),
+    }
+}
+
 /// What a request on a watched export holds while it runs one operation.
 pub(super) struct Watch<'a> {
     owners: &'a Ownership,
@@ -151,6 +163,10 @@ impl<'a> Files<'a> {
         }
         let client = self.running.client().unwrap_or(ClientId(0));
         owners.access(core, running, client, touched, moved)?;
+        let (bytes, inodes) = takes(op);
+        if (bytes, inodes) != (0, 0) {
+            owners.room_for(self.running.client(), bytes, inodes)?;
+        }
         Ok(Some(Watch {
             owners,
             _pass: pass,
@@ -218,7 +234,7 @@ impl Volume {
     }
 
     /// The chain of `id`, empty when it is not known.
-    fn chain_of(&self, core: &Core, owners: &Ownership, id: ObjectId) -> Result<Node> {
+    pub(crate) fn chain_of(&self, core: &Core, owners: &Ownership, id: ObjectId) -> Result<Node> {
         let pin = self.pin_of(core, id)?;
         let metadata = Self::metadata(&pin)?;
         if metadata.is_dir() {
@@ -260,6 +276,35 @@ impl Volume {
             parents::touched(metadata.nlink(), Some(chain))
         };
         Ok(Some((id, chain)))
+    }
+
+    /// The object a handle names, as sent by an owner.
+    pub(crate) fn object_of(&self, handle: &[u8]) -> Result<ObjectId> {
+        object::parse(handle)
+    }
+
+    /// The folder whose chain is `chain`: each name is looked for by its inode
+    /// number. STALE if it is not there.
+    pub(crate) fn folder_at(&self, core: &Core, chain: &[NodeId]) -> Result<ObjectId> {
+        let server = AsServer::server();
+        let mut here = self.root.id;
+        for node in chain.iter().skip(1) {
+            let pin = self.pin_of(core, here)?;
+            let dir = disk::server::flushable(&server, &pin)?;
+            let mut found = None;
+            for entry in fs::Dir::new(dir)? {
+                let entry = entry?;
+                let name = entry.file_name().to_bytes();
+                if entry.ino() != node.0 || matches!(name, b"." | b"..") {
+                    continue;
+                }
+                let file = disk::server::lookup(&server, &pin, name, None)?;
+                found = Some(object::of(&self.identity_key, &file)?);
+                break;
+            }
+            here = found.ok_or(STALE)?;
+        }
+        Ok(here)
     }
 
     /// The chain of the folder a handle names, for GRANT.

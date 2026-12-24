@@ -1,8 +1,8 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ALONE, CUT, DURABLE, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED, REVOKED,
-    SERVED, STREAMED, TWO, check,
+    ALONE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED,
+    REVOKED, SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -485,4 +485,20 @@ fn flush_fails() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, SERVED, LOST]);
+}
+
+/// An owner that stops answering while a plain client waits for its file.
+#[test]
+fn silent_for_a_day() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        ticks: 2,
+        days: 1,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, LAPSED, ENDED, LOST]);
 }
