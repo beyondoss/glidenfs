@@ -2,12 +2,12 @@ F3: the last grant goes under a change still running.
 verus: refused
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -315,7 +315,7 @@
-     // The last grant stays while a change runs.
+@@ -319,7 +319,7 @@
      if let Some(l) = row {
          let log = s.logs[l];
--        if log.started > log.applied && !other_grant(&s, owner, i) {
-+        if log.started > log.applied && !other_grant(&s, owner, i) && i > i {
-             return (s, Reply::Wait);
-         }
-     }
+         assert(sound(s.logs@[l as int]));
+-        if log.started.0 > log.applied.0 && !other_grant(&s, owner, number) {
++        if log.started.0 > log.applied.0 && !other_grant(&s, owner, number) && number.0 == 0 {
+             let ghost before = s;
+             let s = put(s, l, Log { asked: log.started, ..log });
+             proof {

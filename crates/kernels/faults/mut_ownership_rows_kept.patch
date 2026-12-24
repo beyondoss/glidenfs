@@ -1,14 +1,13 @@
-The log of an owner that holds nothing is never forgotten.
+The log of an owner that is over is never forgotten.
 verus: refused
-tests: nothing_is_kept_about_an_ended_owner
 --- a/crates/kernels/src/ownership/server/tidy.rs
 +++ b/crates/kernels/src/ownership/server/tidy.rs
-@@ -130,7 +130,7 @@
+@@ -140,7 +140,7 @@
          decreases s.logs.len() - i,
      {
          let log = s.logs[i];
--        if owns(&s.grants, log.owner) {
-+        if true {
+-        if owns(&s.grants, log.owner) || log.started.0 == log.applied.0 && !(log.ending
++        if true || log.started.0 == log.applied.0 && !(log.ending
+             && log.durable.0 == log.applied.0) {
              i += 1;
          } else {
-             if log.applied > floor {

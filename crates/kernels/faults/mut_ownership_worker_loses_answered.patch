@@ -3,12 +3,12 @@ verus: refused
 tests: scenarios::holder_crash
 --- a/crates/kernels/src/ownership/holder/life.rs
 +++ b/crates/kernels/src/ownership/holder/life.rs
-@@ -27,7 +27,7 @@
-         end(result) == h.written,
-         result.entries@ == h.entries@.subrange(0, h.written - h.base),
+@@ -29,7 +29,7 @@
+         end(result) == h.written.0,
+         result.entries@ == h.entries@.subrange(0, h.written.0 - h.base.0),
  {
--    let keep = h.written - h.base;
-+    let keep = h.applied - h.base;
+-    let keep = h.written.0 - h.base.0;
++    let keep = h.applied.0 - h.base.0;
      truncate(h, keep)
  }
  

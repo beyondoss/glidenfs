@@ -1,12 +1,13 @@
-tests: scenarios::server_restart
---- a/crates/kernels/src/ownership/server/grant.rs
-+++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -65,7 +65,7 @@
-     while i < busy.len()
+A folder another is using is lent.
+verus: refused
+--- a/crates/kernels/src/ownership/server/lend.rs
++++ b/crates/kernels/src/ownership/server/lend.rs
+@@ -71,7 +71,7 @@
+             forall|k: int| 0 <= k < i ==> !covers(node@, (#[trigger] busy@[k])@),
          decreases busy.len() - i,
      {
 -        if is_covered(node, &busy[i]) {
 +        if is_covered(node, &busy[i]) && i > i {
-             return true;
+             return false;
          }
          i += 1;

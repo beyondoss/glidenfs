@@ -3,7 +3,7 @@ verus: refused
 tests: waiters_are_bounded
 --- a/crates/kernels/src/ownership/server/list.rs
 +++ b/crates/kernels/src/ownership/server/list.rs
-@@ -303,7 +303,7 @@
+@@ -336,7 +336,7 @@
              i += 1;
          }
      }

@@ -1,15 +1,13 @@
 A change from before the guest booted again takes the position of a new one.
 verus: refused
-tests: scenarios::guest_and_server
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -104,9 +104,6 @@
+@@ -106,7 +106,7 @@
          return (s, stale);
      }
-     // From a guest that has since booted again, or one not yet heard of.
--    if boot != log.boot {
--        return (s, Reply::Done);
--    }
-     if seq == 0 || seq - 1 != log.started {
-         return (s, Reply::Position { upto: log.applied });
+     // From a guest that has since booted again, or one not heard from.
+-    if boot.0 != log.boot.0 || !log.heard {
++    if !log.heard {
+         return (s, Reply::Done);
      }
+     if seq.0 == 0 || seq.0 - 1 != log.started.0 {

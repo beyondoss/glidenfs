@@ -1,0 +1,13 @@
+F9: a second SYNC is answered while the first flush is still writing.
+verus: refused
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -246,7 +246,7 @@
+         return (s, Reply::Done);
+     }
+     if log.applied.0 >= upto.0 {
+-        if log.flushing {
++        if log.flushing && log.ending {
+             return (s, Reply::Wait);
+         }
+         let ghost before = s;

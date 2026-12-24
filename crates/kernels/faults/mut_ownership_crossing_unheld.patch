@@ -1,0 +1,14 @@
+H8: what a crossing names is changed beside it.
+verus: refused
+tests: scenarios::borders
+--- a/crates/kernels/src/ownership/holder/call.rs
++++ b/crates/kernels/src/ownership/holder/call.rs
+@@ -471,7 +471,7 @@
+         return (h, Answer::Wait);
+     }
+     let reads = matches!(asked.kind, Kind::Read);
+-    if blocked(&h.crossings, &asked.names, reads) {
++    if blocked(&h.crossings, &asked.names, reads) && reads && !reads {
+         return (h, Answer::Wait);
+     }
+     let outside = matches!(asked.kind, Kind::Outside);

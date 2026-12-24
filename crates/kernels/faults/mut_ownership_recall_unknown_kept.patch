@@ -1,0 +1,13 @@
+M10: a grant the holder forgot is never given back.
+tests: scenarios::reboot_with_a_tail
+--- a/crates/kernels/src/ownership/holder/grants.rs
++++ b/crates/kernels/src/ownership/holder/grants.rs
+@@ -166,7 +166,7 @@
+             if h.seen.0 < number.0 {
+                 h.seen = number;
+             }
+-            (h, Tell::Release { number })
++            (h, Tell::Done)
+         },
+     }
+ }

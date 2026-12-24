@@ -1,12 +1,12 @@
 verus: refused
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -107,7 +107,7 @@
-     if boot != log.boot {
+@@ -109,7 +109,7 @@
+     if boot.0 != log.boot.0 || !log.heard {
          return (s, Reply::Done);
      }
--    if seq == 0 || seq - 1 != log.started {
-+    if seq == 0 || seq <= log.started {
+-    if seq.0 == 0 || seq.0 - 1 != log.started.0 {
++    if seq.0 == 0 || seq.0 <= log.started.0 {
          return (s, Reply::Position { upto: log.applied });
      }
-     let s = put(s, i, Log { started: seq, ..log });
+     let ghost before = s;
