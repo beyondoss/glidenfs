@@ -6,7 +6,7 @@ use crate::{
 };
 use glidenfs_client::nfs::{
     Access, Error, How, Kept, KeptRef, LockOwner, Memory, OpenId, OpenState, Opened, Range,
-    Session, Special, Store, Unique,
+    Session, Special, Store, Unique, Unkept,
 };
 use glidenfs_wire::status::{NOENT, STALE};
 use std::{
@@ -23,14 +23,14 @@ impl Store for Slow {
     fn session(&self) -> Option<Session> {
         self.0.session()
     }
-    fn set_session(&self, session: Session) {
-        self.0.set_session(session);
+    fn set_session(&self, session: Session) -> Result<(), Unkept> {
+        self.0.set_session(session)
     }
     fn sequence(&self, slot: u32) -> u32 {
         self.0.sequence(slot)
     }
-    fn set_slot(&self, slot: u32, sequence: u32, kept: Option<KeptRef<'_>>) {
-        self.0.set_slot(slot, sequence, kept);
+    fn set_slot(&self, slot: u32, sequence: u32, kept: Option<KeptRef<'_>>) -> Result<(), Unkept> {
+        self.0.set_slot(slot, sequence, kept)
     }
     fn kept(&self) -> Vec<(u32, Kept)> {
         self.0.kept()
@@ -43,10 +43,10 @@ impl Store for Slow {
         std::thread::sleep(Duration::from_millis(20));
         found
     }
-    fn add_open(&self, open: Opened) -> bool {
+    fn add_open(&self, open: Opened) -> Result<bool, Unkept> {
         self.0.add_open(open)
     }
-    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> bool {
+    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> Result<bool, Unkept> {
         self.0.change_open(id, change)
     }
     fn drop_open(&self, id: OpenId) {

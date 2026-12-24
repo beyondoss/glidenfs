@@ -15,6 +15,12 @@ const LEASE_TIME: u32 = 10;
 const FILEID: u32 = 20;
 const MAXREAD: u32 = 30;
 const MAXWRITE: u32 = 31;
+const FILES_AVAIL: u32 = 21;
+const FILES_FREE: u32 = 22;
+const FILES_TOTAL: u32 = 23;
+const SPACE_AVAIL: u32 = 42;
+const SPACE_FREE: u32 = 43;
+const SPACE_TOTAL: u32 = 44;
 const MODE: u32 = 33;
 const NUMLINKS: u32 = 35;
 const OWNER: u32 = 36;
@@ -103,6 +109,41 @@ fn id(x: &mut Input<'_>) -> Result<u32> {
         .ok()
         .and_then(|name| name.parse().ok())
         .ok_or(Error::Protocol("an owner that is not a number"))
+}
+
+/// What the file system holds, in bytes and in files.
+const SPACE: [u32; 6] = [
+    FILES_AVAIL,
+    FILES_FREE,
+    FILES_TOTAL,
+    SPACE_AVAIL,
+    SPACE_FREE,
+    SPACE_TOTAL,
+];
+
+/// The file system's room: bytes and files.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Usage {
+    /// Bytes: all, free, and free to the caller.
+    pub bytes: [u64; 3],
+    /// Files: all, free, and free to the caller.
+    pub files: [u64; 3],
+}
+
+/// The bitmap that asks for [`Usage`].
+pub(super) fn wanted_space(out: &mut Output) {
+    bitmap(out, &SPACE);
+}
+
+/// A fattr4 asked for with [`wanted_space`].
+pub(super) fn read_space(x: &mut Input<'_>) -> Result<Usage> {
+    let mut x = values(x, &SPACE)?;
+    let [files_available, files_free, files] = [x.quad()?, x.quad()?, x.quad()?];
+    let [available, free, bytes] = [x.quad()?, x.quad()?, x.quad()?];
+    Ok(Usage {
+        bytes: [bytes, free, available],
+        files: [files, files_free, files_available],
+    })
 }
 
 /// A fattr4 asked for with [`wanted`].

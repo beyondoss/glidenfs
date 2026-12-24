@@ -1,0 +1,343 @@
+//! Opens, data, listings and locks of files that are not owned. Data is
+//! written stable, so nothing is kept here that a restarted server could lose
+//! and fsync has only the log to wait for.
+use super::{Asked, Handled, Mount, Reply, Step, attr, held, rule};
+use crate::{
+    cache,
+    fuse::{Lock, LockKind, reply},
+    nfs::{self, Access, How, LockOwner, OpenId, Range},
+    tree,
+};
+use glidenfs_kernels::ownership::{
+    NodeId,
+    holder::{Event, Saved},
+};
+use glidenfs_wire::attr::Attr;
+use rustix::io::Errno;
+
+/// `O_ACCMODE` and `O_EXCL`.
+const ACCESS_MODE: u32 = 3;
+const EXCLUSIVE: u32 = 0o200;
+/// The most bytes of one READ answered.
+const MOST_READ: u32 = 1 << 20;
+/// The offsets of `.` and `..`; the server's cookies start at 3.
+const DOT: u64 = 1;
+const DOT_DOT: u64 = 2;
+
+fn access(flags: u32) -> Access {
+    match flags & ACCESS_MODE {
+        0 => Access::Read,
+        1 => Access::Write,
+        _ => Access::Both,
+    }
+}
+
+fn range(lock: Lock) -> Range {
+    Range {
+        lo: lock.start,
+        hi: lock.end,
+        write: lock.kind == LockKind::Write,
+    }
+}
+
+/// Every byte.
+const ALL: Range = Range {
+    lo: 0,
+    hi: u64::MAX,
+    write: false,
+};
+
+impl Mount {
+    pub(super) fn open(&self, asked: &mut Asked<'_, '_>, flags: u32) -> Handled {
+        let handle = self.object(asked, false)?;
+        let (id, _) = asked
+            .once
+            .open_handle(&asked.cred, &handle.0, access(flags))?;
+        crate::sync::lock(&self.opens).insert(id.0, asked.node);
+        Ok(Reply::Data(reply::opened(id.0, cache::OPEN_FLAGS).to_vec()))
+    }
+
+    pub(super) fn create(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        name: &[u8],
+        flags: u32,
+        mode: u32,
+    ) -> Handled {
+        let node = asked.node;
+        self.to_server(asked.unique, |s| rule::named(s, node, name), true)?;
+        let folder = held(&self.owner.state(), node)?;
+        let mode = mode & 0o7777;
+        let how = if flags & EXCLUSIVE != 0 {
+            How::Exclusive(mode, asked.unique.to_be_bytes())
+        } else {
+            How::Create(mode)
+        };
+        let (id, object) = asked
+            .once
+            .open(&asked.cred, &folder.0, name, access(flags), how)?;
+        let entry = self.found(node, name, &object)?;
+        let made = self
+            .owner
+            .state()
+            .tree
+            .of_handle(super::handle(&object.handle)?);
+        if let Some(made) = made {
+            crate::sync::lock(&self.opens).insert(id.0, made);
+        }
+        let mut data = entry.to_vec();
+        data.extend_from_slice(&reply::opened(id.0, cache::OPEN_FLAGS));
+        Ok(Reply::Data(data))
+    }
+
+    /// The node `file` is open on, once a call about it may go to the server.
+    fn opened(&self, asked: &Asked<'_, '_>, changes: bool) -> Result<(), Step> {
+        let node = asked.node;
+        self.to_server(asked.unique, |s| vec![rule::chain(s, node)], changes)
+    }
+
+    pub(super) fn read(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        file: u64,
+        offset: u64,
+        size: u32,
+    ) -> Handled {
+        self.opened(asked, false)?;
+        let mut data = vec![0; usize::try_from(size.min(MOST_READ)).unwrap_or(0)];
+        let read = self.client.read(OpenId(file), offset, &mut data)?;
+        data.truncate(read);
+        Ok(Reply::Data(data))
+    }
+
+    /// Where the bytes of an `O_APPEND` write go: the end as the server has
+    /// it, chosen once for this request.
+    fn append_at(&self, asked: &mut Asked<'_, '_>) -> Result<u64, Step> {
+        if let Some(chosen) = asked.request.noted() {
+            return Ok(chosen);
+        }
+        let handle = held(&self.owner.state(), asked.node)?;
+        let attr: Attr = self.client.getattr(&asked.cred, &handle.0)?;
+        asked.request.note(attr.size);
+        Ok(attr.size)
+    }
+
+    pub(super) fn write(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        file: u64,
+        offset: u64,
+        data: &[u8],
+        append: bool,
+        kill: bool,
+    ) -> Handled {
+        self.opened(asked, true)?;
+        if kill {
+            let handle = held(&self.owner.state(), asked.node)?;
+            if let Some(mode) = self.kill(asked, handle)? {
+                let set = glidenfs_wire::owner::SetAttr {
+                    mode: Some(mode),
+                    ..Default::default()
+                };
+                asked
+                    .once
+                    .setattr(&asked.cred, &handle.0, Some(OpenId(file)), &set)?;
+            }
+        }
+        let at = if append {
+            cache::write_at(offset, true, false, self.append_at(asked)?)
+        } else {
+            offset
+        };
+        self.client.write(OpenId(file), at, data, true)?;
+        let written = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        Ok(Reply::Data(reply::size(written).to_vec()))
+    }
+
+    pub(super) fn release(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        file: u64,
+        flock: Option<u64>,
+    ) -> Handled {
+        self.opened(asked, false)?;
+        if let Some(owner) = flock {
+            asked.once.unlock(OpenId(file), LockOwner(owner), ALL)?;
+        }
+        asked.once.close(OpenId(file))?;
+        crate::sync::lock(&self.opens).remove(&file);
+        Ok(Reply::Data(Vec::new()))
+    }
+
+    /// Every `close`: POSIX locks of the process go, through whichever open
+    /// of the file they were taken.
+    pub(super) fn flush(&self, asked: &mut Asked<'_, '_>, file: u64, owner: u64) -> Handled {
+        let node = asked.node;
+        let opens: Vec<u64> = {
+            let known = crate::sync::lock(&self.opens);
+            let same = known.iter().filter(|(_, n)| **n == node);
+            same.map(|(id, _)| *id).chain([file]).collect()
+        };
+        for open in opens {
+            match self.client.request(nfs::Unique(asked.unique)).unlock(
+                OpenId(open),
+                LockOwner(owner),
+                ALL,
+            ) {
+                Ok(()) | Err(nfs::Error::NotOpen) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Reply::Data(Vec::new()))
+    }
+
+    /// Everything logged before the call is durable at the server: what is not
+    /// owned was written stable.
+    pub(super) fn fsync(&self, asked: &mut Asked<'_, '_>) -> Handled {
+        let noted = self.note(asked.unique).fsync;
+        let (upto, saved, seen) = {
+            let state = self.owner.state();
+            let holder = state.owned.holder();
+            let upto =
+                noted.unwrap_or_else(|| glidenfs_kernels::ownership::holder::log_end(holder));
+            (upto, state.owned.saved(upto), state.ends())
+        };
+        match saved {
+            Saved::Yes => Ok(Reply::Data(Vec::new())),
+            Saved::Lost => Ok(Reply::Fail(Errno::IO)),
+            Saved::NotYet => {
+                if noted.is_none() {
+                    self.remember(asked.unique, |note| note.fsync = Some(upto));
+                    // Sync now, not when the change is a second old.
+                    let wanted = Event::Wanted { upto };
+                    self.owner.event(wanted, self.owner.clock())?;
+                }
+                Err(Step::Park { seen })
+            }
+        }
+    }
+
+    pub(super) fn statfs(&self, asked: &mut Asked<'_, '_>) -> Handled {
+        let root = held(&self.owner.state(), tree::ROOT)?;
+        let usage = self.client.space(&asked.cred, &root.0)?;
+        let block = 4096u64;
+        let [all, free, available] = usage.bytes.map(|bytes| bytes / block);
+        let [files, files_free, _] = usage.files;
+        let space = reply::Space {
+            blocks: [all, free, available],
+            files: [files, files_free],
+            block: 4096,
+        };
+        Ok(Reply::Data(reply::statfs(space).to_vec()))
+    }
+
+    pub(super) fn getlk(&self, file: u64, owner: u64, lock: Lock) -> Handled {
+        let free = self
+            .client
+            .test_lock(OpenId(file), LockOwner(owner), range(lock))?;
+        // The server does not say who has it in the way.
+        let answer = if free {
+            Lock {
+                kind: LockKind::Unlock,
+                ..lock
+            }
+        } else {
+            Lock {
+                start: 0,
+                end: u64::MAX >> 1,
+                kind: LockKind::Write,
+                pid: 0,
+            }
+        };
+        Ok(Reply::Data(reply::lock(answer).to_vec()))
+    }
+
+    pub(super) fn setlk(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        file: u64,
+        owner: u64,
+        lock: Lock,
+        wait: bool,
+    ) -> Handled {
+        let (id, owner) = (OpenId(file), LockOwner(owner));
+        if lock.kind == LockKind::Unlock {
+            asked.once.unlock(id, owner, range(lock))?;
+            return Ok(Reply::Data(Vec::new()));
+        }
+        match asked.once.lock(id, owner, range(lock)) {
+            Ok(()) => Ok(Reply::Data(Vec::new())),
+            Err(nfs::Error::Status { status, .. }) if status == glidenfs_wire::status::DENIED => {
+                if wait {
+                    Err(Step::Again)
+                } else {
+                    Ok(Reply::Fail(Errno::AGAIN))
+                }
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// The inode number and `d_type` of a listed name.
+fn listed(node: Option<NodeId>, entry: &nfs::Entry) -> (u64, u32) {
+    let ino = node.map_or(entry.attr.fileid, tree::ino);
+    (ino, attr::entry_type(entry.attr.kind))
+}
+
+/// A listing's reply being filled from the server's pages.
+struct Filling {
+    out: reply::Dirents,
+    full: bool,
+}
+
+impl Mount {
+    pub(super) fn readdir(&self, asked: &mut Asked<'_, '_>, offset: u64, size: u32) -> Handled {
+        let handle = self.object(asked, false)?;
+        let node = asked.node;
+        let mut filling = Filling {
+            out: reply::Dirents::new(size),
+            full: false,
+        };
+        let dots: [(u64, &[u8]); 2] = [(DOT, b"."), (DOT_DOT, b"..")];
+        for (next, name) in dots {
+            if offset < next && !filling.full {
+                let kind = attr::entry_type(glidenfs_wire::attr::FileType::Directory);
+                filling.full = !filling.out.push(tree::ino(node), next, kind, name, None);
+            }
+        }
+        let mut cookie = if offset > DOT_DOT { offset } else { 0 };
+        // A cookie counts only with the verifier the server gave out, which a
+        // successor asks for again.
+        let mut verifier = crate::sync::lock(&self.listings).get(&node).copied();
+        if cookie != 0 && verifier.is_none() {
+            let first = self.client.readdir(&asked.cred, &handle.0, 0, [0; 8])?;
+            verifier = Some(first.verifier);
+        }
+        let mut verifier = verifier.unwrap_or_default();
+        while !filling.full {
+            let page = self
+                .client
+                .readdir(&asked.cred, &handle.0, cookie, verifier)?;
+            verifier = page.verifier;
+            crate::sync::lock(&self.listings).insert(node, verifier);
+            let state = self.owner.state();
+            for entry in &page.entries {
+                let known = match state.tree.find(node, &entry.name) {
+                    tree::Find::Node(known) => Some(known),
+                    tree::Find::Absent | tree::Find::Unknown => None,
+                };
+                let (ino, kind) = listed(known, entry);
+                if !filling.out.push(ino, entry.cookie, kind, &entry.name, None) {
+                    filling.full = true;
+                    break;
+                }
+                cookie = entry.cookie;
+            }
+            if page.end || page.entries.is_empty() {
+                break;
+            }
+        }
+        Ok(Reply::Data(filling.out.bytes().to_vec()))
+    }
+}

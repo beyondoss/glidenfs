@@ -179,6 +179,13 @@ impl Client {
         seen
     }
 
+    /// Every open the server has, with the handle of its file.
+    pub fn opens(&self) -> Vec<(OpenId, Vec<u8>)> {
+        let opens = self.store.opens().into_iter();
+        let open = opens.filter(|open| matches!(open.state, OpenState::Open(_)));
+        open.map(|open| (open.id, open.handle)).collect()
+    }
+
     /// What a call on the open `id` names it by.
     pub(super) fn target(&self, id: OpenId) -> Result<Target> {
         self.view(id, |open, stateid| Target {
@@ -217,7 +224,7 @@ impl Client {
             access,
             state: OpenState::Pending,
             locks: Vec::new(),
-        });
+        })?;
         added
             .then_some(id)
             .ok_or(Error::Protocol("an open-owner used twice"))
@@ -304,10 +311,11 @@ impl Request<'_> {
                 return Err(e);
             }
         };
+        // The record is there since before OPEN was sent: this replaces it.
         client.store.change_open(id, &mut |open| {
             open.handle.clone_from(&node.handle);
             open.state = OpenState::Open(stateid);
-        });
+        })?;
         Ok((id, node))
     }
 

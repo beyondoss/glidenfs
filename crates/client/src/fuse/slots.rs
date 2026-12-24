@@ -35,12 +35,12 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Condvar, Mutex, PoisonError,
-        atomic::{AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
 };
 
 /// The layout of the whole file. A successor that speaks another refuses.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAGIC: [u8; 8] = *b"GNFSSLOT";
 /// Magic, version, slots, max_write.
 const PREFIX: usize = 20;
@@ -61,6 +61,9 @@ pub(super) struct Notes {
     pub(super) tries: AtomicU8,
     /// The caller gave up: it may not wait.
     pub(super) interrupted: AtomicU8,
+    /// What the server chose for this request and a successor must choose
+    /// again, plus one; 0 for nothing.
+    pub(super) noted: AtomicU64,
 }
 
 /// Where each part of the file is.
@@ -118,6 +121,18 @@ pub(super) fn memory(config: Config) -> io::Result<OwnedFd> {
     Ok(file)
 }
 
+/// Have `bytes` more follow the slots in `file`, and say where they start.
+pub(super) fn reserve(file: &OwnedFd, config: Config, bytes: u64) -> io::Result<u64> {
+    let start = reserved(config)?;
+    rustix::fs::ftruncate(file, start.saturating_add(bytes))?;
+    Ok(start)
+}
+
+/// Where the bytes that follow the slots start.
+pub(super) fn reserved(config: Config) -> io::Result<u64> {
+    Ok(Layout::of(config)?.total().next_multiple_of(PAGE) as u64)
+}
+
 /// Refuse a file another version, or another configuration, laid out.
 fn check(file: BorrowedFd<'_>, config: Config) -> io::Result<()> {
     let mut found = [0; PREFIX];
@@ -164,6 +179,25 @@ fn claim(file: &OwnedFd) -> io::Result<OwnedFd> {
         io::Error::new(io::ErrorKind::ResourceBusy, why)
     })?;
     Ok(own.into())
+}
+
+/// The requests servers before this one took and did not answer.
+pub(super) fn held(file: &OwnedFd, config: Config) -> io::Result<Vec<u64>> {
+    let layout = Layout::of(config)?;
+    check(file.as_fd(), config)?;
+    let slots = (0..config.slots).map(|i| layout.header + i * layout.slot);
+    let parked = (0..PARKED).map(|i| layout.locked() + i * PARKED_SIZE);
+    let mut all = Vec::new();
+    for at in slots.chain(parked) {
+        let mut header = [0; IN_HEADER];
+        rustix::io::pread(file, &mut header, at as u64)?;
+        all.extend(
+            Header::read(&header)
+                .filter(|h| h.len != 0)
+                .map(|h| h.unique),
+        );
+    }
+    Ok(all)
 }
 
 /// Hand every request a dead server held to `answer`, and forget it. Refused
@@ -218,7 +252,8 @@ pub(super) struct Memory {
 pub(super) fn map(file: &OwnedFd, config: Config) -> io::Result<Memory> {
     let layout = Layout::of(config)?;
     check(file.as_fd(), config)?;
-    if rustix::fs::fstat(file)?.st_size != i64::try_from(layout.total()).unwrap_or(-1) {
+    // What follows the slots is the caller's ([`reserve`]).
+    if rustix::fs::fstat(file)?.st_size < i64::try_from(layout.total()).unwrap_or(i64::MAX) {
         return Err(io::Error::other("the slot file has the wrong length"));
     }
     let claimed = claim(file)?;
@@ -349,6 +384,7 @@ impl Slot {
         self.committed().store(0, Ordering::Release);
         self.notes.tries.store(0, Ordering::Relaxed);
         self.notes.interrupted.store(0, Ordering::Relaxed);
+        self.notes.noted.store(0, Ordering::Relaxed);
         if let Some(pool) = self.pool.take() {
             pool.put(self);
         }
@@ -434,7 +470,8 @@ mod tests {
         assert!(check(file.as_fd(), other).is_err());
         rustix::io::pwrite(&file, &(VERSION + 1).to_ne_bytes(), 8)?;
         let refused = check(file.as_fd(), config).err().map(|e| e.to_string());
-        assert!(refused.is_some_and(|m| m.contains("layout version 2")));
+        let named = format!("layout version {}", VERSION + 1);
+        assert!(refused.is_some_and(|m| m.contains(&named)));
         Ok(())
     }
 }

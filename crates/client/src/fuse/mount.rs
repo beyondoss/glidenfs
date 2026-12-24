@@ -57,6 +57,24 @@ impl Device {
         Ok(())
     }
 
+    /// The requests of earlier servers that have no answer: what
+    /// [`serve`](super::serve) will hand out again.
+    pub fn unanswered(&self, config: Config) -> io::Result<Vec<u64>> {
+        super::slots::held(&self.memory, config)
+    }
+
+    /// Have `bytes` more of the memory file outlive the servers, for what
+    /// the caller keeps there. Once, before any server starts.
+    pub fn reserve(&self, config: Config, bytes: u64) -> io::Result<()> {
+        super::slots::reserve(&self.memory, config, bytes).map(drop)
+    }
+
+    /// The memory file, and where in it the reserved bytes start.
+    pub fn reserved(&self, config: Config) -> io::Result<(File, u64)> {
+        let file = File::from(self.memory.try_clone()?);
+        Ok((file, super::slots::reserved(config)?))
+    }
+
     /// How many servers have got as far as serving: what tells a supervisor
     /// that a start worked.
     pub fn served(&self) -> io::Result<u64> {

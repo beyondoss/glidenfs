@@ -25,6 +25,7 @@ mod rpc;
 mod session;
 mod store;
 
+pub use attr::Usage;
 pub use decide::Class;
 pub use files::{Entry, Listing, Node, Special};
 pub use glidenfs_kernels::{opcode::OpCode, range::Range};
@@ -38,7 +39,7 @@ pub use request::Request;
 pub use rpc::{Cred, Route};
 pub use store::{
     ClientId, Kept, KeptRef, LockOwner, Locks, Memory, OpenId, OpenState, Opened, Session,
-    SessionId, Stateid, Store, Unique,
+    SessionId, Stateid, Store, Unique, Unkept,
 };
 
 use crate::{log, sync::lock};
@@ -74,10 +75,18 @@ pub enum Error {
     Lost,
     /// No open the server has goes by this id.
     NotOpen,
+    /// It could not be written down, so it was not done, or was undone.
+    Unkept(Unkept),
     /// A reply that does not decode, or a value too long to send.
     Malformed(Malformed),
     /// A reply that decodes and makes no sense.
     Protocol(&'static str),
+}
+
+impl From<Unkept> for Error {
+    fn from(error: Unkept) -> Self {
+        Self::Unkept(error)
+    }
 }
 
 impl From<Malformed> for Error {
@@ -96,6 +105,9 @@ impl std::fmt::Display for Error {
             Self::Later => f.write_str("the server says not now"),
             Self::Lost => f.write_str("state was lost in a server restart"),
             Self::NotOpen => f.write_str("not an open file"),
+            Self::Unkept(Unkept::Opens) => f.write_str("too many open files"),
+            Self::Unkept(Unkept::Locks) => f.write_str("too many locks"),
+            Self::Unkept(Unkept::Write(e)) => write!(f, "a record could not be kept: {e}"),
             Self::Malformed(_) => f.write_str("XDR that does not decode or fit"),
             Self::Protocol(what) => write!(f, "bad reply: {what}"),
         }
@@ -105,7 +117,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Unreachable(Some(e)) => Some(e),
+            Self::Unreachable(Some(e)) | Self::Unkept(Unkept::Write(e)) => Some(e),
             _ => None,
         }
     }

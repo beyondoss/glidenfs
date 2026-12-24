@@ -12,7 +12,10 @@ mod record;
 
 pub use record::Handle;
 
-use crate::kept::{Kept, Records, Slot};
+use crate::{
+    cache,
+    kept::{Kept, Records, Slot},
+};
 use effect::Role;
 use glidenfs_kernels::ownership::{Node as Chain, NodeId, Position};
 use glidenfs_wire::{
@@ -303,6 +306,56 @@ impl Tree {
         parents
             .filter_map(|folder| self.chain_through(node, folder))
             .collect()
+    }
+
+    /// The server says `name` of `folder` is gone.
+    pub fn removed(&mut self, folder: NodeId, name: &[u8]) -> io::Result<()> {
+        if self.nodes.contains_key(&folder) {
+            self.unname(folder, name)?;
+        }
+        Ok(())
+    }
+
+    /// The server moved `old` of `from` to `new` of `to`.
+    pub fn renamed(&mut self, from: NodeId, old: &[u8], to: NodeId, new: &[u8]) -> io::Result<()> {
+        let moved = match self.nodes.contains_key(&from) {
+            true => self.unname(from, old)?,
+            false => None,
+        };
+        if !self.nodes.contains_key(&to) {
+            return Ok(());
+        }
+        self.unname(to, new)?;
+        match moved {
+            Some(node) if self.nodes.contains_key(&node) => self.name(to, new, node),
+            _ => Ok(()),
+        }
+    }
+
+    /// The server's attributes of a node with no unsent change, and what to
+    /// show the guest kernel: it notices a change only by size or mtime.
+    pub fn refresh(&mut self, node: NodeId, server: Attr) -> io::Result<Attr> {
+        let known = self.nodes.get(&node).ok_or_else(unknown)?;
+        let told = |a: &Attr| cache::Told {
+            change: a.change,
+            size: a.size,
+            mtime: a.modified,
+        };
+        let before = (known.record.lookups > 0).then(|| told(&known.record.base));
+        let shown = Attr {
+            modified: cache::shown(before, told(&server)).mtime,
+            ..server
+        };
+        if known.record.base != shown {
+            self.record(node, |record| record.base = shown)?;
+        }
+        self.known(node)?.now = shown;
+        Ok(shown)
+    }
+
+    /// The node `handle` names, if the kernel was told of one.
+    pub fn of_handle(&self, handle: Handle) -> Option<NodeId> {
+        self.by_handle.get(&handle).copied()
     }
 
     /// Record that the kernel is being told of `node`, before the reply.
