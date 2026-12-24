@@ -1,0 +1,14 @@
+F3: a change counts as applied before it has run.
+verus: refused
+tests: scenarios::slow_server
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -108,7 +108,7 @@
+     if seq == 0 || seq - 1 != log.started {
+         return (s, Reply::Position { upto: log.applied });
+     }
+-    let s = put(s, i, Log { started: seq, ..log });
++    let s = put(s, i, Log { started: seq, applied: seq, ..log });
+     assert(s.logs@[i as int].owner == owner);
+     (s, Reply::Apply { seq })
+ }

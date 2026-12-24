@@ -1,0 +1,13 @@
+F17.
+tests: an_admitted_request_keeps_the_others_place
+--- a/crates/kernels/src/ownership/server/list.rs
++++ b/crates/kernels/src/ownership/server/list.rs
+@@ -233,7 +233,7 @@
+             i <= waiters.len() <= all,
+         decreases waiters.len() - i,
+     {
+-        if waiters[i].who == who && among(&waiters[i].node, touched) {
++        if waiters[i].who == who {
+             let _dropped = waiters.remove(i);
+         } else {
+             i += 1;

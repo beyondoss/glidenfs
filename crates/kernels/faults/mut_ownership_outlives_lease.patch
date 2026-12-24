@@ -1,12 +1,14 @@
-tests: scenarios::pauses
---- a/crates/kernels/src/ownership/holder.rs
-+++ b/crates/kernels/src/ownership/holder.rs
-@@ -648,7 +648,7 @@
- 
- fn deadline(sent: u64, asked_in: u64, now_in: u64) -> u64 {
-     if asked_in == now_in {
--        sent.saturating_add(LEASE_MS)
-+        sent.saturating_add(LEASE_MS).saturating_add(LEASE_MS)
-     } else {
-         0
+F14: the holder trusts the whole lease; a clock a little slow answers after the server ended it.
+verus: refused
+tests: scenarios::drift
+--- a/crates/kernels/src/ownership/holder/grants.rs
++++ b/crates/kernels/src/ownership/holder/grants.rs
+@@ -35,7 +35,7 @@
+ {
+     let mut h = h;
+     let third = h.lease / 3;
+-    let until = sent.saturating_add(third).saturating_add(third);
++    let until = sent.saturating_add(h.lease);
+     if h.until < until {
+         h.until = until;
      }

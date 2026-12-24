@@ -2,12 +2,12 @@ verus: refused
 tests: scenarios::server_restart
 --- a/crates/kernels/src/ownership/holder.rs
 +++ b/crates/kernels/src/ownership/holder.rs
-@@ -712,7 +712,7 @@
-             let end = log_end(&h);
+@@ -343,7 +343,7 @@
+         Event::Position { upto } => {
              let mut h = h;
-             if !h.lost && h.base <= upto && upto <= end {
+             if !h.lost && h.base <= upto && upto <= h.written {
 -                h.applied = upto;
-+                return (synced(h, upto), Answer::Done);
++                return (synced(h, upto, clock.now), Tell::Done);
              }
-             (h, Answer::Done)
+             (h, Tell::Done)
          },

@@ -1,13 +1,16 @@
 verus: refused
 tests: scenarios::pauses
---- a/crates/kernels/src/ownership/server.rs
-+++ b/crates/kernels/src/ownership/server.rs
-@@ -561,7 +561,7 @@
-         !(result.1.reply is Refused) ==> result.1.reply is Granted,
- {
-     let refused = Out { reply: Reply::Refused, sync: false };
--    if s.grace || s.last == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(&s.sleeping, ask.owner) || taken(
-+    if s.grace || s.last == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || taken(
-         &s.grants,
+--- a/crates/kernels/src/ownership/server/grant.rs
++++ b/crates/kernels/src/ownership/server/grant.rs
+@@ -129,10 +129,7 @@
+             return (s, Reply::Refused);
+         }
+     }
+-    if s.grace || s.last == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(
+-        &s.sleeping,
+-        ask.owner,
+-    ) || taken(&s.grants, &ask.node) || in_use(&ask.node, &ask.busy) || contended(
++    if s.grace || s.last == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || taken(&s.grants, &ask.node) || in_use(&ask.node, &ask.busy) || contended(
+         &s,
          &ask.node,
-     ) || in_use(&ask.node, &ask.busy) || contended(&s, &ask.node, now) || promised(
+         now,

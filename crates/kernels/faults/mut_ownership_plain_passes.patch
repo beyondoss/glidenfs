@@ -1,8 +1,8 @@
 verus: refused
 tests: scenarios::sharing
---- a/crates/kernels/src/ownership/server.rs
-+++ b/crates/kernels/src/ownership/server.rs
-@@ -563,7 +563,7 @@
+--- a/crates/kernels/src/ownership/server/access.rs
++++ b/crates/kernels/src/ownership/server/access.rs
+@@ -53,7 +53,7 @@
                      0 <= u < t ==> !in_the_way(*grant, who, (#[trigger] touched@[u])@, moves),
              decreases touched.len() - t,
          {

@@ -1,17 +1,19 @@
 verus: refused
 tests: scenarios::locks
---- a/crates/kernels/src/ownership/holder.rs
-+++ b/crates/kernels/src/ownership/holder.rs
-@@ -723,7 +723,7 @@
+--- a/crates/kernels/src/ownership/holder/grants.rs
++++ b/crates/kernels/src/ownership/holder/grants.rs
+@@ -169,7 +169,7 @@
      let Some(i) = held(&h.grants, number) else {
-         return (h, Answer::Done);
+         return (h, Tell::Done);
      };
 -    if !h.grants[i].returning || unsent(&h.entries, number) || locked(&h.locks, number) {
 +    if !h.grants[i].returning || unsent(&h.entries, number) {
-         return (h, Answer::Done);
+         return (h, Tell::Done);
      }
      let mut h = h;
-@@ -997,9 +997,7 @@
+--- a/crates/kernels/src/ownership/holder/due.rs
++++ b/crates/kernels/src/ownership/holder/due.rs
+@@ -151,9 +151,7 @@
                  }
                  k += 1;
              }

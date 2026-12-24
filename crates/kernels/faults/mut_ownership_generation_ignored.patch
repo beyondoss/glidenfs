@@ -1,13 +1,25 @@
+F8: a copy that has not been told answers alone beside the original.
 verus: refused
-tests: scenarios::pauses
+tests: scenarios::copies
+--- a/crates/kernels/src/ownership/holder/call.rs
++++ b/crates/kernels/src/ownership/holder/call.rs
+@@ -265,7 +265,7 @@
+     if let Kind::Unlock { id } = asked.kind {
+         return unlocked(h, id);
+     }
+-    if h.rejoining || clock.generation != h.generation {
++    if h.rejoining {
+         return (h, Answer::Wait);
+     }
+     if matches!(asked.kind, Kind::Outside) {
 --- a/crates/kernels/src/ownership/holder.rs
 +++ b/crates/kernels/src/ownership/holder.rs
-@@ -668,7 +668,7 @@
-         h.generation != generation ==> forall|node: Seq<u64>, now: u64|
-             !answers(result.grants@, node, now),
+@@ -316,7 +316,7 @@
+             ==> result.0.locks@.len() >= h.locks@.len(),
  {
--    if h.generation == generation {
-+    if h.generation <= generation {
-         return h;
-     }
-     let mut h = lapse(h);
+     // Unannounced: nothing is heard until the platform says which this is.
+-    let heard = clock.generation == h.generation || matches!(
++    let heard = true || matches!(
+         event,
+         Event::Woke { .. } | Event::Written { .. } | Event::WorkerRestarted
+             | Event::GuestRestarted { .. } | Event::Cleared

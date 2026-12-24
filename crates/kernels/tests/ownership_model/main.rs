@@ -1,5 +1,5 @@
-//! Stateright drives `ownership::server::step` and `ownership::holder::step`
-//! against two holders, one plain NFS client, a server disk, a network that
+//! Stateright drives `ownership::server::step`, `ownership::holder::call` and
+//! `ownership::holder::step` against two holders, one plain NFS client, a server disk, a network that
 //! loses, repeats and reorders, and a platform that pauses, resumes, copies
 //! and stops.
 //!
@@ -12,26 +12,21 @@
 //! messages arrive, holders ask to own again at once, time passes) serves
 //! them within a bounded number of rounds.
 //!
-//! Not covered: file contents, sizes, offsets and partial writes; attributes;
-//! wire format and authentication (an owner number is taken as proven);
-//! whether applying a change and recording its position are atomic; clocks
-//! running at different rates; performance; other tenants; more than two
-//! holders, one plain client and the files above. Locks are one lock on `f`,
-//! granted by this file; only the revocation of a lapsed one is the real
-//! courtesy kernel.
+//! What is left out is listed in `ownership`'s header.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]
+use std::collections::BTreeSet;
+
 mod scenarios;
 mod transitions;
 mod world;
 
 use glidenfs_kernels::ownership::{
-    LEASE_MS,
-    holder::{self, Answer, Due, Holder, Kind, Saved},
+    holder::{self, Answer, Clock, Due, Holder, Kind, Saved},
     server,
 };
 use stateright::{Checker, Expectation, Model, Property};
 
-use world::{Action, At, Msg, Paused, Scenario, World};
+use world::{Action, At, Change, Msg, Paused, Scenario, World};
 
 struct Owned(Scenario);
 
@@ -82,17 +77,17 @@ impl Owned {
         if side.revoked {
             out.push(Action::Heard(h));
         }
-        // A renewal that could not extend the lease is not worth sending.
-        let fresh = w.clock(h).now + LEASE_MS;
-        let due = owed(&side.h).into_iter().filter(|d| match *d {
-            Due::Renew { number } => side
-                .h
-                .grants
-                .iter()
-                .any(|g| g.number == number && g.deadline < fresh),
-            _ => true,
-        });
-        out.extend(due.map(|d| Action::Pump(h, d)));
+        if side.generation != side.h.generation {
+            out.push(Action::Wake(h));
+        }
+        if side.h.written < holder::log_end(&side.h) {
+            out.push(Action::Written(h));
+        }
+        if side.h.lost && !side.locked {
+            out.push(Action::Clear(h));
+        }
+        let due = owed(&side.h, w.clock(h));
+        out.extend(due.into_iter().map(|d| Action::Pump(h, d)));
     }
 
     fn platform_actions(&self, w: &World, h: usize, out: &mut Vec<Action>) {
@@ -104,12 +99,17 @@ impl Owned {
         if w.left.crashes > 0 && present && side.paused == Paused::No {
             out.push(Action::Crash(h));
         }
+        if w.left.reboots > 0 && present && side.paused == Paused::No && !side.announced {
+            out.push(Action::Reboot(h, true));
+            out.push(Action::Reboot(h, false));
+        }
+
         if w.left.pauses > 0 && present && side.paused == Paused::No && !side.announced {
             out.push(Action::Announce(h));
             out.push(Action::Pause(h));
         }
         if side.announced && side.paused == Paused::No {
-            let owner = h as u64;
+            let owner = w.owner(h);
             let none = !w.server.grants.iter().any(|g| g.owner == owner);
             if none && side.h.grants.is_empty() {
                 out.push(Action::Slept(h));
@@ -130,12 +130,25 @@ impl Owned {
             if w.holders[h].paused != Paused::No || self.unborn(w, h) {
                 continue;
             }
+            if w.holders[h].generation != w.holders[h].h.generation {
+                go(w, Action::Wake(h));
+            }
             if w.holders[h].locked && !w.holders[h].revoked {
                 go(w, Action::Unlock(h));
             }
-            for due in owed(&w.holders[h].h) {
+            go(w, Action::Written(h));
+            if s.nonstop && !s.files[h].is_empty() {
+                go(w, Action::Write(h, s.files[h][0]));
+            }
+            for due in owed(&w.holders[h].h, w.clock(h)) {
                 go(w, Action::Pump(h, due));
             }
+        }
+        while let Some(&(owner, _)) = w.running.first() {
+            go(w, Action::Finish(owner, true));
+        }
+        while let Some(&(owner, upto, disk)) = w.flushes.first() {
+            go(w, Action::Flushed(owner, upto, disk));
         }
         for number in w.server.recalled.clone() {
             if let Some(h) = w
@@ -145,7 +158,7 @@ impl Owned {
                 .find(|g| g.number == number)
                 .map(|g| g.owner)
             {
-                go(w, Action::Recall(usize::from(h != 0), number));
+                go(w, Action::Recall(World::holder_of(h), number));
             }
         }
         for msg in w.net.clone() {
@@ -179,6 +192,9 @@ impl Owned {
             }
         }
         go(w, Action::Try);
+        for owner in lapsed(w) {
+            go(w, Action::LeaseEnd(owner));
+        }
         go(w, Action::Tick);
     }
 
@@ -228,10 +244,20 @@ fn exclusive(m: &Owned, w: &World) -> bool {
     })
 }
 
+/// Owners whose lease has run out and who still hold something.
+fn lapsed(w: &World) -> BTreeSet<u64> {
+    w.server
+        .grants
+        .iter()
+        .map(|g| g.owner)
+        .filter(|o| !w.ended.contains(o) && w.lease.get(o).is_none_or(|&until| w.now >= until))
+        .collect()
+}
+
 /// What a holder owes, its range of entries one position at a time: any of
 /// them may be on the wire.
-fn owed(h: &Holder) -> Vec<Due> {
-    holder::due(h)
+fn owed(h: &Holder, clock: Clock) -> Vec<Due> {
+    holder::due(h, clock)
         .into_iter()
         .flat_map(|due| match due {
             Due::Entries { from, upto } => (from..=upto)
@@ -242,20 +268,45 @@ fn owed(h: &Holder) -> Vec<Due> {
         .collect()
 }
 
+/// F3: what a running change writes to is still its owner's.
+fn running_owned(m: &Owned, w: &World) -> bool {
+    w.running.iter().all(|(owner, change)| {
+        let names = World::names(&m.0, change.at).0;
+        w.server
+            .grants
+            .iter()
+            .any(|g| g.owner == *owner && names.iter().any(|n| n.starts_with(&g.node)))
+    })
+}
+
 /// R1 and R4: what a holder counts as saved is durable, and the server has a
 /// prefix of the holder's changes, in order.
 fn saved_and_ordered(_: &Owned, w: &World) -> bool {
     (0..2).all(|h| {
         let side = &w.holders[h];
         let by = h as u64;
-        let there: Vec<_> = w.disk.iter().filter(|c| c.by == by).collect();
-        let made: Vec<_> = side.history.iter().filter(|c| c.by == by).collect();
+        let mine = |c: &&Change| c.by == by && c.epoch == side.epoch;
+        let there: Vec<_> = w.disk.iter().filter(mine).collect();
+        let made: Vec<_> = side.history.iter().filter(mine).collect();
         let ordered = made.starts_with(&there);
         let base = usize::try_from(side.h.base - side.skipped).unwrap_or(usize::MAX);
         let durable = &w.disk[..w.synced];
-        let kept = side.history.iter().take(base).all(|c| durable.contains(c));
+        let kept = side
+            .history
+            .iter()
+            .take(base)
+            .all(|c| durable.contains(c) || w.cut.contains(&c.id));
         let synced = holder::saved(&side.h, side.want) != Saved::Yes || side.want <= side.h.base;
         ordered && kept && synced
+    })
+}
+
+/// After a reboot a holder knows no grant; what it kept is still its own
+/// while the server has the grant it was made under.
+fn resendable(w: &World, h: usize) -> bool {
+    w.holders[h].h.entries.iter().any(|e| {
+        let mut grants = w.server.grants.iter();
+        grants.any(|g| g.owner == w.owner(h) && g.number == e.number)
     })
 }
 
@@ -268,9 +319,13 @@ fn never_silent(_: &Owned, w: &World) -> bool {
             .history
             .iter()
             .any(|c| c.by == h as u64 && !w.disk.contains(c));
+        // Between a reboot and the server's word, and before a copy is told,
+        // the log is not yet what the programs saw.
         side.dead
+            || side.kept.is_some()
+            || side.generation != side.h.generation
             || side.history.len() as u64 + side.skipped == holder::log_end(&side.h)
-                && (!waiting || side.h.lost || !side.h.grants.is_empty())
+                && (!waiting || side.h.lost || !side.h.grants.is_empty() || resendable(w, h))
     })
 }
 
@@ -311,7 +366,7 @@ fn lock_never_silent(_: &Owned, w: &World) -> bool {
 /// R6: a sleeper that was announced owns nothing.
 fn clean_sleep(_: &Owned, w: &World) -> bool {
     w.holders.iter().enumerate().all(|(h, side)| {
-        side.paused != Paused::Clean || !w.server.grants.iter().any(|g| g.owner == h as u64)
+        side.paused != Paused::Clean || !w.server.grants.iter().any(|g| g.owner == w.owner(h))
     })
 }
 
@@ -338,7 +393,12 @@ fn served(m: &Owned, w: &World) -> bool {
                 holder::saved(&w.holders[h].h, w.holders[h].want) != Saved::NotYet
             })
     });
-    plain && fsyncs
+    let renames = (0..2).all(|h| {
+        w.holders[h].paused != Paused::No
+            || w.holders[h].blocked.is_none()
+            || m.eventually(w, |w| w.holders[h].blocked.is_none())
+    });
+    plain && fsyncs && renames
 }
 
 /// An announced pause completes without the bound while nothing fails.
@@ -348,7 +408,7 @@ fn gives_back(m: &Owned, w: &World) -> bool {
         !side.announced
             || side.paused != Paused::No
             || m.eventually(w, |w| {
-                w.holders[h].h.lost || !w.server.grants.iter().any(|g| g.owner == h as u64)
+                w.holders[h].h.lost || !w.server.grants.iter().any(|g| g.owner == w.owner(h))
             })
     })
 }
@@ -382,7 +442,7 @@ impl Model for Owned {
             }
         }
         for g in &w.server.grants {
-            let h = usize::from(g.owner != 0);
+            let h = World::holder_of(g.owner);
             if w.server.recalled.contains(&g.number) {
                 out.push(Action::Recall(h, g.number));
             }
@@ -407,6 +467,19 @@ impl Model for Owned {
         if w.left.restarts > 0 {
             out.push(Action::Restart);
         }
+        if w.left.drifts > 0 {
+            out.push(Action::Drift);
+        }
+        out.extend(lapsed(w).into_iter().map(Action::LeaseEnd));
+        if let Some(&(owner, _)) = w.running.first() {
+            out.push(Action::Finish(owner, true));
+            if w.left.fails > 0 {
+                out.push(Action::Finish(owner, false));
+            }
+        }
+        for &(owner, upto, disk) in &w.flushes {
+            out.push(Action::Flushed(owner, upto, disk));
+        }
         if !w.known {
             out.push(Action::Reclaim);
         }
@@ -430,6 +503,7 @@ impl Model for Owned {
             }),
             Property::always("one owner, and it has seen everything", exclusive),
             Property::always("saved is durable and in order", saved_and_ordered),
+            Property::always("a running change is its owner's", running_owned),
             Property::always("lost work is never silent", never_silent),
             Property::always("one lock holder", one_lock),
             Property::always("a lock is never silently gone", lock_never_silent),
@@ -444,7 +518,7 @@ impl Model for Owned {
                 let changes = w
                     .net
                     .iter()
-                    .filter(|m| matches!(m, Msg::Change { h: 0, .. }));
+                    .filter(|m| matches!(m, Msg::Change { owner: 0, .. }));
                 changes.count() > 1
             }),
             Property::sometimes(RETURNED, |_, w: &World| {
@@ -454,8 +528,14 @@ impl Model for Owned {
                 w.waiting.is_none() && usize::from(w.todo) + 1 < (1 << m.0.plain.len())
             }),
             Property::sometimes(TWO, |_, w: &World| {
-                w.server.grants.iter().any(|g| g.owner == 0)
-                    && w.server.grants.iter().any(|g| g.owner == 1)
+                w.server
+                    .grants
+                    .iter()
+                    .any(|g| World::holder_of(g.owner) == 0)
+                    && w.server
+                        .grants
+                        .iter()
+                        .any(|g| World::holder_of(g.owner) == 1)
             }),
             Property::sometimes(CUT, |_, w: &World| !w.cut.is_empty()),
             Property::sometimes(LOST, |_, w: &World| w.holders.iter().any(|s| s.h.lost)),
@@ -505,7 +585,8 @@ fn check(scenario: Scenario, witnesses: &[&str]) {
         if checker.model().property(name).expectation == Expectation::Sometimes {
             reached.push(name);
         } else {
-            println!("RED {name}: {:?}", path.into_actions());
+            let why = path.last_state().broken;
+            println!("RED {name} {why:?}: {:?}", path.into_actions());
             broken.push(name);
         }
     }

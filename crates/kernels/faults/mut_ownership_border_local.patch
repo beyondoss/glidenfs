@@ -1,15 +1,14 @@
 verus: refused
 tests: scenarios::borders
---- a/crates/kernels/src/ownership/holder.rs
-+++ b/crates/kernels/src/ownership/holder.rs
-@@ -482,10 +482,6 @@ fn call(h: Holder, asked: Call, now: u64) -> (result: (Holder, Answer))
-     if h.lost {
-         return (h, Answer::Error);
+--- a/crates/kernels/src/ownership/holder/call.rs
++++ b/crates/kernels/src/ownership/holder/call.rs
+@@ -267,9 +267,6 @@
      }
--    if matches!(asked.kind, Kind::Outside) {
--        let answer = after_log(&h);
--        return (h, answer);
+     if h.rejoining || clock.generation != h.generation {
+         return (h, Answer::Wait);
 -    }
-     let number = match claim(&h.grants, &asked.names, asked.links, now) {
-         Claim::Alone { number } => number,
-         Claim::Busy => return (h, Answer::Wait),
+-    if matches!(asked.kind, Kind::Outside) {
+-        return after_log(h);
+     }
+     let fresh = clock.now < h.until;
+     let number = match claim(&h.grants, &asked.names, asked.links, asked.opened, fresh) {

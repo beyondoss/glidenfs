@@ -5,12 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glidenfs_kernels::ownership::{
     LEASE_MS, Node,
-    holder::{self, Answer, Clock, Due, Holder, Kind},
+    holder::{self, Answer, Call, Clock, Holder, Kind, Tell},
     server::{self, Reply, Server},
 };
 
 /// One step of the model's clock: two make a lease.
 pub const TICK: u64 = LEASE_MS / 2;
+/// Owner ids of holder `h` are `h` plus multiples of this.
+const IDS: u64 = 16;
 /// The plain client's owner number.
 pub const PLAIN: u64 = 9;
 
@@ -64,6 +66,12 @@ pub struct Scenario {
     pub dups: u8,
     /// The holder process alone restarts from its journal.
     pub crashes: u8,
+    /// The guest crashes and boots again, keeping all of its log or none.
+    pub reboots: u8,
+    /// Changes the server cannot run.
+    pub fails: u8,
+    /// Holder 0's clock falls a third of a lease behind, unannounced.
+    pub drifts: u8,
     /// The sandbox dies, holder and log with it.
     pub deaths: u8,
     pub restarts: u8,
@@ -76,6 +84,11 @@ pub struct Scenario {
     pub locks: [u8; 2],
     /// Holders also rename or link across their edge.
     pub borders: bool,
+    /// The server takes its time: running a change and making the volume
+    /// durable are steps of their own.
+    pub slow: bool,
+    /// A writer writes again in every round of the fair run.
+    pub nonstop: bool,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -100,6 +113,11 @@ pub const NOTHING: Scenario = Scenario {
     locks: [0, 0],
     borders: false,
     eager: false,
+    reboots: 0,
+    fails: 0,
+    drifts: 0,
+    slow: false,
+    nonstop: false,
 };
 
 /// What the plain client does.
@@ -118,37 +136,43 @@ pub enum Use {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Msg {
     Ask {
-        h: usize,
+        owner: u64,
+        boot: u64,
         at: At,
         sent: u64,
         generation: u64,
     },
     Change {
-        h: usize,
+        owner: u64,
+        boot: u64,
         number: u64,
         seq: u64,
         id: u8,
         at: At,
     },
     Sync {
-        h: usize,
+        owner: u64,
         number: u64,
     },
     Release {
-        h: usize,
+        owner: u64,
         number: u64,
     },
+    /// The lease, renewed.
     Renew {
-        h: usize,
-        number: u64,
+        owner: u64,
         sent: u64,
         generation: u64,
     },
     /// A renewal asked for after a lock was taken.
     Confirm {
-        h: usize,
+        owner: u64,
         number: u64,
         id: u64,
+    },
+    Rejoin {
+        owner: u64,
+        boot: u64,
     },
     Confirmed {
         h: usize,
@@ -172,13 +196,26 @@ pub enum Msg {
     },
     Renewed {
         h: usize,
-        number: u64,
         sent: u64,
         generation: u64,
+    },
+    Expired {
+        h: usize,
     },
     Stale {
         h: usize,
         number: u64,
+    },
+    Failed {
+        h: usize,
+    },
+    Rejoined {
+        h: usize,
+        boot: u64,
+        upto: u64,
+    },
+    Unknown {
+        h: usize,
     },
     Recall {
         h: usize,
@@ -187,9 +224,11 @@ pub enum Msg {
 }
 
 /// One change to the file system.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Change {
     pub by: u64,
+    /// Which of its logs: a holder that starts over numbers from the start.
+    pub epoch: u8,
     pub id: u8,
     pub at: At,
 }
@@ -211,12 +250,22 @@ pub struct Side {
     /// The changes its programs made, in order: change `i` has position
     /// `skipped + i + 1` in the log.
     pub history: Vec<Change>,
+    pub epoch: u8,
+    /// What its disk kept of the log at the last guest crash, until the
+    /// server has said where it got to.
+    pub kept: Option<u64>,
+    /// A rename or link waiting for the log to reach this far.
+    pub blocked: Option<(At, u64)>,
     /// Positions a new log at the server started past, none of them ours.
     pub skipped: u64,
     /// The largest position an fsync asked for.
     pub want: u64,
     pub paused: Paused,
     pub announced: bool,
+    /// The last pause was an announced one that gave everything back.
+    pub clean: bool,
+    /// A copy that has not been told so.
+    pub is_copy: bool,
     pub generation: u64,
     /// Time its clock missed while stopped.
     pub lag: u64,
@@ -233,6 +282,17 @@ pub struct Side {
     pub dead: bool,
 }
 
+impl Side {
+    /// Its log begins again, from nothing.
+    pub fn start_over(&mut self) {
+        self.history.clear();
+        self.skipped = 0;
+        self.want = 0;
+        self.kept = None;
+        self.blocked = None;
+    }
+}
+
 /// What is left of the scenario's budgets.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Left {
@@ -242,6 +302,9 @@ pub struct Left {
     pub drops: u8,
     pub dups: u8,
     pub crashes: u8,
+    pub reboots: u8,
+    pub fails: u8,
+    pub drifts: u8,
     pub deaths: u8,
     pub restarts: u8,
     pub pauses: u8,
@@ -266,6 +329,14 @@ pub struct World {
     pub plain_locked: bool,
     pub net: BTreeSet<Msg>,
     pub now: u64,
+    /// Changes told to run and not yet run, in order.
+    pub running: Vec<(u64, Change)>,
+    /// Syncs started: the position and how much of the disk each covers.
+    pub flushes: BTreeSet<(u64, u64, usize)>,
+    /// When the server's lease of each owner ends.
+    pub lease: BTreeMap<u64, u64>,
+    /// Owners whose lease ran out.
+    pub ended: BTreeSet<u64>,
     /// (grant number, node): changed by someone else since that grant.
     pub dirty: BTreeSet<(u64, At)>,
     /// Who each number was given to.
@@ -291,7 +362,11 @@ pub enum Action {
     Unlock(usize),
     Heard(usize),
     Fsync(usize),
-    Pump(usize, Due),
+    Pump(usize, holder::Due),
+    /// The server runs the oldest change of this holder's, or fails to.
+    Finish(u64, bool),
+    Flushed(u64, u64, usize),
+    LeaseEnd(u64),
     Deliver(Msg),
     Dup(Msg),
     Drop(Msg),
@@ -301,6 +376,15 @@ pub enum Action {
     Done,
     Tick,
     Crash(usize),
+    /// The guest crashes and boots again, keeping all its log or none.
+    Reboot(usize, bool),
+    Drift,
+    /// The data of every entry is in place.
+    Written(usize),
+    /// The platform says which this is.
+    Wake(usize),
+    /// Every file open at the loss is closed.
+    Clear(usize),
     Die(usize),
     /// The platform says a dead sandbox's holder is stopped.
     Report(usize),
@@ -317,12 +401,17 @@ pub enum Action {
 impl World {
     pub fn new(s: &Scenario) -> World {
         let side = |_| Side {
-            h: Holder::new(s.cap, u64::MAX),
+            h: Holder::new(LEASE_MS, s.cap, u64::MAX, 1),
             history: Vec::new(),
+            epoch: 0,
+            kept: None,
+            blocked: None,
             skipped: 0,
             want: 0,
             paused: Paused::No,
             announced: false,
+            clean: false,
+            is_copy: false,
             generation: 0,
             lag: 0,
             asked: s.asked,
@@ -344,6 +433,10 @@ impl World {
             plain_locked: false,
             net: BTreeSet::new(),
             now: 0,
+            running: Vec::new(),
+            flushes: BTreeSet::new(),
+            lease: BTreeMap::new(),
+            ended: BTreeSet::new(),
             dirty: BTreeSet::new(),
             issued: BTreeMap::new(),
             cut: BTreeSet::new(),
@@ -357,6 +450,9 @@ impl World {
                 drops: s.drops,
                 dups: s.dups,
                 crashes: s.crashes,
+                reboots: s.reboots,
+                fails: s.fails,
+                drifts: s.drifts,
                 deaths: s.deaths,
                 restarts: s.restarts,
                 pauses: s.pauses,
@@ -395,39 +491,77 @@ impl World {
         (names, links)
     }
 
+    /// The owner id of holder `h` now.
+    pub fn owner(&self, h: usize) -> u64 {
+        h as u64 + IDS * u64::from(self.holders[h].epoch)
+    }
+
+    /// Which holder an owner id was taken by.
+    pub fn holder_of(owner: u64) -> usize {
+        usize::from(!owner.is_multiple_of(IDS))
+    }
+
+    /// Holder `h` takes a new owner id: nothing sent to the old one reaches
+    /// it, and a log that starts again starts its history again.
+    pub fn new_owner(&mut self, h: usize) {
+        self.holders[h].epoch += 1;
+        self.net.retain(|m| m.for_holder() != Some(h));
+        if holder::log_end(&self.holders[h].h) == 0 {
+            let side = &mut self.holders[h];
+            let unsent = side.history.iter().filter(|c| !self.disk.contains(c));
+            self.cut.extend(unsent.map(|c| c.id));
+            side.start_over();
+        }
+    }
+
     /// What holder `h` answers to a call, without doing it.
     pub fn answer(&self, s: &Scenario, h: usize, at: At, kind: Kind) -> (Holder, Answer) {
         let (names, links) = World::told(s, at);
-        let event = holder::Event::Call { names, links, kind };
-        holder::step(self.holders[h].h.clone(), event, self.clock(h))
+        let call = Call {
+            names,
+            links,
+            opened: None,
+            kind,
+        };
+        holder::call(self.holders[h].h.clone(), call, self.clock(h))
     }
 
-    pub fn tell(&mut self, h: usize, event: holder::Event) -> Answer {
+    pub fn tell(&mut self, h: usize, event: holder::Event) -> Tell {
         let clock = self.clock(h);
-        let (next, answer) = holder::step(std::mem::take(&mut self.holders[h].h), event, clock);
+        let (next, tell) = holder::step(self.holders[h].h.clone(), event, clock);
         self.holders[h].h = next;
-        answer
+        if tell == Tell::NewOwner {
+            self.new_owner(h);
+        }
+        tell
     }
 
-    /// Run one server event and do what its answer says to the disk.
+    /// Run one server event and do what its answer says to the world.
     pub fn serve(&mut self, event: server::Event) -> Reply {
         let owners: BTreeSet<u64> = self.server.grants.iter().map(|g| g.owner).collect();
         let released = matches!(event, server::Event::Release { .. });
-        let (next, out) = server::step(std::mem::take(&mut self.server), event, self.now);
+        let done_for = match event {
+            server::Event::Finished { owner, .. } | server::Event::SyncDone { owner, .. } => {
+                Some(owner)
+            }
+            server::Event::LeaseEnded { owner } => Some(owner),
+            _ => None,
+        };
+        let (next, reply) = server::step(self.server.clone(), event, self.now);
         self.server = next;
-        if out.sync {
-            self.synced = self.disk.len();
+        if let (Reply::Flush { upto }, Some(owner)) = (reply, done_for) {
+            self.flushes.insert((owner, upto, self.disk.len()));
         }
         if !released {
             for (h, side) in self.holders.iter().enumerate() {
-                let owner = h as u64;
+                let owner = self.owner(h);
                 if owners.contains(&owner) && !self.server.grants.iter().any(|g| g.owner == owner) {
                     let unsent = side.history.iter().filter(|c| !self.disk.contains(c));
                     self.cut.extend(unsent.map(|c| c.id));
                 }
             }
         }
-        out.reply
+        reply
     }
 
     /// The file `at` names: both names of a linked file are one.
@@ -457,7 +591,12 @@ impl World {
     pub fn append(&mut self, by: u64, at: At) {
         let id = self.next_id;
         self.next_id += 1;
-        self.disk.push(Change { by, id, at });
+        self.disk.push(Change {
+            by,
+            epoch: 0,
+            id,
+            at,
+        });
     }
 
     /// Every change `h`'s programs made is on the server's disk.

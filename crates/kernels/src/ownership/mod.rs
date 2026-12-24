@@ -1,12 +1,30 @@
 //! Who owns a file or folder, and what its holder may answer without asking.
 //!
-//! [`server::step`] is the server's side and [`holder::step`] the holder's.
-//! Neither does I/O or reads a clock. A holder may run on the host or inside
-//! the sandbox; nothing here knows which. The model in
-//! `tests/ownership_model` runs these two functions.
+//! [`server::step`] is the server's side; [`holder::call`] answers a program
+//! and [`holder::step`] takes a message. None does I/O or reads a clock. A
+//! holder may run on the host or inside the sandbox; nothing here knows which.
+//! The model in `tests/ownership_model` runs these functions.
 //!
 //! A node is named by its chain from the export root. A grant on a node
 //! covers every node whose chain starts with it.
+//!
+//! # Left out
+//!
+//! The one list of what neither the proofs nor the model cover:
+//! * file contents, sizes, offsets, partial writes and attributes;
+//! * the wire format and authentication: an owner id is taken as proven, and as
+//!   one a copy does not get;
+//! * the memory and the disk a holder's state is kept in: a worker crash is
+//!   between steps, and a guest's disk keeps all of the log or none of it;
+//! * replies of the old boot reaching the new one (its connection is gone);
+//! * whether applying a change and recording its position are atomic (see
+//!   [`redo`]);
+//! * the server's lease itself (State's), and clocks running at different rates
+//!   by more than the third of a lease the holder keeps back;
+//! * a file with no name left (proved, and not modelled);
+//! * performance, other tenants, and more than two holders, one plain client and
+//!   the model's few files. Its locks are one lock on one file; only revoking a
+//!   lapsed one is the real courtesy kernel.
 #![allow(
     clippy::indexing_slicing,
     clippy::len_zero,

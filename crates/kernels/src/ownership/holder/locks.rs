@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::{Answer, Holder, Lock};
+use super::{Answer, Holder, Lock, Tell};
 
 verus! {
 
@@ -58,7 +58,7 @@ pub(super) fn lock_at(locks: &Vec<Lock>, id: u64) -> (found: Option<usize>)
 
 /// The server has taken a listed lock. One no longer listed was let go
 /// meanwhile.
-pub(super) fn established(h: Holder, id: u64) -> (result: (Holder, Answer))
+pub(super) fn established(h: Holder, id: u64) -> (result: (Holder, Tell))
     requires
         super::inv(h),
     ensures
@@ -68,16 +68,15 @@ pub(super) fn established(h: Holder, id: u64) -> (result: (Holder, Answer))
         result.0.grants == h.grants,
         result.0.entries == h.entries,
         result.0.locks@.len() == h.locks@.len(),
-        !(result.1 is Local),
 {
     match lock_at(&h.locks, id) {
         Some(i) => {
             let mut h = h;
             let lock = h.locks[i];
             h.locks.set(i, Lock { taken: true, ..lock });
-            (h, Answer::Done)
+            (h, Tell::Done)
         },
-        None => (h, Answer::Unlock { id }),
+        None => (h, Tell::Unlock { id }),
     }
 }
 
@@ -104,7 +103,8 @@ pub(super) fn confirmed(h: Holder, id: u64) -> (result: Holder)
     h
 }
 
-/// Let go of a listed lock. One that is not listed is at the server.
+/// Let go of a lock. A listed one that the server has not taken is let go
+/// here; any other is at the server.
 pub(super) fn unlocked(h: Holder, id: u64) -> (result: (Holder, Answer))
     requires
         super::inv(h),
@@ -114,15 +114,13 @@ pub(super) fn unlocked(h: Holder, id: u64) -> (result: (Holder, Answer))
         result.0.lost == h.lost,
         result.0.grants == h.grants,
         result.0.entries == h.entries,
-        result.1 is Done || result.1 is Server || result.1 is Unlock,
-        result.1 is Server ==> result.0 == h,
-        !(result.1 is Server) ==> result.0.locks@.len() + 1 == h.locks@.len(),
+        result.1 is Local || result.1 is Server,
 {
     match lock_at(&h.locks, id) {
         Some(i) => {
             let mut h = h;
             let gone = h.locks.remove(i);
-            let answer = if gone.taken { Answer::Unlock { id } } else { Answer::Done };
+            let answer = if gone.taken { Answer::Server } else { Answer::Local };
             (h, answer)
         },
         None => (h, Answer::Server),

@@ -1,8 +1,8 @@
 verus: refused
 tests: scenarios::copies
---- a/crates/kernels/src/ownership/server.rs
-+++ b/crates/kernels/src/ownership/server.rs
-@@ -343,7 +343,7 @@
+--- a/crates/kernels/src/ownership/server/list.rs
++++ b/crates/kernels/src/ownership/server/list.rs
+@@ -191,7 +191,7 @@
                      == number),
          decreases grants.len() - i,
      {

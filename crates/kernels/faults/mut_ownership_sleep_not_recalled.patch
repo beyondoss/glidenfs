@@ -1,7 +1,7 @@
 tests: scenarios::pauses
---- a/crates/kernels/src/ownership/server.rs
-+++ b/crates/kernels/src/ownership/server.rs
-@@ -735,7 +735,6 @@
+--- a/crates/kernels/src/ownership/server/access.rs
++++ b/crates/kernels/src/ownership/server/access.rs
+@@ -175,7 +175,6 @@
      match event {
          Event::WillSleep { owner } => {
              s.sleeping = with(s.sleeping, owner);

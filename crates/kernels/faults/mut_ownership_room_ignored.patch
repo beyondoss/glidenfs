@@ -1,15 +1,12 @@
 tests: scenarios::limits
---- a/crates/kernels/src/ownership/server.rs
-+++ b/crates/kernels/src/ownership/server.rs
-@@ -564,10 +564,7 @@
-     if s.grace || s.last == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(&s.sleeping, ask.owner) || taken(
-         &s.grants,
+--- a/crates/kernels/src/ownership/server/grant.rs
++++ b/crates/kernels/src/ownership/server/grant.rs
+@@ -136,7 +136,7 @@
+         &s,
          &ask.node,
--    ) || in_use(&ask.node, &ask.busy) || contended(&s, &ask.node, now) || promised(
--        &s.grants,
--        ask.owner,
--    ) >= ask.room {
-+    ) || in_use(&ask.node, &ask.busy) || contended(&s, &ask.node, now) {
-         assert(kept(s.grants@, s.grants@));
-         return (s, refused);
+         now,
+-    ) || promised(&s.grants, ask.owner) >= ask.room {
++    ) {
+         return (s, Reply::Refused);
      }
+     let mut s = s;
