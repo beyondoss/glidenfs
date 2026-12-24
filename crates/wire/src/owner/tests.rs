@@ -1,10 +1,11 @@
-//! Each message survives the wire, and no prefix of it decodes (design §2).
-//! The journal keeps entries in this form, so a torn entry must never read as
-//! another.
+//! Each message survives the wire, and no prefix of it decodes (design-client
+//! §3). The journal keeps changes in this form, so a torn one must never read
+//! as another.
 use super::*;
 use crate::{
-    attr::{FileType, Time},
-    status::{BAD_XDR, DELAY},
+    attr::{Attr, FileType, Time},
+    codec::Bytes,
+    status::{DELAY, IO},
 };
 use std::fmt::Debug;
 
@@ -28,31 +29,34 @@ fn check<'a, T: Xdr<'a> + PartialEq + Debug>(value: &T, bytes: &'a [u8]) -> Resu
     x.end()
 }
 
-fn changes() -> Vec<Change<'static>> {
-    let folder = Object::Handle(b"folder-handle");
-    let file = Object::Created(7);
-    let create = |new| Change::Create {
-        parent: folder,
-        name: b"name",
-        new,
-        mode: 0o4755,
+/// `check` on the value's own encoding.
+macro_rules! survives {
+    ($value:expr) => {{
+        let value = $value;
+        let bytes = encoded(&value)?;
+        check(&value, &bytes)?;
+    }};
+}
+
+const SESSION: SessionId = SessionId([2; 16]);
+const AT: Position = Position {
+    boot: Boot(3),
+    seq: Seq(4),
+};
+
+fn changes() -> [Change<'static>; 6] {
+    let (folder, file) = (Bytes(b"folder"), Bytes(b"file"));
+    let time = SetTime::Client {
+        time: Time {
+            seconds: u64::MAX,
+            nanos: 999_999_999,
+        },
     };
-    let time = SetTime::Client(Time {
-        seconds: -1,
-        nanos: 999_999_999,
-    });
-    vec![
-        create(New::File),
-        create(New::Directory),
-        create(New::Symlink(b"../target")),
-        create(New::Fifo),
-        create(New::Socket),
-        create(New::Block(8, 1)),
-        create(New::Character(1, 3)),
+    [
         Change::Write {
             file,
             offset: u64::MAX - 3,
-            data: b"abc",
+            data: Bytes(b"abc"),
         },
         Change::Setattr {
             object: file,
@@ -61,104 +65,114 @@ fn changes() -> Vec<Change<'static>> {
                 uid: Some(1),
                 gid: None,
                 size: Some(1 << 40),
-                accessed: Some(SetTime::Server),
+                accessed: Some(SetTime::Server {}),
                 modified: Some(time),
             },
         },
         Change::Rename {
             from: folder,
-            old: b"a",
-            to: file,
-            new: b"b",
+            old: Bytes(b"a"),
+            to: folder,
+            new: Bytes(b"b"),
         },
         Change::Link {
             object: file,
             parent: folder,
-            name: b"l",
+            name: Bytes(b"l"),
         },
         Change::Remove {
             parent: folder,
-            name: b"gone",
+            name: Bytes(b"gone"),
             directory: true,
+        },
+        Change::Remove {
+            parent: folder,
+            name: Bytes(b""),
+            directory: false,
         },
     ]
 }
 
 #[test]
-fn every_entry_survives_and_no_torn_one_reads() -> Result<()> {
+fn every_change_survives_and_no_torn_one_reads() -> Result<()> {
     for change in changes() {
-        let args = ApplyArgs {
-            grant: GrantRef {
-                session: [9; 16],
-                number: 3,
-            },
-            seq: 11,
-            entry: Entry {
-                caller: Caller {
-                    uid: 1,
-                    gid: 2,
-                    groups: vec![3, 4],
-                },
-                change,
-            },
-        };
-        let bytes = encoded(&args)?;
-        check(&args, &bytes)?;
+        survives!(ApplyArgs {
+            session: SESSION,
+            grant: GrantId(1),
+            at: AT,
+            change,
+        });
     }
     Ok(())
 }
 
 #[test]
 fn every_call_and_result_survives() -> Result<()> {
-    let grant = GrantRef {
-        session: [1; 16],
-        number: 5,
-    };
-    let call = GrantArgs {
-        session: [2; 16],
-        handle: b"h",
-    };
-    check(&call, &encoded(&call)?)?;
-    let granted = Some(Granted {
-        number: 1,
-        position: 2,
+    survives!(HelloArgs {
+        version: VERSION,
+        session: SESSION,
+        owner: OwnerId([7; 16]),
+        at: AT,
     });
-    check(&granted, &encoded(&granted)?)?;
-    let meta = MetaArgs { grant, cursor: 4 };
-    check(&meta, &encoded(&meta)?)?;
-    let page = Page {
+    survives!(Hello::Welcome {
+        applied: AT,
+        held: vec![GrantId(1), GrantId(2)],
+    });
+    survives!(Hello::Version(2));
+    survives!(GrantArgs {
+        session: SESSION,
+        handle: Bytes(b"h"),
+    });
+    survives!(Some(Granted {
+        grant: GrantId(1),
+        applied: AT,
+    }));
+    survives!(MetaArgs {
+        session: SESSION,
+        grant: GrantId(1),
+        cursor: Cursor(4),
+    });
+    survives!(Page {
         nodes: vec![Node {
             parent: 2,
-            name: b"n",
-            handle: b"fh",
+            name: Bytes(b"n"),
+            handle: Bytes(b"fh"),
             attr: Attr {
                 kind: FileType::Symlink,
                 size: 3,
                 ..Attr::default()
             },
-            target: b"abc",
+            target: Bytes(b"abc"),
         }],
-        next: Some(8),
-    };
-    check(&page, &encoded(&page)?)?;
-    let applied = Applied {
-        position: 6,
-        created: Some(b"fh"),
-    };
-    check(&applied, &encoded(&applied)?)?;
-    let holdings = Holdings {
-        recalled: vec![1],
-        held: vec![1, 2],
-    };
-    check(&holdings, &encoded(&holdings)?)
-}
-
-#[test]
-fn a_refusal_carries_no_value() -> Result<()> {
-    for said in [Ok(7_u64), Err(DELAY)] {
-        let mut out = Output::default();
-        reply(&mut out, &said)?;
-        assert_eq!(read_reply::<u64>(&mut Input(&out.0))?, said);
+        next: Some(Cursor(8)),
+    });
+    survives!(Applied { upto: AT });
+    survives!(SyncArgs {
+        session: SESSION,
+        upto: AT,
+    });
+    survives!(ReleaseArgs {
+        session: SESSION,
+        grant: GrantId(9),
+    });
+    survives!(Recall { grant: GrantId(9) });
+    survives!(Proceed {
+        handle: Bytes(b"h")
+    });
+    for answer in [
+        Answer::Done(AT),
+        Answer::Refused(DELAY),
+        Answer::Failed { at: AT, status: IO },
+    ] {
+        survives!(answer);
     }
     Ok(())
+}
+
+// A refusal that read back as success or as a lost log would be silent.
+#[test]
+fn no_refusal_is_written_as_another_answer() {
+    for status in [OK, Status(u32::MAX)] {
+        assert_eq!(encoded(&Answer::<()>::Refused(status)), Err(BAD_XDR));
+    }
 }

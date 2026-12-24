@@ -1,310 +1,148 @@
 //! The ownership program: the second RPC program on the NFS port, over which a
 //! holder is granted a folder, reads it, and sends its changes.
 //!
-//! Every call's arguments start with the session ID of a live NFS session of
-//! the same principal. Every result is an nfsstat4 and, when that is OK, the
-//! procedure's value: NFS4ERR_DELAY says ask again, NFS4ERR_STALE that the
-//! grant is gone.
+//! The holder's first call is HELLO, which names the version it speaks, itself
+//! and its boot under a live NFS session; the server binds the owner to that
+//! session's client. No call waits at the server: one that cannot run yet is
+//! answered NFS4ERR_DELAY at once, and the server calls the holder
+//! ([`procedure::PROCEED`]) on the same connection when it may be asked again.
+//! A grant the server wants back it asks for the same way
+//! ([`procedure::RECALL`]), resent until answered.
 //!
-//! A holder sends entries before it has the answer to the ones ahead of them,
-//! so an entry names an object an earlier one creates by that entry's position
-//! ([`Object::Created`]); the server has the handle by the time it runs.
+//! The message that creates an object is not here yet: how it names the new
+//! object is still being measured.
 mod entry;
-pub use entry::{Caller, Change, Entry, New, Object, SetAttr, SetTime};
+mod messages;
+pub use entry::{Change, SetAttr, SetTime};
+pub use messages::{
+    Applied, ApplyArgs, GrantArgs, Granted, Hello, HelloArgs, MetaArgs, Node, Page, Proceed,
+    Recall, ReleaseArgs, SyncArgs,
+};
 
 use crate::{
-    attr::Attr,
-    codec::{FH_SIZE, NAME_SIZE, Xdr},
-    status::OK,
+    codec::{Xdr, id, record},
+    status::{BAD_XDR, OK},
     xdr::{Input, Output, Result, Status},
 };
 
 /// The program number, in the range RFC 5531 §12 leaves to users.
 pub const PROGRAM: u32 = 0x2047_4e46;
-/// Its one version.
+/// Its one version, which [`HelloArgs`] carries too.
 pub const VERSION: u32 = 1;
-/// The longest linktext (the server's CREATE limit).
-pub const TARGET_SIZE: usize = 4096;
 
 /// The procedures, as arguments to results.
 pub mod procedure {
     /// Nothing.
     pub const NULL: u32 = 0;
+    /// [`super::HelloArgs`] to [`super::Hello`].
+    pub const HELLO: u32 = 1;
     /// [`super::GrantArgs`] to `Option<`[`super::Granted`]`>`, `None` when
-    /// refused.
-    pub const GRANT: u32 = 1;
+    /// refused: carry on with plain NFS.
+    pub const GRANT: u32 = 2;
     /// [`super::MetaArgs`] to [`super::Page`].
-    pub const META: u32 = 2;
+    pub const META: u32 = 3;
     /// [`super::ApplyArgs`] to [`super::Applied`].
-    pub const APPLY: u32 = 3;
-    /// [`super::GrantRef`] to the durable position, a `u64`.
-    pub const SYNC: u32 = 4;
-    /// [`super::GrantRef`] to nothing.
-    pub const RELEASE: u32 = 5;
-    /// [`super::Session`] to [`super::Holdings`].
-    pub const WAIT: u32 = 6;
-    /// [`super::Session`] to nothing.
+    pub const APPLY: u32 = 4;
+    /// [`super::SyncArgs`] to [`super::Position`], the durable one.
+    pub const SYNC: u32 = 5;
+    /// [`super::ReleaseArgs`] to nothing.
+    pub const RELEASE: u32 = 6;
+    /// [`super::SessionId`] to nothing.
     pub const SLEEP: u32 = 7;
-    /// [`super::Session`] to nothing.
+    /// [`super::SessionId`] to nothing.
     pub const WOKE: u32 = 8;
+    /// Server to holder: [`super::Recall`] to nothing.
+    pub const RECALL: u32 = 9;
+    /// Server to holder: [`super::Proceed`] to nothing.
+    pub const PROCEED: u32 = 10;
 }
 
-/// The NFSv4.1 session a call is made under.
-pub type Session = [u8; 16];
+id! {
+    /// The NFSv4.1 session a call is made under.
+    SessionId([u8; 16])
+}
+id! {
+    /// 128 random bits, made with the holder's journal.
+    OwnerId([u8; 16])
+}
+id! {
+    /// Names a grant; never given twice.
+    GrantId(u64)
+}
+id! {
+    /// One boot of the holder's guest; only rises.
+    Boot(u64)
+}
+id! {
+    /// A change's place in one boot's log: the first is 1.
+    Seq(u64)
+}
+id! {
+    /// Where the next page of META starts.
+    Cursor(u64)
+}
 
-impl<'a> Xdr<'a> for Session {
+record! {
+    /// A place in a holder's log. No two changes ever have the same one.
+    #[derive(Copy, Default, PartialOrd, Ord, Hash)]
+    Position {
+        /// The boot that made the change.
+        boot: Boot,
+        /// Its place in that boot.
+        seq: Seq,
+    }
+}
+
+/// What a call of the holder's comes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer<T> {
+    /// The procedure's result.
+    Done(T),
+    /// Not done: NFS4ERR_DELAY until the server calls PROCEED, NFS4ERR_STALE
+    /// when the grant is gone, or why the call is not accepted.
+    Refused(Status),
+    /// The server could not apply the change at `at` and applies nothing after
+    /// it. Every later call of this owner is answered so: the holder is lost.
+    Failed {
+        /// The change that failed.
+        at: Position,
+        /// What the file system said.
+        status: Status,
+    },
+}
+
+/// The discriminant of [`Answer::Failed`]. Zero is NFS4_OK; a refusal is its
+/// own status, none of which is this.
+const FAILED: u32 = u32::MAX;
+
+impl<'a, T: Xdr<'a>> Xdr<'a> for Answer<T> {
     fn encode(&self, out: &mut Output) -> Result<()> {
-        out.0.extend_from_slice(self);
-        Ok(())
-    }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
-        x.fixed()
-    }
-}
-
-/// Write a procedure's results.
-pub fn reply<'a, T: Xdr<'a>>(out: &mut Output, result: &Result<T>) -> Result<()> {
-    match result {
-        Ok(value) => {
-            out.word(OK.0);
-            value.encode(out)
+        match self {
+            Self::Done(value) => {
+                out.word(OK.0);
+                value.encode(out)
+            }
+            Self::Refused(status) if *status == OK || status.0 == FAILED => Err(BAD_XDR),
+            Self::Refused(status) => {
+                out.word(status.0);
+                Ok(())
+            }
+            Self::Failed { at, status } => {
+                out.word(FAILED);
+                at.encode(out)?;
+                out.word(status.0);
+                Ok(())
+            }
         }
-        Err(status) => {
-            out.word(status.0);
-            Ok(())
-        }
-    }
-}
-
-/// Read a procedure's results. The outer error says they do not decode, the
-/// inner one is what the server said.
-pub fn read_reply<'a, T: Xdr<'a>>(x: &mut Input<'a>) -> Result<Result<T>> {
-    let status = Status(x.word()?);
-    let value = if status == OK {
-        Ok(T::decode(x)?)
-    } else {
-        Err(status)
-    };
-    x.end()?;
-    Ok(value)
-}
-
-/// GRANT: own the folder or file `handle` names.
-#[derive(Debug, PartialEq, Eq)]
-pub struct GrantArgs<'a> {
-    /// The caller.
-    pub session: Session,
-    /// An NFS filehandle.
-    pub handle: &'a [u8],
-}
-
-impl<'a> Xdr<'a> for GrantArgs<'a> {
-    fn encode(&self, out: &mut Output) -> Result<()> {
-        self.session.encode(out)?;
-        out.opaque(self.handle)
     }
     fn decode(x: &mut Input<'a>) -> Result<Self> {
-        Ok(Self {
-            session: Session::decode(x)?,
-            handle: x.opaque(FH_SIZE)?,
-        })
-    }
-}
-
-/// A grant made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Granted {
-    /// Names the grant; never given twice.
-    pub number: u64,
-    /// The changes of this holder the server has applied: the next is one more.
-    pub position: u64,
-}
-
-impl<'a> Xdr<'a> for Granted {
-    fn encode(&self, out: &mut Output) -> Result<()> {
-        out.quad(self.number);
-        out.quad(self.position);
-        Ok(())
-    }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
-        Ok(Self {
-            number: x.quad()?,
-            position: x.quad()?,
-        })
-    }
-}
-
-/// A grant of the caller's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GrantRef {
-    /// The caller.
-    pub session: Session,
-    /// The grant.
-    pub number: u64,
-}
-
-impl<'a> Xdr<'a> for GrantRef {
-    fn encode(&self, out: &mut Output) -> Result<()> {
-        self.session.encode(out)?;
-        out.quad(self.number);
-        Ok(())
-    }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
-        Ok(Self {
-            session: Session::decode(x)?,
-            number: x.quad()?,
-        })
-    }
-}
-
-/// META: a page of what is under a grant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MetaArgs {
-    /// The grant.
-    pub grant: GrantRef,
-    /// 0, then [`Page::next`].
-    pub cursor: u64,
-}
-
-impl<'a> Xdr<'a> for MetaArgs {
-    fn encode(&self, out: &mut Output) -> Result<()> {
-        self.grant.encode(out)?;
-        out.quad(self.cursor);
-        Ok(())
-    }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
-        Ok(Self {
-            grant: GrantRef::decode(x)?,
-            cursor: x.quad()?,
-        })
-    }
-}
-
-/// One name under a grant. A folder is listed before what is in it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Node<'a> {
-    /// The fileid of the folder that has the name; 0 for the grant's root.
-    pub parent: u64,
-    /// Empty for the grant's root.
-    pub name: &'a [u8],
-    /// The object's NFS filehandle.
-    pub handle: &'a [u8],
-    /// The object's attributes.
-    pub attr: Attr,
-    /// The linktext of a symbolic link, else empty.
-    pub target: &'a [u8],
-}
-
-impl<'a> Xdr<'a> for Node<'a> {
-    fn encode(&self, out: &mut Output) -> Result<()> {
-        out.quad(self.parent);
-        out.opaque(self.name)?;
-        out.opaque(self.handle)?;
-        self.attr.encode(out)?;
-        out.opaque(self.target)
-    }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
-        Ok(Self {
-            parent: x.quad()?,
-            name: x.opaque(NAME_SIZE)?,
-            handle: x.opaque(FH_SIZE)?,
-            attr: Attr::decode(x)?,
-            target: x.opaque(TARGET_SIZE)?,
-        })
-    }
-}
-
-/// A page of META, at most [`crate::codec::TRANSFER`] bytes.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Page<'a> {
-    /// Names, with their objects.
-    pub nodes: Vec<Node<'a>>,
-    /// Where the next page starts; `None` after the last.
-    pub next: Option<u64>,
-}
-
-impl<'a> Xdr<'a> for Page<'a> {
-    fn encode(&self, out: &mut Output) -> Result<()> {
-        self.nodes.encode(out)?;
-        self.next.encode(out)
-    }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
-        Ok(Self {
-            nodes: Vec::decode(x)?,
-            next: Option::decode(x)?,
-        })
-    }
-}
-
-/// APPLY: change number `seq` of the holder's log.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ApplyArgs<'a> {
-    /// The grant it was made under.
-    pub grant: GrantRef,
-    /// Its position in the log.
-    pub seq: u64,
-    /// The change.
-    pub entry: Entry<'a>,
-}
-
-impl<'a> Xdr<'a> for ApplyArgs<'a> {
-    fn encode(&self, out: &mut Output) -> Result<()> {
-        self.grant.encode(out)?;
-        out.quad(self.seq);
-        self.entry.encode(out)
-    }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
-        Ok(Self {
-            grant: GrantRef::decode(x)?,
-            seq: x.quad()?,
-            entry: Entry::decode(x)?,
-        })
-    }
-}
-
-/// What the server did with an entry. A change the file system refused is an
-/// error status instead.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Applied<'a> {
-    /// Changes applied now: `seq` or more when this one is.
-    pub position: u64,
-    /// The handle of what the entry created.
-    pub created: Option<&'a [u8]>,
-}
-
-impl<'a> Xdr<'a> for Applied<'a> {
-    fn encode(&self, out: &mut Output) -> Result<()> {
-        out.quad(self.position);
-        out.word(u32::from(self.created.is_some()));
-        self.created.map_or(Ok(()), |handle| out.opaque(handle))
-    }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
-        Ok(Self {
-            position: x.quad()?,
-            created: x.boolean()?.then(|| x.opaque(FH_SIZE)).transpose()?,
-        })
-    }
-}
-
-/// WAIT: the grants the server wants back, and all it holds the caller to.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Holdings {
-    /// Give these back.
-    pub recalled: Vec<u64>,
-    /// Every grant of the caller. One it does not know of came from a reply it
-    /// lost: it releases it.
-    pub held: Vec<u64>,
-}
-
-impl<'a> Xdr<'a> for Holdings {
-    fn encode(&self, out: &mut Output) -> Result<()> {
-        self.recalled.encode(out)?;
-        self.held.encode(out)
-    }
-    fn decode(x: &mut Input<'a>) -> Result<Self> {
-        Ok(Self {
-            recalled: Vec::decode(x)?,
-            held: Vec::decode(x)?,
+        Ok(match x.word()? {
+            word if word == OK.0 => Self::Done(T::decode(x)?),
+            FAILED => Self::Failed {
+                at: Position::decode(x)?,
+                status: Status(x.word()?),
+            },
+            word => Self::Refused(Status(word)),
         })
     }
 }
