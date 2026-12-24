@@ -1,0 +1,15 @@
+OPEN(CREATE) replies before the new directory entry is durable (policy).
+powercut: --no-server
+--- a/crates/glidenfs/src/volume/execute/names.rs
++++ b/crates/glidenfs/src/volume/execute/names.rs
+@@ -55,7 +55,9 @@
+             (None, None) => Err(Errno::IO),
+         };
+         made?;
+-        self.writeback.sync(&flushable)?;
++        if staged.is_some() {
++            self.writeback.sync(&flushable)?;
++        }
+         Ok(Done::Ok)
+     }
+ 
