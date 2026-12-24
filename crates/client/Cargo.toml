@@ -36,3 +36,7 @@ rustix = { version = "1.1.6", features = ["fs", "mm", "mount", "net", "process",
 [[test]]
 name = "restart"
 harness = false
+
+[[test]]
+name = "calls"
+harness = false

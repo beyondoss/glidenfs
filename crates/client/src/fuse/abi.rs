@@ -10,14 +10,43 @@ pub mod opcode {
     pub const LOOKUP: u32 = 1;
     pub const FORGET: u32 = 2;
     pub const GETATTR: u32 = 3;
+    pub const SETATTR: u32 = 4;
+    pub const READLINK: u32 = 5;
+    pub const SYMLINK: u32 = 6;
+    pub const MKNOD: u32 = 8;
+    pub const MKDIR: u32 = 9;
+    pub const UNLINK: u32 = 10;
+    pub const RMDIR: u32 = 11;
+    pub const RENAME: u32 = 12;
+    pub const LINK: u32 = 13;
     pub const OPEN: u32 = 14;
     pub const READ: u32 = 15;
     pub const WRITE: u32 = 16;
+    pub const STATFS: u32 = 17;
     pub const RELEASE: u32 = 18;
+    pub const FSYNC: u32 = 20;
+    pub const SETXATTR: u32 = 21;
+    pub const GETXATTR: u32 = 22;
+    pub const LISTXATTR: u32 = 23;
+    pub const REMOVEXATTR: u32 = 24;
     pub const FLUSH: u32 = 25;
     pub const INIT: u32 = 26;
+    pub const OPENDIR: u32 = 27;
+    pub const READDIR: u32 = 28;
+    pub const RELEASEDIR: u32 = 29;
+    pub const FSYNCDIR: u32 = 30;
+    pub const GETLK: u32 = 31;
+    pub const SETLK: u32 = 32;
+    pub const SETLKW: u32 = 33;
+    pub const CREATE: u32 = 35;
     pub const INTERRUPT: u32 = 36;
+    pub const DESTROY: u32 = 38;
     pub const BATCH_FORGET: u32 = 42;
+    pub const FALLOCATE: u32 = 43;
+    pub const READDIRPLUS: u32 = 44;
+    pub const RENAME2: u32 = 45;
+    pub const LSEEK: u32 = 46;
+    pub const COPY_FILE_RANGE: u32 = 47;
 }
 
 /// What can be asked of the kernel at INIT.
@@ -139,12 +168,17 @@ impl InitOut {
             &1u32.to_ne_bytes(),
             &pages.to_ne_bytes(),
         ];
-        let mut out = [0; INIT_OUT];
-        for (to, from) in out.iter_mut().zip(fields.into_iter().flatten()) {
-            *to = *from;
-        }
-        out
+        packed(&fields)
     }
+}
+
+/// `fields` one after another, and zeros to the end.
+pub(super) fn packed<const N: usize>(fields: &[&[u8]]) -> [u8; N] {
+    let mut out = [0; N];
+    for (to, from) in out.iter_mut().zip(fields.iter().copied().flatten()) {
+        *to = *from;
+    }
+    out
 }
 
 /// Write one reply. ENOENT, the request is no longer waiting, is not an error:
@@ -152,15 +186,11 @@ impl InitOut {
 pub(super) fn answer(device: BorrowedFd<'_>, unique: u64, error: i32, data: &[u8]) -> Result<()> {
     let len =
         u32::try_from(data.len().saturating_add(16)).map_err(|_| rustix::io::Errno::MSGSIZE)?;
-    let mut header = [0; 16];
-    let fields: [&[u8]; 3] = [
+    let header: [u8; 16] = packed(&[
         &len.to_ne_bytes(),
         &error.to_ne_bytes(),
         &unique.to_ne_bytes(),
-    ];
-    for (to, from) in header.iter_mut().zip(fields.into_iter().flatten()) {
-        *to = *from;
-    }
+    ]);
     match rustix::io::writev(device, &[IoSlice::new(&header), IoSlice::new(data)]) {
         Ok(_) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(e) => Err(e),

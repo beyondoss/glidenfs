@@ -22,10 +22,13 @@
 //! file handles), and what a request that is not safe to repeat already did,
 //! found by [`Request::unique`].
 mod abi;
+mod call;
+pub mod reply;
 mod slots;
 
 pub use abi::{Header, flag, opcode};
 use abi::{INIT_OUT, InitOut};
+pub use call::{Call, Changes, Lock};
 use slots::{Slot, Slots};
 use std::{
     fs::File,
@@ -127,6 +130,11 @@ impl Request {
     /// The arguments that follow the header.
     pub fn body(&self) -> &[u8] {
         self.slot.as_ref().map_or(&[], Slot::body)
+    }
+
+    /// What is asked, or `None` for a request this transport cannot read.
+    pub fn call(&self) -> Option<Call<'_>> {
+        Call::read(self.header.opcode, self.body())
     }
 
     /// Answer with a result.

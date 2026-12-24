@@ -1666,7 +1666,8 @@ up as lost.
 so the serving process can be killed at any instant and no program on the mount
 sees it. The parent keeps the device and a memory file; each request is read
 straight into a slot of that file, where a successor finds it. It has no file
-system behind it yet. `src/fuse/mod.rs` states the three conditions the kernel
+system behind it yet. `fuse::Call` and `fuse::reply` are the requests and
+answers as values; `tests/calls.rs` sends each request through a real mount. `src/fuse/mod.rs` states the three conditions the kernel
 needs (pre-faulted, locked, not moved by compaction) and what a file system
 must keep elsewhere; `tests/restart.rs` kills the server 2,000 times under
 compaction (needs root).
