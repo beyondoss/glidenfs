@@ -111,7 +111,7 @@ impl Socket {
     }
 
     /// How long a read may see nothing, and a write make no progress.
-    pub(super) fn timeouts(&self) -> (Option<Duration>, Option<Duration>) {
+    pub(crate) fn timeouts(&self) -> (Option<Duration>, Option<Duration>) {
         (self.read_idle.get(), self.write_idle.get())
     }
 
@@ -146,7 +146,7 @@ impl Socket {
         drop(self.stream.shutdown(Shutdown::Read));
     }
 
-    pub(super) fn descriptor(&self) -> BorrowedFd<'_> {
+    pub(crate) fn descriptor(&self) -> BorrowedFd<'_> {
         self.stream.as_fd()
     }
 }

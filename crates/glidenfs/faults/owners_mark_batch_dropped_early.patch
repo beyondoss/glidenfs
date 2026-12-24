@@ -1,0 +1,22 @@
+The batch is dropped before the mark that covers it has moved, so a mark that
+fails is not asked for again.
+server: owner::applied::tests::a_mark_that_failed_is_asked_for_again
+--- a/crates/glidenfs/src/owner/applied.rs
++++ b/crates/glidenfs/src/owner/applied.rs
+@@ -109,10 +109,14 @@
+     /// everything that ran before it. Decides only: the batch stays as it is
+     /// until the mark has moved ([`Self::joined`]), so that a mark that fails
+     /// is asked for again by the same change.
+-    pub(crate) fn must_mark(&self, change: &Touch) -> bool {
++    pub(crate) fn must_mark(&mut self, change: &Touch) -> bool {
+         let mut next = self.batch.clone();
+         next.push(change.clone());
+-        batch_end(&next, 0) < next.len()
++        let full = batch_end(&next, 0) < next.len();
++        if full {
++            self.batch.clear();
++        }
++        full
+     }
+ 
+     /// The change is about to run, the mark having moved where it had to: it
