@@ -1,0 +1,169 @@
+//! Locks in a lent folder exclude every process that asks, whichever side of
+//! the lending it opened its file on, and while the folder is taken back.
+use super::{borrow, check};
+use std::{
+    fs,
+    io::{self, BufRead, BufReader, Write},
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const SCRIPT: &str = include_str!("locked.py");
+/// Long enough for a take back, its cooling and a second lending.
+const STORM: Duration = Duration::from_secs(120);
+const SQLITE: Duration = Duration::from_secs(90);
+
+/// The script, saying what it does a line at a time.
+struct Script {
+    child: Child,
+    said: BufReader<std::process::ChildStdout>,
+}
+
+impl Script {
+    fn start(args: &[&str]) -> io::Result<Self> {
+        let mut child = Command::new("python3")
+            .args(["-I", "-c", SCRIPT])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let said = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        Ok(Self {
+            child,
+            said: BufReader::new(said),
+        })
+    }
+
+    fn line(&mut self) -> io::Result<String> {
+        let mut line = String::new();
+        self.said.read_line(&mut line)?;
+        Ok(line.trim().to_owned())
+    }
+
+    fn tell(&mut self) -> io::Result<()> {
+        let stdin = self.child.stdin.as_mut();
+        stdin.ok_or(io::ErrorKind::BrokenPipe)?.write_all(b"\n")
+    }
+
+    /// What it says from here on; an error if it failed.
+    fn ended(mut self, what: &str) -> io::Result<()> {
+        loop {
+            let line = self.line()?;
+            if line.is_empty() {
+                break;
+            }
+            println!("{line}");
+        }
+        let status = self.child.wait()?;
+        check(|| format!("{what}: {status}"), status.success())
+    }
+}
+
+fn path(of: &Path) -> io::Result<&str> {
+    of.to_str()
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+/// A lock taken through the server's open holds against one taken after the
+/// folder was lent.
+fn across_the_lending(folder: &Path, unlent: &Path) -> io::Result<()> {
+    let file = folder.join("guarded");
+    fs::write(&file, [0; 4096])?;
+    let mut first = Script::start(&["held", path(&file)?])?;
+    let said = first.line()?;
+    check(|| format!("the first said {said:?}"), said == "held")?;
+    fs::remove_file(unlent)?;
+    borrow(folder)?;
+    let mut second = Script::start(&["try", path(&file)?])?;
+    let said = second.line()?;
+    second.ended("the second")?;
+    first.tell()?;
+    first.ended("the first")?;
+    check(
+        || format!("two processes hold one exclusive lock: {said}"),
+        said == "refused",
+    )
+}
+
+/// Processes of both kinds take and let go of locks while the folder is lent,
+/// taken back and lent again.
+fn stormed(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
+    fs::write(unlent, b"")?;
+    // Taken back, so that the first wave opens at the server.
+    fs::write(other.join("poke"), b"poke")?;
+    let file = folder.join("counted");
+    fs::write(&file, [0; 4096])?;
+    let seconds = STORM.as_secs().to_string();
+    let mut storm = Script::start(&["storm", path(&file)?, &seconds, "8"])?;
+    let said = storm.line()?;
+    check(|| format!("the storm said {said:?}"), said == "started")?;
+    fs::remove_file(unlent)?;
+    let began = Instant::now();
+    borrow(folder)?;
+    storm.tell()?;
+    let mut round = 0;
+    while began.elapsed() < STORM / 2 {
+        thread::sleep(Duration::from_secs(10));
+        round += 1;
+        fs::write(other.join(format!("poke{round}")), b"poke")?;
+    }
+    storm.ended("the storm")
+}
+
+fn database(folder: &Path, other: &Path, reconnect: &str, taken: bool) -> io::Result<()> {
+    borrow(folder)?;
+    let db = folder.join("db");
+    let seconds = SQLITE.as_secs().to_string();
+    let mut load = Script::start(&["sqlite", path(&db)?, &seconds, "16", reconnect])?;
+    let said = load.line()?;
+    check(|| format!("sqlite said {said:?}"), said == "started")?;
+    if taken {
+        thread::sleep(SQLITE / 4);
+        fs::write(other.join("poke"), b"poke")?;
+    }
+    load.ended("sqlite")
+}
+
+/// `a` and `b` are one folder through two mounts; `unlent` keeps the first
+/// from being lent anything while it is there.
+pub(crate) fn run(a: &Path, b: &Path, unlent: &Path) -> io::Result<()> {
+    let mut failed = Vec::new();
+    fs::write(unlent, b"")?;
+    fs::create_dir(a)?;
+    let cases: [(&str, &dyn Fn() -> io::Result<()>); 5] = [
+        ("across", &|| across_the_lending(a, unlent)),
+        ("storm", &|| stormed(a, b, unlent)),
+        ("sqlite", &|| database(&made(a, "plain")?, b, "0", false)),
+        ("sqlite-taken", &|| {
+            database(&made(a, "taken")?, &b.join("taken"), "0", true)
+        }),
+        ("sqlite-reopened", &|| {
+            database(&made(a, "reopened")?, &b.join("reopened"), "25", true)
+        }),
+    ];
+    let only = std::env::var("GNFS_LOCKED_ONLY").ok();
+    for (name, case) in cases {
+        if only.as_ref().is_some_and(|o| !o.split(',').any(|o| o == name)) {
+            continue;
+        }
+        // A case that fails leaves the others to be seen.
+        let done = case();
+        match &done {
+            Ok(()) => println!("LOCKED {name}: ok"),
+            Err(e) => println!("LOCKED {name}: FAILED {e}"),
+        }
+        if done.is_err() {
+            failed.push(name);
+        }
+        let _ = fs::remove_file(unlent);
+    }
+    check(|| format!("failed: {failed:?}"), failed.is_empty())
+}
+
+fn made(under: &Path, name: &str) -> io::Result<std::path::PathBuf> {
+    let folder = under.join(name);
+    fs::create_dir(&folder)?;
+    Ok(folder)
+}

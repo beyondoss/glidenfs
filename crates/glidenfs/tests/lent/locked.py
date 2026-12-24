@@ -1,0 +1,184 @@
+"""Byte-range locks and a shared mapping by many processes, then SQLite.
+Each command prints what it saw and exits 1 if a lock let two in or a commit
+was lost."""
+
+import errno
+import fcntl
+import mmap
+import os
+import random
+import struct
+import sys
+import time
+
+GUARD, ALWAYS = 0, 100
+# Longer than any take back and re-lend: a lock not to be had for this long is
+# held by nobody who will let it go.
+STUCK = 45.0
+
+
+def take(fd, kind, start, length=1):
+    try:
+        fcntl.lockf(fd, kind | fcntl.LOCK_NB, length, start)
+        return True
+    except OSError as e:
+        if e.errno in (errno.EAGAIN, errno.EACCES):
+            return False
+        raise
+
+
+def held(path):
+    """Hold an exclusive lock until told to go."""
+    fd = os.open(path, os.O_RDWR)
+    if not take(fd, fcntl.LOCK_EX, GUARD):
+        sys.exit("the first lock was refused")
+    print("held", flush=True)
+    sys.stdin.readline()
+
+
+def tried(path):
+    fd = os.open(path, os.O_RDWR)
+    print("taken" if take(fd, fcntl.LOCK_EX, GUARD) else "refused", flush=True)
+
+
+def one(path, until):
+    """As a SQLite connection in WAL: a shared lock held for life, and under
+    it an exclusive one taken and let go around each change."""
+    fd = os.open(path, os.O_RDWR)
+    shared = time.monotonic() + STUCK
+    while not take(fd, fcntl.LOCK_SH, ALWAYS):
+        if time.monotonic() > shared:
+            return 0, "stuck on the shared lock"
+        time.sleep(0.005)
+    page = mmap.mmap(fd, 4096)
+    count, wanted = 0, time.monotonic()
+    while time.monotonic() < until:
+        if not take(fd, fcntl.LOCK_EX, GUARD):
+            if time.monotonic() - wanted > STUCK:
+                return count, "stuck"
+            time.sleep(random.random() / 500)
+            continue
+        page[8:12] = struct.pack("I", os.getpid())
+        (seen,) = struct.unpack("Q", page[:8])
+        time.sleep(random.random() / 1000)
+        if page[8:12] != struct.pack("I", os.getpid()):
+            return count, "two held the exclusive lock"
+        page[:8] = struct.pack("Q", seen + 1)
+        count += 1
+        fcntl.lockf(fd, fcntl.LOCK_UN, 1, GUARD)
+        wanted = time.monotonic()
+        time.sleep(random.random() / 500)
+    return count, ""
+
+
+def workers(number, work):
+    pipes = []
+    for i in range(number):
+        r, w = os.pipe()
+        if os.fork() == 0:
+            os.close(r)
+            try:
+                count, wrong = work(i)
+            except Exception as e:  # reported by the parent
+                count, wrong = 0, repr(e)
+            os.write(w, f"{count} {wrong}".encode())
+            os._exit(0)
+        os.close(w)
+        pipes.append(r)
+    return pipes
+
+
+def gathered(pipes):
+    total, wrong = 0, []
+    for r in pipes:
+        said = os.read(r, 4096).decode()
+        count, _, why = said.partition(" ")
+        total += int(count or 0)
+        if why or not said:
+            wrong.append(why or "died")
+        os.close(r)
+    while True:
+        try:
+            os.wait()
+        except ChildProcessError:
+            return total, wrong
+
+
+def storm(path, seconds, number):
+    """A first wave now, a second when a line says so."""
+    until = time.monotonic() + float(seconds)
+    first = workers(int(number), lambda _: one(path, until))
+    print("started", flush=True)
+    sys.stdin.readline()
+    second = workers(int(number), lambda _: one(path, until))
+    total, wrong = gathered(first + second)
+    with open(path, "rb") as f:
+        (counted,) = struct.unpack("Q", f.read(8))
+    fd = os.open(path, os.O_RDWR)
+    end = time.monotonic() + STUCK
+    orphan = False
+    while not take(fd, fcntl.LOCK_EX, 0, 4096):
+        if time.monotonic() > end:
+            orphan = True
+            break
+        time.sleep(0.05)
+    print(f"LOCKED storm: changes={total} counted={counted} orphan={orphan} wrong={sorted(set(wrong))}")
+    sys.exit(1 if wrong or orphan or counted != total or not total else 0)
+
+
+def writer(path, w, until, reconnect):
+    import sqlite3
+
+    c, seq, turns = None, 0, 0
+    while time.monotonic() < until:
+        try:
+            if c is None:
+                c = sqlite3.connect(path, timeout=60, isolation_level=None)
+                c.execute("PRAGMA synchronous=FULL")
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("INSERT INTO t VALUES (?,?,randomblob(?))", (w, seq, random.randrange(100, 3000)))
+            c.execute("COMMIT")
+        except sqlite3.Error as e:
+            if "locked" in str(e) or "busy" in str(e):
+                c = None
+                continue
+            return seq, repr(e)
+        seq += 1
+        turns += 1
+        if reconnect and turns % reconnect == 0:
+            c.close()
+            c = None
+    return seq, ""
+
+
+def sqlite(path, seconds, number, reconnect):
+    import sqlite3
+
+    c = sqlite3.connect(path, timeout=60, isolation_level=None)
+    c.execute("PRAGMA journal_mode=wal")
+    c.execute("CREATE TABLE t(w INT, seq INT, pad BLOB)")
+    c.close()
+    began = time.monotonic()
+    until = began + float(seconds)
+    pipes = workers(int(number), lambda w: writer(path, w, until, int(reconnect)))
+    print("started", flush=True)
+    acked, wrong = gathered(pipes)
+    took = time.monotonic() - began
+    bad = []
+    try:
+        c = sqlite3.connect(path, timeout=60, isolation_level=None)
+        check = [r[0] for r in c.execute("PRAGMA integrity_check")]
+        (rows,) = c.execute("SELECT count(*) FROM t").fetchone()
+    except sqlite3.Error as e:
+        check, rows = [repr(e)], -1
+    if check != ["ok"]:
+        bad.append(check[:3])
+    print(
+        f"LOCKED sqlite: writers={number} commits={acked} per_second={acked / took:.0f} rows={rows} "
+        f"integrity={check[:1]} wrong={sorted(set(wrong))[:4]}"
+    )
+    sys.exit(1 if bad or wrong or rows != acked or not acked else 0)
+
+
+commands = {"held": held, "try": tried, "storm": storm, "sqlite": sqlite}
+commands[sys.argv[1]](*sys.argv[2:])
