@@ -10,7 +10,7 @@ use crate::{
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
-    Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Position, Principal, overlaps,
+    Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Position, Principal,
     server::{Event, Reply},
 };
 use glidenfs_state::{ClientId, SessionId};
@@ -52,7 +52,6 @@ pub(super) enum Greeting {
     /// Nothing is held for it, as for any owner never granted anything.
     Unknown {
         owner: OwnerId,
-        next: wire::Position,
     },
     Failed {
         at: wire::Position,
@@ -162,10 +161,7 @@ impl Ownership {
                 applied: position(boot.0, upto.0),
                 held: wire::List::new(held).ok_or(SERVERFAULT)?,
             }),
-            Reply::Unknown { upto, .. } => Ok(Greeting::Unknown {
-                owner,
-                next: position(args.at.boot.0, upto.0),
-            }),
+            Reply::Unknown { .. } => Ok(Greeting::Unknown { owner }),
             Reply::Failed {
                 position: at,
                 errno,
@@ -216,22 +212,24 @@ impl Ownership {
         let moved = lock(&self.table)?.moved;
         let chain = export.volume.folder_chain(&export.core, args.handle.0)?;
         let held = export.core.held_by_others(caller.client);
-        // A file another client holds that cannot be placed may be anywhere.
-        let Some(held) = export.volume.chains_of(&export.core, self, &held) else {
-            return Ok(None);
-        };
+        // A file another client holds that cannot be placed may be anywhere:
+        // its chain is empty.
+        let held = export.volume.chains_of(&export.core, self, &held);
         let revoked = export.core.client_revoked(caller.client);
         let room = export.volume.promisable()?;
         let now = self.now();
         let (reply, effects) = {
             let mut table = lock(&self.table)?;
-            let moving = table
-                .running
-                .values()
-                .any(|claim| claim.moves && overlaps(&claim.node, &chain));
-            if moving || table.moved != moved {
+            // A chain read before a move that has since ended is stale.
+            if table.moved != moved {
                 return Ok(None);
             }
+            let moving: Vec<Node> = table
+                .running
+                .values()
+                .filter(|claim| claim.moves)
+                .map(|claim| claim.node.clone())
+                .collect();
             table.step(Event::Tick, now);
             let mut busy: Vec<Node> = table.running.values().map(|c| c.node.clone()).collect();
             busy.extend(held);
@@ -241,6 +239,7 @@ impl Ownership {
                 boot: Boot(caller.boot),
                 chain: chain.clone(),
                 busy,
+                moving,
                 revoked,
                 room,
             };
