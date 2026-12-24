@@ -15,6 +15,7 @@ use glidenfs_kernels::ownership::{
     parents::{Reach, reach},
     redo::{Did, Found, Redo, found},
 };
+use glidenfs_state::Moved;
 use glidenfs_wire::owner as wire;
 use rustix::fs::{RenameFlags, Timestamps};
 use std::os::unix::fs::FileExt;
@@ -80,6 +81,8 @@ pub(crate) struct Lent<'a> {
     pub recovery: Option<&'a Recovery>,
     /// What this change does, of a repeat.
     pub redo: Redo,
+    /// What it moved on the disk, for State to hear of.
+    pub moved: Vec<Moved<ObjectId>>,
 }
 
 /// A time as the file system takes it; `None` leaves it.
@@ -134,6 +137,21 @@ impl Volume {
         Ok(Placing::At(placed))
     }
 
+    /// Note the objects and directories `change` writes to.
+    fn touches(lent: &mut Lent<'_>, change: &wire::Change<'_>, placed: &Placed) {
+        use wire::Change as C;
+        let first = placed.first.as_ref().map(|(object, _)| *object);
+        let second = placed.second.as_ref().map(|(object, _)| *object);
+        let (first, second) = match change {
+            C::Write { .. } | C::Setattr { .. } => (first.map(Moved::Object), None),
+            C::Create { .. } | C::Remove { .. } => (first.map(Moved::Directory), None),
+            C::Rename { .. } => (first.map(Moved::Directory), second.map(Moved::Directory)),
+            C::Link { .. } => (first.map(Moved::Object), second.map(Moved::Directory)),
+            C::Drop { .. } => (None, None),
+        };
+        lent.moved.extend(first.into_iter().chain(second));
+    }
+
     /// Carry out `change` on what [`Self::place`] found. A CREATE answers the
     /// handle of what it made.
     pub(crate) fn enact(
@@ -142,6 +160,8 @@ impl Volume {
         change: &wire::Change<'_>,
         placed: Placed,
     ) -> Result<Option<ObjectId>> {
+        // Noted before anything is done: a change that fails half way moved it.
+        Self::touches(lent, change, &placed);
         if lent.redo == Redo::Check && self.did(lent, change, &placed)? == Did::Done {
             return self.settled(lent, change, placed);
         }
@@ -204,16 +224,26 @@ impl Volume {
                 let dir = Self::folder(first()?)?;
                 self.take_name(lent, &dir, name, directory, keep.map(|id| id.0))?;
             }
-            wire::Change::Drop { id } => {
-                let dir = self.kept_folder()?;
-                let name = kept_name(lent.owner, id.0);
-                match disk::server::unlink(&server, &dir, &name, AtFlags::empty()) {
-                    Ok(()) | Err(Errno::NOENT) => lent.made.dropped(id.0),
-                    Err(e) => return Err(e.into()),
-                }
-            }
+            wire::Change::Drop { id } => self.drop_kept(lent, id.0)?,
         }
         Ok(None)
+    }
+
+    /// Remove the hidden name that kept the file the holder calls `id`.
+    fn drop_kept(&self, lent: &mut Lent<'_>, id: u64) -> Result<()> {
+        let dir = self.kept_folder()?;
+        let name = kept_name(lent.owner, id);
+        let taken = self.shown(&dir, &name)?;
+        match disk::server::unlink(&AsServer::server(), &dir, &name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => lent.made.dropped(id),
+            Err(e) => return Err(e.into()),
+        }
+        if let Some((object, links)) = taken {
+            let dir = self.identify(dir)?.id;
+            let last = links == 1;
+            lent.moved.push(Moved::Name { dir, object, last });
+        }
+        Ok(())
     }
 
     fn set_attributes(lent: &Lent<'_>, pin: &File, set: wire::SetAttr) -> Result<()> {
@@ -255,18 +285,31 @@ impl Volume {
         let over = self.shown(to, new)?;
         let id = self.identify(moved.try_clone()?)?.id;
         disk::entry::rename(&server, (from, old), (to, new), RenameFlags::empty())?;
-        if let Some(over) = over.filter(|over| *over != id) {
+        if let Some((over, links)) = over.filter(|(over, _)| *over != id) {
             Self::unnamed(lent, over, *into);
+            lent.moved.push(Moved::Name {
+                dir: *into,
+                object: over,
+                last: links == 1,
+            });
         }
+        lent.moved.push(Moved::Name {
+            dir: *out,
+            object: id,
+            last: false,
+        });
         self.moved(lent, (id, &moved), *out, *into)?;
         Self::dated(lent, from)?;
         Self::dated(lent, to)
     }
 
-    /// The object `name` shows in `dir`, if any.
-    fn shown(&self, dir: &File, name: &[u8]) -> Result<Option<ObjectId>> {
+    /// The object `name` shows in `dir`, if any, and how many names it has.
+    fn shown(&self, dir: &File, name: &[u8]) -> Result<Option<(ObjectId, u64)>> {
         match disk::server::lookup(&AsServer::server(), dir, name, None) {
-            Ok(pin) => Ok(Some(self.identify(pin)?.id)),
+            Ok(pin) => {
+                let links = Self::metadata(&pin)?.nlink();
+                Ok(Some((self.identify(pin)?.id, links)))
+            }
             Err(NOENT) => Ok(None),
             Err(e) => Err(e),
         }
@@ -327,8 +370,15 @@ impl Volume {
             }
             None => disk::server::unlink(&server, dir, name, AtFlags::empty())?,
         }
-        if let Some(taken) = taken {
-            Self::unnamed(lent, taken, *folder);
+        if let Some((object, links)) = taken {
+            Self::unnamed(lent, object, *folder);
+            // A kept file still has its hidden name.
+            let last = keep.is_none() && (directory || links == 1);
+            lent.moved.push(Moved::Name {
+                dir: *folder,
+                object,
+                last,
+            });
         }
         Self::dated(lent, dir)
     }

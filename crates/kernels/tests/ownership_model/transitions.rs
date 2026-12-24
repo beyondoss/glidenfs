@@ -41,6 +41,7 @@ impl World {
             }
             Action::Pump(h, due) => w.pump(h, due),
             Action::Finish(owner, ran) => w.finish(owner, ran),
+            Action::Postpone(owner) => w.postpone(owner),
             Action::Flushed(owner, upto, disk, ok) => w.flushed(owner, upto, disk, ok),
             Action::Lapse(owner) => w.lapse(owner),
             Action::ADay => w.a_day(),
@@ -67,8 +68,10 @@ impl World {
                 w.waiting = Some(wanted);
             }
             Action::Try => w.plain(s),
+            Action::Swap => w.swap(),
             Action::Moved => {
                 let at = w.moving.take()?;
+                w.names_ended = w.names_ended.saturating_add(u8::from(s.raced));
                 w.moved(at);
             }
             Action::Done => {
@@ -78,6 +81,16 @@ impl World {
             other => w.event(other),
         }
         w.unblock(s);
+        // The move runs by name: what it takes is what the name shows now.
+        if let Some(at) = w.moving
+            && s.raced
+            && w.server
+                .grants
+                .iter()
+                .any(|g| w.shown(at).node().starts_with(&g.node))
+        {
+            w.broken = Some("a folder was moved from under its grant");
+        }
         if !s.slow {
             w.settle();
             if s.eager {
@@ -151,13 +164,28 @@ impl World {
         let Some((at, Some(cross))) = self.holders[h].blocked else {
             return;
         };
-        let touched = World::crossing_names(s, h, at);
+        let names = World::crossing_names(s, h, at);
+        // The server may not know the folder of what moves; where it goes it
+        // does know.
+        let touched: Vec<Node> = if s.unplaced {
+            std::iter::once(Node::new())
+                .chain(s.into[h].map(At::node))
+                .collect()
+        } else {
+            names.clone()
+        };
         let access = server::Event::Access {
             who: oid(self.owner(h)),
-            touched: touched.clone(),
-            moves: true,
+            touched,
+            moves: server::moves_below(at.folder()),
+            stale: false,
         };
-        if self.serve(access) != Reply::Admit {
+        let recalled = self.server.recalled.len();
+        let reply = self.serve(access);
+        if s.alone && self.server.recalled.len() > recalled {
+            self.broken = Some("a client's own request took back its own folder");
+        }
+        if reply != Reply::Admit {
             // D1: one told to wait is said `Crossed` at once and asked again
             // as a new call, so it never holds back a take back.
             self.drop_crossing(h);
@@ -169,7 +197,7 @@ impl World {
             World::names(s, c.at)
                 .0
                 .iter()
-                .any(|n| touched.iter().any(|t| n.starts_with(t)))
+                .any(|n| names.iter().any(|t| n.starts_with(t)))
         });
         if raced {
             self.broken = Some("a local change raced a rename at the server");
@@ -356,6 +384,27 @@ impl World {
         }
     }
 
+    /// The change did not run: the holder is answered DELAY, which it sends
+    /// again after a while, and the position is not taken.
+    fn postpone(&mut self, owner: u64) {
+        self.left.postpones -= 1;
+        if !self.running.iter().any(|(o, _)| *o == owner) {
+            return;
+        }
+        // Nothing told to run after it runs either.
+        self.running.retain(|(o, _)| *o != owner);
+        let seq = self
+            .server
+            .logs
+            .iter()
+            .find(|l| l.owner == oid(owner))
+            .map_or(0, |l| l.applied.0 + 1);
+        self.serve(server::Event::Postponed {
+            owner: oid(owner),
+            seq: Position(seq),
+        });
+    }
+
     fn finish(&mut self, owner: u64, ran: bool) {
         let h = World::holder_of(owner);
         let Some(index) = self.running.iter().position(|(o, _)| *o == owner) else {
@@ -538,6 +587,7 @@ impl World {
                     who: oid(self.owner(h)),
                     touched: vec![at.node()],
                     moves: false,
+                    stale: false,
                 });
             }
             Answer::After { id, .. } => {
@@ -557,6 +607,7 @@ impl World {
                     who: oid(self.owner(h)),
                     touched: vec![At::F.node()],
                     moves: false,
+                    stale: false,
                 };
                 if self.serve(access) == Reply::Admit {
                     self.holders[h].open = true;
@@ -626,6 +677,7 @@ impl World {
             who: oid(self.owner(h)),
             touched: vec![At::F.node()],
             moves: false,
+            stale: false,
         };
         let taken = self.serve(access) == Reply::Admit && !self.plain_locked && self.lock.is_none();
         if taken {
@@ -693,6 +745,29 @@ impl World {
         if s.unplaced { Node::new() } else { at.node() }
     }
 
+    /// Another client's rename, run and ended.
+    fn swap(&mut self) {
+        let admitted = self.serve(server::Event::Access {
+            who: oid(PLAIN),
+            touched: vec![At::E.node(), At::D.node()],
+            moves: true,
+            stale: false,
+        }) == Reply::Admit;
+        if admitted {
+            self.swapped = true;
+            self.names_ended += 1;
+        }
+    }
+
+    /// What a name shows now.
+    fn shown(&self, at: At) -> At {
+        if self.swapped && at == At::F {
+            At::E
+        } else {
+            at
+        }
+    }
+
     /// The plain client makes one request at a time.
     fn plain(&mut self, s: &Scenario) {
         let (Some(wanted), None) = (self.waiting, self.moving) else {
@@ -703,6 +778,18 @@ impl World {
             Use::Move(at) => (at, true),
             Use::Lock => (At::F, false),
         };
+        // Its name is read in one step, and asked about in the next.
+        let (at, stale) = match (s.raced && moves, self.placed) {
+            (false, _) => (at, false),
+            (true, None) => {
+                self.placed = Some((self.swapped, self.names_ended));
+                return;
+            }
+            (true, Some((swapped, seen))) => {
+                self.placed = None;
+                (if swapped { At::E } else { at }, seen != self.names_ended)
+            }
+        };
         // The server is only taken to know the name the request came by, if
         // it knows its folder at all.
         let touched = vec![World::chain(s, at)];
@@ -711,7 +798,9 @@ impl World {
             who: oid(PLAIN),
             touched,
             moves,
+            stale,
         });
+        self.again |= reply == Reply::Again;
         if s.aside.is_some() && self.server.recalled.len() > recalled {
             self.recalls = (self.recalls + 1).min(2);
         }
@@ -1022,11 +1111,12 @@ impl World {
 
     fn grant(&mut self, s: &Scenario, owner: u64, boot: u64, at: At, sent: u64, generation: u64) {
         let h = World::holder_of(owner);
-        let mut busy = match self.delegated {
-            Some(held) if self.known && s.unplaced => vec![World::chain(s, held)],
-            Some(held) if self.known => World::names(s, held).0,
+        let mut held = match self.delegated {
+            Some(at) if self.known && s.unplaced => vec![World::chain(s, at)],
+            Some(at) if self.known => World::names(s, at).0,
             _ => Vec::new(),
         };
+        let mut busy = Vec::new();
         // A running move is listed as a use and as a move, as the server does.
         let moving: Vec<Node> = self
             .moving
@@ -1034,9 +1124,15 @@ impl World {
             .into_iter()
             .collect();
         busy.extend(moving.iter().cloned());
+        // And the folder whose name it takes.
+        let taking = moving
+            .iter()
+            .filter(|_| s.raced)
+            .map(|node| node[..node.len().saturating_sub(1)].to_vec())
+            .collect();
         // A lock at the server, another's, is a use of the file.
         if self.plain_locked || self.lock.is_some_and(|by| by != h) {
-            busy.extend(World::names(s, At::F).0);
+            held.extend(World::names(s, At::F).0);
         }
         let event = server::Event::Grant {
             owner: oid(owner),
@@ -1044,8 +1140,11 @@ impl World {
             boot: Boot(boot),
             chain: at.node(),
             busy,
+            held,
             moving,
+            taking,
             revoked: self.holders[h].revoked || self.ended.contains(&owner),
+            stale: false,
             room: s.room,
         };
         let held = self.owns(owner);

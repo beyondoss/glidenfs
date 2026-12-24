@@ -108,6 +108,10 @@ pub(crate) struct Table {
     ended: Counter,
     /// APPLYs answered with an error.
     refused: Counter,
+    /// GRANTs refused, by [`Reason`](server::Reason).
+    grant_refused: [Counter; refusal::REASONS],
+    /// Changes the machine could not run yet: told to run again.
+    postponed: Counter,
     /// Owners found keeping what somebody waited for.
     overdue: Counter,
     /// A kept file may have no owner and no open left.
@@ -127,6 +131,50 @@ pub(crate) struct Table {
     /// Owners whose log an earlier instance left and of which nothing has
     /// been applied since: they send their names first.
     unreplayed: HashSet<OwnerId>,
+}
+
+impl Table {
+    /// Remembers what an admitted request reaches, until `pass` is dropped:
+    /// what it changes, what it takes a name of, the folders it moves, and
+    /// where it takes a name.
+    fn remember(
+        &mut self,
+        pass: &mut Running<'_>,
+        touched: &[Node],
+        unnamed: &[Node],
+        moved: &[Node],
+        taking: &[Node],
+    ) {
+        let touched = touched.iter().map(|n| (n, false, false, false));
+        let unnamed = unnamed.iter().map(|n| (n, false, true, false));
+        let moved = moved.iter().map(|n| (n, true, true, false));
+        let taking = taking.iter().map(|n| (n, false, false, true));
+        let claims = touched.chain(unnamed).chain(moved).chain(taking);
+        for (node, folder, renames, takes) in claims {
+            let id = self.next_running;
+            self.next_running += 1;
+            let claim = Claim {
+                node: node.clone(),
+                moves: server::moves_below(folder),
+                renames,
+                read_at: pass.read_at,
+                takes,
+            };
+            self.running.insert(id, claim);
+            pass.ids.push(id);
+        }
+    }
+
+    /// The owners that hold a grant, each with its client. Not `peers`: an
+    /// owner whose connection closed keeps its grants, and is over once its
+    /// client's lease is.
+    fn holders(&self) -> Vec<(OwnerId, ClientId)> {
+        self.clients
+            .iter()
+            .filter(|(owner, _)| self.server.grants.iter().any(|g| g.owner == **owner))
+            .map(|(owner, client)| (*owner, *client))
+            .collect()
+    }
 }
 
 /// A walk, or the call that has it.
@@ -165,8 +213,26 @@ struct Claim {
     node: Node,
     /// It moves or removes what is there: no grant at, above or below.
     moves: bool,
+    /// It takes a name away: chains read before it ends are stale.
+    renames: bool,
     /// What had been forgotten when `node` was about to be read.
     read_at: u64,
+    /// A name is being taken in the folder `node`: nothing below it is lent.
+    takes: bool,
+}
+
+/// What a plain request is about to reach.
+pub(crate) struct Reach {
+    /// Names and objects it reads or changes.
+    pub(crate) touched: Vec<Node>,
+    /// Folders it moves or removes, and all below them.
+    pub(crate) moved: Vec<Node>,
+    /// Anything else it moves or removes, of which only the name goes.
+    pub(crate) unnamed: Vec<Node>,
+    /// The folders in which it takes a name.
+    pub(crate) taking: Vec<Node>,
+    /// [`Ownership::moves_ended`] from before any of it was read.
+    pub(crate) seen: u64,
 }
 
 /// What a plain request holds while it runs.
@@ -194,7 +260,7 @@ impl Drop for Running<'_> {
             && let Ok(mut table) = lock(&self.owners.table)
         {
             for id in &self.ids {
-                if table.running.remove(id).is_some_and(|claim| claim.moves) {
+                if table.running.remove(id).is_some_and(|claim| claim.renames) {
                     table.moved += 1;
                 }
             }
@@ -204,13 +270,14 @@ impl Drop for Running<'_> {
 
 /// The part of the table that is durable, to tell whether a step changed it.
 /// Grant numbers only rise, so a count and the last number see every change of
-/// the grants.
+/// the grants. How far a log is durable is not here: the owner's mark holds it,
+/// on disk before the step that says so, and a sync writes no table.
 #[derive(PartialEq, Eq)]
 struct Durable {
     last: u64,
     floor: u64,
     grants: usize,
-    logs: Vec<(u128, u64, u64, u64, bool, bool)>,
+    logs: Vec<(u128, u64, u64, bool, bool)>,
 }
 
 fn durable(server: &Server) -> Durable {
@@ -226,7 +293,6 @@ fn durable(server: &Server) -> Durable {
                     log.owner.0,
                     log.principal.0,
                     log.boot.0,
-                    log.durable.0,
                     log.failed.is_some(),
                     log.unsaved,
                 )
@@ -363,6 +429,8 @@ impl Ownership {
             walks: HashMap::new(),
             ended: Counter::new(),
             refused: Counter::new(),
+            grant_refused: std::array::from_fn(|_| Counter::new()),
+            postponed: Counter::new(),
             overdue: Counter::new(),
             // An earlier instance may have left kept files.
             unswept: true,
@@ -404,6 +472,12 @@ impl Ownership {
     #[cfg(test)]
     pub(crate) fn pass_for_test(&self, time: Millis) {
         self.skipped.fetch_add(time.0, Ordering::AcqRel);
+    }
+
+    /// The last table written, to tell whether a call wrote one.
+    #[cfg(test)]
+    pub(crate) fn table_written(&self) -> u64 {
+        self.store.lock().map_or(0, |store| store.written())
     }
 
     pub(crate) fn watched(&self) -> bool {
@@ -693,20 +767,26 @@ impl Ownership {
         Ok(())
     }
 
-    /// A plain request of `client` is about to touch `touched` (names and
-    /// objects it reads or changes) and to move or remove `moved`. It runs
-    /// only if no grant is in the way, and is remembered in `pass` until it is
-    /// dropped. NFS4ERR_DELAY otherwise.
+    /// A plain request of `client` is about to reach `reach`. It runs only if
+    /// no grant is in the way, and is remembered in `pass` until it is
+    /// dropped. NFS4ERR_DELAY otherwise. `false`: a name was taken away since
+    /// it was read, and it must be read again.
     pub(crate) fn access(
         &self,
         core: &Core,
         pass: &mut Running<'_>,
         client: ClientId,
-        touched: Vec<Node>,
-        moved: Vec<Node>,
-    ) -> Result<()> {
-        if moved.is_empty() && self.looks.admit(pass, client, &touched)? {
-            return Ok(());
+        reach: Reach,
+    ) -> Result<bool> {
+        let Reach {
+            touched,
+            moved,
+            unnamed,
+            taking,
+            seen,
+        } = reach;
+        if taking.is_empty() && self.looks.admit(pass, client, &touched)? {
+            return Ok(true);
         }
         self.end_grace(core)?;
         // A lapsed owner in the way ends, and only then is the access asked
@@ -716,9 +796,12 @@ impl Ownership {
             let (admitted, effects, holders) = {
                 let mut table = lock(&self.table)?;
                 let who = Self::who(&table, client);
+                let stale = !taking.is_empty() && table.moved != seen;
                 let mut admitted = true;
+                let mut again = false;
                 let mut proceed = Vec::new();
-                for (nodes, moves) in [(&touched, false), (&moved, true)] {
+                for (nodes, folders) in [(&touched, false), (&unnamed, false), (&moved, true)] {
+                    let moves = server::moves_below(folders);
                     if nodes.is_empty() || !admitted {
                         continue;
                     }
@@ -727,42 +810,32 @@ impl Ownership {
                             who,
                             touched: nodes.clone(),
                             moves,
+                            stale,
                         },
                         now,
                     );
                     admitted = matches!(out.reply, Reply::Admit);
+                    again |= matches!(out.reply, Reply::Again);
                     proceed.extend(out.proceed);
                 }
                 if admitted {
-                    let claims = touched.iter().map(|n| (n, false));
-                    for (node, moves) in claims.chain(moved.iter().map(|n| (n, true))) {
-                        let id = table.next_running;
-                        table.next_running += 1;
-                        let claim = Claim {
-                            node: node.clone(),
-                            moves,
-                            read_at: pass.read_at,
-                        };
-                        table.running.insert(id, claim);
-                        pass.ids.push(id);
-                    }
+                    table.remember(pass, &touched, &unnamed, &moved, &taking);
                 }
                 let holders: Vec<(OwnerId, ClientId)> = if admitted || lapsed_looked_for {
                     Vec::new()
                 } else {
-                    table
-                        .peers
-                        .iter()
-                        .filter(|(owner, _)| table.server.grants.iter().any(|g| g.owner == **owner))
-                        .map(|(owner, peer)| (*owner, peer.client))
-                        .collect()
+                    table.holders()
                 };
-                let effects = Self::effects(&mut table, &proceed, !admitted);
-                (admitted, effects, holders)
+                let effects = Self::effects(&mut table, &proceed, !admitted && !again);
+                (
+                    admitted.then_some(true).or(again.then_some(false)),
+                    effects,
+                    holders,
+                )
             };
             self.apply(core, effects)?;
-            if admitted {
-                return Ok(());
+            if let Some(admitted) = admitted {
+                return Ok(admitted);
             }
             let lapsed: Vec<OwnerId> = holders
                 .into_iter()
@@ -775,6 +848,11 @@ impl Ownership {
             self.lapse(core, lapsed)?;
         }
         Err(DELAY)
+    }
+
+    /// How many requests that moved or removed something have ended.
+    pub(crate) fn moves_ended(&self) -> Result<u64> {
+        Ok(lock(&self.table)?.moved)
     }
 
     /// [`Self::access`] for a request that moves nothing, answered only if the

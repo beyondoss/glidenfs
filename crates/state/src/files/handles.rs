@@ -385,6 +385,11 @@ impl<T: Types> State<T> {
     /// export stops.
     pub(crate) fn bump(&mut self, ctx: &mut Ctx<T>, object: T::Object) {
         let Some(node) = self.nodes.get_mut(object) else {
+            // Not held: what is remembered of it moves on.
+            match advance(self.forgotten.change_of(&object, self.seed)) {
+                Some(next) => self.forgotten.given_up(&object, next, self.seed),
+                None => self.fence(ctx),
+            }
             return;
         };
         match advance(node.change) {

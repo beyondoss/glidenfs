@@ -1,8 +1,8 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED,
-    REVOKED, SERVED, STREAMED, TWO, check,
+    ACROSS, ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, RACED,
+    REBOOTED, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -299,6 +299,24 @@ fn failures() {
     check(scenario, &[LOCAL, SERVED, LOST]);
 }
 
+/// The server's machine cannot run a change yet and says so: nothing is
+/// lost, the change runs when it is sent again.
+#[test]
+fn postponed() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        postpones: 1,
+        slow: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, SERVED]);
+}
+
 /// The worker dies with a lock held, and the server with it.
 #[test]
 fn worker_and_server() {
@@ -572,4 +590,41 @@ fn company() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, ASIDE]);
+}
+
+/// One client alone renames a file the server cannot place while it is lent a
+/// folder: the folder stays lent.
+#[test]
+fn own_rename_of_an_unplaced_file() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        files: [&[At::F], &[]],
+        unplaced: true,
+        alone: true,
+        borders: true,
+        asked: 1,
+        writes: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[ACROSS]);
+}
+
+/// A plain move reads what its name shows and asks a step later, and another
+/// client puts a folder under that name meanwhile, while a holder asks for that
+/// folder: the folder is never moved from under a grant.
+#[test]
+fn a_name_that_changes_under_a_move() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        files: [&[At::G], &[]],
+        plain: &[Use::Move(At::F)],
+        long_moves: true,
+        raced: true,
+        asked: 2,
+        writes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[RACED, RUNS_SWAPPED]);
 }
