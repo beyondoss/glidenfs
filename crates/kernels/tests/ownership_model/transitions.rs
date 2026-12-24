@@ -147,6 +147,10 @@ impl World {
             moves: true,
         };
         if self.serve(access) != Reply::Admit {
+            // D1: one told to wait is said `Crossed` at once and asked again
+            // as a new call, so it never holds back a take back.
+            self.drop_crossing(h);
+            self.holders[h].blocked = Some((at, None));
             return;
         }
         // H8: nothing logged since it was let go may be about what it moves.
@@ -444,7 +448,7 @@ impl World {
     }
 
     fn write(&mut self, s: &Scenario, h: usize, at: At) {
-        let (next, answer) = self.answer(s, h, at, Kind::Change { bytes: 1 });
+        let (next, answer) = self.answer(s, h, at, Kind::Change { bytes: 1, inodes: 0 });
         let lost = next.lost;
         self.holders[h].h = next;
         match answer {
@@ -661,7 +665,7 @@ impl World {
                     && !self.disk.contains(c)
                     && !self.cut.contains(&c.id)
             });
-            if hidden && !side.h.lost {
+            if hidden && !side.h.lost && !self.failed.contains(&self.owner(h)) {
                 self.broken = Some("a client was shown less than a holder had done");
             }
         }
@@ -1008,6 +1012,13 @@ impl World {
                 generation,
                 ..
             } => holder::Event::Granted {
+                // More than any scenario uses.
+                room: holder::Room {
+                    opens: 100,
+                    locks: 100,
+                    blocks: 100,
+                    inodes: 100,
+                },
                 number: GrantId(number),
                 node: server::prefix(&at.node(), depth),
                 upto: Position(upto),

@@ -43,6 +43,7 @@ pub mod holder;
 pub mod redo;
 pub mod server;
 pub mod valid;
+pub mod parents;
 
 verus! {
 
@@ -91,8 +92,10 @@ pub type Node = Vec<NodeId>;
 pub const LEASE: Millis = Millis(90_000);
 /// How long a node stays ungranted after someone else had to wait for it.
 pub const COOL_MS: u64 = 30_000;
-/// The longest a name or attribute is lent to the guest kernel.
-pub const LEND: Millis = Millis(1_000);
+/// How long after the last name lent a grant may go: twice the longest a name
+/// is lent, since the guest kernel starts the time when the program's task
+/// takes the reply.
+pub const LEND: Millis = Millis(500);
 /// Unsent changes a holder may keep before writers wait (measured: 50,000
 /// take over 2 s to give back).
 pub const CAP_ENTRIES: u64 = 20_000;

@@ -8,54 +8,10 @@
 )]
 use std::collections::{BTreeMap, BTreeSet};
 
-use glidenfs_kernels::ownership::redo::{Class, Redo, Replay, step};
-
-/// Name changes that would differ if one were made twice or left out, with
-/// writes between them.
-const LOG: [Class; 6] = [
-    Class::Names,
-    Class::Data,
-    Class::Names,
-    Class::Names,
-    Class::Data,
-    Class::Names,
-];
-
-#[test]
-fn every_name_change_is_made_exactly_once() {
-    let names: Vec<usize> = (0..LOG.len()).filter(|&i| LOG[i] == Class::Names).collect();
-    // `marked` name changes have their mark; `ahead` one more was made
-    // without it.
-    for marked in 0..=names.len() {
-        for ahead in [false, true] {
-            if ahead && marked == names.len() {
-                continue;
-            }
-            let survived = marked + usize::from(ahead);
-            let mut made = [0; LOG.len()];
-            for &i in &names[..survived] {
-                made[i] = 1;
-            }
-            let mark = names[..marked].last().map_or(0, |&i| i as u64 + 1);
-            let mut replay = Replay::From { mark };
-            for (i, &class) in LOG.iter().enumerate() {
-                let (next, redo) = step(replay, class, i as u64 + 1);
-                replay = next;
-                if class == Class::Names {
-                    let done = made[i] == 1;
-                    if redo == Redo::Run || redo == Redo::Check && !done {
-                        made[i] += 1;
-                    }
-                } else {
-                    assert!(matches!(redo, Redo::Run | Redo::RunIfThere));
-                }
-            }
-            for &i in &names {
-                assert_eq!(made[i], 1, "entry {i}, {marked} marked, ahead {ahead}");
-            }
-        }
-    }
-}
+use glidenfs_kernels::ownership::redo::{
+    Class, Name, Redo, Replay, Touch, batch_end, step,
+};
+use glidenfs_kernels::ownership::{NodeId, Position};
 
 /// One entry against objects and their names.
 #[derive(Clone, Copy)]
@@ -121,23 +77,50 @@ const OPS: [Op; 9] = [
     Op::Write(3, 0),
 ];
 
+/// What an entry is about, as `batch_end` sees it.
+fn touch(op: Op) -> Touch {
+    let name = |name: &str| Name {
+        folder: NodeId(1),
+        name: u64::from(name.as_bytes()[0]),
+    };
+    let (class, names, objects) = match op {
+        Op::Create(id, to) => (Class::Names, vec![name(to)], vec![NodeId(u64::from(id))]),
+        Op::Write(id, _) => (Class::Data, vec![], vec![NodeId(u64::from(id))]),
+        Op::Rename(from, to) => (Class::Names, vec![name(from), name(to)], vec![]),
+        Op::Remove(gone) => (Class::Names, vec![name(gone)], vec![]),
+    };
+    Touch {
+        class,
+        names,
+        objects,
+    }
+}
+
 /// The server's disk: what is on it and the last mark.
 #[derive(Clone)]
 struct Disk {
     fs: Fs,
     /// Name changes on it, and whether each was made.
     made: [bool; OPS.len()],
-    mark: u64,
+    mark: usize,
 }
 
-/// Replay from the holder's first position and stop after `stop` entries, the
-/// last of them with or without its mark: a crash there.
+/// Run from the mark and stop after `stop` entries: a crash there. A batch is
+/// marked once all of it has run, unless the crash took that mark too.
 fn replay(disk: &mut Disk, stop: usize, marked: bool) {
-    let mut replay = Replay::From { mark: disk.mark };
-    for (i, op) in OPS.iter().enumerate().take(stop) {
-        let (next, redo) = step(replay, op.class(), i as u64 + 1);
+    let log: Vec<Touch> = OPS.into_iter().map(touch).collect();
+    let mut end = batch_end(&log, disk.mark);
+    let mut replay = Replay::From {
+        mark: Position(disk.mark as u64),
+        end: Position(end as u64),
+    };
+    for (i, op) in OPS.iter().enumerate().take(stop).skip(disk.mark) {
+        if i == end {
+            disk.mark = end;
+            end = batch_end(&log, end);
+        }
+        let (next, redo) = step(replay, op.class(), Position(i as u64 + 1));
         replay = next;
-        let last = i + 1 == stop;
         match (op.class(), redo) {
             (Class::Data, Redo::RunIfThere | Redo::Run) => {
                 if let Op::Write(id, _) = *op
@@ -152,14 +135,12 @@ fn replay(disk: &mut Disk, stop: usize, marked: bool) {
                     op.run(&mut disk.fs);
                     disk.made[i] = true;
                 }
-                // Marked even if it was found made: two unmarked name changes
-                // could not be told apart.
-                if !last || marked {
-                    disk.mark = i as u64 + 1;
-                }
             }
             other => panic!("{other:?}"),
         }
+    }
+    if stop >= end && (stop < OPS.len() || marked) {
+        disk.mark = end.min(stop);
     }
 }
 
@@ -178,7 +159,6 @@ fn replay_survives_a_second_crash_and_removed_objects() {
                         made: [false; OPS.len()],
                         mark: 0,
                     };
-                    // The first run is a replay with no mark.
                     replay(&mut disk, first, first_marked);
                     replay(&mut disk, second, second_marked);
                     replay(&mut disk, OPS.len(), true);

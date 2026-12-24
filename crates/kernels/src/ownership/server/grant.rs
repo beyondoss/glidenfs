@@ -149,6 +149,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
                     applied: floor,
                     durable: floor,
                     failed: None,
+                    flushing: false,
                     unsaved: false,
                     ending: false,
                     lapsed: false,

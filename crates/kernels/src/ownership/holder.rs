@@ -74,7 +74,7 @@ mod log;
 #[cfg(verus_keep_ghost)]
 use super::covers;
 
-pub use call::{Answer, CROSSINGS, Call, Kind, call};
+pub use call::{Answer, BLOCK, CROSSINGS, Call, Kind, call};
 pub use due::{Due, Why, due};
 
 use grants::{adopted, give_back, granted, recall, refused, renewed};
@@ -93,6 +93,35 @@ pub struct Held {
     pub recalled: Option<Millis>,
     /// Its opens and locks are at the server.
     pub adopted: bool,
+    /// What is left of what the server set aside for it.
+    pub room: Room,
+}
+
+/// What a grant is good for. A call that needs more than is left crosses.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Room {
+    pub opens: u64,
+    pub locks: u64,
+    pub blocks: u64,
+    pub inodes: u64,
+}
+
+pub open spec fn enough(have: Room, cost: Room) -> bool {
+    &&& cost.opens <= have.opens
+    &&& cost.locks <= have.locks
+    &&& cost.blocks <= have.blocks
+    &&& cost.inodes <= have.inodes
+}
+
+/// The same grants: at most what is left of them, and a take back begun.
+pub open spec fn same_held(new: Seq<Held>, old: Seq<Held>) -> bool {
+    new.len() == old.len() && forall|i: int|
+        0 <= i < new.len() ==> {
+            &&& (#[trigger] new[i]).number == old[i].number
+            &&& new[i].node == old[i].node
+            &&& new[i].adopted == old[i].adopted
+            &&& old[i].recalled is Some ==> new[i].recalled == old[i].recalled
+        }
 }
 
 /// One change not yet durable at the server.
@@ -197,7 +226,7 @@ pub enum Tell {
 pub enum Event {
     /// The server's grant of `node`, answering a request sent at `sent` in
     /// `generation`.
-    Granted { number: GrantId, node: Node, upto: Position, sent: Millis, generation: u64 },
+    Granted { number: GrantId, node: Node, upto: Position, sent: Millis, generation: u64, room: Room },
     /// The lease was renewed by a request sent at `sent` in `generation`.
     Renewed { sent: Millis, generation: u64 },
     /// The lease refuses this holder: it ran out.
@@ -383,11 +412,11 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         return (h, Tell::Done);
     }
     match event {
-        Event::Granted { number, node, upto, sent, generation } => {
+        Event::Granted { number, node, upto, sent, generation, room } => {
             if generation != h.generation || sent.0 < h.since.0 {
                 (h, Tell::Done)
             } else {
-                (granted(h, number, node, upto, sent), Tell::Done)
+                (granted(h, number, node, upto, sent, room), Tell::Done)
             }
         },
         Event::Renewed { sent, generation } => if generation == h.generation {

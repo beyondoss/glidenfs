@@ -271,4 +271,72 @@ pub fn step(replay: Replay, class: Class, seq: Position) -> (result: (Replay, Re
     }
 }
 
+/// The mark of one owner: how far the server has applied, and a counter that
+/// moves at every write, so that writing it always commits something.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Mark {
+    pub position: Position,
+    pub count: u64,
+}
+
+/// What to write over `old` once `position` is reached, under the owner's one
+/// lock: never back, and never the same value twice.
+pub fn marked(old: Mark, position: Position) -> (new: Mark)
+    ensures
+        new.position.0 >= old.position.0,
+        new.position.0 >= position.0,
+        new.position == old.position || new.position == position,
+        new != old || old.count == u64::MAX,
+{
+    let position = if old.position.0 < position.0 { position } else { old.position };
+    let count = if old.count < u64::MAX { old.count + 1 } else { old.count };
+    Mark { position, count }
+}
+
+/// What is left of an entry that takes the last name of an open file: the file
+/// is linked into the hidden folder before the name goes (a remove moves it
+/// there, a rename over it links it and then renames).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Keep {
+    pub link: bool,
+    pub take: bool,
+}
+
+/// What a repeat still has to do, from what it finds: whether the hidden link
+/// is there and whether the name has gone.
+pub fn keep(linked: bool, taken: bool) -> (left: Keep)
+    ensures
+        left.take == !taken,
+        // Never the name before the file is safe.
+        left.take && !linked ==> left.link,
+        linked || taken ==> !left.link,
+{
+    Keep { link: !linked && !taken, take: !taken }
+}
+
+/// An object a later entry names by an id, looked up when the first entry that
+/// needs it is reached.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Found {
+    Use,
+    /// It was removed later: its writes are skipped.
+    Skip,
+    /// No place and no removal: loud, never a skip.
+    Fail,
+}
+
+pub fn found(placed: bool, removed_later: bool) -> (result: Found)
+    ensures
+        result is Use <==> placed,
+        result is Skip <==> !placed && removed_later,
+{
+    if placed {
+        Found::Use
+    } else if removed_later {
+        Found::Skip
+    } else {
+        Found::Fail
+    }
+}
+
 }

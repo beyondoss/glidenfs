@@ -565,7 +565,7 @@ pub(super) fn sync_done(s: Server, owner: OwnerId, upto: Position) -> (result: (
     let durable = if log.durable.0 < upto.0 { upto } else { log.durable };
     // A silent owner has nothing that is not durable.
     let ghost before = s;
-    let s = put(s, i, Log { durable, ..log });
+    let s = put(s, i, Log { durable, flushing: false, ..log });
     let ghost mid = s;
     proof {
         same_running(before.logs@, mid.logs@, i as int);
@@ -580,6 +580,9 @@ pub(super) fn sync_done(s: Server, owner: OwnerId, upto: Position) -> (result: (
     }
     let reply = Reply::Synced { upto: durable };
     assert(s.logs@[i as int].owner == owner);
+    // A SYNC that found this flush out asks again.
+    let mut none = none;
+    none.push(owner);
     (s, Out { reply, proceed: none })
 }
 
@@ -616,7 +619,7 @@ pub(super) fn sync_failed(s: Server, owner: OwnerId) -> (result: (Server, Out))
         None => super::Failure { position: Position(next), errno: 5 },
     };
     let ghost before = s;
-    let s = put(s, i, Log { failed: Some(failure), unsaved: true, ..log });
+    let s = put(s, i, Log { failed: Some(failure), unsaved: true, ending: true, flushing: false, ..log });
     let ghost mid = s;
     proof {
         same_running(before.logs@, mid.logs@, i as int);
@@ -626,11 +629,7 @@ pub(super) fn sync_failed(s: Server, owner: OwnerId) -> (result: (Server, Out))
     }
     proceed.push(owner);
     let reply = Reply::Failed { position: failure.position, errno: failure.errno };
-    if !log.ending {
-        return (s, Out { reply, proceed });
-    }
     let (after, done, proceed) = ended(s, i, proceed);
-    assert(ending(before.logs@, owner));
     let reply = if matches!(done, Reply::Flush { .. }) { done } else { reply };
     (after, Out { reply, proceed })
 }

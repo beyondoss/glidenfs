@@ -135,6 +135,8 @@ pub struct Log {
     pub heard: bool,
     /// Someone of this owner waits for this much to have run.
     pub asked: Position,
+    /// A flush its SYNC asked for is out: one at a time.
+    pub flushing: bool,
 }
 
 /// Someone told to wait. No grant is made over it until it is served.
@@ -395,8 +397,11 @@ pub open spec fn may_drop(s: Server, event: Event, grant: Grant) -> bool {
         Event::OwnerEnded { owner } => grant.owner == owner,
         Event::Lapsed { owner } => grant.owner == owner && (rival(s, owner) || ending(s.logs@, owner)),
         Event::Access { who, .. } => grant.owner != who && gone_quiet(s.logs@, grant.owner),
-        Event::Finished { owner, .. } => grant.owner == owner && ending(s.logs@, owner),
-        Event::SyncFailed { owner } => grant.owner == owner && ending(s.logs@, owner),
+        Event::Finished { owner, errno, .. } => grant.owner == owner && (errno is Some || ending(
+            s.logs@,
+            owner,
+        )),
+        Event::SyncFailed { owner } => grant.owner == owner,
         Event::SyncDone { owner, .. } => grant.owner == owner && ending(s.logs@, owner),
         Event::Hello { owner, .. } => grant.owner == owner && failed(s.logs@, owner),
         _ => false,

@@ -162,6 +162,9 @@ pub(super) fn finished(s: Server, owner: OwnerId, seq: Position, errno: Option<u
         // Nothing after it runs.
         Some(errno) => Log {
             started: log.applied,
+            // What cannot be done as promised ends the owner: it sends nothing
+            // more, and nobody is to wait on it.
+            ending: true,
             failed: if log.failed.is_some() {
                 log.failed
             } else {
@@ -202,7 +205,7 @@ pub(super) fn finished(s: Server, owner: OwnerId, seq: Position, errno: Option<u
         return (s, Out { reply, proceed });
     }
     let (after, done, proceed) = ended(s, i, proceed);
-    assert(ending(before.logs@, owner));
+    assert(ending(before.logs@, owner) || errno is Some);
     assert forall|o: OwnerId| running(before.logs@, o) && o != owner implies #[trigger] has_owner(
         after.grants@,
         o,
@@ -243,6 +246,14 @@ pub(super) fn sync(s: Server, owner: OwnerId, upto: Position) -> (result: (Serve
         return (s, Reply::Done);
     }
     if log.applied.0 >= upto.0 {
+        if log.flushing {
+            return (s, Reply::Wait);
+        }
+        let ghost before = s;
+        let s = put(s, i, Log { flushing: true, ..log });
+        proof {
+            same_running(before.logs@, s.logs@, i as int);
+        }
         return (s, Reply::Flush { owner, upto: log.applied });
     }
     let asked = if log.asked.0 < upto.0 { upto } else { log.asked };
@@ -440,6 +451,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
                 lapsed: false,
                 heard: false,
                 asked: Position(0),
+                flushing: false,
                 ..log
             },
         );

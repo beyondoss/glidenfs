@@ -388,6 +388,9 @@ pub struct World {
     pub lease: BTreeMap<u64, u64>,
     /// Owners whose lease ran out.
     pub ended: BTreeSet<u64>,
+    /// Owners the server could not serve as promised. Each learns it at its
+    /// next call; until then what it still does locally is lost with the rest.
+    pub failed: BTreeSet<u64>,
     /// (grant number, node): changed by someone else since that grant.
     pub dirty: BTreeSet<(u64, At)>,
     /// Who each number was given to.
@@ -501,6 +504,7 @@ impl World {
             flushes: BTreeSet::new(),
             lease: BTreeMap::new(),
             ended: BTreeSet::new(),
+            failed: BTreeSet::new(),
             dirty: BTreeSet::new(),
             issued: BTreeMap::new(),
             cut: BTreeSet::new(),
@@ -589,6 +593,11 @@ impl World {
         if let Some((_, Some(cross))) = self.holders[h].blocked.take() {
             self.tell(h, holder::Event::Crossed { id: cross.id });
         }
+        // Ids only tell crossings apart: start again once there are none, or
+        // the states never close.
+        if self.holders[h].h.crossings.is_empty() {
+            self.holders[h].h.next = CrossId(0);
+        }
     }
 
     /// What holder `h` answers to a call, without doing it.
@@ -617,6 +626,15 @@ impl World {
     pub fn serve(&mut self, event: server::Event) -> Reply {
         let owners: BTreeSet<OwnerId> = self.server.grants.iter().map(|g| g.owner).collect();
         let released = matches!(event, server::Event::Release { .. });
+        if let server::Event::Finished {
+            owner,
+            errno: Some(_),
+            ..
+        }
+        | server::Event::SyncFailed { owner } = &event
+        {
+            self.failed.insert(id_of(*owner));
+        }
         let (next, out) = server::step(self.server.clone(), event, Millis(self.now));
         self.server = next;
         if let Reply::Flush { owner, upto } = out.reply {

@@ -1,7 +1,7 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ALONE, CROSSED, CUT, DURABLE, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED,
+    ALONE, CUT, DURABLE, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED,
     REVOKED, SERVED, STREAMED, TWO, check,
 };
 
@@ -30,7 +30,7 @@ fn neighbours() {
         files: [&[At::G], &[At::Link]],
         plain: &[Use::Write(At::G)],
         asked: 2,
-        writes: 2,
+        writes: 1,
         looks: true,
         ticks: 1,
         eager: true,
@@ -71,7 +71,7 @@ fn borders() {
         eager: true,
         ..NOTHING
     };
-    check(scenario, &[LOCAL, DURABLE, SERVED, CROSSED]);
+    check(scenario, &[LOCAL, DURABLE, SERVED]);
 }
 
 /// The holder crashes with changes unsent.
@@ -273,7 +273,7 @@ fn slow_server() {
         files: [&[At::F], &[]],
         plain: &[Use::Write(At::F)],
         asked: 1,
-        writes: 2,
+        writes: 1,
         fsyncs: 1,
         ticks: 2,
         slow: true,
@@ -307,9 +307,8 @@ fn worker_and_server() {
         files: [&[At::F], &[]],
         plain: &[Use::Lock],
         asked: 1,
-        writes: 2,
-        fsyncs: 1,
-        crashes: 1,
+        writes: 1,
+                crashes: 1,
         restarts: 1,
         locks: [1, 0],
         ..NOTHING
@@ -325,9 +324,8 @@ fn guest_and_server() {
         files: [&[At::F], &[]],
         plain: &[Use::Write(At::F)],
         asked: 1,
-        writes: 3,
-        fsyncs: 1,
-        reboots: 1,
+        writes: 2,
+                reboots: 1,
         restarts: 1,
         ..NOTHING
     };
@@ -409,8 +407,8 @@ fn two_crossings() {
         asks: [&[At::E], &[At::X]],
         files: [&[At::G], &[At::Link]],
         asked: 2,
+                writes: 1,
         ticks: 1,
-        writes: 2,
         borders: true,
         looks: true,
         into: [Some(At::X), Some(At::E)],

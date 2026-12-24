@@ -7,6 +7,9 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+use super::Room;
+use super::call::blocked;
+use alloc::vec;
 use super::call::held;
 #[cfg(verus_keep_ghost)]
 use super::inv;
@@ -45,8 +48,14 @@ fn extend(h: Holder, sent: Millis) -> (result: Holder)
 
 /// The server says where it expects this holder's log: one with an empty log
 /// takes up there, because the server forgets an owner that holds nothing.
-pub(super) fn granted(h: Holder, number: GrantId, node: Node, upto: Position, sent: Millis) -> (result:
-    Holder)
+pub(super) fn granted(
+    h: Holder,
+    number: GrantId,
+    node: Node,
+    upto: Position,
+    sent: Millis,
+    room: Room,
+) -> (result: Holder)
     requires
         inv(h),
     ensures
@@ -75,7 +84,7 @@ pub(super) fn granted(h: Holder, number: GrantId, node: Node, upto: Position, se
         h.applied = upto;
         h.written = upto;
     }
-    h.grants.push(Held { number, node, recalled: None, adopted: false });
+    h.grants.push(Held { number, node, recalled: None, adopted: false, room });
     extend(h, sent)
 }
 
@@ -224,6 +233,12 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
     let Some(at) = h.grants[i].recalled else {
         return (h, Tell::Done);
     };
+    // A request the server is running under it: one told to wait is said
+    // `Crossed` at once, so only a running one is here.
+    let held_by = vec![h.grants[i].node.clone()];
+    if blocked(&h.crossings, &held_by, false) {
+        return (h, Tell::Done);
+    }
     if !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0
         > now.0 || at.0 > now.0 - h.lend.0 {
         return (h, Tell::Done);

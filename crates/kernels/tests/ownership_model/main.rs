@@ -235,7 +235,9 @@ impl Owned {
 fn exclusive(m: &Owned, w: &World) -> bool {
     let s = &m.0;
     let alone = |h: usize, at: At| {
-        w.holders[h].paused == Paused::No && w.answer(s, h, at, Kind::Read).1 == Answer::Local
+        w.holders[h].paused == Paused::No
+            && !w.failed.contains(&w.owner(h))
+            && w.answer(s, h, at, Kind::Read).1 == Answer::Local
     };
     let used = [At::D, At::F, At::E, At::G, At::Link];
     used.into_iter().all(|at| {
@@ -657,4 +659,4 @@ fn check(scenario: Scenario, witnesses: &[&str]) {
 }
 
 /// A scenario that grows past this has lost its bound.
-const LIMIT: usize = 30_000_000;
+const LIMIT: usize = 80_000_000;

@@ -1,12 +1,14 @@
 //! Where a read of a file with unsent changes comes from.
 //!
-//! The server's copy lags the log, so per file the holder keeps `valid`: how
-//! many bytes from the start of that copy still count. It starts at the size,
-//! only falls, at each truncate, and is set to the size again when nothing is
-//! unsent. A read takes what the log holds, newest first; else the server's
-//! bytes below `valid`; else zeros.
+//! The server's copy lags the log. `valid` is how many bytes from the start of
+//! that copy still count: the smallest of the file's size when its oldest data
+//! entry in the log was made and the size of every truncate still there. It is
+//! computed from the log, never remembered, so it rises as entries leave. A
+//! read takes what the log holds, newest first; else the server's bytes below
+//! `valid`; else zeros.
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
+use alloc::vec::Vec;
 use vstd::prelude::*;
 
 verus! {
@@ -20,14 +22,31 @@ pub enum From {
     Zero,
 }
 
-/// `valid` after the file is cut or grown to `size`.
-pub fn truncated(valid: u64, size: u64) -> (result: u64)
+/// `valid` of a file that was `size_then` long at its oldest data entry, with
+/// `truncates` still in the log.
+pub fn computed(size_then: u64, truncates: &Vec<u64>) -> (valid: u64)
     ensures
-        result <= valid,
-        result <= size,
-        result == valid || result == size,
+        valid <= size_then,
+        forall|i: int| 0 <= i < truncates@.len() ==> valid <= #[trigger] truncates@[i],
+        valid == size_then || truncates@.contains(valid),
 {
-    if size < valid { size } else { valid }
+    let mut valid = size_then;
+    let mut i: usize = 0;
+    while i < truncates.len()
+        invariant
+            i <= truncates.len(),
+            valid <= size_then,
+            forall|k: int| 0 <= k < i ==> valid <= #[trigger] truncates@[k],
+            valid == size_then || truncates@.contains(valid),
+        decreases truncates.len() - i,
+    {
+        if truncates[i] < valid {
+            valid = truncates[i];
+            assert(truncates@[i as int] == valid);
+        }
+        i += 1;
+    }
+    valid
 }
 
 /// The byte at `offset`, which some unsent write covers if `written`.
