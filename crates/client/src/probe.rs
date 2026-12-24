@@ -15,10 +15,14 @@ pub enum Point {
     Replying,
     /// The reply is sent; the ring has not been told.
     Replied,
+    /// The server answered an APPLY: entries of the log are with it.
+    Applied,
+    /// A change is about to be asked of the server the plain way.
+    Plain,
 }
 
 impl Point {
-    /// Every point, in the order a change passes them.
+    /// Every point a logged change passes, in order.
     pub const ALL: [Self; 5] = [
         Self::Logged,
         Self::Written,

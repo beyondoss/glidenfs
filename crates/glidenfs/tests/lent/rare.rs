@@ -1,16 +1,16 @@
 //! The rare paths of a mount: a worker killed at every point between logging a
 //! change and answering it, a guest that boots again, an owner the server ends
 //! or forgets, a mapping written while its folder is taken back.
-use super::{PATIENCE, again, borrow, check, contents, joined, signal, variable};
+use super::{PATIENCE, again, counts, borrow, check, contents, joined, signal_server, variable};
 use glidenfs_client::probe::{self, Point};
 use rustix::process::Signal;
 use std::{
+    cell::Cell,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -27,20 +27,27 @@ const LONG: Duration = Duration::from_secs(240);
 /// logs the next change.
 pub(crate) fn watch() {
     probe::watch(|point, unique| {
-        static LOGGING: AtomicU64 = AtomicU64::new(0);
-        if unique == 0 {
-            return;
-        }
-        if point == Point::Logged {
-            LOGGING.store(unique, Ordering::Relaxed);
-        }
-        if LOGGING.load(Ordering::Relaxed) != unique {
-            return;
-        }
         let (Ok(dir), Ok(mount)) = (variable(super::DIR), variable("GNFS_LENT_MOUNT")) else {
             return;
         };
+        counts::note(Path::new(&dir), &mount, point);
+        // The request whose entry this thread logged last, 0 for an entry
+        // that answers none (a DROP): then it is the next reply's.
+        thread_local!(static LOGGING: Cell<Option<u64>> = const { Cell::new(None) });
+        if point == Point::Logged {
+            LOGGING.set(Some(unique));
+        }
+        let logged = LOGGING.get();
+        if point == Point::Replied {
+            LOGGING.set(None);
+        }
+        if !logged.is_some_and(|logged| logged == unique || logged == 0) {
+            return;
+        }
         let armed = Path::new(&dir).join(format!("kill-{mount}"));
+        if armed.exists() {
+            eprintln!("PROBE {point:?} {unique}");
+        }
         if fs::read_to_string(&armed).is_ok_and(|at| at == format!("{point:?}")) {
             if matches!(point, Point::Replying | Point::Replied) {
                 thread::sleep(DURABLE);
@@ -474,7 +481,7 @@ fn before_reboot(holder: &Path) -> io::Result<()> {
         file.sync_all()?;
     }
     File::open(holder)?.sync_all()?;
-    signal(&variable(super::PID)?, Signal::STOP)?;
+    signal_server(&variable(super::PID)?, Signal::STOP)?;
     for i in 0..10 {
         fs::write(holder.join(format!("unsent{i}")), format!("unsent{i}"))?;
     }

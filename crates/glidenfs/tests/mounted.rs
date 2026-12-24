@@ -18,11 +18,14 @@ mod guest;
 #[path = "wirefx/port.rs"]
 mod port;
 #[allow(dead_code, reason = "shared with the client tests")]
+#[path = "client/counts.rs"]
+mod counts;
 #[path = "client/server.rs"]
 mod server;
 
-use glidenfs_client::{fuse, mount, nfs::Route, supervisor};
+use glidenfs_client::{fuse, mount, nfs::Route, probe, supervisor};
 use server::Server;
+use std::sync::OnceLock;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -413,8 +416,17 @@ fn again(role: &str) -> io::Result<Command> {
     Ok(command)
 }
 
+/// Where this worker counts what it asked of the server.
+static COUNTED: OnceLock<PathBuf> = OnceLock::new();
+
 fn worker(dir: &Path) -> io::Result<()> {
     let device = fuse::Device::inherited()?;
+    let _first = COUNTED.set(dir.to_path_buf());
+    probe::watch(|point, _| {
+        if let Some(dir) = COUNTED.get() {
+            counts::note(dir, "mnt", point);
+        }
+    });
     fs::write(dir.join("pid.new"), std::process::id().to_string())?;
     fs::rename(dir.join("pid.new"), dir.join("pid"))?;
     let server: SocketAddr = std::env::var(SERVER)
@@ -538,7 +550,12 @@ fn programs(dir: &Path, server: &mut Server) -> io::Result<()> {
     let model = |seconds: u64, kill| {
         let mut command = again("program")?;
         command.env(DIR, dir).env(SECONDS, seconds.to_string());
+        let before = counts::read(dir, "mnt")?;
         let kills = run(dir, command, Duration::from_secs(seconds + 120), kill)?;
+        let after = counts::read(dir, "mnt")?;
+        let (applied, plain) = (after.0 - before.0, after.1 - before.1);
+        println!("MOUNTED {applied} APPLY answers, {plain} plain changes");
+        check(|| "no APPLY: the folder was never lent".into(), applied > 0)?;
         check(|| format!("only {kills} kills"), !kill || kills >= 10)
     };
     model(15, false)?;
@@ -549,8 +566,15 @@ fn programs(dir: &Path, server: &mut Server) -> io::Result<()> {
     thread::scope(|scope| {
         let restarted = scope.spawn(|| {
             thread::sleep(Duration::from_secs(5));
+            let before = server.processes()?;
             server.kill()?;
-            server.restart()
+            server.restart()?;
+            let after = server.processes()?;
+            println!("MOUNTED server processes {before:?} before, {after:?} after");
+            check(
+                || "a server process lived through the restart".into(),
+                before.iter().all(|pid| !after.contains(pid)) && before.len() > 1,
+            )
         });
         model(20, false)?;
         restarted

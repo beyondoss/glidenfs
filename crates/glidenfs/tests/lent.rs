@@ -7,6 +7,8 @@
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
+#[path = "client/counts.rs"]
+mod counts;
 #[path = "wirefx/port.rs"]
 mod port;
 #[path = "lent/rare.rs"]
@@ -48,6 +50,21 @@ fn signal(pid: &str, signal: Signal) -> io::Result<()> {
     )?)
 }
 
+/// Signal the server: its launcher and every process under it, which is where
+/// an export is served.
+fn signal_server(pid: &str, sent: Signal) -> io::Result<()> {
+    let mut all = vec![pid.to_owned()];
+    let mut at = 0;
+    while let Some(parent) = all.get(at) {
+        for task in fs::read_dir(format!("/proc/{parent}/task"))? {
+            let children = fs::read_to_string(task?.path().join("children"))?;
+            all.extend(children.split_whitespace().map(str::to_owned));
+        }
+        at += 1;
+    }
+    all.iter().try_for_each(|pid| signal(pid, sent))
+}
+
 fn variable(name: &str) -> io::Result<String> {
     std::env::var(name).map_err(io::Error::other)
 }
@@ -68,27 +85,43 @@ fn without_server<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<Option<T>> {
     let server = variable(PID)?;
-    signal(&server, Signal::STOP)?;
+    signal_server(&server, Signal::STOP)?;
     let work = thread::spawn(work);
     let began = Instant::now();
     while !work.is_finished() && began.elapsed() < Duration::from_secs(1) {
         thread::sleep(Duration::from_millis(10));
     }
     let alone = work.is_finished();
-    signal(&server, Signal::CONT)?;
+    signal_server(&server, Signal::CONT)?;
     let done = joined("a call on a stopped server", work)?;
     Ok(alone.then_some(done))
 }
 
-/// Work in `folder` until it is lent: a file is made with the server stopped.
+/// The mount `folder` is in.
+fn mount_of(dir: &Path, folder: &Path) -> io::Result<String> {
+    let below = folder.strip_prefix(dir).map_err(io::Error::other)?;
+    let name = below.iter().next().ok_or(io::ErrorKind::InvalidInput)?;
+    Ok(name.to_string_lossy().into_owned())
+}
+
+/// Work in `folder` until it is lent: a file is made with the server stopped,
+/// and one written and synced reaches the server by APPLY and no plain way.
 fn borrow(folder: &Path) -> io::Result<()> {
+    let dir = PathBuf::from(variable(DIR)?);
+    let mount = mount_of(&dir, folder)?;
     for attempt in 0..20 {
         let probe = folder.join(format!("probe{attempt}"));
         let made = probe.clone();
         let alone = without_server(move || fs::write(made, b"probe"))?;
-        fs::remove_file(probe)?;
+        fs::remove_file(&probe)?;
         if alone.is_some() {
-            return Ok(());
+            let before = counts::read(&dir, &mount)?;
+            fs::File::create(&probe)?.sync_all()?;
+            fs::remove_file(&probe)?;
+            let after = counts::read(&dir, &mount)?;
+            if after.0 > before.0 && after.1 == before.1 {
+                return Ok(());
+            }
         }
         thread::sleep(Duration::from_millis(500));
     }
@@ -106,10 +139,17 @@ fn contents(folder: &Path) -> io::Result<BTreeSet<(String, Vec<u8>)>> {
         if !name.starts_with("probe") {
             let bytes = fs::read(folder.join(&name))?;
             let listed = (name.clone(), bytes);
-            check(|| format!("{name} is listed twice"), all.insert(listed))?;
+            check(
+                || format!("{name} is listed twice, with {:?}", names(&all)),
+                all.insert(listed),
+            )?;
         }
     }
     Ok(all)
+}
+
+fn names(listed: &BTreeSet<(String, Vec<u8>)>) -> Vec<&str> {
+    listed.iter().map(|(name, _)| name.as_str()).collect()
 }
 
 /// `holder` has the folder and has read all of it; `other` changes it; what
@@ -202,6 +242,11 @@ fn listed_while_changed(one: &Path, other: &Path) -> io::Result<()> {
 fn program(dir: &Path) -> io::Result<()> {
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?);
     let (a, b) = (dir.join("a").join("d"), dir.join("b").join("d"));
+    // Or "with the server stopped" says nothing below: a folder this mount has
+    // never listed cannot be.
+    let unlisted = dir.join("b");
+    let answered = without_server(move || Ok(fs::read_dir(unlisted)?.count()))?;
+    check(|| "a stopped server answers".into(), answered.is_none())?;
     fs::create_dir(&a)?;
     for i in 0..10 {
         fs::write(a.join(format!("f{i}")), format!("a{i}"))?;
@@ -304,7 +349,10 @@ fn through(server: SocketAddr, cut: PathBuf) -> io::Result<SocketAddr> {
             while cut.exists() {
                 thread::sleep(Duration::from_millis(50));
             }
-            if to.write_all(buffer.get(..read).unwrap_or_default()).is_err() {
+            if to
+                .write_all(buffer.get(..read).unwrap_or_default())
+                .is_err()
+            {
                 break;
             }
         }
@@ -387,7 +435,7 @@ fn parent() -> io::Result<()> {
         let g = mounted(&dir, "g", server.address())?;
         rare::run(&dir, "before-reboot", server.id())?;
         unmounted(&dir, "g", g)?;
-        signal(&server.id().to_string(), Signal::CONT)?;
+        signal_server(&server.id().to_string(), Signal::CONT)?;
         fs::write(dir.join("boot-g"), "the second boot")?;
         let g = mounted(&dir, "g", server.address())?;
         rare::run(&dir, "after-reboot", server.id())?;
