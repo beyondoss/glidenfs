@@ -1966,6 +1966,11 @@ needs (pre-faulted, locked, not moved by compaction) and what a file system
 must keep elsewhere; `tests/restart.rs` kills the server 2,000 times under
 compaction (needs root).
 
+A write that waits keeps its own buffer, so waiting writes use one 1 MiB buffer
+for each blocked thread and never more than the program itself holds in that
+write; there are at most 32,768 such buffers (`WAITING`, `fuse/slots.rs`), and
+reading stops if one cannot be locked.
+
 ## Client NFS (not wired)
 
 `crates/client/src/nfs` talks NFSv4.1 to our server only: no backchannel, no
