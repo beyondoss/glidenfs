@@ -132,6 +132,8 @@ impl Filesystem for Gate {
                 }
             }
             Call::Forget { .. } | Call::BatchForget { .. } => request.done(),
+            // Asked before a write; an empty answer would be refused.
+            Call::Getxattr { .. } => request.fail(Errno::NOSYS),
             _ => request.reply(&[]),
         }
     }
