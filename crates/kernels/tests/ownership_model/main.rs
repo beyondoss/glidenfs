@@ -188,7 +188,11 @@ impl Owned {
             }
         }
         // Grace is long enough for everyone there to have said HELLO.
-        if w.grace && w.holders.iter().all(|side| !side.greet || side.paused != Paused::No) {
+        if w.grace
+            && w.holders
+                .iter()
+                .all(|side| !side.greet || side.paused != Paused::No)
+        {
             go(w, Action::Reclaim);
         }
         // A greedy holder asks again as soon as it has given back, ahead of
@@ -401,9 +405,10 @@ fn lock_never_silent(_: &Owned, w: &World) -> bool {
 
 /// R6: a sleeper that was announced owns nothing.
 fn clean_sleep(_: &Owned, w: &World) -> bool {
-    w.holders.iter().enumerate().all(|(h, side)| {
-        side.paused != Paused::Clean || !w.owns(w.owner(h))
-    })
+    w.holders
+        .iter()
+        .enumerate()
+        .all(|(h, side)| side.paused != Paused::Clean || !w.owns(w.owner(h)))
 }
 
 /// R8: room was promised for every holder that owns something.
@@ -449,9 +454,7 @@ fn gives_back(m: &Owned, w: &World) -> bool {
         let side = &w.holders[h];
         !side.announced
             || side.paused != Paused::No
-            || m.eventually(w, |w| {
-                w.holders[h].h.lost || !w.owns(w.owner(h))
-            })
+            || m.eventually(w, |w| w.holders[h].h.lost || !w.owns(w.owner(h)))
     })
 }
 

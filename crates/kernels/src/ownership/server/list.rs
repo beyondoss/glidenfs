@@ -9,9 +9,9 @@ use vstd::prelude::*;
 use super::{Cooled, Grant, Log, MAX_WAITERS, Waiter};
 #[cfg(verus_keep_ghost)]
 use super::{disjoint, has_owner, kept, numbered, numbers};
-use crate::ownership::{GrantId, Millis, Node, OwnerId, is_covered, overlaps};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::overlapping;
+use crate::ownership::{GrantId, Millis, Node, OwnerId, is_covered, overlaps};
 
 verus! {
 

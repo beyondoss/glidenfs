@@ -8,7 +8,9 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 use super::{Cooled, Grant, Waiter};
-use crate::ownership::{Millis, Node, NodeId, OwnerId, is_covered, overlaps};
+use crate::ownership::{Millis, Node, OwnerId, is_covered, overlaps};
+#[cfg(verus_keep_ghost)]
+use crate::ownership::NodeId;
 #[cfg(verus_keep_ghost)]
 use crate::ownership::{covers, overlapping};
 

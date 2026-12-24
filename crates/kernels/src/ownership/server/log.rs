@@ -9,12 +9,12 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::end::same_running;
 use super::end::{Which, drop_grants, ended};
-use super::list::{find_grant, find_log, with};
-use super::{Failure, Log, Out, Reply, Server};
+use super::list::{find_grant, find_log};
 #[cfg(verus_keep_ghost)]
-use super::{
-    Event, ending, explained, has_owner, inv, kept, live, running, sound, told,
-};
+use super::list::with;
+#[cfg(verus_keep_ghost)]
+use super::{Event, ending, explained, has_owner, inv, kept, live, running, sound, told};
+use super::{Failure, Log, Out, Reply, Server};
 use crate::ownership::{Boot, GrantId, OwnerId, Position};
 
 verus! {

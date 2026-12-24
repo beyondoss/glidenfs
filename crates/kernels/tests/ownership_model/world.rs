@@ -638,8 +638,7 @@ impl World {
         let (next, out) = server::step(self.server.clone(), event, Millis(self.now));
         self.server = next;
         if let Reply::Flush { owner, upto } = out.reply {
-            self.flushes
-                .insert((id_of(owner), upto.0, self.disk.len()));
+            self.flushes.insert((id_of(owner), upto.0, self.disk.len()));
         }
         if !released {
             for (h, side) in self.holders.iter().enumerate() {

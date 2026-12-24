@@ -12,15 +12,17 @@ use super::locks::unlocked;
 #[cfg(verus_keep_ghost)]
 use super::log;
 use super::{Clock, Crossing, Entry, Held, Holder, Lock, Node, Room, is_covered, log_end};
-use crate::ownership::{Millis, NodeId, overlaps};
-#[cfg(verus_keep_ghost)]
-use crate::ownership::overlapping;
-use alloc::vec;
-use crate::ownership::{CrossId, GrantId, LockId, Position};
 #[cfg(verus_keep_ghost)]
 use super::{covered, crossed_by, end, enough, holds_back, inv, same_held};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::covers;
+#[cfg(verus_keep_ghost)]
+use crate::ownership::overlapping;
+use crate::ownership::{CrossId, GrantId, LockId, Position};
+use crate::ownership::{Millis, overlaps};
+#[cfg(verus_keep_ghost)]
+use crate::ownership::NodeId;
+use alloc::vec;
 
 verus! {
 

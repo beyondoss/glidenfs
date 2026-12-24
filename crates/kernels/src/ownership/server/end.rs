@@ -6,23 +6,23 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+use super::access::recall_all;
+#[cfg(verus_keep_ghost)]
+use super::failed;
 #[cfg(verus_keep_ghost)]
 use super::list::removal;
 use super::list::{find_log, forget, woken};
 use super::log::put;
 use super::tidy::{owns, settle};
-use super::{Grant, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use super::{
-    Event, disjoint, ending, explained, has_owner, inv, kept, numbered, positions,
-    rival, running, sound, told, unique,
+    Event, disjoint, ending, explained, has_owner, inv, kept, numbered, positions, rival, running,
+    sound, told, unique,
 };
-#[cfg(verus_keep_ghost)]
-use super::failed;
-use super::access::recall_all;
-use crate::ownership::{Boot, GrantId, OwnerId, Position, Principal, overlaps};
+use super::{Grant, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::overlapping;
+use crate::ownership::{Boot, GrantId, OwnerId, Position, Principal, overlaps};
 
 verus! {
 

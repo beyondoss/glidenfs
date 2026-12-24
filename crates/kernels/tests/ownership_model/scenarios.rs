@@ -1,8 +1,8 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ALONE, CUT, DURABLE, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED,
-    REVOKED, SERVED, STREAMED, TWO, check,
+    ALONE, CUT, DURABLE, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED, REVOKED,
+    SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -308,7 +308,7 @@ fn worker_and_server() {
         plain: &[Use::Lock],
         asked: 1,
         writes: 1,
-                crashes: 1,
+        crashes: 1,
         restarts: 1,
         locks: [1, 0],
         ..NOTHING
@@ -325,7 +325,7 @@ fn guest_and_server() {
         plain: &[Use::Write(At::F)],
         asked: 1,
         writes: 2,
-                reboots: 1,
+        reboots: 1,
         restarts: 1,
         ..NOTHING
     };
@@ -407,7 +407,7 @@ fn two_crossings() {
         asks: [&[At::E], &[At::X]],
         files: [&[At::G], &[At::Link]],
         asked: 2,
-                writes: 1,
+        writes: 1,
         ticks: 1,
         borders: true,
         looks: true,

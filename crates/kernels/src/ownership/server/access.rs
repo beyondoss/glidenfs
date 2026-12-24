@@ -10,7 +10,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::end::chain;
 use super::end::ended;
-use super::list::{cool, expire, find_log, forget, gave_up, recall_one, served, waiting, with, without};
+use super::list::{
+    cool, expire, find_log, forget, gave_up, recall_one, served, waiting, with, without,
+};
 use super::log::put;
 use super::{Event, Grant, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]

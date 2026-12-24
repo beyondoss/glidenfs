@@ -6,15 +6,15 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+use super::lend::{lend, prefix};
 #[cfg(verus_keep_ghost)]
 use super::list::pushed;
-use super::lend::{lend, prefix};
 use super::list::{find_log, listed, with};
 use super::log::put;
 use super::{Grant, Log, MAX_GRANTS, Reply, Server};
-use crate::ownership::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal};
 #[cfg(verus_keep_ghost)]
 use super::{disjoint, has_owner, inv, live};
+use crate::ownership::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal};
 
 verus! {
 

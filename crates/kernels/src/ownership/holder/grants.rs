@@ -8,12 +8,12 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 use super::Room;
-use super::call::under;
 use super::call::held;
 #[cfg(verus_keep_ghost)]
-use super::inv;
-#[cfg(verus_keep_ghost)]
 use super::call::runs_under;
+use super::call::under;
+#[cfg(verus_keep_ghost)]
+use super::inv;
 #[cfg(verus_keep_ghost)]
 use super::locks::binds;
 use super::locks::locked;

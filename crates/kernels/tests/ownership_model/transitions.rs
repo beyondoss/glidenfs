@@ -169,7 +169,11 @@ impl World {
     }
 
     /// What holder `h`'s rename of `at` is about.
-    pub fn crossing_names(s: &Scenario, h: usize, at: At) -> Vec<Vec<glidenfs_kernels::ownership::NodeId>> {
+    pub fn crossing_names(
+        s: &Scenario,
+        h: usize,
+        at: At,
+    ) -> Vec<Vec<glidenfs_kernels::ownership::NodeId>> {
         let mut names = vec![at.node()];
         names.extend(s.into[h].map(At::node));
         names
@@ -385,7 +389,8 @@ impl World {
             // What was not on the volume is gone for good.
             let lost = self.disk.iter().skip(self.synced).map(|c| c.id);
             self.cut.extend(lost.collect::<Vec<_>>());
-            if let Reply::Failed { .. } = self.serve(server::Event::SyncFailed { owner: oid(owner) })
+            if let Reply::Failed { .. } =
+                self.serve(server::Event::SyncFailed { owner: oid(owner) })
             {
                 self.reply(owner, Msg::Failed { h });
             }
@@ -448,7 +453,15 @@ impl World {
     }
 
     fn write(&mut self, s: &Scenario, h: usize, at: At) {
-        let (next, answer) = self.answer(s, h, at, Kind::Change { bytes: 1, inodes: 0 });
+        let (next, answer) = self.answer(
+            s,
+            h,
+            at,
+            Kind::Change {
+                bytes: 1,
+                inodes: 0,
+            },
+        );
         let lost = next.lost;
         self.holders[h].h = next;
         match answer {

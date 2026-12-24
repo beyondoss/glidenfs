@@ -9,9 +9,9 @@ use super::grants::refused;
 use super::log;
 use super::log::{synced, truncate};
 use super::{Holder, Tell};
-use crate::ownership::{Boot, Millis, Position};
 #[cfg(verus_keep_ghost)]
 use super::{end, inv};
+use crate::ownership::{Boot, Millis, Position};
 
 verus! {
 

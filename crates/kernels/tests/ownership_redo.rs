@@ -8,9 +8,7 @@
 )]
 use std::collections::{BTreeMap, BTreeSet};
 
-use glidenfs_kernels::ownership::redo::{
-    Class, Name, Redo, Replay, Touch, batch_end, step,
-};
+use glidenfs_kernels::ownership::redo::{Class, Name, Redo, Replay, Touch, batch_end, step};
 use glidenfs_kernels::ownership::{NodeId, Position};
 
 /// One entry against objects and their names.
