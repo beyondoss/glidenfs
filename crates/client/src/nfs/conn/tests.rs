@@ -188,7 +188,7 @@ fn a_slow_call_does_not_fail_the_connection_while_others_are_answered() {
 /// neither moves until the send gives up.
 #[test]
 fn a_sender_reads_while_the_server_cannot_take_more() {
-    const REPLIES: usize = 16;
+    const REPLIES: u32 = 16;
     const LARGE: usize = 8 << 20;
     let (listener, mut route) = listen();
     route.stall = Duration::from_secs(5);
@@ -202,10 +202,10 @@ fn a_sender_reads_while_the_server_cannot_take_more() {
             reply(&mut stream, xid, &body);
         }
         let (xid, args) = read_call(&mut stream).expect("the large call");
-        reply(&mut stream, xid, &args[..4]);
+        reply(&mut stream, xid, args.first_chunk::<4>().expect("four bytes"));
     });
     let channel = Channel::new(route, Duration::from_secs(20));
-    let small: Vec<_> = (0..REPLIES).map(|n| send(&channel, n as u32)).collect();
+    let small: Vec<_> = (0..REPLIES).map(|n| send(&channel, n)).collect();
     let large = channel
         .send(&Cred::default(), &vec![7; LARGE])
         .expect("sent while replies wait");
@@ -230,7 +230,7 @@ fn sequenced() -> Vec<u8> {
 /// connection: the time to do so runs from the failure, not from the send.
 #[test]
 fn every_call_out_is_sent_again_once_after_the_connection_fails() {
-    const CALLS: usize = 8;
+    const CALLS: u32 = 8;
     let (listener, route) = listen();
     let server = thread::spawn(move || {
         let mut first = accept(&listener);
@@ -254,7 +254,7 @@ fn every_call_out_is_sent_again_once_after_the_connection_fails() {
         .set_session(Session {
             client: ClientId(1),
             id: SessionId([7; 16]),
-            slots: CALLS as u32,
+            slots: CALLS,
             reclaiming: false,
             limits: Some(Limits {
                 lease: Duration::from_secs(90),
@@ -267,7 +267,7 @@ fn every_call_out_is_sent_again_once_after_the_connection_fails() {
         route,
         owner: b"test".to_vec(),
         verifier: 1,
-        slots: CALLS as u32,
+        slots: CALLS,
         patience: Duration::from_secs(1),
         unanswered: Vec::new(),
     };
