@@ -1,0 +1,113 @@
+//! What a worker shows after its predecessor died: the records with the ring
+//! over them are what was shown before. A unit test: the record's base and the
+//! laid position have no other observer.
+use super::*;
+use crate::kept::{Geometry, Medium};
+use glidenfs_wire::owner::{New, SetAttr};
+use std::{fs::File, sync::Arc};
+
+const GEOMETRY: Geometry = Geometry {
+    slots: 1,
+    opens: 1,
+    locks: 1,
+    nodes: 16,
+};
+
+fn memory() -> io::Result<Arc<dyn Medium>> {
+    let fd = rustix::fs::memfd_create("tree", rustix::fs::MemfdFlags::CLOEXEC)?;
+    rustix::fs::ftruncate(&fd, Kept::length(GEOMETRY))?;
+    Ok(Arc::new(File::from(fd)))
+}
+
+fn at(seconds: u64) -> Time {
+    Time { seconds, nanos: 0 }
+}
+
+/// Create, write, rename over an open file, truncate: the successor that lays
+/// the same entries over the records shows the same, also when some entries
+/// had already left the ring.
+#[test]
+fn records_and_ring_make_what_was_shown() -> io::Result<()> {
+    let memory = memory()?;
+    let file = Kept::create(Arc::clone(&memory), GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let root = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), root)?;
+    tree.listed(ROOT)?;
+    let old = tree.learn(
+        ROOT,
+        b"old",
+        Handle([2; 16]),
+        Attr {
+            links: 1,
+            size: 9,
+            ..Attr::default()
+        },
+    )?;
+    tree.opened(old)?;
+    assert!(tree.keeps(old));
+
+    let new = made(Position(1));
+    let folder = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let object = Object::Created { id: Made(new.0) };
+    let changes = [
+        Change::Create {
+            parent: folder,
+            name: Bytes(b"new"),
+            id: Made(new.0),
+            new: New::File {},
+            mode: 0o644,
+            uid: 1,
+            gid: 1,
+        },
+        Change::Write {
+            file: object,
+            offset: 100,
+            data: Bytes(b"abc"),
+        },
+        Change::Rename {
+            from: folder,
+            old: Bytes(b"new"),
+            to: folder,
+            new: Bytes(b"old"),
+            keep: Some(Made(old.0)),
+        },
+        Change::Setattr {
+            object,
+            set: SetAttr {
+                size: Some(2),
+                ..SetAttr::default()
+            },
+        },
+    ];
+    for (i, change) in changes.iter().enumerate() {
+        tree.apply(new, at(i as u64 + 1), change)?;
+    }
+    assert_eq!(tree.find(ROOT, b"new"), Find::Absent);
+    assert_eq!(tree.find(ROOT, b"old"), Find::Node(new));
+    assert_eq!(tree.attr(old).map(|a| a.links), Some(0));
+    assert_eq!(tree.chains(new), [vec![ROOT, new]]);
+    let shown = [tree.attr(ROOT), tree.attr(new)];
+    assert_eq!(shown[1].map(|a| (a.size, a.modified)), Some((2, at(4))));
+    assert!(tree.closed(old)?);
+
+    // Two entries leave, the second laid twice by a death between the record
+    // and the unlink.
+    for (i, change) in changes.iter().enumerate().take(2) {
+        let position = Position(i as u64 + 1);
+        tree.lay(position, new, at(position.0), change)?;
+        tree.lay(position, new, at(position.0), change)?;
+    }
+    let mut next = Tree::open(&Kept::open(memory, GEOMETRY)?)?;
+    for (i, change) in changes.iter().enumerate().skip(2) {
+        next.apply(new, at(i as u64 + 1), change)?;
+    }
+    assert_eq!([next.attr(ROOT), next.attr(new)], shown);
+    Ok(())
+}

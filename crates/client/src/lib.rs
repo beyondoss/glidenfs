@@ -12,6 +12,7 @@ pub mod privileges;
 pub mod ring;
 pub mod supervisor;
 mod sync;
+pub mod tree;
 
 /// One line for whoever watches the process.
 pub(crate) fn log(line: std::fmt::Arguments<'_>) {
