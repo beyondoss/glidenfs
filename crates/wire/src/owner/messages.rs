@@ -38,7 +38,8 @@ pub enum Hello {
     /// It holds nothing for this owner: what the holder has of an earlier call
     /// cannot be sent.
     Unknown {
-        /// Where a new log of this owner would start.
+        /// The first position this owner may use: the last one the server never
+        /// reuses, plus one.
         next: Position,
     },
     /// It does not speak the holder's version: this is the one it speaks.
