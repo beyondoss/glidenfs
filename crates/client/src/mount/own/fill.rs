@@ -2,7 +2,13 @@
 //! and the attributes of what is in it, from the server, which by then has
 //! everything this holder logged before it asked.
 use super::{Asked, Mount, Step, held, route::Subject};
-use crate::{mount::rule, nfs, sync::lock, tree::Find};
+use crate::{
+    mount::rule,
+    nfs,
+    owner::State,
+    sync::lock,
+    tree::{Find, Mark, Refreshed},
+};
 use glidenfs_kernels::ownership::{
     GrantId, NodeId,
     holder::{Event, Saved, gone, log_end},
@@ -15,12 +21,22 @@ use std::time::{Duration, Instant};
 const ASKED: Duration = Duration::from_secs(5);
 
 impl Mount {
+    /// What to keep before the server is asked about anything it has attributes
+    /// or names of.
+    pub(in crate::mount) fn mark(&self) -> Mark {
+        let state = self.owner.state();
+        state.tree.mark(state.owned.holder().base)
+    }
+
     /// The grant `node` is held under now.
     pub(super) fn holding(&self, node: NodeId) -> Option<GrantId> {
-        let state = self.owner.state();
-        let named = self.object_named(&state, node);
+        self.holding_in(&self.owner.state(), node)
+    }
+
+    pub(in crate::mount) fn holding_in(&self, state: &State, node: NodeId) -> Option<GrantId> {
+        let named = self.object_named(state, node);
         match named.names.first() {
-            Some(chain) => super::route::grant_over(&state, chain),
+            Some(chain) => super::route::grant_over(state, chain),
             None => named.opened,
         }
     }
@@ -71,18 +87,28 @@ impl Mount {
             return Ok(true);
         }
         let handle = held(&self.owner.state(), folder)?;
+        let mark = self.mark();
         let found = match self.everything(&asked.cred, &handle.0) {
             Ok(found) => found,
             Err(nfs::Error::Status { status, .. }) if status == ACCESS => return Ok(false),
             Err(e) => return Err(e.into()),
         };
         let mut state = self.owner.state();
+        // A name was made, moved or taken here since: the listing may not say so.
+        if state.tree.changed_since(folder, mark) {
+            drop(state);
+            return Err(self.ask_again(asked.unique));
+        }
         state.tree.refill(folder)?;
         for (name, object) in found {
             let handle = crate::mount::handle(&object.handle)?;
             let node = state.tree.learn(folder, &name, handle, object.attr)?;
-            state.tree.refresh(node, object.attr)?;
-            state.tree.fresh(node, grant)?;
+            // One that is not laid keeps what it has, and whether that is
+            // up to date is said already or asked when it is next looked at.
+            let refreshed = state.tree.refresh(node, object.attr, mark, Some(grant))?;
+            if matches!(refreshed, Refreshed::Laid(_)) {
+                state.tree.fresh(node, grant)?;
+            }
         }
         state.tree.filled(folder, grant)?;
         Ok(true)
@@ -131,11 +157,26 @@ impl Mount {
         }
         self.settle(asked.unique)?;
         let handle = held(&self.owner.state(), node)?;
+        let mark = self.mark();
         let attr = self.client.getattr(&asked.cred, &handle.0)?;
         let mut state = self.owner.state();
-        state.tree.refresh(node, attr)?;
-        state.tree.fresh(node, grant)?;
+        match state.tree.refresh(node, attr, mark, Some(grant))? {
+            Refreshed::Laid(_) => state.tree.fresh(node, grant)?,
+            // Another call has made it so meanwhile.
+            Refreshed::Kept(_) if state.tree.is_fresh(node, grant) => {}
+            Refreshed::Kept(_) => {
+                drop(state);
+                return Err(self.ask_again(asked.unique));
+            }
+        }
         Ok(())
+    }
+
+    /// An answer was overtaken by a change made here: the call is run again,
+    /// once the server has what the log holds now, that change with it.
+    pub(in crate::mount) fn ask_again(&self, unique: u64) -> Step {
+        self.remember(unique, |note| note.settle = None);
+        self.settle(unique).err().unwrap_or(Step::Again)
     }
 
     /// Ask for the folder a call that went to the server was about, if nothing

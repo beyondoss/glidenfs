@@ -10,7 +10,7 @@ use crate::{
     fuse::{Changes, reply},
     nfs::{self, How, OpenId, Special},
     privileges::{self, SetId},
-    tree::Handle,
+    tree::{Handle, Mark},
 };
 use glidenfs_kernels::ownership::NodeId;
 use glidenfs_wire::{attr::FileType, owner::SetAttr};
@@ -35,11 +35,13 @@ impl Mount {
         folder: NodeId,
         name: &[u8],
         object: &nfs::Node,
+        mark: Mark,
     ) -> Result<[u8; 128], Step> {
         let handle = super::handle(&object.handle)?;
         let mut state = self.owner.state();
         let node = state.tree.learn(folder, name, handle, object.attr)?;
-        let shown = state.tree.refresh(node, object.attr)?;
+        let held = self.holding_in(&state, node);
+        let shown = state.tree.refresh(node, object.attr, mark, held)?.shown();
         state.tree.looked_up(node)?;
         Ok(reply::entry(node.0, 0, valid(), &stat(node, &shown)))
     }
@@ -51,8 +53,16 @@ impl Mount {
 
     pub(super) fn lookup(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
         let folder = self.target(asked)?;
-        match self.client.lookup(&asked.cred, &folder.0, name) {
-            Ok(object) => Ok(Reply::Data(self.found(asked.node, name, &object)?.to_vec())),
+        let mark = self.mark();
+        let answer = self.client.lookup(&asked.cred, &folder.0, name);
+        // A name made, moved or taken here since: the answer may not say so.
+        if self.owner.state().tree.changed_since(asked.node, mark) {
+            return Err(self.ask_again(asked.unique));
+        }
+        match answer {
+            Ok(object) => Ok(Reply::Data(
+                self.found(asked.node, name, &object, mark)?.to_vec(),
+            )),
             Err(e) => {
                 if attr_missing(&e) {
                     self.owner.state().tree.removed(asked.node, name)?;
@@ -78,9 +88,14 @@ impl Mount {
         Reply::Nothing
     }
 
-    /// Show the server's attributes of the node asked about.
-    fn attributes(&self, node: NodeId, attr: glidenfs_wire::attr::Attr) -> Handled {
-        let shown = self.owner.state().tree.refresh(node, attr)?;
+    /// Show the server's attributes of the node asked about, or ours where
+    /// they are newer.
+    fn attributes(&self, node: NodeId, attr: glidenfs_wire::attr::Attr, mark: Mark) -> Handled {
+        let shown = {
+            let mut state = self.owner.state();
+            let held = self.holding_in(&state, node);
+            state.tree.refresh(node, attr, mark, held)?.shown()
+        };
         let reply = reply::attributes(valid(), &stat(node, &shown));
         Ok(Reply::Data(reply.to_vec()))
     }
@@ -88,8 +103,9 @@ impl Mount {
     pub(super) fn getattr(&self, asked: &mut Asked<'_, '_>) -> Handled {
         self.not_owned(asked.node);
         let handle = self.target(asked)?;
+        let mark = self.mark();
         let attr = self.client.getattr(&asked.cred, &handle.0)?;
-        self.attributes(asked.node, attr)
+        self.attributes(asked.node, attr, mark)
     }
 
     /// Clear the set-id bits, when the kernel says a change takes them.
@@ -121,10 +137,11 @@ impl Mount {
         if changes.kill && set.mode.is_none() {
             set.mode = self.kill(asked, handle)?;
         }
+        let mark = self.mark();
         let attr = asked
             .once
             .setattr(&asked.cred, &handle.0, open.map(OpenId), &set)?;
-        self.attributes(asked.node, attr)
+        self.attributes(asked.node, attr, mark)
     }
 
     pub(super) fn readlink(&self, asked: &mut Asked<'_, '_>) -> Handled {
@@ -141,8 +158,10 @@ impl Mount {
         mode: u32,
     ) -> Handled {
         let folder = self.target(asked)?;
+        let mark = self.mark();
         let object = asked.once.make(&asked.cred, &folder.0, name, new, mode)?;
-        Ok(Reply::Data(self.found(asked.node, name, &object)?.to_vec()))
+        let entry = self.found(asked.node, name, &object, mark)?;
+        Ok(Reply::Data(entry.to_vec()))
     }
 
     pub(super) fn mknod(
@@ -168,12 +187,14 @@ impl Mount {
     fn make_file(&self, asked: &mut Asked<'_, '_>, name: &[u8], mode: u32) -> Handled {
         let folder = self.target(asked)?;
         let how = How::Exclusive(mode, asked.unique.to_be_bytes());
+        let mark = self.mark();
         let (id, object) =
             asked
                 .once
                 .open(&asked.cred, &folder.0, name, nfs::Access::Write, how)?;
         self.client.request(nfs::Unique(asked.unique)).close(id)?;
-        Ok(Reply::Data(self.found(asked.node, name, &object)?.to_vec()))
+        let entry = self.found(asked.node, name, &object, mark)?;
+        Ok(Reply::Data(entry.to_vec()))
     }
 
     pub(super) fn remove(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
@@ -213,8 +234,10 @@ impl Mount {
             (held(&state, node)?, held(&state, folder)?)
         };
         asked.once.link(&asked.cred, &object.0, &into.0, name)?;
+        let mark = self.mark();
         let linked = self.client.lookup(&asked.cred, &into.0, name)?;
-        Ok(Reply::Data(self.found(folder, name, &linked)?.to_vec()))
+        let entry = self.found(folder, name, &linked, mark)?;
+        Ok(Reply::Data(entry.to_vec()))
     }
 }
 

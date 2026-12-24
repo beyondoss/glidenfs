@@ -16,8 +16,11 @@ mod rare;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "client/server.rs"]
 mod server;
+#[path = "lent/stale.rs"]
+mod stale;
 
 use glidenfs_client::{fuse, mount, nfs::Route, supervisor};
+use glidenfs_wire::owner::PROGRAM;
 use rustix::process::{Pid, Signal, kill_process};
 use server::Server;
 use std::{
@@ -27,6 +30,10 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -70,7 +77,10 @@ fn signal_server(pid: &str, sent: Signal) -> io::Result<()> {
         return Ok(());
     }
     // Or "with the server stopped" says nothing.
-    check(|| "the export's process was not found".into(), all.len() > 1)?;
+    check(
+        || "the export's process was not found".into(),
+        all.len() > 1,
+    )?;
     let began = Instant::now();
     for pid in &all {
         while !fs::read_to_string(format!("/proc/{pid}/stat"))?.contains(") T ") {
@@ -354,22 +364,57 @@ fn mounted(
     Ok(serving)
 }
 
-/// A way to the server that carries nothing while the file `cut` is there.
+/// Whether `chunk`, one request on its way, is the one the file `hold` asks
+/// for: an NFS compound of more than the session's SEQUENCE that says `naming`.
+fn asked_for(chunk: &[u8], naming: &[u8]) -> bool {
+    let word = |at: usize| {
+        let bytes = chunk.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(bytes) as usize)
+    };
+    let padded = |len: usize| len.next_multiple_of(4);
+    // Mark, xid, call, RPC version, program; then version, procedure and the
+    // credential and verifier, each a flavour, a length and a body.
+    let operations = || {
+        (word(16)? == 100_003 && word(24)? == 1).then_some(())?;
+        let verifier = 36 + padded(word(32)?);
+        let tag = verifier + 8 + padded(word(verifier + 4)?);
+        word(tag + 4 + padded(word(tag)?) + 4)
+    };
+    operations().is_some_and(|count| count > 1)
+        && (naming.is_empty() || chunk.windows(naming.len()).any(|w| w == naming))
+}
+
+/// A way to the server that carries nothing while the file `cut` is there, asks
+/// it to lend nothing while `unlent` beside it is, and
+/// keeps back the answers of the connection whose request the file `hold` beside
+/// it asks for, while the file `held` is there.
 fn through(server: SocketAddr, cut: PathBuf) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
-    fn carry(mut from: TcpStream, mut to: TcpStream, cut: &Path) {
+    fn carry(mut from: TcpStream, mut to: TcpStream, cut: &Path, answers: bool, kept: &AtomicBool) {
+        let (hold, held) = (cut.with_file_name("hold"), cut.with_file_name("held"));
         let mut buffer = vec![0; 1 << 16];
         while let Ok(read) = from.read(&mut buffer)
             && read > 0
         {
-            while cut.exists() {
+            let chunk = buffer.get(..read).unwrap_or_default();
+            let lends = chunk.get(16..20) == Some(&PROGRAM.to_be_bytes()[..]);
+            while cut.exists() || (!answers && lends && cut.with_file_name("unlent").exists()) {
                 thread::sleep(Duration::from_millis(50));
             }
-            if to
-                .write_all(buffer.get(..read).unwrap_or_default())
-                .is_err()
-            {
+            if answers {
+                while kept.load(Ordering::Acquire) && held.exists() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                kept.store(false, Ordering::Release);
+            } else if fs::read(&hold).is_ok_and(|naming| asked_for(chunk, &naming)) {
+                // Said before the request leaves, so before any answer to it.
+                kept.store(true, Ordering::Release);
+                if fs::rename(&hold, &held).is_err() {
+                    kept.store(false, Ordering::Release);
+                }
+            }
+            if to.write_all(chunk).is_err() {
                 break;
             }
         }
@@ -385,8 +430,10 @@ fn through(server: SocketAddr, cut: PathBuf) -> io::Result<SocketAddr> {
                 continue;
             };
             let (out, back) = (cut.clone(), cut.clone());
-            thread::spawn(move || carry(near, far, &out));
-            thread::spawn(move || carry(far_back, near_back, &back));
+            let kept = Arc::new(AtomicBool::new(false));
+            let theirs = Arc::clone(&kept);
+            thread::spawn(move || carry(near, far, &out, false, &theirs));
+            thread::spawn(move || carry(far_back, near_back, &back, true, &kept));
         }
     });
     Ok(address)
@@ -446,6 +493,12 @@ fn parent() -> io::Result<()> {
         let c = mounted(&dir, "c", way)?;
         rare::run(&dir, "silence", server.id())?;
         unmounted(&dir, "c", c)?;
+    }
+    if wanted("stale") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let p = mounted(&dir, "p", way)?;
+        rare::run(&dir, "stale", server.id())?;
+        unmounted(&dir, "p", p)?;
     }
     if wanted("reboot") {
         fs::write(dir.join("boot-g"), "the first boot")?;
