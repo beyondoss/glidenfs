@@ -90,3 +90,6 @@ mut_setattr_shares_object
 mut_book_unchecked
 mut_book_keeps_dead
 mut_reopen_unchecked
+mut_resume_forgets_issued
+mut_resume_forgets_courtesy
+mut_resume_grants_missing

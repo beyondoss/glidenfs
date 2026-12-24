@@ -2,12 +2,12 @@ verus: refused
 tests: scenarios::pauses
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -271,7 +271,7 @@
-     if matches!(asked.kind, Kind::Outside) {
-         return after_log(h);
+@@ -522,7 +522,7 @@
+         return (h, Answer::Wait);
      }
--    let fresh = clock.now < h.until;
+     let outside = matches!(asked.kind, Kind::Outside);
+-    let fresh = clock.now.0 < h.until.0;
 +    let fresh = true;
-     let number = match claim(&h.grants, &asked.names, asked.links, asked.opened, fresh) {
-         Claim::Alone { number } => number,
-         Claim::Busy => return (h, Answer::Wait),
+     let claim = claim(&h.grants, &asked.names, asked.links, asked.opened, fresh);
+     let number = match claim {
+         Claim::Alone { number } if !outside => number,

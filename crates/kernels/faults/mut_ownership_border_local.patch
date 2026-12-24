@@ -1,14 +1,14 @@
+A change that is not an entry is answered alone.
 verus: refused
 tests: scenarios::borders
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -267,9 +267,6 @@
-     }
-     if h.rejoining || clock.generation != h.generation {
-         return (h, Answer::Wait);
--    }
--    if matches!(asked.kind, Kind::Outside) {
--        return after_log(h);
-     }
-     let fresh = clock.now < h.until;
-     let number = match claim(&h.grants, &asked.names, asked.links, asked.opened, fresh) {
+@@ -525,7 +525,7 @@
+     let fresh = clock.now.0 < h.until.0;
+     let claim = claim(&h.grants, &asked.names, asked.links, asked.opened, fresh);
+     let number = match claim {
+-        Claim::Alone { number } if !outside => number,
++        Claim::Alone { number } => number,
+         Claim::Busy if !outside => return (h, Answer::Wait),
+         _ => {
+             // A file with one name that is not held has nothing in the log.

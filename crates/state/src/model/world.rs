@@ -3,6 +3,7 @@
 use super::disk::{D0, D1, Disk, F0, F1, Fate, ROOT};
 use super::judge::{Told, Track};
 use super::owners;
+use super::restart::{Given, Saved};
 use super::server::{self, Cont, Conts, Event};
 use super::wire::{Answer, Call, Header, M, Op, Res};
 use crate::plan::{Entry, Owner};
@@ -118,6 +119,10 @@ witnesses! {
     BadStateid = "reaches: a stateid refused",
     Reopened = "reaches: an object admitted by its handle",
     ReopenRaced = "reaches: a name gone before an object opened by handle is admitted",
+    Resumed = "reaches: a start with the saved state",
+    ImageRefused = "reaches: a saved state not loaded",
+    ResumeRevoked = "reaches: an open revoked for a file that is gone",
+    ResumeDropped = "reaches: a peer no longer admitted",
 }
 
 /// One request a client sends.
@@ -185,10 +190,12 @@ pub struct Scenario {
     /// With real owners, the mode of `F0` and `F1` at the start; they belong
     /// to the owner and the group of `owners`.
     pub mode: Option<u32>,
+    /// Clean stops.
+    pub stops: u8,
 }
 
 /// The slots of a session; the last carries the setup's RECLAIM_COMPLETE.
-const SLOTS: u32 = 3;
+pub(super) const SLOTS: u32 = 3;
 /// The index bit of a client, and its client ID.
 pub const fn client_id(index: u8) -> ClientId {
     ClientId(100 + index as u64)
@@ -264,6 +271,17 @@ pub struct World {
     pub bad_offers: u32,
     pub broke: u64,
     pub reached: u128,
+    /// What clean stops saved, oldest first; the launcher holds the token of
+    /// the last.
+    pub saved: Vec<Saved>,
+    /// No server runs: the last one stopped cleanly.
+    pub down: bool,
+    pub stops: u8,
+    /// The highest `other` seen in this boot's stateid table.
+    pub top: u64,
+    /// Sleepers resumed and not heard from since: client and the serial its
+    /// CREATE_SESSION will carry.
+    pub asleep: Vec<(u8, ClientId, u32)>,
 }
 
 /// An object's bytes and listing.
@@ -299,6 +317,10 @@ pub enum Action {
     Recall(u8),
     /// Restart; `true` if the page cache reached the disk first.
     Crash(bool),
+    /// A clean stop.
+    Stop,
+    /// A start given a saved file.
+    Start(Given),
 }
 
 impl World {
@@ -415,7 +437,7 @@ impl Scenario {
     }
 
     /// Run a call to completion, as setup does: every plan succeeds at once.
-    fn run(&self, w: &mut World, call: Call) {
+    pub(super) fn run(&self, w: &mut World, call: Call) {
         let mut events = VecDeque::from([Event::Call(call)]);
         while let Some(event) = events.pop_front() {
             let out = server::step(&mut w.state, &mut w.conts, &mut w.disk, w.now, event);
@@ -440,7 +462,7 @@ impl Scenario {
 
     /// The server as it starts: with the disk's records, and every client
     /// connected.
-    fn start(&self, w: &mut World) {
+    pub(super) fn start(&self, w: &mut World) {
         let recovery = self.recovery.map(|_| Recovery {
             records: w
                 .disk
@@ -462,6 +484,12 @@ impl Scenario {
             .flat_map(|r| r.records.iter().map(|r| r.owner[0]))
             .collect();
         w.state = State::new(self.limits, recovery, 1);
+        self.admit_all(w);
+        self.greet(w);
+    }
+
+    /// The server's root, and the objects a lookup has already found.
+    pub(super) fn admit_all(&self, w: &mut World) {
         let who = principal(0);
         for object in [ROOT, D0, D1, F0, F1] {
             if object != ROOT && w.disk.links(object) == 0 || self.cold.contains(&object) {
@@ -483,6 +511,10 @@ impl Scenario {
             let _full = result;
             self.close(w, &outcome.retired);
         }
+    }
+
+    /// Every client connects.
+    fn greet(&self, w: &mut World) {
         w.names = (0..self.clients)
             .map(|client| (client_id(client), vec![client], 1))
             .collect();
@@ -494,33 +526,8 @@ impl Scenario {
                 update: false,
                 machine: None,
             };
-            let create = Op::CreateSession {
-                client: client_id(client),
-                serial: 1,
-                slots: SLOTS,
-                bad_callback: false,
-                backchannel: self.backchannel && client == 0,
-            };
-            for (op, fresh) in [
-                (exchange, client_id(client).0),
-                (create, 200 + u64::from(client)),
-            ] {
-                let call = Call {
-                    conn: Conn(u64::from(client)),
-                    caller: Caller {
-                        principal: principal(client),
-                        user: None,
-                    },
-                    fresh,
-                    header: Header::Bare,
-                    identity: identity(&[], 0),
-                    highest_granted: u32::MAX,
-                    refuse_run: None,
-                    ops: vec![op],
-                };
-                // Setup answers name no call.
-                self.run(w, call);
-            }
+            self.send(w, client, client_id(client).0, exchange);
+            self.connect(w, client, client_id(client), 1);
             if self.complete {
                 let call = Call {
                     conn: Conn(u64::from(client)),
@@ -596,6 +603,11 @@ impl Scenario {
             bad_offers: 0,
             broke: 0,
             reached: 0,
+            saved: Vec::new(),
+            down: false,
+            stops: self.stops,
+            top: 0,
+            asleep: Vec::new(),
         };
         self.start(&mut w);
         for index in 0..self.setup.len() {
@@ -613,6 +625,20 @@ impl Scenario {
     }
 
     pub fn actions_of(&self, w: &World, actions: &mut Vec<Action>) {
+        if w.down {
+            return Self::starts(w, actions);
+        }
+        if w.stops > 0
+            && w.pending.is_empty()
+            && w.conts.is_empty()
+            && w.state.image(w.now).is_some()
+        {
+            actions.push(Action::Stop);
+        }
+        // After a kill the file of an earlier stop may still be there.
+        if w.crashes > 0 && !w.saved.is_empty() {
+            Self::starts(w, actions);
+        }
         for (at, (plan, done)) in w.pending.iter().enumerate() {
             match done {
                 Some(_) => actions.push(Action::Deliver(at)),
@@ -697,6 +723,7 @@ impl Scenario {
 
     fn issue(&self, w: &mut World, index: usize) {
         w.calls[index].issued = true;
+        self.wake(w, self.spec(index).client);
         if let Some(Op::PutFh { file }) = self.spec(index).ops.first() {
             w.calls[index].need = w.acked.get(file).copied().unwrap_or_default();
         }
@@ -843,29 +870,6 @@ impl Scenario {
         }
     }
 
-    fn crash(&self, w: &mut World, cache_survived: bool) {
-        w.disk.crash(cache_survived);
-        w.pending.clear();
-        w.closing.clear();
-        w.orphaned = false;
-        w.observed.clear();
-        w.conts.clear();
-        w.told.clear();
-        // A new verifier makes clients resend what was not committed.
-        w.acked.clear();
-        w.flush_failed = false;
-        w.reclaimed_at = None;
-        for call in &mut w.calls {
-            // Sessions do not survive: nothing issued before is retried.
-            call.dead = call.issued;
-            call.need = 0;
-        }
-        w.crashes -= 1;
-        w.epoch += 1;
-        self.start(w);
-        w.witness(Witness::Crashed);
-    }
-
     /// §8.3: a callback reply renews the lease, unless it already ran out.
     fn callback(&self, w: &mut World, client: u8) {
         w.callbacks -= 1;
@@ -911,7 +915,7 @@ impl Scenario {
             .filter(|(_, c)| matches!(c.standing, Standing::Courtesy { .. }))
             .map(|(id, _)| id)
             .collect();
-        match action {
+        match action.clone() {
             Action::Issue(index) => self.issue(&mut w, index),
             Action::Advance(key) => {
                 self.step(&mut w, Event::Advance(key), None);
@@ -934,7 +938,27 @@ impl Scenario {
             }
             Action::Recall(client) => self.recall(&mut w, client),
             Action::Crash(cache) => self.crash(&mut w, cache),
+            Action::Stop => self.stop(&mut w),
+            Action::Start(given) => self.start_given(&mut w, given),
         }
+        let new = w.state.states.iter().map(|(id, _)| id);
+        let new: Vec<u64> = new
+            .filter(|id| last.state.states.get(*id).is_none())
+            .collect();
+        // §8.2.4: an `other` is given out once in a boot.
+        if !matches!(action, Action::Crash(_) | Action::Start(_))
+            && new.iter().any(|id| *id <= w.top)
+        {
+            w.broke |= super::properties::REUSED_OTHER;
+        }
+        w.top = w
+            .state
+            .states
+            .iter()
+            .map(|(id, _)| id)
+            .max()
+            .unwrap_or(0)
+            .max(w.top);
         for client in courtesy {
             let resumed = w
                 .state

@@ -1,0 +1,15 @@
+F3 of the design check.
+verus: refused
+tests: the_mark_never_goes_back_and_always_changes
+--- a/crates/kernels/src/ownership/redo.rs
++++ b/crates/kernels/src/ownership/redo.rs
+@@ -288,7 +288,8 @@
+         new.position == old.position || new.position == position,
+         new != old || old.count == u64::MAX,
+ {
+-    let position = if old.position.0 < position.0 { position } else { old.position };
++    let _ = old;
++    let position = position;
+     let count = if old.count < u64::MAX { old.count + 1 } else { old.count };
+     Mark { position, count }
+ }

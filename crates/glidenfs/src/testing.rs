@@ -40,7 +40,7 @@ pub(crate) fn export(volume: Volume) -> Result<Export> {
 
 /// An export whose sessions may hold `bytes`.
 pub(crate) fn export_with_replay(volume: Volume, bytes: usize) -> Result<Export> {
-    Ok(Export::new(volume, bytes)?)
+    Ok(Export::new(volume, bytes, crate::export::Start::fresh())?)
 }
 
 /// An export of `volume` whose State runs with limits `set` changes.
@@ -237,11 +237,18 @@ impl Export {
     /// An export that recovers from, and writes, the records under `root`, as
     /// a server started now would.
     pub(crate) fn recover_from(&mut self, root: &std::path::Path) -> Result<()> {
-        let records =
-            crate::volume::records::Records::load(&std::fs::File::open(root)?, [7; 32], |epoch| {
-                Ok(epoch.unwrap_or(0))
-            })?;
-        self.core = Export::core(&self.volume, Some(records), Export::replay_bytes(1))?;
+        let records = crate::volume::records::Records::load(
+            &std::fs::File::open(root)?,
+            [7; 32],
+            [7; 32],
+            |epoch| Ok(epoch.unwrap_or(0)),
+        )?;
+        let mut limits = self.volume.limits();
+        limits.sessions.bytes = Export::replay_bytes(1);
+        limits.lease = crate::lease::lease_units();
+        self.core =
+            crate::core::Core::new(limits, Some(records), self.volume.change_seed(), [0; 32]);
+        self.core.root(self.volume.root_entry()?)?;
         self.core.tick();
         Ok(())
     }

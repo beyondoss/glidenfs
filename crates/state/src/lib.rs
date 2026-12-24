@@ -25,6 +25,7 @@ mod bounded;
 mod drive;
 mod files;
 mod holding;
+mod image;
 #[cfg(test)]
 mod model;
 mod op;
@@ -49,6 +50,7 @@ pub const STAGED_PREFIX: &[u8] = b".glidenfs-new-";
 pub use bounded::{Bounded, Full, Limit, Weigh};
 pub use drive::{Host, drive};
 pub use files::View;
+pub use image::{ClientImage, CreateImage, HeldImage, Image, Opened, Resumed, StateImage};
 pub use op::{How, Locker, MAX_OPS, MAX_OWNER, Op, Sets, Share, Stable, StateId};
 pub use plan::{At, Done, Entry, ObjectKind, Outcome, Plan, Table, Ticket, Turn, Undo, Work};
 pub use recovery::{Recovered, Recovery};

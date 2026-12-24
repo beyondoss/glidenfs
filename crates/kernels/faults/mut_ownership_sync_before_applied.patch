@@ -1,0 +1,13 @@
+M3: a SYNC covers less than was asked.
+verus: refused
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -249,7 +249,7 @@
+     if !log.heard {
+         return (s, Reply::Done);
+     }
+-    if log.applied.0 >= upto.0 {
++    if log.applied.0 + 1 >= upto.0 {
+         if log.flushing {
+             return (s, Reply::Wait);
+         }

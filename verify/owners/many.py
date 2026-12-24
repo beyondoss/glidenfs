@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Root, throwaway machine. many.py [CYCLES], binaries in /usr/local/bin: 256 exports with real owners handed over at once under one delegated unit."""
-import os, select, socket, subprocess, sys, time
+import os, re, select, socket, subprocess, sys, time
 
 ip = subprocess.check_output("ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p'", shell=True, text=True).strip()
 CYCLES = int(sys.argv[1]) if len(sys.argv) > 1 else 200
@@ -86,7 +86,8 @@ class Server:
             l, self.buf = self.buf.split(b"\n", 1)
             l = l.decode()
             if not l.startswith(("BUSY ", "IDLE ")):
-                return l
+                # A clean stop that saved state says `clean TOKEN`.
+                return re.sub(r"^(STOPPED \S+ \S+ clean) [0-9a-f]{64}$", r"\1", l)
 
     def journal(self):
         return sh("journalctl -u gnfs-many --since -5min -o cat | tail -15")

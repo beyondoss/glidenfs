@@ -2,12 +2,12 @@ verus: refused
 tests: scenarios::server_restart
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -129,7 +129,7 @@
+@@ -82,7 +82,7 @@
              return (s, Reply::Refused);
          }
      }
--    if s.grace || s.last == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(
-+    if s.last == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(
+-    if s.grace || s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(
++    if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(
          &s.sleeping,
          ask.owner,
-     ) || taken(&s.grants, &ask.node) || in_use(&ask.node, &ask.busy) || contended(
+     ) || promised(&s.grants, ask.owner) >= ask.room {

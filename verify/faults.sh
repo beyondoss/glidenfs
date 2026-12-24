@@ -97,7 +97,7 @@ for name in $names; do
     fi
     tests=$(sed -n 's/^tests: //p' "$patch")
     if [ -n "$tests" ]; then
-        out=$(cargo test --locked -p glidenfs-kernels --tests --no-fail-fast 2>&1)
+        out=$(cargo test --locked -p glidenfs-kernels --tests --no-fail-fast -- $tests 2>&1)
         for test in $tests; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done

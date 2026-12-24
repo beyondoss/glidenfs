@@ -1,12 +1,12 @@
 tests: scenarios::limits
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -285,7 +285,7 @@
+@@ -560,7 +560,7 @@
      };
      match asked.kind {
-         Kind::Change { bytes } => {
--            if h.entries.len() > 0 && (full(&h, bytes) || log_end(&h) == u64::MAX) {
-+            if h.entries.len() > 0 && ((full(&h, bytes) && bytes == 0) || log_end(&h) == u64::MAX) {
-                 if h.base == u64::MAX {
+         Kind::Change { bytes, inodes: _ } => {
+-            if h.entries.len() > 0 && (full(&h, bytes) || log_end(&h).0 == u64::MAX) {
++            if h.entries.len() > 0 && ((full(&h, bytes) && bytes == 0) || log_end(&h).0 == u64::MAX) {
+                 if h.base.0 == u64::MAX {
                      return (h, Answer::Wait);
                  }

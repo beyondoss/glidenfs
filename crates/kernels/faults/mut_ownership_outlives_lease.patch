@@ -1,14 +1,14 @@
-F14: the holder trusts the whole lease; a clock a little slow answers after the server ended it.
+F14: the holder trusts the whole lease.
 verus: refused
 tests: scenarios::drift
 --- a/crates/kernels/src/ownership/holder/grants.rs
 +++ b/crates/kernels/src/ownership/holder/grants.rs
-@@ -35,7 +35,7 @@
+@@ -40,7 +40,7 @@
  {
      let mut h = h;
-     let third = h.lease / 3;
--    let until = sent.saturating_add(third).saturating_add(third);
-+    let until = sent.saturating_add(h.lease);
-     if h.until < until {
-         h.until = until;
+     let third = h.lease.0 / 3;
+-    let until = sent.0.saturating_add(third).saturating_add(third);
++    let until = sent.0.saturating_add(h.lease.0);
+     if h.until.0 < until {
+         h.until = Millis(until);
      }

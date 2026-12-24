@@ -8,6 +8,8 @@ use super::{
     access::{Access, attested, tenant_path},
     admission, revocation, run_listeners, usage,
 };
+use crate::export::Start;
+use crate::volume::Token;
 use crate::{rpc, volume::VolumeRoot};
 use std::{
     ffi::OsString,
@@ -289,6 +291,7 @@ impl<'a> Setup<'a> {
         &mut self,
         group: Group<'_>,
         root: VolumeRoot,
+        saved: Option<&Token>,
         listen: impl FnOnce() -> io::Result<TcpListener>,
     ) -> io::Result<()> {
         let locked = crate::volume::LockedRoot::lock(root.tree)?;
@@ -303,13 +306,7 @@ impl<'a> Setup<'a> {
             self.retired.push(locked);
             None
         } else {
-            Some(self.attach(
-                locked,
-                root.opener,
-                &root.private,
-                &group.scope,
-                group.grant,
-            )?)
+            Some(self.attach(locked, root.opener, &root.private, &group, saved)?)
         };
         #[cfg(feature = "krb5i")]
         if self.flags.controlled() {
@@ -381,8 +378,8 @@ impl<'a> Setup<'a> {
         locked: crate::volume::LockedRoot,
         opener: Option<crate::volume::Opener>,
         private: &File,
-        scope: &[u8],
-        grant: &str,
+        group: &Group<'_>,
+        saved: Option<&Token>,
     ) -> io::Result<Arc<Export>> {
         let shares = self.pools.share(self.listeners.len())?;
         let mut volume = crate::volume::Volume::attach(
@@ -400,7 +397,7 @@ impl<'a> Setup<'a> {
             volume.advertise_protected();
         }
         let owner = if self.flags.recovery {
-            let owner = volume.configure_recovery(scope)?;
+            let owner = volume.configure_recovery(&group.scope)?;
             if !self.identities.insert(owner) {
                 return Err(io::Error::other("duplicate export identity"));
             }
@@ -409,18 +406,29 @@ impl<'a> Setup<'a> {
             None
         };
         #[cfg_attr(not(feature = "krb5i"), allow(unused_mut))]
-        let mut export = Export::new(volume, Export::replay_bytes(self.exports))?;
+        // A saved state is compared under the flavors the export takes.
+        #[cfg(feature = "krb5i")]
+        let security = format!("{:?} {:?}", self.flags.service, self.flags.services);
+        #[cfg(not(feature = "krb5i"))]
+        let security = format!("{:?}", self.flags.service);
+        let start = Start {
+            // A restored copy takes up nothing its original saved.
+            token: saved.filter(|_| !self.restored),
+            security: security.as_bytes(),
+            admitted: &|who| group.access.still_admits(who),
+        };
+        let mut export = Export::new(volume, Export::replay_bytes(self.exports), start)?;
         export.owner = owner.unwrap_or(export.owner);
         #[cfg(feature = "krb5i")]
         if let Some(name) = self.flags.service {
             // The GSS library reads the keytab itself, and this thread may
             // still be the private files' owner.
             export.integrity = Some(crate::identity::as_server(|| {
-                rpc::krb5i::Acceptor::new(name, grant)?.accept(self.flags.services)
+                rpc::krb5i::Acceptor::new(name, group.grant)?.accept(self.flags.services)
             })?);
         }
         #[cfg(not(feature = "krb5i"))]
-        let _ = grant;
+        let _ = group.grant;
         Ok(Arc::new(export))
     }
 }

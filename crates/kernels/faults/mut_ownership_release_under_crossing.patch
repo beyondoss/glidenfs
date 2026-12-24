@@ -1,0 +1,13 @@
+D1: a grant goes while a request under it is running.
+verus: refused
+--- a/crates/kernels/src/ownership/holder/grants.rs
++++ b/crates/kernels/src/ownership/holder/grants.rs
+@@ -242,7 +242,7 @@
+     };
+     // A request the server is running under it: one told to wait is said
+     // `Crossed` at once, so only a running one is here.
+-    if under(&h.crossings, &h.grants[i].node) {
++    if under(&h.crossings, &h.grants[i].node) && number.0 == 0 {
+         return (h, Tell::Done);
+     }
+     if !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0

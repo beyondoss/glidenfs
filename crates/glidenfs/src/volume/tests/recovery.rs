@@ -343,7 +343,7 @@ fn third_boot(path: &Path, mut enrolled: HashSet<u64>, holders: &HashSet<u64>) -
         peers.push((id, name, peer));
     }
     // Only a client that installed state is eligible on disk.
-    let records = Records::load(&std::fs::File::open(path)?, [7; 32], |epoch| {
+    let records = Records::load(&std::fs::File::open(path)?, [7; 32], [7; 32], |epoch| {
         Ok(epoch.unwrap_or(0))
     })?;
     let kept = records.recovery(0).records;

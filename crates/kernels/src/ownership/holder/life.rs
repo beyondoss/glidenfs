@@ -11,6 +11,7 @@ use super::log::{synced, truncate};
 use super::{Holder, Tell};
 #[cfg(verus_keep_ghost)]
 use super::{end, inv};
+use crate::ownership::{Boot, Millis, Position};
 
 verus! {
 
@@ -23,17 +24,20 @@ pub(super) fn worker_restarted(h: Holder) -> (result: Holder)
         result.base == h.base,
         result.lost == h.lost,
         result.locks == h.locks,
+        result.crossings == h.crossings,
         result.grants == h.grants,
-        end(result) == h.written,
-        result.entries@ == h.entries@.subrange(0, h.written - h.base),
+        end(result) == h.written.0,
+        result.entries@ == h.entries@.subrange(0, h.written.0 - h.base.0),
 {
-    let keep = h.written - h.base;
+    let keep = h.written.0 - h.base.0;
     truncate(h, keep)
 }
 
-/// The guest died and booted again: its grants, locks and programs went with
-/// it, and its disk kept the log up to `kept`. The server says where it got to.
-pub(super) fn guest_restarted(h: Holder, kept: u64, boot: u64, generation: u64) -> (result: Holder)
+/// The guest died and booted again: its grants, locks, programs and requests
+/// went with it, and its disk kept the log up to `kept`. The server says where
+/// it got to.
+pub(super) fn guest_restarted(h: Holder, kept: Position, boot: Boot, generation: u64) -> (result:
+    Holder)
     requires
         inv(h),
     ensures
@@ -42,44 +46,47 @@ pub(super) fn guest_restarted(h: Holder, kept: u64, boot: u64, generation: u64) 
         !result.lost,
         result.grants@.len() == 0,
         result.locks@.len() == 0,
+        result.crossings@.len() == 0,
         result.entries@.len() <= h.entries@.len(),
         result.entries@ == h.entries@.subrange(0, result.entries@.len() as int),
 {
     let have = h.entries.len() as u64;
-    let past = kept.saturating_sub(h.base);
+    let past = kept.0.saturating_sub(h.base.0);
     let keep = if past < have { past } else { have };
     let mut h = truncate(h, keep);
     h.grants = Vec::new();
     h.locks = Vec::new();
+    h.crossings = Vec::new();
     h.lost = false;
     h.boot = boot;
     h.generation = generation;
-    h.until = 0;
-    h.since = 0;
-    h.wanted = 0;
-    h.synced_at = 0;
+    h.until = Millis(0);
+    h.since = Millis(0);
+    h.wanted = Position(0);
+    h.synced_at = Millis(0);
     h.applied = h.base;
-    h.written = h.base + h.entries.len() as u64;
+    h.written = Position(h.base.0 + h.entries.len() as u64);
     h.rejoining = true;
     h
 }
 
 /// The server takes this boot and holds `upto` durably. Positions up to there
 /// are taken, whatever the guest's disk kept.
-pub(super) fn rejoined(h: Holder, boot: u64, upto: u64, now: u64) -> (result: Holder)
+pub(super) fn rejoined(h: Holder, boot: Boot, upto: Position, now: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
         inv(result),
         result.lost == h.lost,
         result.locks == h.locks,
+        result.crossings == h.crossings,
         result.grants == h.grants,
-        result.base != h.base ==> result.base == upto && upto > h.base,
+        result.base != h.base ==> result.base == upto && upto.0 > h.base.0,
 {
-    if !h.rejoining || boot != h.boot {
+    if !h.rejoining || boot.0 != h.boot.0 {
         return h;
     }
-    let mut h = if upto >= h.base && upto - h.base > h.entries.len() as u64 {
+    let mut h = if upto.0 >= h.base.0 && upto.0 - h.base.0 > h.entries.len() as u64 {
         let mut h = h;
         h.entries = VecDeque::new();
         h.bytes = 0;
@@ -101,19 +108,20 @@ fn fresh(h: Holder) -> (result: Holder)
         inv(h),
     ensures
         inv(result),
-        result.base == 0,
+        result.base.0 == 0,
         result.entries@.len() == 0,
         result.grants == h.grants,
         result.locks == h.locks,
+        result.crossings == h.crossings,
         result.lost == h.lost,
 {
     let mut h = h;
     h.entries = VecDeque::new();
     h.bytes = 0;
-    h.base = 0;
-    h.applied = 0;
-    h.written = 0;
-    h.wanted = 0;
+    h.base = Position(0);
+    h.applied = Position(0);
+    h.written = Position(0);
+    h.wanted = Position(0);
     h.rejoining = false;
     assert(log::total(h.entries@) == 0);
     h
@@ -127,15 +135,18 @@ pub(super) fn unknown(h: Holder) -> (result: (Holder, Tell))
     ensures
         inv(result.0),
         h.lost ==> result.0.lost && result.0.base == h.base,
-        result.0.base != h.base ==> h.entries@.len() == 0 && result.0.base == 0,
+        result.0.base != h.base ==> h.entries@.len() == 0 && result.0.base.0 == 0,
         result.0.locks == h.locks,
+        result.0.crossings == h.crossings,
 {
-    if !h.rejoining {
+    // It never had anything there to lose.
+    if !h.rejoining && h.entries.len() == 0 && h.grants.len() == 0 && h.locks.len() == 0 {
         return (h, Tell::Done);
     }
+    // Whatever it was granted is gone with the rest.
+    let mut h = refused(h);
+    h.rejoining = false;
     if h.entries.len() > 0 {
-        let mut h = refused(h);
-        h.rejoining = false;
         return (h, Tell::NewOwner);
     }
     if h.lost {
@@ -144,26 +155,28 @@ pub(super) fn unknown(h: Holder) -> (result: (Holder, Tell))
     (fresh(h), Tell::NewOwner)
 }
 
-/// The platform says what this is. The one that slept keeps what it has only
-/// if it slept clean; anything else owns nothing, and takes a new owner id.
+/// The platform says what this is. The one that slept keeps what it has and
+/// renews before it answers alone: the server says if any of it has gone. A
+/// copy owns nothing, and takes a new owner id.
 pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
         inv(result.0),
         h.lost ==> result.0.lost && result.0.base == h.base,
-        result.0.base != h.base ==> h.entries@.len() == 0 && result.0.base == 0,
-        !copy && h.grants@.len() == 0 && h.locks@.len() == 0 && h.entries@.len() == 0 ==> result.1 is Done
-            && result.0.base == h.base,
-        result.1 is Done || result.0.grants@.len() == 0 && result.0.locks@.len() == 0,
-        // A copy, or one that did not sleep clean, is not who it was.
-        copy || h.grants@.len() > 0 || h.locks@.len() > 0 || h.entries@.len() > 0
-            ==> result.1 is NewOwner,
+        result.0.base != h.base ==> h.entries@.len() == 0 && result.0.base.0 == 0,
+        result.0.crossings == h.crossings,
+        !copy ==> result.1 is Done && result.0 == (Holder {
+            generation,
+            until: Millis(0),
+            ..h
+        }),
+        copy ==> result.1 is NewOwner && result.0.grants@.len() == 0 && result.0.locks@.len() == 0,
 {
     let mut h = h;
     h.generation = generation;
-    h.until = 0;
-    if !copy && h.grants.len() == 0 && h.locks.len() == 0 && h.entries.len() == 0 {
+    h.until = Millis(0);
+    if !copy {
         return (h, Tell::Done);
     }
     let mut h = refused(h);
@@ -175,7 +188,7 @@ pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, 
 }
 
 /// The lease ran out: the server may have given everything to others.
-pub(super) fn expired(h: Holder, at: u64) -> (result: Holder)
+pub(super) fn expired(h: Holder, at: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
@@ -183,10 +196,11 @@ pub(super) fn expired(h: Holder, at: u64) -> (result: Holder)
         result.base == h.base,
         result.grants@.len() == 0,
         result.locks == h.locks,
+        result.crossings == h.crossings,
         h.lost ==> result.lost,
 {
     let mut h = refused(h);
-    h.since = at.saturating_add(1);
+    h.since = Millis(at.0.saturating_add(1));
     h
 }
 
@@ -196,8 +210,9 @@ pub(super) fn cleared(h: Holder) -> (result: (Holder, Tell))
         inv(h),
     ensures
         inv(result.0),
+        result.0.crossings == h.crossings,
         !h.lost ==> result.0 == h && result.1 is Done,
-        h.lost ==> !result.0.lost && result.0.base == 0 && result.1 is NewOwner,
+        h.lost ==> !result.0.lost && result.0.base.0 == 0 && result.1 is NewOwner,
 {
     if !h.lost {
         return (h, Tell::Done);

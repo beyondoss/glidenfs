@@ -1,12 +1,12 @@
-tests: scenarios::limits
+tests: room_is_promised_once
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -136,7 +136,7 @@
-         &s,
-         &ask.node,
-         now,
+@@ -85,7 +85,7 @@
+     if s.grace || s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(
+         &s.sleeping,
+         ask.owner,
 -    ) || promised(&s.grants, ask.owner) >= ask.room {
 +    ) {
          return (s, Reply::Refused);
      }
-     let mut s = s;
+     let Some(depth) = lend(&s.grants, &ask.busy, &s.waiters, &s.cooled, ask.owner, &ask.chain, now)

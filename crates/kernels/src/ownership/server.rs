@@ -2,19 +2,37 @@
 //! holder's log stands.
 //!
 //! The server has no clock for leases: the one lease is State's, which says
-//! [`Event::LeaseEnded`].
+//! [`Event::Lapsed`]. A lapsed owner keeps everything until somebody else is
+//! in its way.
+//!
+//! # How an owner ends
+//!
+//! Nothing but this takes a grant away: its own release; the platform says the
+//! sandbox is gone ([`Event::OwnerEnded`]); somebody else is in the way of a
+//! lapsed owner; or grace ends and it has not said HELLO. An owner that ends
+//! keeps its grants until no change of it is running and what ran is durable.
+//!
+//! A new boot's grants from before are recalled, not dropped: it releases each
+//! once nothing of its tail is left to send under it, and a change resent
+//! late never meets a number that has gone.
 //!
 //! The caller's contract:
-//! * `grants`, `last`, `floor` and each log's `boot`, `durable` and `failed`
-//!   are on disk before the reply of the step that changed them is sent;
+//! * `grants`, `last`, `floor` and each log's `principal`, `boot`, `durable`,
+//!   `failed` and `unsaved` are on disk before the reply of the
+//!   step that changed them is sent;
+//! * the first call on a holder's connection is HELLO, under a principal the
+//!   server attests; no other call of an owner is passed on before it, nor
+//!   one of another principal's;
 //! * [`Reply::Apply`] names one change to run. It runs them one at a time, in
 //!   position order, and says [`Event::Finished`] for each. After one fails it
 //!   runs none of the rest;
 //! * running a change and recording that it finished are one atomic step, or
 //!   the change is idempotent (`redo`);
 //! * on [`Reply::Flush`] it makes the volume durable, outside the table's
-//!   lock, then says [`Event::SyncDone`] with the same position;
+//!   lock, then says [`Event::SyncDone`] with the same position, or
+//!   [`Event::SyncFailed`]; a call answered so is then handled again;
 //! * it keeps sending a recall for every number in [`Server::recalled`];
+//! * it tells each owner in [`Out::proceed`] to ask again;
 //! * it says [`Event::Gone`] for a client that disconnects;
 //! * the platform says [`Event::Woke`] for every sleep it announced, whether or
 //!   not that holder ran again.
@@ -22,15 +40,18 @@
 //! What Verus holds it to, with no bound on the history:
 //! * no two grants overlap, so no node ever has two owners;
 //! * an owner with a change running keeps its grants, whatever happens;
+//! * a grant goes only for one of the reasons above ([`may_drop`]), and
+//!   everybody waiting for something it covered is told to ask again;
 //! * nothing is kept about an owner that holds nothing: a recalled number is a
 //!   live grant's and a log is a grant holder's (a waiter goes when it is
 //!   served, gone or has stopped asking), and there are at most
 //!   [`MAX_GRANTS`] grants and [`MAX_WAITERS`] waiters;
 //! * `durable <= applied <= started`: a change counts as applied only once it
 //!   has run, and as saved only once the volume says so;
+//! * a sync asked up to a position is not answered with less;
 //! * every number is given once, restarts included;
-//! * a change, sync or renewal under a number that is not live for its sender
-//!   does nothing and is answered [`Reply::Stale`];
+//! * a change, adoption or renewal under a number that is not live for its
+//!   sender does nothing and is answered [`Reply::Stale`];
 //! * a holder's changes are told to run one position at a time, never past a
 //!   gap, and never one from another boot of its guest.
 // Verus generates undocumented accessors for variants that carry fields.
@@ -44,19 +65,26 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::{GrantId, Node, OwnerId};
+use super::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal};
 
 mod access;
+mod end;
 mod grant;
+mod lend;
 mod list;
 mod log;
 mod tidy;
 
 pub use grant::promised;
+pub use lend::{lend, prefix};
+
+#[cfg(verus_keep_ghost)]
+pub use lend::free;
 
 use access::{access, platform};
+use end::{grace_over, hello, lapsed, owner_ended, sync_done, sync_failed};
 use grant::{Ask, grant};
-use log::{change, finished, lease_ended, rejoin, release, renew, restart, sync, sync_done};
+use log::{adopt, change, finished, release, renew, restart, sync};
 
 verus! {
 
@@ -69,8 +97,8 @@ pub const MAX_WAITERS: usize = 4096;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Grant {
-    pub number: u64,
-    pub owner: u64,
+    pub number: GrantId,
+    pub owner: OwnerId,
     pub node: Node,
 }
 
@@ -78,76 +106,90 @@ pub struct Grant {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Failure {
     /// The change that did not run.
-    pub position: u64,
+    pub position: Position,
     pub errno: u32,
 }
 
 /// Where one owner's log stands here.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Log {
-    pub owner: u64,
+    pub owner: OwnerId,
+    /// Who the owner belongs to.
+    pub principal: Principal,
     /// The boot of the guest whose changes are taken.
-    pub boot: u64,
+    pub boot: Boot,
     /// Told to run.
-    pub started: u64,
+    pub started: Position,
     /// Ran.
-    pub applied: u64,
+    pub applied: Position,
     /// Ran, and on the volume for good.
-    pub durable: u64,
+    pub durable: Position,
     pub failed: Option<Failure>,
-    /// The lease ended with something still to finish.
+    /// The volume could not be flushed: nothing past `durable` ever will be.
+    pub unsaved: bool,
+    /// It ends once nothing is running and what ran is durable.
     pub ending: bool,
+    /// State's lease of it ran out.
+    pub lapsed: bool,
+    /// It has said HELLO since the server started.
+    pub heard: bool,
+    /// Someone of this owner waits for this much to have run.
+    pub asked: Position,
+    /// A flush its SYNC asked for is out: one at a time.
+    pub flushing: bool,
 }
 
 /// Someone told to wait. No grant is made over it until it is served.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Waiter {
-    pub who: u64,
+    pub who: OwnerId,
     pub node: Node,
     /// It has stopped asking if it has not asked again by then.
-    pub until: u64,
+    pub until: Millis,
 }
 
 /// A node that was contended and is left to plain NFS until `until`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Cooled {
     pub node: Node,
-    pub until: u64,
+    pub until: Millis,
 }
 
 /// One export's ownership table.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Server {
     /// The last number given. Durable.
-    pub last: u64,
+    pub last: GrantId,
     /// Durable.
     pub grants: Vec<Grant>,
-    /// `boot`, `durable` and `failed` are durable; the rest is lost at a
-    /// restart.
     pub logs: Vec<Log>,
     /// Where a new log starts: no dropped one had got further. Durable.
-    pub floor: u64,
+    pub floor: Position,
     /// Numbers being taken back.
-    pub recalled: Vec<u64>,
+    pub recalled: Vec<GrantId>,
     pub waiters: Vec<Waiter>,
     pub cooled: Vec<Cooled>,
     /// Owners that announced a sleep.
-    pub sleeping: Vec<u64>,
+    pub sleeping: Vec<OwnerId>,
     /// After a restart, until clients have reclaimed their state.
     pub grace: bool,
+    /// State's lease: how long a waiter is remembered without asking again.
+    pub lease: Millis,
 }
 
 /// What happened.
 #[derive(Debug)]
 pub enum Event {
-    /// A holder asks to own `node`.
+    /// HELLO: who this is and the boot of its guest.
+    Hello { owner: OwnerId, principal: Principal, boot: Boot },
+    /// A holder asks to own the folder `chain` ends in, or one above it.
     Grant {
         owner: OwnerId,
-        boot: u64,
-        node: Node,
-        /// Every node below or at `node` that another client has open,
-        /// locked, delegated or has a request running on. The caller may
-        /// list more.
+        principal: Principal,
+        boot: Boot,
+        chain: Node,
+        /// Every node that another client has open, locked, delegated or has
+        /// a request running on. The caller may list more.
         busy: Vec<Node>,
         /// The owner has locks or other state that was revoked and that it
         /// has not freed yet: it must hear of that before it answers alone.
@@ -165,25 +207,28 @@ pub enum Event {
         moves: bool,
     },
     /// Change number `seq` of `owner`'s log, made under grant `number`.
-    Change { owner: OwnerId, boot: u64, number: GrantId, seq: u64 },
+    Change { owner: OwnerId, boot: Boot, number: GrantId, seq: Position },
     /// Change `seq` ran, or could not.
-    Finished { owner: OwnerId, seq: u64, errno: Option<u32> },
-    /// The holder wants what was applied to be durable.
-    Sync { owner: OwnerId, number: GrantId },
+    Finished { owner: OwnerId, seq: Position, errno: Option<u32> },
+    /// The holder wants everything up to `upto` to be durable.
+    Sync { owner: OwnerId, upto: Position },
     /// The volume holds everything up to `upto` for good.
-    SyncDone { owner: OwnerId, upto: u64 },
+    SyncDone { owner: OwnerId, upto: Position },
+    /// The volume could not be flushed.
+    SyncFailed { owner: OwnerId },
+    /// The holder gives the opens and locks under a grant to the server.
+    Adopt { owner: OwnerId, number: GrantId },
     /// The holder gives a grant back; all its changes are durable.
     Release { owner: OwnerId, number: GrantId },
     /// Whether the grant is live.
     Renew { owner: OwnerId, number: GrantId },
-    /// The guest of `owner` booted again and kept part of its log.
-    Rejoin { owner: OwnerId, boot: u64 },
+    /// State: the owner's lease ran out. It may yet come back.
+    Lapsed { owner: OwnerId },
+    /// The platform: the sandbox is gone and will not run again.
+    OwnerEnded { owner: OwnerId },
     /// The platform: the holder is about to sleep, be copied or snapshotted.
     WillSleep { owner: OwnerId },
     Woke { owner: OwnerId },
-    /// The owner's lease ran out, or the holder is stopped and will not run
-    /// again.
-    LeaseEnded { owner: OwnerId },
     /// A client that was waiting has gone.
     Gone { who: OwnerId },
     Restarted,
@@ -195,8 +240,9 @@ pub enum Event {
 /// What to answer.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Reply {
-    /// `upto` is where the holder's log stands here.
-    Granted { number: u64, upto: u64 },
+    /// The first `depth` nodes of the chain are lent; `upto` is where the
+    /// holder's log stands here.
+    Granted { number: GrantId, depth: usize, upto: Position },
     /// No grant: carry on with plain NFS.
     Refused,
     /// The access may run.
@@ -204,20 +250,32 @@ pub enum Reply {
     /// NFS4ERR_DELAY.
     Wait,
     /// Run change `seq`.
-    Apply { seq: u64 },
+    Apply { seq: Position },
     /// The change is not told to run now; this many have run.
-    Position { upto: u64 },
-    /// Make the volume durable and say so with [`Event::SyncDone`].
-    Flush { upto: u64 },
-    Synced { upto: u64 },
-    /// The new boot's log starts after `upto`, all of it durable.
-    Rejoined { boot: u64, upto: u64 },
-    Released { number: u64 },
-    Renewed { number: u64 },
+    Position { upto: Position },
+    /// Make the volume durable for `owner` and say how it went.
+    Flush { owner: OwnerId, upto: Position },
+    Synced { upto: Position },
+    /// HELLO taken: this much of the owner's log is here.
+    Greeted { boot: Boot, upto: Position },
+    /// HELLO of an owner nothing is held for: a new log would start at `upto`.
+    Unknown { boot: Boot, upto: Position },
+    /// The owner is somebody else's.
+    NotYours,
+    Adopted { number: GrantId },
+    Released { number: GrantId },
+    Renewed { number: GrantId },
     /// This change could not run, and none after it will.
-    Failed { position: u64, errno: u32 },
-    Stale { number: u64 },
+    Failed { position: Position, errno: u32 },
+    Stale { number: GrantId },
     Done,
+}
+
+/// A step's answer: the reply to the caller, and who else may ask again.
+#[derive(Debug)]
+pub struct Out {
+    pub reply: Reply,
+    pub proceed: Vec<OwnerId>,
 }
 
 pub open spec fn disjoint(grants: Seq<Grant>) -> bool {
@@ -228,8 +286,8 @@ pub open spec fn disjoint(grants: Seq<Grant>) -> bool {
         ) && grants[i].number != grants[j].number
 }
 
-pub open spec fn numbered(grants: Seq<Grant>, last: u64) -> bool {
-    forall|i: int| 0 <= i < grants.len() ==> (#[trigger] grants[i]).number <= last
+pub open spec fn numbered(grants: Seq<Grant>, last: GrantId) -> bool {
+    forall|i: int| 0 <= i < grants.len() ==> (#[trigger] grants[i]).number.0 <= last.0
 }
 
 /// Every grant of `new` was already in `old`.
@@ -237,24 +295,36 @@ pub open spec fn kept(new: Seq<Grant>, old: Seq<Grant>) -> bool {
     forall|i: int| 0 <= i < new.len() ==> old.contains(#[trigger] new[i])
 }
 
-pub open spec fn has_owner(grants: Seq<Grant>, owner: u64) -> bool {
+pub open spec fn has_owner(grants: Seq<Grant>, owner: OwnerId) -> bool {
     exists|i: int| 0 <= i < grants.len() && (#[trigger] grants[i]).owner == owner
 }
 
-pub open spec fn numbers(grants: Seq<Grant>, number: u64) -> bool {
+pub open spec fn numbers(grants: Seq<Grant>, number: GrantId) -> bool {
     exists|i: int| 0 <= i < grants.len() && (#[trigger] grants[i]).number == number
 }
 
 /// Every row about an owner belongs to a live grant.
 pub open spec fn tidy(s: Server) -> bool {
     &&& forall|i: int| 0 <= i < s.recalled@.len() ==> numbers(s.grants@, #[trigger] s.recalled@[i])
-    &&& forall|i: int| 0 <= i < s.logs@.len() ==> has_owner(s.grants@, (#[trigger] s.logs@[i]).owner)
+    // Whoever has a change under way holds something.
+    &&& forall|i: int|
+        0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).started.0 > s.logs@[i].applied.0
+            ==> has_owner(s.grants@, s.logs@[i].owner)
+}
+
+/// A log row outlives its grants: it says which boot the owner is at and how
+/// far its changes got. It goes once the owner is over and what ran is
+/// durable.
+pub open spec fn needed(grants: Seq<Grant>, log: Log) -> bool {
+    has_owner(grants, log.owner) || log.started.0 == log.applied.0 && !(log.ending
+        && log.durable.0 == log.applied.0)
 }
 
 /// What every log row keeps.
 pub open spec fn sound(log: Log) -> bool {
-    &&& log.durable <= log.applied <= log.started
-    &&& log.failed is Some ==> log.started == log.applied
+    &&& log.durable.0 <= log.applied.0 <= log.started.0
+    // Nothing of a holder that has not said HELLO is under way.
+    &&& !log.heard ==> log.durable == log.started
 }
 
 pub open spec fn positions(logs: Seq<Log>) -> bool {
@@ -277,126 +347,212 @@ pub open spec fn inv(s: Server) -> bool {
 }
 
 /// A change of `owner`'s is running.
-pub open spec fn running(logs: Seq<Log>, owner: u64) -> bool {
+pub open spec fn running(logs: Seq<Log>, owner: OwnerId) -> bool {
     exists|i: int|
-        0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && logs[i].started > logs[i].applied
+        0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && logs[i].started.0
+            > logs[i].applied.0
 }
 
-pub open spec fn live(s: Server, owner: u64, number: u64) -> bool {
+pub open spec fn live(s: Server, owner: OwnerId, number: GrantId) -> bool {
     exists|i: int|
         0 <= i < s.grants@.len() && (#[trigger] s.grants@[i]).owner == owner && s.grants@[i].number
             == number
 }
 
-/// Every owner of a grant still has one.
-pub open spec fn owners_kept(new: Seq<Grant>, old: Seq<Grant>) -> bool {
-    forall|o: u64| has_owner(old, o) ==> #[trigger] has_owner(new, o)
-}
-
 /// Whether `grant` stands in the way of `who` reading, changing or moving
 /// `node`.
-pub open spec fn in_the_way(grant: Grant, who: u64, node: Seq<u64>, moves: bool) -> bool {
+pub open spec fn in_the_way(grant: Grant, who: OwnerId, node: Seq<super::NodeId>, moves: bool) -> bool {
     (grant.owner != who && super::covers(grant.node@, node)) || (moves && super::covers(node, grant.node@))
+}
+
+/// The owner's row says it lapsed, or is already ending.
+pub open spec fn gone_quiet(logs: Seq<Log>, owner: OwnerId) -> bool {
+    exists|i: int|
+        0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && (logs[i].lapsed
+            || logs[i].ending)
+}
+
+pub open spec fn ending(logs: Seq<Log>, owner: OwnerId) -> bool {
+    exists|i: int| 0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && logs[i].ending
+}
+
+pub open spec fn failed(logs: Seq<Log>, owner: OwnerId) -> bool {
+    exists|i: int| 0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && logs[i].failed is Some
+}
+
+/// Somebody else waits for something one of `owner`'s grants covers.
+pub open spec fn rival(s: Server, owner: OwnerId) -> bool {
+    exists|g: int, w: int|
+        0 <= g < s.grants@.len() && 0 <= w < s.waiters@.len() && (#[trigger] s.grants@[g]).owner
+            == owner && (#[trigger] s.waiters@[w]).who != owner && super::overlapping(
+            s.waiters@[w].node@,
+            s.grants@[g].node@,
+        )
+}
+
+/// The one table of endings.
+pub open spec fn may_drop(s: Server, event: Event, grant: Grant) -> bool {
+    match event {
+        Event::Release { owner, number } => grant.owner == owner && grant.number == number,
+        Event::OwnerEnded { owner } => grant.owner == owner,
+        Event::Lapsed { owner } => grant.owner == owner && (rival(s, owner) || ending(s.logs@, owner)),
+        Event::Access { who, .. } => grant.owner != who && gone_quiet(s.logs@, grant.owner),
+        Event::Finished { owner, errno, .. } => grant.owner == owner && (errno is Some || ending(
+            s.logs@,
+            owner,
+        )),
+        Event::SyncFailed { owner } => grant.owner == owner,
+        Event::SyncDone { owner, .. } => grant.owner == owner && ending(s.logs@, owner),
+        Event::Hello { owner, .. } => grant.owner == owner && failed(s.logs@, owner),
+        _ => false,
+    }
+}
+
+/// Everybody waiting for something a dropped grant covered is told.
+pub open spec fn told(old_s: Server, new_grants: Seq<Grant>, proceed: Seq<OwnerId>) -> bool {
+    forall|g: int, w: int|
+        0 <= g < old_s.grants@.len() && 0 <= w < old_s.waiters@.len() && !new_grants.contains(
+            #[trigger] old_s.grants@[g],
+        ) && (#[trigger] old_s.waiters@[w]).who != old_s.grants@[g].owner && super::overlapping(
+            old_s.waiters@[w].node@,
+            old_s.grants@[g].node@,
+        ) ==> proceed.contains(old_s.waiters@[w].who)
+}
+
+/// Every grant not in `new` was one [`may_drop`].
+pub open spec fn explained(s: Server, event: Event, new: Seq<Grant>) -> bool {
+    forall|i: int|
+        0 <= i < s.grants@.len() && !new.contains(#[trigger] s.grants@[i]) ==> may_drop(
+            s,
+            event,
+            s.grants@[i],
+        )
 }
 
 impl Server {
     /// The table of an export nobody has owned anything on.
-    pub fn new() -> (result: Server)
+    pub fn new(lease: Millis) -> (result: Server)
         ensures
             inv(result),
-            result.last == 0,
+            result.last.0 == 0,
     {
         Server {
-            last: 0,
+            last: GrantId(0),
             grants: Vec::new(),
             logs: Vec::new(),
-            floor: 0,
+            floor: Position(0),
             recalled: Vec::new(),
             waiters: Vec::new(),
             cooled: Vec::new(),
             sleeping: Vec::new(),
             grace: false,
+            lease,
         }
     }
 }
 
+fn out(result: (Server, Reply)) -> (r: (Server, Out))
+    ensures
+        r.0 == result.0,
+        r.1.reply == result.1,
+        r.1.proceed@.len() == 0,
+{
+    (result.0, Out { reply: result.1, proceed: Vec::new() })
+}
+
 /// Decide one event.
-pub fn step(s: Server, event: Event, now: u64) -> (result: (Server, Reply))
+pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
     requires
         inv(s),
     ensures
         inv(result.0),
-        result.0.last >= s.last,
+        result.0.last.0 >= s.last.0,
         // A grant in the new table was there before, or has a number never
         // given: a dropped number never comes back.
         forall|i: int|
             0 <= i < result.0.grants@.len() ==> s.grants@.contains(
                 #[trigger] result.0.grants@[i],
-            ) || result.0.grants@[i].number > s.last,
-        // F3: nothing frees what a running change writes to.
-        // Until its own last change finishes, that is.
-        forall|owner: u64|
-            running(s.logs@, owner) && !(event matches Event::Finished { owner: of, .. } && of.0
+            ) || result.0.grants@[i].number.0 > s.last.0,
+        // Grants go only as the one table of endings says, and those waiting
+        // hear of it.
+        explained(s, event, result.0.grants@),
+        told(s, result.0.grants@, result.1.proceed@),
+        // Nothing frees what a running change writes to, until its own last
+        // change finishes.
+        forall|owner: OwnerId|
+            running(s.logs@, owner) && !(event matches Event::Finished { owner: of, .. } && of
                 == owner) ==> #[trigger] has_owner(result.0.grants@, owner),
         // A number that is not live for its sender moves nothing.
-        event matches Event::Change { owner, number, .. } ==> (!live(s, owner.0, number.0) ==> result.0 == s
-            && result.1 == (Reply::Stale { number: number.0 })),
-        event matches Event::Sync { owner, number } ==> (!live(s, owner.0, number.0) ==> result.0 == s
-            && result.1 == (Reply::Stale { number: number.0 })),
-        event matches Event::Renew { owner, number } ==> (!live(s, owner.0, number.0) ==> result.0 == s
-            && result.1 == (Reply::Stale { number: number.0 })),
+        event matches Event::Change { owner, number, .. } ==> (!live(s, owner, number) ==> result.0 == s
+            && result.1.reply == (Reply::Stale { number })),
+        event matches Event::Adopt { owner, number } ==> (!live(s, owner, number) ==> result.0 == s
+            && result.1.reply == (Reply::Stale { number })),
+        event matches Event::Renew { owner, number } ==> (!live(s, owner, number) ==> result.0 == s
+            && result.1.reply == (Reply::Stale { number })),
         // A change is told to run only as the next position of a live sender,
         // never past a gap.
-        result.1 matches Reply::Apply { seq } ==> (event matches Event::Change { owner, .. }
-            && exists|i: int|
-            0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner.0 && seq
-                == s.logs@[i].started + 1),
-        result.1 matches Reply::Apply { seq } ==> (event matches Event::Change {
+        result.1.reply matches Reply::Apply { seq } ==> (event matches Event::Change {
             owner,
             number,
             boot,
             seq: asked,
-        } && asked == seq && live(s, owner.0, number.0) && exists|i: int|
-            0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner.0
+        } && asked == seq && live(s, owner, number) && (exists|i: int|
+            0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner && seq.0
+                == s.logs@[i].started.0 + 1) && exists|i: int|
+            0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner
                 && result.0.logs@[i].boot == boot && result.0.logs@[i].started == seq
-                && result.0.logs@[i].applied < seq),
-        // What is reported synced has run.
-        result.1 matches Reply::Synced { upto } ==> (event matches Event::SyncDone { owner, .. }
-            && exists|i: int|
-            0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner.0 && upto
-                == result.0.logs@[i].durable),
+                && result.0.logs@[i].applied.0 < seq.0),
+        // A sync is not answered with less than was asked, and what is
+        // reported synced has run.
+        event matches Event::Sync { upto: asked, .. } ==> (result.1.reply matches Reply::Flush {
+            upto,
+            ..
+        } ==> upto.0 >= asked.0),
+        result.1.reply matches Reply::Synced { upto } ==> (event matches Event::SyncDone {
+            owner,
+            ..
+        } && exists|i: int|
+            0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner && upto.0
+                <= s.logs@[i].applied.0),
         // An access runs only with no grant in its way.
-        result.1 is Admit ==> (event matches Event::Access { who, touched, moves }
+        result.1.reply is Admit ==> (event matches Event::Access { who, touched, moves }
             && forall|i: int, t: int|
-            0 <= i < s.grants@.len() && 0 <= t < touched@.len() ==> !in_the_way(
-                #[trigger] s.grants@[i],
-                who.0,
+            0 <= i < result.0.grants@.len() && 0 <= t < touched@.len() ==> !in_the_way(
+                #[trigger] result.0.grants@[i],
+                who,
                 (#[trigger] touched@[t])@,
                 moves,
             )),
 {
-    assert forall|owner: u64| running(s.logs@, owner) implies #[trigger] has_owner(s.grants@, owner) by {
+    assert forall|owner: OwnerId| running(s.logs@, owner) implies #[trigger] has_owner(s.grants@, owner) by {
         let i = choose|i: int|
-            0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner && s.logs@[i].started
-                > s.logs@[i].applied;
+            0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner && s.logs@[i].started.0
+                > s.logs@[i].applied.0;
+    }
+    assert(explained(s, event, s.grants@)) by {
+        assert forall|i: int| 0 <= i < s.grants@.len() implies s.grants@.contains(
+            #[trigger] s.grants@[i],
+        ) by {}
     }
     match event {
-        Event::Grant { owner, boot, node, busy, revoked, room } => grant(
-            s,
-            Ask { owner: owner.0, boot, node, busy, revoked, room },
-            now,
+        Event::Hello { owner, principal, boot } => hello(s, owner, principal, boot),
+        Event::Grant { owner, principal, boot, chain, busy, revoked, room } => out(
+            grant(s, Ask { owner, principal, boot, chain, busy, revoked, room }, now),
         ),
-        Event::Access { who, touched, moves } => access(s, who.0, touched, moves, now),
-        Event::Change { owner, boot, number, seq } => change(s, owner.0, boot, number.0, seq),
-        Event::Finished { owner, seq, errno } => finished(s, owner.0, seq, errno),
-        Event::Sync { owner, number } => sync(s, owner.0, number.0),
-        Event::SyncDone { owner, upto } => sync_done(s, owner.0, upto),
-        Event::Release { owner, number } => release(s, owner.0, number.0),
-        Event::Renew { owner, number } => renew(s, owner.0, number.0),
-        Event::Rejoin { owner, boot } => rejoin(s, owner.0, boot),
-        Event::LeaseEnded { owner } => lease_ended(s, owner.0),
-        Event::Restarted => (restart(s), Reply::Done),
-        other => platform(s, other, now),
+        Event::Access { who, touched, moves } => access(s, who, touched, moves, now),
+        Event::Change { owner, boot, number, seq } => out(change(s, owner, boot, number, seq)),
+        Event::Finished { owner, seq, errno } => finished(s, owner, seq, errno),
+        Event::Sync { owner, upto } => out(sync(s, owner, upto)),
+        Event::SyncDone { owner, upto } => sync_done(s, owner, upto),
+        Event::SyncFailed { owner } => sync_failed(s, owner),
+        Event::Adopt { owner, number } => out(adopt(s, owner, number)),
+        Event::Release { owner, number } => release(s, owner, number),
+        Event::Renew { owner, number } => out(renew(s, owner, number)),
+        Event::Lapsed { owner } => lapsed(s, owner),
+        Event::OwnerEnded { owner } => owner_ended(s, owner),
+        Event::Restarted => out((restart(s), Reply::Done)),
+        Event::GraceOver => grace_over(s),
+        other => out(platform(s, other, now)),
     }
 }
 

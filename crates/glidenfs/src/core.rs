@@ -133,6 +133,8 @@ pub(crate) struct Core {
     start: OnceLock<Instant>,
     /// The last second [`Core::tick`] ran.
     ticked: AtomicU64,
+    /// Where State's clock starts: a resumed one goes on from its stop.
+    since: u64,
     /// What a test does to State's clock.
     clock: crate::seam::Clock,
     /// Digests the tails of this instance's requests.
@@ -199,8 +201,38 @@ impl Core {
         digest_key: [u8; 32],
     ) -> Arc<Self> {
         let recovery = records.as_ref().map(|r| r.recovery(limits.lease));
+        let state = State::new(limits, recovery, seed);
+        Self::around(state, records, 0, digest_key)
+    }
+
+    /// The same around the State a clean stop saved, whose clock goes on from
+    /// `since`: no grace period, and the records are what was resumed. Time
+    /// the server was down is not counted against any lease.
+    pub(crate) fn resumed(
+        resumed: state::Resumed<Server>,
+        mut records: Records,
+        since: u64,
+        digest_key: [u8; 32],
+    ) -> Option<Arc<Self>> {
+        // On disk before anything is served.
+        records.keep(&resumed.records).ok()?;
+        Some(Self::around(
+            resumed.state,
+            Some(records),
+            since,
+            digest_key,
+        ))
+    }
+
+    fn around(
+        state: State<Server>,
+        records: Option<Records>,
+        since: u64,
+        digest_key: [u8; 32],
+    ) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(State::new(limits, recovery, seed)),
+            state: Mutex::new(state),
+            since,
             records: records.map(Mutex::new),
             backchannels: Backchannels::default(),
             mail: Mutex::default(),
@@ -266,7 +298,13 @@ impl Core {
 
     fn now(&self) -> u64 {
         let now = self.start.get_or_init(Instant::now).elapsed().as_secs();
-        self.clock.read(now)
+        self.clock.read(self.since.saturating_add(now))
+    }
+
+    /// What a clean stop keeps; `None` when the export is not at rest.
+    pub(crate) fn image(&self) -> Option<state::Image<ObjectId>> {
+        let now = self.now();
+        self.lock().image(now)
     }
 
     /// State is half updated if a holder panicked, and every request depends

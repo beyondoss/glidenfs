@@ -56,6 +56,15 @@ impl Grants {
         }
     }
 
+    /// Whether READ, WRITE and BOTH were each granted, as access and deny.
+    pub(crate) fn parts(self) -> ([bool; 3], [bool; 3]) {
+        (self.access, self.deny)
+    }
+
+    pub(crate) fn of(access: [bool; 3], deny: [bool; 3]) -> Self {
+        Self { access, deny }
+    }
+
     fn downgrade(self, to: Modes) -> Option<Self> {
         Some(Self {
             access: Self::retain(self.access, to.access)?,

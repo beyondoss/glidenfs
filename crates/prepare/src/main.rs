@@ -142,6 +142,10 @@ fn hand_to_running(ready: &[Prepared<'_>], asked: usize) -> io::Result<()> {
         if request.restored {
             line.push_str(" restored");
         }
+        if let Some(token) = &request.resume {
+            line.push_str(" resume=");
+            line.push_str(token);
+        }
         for setting in &request.settings {
             line.push(' ');
             line.push_str(setting);

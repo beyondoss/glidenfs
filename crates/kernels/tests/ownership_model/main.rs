@@ -21,12 +21,13 @@ mod transitions;
 mod world;
 
 use glidenfs_kernels::ownership::{
+    Position,
     holder::{self, Answer, Clock, Due, Holder, Kind, Saved},
     server,
 };
 use stateright::{Checker, Expectation, Model, Property};
 
-use world::{Action, At, Change, Msg, Paused, Scenario, World};
+use world::{Action, At, Change, Msg, Paused, Scenario, World, id_of, oid};
 
 struct Owned(Scenario);
 
@@ -60,12 +61,20 @@ impl Owned {
         for &at in s.files[h] {
             if w.left.writes > 0 {
                 out.push(Action::Write(h, at));
-                if s.borders {
+                if s.borders && side.blocked.is_none() {
                     out.push(Action::Border(h, at));
                 }
             }
         }
-        if w.left.fsyncs > 0 && side.want < holder::log_end(&side.h) {
+        for &at in s.files[h] {
+            if s.looks {
+                out.push(Action::Look(h, at));
+            }
+        }
+        if s.opens && !side.open && !side.announced {
+            out.push(Action::Open(h));
+        }
+        if w.left.fsyncs > 0 && side.want < holder::log_end(&side.h).0 {
             out.push(Action::Fsync(h));
         }
         if !side.locked && !side.announced && side.taken < s.locks[h] {
@@ -80,14 +89,17 @@ impl Owned {
         if side.generation != side.h.generation {
             out.push(Action::Wake(h));
         }
-        if side.h.written < holder::log_end(&side.h) {
+        if side.h.written.0 < holder::log_end(&side.h).0 {
             out.push(Action::Written(h));
         }
         if side.h.lost && !side.locked {
             out.push(Action::Clear(h));
         }
-        let due = owed(&side.h, w.clock(h));
+        let due = owed(&side.h, side.greet, w.clock(h));
         out.extend(due.into_iter().map(|d| Action::Pump(h, d)));
+        if side.paused == Paused::No && w.ready(h) {
+            out.push(Action::Execute(h));
+        }
     }
 
     fn platform_actions(&self, w: &World, h: usize, out: &mut Vec<Action>) {
@@ -109,8 +121,7 @@ impl Owned {
             out.push(Action::Pause(h));
         }
         if side.announced && side.paused == Paused::No {
-            let owner = w.owner(h);
-            let none = !w.server.grants.iter().any(|g| g.owner == owner);
+            let none = !w.owns(w.owner(h));
             if none && side.h.grants.is_empty() {
                 out.push(Action::Slept(h));
             }
@@ -147,7 +158,7 @@ impl Owned {
                 go(w, Action::Unlock(h));
             }
             go(w, Action::Written(h));
-            for due in owed(&w.holders[h].h, w.clock(h)) {
+            for due in owed(&w.holders[h].h, w.holders[h].greet, w.clock(h)) {
                 go(w, Action::Pump(h, due));
             }
         }
@@ -155,17 +166,17 @@ impl Owned {
             go(w, Action::Finish(owner, true));
         }
         while let Some(&(owner, upto, disk)) = w.flushes.first() {
-            go(w, Action::Flushed(owner, upto, disk));
+            go(w, Action::Flushed(owner, upto, disk, true));
         }
         for number in w.server.recalled.clone() {
-            if let Some(h) = w
-                .server
-                .grants
-                .iter()
-                .find(|g| g.number == number)
-                .map(|g| g.owner)
-            {
-                go(w, Action::Recall(World::holder_of(h), number));
+            if let Some(g) = w.server.grants.iter().find(|g| g.number == number) {
+                let h = World::holder_of(id_of(g.owner));
+                go(w, Action::Recall(h, number.0));
+            }
+        }
+        for h in 0..2 {
+            if w.holders[h].paused == Paused::No && w.ready(h) {
+                go(w, Action::Execute(h));
             }
         }
         for msg in w.net.clone() {
@@ -176,7 +187,12 @@ impl Owned {
                 go(w, Action::Deliver(msg));
             }
         }
-        if !w.known {
+        // Grace is long enough for everyone there to have said HELLO.
+        if w.grace
+            && w.holders
+                .iter()
+                .all(|side| !side.greet || side.paused != Paused::No)
+        {
             go(w, Action::Reclaim);
         }
         // A greedy holder asks again as soon as it has given back, ahead of
@@ -200,7 +216,7 @@ impl Owned {
         }
         go(w, Action::Try);
         for owner in lapsed(w) {
-            go(w, Action::LeaseEnd(owner));
+            go(w, Action::Lapse(owner));
         }
         go(w, Action::Tick);
     }
@@ -223,7 +239,9 @@ impl Owned {
 fn exclusive(m: &Owned, w: &World) -> bool {
     let s = &m.0;
     let alone = |h: usize, at: At| {
-        w.holders[h].paused == Paused::No && w.answer(s, h, at, Kind::Read).1 == Answer::Local
+        w.holders[h].paused == Paused::No
+            && !w.failed.contains(&w.owner(h))
+            && w.answer(s, h, at, Kind::Read).1 == Answer::Local
     };
     let used = [At::D, At::F, At::E, At::G, At::Link];
     used.into_iter().all(|at| {
@@ -243,7 +261,7 @@ fn exclusive(m: &Owned, w: &World) -> bool {
                     .grants
                     .iter()
                     .filter(|g| names.iter().any(|n| n.starts_with(&g.node)))
-                    .map(|g| g.number)
+                    .map(|g| g.number.0)
                     .max();
                 let stale = newest.is_some_and(|number| w.dirty.contains(&(number, file)));
                 !(stale || delegated || w.holders[h].revoked && file == At::F)
@@ -251,24 +269,34 @@ fn exclusive(m: &Owned, w: &World) -> bool {
     })
 }
 
-/// Owners whose lease has run out and who still hold something.
+/// Owners whose lease has run out, who still hold something, and whom State
+/// has not yet said so of.
 fn lapsed(w: &World) -> BTreeSet<u64> {
     w.server
-        .grants
+        .logs
         .iter()
-        .map(|g| g.owner)
-        .filter(|o| !w.ended.contains(o) && w.lease.get(o).is_none_or(|&until| w.now >= until))
+        .filter(|l| !l.lapsed && !l.ending)
+        .map(|l| id_of(l.owner))
+        .filter(|o| w.owns(*o) && w.lease.get(o).is_none_or(|&until| w.now >= until))
         .collect()
 }
 
 /// What a holder owes, its range of entries one position at a time: any of
 /// them may be on the wire.
-fn owed(h: &Holder, clock: Clock) -> Vec<Due> {
+fn owed(h: &Holder, greet: bool, clock: Clock) -> Vec<Due> {
+    // The first call on a new connection is HELLO.
+    if greet && !h.lost && clock.generation == h.generation {
+        let (boot, tail) = (h.boot, holder::log_end(h));
+        return vec![Due::Hello { boot, tail }];
+    }
     holder::due(h, clock)
         .into_iter()
         .flat_map(|due| match due {
-            Due::Entries { from, upto } => (from..=upto)
-                .map(|seq| Due::Entries { from: seq, upto })
+            Due::Entries { from, upto } => (from.0..=upto.0)
+                .map(|seq| Due::Entries {
+                    from: Position(seq),
+                    upto,
+                })
                 .collect(),
             other => vec![other],
         })
@@ -282,7 +310,7 @@ fn running_owned(m: &Owned, w: &World) -> bool {
         w.server
             .grants
             .iter()
-            .any(|g| g.owner == *owner && names.iter().any(|n| n.starts_with(&g.node)))
+            .any(|g| g.owner == oid(*owner) && names.iter().any(|n| n.starts_with(&g.node)))
     })
 }
 
@@ -296,14 +324,15 @@ fn saved_and_ordered(_: &Owned, w: &World) -> bool {
         let there: Vec<_> = w.disk.iter().filter(mine).collect();
         let made: Vec<_> = side.history.iter().filter(mine).collect();
         let ordered = made.starts_with(&there);
-        let base = usize::try_from(side.h.base - side.skipped).unwrap_or(usize::MAX);
+        let base = usize::try_from(side.h.base.0 - side.skipped).unwrap_or(usize::MAX);
         let durable = &w.disk[..w.synced];
         let kept = side
             .history
             .iter()
             .take(base)
             .all(|c| durable.contains(c) || w.cut.contains(&c.id));
-        let synced = holder::saved(&side.h, side.want) != Saved::Yes || side.want <= side.h.base;
+        let synced =
+            holder::saved(&side.h, Position(side.want)) != Saved::Yes || side.want <= side.h.base.0;
         ordered && kept && synced
     })
 }
@@ -313,7 +342,7 @@ fn saved_and_ordered(_: &Owned, w: &World) -> bool {
 fn resendable(w: &World, h: usize) -> bool {
     w.holders[h].h.entries.iter().any(|e| {
         let mut grants = w.server.grants.iter();
-        grants.any(|g| g.owner == w.owner(h) && g.number == e.number)
+        grants.any(|g| g.owner == oid(w.owner(h)) && g.number == e.number)
     })
 }
 
@@ -329,9 +358,13 @@ fn never_silent(_: &Owned, w: &World) -> bool {
         // Between a reboot and the server's word, and before a copy is told,
         // the log is not yet what the programs saw.
         side.dead
+            // A HELLO not yet answered, or changes it has still to send to a
+            // server that no longer has its grants: the word is still to come.
+            || side.greet
+            || side.h.applied.0 < side.h.written.0 && !w.owns(w.owner(h))
             || side.kept.is_some()
             || side.generation != side.h.generation
-            || side.history.len() as u64 + side.skipped == holder::log_end(&side.h)
+            || side.history.len() as u64 + side.skipped == holder::log_end(&side.h).0
                 && (!waiting || side.h.lost || !side.h.grants.is_empty() || resendable(w, h))
     })
 }
@@ -372,14 +405,15 @@ fn lock_never_silent(_: &Owned, w: &World) -> bool {
 
 /// R6: a sleeper that was announced owns nothing.
 fn clean_sleep(_: &Owned, w: &World) -> bool {
-    w.holders.iter().enumerate().all(|(h, side)| {
-        side.paused != Paused::Clean || !w.server.grants.iter().any(|g| g.owner == w.owner(h))
-    })
+    w.holders
+        .iter()
+        .enumerate()
+        .all(|(h, side)| side.paused != Paused::Clean || !w.owns(w.owner(h)))
 }
 
 /// R8: room was promised for every holder that owns something.
 fn room(m: &Owned, w: &World) -> bool {
-    server::promised(&w.server.grants, u64::MAX) <= m.0.room
+    server::promised(&w.server.grants, oid(u64::MAX)) <= m.0.room
 }
 
 /// The cap slows the writer.
@@ -389,15 +423,21 @@ fn capped(m: &Owned, w: &World) -> bool {
         .all(|side| side.h.entries.len() as u64 <= m.0.cap)
 }
 
+/// Where nobody wants what a holder has and nothing fails, nothing is lost:
+/// only what a guest's disk did not keep is gone.
+fn calm(m: &Owned, w: &World) -> bool {
+    !m.0.calm || w.holders.iter().all(|side| !side.h.lost)
+}
+
 /// Every waiter is served.
 fn served(m: &Owned, w: &World) -> bool {
     let plain = w.waiting.is_none() || m.eventually(w, |w| w.waiting.is_none());
     let fsyncs = (0..2).all(|h| {
         let side = &w.holders[h];
         side.paused != Paused::No
-            || holder::saved(&side.h, side.want) != Saved::NotYet
+            || holder::saved(&side.h, Position(side.want)) != Saved::NotYet
             || m.eventually(w, |w| {
-                holder::saved(&w.holders[h].h, w.holders[h].want) != Saved::NotYet
+                holder::saved(&w.holders[h].h, Position(w.holders[h].want)) != Saved::NotYet
             })
     });
     let renames = (0..2).all(|h| {
@@ -414,9 +454,7 @@ fn gives_back(m: &Owned, w: &World) -> bool {
         let side = &w.holders[h];
         !side.announced
             || side.paused != Paused::No
-            || m.eventually(w, |w| {
-                w.holders[h].h.lost || !w.server.grants.iter().any(|g| g.owner == w.owner(h))
-            })
+            || m.eventually(w, |w| w.holders[h].h.lost || !w.owns(w.owner(h)))
     })
 }
 
@@ -449,9 +487,9 @@ impl Model for Owned {
             }
         }
         for g in &w.server.grants {
-            let h = World::holder_of(g.owner);
+            let h = World::holder_of(id_of(g.owner));
             if w.server.recalled.contains(&g.number) {
-                out.push(Action::Recall(h, g.number));
+                out.push(Action::Recall(h, g.number.0));
             }
         }
         if w.waiting.is_some() {
@@ -477,7 +515,7 @@ impl Model for Owned {
         if w.left.drifts > 0 {
             out.push(Action::Drift);
         }
-        out.extend(lapsed(w).into_iter().map(Action::LeaseEnd));
+        out.extend(lapsed(w).into_iter().map(Action::Lapse));
         if let Some(&(owner, _)) = w.running.first() {
             out.push(Action::Finish(owner, true));
             if w.left.fails > 0 {
@@ -485,9 +523,13 @@ impl Model for Owned {
             }
         }
         for &(owner, upto, disk) in &w.flushes {
-            out.push(Action::Flushed(owner, upto, disk));
+            out.push(Action::Flushed(owner, upto, disk, true));
+            if w.left.flush_fails > 0 {
+                out.push(Action::Flushed(owner, upto, disk, false));
+            }
         }
-        if !w.known {
+        // With nothing to cause a loss, grace outlasts every HELLO.
+        if w.grace && !(self.0.calm && w.holders.iter().any(|side| side.greet)) {
             out.push(Action::Reclaim);
         }
         if w.left.copies > 0 {
@@ -517,10 +559,11 @@ impl Model for Owned {
             Property::always("an announced sleeper owns nothing", clean_sleep),
             Property::always("room was promised", room),
             Property::always("the cap holds", capped),
+            Property::always("nothing is lost without a cause", calm),
             Property::always("every waiter is served", served),
             Property::always("an announced pause completes", gives_back),
             Property::sometimes(LOCAL, |_, w: &World| !w.holders[0].history.is_empty()),
-            Property::sometimes(DURABLE, |_, w: &World| w.holders[0].h.base > 0),
+            Property::sometimes(DURABLE, |_, w: &World| w.holders[0].h.base.0 > 0),
             Property::sometimes(STREAMED, |_, w: &World| {
                 let changes = w
                     .net
@@ -529,7 +572,7 @@ impl Model for Owned {
                 changes.count() > 1
             }),
             Property::sometimes(RETURNED, |_, w: &World| {
-                w.holders[0].h.base > 0 && w.server.grants.is_empty() && w.cut.is_empty()
+                w.holders[0].h.base.0 > 0 && w.server.grants.is_empty() && w.cut.is_empty()
             }),
             Property::sometimes(SERVED, |m: &Owned, w: &World| {
                 w.waiting.is_none() && usize::from(w.todo) + 1 < (1 << m.0.plain.len())
@@ -538,11 +581,11 @@ impl Model for Owned {
                 w.server
                     .grants
                     .iter()
-                    .any(|g| World::holder_of(g.owner) == 0)
+                    .any(|g| World::holder_of(id_of(g.owner)) == 0)
                     && w.server
                         .grants
                         .iter()
-                        .any(|g| World::holder_of(g.owner) == 1)
+                        .any(|g| World::holder_of(id_of(g.owner)) == 1)
             }),
             Property::sometimes(CUT, |_, w: &World| !w.cut.is_empty()),
             Property::sometimes(LOST, |_, w: &World| w.holders.iter().any(|s| s.h.lost)),
@@ -550,6 +593,16 @@ impl Model for Owned {
             Property::sometimes(ALONE, |_, w: &World| !w.holders[0].h.locks.is_empty()),
             Property::sometimes(HANDED, |_, w: &World| {
                 w.holders[0].locked && w.lock == Some(0) && w.server.recalled.len() == 1
+            }),
+            Property::sometimes(LAPSED, |_, w: &World| {
+                w.server.logs.iter().any(|l| l.lapsed && !l.ending)
+            }),
+            Property::sometimes(OPEN, |_, w: &World| w.opened[0] && w.holders[0].open),
+            Property::sometimes(CROSSED, |_, w: &World| {
+                (0..2).any(|h| w.ready(h)) && w.holders[0].h.entries.len() > 0
+            }),
+            Property::sometimes(REBOOTED, |_, w: &World| {
+                w.holders[0].h.boot.0 > 1 && w.holders[0].h.base.0 > 0 && !w.holders[0].h.rejoining
             }),
             Property::sometimes(FULL, |m: &Owned, w: &World| {
                 w.holders[0].h.entries.len() as u64 == m.0.cap
@@ -570,6 +623,10 @@ const REVOKED: &str = "a lock is revoked";
 const ALONE: &str = "a lock is held without the server";
 const HANDED: &str = "a local lock is taken at the server on recall";
 const FULL: &str = "the log reaches its cap";
+const LAPSED: &str = "a lapsed owner keeps what nobody wants";
+const OPEN: &str = "a file open at take back is at the server";
+const CROSSED: &str = "a change is logged beside a rename at the server";
+const REBOOTED: &str = "a new boot holds durable changes";
 
 /// Explore `scenario`, require every rule to hold and every witness to be
 /// reached.
@@ -605,4 +662,4 @@ fn check(scenario: Scenario, witnesses: &[&str]) {
 }
 
 /// A scenario that grows past this has lost its bound.
-const LIMIT: usize = 30_000_000;
+const LIMIT: usize = 80_000_000;

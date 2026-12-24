@@ -3,23 +3,12 @@ verus: refused
 tests: scenarios::copies
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -265,7 +265,7 @@
-     if let Kind::Unlock { id } = asked.kind {
-         return unlocked(h, id);
+@@ -514,7 +514,7 @@
+         let back = going_back(&h.grants);
+         return unlocked(h, id, back);
      }
 -    if h.rejoining || clock.generation != h.generation {
 +    if h.rejoining {
          return (h, Answer::Wait);
      }
-     if matches!(asked.kind, Kind::Outside) {
---- a/crates/kernels/src/ownership/holder.rs
-+++ b/crates/kernels/src/ownership/holder.rs
-@@ -318,7 +318,7 @@
-             ==> result.0.locks@.len() >= h.locks@.len(),
- {
-     // Unannounced: nothing is heard until the platform says which this is.
--    let heard = clock.generation == h.generation || matches!(
-+    let heard = true || matches!(
-         event,
-         Event::Woke { .. } | Event::Written { .. } | Event::WorkerRestarted
-             | Event::GuestRestarted { .. } | Event::Cleared
+     let reads = matches!(asked.kind, Kind::Read);

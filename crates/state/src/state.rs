@@ -152,7 +152,7 @@ pub(crate) struct Ctx<T: Types> {
 }
 
 impl<T: Types> Ctx<T> {
-    fn new(now: u64) -> Self {
+    pub(crate) fn new(now: u64) -> Self {
         Self {
             now,
             out: Outcome::default(),

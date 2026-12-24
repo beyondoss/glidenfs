@@ -8,6 +8,7 @@ use alloc::collections::VecDeque;
 use vstd::prelude::*;
 
 use super::{Entry, Holder};
+use crate::ownership::{GrantId, Millis, Position};
 
 verus! {
 
@@ -66,7 +67,7 @@ pub(super) proof fn pushed(entries: Seq<super::Entry>, entry: super::Entry)
 
 /// Whether any change in the log was made under `number`, or to a file that
 /// may also be named under it.
-pub(super) fn unsent(entries: &VecDeque<Entry>, number: u64) -> (result: bool)
+pub(super) fn unsent(entries: &VecDeque<Entry>, number: GrantId) -> (result: bool)
     ensures
         !result ==> forall|i: int|
             0 <= i < entries@.len() ==> (#[trigger] entries@[i]).number != number
@@ -80,7 +81,7 @@ pub(super) fn unsent(entries: &VecDeque<Entry>, number: u64) -> (result: bool)
                 0 <= j < i ==> (#[trigger] entries@[j]).number != number && !entries@[j].linked,
         decreases entries.len() - i,
     {
-        if entries[i].number == number || entries[i].linked {
+        if entries[i].number.0 == number.0 || entries[i].linked {
             return true;
         }
         i += 1;
@@ -89,12 +90,12 @@ pub(super) fn unsent(entries: &VecDeque<Entry>, number: u64) -> (result: bool)
 }
 
 /// Whether any change in the log was made under `number`.
-pub(super) fn numbered_in(entries: &VecDeque<Entry>, number: u64) -> bool {
+pub(super) fn numbered_in(entries: &VecDeque<Entry>, number: GrantId) -> bool {
     let mut i: usize = 0;
     while i < entries.len()
         decreases entries.len() - i,
     {
-        if entries[i].number == number {
+        if entries[i].number.0 == number.0 {
             return true;
         }
         i += 1;
@@ -117,8 +118,8 @@ pub(super) fn truncate(h: Holder, keep: u64) -> (result: Holder)
             written: result.written,
             ..h
         }),
-        result.applied == if h.applied - h.base < keep { h.applied as int } else { h.base + keep },
-        result.written == if h.written - h.base < keep { h.written as int } else { h.base + keep },
+        result.applied.0 == if h.applied.0 - h.base.0 < keep { h.applied.0 as int } else { h.base.0 + keep },
+        result.written.0 == if h.written.0 - h.base.0 < keep { h.written.0 as int } else { h.base.0 + keep },
         super::inv(result),
 {
     let ghost all = h.entries@;
@@ -147,18 +148,18 @@ pub(super) fn truncate(h: Holder, keep: u64) -> (result: Holder)
         h.bytes -= gone.bytes;
         assert(h.entries@ =~= all.subrange(0, h.entries@.len() as int));
     }
-    let end = h.base + keep;
-    if h.applied > end {
-        h.applied = end;
+    let end = h.base.0 + keep;
+    if h.applied.0 > end {
+        h.applied = Position(end);
     }
-    if h.written > end {
-        h.written = end;
+    if h.written.0 > end {
+        h.written = Position(end);
     }
     h
 }
 
 /// The server holds `upto` changes durably, and has applied no more.
-pub(super) fn synced(h: Holder, upto: u64, now: u64) -> (result: Holder)
+pub(super) fn synced(h: Holder, upto: Position, now: Millis) -> (result: Holder)
     requires
         super::inv(h),
     ensures
@@ -166,24 +167,25 @@ pub(super) fn synced(h: Holder, upto: u64, now: u64) -> (result: Holder)
         result.lost == h.lost,
         result.grants == h.grants,
         result.locks == h.locks,
-        result.base == if h.base <= upto <= h.written { upto as int } else { h.base as int },
-        h.base <= upto <= h.written ==> result.entries@ == h.entries@.subrange(
-            upto - h.base,
+        result.crossings == h.crossings,
+        result.base == if h.base.0 <= upto.0 <= h.written.0 { upto } else { h.base },
+        h.base.0 <= upto.0 <= h.written.0 ==> result.entries@ == h.entries@.subrange(
+            upto.0 - h.base.0,
             h.entries@.len() as int,
         ),
 {
     let mut h = h;
-    if upto < h.base {
+    if upto.0 < h.base.0 {
         // Older than what is known: send again from `base`, which is safe.
         h.applied = h.base;
         return h;
     }
-    if upto > h.written {
+    if upto.0 > h.written.0 {
         return h;
     }
     let ghost all = h.entries@;
     let ghost start = h;
-    let durable = upto - h.base;
+    let durable = upto.0 - h.base.0;
     let mut dropped: u64 = 0;
     assert(all.subrange(0, all.len() as int) =~= all);
     while dropped < durable

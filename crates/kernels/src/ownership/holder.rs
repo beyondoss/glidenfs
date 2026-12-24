@@ -9,11 +9,16 @@
 //! The caller's contract:
 //! * a change is answered only after [`Event::Written`] covers it;
 //! * a lock is in that memory before the program is told it holds it;
-//! * on [`Due::Establish`] it takes the lock at the server, then says
-//!   [`Event::Established`]; on [`Due::Confirm`] it renews the grant and says
-//!   [`Event::Confirmed`] when that renewal is accepted;
+//! * on [`Due::Adopt`] it gives every open file under the grant, and every
+//!   listed lock under it or on a linked file, to the server, then says
+//!   [`Event::Adopted`];
+//! * a request answered [`Answer::After`] is sent once the server holds `upto`
+//!   durably, is not asked again, and ends with [`Event::Crossed`], also when
+//!   it fails; one the successor of a dead worker has no record of is said
+//!   crossed by it;
 //! * it names every lock it takes with an `id` it has not used before;
-//! * it drops its cache of a node with the grant that covered it;
+//! * it lends the guest kernel no name or attribute for longer than `lend`,
+//!   none past `until`, and drops its cache of a node with the grant;
 //! * [`Clock::now`] advances while the holder runs, and
 //!   [`Clock::generation`] changes whenever the holder may have been stopped,
 //!   restored or copied, before any program runs again. It reads both before
@@ -23,8 +28,9 @@
 //!   and delivers no reply meant for the old one. The log never starts again
 //!   under an id the server may still get an old change for;
 //! * it says [`Event::Expired`] when the server's lease refuses it;
-//! * the names given for a file are distinct names it really has, and `opened`
-//!   is the grant the file was opened under;
+//! * the names given for a call are every name the object has, and for a
+//!   rename or link also the names it makes; `opened` is the grant the file
+//!   was opened under;
 //! * it sends what [`due`] lists until it is answered.
 //!
 //! What Verus holds it to, with no bound on the history:
@@ -34,14 +40,16 @@
 //! * an entry is sent only after it is written and only past `applied`;
 //! * a call is answered alone only within two thirds of the lease, in the
 //!   generation the holder was told about, with every name of the file under a
-//!   grant that is not being taken back;
+//!   grant that is not being taken back, and not on a name a request at the
+//!   server is about;
+//! * nothing that changes state goes to the server ahead of the log, or
+//!   without being held until it is done;
 //! * lost changes are never reported as saved, and a lost holder stays lost,
 //!   holding no grant, until [`Event::Cleared`];
-//! * a grant is given back only with none of its changes unsent and none of
-//!   its locks still local;
-//! * a grant refused while a lock is listed makes the holder lost. A lock is
-//!   unlisted only when its grant was still live after the server took it:
-//!   a number never comes back, so it was live all along.
+//! * a grant is given back only with none of its changes unsent, its opens and
+//!   locks adopted, none of its locks still local, and every name lent under
+//!   it run out;
+//! * a grant refused while a lock is listed makes the holder lost.
 // Verus generates undocumented accessors for variants that carry fields.
 #![allow(missing_docs)]
 #![allow(
@@ -54,7 +62,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::{Node, is_covered};
+use super::{Boot, CrossId, GrantId, LockId, Millis, Node, Position, is_covered};
 
 mod call;
 mod due;
@@ -63,12 +71,15 @@ mod life;
 mod locks;
 mod log;
 
-pub use call::{Answer, Call, Kind, call};
+#[cfg(verus_keep_ghost)]
+use super::covers;
+
+pub use call::{Answer, BLOCK, CROSSINGS, Call, Kind, call};
 pub use due::{Due, Why, due};
 
-use grants::{give_back, granted, recall, refused, renewed};
+use grants::{adopted, give_back, granted, recall, refused, renewed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
-use locks::{confirmed, established};
+use locks::crossed;
 use log::synced;
 
 verus! {
@@ -76,17 +87,48 @@ verus! {
 /// One grant as the holder knows it.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Held {
-    pub number: u64,
+    pub number: GrantId,
     pub node: Node,
-    /// The server is taking it back: nothing more is answered under it.
-    pub returning: bool,
+    /// When the server asked for it back: nothing more is answered under it.
+    pub recalled: Option<Millis>,
+    /// Its opens and locks are at the server.
+    pub adopted: bool,
+    /// What is left of what the server set aside for it.
+    pub room: Room,
+}
+
+/// What a grant is good for. A call that needs more than is left crosses.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Room {
+    pub opens: u64,
+    pub locks: u64,
+    pub blocks: u64,
+    pub inodes: u64,
+}
+
+pub open spec fn enough(have: Room, cost: Room) -> bool {
+    &&& cost.opens <= have.opens
+    &&& cost.locks <= have.locks
+    &&& cost.blocks <= have.blocks
+    &&& cost.inodes <= have.inodes
+}
+
+/// The same grants: at most what is left of them, and a take back begun.
+pub open spec fn same_held(new: Seq<Held>, old: Seq<Held>) -> bool {
+    new.len() == old.len() && forall|i: int|
+        0 <= i < new.len() ==> {
+            &&& (#[trigger] new[i]).number == old[i].number
+            &&& new[i].node == old[i].node
+            &&& new[i].adopted == old[i].adopted
+            &&& old[i].recalled is Some ==> new[i].recalled == old[i].recalled
+        }
 }
 
 /// One change not yet durable at the server.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Entry {
     /// The grant it was made under.
-    pub number: u64,
+    pub number: GrantId,
     pub bytes: u64,
     /// The file has several names, maybe under several grants.
     pub linked: bool,
@@ -97,50 +139,62 @@ pub struct Entry {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Lock {
     /// The holder's own name for it.
-    pub id: u64,
+    pub id: LockId,
     /// The grant it was taken under.
-    pub number: u64,
+    pub number: GrantId,
     /// The file has several names, maybe under several grants.
     pub linked: bool,
-    /// The server has taken it; its grant is not yet known to have been live
-    /// then.
-    pub taken: bool,
+}
+
+/// A request at the server beside the log. What it names is not answered here
+/// until it is done.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Crossing {
+    pub id: CrossId,
+    /// The server holds this much durably before the request is sent.
+    pub upto: Position,
+    pub names: Vec<Node>,
 }
 
 /// One owner's holdings and log.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Holder {
     /// The highest grant number ever heard: nothing at or below it is new.
-    pub seen: u64,
+    pub seen: GrantId,
     /// The guest boot this holder runs in.
-    pub boot: u64,
+    pub boot: Boot,
     pub grants: Vec<Held>,
     /// Changes the server holds durably.
-    pub base: u64,
+    pub base: Position,
     /// Changes the server is believed to have applied.
-    pub applied: u64,
+    pub applied: Position,
     /// Changes whose data is in place: these may be sent and answered.
-    pub written: u64,
+    pub written: Position,
     /// Changes `base + 1 ..`, in the order they were made.
     pub entries: VecDeque<Entry>,
     /// The entries' bytes.
     pub bytes: u64,
     /// Locks taken here that only the grant still protects.
     pub locks: Vec<Lock>,
+    pub crossings: Vec<Crossing>,
+    /// The next crossing's name.
+    pub next: CrossId,
     /// Changes or locks were refused: every call fails until cleared.
     pub lost: bool,
     /// The generation the holder was last told about.
     pub generation: u64,
     /// The length of the lease.
-    pub lease: u64,
+    pub lease: Millis,
+    /// The longest a name is lent to the guest kernel.
+    pub lend: Millis,
     /// Answer alone only before then.
-    pub until: u64,
+    pub until: Millis,
     /// A grant asked for before then is not taken.
-    pub since: u64,
+    pub since: Millis,
     /// Someone waits for `base` to reach this.
-    pub wanted: u64,
+    pub wanted: Position,
     /// When the server last said what is durable.
-    pub synced_at: u64,
+    pub synced_at: Millis,
     /// The guest booted again and the server has not yet said so.
     pub rejoining: bool,
     /// Writers wait at this many entries.
@@ -152,7 +206,7 @@ pub struct Holder {
 /// What the holder reads of time, with every call and event.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Clock {
-    pub now: u64,
+    pub now: Millis,
     /// Changed by the platform at every resume and in every copy.
     pub generation: u64,
 }
@@ -162,9 +216,7 @@ pub struct Clock {
 pub enum Tell {
     Done,
     /// Tell the server the grant is given back.
-    Release { number: u64 },
-    /// The server has a lock the program let go: unlock it there.
-    Unlock { id: u64 },
+    Release { number: GrantId },
     /// What the owner's id named is left to the original: take a new one.
     NewOwner,
 }
@@ -172,37 +224,38 @@ pub enum Tell {
 /// What happened.
 #[derive(Debug)]
 pub enum Event {
-    /// The server's grant, answering a request sent at `sent` in
+    /// The server's grant of `node`, answering a request sent at `sent` in
     /// `generation`.
-    Granted { number: u64, node: Node, upto: u64, sent: u64, generation: u64 },
+    Granted { number: GrantId, node: Node, upto: Position, sent: Millis, generation: u64, room: Room },
     /// The lease was renewed by a request sent at `sent` in `generation`.
-    Renewed { sent: u64, generation: u64 },
+    Renewed { sent: Millis, generation: u64 },
     /// The lease refuses this holder: it ran out.
-    Expired { at: u64 },
-    Recall { number: u64 },
-    /// Give back a recalled grant that has nothing left to send.
-    GiveBack { number: u64 },
+    Expired { at: Millis },
+    /// The server wants the grant back.
+    Recalled { number: GrantId },
+    /// Give back a recalled grant that has nothing left to do.
+    GiveBack { number: GrantId },
+    /// The server has the opens and locks under the grant.
+    Adopted { number: GrantId },
+    /// A request answered [`Answer::After`] is done.
+    Crossed { id: CrossId },
     /// The server has applied this many changes.
-    Position { upto: u64 },
+    Position { upto: Position },
     /// The server holds this many durably.
-    Synced { upto: u64 },
-    Stale { number: u64 },
+    Synced { upto: Position },
+    Stale { number: GrantId },
     /// A change could not run at the server, and none after it will.
     Failed,
-    /// The server takes this boot's changes, and holds `upto` durably.
-    Rejoined { boot: u64, upto: u64 },
+    /// HELLO of this boot was taken, and the server holds `upto` durably.
+    Greeted { boot: Boot, upto: Position },
     /// The server holds nothing for this owner.
     Unknown,
-    /// The server now holds this lock.
-    Established { id: u64 },
-    /// A renewal asked for after [`Event::Established`] was accepted.
-    Confirmed { id: u64 },
     /// The data of the changes up to this position is in place.
-    Written { upto: u64 },
+    Written { upto: Position },
     /// The worker crashed and another took over the same memory.
     WorkerRestarted,
     /// The guest booted again with what its disk kept of the log.
-    GuestRestarted { kept: u64, boot: u64 },
+    GuestRestarted { kept: Position, boot: Boot },
     /// The platform: this is the one that slept, or a copy of it.
     Woke { copy: bool },
     /// The last file that was open when the holder was lost has been closed,
@@ -220,47 +273,70 @@ pub enum Saved {
 
 /// The log's end.
 pub open spec fn end(h: Holder) -> int {
-    h.base + h.entries@.len()
+    h.base.0 + h.entries@.len()
 }
 
 pub open spec fn inv(h: Holder) -> bool {
     &&& h.bytes == log::total(h.entries@)
-    &&& h.base <= h.applied <= h.written <= end(h)
+    &&& h.base.0 <= h.applied.0 <= h.written.0 <= end(h)
     &&& end(h) <= u64::MAX
     &&& h.lost ==> h.grants@.len() == 0
 }
 
 /// A grant under which `node` may be answered alone.
-pub open spec fn covered(grants: Seq<Held>, node: Seq<u64>) -> bool {
+pub open spec fn covered(grants: Seq<Held>, node: Seq<super::NodeId>) -> bool {
     exists|i: int|
-        0 <= i < grants.len() && super::covers((#[trigger] grants[i]).node@, node) && !grants[i].returning
+        0 <= i < grants.len() && covers((#[trigger] grants[i]).node@, node) && grants[i].recalled is None
+}
+
+/// Whether a request at the server about `theirs` holds back a call on `mine`:
+/// what is at or below a name of the request, and for a change also what is
+/// above it.
+pub open spec fn holds_back(theirs: Seq<Node>, mine: Seq<Node>, reads: bool) -> bool {
+    exists|i: int, j: int|
+        0 <= i < theirs.len() && 0 <= j < mine.len() && (covers(
+            (#[trigger] theirs[i])@,
+            (#[trigger] mine[j])@,
+        ) || (!reads && covers(mine[j]@, theirs[i]@)))
+}
+
+/// Some request at the server holds back a call on `names`.
+pub open spec fn crossed_by(crossings: Seq<Crossing>, names: Seq<Node>, reads: bool) -> bool {
+    exists|i: int|
+        0 <= i < crossings.len() && holds_back((#[trigger] crossings[i]).names@, names, reads)
 }
 
 impl Holder {
-    /// An owner that holds nothing, with its lease and cap.
-    pub fn new(lease: u64, cap_entries: u64, cap_bytes: u64, boot: u64) -> (result: Holder)
+    /// An owner that holds nothing, with its lease, its lending time and its
+    /// cap.
+    pub fn new(lease: Millis, lend: Millis, cap_entries: u64, cap_bytes: u64, boot: Boot) -> (result:
+        Holder)
         ensures
             inv(result),
             !result.lost,
             result.lease == lease,
+            result.lend == lend,
     {
         Holder {
-            seen: 0,
+            seen: GrantId(0),
             boot,
             grants: Vec::new(),
-            base: 0,
-            applied: 0,
-            written: 0,
+            base: Position(0),
+            applied: Position(0),
+            written: Position(0),
             entries: VecDeque::new(),
             bytes: 0,
             locks: Vec::new(),
+            crossings: Vec::new(),
+            next: CrossId(0),
             lost: false,
             generation: 0,
             lease,
-            until: 0,
-            since: 0,
-            wanted: 0,
-            synced_at: 0,
+            lend,
+            until: Millis(0),
+            since: Millis(0),
+            wanted: Position(0),
+            synced_at: Millis(0),
             rejoining: false,
             cap_entries,
             cap_bytes,
@@ -269,22 +345,22 @@ impl Holder {
 }
 
 /// The log's end, which [`inv`] keeps in range.
-pub fn log_end(h: &Holder) -> (result: u64)
+pub fn log_end(h: &Holder) -> (result: Position)
     requires
         inv(*h),
     ensures
-        result == end(*h),
+        result.0 == end(*h),
 {
-    h.base + h.entries.len() as u64
+    Position(h.base.0 + h.entries.len() as u64)
 }
 
 /// Whether an fsync that saw the log end at `upto` may return.
-pub fn saved(h: &Holder, upto: u64) -> (result: Saved)
+pub fn saved(h: &Holder, upto: Position) -> (result: Saved)
     ensures
-        result is Yes <==> upto <= h.base,
-        result is Lost <==> upto > h.base && h.lost,
+        result is Yes <==> upto.0 <= h.base.0,
+        result is Lost <==> upto.0 > h.base.0 && h.lost,
 {
-    if upto <= h.base {
+    if upto.0 <= h.base.0 {
         Saved::Yes
     } else if h.lost {
         Saved::Lost
@@ -301,37 +377,46 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         inv(result.0),
         // Only the server's word, or a new log, moves the durable position.
         result.0.base != h.base ==> match event {
-            Event::Synced { upto } => result.0.base == upto && upto > h.base,
-            Event::Granted { upto, .. } => result.0.base == upto && upto > h.base
+            Event::Synced { upto } => result.0.base == upto && upto.0 > h.base.0,
+            Event::Granted { upto, .. } => result.0.base == upto && upto.0 > h.base.0
                 && h.entries@.len() == 0 && !h.rejoining,
-            Event::Rejoined { upto, .. } => result.0.base == upto && upto > h.base,
-            Event::Unknown | Event::Woke { .. } => h.entries@.len() == 0 && result.0.base == 0,
-            Event::Cleared => result.0.base == 0,
+            Event::Greeted { upto, .. } => result.0.base == upto && upto.0 > h.base.0,
+            Event::Unknown | Event::Woke { .. } => h.entries@.len() == 0 && result.0.base.0 == 0,
+            Event::Cleared => result.0.base.0 == 0,
             _ => false,
         },
         h.lost && !(event is Cleared || event is GuestRestarted) ==> result.0.lost,
         // A copy never keeps the original's id.
         event matches Event::Woke { copy } ==> (copy ==> result.1 is NewOwner),
-        // A lock leaves the list only when its program or the server says so,
-        // or everything goes.
-        !(event is Confirmed || event is GuestRestarted || event is Woke || event is Cleared)
+        // A lock leaves the list only when its program lets it go, the server
+        // has it, or everything goes.
+        !(event is Adopted || event is GuestRestarted || event is Woke || event is Cleared)
             ==> result.0.locks@.len() >= h.locks@.len(),
+        // What a request at the server names is held until it is done, or the
+        // programs are gone.
+        !(event is Crossed || event is GuestRestarted) ==> result.0.crossings == h.crossings,
+        // A grant is given back only once it is adopted and every name lent
+        // under it has run out.
+        event matches Event::GiveBack { number } ==> (result.1 is Release ==> exists|i: int|
+            0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number
+                && h.grants@[i].adopted && (h.grants@[i].recalled matches Some(at) && at.0 + h.lend.0
+                <= clock.now.0)),
 {
     // Unannounced: nothing is heard until the platform says which this is.
     let heard = clock.generation == h.generation || matches!(
         event,
         Event::Woke { .. } | Event::Written { .. } | Event::WorkerRestarted
-            | Event::GuestRestarted { .. } | Event::Cleared
+            | Event::GuestRestarted { .. } | Event::Cleared | Event::Crossed { .. }
     );
     if !heard {
         return (h, Tell::Done);
     }
     match event {
-        Event::Granted { number, node, upto, sent, generation } => {
-            if generation != h.generation || sent < h.since {
+        Event::Granted { number, node, upto, sent, generation, room } => {
+            if generation != h.generation || sent.0 < h.since.0 {
                 (h, Tell::Done)
             } else {
-                (granted(h, number, node, upto, sent), Tell::Done)
+                (granted(h, number, node, upto, sent, room), Tell::Done)
             }
         },
         Event::Renewed { sent, generation } => if generation == h.generation {
@@ -340,11 +425,13 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
             (h, Tell::Done)
         },
         Event::Expired { at } => (expired(h, at), Tell::Done),
-        Event::Recall { number } => recall(h, number),
-        Event::GiveBack { number } => give_back(h, number),
+        Event::Recalled { number } => recall(h, number, clock.now),
+        Event::GiveBack { number } => give_back(h, number, clock.now),
+        Event::Adopted { number } => (adopted(h, number), Tell::Done),
+        Event::Crossed { id } => (crossed(h, id), Tell::Done),
         Event::Position { upto } => {
             let mut h = h;
-            if !h.lost && h.base <= upto && upto <= h.written {
+            if !h.lost && h.base.0 <= upto.0 && upto.0 <= h.written.0 {
                 h.applied = upto;
             }
             (h, Tell::Done)
@@ -364,14 +451,12 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
             h.lost = true;
             (h, Tell::Done)
         },
-        Event::Rejoined { boot, upto } => (rejoined(h, boot, upto, clock.now), Tell::Done),
+        Event::Greeted { boot, upto } => (rejoined(h, boot, upto, clock.now), Tell::Done),
         Event::Unknown => life::unknown(h),
-        Event::Established { id } => established(h, id),
-        Event::Confirmed { id } => (confirmed(h, id), Tell::Done),
         Event::Written { upto } => {
             let end = log_end(&h);
             let mut h = h;
-            if h.written < upto && upto <= end {
+            if h.written.0 < upto.0 && upto.0 <= end.0 {
                 h.written = upto;
             }
             (h, Tell::Done)

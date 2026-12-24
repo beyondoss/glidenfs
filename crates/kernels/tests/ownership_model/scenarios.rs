@@ -1,7 +1,8 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ALONE, CUT, DURABLE, FULL, HANDED, LOCAL, LOST, RETURNED, REVOKED, SERVED, STREAMED, TWO, check,
+    ALONE, CUT, DURABLE, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED, REVOKED,
+    SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -28,8 +29,10 @@ fn neighbours() {
         asks: [&[At::E], &[At::X]],
         files: [&[At::G], &[At::Link]],
         plain: &[Use::Write(At::G)],
-        asked: 1,
-        writes: 2,
+        asked: 2,
+        writes: 1,
+        looks: true,
+        ticks: 1,
         eager: true,
         ..NOTHING
     };
@@ -64,6 +67,7 @@ fn borders() {
         asked: 1,
         writes: 3,
         borders: true,
+        into: [Some(At::E), None],
         eager: true,
         ..NOTHING
     };
@@ -232,8 +236,10 @@ fn unseen_name() {
         plain: &[Use::Read(At::Link)],
         linked: true,
         unseen: true,
-        asked: 1,
+        asked: 2,
+        ticks: 1,
         writes: 2,
+        looks: true,
         eager: true,
         ..NOTHING
     };
@@ -267,7 +273,7 @@ fn slow_server() {
         files: [&[At::F], &[]],
         plain: &[Use::Write(At::F)],
         asked: 1,
-        writes: 2,
+        writes: 1,
         fsyncs: 1,
         ticks: 2,
         slow: true,
@@ -301,8 +307,7 @@ fn worker_and_server() {
         files: [&[At::F], &[]],
         plain: &[Use::Lock],
         asked: 1,
-        writes: 2,
-        fsyncs: 1,
+        writes: 1,
         crashes: 1,
         restarts: 1,
         locks: [1, 0],
@@ -319,8 +324,7 @@ fn guest_and_server() {
         files: [&[At::F], &[]],
         plain: &[Use::Write(At::F)],
         asked: 1,
-        writes: 3,
-        fsyncs: 1,
+        writes: 2,
         reboots: 1,
         restarts: 1,
         ..NOTHING
@@ -359,4 +363,126 @@ fn drift() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, SERVED, CUT]);
+}
+
+/// H1: names lent to the guest kernel, and a reader using them while the
+/// folder is taken back.
+#[test]
+fn lent_names() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 1,
+        ticks: 2,
+        lend: crate::world::TICK,
+        looks: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED]);
+}
+
+/// H4: a file held open when its folder is taken back.
+#[test]
+fn open_files() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 1,
+        opens: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[SERVED, OPEN]);
+}
+
+/// Each renames out of its own folder into the other's.
+#[test]
+fn two_crossings() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[At::X]],
+        files: [&[At::G], &[At::Link]],
+        asked: 2,
+        writes: 1,
+        ticks: 1,
+        borders: true,
+        looks: true,
+        into: [Some(At::X), Some(At::E)],
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, TWO]);
+}
+
+/// H2: the network is cut for longer than the lease and nobody wants the
+/// folder: nothing is lost.
+#[test]
+fn cut_nobody_minds() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        ticks: 2,
+        drops: 2,
+        calm: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, LAPSED]);
+}
+
+/// H3, M10: the guest boots again with a tail nobody else wants: all its disk
+/// kept arrives, and the old boot's grants go after it.
+#[test]
+fn reboot_with_a_tail() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 2,
+        writes: 3,
+        fsyncs: 1,
+        reboots: 1,
+        calm: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, REBOOTED]);
+}
+
+/// An owner that never comes back after the server restarts.
+#[test]
+fn never_returns() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        deaths: 1,
+        restarts: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, CUT]);
+}
+
+/// M3: the volume cannot be flushed while something waits for it.
+#[test]
+fn flush_fails() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        flush_fails: 1,
+        slow: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, LOST]);
 }

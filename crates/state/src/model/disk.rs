@@ -187,6 +187,12 @@ impl Disk {
         }
     }
 
+    /// The host removes every name of `inode`.
+    pub fn unlink_all(&mut self, inode: u8) {
+        self.live.retain(|_, i| *i != inode);
+        self.durable.retain(|_, i| *i != inode);
+    }
+
     pub fn links(&self, inode: u8) -> usize {
         self.live.values().filter(|i| **i == inode).count()
     }

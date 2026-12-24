@@ -7,10 +7,11 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 use super::{Grant, Server};
+use crate::ownership::{GrantId, OwnerId};
 
 verus! {
 
-pub(super) fn has_number(grants: &Vec<Grant>, number: u64) -> (result: bool)
+pub(super) fn has_number(grants: &Vec<Grant>, number: GrantId) -> (result: bool)
     ensures
         result == super::numbers(grants@, number),
 {
@@ -21,7 +22,7 @@ pub(super) fn has_number(grants: &Vec<Grant>, number: u64) -> (result: bool)
             forall|k: int| 0 <= k < i ==> (#[trigger] grants@[k]).number != number,
         decreases grants.len() - i,
     {
-        if grants[i].number == number {
+        if grants[i].number.0 == number.0 {
             return true;
         }
         i += 1;
@@ -29,7 +30,7 @@ pub(super) fn has_number(grants: &Vec<Grant>, number: u64) -> (result: bool)
     false
 }
 
-fn owns(grants: &Vec<Grant>, owner: u64) -> (result: bool)
+pub(super) fn owns(grants: &Vec<Grant>, owner: OwnerId) -> (result: bool)
     ensures
         result == super::has_owner(grants@, owner),
 {
@@ -40,7 +41,7 @@ fn owns(grants: &Vec<Grant>, owner: u64) -> (result: bool)
             forall|k: int| 0 <= k < i ==> (#[trigger] grants@[k]).owner != owner,
         decreases grants.len() - i,
     {
-        if grants[i].owner == owner {
+        if grants[i].owner.0 == owner.0 {
             return true;
         }
         i += 1;
@@ -56,7 +57,7 @@ fn drop_recalls(s: Server) -> (result: Server)
         result == (Server { recalled: result.recalled, ..s }),
 {
     let mut s = s;
-    let mut recalled: Vec<u64> = Vec::new();
+    let mut recalled: Vec<GrantId> = Vec::new();
     let mut i: usize = 0;
     while i < s.recalled.len()
         invariant
@@ -75,20 +76,25 @@ fn drop_recalls(s: Server) -> (result: Server)
 
 /// Drop the logs of owners with no grant, and keep new logs from starting
 /// below one of them.
+#[verifier::rlimit(60)]
 fn drop_logs(s: Server) -> (result: Server)
     requires
         super::positions(s.logs@),
         super::unique(s.logs@),
     ensures
         forall|i: int|
-            0 <= i < result.logs@.len() ==> super::has_owner(s.grants@, (#[trigger] result.logs@[i]).owner),
+            0 <= i < result.logs@.len() ==> super::needed(s.grants@, #[trigger] result.logs@[i]),
         super::positions(result.logs@),
         super::unique(result.logs@),
         result == (Server { logs: result.logs, floor: result.floor, ..s }),
-        result.floor >= s.floor,
+        forall|i: int| 0 <= i < result.logs@.len() ==> s.logs@.contains(#[trigger] result.logs@[i]),
         forall|i: int|
-            0 <= i < s.logs@.len() ==> super::has_owner(s.grants@, (#[trigger] s.logs@[i]).owner)
-                || s.logs@[i].applied <= result.floor,
+            0 <= i < s.logs@.len() && super::needed(s.grants@, #[trigger] s.logs@[i])
+                ==> result.logs@.contains(s.logs@[i]),
+        result.floor.0 >= s.floor.0,
+        forall|i: int|
+            0 <= i < s.logs@.len() ==> super::needed(s.grants@, #[trigger] s.logs@[i])
+                || s.logs@[i].applied.0 <= result.floor.0,
 {
     let ghost start = s;
     let mut s = s;
@@ -105,7 +111,7 @@ fn drop_logs(s: Server) -> (result: Server)
         invariant
             i <= s.logs.len(),
             from.len() == s.logs@.len(),
-            floor >= s.floor,
+            floor.0 >= s.floor.0,
             s.grants == start.grants,
             s.recalled == start.recalled,
             s.last == start.last,
@@ -114,6 +120,7 @@ fn drop_logs(s: Server) -> (result: Server)
             s.sleeping == start.sleeping,
             s.cooled == start.cooled,
             s.floor == start.floor,
+            s.lease == start.lease,
             all == start.logs@,
             super::positions(all),
             super::unique(all),
@@ -122,18 +129,22 @@ fn drop_logs(s: Server) -> (result: Server)
                     == all[from[k]],
             forall|a: int, b: int| 0 <= a < b < from.len() ==> #[trigger] from[a] < #[trigger] from[b],
             forall|k: int|
-                0 <= k < i ==> super::has_owner(s.grants@, (#[trigger] s.logs@[k]).owner),
+                0 <= k < i ==> super::needed(s.grants@, #[trigger] s.logs@[k]),
             forall|j: int|
-                0 <= j < all.len() ==> super::has_owner(s.grants@, (#[trigger] all[j]).owner)
-                    || all[j].applied <= floor || exists|k: int|
+                0 <= j < all.len() ==> super::needed(s.grants@, #[trigger] all[j])
+                    || all[j].applied.0 <= floor.0 || exists|k: int|
                     i <= k < from.len() && #[trigger] from[k] == j,
+            forall|j: int|
+                0 <= j < all.len() && super::needed(s.grants@, #[trigger] all[j])
+                    ==> exists|k: int| 0 <= k < from.len() && #[trigger] from[k] == j,
         decreases s.logs.len() - i,
     {
         let log = s.logs[i];
-        if owns(&s.grants, log.owner) {
+        if owns(&s.grants, log.owner) || log.started.0 == log.applied.0 && !(log.ending
+            && log.durable.0 == log.applied.0) {
             i += 1;
         } else {
-            if log.applied > floor {
+            if log.applied.0 > floor.0 {
                 floor = log.applied;
             }
             let ghost old_from = from;
@@ -154,10 +165,18 @@ fn drop_logs(s: Server) -> (result: Server)
                     assert(from[a] == old_from[x] && from[b] == old_from[y]);
                 }
                 assert forall|j: int|
-                    0 <= j < all.len() implies super::has_owner(s.grants@, (#[trigger] all[j]).owner)
-                        || all[j].applied <= floor || exists|k: int|
+                    0 <= j < all.len() && super::needed(s.grants@, #[trigger] all[j])
+                        implies exists|k: int| 0 <= k < from.len() && #[trigger] from[k] == j by {
+                    let k = choose|k: int| 0 <= k < old_from.len() && #[trigger] old_from[k] == j;
+                    assert(k != i);
+                    let at = if k < i { k } else { k - 1 };
+                    assert(from[at] == j);
+                }
+                assert forall|j: int|
+                    0 <= j < all.len() implies super::needed(s.grants@, #[trigger] all[j])
+                        || all[j].applied.0 <= floor.0 || exists|k: int|
                         i <= k < from.len() && #[trigger] from[k] == j by {
-                    if !super::has_owner(s.grants@, all[j].owner) && !(all[j].applied <= floor) {
+                    if !super::needed(s.grants@, all[j]) && !(all[j].applied.0 <= floor.0) {
                         let k = choose|k: int| i <= k < old_from.len() && #[trigger] old_from[k] == j;
                         assert(k != i);
                         assert(from[k - 1] == j);
@@ -174,8 +193,18 @@ fn drop_logs(s: Server) -> (result: Server)
         assert(from[a] < from[b]);
         assert(s.logs@[a] == all[from[a]] && s.logs@[b] == all[from[b]]);
     }
-    assert forall|j: int| 0 <= j < all.len() implies super::has_owner(s.grants@, (#[trigger] all[j]).owner)
-        || all[j].applied <= floor by {}
+    assert forall|j: int| 0 <= j < all.len() implies super::needed(s.grants@, #[trigger] all[j])
+        || all[j].applied.0 <= floor.0 by {}
+    assert forall|k: int| 0 <= k < s.logs@.len() implies all.contains(#[trigger] s.logs@[k]) by {
+        assert(all[from[k]] == s.logs@[k]);
+    }
+    assert forall|j: int|
+        0 <= j < all.len() && super::needed(s.grants@, #[trigger] all[j]) implies s.logs@.contains(
+        all[j],
+    ) by {
+        let k = choose|k: int| 0 <= k < from.len() && from[k] == j;
+        assert(s.logs@[k] == all[j]);
+    }
     s.floor = floor;
     s
 }
@@ -196,10 +225,15 @@ pub(super) fn settle(s: Server) -> (result: Server)
         result.waiters == s.waiters,
         result.sleeping == s.sleeping,
         result.cooled == s.cooled,
-        result.floor >= s.floor,
+        result.lease == s.lease,
+        result.floor.0 >= s.floor.0,
+        forall|i: int| 0 <= i < result.logs@.len() ==> s.logs@.contains(#[trigger] result.logs@[i]),
         forall|i: int|
-            0 <= i < s.logs@.len() ==> super::has_owner(s.grants@, (#[trigger] s.logs@[i]).owner)
-                || s.logs@[i].applied <= result.floor,
+            0 <= i < s.logs@.len() && super::needed(s.grants@, #[trigger] s.logs@[i])
+                ==> result.logs@.contains(s.logs@[i]),
+        forall|i: int|
+            0 <= i < s.logs@.len() ==> super::needed(s.grants@, #[trigger] s.logs@[i])
+                || s.logs@[i].applied.0 <= result.floor.0,
 {
     drop_logs(drop_recalls(s))
 }

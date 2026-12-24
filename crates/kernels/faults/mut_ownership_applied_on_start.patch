@@ -3,12 +3,12 @@ verus: refused
 tests: scenarios::slow_server
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -110,7 +110,7 @@
-     if seq == 0 || seq - 1 != log.started {
+@@ -113,7 +113,7 @@
          return (s, Reply::Position { upto: log.applied });
      }
--    let s = put(s, i, Log { started: seq, ..log });
-+    let s = put(s, i, Log { started: seq, applied: seq, ..log });
+     let ghost before = s;
+-    let s = put(s, i, Log { started: seq, lapsed: false, ..log });
++    let s = put(s, i, Log { started: seq, applied: seq, lapsed: false, ..log });
      assert(s.logs@[i as int].owner == owner);
-     (s, Reply::Apply { seq })
- }
+     assert forall|o: OwnerId| running(before.logs@, o) implies #[trigger] running(s.logs@, o) by {
+         let k = choose|k: int|

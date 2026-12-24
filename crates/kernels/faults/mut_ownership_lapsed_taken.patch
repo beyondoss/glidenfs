@@ -1,0 +1,14 @@
+H2: an owner whose lease ran out is ended though nobody wants what it holds.
+verus: refused
+tests: scenarios::cut_nobody_minds
+--- a/crates/kernels/src/ownership/server/end.rs
++++ b/crates/kernels/src/ownership/server/end.rs
+@@ -700,7 +700,7 @@
+             assert(running(mid.logs@, o));
+         }
+     }
+-    if !wanted && !log.ending {
++    if !wanted && !log.ending && log.ending {
+         return (s, Out { reply: Reply::Done, proceed: none });
+     }
+     let (after, reply, proceed) = end_row(s, i, none);

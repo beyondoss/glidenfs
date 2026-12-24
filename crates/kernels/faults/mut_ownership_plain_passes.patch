@@ -2,12 +2,12 @@ verus: refused
 tests: scenarios::sharing
 --- a/crates/kernels/src/ownership/server/access.rs
 +++ b/crates/kernels/src/ownership/server/access.rs
-@@ -53,7 +53,7 @@
+@@ -58,7 +58,7 @@
                      0 <= u < t ==> !in_the_way(*grant, who, (#[trigger] touched@[u])@, moves),
              decreases touched.len() - t,
          {
--            if (grant.owner != who && is_covered(&grant.node, &touched[t])) || (moves && is_covered(
-+            if (moves && is_covered(
-                 &touched[t],
-                 &grant.node,
-             )) {
+-            if (grant.owner.0 != who.0 && is_covered(&grant.node, &touched[t])) || (moves
++            if (moves
+                 && is_covered(&touched[t], &grant.node)) {
+                 return Some(i);
+             }

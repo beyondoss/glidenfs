@@ -1,0 +1,13 @@
+model: resume-courtesy
+red: what was held is held after a resume, or revoked for cause
+--- a/crates/state/src/image.rs
++++ b/crates/state/src/image.rs
+@@ -271,7 +271,7 @@
+             ),
+         };
+         let standing = match image.courtesy {
+-            Some(since) => Standing::Courtesy { since },
++            Some(since) => { let _ = since; Standing::Active },
+             None => Standing::Active,
+         };
+         let client = Client {

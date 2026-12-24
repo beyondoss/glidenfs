@@ -12,6 +12,11 @@ holding/mod.rs owner | at most MAX_OWNER, weighed by the stateid table
 op.rs ops | at most MAX_OPS, checked at arrival
 op.rs owner | at most MAX_OWNER, checked where it is kept; the record is bounded where it is read
 op.rs stateids | bounded by the size of the record it was read from
+image.rs clients | the confirmed clients of the client table
+image.rs owner | at most MAX_OWNER, weighed by the table it came from
+image.rs records | one per loaded client
+image.rs ranges | the range table
+image.rs stateids | the stateid table
 plan.rs answers | what one step answers: at most the requests in the table
 plan.rs ended | the sessions one step ended: at most the session table
 plan.rs owner | a copy of a weighed co_ownerid

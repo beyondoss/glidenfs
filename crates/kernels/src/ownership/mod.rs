@@ -8,20 +8,31 @@
 //! A node is named by its chain from the export root. A grant on a node
 //! covers every node whose chain starts with it.
 //!
+//! Beside them, pure rules the shells share: [`server::lend`] (which folder is
+//! lent), [`redo`] (batches, and replay after a server crash) and [`valid`]
+//! (where a read of a changed file comes from).
+//!
 //! # Left out
 //!
 //! The one list of what neither the proofs nor the model cover:
-//! * file contents, sizes, offsets, partial writes and attributes;
+//! * file contents, offsets, partial writes and attributes ([`valid`] decides
+//!   only where a byte is read from);
 //! * the wire format and authentication: an owner id is taken as proven, and as
 //!   one a copy does not get;
 //! * the memory and the disk a holder's state is kept in: a worker crash is
 //!   between steps, and a guest's disk keeps all of the log or none of it;
 //! * replies of the old boot reaching the new one (its connection is gone);
+//! * the shell's rule that a HELLO closes its owner's older connections: the
+//!   model takes it as given;
+//! * what an owner does between a change or flush of its failing and hearing
+//!   of it: the model counts that as lost;
+//! * two crossings' order at the server, which runs one at a time under its
+//!   lock;
 //! * whether applying a change and recording its position are atomic (see
-//!   [`redo`]);
+//!   [`redo`]; its batches are tested, not modelled);
 //! * the server's lease itself (State's), and clocks running at different rates
 //!   by more than the third of a lease the holder keeps back;
-//! * a file with no name left (proved, and not modelled);
+//! * the handles a create makes and when the server forgets an id;
 //! * performance, other tenants, and more than two holders, one plain client and
 //!   the model's few files. Its locks are one lock on one file; only revoking a
 //!   lapsed one is the real courtesy kernel.
@@ -35,27 +46,62 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 pub mod holder;
+pub mod parents;
 pub mod redo;
 pub mod server;
+pub mod valid;
 
 verus! {
 
-/// Whose grants and log. Typed where it travels beside a grant's number, so
-/// the two cannot be swapped.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct OwnerId(pub u64);
+/// Whose grants and log: the 128 random bits made with its ring.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct OwnerId(pub u128);
 
-/// A grant's number.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+/// Who the server attests a connection to be: a sandbox. A copy of one is
+/// another.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Principal(pub u64);
+
+/// A grant's number; never given twice.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct GrantId(pub u64);
 
-/// The chain of a file or folder from the export root, itself last.
-pub type Node = Vec<u64>;
+/// An entry's number in one owner's log. Never reused: it runs on across
+/// boots.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Position(pub u64);
 
-/// How long a grant holds without renewal: the NFS lease (RFC 8881 8.3).
-pub const LEASE_MS: u64 = 90_000;
+/// One boot of a holder's guest; only rises.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Boot(pub u64);
+
+/// A holder's name for a lock it took alone.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct LockId(pub u64);
+
+/// A holder's name for a request that goes to the server beside its log.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct CrossId(pub u64);
+
+/// One file or folder.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct NodeId(pub u64);
+
+/// A time, or a length of it, in milliseconds.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Millis(pub u64);
+
+/// The chain of a file or folder from the export root, itself last.
+pub type Node = Vec<NodeId>;
+
+/// The NFS lease (RFC 8881 8.3). Both sides take the lease as an input.
+pub const LEASE: Millis = Millis(90_000);
 /// How long a node stays ungranted after someone else had to wait for it.
 pub const COOL_MS: u64 = 30_000;
+/// How long after the last name lent a grant may go: twice the longest a name
+/// is lent, since the guest kernel starts the time when the program's task
+/// takes the reply.
+pub const LEND: Millis = Millis(500);
 /// Unsent changes a holder may keep before writers wait (measured: 50,000
 /// take over 2 s to give back).
 pub const CAP_ENTRIES: u64 = 20_000;
@@ -63,12 +109,12 @@ pub const CAP_ENTRIES: u64 = 20_000;
 pub const CAP_BYTES: u64 = 200 * 1024 * 1024;
 
 /// `a`'s chain starts `b`'s: a grant on `a` covers `b`.
-pub open spec fn covers(a: Seq<u64>, b: Seq<u64>) -> bool {
+pub open spec fn covers(a: Seq<NodeId>, b: Seq<NodeId>) -> bool {
     a.len() <= b.len() && forall|i: int| 0 <= i < a.len() ==> #[trigger] a[i] == b[i]
 }
 
 /// One is at or below the other.
-pub open spec fn overlapping(a: Seq<u64>, b: Seq<u64>) -> bool {
+pub open spec fn overlapping(a: Seq<NodeId>, b: Seq<NodeId>) -> bool {
     covers(a, b) || covers(b, a)
 }
 
@@ -87,7 +133,7 @@ pub fn is_covered(a: &Node, b: &Node) -> (result: bool)
             forall|k: int| 0 <= k < i ==> #[trigger] a@[k] == b@[k],
         decreases a.len() - i,
     {
-        if a[i] != b[i] {
+        if a[i].0 != b[i].0 {
             return false;
         }
         i += 1;
