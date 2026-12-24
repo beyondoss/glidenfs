@@ -50,6 +50,14 @@ impl Effect {
         })
     }
 
+    /// Bytes of data written.
+    pub(super) fn written(self) -> u64 {
+        match self {
+            Self::Write { length, .. } => length as u64,
+            Self::None | Self::Truncate { .. } => 0,
+        }
+    }
+
     pub(super) fn is_data(self) -> bool {
         !matches!(self, Self::None)
     }

@@ -250,6 +250,12 @@ impl Ring {
         self.entries.iter().map(|m| &m.stamp)
     }
 
+    /// Of each entry held, oldest first, its stamp and how many bytes of data
+    /// it writes.
+    pub fn sizes(&self) -> impl Iterator<Item = (&Stamp, u64)> {
+        self.entries.iter().map(|m| (&m.stamp, m.effect.written()))
+    }
+
     /// Commit one change. When this returns it has happened.
     pub fn append(&mut self, stamp: Stamp, time: Time, change: &Change<'_>) -> io::Result<()> {
         if self.next().is_some_and(|next| next != stamp.position) {

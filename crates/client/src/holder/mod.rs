@@ -1,0 +1,215 @@
+//! The shell round [`holder::call`] and [`holder::step`]: what a holder has is
+//! kept in the memory file and the ring, and every decision is the kernel's.
+//!
+//! The order that makes a worker's death harmless: what `call` decided (room
+//! spent, a lock taken, a request crossing) is kept first, then the change's
+//! entry is written to the ring, which is the one commit of the change. A
+//! successor reads both and tells the kernel [`Event::WorkerRestarted`].
+use crate::{
+    kept::{Held, Kept, Records, Slot},
+    ring::{Entry, Ring, Stamp},
+};
+use glidenfs_kernels::ownership::{
+    Position,
+    holder::{self, Answer, Call, Clock, Due, Event, Holder, Kind, Saved, Tell},
+};
+use glidenfs_wire::{attr::Time, owner::Change};
+use std::io;
+
+/// A change for the ring, as the caller would log it if it is answered here.
+/// Its position is the log's to give.
+#[derive(Clone, Copy, Debug)]
+pub struct Draft<'a> {
+    /// What the entry says of itself; `position` and `grant` are filled in.
+    pub stamp: Stamp,
+    /// When the program made it.
+    pub time: Time,
+    /// What it was.
+    pub change: Change<'a>,
+}
+
+/// One owner's holdings and log, kept.
+pub struct Owned {
+    holder: Holder,
+    ring: Ring,
+    records: Records<Held>,
+    slot: Slot,
+}
+
+/// A holder with nothing in it, to stand in while the kernel has the real one.
+fn placeholder() -> Holder {
+    Holder::new(
+        Default::default(),
+        Default::default(),
+        0,
+        0,
+        Default::default(),
+    )
+}
+
+impl Owned {
+    /// Take up what `kept` and `ring` hold of this boot, or begin with `fresh`
+    /// if nothing was kept. After a worker's death the log ends with the last
+    /// whole entry.
+    pub fn open(kept: &Kept, ring: Ring, fresh: Holder, clock: Clock) -> io::Result<Self> {
+        let (mut records, live) = kept.holder()?;
+        let (slot, holder, resumed) = match live.into_iter().next() {
+            Some((slot, Held(holder))) => (slot, holder, true),
+            None => {
+                let record = Held(fresh);
+                let slot = records
+                    .insert(&record)?
+                    .ok_or_else(|| io::Error::other("no record for the holder"))?;
+                (slot, record.0, false)
+            }
+        };
+        let mut owned = Self {
+            holder,
+            ring,
+            records,
+            slot,
+        };
+        if resumed {
+            owned.rebuild()?;
+            owned.event(Event::WorkerRestarted, clock)?;
+        }
+        Ok(owned)
+    }
+
+    /// The kernel's log from the ring's: what lies past `base`.
+    fn rebuild(&mut self) -> io::Result<()> {
+        let base = self.holder.base;
+        let mut end = base;
+        for (stamp, bytes) in self.ring.sizes().filter(|(s, _)| s.position > base) {
+            if stamp.position.0 != end.0 + 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the ring does not continue the log",
+                ));
+            }
+            end = stamp.position;
+            self.holder.bytes += bytes;
+            self.holder.entries.push_back(holder::Entry {
+                number: stamp.grant,
+                bytes,
+                linked: stamp.linked,
+            });
+        }
+        // What is in the ring is written. What the record says of the rest was
+        // kept before the entry it was about.
+        self.holder.written = end;
+        self.holder.applied = self.holder.applied.min(end);
+        Ok(())
+    }
+
+    fn keep(&mut self) -> io::Result<()> {
+        let record = Held(std::mem::replace(&mut self.holder, placeholder()));
+        let written = self.records.write(self.slot, &record);
+        self.holder = record.0;
+        written
+    }
+
+    /// The holder as the kernel has it.
+    pub fn holder(&self) -> &Holder {
+        &self.holder
+    }
+
+    /// The log on disk.
+    pub fn ring(&self) -> &Ring {
+        &self.ring
+    }
+
+    /// Answer one call. A change answered [`Answer::Local`] is in the ring
+    /// when this returns: `draft` is what it writes, and only a change has one.
+    pub fn call(
+        &mut self,
+        asked: Call,
+        draft: Option<Draft<'_>>,
+        clock: Clock,
+    ) -> io::Result<Answer> {
+        if matches!(asked.kind, Kind::Change { .. }) != draft.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a change, and only a change, has an entry",
+            ));
+        }
+        let holder = std::mem::replace(&mut self.holder, placeholder());
+        let (holder, answer) = holder::call(holder, asked, clock);
+        self.holder = holder;
+        self.keep()?;
+        if let (Answer::Local, Some(draft)) = (answer, draft) {
+            self.log(draft, clock)?;
+        }
+        Ok(answer)
+    }
+
+    /// Write the entry the kernel has just added.
+    fn log(&mut self, draft: Draft<'_>, clock: Clock) -> io::Result<()> {
+        let position = holder::log_end(&self.holder);
+        let number = self.holder.entries.back().map(|e| e.number);
+        let stamp = Stamp {
+            position,
+            boot: self.holder.boot,
+            grant: number.unwrap_or_default(),
+            ..draft.stamp
+        };
+        if let Err(e) = self.ring.append(stamp, draft.time, &draft.change) {
+            // The change did not happen: the kernel drops what is not written.
+            self.event(Event::WorkerRestarted, clock)?;
+            return Err(e);
+        }
+        self.event(Event::Written { upto: position }, clock)?;
+        Ok(())
+    }
+
+    /// Take a message, and keep what it changed.
+    pub fn event(&mut self, event: Event, clock: Clock) -> io::Result<Tell> {
+        let holder = std::mem::replace(&mut self.holder, placeholder());
+        let (holder, tell) = holder::step(holder, event, clock);
+        self.holder = holder;
+        self.keep()?;
+        Ok(tell)
+    }
+
+    /// What is owed to the server.
+    pub fn due(&self, clock: Clock) -> Vec<Due> {
+        holder::due(&self.holder, clock)
+    }
+
+    /// Whether an fsync that saw the log end at `upto` may return.
+    pub fn saved(&self, upto: Position) -> Saved {
+        holder::saved(&self.holder, upto)
+    }
+
+    /// The entry at `position`, to send.
+    pub fn entry(&self, position: Position) -> io::Result<Option<Entry>> {
+        self.ring.entry(position)
+    }
+
+    /// Let go of what the server holds durably, up to `before` if something
+    /// still needs what follows (a create whose handle has not come). `lay`
+    /// sees each entry before it is unlinked.
+    pub fn release(
+        &mut self,
+        before: Option<Position>,
+        mut lay: impl FnMut(&Entry) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let durable = self.holder.base;
+        let upto = before.map_or(durable, |p| durable.min(Position(p.0.saturating_sub(1))));
+        let leaving: Vec<Position> = self
+            .ring
+            .stamps()
+            .map(|s| s.position)
+            .take_while(|p| *p <= upto)
+            .collect();
+        for position in leaving {
+            if let Some(entry) = self.ring.entry(position)? {
+                lay(&entry)?;
+            }
+        }
+        self.ring.release(upto)
+    }
+}
+
+#[cfg(test)]
+mod tests;

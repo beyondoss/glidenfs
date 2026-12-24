@@ -13,9 +13,11 @@
 //!
 //! Every write is made with `pwrite`, so a write is in the file when the call
 //! returns and the order of the calls is the order a successor sees.
+mod holder;
 mod store;
 mod table;
 
+pub use holder::Held;
 pub use store::NfsStore;
 pub use table::{Record, Records, Slot};
 
@@ -113,14 +115,20 @@ impl Kept {
     }
 
     fn place(&self, table: Table) -> Place {
-        let [slots, opens, locks, nodes, session] = places(self.geometry);
+        let [slots, opens, locks, nodes, session, holder] = places(self.geometry);
         match table {
             Table::Slots => slots,
             Table::Opens => opens,
             Table::Locks => locks,
             Table::Nodes => nodes,
             Table::Session => session,
+            Table::Holder => holder,
         }
+    }
+
+    /// The holder's record.
+    pub fn holder(&self) -> io::Result<Opened<Held>> {
+        Records::open(Arc::clone(&self.medium), self.place(Table::Holder))
     }
 
     /// The table of node records, with the live ones.
@@ -137,26 +145,29 @@ enum Table {
     Locks,
     Nodes,
     Session,
+    Holder,
 }
 
 /// The largest value of each table's records, in [`Table`]'s order.
-const CAPACITIES: [usize; 5] = [
+const CAPACITIES: [usize; 6] = [
     store::SlotRecord::CAPACITY,
     store::OpenRecord::CAPACITY,
     store::LockRecord::CAPACITY,
     NODE_CAPACITY,
     store::SessionRecord::CAPACITY,
+    holder::Held::CAPACITY,
 ];
 
 /// The largest node record.
 pub const NODE_CAPACITY: usize = 192;
 
-fn places(geometry: Geometry) -> [Place; 5] {
+fn places(geometry: Geometry) -> [Place; 6] {
     let counts = [
         geometry.slots,
         geometry.opens,
         geometry.locks,
         geometry.nodes,
+        1,
         1,
     ];
     let mut at = TABLES;
