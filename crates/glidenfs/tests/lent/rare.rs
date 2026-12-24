@@ -1,7 +1,7 @@
 //! The rare paths of a mount: a worker killed at every point between logging a
 //! change and answering it, a guest that boots again, an owner the server ends
 //! or forgets, a mapping written while its folder is taken back.
-use super::{PATIENCE, again, counts, borrow, check, contents, joined, signal_server, variable};
+use super::{PATIENCE, again, borrow, check, contents, counts, joined, signal_server, variable};
 use glidenfs_client::probe::{self, Point};
 use rustix::process::Signal;
 use std::{
@@ -271,6 +271,39 @@ fn every_point(dir: &Path, folder: &Path, export: &Path) -> io::Result<()> {
     same_at_the_server(folder, export)
 }
 
+/// A folder taken back in the middle of a listing: the rest of it comes from
+/// the server, and every name is told once.
+fn taken_back_while_listing(holder: &Path, other: &Path) -> io::Result<()> {
+    fs::create_dir(holder)?;
+    borrow_again(holder)?;
+    // Many pages of the kernel's listing.
+    let mut made: Vec<String> = (0..600).map(|i| format!("listed-{i:0>40}")).collect();
+    for name in &made {
+        fs::write(holder.join(name), b"")?;
+    }
+    let mut held = rustix::fs::Dir::read_from(File::open(holder)?)?;
+    let mut seen = Vec::new();
+    for entry in held.by_ref().take(20) {
+        seen.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    fs::write(other.join("beside"), b"")?;
+    fs::remove_file(other.join("beside"))?;
+    for entry in held.by_ref() {
+        seen.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    seen.retain(|name| name.starts_with("listed-"));
+    let told = seen.len();
+    seen.sort();
+    seen.dedup();
+    made.sort();
+    check(
+        || format!("{told} names told, {} of them different", seen.len()),
+        told == made.len() && seen == made,
+    )?;
+    println!("LENT every name once though taken back while listing");
+    Ok(())
+}
+
 /// A listing held open shows a name from the moment its own stat of the folder
 /// shows the new time.
 fn listed_after_stat(holder: &Path, other: &Path) -> io::Result<()> {
@@ -519,6 +552,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             fs::create_dir(in_a("points"))?;
             every_point(dir, &in_a("points"), &export.join("points"))
         }
+        "paged" => taken_back_while_listing(&in_a("paged"), &in_b("paged")),
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),

@@ -4,11 +4,11 @@
 //!
 //! One process per role, all this binary, as `mounted.rs`.
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
+#[path = "client/counts.rs"]
+mod counts;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
-#[path = "client/counts.rs"]
-mod counts;
 #[path = "wirefx/port.rs"]
 mod port;
 #[path = "lent/rare.rs"]
@@ -113,12 +113,14 @@ fn borrow(folder: &Path) -> io::Result<()> {
         let probe = folder.join(format!("probe{attempt}"));
         let made = probe.clone();
         let alone = without_server(move || fs::write(made, b"probe"))?;
+        eprintln!("LENT borrow attempt {attempt} alone {}", alone.is_some());
         fs::remove_file(&probe)?;
         if alone.is_some() {
             let before = counts::read(&dir, &mount)?;
             fs::File::create(&probe)?.sync_all()?;
             fs::remove_file(&probe)?;
             let after = counts::read(&dir, &mount)?;
+            eprintln!("LENT borrow {mount} {attempt}: {before:?} {after:?}");
             if after.0 > before.0 && after.1 == before.1 {
                 return Ok(());
             }
@@ -139,9 +141,10 @@ fn contents(folder: &Path) -> io::Result<BTreeSet<(String, Vec<u8>)>> {
         if !name.starts_with("probe") {
             let bytes = fs::read(folder.join(&name))?;
             let listed = (name.clone(), bytes);
+            let new = all.insert(listed);
             check(
                 || format!("{name} is listed twice, with {:?}", names(&all)),
-                all.insert(listed),
+                new,
             )?;
         }
     }
@@ -419,7 +422,7 @@ fn parent() -> io::Result<()> {
             .status()?;
         check(|| format!("the program ended: {status}"), status.success())?;
     }
-    for phase in ["points", "listed", "mapped", "refused"] {
+    for phase in ["paged", "points", "listed", "mapped", "refused"] {
         if wanted(phase) {
             rare::run(&dir, phase, server.id())?;
         }

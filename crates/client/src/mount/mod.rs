@@ -424,11 +424,11 @@ impl Mount {
                 kill,
             } => self.write(asked, handle, offset, data, append && !writeback, kill)?,
             Call::Readdir {
+                handle,
                 offset,
                 size,
                 plus: false,
-                ..
-            } => self.readdir(asked, offset, size)?,
+            } => self.unowned_list(asked, handle, offset, size)?,
             Call::Release {
                 directory: false,
                 handle,

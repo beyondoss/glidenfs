@@ -13,13 +13,14 @@
 //! the worker killed as before.
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #[allow(dead_code, reason = "shared with the client tests")]
+#[path = "client/counts.rs"]
+mod counts;
+#[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
 #[path = "wirefx/port.rs"]
 mod port;
 #[allow(dead_code, reason = "shared with the client tests")]
-#[path = "client/counts.rs"]
-mod counts;
 #[path = "client/server.rs"]
 mod server;
 
