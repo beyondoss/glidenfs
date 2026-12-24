@@ -542,16 +542,18 @@ fn refused_ids(holder: &Path, there: &Path) -> io::Result<()> {
 }
 
 /// Left free on the volume by [`fill`].
-const SPARE: u64 = 1 << 20;
-/// What a holder writes while the volume is full.
-const UNSENT: usize = 8 << 20;
+const SPARE: u64 = 64 << 10;
+/// What a holder writes while the volume is full: more than is left, and
+/// less than a holder keeps unsent (a larger write goes to the server, and
+/// is answered ENOSPC there, as to any program).
+const UNSENT: usize = 256 << 10;
 
 /// Take all of the export's free space but [`SPARE`] into a file there.
 fn fill(export: &Path) -> io::Result<File> {
     use rustix::fs::{FallocateFlags, fallocate};
     let filler = File::create(export.join("filler"))?;
     let mut size = 0;
-    for step in [32 << 20, 1 << 20] {
+    for step in [32 << 20, 1 << 20, 4096] {
         while fallocate(&filler, FallocateFlags::empty(), size, step).is_ok() {
             size += step;
         }
@@ -566,9 +568,8 @@ fn fill(export: &Path) -> io::Result<File> {
 /// ended (RFC 8881 §15.1.1.3: NFS4ERR_DELAY, the client "should wait and then
 /// try the request again").
 fn delayed_by_a_full_volume(holder: &Path, export: &Path, there: &Path) -> io::Result<()> {
-    let at = |what: &'static str| {
-        move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"))
-    };
+    let at =
+        |what: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
     fs::create_dir(holder).map_err(at("mkdir"))?;
     borrow(holder)?;
     let filler = fill(export).map_err(at("fill"))?;
