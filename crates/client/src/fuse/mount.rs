@@ -11,6 +11,7 @@ use std::{
     io,
     os::fd::{AsFd, AsRawFd, OwnedFd},
     path::Path,
+    process::{Command, Stdio},
 };
 
 /// What the file system is called in the mount table.
@@ -27,9 +28,9 @@ const INIT_BUFFER: usize = 8192;
 /// What the parent keeps so that a server can be started, and started again.
 pub struct Device {
     /// `/dev/fuse`, mounted.
-    pub fuse: OwnedFd,
+    pub(super) fuse: OwnedFd,
     /// The request slots.
-    pub memory: OwnedFd,
+    pub(super) memory: OwnedFd,
     /// What the compaction setting was before [`attach`].
     compaction: Option<String>,
 }
@@ -45,6 +46,20 @@ impl Device {
         };
         rustix::stdio::dup2_stdout(rustix::stdio::stderr())?;
         Ok(device)
+    }
+
+    /// Give `server`, a command yet to be run, the device and the slots as its
+    /// stdin and stdout, where [`Device::inherited`] finds them.
+    pub fn hand_over(&self, server: &mut Command) -> io::Result<()> {
+        let pass = |fd: &OwnedFd| fd.try_clone().map(Stdio::from);
+        server.stdin(pass(&self.fuse)?).stdout(pass(&self.memory)?);
+        Ok(())
+    }
+
+    /// How many servers have got as far as serving: what tells a supervisor
+    /// that a start worked.
+    pub fn served(&self) -> io::Result<u64> {
+        super::slots::served(&self.memory)
     }
 }
 

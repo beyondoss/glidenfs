@@ -296,6 +296,7 @@ impl Faults {
             return;
         };
         let deadline = Instant::now() + Duration::from_secs(10);
+        held.answered.store(false, Ordering::SeqCst);
         if held.to.write_all(&held.request).is_ok() {
             while !held.answered.load(Ordering::SeqCst) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));

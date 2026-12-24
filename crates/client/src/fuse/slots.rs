@@ -15,21 +15,22 @@
 //!
 //! What makes the references sound: each buffer is a disjoint range of one
 //! mapping that is never unmapped, a [`Slot`] is the only handle to its range
-//! and is neither `Clone` nor shared, its [`Notes`] are atomics, and only one
-//! server process maps the file at a time (the supervisor starts a successor
-//! after it has reaped the last).
+//! and is neither `Clone` nor shared, its [`Notes`] are atomics, and the file
+//! is mapped by one holder at a time: mapping takes [`claim`], which the
+//! kernel gives back only when the mapping goes, with the process.
 #![allow(unsafe_code)]
 use super::{
     Config,
     abi::{HEADROOM, Header, IN_HEADER},
 };
 use rustix::{
-    fs::MemfdFlags,
+    fs::{FlockOperation, MemfdFlags, flock},
     mm::{Advice, MapFlags, ProtFlags},
 };
 use std::{
+    fs::File,
     io,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     ptr::NonNull,
     sync::{
         Arc, Condvar, Mutex, PoisonError,
@@ -137,9 +138,8 @@ fn check(file: BorrowedFd<'_>, config: Config) -> io::Result<()> {
     )))
 }
 
-/// How many servers have got as far as serving: what tells a supervisor that
-/// a start worked.
-pub fn served(file: &OwnedFd) -> io::Result<u64> {
+/// How many servers have got as far as serving.
+pub(super) fn served(file: &OwnedFd) -> io::Result<u64> {
     let mut count = [0; 8];
     rustix::io::pread(file, &mut count, SERVED)?;
     Ok(u64::from_ne_bytes(count))
@@ -152,8 +152,21 @@ pub(super) fn serving(file: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Hand every request a dead server held to `answer`, and forget it. Only
-/// while no server runs.
+/// The sole right to the buffers: an exclusive lock on an open of the file of
+/// its own, so that a second claim is refused, from this process too. The lock
+/// lasts as long as anything refers to that open, a mapping included.
+fn claim(file: &OwnedFd) -> io::Result<OwnedFd> {
+    let again = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let own = File::options().read(true).write(true).open(again)?;
+    flock(&own, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
+        let why = format!("the slots are another server's: {e}");
+        io::Error::new(io::ErrorKind::ResourceBusy, why)
+    })?;
+    Ok(own.into())
+}
+
+/// Hand every request a dead server held to `answer`, and forget it. Refused
+/// while a server runs.
 pub(super) fn abandon(
     file: &OwnedFd,
     config: Config,
@@ -161,6 +174,7 @@ pub(super) fn abandon(
 ) -> io::Result<()> {
     let layout = Layout::of(config)?;
     check(file.as_fd(), config)?;
+    let _claimed = claim(file)?;
     let slots = (0..config.slots).map(|i| (i, layout.header + i * layout.slot));
     let parked = (0..PARKED).map(|i| (config.slots + i, layout.locked() + i * PARKED_SIZE));
     for (index, at) in slots.chain(parked) {
@@ -198,13 +212,15 @@ pub(super) struct Memory {
     pub(super) spare: Slot,
 }
 
-/// Map `file`, lock what the kernel copies into, and have its pages present.
+/// Claim `file`, map it, lock what the kernel copies into, and have its pages
+/// present.
 pub(super) fn map(file: &OwnedFd, config: Config) -> io::Result<Memory> {
     let layout = Layout::of(config)?;
     check(file.as_fd(), config)?;
     if rustix::fs::fstat(file)?.st_size != i64::try_from(layout.total()).unwrap_or(-1) {
         return Err(io::Error::other("the slot file has the wrong length"));
     }
+    let claimed = claim(file)?;
     // SAFETY: a new mapping at an address the kernel picks, of the whole file,
     // whose length was just checked; nothing else refers to it.
     let base = unsafe {
@@ -213,7 +229,8 @@ pub(super) fn map(file: &OwnedFd, config: Config) -> io::Result<Memory> {
             layout.total(),
             ProtFlags::READ | ProtFlags::WRITE,
             MapFlags::SHARED,
-            file.as_fd(),
+            // Through the claim's own open: the mapping keeps the lock.
+            claimed.as_fd(),
             0,
         )
     }?;
@@ -385,6 +402,23 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A unit test: two mappings would hand out one range twice, and safe code
+    /// could ask for them by serving twice. A dead holder's claim ends with its
+    /// mapping, which `tests/restart.rs` shows thousands of times.
+    #[test]
+    fn the_slots_are_mapped_once() -> io::Result<()> {
+        let config = Config {
+            slots: 2,
+            max_write: 4096,
+            flags: 0,
+        };
+        let file = memory(config)?;
+        let _mapped = map(&file, config)?;
+        let again = map(&file.try_clone()?, config).err().map(|e| e.kind());
+        assert_eq!(again, Some(io::ErrorKind::ResourceBusy));
+        Ok(())
+    }
 
     /// A unit test, design section 3: "a mismatch is refused loudly". A real
     /// upgrade needs two builds.

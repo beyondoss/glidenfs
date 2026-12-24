@@ -14,9 +14,8 @@ use rustix::{fs::FlockOperation, io::Errno};
 use std::{
     fs::File,
     io,
-    os::fd::OwnedFd,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
@@ -108,12 +107,10 @@ fn server(dir: &Path) -> io::Result<()> {
 }
 
 fn start(device: &Device, dir: &Path) -> io::Result<Child> {
-    let pass = |fd: &OwnedFd| fd.try_clone().map(Stdio::from);
-    again("server")?
-        .env(DIR, dir)
-        .stdin(pass(&device.fuse)?)
-        .stdout(pass(&device.memory)?)
-        .spawn()
+    let mut server = again("server")?;
+    server.env(DIR, dir);
+    device.hand_over(&mut server)?;
+    server.spawn()
 }
 
 fn waiter(dir: &Path) -> io::Result<()> {

@@ -5,9 +5,8 @@ use crate::fuse::{self, Config, Device};
 use std::{
     collections::VecDeque,
     io,
-    os::fd::OwnedFd,
     path::Path,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus},
     thread,
     time::{Duration, Instant},
 };
@@ -53,7 +52,7 @@ pub fn supervise(
     let mut restarts = 0;
     let mut broken = false;
     loop {
-        let served = fuse::served(&device.memory)?;
+        let served = device.served()?;
         let lived = start(&device, worker()).and_then(|mut server| {
             follow(&device, served, &mut server, || {
                 if std::mem::take(&mut broken) {
@@ -87,12 +86,23 @@ pub fn supervise(
     }
 }
 
-fn start(device: &Device, command: io::Result<Command>) -> io::Result<Child> {
-    let pass = |fd: &OwnedFd| fd.try_clone().map(Stdio::from);
-    command?
-        .stdin(pass(&device.fuse)?)
-        .stdout(pass(&device.memory)?)
-        .spawn()
+/// A server's process, killed and reaped when dropped, so that no way out of
+/// here leaves one running beside its successor.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Both do nothing to one already reaped.
+        if let Err(e) = self.0.kill().and_then(|()| self.0.wait().map(drop)) {
+            eprintln!("glidenfs-client: a server could not be ended: {e}");
+        }
+    }
+}
+
+fn start(device: &Device, command: io::Result<Command>) -> io::Result<Server> {
+    let mut command = command?;
+    device.hand_over(&mut command)?;
+    command.spawn().map(Server)
 }
 
 /// How far a server got.
@@ -111,15 +121,15 @@ enum Life {
 fn follow(
     device: &Device,
     before: u64,
-    server: &mut Child,
+    server: &mut Server,
     lasting: impl FnOnce(),
 ) -> io::Result<(ExitStatus, Life)> {
     let began = Instant::now();
     let mut serving = None;
     loop {
         // Looked at first: a server that has ended counts nothing more.
-        let ended = server.try_wait()?;
-        if serving.is_none() && fuse::served(&device.memory)? != before {
+        let ended = server.0.try_wait()?;
+        if serving.is_none() && device.served()? != before {
             serving = Some(Instant::now());
         }
         let lasted = serving.map(|at| at.elapsed() >= LASTS);
@@ -130,14 +140,14 @@ fn follow(
             (None, Some(true)) => break,
             (None, None) if began.elapsed() >= START_LIMIT => {
                 eprintln!("glidenfs-client: no server after {START_LIMIT:?}; killing it");
-                server.kill()?;
-                return Ok((server.wait()?, Life::Unserved));
+                server.0.kill()?;
+                return Ok((server.0.wait()?, Life::Unserved));
             }
             (None, _) => thread::sleep(LOOK),
         }
     }
     lasting();
-    Ok((server.wait()?, Life::Lasting))
+    Ok((server.0.wait()?, Life::Lasting))
 }
 
 /// When the recent failed starts were.

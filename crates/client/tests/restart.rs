@@ -14,9 +14,9 @@ use glidenfs_client::fuse::{self, Config, Device, Filesystem, Request, flag, opc
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
-    os::{fd::OwnedFd, unix::fs::FileExt},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -144,12 +144,10 @@ fn again(role: &str) -> io::Result<Command> {
 }
 
 fn start(device: &Device, backing: &Path) -> io::Result<Child> {
-    let pass = |fd: &OwnedFd| fd.try_clone().map(Stdio::from);
-    again("server")?
-        .env(BACKING, backing)
-        .stdin(pass(&device.fuse)?)
-        .stdout(pass(&device.memory)?)
-        .spawn()
+    let mut server = again("server")?;
+    server.env(BACKING, backing);
+    device.hand_over(&mut server)?;
+    server.spawn()
 }
 
 /// Write a chunk, read it back, look a missing name up, open and close.

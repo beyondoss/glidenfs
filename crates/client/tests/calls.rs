@@ -15,9 +15,9 @@ use rustix::{
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
-    os::{fd::OwnedFd, unix::fs::FileExt},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -278,13 +278,10 @@ fn parent() -> io::Result<()> {
     let (mount, log) = (dir.join("mnt"), dir.join("log"));
     std::fs::create_dir_all(&mount)?;
     let device = fuse::attach(&mount, CONFIG)?;
-    let pass = |fd: &OwnedFd| fd.try_clone().map(Stdio::from);
-    let mut server = Command::new(std::env::current_exe()?)
-        .env(ROLE, "server")
-        .env(LOG, &log)
-        .stdin(pass(&device.fuse)?)
-        .stdout(pass(&device.memory)?)
-        .spawn()?;
+    let mut server = Command::new(std::env::current_exe()?);
+    server.env(ROLE, "server").env(LOG, &log);
+    device.hand_over(&mut server)?;
+    let mut server = server.spawn()?;
     let calls = names(&mount).and_then(|()| files(&mount));
     fuse::detach(&mount)?;
     // With every copy of the device closed the mount is gone for good.
