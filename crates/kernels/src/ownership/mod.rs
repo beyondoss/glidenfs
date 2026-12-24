@@ -53,6 +53,7 @@ pub mod expiry;
 pub mod holder;
 pub mod parents;
 pub mod redo;
+pub mod room;
 pub mod server;
 pub mod valid;
 

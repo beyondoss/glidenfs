@@ -1,0 +1,330 @@
+//! The disk a holder may fill without asking, and what is kept for it.
+//!
+//! A grant is given room: blocks and inodes the volume keeps for the changes
+//! its holder logs under it. No plain request may take them, the holder's own
+//! included; only a change of the log does, and takes them from what is left.
+//! The two sides count a change with the same [`takes`], so what a holder
+//! answers alone is never more than what is kept for it, and the program that
+//! asks for more is told at its own call.
+//!
+//! What [`takes`] says of ext4 (4 KiB blocks, `extent` and `dir_index`) is
+//! assumed, not proven: a new name splits at most one leaf and one index block
+//! of its folder, and a write adds at most one block of the extent tree for
+//! each [`EXTENT`] blocks, and one more.
+#![allow(
+    missing_docs,
+    clippy::indexing_slicing,
+    reason = "Verus makes accessors that have none, and proves every index in bounds"
+)]
+use alloc::vec::Vec;
+use vstd::prelude::*;
+
+use super::server::Grant;
+use super::{CAP_BYTES, CAP_ENTRIES, GrantId, OwnerId};
+
+verus! {
+
+/// The block of the file system, which room is counted in.
+pub const BLOCK: u64 = 4096;
+
+/// The most a new name adds to its folder.
+pub const NAME_BLOCKS: u64 = 2;
+
+/// Blocks of data one block of extents is counted for.
+pub const EXTENT: u64 = 128;
+
+/// Blocks and inodes of the volume.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct Disk {
+    /// Blocks of [`BLOCK`] bytes.
+    pub blocks: u64,
+    /// Inodes.
+    pub inodes: u64,
+}
+
+/// The most one grant is given: a holder's cap of data, and of entries at what
+/// the dearest of them takes.
+pub const SHARE: Disk = Disk {
+    blocks: CAP_BYTES / BLOCK + (NAME_BLOCKS + 1) * CAP_ENTRIES,
+    inodes: CAP_ENTRIES,
+};
+
+/// What the server makes for itself beside a grant, once, at no request's
+/// count: the folder of hidden names and an owner's mark file. Left free by a
+/// GRANT's offer and by every plain request while room is kept.
+pub const OWN: Disk = Disk { blocks: 2, inodes: 2 };
+
+/// No grant is made with less: it could answer next to nothing.
+pub const LEAST: Disk = Disk { blocks: 1024, inodes: 64 };
+
+/// What a change takes of the volume.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Takes {
+    /// No block and no inode: a remove, new attributes.
+    Nothing,
+    /// Data written in a file.
+    Write {
+        /// Where it starts.
+        offset: u64,
+        /// How many bytes.
+        len: u64,
+    },
+    /// A new file.
+    File,
+    /// A new folder, and its first block.
+    Folder,
+    /// A new symbolic link, and the block of a long target.
+    Symlink,
+    /// A name for what already is: a rename, a link, a kept name.
+    Name,
+}
+
+/// The blocks `len` bytes at `offset` touch.
+pub open spec fn touched(offset: u64, len: u64) -> int {
+    if len == 0 {
+        0
+    } else {
+        (offset % BLOCK + len - 1) / BLOCK as int + 1
+    }
+}
+
+/// The upper bound of what `change` takes.
+pub fn takes(change: Takes) -> (result: Disk)
+    ensures
+        change matches Takes::Write { offset, len } ==> result.inodes == 0 && result.blocks >= touched(
+            offset,
+            len,
+        ) && (len > 0 ==> result.blocks > touched(offset, len)),
+        change is File ==> result == (Disk { blocks: NAME_BLOCKS, inodes: 1 }),
+        change is Folder || change is Symlink ==> result == (Disk {
+            blocks: (NAME_BLOCKS + 1) as u64,
+            inodes: 1,
+        }),
+        change is Name ==> result == (Disk { blocks: NAME_BLOCKS, inodes: 0 }),
+        change is Nothing ==> result == (Disk { blocks: 0, inodes: 0 }),
+{
+    let (blocks, inodes) = match change {
+        Takes::Nothing => (0, 0),
+        Takes::Write { offset, len } => if len == 0 {
+            (0, 0)
+        } else {
+            let touched = (len - 1) / BLOCK + ((len - 1) % BLOCK + offset % BLOCK) / BLOCK + 1;
+            (touched + touched / EXTENT + 1, 0)
+        },
+        Takes::File => (NAME_BLOCKS, 1),
+        Takes::Folder | Takes::Symlink => (NAME_BLOCKS + 1, 1),
+        Takes::Name => (NAME_BLOCKS, 0),
+    };
+    Disk { blocks, inodes }
+}
+
+/// What is left of the room of one grant.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Promise {
+    /// The grant.
+    pub number: GrantId,
+    /// What no change of its holder's log has taken yet.
+    pub left: Disk,
+}
+
+/// What is left to grant `number`: all of a share where nothing says less,
+/// as after a table read back without it.
+pub open spec fn left(rooms: Seq<Promise>, number: GrantId) -> Disk
+    decreases rooms.len(),
+{
+    if rooms.len() == 0 {
+        SHARE
+    } else if rooms[0].number == number {
+        rooms[0].left
+    } else {
+        left(rooms.drop_first(), number)
+    }
+}
+
+/// What is left to grant `number`, as [`left`] says.
+pub fn left_of(rooms: &Vec<Promise>, number: GrantId) -> (result: Disk)
+    ensures
+        result == left(rooms@, number),
+{
+    let mut i: usize = 0;
+    assert(rooms@.skip(0) =~= rooms@);
+    while i < rooms.len()
+        invariant
+            i <= rooms@.len(),
+            left(rooms@, number) == left(rooms@.skip(i as int), number),
+        decreases rooms@.len() - i,
+    {
+        assert(rooms@.skip(i as int).drop_first() =~= rooms@.skip(i + 1));
+        if rooms[i].number.0 == number.0 {
+            return rooms[i].left;
+        }
+        i += 1;
+    }
+    SHARE
+}
+
+/// All that is kept for `grants`, those of `but` left out.
+pub open spec fn kept_for(grants: Seq<Grant>, rooms: Seq<Promise>, but: Option<OwnerId>) -> (int, int)
+    decreases grants.len(),
+{
+    if grants.len() == 0 {
+        (0, 0)
+    } else {
+        let before = kept_for(grants.drop_last(), rooms, but);
+        if but == Some(grants.last().owner) {
+            before
+        } else {
+            let room = left(rooms, grants.last().number);
+            (before.0 + room.blocks, before.1 + room.inodes)
+        }
+    }
+}
+
+pub open spec fn capped(n: int) -> u64 {
+    if n > u64::MAX {
+        u64::MAX
+    } else {
+        n as u64
+    }
+}
+
+/// What the volume keeps for `grants`, which no plain request may take.
+pub fn promised(grants: &Vec<Grant>, rooms: &Vec<Promise>, but: Option<OwnerId>) -> (result: Disk)
+    ensures
+        result.blocks == capped(kept_for(grants@, rooms@, but).0),
+        result.inodes == capped(kept_for(grants@, rooms@, but).1),
+{
+    let mut sum = Disk { blocks: 0, inodes: 0 };
+    let mut i: usize = 0;
+    while i < grants.len()
+        invariant
+            i <= grants@.len(),
+            sum.blocks == capped(kept_for(grants@.take(i as int), rooms@, but).0),
+            sum.inodes == capped(kept_for(grants@.take(i as int), rooms@, but).1),
+            kept_for(grants@.take(i as int), rooms@, but).0 >= 0,
+            kept_for(grants@.take(i as int), rooms@, but).1 >= 0,
+        decreases grants@.len() - i,
+    {
+        assert(grants@.take(i + 1).drop_last() =~= grants@.take(i as int));
+        let skipped = match but {
+            Some(owner) => grants[i].owner.0 == owner.0,
+            None => false,
+        };
+        if !skipped {
+            let room = left_of(rooms, grants[i].number);
+            sum = Disk {
+                blocks: sum.blocks.saturating_add(room.blocks),
+                inodes: sum.inodes.saturating_add(room.inodes),
+            };
+        }
+        i += 1;
+    }
+    assert(grants@.take(i as int) =~= grants@);
+    sum
+}
+
+pub open spec fn less(a: int, b: int) -> int {
+    if a > b {
+        a - b
+    } else {
+        0
+    }
+}
+
+pub open spec fn least_of(a: int, b: int) -> int {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// The room a new grant is given out of `free`, of which `promised` is kept
+/// already: never more than is free and not promised, and none where that is
+/// less than [`LEAST`].
+pub fn offer(free: Disk, promised: Disk) -> (result: Option<Disk>)
+    ensures
+        result matches Some(room) ==> room.blocks == least_of(
+            less(free.blocks as int, promised.blocks as int),
+            SHARE.blocks as int,
+        ) && room.inodes == least_of(
+            less(free.inodes as int, promised.inodes as int),
+            SHARE.inodes as int,
+        ) && room.blocks >= LEAST.blocks && room.inodes >= LEAST.inodes,
+        result is None ==> less(free.blocks as int, promised.blocks as int) < LEAST.blocks || less(
+            free.inodes as int,
+            promised.inodes as int,
+        ) < LEAST.inodes,
+{
+    let blocks = free.blocks.saturating_sub(promised.blocks);
+    let inodes = free.inodes.saturating_sub(promised.inodes);
+    let room = Disk {
+        blocks: if blocks < SHARE.blocks { blocks } else { SHARE.blocks },
+        inodes: if inodes < SHARE.inodes { inodes } else { SHARE.inodes },
+    };
+    if room.blocks < LEAST.blocks || room.inodes < LEAST.inodes {
+        None
+    } else {
+        Some(room)
+    }
+}
+
+/// A row for each grant and no other, with `took` gone from what is left to
+/// grant `from`.
+pub fn spent(grants: &Vec<Grant>, rooms: &Vec<Promise>, from: GrantId, took: Disk) -> (result: Vec<
+    Promise,
+>)
+    ensures
+        result@.len() == grants@.len(),
+        forall|i: int|
+            0 <= i < grants@.len() ==> {
+                let number = (#[trigger] grants@[i]).number;
+                let had = left(rooms@, number);
+                result@[i].number == number && result@[i].left.blocks == (if number == from {
+                    less(had.blocks as int, took.blocks as int)
+                } else {
+                    had.blocks as int
+                }) && result@[i].left.inodes == (if number == from {
+                    less(had.inodes as int, took.inodes as int)
+                } else {
+                    had.inodes as int
+                })
+            },
+{
+    let mut result: Vec<Promise> = Vec::new();
+    let mut i: usize = 0;
+    while i < grants.len()
+        invariant
+            i <= grants@.len(),
+            result@.len() == i,
+            forall|k: int|
+                0 <= k < i ==> {
+                    let number = (#[trigger] grants@[k]).number;
+                    let had = left(rooms@, number);
+                    result@[k].number == number && result@[k].left.blocks == (if number == from {
+                        less(had.blocks as int, took.blocks as int)
+                    } else {
+                        had.blocks as int
+                    }) && result@[k].left.inodes == (if number == from {
+                        less(had.inodes as int, took.inodes as int)
+                    } else {
+                        had.inodes as int
+                    })
+                },
+        decreases grants@.len() - i,
+    {
+        let number = grants[i].number;
+        let mut room = left_of(rooms, number);
+        if number.0 == from.0 {
+            room = Disk {
+                blocks: room.blocks.saturating_sub(took.blocks),
+                inodes: room.inodes.saturating_sub(took.inodes),
+            };
+        }
+        result.push(Promise { number, left: room });
+        i += 1;
+    }
+    result
+}
+
+}

@@ -92,6 +92,7 @@ mut_ownership_numbers_restart
 mut_ownership_plain_passes
 mut_ownership_revoked_granted
 mut_ownership_room_ignored
+mut_ownership_room_unpromised
 mut_ownership_rows_kept
 mut_ownership_unbounded_grants
 mut_ownership_unbounded_waiters

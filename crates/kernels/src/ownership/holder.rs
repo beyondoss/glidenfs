@@ -83,7 +83,7 @@ mod room;
 #[cfg(verus_keep_ghost)]
 use super::covers;
 
-pub use call::{Answer, BLOCK, CROSSINGS, Call, Kind, call, changing};
+pub use call::{Answer, CROSSINGS, Call, Kind, call, changing};
 pub use due::{Due, Why, due, next_due};
 pub use keep::{leaves, named_by_handle, sets_aside};
 pub use room::may_ask;

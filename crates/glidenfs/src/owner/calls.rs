@@ -8,22 +8,25 @@ use crate::{
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
-    Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Position, Principal,
+    Boot, GrantId, Node, OwnerId, Position, Principal,
     parents::running_at,
+    room::Disk,
     server::{Event, Reply, bars},
 };
 use glidenfs_state::{ClientId, SessionId};
 use glidenfs_wire::owner as wire;
 use std::sync::Arc;
 
-/// What a grant sets aside: a holder's whole cap of unsent changes. Opens and
-/// locks are what one client of State may hold.
-const ROOM: wire::Room = wire::Room {
-    opens: 1024,
-    locks: 4096,
-    blocks: CAP_BYTES / 4096,
-    inodes: CAP_ENTRIES,
-};
+/// What a holder is told it may take under a grant: the disk kept for it, and
+/// the opens and locks one client of State may hold.
+fn told(kept: Disk) -> wire::Room {
+    wire::Room {
+        opens: 1024,
+        locks: 4096,
+        blocks: kept.blocks,
+        inodes: kept.inodes,
+    }
+}
 
 /// The connection a call came on.
 #[derive(Clone, Copy)]
@@ -228,7 +231,7 @@ impl Ownership {
         // its chain is empty.
         let held = export.volume.chains_of(&export.core, self, &held);
         let revoked = export.core.client_revoked(caller.client);
-        let room = export.volume.promisable()?;
+        let free = export.volume.free_disk()?;
         let now = self.now();
         let (reply, effects) = {
             // Held until the copy says what was decided: a request is either
@@ -250,7 +253,7 @@ impl Ownership {
                 taking,
                 revoked,
                 stale: table.moved != moved,
-                room,
+                free,
             };
             let out = table.step(event, now);
             if let Reply::Refused(reason) = out.reply {
@@ -278,12 +281,13 @@ impl Ownership {
                 number,
                 depth,
                 upto,
+                room,
             } => Ok(Some(wire::Granted {
                 grant: wire::GrantId(number.0),
                 applied: position(caller.boot, upto.0),
                 node: wire::List::new(chain.iter().take(depth).map(|node| node.0).collect())
                     .ok_or(SERVERFAULT)?,
-                room: ROOM,
+                room: told(room),
             })),
             Reply::NotYours => Err(ACCESS),
             _ => Ok(None),

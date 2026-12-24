@@ -7,6 +7,7 @@ use crate::{
     ring::{Mount, Ring, Stamp},
     tree::{self, Tree},
 };
+use glidenfs_kernels::ownership::room::{Disk as Free, Takes};
 use glidenfs_kernels::ownership::{
     Boot, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
     holder::{Answer as Said, Call, Holder, Kind},
@@ -289,13 +290,17 @@ fn handle(
                 taking: Vec::new(),
                 revoked: false,
                 stale: false,
-                room: 8,
+                free: Free {
+                    blocks: u64::MAX,
+                    inodes: u64::MAX,
+                },
             };
             let granted = match step(&mut table, event, at) {
                 Reply::Granted {
                     number,
                     depth,
                     upto,
+                    ..
                 } => Some(Granted {
                     grant: wire::GrantId(number.0),
                     applied: position(boot, upto),
@@ -640,7 +645,7 @@ impl Sandbox {
             opened: None,
             kind: Kind::Change {
                 bytes: 1,
-                inodes: 0,
+                takes: Takes::Write { offset: 0, len: 1 },
             },
         };
         let draft = Draft {
@@ -870,7 +875,7 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
         opened: None,
         kind: Kind::Change {
             bytes: 0,
-            inodes: 1,
+            takes: Takes::File,
         },
     };
     let draft = Draft {

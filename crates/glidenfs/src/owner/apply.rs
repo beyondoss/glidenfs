@@ -17,6 +17,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, OwnerId, Position,
     redo::{self, Cause, Class, Reached, Redo, Replay},
+    room::{Takes, takes},
     server::{Event, Reply},
 };
 use glidenfs_wire::owner as wire;
@@ -184,7 +185,9 @@ impl Ownership {
     ) -> Result<Ran> {
         let (_, effects) = self.step(Event::Postponed { owner, seq })?;
         self.apply(&export.core, effects)?;
-        lock(&self.table)?.postponed.bump(
+        let mut table = lock(&self.table)?;
+        table.stuck.insert(owner, (seq, status.0));
+        table.postponed.bump(
             "owner_apply_postponed",
             &format_args!(
                 "owner {:032x} position {}, errno {}",
@@ -271,8 +274,17 @@ impl Ownership {
             let folder = turn.folder.as_ref();
             super::refusal::report_failed(owner, folder, seq.0, &args.change, *status);
         }
-        self.finished(export, owner, seq, &args.change, ran)
-            .map(|ran| ran.booted(caller.boot))
+        lock(&self.table)?.stuck.remove(&owner);
+        let took = ran
+            .is_ok()
+            .then_some((number, takes(takes_of(&args.change))));
+        let outcome = self.finished(export, owner, seq, &args.change, ran)?;
+        // After what it took is taken: until then both are counted.
+        if let Some((number, took)) = took {
+            let (_, effects) = self.step(Event::Spent { number, took })?;
+            self.apply(&export.core, effects)?;
+        }
+        Ok(outcome.booted(caller.boot))
     }
 
     /// Tell the kernel the change ran, or could not.
@@ -375,6 +387,27 @@ impl Ownership {
         // Failed half way too: a plain client looks again at what was touched.
         export.core.made_outside(&std::mem::take(&mut lent.moved));
         Ok(ran?)
+    }
+}
+
+/// What a change takes of the volume, as its holder counted it.
+fn takes_of(change: &wire::Change<'_>) -> Takes {
+    match *change {
+        wire::Change::Write { offset, data, .. } => Takes::Write {
+            offset,
+            len: u64::try_from(data.0.len()).unwrap_or(u64::MAX),
+        },
+        wire::Change::Create { new, .. } => match new {
+            wire::New::File {} | wire::New::Fifo {} | wire::New::Socket {} => Takes::File,
+            wire::New::Folder {} => Takes::Folder,
+            wire::New::Symlink { .. } => Takes::Symlink,
+        },
+        wire::Change::Rename { .. } | wire::Change::Link { .. } => Takes::Name,
+        wire::Change::Remove { keep, .. } => match keep {
+            Some(_) => Takes::Name,
+            None => Takes::Nothing,
+        },
+        wire::Change::Setattr { .. } | wire::Change::Drop { .. } => Takes::Nothing,
     }
 }
 

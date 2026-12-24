@@ -1886,7 +1886,7 @@ holder is told to look it up once.
 The wiring must provide: the volume sync a `Flush` asks for; every request of a
 non-holder through the server; a mark per owner, written after each batch of
 name entries, on a file system that keeps metadata operations in order; the
-folders above every file handle; room on the volume for one cap per holder; a
+folders above every file handle; the free room of the volume at each GRANT; a
 HELLO that closes its owner's older connections, and replies of a closed
 connection dropped; and an owner identity drawn at random.
 
@@ -1961,8 +1961,27 @@ until a name in the folder moves or goes or the grant ends.
 * An owner whose client has lapsed is ended after a day of silence, and the
   longest silent past 128 of them
   ([`expiry`](crates/kernels/src/ownership/expiry.rs), Verus).
-* The room a grant sets aside is taken off the free space and inodes that other
-  clients read, and their writes meet NOSPC that much sooner.
+* The room kept for a grant ([`room`](crates/kernels/src/ownership/room.rs),
+  Verus) is taken off the free space and inodes that other clients read, and
+  plain writes meet NOSPC that much sooner.
+
+**The room of a grant.** What a holder answers alone must still find disk when
+it arrives, or its log could never run. So a grant is given room, in blocks and
+inodes of the file system: a share (the cap of data, and the cap of entries at
+what the dearest takes: 434 MiB and 20,000 inodes), or less where less is free
+and not kept for another grant, or none below 4 MiB. Every grant has its own,
+a second one of the same owner too. No plain request may take it, the holder's
+own included: only a change of the log does, and then that much less is kept.
+Holder and server count a change with one function (`room::takes`): the blocks
+a write touches and its extent tree, a new name's growth of its folder, a new
+folder's block. A GRANT and every plain request leave two blocks and two
+inodes over (`room::OWN`) for what the server makes beside a grant: the folder
+of hidden names and an owner's mark file. A holder whose room is spent sends the change to the server
+like any plain request, and its program hears NOSPC there. What the function
+says of ext4 is assumed, not proven. Only a writer on the server's own disk,
+past glidenfs, can then leave a logged change no room: it is tried again, and
+if somebody waits for the folder the owner becomes overdue, which the server's
+line gives as the reason.
 
 In a Firecracker guest the holder's generation is `vm_generation_counter` in
 the VMClock page (`/dev/vmclock0`, mapped read-only). On the 6.1.167 guest

@@ -156,6 +156,12 @@ for kind in blocks inodes; do
     timeout 900 python3 "$here/full.py" "$kind" || failed=1
     timeout 900 python3 "$here/full.py" "$kind" --owner || failed=1
 done
+# What a grant lets its holder answer alone is what the server then takes,
+# however its clients filled the volume; and after a writer that went around
+# the server, whoever waits still goes on.
+for case in "blocks own" "blocks other" "blocks folders" "blocks two" "inodes own" "blocks outside"; do
+    timeout 900 python3 "$here/full.py" ${case% *} --room ${case#* } || failed=1
+done
 
 echo "== revocation with no export process: the confined writer"
 mkdir -p /srv/krb && chmod 755 /srv/krb
