@@ -581,13 +581,14 @@ fn delayed_by_a_full_volume(
     let at =
         |what: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
     let note = |what: &str| eprintln!("FULL {what}");
+    // Room that a mount made, and so the server placed: what is removed to
+    // free the room. Before the folder is lent: a mount that writes beside it
+    // is not what this tests.
+    fs::write(other.join("reclaim"), vec![3_u8; RECLAIM]).map_err(at("reclaim"))?;
     fs::create_dir(holder).map_err(at("mkdir"))?;
     borrow(holder)?;
     fs::write(holder.join("victim"), vec![1_u8; UNSENT]).map_err(at("victim"))?;
     File::open(holder)?.sync_all().map_err(at("sync victim"))?;
-    // Room that a mount made, and so the server placed: what is removed to
-    // free the room.
-    fs::write(other.join("reclaim"), vec![3_u8; RECLAIM]).map_err(at("reclaim"))?;
     note("lent");
     // The disk is filled behind the server's back (a file it does not know).
     let filler = fill(export, "filler").map_err(at("fill"))?;
