@@ -313,7 +313,9 @@ fn cl35_a_failed_withdrawal_fails_loudly_and_leaves_the_client() -> Result<()> {
     assert_eq!(f.destroy_session_as(&mut alice, session)?, OK);
     // The snapshot is written through this name; a directory there fails the write.
     let obstacle = root.join(".glidenfs-clients.tmp");
-    fs::remove_file(&obstacle)?;
+    if obstacle.try_exists()? {
+        fs::remove_file(&obstacle)?;
+    }
     fs::create_dir(&obstacle)?;
     assert_eq!(f.destroy_client_as(&mut alice, client)?, IO.0);
     // An uncertain snapshot stops recovery changes until restart: the retry

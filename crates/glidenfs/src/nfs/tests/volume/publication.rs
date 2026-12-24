@@ -334,8 +334,8 @@ fn requests_beside_a_first_opens_record_write_are_not_delayed() -> Result<()> {
 
 /// Put a directory where the staging file is, or would be made.
 fn obstruct(path: &std::path::Path) -> std::io::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => fs::create_dir(path),
+    if path.try_exists()? {
+        fs::remove_file(path)?;
     }
+    fs::create_dir(path)
 }

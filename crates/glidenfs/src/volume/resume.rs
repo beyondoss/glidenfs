@@ -4,7 +4,12 @@
 //!
 //! The file is read once. Every start empties it before it serves, so state
 //! served since can never be followed by an older copy of it.
-use super::{Key, Volume, data, disk, disk::AsServer, disk::durable::{Directory, NONE}, object};
+use super::{
+    Key, Volume, data, disk,
+    disk::AsServer,
+    disk::durable::{Directory, NONE},
+    object,
+};
 use crate::core::{ObjectId, Server};
 use crate::status::STALE;
 use crate::xdr::Result;
