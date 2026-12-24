@@ -167,6 +167,11 @@ impl Owner {
         state.release()
     }
 
+    /// The server says how many owner and group ids it can hold ([`Owned::said_ids`]).
+    pub fn said_ids(&self, ids: u32) -> io::Result<()> {
+        self.state().owned.said_ids(ids)
+    }
+
     /// The owner id the log is under: another after a loss or a renewal.
     pub fn id(&self) -> OwnerId {
         self.state().owned.ring().owner()

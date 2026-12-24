@@ -34,6 +34,9 @@ pub enum Hello {
         /// Every grant of this owner. One it does not know of came from a
         /// reply it lost: it releases it.
         held: List<GrantId, GRANTS>,
+        /// The server's file system can hold the owner and group ids below
+        /// this and no other: the holder refuses those itself.
+        ids: u32,
     },
     /// It holds nothing for this owner: what the holder has of an earlier call
     /// cannot be sent.
@@ -47,16 +50,19 @@ pub enum Hello {
         applied: Position,
         /// Every grant of this owner, as in `Welcome`.
         held: List<GrantId, GRANTS>,
+        /// As in `Welcome`.
+        ids: u32,
     },
 }
 
 impl<'a> Xdr<'a> for Hello {
     fn encode(&self, out: &mut Output) -> Coded<()> {
         match self {
-            Self::Welcome { applied, held } => {
+            Self::Welcome { applied, held, ids } => {
                 out.word(0);
                 applied.encode(out)?;
-                held.encode(out)
+                held.encode(out)?;
+                ids.encode(out)
             }
             Self::Version(version) => {
                 out.words(&[1, *version]);
@@ -66,10 +72,11 @@ impl<'a> Xdr<'a> for Hello {
                 out.word(2);
                 Ok(())
             }
-            Self::Restarted { applied, held } => {
+            Self::Restarted { applied, held, ids } => {
                 out.word(3);
                 applied.encode(out)?;
-                held.encode(out)
+                held.encode(out)?;
+                ids.encode(out)
             }
         }
     }
@@ -78,12 +85,14 @@ impl<'a> Xdr<'a> for Hello {
             0 => Self::Welcome {
                 applied: Position::decode(x)?,
                 held: List::decode(x)?,
+                ids: x.word()?,
             },
             1 => Self::Version(x.word()?),
             2 => Self::Unknown,
             3 => Self::Restarted {
                 applied: Position::decode(x)?,
                 held: List::decode(x)?,
+                ids: x.word()?,
             },
             _ => return Err(Malformed),
         })

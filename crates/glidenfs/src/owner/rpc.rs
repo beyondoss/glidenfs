@@ -69,10 +69,11 @@ fn hello(
             restarted,
         }) => {
             bindings.owner = Some(owner);
+            let ids = owners.ids();
             Answer::Done(if restarted {
-                wire::Hello::Restarted { applied, held }
+                wire::Hello::Restarted { applied, held, ids }
             } else {
-                wire::Hello::Welcome { applied, held }
+                wire::Hello::Welcome { applied, held, ids }
             })
             .encode(out)
         }

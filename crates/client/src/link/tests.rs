@@ -460,6 +460,7 @@ fn greet(
         Reply::Greeted { upto, .. } => Hello::Welcome {
             applied: position(boot, upto),
             held,
+            ids: u32::MAX,
         },
         Reply::Unknown { .. } => Hello::Unknown,
         Reply::NotYours => return refused(ACCESS),

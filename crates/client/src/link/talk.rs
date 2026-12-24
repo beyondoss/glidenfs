@@ -439,13 +439,10 @@ impl Talk {
                 if !restart.taken() {
                     return Ok(());
                 }
-                let hello = Hello::Welcome {
-                    applied: restart.applied,
-                    held: restart.held.clone(),
-                };
+                let (applied, held) = (restart.applied, restart.held.clone());
                 self.restart = None;
                 self.made(owner, host, &names.made)?;
-                self.welcomed(owner, host, hello)
+                self.caught_up(owner, host, applied, &held)
             }
             Answer::Failed { .. } => self.event(owner, host, Event::Failed),
             Answer::Refused(status) => {
@@ -858,6 +855,43 @@ impl Talk {
         self.hold(now);
     }
 
+    /// The server has this owner's log up to `applied` and the grants `held`.
+    fn caught_up(
+        &mut self,
+        owner: &Owner,
+        host: &dyn Host,
+        applied: wire::Position,
+        held: &wire::List<wire::GrantId, { wire::GRANTS }>,
+    ) -> io::Result<()> {
+        self.hold_ms = HOLD_MS;
+        let upto = Position(applied.seq.0);
+        let (rejoining, boot, ours): (bool, _, Vec<GrantId>) =
+            owner.holder(|h: &Holder| {
+                let ours = h.grants.iter().map(|g| g.number).collect();
+                (h.rejoining, h.boot, ours)
+            });
+        if rejoining {
+            self.event(owner, host, Event::Greeted { boot, upto })?;
+        } else {
+            self.event(owner, host, Event::Position { upto })?;
+        }
+        // A grant we do not have came from a reply that was lost: the
+        // kernel gives it back. One it does not have is gone.
+        for number in held.iter().map(|g| GrantId(g.0)) {
+            if !ours.contains(&number) {
+                self.event(owner, host, Event::Recalled { number })?;
+            }
+        }
+        self.releasing
+            .retain(|n| held.contains(&wire::GrantId(n.0)));
+        for number in ours {
+            if !held.contains(&wire::GrantId(number.0)) {
+                self.event(owner, host, Event::Stale { number })?;
+            }
+        }
+        Ok(())
+    }
+
     fn welcomed(&mut self, owner: &Owner, host: &dyn Host, hello: Hello) -> io::Result<()> {
         match hello {
             Hello::Version(version) => {
@@ -869,40 +903,17 @@ impl Talk {
                 self.releasing.clear();
                 self.event(owner, host, Event::Unknown)
             }
-            Hello::Restarted { applied, held } => {
+            Hello::Restarted { applied, held, ids } => {
+                owner.said_ids(ids)?;
                 self.greeted = true;
                 self.restart = Some(Restart::new(owner, applied, held));
                 Ok(())
             }
-            Hello::Welcome { applied, held } => {
+            // Before anything is lent: what is done here is judged by it.
+            Hello::Welcome { applied, held, ids } => {
+                owner.said_ids(ids)?;
                 self.greeted = true;
-                self.hold_ms = HOLD_MS;
-                let upto = Position(applied.seq.0);
-                let (rejoining, boot, ours): (bool, _, Vec<GrantId>) =
-                    owner.holder(|h: &Holder| {
-                        let ours = h.grants.iter().map(|g| g.number).collect();
-                        (h.rejoining, h.boot, ours)
-                    });
-                if rejoining {
-                    self.event(owner, host, Event::Greeted { boot, upto })?;
-                } else {
-                    self.event(owner, host, Event::Position { upto })?;
-                }
-                // A grant we do not have came from a reply that was lost: the
-                // kernel gives it back. One it does not have is gone.
-                for number in held.iter().map(|g| GrantId(g.0)) {
-                    if !ours.contains(&number) {
-                        self.event(owner, host, Event::Recalled { number })?;
-                    }
-                }
-                self.releasing
-                    .retain(|n| held.contains(&wire::GrantId(n.0)));
-                for number in ours {
-                    if !held.contains(&wire::GrantId(number.0)) {
-                        self.event(owner, host, Event::Stale { number })?;
-                    }
-                }
-                Ok(())
+                self.caught_up(owner, host, applied, &held)
             }
         }
     }

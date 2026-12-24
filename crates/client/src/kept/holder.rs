@@ -11,8 +11,10 @@ use glidenfs_wire::{
 };
 use std::collections::VecDeque;
 
-/// A holder as it is kept: its entries are empty.
-pub struct Held(pub Holder);
+/// A holder as it is kept: its entries are empty. With it, how many owner and
+/// group ids the server's file system can hold: a successor answers for them
+/// before it has heard from the server.
+pub struct Held(pub Holder, pub u32);
 
 fn put_node(node: &Node, out: &mut Output) -> Coded<()> {
     out.word(u32::try_from(node.len()).map_err(|_| Malformed)?);
@@ -104,6 +106,7 @@ impl<'a> Xdr<'a> for Held {
             cap_entries,
             cap_bytes,
         } = &self.0;
+        out.word(self.1);
         for number in [
             seen.0,
             boot.0,
@@ -144,6 +147,7 @@ impl<'a> Xdr<'a> for Held {
     }
 
     fn decode(x: &mut Input<'a>) -> Coded<Self> {
+        let ids = x.word()?;
         let mut numbers = [0; 16];
         for number in &mut numbers {
             *number = x.quad()?;
@@ -167,7 +171,7 @@ impl<'a> Xdr<'a> for Held {
             losses,
         ] = numbers;
         let (lost, rejoining) = (x.boolean()?, x.boolean()?);
-        Ok(Self(Holder {
+        let holder = Holder {
             seen: GrantId(seen),
             boot: Boot(boot),
             grants: many(x, grant)?,
@@ -203,7 +207,8 @@ impl<'a> Xdr<'a> for Held {
             rejoining,
             cap_entries,
             cap_bytes,
-        }))
+        };
+        Ok(Self(holder, ids))
     }
 }
 

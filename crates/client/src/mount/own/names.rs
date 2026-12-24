@@ -173,6 +173,15 @@ impl Mount {
             Ok(set) => set,
             Err(e) => return fail(e),
         };
+        // The server's answer to a chown to an id it cannot hold, given here:
+        // it refuses nothing that is logged.
+        if [set.uid, set.gid]
+            .into_iter()
+            .flatten()
+            .any(|id| !state.owned.holds_id(id))
+        {
+            return fail(Errno::INVAL);
+        }
         let handle = state.named(node);
         let named = self.object_named(&state, node);
         let said = Said {
@@ -269,6 +278,10 @@ impl Mount {
         } else {
             mode
         };
+        // What it makes is given to the caller, or to the folder's group.
+        if !state.owned.holds_id(asked.cred.uid) || !state.owned.holds_id(gid) {
+            return Err(Step::fail(Errno::INVAL));
+        }
         let handle = state.named(folder);
         let named = self.subject_named(state, Subject::Name(folder, name));
         let said = Said {

@@ -382,6 +382,10 @@ fn a_successor_has_every_answered_change() -> io::Result<()> {
     a.hello(&mut server, 0);
     let root = vec![ROOT];
     a.grant(&mut server, root.clone(), Vec::new(), 0)?;
+    // A successor answers for the ids before it has heard from the server.
+    a.owned.said_ids(100)?;
+    a.restart(0)?;
+    assert!(a.owned.holds_id(99) && !a.owned.holds_id(100));
     let mut now = 1;
     for name in 1..=300 {
         assert_eq!(a.write(&root, name + 10, now)?, Answer::Local);

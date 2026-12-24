@@ -35,6 +35,9 @@ pub struct Owned {
     ring: Ring,
     records: Records<Held>,
     slot: Slot,
+    /// Ids from here on are none the server can hold. Said at HELLO, which
+    /// comes before anything is lent.
+    ids: u32,
 }
 
 /// A holder with nothing in it, to stand in while the kernel has the real one.
@@ -54,14 +57,14 @@ impl Owned {
     /// whole entry.
     pub fn open(kept: &Kept, ring: Ring, fresh: Holder, clock: Clock) -> io::Result<Self> {
         let (mut records, live) = kept.holder()?;
-        let (slot, holder, resumed) = match live.into_iter().next() {
-            Some((slot, Held(holder))) => (slot, holder, true),
+        let (slot, holder, ids, resumed) = match live.into_iter().next() {
+            Some((slot, Held(holder, ids))) => (slot, holder, ids, true),
             None => {
-                let record = Held(fresh);
+                let record = Held(fresh, u32::MAX);
                 let slot = records
                     .insert(&record)?
                     .ok_or_else(|| io::Error::other("no record for the holder"))?;
-                (slot, record.0, false)
+                (slot, record.0, record.1, false)
             }
         };
         let mut owned = Self {
@@ -69,6 +72,7 @@ impl Owned {
             ring,
             records,
             slot,
+            ids,
         };
         if resumed {
             owned.rebuild()?;
@@ -126,10 +130,25 @@ impl Owned {
     }
 
     fn keep(&mut self) -> io::Result<()> {
-        let record = Held(std::mem::replace(&mut self.holder, placeholder()));
+        let holder = std::mem::replace(&mut self.holder, placeholder());
+        let record = Held(holder, self.ids);
         let written = self.records.write(self.slot, &record);
         self.holder = record.0;
         written
+    }
+
+    /// Whether the server can hold `id` as an owner or a group.
+    pub fn holds_id(&self, id: u32) -> bool {
+        id < self.ids
+    }
+
+    /// The server says how many ids it can hold.
+    pub fn said_ids(&mut self, ids: u32) -> io::Result<()> {
+        if self.ids == ids {
+            return Ok(());
+        }
+        self.ids = ids;
+        self.keep()
     }
 
     /// The holder as the kernel has it.

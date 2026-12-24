@@ -132,6 +132,9 @@ pub(crate) struct Ownership {
     /// The export's file system.
     filesystem: File,
     origin: Instant,
+    /// Owner and group ids from here on name nobody here: the holder of a
+    /// grant is told, and logs no change that needs one.
+    ids: u32,
 }
 
 /// What one running request has its hands on.
@@ -253,6 +256,11 @@ struct Effects {
 }
 
 impl Ownership {
+    /// The end of the ids this server can hold.
+    pub(crate) fn ids(&self) -> u32 {
+        self.ids
+    }
+
     /// The table the last instance left in `directory`, in grace.
     pub(crate) fn load(
         directory: DurableDirectory,
@@ -260,6 +268,7 @@ impl Ownership {
         lease: Millis,
     ) -> io::Result<Self> {
         let store = store::Store::new(directory);
+        let ids = crate::server::owned::window()?;
         let (server, watched) = store.load(lease)?;
         let holders = holders(&server);
         let unreplayed = server.logs.iter().map(|log| log.owner).collect();
@@ -284,6 +293,7 @@ impl Ownership {
             store: Mutex::new(store),
             gate: RwLock::new(()),
             watched: AtomicBool::new(watched),
+            ids,
             holders: AtomicU64::new(holders),
             parents: Parents::default(),
             reached: Reached::default(),

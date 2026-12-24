@@ -152,12 +152,14 @@ fn every_call_and_result_survives() -> Coded<()> {
     survives!(Hello::Welcome {
         applied: AT,
         held: listed(vec![GrantId(1), GrantId(2)])?,
+        ids: 1 << 20,
     });
     survives!(Hello::Unknown);
     survives!(Hello::Version(2));
     survives!(Hello::Restarted {
         applied: AT,
         held: listed(vec![GrantId(1)])?,
+        ids: 1 << 20,
     });
     survives!(NamesArgs {
         session: SESSION,
