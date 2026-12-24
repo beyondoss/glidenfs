@@ -169,6 +169,7 @@ pub(super) fn synced(h: Holder, upto: Position, now: Millis) -> (result: Holder)
     ensures
         super::inv(result),
         result.lost == h.lost,
+        result.losses == h.losses,
         result.grants == h.grants,
         result.locks == h.locks,
         result.crossings == h.crossings,

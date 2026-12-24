@@ -284,6 +284,16 @@ fn parent() -> io::Result<()> {
     device.hand_over(&mut server)?;
     let mut server = server.spawn()?;
     let calls = names(&mount).and_then(|()| files(&mount));
+    // A RELEASE follows its `close`: wait for it to be read before the server
+    // is killed.
+    let began = std::time::Instant::now();
+    while began.elapsed() < std::time::Duration::from_secs(10) {
+        let read = std::fs::read_to_string(&log)?;
+        if READ.iter().all(|line| read.contains(*line)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     fuse::detach(&mount)?;
     // With every copy of the device closed the mount is gone for good.
     drop(device);

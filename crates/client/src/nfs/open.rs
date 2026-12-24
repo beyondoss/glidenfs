@@ -9,9 +9,15 @@ use super::{
     locks,
 };
 use crate::sync::lock;
-use glidenfs_kernels::opcode::OpCode;
+use glidenfs_kernels::{opcode::OpCode, ownership::holder::gone};
 use glidenfs_wire::xdr::Output;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// How an open by name treats a missing or an existing file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +42,11 @@ pub(super) struct Owners {
 }
 
 impl Owners {
+    /// `unique` has its answer.
+    pub(super) fn unanswered_done(&mut self, unique: Unique) {
+        self.unanswered.remove(&unique);
+    }
+
     /// Those recorded by an earlier process.
     pub(super) fn of(opens: &[Opened]) -> Self {
         Self {
@@ -164,6 +175,14 @@ impl Client {
         id: OpenId,
         look: impl FnOnce(&Opened, Stateid) -> T,
     ) -> Result<T> {
+        if self.lost(id) {
+            return Err(Error::Lost);
+        }
+        self.view_any(id, look)
+    }
+
+    /// [`Client::view`], also of an open a loss took: it is still closed.
+    fn view_any<T>(&self, id: OpenId, look: impl FnOnce(&Opened, Stateid) -> T) -> Result<T> {
         let mut look = Some(look);
         let mut seen = Err(Error::NotOpen);
         self.store.with_open(id, &mut |open| {
@@ -172,11 +191,46 @@ impl Client {
                     .take()
                     .map(|look| look(open, stateid))
                     .ok_or(Error::NotOpen),
-                OpenState::Pending => Err(Error::NotOpen),
+                OpenState::Pending | OpenState::Local { .. } => Err(Error::NotOpen),
                 OpenState::Lost => Err(Error::Lost),
             };
         });
         seen
+    }
+
+    fn losses(&self) -> u64 {
+        self.losses
+            .get()
+            .map_or(0, |count| count.load(Ordering::Acquire))
+    }
+
+    /// Fail opens made before what `count` says is lost.
+    pub fn follow_losses(&self, count: Arc<AtomicU64>) {
+        // A client follows one holder: a second call changes nothing.
+        let _first = self.losses.set(count);
+    }
+
+    /// Whether a loss took the open `id`: calls through it fail from then on.
+    pub fn lost(&self, id: OpenId) -> bool {
+        let losses = self.losses();
+        let mut lost = false;
+        self.store
+            .with_open(id, &mut |open| lost = gone(open.since, losses));
+        lost
+    }
+
+    /// Whether any open a loss took is still open.
+    pub fn any_lost(&self) -> bool {
+        let losses = self.losses();
+        let opens = self.store.opens();
+        opens.iter().any(|open| gone(open.since, losses))
+    }
+
+    /// Every open the server has, with the handle of its file.
+    pub fn opens(&self) -> Vec<(OpenId, Vec<u8>)> {
+        let opens = self.store.opens().into_iter();
+        let open = opens.filter(|open| matches!(open.state, OpenState::Open(_)));
+        open.map(|open| (open.id, open.handle)).collect()
     }
 
     /// What a call on the open `id` names it by.
@@ -197,7 +251,12 @@ impl Client {
 
     /// The open-owner of the open `unique` asks for: the one already recorded
     /// for it, or a new one, recorded before OPEN is sent.
-    fn pending_open(&self, unique: Unique, cred: &Cred, access: Access) -> Result<OpenId> {
+    pub(super) fn pending_open(
+        &self,
+        unique: Unique,
+        cred: &Cred,
+        access: Access,
+    ) -> Result<OpenId> {
         let mut owners = lock(&self.owners);
         if let Some(id) = owners.unanswered.remove(&unique) {
             let mut still = false;
@@ -217,7 +276,8 @@ impl Client {
             access,
             state: OpenState::Pending,
             locks: Vec::new(),
-        });
+            since: self.losses(),
+        })?;
         added
             .then_some(id)
             .ok_or(Error::Protocol("an open-owner used twice"))
@@ -304,10 +364,11 @@ impl Request<'_> {
                 return Err(e);
             }
         };
+        // The record is there since before OPEN was sent: this replaces it.
         client.store.change_open(id, &mut |open| {
             open.handle.clone_from(&node.handle);
             open.state = OpenState::Open(stateid);
-        });
+        })?;
         Ok((id, node))
     }
 
@@ -315,7 +376,12 @@ impl Request<'_> {
     /// is closed.
     pub fn close(&mut self, id: OpenId) -> Result<()> {
         let client = self.client;
-        let open = match client.target(id) {
+        // One the holder lost is closed like any other: the server has it.
+        let open = match client.view_any(id, |open, stateid| Target {
+            handle: open.handle.clone(),
+            stateid,
+            cred: open.cred.clone(),
+        }) {
             Err(Error::Lost) => {
                 client.store.drop_open(id);
                 return Ok(());

@@ -5,7 +5,7 @@
 //! once a COMMIT answers with the verifier its [`Written`] carries; with
 //! another verifier the server restarted and the bytes must be written again.
 use super::{
-    Class, Client, Error, OpenId, Result, Session, SessionId,
+    Class, Client, Cred, Error, OpenId, Result, Session, SessionId, Stateid,
     compound::Ops,
     open::Target,
     session::{Answer, Finished, Pending},
@@ -151,7 +151,7 @@ impl Reader {
             let class = Class::Repeatable;
             let pending = self
                 .client
-                .start(slot, session, ops, &open.cred, class, None);
+                .start(slot, session, ops, &open.cred, class, None)?;
             self.flights.push_back((self.asked, count, pending));
             self.asked += u64::from(count);
         }
@@ -215,6 +215,50 @@ enum Round {
 }
 
 impl Client {
+    /// Fill `into` from `offset` of an open file; less only at its end.
+    /// Nothing is read ahead: what is answered is as new as the call.
+    pub fn read(&self, open: OpenId, offset: u64, into: &mut [u8]) -> Result<usize> {
+        let held = self.target(open)?;
+        self.read_at(&held, offset, into)
+    }
+
+    fn read_at(&self, held: &Target, offset: u64, into: &mut [u8]) -> Result<usize> {
+        let most = self.limits()?.read;
+        let mut filled = 0;
+        while let Some(rest) = into.get_mut(filled..).filter(|rest| !rest.is_empty()) {
+            let count = u32::try_from(rest.len()).unwrap_or(most).min(most);
+            let at = offset.saturating_add(filled as u64);
+            let answer = self.call(&held.cred, || read_ops(held, at, count))?;
+            let (data, end) = read_result(&answer)?;
+            let copied = data.len().min(rest.len());
+            if let (Some(to), Some(from)) = (rest.get_mut(..copied), data.get(..copied)) {
+                to.copy_from_slice(from);
+            }
+            filled += copied;
+            if end || copied == 0 {
+                break;
+            }
+        }
+        Ok(filled)
+    }
+
+    /// Read the file `handle` names as `cred` may, with no open: what a
+    /// file opened under a grant holds at the server.
+    pub fn read_handle(
+        &self,
+        cred: &Cred,
+        handle: &[u8],
+        offset: u64,
+        into: &mut [u8],
+    ) -> Result<usize> {
+        let held = Target {
+            handle: handle.to_vec(),
+            stateid: Stateid::default(),
+            cred: cred.clone(),
+        };
+        self.read_at(&held, offset, into)
+    }
+
     /// A reader of `open`.
     pub fn reader(self: &Arc<Self>, open: OpenId) -> Reader {
         Reader {
@@ -310,7 +354,7 @@ impl Client {
                 };
                 let ops = write_ops(&open, part, stable)?;
                 let class = Class::Repeatable;
-                let pending = self.start(slot, session, ops, &open.cred, class, None);
+                let pending = self.start(slot, session, ops, &open.cred, class, None)?;
                 if let Some(part) = parts.pop_front() {
                     out.push_back((part, pending));
                 }

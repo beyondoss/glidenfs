@@ -92,6 +92,7 @@ impl<'a> Xdr<'a> for Held {
             crossings,
             next,
             lost,
+            losses,
             generation,
             lease,
             lend,
@@ -119,6 +120,7 @@ impl<'a> Xdr<'a> for Held {
             synced_at.0,
             *cap_entries,
             *cap_bytes,
+            *losses,
         ] {
             out.quad(number);
         }
@@ -142,7 +144,7 @@ impl<'a> Xdr<'a> for Held {
     }
 
     fn decode(x: &mut Input<'a>) -> Coded<Self> {
-        let mut numbers = [0; 15];
+        let mut numbers = [0; 16];
         for number in &mut numbers {
             *number = x.quad()?;
         }
@@ -162,6 +164,7 @@ impl<'a> Xdr<'a> for Held {
             synced_at,
             cap_entries,
             cap_bytes,
+            losses,
         ] = numbers;
         let (lost, rejoining) = (x.boolean()?, x.boolean()?);
         Ok(Self(Holder {
@@ -189,6 +192,7 @@ impl<'a> Xdr<'a> for Held {
             })?,
             next: CrossId(next),
             lost,
+            losses,
             generation,
             lease: Millis(lease),
             lend: Millis(lend),

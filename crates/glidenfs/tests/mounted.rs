@@ -1,0 +1,764 @@
+//! The mounted folder against the server binary: programs change files while
+//! the worker is killed again and again, and what they were told is what the
+//! mount shows and what the server's disk holds. A change run twice would
+//! fail its program (the name is there already, or gone) or write bytes the
+//! model does not have.
+//!
+//! One process per role, all this binary: it runs itself under `sudo -n` as
+//! the parent that serves and mounts; the parent runs it as each worker and as
+//! the program on the mount, because a worker's `exec` would close a file that
+//! the parent held there.
+//!
+//! In a guest made by `mounted-guest.sh` real programs then work on the mount,
+//! the worker killed as before.
+#![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
+#[allow(dead_code, reason = "shared with the client tests")]
+#[path = "client/counts.rs"]
+mod counts;
+#[allow(dead_code, reason = "shared with the client tests")]
+#[path = "../../client/tests/guest/mod.rs"]
+mod guest;
+#[path = "wirefx/port.rs"]
+mod port;
+#[allow(dead_code, reason = "shared with the client tests")]
+#[path = "client/server.rs"]
+mod server;
+
+use glidenfs_client::{fuse, mount, nfs::Route, probe, supervisor};
+use server::Server;
+use std::sync::OnceLock;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    net::SocketAddr,
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+const ROLE: &str = "GNFS_MOUNTED_ROLE";
+const DIR: &str = "GNFS_MOUNTED_DIR";
+const SERVER: &str = "GNFS_MOUNTED_SERVER";
+const SECONDS: &str = "GNFS_MOUNTED_SECONDS";
+/// Longer than a worker must live to count as one that worked.
+const BETWEEN_KILLS: Duration = Duration::from_millis(1300);
+/// The real programs' script, there only in the guest.
+const WORK: &str = "/srv/work.sh";
+
+fn check(what: impl FnOnce() -> String, held: bool) -> io::Result<()> {
+    held.then_some(()).ok_or_else(|| io::Error::other(what()))
+}
+
+/// What the program was told is there, by path below the mount.
+#[derive(Debug, Eq, PartialEq)]
+enum Node {
+    Folder,
+    File(Vec<u8>),
+    Link(PathBuf),
+}
+
+type Tree = BTreeMap<PathBuf, Node>;
+
+fn walk(root: &Path, below: &Path, into: &mut Tree) -> io::Result<()> {
+    for entry in fs::read_dir(root.join(below))? {
+        let entry = entry?;
+        let path = below.join(entry.file_name());
+        let kind = entry.file_type()?;
+        let node = if kind.is_dir() {
+            walk(root, &path, into)?;
+            Node::Folder
+        } else if kind.is_symlink() {
+            Node::Link(fs::read_link(entry.path())?)
+        } else {
+            Node::File(fs::read(entry.path())?)
+        };
+        check(|| format!("{} is listed twice", path.display()), {
+            into.insert(path.clone(), node).is_none()
+        })?;
+    }
+    Ok(())
+}
+
+fn same(what: &str, root: &Path, model: &Tree) -> io::Result<()> {
+    let mut found = Tree::new();
+    walk(root, Path::new(""), &mut found)?;
+    for (path, node) in model {
+        check(
+            || format!("{what}: {} is not as written", path.display()),
+            found.get(path) == Some(node),
+        )?;
+    }
+    check(
+        || {
+            let extra: Vec<_> = found.keys().filter(|k| !model.contains_key(*k)).collect();
+            format!("{what}: not written by anyone: {extra:?}")
+        },
+        found.len() == model.len(),
+    )
+}
+
+/// A seeded sequence of numbers (xorshift).
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % n.max(1) as u64).unwrap_or(0)
+    }
+
+    fn bytes(&mut self) -> Vec<u8> {
+        let most = if self.below(20) == 0 { 3 << 20 } else { 5000 };
+        let length = 1 + self.below(most);
+        let first = self.below(251);
+        (0..length)
+            .map(|i| u8::try_from((first + i) % 251).unwrap_or(0))
+            .collect()
+    }
+}
+
+/// A file held open from one step to the next; no path once it is unlinked.
+struct Held {
+    path: Option<PathBuf>,
+    file: File,
+    bytes: Vec<u8>,
+}
+
+struct Program {
+    mount: PathBuf,
+    model: Tree,
+    held: Option<Held>,
+    dice: Dice,
+    made: u32,
+}
+
+impl Program {
+    fn pick(&mut self, wanted: impl Fn(&Node) -> bool) -> Option<PathBuf> {
+        let found: Vec<&PathBuf> = self
+            .model
+            .iter()
+            .filter(|(_, node)| wanted(node))
+            .map(|(path, _)| path)
+            .collect();
+        found
+            .get(self.dice.below(found.len()))
+            .map(|p| (*p).clone())
+    }
+
+    /// A name nothing has, in some folder.
+    fn fresh(&mut self) -> PathBuf {
+        self.made += 1;
+        let folder = match self.dice.below(3) {
+            0 => PathBuf::new(),
+            _ => self.pick(|n| *n == Node::Folder).unwrap_or_default(),
+        };
+        folder.join(format!("n{}", self.made))
+    }
+
+    fn at(&self, path: &Path) -> PathBuf {
+        self.mount.join(path)
+    }
+
+    /// What the file at `path` holds now is also what the held one holds.
+    fn wrote(&mut self, path: &Path, bytes: Vec<u8>) {
+        if let Some(held) = &mut self.held
+            && held.path.as_deref() == Some(path)
+        {
+            held.bytes.clone_from(&bytes);
+        }
+        self.model.insert(path.to_owned(), Node::File(bytes));
+    }
+
+    fn bytes_of(&self, path: &Path) -> Vec<u8> {
+        match self.model.get(path) {
+            Some(Node::File(bytes)) => bytes.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The name `path` no longer names what it did.
+    fn gone(&mut self, path: &Path) {
+        self.model.remove(path);
+        if let Some(held) = &mut self.held
+            && held.path.as_deref() == Some(path)
+        {
+            held.path = None;
+        }
+    }
+
+    fn rename(&mut self) -> io::Result<()> {
+        let Some(from) = self.pick(|_| true) else {
+            return Ok(());
+        };
+        let folder = self.model.get(&from) == Some(&Node::Folder);
+        // Over a file that is there, or to a new name.
+        let over = (!folder && self.dice.below(3) == 0)
+            .then(|| self.pick(|n| matches!(n, Node::File(_))))
+            .flatten()
+            .filter(|to| *to != from);
+        let to = over.unwrap_or_else(|| self.fresh());
+        if to.starts_with(&from) {
+            return Ok(());
+        }
+        fs::rename(self.at(&from), self.at(&to))?;
+        self.gone(&to);
+        let moved: Vec<PathBuf> = self
+            .model
+            .keys()
+            .filter(|k| k.starts_with(&from))
+            .cloned()
+            .collect();
+        for old in moved {
+            let Ok(rest) = old.strip_prefix(&from) else {
+                continue;
+            };
+            let new = if rest.as_os_str().is_empty() {
+                to.clone()
+            } else {
+                to.join(rest)
+            };
+            if let Some(node) = self.model.remove(&old) {
+                self.model.insert(new.clone(), node);
+            }
+            if let Some(held) = &mut self.held
+                && held.path.as_ref() == Some(&old)
+            {
+                held.path = Some(new);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self) -> io::Result<()> {
+        let Some(path) = self.pick(|_| true) else {
+            return Ok(());
+        };
+        if self.model.get(&path) == Some(&Node::Folder) {
+            if self
+                .model
+                .keys()
+                .any(|k| k != &path && k.starts_with(&path))
+            {
+                return Ok(());
+            }
+            fs::remove_dir(self.at(&path))?;
+        } else {
+            fs::remove_file(self.at(&path))?;
+        }
+        self.gone(&path);
+        Ok(())
+    }
+
+    fn holding(&mut self) -> io::Result<()> {
+        let Some(mut held) = self.held.take() else {
+            let Some(path) = self.pick(|n| matches!(n, Node::File(_))) else {
+                return Ok(());
+            };
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(self.at(&path))?;
+            let bytes = self.bytes_of(&path);
+            self.held = Some(Held {
+                path: Some(path),
+                file,
+                bytes,
+            });
+            return Ok(());
+        };
+        if self.dice.below(8) == 0 {
+            return Ok(());
+        }
+        let more = self.dice.bytes();
+        let at = self.dice.below(held.bytes.len() + 1);
+        held.file.write_all_at(&more, at as u64)?;
+        let end = at + more.len();
+        held.bytes.resize(held.bytes.len().max(end), 0);
+        if let Some(part) = held.bytes.get_mut(at..end) {
+            part.copy_from_slice(&more);
+        }
+        let mut read = vec![0; held.bytes.len()];
+        held.file.read_exact_at(&mut read, 0)?;
+        check(
+            || "the held file reads otherwise".into(),
+            read == held.bytes,
+        )?;
+        if let Some(path) = &held.path {
+            self.model
+                .insert(path.clone(), Node::File(held.bytes.clone()));
+        }
+        self.held = Some(held);
+        Ok(())
+    }
+
+    fn step(&mut self) -> io::Result<()> {
+        match self.dice.below(12) {
+            0 => {
+                let path = self.fresh();
+                fs::create_dir(self.at(&path))?;
+                self.model.insert(path, Node::Folder);
+            }
+            1 => {
+                let (path, bytes) = (self.fresh(), self.dice.bytes());
+                let mut file = File::create_new(self.at(&path))?;
+                file.write_all(&bytes)?;
+                if self.dice.below(4) == 0 {
+                    file.sync_all()?;
+                }
+                self.wrote(&path, bytes);
+            }
+            2 => {
+                if let Some(path) = self.pick(|n| matches!(n, Node::File(_))) {
+                    let more = self.dice.bytes();
+                    let file = OpenOptions::new().append(true).open(self.at(&path));
+                    file?.write_all(&more)?;
+                    let mut bytes = self.bytes_of(&path);
+                    bytes.extend(more);
+                    self.wrote(&path, bytes);
+                }
+            }
+            3 => {
+                if let Some(path) = self.pick(|n| matches!(n, Node::File(_))) {
+                    let mut bytes = self.bytes_of(&path);
+                    let length = self.dice.below(bytes.len() + 100);
+                    let file = OpenOptions::new().write(true).open(self.at(&path))?;
+                    file.set_len(length as u64)?;
+                    bytes.resize(length, 0);
+                    self.wrote(&path, bytes);
+                }
+            }
+            4 => self.rename()?,
+            5 => self.remove()?,
+            6 => {
+                let (path, to) = (self.fresh(), PathBuf::from(format!("t{}", self.made)));
+                std::os::unix::fs::symlink(&to, self.at(&path))?;
+                self.model.insert(path, Node::Link(to));
+            }
+            7 | 8 => self.holding()?,
+            9 => {
+                if let Some(path) = self.pick(|n| matches!(n, Node::File(_))) {
+                    let mut read = Vec::new();
+                    File::open(self.at(&path))?.read_to_end(&mut read)?;
+                    check(
+                        || format!("{} reads otherwise", path.display()),
+                        read == self.bytes_of(&path),
+                    )?;
+                }
+            }
+            10 => {
+                if let Some(path) = self.pick(|_| true) {
+                    let found = fs::symlink_metadata(self.at(&path))?;
+                    let right = match self.model.get(&path) {
+                        Some(Node::File(bytes)) => found.len() == bytes.len() as u64,
+                        Some(Node::Folder) => found.is_dir(),
+                        Some(Node::Link(_)) => found.is_symlink(),
+                        None => false,
+                    };
+                    check(|| format!("stat of {}: {found:?}", path.display()), right)?;
+                }
+            }
+            _ => {
+                // Kept small: every file is read at the end.
+                if self.model.len() > 60 {
+                    self.remove()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The program on the mount, then the same tree asked of the server's disk.
+fn program(dir: &Path, seconds: u64) -> io::Result<()> {
+    let work = PathBuf::from(format!("w{seconds}"));
+    let mount = dir.join("mnt").join(&work);
+    // A run before this one, of the same length, left its tree.
+    if mount.exists() {
+        fs::remove_dir_all(&mount)?;
+    }
+    fs::create_dir(&mount)?;
+    let seed = 0x9e37_79b9_7f4a_7c15 ^ seconds;
+    let mut program = Program {
+        mount,
+        model: Tree::new(),
+        held: None,
+        dice: Dice(seed),
+        made: 0,
+    };
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut steps = 0_u32;
+    while Instant::now() < deadline {
+        program
+            .step()
+            .map_err(|e| io::Error::other(format!("step {steps}: {e}")))?;
+        steps += 1;
+    }
+    program.held = None;
+    same("the mount", &program.mount, &program.model)?;
+    // What was answered from the lent folder is at the server once fsync says so.
+    File::open(&program.mount)?.sync_all()?;
+    let export = PathBuf::from(fs::read_to_string(dir.join("export"))?);
+    same(
+        "the server",
+        &export.join("v000").join(&work),
+        &program.model,
+    )?;
+    println!(
+        "MOUNTED seed {seed:#x}, {steps} steps, {} names at the end",
+        program.model.len()
+    );
+    Ok(())
+}
+
+fn again(role: &str) -> io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.env(ROLE, role);
+    Ok(command)
+}
+
+/// Where this worker counts what it asked of the server.
+static COUNTED: OnceLock<PathBuf> = OnceLock::new();
+
+fn worker(dir: &Path) -> io::Result<()> {
+    let device = fuse::Device::inherited()?;
+    let _first = COUNTED.set(dir.to_path_buf());
+    probe::watch(|point, _| {
+        if let Some(dir) = COUNTED.get() {
+            counts::note(dir, "mnt", point);
+        }
+    });
+    fs::write(dir.join("pid.new"), std::process::id().to_string())?;
+    fs::rename(dir.join("pid.new"), dir.join("pid"))?;
+    let server: SocketAddr = std::env::var(SERVER)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    mount::work(
+        device,
+        &mount::Settings {
+            route: Route {
+                server,
+                privileged_port: false,
+                stall: Duration::from_secs(20),
+            },
+            folder: vec![b"v000".to_vec()],
+            ring: dir.join("ring"),
+            patience: Duration::from_secs(120),
+            boot_id: mount::BOOT_ID.into(),
+        },
+    )
+}
+
+/// Run `command` on the mount, killing the worker all along if asked: how
+/// often it was killed.
+fn run(dir: &Path, mut command: Command, limit: Duration, kill: bool) -> io::Result<u32> {
+    let mut child: Child = command.spawn()?;
+    let began = Instant::now();
+    let (mut kills, mut last, mut at) = (0, String::new(), Instant::now());
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if began.elapsed() > limit {
+            child.kill()?;
+            return Err(io::Error::other("the program hangs"));
+        }
+        thread::sleep(Duration::from_millis(10));
+        if !kill || at.elapsed() < BETWEEN_KILLS {
+            continue;
+        }
+        let pid = fs::read_to_string(dir.join("pid"))?;
+        if pid == last {
+            continue;
+        }
+        let found = pid.parse().ok().and_then(rustix::process::Pid::from_raw);
+        rustix::process::kill_process(
+            found.ok_or(io::ErrorKind::InvalidData)?,
+            rustix::process::Signal::KILL,
+        )?;
+        (kills, last, at) = (kills + 1, pid, Instant::now());
+    };
+    println!("MOUNTED kills={kills}");
+    check(|| format!("the program ended: {status}"), status.success())?;
+    Ok(kills)
+}
+
+/// What a sandbox user with one group may and may not do in a folder, one line
+/// a call. `$u` runs a command as that user.
+const PERMISSIONS: &str = r#"
+exec 2>&1
+umask 022
+u="setpriv --reuid=1000 --regid=1000 --groups=2000 --"
+t() { echo "== $*"; $u sh -c "$*" || echo "status $?"; }
+mkdir closed open grp sticky sgid
+chmod 700 closed; chmod 777 open; chgrp 2000 grp; chmod 770 grp
+chmod 1777 sticky; chgrp 2000 sgid; chmod 2775 sgid
+for f in secret group pub open/rootfile sticky/rootfile; do echo data >$f; done
+chmod 600 secret; chgrp 2000 group; chmod 640 group; chmod 666 sticky/rootfile
+t 'cat secret'
+t 'cat group pub'
+t 'echo more >>pub'
+t 'echo more >>group'
+t 'touch closed/x'
+t 'ls closed'
+t 'echo mine >grp/mine; cat grp/mine'
+t 'echo mine >open/mine'
+t 'rm -f open/rootfile; ls open'
+t 'rm -f sticky/rootfile'
+t 'mv sticky/rootfile sticky/moved'
+t 'chmod 600 pub'
+t 'chown 1000 pub'
+t 'chgrp 3000 open/mine'
+t 'chgrp 2000 open/mine'
+t 'chmod 2710 open/mine; stat -c %A open/mine'
+t 'ln secret open/linked'
+t 'echo >sgid/new; mkdir sgid/made; stat -c "%A %g %n" sgid/new sgid/made'
+t 'truncate -s 0 group'
+t 'touch pub'
+t 'touch -d @0 pub'
+t 'ln -s gone open/s; cat open/s'
+t 'mkdir pub/x'
+t 'rmdir grp'
+t "cat $(printf 'n%.0s' $(seq 256))"
+find . | LC_ALL=C sort | xargs stat -c '%A %u %g %h %n'
+"#;
+
+fn permissions_in(folder: &Path) -> io::Result<String> {
+    fs::create_dir(folder)?;
+    let out = Command::new("sh")
+        .args(["-c", PERMISSIONS])
+        .current_dir(folder)
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A user gets in the lent folder exactly what the server's own file system,
+/// which checks a plain request, gives that user.
+fn permissions(dir: &Path) -> io::Result<()> {
+    let lent = permissions_in(&dir.join("mnt").join("permissions"))?;
+    let server = permissions_in(&dir.join("plain"))?;
+    check(
+        || format!("in the lent folder:\n{lent}\nat the server:\n{server}"),
+        lent == server && lent.contains("Permission denied"),
+    )
+}
+
+/// The model's program for `seconds`, then the real ones where they are.
+fn programs(dir: &Path, server: &mut Server) -> io::Result<()> {
+    let (export, address) = (server.root().to_owned(), server.address());
+    let export = export.as_path();
+    let model = |seconds: u64, kill| {
+        let mut command = again("program")?;
+        command.env(DIR, dir).env(SECONDS, seconds.to_string());
+        let before = counts::read(dir, "mnt")?;
+        let kills = run(dir, command, Duration::from_secs(seconds + 120), kill)?;
+        let after = counts::read(dir, "mnt")?;
+        let (applied, plain) = (after.0 - before.0, after.1 - before.1);
+        println!("MOUNTED {applied} APPLY answers, {plain} plain changes");
+        check(|| "no APPLY: the folder was never lent".into(), applied > 0)?;
+        check(|| format!("only {kills} kills"), !kill || kills >= 10)
+    };
+    model(15, false)?;
+    permissions(dir)?;
+    model(40, true)?;
+    // The server dies and comes back under the program: what was answered from
+    // the lent folder is there all the same.
+    thread::scope(|scope| {
+        let restarted = scope.spawn(|| {
+            thread::sleep(Duration::from_secs(5));
+            let before = server.processes()?;
+            server.kill()?;
+            server.restart()?;
+            let after = server.processes()?;
+            println!("MOUNTED server processes {before:?} before, {after:?} after");
+            check(
+                || "a server process lived through the restart".into(),
+                before.iter().all(|pid| !after.contains(pid)) && before.len() > 1,
+            )
+        });
+        model(20, false)?;
+        restarted
+            .join()
+            .map_err(|_| io::Error::other("the restart panicked"))?
+    })?;
+    // Last: a folder taken back is not lent again for half a minute.
+    taken_back(dir, address, 10)?;
+    if !Path::new(WORK).exists() {
+        return Ok(());
+    }
+    for (name, kill) in [("plain", false), ("killed", true)] {
+        let mut command = Command::new("sh");
+        command.arg(WORK).arg(dir.join("mnt").join(name));
+        command.arg(export.join("v000").join(name));
+        let began = Instant::now();
+        let kills = run(dir, command, Duration::from_secs(900), kill)?;
+        check(|| "no worker was killed".into(), !kill || kills >= 1)?;
+        println!("MOUNTED real programs, {name}: {:?}", began.elapsed());
+    }
+    Ok(())
+}
+
+type Supervised = thread::JoinHandle<io::Result<()>>;
+
+/// Mount at `target` with a worker that keeps what it has under `dir`.
+fn mounted(dir: &Path, target: &Path, address: SocketAddr) -> io::Result<Supervised> {
+    fs::create_dir_all(target)?;
+    let supervisor = {
+        let (dir, target) = (dir.to_owned(), target.to_owned());
+        thread::spawn(move || {
+            let device = mount::attach(&target)?;
+            let said = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("said"))?;
+            let next = || {
+                let mut command = again("worker")?;
+                command.env(DIR, &dir).env(SERVER, address.to_string());
+                command.stderr(said.try_clone()?);
+                Ok(command)
+            };
+            supervisor::supervise(device, mount::FUSE, next, |_| {})
+        })
+    };
+    let began = Instant::now();
+    while !dir.join("pid").exists() {
+        check(
+            || "no worker".into(),
+            began.elapsed() < Duration::from_secs(30) && !supervisor.is_finished(),
+        )?;
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(supervisor)
+}
+
+fn unmounted(target: &Path, supervisor: Supervised) -> io::Result<()> {
+    fuse::detach(target)?;
+    supervisor
+        .join()
+        .map_err(|_| io::Error::other("the supervisor panicked"))?
+}
+
+/// The model's program for `seconds` while a second mount reads its folder all
+/// along, which takes it back from the first again and again.
+fn taken_back(dir: &Path, address: SocketAddr, seconds: u64) -> io::Result<()> {
+    let other = dir.join("other");
+    // Whichever of the two is lent the folder first, the other's use of it
+    // takes it back.
+    let asked_back = || {
+        let mut times = 0;
+        for said in [dir.join("said"), other.join("said")] {
+            match fs::read_to_string(said) {
+                Ok(said) => times += said.matches("is asked back").count(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(times)
+    };
+    let before = asked_back()?;
+    let target = other.join("mnt");
+    let supervisor = mounted(&other, &target, address)?;
+    let work = target.join(format!("w{seconds}"));
+    let stop = AtomicBool::new(false);
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                // What it finds is moving under it: only the reading matters.
+                drop(walk(&work, Path::new(""), &mut Tree::new()));
+                thread::sleep(Duration::from_millis(700));
+            }
+        });
+        // The folder may not be lent yet: after a restart, and for half a
+        // minute after a take back. Run until one is seen.
+        let began = Instant::now();
+        let result = (|| {
+            loop {
+                let mut command = again("program")?;
+                command.env(DIR, dir).env(SECONDS, seconds.to_string());
+                run(dir, command, Duration::from_secs(seconds + 180), false)?;
+                if asked_back()? > before {
+                    return Ok(());
+                }
+                check(
+                    || "nothing was taken back".into(),
+                    began.elapsed() < Duration::from_secs(90),
+                )?;
+            }
+        })();
+        stop.store(true, Ordering::Relaxed);
+        result
+    });
+    unmounted(&target, supervisor)?;
+    result
+}
+
+fn parent() -> io::Result<()> {
+    let mut server = Server::lending("mounted")?;
+    let dir = server.root().with_extension("mount");
+    let target = dir.join("mnt");
+    fs::create_dir_all(&target)?;
+    fs::write(
+        dir.join("export"),
+        server.root().as_os_str().as_encoded_bytes(),
+    )?;
+    let address = server.address();
+    let supervisor = mounted(&dir, &target, address)?;
+    let result = programs(&dir, &mut server);
+    let ended = unmounted(&target, supervisor);
+    result?;
+    ended?;
+    let said = fs::read_to_string(dir.join("said"))?;
+    check(
+        || format!("no folder was lent; the workers said: {said}"),
+        said.contains("lent: grant"),
+    )?;
+    fs::remove_dir_all(&dir)
+}
+
+fn main() -> io::Result<()> {
+    let dir = || {
+        std::env::var_os(DIR)
+            .map(PathBuf::from)
+            .ok_or(io::ErrorKind::NotFound)
+    };
+    match std::env::var(ROLE).as_deref() {
+        Ok("worker") => worker(&dir()?),
+        Ok("program") => {
+            let seconds = std::env::var(SECONDS).ok().and_then(|s| s.parse().ok());
+            program(&dir()?, seconds.ok_or(io::ErrorKind::InvalidInput)?)
+        }
+        Ok("parent") => parent(),
+        // The server listens on the loopback, which a bare guest leaves down.
+        _ if guest::is_init() => guest::init(|| {
+            Command::new("ip")
+                .args(["link", "set", "lo", "up"])
+                .status()?;
+            again("parent")
+        }),
+        _ => {
+            // Fails, never skips, where there is no sudo.
+            // A server that lends opens by handle through the helper, which
+            // a fixture builds when it is not there: with the toolchain.
+            let kept = [
+                "PATH",
+                "HOME",
+                "CARGO_HOME",
+                "RUSTUP_HOME",
+                "RUSTUP_TOOLCHAIN",
+            ]
+            .into_iter()
+            .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)));
+            let status = Command::new("sudo")
+                .args(["-n", "env", &format!("{ROLE}=parent")])
+                .args(kept)
+                .arg(std::env::current_exe()?)
+                .status()?;
+            check(|| format!("the parent failed: {status}"), status.success())
+        }
+    }
+}

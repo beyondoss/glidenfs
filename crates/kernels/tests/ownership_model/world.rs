@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glidenfs_kernels::ownership::{
-    Boot, CrossId, LEASE, Millis, Node, NodeId, OwnerId,
+    Boot, CrossId, LEASE, Millis, Node, NodeId, OwnerId, Position,
     holder::{self, Answer, Call, Clock, Holder, Kind, Tell},
     server::{self, Reply, Server},
 };
@@ -131,6 +131,9 @@ pub struct Scenario {
     /// A folder of holder 0's that nobody else touches: it is lent whenever
     /// holder 0 holds nothing and asks for it.
     pub aside: Option<At>,
+    /// A logged write is answered in a step of its own, and a crash before
+    /// it makes the successor answer it from the log or make it again.
+    pub pending: bool,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -173,6 +176,7 @@ pub const NOTHING: Scenario = Scenario {
     long_moves: false,
     again: false,
     aside: None,
+    pending: false,
 };
 
 /// What the plain client does.
@@ -331,6 +335,10 @@ pub struct Side {
     pub lent: BTreeMap<At, u64>,
     /// Its program holds `f` open.
     pub open: bool,
+    /// What the holder's count of losses said when it was opened.
+    pub since: u64,
+    /// The holder has been lost while it was open.
+    pub broke: bool,
     /// The server restarted: HELLO comes before anything else.
     pub greet: bool,
     /// Positions a new log at the server started past, none of them ours.
@@ -357,6 +365,10 @@ pub struct Side {
     pub stolen: bool,
     /// The sandbox is gone.
     pub dead: bool,
+    /// The position of the change its program has no answer for.
+    pub awaited: Option<u64>,
+    /// The first position the ring still holds.
+    pub kept_from: u64,
 }
 
 impl Side {
@@ -367,6 +379,8 @@ impl Side {
         self.want = 0;
         self.kept = None;
         self.blocked = None;
+        self.awaited = None;
+        self.kept_from = 1;
     }
 }
 
@@ -478,6 +492,8 @@ pub enum Action {
     Moved,
     Tick,
     Crash(usize),
+    /// The program is answered for its logged change.
+    Answer(usize),
     /// The guest crashes and boots again, keeping all its log or none.
     Reboot(usize, bool),
     Drift,
@@ -510,6 +526,8 @@ impl World {
             blocked: None,
             lent: BTreeMap::new(),
             open: false,
+            since: 0,
+            broke: false,
             greet: false,
             skipped: 0,
             want: 0,
@@ -525,6 +543,8 @@ impl World {
             revoked: false,
             stolen: false,
             dead: false,
+            awaited: None,
+            kept_from: 1,
         };
         World {
             server: Server::new(LEASE),
@@ -630,6 +650,24 @@ impl World {
     }
 
     /// The request holder `h` had at the server is done with.
+    /// Let go of what the kernel lets leave the ring.
+    pub fn trim(&mut self) {
+        for side in &mut self.holders {
+            let end = holder::log_end(&side.h).0;
+            side.kept_from = side.kept_from.min(end + 1);
+            while side.kept_from <= end
+                && holder::leaves(
+                    Position(side.kept_from),
+                    side.h.base,
+                    None,
+                    side.awaited == Some(side.kept_from),
+                )
+            {
+                side.kept_from += 1;
+            }
+        }
+    }
+
     pub fn drop_crossing(&mut self, h: usize) {
         if let Some((_, Some(cross))) = self.holders[h].blocked.take() {
             self.tell(h, holder::Event::Crossed { id: cross.id });
@@ -655,7 +693,9 @@ impl World {
 
     pub fn tell(&mut self, h: usize, event: holder::Event) -> Tell {
         let clock = self.clock(h);
+        let was = self.holders[h].h.lost;
         let (next, tell) = holder::step(self.holders[h].h.clone(), event, clock);
+        self.holders[h].broke |= !was && next.lost && self.holders[h].open;
         self.holders[h].h = next;
         if tell == Tell::NewOwner {
             self.new_owner(h);

@@ -1,0 +1,511 @@
+//! The mounted folder: each request of the guest kernel, put to the holder's
+//! kernel and then answered by the server.
+mod attr;
+mod files;
+mod later;
+mod names;
+mod own;
+mod replay;
+mod rule;
+mod worker;
+
+pub use worker::{BOOT_ID, FUSE, Settings, attach, work};
+
+use crate::{
+    fuse::{self, Call, Notifier, Request, reply},
+    log,
+    nfs::{self, Client, Cred, Unique},
+    owner::Owner,
+    probe::{self, Point},
+    ring,
+    sync::lock,
+    tree::{Handle, ROOT},
+};
+use glidenfs_kernels::ownership::NodeId;
+use glidenfs_wire::attr::Attr;
+use rustix::io::Errno;
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex, OnceLock, Weak},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// The first pause before a call refused for now is made again.
+const PAUSE: Duration = Duration::from_millis(10);
+/// And the longest.
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+/// The longest a worker waits for the server to give back its root.
+const ROOT_PATIENCE: Duration = Duration::from_secs(120);
+
+/// What a request is answered with.
+#[derive(Debug)]
+enum Reply {
+    Data(Vec<u8>),
+    Fail(Errno),
+    /// The kernel expects nothing.
+    Nothing,
+}
+
+/// How far a request got.
+#[derive(Debug)]
+enum Step {
+    /// It is over.
+    Done(Reply),
+    /// It waits for an event of the server; `seen` is [`Owner`]'s count of them
+    /// when it was told to.
+    Park { seen: u64 },
+    /// The server says not now: make it again after a pause.
+    Again,
+}
+
+impl Step {
+    fn fail(error: Errno) -> Self {
+        Self::Done(Reply::Fail(error))
+    }
+
+    /// A record or the ring could not be read or written.
+    fn io(error: &io::Error) -> Self {
+        log(format_args!("what is kept: {error}"));
+        Self::fail(match error.kind() {
+            io::ErrorKind::OutOfMemory => Errno::NFILE,
+            io::ErrorKind::NotFound => Errno::STALE,
+            io::ErrorKind::StorageFull => Errno::NOSPC,
+            _ => Errno::IO,
+        })
+    }
+}
+
+impl From<nfs::Error> for Step {
+    fn from(error: nfs::Error) -> Self {
+        match error {
+            nfs::Error::Later => Self::Again,
+            error => {
+                if !matches!(error, nfs::Error::Status { .. }) {
+                    log(format_args!("the server: {error}"));
+                }
+                Self::fail(attr::error(&error))
+            }
+        }
+    }
+}
+
+impl From<io::Error> for Step {
+    fn from(error: io::Error) -> Self {
+        Self::io(&error)
+    }
+}
+
+/// What a step of a handler comes to: the reply, or why there is none yet.
+type Handled = Result<Reply, Step>;
+
+/// One request on its way: who asks, what of, and the calls that must not run
+/// twice, whose slots are held until the reply is sent.
+struct Asked<'c, 'r> {
+    node: NodeId,
+    unique: u64,
+    cred: Cred,
+    request: &'r Request,
+    once: nfs::Request<'c>,
+}
+
+/// One mounted export.
+pub struct Mount {
+    client: Arc<Client>,
+    owner: Arc<Owner>,
+    /// This mount's name, which its entries in the ring carry.
+    mount: ring::Mount,
+    notes: Mutex<HashMap<u64, rule::Note>>,
+    /// The node of each open the server has, by its file handle.
+    opens: Mutex<HashMap<u64, NodeId>>,
+    /// The verifier of each folder that is being listed.
+    listings: Mutex<HashMap<NodeId, [u8; 8]>>,
+    later: OnceLock<later::Later>,
+    link: Mutex<Option<Arc<crate::link::Link>>>,
+    /// Held while a lent folder's names are learnt.
+    filling: Mutex<()>,
+    /// When each folder was last asked for.
+    asked: Mutex<HashMap<NodeId, std::time::Instant>>,
+}
+
+/// The supplementary groups of process `pid`; none if it is gone.
+fn groups_of(pid: u32) -> Vec<u32> {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return Vec::new();
+    };
+    let line = status.lines().find_map(|line| line.strip_prefix("Groups:"));
+    let groups = line.unwrap_or_default().split_whitespace();
+    groups.filter_map(|g| g.parse().ok()).take(16).collect()
+}
+
+impl Mount {
+    /// Serve `owner`'s nodes from `client`'s export. [`Mount::find_root`] says
+    /// which folder of it, before the first request.
+    pub fn new(
+        client: Arc<Client>,
+        owner: Arc<Owner>,
+        mount: ring::Mount,
+        notifier: Notifier,
+    ) -> io::Result<Arc<Self>> {
+        client.follow_losses(owner.losses());
+        // Every request at the server of a worker that died is over or made
+        // again under a new name.
+        let crossed: Vec<_> = owner.holder(|h| h.crossings.iter().map(|c| c.id).collect());
+        for id in crossed {
+            let event = glidenfs_kernels::ownership::holder::Event::Crossed { id };
+            owner.event(event, owner.clock())?;
+        }
+        let opens = client.opens();
+        let locals = client.locals();
+        let mount = Arc::new(Self {
+            client,
+            owner,
+            mount,
+            notes: Mutex::default(),
+            opens: Mutex::default(),
+            listings: Mutex::default(),
+            later: OnceLock::new(),
+            link: Mutex::default(),
+            filling: Mutex::default(),
+            asked: Mutex::default(),
+        });
+        {
+            let mut state = mount.owner.state();
+            // The tree's count of opens is memory: say again what is kept. One
+            // whose create was never logged has no node, and runs again.
+            for open in locals {
+                let node = NodeId(open.node);
+                if state.tree.attr(node).is_some() {
+                    state.tree.opened(node, open.id.0)?;
+                }
+            }
+            let mut known = lock(&mount.opens);
+            for (id, held) in opens {
+                let handle = Handle(held.try_into().unwrap_or_default());
+                if let Some(node) = state.tree.of_handle(handle) {
+                    known.insert(id.0, node);
+                }
+            }
+        }
+        let notices = mount.owner.notices();
+        thread::Builder::new().spawn(move || {
+            loop {
+                let node = notices.next();
+                if let Err(e) = notifier.inode(node.0) {
+                    log(format_args!("the kernel kept a listing of {}: {e}", node.0));
+                }
+            }
+        })?;
+        let weak: Weak<Self> = Arc::downgrade(&mount);
+        let later = later::Later::start(move |waiting| {
+            let Some(mount) = weak.upgrade() else {
+                return;
+            };
+            let unique = waiting.unique();
+            match waiting.resume() {
+                Some(request) => mount.run(request),
+                // Its program gave up, and it has been answered.
+                None => mount.answered(unique),
+            }
+        })?;
+        mount
+            .later
+            .set(later)
+            .map_err(|_| io::Error::other("started twice"))?;
+        Ok(mount)
+    }
+
+    /// Learn which folder the mount's root is, unless a predecessor did. The
+    /// server may hold it lent to this very owner, and then answers once the
+    /// link has given it back: so the link runs first.
+    pub fn find_root(&self, names: &[&[u8]]) -> io::Result<()> {
+        if self.owner.state().tree.handle(ROOT).is_some() {
+            return Ok(());
+        }
+        let cred = Cred::default();
+        let find = || {
+            let mut node = self.client.root(&cred)?;
+            for name in names {
+                node = self.client.lookup(&cred, &node.handle, name)?;
+            }
+            Ok(node)
+        };
+        let deadline = Instant::now() + ROOT_PATIENCE;
+        let node: nfs::Node = loop {
+            match find() {
+                Err(nfs::Error::Later) if Instant::now() < deadline => thread::sleep(PAUSE),
+                found => break found.map_err(|e: nfs::Error| io::Error::other(e))?,
+            }
+        };
+        let handle = handle(&node.handle)?;
+        self.owner.state().tree.root(handle, node.attr)
+    }
+
+    fn run(&self, request: Request) {
+        let header = request.header();
+        let unique = header.unique;
+        self.owner.serving(unique);
+        let Some(call) = request.call() else {
+            request.fail(Errno::NOSYS);
+            return self.answered(unique);
+        };
+        let mut asked = Asked {
+            node: NodeId(header.nodeid),
+            unique,
+            cred: Cred {
+                uid: header.uid,
+                gid: header.gid,
+                groups: groups_of(header.pid),
+            },
+            request: &request,
+            once: self.client.request(Unique(unique)),
+        };
+        let handled = match self.replayed(&asked, &call) {
+            Some(handled) => handled,
+            None => self.dispatch(&mut asked, call),
+        };
+        let step = match handled {
+            Ok(reply) => Step::Done(reply),
+            Err(step) => step,
+        };
+        let pause = |tries: u32| PAUSE.saturating_mul(1 << tries.min(7)).min(LONGEST_PAUSE);
+        match step {
+            Step::Done(reply) => {
+                self.ruled(unique);
+                let once = asked.once;
+                probe::at(Point::Replying, unique);
+                match reply {
+                    Reply::Data(data) => {
+                        // The slots are held until the program has its answer.
+                        drop(call_and_keep(request, |r| r.reply(&data), once));
+                    }
+                    Reply::Fail(error) => {
+                        drop(call_and_keep(request, |r| r.fail(error), once));
+                    }
+                    Reply::Nothing => request.done(),
+                }
+                probe::at(Point::Replied, unique);
+                self.answered(unique);
+                self.clear_if_done();
+            }
+            Step::Park { seen } => {
+                drop(asked);
+                self.park(request, seen);
+            }
+            Step::Again => {
+                // A call the server still runs is made again on the slot it
+                // is running on, which this request holds.
+                drop(asked);
+                let tries = self.note(unique).tries;
+                self.remember(unique, |note| note.tries = tries.saturating_add(1));
+                let Some(waiting) = request.wait() else {
+                    return self.answered(unique);
+                };
+                if let Some(later) = self.later.get() {
+                    later.after(pause(tries), waiting);
+                }
+            }
+        }
+    }
+
+    fn park(&self, request: Request, seen: u64) {
+        let unique = request.unique();
+        let Some(later) = self.later.get().cloned() else {
+            request.fail(Errno::IO);
+            return self.answered(unique);
+        };
+        let Some(waiting) = request.wait() else {
+            return self.answered(unique);
+        };
+        let again = later.clone();
+        let wake = Box::new(move || again.after(Duration::ZERO, waiting));
+        let due = self.owner.state().park(seen, wake);
+        if let Some(wake) = due {
+            wake();
+        }
+    }
+
+    /// The program has its answer to `unique`: its entry may leave the ring.
+    fn answered(&self, unique: u64) {
+        if let Err(e) = self.owner.answered(unique) {
+            log(format_args!(
+                "what the server holds could not be let go: {e}"
+            ));
+        }
+    }
+
+    /// Begin again after a loss, once no file it took is open.
+    fn clear_if_done(&self) {
+        if !self.owner.holder(|h| h.lost) || self.client.any_lost() {
+            return;
+        }
+        match self.owner.clear() {
+            Ok(true) => {
+                if let Some(link) = lock(&self.link).as_ref() {
+                    link.renew();
+                }
+            }
+            Ok(false) => {}
+            Err(e) => log(format_args!("a lost log could not be set aside: {e}")),
+        }
+    }
+
+    /// The one place a request goes to the owned answers or to the server.
+    fn dispatch(&self, asked: &mut Asked<'_, '_>, call: Call<'_>) -> Handled {
+        match self.own(asked, &call)? {
+            Some(reply) => Ok(reply),
+            None => self.served(asked, call),
+        }
+    }
+
+    /// Answered by the server; the handlers here never ask who owns what.
+    fn served(&self, asked: &mut Asked<'_, '_>, call: Call<'_>) -> Handled {
+        if matches!(
+            call,
+            Call::Write { .. }
+                | Call::Create { .. }
+                | Call::Mkdir { .. }
+                | Call::Mknod { .. }
+                | Call::Symlink { .. }
+                | Call::Unlink { .. }
+                | Call::Rmdir { .. }
+                | Call::Rename { .. }
+                | Call::Link { .. }
+                | Call::Setattr { .. }
+        ) {
+            probe::at(Point::Plain, asked.unique);
+        }
+        Ok(match call {
+            Call::Lookup { name } => self.lookup(asked, name)?,
+            Call::Forget { lookups } => self.forget([(asked.node, lookups)]),
+            Call::BatchForget { pairs } => {
+                let pairs = pairs.chunks_exact(16).filter_map(|pair| {
+                    let (node, count) = pair.split_first_chunk::<8>()?;
+                    let count = u64::from_ne_bytes(*count.first_chunk()?);
+                    Some((NodeId(u64::from_ne_bytes(*node)), count))
+                });
+                self.forget(pairs)
+            }
+            Call::Getattr { .. } => self.getattr(asked)?,
+            Call::Setattr { handle, changes } => self.setattr(asked, handle, changes)?,
+            Call::Readlink => self.readlink(asked)?,
+            Call::Symlink { name, target } => {
+                self.make(asked, name, nfs::Special::Symlink(target), 0o777)?
+            }
+            Call::Mknod { name, mode, rdev } => self.mknod(asked, name, mode, rdev)?,
+            Call::Mkdir { name, mode } => {
+                self.make(asked, name, nfs::Special::Directory, mode & 0o7777)?
+            }
+            Call::Unlink { name } | Call::Rmdir { name } => self.remove(asked, name)?,
+            Call::Rename {
+                name,
+                to,
+                new_name,
+                flags,
+            } => self.rename(asked, name, NodeId(to), new_name, flags)?,
+            Call::Link { node, name } => self.link(asked, NodeId(node), name)?,
+            Call::Open {
+                directory: true, ..
+            } => Reply::Data(reply::opened(0, 0).to_vec()),
+            Call::Open { flags, .. } => self.open(asked, flags)?,
+            Call::Create { name, flags, mode } => self.create(asked, name, flags, mode)?,
+            Call::Read {
+                handle,
+                offset,
+                size,
+            } => self.read(handle, offset, size)?,
+            Call::Write {
+                handle,
+                offset,
+                data,
+                append,
+                writeback,
+                kill,
+            } => self.write(asked, handle, offset, data, append && !writeback, kill)?,
+            Call::Readdir {
+                handle,
+                offset,
+                size,
+                plus: false,
+            } => self.unowned_list(asked, handle, offset, size)?,
+            Call::Release {
+                directory: false,
+                handle,
+                flock,
+            } => self.release(asked, handle, flock)?,
+            Call::Release { handle, .. } => self.releasedir(asked.node, handle)?,
+            Call::Destroy => Reply::Data(Vec::new()),
+            Call::Flush { handle, owner } => self.flush(asked, handle, owner)?,
+            Call::Fsync {
+                directory, handle, ..
+            } => self.fsync(asked, (!directory).then_some(handle))?,
+            Call::Statfs => self.statfs(asked)?,
+            Call::Getlk {
+                handle,
+                owner,
+                lock,
+            } => self.getlk(handle, owner, lock)?,
+            Call::Setlk {
+                handle,
+                owner,
+                lock,
+                wait,
+                ..
+            } => self.setlk(asked, handle, owner, lock, wait)?,
+            // Our server has no extended attributes, and the kernel stops
+            // asking; it does the rest itself or says it cannot.
+            Call::Setxattr { .. }
+            | Call::Getxattr { .. }
+            | Call::Listxattr { .. }
+            | Call::Removexattr { .. }
+            | Call::Fallocate { .. }
+            | Call::Lseek { .. }
+            | Call::CopyFileRange { .. }
+            | Call::Readdir { plus: true, .. } => Reply::Fail(Errno::NOSYS),
+            // The transport's own.
+            Call::Interrupt { .. } => Reply::Fail(Errno::NOSYS),
+        })
+    }
+}
+
+/// Answer, then let go of the slots: a successor that finds the request
+/// unanswered must find its server calls too.
+fn call_and_keep<T>(request: Request, answer: impl FnOnce(Request), held: T) -> T {
+    answer(request);
+    held
+}
+
+/// The server's handle: 16 bytes.
+fn handle(bytes: &[u8]) -> io::Result<Handle> {
+    let why = "a file handle of another length than the server's";
+    bytes
+        .try_into()
+        .map(Handle)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, why))
+}
+
+/// The attributes of `node` as they are shown, which a reply about it needs.
+fn held_node(state: &crate::owner::State, node: NodeId) -> Result<Attr, Errno> {
+    state.tree.attr(node).ok_or(Errno::STALE)
+}
+
+/// The handle of `node`, which a call that goes to the server needs.
+fn held(state: &crate::owner::State, node: NodeId) -> Result<Handle, Step> {
+    let found = if node == ROOT || state.tree.attr(node).is_some() {
+        state.tree.handle(node)
+    } else {
+        None
+    };
+    found.ok_or_else(|| Step::fail(Errno::STALE))
+}
+
+impl fuse::Filesystem for Mount {
+    fn handle(&self, request: Request) {
+        self.run(request);
+    }
+
+    fn refused(&self, unique: u64) {
+        self.answered(unique);
+    }
+}

@@ -88,7 +88,10 @@ fn a_torn_entry_ends_the_log() -> io::Result<()> {
         drop(ring);
         let ring = Ring::open(&folder.0, OWNER)?;
         assert_eq!(ring.last(), Some(Position(3)), "after cut at {cut}");
-        assert_eq!(ring.answered(Boot(1), Mount(2), 30), Some(300));
+        assert_eq!(
+            ring.answered(Boot(1), Mount(2), 30).map(|s| s.result),
+            Some(300)
+        );
     }
     Ok(())
 }
@@ -160,7 +163,8 @@ fn a_read_is_the_file_the_changes_make() -> io::Result<()> {
         }
         let offset = random(100);
         let mut got = vec![0xee; LENGTH];
-        let plan = ring.read(NODE, offset, &mut got)?;
+        // The server holds `released` and no more, so every entry kept is one.
+        let plan = ring.read(NODE, offset, &mut got, None)?;
         let theirs = server.get(usize::try_from(released).unwrap_or(0));
         let theirs = theirs.ok_or(io::ErrorKind::NotFound)?;
         for run in plan.server {

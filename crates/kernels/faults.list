@@ -73,6 +73,7 @@ mut_ownership_delegation_ignored
 mut_ownership_floor_ignored
 mut_ownership_gap_applied
 mut_ownership_generation_ignored
+mut_ownership_loss_uncounted
 mut_ownership_wake_keeps_copy
 mut_ownership_truncate_uncut
 mut_ownership_grace_grants
@@ -121,6 +122,8 @@ mut_ownership_unplaced_admitted
 mut_ownership_unplaced_busy_lent
 mut_ownership_moving_above_lent
 mut_ownership_renew_slept_past
+mut_ownership_awaited_leaves
+mut_ownership_set_aside_awaited
 mut_ownership_redo_stranger
 mut_ownership_two_names_refused
 mut_ownership_overdue_ignored
@@ -132,3 +135,5 @@ mut_ownership_overdue_released
 mut_ownership_grant_cooled
 mut_ownership_ancestor_lent
 mut_ownership_running_place_trusted
+mut_ownership_handle_before_durable
+mut_ownership_durable_entry_read

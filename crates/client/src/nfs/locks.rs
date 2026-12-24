@@ -3,7 +3,8 @@
 //! What is held is kept by range, so that a restarted server can be told.
 use super::{
     Client, ClientId, Error, LockOwner, Locks, OpenId, Opened, Request, Result, Stateid,
-    compound::Ops, open::stateid,
+    compound::Ops,
+    open::{Target, stateid},
 };
 use glidenfs_kernels::{
     opcode::OpCode,
@@ -79,7 +80,7 @@ impl Opened {
     }
 
     /// `owner` was given `range` under `stateid`.
-    fn locked(&mut self, owner: LockOwner, stateid: Stateid, range: Range) {
+    pub(super) fn locked(&mut self, owner: LockOwner, stateid: Stateid, range: Range) {
         let at = self.locks.iter().position(|l| l.owner == owner);
         let at = at.unwrap_or_else(|| {
             self.locks.push(Locks {
@@ -134,6 +135,26 @@ impl Client {
     }
 }
 
+fn locku_ops(handle: &[u8], lock: Stateid, range: Range) -> Result<Ops> {
+    let mut ops = Ops::on(handle, OpCode::Locku)?;
+    let (offset, length) = span(range);
+    let out = &mut ops.bytes;
+    out.words(&[kind(range), 0]);
+    out.0.extend_from_slice(&lock.0);
+    out.quad(offset);
+    out.quad(length);
+    Ok(ops)
+}
+
+impl Client {
+    /// LOCKU of a range that was given and could not be written down.
+    fn return_lock(&self, held: &Target, lock: Stateid, range: Range) -> Result<()> {
+        let answer = self.call(&held.cred, || locku_ops(&held.handle, lock, range))?;
+        answer.results().on(OpCode::Locku)?;
+        Ok(())
+    }
+}
+
 impl Request<'_> {
     /// Lock `range` of an open file for `owner`, the program's name for itself.
     pub fn lock(&mut self, open: OpenId, owner: LockOwner, range: Range) -> Result<()> {
@@ -152,8 +173,16 @@ impl Request<'_> {
         let recorded = client
             .store
             .change_open(open, &mut |now| now.locked(owner, id, range));
-        // Closed while the lock was on its way.
-        recorded.then_some(()).ok_or(Error::NotOpen)
+        match recorded {
+            // Closed while the lock was on its way.
+            Ok(recorded) => recorded.then_some(()).ok_or(Error::NotOpen),
+            // A lock that cannot be written down could not be reclaimed: it
+            // is given back before the program hears.
+            Err(full) => {
+                self.client.return_lock(&held, id, range)?;
+                Err(full.into())
+            }
+        }
     }
 
     /// Release `range` of what `owner` holds under `open`.
@@ -169,19 +198,12 @@ impl Request<'_> {
         let answer = self.once(&held.cred, || {
             let lock = client.view(open, |now, _| now.lock_stateid(owner))?;
             let lock = lock.ok_or(Error::NotOpen)?;
-            let mut ops = Ops::on(&held.handle, OpCode::Locku)?;
-            let (offset, length) = span(range);
-            let out = &mut ops.bytes;
-            out.words(&[kind(range), 0]);
-            out.0.extend_from_slice(&lock.0);
-            out.quad(offset);
-            out.quad(length);
-            Ok(ops)
+            locku_ops(&held.handle, lock, range)
         })?;
         let id = stateid(answer.results().on(OpCode::Locku)?)?;
         client
             .store
-            .change_open(open, &mut |now| now.unlocked(owner, id, range));
+            .change_open(open, &mut |now| now.unlocked(owner, id, range))?;
         Ok(())
     }
 

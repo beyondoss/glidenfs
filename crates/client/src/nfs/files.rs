@@ -113,6 +113,16 @@ impl Client {
         })
     }
 
+    /// The room of the file system `handle` is in.
+    pub fn space(&self, cred: &Cred, handle: &[u8]) -> Result<attr::Usage> {
+        let answer = self.call(cred, || {
+            let mut ops = Ops::on(handle, OpCode::Getattr)?;
+            attr::wanted_space(&mut ops.bytes);
+            Ok(ops)
+        })?;
+        attr::read_space(answer.results().on(OpCode::Getattr)?)
+    }
+
     /// The export's root.
     pub fn root(&self, cred: &Cred) -> Result<Node> {
         let answer = self.call(cred, || {

@@ -1,0 +1,17 @@
+A new object is named by its handle before its create is durable: a crash of
+the server leaves the entry naming what is gone.
+verus: refused
+tests: a_new_object_is_named_by_id_until_its_create_is_durable
+diff --git a/crates/kernels/src/ownership/holder/keep.rs b/crates/kernels/src/ownership/holder/keep.rs
+index 21d385c0..7df9a9be 100644
+--- a/crates/kernels/src/ownership/holder/keep.rs
++++ b/crates/kernels/src/ownership/holder/keep.rs
+@@ -33,7 +33,7 @@ pub fn named_by_handle(create: Option<Position>, durable: Position) -> (result:
+         result <==> (create matches Some(at) ==> at.0 <= durable.0),
+ {
+     match create {
+-        Some(at) => at.0 <= durable.0,
++        Some(_) => true,
+         None => true,
+     }
+ }

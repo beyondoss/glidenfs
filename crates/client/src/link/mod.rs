@@ -13,13 +13,14 @@
 //! copy, the kernel says [`Tell::NewOwner`] and the link ends.
 //!
 //! [`Tell::NewOwner`]: glidenfs_kernels::ownership::holder::Tell::NewOwner
+mod restart;
 mod rpc;
 mod talk;
 
 pub use crate::nfs::{Cred, Route};
 use crate::{log, owner::Owner, sync::lock, tree::Handle};
 use glidenfs_kernels::ownership::{
-    GrantId, Node,
+    GrantId, Node, Position,
     holder::{Clock, Event},
 };
 use glidenfs_wire::owner::{AdoptLock, Adopted, Made, OwnerId, SessionId};
@@ -34,8 +35,7 @@ use std::{
 };
 use talk::{Talk, Turn};
 
-/// How often the sender looks again when nothing woke it: the kernel's due
-/// list moves with time.
+/// How often a sleep's caller looks again when nothing woke it.
 const TICK: Duration = Duration::from_millis(20);
 /// The first and the longest pause before a connection is opened again.
 const PAUSE: Duration = Duration::from_millis(5);
@@ -74,6 +74,8 @@ pub struct Adoption {
 pub trait Host: Send + Sync {
     /// The NFS session the calls are made under, once there is one.
     fn session(&self) -> Option<SessionId>;
+    /// The server no longer knows session `old`: make another.
+    fn session_gone(&self, old: SessionId);
     /// The time and the platform's generation.
     fn clock(&self) -> Clock;
     /// The holder's own chain of the folder the server names by these fileids,
@@ -81,6 +83,13 @@ pub trait Host: Send + Sync {
     fn lent(&self, fileids: &[u64]) -> Node;
     /// What `grant` alone protects.
     fn adoption(&self, grant: GrantId) -> Adoption;
+    /// The server cannot tell which folder a file of the change at `at` is
+    /// in: look the file up by a name it has there, which makes the server
+    /// remember. False: it has no such name.
+    fn place(&self, at: Position) -> io::Result<bool>;
+    /// The server made an object again, after a crash: what was open on
+    /// `old` is open on `new`.
+    fn rehandled(&self, old: &Handle, new: &Handle) -> io::Result<()>;
     /// The server has a page of it, under these stateids.
     fn adopted(&self, grant: GrantId, page: &Adopted) -> io::Result<()>;
 }
@@ -158,6 +167,12 @@ impl Link {
     /// End [`Link::run`].
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.owner.poke();
+    }
+
+    /// The owner id is spent: end [`Link::run`] with [`Ended::NewOwner`].
+    pub fn renew(&self) {
+        lock(&self.talk).renew();
         self.owner.poke();
     }
 
@@ -271,6 +286,7 @@ impl Link {
             let events = talk.events();
             let turn = talk.turn(&self.owner, self.host.as_ref());
             let own = talk.events() - events;
+            let sleeps = talk.sleeps(&self.owner, self.host.as_ref());
             drop(talk);
             let records = match turn {
                 Ok(Turn::Send(records)) => records,
@@ -288,8 +304,9 @@ impl Link {
                 log(format_args!("owner link: {e}"));
                 return;
             }
-            if records.is_empty() {
-                self.owner.wait(before + own, TICK);
+            // An event of this turn may have made something due at once.
+            if records.is_empty() && own == 0 {
+                self.owner.wait(before, sleeps);
             }
         }
     }

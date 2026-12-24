@@ -48,10 +48,10 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
             ..Attr::default()
         },
     )?;
-    tree.opened(old)?;
+    tree.opened(old, 1)?;
     assert!(tree.keeps(old));
 
-    let new = made(Position(1));
+    let new = made(0, Position(1));
     let folder = Object::Held {
         handle: Bytes(&[1; 16]),
     };
@@ -95,7 +95,7 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
     assert_eq!(tree.chains(new), [vec![ROOT, new]]);
     let shown = [tree.attr(ROOT), tree.attr(new)];
     assert_eq!(shown[1].map(|a| (a.size, a.modified)), Some((2, at(4))));
-    assert!(tree.closed(old)?);
+    assert!(tree.closed(old, 1)?);
 
     // Two entries leave, the second laid twice by a death between the record
     // and the unlink.
@@ -110,5 +110,85 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
         next.apply(Position(i as u64 + 1), new, at(i as u64 + 1), change)?;
     }
     assert_eq!([next.attr(ROOT), next.attr(new)], shown);
+    Ok(())
+}
+
+/// A node the program has open, or that unsent changes are about, is never the
+/// one dropped, and a full table says so to the program that asked: a unit
+/// test, because filling the mount's million records is not a test.
+#[test]
+fn a_full_table_drops_only_what_nothing_uses() -> io::Result<()> {
+    let file = Kept::create(memory()?, GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let folder = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), folder)?;
+    let learnt = |tree: &mut Tree, n: u8| tree.learn(ROOT, &[n], Handle([n; 16]), Attr::default());
+    let open = learnt(&mut tree, 2)?;
+    tree.opened(open, 2)?;
+    let changed = learnt(&mut tree, 3)?;
+    let set = SetAttr {
+        size: Some(7),
+        ..SetAttr::default()
+    };
+    let object = Object::Held {
+        handle: Bytes(&[3; 16]),
+    };
+    tree.apply(
+        Position(1),
+        changed,
+        at(1),
+        &Change::Setattr { object, set },
+    )?;
+    let idle = learnt(&mut tree, 4)?;
+    // Sixteen records: the root, these three, and twelve the kernel knows.
+    for n in 5..17 {
+        let node = learnt(&mut tree, n)?;
+        tree.looked_up(node)?;
+    }
+    learnt(&mut tree, 17)?;
+    assert!(tree.attr(idle).is_none(), "the unused one went");
+    assert!(tree.attr(open).is_some() && tree.attr(changed).is_some());
+    let next = learnt(&mut tree, 18)?;
+    tree.looked_up(next)?;
+    let full = learnt(&mut tree, 19).map_err(|e| e.kind());
+    assert_eq!(full, Err(io::ErrorKind::OutOfMemory));
+    Ok(())
+}
+
+/// An answer asked before a file was written, arriving after the file left the
+/// tree, is one for its folder to ask again.
+#[test]
+fn an_evicted_nodes_last_change_stays_with_its_folder() -> io::Result<()> {
+    let memory = memory()?;
+    let file = Kept::create(Arc::clone(&memory), GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let root = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), root)?;
+    let attr = Attr {
+        links: 1,
+        ..Attr::default()
+    };
+    let child = tree.learn(ROOT, b"child", Handle([2; 16]), attr)?;
+    let asked = tree.mark(Position(0));
+    let write = Change::Write {
+        file: Object::Held {
+            handle: Bytes(&[2; 16]),
+        },
+        offset: 0,
+        data: Bytes(b"abc"),
+    };
+    tree.apply(Position(1), child, at(1), &write)?;
+    tree.lay(Position(1), child, at(1), &write)?;
+    assert!(!tree.changed_since(ROOT, asked));
+    assert!(tree.evict(child)?);
+    assert!(tree.changed_since(ROOT, asked));
     Ok(())
 }

@@ -25,7 +25,7 @@ use glidenfs_wire::{
 use std::{
     collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
-    io,
+    io::{self, Read},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
@@ -33,6 +33,8 @@ use std::{
 /// The length of one segment. An entry never crosses one.
 const SEGMENT: u64 = 8 << 20;
 const SUFFIX: &str = "ring";
+/// The file of the owner id, in the ring's folder.
+const IDENTITY: &str = "owner";
 /// Where a segment's first entry is.
 const PAGE: u64 = format::PAGE as u64;
 
@@ -200,6 +202,9 @@ impl Ring {
             return Ok(false);
         }
         if !whole_to_its_end {
+            crate::log(format_args!(
+                "the log ends at a torn entry, position {expected}: it was not made"
+            ));
             // What lies past a torn entry must not be read as one once new
             // entries end where it starts.
             file.set_len(at)?;
@@ -243,6 +248,11 @@ impl Ring {
     /// The last entry's position, if the log holds one.
     pub fn last(&self) -> Option<Position> {
         self.entries.back().map(|m| m.stamp.position)
+    }
+
+    /// The owner id the log is under.
+    pub fn owner(&self) -> OwnerId {
+        self.owner
     }
 
     /// The stamps of the entries held, oldest first.
@@ -327,13 +337,45 @@ impl Ring {
         Ok(Some(Entry { stamp, bytes }))
     }
 
-    /// The result of the entry that request `unique` of this boot and mount
-    /// wrote, if it wrote one that is still held.
-    pub fn answered(&self, boot: Boot, mount: Mount, unique: u64) -> Option<u64> {
+    /// The entry that request `unique` of this boot and mount wrote, if it
+    /// wrote one that is still held.
+    pub fn answered(&self, boot: Boot, mount: Mount, unique: u64) -> Option<Stamp> {
         let mut newest_first = self.entries.iter().rev().map(|m| m.stamp);
-        newest_first
-            .find(|s| s.boot == boot && s.mount == mount && s.unique == unique)
-            .map(|s| s.result)
+        newest_first.find(|s| s.boot == boot && s.mount == mount && s.unique == unique)
+    }
+
+    /// What this log was lost with is kept beside it, and a new one begins
+    /// under a new owner id: the server may still get an old change under the
+    /// old one. Returns the new id.
+    pub fn set_aside(&mut self, loss: u64) -> io::Result<OwnerId> {
+        let aside = self.folder.join(format!("lost-{loss}"));
+        std::fs::create_dir_all(&aside)?;
+        // Newest first, so that what a death leaves behind is a prefix.
+        while let Some((first, _)) = self.segments.pop_back() {
+            let from = name(&self.folder, first);
+            std::fs::rename(&from, name(&aside, first))?;
+        }
+        self.entries.clear();
+        self.data.clear();
+        self.released += 1;
+        self.end = PAGE;
+        self.owner = new_identity(&self.folder)?;
+        Ok(self.owner)
+    }
+
+    /// Forget every entry and take a new owner id: the server holds nothing of
+    /// this log that is still wanted.
+    pub fn begin_again(&mut self) -> io::Result<OwnerId> {
+        // Newest first, so that what a death leaves behind is a prefix.
+        while let Some((first, _)) = self.segments.pop_back() {
+            std::fs::remove_file(name(&self.folder, first))?;
+        }
+        self.entries.clear();
+        self.data.clear();
+        self.released += 1;
+        self.end = PAGE;
+        self.owner = new_identity(&self.folder)?;
+        Ok(self.owner)
     }
 
     /// The server holds everything up to `upto` durably: forget those entries,
@@ -362,6 +404,30 @@ impl Ring {
         }
         Ok(())
     }
+}
+
+/// The owner id kept in `folder`, made there if it has none.
+pub fn identity(folder: &Path) -> io::Result<OwnerId> {
+    match std::fs::read(folder.join(IDENTITY)) {
+        Ok(found) => {
+            let bytes = found.try_into().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "an owner id of another length")
+            })?;
+            Ok(OwnerId(u128::from_le_bytes(bytes)))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => new_identity(folder),
+        Err(e) => Err(e),
+    }
+}
+
+/// Replace the owner id of `folder` with a fresh one.
+fn new_identity(folder: &Path) -> io::Result<OwnerId> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let staged = folder.join(IDENTITY).with_extension("new");
+    std::fs::write(&staged, bytes)?;
+    std::fs::rename(&staged, folder.join(IDENTITY))?;
+    Ok(OwnerId(u128::from_le_bytes(bytes)))
 }
 
 /// The whole entry at `at`, if one starts there and fits in `most` bytes.

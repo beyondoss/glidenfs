@@ -1,11 +1,12 @@
 //! The small kernels, case by case.
-use glidenfs_kernels::ownership::holder::{self, Clock, Due, Holder, Room};
+use glidenfs_kernels::ownership::holder::{self, Clock, Due, Event, Holder, Room, gone, step};
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
 use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
-use glidenfs_kernels::ownership::valid::{Data, From, plan};
+use glidenfs_kernels::ownership::valid::{Data, From, is_source, plan};
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId, Position, Principal,
+    Boot, CAP_BYTES, CAP_ENTRIES, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId, Position,
+    Principal,
 };
 
 /// Each byte of `lo .. hi` as the plan has it.
@@ -32,6 +33,16 @@ fn a_truncate_cuts_the_writes_before_it() {
         bytes(&log, 200, 9, 11),
         [Some(From::Ring { entry: 0 }), Some(From::Zero)]
     );
+}
+
+#[test]
+fn an_entry_the_server_holds_durably_is_not_read_from_the_log() {
+    let durable = Some(Position(7));
+    assert!(!is_source(Position(6), durable));
+    assert!(!is_source(Position(7), durable));
+    assert!(is_source(Position(8), durable));
+    // A file the server has no name for yet is the log's alone.
+    assert!(is_source(Position(6), None));
 }
 
 #[test]
@@ -81,6 +92,23 @@ fn only_a_file_with_one_name_is_remembered() {
     for (links, known) in [(2, Some(chain.clone())), (0, Some(chain)), (1, None)] {
         assert!(touched(links, known).is_empty(), "{links}");
     }
+}
+
+#[test]
+fn a_file_open_at_a_loss_stays_gone() {
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let mut h = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, Boot(1));
+    let since = h.losses;
+    for event in [Event::Failed, Event::Failed, Event::Cleared] {
+        h = step(h, event, clock).0;
+        assert!(gone(since, h.losses), "gone for good");
+    }
+    assert!(!h.lost, "a cleared holder starts again");
+    assert_eq!(h.losses, since + 1, "one loss, however often it is said");
+    assert!(!gone(h.losses, h.losses), "a file opened since is served");
 }
 
 fn chain(nodes: &[u64]) -> Node {

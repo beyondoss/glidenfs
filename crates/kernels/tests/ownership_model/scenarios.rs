@@ -591,3 +591,23 @@ fn own_rename_of_an_unplaced_file() {
     };
     check(scenario, &[ACROSS]);
 }
+
+/// The worker dies between logging a change and answering it, with the server
+/// making it durable meanwhile, and a change failing: the entry stays for the
+/// successor to answer from.
+#[test]
+fn answered_again() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        crashes: 1,
+        fails: 1,
+        slow: true,
+        pending: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, LOST]);
+}

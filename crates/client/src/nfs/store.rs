@@ -101,6 +101,15 @@ pub enum OpenState {
     Open(Stateid),
     /// The server revoked it or would not give it back: it is gone.
     Lost,
+    /// Opened under a grant, without the server. Its owners of locks keep
+    /// the holder's name for each in place of a stateid.
+    Local {
+        /// The node it is of.
+        node: u64,
+        /// The grant it was opened under, which a file left with no name is
+        /// still covered by.
+        grant: u64,
+    },
 }
 
 /// One open file.
@@ -120,6 +129,19 @@ pub struct Opened {
     pub state: OpenState,
     /// Its locks.
     pub locks: Vec<Locks>,
+    /// The holder's count of losses when it was made: a later loss takes it.
+    pub since: u64,
+}
+
+/// Why something could not be kept, so the call it was for is not made.
+#[derive(Debug)]
+pub enum Unkept {
+    /// Every record of an open is taken.
+    Opens,
+    /// Every record of a locked range is taken.
+    Locks,
+    /// The record could not be written.
+    Write(std::io::Error),
 }
 
 /// The caller's storage. A write must be visible to the next read, also one by
@@ -129,12 +151,12 @@ pub trait Store: Send + Sync {
     fn session(&self) -> Option<Session>;
     /// Replace it. Under a new session ID every slot's sequence is 0; the
     /// requests kept stay.
-    fn set_session(&self, session: Session);
+    fn set_session(&self, session: Session) -> Result<(), Unkept>;
     /// The last sequence number used on `slot`.
     fn sequence(&self, slot: u32) -> u32;
     /// Record, before it is sent, the sequence number of the request on
     /// `slot` and, if it must not run twice, the request. Replaces both.
-    fn set_slot(&self, slot: u32, sequence: u32, kept: Option<KeptRef<'_>>);
+    fn set_slot(&self, slot: u32, sequence: u32, kept: Option<KeptRef<'_>>) -> Result<(), Unkept>;
     /// The slots that keep a request.
     fn kept(&self) -> Vec<(u32, Kept)>;
     /// Every open.
@@ -143,10 +165,10 @@ pub trait Store: Send + Sync {
     /// is none.
     fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool;
     /// Add an open. False, and nothing changes, if its id is taken.
-    fn add_open(&self, open: Opened) -> bool;
+    fn add_open(&self, open: Opened) -> Result<bool, Unkept>;
     /// Change one open in one step: nothing else reads or changes it while
     /// `change` runs, which must not call the store. False if there is none.
-    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> bool;
+    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> Result<bool, Unkept>;
     /// Forget one.
     fn drop_open(&self, id: OpenId);
 }
@@ -172,20 +194,22 @@ impl Store for Memory {
     fn session(&self) -> Option<Session> {
         self.with(|s| s.session)
     }
-    fn set_session(&self, session: Session) {
+    fn set_session(&self, session: Session) -> Result<(), Unkept> {
         self.with(|s| {
             if s.session.is_none_or(|old| old.id != session.id) {
                 s.slots.values_mut().for_each(|slot| slot.0 = 0);
             }
             s.session = Some(session);
         });
+        Ok(())
     }
     fn sequence(&self, slot: u32) -> u32 {
         self.with(|s| s.slots.get(&slot).map_or(0, |slot| slot.0))
     }
-    fn set_slot(&self, slot: u32, sequence: u32, kept: Option<KeptRef<'_>>) {
+    fn set_slot(&self, slot: u32, sequence: u32, kept: Option<KeptRef<'_>>) -> Result<(), Unkept> {
         let kept = kept.map(KeptRef::to_kept);
         self.with(|s| s.slots.insert(slot, (sequence, kept)));
+        Ok(())
     }
     fn kept(&self) -> Vec<(u32, Kept)> {
         self.with(|s| {
@@ -201,17 +225,17 @@ impl Store for Memory {
     fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool {
         self.with(|s| s.opens.get(&id).map(look).is_some())
     }
-    fn add_open(&self, open: Opened) -> bool {
-        self.with(|s| match s.opens.entry(open.id) {
+    fn add_open(&self, open: Opened) -> Result<bool, Unkept> {
+        Ok(self.with(|s| match s.opens.entry(open.id) {
             std::collections::btree_map::Entry::Vacant(free) => {
                 free.insert(open);
                 true
             }
             std::collections::btree_map::Entry::Occupied(_) => false,
-        })
+        }))
     }
-    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> bool {
-        self.with(|s| s.opens.get_mut(&id).map(change).is_some())
+    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> Result<bool, Unkept> {
+        Ok(self.with(|s| s.opens.get_mut(&id).map(change).is_some()))
     }
     fn drop_open(&self, id: OpenId) {
         self.with(|s| s.opens.remove(&id));

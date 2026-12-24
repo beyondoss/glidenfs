@@ -18,6 +18,7 @@ use super::inv;
 use super::locks::binds;
 use super::locks::locked;
 use super::log::{numbered_in, unsent};
+use super::lose;
 use super::{Held, Holder, Node, Tell};
 use crate::ownership::{GrantId, Millis, Position};
 
@@ -34,6 +35,7 @@ fn extend(h: Holder, sent: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.losses == h.losses,
         inv(result),
         result == (Holder { until: result.until, ..h }),
         result.until == h.until || result.until.0 <= trusted(sent, h.lease),
@@ -60,6 +62,7 @@ pub(super) fn granted(
     requires
         inv(h),
     ensures
+        result.losses == h.losses,
         inv(result),
         result.base == if number.0 > h.seen.0 && !h.lost && !h.rejoining && h.entries@.len() == 0
             && upto.0 > h.base.0 {
@@ -93,6 +96,7 @@ pub(super) fn renewed(h: Holder, sent: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.losses == h.losses,
         inv(result),
         result.base == h.base,
         result.entries == h.entries,
@@ -117,13 +121,15 @@ pub(super) fn refused(h: Holder) -> (result: Holder)
         result.locks == h.locks,
         result.crossings == h.crossings,
         result.lost == (h.lost || h.entries@.len() > 0 || h.locks@.len() > 0),
+        result.losses >= h.losses,
+        !h.lost && result.lost && h.losses < u64::MAX ==> result.losses > h.losses,
 {
     let mut h = h;
-    if h.entries.len() > 0 || h.locks.len() > 0 {
-        h.lost = true;
-    }
     h.grants = Vec::new();
     h.until = Millis(0);
+    if h.entries.len() > 0 || h.locks.len() > 0 {
+        h = lose(h);
+    }
     h
 }
 
@@ -139,6 +145,7 @@ pub(super) fn recall(h: Holder, number: GrantId, now: Millis) -> (result: (Holde
     requires
         inv(h),
     ensures
+        result.0.losses == h.losses,
         inv(result.0),
         result.0.base == h.base,
         result.0.entries == h.entries,
@@ -177,6 +184,7 @@ pub(super) fn adopted(h: Holder, number: GrantId) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.losses == h.losses,
         inv(result),
         result.base == h.base,
         result.entries == h.entries,
@@ -215,6 +223,7 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
     requires
         inv(h),
     ensures
+        result.0.losses == h.losses,
         inv(result.0),
         result.0.base == h.base,
         result.0.entries == h.entries,

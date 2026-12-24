@@ -12,9 +12,12 @@ mod record;
 
 pub use record::Handle;
 
-use crate::kept::{Kept, Records, Slot};
+use crate::{
+    cache,
+    kept::{Kept, Records, Slot},
+};
 use effect::Role;
-use glidenfs_kernels::ownership::{Node as Chain, NodeId, Position};
+use glidenfs_kernels::ownership::{GrantId, Node as Chain, NodeId, Position, valid};
 use glidenfs_wire::{
     attr::{Attr, FileType, Time},
     codec::Bytes,
@@ -22,7 +25,7 @@ use glidenfs_wire::{
 };
 use record::NodeRecord;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
 };
 
@@ -37,9 +40,14 @@ const INO: u64 = 1 << 52;
 /// The most folders above a node: a path of `PATH_MAX`.
 const DEPTH: usize = 2048;
 
-/// The id of the object the entry at `position` makes.
-pub fn made(position: Position) -> NodeId {
-    NodeId(MADE | position.0)
+/// Positions of one log fit below this; the count of losses before it goes
+/// above, because a log begun after a loss numbers its entries anew.
+const LOG: u32 = 41;
+
+/// The id of the object the entry at `position` makes, in the log begun after
+/// `losses` losses.
+pub fn made(losses: u64, position: Position) -> NodeId {
+    NodeId(MADE | (losses % (1 << (51 - LOG))) << LOG | position.0)
 }
 
 /// The number `stat` shows.
@@ -58,6 +66,33 @@ pub enum Find {
     Unknown,
 }
 
+/// How far the log was with the server when it was asked: its answer has every
+/// change up to there, and maybe none after.
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    /// Which log: each begins its positions anew.
+    log: u64,
+    durable: Position,
+}
+
+/// What a server's answer did to a node's attributes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refreshed {
+    /// They are the server's now.
+    Laid(Attr),
+    /// Ours stay: the answer is older than what is known here.
+    Kept(Attr),
+}
+
+impl Refreshed {
+    /// What the node shows.
+    pub fn shown(self) -> Attr {
+        match self {
+            Self::Laid(attr) | Self::Kept(attr) => attr,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Names {
     by_name: BTreeMap<Vec<u8>, NodeId>,
@@ -70,8 +105,18 @@ struct Known {
     record: NodeRecord,
     /// The record's attributes with the ring over them.
     now: Attr,
-    opens: u32,
+    /// The opens of it, by their ids: saying one twice changes nothing, so a
+    /// successor may say again what it finds kept.
+    opens: BTreeSet<u64>,
     names: Names,
+    /// The last entry of the log that changed it or, a folder, its names.
+    changed: Position,
+    /// The grant under which the names of this folder are all here.
+    filled: Option<GrantId>,
+    /// The grant under which the attributes are the server's and ours.
+    fresh: Option<GrantId>,
+    /// The text of a symbolic link, once known.
+    target: Option<Vec<u8>>,
 }
 
 /// The nodes of one mount.
@@ -80,6 +125,8 @@ pub struct Tree {
     nodes: HashMap<NodeId, Known>,
     by_handle: HashMap<Handle, NodeId>,
     next: u64,
+    /// How many logs there have been.
+    log: u64,
 }
 
 fn full() -> io::Error {
@@ -100,6 +147,7 @@ impl Tree {
             nodes: HashMap::new(),
             by_handle: HashMap::new(),
             next: ROOT.0 + 1,
+            log: 0,
         };
         for (slot, record) in live {
             if record.id.0 < MADE {
@@ -118,14 +166,24 @@ impl Tree {
             slot,
             record,
             now: record.base,
-            opens: 0,
+            opens: BTreeSet::new(),
             names: Names::default(),
+            changed: Position(0),
+            filled: None,
+            fresh: None,
+            target: None,
         };
         self.nodes.insert(record.id, known);
     }
 
     fn keep(&mut self, record: NodeRecord) -> io::Result<()> {
-        let slot = self.records.insert(&record)?.ok_or_else(full)?;
+        let slot = match self.records.insert(&record)? {
+            Some(slot) => slot,
+            None => {
+                self.sweep()?;
+                self.records.insert(&record)?.ok_or_else(full)?
+            }
+        };
         self.hold(slot, record);
         Ok(())
     }
@@ -156,6 +214,8 @@ impl Tree {
             base: attr,
             laid: Position(0),
             lookups: 1,
+            listings: 0,
+            listed_under: 0,
         })
     }
 
@@ -178,6 +238,8 @@ impl Tree {
                     base: attr,
                     laid: Position(0),
                     lookups: 0,
+                    listings: 0,
+                    listed_under: 0,
                 })?;
                 self.next += 1;
                 id
@@ -246,6 +308,84 @@ impl Tree {
         names.complete.then(all)
     }
 
+    /// Whether every name of `folder` is here, as of `grant`.
+    pub fn is_filled(&self, folder: NodeId, grant: GrantId) -> bool {
+        let known = self.nodes.get(&folder);
+        known.is_some_and(|k| k.filled == Some(grant) && k.names.complete)
+    }
+
+    /// Forget the names of `folder`, before they are all learnt again.
+    pub fn refill(&mut self, folder: NodeId) -> io::Result<()> {
+        let names: Vec<Vec<u8>> = self.known(folder)?.names.by_name.keys().cloned().collect();
+        for name in names {
+            self.unname(folder, &name)?;
+        }
+        self.known(folder)?.names.complete = false;
+        Ok(())
+    }
+
+    /// Every name of `folder` is here: it was listed, or made, under `grant`.
+    pub fn filled(&mut self, folder: NodeId, grant: GrantId) -> io::Result<()> {
+        let known = self.known(folder)?;
+        known.names.complete = true;
+        known.filled = Some(grant);
+        Ok(())
+    }
+
+    /// Whether the attributes of `node` were taken or made under `grant`.
+    pub fn is_fresh(&self, node: NodeId, grant: GrantId) -> bool {
+        self.nodes
+            .get(&node)
+            .is_some_and(|k| k.fresh == Some(grant))
+    }
+
+    /// The attributes of `node` are right under `grant`.
+    pub fn fresh(&mut self, node: NodeId, grant: GrantId) -> io::Result<()> {
+        self.known(node)?.fresh = Some(grant);
+        Ok(())
+    }
+
+    /// The text of the symbolic link `node`, if it is known.
+    pub fn target(&self, node: NodeId) -> Option<&[u8]> {
+        self.nodes.get(&node)?.target.as_deref()
+    }
+
+    /// The server's text of the symbolic link `node`.
+    pub fn set_target(&mut self, node: NodeId, target: Vec<u8>) -> io::Result<()> {
+        self.known(node)?.target = Some(target);
+        Ok(())
+    }
+
+    /// The node the server numbers `fileid`.
+    pub fn of_fileid(&self, fileid: u64) -> Option<NodeId> {
+        let mut known = self.nodes.values().filter(|k| k.record.handle.is_some());
+        known
+            .find(|k| k.record.base.fileid == fileid)
+            .map(|k| k.record.id)
+    }
+
+    /// The folder that names `node`, the first of them.
+    pub fn parent(&self, node: NodeId) -> Option<NodeId> {
+        let [first, second] = self.nodes.get(&node)?.record.parents;
+        [first, second].into_iter().find(|p| p.0 != 0)
+    }
+
+    /// The chain of each name of `node` that is known: two names in one folder
+    /// are its chain twice.
+    pub fn named_chains(&self, node: NodeId) -> Vec<Chain> {
+        let mut all = Vec::new();
+        for chain in self.chains(node) {
+            let folder = chain.len().checked_sub(2).and_then(|at| chain.get(at));
+            let names = folder
+                .and_then(|folder| self.nodes.get(folder))
+                .map_or(0, |k| {
+                    k.names.by_name.values().filter(|n| **n == node).count()
+                });
+            all.extend(std::iter::repeat_n(chain, names.max(1)));
+        }
+        all
+    }
+
     /// What `node` shows now.
     pub fn attr(&self, node: NodeId) -> Option<Attr> {
         self.nodes.get(&node).map(|known| known.now)
@@ -305,6 +445,123 @@ impl Tree {
             .collect()
     }
 
+    /// The server says `name` of `folder` is gone.
+    pub fn removed(&mut self, folder: NodeId, name: &[u8]) -> io::Result<()> {
+        if self.nodes.contains_key(&folder) {
+            self.unname(folder, name)?;
+        }
+        Ok(())
+    }
+
+    /// The server moved `old` of `from` to `new` of `to`.
+    pub fn renamed(&mut self, from: NodeId, old: &[u8], to: NodeId, new: &[u8]) -> io::Result<()> {
+        let moved = match self.nodes.contains_key(&from) {
+            true => self.unname(from, old)?,
+            false => None,
+        };
+        if !self.nodes.contains_key(&to) {
+            return Ok(());
+        }
+        self.unname(to, new)?;
+        match moved {
+            Some(node) if self.nodes.contains_key(&node) => self.name(to, new, node),
+            _ => Ok(()),
+        }
+    }
+
+    /// What to keep before the server is asked, with the log durable there up
+    /// to `durable`.
+    pub fn mark(&self, durable: Position) -> Mark {
+        Mark {
+            log: self.log,
+            durable,
+        }
+    }
+
+    /// Whether `node` was changed in a way an answer asked at `mark` may not
+    /// have. The rule of the log's bytes: an entry the server did not hold
+    /// then is still where they come from.
+    pub fn changed_since(&self, node: NodeId, mark: Mark) -> bool {
+        mark.log != self.log
+            || self
+                .nodes
+                .get(&node)
+                .is_some_and(|known| valid::is_source(known.changed, Some(mark.durable)))
+    }
+
+    /// Lay the server's answer over `node`, unless it was asked before a change
+    /// made here, or the node is already up to date under `held`, the grant it
+    /// is held under now. Shown to the guest kernel so that it notices a
+    /// change, which it does only by size or mtime.
+    pub fn refresh(
+        &mut self,
+        node: NodeId,
+        server: Attr,
+        mark: Mark,
+        held: Option<GrantId>,
+    ) -> io::Result<Refreshed> {
+        let stale = self.changed_since(node, mark);
+        let known = self.nodes.get(&node).ok_or_else(unknown)?;
+        if stale || held.is_some_and(|grant| known.fresh == Some(grant)) {
+            return Ok(Refreshed::Kept(known.now));
+        }
+        let told = |a: &Attr| cache::Told {
+            change: a.change,
+            size: a.size,
+            mtime: a.modified,
+        };
+        let before = (known.record.lookups > 0).then(|| told(&known.record.base));
+        let shown = Attr {
+            modified: cache::shown(before, told(&server)).mtime,
+            ..server
+        };
+        if known.record.base != shown {
+            self.record(node, |record| record.base = shown)?;
+        }
+        self.known(node)?.now = shown;
+        Ok(Refreshed::Laid(shown))
+    }
+
+    /// The node `handle` names, if the kernel was told of one.
+    pub fn of_handle(&self, handle: Handle) -> Option<NodeId> {
+        self.by_handle.get(&handle).copied()
+    }
+
+    /// Whether no node is kept: the memory file is new.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Changes were lost: nothing they showed is so. Names and attributes are
+    /// the server's to say again.
+    pub fn forget_unsent(&mut self) {
+        for known in self.nodes.values_mut() {
+            known.names = Names::default();
+            known.now = known.record.base;
+            known.changed = Position(0);
+        }
+        self.log += 1;
+    }
+
+    /// A new log numbers its entries from wherever the server says: no record
+    /// has seen any of them.
+    pub fn new_log(&mut self) -> io::Result<()> {
+        self.log += 1;
+        self.nodes
+            .values_mut()
+            .for_each(|known| known.changed = Position(0));
+        let laid: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|known| known.record.laid > Position(0))
+            .map(|known| known.record.id)
+            .collect();
+        for node in laid {
+            self.record(node, |record| record.laid = Position(0))?;
+        }
+        Ok(())
+    }
+
     /// Record that the kernel is being told of `node`, before the reply.
     pub fn looked_up(&mut self, node: NodeId) -> io::Result<()> {
         self.record(node, |record| record.lookups += 1)
@@ -317,16 +574,51 @@ impl Tree {
         })
     }
 
-    /// Drop a node the kernel does not know, that no program has open and that
-    /// no unsent entry is about: its folders are then not fully listed.
+    /// Whether `node` may be forgotten: not one the kernel knows, a program
+    /// has open, or the ring still says something of. One made here without a
+    /// handle yet, or showing more than its record, is the last.
+    fn unused(&self, node: NodeId, known: &Known) -> bool {
+        node != ROOT
+            && known.record.lookups == 0
+            && known.opens.is_empty()
+            && known.record.handle.is_some()
+            && known.now == known.record.base
+    }
+
+    /// Every record is taken: drop those that were forgotten while something
+    /// still needed them. A folder of a node that stays, stays.
+    fn sweep(&mut self) -> io::Result<()> {
+        let parents: HashSet<NodeId> = self
+            .nodes
+            .values()
+            .flat_map(|known| known.record.parents)
+            .collect();
+        let unused: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|(node, known)| !parents.contains(node) && self.unused(**node, known))
+            .map(|(node, _)| *node)
+            .collect();
+        for node in unused {
+            self.evict(node)?;
+        }
+        Ok(())
+    }
+
+    /// Drop a node nothing uses: its folders are then not fully listed.
     pub fn evict(&mut self, node: NodeId) -> io::Result<bool> {
         let Some(known) = self.nodes.get(&node) else {
             return Ok(false);
         };
-        if node == ROOT || known.record.lookups > 0 || known.opens > 0 {
+        if !self.unused(node, known) {
             return Ok(false);
         }
-        let Known { slot, record, .. } = *known;
+        let Known {
+            slot,
+            record,
+            changed,
+            ..
+        } = *known;
         self.records.remove(slot)?;
         self.nodes.remove(&node);
         if let Some(handle) = record.handle {
@@ -334,6 +626,10 @@ impl Tree {
         }
         for folder in record.parents {
             if let Some(folder) = self.nodes.get_mut(&folder) {
+                // What it knew of its last change goes with it, so the
+                // folder keeps that: an older answer for the name is not to
+                // be learnt as new.
+                folder.changed = folder.changed.max(changed);
                 folder.names.by_name.retain(|_, id| *id != node);
                 folder.names.complete = false;
             }
@@ -341,29 +637,80 @@ impl Tree {
         Ok(true)
     }
 
-    /// A program opened `node`.
-    pub fn opened(&mut self, node: NodeId) -> io::Result<()> {
-        self.known(node)?.opens += 1;
+    /// A directory handle that keeps a listing is about to be answered.
+    pub fn listing_opened(&mut self, node: NodeId) -> io::Result<()> {
+        self.record(node, |record| {
+            record.listings = record.listings.saturating_add(1)
+        })
+    }
+
+    /// Such a handle was released.
+    pub fn listing_closed(&mut self, node: NodeId) -> io::Result<()> {
+        self.record(node, |record| {
+            record.listings = record.listings.saturating_sub(1)
+        })
+    }
+
+    /// The kept listing of `node` was read anew under `grant`.
+    pub fn listing_read(&mut self, node: NodeId, grant: GrantId) -> io::Result<()> {
+        if self.listed_under(node) == Some(grant) {
+            return Ok(());
+        }
+        self.record(node, |record| record.listed_under = grant.0)
+    }
+
+    /// The grant under which `node`'s listing was last read anew.
+    pub fn listed_under(&self, node: NodeId) -> Option<GrantId> {
+        let under = self.nodes.get(&node)?.record.listed_under;
+        (under > 0).then_some(GrantId(under))
+    }
+
+    /// Whether a handle that keeps a listing of `node` may be open.
+    pub fn has_listing(&self, node: NodeId) -> bool {
+        self.nodes
+            .get(&node)
+            .is_some_and(|known| known.record.listings > 0)
+    }
+
+    /// The folders at or below `top` of which a kept listing may be open.
+    pub fn listings_under(&self, top: &[NodeId]) -> impl Iterator<Item = NodeId> {
+        self.nodes
+            .values()
+            .filter(|known| known.record.listings > 0)
+            .map(|known| known.record.id)
+            .filter(move |node| {
+                let chains = self.chains(*node);
+                chains.iter().any(|chain| chain.starts_with(top))
+            })
+    }
+
+    /// A program opened `node`, as the open `id`.
+    pub fn opened(&mut self, node: NodeId, id: u64) -> io::Result<()> {
+        self.known(node)?.opens.insert(id);
         Ok(())
     }
 
     /// A program closed it. True: it has no name left and this was its last
     /// open, so the server's hidden copy may be dropped.
-    pub fn closed(&mut self, node: NodeId) -> io::Result<bool> {
+    pub fn closed(&mut self, node: NodeId, id: u64) -> io::Result<bool> {
         let known = self.known(node)?;
-        known.opens = known.opens.saturating_sub(1);
-        Ok(known.opens == 0 && known.now.links == 0)
+        known.opens.remove(&id);
+        Ok(known.opens.is_empty() && known.now.links == 0)
     }
 
     /// Whether a change that takes `node`'s last name must have it kept.
     pub fn keeps(&self, node: NodeId) -> bool {
         self.nodes.get(&node).is_some_and(|known| {
-            known.opens > 0 && (known.now.links == 1 || known.now.kind == FileType::Directory)
+            !known.opens.is_empty()
+                && (known.now.links == 1 || known.now.kind == FileType::Directory)
         })
     }
 
     /// The server's handle of an object made here has come.
     pub fn handled(&mut self, node: NodeId, handle: Handle) -> io::Result<()> {
+        if let Some(had) = self.handle(node) {
+            self.by_handle.remove(&had);
+        }
         self.record(node, |record| record.handle = Some(handle))?;
         self.by_handle.insert(handle, node);
         Ok(())
@@ -427,14 +774,20 @@ impl Tree {
                     base,
                     laid: Position(0),
                     lookups: 0,
+                    listings: 0,
+                    listed_under: 0,
                 })?;
                 // Nothing made here has names the tree does not know.
                 self.known(object)?.names.complete = true;
+                if let glidenfs_wire::owner::New::Symlink { target } = new {
+                    self.known(object)?.target = Some(target.0.to_vec());
+                }
             }
             self.name(folder, name.0, object)?;
         }
         for (node, role) in self.roles(object, change) {
             if let Some(known) = self.nodes.get_mut(&node) {
+                known.changed = position;
                 // The new node's attributes are already those made.
                 if known.record.laid < position
                     && !(matches!(change, Change::Create { .. }) && node == object)
@@ -456,6 +809,7 @@ impl Tree {
                         && let Some(known) = self.nodes.get_mut(&over)
                     {
                         known.now.links = known.now.links.saturating_sub(1);
+                        known.changed = position;
                     }
                     self.name(to, new.0, object)?;
                 }

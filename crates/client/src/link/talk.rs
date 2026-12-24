@@ -4,20 +4,20 @@
 //!
 //! What is out is forgotten with its connection, and asked again from the
 //! kernel's due list. What must not be forgotten (a grant to give back) stays.
-use super::{Adoption, Ended, File, Host, Identity, rpc};
-use crate::{log, owner::Owner, tree::Handle};
+use super::{Adoption, Ended, File, Host, Identity, restart::Restart, rpc};
+use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
-    holder::{Due, Event, Holder, Room, Tell},
+    holder::{Due, Event, Holder, Room, Tell, log_end, next_due},
 };
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{
-        self as wire, ADOPTS, AdoptArgs, AdoptLock, AdoptOpen, Adopted, Answer, Applied, ApplyArgs,
-        Boot, GrantArgs, Granted, Hello, HelloArgs, List, Object, ReleaseArgs, RenewArgs, Renewed,
-        Seq, SessionId, SyncArgs, procedure,
+        self as wire, ADOPTS, AdoptArgs, AdoptLock, AdoptOpen, Adopted, Answer, Applied, Apply,
+        ApplyArgs, Boot, GrantArgs, Granted, Hello, HelloArgs, List, NamesArgs, NamesMade, Object,
+        ReleaseArgs, Released, RenewArgs, Renewed, Seq, SessionId, SyncArgs, procedure,
     },
-    status::{ACCESS, DELAY, STALE},
+    status::{ACCESS, BAD_SESSION, DEAD_SESSION, DELAY, INVAL, STALE},
     xdr::{Input, Status},
 };
 use std::{
@@ -35,6 +35,9 @@ const LONGEST_HOLD_MS: u64 = 1_000;
 const RESEND_MS: u64 = 1_000;
 /// A call unanswered this long means a new connection.
 const SILENCE: Duration = Duration::from_secs(30);
+/// The longest the sender sleeps: what else it watches (silence, the clock's
+/// generation, the session) is coarser than this.
+const IDLE: Duration = Duration::from_secs(1);
 
 /// What to do with the connection.
 pub(super) enum Turn {
@@ -46,7 +49,8 @@ pub(super) enum Turn {
 
 /// A call that is out.
 enum Asked {
-    Hello,
+    Hello(SessionId),
+    Names,
     /// The change at this position, sent in this pass over the log.
     Apply {
         number: GrantId,
@@ -102,6 +106,8 @@ pub(super) struct Talk {
     ready: Vec<Vec<u8>>,
     hello_said: bool,
     greeted: bool,
+    /// The server restarted: nothing of the log is sent until it has the names.
+    restart: Option<Restart>,
     /// The log is on the wire up to here, on this connection.
     sent: u64,
     /// Rises when the log is sent again from further back: the replies of the
@@ -123,7 +129,7 @@ pub(super) struct Talk {
     heard: Instant,
     /// Creates whose handles came: up to which position, and where the log
     /// ended then.
-    handled: VecDeque<(Position, Position)>,
+    handled: VecDeque<(Position, Option<Position>)>,
     /// What the server may forget the handles of.
     known: Position,
     /// Events given so far: each moves the owner's count once.
@@ -184,6 +190,7 @@ impl Talk {
             ready: Vec::new(),
             hello_said: false,
             greeted: false,
+            restart: None,
             sent: 0,
             pass: 0,
             applies_out: 0,
@@ -206,6 +213,10 @@ impl Talk {
 
     pub(super) fn events(&self) -> u64 {
         self.events
+    }
+
+    pub(super) fn renew(&mut self) {
+        self.ended = Some(Ended::NewOwner);
     }
 
     pub(super) fn ended(&self) -> Option<Ended> {
@@ -238,6 +249,7 @@ impl Talk {
         self.ready.clear();
         self.hello_said = false;
         self.greeted = false;
+        self.restart = None;
         self.sent = 0;
         self.pass = self.pass.wrapping_add(1);
         self.applies_out = 0;
@@ -301,6 +313,19 @@ impl Talk {
     }
 
     /// What is owed now.
+    /// How long the sender may sleep if nothing happens: until the kernel's
+    /// due list or one of the link's own deadlines moves with time.
+    pub(super) fn sleeps(&self, owner: &Owner, host: &dyn Host) -> Duration {
+        let clock = host.clock();
+        let due = owner.holder(|h| next_due(h, clock));
+        let held = (clock.now < self.hold_until).then_some(self.hold_until);
+        let at = due.into_iter().chain(held).min();
+        let left = at.map_or(IDLE, |at| {
+            Duration::from_millis(at.0.saturating_sub(clock.now.0))
+        });
+        left.min(IDLE)
+    }
+
     pub(super) fn turn(&mut self, owner: &Owner, host: &dyn Host) -> io::Result<Turn> {
         if !self.asked.is_empty() && self.heard.elapsed() >= SILENCE {
             return Ok(Turn::Silent);
@@ -319,6 +344,10 @@ impl Talk {
             if !self.hello_said {
                 self.hello(&mut out, owner, session)?;
             }
+            return Ok(Turn::Send(out));
+        }
+        if self.restart.is_some() {
+            self.names(&mut out, owner, session)?;
             return Ok(Turn::Send(out));
         }
         for due in owner.due(clock) {
@@ -358,7 +387,7 @@ impl Talk {
         session: SessionId,
     ) -> io::Result<()> {
         let at = owner.holder(|h| {
-            let end = glidenfs_kernels::ownership::holder::log_end(h);
+            let end = log_end(h);
             wire_position(h.boot.0, end)
         });
         let args = HelloArgs {
@@ -367,9 +396,68 @@ impl Talk {
             owner: self.identity.owner,
             at,
         };
-        self.call(out, procedure::HELLO, &args, Asked::Hello)?;
+        self.call(out, procedure::HELLO, &args, Asked::Hello(session))?;
         self.hello_said = true;
         Ok(())
+    }
+
+    /// The next page of names a restarted server is owed.
+    fn names(
+        &mut self,
+        out: &mut Vec<Vec<u8>>,
+        owner: &Owner,
+        session: SessionId,
+    ) -> io::Result<()> {
+        let Some(restart) = self.restart.as_mut() else {
+            return Ok(());
+        };
+        let Some(page) = restart.page(owner)? else {
+            return Ok(());
+        };
+        let names = List::new(page.names()?).ok_or_else(|| bad("a page too long"))?;
+        let args = NamesArgs {
+            session,
+            before: page.before,
+            last: page.last,
+            names,
+        };
+        self.call(out, procedure::NAMES, &args, Asked::Names)
+    }
+
+    fn named(
+        &mut self,
+        owner: &Owner,
+        host: &dyn Host,
+        results: &[u8],
+        now: Millis,
+    ) -> io::Result<()> {
+        let Some(restart) = self.restart.as_mut() else {
+            return Ok(());
+        };
+        match answer::<NamesMade<'_>>(results)? {
+            Answer::Done(names) => {
+                if !restart.taken() {
+                    return Ok(());
+                }
+                let hello = Hello::Welcome {
+                    applied: restart.applied,
+                    held: restart.held.clone(),
+                };
+                self.restart = None;
+                self.made(owner, host, &names.made)?;
+                self.welcomed(owner, host, hello)
+            }
+            Answer::Failed { .. } => self.event(owner, host, Event::Failed),
+            Answer::Refused(status) => {
+                if status == INVAL {
+                    restart.again(owner);
+                } else {
+                    restart.not_taken();
+                }
+                self.refused("NAMES", status, now);
+                Ok(())
+            }
+        }
     }
 
     /// The releases, grants asked for and sleep that are not the kernel's due.
@@ -474,8 +562,8 @@ impl Talk {
             return Ok(());
         }
         let base = owner.progress().base;
-        while let Some((created, end)) = self.handled.front().copied()
-            && end <= base
+        while let Some((created, Some(until))) = self.handled.front().copied()
+            && until <= base
         {
             self.known = self.known.max(created);
             self.handled.pop_front();
@@ -587,6 +675,7 @@ impl Talk {
             procedure::RECALL => {
                 let recall = coded(wire::Recall::decode(&mut x))?;
                 let number = GrantId(recall.grant.0);
+                log(format_args!("lent: grant {} is asked back", number.0));
                 self.event(owner, host, Event::Recalled { number })?;
             }
             procedure::PROCEED => {
@@ -610,15 +699,23 @@ impl Talk {
     ) -> io::Result<()> {
         let now = host.clock().now;
         match asked {
-            Asked::Hello => match answer::<Hello>(results)? {
+            Asked::Names => self.named(owner, host, results, now),
+            Asked::Hello(session) => match answer::<Hello>(results)? {
                 Answer::Done(hello) => self.welcomed(owner, host, hello),
                 Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                 // NOT_YOURS.
                 Answer::Refused(ACCESS) => {
+                    // Nothing held under this id is ours to send: the kernel
+                    // says what is lost, and the next link has another id.
+                    self.releasing.clear();
+                    self.event(owner, host, Event::Unknown)?;
                     self.ended = Some(Ended::NewOwner);
                     Ok(())
                 }
                 Answer::Refused(status) => {
+                    if status == BAD_SESSION || status == DEAD_SESSION {
+                        host.session_gone(session);
+                    }
                     self.hello_said = false;
                     self.refused("HELLO", status, now);
                     Ok(())
@@ -629,8 +726,22 @@ impl Talk {
                     self.applies_out = self.applies_out.saturating_sub(1);
                     self.applied_heard = now;
                 }
-                match answer::<Applied<'_>>(results)? {
-                    Answer::Done(applied) => self.applied(owner, host, &applied),
+                match answer::<Apply<'_>>(results)? {
+                    Answer::Done(Apply::Taken(applied)) => self.applied(owner, host, &applied),
+                    // Of a pass already abandoned: that change was sent again.
+                    Answer::Done(Apply::Unplaced { .. }) if pass != self.pass => Ok(()),
+                    Answer::Done(Apply::Unplaced { at }) => {
+                        if !host.place(Position(at.seq.0))? {
+                            log(format_args!(
+                                "owner link: the server cannot place {}",
+                                at.seq.0
+                            ));
+                            return self.event(owner, host, Event::Failed);
+                        }
+                        self.applies_out = 0;
+                        self.rewind();
+                        Ok(())
+                    }
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                     Answer::Refused(status) => {
                         if pass == self.pass {
@@ -650,7 +761,9 @@ impl Talk {
                 match answer::<wire::Position>(results)? {
                     Answer::Done(durable) => {
                         let upto = Position(durable.seq.0);
-                        self.event(owner, host, Event::Synced { upto })
+                        self.event(owner, host, Event::Synced { upto })?;
+                        self.durable_creates(owner);
+                        Ok(())
                     }
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                     Answer::Refused(status) => {
@@ -662,9 +775,9 @@ impl Talk {
             Asked::Adopt { number } => self.page_adopted(owner, host, number, results, now),
             Asked::Release { number } => {
                 self.released_out.remove(&number);
-                match answer::<()>(results)? {
+                match answer::<Released>(results)? {
                     // Stale: the server no longer has it, which is the same.
-                    Answer::Done(()) | Answer::Refused(STALE) => {
+                    Answer::Done(_) | Answer::Refused(STALE) => {
                         self.releasing.remove(&number);
                         Ok(())
                     }
@@ -756,9 +869,11 @@ impl Talk {
                 self.releasing.clear();
                 self.event(owner, host, Event::Unknown)
             }
-            // Not built: the client does not yet send its name changes, which
-            // the server wants before any APPLY. Fails loudly until it does.
-            Hello::Restarted { .. } => Err(bad("the server restarted: names not sent")),
+            Hello::Restarted { applied, held } => {
+                self.greeted = true;
+                self.restart = Some(Restart::new(owner, applied, held));
+                Ok(())
+            }
             Hello::Welcome { applied, held } => {
                 self.greeted = true;
                 self.hold_ms = HOLD_MS;
@@ -792,19 +907,45 @@ impl Talk {
         }
     }
 
-    fn applied(&mut self, owner: &Owner, host: &dyn Host, applied: &Applied<'_>) -> io::Result<()> {
-        if !applied.made.is_empty() {
-            let mut made = Vec::with_capacity(applied.made.len());
-            for known in applied.made.iter() {
-                let handle = <[u8; 16]>::try_from(known.handle.0)
-                    .ok()
-                    .ok_or_else(|| bad("a handle of another length"))?;
-                made.push((known.id, Handle(handle)));
+    /// Keep the handles the server gave of what was made here.
+    /// A create is named by its id until it is durable, so entries up to where
+    /// the log ends when it is may name it so: the server keeps the id until
+    /// those are durable too.
+    fn durable_creates(&mut self, owner: &Owner) {
+        let (base, end) = owner.holder(|h| (h.base, log_end(h)));
+        for (created, until) in &mut self.handled {
+            if *created <= base {
+                until.get_or_insert(end);
             }
-            let handled = owner.handles(&made)?;
-            self.handled.push_back((handled.upto, handled.end));
         }
+    }
+
+    fn made<const MAX: usize>(
+        &mut self,
+        owner: &Owner,
+        host: &dyn Host,
+        known: &List<wire::Known<'_>, MAX>,
+    ) -> io::Result<()> {
+        if known.is_empty() {
+            return Ok(());
+        }
+        let mut made = Vec::with_capacity(known.len());
+        for known in known.iter() {
+            let handle = <[u8; 16]>::try_from(known.handle.0)
+                .ok()
+                .ok_or_else(|| bad("a handle of another length"))?;
+            made.push((known.id, Handle(handle)));
+        }
+        let handled = owner.handles(&made, |old, new| host.rehandled(old, new))?;
+        self.handled.push_back((handled.upto, None));
+        self.durable_creates(owner);
+        Ok(())
+    }
+
+    fn applied(&mut self, owner: &Owner, host: &dyn Host, applied: &Applied<'_>) -> io::Result<()> {
+        self.made(owner, host, &applied.made)?;
         let upto = Position(applied.upto.seq.0);
+        probe::at(probe::Point::Applied, 0);
         self.event(owner, host, Event::Position { upto })
     }
 
@@ -862,6 +1003,8 @@ impl Talk {
             blocks: granted.room.blocks,
             inodes: granted.room.inodes,
         };
+        // Said, so that a run shows whether it worked from a lent folder.
+        log(format_args!("lent: grant {}", granted.grant.0));
         let event = Event::Granted {
             number: GrantId(granted.grant.0),
             node: host.lent(&granted.node),

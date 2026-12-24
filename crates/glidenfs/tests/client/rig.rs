@@ -1,12 +1,13 @@
 //! The real server binary as its own process, and a TCP relay that drops
 //! replies, so that a request has run and its answer is lost.
 use crate::port::free_port;
+pub(crate) use crate::server::Server;
+use crate::server::fresh_root;
 use glidenfs_client::nfs::{Client, Config, Cred, Error, Memory, Request, Route, Store, Unique};
 use std::{
     io::{Read, Result, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
-    process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -14,39 +15,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-pub(crate) struct Server {
-    root: PathBuf,
-    port: u16,
-    child: Child,
-}
-
-fn start(root: &std::path::Path, port: u16) -> Result<Child> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_glidenfs"))
-        .args(["--recovery", "127.0.0.1", &port.to_string()])
-        .arg(root)
-        .arg("127.0.0.1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        if child.try_wait()?.is_some() || Instant::now() > deadline {
-            return Err(std::io::Error::other("the server did not start"));
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-    Ok(child)
-}
-
-/// An empty export root with its `v000` volume.
-fn fresh_root(name: &str) -> Result<PathBuf> {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("client-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("v000"))?;
-    Ok(root)
-}
 
 /// The server in this process with a lease of `seconds`, which the binary
 /// cannot be given.
@@ -99,54 +67,6 @@ impl Drop for ShortLease {
             let _ = thread.join();
         }
         glidenfs::set_fixture_lease_seconds(0);
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-impl Server {
-    pub(crate) fn new(name: &str) -> Result<Self> {
-        let root = fresh_root(name)?;
-        // The identity key and epoch a new volume starts from.
-        let mut key = [0_u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
-        for (file, contents) in [
-            (".glidenfs-key", &key[..]),
-            (".glidenfs-epoch", b"GNFSNEW1"),
-        ] {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(root.join(file))?
-                .write_all(contents)?;
-        }
-        let port = free_port()?;
-        let child = start(&root, port)?;
-        Ok(Self { root, port, child })
-    }
-
-    pub(crate) fn address(&self) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], self.port))
-    }
-
-    /// SIGKILL: nothing is flushed or said.
-    pub(crate) fn kill(&mut self) -> Result<()> {
-        self.child.kill()?;
-        self.child.wait()?;
-        Ok(())
-    }
-
-    /// Serve the same volume on the same port again.
-    pub(crate) fn restart(&mut self) -> Result<()> {
-        self.child = start(&self.root, self.port)?;
-        Ok(())
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.kill();
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }

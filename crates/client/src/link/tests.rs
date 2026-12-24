@@ -15,9 +15,9 @@ use glidenfs_kernels::ownership::{
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{
-        self as wire, AdoptArgs, AdoptedOpen, Answer, Applied, ApplyArgs, GrantArgs, Granted,
-        Hello, HelloArgs, Known, List, Object, ReleaseArgs, RenewArgs, Renewed, Room, SyncArgs,
-        procedure,
+        self as wire, AdoptArgs, AdoptedOpen, Answer, Applied, Apply, ApplyArgs, GrantArgs,
+        Granted, Hello, HelloArgs, Known, List, Object, ReleaseArgs, Released, RenewArgs, Renewed,
+        Room, SyncArgs, procedure,
     },
     status::{ACCESS, DELAY, STALE},
     xdr::{Input, Output, Status},
@@ -349,10 +349,10 @@ fn handle(
                 id: *id,
                 handle: Bytes(&handle.0),
             });
-            put(Answer::Done(Applied {
+            put(Answer::Done(Apply::Taken(Applied {
                 upto: position(boot, upto),
                 made: List::new(made.collect()).unwrap_or_default(),
-            }))
+            })))
         }
         procedure::SYNC => {
             let Ok(sync) = SyncArgs::decode(&mut x) else {
@@ -375,7 +375,9 @@ fn handle(
             };
             let number = glidenfs_kernels::ownership::GrantId(release.grant.0);
             match step(&mut table, server::Event::Release { owner, number }, at) {
-                Reply::Released { .. } => put(Answer::Done(())),
+                Reply::Released { .. } => put(Answer::Done(Released {
+                    changed: List::default(),
+                })),
                 _ => refused(DELAY),
             }
         }
@@ -487,6 +489,7 @@ impl Host for Worker {
     fn session(&self) -> Option<SessionId> {
         Some(SessionId([1; 16]))
     }
+    fn session_gone(&self, _old: SessionId) {}
     fn clock(&self) -> Clock {
         Clock {
             now: now(self.origin),
@@ -507,6 +510,13 @@ impl Host for Worker {
             locks: Vec::new(),
         }
     }
+    fn place(&self, _: Position) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn rehandled(&self, _: &Handle, _: &Handle) -> io::Result<()> {
+        Ok(())
+    }
+
     fn adopted(&self, _: GrantId, page: &Adopted) -> io::Result<()> {
         lock(&self.adopted).extend(page.opens.iter().map(|o| o.id));
         Ok(())
@@ -850,7 +860,7 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
         .root(Handle([1; 16]), Default::default())?;
     a.start();
     a.ask(2)?;
-    let made = tree::made(Position(1));
+    let made = tree::made(0, Position(1));
     let asked = Call {
         names: vec![vec![ROOT, NodeId(2), made]],
         links: 1,
@@ -885,11 +895,22 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
         a.owner.state().call(asked, Some(draft), clock)?,
         Said::Local
     );
+    until("a handle", || a.owner.state().tree.handle(made).is_some())?;
+    // A server that crashes now can undo the create: only the id names it.
+    assert_eq!(a.owner.progress().base, Position(0), "synced already");
+    assert_eq!(a.owner.state().named(made), None);
     a.durable(1)?;
-    assert_eq!(
-        a.owner.state().tree.handle(made),
-        Some(handle_of(Made(made.0)))
-    );
+    let had = handle_of(Made(made.0));
+    assert_eq!(a.owner.state().named(made), Some(had));
+    // Repeated after a crash, it is another object with another handle.
+    let again = Handle([3; 16]);
+    let mut replaced = Vec::new();
+    a.owner.handles(&[(Made(made.0), again)], |old, new| {
+        replaced.push((*old, *new));
+        Ok(())
+    })?;
+    assert_eq!(replaced, [(had, again)]);
+    assert_eq!(a.owner.state().named(made), Some(again));
     // The next sync says it is known.
     a.writes(2, 1)?;
     a.durable(2)?;

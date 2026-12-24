@@ -1,0 +1,247 @@
+//! Names and attributes of files that are not owned: the server's, with what
+//! it says kept under node ids so that the next call can name the object.
+use super::{
+    Asked, Handled, Mount, Reply, Step,
+    attr::{split_device, stat},
+    held,
+};
+use crate::{
+    cache,
+    fuse::{Changes, reply},
+    nfs::{self, How, OpenId, Special},
+    privileges::{self, SetId},
+    tree::{Handle, Mark},
+};
+use glidenfs_kernels::ownership::NodeId;
+use glidenfs_wire::{attr::FileType, owner::SetAttr};
+use rustix::io::Errno;
+use std::time::Duration;
+
+/// RENAME_NOREPLACE and RENAME_EXCHANGE, which NFS has no word for.
+const UNSUPPORTED_RENAME: u32 = 0b111;
+/// The set-user-id and set-group-id bits.
+const SET_ID: u32 = 0o6000;
+
+/// How long the kernel may trust a file that is not owned: not at all.
+fn valid() -> Duration {
+    cache::valid(None)
+}
+
+impl Mount {
+    /// Record the object the server named `name` of `folder`, and answer the
+    /// kernel with it: the lookup count is raised before the reply.
+    pub(super) fn found(
+        &self,
+        folder: NodeId,
+        name: &[u8],
+        object: &nfs::Node,
+        mark: Mark,
+    ) -> Result<[u8; 128], Step> {
+        let handle = super::handle(&object.handle)?;
+        let mut state = self.owner.state();
+        let node = state.tree.learn(folder, name, handle, object.attr)?;
+        let held = self.holding_in(&state, node);
+        let shown = state.tree.refresh(node, object.attr, mark, held)?.shown();
+        state.tree.looked_up(node)?;
+        Ok(reply::entry(node.0, 0, valid(), &stat(node, &shown)))
+    }
+
+    /// The server's handle of what `asked` is about.
+    pub(super) fn target(&self, asked: &Asked<'_, '_>) -> Result<Handle, Step> {
+        held(&self.owner.state(), asked.node)
+    }
+
+    pub(super) fn lookup(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
+        let folder = self.target(asked)?;
+        let mark = self.mark();
+        let answer = self.client.lookup(&asked.cred, &folder.0, name);
+        // A name made, moved or taken here since: the answer may not say so.
+        if self.owner.state().tree.changed_since(asked.node, mark) {
+            return Err(self.ask_again(asked.unique));
+        }
+        match answer {
+            Ok(object) => Ok(Reply::Data(
+                self.found(asked.node, name, &object, mark)?.to_vec(),
+            )),
+            Err(e) => {
+                if attr_missing(&e) {
+                    self.owner.state().tree.removed(asked.node, name)?;
+                }
+                Err(e.into())
+            }
+        }
+    }
+
+    pub(super) fn forget(&self, nodes: impl IntoIterator<Item = (NodeId, u64)>) -> Reply {
+        let mut state = self.owner.state();
+        for (node, count) in nodes {
+            let forgotten = state
+                .tree
+                .forget(node, count)
+                .and_then(|()| state.tree.evict(node));
+            if let Err(e) = forgotten
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                crate::log(format_args!("a node could not be forgotten: {e}"));
+            }
+        }
+        Reply::Nothing
+    }
+
+    /// Show the server's attributes of the node asked about, or ours where
+    /// they are newer.
+    fn attributes(&self, node: NodeId, attr: glidenfs_wire::attr::Attr, mark: Mark) -> Handled {
+        let shown = {
+            let mut state = self.owner.state();
+            let held = self.holding_in(&state, node);
+            state.tree.refresh(node, attr, mark, held)?.shown()
+        };
+        let reply = reply::attributes(valid(), &stat(node, &shown));
+        Ok(Reply::Data(reply.to_vec()))
+    }
+
+    pub(super) fn getattr(&self, asked: &mut Asked<'_, '_>) -> Handled {
+        self.not_owned(asked.node);
+        let handle = self.target(asked)?;
+        let mark = self.mark();
+        let attr = self.client.getattr(&asked.cred, &handle.0)?;
+        self.attributes(asked.node, attr, mark)
+    }
+
+    /// Clear the set-id bits, when the kernel says a change takes them.
+    pub(super) fn kill(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        handle: Handle,
+    ) -> Result<Option<u32>, Step> {
+        let attr = self.client.getattr(&asked.cred, &handle.0)?;
+        if attr.kind != FileType::Regular || attr.mode & SET_ID == 0 {
+            return Ok(None);
+        }
+        let member = attr.gid == asked.cred.gid || asked.cred.groups.contains(&attr.gid);
+        let mode = privileges::after_change(attr.mode, SetId::Clear { member });
+        Ok((mode != attr.mode).then_some(mode))
+    }
+
+    pub(super) fn setattr(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        open: Option<u64>,
+        changes: Changes,
+    ) -> Handled {
+        let handle = self.target(asked)?;
+        let mut set = SetAttr {
+            mode: changes.set.mode.map(|mode| mode & 0o7777),
+            ..changes.set
+        };
+        if changes.kill && set.mode.is_none() {
+            set.mode = self.kill(asked, handle)?;
+        }
+        let mark = self.mark();
+        let attr = asked
+            .once
+            .setattr(&asked.cred, &handle.0, open.map(OpenId), &set)?;
+        self.attributes(asked.node, attr, mark)
+    }
+
+    pub(super) fn readlink(&self, asked: &mut Asked<'_, '_>) -> Handled {
+        let handle = self.target(asked)?;
+        Ok(Reply::Data(self.client.readlink(&asked.cred, &handle.0)?))
+    }
+
+    /// MKDIR, SYMLINK, and MKNOD of anything but a regular file.
+    pub(super) fn make(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        name: &[u8],
+        new: Special<'_>,
+        mode: u32,
+    ) -> Handled {
+        let folder = self.target(asked)?;
+        let mark = self.mark();
+        let object = asked.once.make(&asked.cred, &folder.0, name, new, mode)?;
+        let entry = self.found(asked.node, name, &object, mark)?;
+        Ok(Reply::Data(entry.to_vec()))
+    }
+
+    pub(super) fn mknod(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        name: &[u8],
+        mode: u32,
+        rdev: u32,
+    ) -> Handled {
+        let (major, minor) = split_device(rdev);
+        let new = match mode & 0o170_000 {
+            0o060_000 => Special::Block(major, minor),
+            0o020_000 => Special::Character(major, minor),
+            0o010_000 => Special::Fifo,
+            0o140_000 => Special::Socket,
+            0 | 0o100_000 => return self.make_file(asked, name, mode & 0o7777),
+            _ => return Ok(Reply::Fail(Errno::INVAL)),
+        };
+        self.make(asked, name, new, mode & 0o7777)
+    }
+
+    /// A regular file made by name: opened and closed.
+    fn make_file(&self, asked: &mut Asked<'_, '_>, name: &[u8], mode: u32) -> Handled {
+        let folder = self.target(asked)?;
+        let how = How::Exclusive(mode, asked.unique.to_be_bytes());
+        let mark = self.mark();
+        let (id, object) =
+            asked
+                .once
+                .open(&asked.cred, &folder.0, name, nfs::Access::Write, how)?;
+        self.client.request(nfs::Unique(asked.unique)).close(id)?;
+        let entry = self.found(asked.node, name, &object, mark)?;
+        Ok(Reply::Data(entry.to_vec()))
+    }
+
+    pub(super) fn remove(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
+        let folder = self.target(asked)?;
+        asked.once.remove(&asked.cred, &folder.0, name)?;
+        self.owner.state().tree.removed(asked.node, name)?;
+        Ok(Reply::Data(Vec::new()))
+    }
+
+    pub(super) fn rename(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        name: &[u8],
+        to: NodeId,
+        new: &[u8],
+        flags: u32,
+    ) -> Handled {
+        if flags & UNSUPPORTED_RENAME != 0 {
+            return Ok(Reply::Fail(Errno::INVAL));
+        }
+        let from = asked.node;
+        let (source, target) = {
+            let state = self.owner.state();
+            (held(&state, from)?, held(&state, to)?)
+        };
+        asked
+            .once
+            .rename(&asked.cred, &source.0, name, &target.0, new)?;
+        self.owner.state().tree.renamed(from, name, to, new)?;
+        Ok(Reply::Data(Vec::new()))
+    }
+
+    pub(super) fn link(&self, asked: &mut Asked<'_, '_>, node: NodeId, name: &[u8]) -> Handled {
+        let folder = asked.node;
+        let (object, into) = {
+            let state = self.owner.state();
+            (held(&state, node)?, held(&state, folder)?)
+        };
+        asked.once.link(&asked.cred, &object.0, &into.0, name)?;
+        let mark = self.mark();
+        let linked = self.client.lookup(&asked.cred, &into.0, name)?;
+        let entry = self.found(folder, name, &linked, mark)?;
+        Ok(Reply::Data(entry.to_vec()))
+    }
+}
+
+/// Whether the server said there is no such name.
+fn attr_missing(error: &nfs::Error) -> bool {
+    matches!(error, nfs::Error::Status { status, .. } if *status == glidenfs_wire::status::NOENT)
+}

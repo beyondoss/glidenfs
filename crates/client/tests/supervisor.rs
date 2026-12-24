@@ -300,8 +300,9 @@ fn supervised(name: &str, scenario: Scenario) -> io::Result<()> {
     let supervisor = {
         let (dir, mount, events) = (dir.clone(), mount.clone(), Arc::clone(&events));
         thread::spawn(move || {
+            let device = glidenfs_client::fuse::attach(&mount, CONFIG)?;
             supervisor::supervise(
-                &mount,
+                device,
                 CONFIG,
                 || again("server", &dir),
                 |event| {

@@ -8,6 +8,7 @@
 mod port;
 mod records;
 mod rig;
+mod server;
 
 use glidenfs_client::nfs::{Access, Error, How, LockOwner, Range, SetAttr, Special};
 use glidenfs_wire::{
