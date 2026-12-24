@@ -111,7 +111,11 @@ impl Server {
         while let Some(parent) = all.get(at) {
             for task in std::fs::read_dir(format!("/proc/{parent}/task"))? {
                 let children = std::fs::read_to_string(task?.path().join("children"))?;
-                all.extend(children.split_whitespace().filter_map(|c| c.parse::<u32>().ok()));
+                all.extend(
+                    children
+                        .split_whitespace()
+                        .filter_map(|c| c.parse::<u32>().ok()),
+                );
             }
             at += 1;
         }
@@ -131,7 +135,9 @@ impl Server {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !all.iter().all(gone) {
             if Instant::now() > deadline {
-                return Err(std::io::Error::other("a server process outlived its launcher"));
+                return Err(std::io::Error::other(
+                    "a server process outlived its launcher",
+                ));
             }
             thread::sleep(Duration::from_millis(10));
         }

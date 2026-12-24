@@ -136,6 +136,24 @@ impl Mount {
         Ok(Some(Reply::Data(data)))
     }
 
+    /// READDIR of a folder that is not lent. A listing goes on from where its
+    /// cookies are from, which its handle says: one of ours never hands our
+    /// cookie to the server.
+    pub(in crate::mount) fn unowned_list(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        handle: u64,
+        offset: u64,
+        size: u32,
+    ) -> Handled {
+        if Handle::of(handle).is_none() {
+            return self.readdir(asked, offset, size);
+        }
+        self.settle(asked.unique)?;
+        let data = self.server_names(asked, offset, size)?;
+        Ok(Reply::Data(data))
+    }
+
     /// The server's listing of the folder, from after the cookie of ours.
     fn server_names(&self, asked: &Asked<'_, '_>, offset: u64, size: u32) -> Result<Vec<u8>, Step> {
         let node = asked.node;
