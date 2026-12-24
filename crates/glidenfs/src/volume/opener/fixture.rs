@@ -10,6 +10,11 @@ use std::{
 
 /// Start a helper for the file system `root` is on.
 pub(in crate::volume) fn start(root: &File) -> io::Result<Opener> {
+    Opener::new(lanes(root, 1)?)
+}
+
+/// Start a helper with `count` lanes and keep their ends.
+pub(super) fn lanes(root: &File, count: usize) -> io::Result<Vec<OwnedFd>> {
     let (control, theirs) = handover::pair()?;
     // `setsid`: a sudo with a terminal would relay stdin through a pipe.
     let status = Command::new("setsid")
@@ -27,7 +32,7 @@ pub(in crate::volume) fn start(root: &File) -> io::Result<Opener> {
     if !status.success() {
         return Err(io::Error::other(format!("the open helper: {status}")));
     }
-    Opener::new(handover::lanes(&control, 1)?)
+    handover::lanes(&control, count)
 }
 
 /// The helper's binary, built beside the running one if it is not there.

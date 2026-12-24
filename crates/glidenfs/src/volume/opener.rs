@@ -136,3 +136,5 @@ fn failed(e: io::Error) -> NotOpened {
 
 #[cfg(any(test, feature = "fixture"))]
 pub(super) mod fixture;
+#[cfg(test)]
+mod tests;
