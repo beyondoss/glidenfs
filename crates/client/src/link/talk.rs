@@ -4,6 +4,8 @@
 //!
 //! What is out is forgotten with its connection, and asked again from the
 //! kernel's due list. What must not be forgotten (a grant to give back) stays.
+mod leaving;
+
 use super::{Adoption, Ended, File, Host, Identity, restart::Restart, rpc};
 use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
@@ -120,6 +122,7 @@ pub(super) struct Talk {
     adopting: Option<Adopting>,
     /// Grants to tell the server are given back, until it says it heard.
     releasing: BTreeSet<GrantId>,
+    given: leaving::Given,
     released_out: BTreeSet<GrantId>,
     wanted: VecDeque<Handle>,
     sleep: Sleep,
@@ -199,6 +202,7 @@ impl Talk {
             renewing: false,
             adopting: None,
             releasing: BTreeSet::new(),
+            given: leaving::Given::default(),
             released_out: BTreeSet::new(),
             wanted: VecDeque::new(),
             sleep: Sleep::Awake,
@@ -213,14 +217,6 @@ impl Talk {
 
     pub(super) fn events(&self) -> u64 {
         self.events
-    }
-
-    pub(super) fn renew(&mut self) {
-        self.ended = Some(Ended::NewOwner);
-    }
-
-    pub(super) fn ended(&self) -> Option<Ended> {
-        self.ended
     }
 
     pub(super) fn ask(&mut self, folder: Handle) {
@@ -269,6 +265,9 @@ impl Talk {
     /// Give the kernel an event and do what it says.
     pub(super) fn event(&mut self, owner: &Owner, host: &dyn Host, event: Event) -> io::Result<()> {
         self.events += 1;
+        if let Event::Stale { number } = &event {
+            self.given.grants.remove(number);
+        }
         match owner.event(event, host.clock())? {
             Tell::Done => {}
             Tell::Release { number } => {
@@ -344,6 +343,12 @@ impl Talk {
             if !self.hello_said {
                 self.hello(&mut out, owner, session)?;
             }
+            return Ok(Turn::Send(out));
+        }
+        if self.given.up {
+            // Nothing is borrowed for an id that is going.
+            self.wanted.clear();
+            self.asks(&mut out, session, clock.now, clock.generation)?;
             return Ok(Turn::Send(out));
         }
         if self.restart.is_some() {
@@ -673,6 +678,11 @@ impl Talk {
         let mut x = Input(args);
         match procedure {
             procedure::RECALL => {
+                if self.given.up {
+                    self.left_recalled(args)?;
+                    self.ready.push(coded(rpc::answer(xid))?);
+                    return Ok(());
+                }
                 let recall = coded(wire::Recall::decode(&mut x))?;
                 let number = GrantId(recall.grant.0);
                 log(format_args!("lent: grant {} is asked back", number.0));
@@ -698,6 +708,9 @@ impl Talk {
         results: &[u8],
     ) -> io::Result<()> {
         let now = host.clock().now;
+        if self.given.up {
+            return self.left(asked, results, now);
+        }
         match asked {
             Asked::Names => self.named(owner, host, results, now),
             Asked::Hello(session) => match answer::<Hello>(results)? {
@@ -708,6 +721,7 @@ impl Talk {
                     // Nothing held under this id is ours to send: the kernel
                     // says what is lost, and the next link has another id.
                     self.releasing.clear();
+                    self.given.grants.clear();
                     self.event(owner, host, Event::Unknown)?;
                     self.ended = Some(Ended::NewOwner);
                     Ok(())
@@ -779,6 +793,7 @@ impl Talk {
                     // Stale: the server no longer has it, which is the same.
                     Answer::Done(_) | Answer::Refused(STALE) => {
                         self.releasing.remove(&number);
+                        self.given.grants.remove(&number);
                         Ok(())
                     }
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
@@ -871,11 +886,13 @@ impl Talk {
             }
             Hello::Restarted { applied, held } => {
                 self.greeted = true;
+                self.given.grants.extend(held.iter().map(|g| GrantId(g.0)));
                 self.restart = Some(Restart::new(owner, applied, held));
                 Ok(())
             }
             Hello::Welcome { applied, held } => {
                 self.greeted = true;
+                self.given.grants.extend(held.iter().map(|g| GrantId(g.0)));
                 self.hold_ms = HOLD_MS;
                 let upto = Position(applied.seq.0);
                 let (rejoining, boot, ours): (bool, _, Vec<GrantId>) =
@@ -1005,6 +1022,7 @@ impl Talk {
         };
         // Said, so that a run shows whether it worked from a lent folder.
         log(format_args!("lent: grant {}", granted.grant.0));
+        self.given.grants.insert(GrantId(granted.grant.0));
         let event = Event::Granted {
             number: GrantId(granted.grant.0),
             node: host.lent(&granted.node),
