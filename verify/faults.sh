@@ -7,6 +7,7 @@
 #   tests: a b         these kernel tests fail
 #   prepare: a b       these tests of glidenfs-prepare fail
 #   surface: a b       these wire tests fail (crates/glidenfs/tests/surface)
+#   lent: phase        this phase of the lent mount test fails (crates/glidenfs/tests/lent.rs)
 #   server: a b        these server tests fail, under the disposable Kerberos realm
 #   krb5: target a b   these tests of one integration test binary fail, under that realm
 #   model: retry       the state model fails in this scenario
@@ -213,6 +214,14 @@ for name in $names; do
         for test in $tests; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
+    fi
+    phase=$(sed -n 's/^lent: //p' "$patch")
+    if [ -n "$phase" ]; then
+        # A phase run alone must not spend its first call building the open helper.
+        cargo build -q --locked -p glidenfs-prepare
+        out=$(GNFS_LENT_ONLY=$phase timeout 900 cargo test --locked -p glidenfs --test lent 2>&1)
+        { [ $? -ne 0 ] && grep -q 'the mount test ended' <<<"$out"; } ||
+            why+=" the lent phase $phase did not fail;"
     fi
     server=$(sed -n 's/^server: //p' "$patch")
     if [ -n "$server" ]; then

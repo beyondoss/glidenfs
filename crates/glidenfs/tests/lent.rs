@@ -6,6 +6,8 @@
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #[path = "client/counts.rs"]
 mod counts;
+#[path = "lent/full.rs"]
+mod full;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
@@ -540,6 +542,10 @@ fn parent() -> io::Result<()> {
         check(|| "the server kept no owners".into(), forgotten > 0)?;
         server.restart()?;
         rare::run(&dir, "after-forgotten", server.id())?;
+    }
+    // Last: a mount that has gone leaves what it holds to its lease.
+    if wanted("guestfull") {
+        full::run(&dir, server.address(), server.id())?;
     }
     for name in ["a", "b"] {
         fuse::detach(&dir.join(name))?;

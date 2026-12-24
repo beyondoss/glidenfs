@@ -1852,6 +1852,20 @@ going back. A grant is given back once its opens and locks are adopted, nothing
 under it is unsaved, no running crossing is under it, and 500 ms have passed
 since it was recalled.
 
+**The guest's disk is full** (blocks, inodes or quota). Each change is one
+entry of the holder's log, and one place writes it: when there is no room the
+entry is not made, every grant is given back, and the call waits until the
+server has the log and then goes to it. No program is told: ENOSPC is the
+volume's to say. No grant is asked for while the log cannot take the longest
+entry, so the mount works as plain NFS until there is room. What the log holds
+stays and is sent. The owner id and boot number are written over themselves; a
+worker that finds no block for them starts anyway and writes them before the
+first grant.
+The two names of a log, its owner and boot files, are synced with their folder
+when a worker takes the log up (never per call): under another owner or an older
+boot number the server would refuse what the log still has to send. An emptied
+owner file is read back from the log.
+
 A lock on an owned file is the holder's alone: nobody else can hold one that
 conflicts, because their open recalls the grant first. Adoption hands the
 opens and locks to the server before the grant goes.

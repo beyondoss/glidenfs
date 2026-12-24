@@ -240,7 +240,10 @@ impl Mount {
         last.retain(|_, (at, _)| now - *at < ASKED);
         last.insert(folder, (now, given));
         drop(last);
-        link.ask(handle);
+        // Nothing is borrowed that the log could not take a change of.
+        if self.owner.room() {
+            link.ask(handle);
+        }
         true
     }
 

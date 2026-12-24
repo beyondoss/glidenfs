@@ -11,7 +11,7 @@ use crate::{
     ring::{self, Ring},
     tree::Tree,
 };
-use glidenfs_kernels::ownership::{Boot, CAP_BYTES, CAP_ENTRIES, LEASE, LEND, holder::Holder};
+use glidenfs_kernels::ownership::{CAP_BYTES, CAP_ENTRIES, LEASE, LEND, OwnerId, holder::Holder};
 use std::{
     fs::File,
     io,
@@ -83,56 +83,35 @@ pub fn attach(target: &Path) -> io::Result<Device> {
     Ok(device)
 }
 
-/// This boot's name and number: the number rises at every boot the folder has
-/// seen.
-fn boot(folder: &Path, id: &Path) -> io::Result<(u64, Boot)> {
-    let name = std::fs::read_to_string(id)?;
-    let hash = blake3::hash(name.trim().as_bytes());
-    let name = hash
+/// The owner id of a log that has none: the mount's, so that every worker of
+/// it says the same while the disk has no room to keep one.
+fn first_owner(mount: ring::Mount) -> OwnerId {
+    let hash = blake3::hash(&mount.0.to_le_bytes());
+    let id = hash
         .as_bytes()
         .first_chunk()
-        .map_or(0, |b| u64::from_le_bytes(*b));
-    let file = folder.join("boot");
-    let before = match std::fs::read(&file) {
-        Ok(found) => found.first_chunk::<16>().map(|b| {
-            let (name, number) = b.split_at(8);
-            (
-                u64::from_le_bytes(name.try_into().unwrap_or_default()),
-                u64::from_le_bytes(number.try_into().unwrap_or_default()),
-            )
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    let number = match before {
-        Some((last, number)) if last == name => number,
-        before => {
-            let number = before.map_or(1, |(_, number)| number + 1);
-            let staged = file.with_extension("new");
-            std::fs::write(&staged, [name.to_le_bytes(), number.to_le_bytes()].concat())?;
-            std::fs::rename(&staged, &file)?;
-            number
-        }
-    };
-    Ok((name, Boot(number)))
+        .map_or(0, |b| u128::from_le_bytes(*b));
+    OwnerId(id)
 }
 
 /// Serve the mount of `device` until it is unmounted or something fails; the
 /// successor is the recovery.
 pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
-    std::fs::create_dir_all(&settings.ring)?;
-    let owner = ring::identity(&settings.ring)?;
-    let (verifier, boot) = boot(&settings.ring, &settings.boot_id)?;
+    ring::folder(&settings.ring)?;
     let kept = Kept::open(medium(&device)?, GEOMETRY)?;
-    let ring = Ring::open(&settings.ring, owner)?;
-    let fresh = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, boot);
+    let name = kept.mount()?;
+    let owner = ring::identity(&settings.ring, first_owner(name))?;
+    let mut ring = Ring::open(&settings.ring, owner)?;
+    let booted = ring::Booted::of(&settings.ring, &settings.boot_id, ring.latest_boot())?;
+    ring.booted(booted);
+    let fresh = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, booted.number);
     let tree = Tree::open(&kept)?;
     let held = Arc::new(NfsStore::open(&kept)?);
     let unanswered = device.unanswered(FUSE)?;
     let config = nfs::Config {
         route: settings.route,
         owner: [b"glidenfs-", owner.0.to_le_bytes().as_slice()].concat(),
-        verifier,
+        verifier: booted.name,
         slots: GEOMETRY.slots,
         patience: settings.patience,
         unanswered: unanswered.iter().copied().map(nfs::Unique).collect(),
@@ -144,7 +123,6 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     };
     let owned = Owned::open(&kept, ring, fresh, clock)?;
     let owner_state = Arc::new(Owner::new(owned, tree)?);
-    let name = kept.mount()?;
     owner_state.resume(name, unanswered);
     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
     let notifier = fuse::Notifier::new(&device)?;
