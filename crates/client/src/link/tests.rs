@@ -53,6 +53,11 @@ struct Faults {
     cut: Option<(usize, bool)>,
     /// Run every request twice and send its reply twice.
     double: bool,
+    /// Lose the first request of this procedure: the server never sees it and
+    /// answers everything else.
+    swallow: Option<u32>,
+    /// Answer every request of this procedure only after this long.
+    slow: Option<(u32, Duration)>,
 }
 
 struct Table {
@@ -69,6 +74,7 @@ struct Far {
     faults: Faults,
     origin: Instant,
     requests: AtomicUsize,
+    swallowed: AtomicBool,
 }
 
 impl Far {
@@ -83,6 +89,7 @@ impl Far {
             faults,
             origin: Instant::now(),
             requests: AtomicUsize::new(0),
+            swallowed: AtomicBool::new(false),
         })
     }
 
@@ -176,9 +183,17 @@ fn serve(far: &Arc<Far>, mut stream: UnixStream, principal: u64, heard: &AtomicU
         // rpcvers, program, version, then the procedure and the credential.
         let procedure = [x.word(), x.word(), x.word(), x.word()][3];
         let Ok(procedure) = procedure else { break };
+        if far.faults.swallow == Some(procedure) && !far.swallowed.swap(true, Ordering::SeqCst) {
+            continue;
+        }
         let skip = |x: &mut Input<'_>| x.word().and_then(|_| x.opaque(400).map(|_| ()));
         if skip(&mut x).and_then(|()| skip(&mut x)).is_err() {
             break;
+        }
+        if let Some((of, wait)) = far.faults.slow
+            && of == procedure
+        {
+            std::thread::sleep(wait);
         }
         let times = if far.faults.double { 2 } else { 1 };
         let replies: Vec<_> = (0..times)
@@ -680,8 +695,12 @@ impl Sandbox {
     }
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(60);
+fn until(what: &str, done: impl FnMut() -> bool) -> io::Result<()> {
+    until_within(what, Duration::from_secs(60), done)
+}
+
+fn until_within(what: &str, most: Duration, mut done: impl FnMut() -> bool) -> io::Result<()> {
+    let deadline = Instant::now() + most;
     while !done() {
         if Instant::now() > deadline {
             return Err(io::Error::other(format!("never: {what}")));
@@ -726,10 +745,52 @@ fn a_cut_at_any_message_changes_nothing() -> io::Result<()> {
             let faults = Faults {
                 cut: Some((at, ran)),
                 double: false,
+                swallow: None,
+                slow: None,
             };
             whole_life(faults, &format!("cut-{at}-{ran}"))?;
         }
     }
+    Ok(())
+}
+
+/// One request of `procedure` is lost and the server answers all else, so the
+/// connection is never silent: the call is still noticed and asked again.
+fn lost_on_the_way(procedure: u32, name: &str) -> io::Result<()> {
+    let faults = Faults {
+        swallow: Some(procedure),
+        ..Faults::default()
+    };
+    whole_life(faults, name).map(|_| ())
+}
+
+#[test]
+fn an_apply_lost_on_the_way_is_sent_again() -> io::Result<()> {
+    lost_on_the_way(procedure::APPLY, "lost-apply")
+}
+
+#[test]
+fn a_sync_lost_on_the_way_is_sent_again() -> io::Result<()> {
+    lost_on_the_way(procedure::SYNC, "lost-sync")
+}
+
+/// Each try of the SYNC is answered after 45 s, longer than the first wait:
+/// the next waits longer, and no change is run a second time.
+#[test]
+fn a_server_slower_than_the_first_wait_is_waited_for() -> io::Result<()> {
+    let far = Far::new(Faults {
+        slow: Some((procedure::SYNC, Duration::from_secs(45))),
+        ..Faults::default()
+    });
+    let mut a = Sandbox::new(&far, "slow", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.writes(2, 12)?;
+    until_within("durable", Duration::from_secs(150), || {
+        a.owner.progress().base.0 >= 12
+    })?;
+    assert_eq!(far.ran(1), (1..=12).collect::<Vec<_>>());
+    assert!(a.link.silences() >= 1, "it was never asked again");
     Ok(())
 }
 
@@ -738,6 +799,8 @@ fn a_doubled_message_changes_nothing() -> io::Result<()> {
     let faults = Faults {
         cut: None,
         double: true,
+        swallow: None,
+        slow: None,
     };
     whole_life(faults, "double").map(|_| ())
 }
