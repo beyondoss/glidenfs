@@ -200,6 +200,8 @@ pub(crate) struct Volume {
     writeback: execute::Writeback,
     /// What a test makes the next COMMIT's access check meet.
     commit_fault: crate::seam::CommitFault,
+    /// The lock on the tree, let go after everything above has.
+    tree_lock: Option<LockedRoot>,
 }
 /// The process-wide pools every export's volume draws on
 /// (verify/isolation-design.md 3.3, M4): one floor per export in each, so no
@@ -259,6 +261,16 @@ impl Shares {
 }
 
 pub(crate) struct LockedRoot(File);
+
+/// The lock goes with its owner, not with the last copy of the descriptor: a
+/// process being started holds a copy of each until it execs.
+impl Drop for LockedRoot {
+    fn drop(&mut self) {
+        // Cannot fail for a descriptor that is open and locked; were it to,
+        // closing it lets go as before.
+        fs::flock(&self.0, fs::FlockOperation::Unlock).ok();
+    }
+}
 
 impl LockedRoot {
     /// Write the filesystem under this tree to disk.
@@ -362,6 +374,7 @@ impl Volume {
             recovery,
             writeback: execute::Writeback::new(shares.writeback),
             commit_fault: Default::default(),
+            tree_lock: None,
         })
     }
     /// The helper a confined process was handed.
