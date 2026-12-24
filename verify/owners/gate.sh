@@ -151,6 +151,11 @@ timeout 600 python3 "$here/launcher.py" "$ip" $user /srv/owners/e1 /srv/owners/e
 umount /srv/owners/e4
 sed -i '\#/srv/owners-added.img#d' /etc/fstab
 
+echo "== a volume its clients filled: no block left, then no inode left"
+for kind in blocks inodes; do
+    timeout 900 python3 "$here/full.py" "$kind" || failed=1
+done
+
 echo "== revocation with no export process: the confined writer"
 mkdir -p /srv/krb && chmod 755 /srv/krb
 cat >/etc/krb5.conf <<K

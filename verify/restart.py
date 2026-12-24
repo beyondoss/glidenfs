@@ -416,6 +416,7 @@ def edge(base, command, case):
             item = actor.lookup(b"v000", b"old", b"item")
             committed = (root / ".glidenfs-clients").read_bytes()
             staging = root / ".glidenfs-clients.tmp"
+            staging.unlink(missing_ok=True)
             staging.mkdir()
             common = words(18, 0, 3, 0) + actor.client + OWNER + words(1)
             if case == "failed-truncate":
@@ -928,6 +929,7 @@ def isolation(base, command):
         other.complete()
         committed = (roots[0] / ".glidenfs-clients").read_bytes()
         staging = roots[0] / ".glidenfs-clients.tmp"
+        staging.unlink(missing_ok=True)
         staging.mkdir()
         start = Barrier(2, timeout=10)
 

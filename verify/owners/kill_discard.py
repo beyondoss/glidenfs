@@ -77,7 +77,8 @@ while True:
         # READY came first: every call up to it has been killed at; a later kill would be of a serving export
         down(p)
         break
-    if os.path.exists(record) or os.path.exists(record + ".tmp"):
+    # Both files are made again, holding nothing.
+    if any(open(f, "rb").read() != b"GNFSNONE" for f in (record, record + ".tmp")):
         fail(n, "client records still there", str(killed))
     ours.sendall(f"STOP {ip} 20493\n".encode())
     got = said.until(lambda l: l.startswith("STOPPED "))

@@ -1,7 +1,8 @@
 //! What an export with recovery keeps in its private directory: the key its
 //! handles are checked with, and from it the identity of its records.
 use super::*;
-use crate::volume::object;
+use super::revocation;
+use crate::volume::{object, resume, snapshot};
 use std::io::Read;
 
 pub(in crate::volume) struct Index {
@@ -62,6 +63,10 @@ impl Volume {
         shares: Shares,
     ) -> io::Result<Self> {
         if recovery {
+            // While the volume has room: clients may leave none.
+            snapshot::provision(private)?;
+            resume::provision(private)?;
+            revocation::Directory::of(private)?.provision()?;
             return Self::from_root(locked.0, Some(private.try_clone()?), exports, shares);
         }
         // Ephemeral storage (random identity, nothing persisted) is a test

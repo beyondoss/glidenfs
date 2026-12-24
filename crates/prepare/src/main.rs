@@ -21,6 +21,7 @@ mod mounts;
 mod namespace;
 mod opener;
 mod ranges;
+mod reserve;
 
 use arguments::{Arguments, Request, Then};
 use rustix::{
@@ -187,6 +188,12 @@ fn prepare<'a>(
         user: args.user,
         group: args.group,
     })?;
+    // The private id of the export, as the host numbers it (`namespace`).
+    let private = request
+        .base
+        .checked_add(args.window)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    reserve::give(&request.root, private)?;
     let held = namespace::Held::make(args.user, request.base, args.window)?;
     let [tree, private] = mounts::idmapped(
         &held.path(),

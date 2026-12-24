@@ -2,9 +2,9 @@
 //! opens and locks and nobody waits for a grace period: one private file, and
 //! its hash, which only the launcher holds.
 //!
-//! The file is read once. Every start removes it before it serves, so state
+//! The file is read once. Every start empties it before it serves, so state
 //! served since can never be followed by an older copy of it.
-use super::{Key, Volume, data, disk, disk::AsServer, disk::durable::Directory, object};
+use super::{Key, Volume, data, disk, disk::AsServer, disk::durable::{Directory, NONE}, object};
 use crate::core::{ObjectId, Server};
 use crate::status::STALE;
 use crate::xdr::Result;
@@ -153,24 +153,34 @@ pub(super) fn store(private: &File, saved: &Saved) -> io::Result<Token> {
     Ok(blake3::hash(&bytes))
 }
 
-/// Read the saved file, if there is one, and remove it for good.
+/// Make the saved file's two files, if a volume does not have them yet.
+pub(super) fn provision(private: &File) -> io::Result<()> {
+    Directory::of(private)?.provision(FILE, TEMP)
+}
+
+/// Read the saved file, if there is one, and empty it for good: both of its
+/// files stay, for the stop that saves again.
 fn take(private: &File) -> io::Result<Option<Vec<u8>>> {
     let dir = Directory::of(private)?;
-    let bytes = match dir.existing(FILE, OFlags::RDONLY | OFlags::NONBLOCK)? {
-        Some(file) => {
-            let mut bytes = Vec::new();
-            file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
-            Some(bytes)
-        }
-        None => None,
+    let Some(file) = dir.existing(FILE, OFlags::RDONLY | OFlags::NONBLOCK)? else {
+        return Ok(None);
     };
-    dir.remove(FILE)?;
-    Ok(bytes)
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    if bytes == NONE {
+        // An earlier emptying may not have reached the disk.
+        dir.sync()?;
+        return Ok(None);
+    }
+    dir.replace(FILE, TEMP, NONE)?;
+    // Gives back the blocks of what `temp` now holds.
+    dir.stage(FILE, TEMP, NONE)?;
+    Ok(Some(bytes))
 }
 
 /// The saved state the instance of `epoch` may serve with: the file the last
 /// stop wrote, under the same policy, with no instance in between. The file
-/// is removed whatever the answer.
+/// is emptied whatever the answer.
 pub(super) fn load(
     private: &File,
     token: Option<&Token>,
