@@ -1111,23 +1111,16 @@ fn a_connection_that_cannot_leave_pre_authentication_limits_ends() -> io::Result
     let replies = Arc::new(ReplyStream::new(Memory(std::sync::Mutex::new(&mut sent))));
     let buffers = Arc::default();
     let stop = std::sync::atomic::AtomicBool::new(false);
-    let result = crate::rpc::drive(
-        input.as_slice(),
-        &crate::rpc::Serving {
-            export: &p.export,
-            stop: &stop,
-            replies: &replies,
-            buffers: &buffers,
-            workers: None,
-            lends: false,
-        },
-        &mut Bindings::default(),
-        &mut crate::rpc::Link {
-            source: None,
-            principal: None,
-            on_auth: &mut on_auth,
-        },
-    );
+    let mut role = crate::rpc::Role::new(input.as_slice(), Bindings::default(), None, None);
+    let serving = crate::rpc::Serving {
+        export: &p.export,
+        stop: &stop,
+        replies: &replies,
+        buffers: &buffers,
+        workers: None,
+        lends: false,
+    };
+    let result = crate::rpc::drive(&mut role, &serving, &mut on_auth);
     drop(replies);
     let error = result.err().map(|e| e.to_string());
     assert_eq!(error.as_deref(), Some("cannot set the idle timeout"));
