@@ -1919,7 +1919,12 @@ answer) and takes no lock that another such request holds but to note itself as
 running. GRANT holds the copy to itself while it decides, so it has either seen
 a request or the request sees the grant. One of the client that asks does not bar the
 grant (`server::bars`): it would run under the grant just as well, and a client
-working in a folder would otherwise refuse itself every time. Only a conflict, or an object whose
+working in a folder would otherwise refuse itself every time. That request may
+not have run when the grant arrives. The holder has it as a request at the
+server (`crossings`), so it does not ask while one is under the folder, what
+depends on it waits, the grant is not given back before it is done, and until
+then a listing is the server's and no attribute read is kept
+(`holder::changing`). Only a conflict, or an object whose
 chain is not kept, goes to the table or to a thread that may wait.
 
 **What an APPLY looks up.** An object found to lie under the folder lent is kept

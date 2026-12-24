@@ -1,0 +1,14 @@
+A folder is read as ours while a request of ours under it has not run.
+verus: refused
+tests: a_request_still_at_the_server_is_waited_for_under_a_new_grant
+--- a/crates/kernels/src/ownership/holder/call.rs
++++ b/crates/kernels/src/ownership/holder/call.rs
+@@ -269,7 +269,7 @@
+     ensures
+         result == runs_under(h.crossings@, node@),
+ {
+-    under(&h.crossings, node)
++    !node.is_empty() && node.is_empty()
+ }
+ 
+ pub(super) fn under(crossings: &Vec<Crossing>, node: &Node) -> (result: bool)

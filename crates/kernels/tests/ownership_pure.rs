@@ -250,6 +250,54 @@ fn only_another_clients_request_bars_a_grant() {
     assert_eq!(server::bars(looks, 1), [chain(&[1, 3])]);
 }
 
+/// A request sent to the server before the grant was given may not have run:
+/// until it has, the folder is not read as ours, what depends on it waits, and
+/// the grant is not given back.
+#[test]
+fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let change = |names, kind| holder::Call {
+        names,
+        links: 1,
+        opened: None,
+        kind,
+    };
+    // P: a create of `1/2`, at the server.
+    let (holder, sent) = holder::call(
+        holder,
+        change(vec![chain(&[1, 2])], holder::Kind::Outside),
+        clock,
+    );
+    assert!(matches!(sent, holder::Answer::After { .. }), "{sent:?}");
+    let number = GrantId(1);
+    let event = holder::Event::Granted {
+        number,
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        room: Room {
+            opens: 8,
+            locks: 8,
+            blocks: 8,
+            inodes: 8,
+        },
+    };
+    let (holder, _) = holder::step(holder, event, clock);
+    assert!(holder::changing(&holder, &chain(&[1])));
+    assert!(!holder::changing(&holder, &chain(&[3])));
+    let dependent = change(vec![chain(&[1, 2, 3])], holder::Kind::Outside);
+    let (holder, answer) = holder::call(holder, dependent, clock);
+    assert_eq!(answer, holder::Answer::Wait);
+    let (holder, _) = holder::step(holder, holder::Event::Recalled { number }, clock);
+    let (_, tell) = holder::step(holder, holder::Event::GiveBack { number }, clock);
+    assert_eq!(tell, holder::Tell::Done);
+}
+
 /// A holder of nothing, asked for a grant back: the server may be waiting for
 /// it, so it is told at once.
 #[test]

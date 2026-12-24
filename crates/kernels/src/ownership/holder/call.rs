@@ -261,6 +261,17 @@ pub open spec fn runs_under(crossings: Seq<Crossing>, node: Seq<NodeId>) -> bool
         )
 }
 
+/// Whether a request of ours at the server is about something at, above or
+/// below `node`. It may have been sent before the grant over `node` was given,
+/// and not have run: what is read of `node` meanwhile may be from before it, so
+/// it is not kept as what the grant holds.
+pub fn changing(h: &Holder, node: &Node) -> (result: bool)
+    ensures
+        result == runs_under(h.crossings@, node@),
+{
+    under(&h.crossings, node)
+}
+
 pub(super) fn under(crossings: &Vec<Crossing>, node: &Node) -> (result: bool)
     ensures
         result == runs_under(crossings@, node@),

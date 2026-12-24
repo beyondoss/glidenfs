@@ -68,9 +68,7 @@ pub fn bars(looks: Vec<Look>, asker: u64) -> (nodes: Vec<Node>)
     {
         let ghost at = looks@.len() - 1;
         let ghost before = nodes@;
-        let Some(look) = looks.pop() else {
-            break;
-        };
+        let look = looks.remove(looks.len() - 1);
         assert(look == all[at]);
         if look.client != asker {
             nodes.push(look.node);
