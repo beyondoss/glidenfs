@@ -2,7 +2,7 @@
 //! be given again, and who each owner is and how far its log is durable. And
 //! each owner's mark, a file of its own: the position up to which what it sent
 //! is on disk, with a count that never stands still.
-use crate::{invalid, volume::DurableDirectory, xdr::Input, xdr::Output};
+use crate::{invalid, report::report, volume::DurableDirectory, xdr::Input, xdr::Output};
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
@@ -68,8 +68,10 @@ impl Store {
             .replace(&name, &format!("{name}.new"), &bytes)
     }
 
-    /// The saved table after a restart, and whether it holds anything.
-    pub(super) fn load(&self, lease: Millis) -> io::Result<(Server, bool)> {
+    /// The saved table after a restart, and whether it holds anything. Where
+    /// the export no longer `lends`, every grant in it ends here, and that is
+    /// on disk before the table is used.
+    pub(super) fn load(&mut self, lease: Millis, lends: bool) -> io::Result<(Server, bool)> {
         let Some(file) = self.directory.existing(NAME, OFlags::RDONLY)? else {
             return Ok((Server::new(lease), false));
         };
@@ -80,8 +82,25 @@ impl Store {
         }
         let server =
             decode(&bytes, lease).map_err(|Malformed| invalid("ownership table malformed"))?;
+        let (mut server, _) = server::step(server, Event::Restarted, Millis(0));
+        if !lends && !server.grants.is_empty() {
+            report(format_args!(
+                "the export lends no folder: {} grants end, what their holders had not sent is lost",
+                server.grants.len()
+            ));
+            // Nothing runs just after a restart, so each owner ends at once.
+            while let Some(owner) = server.grants.first().map(|grant| grant.owner) {
+                let held = server.grants.len();
+                (server, _) = server::step(server, Event::OwnerEnded { owner }, Millis(0));
+                if server.grants.len() == held {
+                    return Err(invalid("an owner's grants did not end"));
+                }
+            }
+            let bytes =
+                encode(&server).map_err(|Malformed| invalid("ownership table too large"))?;
+            self.write(0, &bytes)?;
+        }
         let held = !server.grants.is_empty() || !server.logs.is_empty();
-        let (server, _) = server::step(server, Event::Restarted, Millis(0));
         Ok((server, held))
     }
 }

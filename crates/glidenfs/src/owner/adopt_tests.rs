@@ -4,7 +4,7 @@
 use super::{
     Pusher,
     push::Call,
-    tests::{Calls, Client, Fixture, OWNER, encoded, owner, owners},
+    tests::{Calls, Client, Fixture, OWNER, encoded, owner, owners, untrusting},
 };
 use crate::{
     status::{ACCESS, BAD_STATE, DELAY, NO_SPACE, OK},
@@ -520,5 +520,27 @@ fn a_kept_file_is_adopted_and_goes_with_its_last_open() -> Result<()> {
     fixture.export.core.forget_for_test(client);
     owners.tick(&fixture.export);
     assert!(!kept.exists());
+    Ok(())
+}
+
+/// Under a grant an open is made without asking permission. Where no folder is
+/// lent there is no grant to make it under: a file nobody may open stays shut.
+#[test]
+fn a_shut_file_is_not_adopted_where_nothing_is_lent() -> Result<()> {
+    for policy in untrusting() {
+        let fixture = Fixture::under(Some(policy))?;
+        fs::write(fixture.root.join("lent/shut"), b"s")?;
+        let handle = fixture.handle_of("lent/shut")?;
+        let none = fs::Permissions::from_mode(0o0);
+        fs::set_permissions(fixture.root.join("lent/shut"), none)?;
+        let calls = Arc::new(Calls::default());
+        let mut holder = owner(&fixture, &calls)?;
+        assert_eq!(fixture.grant(&mut holder)?, None);
+        // The number a first grant would have had.
+        let made_up = wire::GrantId(1);
+        let answer = fixture.adopt(&mut holder, made_up, &[(1, &handle)], &[])?;
+        assert!(matches!(answer, Answer::Refused(_)), "{answer:?}");
+        assert_eq!(fixture.held(), 0);
+    }
     Ok(())
 }

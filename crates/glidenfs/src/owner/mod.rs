@@ -6,9 +6,14 @@
 //! Lock order: `gate`, then `table`, then `store`; none is held across a call
 //! into `core`, the disk or a connection.
 //!
-//! Where the kernel answers `Flush`, the export's file system is written out,
-//! then the owner's mark moved, then the kernel told; either failing ends the
-//! owner. The whole file system, so names and data alike are covered.
+//! Where the kernel answers `Flush`, the files the owner wrote are written
+//! out, then its mark moved and synced, then the kernel told ([`touched`]);
+//! either failing ends the owner.
+//!
+//! Under a grant no permission is asked, so a folder is lent only on an export
+//! whose policy leaves every claimed id as it is ([`identity::lends`]). On any
+//! other GRANT refuses, and grants an earlier instance left end when the table
+//! is loaded: their holders lose what they had not sent.
 //!
 //! APPLY runs one owner's changes one at a time, in position order, each
 //! between the kernel's `Change` and `Finished`.
@@ -29,21 +34,26 @@ pub(crate) mod rpc;
 mod store;
 #[cfg(test)]
 mod tests;
+mod touched;
 
 use parents::Parents;
 pub(crate) use push::{Pusher, StreamPusher};
+use touched::Touched;
 
 use crate::{
-    core::Core,
+    core::{Core, ObjectId},
     report::{Counter, report},
-    status::{DELAY, SERVERFAULT},
+    status::{DELAY, IO, SERVERFAULT},
     sync::lock,
     volume::{DurableDirectory, Walk},
     xdr::Result,
 };
-use glidenfs_kernels::ownership::{
-    Millis, Node, OwnerId, Position, Principal,
-    server::{self, Event, Out, Reply, Server},
+use glidenfs_kernels::{
+    identity::{self, Policy},
+    ownership::{
+        Millis, Node, OwnerId, Position, Principal,
+        server::{self, Event, Out, Reply, Server},
+    },
 };
 use glidenfs_state::ClientId;
 use std::{
@@ -93,6 +103,8 @@ struct Table {
     /// that a chain read before one of them is not granted.
     moved: u64,
     recalled: HashMap<u64, Instant>,
+    /// What each owner wrote that no sync covers yet.
+    touched: HashMap<OwnerId, Touched>,
     /// What the kernel asked to have made durable and nobody has taken yet.
     flushes: Vec<(OwnerId, Position)>,
 }
@@ -111,6 +123,8 @@ pub(crate) struct Ownership {
     /// can wait for those that did not say what they touch.
     gate: RwLock<()>,
     watched: AtomicBool,
+    /// Whether the export's policy lets a folder be lent.
+    lends: bool,
     /// Owners that hold a grant: each has room set aside.
     holders: AtomicU64,
     pub(crate) parents: Parents,
@@ -245,9 +259,11 @@ impl Ownership {
         directory: DurableDirectory,
         filesystem: File,
         lease: Millis,
+        policy: &Policy,
     ) -> io::Result<Self> {
-        let store = store::Store::new(directory);
-        let (server, watched) = store.load(lease)?;
+        let lends = identity::lends(policy);
+        let mut store = store::Store::new(directory);
+        let (server, watched) = store.load(lease, lends)?;
         let holders = holders(&server);
         Ok(Self {
             table: Mutex::new(Table {
@@ -264,11 +280,13 @@ impl Ownership {
                 next_running: 0,
                 moved: 0,
                 recalled: HashMap::new(),
+                touched: HashMap::new(),
                 flushes: Vec::new(),
             }),
             store: Mutex::new(store),
             gate: RwLock::new(()),
             watched: AtomicBool::new(watched),
+            lends,
             holders: AtomicU64::new(holders),
             parents: Parents::default(),
             applying: Mutex::default(),
@@ -369,6 +387,9 @@ impl Ownership {
             peers.contains_key(owner) || server.logs.iter().any(|l| l.owner == *owner)
         });
         table
+            .touched
+            .retain(|owner, _| server.logs.iter().any(|l| l.owner == *owner));
+        table
             .walks
             .retain(|number, _| server.grants.iter().any(|g| g.number.0 == *number));
         effects
@@ -412,12 +433,73 @@ impl Ownership {
         }
     }
 
-    /// Write out what the server has applied, then move the owner's mark.
+    /// Make what the server has applied for `owner` durable up to `upto`:
+    /// write out what it wrote, then move its mark. A file is forgotten only
+    /// once the mark that covers it is on disk.
     fn make_durable(&self, owner: OwnerId, upto: Position) -> io::Result<()> {
-        rustix::fs::syncfs(&self.filesystem)?;
+        touched::write_out(&self.touched_by(owner)?)?;
         lock(&self.store)
             .map_err(|_status| io::Error::other("ownership store lock"))?
-            .mark(owner, upto)
+            .mark(owner, upto)?;
+        if let Some(touched) = lock(&self.table)
+            .map_err(|_status| io::Error::other("ownership table lock"))?
+            .touched
+            .get_mut(&owner)
+        {
+            touched.written(upto.0);
+        }
+        Ok(())
+    }
+
+    fn touched_by(&self, owner: OwnerId) -> io::Result<Vec<Arc<File>>> {
+        let table =
+            lock(&self.table).map_err(|_status| io::Error::other("ownership table lock"))?;
+        Ok(table
+            .touched
+            .get(&owner)
+            .map(Touched::files)
+            .unwrap_or_default())
+    }
+
+    /// Change `at` of `owner` is about to write to `id`: hold the file for the
+    /// next sync, opened by `open` before the write. With [`touched::HELD`]
+    /// held, those are written out first; the next mark covers them.
+    pub(super) fn touching(
+        &self,
+        owner: OwnerId,
+        id: ObjectId,
+        at: u64,
+        open: impl FnOnce() -> Result<File>,
+    ) -> Result<()> {
+        let full = {
+            let mut table = lock(&self.table)?;
+            let touched = table.touched.entry(owner).or_default();
+            if touched.again(id, at) {
+                return Ok(());
+            }
+            touched.full()
+        };
+        if full {
+            // This owner's changes run one at a time: none of these is being
+            // written.
+            let written = self
+                .touched_by(owner)
+                .and_then(|files| touched::write_out(&files));
+            if let Err(e) = written {
+                report(format_args!("an owner's writes not written out: {e}"));
+                return Err(IO);
+            }
+            if let Some(touched) = lock(&self.table)?.touched.get_mut(&owner) {
+                touched.written(at.saturating_sub(1));
+            }
+        }
+        let file = open()?;
+        lock(&self.table)?
+            .touched
+            .entry(owner)
+            .or_default()
+            .hold(id, file, at);
+        Ok(())
     }
 
     fn persist(&self, generation: u64) -> Result<()> {

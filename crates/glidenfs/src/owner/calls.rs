@@ -112,7 +112,11 @@ impl Ownership {
         if owner.0 >> 64 == 0 {
             return Err(INVAL);
         }
-        self.watch()?;
+        // Where nothing can be lent, plain requests need not say what they
+        // touch.
+        if self.lends {
+            self.watch()?;
+        }
         self.end_grace(&export.core)?;
         let now = self.now();
         let (reply, held, effects, old) = {
@@ -212,6 +216,9 @@ impl Ownership {
         from: From,
     ) -> Result<Option<wire::Granted>> {
         let caller = self.caller(export, args.session, principal, from)?;
+        if !self.lends {
+            return Ok(None);
+        }
         self.end_grace(&export.core)?;
         let moved = lock(&self.table)?.moved;
         let chain = export.volume.folder_chain(&export.core, args.handle.0)?;
@@ -402,9 +409,17 @@ impl Ownership {
             _ => return Err(STALE),
         };
         let ran = match (lent.as_mut(), placed) {
-            (Some(lent), Some(placed)) => {
-                placed.and_then(|placed| export.volume.enact(lent, &args.change, placed))
-            }
+            (Some(lent), Some(placed)) => placed.and_then(|placed| {
+                // Held before the write, so that its write-out can fail.
+                if let wire::Change::Write { file, .. } = args.change {
+                    let id = match file {
+                        wire::Object::Held { handle } => export.volume.object_of(handle.0)?,
+                        wire::Object::Created { id } => lent.made.get(id.0).ok_or(STALE)?,
+                    };
+                    self.touching(owner, id, seq.0, || export.volume.writer(&export.core, id))?;
+                }
+                export.volume.enact(lent, &args.change, placed)
+            }),
             _ => Err(STALE),
         };
         if matches!(

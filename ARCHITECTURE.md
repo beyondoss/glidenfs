@@ -1710,7 +1710,7 @@ functions; what it leaves out is listed in the module's header.
 holder     base <= applied <= written <= end
 server                durable <= applied <= started
 change     Change -> Apply -> Finished -> Position
-saved      Sync -> Flush -> (volume sync, no lock held) -> SyncDone -> Synced
+saved      Sync -> Flush -> (write-out and mark, no lock held) -> SyncDone -> Synced
 ```
 
 The server lends the highest folder of the asked chain that nobody else uses,
@@ -1761,11 +1761,31 @@ folders above every file handle; room on the volume for one cap per holder; a
 HELLO that closes its owner's older connections, and replies of a closed
 connection dropped; and an owner identity drawn at random.
 
+**What a sync writes.** The server holds the files an owner wrote since the
+last sync ([`touched`](crates/glidenfs/src/owner/touched.rs)). A flush starts
+the write-out of all of them (`sync_file_range`), waits for all, then replaces
+the owner's mark and syncs it: nothing else on the volume is written out, so a
+plain client's unwritten data does not delay an owner. This rests on ext4 with
+`data=ordered`: the mark's commit carries every earlier name, mode and size,
+and its cache flush the data written before it. A store in another journal mode
+is refused at start, and folders are lent only on ext4. A file is forgotten
+once the mark covering its last write is on disk; past 64 held files, those are
+written out early and the next mark covers them. A failed write-out or mark
+ends the owner.
+
+**Who may be lent a folder.** Under a grant no permission is asked, so the
+server lends only where plain NFS already takes the client's ids as claimed:
+an export with neither root squash nor a forced identity
+([`identity::lends`](crates/kernels/src/identity.rs)). On any other, GRANT
+refuses and the client stays a plain one. An export restarted under such a
+policy ends every grant it had saved before it serves: the holders lose what
+they had not sent.
+
 **The server's side of giving back** ([`owner`](crates/glidenfs/src/owner/mod.rs)).
 
 * ADOPT makes each open and lock in the owner's name, as OPEN and LOCK would.
   For a file under the grant the holder's yes stands: no permission is asked
-  again, also on an export that squashes root. Outside the grant, and for a
+  again. Outside the grant, and for a
   file the server cannot place, the user's own permission is asked, and no
   other owner may hold a grant. A page asked again changes nothing.
 * RENEW keeps the owner known and names the grants wanted back and the gone.

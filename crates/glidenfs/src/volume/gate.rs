@@ -206,6 +206,12 @@ impl Volume {
         Ok(data::Descriptor::pin(pinned.file))
     }
 
+    /// A descriptor that writes to `id`, for what will be written out.
+    pub(crate) fn writer(&self, core: &Core, id: ObjectId) -> Result<File> {
+        let pin = self.pin_of(core, id)?;
+        disk::server::open_allowed(&AsServer::server(), &pin, 2)
+    }
+
     /// The fileids from the export root to the directory behind `dir`.
     pub(super) fn climb_chain(&self, dir: &File) -> Result<Node> {
         let server = AsServer::server();
@@ -337,9 +343,14 @@ impl Volume {
         Ok((bytes / CAP_BYTES).min(stat.f_favail / CAP_ENTRIES))
     }
 
-    /// A descriptor to write out the export's file system with.
+    /// A descriptor on the export's file system, to ask it for its room.
     pub(crate) fn filesystem(&self) -> Result<File> {
         disk::server::flushable(&AsServer::server(), &self.root.file)
+    }
+
+    /// Fail unless the export lies where an owner's sync can be kept.
+    pub(crate) fn require_ext4(&self) -> io::Result<()> {
+        storage::require_ext4(&self.root.file)
     }
 
     /// Where the server keeps its own files; `None` without recovery.

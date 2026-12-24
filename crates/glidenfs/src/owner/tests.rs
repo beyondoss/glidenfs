@@ -12,7 +12,11 @@ use crate::{
     volume::{DurableDirectory, Volume},
     xdr::{Input, Output, Result, Status},
 };
-use glidenfs_kernels::{admission::Principal, ownership::Millis};
+use glidenfs_kernels::{
+    admission::Principal,
+    identity::{Credentials, Policy},
+    ownership::Millis,
+};
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{self as wire, Answer, procedure},
@@ -57,6 +61,11 @@ pub(super) struct Client {
 
 impl Fixture {
     pub(super) fn new() -> Result<Self> {
+        Self::under(None)
+    }
+
+    /// With an export that acts under `policy`, owners and plain clients alike.
+    pub(super) fn under(policy: Option<Policy>) -> Result<Self> {
         let disk = crate::volume::ext4::Ext4::roomy()?;
         let root = disk
             .export()
@@ -65,8 +74,13 @@ impl Fixture {
         fs::create_dir(root.join("lent"))?;
         let private = root.with_extension("private");
         fs::create_dir(&private)?;
-        let mut export = crate::testing::export(Volume::new(&root)?)?;
-        export.owners = Some(Box::new(owners(&private, &root)?));
+        let mut volume = Volume::new(&root)?;
+        let lent_under = policy.clone().unwrap_or(TRANSPARENT);
+        if let Some(policy) = policy {
+            volume.act_under(policy);
+        }
+        let mut export = crate::testing::export(volume)?;
+        export.owners = Some(Box::new(owners_under(&private, &root, &lent_under)?));
         Ok(Self {
             root,
             export,
@@ -213,10 +227,26 @@ pub(super) fn encoded<'a>(args: &impl Xdr<'a>) -> Result<Output> {
     Ok(out)
 }
 
+/// A policy that leaves every claimed id as it is.
+pub(super) const TRANSPARENT: Policy = Policy {
+    window: u32::MAX,
+    root_squash: false,
+    forced: None,
+};
+
 pub(super) fn owners(private: &std::path::Path, export: &std::path::Path) -> Result<Ownership> {
+    owners_under(private, export, &TRANSPARENT)
+}
+
+fn owners_under(
+    private: &std::path::Path,
+    export: &std::path::Path,
+    policy: &Policy,
+) -> Result<Ownership> {
     let directory = DurableDirectory::of(&fs::File::open(private)?)?;
     let filesystem = fs::File::open(export)?;
-    Ok(Ownership::load(directory, filesystem, Millis(90_000))?)
+    let owners = Ownership::load(directory, filesystem, Millis(90_000), policy)?;
+    Ok(owners)
 }
 
 /// A client with a pusher, having said HELLO.
@@ -645,5 +675,136 @@ fn a_kept_file_is_known_after_a_restart() -> Result<()> {
         data: Bytes(b"still"),
     };
     assert!(apply(&fixture, &mut holder, 2, write)?);
+    Ok(())
+}
+
+/// The policies under which the server could not stand in for the check it
+/// gives up under a grant.
+pub(super) fn untrusting() -> [Policy; 2] {
+    let user = Credentials {
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+        groups: Vec::new(),
+    };
+    [
+        Policy {
+            root_squash: true,
+            ..TRANSPARENT
+        },
+        Policy {
+            forced: Some(user),
+            ..TRANSPARENT
+        },
+    ]
+}
+
+/// A squashing or forced-identity export lends nothing: the owner carries on
+/// as a plain client, nobody waits for it, and a file plain NFS would not open
+/// for it is not opened under a grant it never had.
+#[test]
+fn an_export_that_changes_ids_lends_nothing() -> Result<()> {
+    for policy in untrusting() {
+        let fixture = Fixture::under(Some(policy))?;
+        let calls = Arc::new(Calls::default());
+        let mut holder = owner(&fixture, &calls)?;
+        assert_eq!(fixture.grant(&mut holder)?, None);
+        let mut plain = fixture.client(2, b"plain")?;
+        assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
+        assert_eq!(fixture.look_into_lent(&mut holder)?, OK);
+    }
+    Ok(())
+}
+
+/// A grant on disk from a policy that trusted the client ends at the restart
+/// under one that does not: its holder is told it has none, and plain clients
+/// go on. Nothing of it comes back with the old policy.
+#[test]
+fn a_policy_change_ends_what_was_lent() -> Result<()> {
+    for policy in untrusting() {
+        let mut fixture = Fixture::new()?;
+        let calls = Arc::new(Calls::default());
+        let mut holder = owner(&fixture, &calls)?;
+        fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+        let private = fixture.root.with_extension("private");
+        let changed = owners_under(&private, &fixture.root, &policy)?;
+        fixture.export.owners = Some(Box::new(changed));
+        let mut again = fixture.client(1, b"holder")?;
+        again.bindings.pusher = Some(Arc::new(Calls::default()));
+        let answer = fixture.hello(&mut again, OWNER, 1)?;
+        assert_eq!(answer, Answer::Done(wire::Hello::Unknown));
+        assert_eq!(fixture.grant(&mut again)?, None);
+        let mut plain = fixture.client(2, b"plain")?;
+        assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
+        fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
+        let mut later = fixture.client(2, b"later")?;
+        assert_eq!(fixture.look_into_lent(&mut later)?, OK);
+    }
+    Ok(())
+}
+
+/// An owner that writes more files than are held still has its sync answered,
+/// and the mark moved over all of them.
+#[test]
+fn a_sync_covers_more_files_than_are_held() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let lent = fixture.lent_handle()?;
+    let session = wire::SessionId(holder.session);
+    let at = |seq| wire::Position {
+        boot: wire::Boot(1),
+        seq: wire::Seq(seq),
+    };
+    let files = 2 * super::touched::HELD as u64 + 1;
+    let mut seq = 0;
+    for file in 1..=files {
+        let name = format!("f{file}");
+        let create = wire::Change::Create {
+            parent: wire::Object::Held {
+                handle: Bytes(&lent),
+            },
+            name: Bytes(name.as_bytes()),
+            id: wire::Made(file),
+            new: wire::New::File {},
+            mode: 0o644,
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        };
+        let write = wire::Change::Write {
+            file: wire::Object::Created {
+                id: wire::Made(file),
+            },
+            offset: 0,
+            data: Bytes(b"x"),
+        };
+        for change in [create, write] {
+            seq += 1;
+            let args = wire::ApplyArgs {
+                session,
+                grant,
+                at: at(seq),
+                time: glidenfs_wire::attr::Time::default(),
+                change,
+            };
+            let mut results = Output::default();
+            let answer: Answer<wire::Apply> = fixture.call(
+                &mut holder,
+                procedure::APPLY,
+                &encoded(&args)?,
+                &mut results,
+            )?;
+            assert!(matches!(answer, Answer::Done(wire::Apply::Taken(_))));
+        }
+    }
+    let args = wire::SyncArgs {
+        session,
+        upto: at(seq),
+        known: wire::Seq(0),
+    };
+    let mut results = Output::default();
+    let synced: Answer<wire::Position> =
+        fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
+    assert_eq!(synced, Answer::Done(at(seq)));
     Ok(())
 }

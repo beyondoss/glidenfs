@@ -20,6 +20,7 @@ fixture = []
 glidenfs-kernels = { path = "../kernels" }
 glidenfs-state = { path = "../state" }
 glidenfs-wire = { path = "../wire" }
+glidenfs-writeout = { path = "../writeout" }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 blake3 = "1.8.5"
 libc = "0.2.180"
