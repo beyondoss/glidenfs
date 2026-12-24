@@ -500,6 +500,57 @@ fn refused_names(holder: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Left free on the volume by [`fill`].
+const SPARE: u64 = 1 << 20;
+/// What a holder writes while the volume is full.
+const UNSENT: usize = 8 << 20;
+
+/// Take all of the export's free space but [`SPARE`] into a file there.
+fn fill(export: &Path) -> io::Result<File> {
+    use rustix::fs::{FallocateFlags, fallocate};
+    let filler = File::create(export.join("filler"))?;
+    let mut size = 0;
+    for step in [16 << 20, 1 << 20] {
+        while fallocate(&filler, FallocateFlags::empty(), size, step).is_ok() {
+            size += step;
+        }
+    }
+    // What is left is under the last step: leave a little for names.
+    filler.set_len(size.saturating_sub(SPARE))?;
+    Ok(filler)
+}
+
+/// A change the server cannot run for want of room is run when there is room:
+/// it is answered DELAY, the position is not taken, and the owner is not
+/// ended (RFC 8881 §15.1.1.3: NFS4ERR_DELAY, the client "should wait and then
+/// try the request again").
+fn delayed_by_a_full_volume(holder: &Path, export: &Path, there: &Path) -> io::Result<()> {
+    fs::create_dir(holder)?;
+    borrow(holder)?;
+    let filler = fill(export)?;
+    let data = vec![7_u8; UNSENT];
+    fs::write(holder.join("big"), &data)?;
+    fs::write(holder.join("after"), b"after")?;
+    // The server tries for a while and cannot.
+    thread::sleep(DURABLE);
+    check(
+        || "the big file reached a full volume".into(),
+        fs::metadata(there.join("big")).is_ok_and(|m| m.len() == UNSENT as u64) == false,
+    )?;
+    drop(filler);
+    fs::remove_file(export.join("filler"))?;
+    same_at_the_server(holder, there)?;
+    check(
+        || "the bytes at the server".into(),
+        fs::read(there.join("big"))? == data,
+    )?;
+    // The owner lives: it is lent the folder and works in it.
+    fs::write(holder.join("late"), b"late")?;
+    File::open(holder)?.sync_all()?;
+    println!("LENT changes the full volume could not run arrived after space was freed");
+    Ok(())
+}
+
 /// The owner is silent past the lease and another wants its folder.
 fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
     let (dirty, idle) = lost_files(holder)?;
@@ -578,6 +629,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
+        "full" => delayed_by_a_full_volume(&in_a("full"), &export, &export.join("full")),
         "names" => {
             refused_names(&in_a("names"))?;
             same_at_the_server(&in_a("names"), &export.join("names"))

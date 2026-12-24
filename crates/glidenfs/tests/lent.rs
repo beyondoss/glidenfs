@@ -439,7 +439,7 @@ fn parent() -> io::Result<()> {
             .status()?;
         check(|| format!("the program ended: {status}"), status.success())?;
     }
-    for phase in ["paged", "points", "listed", "mapped", "refused", "names"] {
+    for phase in ["paged", "points", "listed", "mapped", "refused", "names", "full"] {
         if wanted(phase) {
             rare::run(&dir, phase, server.id())?;
         }
