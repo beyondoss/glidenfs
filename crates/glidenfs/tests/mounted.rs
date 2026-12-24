@@ -641,12 +641,21 @@ fn unmounted(target: &Path, supervisor: Supervised) -> io::Result<()> {
 /// The model's program for `seconds` while a second mount reads its folder all
 /// along, which takes it back from the first again and again.
 fn taken_back(dir: &Path, address: SocketAddr, seconds: u64) -> io::Result<()> {
+    let other = dir.join("other");
+    // Whichever of the two is lent the folder first, the other's use of it
+    // takes it back.
     let asked_back = || {
-        let said = fs::read_to_string(dir.join("said"))?;
-        io::Result::Ok(said.matches("is asked back").count())
+        let mut times = 0;
+        for said in [dir.join("said"), other.join("said")] {
+            match fs::read_to_string(said) {
+                Ok(said) => times += said.matches("is asked back").count(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(times)
     };
     let before = asked_back()?;
-    let other = dir.join("other");
     let target = other.join("mnt");
     let supervisor = mounted(&other, &target, address)?;
     let work = target.join(format!("w{seconds}"));

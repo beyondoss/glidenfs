@@ -191,6 +191,7 @@ impl Mount {
     /// fails it.
     pub(super) fn fsync(&self, asked: &mut Asked<'_, '_>, file: Option<u64>) -> Handled {
         if file.is_some_and(|file| self.client.lost(OpenId(file))) {
+            crate::log(format_args!("DBG fsync lost open {file:?}"));
             return Ok(Reply::Fail(Errno::IO));
         }
         let noted = self.note(asked.unique).fsync;
@@ -207,7 +208,10 @@ impl Mount {
         };
         match saved {
             Saved::Yes => Ok(Reply::Data(Vec::new())),
-            Saved::Lost => Ok(Reply::Fail(Errno::IO)),
+            Saved::Lost => {
+                crate::log(format_args!("DBG fsync saved lost"));
+                Ok(Reply::Fail(Errno::IO))
+            }
             Saved::NotYet => {
                 if noted.is_none() {
                     self.remember(asked.unique, |note| note.fsync = Some((upto, losses)));

@@ -82,6 +82,7 @@ impl From<nfs::Error> for Step {
         match error {
             nfs::Error::Later => Self::Again,
             error => {
+                log(format_args!("DBG nfs {error} {error:?}"));
                 if !matches!(error, nfs::Error::Status { .. }) {
                     log(format_args!("the server: {error}"));
                 }

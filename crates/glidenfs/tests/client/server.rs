@@ -50,6 +50,7 @@ pub(crate) fn fresh_root(name: &str) -> Result<PathBuf> {
 }
 
 impl Server {
+    #[allow(dead_code, reason = "the mount test lends")]
     pub(crate) fn new(name: &str) -> Result<Self> {
         Self::serving(name, false)
     }
