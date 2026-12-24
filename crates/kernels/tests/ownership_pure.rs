@@ -2,7 +2,7 @@
 use glidenfs_kernels::ownership::holder::{self, Clock, Due, Holder, Room};
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
-use glidenfs_kernels::ownership::server::{self, Reply, Server};
+use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
 use glidenfs_kernels::ownership::valid::{Data, From, plan};
 use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId, Position, Principal,
@@ -95,8 +95,10 @@ fn ask(s: Server, nodes: &[u64], busy: Vec<Node>, moving: Vec<Node>) -> (Server,
         boot: Boot(1),
         chain: chain(nodes),
         busy,
+        held: Vec::new(),
         moving,
         revoked: false,
+        stale: false,
         room: 1,
     };
     let (s, out) = server::step(s, event, Millis(0));
@@ -120,7 +122,7 @@ fn a_file_of_unknown_folder_meets_every_other_grant() {
 #[test]
 fn nothing_is_lent_while_a_file_of_unknown_folder_is_in_use() {
     let (_, reply) = ask(Server::new(LEASE), &[1, 2], vec![Node::new()], Vec::new());
-    assert_eq!(reply, Reply::Refused);
+    assert_eq!(reply, Reply::Refused(Reason::BusyUnplaced));
 }
 
 #[test]
@@ -133,7 +135,7 @@ fn a_folder_is_not_lent_under_a_running_move() {
             Vec::new(),
             vec![chain(moving)],
         );
-        assert_eq!(reply, Reply::Refused, "{moving:?}");
+        assert_eq!(reply, Reply::Refused(Reason::Moving), "{moving:?}");
     }
     let (_, reply) = ask(Server::new(LEASE), &[1, 2], Vec::new(), vec![chain(&[5])]);
     assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");

@@ -31,6 +31,10 @@ pub enum At {
 impl At {
     pub const ALL: [At; 6] = [At::D, At::F, At::E, At::G, At::X, At::Link];
 
+    pub fn folder(self) -> bool {
+        matches!(self, At::D | At::E | At::X)
+    }
+
     pub fn node(self) -> Node {
         let chain: &[u64] = match self {
             At::D => &[0, 1],
@@ -118,6 +122,8 @@ pub struct Scenario {
     pub calm: bool,
     /// The server does not know which folder the plain client's file is in.
     pub unplaced: bool,
+    /// One holder and nobody else: nothing of its own takes anything back.
+    pub alone: bool,
     /// A plain move is admitted and runs for a while before it lands.
     pub long_moves: bool,
     /// The plain client makes its requests again and again.
@@ -163,6 +169,7 @@ pub const NOTHING: Scenario = Scenario {
     days: 0,
     calm: false,
     unplaced: false,
+    alone: false,
     long_moves: false,
     again: false,
     aside: None,

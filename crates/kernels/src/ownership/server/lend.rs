@@ -13,6 +13,9 @@ use super::Server;
 #[cfg(verus_keep_ghost)]
 use super::cooling::{claimed, contended, taken};
 use super::cooling::{claims, is_contended};
+use super::grant::{Ask, Reason};
+#[cfg(verus_keep_ghost)]
+use super::grant::{refused_for, unplaced, used_below};
 #[cfg(verus_keep_ghost)]
 use super::{Grant, Waiter};
 #[cfg(verus_keep_ghost)]
@@ -31,6 +34,7 @@ verus! {
 pub open spec fn free(
     grants: Seq<Grant>,
     busy: Seq<Node>,
+    held: Seq<Node>,
     moving: Seq<Node>,
     waiters: Seq<Waiter>,
     cooled: Seq<Cooled>,
@@ -41,6 +45,8 @@ pub open spec fn free(
     &&& forall|i: int| 0 <= i < grants.len() ==> !overlapping((#[trigger] grants[i]).node@, node)
     &&& forall|i: int|
         0 <= i < busy.len() ==> (#[trigger] busy[i])@.len() > 0 && !covers(node, busy[i]@)
+    &&& forall|i: int|
+        0 <= i < held.len() ==> (#[trigger] held[i])@.len() > 0 && !covers(node, held[i]@)
     &&& forall|i: int| 0 <= i < moving.len() ==> !overlapping((#[trigger] moving[i])@, node)
     &&& forall|i: int|
         0 <= i < waiters.len() && (#[trigger] waiters[i]).who != who ==> !claimed(
@@ -71,6 +77,7 @@ pub proof fn rest_is_free(
     moves: bool,
     grants: Seq<Grant>,
     busy: Seq<Node>,
+    held: Seq<Node>,
     moving: Seq<Node>,
     who: OwnerId,
     node: Seq<NodeId>,
@@ -93,9 +100,11 @@ pub proof fn rest_is_free(
         forall|i: int| 0 <= i < grants.len() ==> !overlapping((#[trigger] grants[i]).node@, node),
         forall|i: int|
             0 <= i < busy.len() ==> (#[trigger] busy[i])@.len() > 0 && !covers(node, busy[i]@),
+        forall|i: int|
+            0 <= i < held.len() ==> (#[trigger] held[i])@.len() > 0 && !covers(node, held[i]@),
         forall|i: int| 0 <= i < moving.len() ==> !overlapping((#[trigger] moving[i])@, node),
     ensures
-        free(grants, busy, moving, after.waiters@, after.cooled@, who, node, now),
+        free(grants, busy, held, moving, after.waiters@, after.cooled@, who, node, now),
 {
     assert forall|i: int|
         0 <= i < after.waiters@.len() && (#[trigger] after.waiters@[i]).who != who implies !claimed(
@@ -109,16 +118,150 @@ pub proof fn rest_is_free(
     }
 }
 
+/// Nothing in `nodes` is at or below `node`, and all of it is placed.
+fn unused(nodes: &Vec<Node>, node: &Node) -> (result: bool)
+    ensures
+        result == forall|i: int|
+            0 <= i < nodes@.len() ==> (#[trigger] nodes@[i])@.len() > 0 && !covers(node@, nodes@[i]@),
+{
+    let mut i: usize = 0;
+    while i < nodes.len()
+        invariant
+            i <= nodes.len(),
+            forall|k: int|
+                0 <= k < i ==> (#[trigger] nodes@[k])@.len() > 0 && !covers(node@, nodes@[k]@),
+        decreases nodes.len() - i,
+    {
+        if nodes[i].len() == 0 || is_covered(node, &nodes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether something in `nodes` has no known folder, and whether something
+/// lies at or below `node`.
+fn use_of(nodes: &Vec<Node>, node: &Node) -> (result: (bool, bool))
+    ensures
+        result.0 == unplaced(nodes@),
+        result.1 == used_below(nodes@, node@),
+{
+    let (mut lost, mut below) = (false, false);
+    let mut i: usize = 0;
+    while i < nodes.len()
+        invariant
+            i <= nodes.len(),
+            lost == exists|k: int| 0 <= k < i && (#[trigger] nodes@[k])@.len() == 0,
+            below == exists|k: int| 0 <= k < i && covers(node@, (#[trigger] nodes@[k])@),
+        decreases nodes.len() - i,
+    {
+        if nodes[i].len() == 0 {
+            lost = true;
+        }
+        if is_covered(node, &nodes[i]) {
+            below = true;
+        }
+        i += 1;
+    }
+    (lost, below)
+}
+
+/// Why the folder `ask` names is not free: the reason a refusal gives. Where
+/// not even the folder itself is free, nothing above it is.
+pub(super) fn why(s: &Server, ask: &Ask, _now: Millis) -> (reason: Reason)
+    requires
+        !free(
+            s.grants@,
+            ask.busy@,
+            ask.held@,
+            ask.moving@,
+            s.waiters@,
+            s.cooled@,
+            ask.owner,
+            ask.chain@,
+            _now,
+        ),
+    ensures
+        refused_for(*s, *ask, reason, _now),
+{
+    let chain = &ask.chain;
+    let mut i: usize = 0;
+    while i < s.grants.len()
+        invariant
+            i <= s.grants.len(),
+            chain == &ask.chain,
+            forall|k: int| 0 <= k < i ==> !overlapping((#[trigger] s.grants@[k]).node@, chain@),
+        decreases s.grants.len() - i,
+    {
+        if overlaps(&s.grants[i].node, chain) {
+            return if s.grants[i].owner.0 == ask.owner.0 {
+                Reason::OverlapOwn
+            } else {
+                Reason::OverlapOther
+            };
+        }
+        i += 1;
+    }
+    let (running_lost, running_below) = use_of(&ask.busy, chain);
+    let (held_lost, held_below) = use_of(&ask.held, chain);
+    if running_lost || held_lost {
+        return Reason::BusyUnplaced;
+    }
+    if running_below {
+        return Reason::BusyRunning;
+    }
+    if held_below {
+        return Reason::BusyHeld;
+    }
+    let mut i: usize = 0;
+    while i < ask.moving.len()
+        invariant
+            i <= ask.moving.len(),
+            chain == &ask.chain,
+            forall|k: int| 0 <= k < i ==> !overlapping((#[trigger] ask.moving@[k])@, chain@),
+        decreases ask.moving.len() - i,
+    {
+        if overlaps(&ask.moving[i], chain) {
+            return Reason::Moving;
+        }
+        i += 1;
+    }
+    let mut i: usize = 0;
+    while i < s.waiters.len()
+        invariant
+            i <= s.waiters.len(),
+            chain == &ask.chain,
+            forall|k: int|
+                0 <= k < i && (#[trigger] s.waiters@[k]).who != ask.owner ==> !claimed(
+                    s.waiters@[k].node@,
+                    s.waiters@[k].moves,
+                    chain@,
+                ),
+        decreases s.waiters.len() - i,
+    {
+        if s.waiters[i].who.0 != ask.owner.0 && claims(&s.waiters[i].node, s.waiters[i].moves, chain) {
+            assert(waited_on(s.waiters@, ask.owner, chain@));
+            return Reason::Waiter;
+        }
+        i += 1;
+    }
+    assert(forall|k: int| 0 <= k < ask.busy@.len() ==> (#[trigger] ask.busy@[k])@.len() > 0 && !covers(chain@, ask.busy@[k]@));
+    assert(forall|k: int| 0 <= k < ask.held@.len() ==> (#[trigger] ask.held@[k])@.len() > 0 && !covers(chain@, ask.held@[k]@));
+    Reason::Cooled
+}
+
 fn is_free(
     s: &Server,
     busy: &Vec<Node>,
+    held: &Vec<Node>,
     moving: &Vec<Node>,
     who: OwnerId,
     node: &Node,
     now: Millis,
 ) -> (result: bool)
     ensures
-        result == free(s.grants@, busy@, moving@, s.waiters@, s.cooled@, who, node@, now),
+        result == free(s.grants@, busy@, held@, moving@, s.waiters@, s.cooled@, who, node@, now),
 {
     let mut i: usize = 0;
     while i < s.grants.len()
@@ -132,18 +275,8 @@ fn is_free(
         }
         i += 1;
     }
-    let mut i: usize = 0;
-    while i < busy.len()
-        invariant
-            i <= busy.len(),
-            forall|k: int|
-                0 <= k < i ==> (#[trigger] busy@[k])@.len() > 0 && !covers(node@, busy@[k]@),
-        decreases busy.len() - i,
-    {
-        if busy[i].len() == 0 || is_covered(node, &busy[i]) {
-            return false;
-        }
-        i += 1;
+    if !unused(busy, node) || !unused(held, node) {
+        return false;
     }
     let mut i: usize = 0;
     while i < moving.len()
@@ -204,6 +337,7 @@ pub fn prefix(chain: &Node, depth: usize) -> (result: Node)
 pub fn lend(
     s: &Server,
     busy: &Vec<Node>,
+    held: &Vec<Node>,
     moving: &Vec<Node>,
     who: OwnerId,
     chain: &Node,
@@ -213,6 +347,7 @@ pub fn lend(
         result matches Some(d) ==> 1 <= d <= chain@.len() && free(
             s.grants@,
             busy@,
+            held@,
             moving@,
             s.waiters@,
             s.cooled@,
@@ -224,6 +359,7 @@ pub fn lend(
             1 <= d <= chain@.len() && (result matches Some(found) ==> d < found) ==> !free(
                 s.grants@,
                 busy@,
+                held@,
                 moving@,
                 s.waiters@,
                 s.cooled@,
@@ -240,6 +376,7 @@ pub fn lend(
                 1 <= d <= depth ==> !free(
                     s.grants@,
                     busy@,
+                    held@,
                     moving@,
                     s.waiters@,
                     s.cooled@,
@@ -251,7 +388,7 @@ pub fn lend(
     {
         depth += 1;
         let node = prefix(chain, depth);
-        if is_free(s, busy, moving, who, &node, now) {
+        if is_free(s, busy, held, moving, who, &node, now) {
             return Some(depth);
         }
     }

@@ -1,6 +1,6 @@
 //! Say why: one line when a change is refused or an owner is ended, with the
 //! owner, the folder, where in its log, and for a change its kind and errno.
-use super::Ownership;
+use super::{Ownership, Table};
 use crate::{
     report::{Counter, report},
     status::{DELAY, GRACE},
@@ -9,7 +9,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     GrantId, Node, NodeId, OwnerId,
-    server::{Event, Server},
+    server::{Event, Reason, Server},
 };
 use glidenfs_wire::owner as wire;
 
@@ -102,6 +102,41 @@ pub(super) fn report_failed(
         status.0,
         folder.0
     ));
+}
+
+/// How many reasons a GRANT is refused for: each has a count of its own.
+pub(super) const REASONS: usize = Reason::Cooled as usize + 1;
+
+fn word(reason: Reason) -> &'static str {
+    match reason {
+        Reason::Log => "log",
+        Reason::Moved => "moved_since_chain_read",
+        Reason::Grace => "grace",
+        Reason::MaxGrants => "max_grants",
+        Reason::Revoked => "revoked",
+        Reason::Sleeping => "sleeping",
+        Reason::NoRoom => "no_room",
+        Reason::OverlapOwn => "overlap_own",
+        Reason::OverlapOther => "overlap_other",
+        Reason::BusyUnplaced => "busy_unplaced",
+        Reason::BusyRunning => "busy_running",
+        Reason::BusyHeld => "busy_held",
+        Reason::Moving => "moving",
+        Reason::Waiter => "waiter",
+        Reason::Cooled => "cooled",
+    }
+}
+
+impl Table {
+    /// A sandbox can ask as often as it likes: counted.
+    pub(super) fn count_refused_grant(&self, owner: OwnerId, reason: Reason) {
+        if let Some(count) = self.grant_refused.get(reason as usize) {
+            count.bump(
+                "owner_grant_refused",
+                &format_args!("{}, owner {:032x}", word(reason), owner.0),
+            );
+        }
+    }
 }
 
 impl Ownership {

@@ -1758,7 +1758,8 @@ saved      Sync -> Flush -> (write-out and mark, no lock held) -> SyncDone -> Sy
 ```
 
 The server lends the highest folder of the asked chain that nobody else uses,
-waits for or contended in the last 30 s. A grant says how many opens, locks,
+waits for or contended in the last 30 s. A refusal names its reason, counted
+as `owner_grant_refused{reason}`. A grant says how many opens, locks,
 blocks and inodes it is good for; a call that needs more goes through the
 server. A holder sends its whole written log without waiting; the server says
 to run only the next position. One flush is out for an owner at a time.
@@ -1856,7 +1857,9 @@ they had not sent.
 **What lending costs the others.** While any owner is connected, a plain
 request is placed: its object's chain of folders is kept
 ([`parents.rs`](crates/glidenfs/src/owner/parents.rs)) and all of it is dropped
-when anything is renamed, linked or removed. A request that moves nothing then
+when anything is renamed, linked or removed. Only a folder has
+anything below it, so removing or renaming another object takes no lent folder
+with it: it is claimed as touched, not moved. A request that moves nothing then
 asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
 whether anything is in the way (`server::clear`, proven to be what a step would
 answer) and takes no lock that another such request holds but to note itself as

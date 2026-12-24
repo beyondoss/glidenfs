@@ -77,9 +77,9 @@ use vstd::prelude::*;
 use super::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal};
 
 mod access;
-pub use access::clear;
 #[cfg(verus_keep_ghost)]
 pub use access::clear_of;
+pub use access::{clear, moves_below};
 mod cooling;
 mod end;
 mod grant;
@@ -89,7 +89,9 @@ mod log;
 mod overdue;
 mod tidy;
 
-pub use grant::promised;
+#[cfg(verus_keep_ghost)]
+pub use grant::refused_for;
+pub use grant::{Reason, promised};
 pub use lend::{lend, prefix};
 pub use overdue::{OVERDUE_LEASES, Stall};
 #[cfg(verus_keep_ghost)]
@@ -218,16 +220,21 @@ pub enum Event {
         principal: Principal,
         boot: Boot,
         chain: Node,
-        /// Every node that another client has open, locked, delegated or has
-        /// a request running on. The caller may list more. One whose folder
-        /// is not known is the empty chain.
+        /// Every node a request is running on, the asker's own included. The
+        /// caller may list more here and in `held`. One whose folder is not
+        /// known is the empty chain.
         busy: Vec<Node>,
+        /// Every node that another client has open, locked or delegated.
+        held: Vec<Node>,
         /// Every node that a move or remove admitted by [`Event::Access`] is
         /// still running on.
         moving: Vec<Node>,
         /// The owner has locks or other state that was revoked and that it
         /// has not freed yet: it must hear of that before it answers alone.
         revoked: bool,
+        /// A move or remove ended since `chain` and `held` were read: they
+        /// may be where nothing is any more.
+        stale: bool,
         /// How many holders' worth of unsent changes the volume can still
         /// promise, counting those already promised.
         room: u64,
@@ -279,8 +286,8 @@ pub enum Reply {
     /// The first `depth` nodes of the chain are lent; `upto` is where the
     /// holder's log stands here.
     Granted { number: GrantId, depth: usize, upto: Position },
-    /// No grant: carry on with plain NFS.
-    Refused,
+    /// No grant, for one reason that holds: carry on with plain NFS.
+    Refused(Reason),
     /// The access may run.
     Admit,
     /// NFS4ERR_DELAY.
@@ -607,9 +614,10 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
         result.1.reply matches Reply::Granted { depth, .. } ==> (event matches Event::Grant {
             chain,
             busy,
+            held,
             moving,
             ..
-        } && (forall|k: int|
+        } && (forall|k: int| 0 <= k < held@.len() ==> (#[trigger] held@[k])@.len() > 0) && (forall|k: int|
             0 <= k < moving@.len() ==> !super::overlapping(
                 (#[trigger] moving@[k])@,
                 chain@.subrange(0, depth as int),
@@ -636,8 +644,8 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
     }
     match event {
         Event::Hello { owner, principal, boot } => hello(s, owner, principal, boot),
-        Event::Grant { owner, principal, boot, chain, busy, moving, revoked, room } => {
-            let ask = Ask { owner, principal, boot, chain, busy, moving, revoked, room };
+        Event::Grant { owner, principal, boot, chain, busy, held, moving, revoked, stale, room } => {
+            let ask = Ask { owner, principal, boot, chain, busy, held, moving, revoked, stale, room };
             let ghost asked = ask;
             let made = grant(s, ask, now);
             proof {
@@ -649,6 +657,8 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
                     ) by {}
                     assert forall|k: int| 0 <= k < asked.busy@.len() implies (
                     #[trigger] asked.busy@[k])@.len() > 0 by {}
+                    assert forall|k: int| 0 <= k < asked.held@.len() implies (
+                    #[trigger] asked.held@[k])@.len() > 0 by {}
                 }
             }
             out(made)
