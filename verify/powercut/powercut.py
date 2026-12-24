@@ -39,6 +39,9 @@ EXPORT = "v000/d000"  # relative to the NFS root: the pseudo-root's v000 export,
 UID = 1000
 SKIP_IDENTICAL = "no unflushed writes, identical to the exact cut"
 SKIP_MAX_RED = "--max-red reached"
+# A second client whose first CREATE_SESSION is the last thing before the first cut, and the file
+# it reclaims: beside the export's directory, so outside what the workload's model sees.
+WITNESS, WITNESS_FILE = 9, "v000/witness"
 # --confined PREPARE: the server runs as a release serves, handed over by
 # glidenfs-prepare and confined, instead of the unconfined fixture.
 PREPARE = None
@@ -116,6 +119,7 @@ def make_base(base):
         sh("mount", loop, mnt)
         root = mnt  # a volume root is the root of its own file system
         (root / "v000" / "d000").mkdir(parents=True)
+        (root / WITNESS_FILE).write_bytes(b"w")
         private = root if PREPARE is None else root / "private"
         private.mkdir(exist_ok=True)
         (private / ".glidenfs-key").write_bytes(os.urandom(32))
@@ -168,6 +172,10 @@ class Recorder:
             server = Server(self.a.server, mnt, self.a.port, w / "server.log")
             c = nfs4.Client(self.a.port, 1)
             c.setup()
+            # Its record is the last thing written before the cut at "start": no later sync hides a
+            # record the server answered for before it was durable.
+            witness = nfs4.Client(self.a.port, WITNESS)
+            witness.setup(reclaim_complete=False)
             self.mark("start")
             ops = model.random_workload(self.a.workload_seed, self.a.ops) if self.a.workload_seed else model.workload()
             for o in ops:
@@ -178,6 +186,7 @@ class Recorder:
                 c.close_file(fh, st)
             c.destroy()
             c.close()
+            witness.close()
         finally:
             if server:
                 server.stop()
@@ -484,6 +493,8 @@ class Cutter:
         server = Server(a.server, mnt, port, d / "server.log")
         try:
             probe = next((p for p, o in obs.items() if o[0] == "f"), None)
+            if self.gen == 1 and res["cut"] == self.marks["start"].index + 1:
+                self.reclaim(res, port)
             c = self.nfs_ready(port, probe)
             wire = {}
             for p, o in obs.items():
@@ -511,6 +522,20 @@ class Cutter:
             rc = server.stop()
             if rc not in (0, None, -signal.SIGTERM):
                 res["problems"].append(f"server exited {rc} on SIGTERM")
+
+    def reclaim(self, res, port):
+        """RFC 8881 8.4.3: the server records its clients in stable storage, so a client whose
+        session was created before the failure may reclaim after it; NFS4ERR_NO_GRACE says the
+        record was lost."""
+        witness = nfs4.Client(port, WITNESS)
+        witness.setup(reclaim_complete=False)
+        # OPEN4_NOCREATE, CLAIM_PREVIOUS with no delegation, to read.
+        claim = nfs4.Out().w(nfs4.OP["OPEN"], 0, 1, 0).q(witness.clientid).opaque(b"witness").w(0, 1, 0)
+        try:
+            witness.run(witness._root(WITNESS_FILE) + [claim])
+        except nfs4.NfsError as e:
+            res["problems"].append(f"a client recorded before the cut cannot reclaim: {e}")
+        witness.close()
 
     def nfs_ready(self, port, probe):
         """A restarted recovery server answers READ with NFS4ERR_GRACE until the old clients' lease
