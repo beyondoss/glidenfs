@@ -79,6 +79,9 @@ pub struct Scenario {
     pub crashes: u8,
     /// The guest crashes and boots again, keeping all of its log or none.
     pub reboots: u8,
+    /// Holder 0 never answers a recall: it lives, sends its changes and
+    /// keeps what it was lent.
+    pub mute: bool,
     /// Changes the server cannot run.
     pub fails: u8,
     /// Holder 0's clock falls a third of a lease behind, unannounced.
@@ -117,6 +120,11 @@ pub struct Scenario {
     pub unplaced: bool,
     /// A plain move is admitted and runs for a while before it lands.
     pub long_moves: bool,
+    /// The plain client makes its requests again and again.
+    pub again: bool,
+    /// A folder of holder 0's that nobody else touches: it is lent whenever
+    /// holder 0 holds nothing and asks for it.
+    pub aside: Option<At>,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -142,6 +150,7 @@ pub const NOTHING: Scenario = Scenario {
     borders: false,
     eager: false,
     reboots: 0,
+    mute: false,
     fails: 0,
     drifts: 0,
     slow: false,
@@ -155,6 +164,8 @@ pub const NOTHING: Scenario = Scenario {
     calm: false,
     unplaced: false,
     long_moves: false,
+    again: false,
+    aside: None,
 };
 
 /// What the plain client does.
@@ -417,6 +428,9 @@ pub struct World {
     pub grace: bool,
     /// The server's lock table: the holder that has `f`.
     pub lock: Option<usize>,
+    /// Take backs a plain request caused, counted up to two, where a folder
+    /// is kept aside.
+    pub recalls: u8,
     pub linked: bool,
     pub next_id: u8,
     pub left: Left,
@@ -512,6 +526,7 @@ impl World {
             holders: [0, 1].map(side),
             waiting: None,
             todo: (1u8 << s.plain.len()) - 1,
+            recalls: 0,
             delegated: None,
             moving: None,
             known: true,

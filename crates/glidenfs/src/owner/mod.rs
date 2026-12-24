@@ -28,8 +28,6 @@
 //!
 //! The program is off unless the server is started with `--owners`.
 mod adopt;
-#[cfg(test)]
-mod adopt_tests;
 pub(crate) mod applied;
 mod apply;
 mod calls;
@@ -37,15 +35,14 @@ mod ends;
 mod kept;
 mod listing;
 mod looks;
-mod parents;
-mod push;
+pub(crate) mod parents;
+pub(crate) mod push;
+mod refusal;
 pub(crate) mod replay;
 mod room;
 pub(crate) mod rpc;
 mod store;
-#[cfg(test)]
-mod tests;
-mod touched;
+pub(crate) mod touched;
 
 use kept::Kept;
 use looks::{Looks, View};
@@ -93,8 +90,8 @@ struct Peer {
     pusher: Arc<dyn Pusher>,
 }
 
-struct Table {
-    server: Server,
+pub(crate) struct Table {
+    pub(crate) server: Server,
     /// Counts the changes of what must be on disk.
     generation: u64,
     peers: HashMap<OwnerId, Peer>,
@@ -102,13 +99,17 @@ struct Table {
     gone: Vec<OwnerId>,
     /// The NFS client of each owner that holds something or is connected, so
     /// that State is told when it holds nothing any more.
-    clients: HashMap<OwnerId, ClientId>,
+    pub(crate) clients: HashMap<OwnerId, ClientId>,
     /// When each owner last called.
     heard: HashMap<OwnerId, Millis>,
     /// The META walk of each live grant that has one.
     walks: HashMap<u64, Walking>,
     /// Owners ended for another reason than their own release.
     ended: Counter,
+    /// APPLYs answered with an error.
+    refused: Counter,
+    /// Owners found keeping what somebody waited for.
+    overdue: Counter,
     /// A kept file may have no owner and no open left.
     unswept: bool,
     /// The chains plain requests are running on: no grant is made over them.
@@ -136,7 +137,7 @@ enum Walking {
 
 /// One export's ownership.
 pub(crate) struct Ownership {
-    table: Mutex<Table>,
+    pub(crate) table: Mutex<Table>,
     looks: Looks,
     store: Mutex<store::Store>,
     /// Plain requests hold it while no owner has come, so that the first HELLO
@@ -154,6 +155,9 @@ pub(crate) struct Ownership {
     /// The export's file system.
     filesystem: File,
     origin: Instant,
+    /// Time a test has made pass.
+    #[cfg(test)]
+    skipped: AtomicU64,
 }
 
 /// What one running request has its hands on.
@@ -227,12 +231,25 @@ fn durable(server: &Server) -> Durable {
 }
 
 impl Table {
+    /// The grants `owner` holds.
+    fn held(&self, owner: OwnerId) -> Vec<glidenfs_wire::owner::GrantId> {
+        self.server
+            .grants
+            .iter()
+            .filter(|grant| grant.owner == owner)
+            .map(|grant| glidenfs_wire::owner::GrantId(grant.number.0))
+            .collect()
+    }
+
     fn step(&mut self, event: Event, now: Millis) -> Out {
         let before = durable(&self.server);
         let asked_for = matches!(event, Event::Release { .. });
+        let (held, cause) = (refusal::held(&self.server), refusal::cause(&event));
         let logs: Vec<OwnerId> = self.server.logs.iter().map(|log| log.owner).collect();
+        let fenced: Vec<OwnerId> = self.fenced().collect();
         let (server, out) = server::step(std::mem::take(&mut self.server), event, now);
         self.server = server;
+        self.report_overdue(&fenced);
         let left = &self.server.logs;
         self.gone.extend(
             logs.into_iter()
@@ -242,10 +259,7 @@ impl Table {
             self.unswept = true;
         }
         if !asked_for && self.server.grants.len() < before.grants {
-            self.ended.bump(
-                "owner_grants_ended",
-                &"an owner lost what it had not sent (OwnerEnded)",
-            );
+            refusal::report_ends(&self.ended, &held, &self.server, cause);
         }
         if before != durable(&self.server) {
             self.generation += 1;
@@ -258,6 +272,33 @@ impl Table {
 }
 
 impl Table {
+    /// The owners that are overdue.
+    fn fenced(&self) -> impl Iterator<Item = OwnerId> {
+        let logs = self.server.logs.iter();
+        logs.filter(|log| log.fenced.is_some()).map(|log| log.owner)
+    }
+
+    /// Say which owners a step found overdue: those that were not `before`.
+    fn report_overdue(&self, before: &[OwnerId]) {
+        for owner in self.fenced().filter(|owner| !before.contains(owner)) {
+            let folder = self
+                .server
+                .grants
+                .iter()
+                .find(|g| g.owner == owner && self.server.recalled.contains(&g.number))
+                .and_then(|g| g.node.last().copied())
+                .unwrap_or_default();
+            self.overdue.bump(
+                "owners_overdue",
+                &"an owner kept a folder somebody waited for",
+            );
+            report(format_args!(
+                "owner {:032x} overdue: folder {} not given back in time; it is not renewed and is ended",
+                owner.0, folder.0
+            ));
+        }
+    }
+
     /// Whether the owner that `client` is holds a grant.
     fn holds(&self, client: ClientId) -> bool {
         self.clients.iter().any(|(owner, of)| {
@@ -316,6 +357,8 @@ impl Ownership {
             heard: HashMap::new(),
             walks: HashMap::new(),
             ended: Counter::new(),
+            refused: Counter::new(),
+            overdue: Counter::new(),
             // An earlier instance may have left kept files.
             unswept: true,
             running: BTreeMap::new(),
@@ -340,11 +383,22 @@ impl Ownership {
             applying: Mutex::default(),
             filesystem,
             origin: Instant::now(),
+            #[cfg(test)]
+            skipped: AtomicU64::new(0),
         })
     }
 
     fn now(&self) -> Millis {
-        Millis(u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX))
+        let now = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        let now = now.saturating_add(self.skipped.load(Ordering::Acquire));
+        Millis(now)
+    }
+
+    /// As if `time` had passed for this table. State's clock stands.
+    #[cfg(test)]
+    pub(crate) fn pass_for_test(&self, time: Millis) {
+        self.skipped.fetch_add(time.0, Ordering::AcqRel);
     }
 
     pub(crate) fn watched(&self) -> bool {

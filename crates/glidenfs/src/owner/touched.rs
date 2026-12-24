@@ -10,7 +10,7 @@ use std::{collections::HashMap, fs::File, io, sync::Arc};
 
 /// The most files held open for one owner. A write to one more writes these
 /// out first.
-pub(super) const HELD: usize = 64;
+pub(crate) const HELD: usize = 64;
 
 /// Each file, opened before its first write so that a failed write-out is
 /// reported to it, and the position of its last write.

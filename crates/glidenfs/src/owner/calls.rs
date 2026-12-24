@@ -131,13 +131,7 @@ impl Ownership {
                 table.heard.insert(owner, now);
                 old = table.peers.insert(owner, peer).filter(|o| o.conn != conn);
             }
-            let held: Vec<wire::GrantId> = table
-                .server
-                .grants
-                .iter()
-                .filter(|grant| grant.owner == owner)
-                .map(|grant| wire::GrantId(grant.number.0))
-                .collect();
+            let held = table.held(owner);
             let effects = Self::effects(&mut table, &out.proceed, true);
             let restarted = table.unreplayed.contains(&owner);
             (out.reply, held, effects, old, restarted)

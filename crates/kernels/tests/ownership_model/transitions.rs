@@ -61,7 +61,9 @@ impl World {
             }
             Action::Want(wanted) => {
                 let index = s.plain.iter().position(|u| *u == wanted)?;
-                w.todo &= !(1 << index);
+                if !s.again {
+                    w.todo &= !(1 << index);
+                }
                 w.waiting = Some(wanted);
             }
             Action::Try => w.plain(s),
@@ -704,12 +706,16 @@ impl World {
         // The server is only taken to know the name the request came by, if
         // it knows its folder at all.
         let touched = vec![World::chain(s, at)];
-        if self.serve(server::Event::Access {
+        let recalled = self.server.recalled.len();
+        let reply = self.serve(server::Event::Access {
             who: oid(PLAIN),
             touched,
             moves,
-        }) != Reply::Admit
-        {
+        });
+        if s.aside.is_some() && self.server.recalled.len() > recalled {
+            self.recalls = (self.recalls + 1).min(2);
+        }
+        if reply != Reply::Admit {
             return;
         }
         let node = at.node();
@@ -919,6 +925,11 @@ impl World {
             number: GrantId(number),
         }) {
             Reply::Adopted { .. } => {
+                let new_lock = lock && self.owner(h) == owner && self.lock != Some(h);
+                let new_open = open && self.owner(h) == owner && !self.opened[h];
+                if new_lock || new_open {
+                    self.serve(server::Event::HandedOver { owner: oid(owner) });
+                }
                 if lock && self.owner(h) == owner {
                     let other = self.lock.is_some_and(|by| by != h);
                     if (other || self.plain_locked) && !self.holders[h].revoked {
@@ -1037,11 +1048,16 @@ impl World {
             revoked: self.holders[h].revoked || self.ended.contains(&owner),
             room: s.room,
         };
+        let held = self.owns(owner);
+        let reply = self.serve(event);
+        if h == 0 && s.aside == Some(at) && !held && !matches!(reply, Reply::Granted { .. }) {
+            self.broken = Some("the folder beside was not lent at once");
+        }
         if let Reply::Granted {
             number,
             depth,
             upto,
-        } = self.serve(event)
+        } = reply
         {
             if self.issued.insert(number.0, h as u64).is_some() {
                 self.broken = Some("a grant number was given twice");

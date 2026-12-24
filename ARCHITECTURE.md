@@ -1736,10 +1736,13 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
   durability on the underlying block store. Exclusive creation across
   restart and all lock/recovery interleavings remain unverified.
 
-## Ownership (decisions only, not wired)
+## Ownership
 
-Nothing in the server calls this yet. A holder may be given a folder, answer
-for it without asking, and send its changes later.
+With `--owners` a holder may be given a folder, answer for it without asking,
+and send its changes later. The server's side is
+[`owner/`](crates/glidenfs/src/owner/mod.rs). It is part of the server's one
+module cycle: it applies changes through `volume`, which asks it before a
+plain request runs ([layering test](verify/duvet/test_layering.py)).
 [`ownership`](crates/kernels/src/ownership/mod.rs) has one pure step for the
 server's side and, for the holder's, one function for programs' calls and one
 for messages. Verus proves with no bound that no two grants overlap, a number
@@ -1763,12 +1766,36 @@ to run only the next position. One flush is out for an owner at a time.
 
 **When an owner's grants end.** When it releases one; when the sandbox is gone;
 when it is over and what ran is durable; when a change or a flush of it failed;
-or, once State's lease has run out, only if somebody else is in the way. After
+once State's lease has run out, only if somebody else is in the way; or when it
+lives but has kept what somebody waits for too long. After
 a server restart an owner that has not said HELLO by the end of grace is
 lapsed, not ended. A grant made to a lapsed owner makes it live again. The row
 of an owner's log outlives its grants, so a late message still meets the boot
 and position it belongs to; it goes when the owner is over. A server that has
 no row says so, and the holder gives up what it had.
+
+**An owner that does not give back.** Once somebody is told to wait for a
+recalled grant, its owner has one lease to make progress: a change of its log
+that ran, or a page of ADOPT that handed over something new. Progress starts the
+lease again, for at most five leases in all. RENEW, SEQUENCE, a change sent
+again and a repeated page are not progress.
+
+An overdue owner lives and may still answer alone, so it is not ended at once:
+the answers that move its own clock, GRANT and RENEW, are refused (no other
+reply does), its changes and adoptions are answered that the grant is gone, and
+one lease later, when whatever it was last told has run out, it is ended as a
+lapsed owner in the way is. There is no way back: progress after it is overdue
+does not count. Nor does it give anything back early: names it lent may still
+be in use, and it has forgotten what it was told is gone, so RELEASE is told to
+wait. What was applied stays. So whoever keeps asking goes on within
+two leases of an owner that gets nowhere, and within six of any.
+
+The time is kept only while somebody keeps asking (a gap of a lease starts it
+again), not during grace, and not on disk, so a restart starts it again. A
+sleeping sandbox is not exempt: one that is frozen lapses first. A slow holder
+that needs more than five leases (450 s: 200 MB at under 0.45 MB/s) is cut while
+somebody waits. Each owner found overdue is logged with its folder and counted
+as `owners_overdue`.
 
 A holder that hears of a failure is lost. It answers alone for two thirds of a
 lease from the time it sent the request that renewed it. A guest that boots

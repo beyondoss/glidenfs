@@ -1,7 +1,7 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ALONE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED,
+    ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED,
     REVOKED, SERVED, STREAMED, TWO, check,
 };
 
@@ -534,4 +534,42 @@ fn running_move() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, SERVED]);
+}
+
+/// A holder that lives and never answers a recall: whoever waits goes on, as
+/// long as time passes.
+#[test]
+fn mute() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        mute: true,
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        ticks: 3,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, LOST]);
+}
+
+/// A holder alone on the root, and a client that keeps reading one file of
+/// it: the folder beside that file is lent again at the holder's next ask,
+/// and the reader costs one take back while no time passes.
+#[test]
+fn company() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        files: [&[At::G], &[]],
+        plain: &[Use::Read(At::F)],
+        again: true,
+        aside: Some(At::E),
+        asked: 2,
+        writes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, ASIDE]);
 }

@@ -1,0 +1,13 @@
+REMOVE replies before the directory is durable (policy).
+powercut: --no-server
+--- a/crates/glidenfs/src/volume/execute/names.rs
++++ b/crates/glidenfs/src/volume/execute/names.rs
+@@ -106,7 +106,7 @@
+         clearing_leftovers(&at.pin, &at.name, || {
+             disk::caller::unlink(who, &at.pin, &at.name, unstage_flags(directory))
+         })?;
+-        self.writeback.sync(&flushable)?;
++        let _ = &flushable;
+         Ok(Done::Gone { last })
+     }
+ 

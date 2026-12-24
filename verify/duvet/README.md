@@ -380,10 +380,15 @@ the [XDR](https://www.rfc-editor.org/rfc/rfc5662.html),
 [layout guidance](https://www.rfc-editor.org/rfc/rfc8434.html).
 The audit applies verified [7324](https://www.rfc-editor.org/errata/eid7324)
 and [7386](https://www.rfc-editor.org/errata/eid7386) before extraction.
-`errata.json` retains the other reports, including the predecessor's
+The audit also applies verified
+[6308](https://www.rfc-editor.org/errata/eid6308) and
+[6611](https://www.rfc-editor.org/errata/eid6611).
+[errata.json](errata.json) is the reviewed list of the five documents' reports,
+pinned by hash; it retains the other reports, including the predecessor's
 records for [§1.1 review](https://www.rfc-editor.org/rfc/rfc8881.html#section-1.1).
 Applying predecessor corrections wholesale would overwrite newer rules.
-A refresh checks the pinned documents and errata. New RFCs and updates
+A refresh checks the pinned documents and compares the errata with the live
+list ([who reviews a change](../README.md#errata)). New RFCs and updates
 still require checking the [RFC Editor record](https://www.rfc-editor.org/info/rfc8881/).
 
 The [supplements](supplements.txt) select text from the original line

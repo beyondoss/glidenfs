@@ -1,12 +1,9 @@
 //! The holder's way out of a grant, over the wire: pages of ADOPT cut and
 //! repeated, a holder that lies, an owner that does not come back, a volume
 //! with no room but what is set aside, and META.
-use super::{
-    Pusher,
-    push::Call,
-    tests::{Calls, Client, Fixture, OWNER, encoded, owner, owners, untrusting},
-};
+use super::{Calls, Client, Fixture, OWNER, encoded, owner, owners, untrusting};
 use crate::{
+    owner::{Pusher, push::Call},
     status::{ACCESS, BAD_STATE, DELAY, NO_SPACE, OK},
     volume,
     xdr::{Input, Output, Result, Status},
@@ -57,7 +54,7 @@ impl Fixture {
         Ok((Status(Input(&reply.0).word()?), reply.0))
     }
 
-    fn handle_of(&self, path: &str) -> Result<Vec<u8>> {
+    pub(super) fn handle_of(&self, path: &str) -> Result<Vec<u8>> {
         let file = fs::File::open(self.root.join(path))?;
         Ok(volume::handle_for_test(&self.export.volume, &file)?)
     }
@@ -74,7 +71,7 @@ impl Fixture {
 
     /// ADOPT of one page: an open of each of `files` for the open-owner of its
     /// place in `opens`, then `locks`. The stateids of the opens.
-    fn adopt(
+    pub(super) fn adopt(
         &self,
         client: &mut Client,
         grant: wire::GrantId,
@@ -121,7 +118,7 @@ impl Fixture {
         })
     }
 
-    fn release(&self, client: &mut Client, grant: wire::GrantId) -> Result<usize> {
+    pub(super) fn release(&self, client: &mut Client, grant: wire::GrantId) -> Result<usize> {
         let args = wire::ReleaseArgs {
             session: wire::SessionId(client.session),
             grant,
@@ -301,9 +298,13 @@ fn a_failed_sync_ends_the_owner() -> Result<()> {
         known: wire::Seq(0),
     };
     let mut results = Output::default();
+    let from = crate::report::reported();
     let synced: Answer<wire::Position> =
         fixture.ask(&mut holder, procedure::SYNC, &args, &mut results)?;
     assert!(matches!(synced, Answer::Failed { .. }));
+    let said = crate::report::reports_since(from);
+    let why = format!("owner {OWNER:032x} ended, its sync failed: folder ");
+    assert!(said.iter().any(|line| line.contains(&why)), "{said:?}");
     let mut plain = fixture.client(2, b"plain")?;
     assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
     Ok(())

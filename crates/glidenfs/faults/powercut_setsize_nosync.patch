@@ -1,0 +1,13 @@
+SETATTR(size) replies before the size is durable (policy).
+powercut: --no-server
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -358,7 +358,7 @@
+                 2
+             };
+             if let Some(fd) = metadata_fd.as_ref().or(data) {
+-                self.writeback.sync(fd)?;
++                let _ = fd;
+             } else if let Ok(fd) = disk::server::open_to_flush(&AsServer::server(), pin, access) {
+                 // Restoring access from mode 000 allows a file-local sync.
+                 self.writeback.sync(&fd)?;

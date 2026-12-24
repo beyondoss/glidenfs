@@ -7,12 +7,18 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::Cooled;
 use super::Server;
 #[cfg(verus_keep_ghost)]
-use super::{Cooled, Grant, Waiter};
+use super::cooling::{claimed, contended, taken};
+use super::cooling::{claims, is_contended};
+#[cfg(verus_keep_ghost)]
+use super::{Grant, Waiter};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::NodeId;
 use crate::ownership::{Millis, Node, OwnerId, is_covered, overlaps};
+
 #[cfg(verus_keep_ghost)]
 use crate::ownership::{covers, overlapping};
 
@@ -20,8 +26,8 @@ verus! {
 
 /// Whether `node` may be lent to `who`: no grant and no running move at, above
 /// or below it, nobody else using anything at or below it or anything whose
-/// folder is not known, nobody else waiting for, and no recent
-/// contention over, anything overlapping it.
+/// folder is not known, and nobody else waiting for, or recently contending, a
+/// place that claims it (see [`claimed`](super::cooling::claimed)).
 pub open spec fn free(
     grants: Seq<Grant>,
     busy: Seq<Node>,
@@ -37,15 +43,70 @@ pub open spec fn free(
         0 <= i < busy.len() ==> (#[trigger] busy[i])@.len() > 0 && !covers(node, busy[i]@)
     &&& forall|i: int| 0 <= i < moving.len() ==> !overlapping((#[trigger] moving[i])@, node)
     &&& forall|i: int|
-        0 <= i < waiters.len() && (#[trigger] waiters[i]).who != who ==> !overlapping(
+        0 <= i < waiters.len() && (#[trigger] waiters[i]).who != who ==> !claimed(
             waiters[i].node@,
+            waiters[i].moves,
             node,
         )
-    &&& forall|i: int|
-        0 <= i < cooled.len() && now.0 < (#[trigger] cooled[i]).until.0 ==> !overlapping(
-            cooled[i].node@,
+    &&& !contended(cooled, node, now)
+}
+
+/// Somebody else waits for a place that claims `node`.
+pub open spec fn waited_on(waiters: Seq<Waiter>, who: OwnerId, node: Seq<NodeId>) -> bool {
+    exists|i: int|
+        0 <= i < waiters.len() && (#[trigger] waiters[i]).who != who && claimed(
+            waiters[i].node@,
+            waiters[i].moves,
             node,
         )
+}
+
+/// The liveness partner of the refusals: after a take back for `touched`, as
+/// [`access`](super::step) leaves the table, a folder the access does not
+/// claim and nobody else had any hand on is free once the grant is back.
+pub proof fn rest_is_free(
+    before: Server,
+    after: Server,
+    touched: Seq<Node>,
+    moves: bool,
+    grants: Seq<Grant>,
+    busy: Seq<Node>,
+    moving: Seq<Node>,
+    who: OwnerId,
+    node: Seq<NodeId>,
+    now: Millis,
+)
+    requires
+        contended(after.cooled@, node, now) ==> contended(before.cooled@, node, now) || taken(
+            touched,
+            moves,
+            node,
+        ),
+        waited_on(after.waiters@, who, node) ==> waited_on(before.waiters@, who, node) || taken(
+            touched,
+            moves,
+            node,
+        ),
+        !contended(before.cooled@, node, now),
+        !waited_on(before.waiters@, who, node),
+        !taken(touched, moves, node),
+        forall|i: int| 0 <= i < grants.len() ==> !overlapping((#[trigger] grants[i]).node@, node),
+        forall|i: int|
+            0 <= i < busy.len() ==> (#[trigger] busy[i])@.len() > 0 && !covers(node, busy[i]@),
+        forall|i: int| 0 <= i < moving.len() ==> !overlapping((#[trigger] moving[i])@, node),
+    ensures
+        free(grants, busy, moving, after.waiters@, after.cooled@, who, node, now),
+{
+    assert forall|i: int|
+        0 <= i < after.waiters@.len() && (#[trigger] after.waiters@[i]).who != who implies !claimed(
+        after.waiters@[i].node@,
+        after.waiters@[i].moves,
+        node,
+    ) by {
+        if claimed(after.waiters@[i].node@, after.waiters@[i].moves, node) {
+            assert(waited_on(after.waiters@, who, node));
+        }
+    }
 }
 
 fn is_free(
@@ -101,34 +162,19 @@ fn is_free(
         invariant
             i <= s.waiters.len(),
             forall|k: int|
-                0 <= k < i && (#[trigger] s.waiters@[k]).who != who ==> !overlapping(
+                0 <= k < i && (#[trigger] s.waiters@[k]).who != who ==> !claimed(
                     s.waiters@[k].node@,
+                    s.waiters@[k].moves,
                     node@,
                 ),
         decreases s.waiters.len() - i,
     {
-        if s.waiters[i].who.0 != who.0 && overlaps(&s.waiters[i].node, node) {
+        if s.waiters[i].who.0 != who.0 && claims(&s.waiters[i].node, s.waiters[i].moves, node) {
             return false;
         }
         i += 1;
     }
-    let mut i: usize = 0;
-    while i < s.cooled.len()
-        invariant
-            i <= s.cooled.len(),
-            forall|k: int|
-                0 <= k < i && now.0 < (#[trigger] s.cooled@[k]).until.0 ==> !overlapping(
-                    s.cooled@[k].node@,
-                    node@,
-                ),
-        decreases s.cooled.len() - i,
-    {
-        if now.0 < s.cooled[i].until.0 && overlaps(&s.cooled[i].node, node) {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    !is_contended(&s.cooled, node, now)
 }
 
 /// The first `depth` nodes of `chain`.

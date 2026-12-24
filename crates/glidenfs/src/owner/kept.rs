@@ -82,7 +82,7 @@ impl Ownership {
     }
 
     #[cfg(test)]
-    pub(super) fn kept_count(&self) -> Result<usize> {
+    pub(crate) fn kept_count(&self) -> Result<usize> {
         let table = lock(&self.table)?;
         Ok(table.kept.0.values().map(|of| of.pins.len()).sum())
     }

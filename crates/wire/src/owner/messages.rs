@@ -290,7 +290,8 @@ record! {
         /// The position an fsync, a take back or a full log asks for.
         upto: Position,
         /// The holder has, in its log, the handle of every object a CREATE at
-        /// or before this made: the server may forget them.
+        /// or before this made, and an earlier `SyncDone` covered it, so it
+        /// names none of them by id again: the server may forget them.
         known: Seq,
     }
 }

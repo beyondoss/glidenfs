@@ -44,13 +44,20 @@ id! {
 
 union! {
     /// An object a change names.
+    ///
+    /// A handle is only good for an object whose CREATE is durable: at or
+    /// before the last `SyncDone`. Until then every entry the holder sends or
+    /// sends again names the object as [`Object::Created`], also when it has a
+    /// handle: a power cut can undo the create, and the repeat makes another
+    /// object. The handle a repeated CREATE answers replaces the old one
+    /// everywhere in the holder, and nothing sent after it uses the old one.
     Object<'a> {
-        /// One the holder has the server's handle of.
+        /// One the holder has the server's handle of, its CREATE durable.
         0 = Held {
             /// The handle.
             handle: Handle<'a>,
         },
-        /// One the holder made, whose handle it does not have yet.
+        /// One the holder made whose CREATE is not durable yet.
         1 = Created {
             /// Its name here.
             id: Made,

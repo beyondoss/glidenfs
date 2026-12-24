@@ -210,6 +210,10 @@ impl State {
 
     /// Ask the kernel about one call; a change it answers here is logged and
     /// shown.
+    #[allow(
+        dead_code,
+        reason = "called by the mount, which is not in this tree yet"
+    )]
     pub(crate) fn call(
         &mut self,
         asked: Call,
@@ -226,6 +230,10 @@ impl State {
 
     /// Have `wake` run at the next event that may end a wait. Called under the
     /// same lock as the answer that said to wait, so none is missed.
+    #[allow(
+        dead_code,
+        reason = "called by the mount, which is not in this tree yet"
+    )]
     pub(crate) fn park(&mut self, wake: Wake) {
         self.parked.push(wake);
     }

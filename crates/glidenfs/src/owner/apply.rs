@@ -219,6 +219,10 @@ impl Ownership {
         if made.repeat.is_some() {
             made.repeat = Some(turn.after);
         }
+        if let Err(status) = &ran {
+            let folder = turn.folder.as_ref();
+            super::refusal::report_failed(owner, folder, seq.0, &args.change, *status);
+        }
         self.finished(export, owner, seq, &args.change, ran)
             .map(|ran| ran.booted(caller.boot))
     }

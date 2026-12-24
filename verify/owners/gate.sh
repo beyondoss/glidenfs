@@ -154,6 +154,7 @@ sed -i '\#/srv/owners-added.img#d' /etc/fstab
 echo "== a volume its clients filled: no block left, then no inode left"
 for kind in blocks inodes; do
     timeout 900 python3 "$here/full.py" "$kind" || failed=1
+    timeout 900 python3 "$here/full.py" "$kind" --owner || failed=1
 done
 
 echo "== revocation with no export process: the confined writer"

@@ -46,7 +46,7 @@ impl Ownership {
                 let status = Status(errno);
                 return wire::Answer::<()>::Failed { at, status }
                     .encode(out)
-                    .map_err(|_| SERVERFAULT);
+                    .map_err(|_malformed| SERVERFAULT);
             }
             _ => return Err(STALE),
         }
@@ -120,5 +120,5 @@ fn encode(listed: &[Listed], next: Option<u64>, out: &mut Output) -> Result<()> 
     };
     wire::Answer::Done(page)
         .encode(out)
-        .map_err(|_| SERVERFAULT)
+        .map_err(|_malformed| SERVERFAULT)
 }

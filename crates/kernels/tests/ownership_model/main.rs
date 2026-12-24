@@ -10,7 +10,9 @@
 //!
 //! Liveness: from every state where someone waits, a fair run (holders send,
 //! messages arrive, holders ask to own again at once, time passes) serves
-//! them within a bounded number of rounds.
+//! them within a bounded number of rounds. That time passes is the
+//! assumption a holder that never answers a recall (`mute`) needs: it is
+//! overdue a lease after someone waits, and ended a lease later.
 //!
 //! What is left out is listed in `ownership`'s header.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]
@@ -172,7 +174,9 @@ impl Owned {
         for number in w.server.recalled.clone() {
             if let Some(g) = w.server.grants.iter().find(|g| g.number == number) {
                 let h = World::holder_of(id_of(g.owner));
-                go(w, Action::Recall(h, number.0));
+                if !(s.mute && h == 0) {
+                    go(w, Action::Recall(h, number.0));
+                }
             }
         }
         for h in 0..2 {
@@ -499,7 +503,7 @@ impl Model for Owned {
         }
         for g in &w.server.grants {
             let h = World::holder_of(id_of(g.owner));
-            if w.server.recalled.contains(&g.number) {
+            if w.server.recalled.contains(&g.number) && !(self.0.mute && h == 0) {
                 out.push(Action::Recall(h, g.number.0));
             }
         }
@@ -578,6 +582,9 @@ impl Model for Owned {
             Property::always("the cap holds", capped),
             Property::always("nothing is lost without a cause", calm),
             Property::always("every waiter is served", served),
+            Property::always("company costs one take back in the time", |_, w: &World| {
+                w.recalls <= 1
+            }),
             Property::always("an announced pause completes", gives_back),
             Property::sometimes(LOCAL, |_, w: &World| !w.holders[0].history.is_empty()),
             Property::sometimes(DURABLE, |_, w: &World| w.holders[0].h.base.0 > 0),
@@ -622,6 +629,12 @@ impl Model for Owned {
             Property::sometimes(REBOOTED, |_, w: &World| {
                 w.holders[0].h.boot.0 > 1 && w.holders[0].h.base.0 > 0 && !w.holders[0].h.rejoining
             }),
+            Property::sometimes(ASIDE, |m: &Owned, w: &World| {
+                w.recalls == 1
+                    && m.0
+                        .aside
+                        .is_some_and(|at| w.server.grants.iter().any(|g| g.node == at.node()))
+            }),
             Property::sometimes(FULL, |m: &Owned, w: &World| {
                 w.holders[0].h.entries.len() as u64 == m.0.cap
             }),
@@ -640,6 +653,7 @@ const LOST: &str = "a holder reports loss";
 const REVOKED: &str = "a lock is revoked";
 const ALONE: &str = "a lock is held without the server";
 const HANDED: &str = "a local lock is taken at the server on recall";
+const ASIDE: &str = "the folder beside the touched file is lent again";
 const FULL: &str = "the log reaches its cap";
 const LAPSED: &str = "a lapsed owner keeps what nobody wants";
 const ENDED: &str = "an owner silent for a day is ended";

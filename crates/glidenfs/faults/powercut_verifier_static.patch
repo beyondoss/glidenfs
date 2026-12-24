@@ -1,0 +1,13 @@
+The write verifier is the same after a restart (18.32.3, 18.3.3). Seen only through a restarted server.
+powercut: --limit 6
+--- a/crates/glidenfs/src/volume/epoch.rs
++++ b/crates/glidenfs/src/volume/epoch.rs
+@@ -173,7 +173,7 @@
+     //# the data and metadata at a level less than that requested by the
+     //# client.
+     dir.replace(FILE, TEMP, &record(next, floor, binding.as_bytes()))?;
+-    Ok(encode_epoch(start, mask(key)).to_be_bytes())
++    Ok(encode_epoch(1, mask(key)).to_be_bytes())
+ }
+ 
+ fn mask(key: &[u8; 32]) -> u64 {

@@ -1,0 +1,13 @@
+An UNSTABLE write answers committed=FILE_SYNC4 without syncing (RFC 8881 18.32.3).
+powercut: --no-server
+--- a/crates/glidenfs/src/volume/execute/transfer.rs
++++ b/crates/glidenfs/src/volume/execute/transfer.rs
+@@ -131,7 +131,7 @@
+         }
+         Ok(Done::Wrote {
+             witness: opened,
+-            synced,
++            synced: true,
+             changed: *count != 0,
+         })
+     }

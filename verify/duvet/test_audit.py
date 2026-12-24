@@ -44,7 +44,7 @@ class Traceability(unittest.TestCase):
         grant, = (s for s in linked if s.startswith("rfc8881.txt\t1330013\tMUST\t"))
         self.assertIn("CITATION crates/glidenfs/src/session.rs:", grant)
         self.assertIn("TEST crates/glidenfs/src/session/lifecycle.rs:", grant)
-        for start in (57805, 942817, 1431700, 1432538):
+        for start in (57805, 942817, 1431705, 1432543):
             self.assertIn(f"Byte {start} · Check applicability, missing implementation and test. AUTO", report)
         for start in (1080503, 1080660, 1082079):
             row, = (s for s in linked if s.startswith(f"rfc8881.txt\t{start}\tAUTO\t"))
