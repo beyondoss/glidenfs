@@ -48,6 +48,21 @@ fn signal(pid: &str, signal: Signal) -> io::Result<()> {
     )?)
 }
 
+/// Signal the server: its launcher and every process under it, which is where
+/// an export is served.
+fn signal_server(pid: &str, sent: Signal) -> io::Result<()> {
+    let mut all = vec![pid.to_owned()];
+    let mut at = 0;
+    while let Some(parent) = all.get(at) {
+        for task in fs::read_dir(format!("/proc/{parent}/task"))? {
+            let children = fs::read_to_string(task?.path().join("children"))?;
+            all.extend(children.split_whitespace().map(str::to_owned));
+        }
+        at += 1;
+    }
+    all.iter().try_for_each(|pid| signal(pid, sent))
+}
+
 fn variable(name: &str) -> io::Result<String> {
     std::env::var(name).map_err(io::Error::other)
 }
@@ -68,14 +83,14 @@ fn without_server<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<Option<T>> {
     let server = variable(PID)?;
-    signal(&server, Signal::STOP)?;
+    signal_server(&server, Signal::STOP)?;
     let work = thread::spawn(work);
     let began = Instant::now();
     while !work.is_finished() && began.elapsed() < Duration::from_secs(1) {
         thread::sleep(Duration::from_millis(10));
     }
     let alone = work.is_finished();
-    signal(&server, Signal::CONT)?;
+    signal_server(&server, Signal::CONT)?;
     let done = joined("a call on a stopped server", work)?;
     Ok(alone.then_some(done))
 }
@@ -203,6 +218,12 @@ fn program(dir: &Path) -> io::Result<()> {
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?);
     let (a, b) = (dir.join("a").join("d"), dir.join("b").join("d"));
     fs::create_dir(&a)?;
+    // Or "with the server stopped" says nothing below.
+    let unlent = export.join("v000").join("unlent");
+    let made = dir.join("a").join("unlent");
+    let answered = without_server(move || fs::write(made, b"x"))?;
+    check(|| "a stopped server answers".into(), answered.is_none())?;
+    fs::remove_file(unlent)?;
     for i in 0..10 {
         fs::write(a.join(format!("f{i}")), format!("a{i}"))?;
     }
@@ -390,7 +411,7 @@ fn parent() -> io::Result<()> {
         let g = mounted(&dir, "g", server.address())?;
         rare::run(&dir, "before-reboot", server.id())?;
         unmounted(&dir, "g", g)?;
-        signal(&server.id().to_string(), Signal::CONT)?;
+        signal_server(&server.id().to_string(), Signal::CONT)?;
         fs::write(dir.join("boot-g"), "the second boot")?;
         let g = mounted(&dir, "g", server.address())?;
         rare::run(&dir, "after-reboot", server.id())?;

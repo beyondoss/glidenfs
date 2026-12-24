@@ -1,7 +1,7 @@
 //! The rare paths of a mount: a worker killed at every point between logging a
 //! change and answering it, a guest that boots again, an owner the server ends
 //! or forgets, a mapping written while its folder is taken back.
-use super::{PATIENCE, again, borrow, check, contents, joined, signal, variable};
+use super::{PATIENCE, again, borrow, check, contents, joined, signal_server, variable};
 use glidenfs_client::probe::{self, Point};
 use rustix::process::Signal;
 use std::{
@@ -480,7 +480,7 @@ fn before_reboot(holder: &Path) -> io::Result<()> {
         file.sync_all()?;
     }
     File::open(holder)?.sync_all()?;
-    signal(&variable(super::PID)?, Signal::STOP)?;
+    signal_server(&variable(super::PID)?, Signal::STOP)?;
     for i in 0..10 {
         fs::write(holder.join(format!("unsent{i}")), format!("unsent{i}"))?;
     }
