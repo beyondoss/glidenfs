@@ -1,8 +1,29 @@
-//! What one owner's log has made that it may still name by its own ids. Held
-//! in memory: a restart is answered by the holder sending its names again.
+//! What one owner's log has made that it may still name by its own ids, the
+//! batch of name changes since its mark, and what a repeat after a restart
+//! knows. Held in memory: a restart is answered by the holder sending its
+//! names again (`replay`).
+use super::replay::{Expect, Kind, Names};
 use crate::{core::ObjectId, status::DQUOT, xdr::Result};
-use glidenfs_kernels::ownership::CAP_ENTRIES;
-use std::collections::{HashMap, HashSet};
+use glidenfs_kernels::ownership::{
+    CAP_ENTRIES,
+    redo::{Replay, Touch, batch_end},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+/// What the names a holder sent say of its log.
+pub(crate) struct Recovery {
+    /// Where the repeat starts.
+    pub from: Replay,
+    /// By place in the log: the ids a name had before an entry takes it.
+    pub expects: HashMap<u64, Expect>,
+    /// Ids with no name left and none kept: what is said of them is skipped.
+    pub gone: HashSet<u64>,
+    /// What each id of the log was made as.
+    pub kinds: HashMap<u64, Kind>,
+}
 
 #[derive(Default)]
 pub(crate) struct Made {
@@ -13,6 +34,15 @@ pub(crate) struct Made {
     held: HashSet<ObjectId>,
     /// The kept files an earlier instance left have been taken up.
     pub(crate) restored: bool,
+    /// The name changes run since the mark. Nothing in it names what another
+    /// names.
+    batch: Vec<Touch>,
+    /// The pages of names as they come.
+    pub(crate) names: Names,
+    /// Set by the last page.
+    pub(crate) recovery: Option<Arc<Recovery>>,
+    /// Where the repeat stands, while there is one.
+    pub(crate) repeat: Option<Replay>,
 }
 
 impl Made {
@@ -42,6 +72,18 @@ impl Made {
 
     pub(crate) fn get(&self, id: u64) -> Option<ObjectId> {
         self.created.get(&id).map(|(_, object)| *object)
+    }
+
+    /// Before a name change runs: whether the mark has to move first, past
+    /// everything that ran before it. The change then starts a batch.
+    pub(crate) fn batch(&mut self, change: Touch) -> bool {
+        self.batch.push(change);
+        let end = batch_end(&self.batch, 0);
+        let full = end < self.batch.len();
+        if full {
+            self.batch.drain(..end);
+        }
+        full
     }
 
     pub(crate) fn keeps(&self, object: ObjectId) -> bool {

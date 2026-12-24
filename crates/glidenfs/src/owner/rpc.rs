@@ -9,7 +9,7 @@ use glidenfs_wire::{
 
 /// Whether `number` is a procedure an owner may call.
 pub(crate) fn has(number: u32) -> bool {
-    number <= procedure::WOKE
+    number <= procedure::WOKE || number == procedure::NAMES
 }
 
 /// Read the whole of `args`: nothing may follow a message.
@@ -66,9 +66,15 @@ pub(crate) fn call(
                     owner,
                     applied,
                     held,
+                    restarted,
                 }) => {
                     bindings.owner = Some(owner);
-                    Answer::Done(wire::Hello::Welcome { applied, held }).encode(out)
+                    Answer::Done(if restarted {
+                        wire::Hello::Restarted { applied, held }
+                    } else {
+                        wire::Hello::Welcome { applied, held }
+                    })
+                    .encode(out)
                 }
                 Ok(Greeting::Unknown { owner, next }) => {
                     bindings.owner = Some(owner);
@@ -93,6 +99,23 @@ pub(crate) fn call(
                 }
                 Ok(Ran::Unplaced { at }) => Answer::Done(wire::Apply::Unplaced { at }).encode(out),
                 Ok(Ran::Failed { at, status }) => Answer::<()>::Failed { at, status }.encode(out),
+                Err(status) => answer::<()>(out, Err(status)),
+            }
+        }
+        procedure::NAMES => {
+            let names = read(args)?;
+            match owners.names(export, &names, &principal, from) {
+                Ok(made) => {
+                    let known = made
+                        .iter()
+                        .map(|(id, object)| wire::Known {
+                            id: *id,
+                            handle: Bytes(&object[..]),
+                        })
+                        .collect();
+                    let made = wire::List::new(known).ok_or(Malformed)?;
+                    Answer::Done(wire::NamesMade { made }).encode(out)
+                }
                 Err(status) => answer::<()>(out, Err(status)),
             }
         }

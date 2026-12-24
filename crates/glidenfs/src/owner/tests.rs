@@ -23,6 +23,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+mod crash;
+
 /// What the server called the owner with.
 #[derive(Default)]
 struct Calls(Mutex<Vec<Call>>);
@@ -39,7 +41,7 @@ impl Pusher for Calls {
 struct Fixture {
     root: PathBuf,
     export: Export,
-    _disk: crate::volume::ext4::Ext4,
+    _disk: Option<crate::volume::ext4::Ext4>,
 }
 
 impl Drop for Fixture {
@@ -58,8 +60,14 @@ struct Client {
 impl Fixture {
     fn new() -> Result<Self> {
         let disk = crate::volume::ext4::Ext4::roomy()?;
+        let mut fixture = Self::within(&disk.export())?;
+        fixture._disk = Some(disk);
+        Ok(fixture)
+    }
+
+    /// An export of its own on a disk that is already there.
+    fn within(disk: &std::path::Path) -> Result<Self> {
         let root = disk
-            .export()
             .join(format!("owners-{:x}", u64::from_be_bytes(random()?)));
         fs::create_dir(&root)?;
         fs::create_dir(root.join("lent"))?;
@@ -70,7 +78,7 @@ impl Fixture {
         Ok(Self {
             root,
             export,
-            _disk: disk,
+            _disk: None,
         })
     }
 
@@ -180,6 +188,22 @@ impl Fixture {
     fn lent_handle(&self) -> Result<Vec<u8>> {
         let file = fs::File::open(self.root.join("lent"))?;
         Ok(crate::volume::handle_for_test(&self.export.volume, &file)?)
+    }
+
+    /// NAMES with nothing in it, as an owner with nothing unsent says after a
+    /// restart.
+    fn no_names(&self, client: &mut Client) -> Result<()> {
+        let args = wire::NamesArgs {
+            session: wire::SessionId(client.session),
+            before: 0,
+            last: true,
+            names: wire::List::default(),
+        };
+        let mut results = Output::default();
+        let answer: Answer<wire::NamesMade> =
+            self.call(client, procedure::NAMES, &encoded(&args)?, &mut results)?;
+        assert!(matches!(answer, Answer::Done(_)), "{answer:?}");
+        Ok(())
     }
 
     fn grant(&self, client: &mut Client) -> Result<Option<wire::Granted>> {
@@ -308,6 +332,12 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
     fixture.grant(&mut holder)?.ok_or(ACCESS)?;
     let private = fixture.root.with_extension("private");
     let mark = private.join(format!("mark-{OWNER:032x}"));
+    let read_mark = |path: &std::path::Path| -> Result<Vec<u8>> {
+        let mut value = [0; 16];
+        let file = fs::File::open(path)?;
+        let n = rustix::fs::fgetxattr(&file, "user.glidenfs.mark", &mut value)?;
+        Ok(value[..n].to_vec())
+    };
     let mut sync = |seq| -> Result<Answer<wire::Position>> {
         let args = wire::SyncArgs {
             session: wire::SessionId(holder.session),
@@ -321,10 +351,10 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
         fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)
     };
     assert!(matches!(sync(0)?, Answer::Done(at) if at.seq == wire::Seq(0)));
-    let first = fs::read(&mark)?;
+    let first = read_mark(&mark)?;
     assert_eq!(first.len(), 16);
     assert!(matches!(sync(0)?, Answer::Done(_)));
-    assert_ne!(fs::read(&mark)?, first, "the mark never stands still");
+    assert_ne!(read_mark(&mark)?, first, "the mark never stands still");
     assert_eq!(sync(5)?, Answer::Refused(DELAY));
     Ok(())
 }
@@ -512,7 +542,7 @@ fn a_planned_restart_forgets_no_change() -> Result<()> {
     let answer = fixture.hello(&mut again, OWNER, 1)?;
     assert!(matches!(
         answer,
-        Answer::Done(wire::Hello::Welcome { applied, .. }) if applied.seq == wire::Seq(1)
+        Answer::Done(wire::Hello::Restarted { applied, .. }) if applied.seq == wire::Seq(1)
     ));
     Ok(())
 }
@@ -546,6 +576,7 @@ fn a_file_of_unknown_place_is_looked_up_not_refused() -> Result<()> {
     let mut holder = fixture.client(1, b"holder")?;
     holder.bindings.pusher = Some(Arc::new(Calls::default()));
     fixture.hello(&mut holder, OWNER, 1)?;
+    fixture.no_names(&mut holder)?;
     let mut unplaced = 0;
     for (n, handle) in (0..FILES).zip(&handles) {
         let name = n.to_string();
@@ -639,6 +670,7 @@ fn a_kept_file_is_known_after_a_restart() -> Result<()> {
     let mut holder = fixture.client(1, b"holder")?;
     holder.bindings.pusher = Some(Arc::new(Calls::default()));
     fixture.hello(&mut holder, OWNER, 1)?;
+    fixture.no_names(&mut holder)?;
     let write = wire::Change::Write {
         file: wire::Object::Held {
             handle: Bytes(&file),

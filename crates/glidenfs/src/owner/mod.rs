@@ -13,13 +13,22 @@
 //! APPLY runs one owner's changes one at a time, in position order, each
 //! between the kernel's `Change` and `Finished`.
 //!
+//! The server moves an owner's mark once per batch of name changes
+//! (`redo::batch_end`), before the first change that does not fit. After a
+//! restart the owner sends its name changes first (NAMES), and each change is
+//! then decided by `redo::step` against the mark. **This rests on ext4 keeping
+//! the order of metadata operations**: what survives a crash is every change up
+//! to the mark and some first ones of the batch after it, the mark's attribute
+//! included, since it is on the same file system as the export.
+//!
 //! Left out so far: META, ADOPT and RENEW (an owner is answered
-//! NFS4ERR_NOTSUPP), and repeating a log after a restart. The program is off
-//! unless the server is started with `--owners`.
+//! NFS4ERR_NOTSUPP). The program is off unless the server is started with
+//! `--owners`.
 pub(crate) mod applied;
 mod calls;
 mod parents;
 mod push;
+pub(crate) mod replay;
 pub(crate) mod rpc;
 mod store;
 #[cfg(test)]
@@ -42,7 +51,7 @@ use glidenfs_kernels::ownership::{
 };
 use glidenfs_state::ClientId;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io,
     sync::{
@@ -79,6 +88,9 @@ struct Table {
     recalled: HashMap<u64, Instant>,
     /// What the kernel asked to have made durable and nobody has taken yet.
     flushes: Vec<(OwnerId, Position)>,
+    /// Owners whose log an earlier instance left and of which nothing has
+    /// been applied since: they send their names first.
+    unreplayed: HashSet<OwnerId>,
 }
 
 /// One export's ownership.
@@ -197,6 +209,7 @@ impl Ownership {
     ) -> io::Result<Self> {
         let store = store::Store::new(directory);
         let (server, watched) = store.load(lease)?;
+        let unreplayed = server.logs.iter().map(|log| log.owner).collect();
         Ok(Self {
             table: Mutex::new(Table {
                 server,
@@ -207,6 +220,7 @@ impl Ownership {
                 moved: 0,
                 recalled: HashMap::new(),
                 flushes: Vec::new(),
+                unreplayed,
             }),
             store: Mutex::new(store),
             gate: RwLock::new(()),
@@ -346,7 +360,7 @@ impl Ownership {
         rustix::fs::syncfs(&self.filesystem)?;
         lock(&self.store)
             .map_err(|_status| io::Error::other("ownership store lock"))?
-            .mark(owner, upto)
+            .mark(owner, upto, true)
     }
 
     fn persist(&self, generation: u64) -> Result<()> {

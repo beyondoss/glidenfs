@@ -18,6 +18,24 @@ pub(in crate::volume) fn unnamed(who: &AsServer, dir: &File) -> Result<File> {
     })
 }
 
+/// Give `file`, which has no name yet or a private one, the attribute
+/// `name`.
+pub(in crate::volume) fn attribute(
+    who: &AsServer,
+    file: &File,
+    name: &str,
+    value: &[u8],
+) -> Result<()> {
+    who.run(|| {
+        Ok(fs::fsetxattr(
+            file,
+            name,
+            value,
+            fs::XattrFlags::CREATE,
+        )?)
+    })
+}
+
 /// Make `what` under the server's private `name`.
 pub(in crate::volume) fn stage(
     who: &AsServer,
