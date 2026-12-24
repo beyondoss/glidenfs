@@ -315,6 +315,10 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
         result.1.reply is Released || result.1.reply is Wait,
         kept(result.0.grants@, s.grants@),
         result.1.reply is Released ==> !live(result.0, owner, number),
+        // An overdue owner gives nothing back early: names it lent may still be
+        // in use, and it has forgotten what it was told is gone.
+        super::fenced(s.logs@, owner) && live(s, owner, number) ==> result.0 == s
+            && result.1.reply is Wait,
         explained(s, Event::Release { owner, number }, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
@@ -332,6 +336,22 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
         return (s, Out { reply: out, proceed: none });
     };
     let row = find_log(&s.logs, owner);
+    assert(super::fenced(s.logs@, owner) ==> row is Some && s.logs@[row->0 as int].fenced is Some) by {
+        if super::fenced(s.logs@, owner) {
+            let k = choose|k: int|
+                0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner
+                    && s.logs@[k].fenced is Some;
+            let l = row->0 as int;
+            if k < l {
+                assert(s.logs@[k].owner != s.logs@[l].owner);
+            } else if k > l {
+                assert(s.logs@[l].owner != s.logs@[k].owner);
+            }
+        }
+    }
+    if let Some(l) = row && s.logs[l].fenced.is_some() {
+        return (s, Out { reply: Reply::Wait, proceed: none });
+    }
     // The last grant stays while a change runs.
     if let Some(l) = row {
         let log = s.logs[l];

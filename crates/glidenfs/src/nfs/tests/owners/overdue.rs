@@ -136,6 +136,9 @@ impl Held {
         assert_eq!(self.ask()?, DELAY);
         assert!(self.renew()?, "an overdue owner is not renewed");
         assert!(!self.write_on()?, "nor is it progress");
+        // Its names may still be in use: nothing goes before the lease does.
+        let release = self.fixture.release(&mut self.holder, self.grant);
+        assert_eq!(release, Err(DELAY));
         self.pass(STEP)?;
         assert_eq!(self.ask()?, DELAY, "its lease is not over");
         self.pass(STEP)?;

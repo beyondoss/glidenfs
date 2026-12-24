@@ -239,6 +239,12 @@ fn cut(s: Server, at: u64) {
     assert_eq!(reply, Reply::Wait);
     let (s, reply) = renews(s, at);
     assert!(matches!(reply, Reply::Stale { .. }), "{reply:?}");
+    let release = server::Event::Release {
+        owner: OwnerId(1),
+        number: s.grants.first().map(|g| g.number).unwrap_or_default(),
+    };
+    let (s, out) = server::step(s, release, Millis(at));
+    assert_eq!(out.reply, Reply::Wait, "it gives nothing back early");
     let (s, reply) = access(s, at + LEASE.0 - 1);
     assert_eq!(reply, Reply::Wait, "its lease is not over");
     assert!(served(s, at + LEASE.0));
