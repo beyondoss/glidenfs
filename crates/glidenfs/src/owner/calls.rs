@@ -33,11 +33,11 @@ pub(super) struct From {
 }
 
 /// The owner a call is for, checked.
-struct Caller {
-    owner: OwnerId,
-    client: ClientId,
+pub(super) struct Caller {
+    pub(super) owner: OwnerId,
+    pub(super) client: ClientId,
     principal: Principal,
-    boot: u64,
+    pub(super) boot: u64,
 }
 
 /// What became of a HELLO.
@@ -122,6 +122,8 @@ impl Ownership {
                     boot: args.at.boot.0,
                     pusher,
                 };
+                table.clients.insert(owner, client);
+                table.heard.insert(owner, now);
                 old = table.peers.insert(owner, peer).filter(|o| o.conn != conn);
             }
             let held: Vec<wire::GrantId> = table
@@ -163,7 +165,7 @@ impl Ownership {
     }
 
     /// The owner of this connection, if `session` is its client's.
-    fn caller(
+    pub(super) fn caller(
         &self,
         export: &Export,
         session: wire::SessionId,
@@ -172,7 +174,9 @@ impl Ownership {
     ) -> Result<Caller> {
         let (client, principal) = Self::session(export, session, principal)?;
         let owner = from.owner.ok_or(STALE)?;
-        let table = lock(&self.table)?;
+        let now = self.now();
+        let mut table = lock(&self.table)?;
+        table.heard.insert(owner, now);
         let peer = table.peers.get(&owner).ok_or(STALE)?;
         if peer.conn != from.conn || peer.client != client || peer.principal != principal {
             return Err(STALE);
@@ -253,15 +257,28 @@ impl Ownership {
         args: &wire::ReleaseArgs,
         principal: &glidenfs_kernels::admission::Principal,
         from: From,
-    ) -> Result<()> {
+    ) -> Result<wire::Released> {
         let caller = self.caller(export, args.session, principal, from)?;
+        let number = GrantId(args.grant.0);
+        // Read while nobody else can change it. A grant that has gone already
+        // answers with nothing.
+        let mut changed = Vec::new();
+        if let Ok(node) = self.lent(caller.owner, number) {
+            let folder = export.volume.folder_at(&export.core, &node)?;
+            changed.push(wire::Changed {
+                fileid: node.last().ok_or(SERVERFAULT)?.0,
+                change: export.core.change_of(folder),
+            });
+        }
         let (reply, effects) = self.step(Event::Release {
             owner: caller.owner,
-            number: GrantId(args.grant.0),
+            number,
         })?;
         self.apply(&export.core, effects)?;
         match reply {
-            Reply::Released { .. } => Ok(()),
+            Reply::Released { .. } => Ok(wire::Released {
+                changed: wire::List::new(changed).ok_or(SERVERFAULT)?,
+            }),
             _ => Err(DELAY),
         }
     }
@@ -318,7 +335,7 @@ impl Ownership {
     }
 
     /// One step of the table and what it leaves to do.
-    fn step(&self, event: Event) -> Result<(Reply, Effects)> {
+    pub(super) fn step(&self, event: Event) -> Result<(Reply, Effects)> {
         let now = self.now();
         let mut table = lock(&self.table)?;
         let out = table.step(event, now);
@@ -327,7 +344,7 @@ impl Ownership {
     }
 }
 
-fn position(boot: u64, seq: u64) -> wire::Position {
+pub(super) fn position(boot: u64, seq: u64) -> wire::Position {
     wire::Position {
         boot: wire::Boot(boot),
         seq: wire::Seq(seq),

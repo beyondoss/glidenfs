@@ -25,7 +25,7 @@ use std::{
 
 /// What the server called the owner with.
 #[derive(Default)]
-struct Calls(Mutex<Vec<Call>>);
+pub(super) struct Calls(pub(super) Mutex<Vec<Call>>);
 
 impl Pusher for Calls {
     fn push(&self, call: &Call) {
@@ -36,9 +36,9 @@ impl Pusher for Calls {
     fn close(&self) {}
 }
 
-struct Fixture {
-    root: PathBuf,
-    export: Export,
+pub(super) struct Fixture {
+    pub(super) root: PathBuf,
+    pub(super) export: Export,
     _disk: crate::volume::ext4::Ext4,
 }
 
@@ -49,14 +49,14 @@ impl Drop for Fixture {
 }
 
 /// One NFS client and its session.
-struct Client {
-    bindings: Bindings,
-    session: [u8; 16],
-    slot_serial: u32,
+pub(super) struct Client {
+    pub(super) bindings: Bindings,
+    pub(super) session: [u8; 16],
+    pub(super) slot_serial: u32,
 }
 
 impl Fixture {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let disk = crate::volume::ext4::Ext4::roomy()?;
         let root = disk
             .export()
@@ -74,7 +74,7 @@ impl Fixture {
         })
     }
 
-    fn client(&self, peer: u32, name: &[u8]) -> Result<Client> {
+    pub(super) fn client(&self, peer: u32, name: &[u8]) -> Result<Client> {
         let mut bindings = Bindings::default();
         bindings.principal = Some(Arc::new(Principal::Peer(peer)));
         let mut args = Output::default();
@@ -105,7 +105,7 @@ impl Fixture {
     }
 
     /// LOOKUP `v000`, `lent`: a plain client looking into the lent folder.
-    fn look_into_lent(&self, client: &mut Client) -> Result<Status> {
+    pub(super) fn look_into_lent(&self, client: &mut Client) -> Result<Status> {
         client.slot_serial += 1;
         let mut call = Output::default();
         call.words(&[0, 1, 5, 53]);
@@ -122,7 +122,7 @@ impl Fixture {
         Ok(Status(Input(&reply.0).word()?))
     }
 
-    fn call<'a, T: Xdr<'a>>(
+    pub(super) fn call<'a, T: Xdr<'a>>(
         &self,
         client: &mut Client,
         number: u32,
@@ -132,6 +132,7 @@ impl Fixture {
         rpc::call(
             &self.export,
             &mut client.bindings,
+            None,
             number,
             &mut Input(&args.0),
             results,
@@ -140,7 +141,12 @@ impl Fixture {
         Answer::decode(&mut Input(&results.0)).map_err(|_| crate::xdr::BAD_XDR)
     }
 
-    fn hello(&self, client: &mut Client, owner: u128, boot: u64) -> Result<Answer<wire::Hello>> {
+    pub(super) fn hello(
+        &self,
+        client: &mut Client,
+        owner: u128,
+        boot: u64,
+    ) -> Result<Answer<wire::Hello>> {
         let args = wire::HelloArgs {
             version: wire::VERSION,
             session: wire::SessionId(client.session),
@@ -159,12 +165,12 @@ impl Fixture {
     }
 
     /// The handle of `v000/lent`.
-    fn lent_handle(&self) -> Result<Vec<u8>> {
+    pub(super) fn lent_handle(&self) -> Result<Vec<u8>> {
         let file = fs::File::open(self.root.join("lent"))?;
         Ok(crate::volume::handle_for_test(&self.export.volume, &file)?)
     }
 
-    fn grant(&self, client: &mut Client) -> Result<Option<wire::Granted>> {
+    pub(super) fn grant(&self, client: &mut Client) -> Result<Option<wire::Granted>> {
         let handle = self.lent_handle()?;
         let args = wire::GrantArgs {
             session: wire::SessionId(client.session),
@@ -181,22 +187,22 @@ impl Fixture {
     }
 }
 
-const OWNER: u128 = 7 << 64 | 7;
+pub(super) const OWNER: u128 = 7 << 64 | 7;
 
-fn encoded<'a>(args: &impl Xdr<'a>) -> Result<Output> {
+pub(super) fn encoded<'a>(args: &impl Xdr<'a>) -> Result<Output> {
     let mut out = Output::default();
     args.encode(&mut out).map_err(|_| crate::xdr::BAD_XDR)?;
     Ok(out)
 }
 
-fn owners(private: &std::path::Path, export: &std::path::Path) -> Result<Ownership> {
+pub(super) fn owners(private: &std::path::Path, export: &std::path::Path) -> Result<Ownership> {
     let directory = DurableDirectory::of(&fs::File::open(private)?)?;
     let filesystem = fs::File::open(export)?;
     Ok(Ownership::load(directory, filesystem, Millis(90_000))?)
 }
 
 /// A client with a pusher, having said HELLO.
-fn owner(fixture: &Fixture, calls: &Arc<Calls>) -> Result<Client> {
+pub(super) fn owner(fixture: &Fixture, calls: &Arc<Calls>) -> Result<Client> {
     let mut client = fixture.client(1, b"holder")?;
     client.bindings.pusher = Some(Arc::clone(calls) as Arc<dyn Pusher>);
     let answer = fixture.hello(&mut client, OWNER, 1)?;

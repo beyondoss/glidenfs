@@ -10,12 +10,18 @@
 //! then the owner's mark moved, then the kernel told; either failing ends the
 //! owner. The whole file system, so names and data alike are covered.
 //!
-//! Left out so far: APPLY, META, ADOPT and RENEW (an owner is answered
-//! NFS4ERR_NOTSUPP), so a holder cannot yet send what it changed. The program
-//! is off unless the server is started with `--owners`.
+//! Left out so far: APPLY (an owner is answered NFS4ERR_NOTSUPP), so a holder
+//! cannot yet send what it changed. The program is off unless the server is
+//! started with `--owners`.
+mod adopt;
+#[cfg(test)]
+mod adopt_tests;
 mod calls;
+mod ends;
+mod listing;
 mod parents;
 mod push;
+mod room;
 pub(crate) mod rpc;
 mod store;
 #[cfg(test)]
@@ -26,10 +32,10 @@ pub(crate) use push::{Pusher, StreamPusher};
 
 use crate::{
     core::Core,
-    report::report,
+    report::{Counter, report},
     status::{DELAY, SERVERFAULT},
     sync::lock,
-    volume::DurableDirectory,
+    volume::{DurableDirectory, Walk},
     xdr::Result,
 };
 use glidenfs_kernels::ownership::{
@@ -43,7 +49,7 @@ use std::{
     io,
     sync::{
         Arc, Mutex, RwLock, RwLockReadGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -66,6 +72,15 @@ struct Table {
     /// Counts the changes of what must be on disk.
     generation: u64,
     peers: HashMap<OwnerId, Peer>,
+    /// The NFS client of each owner that holds something or is connected, so
+    /// that State is told when it holds nothing any more.
+    clients: HashMap<OwnerId, ClientId>,
+    /// When each owner last called.
+    heard: HashMap<OwnerId, Millis>,
+    /// The META walk of each live grant that has one.
+    walks: HashMap<u64, Walking>,
+    /// Owners ended for another reason than their own release.
+    ended: Counter,
     /// The chains plain requests are running on: no grant is made over them.
     running: BTreeMap<u64, Claim>,
     next_running: u64,
@@ -77,6 +92,12 @@ struct Table {
     flushes: Vec<(OwnerId, Position)>,
 }
 
+/// A walk, or the call that has it.
+enum Walking {
+    Here(Walk),
+    Out,
+}
+
 /// One export's ownership.
 pub(crate) struct Ownership {
     table: Mutex<Table>,
@@ -85,6 +106,8 @@ pub(crate) struct Ownership {
     /// can wait for those that did not say what they touch.
     gate: RwLock<()>,
     watched: AtomicBool,
+    /// Owners that hold a grant: each has room set aside.
+    holders: AtomicU64,
     pub(crate) parents: Parents,
     /// The export's file system.
     filesystem: File,
@@ -159,8 +182,15 @@ fn durable(server: &Server) -> Durable {
 impl Table {
     fn step(&mut self, event: Event, now: Millis) -> Out {
         let before = durable(&self.server);
+        let asked_for = matches!(event, Event::Release { .. });
         let (server, out) = server::step(std::mem::take(&mut self.server), event, now);
         self.server = server;
+        if !asked_for && self.server.grants.len() < before.grants {
+            self.ended.bump(
+                "owner_grants_ended",
+                &"an owner lost what it had not sent (OwnerEnded)",
+            );
+        }
         if before != durable(&self.server) {
             self.generation += 1;
         }
@@ -171,6 +201,21 @@ impl Table {
     }
 }
 
+impl Table {
+    /// Whether the owner that `client` is holds a grant.
+    fn holds(&self, client: ClientId) -> bool {
+        self.clients.iter().any(|(owner, of)| {
+            *of == client && self.server.grants.iter().any(|g| g.owner == *owner)
+        })
+    }
+}
+
+/// How many owners hold a grant.
+fn holders(server: &Server) -> u64 {
+    // Owner ids are never zero in their upper half: nobody is left out.
+    server::promised(&server.grants, OwnerId(0))
+}
+
 /// What a step left to do once the table is unlocked.
 #[derive(Default)]
 struct Effects {
@@ -179,6 +224,8 @@ struct Effects {
     pushes: Vec<(Arc<dyn Pusher>, push::Call)>,
     /// Whether each owner's client holds a grant now.
     holds: Vec<(ClientId, bool)>,
+    /// How many owners hold a grant.
+    holders: u64,
     flushes: Vec<(OwnerId, Position)>,
 }
 
@@ -191,11 +238,16 @@ impl Ownership {
     ) -> io::Result<Self> {
         let store = store::Store::new(directory);
         let (server, watched) = store.load(lease)?;
+        let holders = holders(&server);
         Ok(Self {
             table: Mutex::new(Table {
                 server,
                 generation: 0,
                 peers: HashMap::new(),
+                clients: HashMap::new(),
+                heard: HashMap::new(),
+                walks: HashMap::new(),
+                ended: Counter::new(),
                 running: BTreeMap::new(),
                 next_running: 0,
                 moved: 0,
@@ -205,6 +257,7 @@ impl Ownership {
             store: Mutex::new(store),
             gate: RwLock::new(()),
             watched: AtomicBool::new(watched),
+            holders: AtomicU64::new(holders),
             parents: Parents::default(),
             filesystem,
             origin: Instant::now(),
@@ -287,14 +340,24 @@ impl Ownership {
                 }
             }
         }
+        let server = &table.server;
+        let holding = |owner: &OwnerId| server.grants.iter().any(|g| g.owner == *owner);
         effects.holds = table
-            .peers
+            .clients
             .iter()
-            .map(|(owner, peer)| {
-                let holds = table.server.grants.iter().any(|g| g.owner == *owner);
-                (peer.client, holds)
-            })
+            .map(|(owner, client)| (*client, holding(owner)))
             .collect();
+        effects.holders = holders(server);
+        let peers = &table.peers;
+        table
+            .clients
+            .retain(|owner, _| peers.contains_key(owner) || holding(owner));
+        table.heard.retain(|owner, _| {
+            peers.contains_key(owner) || server.logs.iter().any(|l| l.owner == *owner)
+        });
+        table
+            .walks
+            .retain(|number, _| server.grants.iter().any(|g| g.number.0 == *number));
         effects
     }
 
@@ -302,6 +365,7 @@ impl Ownership {
     /// answers of the steps that the flushes led to come back, per owner.
     fn apply(&self, core: &Core, mut effects: Effects) -> Result<Vec<(OwnerId, Reply)>> {
         let mut answers = Vec::new();
+        self.holders.store(effects.holders, Ordering::Release);
         loop {
             if let Err(status) = self.persist(effects.generation) {
                 // Not dropped: the kernel waits for each of them.
@@ -331,6 +395,7 @@ impl Ownership {
             answers.push((owner, out.reply));
             effects = Self::effects(&mut table, &out.proceed, true);
             effects.flushes.append(&mut rest);
+            self.holders.store(effects.holders, Ordering::Release);
         }
     }
 

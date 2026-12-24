@@ -268,6 +268,9 @@ impl Gate<'_> {
 pub(crate) fn expire_leases(export: Option<&Export>) {
     if let Some(export) = export {
         export.core.tick_if_due();
+        if let Some(owners) = &export.owners {
+            owners.tick(&export.core);
+        }
     }
 }
 

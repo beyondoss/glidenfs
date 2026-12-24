@@ -726,7 +726,17 @@ fn owner_call(
     out.word(0);
     let mut args = Input(record.get(verified.args..).unwrap_or_default());
     let number = verified.procedure;
-    if crate::owner::rpc::call(export, call.bindings(), number, &mut args, out).is_err() {
+    let sys = call.sys;
+    if crate::owner::rpc::call(
+        export,
+        call.bindings(),
+        sys.as_ref(),
+        number,
+        &mut args,
+        out,
+    )
+    .is_err()
+    {
         out.garbage_args();
     }
 }

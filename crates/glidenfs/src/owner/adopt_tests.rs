@@ -1,0 +1,455 @@
+//! The holder's way out of a grant, over the wire: pages of ADOPT cut and
+//! repeated, a holder that lies, an owner that does not come back, a volume
+//! with no room but what is set aside, and META.
+use super::{
+    Pusher,
+    push::Call,
+    tests::{Calls, Client, Fixture, OWNER, encoded, owner, owners},
+};
+use crate::{
+    status::{ACCESS, BAD_STATE, DELAY, NO_SPACE, OK},
+    volume,
+    xdr::{Input, Output, Result, Status},
+};
+use glidenfs_kernels::ownership::CAP_BYTES;
+use glidenfs_wire::{
+    codec::{Bytes, Xdr},
+    owner::{self as wire, Answer, procedure},
+};
+use rustix::fs::{Mode, OFlags};
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+
+/// The opens and the locks of one page.
+type Page<'a> = (&'a [(u64, &'a [u8])], &'a [(u64, u64)]);
+
+const LOOKUP: u32 = 15;
+const PUTROOTFH: u32 = 24;
+
+impl Fixture {
+    /// A COMPOUND of PUTROOTFH, the export, `path` and then `last`: its status
+    /// and reply.
+    fn walk(
+        &self,
+        client: &mut Client,
+        path: &[&[u8]],
+        last: &[(&[u32], &[&[u8]])],
+    ) -> Result<(Status, Vec<u8>)> {
+        client.slot_serial += 1;
+        let ops = 3 + path.len() + last.len();
+        let mut call = Output::default();
+        call.words(&[0, 1, u32::try_from(ops).map_err(|_| BAD_STATE)?, 53]);
+        call.0.extend_from_slice(&client.session);
+        call.words(&[client.slot_serial, 0, 0, 0, PUTROOTFH, LOOKUP]);
+        call.opaque(b"v000")?;
+        for name in path {
+            call.word(LOOKUP);
+            call.opaque(name)?;
+        }
+        for (words, names) in last {
+            call.words(words);
+            for name in *names {
+                call.opaque(name)?;
+            }
+        }
+        let mut reply = Output::default();
+        let mut context = crate::nfs::Call::new(call.0.len() + 64, &mut client.bindings);
+        crate::nfs::compound(&mut Input(&call.0), &mut reply, &self.export, &mut context)?;
+        Ok((Status(Input(&reply.0).word()?), reply.0))
+    }
+
+    fn handle_of(&self, path: &str) -> Result<Vec<u8>> {
+        let file = fs::File::open(self.root.join(path))?;
+        Ok(volume::handle_for_test(&self.export.volume, &file)?)
+    }
+
+    fn ask<'a, 'b, T: Xdr<'a>>(
+        &self,
+        client: &mut Client,
+        number: u32,
+        args: &impl Xdr<'b>,
+        results: &'a mut Output,
+    ) -> Result<Answer<T>> {
+        self.call(client, number, &encoded(args)?, results)
+    }
+
+    /// ADOPT of one page: an open of each of `files` for the open-owner of its
+    /// place in `opens`, then `locks`. The stateids of the opens.
+    fn adopt(
+        &self,
+        client: &mut Client,
+        grant: wire::GrantId,
+        opens: &[(u64, &[u8])],
+        locks: &[(u64, u64)],
+    ) -> Result<Answer<Vec<[u8; 16]>>> {
+        let args = wire::AdoptArgs {
+            session: wire::SessionId(client.session),
+            grant,
+            opens: wire::List::new(
+                opens
+                    .iter()
+                    .map(|&(id, handle)| wire::AdoptOpen {
+                        id,
+                        file: wire::Object::Held {
+                            handle: Bytes(handle),
+                        },
+                        access: 3,
+                    })
+                    .collect(),
+            )
+            .ok_or(BAD_STATE)?,
+            locks: wire::List::new(
+                locks
+                    .iter()
+                    .map(|&(open, offset)| wire::AdoptLock {
+                        open,
+                        owner: 1,
+                        offset,
+                        length: 10,
+                        write: true,
+                    })
+                    .collect(),
+            )
+            .ok_or(BAD_STATE)?,
+        };
+        let mut results = Output::default();
+        let answer: Answer<wire::Adopted> =
+            self.ask(client, procedure::ADOPT, &args, &mut results)?;
+        Ok(match answer {
+            Answer::Done(page) => Answer::Done(page.opens.iter().map(|o| o.stateid).collect()),
+            Answer::Refused(status) => Answer::Refused(status),
+            Answer::Failed { at, status } => Answer::Failed { at, status },
+        })
+    }
+
+    fn release(&self, client: &mut Client, grant: wire::GrantId) -> Result<usize> {
+        let args = wire::ReleaseArgs {
+            session: wire::SessionId(client.session),
+            grant,
+        };
+        let mut results = Output::default();
+        match self.ask::<wire::Released>(client, procedure::RELEASE, &args, &mut results)? {
+            Answer::Done(released) => Ok(released.changed.len()),
+            Answer::Refused(status) | Answer::Failed { status, .. } => Err(status),
+        }
+    }
+
+    /// How many opens and locks another than `client` would see.
+    fn held(&self) -> usize {
+        self.export
+            .core
+            .held_by_others(crate::ids::ClientId(0))
+            .len()
+    }
+
+    /// The same session over a new connection, after HELLO.
+    fn reconnect(&self, client: &mut Client, calls: &Arc<Calls>) -> Result<()> {
+        if let (Some(owners), Some(conn)) = (&self.export.owners, client.bindings.named()) {
+            owners.closed(conn.0);
+        }
+        let principal = client.bindings.principal.take();
+        client.bindings = crate::session::Bindings::default();
+        client.bindings.principal = principal;
+        client.bindings.pusher = Some(Arc::clone(calls) as Arc<dyn Pusher>);
+        assert!(matches!(
+            self.hello(client, OWNER, 1)?,
+            Answer::Done(wire::Hello::Welcome { .. })
+        ));
+        Ok(())
+    }
+
+    /// A holder whose grant is the folder `other` only, beside `lent`, which
+    /// plain clients go on using.
+    fn holder_of_other(&self, calls: &Arc<Calls>) -> Result<(Client, wire::GrantId)> {
+        fs::create_dir(self.root.join("other"))?;
+        let mut holder = owner(self, calls)?;
+        if let Some(owners) = &self.export.owners {
+            let lent = self
+                .export
+                .volume
+                .folder_chain(&self.export.core, &self.lent_handle()?)?;
+            owners.contend_for_test(lent);
+        }
+        let handle = self.handle_of("other")?;
+        let args = wire::GrantArgs {
+            session: wire::SessionId(holder.session),
+            handle: Bytes(&handle),
+        };
+        let mut results = Output::default();
+        let answer: Answer<Option<wire::Granted>> =
+            self.ask(&mut holder, procedure::GRANT, &args, &mut results)?;
+        let Answer::Done(Some(granted)) = answer else {
+            return Err(ACCESS);
+        };
+        assert_eq!(granted.node.len(), 2, "only `other` is lent");
+        Ok((holder, granted.grant))
+    }
+}
+
+/// Every page survives a cut connection and comes to the same when asked
+/// again, and the grant can still be given back.
+#[test]
+fn a_page_cut_off_or_asked_twice_changes_nothing() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("lent/a"), b"a")?;
+    fs::write(fixture.root.join("lent/b"), b"b")?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let (a, b) = (fixture.handle_of("lent/a")?, fixture.handle_of("lent/b")?);
+    let pages: [Page<'_>; 3] = [
+        (&[(1, &a)], &[]),
+        (&[(2, &b)], &[(1, 0)]),
+        (&[], &[(2, 100), (1, 0)]),
+    ];
+    let mut first = Vec::new();
+    for (opens, locks) in pages {
+        let Answer::Done(stateids) = fixture.adopt(&mut holder, grant, opens, locks)? else {
+            return Err(ACCESS);
+        };
+        first.extend(stateids);
+        fixture.reconnect(&mut holder, &calls)?;
+    }
+    let held = fixture.held();
+    assert_eq!(held, 4, "two opens and a lock state under each");
+    for (opens, locks) in pages {
+        let Answer::Done(again) = fixture.adopt(&mut holder, grant, opens, locks)? else {
+            return Err(ACCESS);
+        };
+        // The same stateids: only the sequence number moves.
+        assert!(
+            again
+                .iter()
+                .all(|id| first.iter().any(|f| f[4..] == id[4..]))
+        );
+    }
+    assert_eq!(fixture.held(), held);
+    fixture.release(&mut holder, grant)?;
+    Ok(())
+}
+
+/// A holder that names another's file, or a lock under no open, is told so and
+/// given nothing; one that repeats itself for ever grows nothing.
+#[test]
+fn a_holder_that_lies_gets_nothing() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("lent/theirs"), b"x")?;
+    let calls = Arc::new(Calls::default());
+    let mut plain = fixture.client(2, b"plain")?;
+    let (mut holder, grant) = fixture.holder_of_other(&calls)?;
+    // Looked up by name, so the server knows where it lies.
+    assert_eq!(fixture.walk(&mut plain, &[b"lent", b"theirs"], &[])?.0, OK);
+    fs::write(fixture.root.join("other/mine"), b"x")?;
+    let theirs = fixture.handle_of("lent/theirs")?;
+    let mine = fixture.handle_of("other/mine")?;
+    assert_eq!(
+        fixture.adopt(&mut holder, grant, &[(1, &theirs)], &[])?,
+        Answer::Refused(ACCESS)
+    );
+    assert_eq!(
+        fixture.adopt(&mut holder, grant, &[], &[(9, 0)])?,
+        Answer::Refused(BAD_STATE)
+    );
+    assert_eq!(fixture.held(), 0);
+    for _ in 0..10_000 {
+        let page = fixture.adopt(&mut holder, grant, &[(1, &mine)], &[(1, 0)])?;
+        assert!(matches!(page, Answer::Done(_)));
+    }
+    assert_eq!(fixture.held(), 2);
+    Ok(())
+}
+
+/// An owner that does not come back after a restart does not make a rival wait,
+/// and what it was told to give back is gone.
+#[test]
+fn an_owner_that_never_returns_is_ended() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    let private = fixture.root.with_extension("private");
+    fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
+    let mut plain = fixture.client(2, b"plain")?;
+    assert_eq!(fixture.look_into_lent(&mut plain)?, DELAY);
+    // Grace is one lease: the test's is run out.
+    if let Some(owners) = &fixture.export.owners {
+        owners.run_grace_out_for_test();
+        owners.tick(&fixture.export.core);
+    }
+    assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
+    Ok(())
+}
+
+/// A sync that cannot be made durable ends the owner: the holder is told it
+/// failed, and a rival does not wait.
+#[test]
+fn a_failed_sync_ends_the_owner() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    // The mark cannot be written where a folder lies.
+    let private = fixture.root.with_extension("private");
+    fs::create_dir(private.join(format!("mark-{OWNER:032x}")))?;
+    let args = wire::SyncArgs {
+        session: wire::SessionId(holder.session),
+        upto: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(0),
+        },
+        known: wire::Seq(0),
+    };
+    let mut results = Output::default();
+    let synced: Answer<wire::Position> =
+        fixture.ask(&mut holder, procedure::SYNC, &args, &mut results)?;
+    assert!(matches!(synced, Answer::Failed { .. }));
+    let mut plain = fixture.client(2, b"plain")?;
+    assert_eq!(fixture.look_into_lent(&mut plain)?, OK);
+    Ok(())
+}
+
+/// Room set aside for a grant is not free to anyone else: a plain client reads
+/// less space and gets NOSPC first, and has it back with the grant.
+#[test]
+fn room_set_aside_is_not_a_plain_clients_to_take() -> Result<()> {
+    const GETATTR: u32 = 9;
+    const CREATE: u32 = 6;
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut plain = fixture.client(2, b"plain")?;
+    let (mut holder, grant) = fixture.holder_of_other(&calls)?;
+    // space_avail is attribute 42.
+    let space = |client: &mut Client| -> Result<u64> {
+        let (status, reply) =
+            fixture.walk(client, &[b"lent"], &[(&[GETATTR, 2, 0, 1 << 10], &[])])?;
+        assert_eq!(status, OK);
+        let last = reply.len().checked_sub(8).ok_or(BAD_STATE)?;
+        Ok(Input(reply.get(last..).ok_or(BAD_STATE)?).quad()?)
+    };
+    let (theirs, mine) = (space(&mut plain)?, space(&mut holder)?);
+    assert!(mine.saturating_sub(theirs) >= CAP_BYTES / 2);
+    // Fill until less than what is set aside is left.
+    let filler = fs::File::create(fixture.root.join("filler"))?;
+    rustix::fs::fallocate(
+        &filler,
+        rustix::fs::FallocateFlags::empty(),
+        0,
+        theirs.saturating_add(CAP_BYTES / 2),
+    )?;
+    // NF4DIR, a name and no attributes.
+    let make: (&[u32], &[&[u8]]) = (&[CREATE, 2], &[b"d"]);
+    let attrs: (&[u32], &[&[u8]]) = (&[0, 0], &[]);
+    let create = |client: &mut Client| -> Result<Status> {
+        client.slot_serial += 1;
+        let mut call = Output::default();
+        call.words(&[0, 1, 5, 53]);
+        call.0.extend_from_slice(&client.session);
+        call.words(&[client.slot_serial, 0, 0, 0, PUTROOTFH, LOOKUP]);
+        call.opaque(b"v000")?;
+        call.word(LOOKUP);
+        call.opaque(b"lent")?;
+        call.words(make.0);
+        call.opaque(b"d")?;
+        call.words(attrs.0);
+        let mut reply = Output::default();
+        let mut context = crate::nfs::Call::new(call.0.len() + 64, &mut client.bindings);
+        crate::nfs::compound(
+            &mut Input(&call.0),
+            &mut reply,
+            &fixture.export,
+            &mut context,
+        )?;
+        Ok(Status(Input(&reply.0).word()?))
+    };
+    assert_eq!(create(&mut plain)?, NO_SPACE);
+    fixture.release(&mut holder, grant)?;
+    assert_eq!(create(&mut plain)?, OK);
+    Ok(())
+}
+
+/// META lists the whole lent tree, a folder before what is in it, and a page
+/// asked again is the same page; RENEW says which grants are wanted back.
+#[test]
+fn meta_lists_the_tree_and_renew_names_what_is_wanted() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::create_dir(fixture.root.join("lent/sub"))?;
+    fs::write(fixture.root.join("lent/sub/f"), b"f")?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let args = wire::MetaArgs {
+        session: wire::SessionId(holder.session),
+        grant,
+        cursor: wire::Cursor(0),
+    };
+    let mut listed = Vec::new();
+    let mut pages = [Output::default(), Output::default()];
+    for results in &mut pages {
+        let page: Answer<wire::Page<'_>> =
+            fixture.ask(&mut holder, procedure::META, &args, results)?;
+        let Answer::Done(page) = page else {
+            return Err(ACCESS);
+        };
+        let names: Vec<&[u8]> = page.nodes.iter().map(|node| node.name.0).collect();
+        let at = |name: &[u8]| names.iter().position(|n| *n == name);
+        assert!(at(b"lent") < at(b"sub") && at(b"sub") < at(b"f"));
+        assert_eq!(page.next, None);
+        listed.push(names.concat());
+    }
+    assert_eq!(listed.first(), listed.get(1));
+    let mut plain = fixture.client(2, b"plain")?;
+    assert_eq!(fixture.look_into_lent(&mut plain)?, DELAY);
+    let args = wire::RenewArgs {
+        session: wire::SessionId(holder.session),
+        grants: wire::List::new(vec![grant, wire::GrantId(999)]).ok_or(BAD_STATE)?,
+    };
+    let mut results = Output::default();
+    let renewed: Answer<wire::Renewed> =
+        fixture.ask(&mut holder, procedure::RENEW, &args, &mut results)?;
+    let Answer::Done(renewed) = renewed else {
+        return Err(ACCESS);
+    };
+    assert_eq!(*renewed.recalled, [grant]);
+    assert_eq!(*renewed.stale, [wire::GrantId(999)]);
+    assert_eq!(
+        *calls.0.lock().map_err(|_| BAD_STATE)?,
+        [Call::Recall(grant.0)]
+    );
+    Ok(())
+}
+
+/// Outside the grant the holder's yes counts for nothing: a file the server
+/// cannot place is opened only if its user may.
+#[test]
+fn outside_the_grant_the_users_permission_is_asked() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let (mut holder, grant) = fixture.holder_of_other(&calls)?;
+    // Never looked up, so the server does not know where it lies.
+    let closed = fixture.root.join("lent/closed");
+    fs::write(&closed, b"x")?;
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000))?;
+    let file = volume::handle_for_test(
+        &fixture.export.volume,
+        &rustix::fs::open(&closed, OFlags::PATH, Mode::empty())?.into(),
+    )?;
+    assert_eq!(
+        fixture.adopt(&mut holder, grant, &[(1, &file)], &[])?,
+        Answer::Refused(ACCESS)
+    );
+    assert_eq!(fixture.held(), 0);
+    Ok(())
+}
+
+/// A lapsed owner keeps its folder only until a rival wants it.
+#[test]
+fn a_lapsed_owner_does_not_make_a_rival_wait() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    // Past the lease.
+    fixture.export.core.advance_for_test(200);
+    let mut rival = fixture.client(2, b"rival")?;
+    assert_eq!(fixture.look_into_lent(&mut rival)?, OK);
+    Ok(())
+}

@@ -1,7 +1,7 @@
 //! The arguments and results of each procedure.
 use super::{
-    ADOPTS, CHANGED, Change, Cursor, DEPTH, GRANTS, GrantId, HANDLES, List, Made, NODES, Object, OwnerId,
-    Position, Seq, SessionId,
+    ADOPTS, CHANGED, Change, Cursor, DEPTH, GRANTS, GrantId, HANDLES, List, Made, NODES, Object,
+    OwnerId, Position, Seq, SessionId,
 };
 use crate::{
     attr::{Attr, Time},

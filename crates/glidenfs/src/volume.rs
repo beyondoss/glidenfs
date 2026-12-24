@@ -37,6 +37,8 @@ use std::{
 };
 
 mod access;
+mod adopt;
+pub(crate) use adopt::{Adopting, Range as AdoptedRange};
 pub(crate) mod args;
 mod attribute_table;
 mod attrs;
@@ -78,6 +80,8 @@ pub(crate) use snapshot::{Kind as SnapshotKind, LIMIT as SNAPSHOT_LIMIT, Records
 #[cfg(test)]
 mod gaps;
 mod locks;
+mod meta;
+pub(crate) use meta::{Listed, Walk};
 mod namespace;
 #[cfg(test)]
 mod namespace_gaps;
