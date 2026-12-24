@@ -2,7 +2,7 @@ model: open-over
 red: changed contents change the change value
 --- a/crates/state/src/files/handles.rs
 +++ b/crates/state/src/files/handles.rs
-@@ -378,6 +378,9 @@
+@@ -384,6 +384,9 @@
      /// Give an object a new change value. When this instance has none left the
      /// export stops.
      pub(crate) fn bump(&mut self, ctx: &mut Ctx<T>, object: T::Object) {
@@ -10,5 +10,5 @@ red: changed contents change the change value
 +            return;
 +        }
          let Some(node) = self.nodes.get_mut(object) else {
-             return;
-         };
+             // Not held: what is remembered of it moves on.
+             match advance(self.forgotten.change_of(&object, self.seed)) {
