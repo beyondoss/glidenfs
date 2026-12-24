@@ -459,7 +459,7 @@ fn greet(
             held,
         },
         Reply::Unknown { upto, .. } => Hello::Unknown {
-            next: position(boot, Position(upto.0 + 1)),
+            next: position(boot, upto),
         },
         Reply::NotYours => return refused(ACCESS),
         _ => return refused(DELAY),
