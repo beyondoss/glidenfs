@@ -26,6 +26,15 @@ fn observe(pin: &File) -> Result<Observed> {
     })
 }
 
+fn remember(fd: &data::Descriptor, who: &AsCaller<'_>, access: u32, file: Observed) -> Result<()> {
+    lock(&fd.approved)?.remember(Approval {
+        who: who.who().clone(),
+        access: share(access),
+        file,
+    });
+    Ok(())
+}
+
 /// Ask the kernel, as the caller, about `access` to what `pin` names. A read
 /// the file refuses is allowed where the caller may execute it.
 fn kernel_allows(who: &AsCaller<'_>, pin: &File, access: Access) -> Result<()> {
@@ -93,12 +102,19 @@ impl Volume {
         let fd = self
             .data_slots
             .retain(opened, Key::from(&pin.metadata()?), access)?;
-        lock(&fd.approved)?.remember(Approval {
-            who: who.who().clone(),
-            access: share(access),
-            file,
-        });
+        remember(&fd, who, access, file)?;
         Ok(fd)
+    }
+
+    /// Keep on `fd` that this user may use it as the file is now.
+    pub(super) fn approve(
+        &self,
+        who: &AsCaller<'_>,
+        pin: &File,
+        fd: &data::Descriptor,
+        access: u32,
+    ) -> Result<()> {
+        remember(fd, who, access, observe(pin)?)
     }
 
     /// Before I/O through a descriptor State holds, once State has accepted

@@ -1,0 +1,12 @@
+verus: refused
+--- a/crates/kernels/src/ownership/holder/log.rs
++++ b/crates/kernels/src/ownership/holder/log.rs
+@@ -81,7 +81,7 @@
+                 0 <= j < i ==> (#[trigger] entries@[j]).number != number && !entries@[j].linked,
+         decreases entries.len() - i,
+     {
+-        if entries[i].number.0 == number.0 || entries[i].linked {
++        if entries[i].number.0 == number.0 {
+             return true;
+         }
+         i += 1;

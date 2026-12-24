@@ -64,7 +64,9 @@ fn client_time(seconds: u64) -> Vec<u8> {
 fn attrset_after(body: &[u8], skip: usize, want: &[u32]) -> Result<()> {
     let mut x = Input(body.get(skip..).ok_or(BAD_XDR)?);
     let len = x.word()?;
-    let got: Vec<u32> = (0..len).map(|_| x.word()).collect::<Result<_>>()?;
+    let got: Vec<u32> = (0..len)
+        .map(|_| x.word())
+        .collect::<std::result::Result<_, _>>()?;
     assert_eq!(got, want, "attrset");
     Ok(())
 }
@@ -208,7 +210,9 @@ fn ns_readdir_reports_a_failed_entry_in_rdattr_error_only_when_asked() -> Result
         x.quad()?; // cookie
         let entry = x.opaque(usize::MAX)?.to_vec();
         let n = x.word()?;
-        let bits: Vec<u32> = (0..n).map(|_| x.word()).collect::<Result<_>>()?;
+        let bits: Vec<u32> = (0..n)
+            .map(|_| x.word())
+            .collect::<std::result::Result<_, _>>()?;
         let list = x.opaque(usize::MAX)?;
         if entry == b"shm" {
             assert_eq!(bits, [RDATTR_ERROR]);

@@ -1,0 +1,32 @@
+[package]
+name = "glidenfs-writeout"
+version = "0.1.0"
+description = "Start and wait for the write-out of one file's pages: the one system call with no safe binding"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The workspace's lints, except that `unsafe_code` is denied and not forbidden:
+# this crate is one system call, and every other crate keeps the ban.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+missing_docs = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+libc = "0.2.180"

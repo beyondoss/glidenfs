@@ -1,0 +1,207 @@
+//! What outlives a worker: records of fixed size in a memory file the
+//! supervisor holds. This module is the only code that knows the layout.
+//!
+//! ```text
+//! header: magic, version, capacities | high-water marks | tables
+//! record: version | copy 0 | copy 1          copy: length | XDR of the value
+//! ```
+//!
+//! A record is written into the copy its version does not name, then the
+//! version is stored: that one aligned 8-byte write commits it, so a worker
+//! that dies at any instant leaves the old value or the new one. A length of 0
+//! is a free record. Nothing relies on two records changing together.
+//!
+//! Every write is made with `pwrite`, so a write is in the file when the call
+//! returns and the order of the calls is the order a successor sees.
+mod holder;
+mod store;
+mod table;
+
+pub use holder::Held;
+pub use store::NfsStore;
+pub use table::{Record, Records, Slot};
+
+/// A table, and the records of it that are in use.
+pub type Opened<T> = (Records<T>, Vec<(Slot, T)>);
+
+use std::{fs::File, io, os::unix::fs::FileExt, sync::Arc};
+
+/// The layout's version. A successor that speaks another refuses the file.
+const VERSION: u32 = 1;
+const MAGIC: [u8; 8] = *b"GNFSKEPT";
+/// Magic, version and the four capacities.
+const PREFIX: usize = 28;
+/// Where the high-water marks start: one for each table, 8 bytes each.
+const MARKS: u64 = 64;
+/// Where the first table starts.
+const TABLES: u64 = 4096;
+
+/// Where records are written. A file, or a test's stand-in that dies.
+pub trait Medium: Send + Sync {
+    /// Fill `into` from `at`.
+    fn read_at(&self, into: &mut [u8], at: u64) -> io::Result<()>;
+    /// Write all of `from` at `at`.
+    fn write_at(&self, from: &[u8], at: u64) -> io::Result<()>;
+}
+
+impl Medium for File {
+    fn read_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+        self.read_exact_at(into, at)
+    }
+
+    fn write_at(&self, from: &[u8], at: u64) -> io::Result<()> {
+        self.write_all_at(from, at)
+    }
+}
+
+/// How many records of each kind the file holds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Geometry {
+    /// NFS slots.
+    pub slots: u32,
+    /// Open files.
+    pub opens: u32,
+    /// Locked ranges.
+    pub locks: u32,
+    /// Nodes the guest kernel knows.
+    pub nodes: u32,
+}
+
+/// One table's place in the file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Place {
+    mark: u64,
+    at: u64,
+    records: u32,
+    stride: u64,
+}
+
+/// The file, laid out.
+#[derive(Clone)]
+pub struct Kept {
+    medium: Arc<dyn Medium>,
+    geometry: Geometry,
+}
+
+impl Kept {
+    /// The bytes a file of `geometry` has. Only what is written takes memory.
+    pub fn length(geometry: Geometry) -> u64 {
+        let [.., last] = places(geometry);
+        last.at + u64::from(last.records) * last.stride
+    }
+
+    /// Lay a new file out. `medium` reads as zeros, [`Kept::length`] long.
+    pub fn create(medium: Arc<dyn Medium>, geometry: Geometry) -> io::Result<Self> {
+        medium.write_at(&prefix(geometry), 0)?;
+        Ok(Self { medium, geometry })
+    }
+
+    /// Take up a file an earlier worker used. Refused, loudly, when another
+    /// version or another geometry laid it out.
+    pub fn open(medium: Arc<dyn Medium>, geometry: Geometry) -> io::Result<Self> {
+        let mut found = [0; PREFIX];
+        medium.read_at(&mut found, 0)?;
+        if found != prefix(geometry) {
+            let version = found
+                .get(8..12)
+                .and_then(|b| b.try_into().ok())
+                .map_or(0, u32::from_le_bytes);
+            return Err(io::Error::other(format!(
+                "the kept records were laid out by version {version}; this is version {VERSION} \
+                 with {geometry:?}"
+            )));
+        }
+        Ok(Self { medium, geometry })
+    }
+
+    fn place(&self, table: Table) -> Place {
+        let [slots, opens, locks, nodes, session, holder] = places(self.geometry);
+        match table {
+            Table::Slots => slots,
+            Table::Opens => opens,
+            Table::Locks => locks,
+            Table::Nodes => nodes,
+            Table::Session => session,
+            Table::Holder => holder,
+        }
+    }
+
+    /// The holder's record.
+    pub fn holder(&self) -> io::Result<Opened<Held>> {
+        Records::open(Arc::clone(&self.medium), self.place(Table::Holder))
+    }
+
+    /// The table of node records, with the live ones.
+    pub fn nodes<T: Record>(&self) -> io::Result<Opened<T>> {
+        Records::open(Arc::clone(&self.medium), self.place(Table::Nodes))
+    }
+}
+
+/// The tables, in the order they lie in the file.
+#[derive(Clone, Copy)]
+enum Table {
+    Slots,
+    Opens,
+    Locks,
+    Nodes,
+    Session,
+    Holder,
+}
+
+/// The largest value of each table's records, in [`Table`]'s order.
+const CAPACITIES: [usize; 6] = [
+    store::SlotRecord::CAPACITY,
+    store::OpenRecord::CAPACITY,
+    store::LockRecord::CAPACITY,
+    NODE_CAPACITY,
+    store::SessionRecord::CAPACITY,
+    holder::Held::CAPACITY,
+];
+
+/// The largest node record.
+pub const NODE_CAPACITY: usize = 192;
+
+fn places(geometry: Geometry) -> [Place; 6] {
+    let counts = [
+        geometry.slots,
+        geometry.opens,
+        geometry.locks,
+        geometry.nodes,
+        1,
+        1,
+    ];
+    let mut at = TABLES;
+    let mut mark = MARKS;
+    std::array::from_fn(|i| {
+        let records = counts.get(i).copied().unwrap_or_default();
+        let stride = table::stride(CAPACITIES.get(i).copied().unwrap_or_default());
+        let place = Place {
+            mark,
+            at,
+            records,
+            stride,
+        };
+        at += u64::from(records) * stride;
+        mark += 8;
+        place
+    })
+}
+
+fn prefix(geometry: Geometry) -> [u8; PREFIX] {
+    let mut out = [0; PREFIX];
+    let fields = [
+        &MAGIC[..],
+        &VERSION.to_le_bytes(),
+        &geometry.slots.to_le_bytes(),
+        &geometry.opens.to_le_bytes(),
+        &geometry.locks.to_le_bytes(),
+        &geometry.nodes.to_le_bytes(),
+    ];
+    for (to, from) in out.iter_mut().zip(fields.into_iter().flatten()) {
+        *to = *from;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

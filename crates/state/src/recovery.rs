@@ -87,6 +87,11 @@ impl Book {
         self.pending.iter().next().is_some()
     }
 
+    /// Grace still runs at `now`.
+    pub(crate) fn in_grace(&self, now: u64) -> bool {
+        now < self.deadline && self.waiting()
+    }
+
     fn at(&self, owner: &Vec<u8>) -> Option<(usize, &Recovered)> {
         let at = self.pending.by(owner).next()?;
         Some((at, self.pending.get(at)?))

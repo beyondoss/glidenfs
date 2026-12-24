@@ -16,6 +16,7 @@
 #   gate: <check>      this check of the owners gate fails (verify/owners/gate.sh)
 #   powercut: <flags>  the power-cut harness, given these flags, finds a RED image
 #                      (verify/powercut/powercut.py, needs dm-log-writes)
+#   ownercut: <flags>  the power cut under an owner, likewise (verify/powercut/ownercut.py)
 # The sweep, the gate and the power cut run as root: only with GNFS_THROWAWAY=1,
 # on a machine that is thrown away. Without it their faults fail, never pass.
 # A patch that does not apply, a build that fails or a run that does not finish
@@ -112,6 +113,30 @@ powercut() {
     { [ "$status" = 1 ] && grep -q '^RED ' "$log" && grep -q '^[0-9]* jobs: ' "$log"; } ||
         why+=" the power cut was not red (exit $status);"
 }
+# The same under an owner, served as a release serves: red means a finished run
+# with a RED image and every server started.
+ownercut() {
+    local name=$1 flags=$2 log=$work/powercut-$1.log status
+    if [ "${GNFS_THROWAWAY:-}" != 1 ]; then
+        why+=" needs root on a machine that is thrown away (GNFS_THROWAWAY=1);"
+        return
+    fi
+    if ! out=$(cargo build --locked --release -p glidenfs -p glidenfs-prepare 2>&1) ||
+        ! out=$(sudo -n install "$CARGO_TARGET_DIR/release/glidenfs" "$CARGO_TARGET_DIR/release/glidenfs-prepare" \
+            /usr/local/bin/ 2>&1); then
+        why+=" it does not build or install;"
+        return
+    fi
+    id glidenfs >/dev/null 2>&1 || sudo -n useradd -r -M glidenfs
+    # shellcheck disable=SC2086 # the flags are words
+    sudo -n -E env "PATH=$PATH" python3 -B verify/powercut/ownercut.py --work "/var/lib/ownercut-$name" \
+        --out "$work/ownercut-$name" --server /usr/local/bin/glidenfs \
+        --confined /usr/local/bin/glidenfs-prepare $flags >"$log" 2>&1
+    status=$?
+    sudo -n rm -rf "/var/lib/ownercut-$name"
+    { [ "$status" = 1 ] && grep -q '^RED ' "$log" && grep -qE '^owner power cut: .*, 0 NOT RUN$' "$log"; } ||
+        why+=" the owner power cut was not red (exit $status);"
+}
 # The packages a fault's run would build: those it touches and those its
 # header names.
 packages() {
@@ -120,8 +145,8 @@ packages() {
             while read -r dir; do sed -n 's/^name = "\(.*\)"/\1/p' "crates/$dir/Cargo.toml" | head -1; done
         grep -q '^tests: ' "$1" && echo glidenfs-kernels
         grep -q '^model: ' "$1" && echo glidenfs-state
-        grep -qE '^(surface|server|krb5|sweep|gate|powercut): ' "$1" && echo glidenfs
-        grep -qE '^(sweep|gate): ' "$1" && echo glidenfs-prepare
+        grep -qE '^(surface|server|krb5|sweep|gate|powercut|ownercut): ' "$1" && echo glidenfs
+        grep -qE '^(sweep|gate|ownercut): ' "$1" && echo glidenfs-prepare
     } | sort -u
 }
 compiles() {
@@ -170,7 +195,7 @@ for name in $names; do
     fi
     tests=$(sed -n 's/^tests: //p' "$patch")
     if [ -n "$tests" ]; then
-        out=$(cargo test --locked -p glidenfs-kernels --tests --no-fail-fast 2>&1)
+        out=$(cargo test --locked -p glidenfs-kernels --tests --no-fail-fast -- $tests 2>&1)
         for test in $tests; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
@@ -213,6 +238,8 @@ for name in $names; do
     done
     flags=$(sed -n 's/^powercut: //p' "$patch")
     [ -z "$flags" ] || powercut "$name" "$flags"
+    flags=$(sed -n 's/^ownercut: //p' "$patch")
+    [ -z "$flags" ] || ownercut "$name" "$flags"
     if [ -z "$why" ]; then
         echo "RED  $name"
     else

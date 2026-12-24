@@ -19,6 +19,9 @@
 #![doc(test(attr(forbid(unsafe_code), deny(unused_must_use))))]
 
 // What each module may import: verify/duvet/test_layering.py.
+// The codec and status codes both ends share, under the names modules use.
+use glidenfs_wire::{status, xdr};
+
 mod admission;
 mod budget;
 mod buffers;
@@ -38,12 +41,10 @@ mod seam;
 #[cfg(not(test))]
 #[path = "seam/off.rs"]
 mod seam;
-mod status;
 mod sync;
 #[cfg(test)]
 mod testing;
 mod wake;
-mod xdr;
 
 mod rpc;
 mod server;
@@ -67,6 +68,7 @@ mod descriptors;
 mod handover;
 mod identity;
 mod nfs;
+mod owner;
 mod pool;
 mod session;
 

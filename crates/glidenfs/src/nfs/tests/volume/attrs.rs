@@ -87,11 +87,11 @@ fn must_attr(f: &Fixture, p: &mut Peer, place: Place<'_>, n: u32) -> Result<Vec<
 }
 
 fn word_of(data: &[u8]) -> Result<u32> {
-    Input(data).word()
+    Ok(Input(data).word()?)
 }
 
 fn quad_of(data: &[u8]) -> Result<u64> {
-    Input(data).quad()
+    Ok(Input(data).quad()?)
 }
 
 /// The set bits of a bitmap4 attribute value (supported_attrs and kin).

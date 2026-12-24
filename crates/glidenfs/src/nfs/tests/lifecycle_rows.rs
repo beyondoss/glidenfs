@@ -410,7 +410,7 @@ fn a_request_differing_only_past_the_kept_bytes_is_a_false_retry() -> Result<()>
             let out = f.dispatch(&x)?;
             let mut reply = Input(&out.0);
             reply.take(28)?;
-            reply.word()
+            Ok(reply.word()?)
         };
         let first = send(u32::from_be_bytes(*b"aaaa"))?;
         assert_ne!(first, FALSE_RETRY.0);

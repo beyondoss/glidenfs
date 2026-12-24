@@ -1,0 +1,13 @@
+A new log starts below a forgotten one.
+verus: refused
+--- a/crates/kernels/src/ownership/server/tidy.rs
++++ b/crates/kernels/src/ownership/server/tidy.rs
+@@ -144,7 +144,7 @@
+             && log.durable.0 == log.applied.0) {
+             i += 1;
+         } else {
+-            if log.applied.0 > floor.0 {
++            if log.applied.0 > floor.0 && log.applied.0 == 0 {
+                 floor = log.applied;
+             }
+             let ghost old_from = from;

@@ -76,7 +76,7 @@ impl Fixture {
             &self.export,
             &mut Call::new(request.0.len() + 64, &mut by.0),
         )?;
-        Input(&out.0).word()
+        Ok(Input(&out.0).word()?)
     }
 
     /// EXCHANGE_ID: (status, client id).

@@ -75,7 +75,7 @@ impl Files<'_> {
 
     /// This COMPOUND may not wait and would have to: DELAY here, and its
     /// reader gives it to a thread that may.
-    fn waits(&self) -> Status {
+    pub(super) fn waits(&self) -> Status {
         if let Some(waited) = &self.must_not_wait {
             waited.set(true);
         }

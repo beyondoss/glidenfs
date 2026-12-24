@@ -19,6 +19,8 @@ fixture = []
 [dependencies]
 glidenfs-kernels = { path = "../kernels" }
 glidenfs-state = { path = "../state" }
+glidenfs-wire = { path = "../wire" }
+glidenfs-writeout = { path = "../writeout" }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 blake3 = "1.8.5"
 libc = "0.2.180"
@@ -33,6 +35,7 @@ rustix = { version = "1.1.6", features = ["fs", "event", "net", "process", "thre
 # The integration targets drive the trusted loopback fixture (D6), so tests
 # build the library with `fixture`. Dev-dependencies never reach a release build.
 glidenfs = { path = ".", features = ["fixture"] }
+glidenfs-client = { path = "../client" }
 glidenfs-state = { path = "../state", features = ["test-util"] }
 stateright = "=0.31.0"
 hegeltest = "0.50.4"

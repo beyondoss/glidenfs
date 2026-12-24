@@ -1,0 +1,12 @@
+F5: a failed owner keeps its grants and rivals wait on it.
+tests: a_failed_owner_is_not_waited_for
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -164,7 +164,6 @@
+             started: log.applied,
+             // What cannot be done as promised ends the owner: it sends nothing
+             // more, and nobody is to wait on it.
+-            ending: true,
+             failed: if log.failed.is_some() {
+                 log.failed
+             } else {

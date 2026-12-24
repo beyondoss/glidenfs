@@ -1,0 +1,391 @@
+//! What the owner procedures do: HELLO, GRANT, SYNC, RELEASE, SLEEP and WOKE
+//! (`apply` has NAMES and APPLY). A call is checked (connection, session, principal) before anything is looked at.
+use super::{Effects, Ownership, Peer, Pusher, looks::View};
+use crate::{
+    export::Export,
+    status::{ACCESS, BAD_SESSION, DELAY, INVAL, SERVERFAULT, STALE},
+    sync::lock,
+    xdr::{Result, Status},
+};
+use glidenfs_kernels::ownership::{
+    Boot, CAP_BYTES, CAP_ENTRIES, GrantId, Node, OwnerId, Position, Principal,
+    parents::running_at,
+    server::{Event, Reply},
+};
+use glidenfs_state::{ClientId, SessionId};
+use glidenfs_wire::owner as wire;
+use std::sync::Arc;
+
+/// What a grant sets aside: a holder's whole cap of unsent changes. Opens and
+/// locks are what one client of State may hold.
+const ROOM: wire::Room = wire::Room {
+    opens: 1024,
+    locks: 4096,
+    blocks: CAP_BYTES / 4096,
+    inodes: CAP_ENTRIES,
+};
+
+/// The connection a call came on.
+#[derive(Clone, Copy)]
+pub(super) struct From {
+    pub conn: u64,
+    /// The owner that said HELLO on it.
+    pub owner: Option<OwnerId>,
+}
+
+/// The owner a call is for, checked.
+pub(super) struct Caller {
+    pub(super) owner: OwnerId,
+    pub(super) client: ClientId,
+    principal: Principal,
+    pub(super) boot: u64,
+}
+
+/// What became of a HELLO.
+pub(super) enum Greeting {
+    Welcome {
+        owner: OwnerId,
+        applied: wire::Position,
+        held: wire::List<wire::GrantId, { wire::GRANTS }>,
+        /// The owner sends its names before it applies.
+        restarted: bool,
+    },
+    /// Nothing is held for it, as for any owner never granted anything.
+    Unknown {
+        owner: OwnerId,
+    },
+    Failed {
+        at: wire::Position,
+        status: Status,
+    },
+}
+
+/// An attested peer is the only kind of client that can be an owner.
+fn attested(principal: &glidenfs_kernels::admission::Principal) -> Result<Principal> {
+    match principal {
+        glidenfs_kernels::admission::Principal::Peer(peer) => Ok(Principal(u64::from(*peer))),
+        glidenfs_kernels::admission::Principal::Gss(_) => Err(ACCESS),
+    }
+}
+
+impl Ownership {
+    /// The client of `session`, which `principal` must have made.
+    fn session(
+        export: &Export,
+        session: wire::SessionId,
+        principal: &glidenfs_kernels::admission::Principal,
+    ) -> Result<(ClientId, Principal)> {
+        let session = SessionId(u128::from_be_bytes(session.0));
+        let (client, made_by) = export.core.session_client(session).ok_or(BAD_SESSION)?;
+        if made_by != *principal {
+            return Err(ACCESS);
+        }
+        Ok((client, attested(principal)?))
+    }
+
+    pub(super) fn hello(
+        &self,
+        export: &Export,
+        args: &wire::HelloArgs,
+        principal: &glidenfs_kernels::admission::Principal,
+        conn: u64,
+        pusher: Arc<dyn Pusher>,
+    ) -> Result<Greeting> {
+        let (client, principal) = Self::session(export, args.session, principal)?;
+        let owner = OwnerId(u128::from_be_bytes(args.owner.0));
+        // Plain clients wait under ids whose upper half is zero.
+        if owner.0 >> 64 == 0 {
+            return Err(INVAL);
+        }
+        // Where nothing can be lent, plain requests need not say what they
+        // touch.
+        if self.lends {
+            self.watch()?;
+        }
+        self.end_grace(&export.core)?;
+        let now = self.now();
+        let (reply, held, effects, old, restarted) = {
+            let mut table = lock(&self.table)?;
+            if table
+                .peers
+                .get(&owner)
+                .is_some_and(|peer| peer.principal != principal)
+            {
+                return Err(ACCESS);
+            }
+            let event = Event::Hello {
+                owner,
+                principal,
+                boot: Boot(args.at.boot.0),
+            };
+            let out = table.step(event, now);
+            let mut old = None;
+            if matches!(out.reply, Reply::Greeted { .. } | Reply::Unknown { .. }) {
+                let peer = Peer {
+                    client,
+                    principal,
+                    conn,
+                    boot: args.at.boot.0,
+                    pusher,
+                };
+                table.clients.insert(owner, client);
+                table.heard.insert(owner, now);
+                old = table.peers.insert(owner, peer).filter(|o| o.conn != conn);
+            }
+            let held = table.held(owner);
+            let effects = Self::effects(&mut table, &out.proceed, true);
+            let restarted = table.unreplayed.contains(&owner);
+            (out.reply, held, effects, old, restarted)
+        };
+        self.apply(&export.core, effects)?;
+        if let Some(old) = old {
+            old.pusher.close();
+        }
+        match reply {
+            Reply::Greeted { boot, upto } => Ok(Greeting::Welcome {
+                owner,
+                applied: position(boot.0, upto.0),
+                held: wire::List::new(held).ok_or(SERVERFAULT)?,
+                restarted,
+            }),
+            Reply::Unknown { .. } => Ok(Greeting::Unknown { owner }),
+            Reply::Failed {
+                position: at,
+                errno,
+            } => Ok(Greeting::Failed {
+                at: position(args.at.boot.0, at.0),
+                status: Status(errno),
+            }),
+            Reply::NotYours => Err(ACCESS),
+            Reply::Wait | Reply::Flush { .. } => Err(DELAY),
+            // An old boot, or an owner that is ending.
+            _ => Err(STALE),
+        }
+    }
+
+    /// The owner of this connection, if `session` is its client's.
+    pub(super) fn caller(
+        &self,
+        export: &Export,
+        session: wire::SessionId,
+        principal: &glidenfs_kernels::admission::Principal,
+        from: From,
+    ) -> Result<Caller> {
+        let (client, principal) = Self::session(export, session, principal)?;
+        let owner = from.owner.ok_or(STALE)?;
+        let now = self.now();
+        let mut table = lock(&self.table)?;
+        table.heard.insert(owner, now);
+        let peer = table.peers.get(&owner).ok_or(STALE)?;
+        if peer.conn != from.conn || peer.client != client || peer.principal != principal {
+            return Err(STALE);
+        }
+        Ok(Caller {
+            owner,
+            client,
+            principal,
+            boot: peer.boot,
+        })
+    }
+
+    /// Every node a request has its hands on: one noted where its file no
+    /// longer is may have it in the folder asked for. `held`: what other
+    /// clients keep.
+    fn busy(&self, table: &super::Table, held: Vec<Node>) -> Result<Vec<Node>> {
+        let stamp = self.parents.stamp();
+        let placed = |c: &super::Claim| running_at(c.node.clone(), c.read_at, stamp);
+        let mut busy: Vec<Node> = table.running.values().map(placed).collect();
+        busy.extend(self.looks.running(stamp)?);
+        busy.extend(held);
+        Ok(busy)
+    }
+
+    /// `None` when refused: the holder carries on with plain NFS.
+    pub(super) fn grant(
+        &self,
+        export: &Export,
+        args: &wire::GrantArgs<'_>,
+        principal: &glidenfs_kernels::admission::Principal,
+        from: From,
+    ) -> Result<Option<wire::Granted>> {
+        let caller = self.caller(export, args.session, principal, from)?;
+        if !self.lends {
+            return Ok(None);
+        }
+        self.end_grace(&export.core)?;
+        let moved = lock(&self.table)?.moved;
+        let chain = export.volume.folder_chain(&export.core, args.handle.0)?;
+        let held = export.core.held_by_others(caller.client);
+        // A file another client holds that cannot be placed may be anywhere:
+        // its chain is empty.
+        let held = export.volume.chains_of(&export.core, self, &held);
+        let revoked = export.core.client_revoked(caller.client);
+        let room = export.volume.promisable()?;
+        let now = self.now();
+        let (reply, effects) = {
+            // Held until the copy says what was decided: a request is either
+            // noted as running by now, or looks after the grant is there.
+            let mut view = self.looks.exclude()?;
+            let mut table = lock(&self.table)?;
+            // A chain read before a move that has since ended is stale.
+            if table.moved != moved {
+                return Ok(None);
+            }
+            let moving = table.moving();
+            table.step(Event::Tick, now);
+            let busy = self.busy(&table, held)?;
+            let event = Event::Grant {
+                owner: caller.owner,
+                principal: caller.principal,
+                boot: Boot(caller.boot),
+                chain: chain.clone(),
+                busy,
+                moving,
+                revoked,
+                room,
+            };
+            let out = table.step(event, now);
+            *view = View::of(&table);
+            (out.reply, Self::effects(&mut table, &out.proceed, false))
+        };
+        self.apply(&export.core, effects)?;
+        // The mark's file is made while there may still be room for it, and is
+        // on disk before the holder can send anything.
+        if let Reply::Granted { number, .. } = reply
+            && let Err(e) = lock(&self.store)?.ensure_mark(caller.owner)
+        {
+            crate::report::report(format_args!("grant refused, no mark file: {e}"));
+            let (_, effects) = self.step(Event::Release {
+                owner: caller.owner,
+                number,
+            })?;
+            self.apply(&export.core, effects)?;
+            return Ok(None);
+        }
+        match reply {
+            Reply::Granted {
+                number,
+                depth,
+                upto,
+            } => Ok(Some(wire::Granted {
+                grant: wire::GrantId(number.0),
+                applied: position(caller.boot, upto.0),
+                node: wire::List::new(chain.iter().take(depth).map(|node| node.0).collect())
+                    .ok_or(SERVERFAULT)?,
+                room: ROOM,
+            })),
+            Reply::NotYours => Err(ACCESS),
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn release(
+        &self,
+        export: &Export,
+        args: &wire::ReleaseArgs,
+        principal: &glidenfs_kernels::admission::Principal,
+        from: From,
+    ) -> Result<wire::Released> {
+        let caller = self.caller(export, args.session, principal, from)?;
+        let number = GrantId(args.grant.0);
+        // Read while nobody else can change it. A grant that has gone already
+        // answers with nothing.
+        let mut changed = Vec::new();
+        if let Ok(node) = self.lent(caller.owner, number) {
+            let folder = export.volume.folder_at(&export.core, &node)?;
+            changed.push(wire::Changed {
+                fileid: node.last().ok_or(SERVERFAULT)?.0,
+                change: export.core.change_of(folder),
+            });
+        }
+        let (reply, effects) = self.step(Event::Release {
+            owner: caller.owner,
+            number,
+        })?;
+        self.apply(&export.core, effects)?;
+        match reply {
+            Reply::Released { .. } => Ok(wire::Released {
+                changed: wire::List::new(changed).ok_or(SERVERFAULT)?,
+            }),
+            _ => Err(DELAY),
+        }
+    }
+
+    /// SLEEP (`sleeping`) or WOKE.
+    pub(super) fn sleep(
+        &self,
+        export: &Export,
+        session: wire::SessionId,
+        principal: &glidenfs_kernels::admission::Principal,
+        from: From,
+        sleeping: bool,
+    ) -> Result<()> {
+        let caller = self.caller(export, session, principal, from)?;
+        let owner = caller.owner;
+        let (_, effects) = self.step(if sleeping {
+            Event::WillSleep { owner }
+        } else {
+            Event::Woke { owner }
+        })?;
+        self.apply(&export.core, effects)?;
+        Ok(())
+    }
+
+    /// Answered once everything up to `args.upto` is on disk and marked.
+    pub(super) fn sync(
+        &self,
+        export: &Export,
+        args: &wire::SyncArgs,
+        principal: &glidenfs_kernels::admission::Principal,
+        from: From,
+    ) -> Result<wire::Answer<wire::Position>> {
+        let caller = self.caller(export, args.session, principal, from)?;
+        let owner = caller.owner;
+        if let Some(log) = lock(&self.applying)?.get(&owner) {
+            lock(log)?.known(args.known.0);
+        }
+        let upto = Position(args.upto.seq.0);
+        let (reply, effects) = self.step(Event::Sync { owner, upto })?;
+        let answers = self.apply(&export.core, effects)?;
+        let reply = answers
+            .into_iter()
+            .rfind(|(of, _)| *of == owner)
+            .map_or(reply, |(_, reply)| reply);
+        match reply {
+            Reply::Synced { upto } => Ok(wire::Answer::Done(position(caller.boot, upto.0))),
+            Reply::Failed {
+                position: at,
+                errno,
+            } => Ok(wire::Answer::Failed {
+                at: position(caller.boot, at.0),
+                status: Status(errno),
+            }),
+            Reply::Wait | Reply::Flush { .. } => Err(DELAY),
+            _ => Err(STALE),
+        }
+    }
+
+    /// One step of the table and what it leaves to do.
+    pub(super) fn step(&self, event: Event) -> Result<(Reply, Effects)> {
+        let now = self.now();
+        let mut table = lock(&self.table)?;
+        let out = table.step(event, now);
+        let effects = Self::effects(&mut table, &out.proceed, true);
+        Ok((out.reply, effects))
+    }
+}
+
+pub(super) fn position(boot: u64, seq: u64) -> wire::Position {
+    wire::Position {
+        boot: wire::Boot(boot),
+        seq: wire::Seq(seq),
+    }
+}
+
+impl super::Table {
+    /// Where moves and removes are running.
+    fn moving(&self) -> Vec<Node> {
+        let claims = self.running.values().filter(|claim| claim.moves);
+        claims.map(|claim| claim.node.clone()).collect()
+    }
+}

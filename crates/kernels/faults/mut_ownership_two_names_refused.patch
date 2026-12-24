@@ -1,0 +1,12 @@
+A file with two names is refused for the folder one of them was found in.
+verus: refused
+tests: a_file_with_two_names_is_reached_where_the_owner_found_it
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -53,5 +53,5 @@
+ {
+     match known {
+-        Some(covered) if links == 1 => if covered {
++        Some(covered) if links >= 1 => if covered {
+             Reach::Run
+         } else {

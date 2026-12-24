@@ -35,7 +35,7 @@ impl Header {
         //# the status of the last operation that was executed within the
         //# COMPOUND procedure.
         out.patch(self.status_at, status)?;
-        out.patch(self.count_at, done)
+        Ok(out.patch(self.count_at, done)?)
     }
 }
 
@@ -286,7 +286,10 @@ fn execute(
         too_big,
         ..
     } = *admitted;
-    let mut files = export.volume.compound(&export.core, running, credentials);
+    let mut files =
+        export
+            .volume
+            .compound(&export.core, running, credentials, export.owners.as_deref());
     files.services = export.services();
     files.must_not_wait = (!wait).then(Default::default);
     files.most_read = admitted.most_read(ops, out);

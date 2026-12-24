@@ -1,0 +1,335 @@
+//! The small kernels, case by case.
+use glidenfs_kernels::ownership::holder::{self, Clock, Due, Holder, Room};
+use glidenfs_kernels::ownership::parents::touched;
+use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
+use glidenfs_kernels::ownership::server::{self, Reply, Server};
+use glidenfs_kernels::ownership::valid::{Data, From, plan};
+use glidenfs_kernels::ownership::{
+    Boot, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId, Position, Principal,
+};
+
+/// Each byte of `lo .. hi` as the plan has it.
+fn bytes(log: &[Data], size_then: u64, lo: u64, hi: u64) -> Vec<Option<From>> {
+    let runs = plan(&log.to_vec(), size_then, lo, hi);
+    (lo..hi)
+        .map(|x| {
+            let run = runs.iter().find(|r| r.lo <= x && x < r.hi);
+            run.map(|r| r.from)
+        })
+        .collect()
+}
+
+#[test]
+fn a_truncate_cuts_the_writes_before_it() {
+    // Write 100 bytes, truncate to 10, grow to 100: byte 50 is a zero.
+    let log = [
+        Data::Write { at: 0, len: 100 },
+        Data::Truncate { size: 10 },
+        Data::Truncate { size: 100 },
+    ];
+    assert_eq!(bytes(&log, 0, 50, 51), [Some(From::Zero)]);
+    assert_eq!(
+        bytes(&log, 200, 9, 11),
+        [Some(From::Ring { entry: 0 }), Some(From::Zero)]
+    );
+}
+
+#[test]
+fn a_read_takes_the_newest_write_then_the_server_then_zeros() {
+    let log = [Data::Write { at: 2, len: 2 }, Data::Write { at: 3, len: 2 }];
+    let (old, new) = (From::Ring { entry: 0 }, From::Ring { entry: 1 });
+    let want = [From::Server, From::Server, old, new, new, From::Zero];
+    assert_eq!(bytes(&log, 2, 0, 6), want.map(Some));
+}
+
+#[test]
+fn the_mark_never_goes_back_and_always_changes() {
+    let old = Mark {
+        position: Position(10),
+        count: 3,
+    };
+    for (position, want) in [(4, 10), (10, 10), (12, 12)] {
+        let new = marked(old, Position(position));
+        assert_eq!((new.position.0, new.count), (want, 4), "{position}");
+    }
+}
+
+#[test]
+fn a_kept_file_is_safe_before_its_name_goes() {
+    for (linked, taken, link, take) in [
+        (false, false, true, true),
+        (true, false, false, true),
+        (false, true, false, false),
+        (true, true, false, false),
+    ] {
+        assert_eq!(keep(linked, taken), Keep { link, take });
+    }
+}
+
+#[test]
+fn an_id_with_no_place_is_skipped_only_if_removed() {
+    assert_eq!(found(true, false), Found::Use);
+    assert_eq!(found(true, true), Found::Use);
+    assert_eq!(found(false, true), Found::Skip);
+    assert_eq!(found(false, false), Found::Fail);
+}
+
+#[test]
+fn only_a_file_with_one_name_is_remembered() {
+    let chain = vec![NodeId(1), NodeId(2)];
+    assert_eq!(touched(1, Some(chain.clone())), chain);
+    for (links, known) in [(2, Some(chain.clone())), (0, Some(chain)), (1, None)] {
+        assert!(touched(links, known).is_empty(), "{links}");
+    }
+}
+
+fn chain(nodes: &[u64]) -> Node {
+    nodes.iter().map(|&n| NodeId(n)).collect()
+}
+
+/// Owner 1 asks for the folder `nodes` ends in.
+fn ask(s: Server, nodes: &[u64], busy: Vec<Node>, moving: Vec<Node>) -> (Server, Reply) {
+    let event = server::Event::Grant {
+        owner: OwnerId(1),
+        principal: Principal(1),
+        boot: Boot(1),
+        chain: chain(nodes),
+        busy,
+        moving,
+        revoked: false,
+        room: 1,
+    };
+    let (s, out) = server::step(s, event, Millis(0));
+    (s, out.reply)
+}
+
+#[test]
+fn a_file_of_unknown_folder_meets_every_other_grant() {
+    let (s, _) = ask(Server::new(LEASE), &[1, 2], Vec::new(), Vec::new());
+    for (who, admitted) in [(1, true), (9, false)] {
+        let event = server::Event::Access {
+            who: OwnerId(who),
+            touched: vec![Node::new()],
+            moves: false,
+        };
+        let (_, out) = server::step(s.clone(), event, Millis(0));
+        assert_eq!(out.reply == Reply::Admit, admitted, "{who}");
+    }
+}
+
+#[test]
+fn nothing_is_lent_while_a_file_of_unknown_folder_is_in_use() {
+    let (_, reply) = ask(Server::new(LEASE), &[1, 2], vec![Node::new()], Vec::new());
+    assert_eq!(reply, Reply::Refused);
+}
+
+#[test]
+fn a_folder_is_not_lent_under_a_running_move() {
+    // What is moving is above the folder asked for, the folder, or in it.
+    for moving in [&[1][..], &[1, 2, 3], &[1, 2, 3, 4]] {
+        let (_, reply) = ask(
+            Server::new(LEASE),
+            &[1, 2, 3],
+            Vec::new(),
+            vec![chain(moving)],
+        );
+        assert_eq!(reply, Reply::Refused, "{moving:?}");
+    }
+    let (_, reply) = ask(Server::new(LEASE), &[1, 2], Vec::new(), vec![chain(&[5])]);
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
+}
+
+#[test]
+fn due_lists_the_same_until_the_time_it_says() {
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let at = |now| Clock {
+        now: Millis(now),
+        generation: 0,
+    };
+    assert_eq!(holder::next_due(&holder, at(0)), None);
+    let event = holder::Event::Granted {
+        number: GrantId(1),
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        room: Room {
+            opens: 0,
+            locks: 0,
+            blocks: 0,
+            inodes: 0,
+        },
+    };
+    let (holder, _) = holder::step(holder, event, at(0));
+    // Two thirds of the lease are trusted; the last third of them renews.
+    let renew = LEASE.0 / 3;
+    assert_eq!(holder::next_due(&holder, at(0)), Some(Millis(renew)));
+    assert_eq!(holder::due(&holder, at(renew - 1)), []);
+    assert_eq!(holder::due(&holder, at(renew)), [Due::Renew]);
+    assert_eq!(holder::next_due(&holder, at(renew)), None);
+}
+
+/// Only a file with one name is in one folder: only it is refused for being in
+/// another, and one with two is looked up, then runs where the owner reached
+/// it.
+#[test]
+fn a_file_with_two_names_is_reached_where_the_owner_found_it() {
+    use glidenfs_kernels::ownership::parents::{Reach, reach};
+    assert_eq!(reach(1, Some(true), false), Reach::Run);
+    assert_eq!(reach(1, Some(false), true), Reach::Refuse);
+    assert_eq!(reach(2, Some(false), false), Reach::Look);
+    assert_eq!(reach(2, Some(false), true), Reach::Run);
+    assert_eq!(reach(2, Some(true), false), Reach::Look);
+    assert_eq!(reach(1, None, false), Reach::Look);
+}
+
+// Kept: the shell asks `clear` in place of a step, and no wire test reaches a
+// waiter left by one who is let through.
+#[test]
+fn clear_is_false_where_a_step_would_settle_something() {
+    use glidenfs_kernels::ownership::{
+        GrantId, Millis, NodeId, OwnerId,
+        server::{Grant, Waiter, clear},
+    };
+    let node = |ids: &[u64]| ids.iter().copied().map(NodeId).collect::<Vec<_>>();
+    let grants = vec![Grant {
+        number: GrantId(1),
+        owner: OwnerId(1),
+        node: node(&[1, 2]),
+    }];
+    let waiters = vec![Waiter {
+        who: OwnerId(3),
+        node: node(&[1]),
+        moves: false,
+        until: Millis(9),
+    }];
+    let ask = |who, ids: &[u64]| clear(&grants, &waiters, OwnerId(who), &vec![node(ids)]);
+    assert!(ask(2, &[1, 4]));
+    assert!(ask(1, &[1, 2, 5]), "its own grant");
+    assert!(!ask(2, &[1, 2, 5]), "under another's grant");
+    assert!(!ask(2, &[]), "not known where");
+    assert!(!ask(3, &[1, 4]), "remembered as waiting");
+}
+
+const NOW: u64 = 1_000;
+/// More than half a lease.
+const STEP: u64 = LEASE.0 * 3 / 5;
+
+/// Owner 1 holds the folder 1/2, and owner 2 has been told to wait for it.
+fn waited_for() -> Server {
+    let (s, _) = ask(Server::new(LEASE), &[1, 2], Vec::new(), Vec::new());
+    let (s, reply) = access(s, NOW);
+    assert_eq!(reply, Reply::Wait);
+    s
+}
+
+fn access(s: Server, at: u64) -> (Server, Reply) {
+    let event = server::Event::Access {
+        who: OwnerId(2),
+        touched: vec![chain(&[1, 2])],
+        moves: false,
+    };
+    let (s, out) = server::step(s, event, Millis(at));
+    (s, out.reply)
+}
+
+/// Change `seq` of owner 1 runs.
+fn runs(s: Server, seq: u64, at: u64) -> Server {
+    let number = s.grants.first().map(|g| g.number).unwrap_or_default();
+    let change = server::Event::Change {
+        owner: OwnerId(1),
+        boot: Boot(1),
+        number,
+        seq: Position(seq),
+    };
+    let (s, _) = server::step(s, change, Millis(at));
+    let finished = server::Event::Finished {
+        owner: OwnerId(1),
+        seq: Position(seq),
+        errno: None,
+    };
+    server::step(s, finished, Millis(at)).0
+}
+
+fn renews(s: Server, at: u64) -> (Server, Reply) {
+    let renew = server::Event::Renew {
+        owner: OwnerId(1),
+        number: s.grants.first().map(|g| g.number).unwrap_or_default(),
+    };
+    let (s, out) = server::step(s, renew, Millis(at));
+    (s, out.reply)
+}
+
+/// The ask at `at` finds the owner overdue: it is renewed no more, and whoever
+/// waits goes on a lease later and not before.
+fn cut(s: Server, at: u64) {
+    let (s, reply) = access(s, at);
+    assert_eq!(reply, Reply::Wait);
+    let (s, reply) = renews(s, at);
+    assert!(matches!(reply, Reply::Stale { .. }), "{reply:?}");
+    let release = server::Event::Release {
+        owner: OwnerId(1),
+        number: s.grants.first().map(|g| g.number).unwrap_or_default(),
+    };
+    let (s, out) = server::step(s, release, Millis(at));
+    assert_eq!(out.reply, Reply::Wait, "it gives nothing back early");
+    let (s, reply) = access(s, at + LEASE.0 - 1);
+    assert_eq!(reply, Reply::Wait, "its lease is not over");
+    assert!(served(s, at + LEASE.0));
+}
+
+/// Ask once the owner is over, writing out what it is ended with.
+fn served(s: Server, at: u64) -> bool {
+    let (s, reply) = access(s, at);
+    match reply {
+        Reply::Flush { owner, upto } => {
+            let done = server::Event::SyncDone { owner, upto };
+            let (s, _) = server::step(s, done, Millis(at));
+            access(s, at).1 == Reply::Admit
+        }
+        reply => reply == Reply::Admit,
+    }
+}
+
+#[test]
+fn an_owner_that_gets_nowhere_is_over_two_leases_later() {
+    let s = waited_for();
+    let (s, reply) = access(s, NOW + STEP);
+    assert_eq!(reply, Reply::Wait);
+    // Saying it lives, and sending a change again, are not progress.
+    let (s, reply) = renews(s, NOW + STEP);
+    assert!(matches!(reply, Reply::Renewed { .. }), "{reply:?}");
+    let again = server::Event::Change {
+        owner: OwnerId(1),
+        boot: Boot(1),
+        number: s.grants.first().map(|g| g.number).unwrap_or_default(),
+        seq: s.logs.first().map(|l| l.applied).unwrap_or_default(),
+    };
+    let (s, _) = server::step(s, again, Millis(NOW + STEP));
+    cut(s, NOW + LEASE.0);
+}
+
+#[test]
+fn an_owner_that_moves_on_is_kept_for_five_leases() {
+    let mut s = waited_for();
+    let mut at = NOW;
+    let mut seq = s.logs.first().map(|l| l.applied.0).unwrap_or_default();
+    while at + STEP < NOW + server::OVERDUE_LEASES * LEASE.0 {
+        at += STEP;
+        seq += 1;
+        s = runs(s, seq, at);
+        let (next, reply) = access(s, at);
+        assert_eq!(reply, Reply::Wait, "{at}");
+        s = next;
+    }
+    at = NOW + server::OVERDUE_LEASES * LEASE.0;
+    s = runs(s, seq + 1, at);
+    cut(s, at);
+}
+
+#[test]
+fn nobody_waiting_for_a_lease_starts_the_time_again() {
+    let s = waited_for();
+    let (_, reply) = access(s, NOW + 2 * LEASE.0);
+    assert_eq!(reply, Reply::Wait);
+}

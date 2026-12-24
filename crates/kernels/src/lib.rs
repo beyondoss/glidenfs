@@ -18,6 +18,7 @@ pub mod handle;
 pub mod identity;
 pub mod io_check;
 pub mod opcode;
+pub mod ownership;
 pub mod principal;
 pub mod range;
 pub mod reply;

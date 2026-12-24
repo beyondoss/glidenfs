@@ -148,6 +148,27 @@ pub proof fn kept_is_the_window(groups: Seq<u32>, window: u32, squash: bool)
     }
 }
 
+/// Whether a caller acts under this policy with exactly the ids it claims.
+pub open spec fn transparent(policy: Policy) -> bool {
+    !policy.root_squash && policy.forced is None
+}
+
+/// Whether a folder of an export may be lent to a client. Under a grant the
+/// server asks no permission and trusts the client's kernel: only right where
+/// plain requests of that client are already judged on the ids it claims.
+pub fn lends(policy: &Policy) -> (r: bool)
+    ensures
+        r == transparent(*policy),
+        // No id the client claims is changed or replaced.
+        r ==> forall|uid: u32, gid: u32, groups: &[u32]|
+            #![trigger source(*policy, Principal::Peer(0), Wire::Sys { uid, gid, groups })]
+            squashed(uid, policy.root_squash) == uid && squashed(gid, policy.root_squash) == gid
+                && source(*policy, Principal::Peer(0), Wire::Sys { uid, gid, groups })
+                == Some((uid, gid, groups@)),
+{
+    !policy.root_squash && policy.forced.is_none()
+}
+
 fn squash_id(id: u32, squash: bool) -> (r: u32)
     ensures r == squashed(id, squash),
 {

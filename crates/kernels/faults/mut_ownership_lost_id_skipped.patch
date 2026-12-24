@@ -1,0 +1,14 @@
+D15.
+verus: refused
+tests: an_id_with_no_place_is_skipped_only_if_removed
+--- a/crates/kernels/src/ownership/redo.rs
++++ b/crates/kernels/src/ownership/redo.rs
+@@ -332,7 +332,7 @@
+ {
+     if placed {
+         Found::Use
+-    } else if removed_later {
++    } else if removed_later || !placed {
+         Found::Skip
+     } else {
+         Found::Fail

@@ -215,12 +215,23 @@ impl Files<'_> {
             *stats = Some(fs::fstatvfs(&self.volume.root.file)?)
         }
         let st = stats.as_ref().ok_or(BAD_XDR)?;
+        // What is set aside for another's grant counts as used.
+        let aside = self
+            .owners
+            .map(|owners| owners.aside(self.running.client()))
+            .unwrap_or_default();
         out.quad(match which {
-            Space::FilesAvailable => st.f_favail,
-            Space::FilesFree => st.f_ffree,
+            Space::FilesAvailable => st.f_favail.saturating_sub(aside.inodes),
+            Space::FilesFree => st.f_ffree.saturating_sub(aside.inodes),
             Space::FilesTotal => st.f_files,
-            Space::Available => st.f_bavail.saturating_mul(st.f_frsize),
-            Space::Free => st.f_bfree.saturating_mul(st.f_frsize),
+            Space::Available => st
+                .f_bavail
+                .saturating_mul(st.f_frsize)
+                .saturating_sub(aside.bytes),
+            Space::Free => st
+                .f_bfree
+                .saturating_mul(st.f_frsize)
+                .saturating_sub(aside.bytes),
             Space::Total => st.f_blocks.saturating_mul(st.f_frsize),
         });
         Ok(())
@@ -361,7 +372,7 @@ mod tests {
             let mut reply = Input(&out.0);
             reply.take(20)?;
             assert_eq!(mask(&mut reply)?, 1 << 33);
-            reply.end()
+            Ok(reply.end()?)
         };
         for kind in [1, 3, 4, 8, 9] {
             assert_eq!(create(&mut ops, kind, b"other"), Err(BADTYPE));

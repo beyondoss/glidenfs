@@ -5,7 +5,7 @@ use glidenfs_kernels::admission::Flavor;
 use glidenfs_kernels::admission::Principal;
 use glidenfs_kernels::claim::{Claim, Holder, PortPolicy, claim_free, port_admission, range_claim};
 use glidenfs_kernels::identity::{
-    Credentials, NOBODY, PRIVATE, Policy, Refusal, Wire, credentials,
+    Credentials, NOBODY, PRIVATE, Policy, Refusal, Wire, credentials, lends,
 };
 use glidenfs_kernels::io_check::owner_allowance;
 use glidenfs_kernels::io_check::{Access, Approval, Check, File, io_check};
@@ -318,4 +318,14 @@ fn the_owners_allowance_is_the_owners_alone() {
             "{given} {caller} {owner}"
         );
     }
+}
+
+/// A folder is lent only where the ids a client claims are the ids it acts
+/// with: the server asks no permission under a grant.
+#[test]
+fn only_a_policy_that_changes_no_id_lends() {
+    assert!(lends(&policy(false, None)));
+    assert!(!lends(&policy(true, None)));
+    assert!(!lends(&policy(false, Some(user(7, 8, &[9])))));
+    assert!(!lends(&policy(true, Some(user(7, 8, &[9])))));
 }

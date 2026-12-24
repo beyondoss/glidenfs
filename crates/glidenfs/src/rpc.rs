@@ -26,6 +26,7 @@ pub(crate) mod follow;
 mod frame;
 #[cfg(feature = "krb5i")]
 pub(crate) mod krb5i;
+mod lend;
 pub(crate) mod stream;
 pub(crate) mod workers;
 
@@ -39,6 +40,8 @@ use crate::{
 };
 use follow::Followers;
 pub(crate) use frame::ReplyFrame;
+use glidenfs_wire::owner as owner_wire;
+use lend::{closed, owner_call, push_to_owners};
 use std::{
     io::{self, Read, Write},
     sync::{
@@ -511,6 +514,7 @@ pub(crate) fn tcp_connection(
     let (reader, replies) = stream::split(Arc::clone(socket));
     let mut bindings = crate::session::Bindings::default();
     bindings.back.share_wake(replies.wake());
+    push_to_owners(&mut bindings, hand, &replies);
     let conn = Arc::new(Conn {
         slot: Mutex::default(),
         wake: replies.wake(),
@@ -529,8 +533,9 @@ pub(crate) fn tcp_connection(
         replies: &replies,
         buffers: &hand.capacity.buffers,
         workers: Some(staff),
-        // A Kerberos export keeps one reader per connection, unchanged.
-        lends: !hand.export.protected(),
+        // A Kerberos export, and one that lends folders, keeps one reader per
+        // connection, unchanged.
+        lends: !hand.export.protected() && hand.export.owners.is_none(),
     };
     let followers = &hand.capacity.followers;
     let mut lent = None;
@@ -553,7 +558,7 @@ pub(crate) fn tcp_connection(
     // and only then do the connection's bindings drop.
     let finished = replies.finish();
     if let Some(named) = role.as_ref().and_then(|role| role.bindings.named()) {
-        hand.export.core.closed(named);
+        closed(hand.export, named);
     }
     // End the old transport before dropping its bindings can requeue
     // an unacknowledged callback onto a surviving connection.
@@ -696,7 +701,11 @@ fn take<I: Inbound, T: Transport>(
     match x.word().map_err(malformed)? {
         0 => {}
         1 => {
-            backchannel_reply(xid, x.0, serving.export, &mut role.bindings)?;
+            // What an owner answers to RECALL and PROCEED says nothing:
+            // the release, or the call made again, does.
+            if role.bindings.owner.is_none() {
+                backchannel_reply(xid, x.0, serving.export, &mut role.bindings)?;
+            }
             return Ok(None);
         }
         _ => return Err(crate::invalid(BAD_RECORD)),
@@ -839,6 +848,10 @@ fn procedure(
     export: &crate::export::Export,
     call: &mut crate::nfs::Call<'_>,
 ) -> Step {
+    if verified.program == owner_wire::PROGRAM && export.owners.is_some() {
+        owner_call(record, &verified, out, export, call);
+        return Step::Reply;
+    }
     match (verified.program, verified.version, verified.procedure) {
         (NFS_PROGRAM, NFS_VERSION, 0 | 1) => {}
         (NFS_PROGRAM, NFS_VERSION, _) => {
@@ -861,7 +874,7 @@ fn procedure(
     }
     let mut args = Input(record.get(verified.args..).unwrap_or_default());
     let result = match verified.procedure {
-        0 => args.end(),
+        0 => args.end().map_err(Into::into),
         _ => crate::nfs::compound(&mut args, out, export, call),
     };
     // Dropping an admitted request with a failed reply records that its

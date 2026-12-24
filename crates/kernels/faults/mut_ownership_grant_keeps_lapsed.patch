@@ -1,0 +1,13 @@
+A grant just made is taken as a lapsed one.
+tests: scenarios::locks
+--- a/crates/kernels/src/ownership/server/grant.rs
++++ b/crates/kernels/src/ownership/server/grant.rs
+@@ -95,7 +95,7 @@
+     let node = prefix(&ask.chain, depth);
+     // One that asks is here: what it is given now is not for the taking.
+     let mut s = match row {
+-        Some(i) if s.logs[i].lapsed => {
++        Some(i) if s.logs[i].lapsed && i > i => {
+             assert(super::sound(s.logs@[i as int]));
+             let log = s.logs[i];
+             put(s, i, Log { lapsed: false, ..log })

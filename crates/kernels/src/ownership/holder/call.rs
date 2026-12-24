@@ -1,0 +1,593 @@
+//! A program's call: answered here, or not yet, or at the server.
+#![allow(
+    clippy::indexing_slicing,
+    clippy::len_zero,
+    clippy::ptr_arg,
+    reason = "Verus proves every index in bounds and reads `len` and `Vec` directly"
+)]
+use alloc::vec::Vec;
+use vstd::prelude::*;
+
+use super::locks::unlocked;
+#[cfg(verus_keep_ghost)]
+use super::log;
+use super::{Clock, Crossing, Entry, Held, Holder, Lock, Node, Room, is_covered, log_end};
+#[cfg(verus_keep_ghost)]
+use super::{covered, crossed_by, end, enough, holds_back, inv, same_held};
+#[cfg(verus_keep_ghost)]
+use crate::ownership::NodeId;
+#[cfg(verus_keep_ghost)]
+use crate::ownership::covers;
+#[cfg(verus_keep_ghost)]
+use crate::ownership::overlapping;
+use crate::ownership::{CrossId, GrantId, LockId, Position};
+use crate::ownership::{Millis, overlaps};
+use alloc::vec;
+
+verus! {
+
+/// The most requests a holder has at the server beside its log.
+pub const CROSSINGS: usize = 64;
+/// What a grant counts data in.
+pub const BLOCK: u64 = 4096;
+
+/// What a program asks for.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Kind {
+    Read,
+    /// A change inside the holder's grants: this many bytes, this many new
+    /// objects.
+    Change { bytes: u64, inodes: u64 },
+    /// An open of a file, which the server sets aside room for.
+    Open,
+    /// A byte-range or whole-file lock, named by the holder.
+    Lock { id: LockId },
+    /// Let such a lock go.
+    Unlock { id: LockId },
+    /// A change that is not an entry: it reaches outside the grants, or the
+    /// log has no word for it.
+    Outside,
+}
+
+/// One call.
+#[derive(Debug)]
+pub struct Call {
+    /// Every name of the object, after the change for a change. A folder has
+    /// one. A rename or link also gives the names it makes.
+    pub names: Vec<Node>,
+    /// How many names the file system says it has.
+    pub links: u64,
+    /// The grant it was opened under, for a file left with no name.
+    pub opened: Option<GrantId>,
+    pub kind: Kind,
+}
+
+/// What to do with it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Answer {
+    /// Answered here.
+    Local,
+    /// Send it to the server once the server holds `upto` changes durably,
+    /// without asking again, and say [`super::Event::Crossed`] when it is
+    /// done.
+    After { upto: Position, id: CrossId },
+    /// Ask again once a grant has been given back, a request is done, the
+    /// holder has rejoined or the platform has said what it woke as.
+    Wait,
+    /// Send it to the server, as plain NFS does.
+    Server,
+    /// An error to the program.
+    Error,
+}
+
+/// What the grants say about one object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Claim {
+    /// Every name is under a fresh grant; the change is logged under this one.
+    Alone { number: GrantId },
+    /// Every name is under a grant, but one is being taken back or the lease
+    /// is not fresh.
+    Busy,
+    /// Some name is not held.
+    Elsewhere,
+}
+
+fn covering(grants: &Vec<Held>, node: &Node) -> (found: Option<usize>)
+    ensures
+        found matches Some(i) ==> i < grants@.len() && crate::ownership::covers(
+            grants@[i as int].node@,
+            node@,
+        ),
+{
+    let mut i: usize = 0;
+    while i < grants.len()
+        decreases grants.len() - i,
+    {
+        if is_covered(&grants[i].node, node) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(super) fn held(grants: &Vec<Held>, number: GrantId) -> (found: Option<usize>)
+    ensures
+        found matches Some(i) ==> i < grants@.len() && grants@[i as int].number == number,
+{
+    let mut i: usize = 0;
+    while i < grants.len()
+        decreases grants.len() - i,
+    {
+        if grants[i].number.0 == number.0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<GrantId>, fresh: bool) -> (result:
+    Claim)
+    ensures
+        result is Alone ==> fresh && names@.len() >= links && forall|k: int|
+            0 <= k < names@.len() ==> covered(grants@, (#[trigger] names@[k])@),
+{
+    // No name left: what it was opened under still covers it.
+    if links == 0 && names.len() == 0 {
+        let Some(number) = opened else {
+            return Claim::Elsewhere;
+        };
+        let Some(i) = held(grants, number) else {
+            return Claim::Elsewhere;
+        };
+        return if grants[i].recalled.is_some() || !fresh {
+            Claim::Busy
+        } else {
+            Claim::Alone { number }
+        };
+    }
+    if names.len() == 0 || (names.len() as u64) < links {
+        return Claim::Elsewhere;
+    }
+    let mut number = GrantId(0);
+    let mut busy = !fresh;
+    let mut k: usize = 0;
+    while k < names.len()
+        invariant
+            k <= names.len(),
+            !busy ==> fresh,
+            !busy ==> forall|j: int| 0 <= j < k ==> covered(grants@, (#[trigger] names@[j])@),
+        decreases names.len() - k,
+    {
+        let Some(i) = covering(grants, &names[k]) else {
+            return Claim::Elsewhere;
+        };
+        if grants[i].recalled.is_some() {
+            busy = true;
+        } else {
+            assert(covered(grants@, names@[k as int]@));
+        }
+        number = grants[i].number;
+        k += 1;
+    }
+    if busy {
+        Claim::Busy
+    } else {
+        Claim::Alone { number }
+    }
+}
+
+/// Whether a request about `theirs` holds back a call on `mine`.
+fn blocks(theirs: &Vec<Node>, mine: &Vec<Node>, reads: bool) -> (result: bool)
+    ensures
+        result == holds_back(theirs@, mine@, reads),
+{
+    let mut i: usize = 0;
+    while i < theirs.len()
+        invariant
+            i <= theirs.len(),
+            forall|x: int, y: int|
+                0 <= x < i && 0 <= y < mine@.len() ==> !(crate::ownership::covers(
+                    (#[trigger] theirs@[x])@,
+                    (#[trigger] mine@[y])@,
+                ) || (!reads && crate::ownership::covers(mine@[y]@, theirs@[x]@))),
+        decreases theirs.len() - i,
+    {
+        let mut j: usize = 0;
+        while j < mine.len()
+            invariant
+                i < theirs.len(),
+                j <= mine.len(),
+                forall|y: int|
+                    0 <= y < j ==> !(crate::ownership::covers(theirs@[i as int]@, (#[trigger] mine@[y])@)
+                        || (!reads && crate::ownership::covers(mine@[y]@, theirs@[i as int]@))),
+            decreases mine.len() - j,
+        {
+            if is_covered(&theirs[i], &mine[j]) || (!reads && is_covered(&mine[j], &theirs[i])) {
+                return true;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn blocked(crossings: &Vec<Crossing>, names: &Vec<Node>, reads: bool) -> (result: bool)
+    ensures
+        result == crossed_by(crossings@, names@, reads),
+{
+    let mut i: usize = 0;
+    while i < crossings.len()
+        invariant
+            i <= crossings.len(),
+            forall|k: int| 0 <= k < i ==> !holds_back((#[trigger] crossings@[k]).names@, names@, reads),
+        decreases crossings.len() - i,
+    {
+        if blocks(&crossings[i].names, names, reads) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Some request at the server is about something at, above or below `node`.
+pub open spec fn runs_under(crossings: Seq<Crossing>, node: Seq<NodeId>) -> bool {
+    exists|i: int, x: int|
+        0 <= i < crossings.len() && 0 <= x < crossings[i].names@.len() && overlapping(
+            (#[trigger] crossings[i].names@[x])@,
+            node,
+        )
+}
+
+pub(super) fn under(crossings: &Vec<Crossing>, node: &Node) -> (result: bool)
+    ensures
+        result == runs_under(crossings@, node@),
+{
+    let mut i: usize = 0;
+    while i < crossings.len()
+        invariant
+            i <= crossings.len(),
+            forall|k: int, x: int|
+                0 <= k < i && 0 <= x < crossings@[k].names@.len() ==> !overlapping(
+                    (#[trigger] crossings@[k].names@[x])@,
+                    node@,
+                ),
+        decreases crossings.len() - i,
+    {
+        let names = &crossings[i].names;
+        let mut x: usize = 0;
+        while x < names.len()
+            invariant
+                i < crossings.len(),
+                names@ == crossings@[i as int].names@,
+                x <= names.len(),
+                forall|y: int| 0 <= y < x ==> !overlapping((#[trigger] names@[y])@, node@),
+            decreases names.len() - x,
+        {
+            if overlaps(&names[x], node) {
+                assert(overlapping(crossings@[i as int].names@[x as int]@, node@));
+                return true;
+            }
+            x += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether some grant is going back.
+pub(super) fn going_back(grants: &Vec<Held>) -> bool {
+    let mut i: usize = 0;
+    while i < grants.len()
+        decreases grants.len() - i,
+    {
+        if grants[i].recalled.is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// What one call of this kind uses up.
+fn cost(kind: Kind) -> (result: Room)
+    ensures
+        kind is Read || kind is Unlock || kind is Outside ==> result == (Room {
+            opens: 0,
+            locks: 0,
+            blocks: 0,
+            inodes: 0,
+        }),
+{
+    match kind {
+        Kind::Change { bytes, inodes } => Room {
+            opens: 0,
+            locks: 0,
+            blocks: bytes / BLOCK + if bytes % BLOCK == 0 { 0 } else { 1 },
+            inodes,
+        },
+        Kind::Open => Room { opens: 1, locks: 0, blocks: 0, inodes: 0 },
+        Kind::Lock { id: _ } => Room { opens: 0, locks: 1, blocks: 0, inodes: 0 },
+        _ => Room { opens: 0, locks: 0, blocks: 0, inodes: 0 },
+    }
+}
+
+/// Take `cost` out of what grant `at` has left, if it is there.
+fn spend(h: Holder, at: usize, cost: Room) -> (result: (Holder, bool))
+    requires
+        inv(h),
+        at < h.grants@.len(),
+    ensures
+        inv(result.0),
+        result.1 == enough(h.grants@[at as int].room, cost),
+        !result.1 ==> result.0 == h,
+        same_held(result.0.grants@, h.grants@),
+        result.0 == (Holder { grants: result.0.grants, ..h }),
+        forall|node: Seq<super::super::NodeId>|
+            covered(h.grants@, node) ==> #[trigger] covered(result.0.grants@, node),
+{
+    let have = h.grants[at].room;
+    if cost.opens > have.opens || cost.locks > have.locks || cost.blocks > have.blocks
+        || cost.inodes > have.inodes {
+        return (h, false);
+    }
+    let room = Room {
+        opens: have.opens - cost.opens,
+        locks: have.locks - cost.locks,
+        blocks: have.blocks - cost.blocks,
+        inodes: have.inodes - cost.inodes,
+    };
+    let ghost before = h.grants@;
+    let mut h = h;
+    let mut grant = h.grants.remove(at);
+    grant.room = room;
+    h.grants.insert(at, grant);
+    assert(h.grants@ =~= before.update(at as int, grant));
+    assert forall|node: Seq<super::super::NodeId>| covered(before, node) implies #[trigger] covered(
+        h.grants@,
+        node,
+    ) by {
+        let i = choose|i: int|
+            0 <= i < before.len() && covers((#[trigger] before[i]).node@, node) && before[i].recalled is None;
+        assert(h.grants@[i].node == before[i].node);
+    }
+    (h, true)
+}
+
+/// Give back every grant over either end of a request before it goes: it must
+/// not run beside changes logged under one of them.
+fn give_up(h: Holder, names: &Vec<Node>, now: Millis) -> (result: (Holder, bool))
+    requires
+        inv(h),
+    ensures
+        inv(result.0),
+        result.0 == (Holder { grants: result.0.grants, ..h }),
+        same_held(result.0.grants@, h.grants@),
+        !result.1 ==> result.0.grants@ == h.grants@,
+{
+    let ghost before = h.grants@;
+    let mut h = h;
+    let ghost start = h;
+    let mut any = false;
+    let mut i: usize = 0;
+    while i < h.grants.len()
+        invariant
+            i <= h.grants.len(),
+            inv(h),
+            h == (Holder { grants: h.grants, ..start }),
+            same_held(h.grants@, before),
+            !any ==> h.grants@ == before,
+        decreases h.grants.len() - i,
+    {
+        let node = vec![h.grants[i].node.clone()];
+        if blocks(&node, names, false) {
+            any = true;
+            if h.grants[i].recalled.is_none() {
+                let mut grant = h.grants.remove(i);
+                grant.recalled = Some(now);
+                h.grants.insert(i, grant);
+            }
+        }
+        i += 1;
+    }
+    (h, any)
+}
+
+/// To the server, after the log as it stands, holding what it names until it
+/// is done.
+fn cross(h: Holder, names: Vec<Node>, now: Millis) -> (result: (Holder, Answer))
+    requires
+        inv(h),
+    ensures
+        inv(result.0),
+        result.1 is Wait ==> result.0.crossings == h.crossings,
+        result.1 matches Answer::After { upto, id } ==> upto.0 == end(h) && result.0.crossings@
+            == h.crossings@.push(Crossing { id, upto, names }),
+        result.1 is Wait || result.1 is After,
+        result.0.entries == h.entries,
+        result.0.locks == h.locks,
+        result.0.base == h.base,
+        same_held(result.0.grants@, h.grants@),
+        result.0.lost == h.lost,
+{
+    let (h, gave) = give_up(h, &names, now);
+    if gave {
+        return (h, Answer::Wait);
+    }
+    if h.crossings.len() >= CROSSINGS || h.next.0 == u64::MAX {
+        return (h, Answer::Wait);
+    }
+    let upto = log_end(&h);
+    let mut h = wants(h, upto);
+    let id = h.next;
+    h.next = CrossId(id.0 + 1);
+    h.crossings.push(Crossing { id, upto, names });
+    (h, Answer::After { upto, id })
+}
+
+/// Someone waits for `upto`: a reason to sync.
+pub(super) fn wants(h: Holder, upto: Position) -> (result: Holder)
+    requires
+        inv(h),
+    ensures
+        inv(result),
+        result == (Holder { wanted: result.wanted, ..h }),
+{
+    let mut h = h;
+    if h.wanted.0 < upto.0 {
+        h.wanted = upto;
+    }
+    h
+}
+
+/// Whether the log has no room for `bytes` more. An empty log takes anything.
+fn full(h: &Holder, bytes: u64) -> (result: bool)
+    ensures
+        !result && h.entries@.len() > 0 ==> h.bytes + bytes <= h.cap_bytes && h.entries@.len()
+            < h.cap_entries,
+{
+    if h.entries.len() == 0 {
+        return false;
+    }
+    h.entries.len() as u64 >= h.cap_entries || h.bytes > h.cap_bytes || bytes > h.cap_bytes
+        - h.bytes
+}
+
+/// Log one change.
+fn append(h: Holder, entry: Entry) -> (result: Holder)
+    requires
+        inv(h),
+        end(h) < u64::MAX,
+        h.bytes + entry.bytes <= u64::MAX,
+    ensures
+        inv(result),
+        result.entries@ == h.entries@.push(entry),
+        result.base == h.base,
+        result.written == h.written,
+        result.crossings == h.crossings,
+        result.locks == h.locks,
+        result.grants == h.grants,
+        result.lost == h.lost,
+{
+    let ghost before = h.entries@;
+    let mut h = h;
+    h.entries.push_back(entry);
+    proof {
+        log::pushed(before, entry);
+    }
+    h.bytes += entry.bytes;
+    h
+}
+
+/// Answer one call.
+pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
+    requires
+        inv(h),
+    ensures
+        inv(result.0),
+        result.0.base == h.base,
+        result.0.lost == h.lost,
+        same_held(result.0.grants@, h.grants@),
+        h.lost ==> result.1 is Error,
+        result.1 is Local && !(asked.kind is Unlock) ==> !h.lost && !h.rejoining && !(
+        asked.kind is Outside) && clock.generation == h.generation && clock.now.0 < h.until.0
+            && asked.names@.len() >= asked.links && (forall|k: int|
+            0 <= k < asked.names@.len() ==> covered(h.grants@, (#[trigger] asked.names@[k])@))
+            && !crossed_by(h.crossings@, asked.names@, asked.kind is Read),
+        !((asked.kind is Change) && result.1 is Local) ==> result.0.entries == h.entries,
+        asked.kind is Change && result.1 is Local ==> result.0.entries@.len() == h.entries@.len() + 1
+            && result.0.entries@.subrange(0, h.entries@.len() as int) == h.entries@,
+        !(asked.kind is Lock || asked.kind is Unlock) ==> result.0.locks == h.locks,
+        // Nothing that changes state goes to the server except held, after
+        // the log.
+        !(asked.kind is Read || asked.kind is Unlock) ==> !(result.1 is Server),
+        result.1 matches Answer::After { upto, id } ==> upto.0 == end(h) && exists|i: int|
+            0 <= i < result.0.crossings@.len() && (#[trigger] result.0.crossings@[i]).id == id
+                && result.0.crossings@[i].names == asked.names,
+        result.1 is Server ==> result.0 == h,
+{
+    if h.lost {
+        return (h, Answer::Error);
+    }
+    if let Kind::Unlock { id } = asked.kind {
+        let back = going_back(&h.grants);
+        return unlocked(h, id, back);
+    }
+    if h.rejoining || clock.generation != h.generation {
+        return (h, Answer::Wait);
+    }
+    let reads = matches!(asked.kind, Kind::Read);
+    if blocked(&h.crossings, &asked.names, reads) {
+        return (h, Answer::Wait);
+    }
+    let outside = matches!(asked.kind, Kind::Outside);
+    let fresh = clock.now.0 < h.until.0;
+    let claim = claim(&h.grants, &asked.names, asked.links, asked.opened, fresh);
+    let number = match claim {
+        Claim::Alone { number } if !outside => number,
+        Claim::Busy if !outside => return (h, Answer::Wait),
+        _ => {
+            // A file with one name that is not held has nothing in the log.
+            if reads && asked.links <= 1 {
+                return (h, Answer::Server);
+            }
+            let ghost before = h.crossings@;
+            let (h, answer) = cross(h, asked.names, clock.now);
+            assert(answer is After ==> h.crossings@[before.len() as int].names == asked.names);
+            return (h, answer);
+        },
+    };
+    let linked = asked.links > 1;
+    let cost = cost(asked.kind);
+    // More than the grant has left: through the server, like the rest.
+    let at = held(&h.grants, number);
+    let h = match at {
+        Some(at) => {
+            let (h, spent) = spend(h, at, cost);
+            if !spent {
+                if reads && asked.links <= 1 {
+                    return (h, Answer::Server);
+                }
+                let ghost before = h.crossings@;
+                let (h, answer) = cross(h, asked.names, clock.now);
+                assert(answer is After ==> h.crossings@[before.len() as int].names == asked.names);
+                return (h, answer);
+            }
+            h
+        },
+        None => return (h, Answer::Wait),
+    };
+    match asked.kind {
+        Kind::Change { bytes, inodes: _ } => {
+            if h.entries.len() > 0 && (full(&h, bytes) || log_end(&h).0 == u64::MAX) {
+                if h.base.0 == u64::MAX {
+                    return (h, Answer::Wait);
+                }
+                let upto = Position(h.base.0 + 1);
+                return (wants(h, upto), Answer::Wait);
+            }
+            if log_end(&h).0 == u64::MAX || bytes > u64::MAX - h.bytes {
+                return (h, Answer::Wait);
+            }
+            let ghost before = h.entries@;
+            let h = append(h, Entry { number, bytes, linked });
+            assert(h.entries@.subrange(0, before.len() as int) =~= before);
+            (h, Answer::Local)
+        },
+        Kind::Lock { id } => {
+            // What is being adopted takes every lock on a linked file.
+            if linked && going_back(&h.grants) {
+                return (h, Answer::Wait);
+            }
+            let mut h = h;
+            h.locks.push(Lock { id, number, linked });
+            (h, Answer::Local)
+        },
+        _ => (h, Answer::Local),
+    }
+}
+
+}

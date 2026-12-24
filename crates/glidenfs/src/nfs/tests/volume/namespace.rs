@@ -128,7 +128,7 @@ pub(super) fn attrs_of<'a>(x: &mut Input<'a>) -> Result<&'a [u8]> {
     for _ in 0..words {
         x.word()?;
     }
-    x.opaque(1 << 16)
+    Ok(x.opaque(1 << 16)?)
 }
 
 // RFC 8881 §15.1.2.5: "NFS4ERR_NOFILEHANDLE: The logical current or saved

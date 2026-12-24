@@ -1,0 +1,13 @@
+The log of an owner that is over is never forgotten.
+verus: refused
+--- a/crates/kernels/src/ownership/server/tidy.rs
++++ b/crates/kernels/src/ownership/server/tidy.rs
+@@ -140,7 +140,7 @@
+         decreases s.logs.len() - i,
+     {
+         let log = s.logs[i];
+-        if owns(&s.grants, log.owner) || log.started.0 == log.applied.0 && !(log.ending
++        if true || log.started.0 == log.applied.0 && !(log.ending
+             && log.durable.0 == log.applied.0) {
+             i += 1;
+         } else {

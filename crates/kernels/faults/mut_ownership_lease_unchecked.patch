@@ -1,0 +1,13 @@
+verus: refused
+tests: scenarios::pauses
+--- a/crates/kernels/src/ownership/holder/call.rs
++++ b/crates/kernels/src/ownership/holder/call.rs
+@@ -522,7 +522,7 @@
+         return (h, Answer::Wait);
+     }
+     let outside = matches!(asked.kind, Kind::Outside);
+-    let fresh = clock.now.0 < h.until.0;
++    let fresh = true;
+     let claim = claim(&h.grants, &asked.names, asked.links, asked.opened, fresh);
+     let number = match claim {
+         Claim::Alone { number } if !outside => number,

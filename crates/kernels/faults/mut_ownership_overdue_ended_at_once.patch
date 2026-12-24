@@ -1,0 +1,14 @@
+An overdue owner is ended without waiting out the lease it may still trust.
+verus: refused
+tests: an_owner_that_gets_nowhere_is_over_two_leases_later
+--- a/crates/kernels/src/ownership/server/overdue.rs
++++ b/crates/kernels/src/ownership/server/overdue.rs
+@@ -97,7 +97,7 @@ pub(super) fn is_over(log: Log, now: Millis, lease: Millis) -> (result: bool)
+         result == super::row_over(log, now, lease),
+ {
+     match log.fenced {
+-        Some(since) => now.0.saturating_sub(since.0) >= lease.0,
++        Some(_) => true,
+         None => false,
+     }
+ }

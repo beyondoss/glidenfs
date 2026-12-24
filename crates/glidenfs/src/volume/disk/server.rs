@@ -2,11 +2,9 @@
 use super::*;
 use crate::status::ACCESS;
 use rustix::fs::RenameFlags;
-#[cfg(test)]
 use std::cell::Cell;
 
-/// The pin of what `name` shows in `dir`, for a test that names it.
-#[cfg(test)]
+/// The pin of what `name` shows in `dir`.
 pub(in crate::volume) fn lookup(
     who: &AsServer,
     dir: &File,
@@ -150,6 +148,16 @@ pub(in crate::volume) fn attribute_names(
     list: &mut [u8],
 ) -> rustix::io::Result<usize> {
     who.run(|| fs::listxattr(proc_path(file), list))
+}
+
+/// The value of one extended attribute, which needs read permission.
+pub(in crate::volume) fn attribute(
+    who: &AsServer,
+    file: &File,
+    name: &str,
+    value: &mut [u8],
+) -> rustix::io::Result<usize> {
+    who.run(|| fs::getxattr(proc_path(file), name, value))
 }
 
 /// The data of a file its user may not open for this access but may still use:

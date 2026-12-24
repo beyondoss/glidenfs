@@ -61,6 +61,10 @@ impl<'a> Call<'a> {
     pub(crate) fn new(len: usize, bindings: &'a mut Bindings) -> Self {
         Self::unauthenticated(len, bindings)
     }
+    /// What the connection of this call holds.
+    pub(crate) fn bindings(&mut self) -> &mut Bindings {
+        self.bindings
+    }
     /// The admitted caller, from the GSS context.
     #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
     pub(crate) fn admit(&mut self, who: Option<std::sync::Arc<Principal>>) {
@@ -163,7 +167,7 @@ pub(crate) fn compound(
     };
     match decoded {
         // No operation ran: the results array stays empty.
-        Decoded::Malformed(e) => out.patch(header.status_at, e.0),
+        Decoded::Malformed(e) => Ok(out.patch(header.status_at, e.0)?),
         Decoded::Answered { status, done } => header.patch(out, status, done),
         Decoded::Admitted {
             running,

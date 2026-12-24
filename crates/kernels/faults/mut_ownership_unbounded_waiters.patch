@@ -1,0 +1,14 @@
+F18.
+verus: refused
+tests: waiters_are_bounded
+--- a/crates/kernels/src/ownership/server/list.rs
++++ b/crates/kernels/src/ownership/server/list.rs
+@@ -366,7 +366,7 @@
+             i += 1;
+         }
+     }
+-    if waiters.len() < MAX_WAITERS {
++    if true {
+         let made = Waiter { who, node: prefix(node, node.len()), moves, until };
+         assert(made.node@ =~= node@);
+         waiters.push(made);

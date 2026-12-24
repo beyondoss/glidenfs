@@ -1,0 +1,249 @@
+//! RENEW and ADOPT: a holder says it lives, and hands over the opens and locks
+//! a grant protected before it gives the grant back. A page asked again finds
+//! them there; a page cut off leaves a grant that can still finish. What State
+//! refuses is answered with its status, never dropped: the pages before it
+//! stand.
+use super::applied::{Handed, Made};
+use super::{
+    Ownership,
+    calls::{Caller, From},
+};
+use crate::{
+    export::Export,
+    session::SysCred,
+    status::{ACCESS, BAD_STATE, DELAY, SERVERFAULT, STALE},
+    sync::lock,
+    volume::{AdoptedRange, Adopting},
+    xdr::{Result, Status},
+};
+use glidenfs_kernels::{
+    admission::Principal,
+    ownership::{
+        GrantId, Node, OwnerId, is_covered,
+        server::{Event, Reply},
+    },
+};
+use glidenfs_state::Conn;
+use glidenfs_wire::owner as wire;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+impl Ownership {
+    pub(super) fn renew(
+        &self,
+        export: &Export,
+        args: &wire::RenewArgs,
+        principal: &Principal,
+        from: From,
+    ) -> Result<wire::Renewed> {
+        let caller = self.caller(export, args.session, principal, from)?;
+        self.end_grace(&export.core)?;
+        // The holder counts its lease from when it sent this.
+        export
+            .core
+            .renew(glidenfs_state::SessionId(u128::from_be_bytes(
+                args.session.0,
+            )));
+        let mut recalled = Vec::new();
+        let mut stale = Vec::new();
+        for &grant in args.grants.iter() {
+            let number = GrantId(grant.0);
+            let (reply, effects) = self.step(Event::Renew {
+                owner: caller.owner,
+                number,
+            })?;
+            self.apply(&export.core, effects)?;
+            match reply {
+                Reply::Renewed { .. } => {
+                    if lock(&self.table)?.server.recalled.contains(&number) {
+                        recalled.push(grant);
+                    }
+                }
+                _ => stale.push(grant),
+            }
+        }
+        Ok(wire::Renewed {
+            recalled: wire::List::new(recalled).ok_or(SERVERFAULT)?,
+            stale: wire::List::new(stale).ok_or(SERVERFAULT)?,
+        })
+    }
+
+    /// The folder `owner`'s live grant `number` lends.
+    pub(super) fn lent(&self, owner: OwnerId, number: GrantId) -> Result<Node> {
+        lock(&self.table)?
+            .server
+            .grants
+            .iter()
+            .find(|grant| grant.owner == owner && grant.number == number)
+            .map(|grant| grant.node.clone())
+            .ok_or(STALE)
+    }
+
+    pub(super) fn adopt(
+        &self,
+        export: &Export,
+        args: &wire::AdoptArgs<'_>,
+        principal: &Principal,
+        sys: Option<&SysCred>,
+        from: From,
+    ) -> Result<wire::Answer<wire::Adopted>> {
+        let caller = self.caller(export, args.session, principal, from)?;
+        self.end_grace(&export.core)?;
+        let number = GrantId(args.grant.0);
+        let (reply, effects) = self.step(Event::Adopt {
+            owner: caller.owner,
+            number,
+        })?;
+        self.apply(&export.core, effects)?;
+        match reply {
+            Reply::Adopted { .. } => {}
+            Reply::Failed { position, errno } => {
+                return Ok(wire::Answer::Failed {
+                    at: super::calls::position(caller.boot, position.0),
+                    status: Status(errno),
+                });
+            }
+            _ => return Err(STALE),
+        }
+        let node = self.lent(caller.owner, number)?;
+        let running = export.core.admit_own(
+            caller.client,
+            Conn(from.conn),
+            crate::session::caller(principal, sys.copied()),
+        )?;
+        let credentials = export.volume.credentials(principal, sys)?;
+        let by = Adopting {
+            core: &export.core,
+            running: &running,
+            credentials: &credentials,
+            client: caller.client,
+        };
+        let opens = {
+            let log = Arc::clone(lock(&self.applying)?.entry(caller.owner).or_default());
+            let mut made = lock(&log)?;
+            if !made.restored {
+                export.volume.restore_kept(caller.owner.0, &mut made)?;
+            }
+            args.opens
+                .iter()
+                .map(|open| self.adopt_open(export, &by, &caller, (number, &node), &made, open))
+                .collect::<Result<Vec<_>>>()?
+        };
+        // One stateid for each lock-owner under an open: its last.
+        let mut locks = BTreeMap::new();
+        for lock in args.locks.iter() {
+            let range = AdoptedRange {
+                open: lock.open,
+                owner: lock.owner,
+                offset: lock.offset,
+                length: lock.length,
+                write: lock.write,
+            };
+            let stateid = export.volume.adopt_lock(&by, &range)?;
+            locks.insert((lock.open, lock.owner), stateid);
+        }
+        self.handed_over(export, caller.owner, number, args)?;
+        let locks = locks
+            .into_iter()
+            .map(|((open, owner), stateid)| wire::AdoptedLock {
+                open,
+                owner,
+                stateid,
+            })
+            .collect();
+        Ok(wire::Answer::Done(wire::Adopted {
+            opens: wire::List::new(opens).ok_or(SERVERFAULT)?,
+            locks: wire::List::new(locks).ok_or(SERVERFAULT)?,
+        }))
+    }
+
+    /// A page that gave the server something it did not have is progress
+    /// towards giving the grant back; the same page again is not.
+    fn handed_over(
+        &self,
+        export: &Export,
+        owner: OwnerId,
+        grant: GrantId,
+        args: &wire::AdoptArgs<'_>,
+    ) -> Result<()> {
+        let entry = |open, lock_owner| Handed {
+            grant,
+            open,
+            lock_owner,
+        };
+        let page: Vec<Handed> = args
+            .opens
+            .iter()
+            .map(|open| entry(open.id, None))
+            .chain(args.locks.iter().map(|l| entry(l.open, Some(l.owner))))
+            .collect();
+        let live: Vec<GrantId> = lock(&self.table)?
+            .server
+            .grants
+            .iter()
+            .filter(|g| g.owner == owner)
+            .map(|g| g.number)
+            .collect();
+        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
+        if lock(&log)?.hand_over(&page, &live) {
+            let (_, effects) = self.step(Event::HandedOver { owner })?;
+            self.apply(&export.core, effects)?;
+        }
+        Ok(())
+    }
+
+    /// The grant answers for what lies under it. A file that cannot be placed
+    /// is opened only as this user could without a grant, and only while
+    /// nobody else is lent anything it might lie under; one that lies
+    /// elsewhere is another's.
+    fn adopt_open(
+        &self,
+        export: &Export,
+        by: &Adopting<'_>,
+        caller: &Caller,
+        (number, node): (GrantId, &Node),
+        made: &Made,
+        open: &wire::AdoptOpen<'_>,
+    ) -> Result<wire::AdoptedOpen> {
+        let file = match &open.file {
+            wire::Object::Held { handle } => export.volume.object_of(handle.0)?,
+            wire::Object::Created { id } => made.named(id.0).ok_or(BAD_STATE)?,
+        };
+        // A file with no name left is kept for the owner that removed it.
+        let chain = export.volume.chain_of(&export.core, self, file)?;
+        let granted = made.keeps(file) || is_covered(node, &chain);
+        if !granted {
+            if !chain.is_empty() {
+                return Err(ACCESS);
+            }
+            self.nobody_else(&export.core, caller.owner)?;
+        }
+        let stateid = export
+            .volume
+            .adopt_open(by, file, open.id, open.access, granted)?;
+        // Opened under the grant: the holder's later changes of it find it.
+        if granted && let Some(folder) = self.parents.of(file) {
+            self.reached.found(caller.owner, file, (number, folder));
+        }
+        Ok(wire::AdoptedOpen {
+            id: open.id,
+            stateid,
+            change: export.core.change_of(file),
+        })
+    }
+
+    /// NFS4ERR_DELAY while another owner holds a grant, which is taken back: a
+    /// folder not known is every folder.
+    fn nobody_else(&self, core: &crate::core::Core, owner: OwnerId) -> Result<()> {
+        let (reply, effects) = self.step(Event::Access {
+            who: owner,
+            touched: vec![Vec::new()],
+            moves: false,
+        })?;
+        self.apply(core, effects)?;
+        match reply {
+            Reply::Admit => Ok(()),
+            _ => Err(DELAY),
+        }
+    }
+}

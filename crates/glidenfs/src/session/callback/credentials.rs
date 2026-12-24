@@ -161,7 +161,7 @@ pub(crate) fn backchannel_ctl_status(
         &mut crate::nfs::Call::new(call.0.len() + 64, &mut Bindings::default()),
     )?;
     let mut result = Input(reply.0.get(28..).ok_or(BAD_XDR)?);
-    result.word()
+    Ok(result.word()?)
 }
 
 /// The back channel's `ca_maxrequestsize` of every session the helpers create.
@@ -233,7 +233,7 @@ fn create_full(
     arg.0.extend_from_slice(offer);
     let mut reply = Output::default();
     export.create_session(&arg.0, &mut reply, &mut Bindings::default())?;
-    Input(&reply.0).fixed()
+    Ok(Input(&reply.0).fixed()?)
 }
 
 pub(crate) fn flush(bindings: &mut Bindings) -> Result<Vec<u8>> {

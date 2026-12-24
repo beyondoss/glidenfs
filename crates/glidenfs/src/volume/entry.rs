@@ -1,0 +1,648 @@
+//! One change of a holder's log, carried out. Everything it names must be
+//! known to lie under the folder that was lent; what cannot be placed there is
+//! refused, never guessed.
+use super::execute::Pinned;
+use super::redo::{MADE, made_value};
+use super::*;
+use crate::owner::{
+    Ownership,
+    applied::{Made, Recovery},
+};
+use crate::status::{EXIST, INVAL, NOENT, NOTDIR, SERVERFAULT, STALE};
+use disk::entry::Staged;
+use glidenfs_kernels::ownership::{
+    GrantId, Node, OwnerId, is_covered,
+    parents::{Reach, reach},
+    redo::{Did, Found, Redo, found},
+};
+use glidenfs_wire::owner as wire;
+use rustix::fs::{RenameFlags, Timestamps};
+use std::os::unix::fs::FileExt;
+
+/// The private folder of the names that open files keep after their last one.
+const KEPT: &[u8] = b"kept";
+
+type Target = (ObjectId, Arc<data::Descriptor>);
+
+/// The objects a change names, found and shown to lie under what was lent:
+/// what [`Volume::enact`] works on, never looked up a second time.
+pub(crate) struct Placed {
+    pub(super) first: Option<Target>,
+    pub(super) second: Option<Target>,
+    /// For a write: the descriptor held for its write-out.
+    writer: Option<Arc<File>>,
+}
+
+impl Placed {
+    /// The first object named, for what is done to it before the change.
+    pub(crate) fn first(&self) -> Option<(ObjectId, &File)> {
+        self.first.as_ref().map(|(id, pin)| (*id, &***pin))
+    }
+
+    pub(crate) fn writes_to(&mut self, file: Arc<File>) {
+        self.writer = Some(file);
+    }
+}
+
+/// Where what a change names is.
+pub(crate) enum Placing {
+    At(Placed),
+    /// The folder of one of its files is not known, which is no failure:
+    /// nothing may be done until it is.
+    Unplaced,
+    /// Something it names was removed by a later change of a repeat: nothing
+    /// of it is left to do.
+    Gone,
+}
+
+/// Where one object is.
+enum Located {
+    At(Target),
+    Unplaced,
+    Gone,
+}
+
+/// What one change may touch, and what its owner's log has made.
+pub(crate) struct Lent<'a> {
+    pub core: &'a Core,
+    pub owners: &'a Ownership,
+    pub folder: &'a Node,
+    /// The grant the change was made under.
+    pub grant: GrantId,
+    pub owner: u128,
+    pub made: &'a mut Made,
+    /// The change's position.
+    pub at: u64,
+    /// When the program made it: what it changed is given this time, so that
+    /// a file looks the same before and after it is given back.
+    pub time: glidenfs_wire::attr::Time,
+    /// What the names sent after a restart said.
+    pub recovery: Option<&'a Recovery>,
+    /// What this change does, of a repeat.
+    pub redo: Redo,
+}
+
+/// A time as the file system takes it; `None` leaves it.
+fn timespec(set: Option<wire::SetTime>) -> Result<fs::Timespec> {
+    let (tv_sec, tv_nsec) = match set {
+        None => (0, fs::UTIME_OMIT),
+        Some(wire::SetTime::Server {}) => (0, fs::UTIME_NOW),
+        Some(wire::SetTime::Client { time }) => {
+            if time.nanos >= 1_000_000_000 {
+                return Err(INVAL);
+            }
+            (time.seconds.cast_signed(), time.nanos.into())
+        }
+    };
+    Ok(fs::Timespec { tv_sec, tv_nsec })
+}
+
+impl Volume {
+    /// Set the modification time of `pin` to the change's.
+    fn dated(lent: &Lent<'_>, pin: &File) -> Result<()> {
+        let times = Timestamps {
+            last_access: timespec(None)?,
+            last_modification: timespec(Some(wire::SetTime::Client { time: lent.time }))?,
+        };
+        disk::entry::times(&AsServer::server(), pin, &times)
+    }
+
+    /// Find what `change` names.
+    pub(crate) fn place(&self, lent: &Lent<'_>, change: &wire::Change<'_>) -> Result<Placing> {
+        use wire::Change as C;
+        let (first, second) = match *change {
+            C::Write { file: object, .. } | C::Setattr { object, .. } => (Some(object), None),
+            C::Create { parent, .. } | C::Remove { parent, .. } => (Some(parent), None),
+            C::Rename { from, to, .. } => (Some(from), Some(to)),
+            C::Link { object, parent, .. } => (Some(object), Some(parent)),
+            C::Drop { .. } => (None, None),
+        };
+        let mut placed = Placed {
+            first: None,
+            second: None,
+            writer: None,
+        };
+        for (object, into) in [(first, &mut placed.first), (second, &mut placed.second)] {
+            if let Some(object) = object {
+                match self.placed(lent, object)? {
+                    Located::At(target) => *into = Some(target),
+                    Located::Unplaced => return Ok(Placing::Unplaced),
+                    Located::Gone => return Ok(Placing::Gone),
+                }
+            }
+        }
+        Ok(Placing::At(placed))
+    }
+
+    /// Carry out `change` on what [`Self::place`] found. A CREATE answers the
+    /// handle of what it made.
+    pub(crate) fn enact(
+        &self,
+        lent: &mut Lent<'_>,
+        change: &wire::Change<'_>,
+        placed: Placed,
+    ) -> Result<Option<ObjectId>> {
+        if lent.redo == Redo::Check && self.did(lent, change, &placed)? == Did::Done {
+            return self.settled(lent, change, placed);
+        }
+        let server = AsServer::server();
+        let Placed {
+            first,
+            second,
+            writer,
+        } = placed;
+        let first = || first.ok_or(SERVERFAULT);
+        let second = || second.ok_or(SERVERFAULT);
+        match *change {
+            wire::Change::Write { offset, data, .. } => {
+                let (_, pin) = first()?;
+                let file = writer.ok_or(SERVERFAULT)?;
+                file.write_all_at(data.0, offset)?;
+                Self::dated(lent, &pin)?;
+            }
+            wire::Change::Setattr { set, .. } => Self::set_attributes(lent, &first()?.1, set)?,
+            wire::Change::Create {
+                name,
+                id,
+                new,
+                mode,
+                uid,
+                gid,
+                ..
+            } => {
+                let name = component(name.0)?;
+                let (folder, dir) = Self::folder(first()?)?;
+                lent.made.room()?;
+                let mark = made_value(lent.owner, id.0);
+                let pin = self.create_whole(&dir, name, new, (mode, uid, gid), &mark)?;
+                Self::dated(lent, &pin)?;
+                Self::dated(lent, &dir)?;
+                return Ok(Some(self.made_at(lent, pin, folder, id.0)?));
+            }
+            wire::Change::Link { name, .. } => {
+                let name = component(name.0)?;
+                let (object, pin) = first()?;
+                let (into, dir) = Self::folder(second()?)?;
+                disk::entry::link(&server, &pin, &dir, name)?;
+                Self::linked(lent, object, into);
+                Self::dated(lent, &dir)?;
+            }
+            wire::Change::Rename { old, new, keep, .. } => {
+                let (old, new) = (component(old.0)?, component(new.0)?);
+                let from = Self::folder(first()?)?;
+                let to = Self::folder(second()?)?;
+                let keep = keep.map(|id| id.0);
+                self.move_name(lent, (&from, old), (&to, new), keep)?;
+            }
+            wire::Change::Remove {
+                name,
+                directory,
+                keep,
+                ..
+            } => {
+                let name = component(name.0)?;
+                let dir = Self::folder(first()?)?;
+                self.take_name(lent, &dir, name, directory, keep.map(|id| id.0))?;
+            }
+            wire::Change::Drop { id } => {
+                let dir = self.kept_folder()?;
+                let name = kept_name(lent.owner, id.0);
+                match disk::server::unlink(&server, &dir, &name, AtFlags::empty()) {
+                    Ok(()) | Err(Errno::NOENT) => lent.made.dropped(id.0),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn set_attributes(lent: &Lent<'_>, pin: &File, set: wire::SetAttr) -> Result<()> {
+        let server = AsServer::server();
+        if set.uid.is_some() || set.gid.is_some() {
+            disk::entry::owner(&server, pin, set.uid, set.gid)?;
+        }
+        // After the owner, which clears the set-id bits.
+        if let Some(mode) = set.mode {
+            disk::entry::mode(&server, pin, mode)?;
+        }
+        if let Some(size) = set.size {
+            disk::server::open_allowed(&server, pin, 2)?.set_len(size)?;
+            Self::dated(lent, pin)?;
+        }
+        if set.accessed.is_some() || set.modified.is_some() {
+            let times = Timestamps {
+                last_access: timespec(set.accessed)?,
+                last_modification: timespec(set.modified)?,
+            };
+            disk::entry::times(&server, pin, &times)?;
+        }
+        Ok(())
+    }
+
+    /// Rename `old` over whatever has `new`, which `keep` keeps.
+    fn move_name(
+        &self,
+        lent: &mut Lent<'_>,
+        ((out, from), old): (&Target, &[u8]),
+        ((into, to), new): (&Target, &[u8]),
+        keep: Option<u64>,
+    ) -> Result<()> {
+        let server = AsServer::server();
+        if let Some(id) = keep {
+            self.keep(lent, to, new, id, false)?;
+        }
+        let moved = disk::server::lookup(&server, from, old, None)?;
+        let over = self.shown(to, new)?;
+        let id = self.identify(moved.try_clone()?)?.id;
+        disk::entry::rename(&server, (from, old), (to, new), RenameFlags::empty())?;
+        if let Some(over) = over.filter(|over| *over != id) {
+            Self::unnamed(lent, over, *into);
+        }
+        self.moved(lent, (id, &moved), *out, *into)?;
+        Self::dated(lent, from)?;
+        Self::dated(lent, to)
+    }
+
+    /// The object `name` shows in `dir`, if any.
+    fn shown(&self, dir: &File, name: &[u8]) -> Result<Option<ObjectId>> {
+        match disk::server::lookup(&AsServer::server(), dir, name, None) {
+            Ok(pin) => Ok(Some(self.identify(pin)?.id)),
+            Err(NOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// After a rename of the file `id` from `out` to `into`. Another client's
+    /// request is placed by it only if it has this one name.
+    fn moved(
+        &self,
+        lent: &mut Lent<'_>,
+        (id, pin): (ObjectId, &File),
+        out: ObjectId,
+        into: ObjectId,
+    ) -> Result<()> {
+        Self::unnamed(lent, id, out);
+        if Self::metadata(pin)?.nlink() == 1 {
+            let stamp = lent.owners.parents.stamp();
+            lent.owners.parents.remember(id, into, stamp);
+        }
+        lent.owners
+            .reached
+            .named(OwnerId(lent.owner), id, (lent.grant, into));
+        Ok(())
+    }
+
+    /// `file` has another name in `into`: it is in no one folder.
+    fn linked(lent: &mut Lent<'_>, file: ObjectId, into: ObjectId) {
+        lent.owners.parents.forget(file);
+        lent.owners
+            .reached
+            .named(OwnerId(lent.owner), file, (lent.grant, into));
+    }
+
+    /// `file` lost a name in `folder`: where any other is, is not known.
+    fn unnamed(lent: &mut Lent<'_>, file: ObjectId, folder: ObjectId) {
+        lent.owners.parents.forget(file);
+        lent.owners
+            .reached
+            .unnamed(OwnerId(lent.owner), file, folder);
+    }
+
+    fn take_name(
+        &self,
+        lent: &mut Lent<'_>,
+        (folder, dir): &Target,
+        name: &[u8],
+        directory: bool,
+        keep: Option<u64>,
+    ) -> Result<()> {
+        let server = AsServer::server();
+        let taken = self.shown(dir, name)?;
+        match keep {
+            Some(id) if !directory => self.keep(lent, dir, name, id, true)?,
+            Some(_) => return Err(INVAL),
+            None if directory => {
+                disk::server::remove_private(&server, dir, name)?;
+                disk::server::unlink(&server, dir, name, AtFlags::REMOVEDIR)?;
+            }
+            None => disk::server::unlink(&server, dir, name, AtFlags::empty())?,
+        }
+        if let Some(taken) = taken {
+            Self::unnamed(lent, taken, *folder);
+        }
+        Self::dated(lent, dir)
+    }
+
+    /// Note what a CREATE made at `pin` in `folder`.
+    fn made_at(
+        &self,
+        lent: &mut Lent<'_>,
+        pin: File,
+        folder: ObjectId,
+        id: u64,
+    ) -> Result<ObjectId> {
+        let Pinned { file, id: made, .. } = self.identify(pin)?;
+        let pin = data::Descriptor::pin(file);
+        lent.owners
+            .keep(OwnerId(lent.owner), lent.grant, made, &pin)?;
+        let stamp = lent.owners.parents.stamp();
+        lent.owners.parents.remember(made, folder, stamp);
+        lent.owners
+            .reached
+            .named(OwnerId(lent.owner), made, (lent.grant, folder));
+        lent.made.created(id, lent.at, made);
+        Ok(made)
+    }
+
+    /// What is left of a change that ran before the crash: its folders' times,
+    /// what is remembered, and the handle of what it made.
+    fn settled(
+        &self,
+        lent: &mut Lent<'_>,
+        change: &wire::Change<'_>,
+        placed: Placed,
+    ) -> Result<Option<ObjectId>> {
+        use wire::Change as C;
+        let server = AsServer::server();
+        match *change {
+            C::Create { name, id, .. } => {
+                let (folder, dir) = Self::folder(placed.first.ok_or(SERVERFAULT)?)?;
+                let pin = disk::server::lookup(&server, &dir, component(name.0)?, None)?;
+                Self::dated(lent, &pin)?;
+                Self::dated(lent, &dir)?;
+                return Ok(Some(self.made_at(lent, pin, folder, id.0)?));
+            }
+            C::Rename { new, .. } => {
+                let (out, from) = Self::folder(placed.first.ok_or(SERVERFAULT)?)?;
+                let (into, to) = Self::folder(placed.second.ok_or(SERVERFAULT)?)?;
+                let moved = disk::server::lookup(&server, &to, component(new.0)?, None)?;
+                let id = self.identify(moved.try_clone()?)?.id;
+                self.moved(lent, (id, &moved), out, into)?;
+                Self::dated(lent, &from)?;
+                Self::dated(lent, &to)?;
+            }
+            C::Link { .. } => {
+                let (object, _) = placed.first.ok_or(SERVERFAULT)?;
+                let (into, dir) = Self::folder(placed.second.ok_or(SERVERFAULT)?)?;
+                Self::linked(lent, object, into);
+                Self::dated(lent, &dir)?;
+            }
+            C::Remove { .. } => {
+                let (_, dir) = Self::folder(placed.first.ok_or(SERVERFAULT)?)?;
+                Self::dated(lent, &dir)?;
+            }
+            C::Write { .. } | C::Setattr { .. } | C::Drop { .. } => {}
+        }
+        Ok(None)
+    }
+
+    /// Take up the files an earlier instance kept for `owner`: their hidden
+    /// names say whose they are and by which id.
+    pub(crate) fn restore_kept(&self, owner: u128, made: &mut Made) -> Result<()> {
+        let server = AsServer::server();
+        let hidden = self.kept_folder()?;
+        let prefix = format!("{owner:032x}-");
+        for name in disk::entry::names(&server, &hidden)? {
+            let id = name
+                .strip_prefix(prefix.as_bytes())
+                .and_then(|id| std::str::from_utf8(id).ok())
+                .and_then(|id| u64::from_str_radix(id, 16).ok());
+            if let Some(id) = id {
+                let pin = disk::server::lookup(&server, &hidden, &name, None)?;
+                made.kept(id, self.identify(pin)?.id);
+            }
+        }
+        made.restored = true;
+        Ok(())
+    }
+
+    /// Every hidden name an open file is kept under, with its owner.
+    pub(crate) fn kept_names(&self) -> Result<Vec<(u128, Vec<u8>, ObjectId)>> {
+        let server = AsServer::server();
+        let hidden = match disk::server::lookup(&server, &self.root.file, &kept_folder_name(), None)
+        {
+            Err(NOENT) => return Ok(Vec::new()),
+            found => found?,
+        };
+        let mut kept = Vec::new();
+        for name in disk::entry::names(&server, &hidden)? {
+            let owner = name
+                .split(|byte| *byte == b'-')
+                .next()
+                .and_then(|owner| std::str::from_utf8(owner).ok())
+                .and_then(|owner| u128::from_str_radix(owner, 16).ok());
+            if let Some(owner) = owner {
+                let pin = disk::server::lookup(&server, &hidden, &name, None)?;
+                kept.push((owner, name, self.identify(pin)?.id));
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Remove a hidden name; its file goes with its last link.
+    pub(crate) fn forget_kept(&self, name: &[u8]) -> Result<()> {
+        let dir = self.kept_folder()?;
+        match disk::server::unlink(&AsServer::server(), &dir, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The object `object` names, if it lies under what was lent.
+    fn placed(&self, lent: &Lent<'_>, object: wire::Object<'_>) -> Result<Located> {
+        let id = match object {
+            wire::Object::Held { handle } => object::parse(handle.0)?,
+            wire::Object::Created { id } => match lent.made.get(id.0) {
+                Some(object) => object,
+                None => return Self::missing(lent, Some(id.0)),
+            },
+        };
+        let owner = OwnerId(lent.owner);
+        if let Some(pin) = lent.owners.kept(owner, lent.grant, id)? {
+            return Ok(Located::At((id, pin)));
+        }
+        let pin = match self.pin_of(lent.core, id) {
+            Ok(pin) => pin,
+            Err(STALE) => return Self::missing(lent, None),
+            Err(e) => return Err(e),
+        };
+        let metadata = Self::metadata(&pin)?;
+        if metadata.is_dir() {
+            if !is_covered(lent.folder, &self.climb_chain(&pin)?) {
+                return Err(ACCESS);
+            }
+            lent.owners.keep(owner, lent.grant, id, &pin)?;
+            return Ok(Located::At((id, pin)));
+        }
+        if lent.made.keeps(id) {
+            return Ok(Located::At((id, pin)));
+        }
+        // A file has no `..`: a folder it was found in places it.
+        let known = match lent.owners.parents.of(id) {
+            Some(folder) => self.covers(lent, folder)?,
+            None => None,
+        };
+        let mut seen = false;
+        for folder in lent.owners.reached.of(owner, id, lent.grant) {
+            seen |= self.covers(lent, folder)? == Some(true);
+        }
+        match reach(metadata.nlink(), known, seen) {
+            Reach::Run => {
+                lent.owners.keep(owner, lent.grant, id, &pin)?;
+                Ok(Located::At((id, pin)))
+            }
+            Reach::Look => Ok(Located::Unplaced),
+            Reach::Refuse => Err(ACCESS),
+        }
+    }
+
+    /// Whether `folder` lies under what was lent; `None` when it has gone.
+    fn covers(&self, lent: &Lent<'_>, folder: ObjectId) -> Result<Option<bool>> {
+        match self.pin_of(lent.core, folder) {
+            Ok(folder) => Ok(Some(is_covered(lent.folder, &self.climb_chain(&folder)?))),
+            Err(STALE) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// An object that is not there: in a repeat, one a later change removed;
+    /// else a failure, never a skip. `id` is the log's name for it, if that is
+    /// how the change names it.
+    fn missing(lent: &Lent<'_>, id: Option<u64>) -> Result<Located> {
+        // What a handle names is gone only if a later change removed it: nothing
+        // else reaches a lent folder.
+        let removed = lent.redo != Redo::Run
+            && id.is_none_or(|id| lent.recovery.is_some_and(|r| r.gone.contains(&id)));
+        match found(false, removed) {
+            Found::Skip => Ok(Located::Gone),
+            Found::Use | Found::Fail => {
+                crate::report::report(format_args!(
+                    "owner {:032x}: entry {} names an object with no place and no removal",
+                    lent.owner, lent.at
+                ));
+                Err(STALE)
+            }
+        }
+    }
+
+    fn folder((id, pin): Target) -> Result<Target> {
+        if !Self::metadata(&pin)?.is_dir() {
+            return Err(NOTDIR);
+        }
+        Ok((id, pin))
+    }
+
+    /// Make `new` complete, then give it `name`: a name implies a whole
+    /// object.
+    fn create_whole(
+        &self,
+        dir: &File,
+        name: &[u8],
+        new: wire::New<'_>,
+        (mode, uid, gid): (u32, u32, u32),
+        mark: &[u8],
+    ) -> Result<File> {
+        let server = AsServer::server();
+        let what = match new {
+            wire::New::File {} => {
+                let file = disk::entry::unnamed(&server, dir)?;
+                disk::entry::attribute(&server, &file, MADE, mark)?;
+                disk::entry::owner(&server, &file, Some(uid), Some(gid))?;
+                disk::entry::mode(&server, &file, mode)?;
+                disk::entry::link(&server, &file, dir, name)?;
+                return disk::server::lookup(&server, dir, name, None);
+            }
+            wire::New::Folder {} => Staged::Folder,
+            wire::New::Symlink { target } => Staged::Symlink(target.0),
+            wire::New::Fifo {} => Staged::Special(fs::FileType::Fifo),
+            wire::New::Socket {} => Staged::Special(fs::FileType::Socket),
+        };
+        let mut staged = glidenfs_state::STAGED_PREFIX.to_vec();
+        staged.extend_from_slice(format!("{:016x}", u64::from_be_bytes(random()?)).as_bytes());
+        disk::entry::stage(&server, dir, &staged, &what)?;
+        let publish = || {
+            let pin = disk::server::lookup(&server, dir, &staged, None)?;
+            if matches!(what, Staged::Folder) {
+                let folder = disk::server::flushable(&server, &pin)?;
+                disk::entry::attribute(&server, &folder, MADE, mark)?;
+            }
+            disk::entry::owner(&server, &pin, Some(uid), Some(gid))?;
+            if !matches!(what, Staged::Symlink(_)) {
+                disk::entry::mode(&server, &pin, mode)?;
+            }
+            disk::entry::rename(&server, (dir, &staged), (dir, name), RenameFlags::NOREPLACE)?;
+            Ok(pin)
+        };
+        publish().inspect_err(|_| {
+            let flags = match what {
+                Staged::Folder => AtFlags::REMOVEDIR,
+                Staged::Symlink(_) | Staged::Special(_) => AtFlags::empty(),
+            };
+            if let Err(e) = disk::server::unlink(&server, dir, &staged, flags) {
+                crate::report::report(format_args!("a staged object was left: {e}"));
+            }
+        })
+    }
+
+    /// The hidden folder, made when first needed.
+    pub(super) fn kept_folder(&self) -> Result<File> {
+        let server = AsServer::server();
+        let name = kept_folder_name();
+        match disk::server::lookup(&server, &self.root.file, &name, None) {
+            Err(NOENT) => {
+                disk::entry::stage(&server, &self.root.file, &name, &Staged::Folder)?;
+                disk::server::lookup(&server, &self.root.file, &name, None)
+            }
+            found => found,
+        }
+    }
+
+    /// Give what `name` shows in `dir` a hidden name, taking `name` if `take`.
+    fn keep(
+        &self,
+        lent: &mut Lent<'_>,
+        dir: &File,
+        name: &[u8],
+        id: u64,
+        take: bool,
+    ) -> Result<()> {
+        let server = AsServer::server();
+        lent.made.room()?;
+        let pin = disk::server::lookup(&server, dir, name, None)?;
+        let object = self.identify(pin.try_clone()?)?.id;
+        let hidden = self.kept_folder()?;
+        let kept = kept_name(lent.owner, id);
+        if take {
+            disk::entry::rename(
+                &server,
+                (dir, name),
+                (&hidden, &kept),
+                RenameFlags::NOREPLACE,
+            )?;
+        } else {
+            // A repeat finds the link a crash left.
+            match disk::entry::link(&server, &pin, &hidden, &kept) {
+                Ok(()) => {}
+                Err(EXIST)
+                    if self
+                        .identify(disk::server::lookup(&server, &hidden, &kept, None)?)?
+                        .id
+                        == object => {}
+                Err(e) => return Err(e),
+            }
+        }
+        lent.owners.parents.forget(object);
+        lent.made.kept(id, object);
+        Ok(())
+    }
+}
+
+fn kept_folder_name() -> Vec<u8> {
+    let mut name = glidenfs_state::STAGED_PREFIX.to_vec();
+    name.extend_from_slice(KEPT);
+    name
+}
+
+pub(super) fn kept_name(owner: u128, id: u64) -> Vec<u8> {
+    format!("{owner:032x}-{id:016x}").into_bytes()
+}

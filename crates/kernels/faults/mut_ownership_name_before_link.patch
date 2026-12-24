@@ -1,0 +1,14 @@
+D2.
+verus: refused
+tests: a_kept_file_is_safe_before_its_name_goes
+--- a/crates/kernels/src/ownership/redo.rs
++++ b/crates/kernels/src/ownership/redo.rs
+@@ -311,7 +311,7 @@
+         left.take && !linked ==> left.link,
+         linked || taken ==> !left.link,
+ {
+-    Keep { link: !linked && !taken, take: !taken }
++    Keep { link: false, take: !taken }
+ }
+ 
+ /// What a name shows, against the object the entry is about.

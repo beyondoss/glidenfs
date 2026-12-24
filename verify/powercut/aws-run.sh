@@ -11,6 +11,7 @@ cd "$(dirname "$0")/../.."
 export PATH=$HOME/.cargo/bin:$PATH:/usr/sbin:/sbin
 OUT=$HOME/out
 VARIANTS=2 JOBS=24 LIMIT=0 MUT="" ONLYMUT=0 NOSERVER="" SEEDS="" OPS=150 FAIL=0
+OWNERS=0 CUTS=300 GROUPS=60
 while [ $# -gt 0 ]; do
   case "$1" in
     --variants) VARIANTS=$2; shift 2 ;;
@@ -20,6 +21,9 @@ while [ $# -gt 0 ]; do
     --seeds) SEEDS=${2//,/ }; shift 2 ;;
     --ops) OPS=$2; shift 2 ;;
     --only-mutants) ONLYMUT=1; shift ;;
+    --owners) OWNERS=1; shift ;;
+    --cuts) CUTS=$2; shift 2 ;;
+    --groups) GROUPS=$2; shift 2 ;;
     --no-server) NOSERVER=--no-server; shift ;;
     *) echo "unknown arg $1"; exit 2 ;;
   esac
@@ -32,6 +36,18 @@ gate() { echo "GATE FAIL: $*"; FAIL=1; }
 # a finished powercut run prints "N jobs: ..." and its per-path counts; no such line = it did not finish
 finished() { command grep -q "^[0-9]* jobs: " "$1"; }
 echo "== $(uname -r) $(date -u +%FT%TZ) rustc $(rustc --version)"
+if [ "$OWNERS" = 1 ]; then  # power cuts under an owner (ownercut.py), served as a release serves
+  cargo build --locked --release -p glidenfs -p glidenfs-prepare 2>&1 | tail -n 3
+  sudo install "$CARGO_TARGET_DIR/release/glidenfs" "$CARGO_TARGET_DIR/release/glidenfs-prepare" /usr/local/bin/
+  id glidenfs >/dev/null 2>&1 || sudo useradd -r -M glidenfs
+  rc=0
+  sudo -E env PATH=$PATH python3 -B verify/powercut/ownercut.py --work /var/lib/ownercut --out "$OUT/owners" \
+    --server /usr/local/bin/glidenfs --confined /usr/local/bin/glidenfs-prepare --seeds "$(echo ${SEEDS:-1 2 3} | tr ' ' ,)" \
+    --cuts "$CUTS" --groups "$GROUPS" --jobs "$JOBS" >"$OUT/owners.log" 2>&1 || rc=$?
+  cat "$OUT/owners.log" | tail -n 40
+  sudo chown -R "$(id -u)" "$OUT"
+  exit "$rc"
+fi
 python3 -I verify/powercut/test_model.py >"$OUT/model-test.log" 2>&1 || gate "model unit tests"
 tail -n 3 "$OUT/model-test.log"
 if [ "$ONLYMUT" = 0 ]; then
@@ -62,7 +78,7 @@ for sd in $SEEDS; do  # random workloads: every cut restarts GlideNFS and reads 
 done
 if [ -n "$MUT" ]; then
   if [ "$MUT" = all ]; then
-    MUT=$(grep -l '^powercut: ' crates/*/faults/*.patch | sed 's|.*/||; s|\.patch$||')
+    MUT=$(grep -lE '^(powercut|ownercut): ' crates/*/faults/*.patch | sed 's|.*/||; s|\.patch$||')
   fi
   [ -n "$MUT" ] || gate "no mutant to run"
   GNFS_THROWAWAY=1 bash verify/faults.sh $MUT 2>&1 | tee "$OUT/faults.log" || gate "a mutant did not go red"

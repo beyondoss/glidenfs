@@ -1,0 +1,14 @@
+An overdue owner is still renewed, and answers alone when it is ended.
+verus: refused
+tests: an_owner_that_gets_nowhere_is_over_two_leases_later
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -418,7 +418,7 @@ pub(super) fn renew(s: Server, owner: OwnerId, number: GrantId) -> (result: (Ser
+     if let Some(failure) = log.failed {
+         return (s, Reply::Failed { position: failure.position, errno: failure.errno });
+     }
+-    if log.ending || log.fenced.is_some() {
++    if log.ending {
+         return (s, Reply::Stale { number });
+     }
+     assert(!super::fenced(s.logs@, owner)) by {

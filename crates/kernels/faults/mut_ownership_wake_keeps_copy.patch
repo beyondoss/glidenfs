@@ -1,0 +1,13 @@
+F8: a copy keeps the identity.
+verus: refused
+--- a/crates/kernels/src/ownership/holder/life.rs
++++ b/crates/kernels/src/ownership/holder/life.rs
+@@ -176,7 +176,7 @@
+     let mut h = h;
+     h.generation = generation;
+     h.until = Millis(0);
+-    if !copy {
++    if copy || !copy {
+         return (h, Tell::Done);
+     }
+     let mut h = refused(h);

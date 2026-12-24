@@ -160,6 +160,8 @@ pub(crate) struct Flags<'a> {
     recovery: bool,
     service: Option<&'a str>,
     attestation: bool,
+    /// Folders may be lent to owners (`owner`).
+    owners: bool,
     #[cfg(feature = "krb5i")]
     services: glidenfs_kernels::admission::Services,
     #[cfg(feature = "krb5i")]
@@ -198,6 +200,14 @@ impl<'a> Flags<'a> {
             [flag, rest @ ..] if service.is_none() && flag == "--attested" => (true, rest),
             _ => (false, args),
         };
+        // Only an AUTH_SYS export with recovery can lend folders: the table of
+        // what is lent must survive a restart.
+        let (owners, args) = match args {
+            [flag, rest @ ..] if recovery && service.is_none() && flag == "--owners" => {
+                (true, rest)
+            }
+            _ => (false, args),
+        };
         // Optional: which Kerberos services every export accepts. Default
         // krb5i and krb5p (RFC 2203 §5; krb5 answers WRONGSEC).
         #[cfg(feature = "krb5i")]
@@ -218,6 +228,7 @@ impl<'a> Flags<'a> {
             recovery,
             service,
             attestation,
+            owners,
             #[cfg(feature = "krb5i")]
             services,
             #[cfg(feature = "krb5i")]
@@ -429,6 +440,9 @@ impl<'a> Setup<'a> {
         }
         #[cfg(not(feature = "krb5i"))]
         let _ = group.grant;
+        if self.flags.owners {
+            export.lend()?;
+        }
         Ok(Arc::new(export))
     }
 }

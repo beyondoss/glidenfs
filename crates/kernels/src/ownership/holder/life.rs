@@ -1,0 +1,226 @@
+//! What outlives what: the worker, the guest, a sleep, a copy and a loss.
+#![allow(clippy::len_zero, reason = "Verus reads `len` directly")]
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use vstd::prelude::*;
+
+use super::grants::refused;
+#[cfg(verus_keep_ghost)]
+use super::log;
+use super::log::{synced, truncate};
+use super::{Holder, Tell};
+#[cfg(verus_keep_ghost)]
+use super::{end, inv};
+use crate::ownership::{Boot, Millis, Position};
+
+verus! {
+
+/// Only what was answered must survive the worker, and all of it was written.
+pub(super) fn worker_restarted(h: Holder) -> (result: Holder)
+    requires
+        inv(h),
+    ensures
+        inv(result),
+        result.base == h.base,
+        result.lost == h.lost,
+        result.locks == h.locks,
+        result.crossings == h.crossings,
+        result.grants == h.grants,
+        end(result) == h.written.0,
+        result.entries@ == h.entries@.subrange(0, h.written.0 - h.base.0),
+{
+    let keep = h.written.0 - h.base.0;
+    truncate(h, keep)
+}
+
+/// The guest died and booted again: its grants, locks, programs and requests
+/// went with it, and its disk kept the log up to `kept`. The server says where
+/// it got to.
+pub(super) fn guest_restarted(h: Holder, kept: Position, boot: Boot, generation: u64) -> (result:
+    Holder)
+    requires
+        inv(h),
+    ensures
+        inv(result),
+        result.base == h.base,
+        !result.lost,
+        result.grants@.len() == 0,
+        result.locks@.len() == 0,
+        result.crossings@.len() == 0,
+        result.entries@.len() <= h.entries@.len(),
+        result.entries@ == h.entries@.subrange(0, result.entries@.len() as int),
+{
+    let have = h.entries.len() as u64;
+    let past = kept.0.saturating_sub(h.base.0);
+    let keep = if past < have { past } else { have };
+    let mut h = truncate(h, keep);
+    h.grants = Vec::new();
+    h.locks = Vec::new();
+    h.crossings = Vec::new();
+    h.lost = false;
+    h.boot = boot;
+    h.generation = generation;
+    h.until = Millis(0);
+    h.since = Millis(0);
+    h.wanted = Position(0);
+    h.synced_at = Millis(0);
+    h.applied = h.base;
+    h.written = Position(h.base.0 + h.entries.len() as u64);
+    h.rejoining = true;
+    h
+}
+
+/// The server takes this boot and holds `upto` durably. Positions up to there
+/// are taken, whatever the guest's disk kept.
+pub(super) fn rejoined(h: Holder, boot: Boot, upto: Position, now: Millis) -> (result: Holder)
+    requires
+        inv(h),
+    ensures
+        inv(result),
+        result.lost == h.lost,
+        result.locks == h.locks,
+        result.crossings == h.crossings,
+        result.grants == h.grants,
+        result.base != h.base ==> result.base == upto && upto.0 > h.base.0,
+{
+    if !h.rejoining || boot.0 != h.boot.0 {
+        return h;
+    }
+    let mut h = if upto.0 >= h.base.0 && upto.0 - h.base.0 > h.entries.len() as u64 {
+        let mut h = h;
+        h.entries = VecDeque::new();
+        h.bytes = 0;
+        h.base = upto;
+        h.applied = upto;
+        h.written = upto;
+        h
+    } else {
+        synced(h, upto, now)
+    };
+    h.rejoining = false;
+    h
+}
+
+/// A log nobody else has a part of starts again from nothing; the next grant
+/// says where.
+fn fresh(h: Holder) -> (result: Holder)
+    requires
+        inv(h),
+    ensures
+        inv(result),
+        result.base.0 == 0,
+        result.entries@.len() == 0,
+        result.grants == h.grants,
+        result.locks == h.locks,
+        result.crossings == h.crossings,
+        result.lost == h.lost,
+{
+    let mut h = h;
+    h.entries = VecDeque::new();
+    h.bytes = 0;
+    h.base = Position(0);
+    h.applied = Position(0);
+    h.written = Position(0);
+    h.wanted = Position(0);
+    h.rejoining = false;
+    assert(log::total(h.entries@) == 0);
+    h
+}
+
+/// The server holds nothing for this owner: what the guest kept cannot be
+/// sent.
+pub(super) fn unknown(h: Holder) -> (result: (Holder, Tell))
+    requires
+        inv(h),
+    ensures
+        inv(result.0),
+        h.lost ==> result.0.lost && result.0.base == h.base,
+        result.0.base != h.base ==> h.entries@.len() == 0 && result.0.base.0 == 0,
+        result.0.locks == h.locks,
+        result.0.crossings == h.crossings,
+{
+    // It never had anything there to lose.
+    if !h.rejoining && h.entries.len() == 0 && h.grants.len() == 0 && h.locks.len() == 0 {
+        return (h, Tell::Done);
+    }
+    // Whatever it was granted is gone with the rest.
+    let mut h = refused(h);
+    h.rejoining = false;
+    if h.entries.len() > 0 {
+        return (h, Tell::NewOwner);
+    }
+    if h.lost {
+        return (h, Tell::Done);
+    }
+    (fresh(h), Tell::NewOwner)
+}
+
+/// The platform says what this is. The one that slept keeps what it has and
+/// renews before it answers alone: the server says if any of it has gone. A
+/// copy owns nothing, and takes a new owner id.
+pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, Tell))
+    requires
+        inv(h),
+    ensures
+        inv(result.0),
+        h.lost ==> result.0.lost && result.0.base == h.base,
+        result.0.base != h.base ==> h.entries@.len() == 0 && result.0.base.0 == 0,
+        result.0.crossings == h.crossings,
+        !copy ==> result.1 is Done && result.0 == (Holder {
+            generation,
+            until: Millis(0),
+            ..h
+        }),
+        copy ==> result.1 is NewOwner && result.0.grants@.len() == 0 && result.0.locks@.len() == 0,
+{
+    let mut h = h;
+    h.generation = generation;
+    h.until = Millis(0);
+    if !copy {
+        return (h, Tell::Done);
+    }
+    let mut h = refused(h);
+    h.locks = Vec::new();
+    if !h.lost {
+        h = fresh(h);
+    }
+    (h, Tell::NewOwner)
+}
+
+/// The lease ran out: the server may have given everything to others.
+pub(super) fn expired(h: Holder, at: Millis) -> (result: Holder)
+    requires
+        inv(h),
+    ensures
+        inv(result),
+        result.base == h.base,
+        result.grants@.len() == 0,
+        result.locks == h.locks,
+        result.crossings == h.crossings,
+        h.lost ==> result.lost,
+{
+    let mut h = refused(h);
+    h.since = Millis(at.0.saturating_add(1));
+    h
+}
+
+/// Start again after a loss, once no program can be using what was lost.
+pub(super) fn cleared(h: Holder) -> (result: (Holder, Tell))
+    requires
+        inv(h),
+    ensures
+        inv(result.0),
+        result.0.crossings == h.crossings,
+        !h.lost ==> result.0 == h && result.1 is Done,
+        h.lost ==> !result.0.lost && result.0.base.0 == 0 && result.1 is NewOwner,
+{
+    if !h.lost {
+        return (h, Tell::Done);
+    }
+    let mut h = fresh(h);
+    h.locks = Vec::new();
+    h.lost = false;
+    (h, Tell::NewOwner)
+}
+
+}

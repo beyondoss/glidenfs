@@ -1,0 +1,13 @@
+tests: scenarios::pauses
+--- a/crates/kernels/src/ownership/server/access.rs
++++ b/crates/kernels/src/ownership/server/access.rs
+@@ -291,8 +291,7 @@
+     match event {
+         Event::WillSleep { owner } => {
+             s.sleeping = with(s.sleeping, owner);
+-            s.recalled = recall_all(&s.grants, s.recalled, owner);
+-        },
++                    },
+         Event::Woke { owner } => {
+             s.sleeping = without(s.sleeping, owner);
+         },

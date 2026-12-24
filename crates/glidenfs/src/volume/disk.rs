@@ -20,6 +20,7 @@ use std::{cell::Cell, fs::File};
 
 pub(super) mod caller;
 pub(crate) mod durable;
+pub(super) mod entry;
 pub(super) mod held;
 pub(crate) mod recovery;
 pub(crate) mod revocation;

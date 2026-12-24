@@ -1,0 +1,250 @@
+//! What a worker holds of the folders it owns, behind one lock: the holder
+//! ([`Owned`]), the nodes ([`Tree`]) and the calls that wait. Nothing under the
+//! lock touches the network, so whoever talks to the server takes what is due,
+//! lets go, sends, and hands the answer back.
+//!
+//! Every answer of the server comes in through [`Owner::event`] or
+//! [`Owner::handles`]; both let go of what the ring no longer needs and wake
+//! the calls that may now be answered.
+use crate::{
+    holder::{Draft, Owned},
+    ring::Entry,
+    sync::lock,
+    tree::{Handle, Tree},
+};
+use glidenfs_kernels::ownership::{
+    NodeId, Position,
+    holder::{Answer, Call, Clock, Due, Event, Holder, Tell, log_end},
+};
+use glidenfs_wire::{
+    attr::Time,
+    owner::{Change, Made},
+};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+/// What makes a call that waits be looked at again. Run outside the lock; it
+/// must not block, so it hands the call to whoever serves it.
+pub type Wake = Box<dyn FnOnce() + Send>;
+
+/// How far the log is, at the holder and at the server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Progress {
+    /// Durable at the server.
+    pub base: Position,
+    /// Applied by the server, as far as it has said.
+    pub applied: Position,
+    /// In the ring: these may be sent.
+    pub written: Position,
+}
+
+/// How far the handles of creates have come.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Handled {
+    /// Every create at or before this has its handle.
+    pub upto: Position,
+    /// Where the log ended then: an entry up to here may still name such an
+    /// object as made here.
+    pub end: Position,
+}
+
+/// The state of one worker's owner.
+pub struct Owner {
+    state: Mutex<State>,
+    /// Signalled when something may have become due.
+    changed: Condvar,
+}
+
+pub(crate) struct State {
+    pub(crate) owned: Owned,
+    pub(crate) tree: Tree,
+    parked: Vec<Wake>,
+    /// The creates still in the ring whose object the server has given no
+    /// handle for: the ring is not let go past the first.
+    unhandled: BTreeMap<Position, NodeId>,
+    /// Counts what may have changed what is due.
+    changes: u64,
+}
+
+impl Owner {
+    /// Take up `owned` and `tree`, laying what the ring holds over the records.
+    pub fn new(owned: Owned, tree: Tree) -> io::Result<Self> {
+        let mut state = State {
+            owned,
+            tree,
+            parked: Vec::new(),
+            unhandled: BTreeMap::new(),
+            changes: 0,
+        };
+        let held: Vec<Position> = state.owned.ring().stamps().map(|s| s.position).collect();
+        for position in held {
+            if let Some(entry) = state.owned.entry(position)? {
+                let (time, change) = entry.change()?;
+                state.show(position, entry.stamp.node, time, &change)?;
+            }
+        }
+        Ok(Self {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+
+    /// Tell whoever waits in [`Owner::wait`] that something may be due.
+    pub(crate) fn stir(&self, state: &mut State) {
+        state.changes += 1;
+        self.changed.notify_all();
+    }
+
+    /// What is owed to the server now.
+    pub fn due(&self, clock: Clock) -> Vec<Due> {
+        self.state().owned.due(clock)
+    }
+
+    /// The count [`Owner::wait`] waits to move.
+    pub(crate) fn changes(&self) -> u64 {
+        self.state().changes
+    }
+
+    /// Wake whoever waits in [`Owner::wait`] with nothing changed here.
+    pub(crate) fn poke(&self) {
+        self.stir(&mut self.state());
+    }
+
+    /// Wait until something may be due that was not at `seen`, or `most` has
+    /// passed, and say what to pass next.
+    pub fn wait(&self, seen: u64, most: Duration) -> u64 {
+        let state = self.state();
+        let (state, _timed_out) = self
+            .changed
+            .wait_timeout_while(state, most, |state| state.changes == seen)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.changes
+    }
+
+    /// Look at the holder.
+    pub fn holder<T>(&self, look: impl FnOnce(&Holder) -> T) -> T {
+        look(self.state().owned.holder())
+    }
+
+    /// How far the log is.
+    pub fn progress(&self) -> Progress {
+        self.holder(|h| Progress {
+            base: h.base,
+            applied: h.applied,
+            written: h.written,
+        })
+    }
+
+    /// The entry at `position`, to send. Read from the ring, under the lock.
+    pub fn entry(&self, position: Position) -> io::Result<Option<Entry>> {
+        self.state().owned.entry(position)
+    }
+
+    /// Take a message of the server or of the platform.
+    pub fn event(&self, event: Event, clock: Clock) -> io::Result<Tell> {
+        // A position or a write of ours ends no wait, and nor does a recall.
+        let ends_waits = !matches!(
+            event,
+            Event::Position { .. } | Event::Written { .. } | Event::Recalled { .. }
+        );
+        let (tell, woken) = {
+            let mut state = self.state();
+            let tell = state.owned.event(event, clock)?;
+            state.release()?;
+            self.stir(&mut state);
+            let woken = if ends_waits {
+                std::mem::take(&mut state.parked)
+            } else {
+                Vec::new()
+            };
+            (tell, woken)
+        };
+        woken.into_iter().for_each(|wake| wake());
+        Ok(tell)
+    }
+
+    /// The server's handles of objects made here. When this returns they are
+    /// kept in the memory file.
+    pub fn handles(&self, made: &[(Made, Handle)]) -> io::Result<Handled> {
+        let mut state = self.state();
+        for (id, handle) in made {
+            let node = NodeId(id.0);
+            // Said again after it was taken, or of a node since evicted.
+            if state.tree.handle(node).is_none() && state.tree.attr(node).is_some() {
+                state.tree.handled(node, *handle)?;
+            }
+            state.unhandled.retain(|_, waiting| *waiting != node);
+        }
+        let end = log_end(state.owned.holder());
+        let waiting = state.unhandled.keys().next();
+        let upto = waiting.map_or(end, |p| Position(p.0.saturating_sub(1)));
+        state.release()?;
+        self.stir(&mut state);
+        Ok(Handled { upto, end })
+    }
+}
+
+impl State {
+    /// Show a change the ring holds, and hold the ring for a handle it needs.
+    fn show(
+        &mut self,
+        position: Position,
+        node: NodeId,
+        time: Time,
+        change: &Change<'_>,
+    ) -> io::Result<()> {
+        self.tree.apply(position, node, time, change)?;
+        if matches!(change, Change::Create { .. }) && self.tree.handle(node).is_none() {
+            self.unhandled.insert(position, node);
+        }
+        Ok(())
+    }
+
+    /// Ask the kernel about one call; a change it answers here is logged and
+    /// shown.
+    #[allow(
+        dead_code,
+        reason = "called by the mount, which is not in this tree yet"
+    )]
+    pub(crate) fn call(
+        &mut self,
+        asked: Call,
+        draft: Option<Draft<'_>>,
+        clock: Clock,
+    ) -> io::Result<Answer> {
+        let answer = self.owned.call(asked, draft, clock)?;
+        if let (Answer::Local, Some(draft)) = (answer, draft) {
+            let position = log_end(self.owned.holder());
+            self.show(position, draft.stamp.node, draft.time, &draft.change)?;
+        }
+        Ok(answer)
+    }
+
+    /// Have `wake` run at the next event that may end a wait. Called under the
+    /// same lock as the answer that said to wait, so none is missed.
+    #[allow(
+        dead_code,
+        reason = "called by the mount, which is not in this tree yet"
+    )]
+    pub(crate) fn park(&mut self, wake: Wake) {
+        self.parked.push(wake);
+    }
+
+    /// Unlink what the server holds durably and nothing here still needs.
+    fn release(&mut self) -> io::Result<()> {
+        let before = self.unhandled.keys().next().copied();
+        let tree = &mut self.tree;
+        self.owned.release(before, |entry| {
+            let (time, change) = entry.change()?;
+            tree.lay(entry.stamp.position, entry.stamp.node, time, &change)
+        })
+    }
+}

@@ -1,0 +1,14 @@
+A squashing export lends folders.
+verus: refused
+tests: only_a_policy_that_changes_no_id_lends
+--- a/crates/kernels/src/identity.rs
++++ b/crates/kernels/src/identity.rs
+@@ -166,7 +166,7 @@ pub fn lends(policy: &Policy) -> (r: bool)
+                 && source(*policy, Principal::Peer(0), Wire::Sys { uid, gid, groups })
+                 == Some((uid, gid, groups@)),
+ {
+-    !policy.root_squash && policy.forced.is_none()
++    policy.forced.is_none()
+ }
+ 
+ fn squash_id(id: u32, squash: bool) -> (r: u32)
