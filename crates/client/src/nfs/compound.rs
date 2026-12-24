@@ -1,9 +1,6 @@
 //! A COMPOUND as it is built and sent: SEQUENCE and the operations after it,
 //! and the reading of their results.
-use super::{
-    Class, Error, Result,
-    store::SessionId,
-};
+use super::{Class, Error, Result, store::SessionId};
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
     status::OK,

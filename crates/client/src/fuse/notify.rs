@@ -42,8 +42,7 @@ impl Notifier {
     /// Forget what `name` in the folder `parent` names.
     pub fn entry(&self, parent: u64, name: &[u8]) -> io::Result<()> {
         let len = u32::try_from(name.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let head: [u8; 16] =
-            abi::packed(&[&parent.to_ne_bytes(), &len.to_ne_bytes(), &[0; 4]]);
+        let head: [u8; 16] = abi::packed(&[&parent.to_ne_bytes(), &len.to_ne_bytes(), &[0; 4]]);
         let mut body = head.to_vec();
         body.extend_from_slice(name);
         body.push(0);

@@ -1,12 +1,11 @@
 //! The loop of a serving process: first what a dead one held, then what the
 //! kernel sends.
-use crate::log;
 use super::{
-    abi,
-    Config, Device, Filesystem, opcode,
+    Config, Device, Filesystem, abi, opcode,
     request::{Request, Shared},
     slots::{self, Pool, Slot},
 };
+use crate::log;
 use rustix::io::Errno;
 use std::{
     collections::HashSet,
@@ -86,7 +85,9 @@ impl<F: Filesystem> Server<F> {
             if tries >= MOST_TRIES
                 && let Some(header) = slot.header()
             {
-                log(format_args!("request {} (opcode {}) was in flight at {MOST_TRIES} deaths; answering EIO", header.unique, header.opcode
+                log(format_args!(
+                    "request {} (opcode {}) was in flight at {MOST_TRIES} deaths; answering EIO",
+                    header.unique, header.opcode
                 ));
                 let failed = abi::error_of(Errno::IO);
                 self.shared.answer(slot, failed, &[]);

@@ -8,8 +8,8 @@ use super::{
     files::{describe, described, skip_change},
     locks,
 };
-use glidenfs_kernels::opcode::OpCode;
 use crate::sync::lock;
+use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::xdr::Output;
 use std::collections::HashMap;
 
@@ -73,7 +73,13 @@ enum Claim<'a> {
 }
 
 /// PUTFH, OPEN, GETFH, GETATTR.
-fn open_ops(client: ClientId, id: OpenId, access: Access, how: How, claim: Claim<'_>) -> Result<Ops> {
+fn open_ops(
+    client: ClientId,
+    id: OpenId,
+    access: Access,
+    how: How,
+    claim: Claim<'_>,
+) -> Result<Ops> {
     let (current, name) = match claim {
         Claim::Name(folder, name) => (folder, Some(name)),
         Claim::Handle(file) | Claim::Previous(file) => (file, None),

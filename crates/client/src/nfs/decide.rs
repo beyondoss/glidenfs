@@ -135,11 +135,7 @@ mod tests {
                 Next::Reconnect,
             ),
             (Seen::Refused(RETRY_UNCACHED_REP), Once, Next::Unknown),
-            (
-                Seen::Refused(RETRY_UNCACHED_REP),
-                Repeatable,
-                Next::Again,
-            ),
+            (Seen::Refused(RETRY_UNCACHED_REP), Repeatable, Next::Again),
             (Seen::Refused(BADSLOT), Once, Next::Finish),
             (Seen::Refused(BAD_HIGH_SLOT), Once, Next::Finish),
             (Seen::Refused(BAD_XDR), Once, Next::Finish),

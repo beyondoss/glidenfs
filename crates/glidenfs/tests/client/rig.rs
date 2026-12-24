@@ -1,9 +1,7 @@
 //! The real server binary as its own process, and a TCP relay that drops
 //! replies, so that a request has run and its answer is lost.
 use crate::port::free_port;
-use glidenfs_client::nfs::{
-    Client, Config, Cred, Error, Memory, Request, Route, Store, Unique,
-};
+use glidenfs_client::nfs::{Client, Config, Cred, Error, Memory, Request, Route, Store, Unique};
 use std::{
     io::{Read, Result, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
@@ -309,7 +307,11 @@ fn replies(mut from: TcpStream, mut to: TcpStream, faults: &Faults, answered: &A
 impl Faults {
     /// Send the request kept back and wait for the server's answer to it.
     fn deliver_held(&self) {
-        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let held = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let Some(mut held) = held else {
             return;
         };

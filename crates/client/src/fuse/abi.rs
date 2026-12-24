@@ -218,12 +218,7 @@ pub(super) fn reply(
 }
 
 /// Tell the kernel the notification `code`, laid out in `out`.
-pub(super) fn notify(
-    device: BorrowedFd<'_>,
-    out: &mut [u8],
-    code: i32,
-    data: &[u8],
-) -> Result<()> {
+pub(super) fn notify(device: BorrowedFd<'_>, out: &mut [u8], code: i32, data: &[u8]) -> Result<()> {
     // A message that answers no request has `unique` 0 and the code where a
     // reply has its error.
     write(device, out, 0, code, data)
@@ -246,9 +241,7 @@ fn write(
         &error.to_ne_bytes(),
         &unique.to_ne_bytes(),
     ]);
-    let (to_header, to_data) = out
-        .split_at_mut_checked(OUT_HEADER)
-        .ok_or(Errno::MSGSIZE)?;
+    let (to_header, to_data) = out.split_at_mut_checked(OUT_HEADER).ok_or(Errno::MSGSIZE)?;
     to_header.copy_from_slice(&header);
     to_data.copy_from_slice(data);
     match rustix::io::write(device, out) {

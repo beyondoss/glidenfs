@@ -2,8 +2,8 @@
 //! slot's sequence number and the request on it, and the opens and locks to
 //! reclaim. The caller keeps them (in the sandbox, in the memory its
 //! supervisor holds).
-use glidenfs_kernels::range::Range;
 use crate::sync::lock;
+use glidenfs_kernels::range::Range;
 use std::{collections::BTreeMap, sync::Mutex};
 
 use super::{Access, Limits, rpc::Cred};

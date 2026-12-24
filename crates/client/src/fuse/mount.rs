@@ -1,7 +1,7 @@
 //! The mount and what only the process holding it does: made once, kept while
 //! servers come and go, and its settings undone when it ends.
-use crate::log;
 use super::{Config, abi};
+use crate::log;
 use rustix::{
     io::Errno,
     mount::{MountFlags, UnmountFlags},

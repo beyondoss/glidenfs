@@ -159,7 +159,10 @@ impl Request<'_> {
     /// Release `range` of what `owner` holds under `open`.
     pub fn unlock(&mut self, open: OpenId, owner: LockOwner, range: Range) -> Result<()> {
         let client = self.client;
-        if client.view(open, |now, _| now.lock_stateid(owner))?.is_none() {
+        if client
+            .view(open, |now, _| now.lock_stateid(owner))?
+            .is_none()
+        {
             return Ok(());
         }
         let held = client.target(open)?;

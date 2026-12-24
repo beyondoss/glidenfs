@@ -1,8 +1,8 @@
 //! The process that holds the mount: it starts the
 //! server, starts it again whenever it ends, and says so. It opens nothing on
 //! the mount.
-use crate::log;
 use crate::fuse::{self, Config, Device};
+use crate::log;
 use std::{
     collections::VecDeque,
     io,
@@ -75,7 +75,9 @@ pub fn supervise(
             continue;
         }
         if starts.failed(Instant::now()) && !std::mem::replace(&mut broken, true) {
-            log(format_args!("{FAILED_STARTS} starts failed in {WINDOW:?}; every call gets EIO"));
+            log(format_args!(
+                "{FAILED_STARTS} starts failed in {WINDOW:?}; every call gets EIO"
+            ));
             report(Event::Broken);
         }
         // Broken until one lasts, however far apart the failures now are.

@@ -1,8 +1,6 @@
 //! One trait for every value that crosses the wire, and the two macros that
 //! declare a message once: its fields are written and read in the order given.
-use crate::{
-    xdr::{Coded, Input, Malformed, Output},
-};
+use crate::xdr::{Coded, Input, Malformed, Output};
 
 /// NFS4_FHSIZE (RFC 8881 §2.2.5): the longest filehandle.
 pub const FH_SIZE: usize = 128;

@@ -1,11 +1,11 @@
 //! A request the kernel waits on: where it is held, how it is answered, and
 //! how it waits without holding a reader's slot.
-use crate::log;
 use super::{
     Header, abi,
     call::Call,
     slots::{Pool, Slot},
 };
+use crate::log;
 use crate::sync::lock;
 use rustix::io::Errno;
 use std::{
@@ -60,7 +60,9 @@ impl Shared {
         if let Err(e) = abi::reply(device, out, unique, error, data) {
             // The kernel still waits for this request, so answer it with what
             // it cannot refuse, or its program hangs.
-            log(format_args!("the reply to {unique} was refused: {e}; answering EIO"));
+            log(format_args!(
+                "the reply to {unique} was refused: {e}; answering EIO"
+            ));
             let failed = abi::error_of(Errno::IO);
             if let Err(e) = abi::reply(device, out, unique, failed, &[]) {
                 log(format_args!("EIO to {unique} was refused too: {e}"));
@@ -132,7 +134,9 @@ impl Shared {
             slot
         } else if fits {
             let Some(mut entry) = self.parked.try_take() else {
-                log(format_args!("the parked area is full; {unique} gets EAGAIN"));
+                log(format_args!(
+                    "the parked area is full; {unique} gets EAGAIN"
+                ));
                 return Err((slot, Errno::AGAIN));
             };
             if !entry.copy_from(&slot) {
@@ -145,7 +149,9 @@ impl Shared {
             room.in_slots += 1;
             slot
         } else {
-            log(format_args!("too many large requests wait; {unique} gets EAGAIN"));
+            log(format_args!(
+                "too many large requests wait; {unique} gets EAGAIN"
+            ));
             return Err((slot, Errno::AGAIN));
         };
         // It waits, so it is not what kills its servers.
