@@ -138,27 +138,7 @@ impl Volume {
                 file.write_all_at(data.0, offset)?;
                 Self::dated(lent, &pin)?;
             }
-            wire::Change::Setattr { set, .. } => {
-                let (_, pin) = first()?;
-                if set.uid.is_some() || set.gid.is_some() {
-                    disk::entry::owner(&server, &pin, set.uid, set.gid)?;
-                }
-                // After the owner, which clears the set-id bits.
-                if let Some(mode) = set.mode {
-                    disk::entry::mode(&server, &pin, mode)?;
-                }
-                if let Some(size) = set.size {
-                    disk::server::open_allowed(&server, &pin, 2)?.set_len(size)?;
-                    Self::dated(lent, &pin)?;
-                }
-                if set.accessed.is_some() || set.modified.is_some() {
-                    let times = Timestamps {
-                        last_access: timespec(set.accessed)?,
-                        last_modification: timespec(set.modified)?,
-                    };
-                    disk::entry::times(&server, &pin, &times)?;
-                }
-            }
+            wire::Change::Setattr { set, .. } => Self::set_attributes(lent, &first()?.1, set)?,
             wire::Change::Create {
                 name,
                 id,
@@ -186,20 +166,10 @@ impl Volume {
             }
             wire::Change::Rename { old, new, keep, .. } => {
                 let (old, new) = (component(old.0)?, component(new.0)?);
-                let (_, from) = Self::folder(first()?)?;
-                let (into, to) = Self::folder(second()?)?;
-                if let Some(id) = keep {
-                    self.keep(lent, &to, new, id.0, false)?;
-                }
-                let moved = disk::server::lookup(&server, &from, old, None)?;
-                let moved = self.identify(moved)?.id;
-                disk::entry::rename(&server, (&from, old), (&to, new), RenameFlags::empty())?;
-                lent.owners.parents.forget(moved);
-                let stamp = lent.owners.parents.stamp();
-                lent.owners.parents.remember(moved, into, stamp);
-                lent.made.ran_in(moved, into);
-                Self::dated(lent, &from)?;
-                Self::dated(lent, &to)?;
+                let from = Self::folder(first()?)?;
+                let to = Self::folder(second()?)?;
+                let keep = keep.map(|id| id.0);
+                self.move_name(lent, (&from.1, old), (&to, new), keep)?;
             }
             wire::Change::Remove {
                 name,
@@ -209,16 +179,7 @@ impl Volume {
             } => {
                 let name = component(name.0)?;
                 let (_, dir) = Self::folder(first()?)?;
-                match keep {
-                    Some(id) if !directory => self.keep(lent, &dir, name, id.0, true)?,
-                    Some(_) => return Err(INVAL),
-                    None if directory => {
-                        disk::server::remove_private(&server, &dir, name)?;
-                        disk::server::unlink(&server, &dir, name, AtFlags::REMOVEDIR)?;
-                    }
-                    None => disk::server::unlink(&server, &dir, name, AtFlags::empty())?,
-                }
-                Self::dated(lent, &dir)?;
+                self.take_name(lent, &dir, name, directory, keep.map(|id| id.0))?;
             }
             wire::Change::Drop { id } => {
                 let dir = self.kept_folder()?;
@@ -230,6 +191,78 @@ impl Volume {
             }
         }
         Ok(None)
+    }
+
+    fn set_attributes(lent: &Lent<'_>, pin: &File, set: wire::SetAttr) -> Result<()> {
+        let server = AsServer::server();
+        if set.uid.is_some() || set.gid.is_some() {
+            disk::entry::owner(&server, pin, set.uid, set.gid)?;
+        }
+        // After the owner, which clears the set-id bits.
+        if let Some(mode) = set.mode {
+            disk::entry::mode(&server, pin, mode)?;
+        }
+        if let Some(size) = set.size {
+            disk::server::open_allowed(&server, pin, 2)?.set_len(size)?;
+            Self::dated(lent, pin)?;
+        }
+        if set.accessed.is_some() || set.modified.is_some() {
+            let times = Timestamps {
+                last_access: timespec(set.accessed)?,
+                last_modification: timespec(set.modified)?,
+            };
+            disk::entry::times(&server, pin, &times)?;
+        }
+        Ok(())
+    }
+
+    /// Rename `old` over whatever has `new`, which `keep` keeps.
+    fn move_name(
+        &self,
+        lent: &mut Lent<'_>,
+        (from, old): (&File, &[u8]),
+        ((into, to), new): (&Target, &[u8]),
+        keep: Option<u64>,
+    ) -> Result<()> {
+        let server = AsServer::server();
+        if let Some(id) = keep {
+            self.keep(lent, to, new, id, false)?;
+        }
+        let moved = disk::server::lookup(&server, from, old, None)?;
+        let moved = self.identify(moved)?.id;
+        disk::entry::rename(&server, (from, old), (to, new), RenameFlags::empty())?;
+        Self::moved(lent, moved, *into);
+        Self::dated(lent, from)?;
+        Self::dated(lent, to)
+    }
+
+    /// Note where a rename put `file`.
+    fn moved(lent: &mut Lent<'_>, file: ObjectId, into: ObjectId) {
+        lent.owners.parents.forget(file);
+        let stamp = lent.owners.parents.stamp();
+        lent.owners.parents.remember(file, into, stamp);
+        lent.made.ran_in(file, into);
+    }
+
+    fn take_name(
+        &self,
+        lent: &mut Lent<'_>,
+        dir: &File,
+        name: &[u8],
+        directory: bool,
+        keep: Option<u64>,
+    ) -> Result<()> {
+        let server = AsServer::server();
+        match keep {
+            Some(id) if !directory => self.keep(lent, dir, name, id, true)?,
+            Some(_) => return Err(INVAL),
+            None if directory => {
+                disk::server::remove_private(&server, dir, name)?;
+                disk::server::unlink(&server, dir, name, AtFlags::REMOVEDIR)?;
+            }
+            None => disk::server::unlink(&server, dir, name, AtFlags::empty())?,
+        }
+        Self::dated(lent, dir)
     }
 
     /// Note what a CREATE made at `pin` in `folder`.
@@ -270,11 +303,7 @@ impl Volume {
                 let (_, from) = Self::folder(placed.first.ok_or(SERVERFAULT)?)?;
                 let (into, to) = Self::folder(placed.second.ok_or(SERVERFAULT)?)?;
                 let moved = disk::server::lookup(&server, &to, component(new.0)?, None)?;
-                let moved = self.identify(moved)?.id;
-                lent.owners.parents.forget(moved);
-                let stamp = lent.owners.parents.stamp();
-                lent.owners.parents.remember(moved, into, stamp);
-                lent.made.ran_in(moved, into);
+                Self::moved(lent, self.identify(moved)?.id, into);
                 Self::dated(lent, &from)?;
                 Self::dated(lent, &to)?;
             }

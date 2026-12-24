@@ -278,30 +278,65 @@ pub(crate) fn history(
     entries: &BTreeMap<u64, NameChange>,
     resolved: &HashMap<u64, ObjectId>,
 ) -> History {
-    let by_object: HashMap<ObjectId, u64> = resolved.iter().map(|(id, o)| (*o, *id)).collect();
-    let normal = |object: Obj| match object {
-        Obj::Made(id) => resolved.get(&id).map_or(object, |o| Obj::Held(*o)),
-        Obj::Held(_) => object,
-    };
-    let mut names: HashMap<(Obj, &[u8]), u64> = HashMap::new();
-    let mut kept: HashMap<u64, u64> = HashMap::new();
-    let mut history = History::default();
-    let place = |history: &mut History, id, place| {
-        history.places.entry(id).or_default().push(place);
-    };
-    let at_name = |folder, name: &[u8]| Place::Name {
-        folder,
-        name: name.into(),
+    let mut walk = Walk {
+        resolved,
+        by_object: resolved.iter().map(|(id, o)| (*o, *id)).collect(),
+        names: HashMap::new(),
+        kept: HashMap::new(),
+        history: History::default(),
     };
     for (at, change) in entries {
+        walk.change(*at, change);
+    }
+    walk.end()
+}
+
+/// The names and hidden names the log's ids have, as far as it has been read.
+struct Walk<'a> {
+    resolved: &'a HashMap<u64, ObjectId>,
+    by_object: HashMap<ObjectId, u64>,
+    names: HashMap<(Obj, &'a [u8]), u64>,
+    kept: HashMap<u64, u64>,
+    history: History,
+}
+
+impl<'a> Walk<'a> {
+    fn normal(&self, object: Obj) -> Obj {
+        match object {
+            Obj::Made(id) => self
+                .resolved
+                .get(&id)
+                .map_or(object, |found| Obj::Held(*found)),
+            Obj::Held(_) => object,
+        }
+    }
+
+    fn named(&mut self, folder: Obj, name: &'a [u8], id: u64) {
+        self.names.insert((folder, name), id);
+        self.history
+            .places
+            .entry(id)
+            .or_default()
+            .push(Place::Name {
+                folder,
+                name: name.into(),
+            });
+    }
+
+    fn keep(&mut self, keep: u64, id: u64) {
+        self.kept.insert(keep, id);
+        self.history
+            .places
+            .entry(id)
+            .or_default()
+            .push(Place::Kept(keep));
+    }
+
+    fn change(&mut self, at: u64, change: &'a NameChange) {
         match change {
             NameChange::Create {
                 parent, name, id, ..
-            } => {
-                let folder = normal(*parent);
-                names.insert((folder, name), *id);
-                place(&mut history, *id, at_name(folder, name));
-            }
+            } => self.named(self.normal(*parent), name, *id),
             NameChange::Rename {
                 from,
                 old,
@@ -309,23 +344,19 @@ pub(crate) fn history(
                 new,
                 keep,
             } => {
-                let (from, to) = (normal(*from), normal(*to));
-                let moved = names.remove(&(from, old));
-                let over = names.remove(&(to, new));
-                history.expects.insert(
-                    *at,
-                    Expect {
-                        from: moved,
-                        to: over,
-                    },
-                );
+                let (from, to) = (self.normal(*from), self.normal(*to));
+                let moved = self.names.remove(&(from, &**old));
+                let over = self.names.remove(&(to, &**new));
+                let expect = Expect {
+                    from: moved,
+                    to: over,
+                };
+                self.history.expects.insert(at, expect);
                 if let (Some(over), Some(keep)) = (over, keep) {
-                    kept.insert(*keep, over);
-                    place(&mut history, over, Place::Kept(*keep));
+                    self.keep(*keep, over);
                 }
                 if let Some(moved) = moved {
-                    names.insert((to, new), moved);
-                    place(&mut history, moved, at_name(to, new));
+                    self.named(to, new, moved);
                 }
             }
             NameChange::Link {
@@ -333,41 +364,45 @@ pub(crate) fn history(
                 parent,
                 name,
             } => {
-                let id = match normal(*object) {
+                let id = match self.normal(*object) {
                     Obj::Made(id) => Some(id),
-                    Obj::Held(object) => by_object.get(&object).copied(),
+                    Obj::Held(object) => self.by_object.get(&object).copied(),
                 };
                 if let Some(id) = id {
-                    let folder = normal(*parent);
-                    names.insert((folder, name), id);
-                    place(&mut history, id, at_name(folder, name));
+                    self.named(self.normal(*parent), name, id);
                 }
             }
             NameChange::Remove { parent, name, keep } => {
-                let removed = names.remove(&(normal(*parent), name));
-                history.expects.insert(
-                    *at,
-                    Expect {
-                        from: removed,
-                        to: None,
-                    },
-                );
+                let removed = self.names.remove(&(self.normal(*parent), &**name));
+                let expect = Expect {
+                    from: removed,
+                    to: None,
+                };
+                self.history.expects.insert(at, expect);
                 if let (Some(id), Some(keep)) = (removed, keep) {
-                    kept.insert(*keep, id);
-                    place(&mut history, id, Place::Kept(*keep));
+                    self.keep(*keep, id);
                 }
             }
             NameChange::Drop { id } => {
-                kept.remove(id);
+                self.kept.remove(id);
             }
         }
     }
-    let alive: HashSet<u64> = names.values().chain(kept.values()).copied().collect();
-    history.gone = history
-        .places
-        .keys()
-        .filter(|id| !alive.contains(id))
-        .copied()
-        .collect();
-    history
+
+    fn end(self) -> History {
+        let alive: HashSet<u64> = self
+            .names
+            .values()
+            .chain(self.kept.values())
+            .copied()
+            .collect();
+        let mut history = self.history;
+        history.gone = history
+            .places
+            .keys()
+            .filter(|id| !alive.contains(id))
+            .copied()
+            .collect();
+        history
+    }
 }
