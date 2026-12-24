@@ -191,7 +191,8 @@ impl Directory {
         let file = match self.existing(name, OFlags::RDONLY)? {
             Some(file) => file,
             None => {
-                self.replace(name, &format!("{name}.new"), &[])?;
+                self.write(name, false, &[])?;
+                self.sync()?;
                 self.existing(name, OFlags::RDONLY)?
                     .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?
             }
