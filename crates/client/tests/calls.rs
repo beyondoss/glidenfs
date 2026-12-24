@@ -302,6 +302,10 @@ fn parent() -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    // No named tests: a runner that lists finds none, and nothing runs.
+    if std::env::args().any(|arg| arg == "--list") {
+        return Ok(());
+    }
     match std::env::var(ROLE).as_deref() {
         Ok("server") => server(),
         Ok("parent") => parent(),
