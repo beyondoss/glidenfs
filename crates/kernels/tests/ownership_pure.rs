@@ -1,22 +1,45 @@
 //! The small kernels, case by case.
+use glidenfs_kernels::ownership::holder::{self, Clock, Due, Holder, Room};
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked};
-use glidenfs_kernels::ownership::valid::{From, computed, source};
-use glidenfs_kernels::ownership::{NodeId, Position};
+use glidenfs_kernels::ownership::server::{self, Reply, Server};
+use glidenfs_kernels::ownership::valid::{Data, From, plan};
+use glidenfs_kernels::ownership::{
+    Boot, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId, Position, Principal,
+};
+
+/// Each byte of `lo .. hi` as the plan has it.
+fn bytes(log: &[Data], size_then: u64, lo: u64, hi: u64) -> Vec<Option<From>> {
+    let runs = plan(&log.to_vec(), size_then, lo, hi);
+    (lo..hi)
+        .map(|x| {
+            let run = runs.iter().find(|r| r.lo <= x && x < r.hi);
+            run.map(|r| r.from)
+        })
+        .collect()
+}
 
 #[test]
-fn valid_is_the_smallest_the_log_has_seen() {
-    for (size, truncates, valid) in [
-        (10, vec![], 10),
-        (10, vec![20], 10),
-        (10, vec![4, 8], 4),
-        (0, vec![5], 0),
-    ] {
-        assert_eq!(computed(size, &truncates), valid, "{size} {truncates:?}");
-    }
-    assert_eq!(source(3, true, 0), From::Ring);
-    assert_eq!(source(3, false, 4), From::Server);
-    assert_eq!(source(4, false, 4), From::Zero);
+fn a_truncate_cuts_the_writes_before_it() {
+    // Write 100 bytes, truncate to 10, grow to 100: byte 50 is a zero.
+    let log = [
+        Data::Write { at: 0, len: 100 },
+        Data::Truncate { size: 10 },
+        Data::Truncate { size: 100 },
+    ];
+    assert_eq!(bytes(&log, 0, 50, 51), [Some(From::Zero)]);
+    assert_eq!(
+        bytes(&log, 200, 9, 11),
+        [Some(From::Ring { entry: 0 }), Some(From::Zero)]
+    );
+}
+
+#[test]
+fn a_read_takes_the_newest_write_then_the_server_then_zeros() {
+    let log = [Data::Write { at: 2, len: 2 }, Data::Write { at: 3, len: 2 }];
+    let (old, new) = (From::Ring { entry: 0 }, From::Ring { entry: 1 });
+    let want = [From::Server, From::Server, old, new, new, From::Zero];
+    assert_eq!(bytes(&log, 2, 0, 6), want.map(Some));
 }
 
 #[test]
@@ -58,4 +81,90 @@ fn only_a_file_with_one_name_is_remembered() {
     for (links, known) in [(2, Some(chain.clone())), (0, Some(chain)), (1, None)] {
         assert!(touched(links, known).is_empty(), "{links}");
     }
+}
+
+fn chain(nodes: &[u64]) -> Node {
+    nodes.iter().map(|&n| NodeId(n)).collect()
+}
+
+/// Owner 1 asks for the folder `nodes` ends in.
+fn ask(s: Server, nodes: &[u64], busy: Vec<Node>, moving: Vec<Node>) -> (Server, Reply) {
+    let event = server::Event::Grant {
+        owner: OwnerId(1),
+        principal: Principal(1),
+        boot: Boot(1),
+        chain: chain(nodes),
+        busy,
+        moving,
+        revoked: false,
+        room: 1,
+    };
+    let (s, out) = server::step(s, event, Millis(0));
+    (s, out.reply)
+}
+
+#[test]
+fn a_file_of_unknown_folder_meets_every_other_grant() {
+    let (s, _) = ask(Server::new(LEASE), &[1, 2], Vec::new(), Vec::new());
+    for (who, admitted) in [(1, true), (9, false)] {
+        let event = server::Event::Access {
+            who: OwnerId(who),
+            touched: vec![Node::new()],
+            moves: false,
+        };
+        let (_, out) = server::step(s.clone(), event, Millis(0));
+        assert_eq!(out.reply == Reply::Admit, admitted, "{who}");
+    }
+}
+
+#[test]
+fn nothing_is_lent_while_a_file_of_unknown_folder_is_in_use() {
+    let (_, reply) = ask(Server::new(LEASE), &[1, 2], vec![Node::new()], Vec::new());
+    assert_eq!(reply, Reply::Refused);
+}
+
+#[test]
+fn a_folder_is_not_lent_under_a_running_move() {
+    // What is moving is above the folder asked for, the folder, or in it.
+    for moving in [&[1][..], &[1, 2, 3], &[1, 2, 3, 4]] {
+        let (_, reply) = ask(
+            Server::new(LEASE),
+            &[1, 2, 3],
+            Vec::new(),
+            vec![chain(moving)],
+        );
+        assert_eq!(reply, Reply::Refused, "{moving:?}");
+    }
+    let (_, reply) = ask(Server::new(LEASE), &[1, 2], Vec::new(), vec![chain(&[5])]);
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
+}
+
+#[test]
+fn due_lists_the_same_until_the_time_it_says() {
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let at = |now| Clock {
+        now: Millis(now),
+        generation: 0,
+    };
+    assert_eq!(holder::next_due(&holder, at(0)), None);
+    let event = holder::Event::Granted {
+        number: GrantId(1),
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        room: Room {
+            opens: 0,
+            locks: 0,
+            blocks: 0,
+            inodes: 0,
+        },
+    };
+    let (holder, _) = holder::step(holder, event, at(0));
+    // Two thirds of the lease are trusted; the last third of them renews.
+    let renew = LEASE.0 / 3;
+    assert_eq!(holder::next_due(&holder, at(0)), Some(Millis(renew)));
+    assert_eq!(holder::due(&holder, at(renew - 1)), []);
+    assert_eq!(holder::due(&holder, at(renew)), [Due::Renew]);
+    assert_eq!(holder::next_due(&holder, at(renew)), None);
 }

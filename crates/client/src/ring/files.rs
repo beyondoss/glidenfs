@@ -1,0 +1,145 @@
+//! Reading a file that has unsent changes: the kernel says of each byte whether
+//! it is the ring's, the server's or a zero.
+use super::Ring;
+use glidenfs_kernels::ownership::{
+    NodeId,
+    valid::{self, Data, From},
+};
+use glidenfs_wire::{attr::Time, codec::Xdr, owner::Change, xdr::Input};
+use std::{io, ops::Range, os::unix::fs::FileExt};
+
+/// What an entry does to its file's data.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Effect {
+    /// Nothing: a change of names or other attributes.
+    None,
+    /// Bytes written.
+    Write {
+        /// Where in the file.
+        offset: u64,
+        /// How many.
+        length: usize,
+        /// Where they start in the entry's change.
+        from: usize,
+    },
+    /// The length set.
+    Truncate { size: u64 },
+}
+
+impl Effect {
+    /// Of an entry's XDR: a time and a change.
+    pub(super) fn of(bytes: &[u8]) -> io::Result<Self> {
+        let malformed =
+            |_| io::Error::new(io::ErrorKind::InvalidData, "a whole entry does not decode");
+        let mut input = Input(bytes);
+        Time::decode(&mut input).map_err(malformed)?;
+        Ok(match Change::decode(&mut input).map_err(malformed)? {
+            Change::Write { offset, data, .. } => {
+                // The data is the last field, padded to four bytes.
+                let padded = data.0.len().next_multiple_of(4);
+                Self::Write {
+                    offset,
+                    length: data.0.len(),
+                    from: bytes.len() - padded,
+                }
+            }
+            Change::Setattr { set, .. } => {
+                set.size.map_or(Self::None, |size| Self::Truncate { size })
+            }
+            _ => Self::None,
+        })
+    }
+
+    /// Bytes of data written.
+    pub(super) fn written(self) -> u64 {
+        match self {
+            Self::Write { length, .. } => length as u64,
+            Self::None | Self::Truncate { .. } => 0,
+        }
+    }
+
+    pub(super) fn is_data(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// What a read still needs after the ring has given what it has.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Plan {
+    /// Offsets in the file to read from the server; a byte past the server's
+    /// end is a zero.
+    pub server: Vec<Range<u64>>,
+    released: u64,
+}
+
+impl Ring {
+    /// Whether entries have left since `plan` was made: the server's bytes read
+    /// for it may then be older than what left, so the read is made again.
+    pub fn stale(&self, plan: &Plan) -> bool {
+        plan.released != self.released
+    }
+
+    /// Fill `into`, the bytes of `node` from `offset`, with what the log holds
+    /// and with zeros, and say what is the server's to fill.
+    pub fn read(&self, node: NodeId, offset: u64, into: &mut [u8]) -> io::Result<Plan> {
+        let end = offset.saturating_add(into.len() as u64);
+        let mut plan = Plan {
+            server: Vec::new(),
+            released: self.released,
+        };
+        let Some(positions) = self.data.get(&node) else {
+            if offset < end {
+                plan.server.push(offset..end);
+            }
+            return Ok(plan);
+        };
+        let metas: Vec<_> = positions.iter().filter_map(|p| self.meta(*p)).collect();
+        let size_then = metas.first().map_or(0, |m| m.stamp.size_before);
+        // Positions of this index hold data changes only, so `data` is one for
+        // one with `metas` and the plan's entry numbers index both.
+        let data: Vec<Data> = metas
+            .iter()
+            .map(|m| match m.effect {
+                Effect::Write { offset, length, .. } => Data::Write {
+                    at: offset,
+                    len: length as u64,
+                },
+                Effect::Truncate { size } => Data::Truncate { size },
+                Effect::None => Data::Write { at: 0, len: 0 },
+            })
+            .collect();
+        for run in valid::plan(&data, size_then, offset, end) {
+            match run.from {
+                From::Ring { entry } => {
+                    let meta = metas.get(entry);
+                    let Some((
+                        meta,
+                        Effect::Write {
+                            offset: at, from, ..
+                        },
+                    )) = meta.map(|m| (m, m.effect))
+                    else {
+                        return Err(io::Error::other("a byte of an entry that writes none"));
+                    };
+                    let start = meta.at + (super::format::HEADER + from) as u64;
+                    let to = part(into, offset, run.lo..run.hi)?;
+                    self.file(meta.segment)?
+                        .read_exact_at(to, start + (run.lo - at))?;
+                }
+                From::Server => plan.server.push(run.lo..run.hi),
+                From::Zero => part(into, offset, run.lo..run.hi)?.fill(0),
+            }
+        }
+        plan.server.sort_by_key(|r| r.start);
+        Ok(plan)
+    }
+}
+
+/// The bytes of `into`, which starts at `offset` of the file, that are `run`.
+fn part(into: &mut [u8], offset: u64, run: Range<u64>) -> io::Result<&mut [u8]> {
+    let index = |at: u64| usize::try_from(at - offset).ok();
+    index(run.start)
+        .zip(index(run.end))
+        .and_then(|(lo, hi)| into.get_mut(lo..hi))
+        .ok_or_else(|| io::Error::other("a run outside its read"))
+}
