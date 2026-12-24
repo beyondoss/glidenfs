@@ -766,7 +766,7 @@ impl Talk {
                 self.ended = Some(Ended::Version(version));
                 Ok(())
             }
-            Hello::Unknown { .. } => {
+            Hello::Unknown => {
                 self.greeted = true;
                 self.releasing.clear();
                 self.event(owner, host, Event::Unknown)

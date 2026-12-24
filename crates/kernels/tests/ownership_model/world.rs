@@ -113,6 +113,10 @@ pub struct Scenario {
     pub flush_fails: u8,
     /// Nothing gives anyone a cause to lose work.
     pub calm: bool,
+    /// The server does not know which folder the plain client's file is in.
+    pub unplaced: bool,
+    /// A plain move is admitted and runs for a while before it lands.
+    pub long_moves: bool,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -149,6 +153,8 @@ pub const NOTHING: Scenario = Scenario {
     flush_fails: 0,
     days: 0,
     calm: false,
+    unplaced: false,
+    long_moves: false,
 };
 
 /// What the plain client does.
@@ -379,6 +385,8 @@ pub struct World {
     /// Requests of the plain client not yet made, as a bit set.
     pub todo: u8,
     pub delegated: Option<At>,
+    /// What a plain move that was admitted and has not landed is on.
+    pub moving: Option<At>,
     /// The server knows of the delegation (false after a restart until
     /// reclaimed).
     pub known: bool,
@@ -445,6 +453,8 @@ pub enum Action {
     Want(Use),
     Try,
     Done,
+    /// The running plain move lands.
+    Moved,
     Tick,
     Crash(usize),
     /// The guest crashes and boots again, keeping all its log or none.
@@ -503,6 +513,7 @@ impl World {
             waiting: None,
             todo: (1u8 << s.plain.len()) - 1,
             delegated: None,
+            moving: None,
             known: true,
             plain_locked: false,
             net: BTreeSet::new(),

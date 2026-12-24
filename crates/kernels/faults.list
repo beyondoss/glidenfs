@@ -104,7 +104,6 @@ mut_ownership_crossing_holds_own
 mut_ownership_crossing_unheld
 mut_ownership_release_under_crossing
 mut_ownership_name_before_link
-mut_ownership_valid_skips_truncates
 mut_ownership_many_names_remembered
 mut_ownership_lost_id_skipped
 mut_ownership_mark_moves_back
@@ -116,3 +115,7 @@ mut_lanes_uncapped
 mut_resume_any_token
 mut_resume_any_epoch
 mut_resume_any_policy
+mut_ownership_unplaced_admitted
+mut_ownership_unplaced_busy_lent
+mut_ownership_moving_above_lent
+mut_ownership_renew_slept_past
