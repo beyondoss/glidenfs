@@ -534,8 +534,18 @@ impl Server {
             inv(result),
             result.last.0 == 0,
     {
+        Server::after(lease, GrantId(0))
+    }
+
+    /// The same, for one that may have had a table and lost it: holders still
+    /// remember its numbers, so `given` is past any it can have given.
+    pub fn after(lease: Millis, given: GrantId) -> (result: Server)
+        ensures
+            inv(result),
+            result.last == given,
+    {
         Server {
-            last: GrantId(0),
+            last: given,
             grants: Vec::new(),
             logs: Vec::new(),
             floor: Position(0),

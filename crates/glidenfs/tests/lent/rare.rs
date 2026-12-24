@@ -3,7 +3,7 @@
 //! or forgets, a mapping written while its folder is taken back.
 use super::{PATIENCE, again, borrow, check, contents, counts, joined, signal_server, variable};
 use glidenfs_client::probe::{self, Point};
-use rustix::process::Signal;
+use rustix::{io::Errno, process::Signal};
 use std::{
     cell::Cell,
     fs::{self, File, OpenOptions},
@@ -668,6 +668,50 @@ fn after_reboot(holder: &Path, export: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A server whose table of owners is destroyed keeps every synced file. What
+/// a holder answered alone and had not synced is lost, since no holder can know
+/// of it before the server answers again, and the program hears it at fsync.
+/// Work begun after that is lent again, under a new owner.
+fn before_forgotten(holder: &Path) -> io::Result<()> {
+    fs::create_dir(holder)?;
+    borrow(holder)?;
+    let kept = File::create(holder.join("kept"))?;
+    kept.write_all_at(b"kept", 0)?;
+    kept.sync_all()?;
+    File::open(holder)?.sync_all()
+}
+
+/// With no server: write, say so, and sync once it is back.
+fn lost_forgotten(dir: &Path, holder: &Path) -> io::Result<()> {
+    let unsent = File::create(holder.join("unsent"))?;
+    unsent.write_all_at(b"unsent", 0)?;
+    fs::write(dir.join("written"), "")?;
+    let began = Instant::now();
+    while !dir.join("restarted").exists() {
+        check(|| "no restart was said".into(), began.elapsed() < LONG)?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    let synced = unsent.sync_all();
+    check(
+        || format!("the fsync of a lost file said {synced:?}"),
+        matches!(&synced, Err(e) if e.raw_os_error() == Some(Errno::IO.raw_os_error())),
+    )
+}
+
+fn after_forgotten(holder: &Path, export: &Path) -> io::Result<()> {
+    check(
+        || "a synced file changed".into(),
+        fs::read(export.join("kept"))? == b"kept" && fs::read(holder.join("kept"))? == b"kept",
+    )?;
+    check(
+        || "a change of a forgotten owner reached the server".into(),
+        !export.join("unsent").try_exists()?,
+    )?;
+    borrow(holder)?;
+    println!("LENT lent again under a new owner");
+    Ok(())
+}
+
 pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?).join("v000");
     let in_a = |name: &str| dir.join("a").join(name);
@@ -694,16 +738,9 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),
-        "before-forgotten" => {
-            fs::create_dir(in_a("forgotten"))?;
-            borrow(&in_a("forgotten"))?;
-            File::open(in_a("forgotten"))?.sync_all()
-        }
-        "after-forgotten" => {
-            borrow(&in_a("forgotten"))?;
-            println!("LENT lent again under a new owner");
-            Ok(())
-        }
+        "before-forgotten" => before_forgotten(&in_a("forgotten")),
+        "lost-forgotten" => lost_forgotten(dir, &in_a("forgotten")),
+        "after-forgotten" => after_forgotten(&in_a("forgotten"), &export.join("forgotten")),
         _ => Err(io::Error::other(format!("no phase {phase}"))),
     }
 }
@@ -711,10 +748,15 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
 /// Run one phase as its own process: a parent that held a file of a mount
 /// open would hang the worker it starts.
 pub(crate) fn run(dir: &Path, phase: &str, server: u32) -> io::Result<()> {
-    let status = again("program")?
+    let status = command(dir, phase, server)?.status()?;
+    check(|| format!("{phase} ended: {status}"), status.success())
+}
+
+pub(crate) fn command(dir: &Path, phase: &str, server: u32) -> io::Result<Command> {
+    let mut command = again("program")?;
+    command
         .env(super::DIR, dir)
         .env(super::PID, server.to_string())
-        .env(PHASE, phase)
-        .status()?;
-    check(|| format!("{phase} ended: {status}"), status.success())
+        .env(PHASE, phase);
+    Ok(command)
 }

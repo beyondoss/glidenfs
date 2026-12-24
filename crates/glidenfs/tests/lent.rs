@@ -538,7 +538,22 @@ fn parent() -> io::Result<()> {
         server.kill()?;
         let forgotten = forget_owners(server.root())?;
         check(|| "the server kept no owners".into(), forgotten > 0)?;
+        let mut lost = rare::command(&dir, "lost-forgotten", server.id())?.spawn()?;
+        let began = Instant::now();
+        while !dir.join("written").exists() {
+            check(
+                || "nothing was written with no server".into(),
+                began.elapsed() < PATIENCE && lost.try_wait()?.is_none(),
+            )?;
+            thread::sleep(Duration::from_millis(10));
+        }
         server.restart()?;
+        fs::write(dir.join("restarted"), "")?;
+        let status = lost.wait()?;
+        check(
+            || format!("the lost program ended: {status}"),
+            status.success(),
+        )?;
         rare::run(&dir, "after-forgotten", server.id())?;
     }
     for name in ["a", "b"] {

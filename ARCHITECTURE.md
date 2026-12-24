@@ -1816,6 +1816,13 @@ of an owner's log outlives its grants, so a late message still meets the boot
 and position it belongs to; it goes when the owner is over. A server that has
 no row says so, and the holder gives up what it had.
 
+**A server whose table is destroyed** keeps every synced file. What a holder
+answered alone and had not synced is lost: no holder can know of it before the
+server answers again, and the program hears it at its next fsync. HELLO goes
+before any change, so nothing of it lands on what others did since. A holder
+refuses a grant number up to the last it saw, so a table that is not there
+starts its numbers from the clock, past any a lost one gave.
+
 **An owner that does not give back.** Once somebody is told to wait for a
 recalled grant, its owner has one lease to make progress: a change of its log
 that ran, or a page of ADOPT that handed over something new. Progress starts the

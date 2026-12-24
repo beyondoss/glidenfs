@@ -126,6 +126,21 @@ fn a_file_open_at_a_loss_stays_gone() {
     assert!(!gone(h.losses, h.losses), "a file opened since is served");
 }
 
+/// Holders remember the numbers of a table that was lost.
+#[test]
+fn a_table_started_after_a_lost_one_gives_later_numbers() {
+    let (_, reply) = ask(
+        Server::after(LEASE, GrantId(100)),
+        &[1],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(
+        matches!(reply, Reply::Granted { number, .. } if number.0 > 100),
+        "{reply:?}"
+    );
+}
+
 fn chain(nodes: &[u64]) -> Node {
     nodes.iter().map(|&n| NodeId(n)).collect()
 }

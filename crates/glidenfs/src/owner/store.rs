@@ -18,7 +18,11 @@ use glidenfs_kernels::ownership::{
 };
 use glidenfs_wire::xdr::{Coded, Malformed};
 use rustix::fs::OFlags;
-use std::{io, io::Read};
+use std::{
+    io,
+    io::Read,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 const NAME: &str = "ownership";
 const TEMPORARY: &str = "ownership.new";
@@ -124,7 +128,7 @@ impl Store {
     /// on disk before the table is used.
     pub(super) fn load(&mut self, lease: Millis, lends: bool) -> io::Result<(Server, bool)> {
         let Some(file) = self.directory.existing(NAME, OFlags::RDONLY)? else {
-            return Ok((Server::new(lease), false));
+            return Ok((Server::after(lease, unused_numbers()?), false));
         };
         let mut bytes = Vec::new();
         file.take(LARGEST + 1).read_to_end(&mut bytes)?;
@@ -132,7 +136,7 @@ impl Store {
             return Err(invalid("ownership table too large"));
         }
         if bytes == NO_RECORD {
-            return Ok((Server::new(lease), false));
+            return Ok((Server::after(lease, unused_numbers()?), false));
         }
         let mut server =
             decode(&bytes, lease).map_err(|Malformed| invalid("ownership table malformed"))?;
@@ -162,6 +166,18 @@ impl Store {
         let held = !server.grants.is_empty() || !server.logs.is_empty();
         Ok((server, held))
     }
+}
+
+/// Where an export with no table starts its grant numbers: microseconds since
+/// 1970, which is past every number a lost table gave unless it gave more than
+/// one a microsecond.
+fn unused_numbers() -> io::Result<GrantId> {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    u64::try_from(since.as_micros())
+        .map(GrantId)
+        .map_err(io::Error::other)
 }
 
 fn mark_name(owner: OwnerId) -> String {
