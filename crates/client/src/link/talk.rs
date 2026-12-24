@@ -13,9 +13,9 @@ use glidenfs_kernels::ownership::{
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{
-        self as wire, ADOPTS, AdoptArgs, AdoptLock, AdoptOpen, Adopted, Answer, Applied, ApplyArgs,
-        Boot, GrantArgs, Granted, Hello, HelloArgs, List, Object, ReleaseArgs, RenewArgs, Renewed,
-        Seq, SessionId, SyncArgs, procedure,
+        self as wire, ADOPTS, AdoptArgs, AdoptLock, AdoptOpen, Adopted, Answer, Applied, Apply,
+        ApplyArgs, Boot, GrantArgs, Granted, Hello, HelloArgs, List, Object, ReleaseArgs, Released,
+        RenewArgs, Renewed, Seq, SessionId, SyncArgs, procedure,
     },
     status::{ACCESS, DELAY, STALE},
     xdr::{Input, Status},
@@ -633,8 +633,22 @@ impl Talk {
                     self.applies_out = self.applies_out.saturating_sub(1);
                     self.applied_heard = now;
                 }
-                match answer::<Applied<'_>>(results)? {
-                    Answer::Done(applied) => self.applied(owner, host, &applied),
+                match answer::<Apply<'_>>(results)? {
+                    Answer::Done(Apply::Taken(applied)) => self.applied(owner, host, &applied),
+                    // Of a pass already abandoned: that change was sent again.
+                    Answer::Done(Apply::Unplaced { .. }) if pass != self.pass => Ok(()),
+                    Answer::Done(Apply::Unplaced { at }) => {
+                        if !host.place(Position(at.seq.0))? {
+                            log(format_args!(
+                                "owner link: the server cannot place {}",
+                                at.seq.0
+                            ));
+                            return self.event(owner, host, Event::Failed);
+                        }
+                        self.applies_out = 0;
+                        self.rewind();
+                        Ok(())
+                    }
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                     Answer::Refused(status) => {
                         if pass == self.pass {
@@ -666,9 +680,9 @@ impl Talk {
             Asked::Adopt { number } => self.page_adopted(owner, host, number, results, now),
             Asked::Release { number } => {
                 self.released_out.remove(&number);
-                match answer::<()>(results)? {
+                match answer::<Released>(results)? {
                     // Stale: the server no longer has it, which is the same.
-                    Answer::Done(()) | Answer::Refused(STALE) => {
+                    Answer::Done(_) | Answer::Refused(STALE) => {
                         self.releasing.remove(&number);
                         Ok(())
                     }
@@ -863,6 +877,8 @@ impl Talk {
             blocks: granted.room.blocks,
             inodes: granted.room.inodes,
         };
+        // Said, so that a run shows whether it worked from a lent folder.
+        log(format_args!("lent: grant {}", granted.grant.0));
         let event = Event::Granted {
             number: GrantId(granted.grant.0),
             node: host.lent(&granted.node),

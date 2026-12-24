@@ -28,13 +28,15 @@ use std::{
     io,
     sync::{Arc, Mutex, OnceLock, Weak},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The first pause before a call refused for now is made again.
 const PAUSE: Duration = Duration::from_millis(10);
 /// And the longest.
 const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+/// The longest a worker waits for the server to give back its root.
+const ROOT_PATIENCE: Duration = Duration::from_secs(120);
 
 /// What a request is answered with.
 #[derive(Debug)]
@@ -139,24 +141,15 @@ fn groups_of(pid: u32) -> Vec<u32> {
 }
 
 impl Mount {
-    /// Serve `owner`'s nodes from `client`'s export, whose folder `root` the
-    /// mount's root is.
+    /// Serve `owner`'s nodes from `client`'s export. [`Mount::find_root`] says
+    /// which folder of it, before the first request.
     pub fn new(
         client: Arc<Client>,
         owner: Arc<Owner>,
-        root: &[&[u8]],
         mount: ring::Mount,
         notifier: Notifier,
     ) -> io::Result<Arc<Self>> {
         client.follow_losses(owner.losses());
-        let cred = Cred::default();
-        let to_io = |e: nfs::Error| io::Error::other(e);
-        let mut node = client.root(&cred).map_err(to_io)?;
-        for name in root {
-            node = client.lookup(&cred, &node.handle, name).map_err(to_io)?;
-        }
-        let handle = handle(&node.handle)?;
-        owner.state().tree.root(handle, node.attr)?;
         // Every request at the server of a worker that died is over or made
         // again under a new name.
         let crossed: Vec<_> = owner.holder(|h| h.crossings.iter().map(|c| c.id).collect());
@@ -214,6 +207,32 @@ impl Mount {
             .set(later)
             .map_err(|_| io::Error::other("started twice"))?;
         Ok(mount)
+    }
+
+    /// Learn which folder the mount's root is, unless a predecessor did. The
+    /// server may hold it lent to this very owner, and then answers once the
+    /// link has given it back: so the link runs first.
+    pub fn find_root(&self, names: &[&[u8]]) -> io::Result<()> {
+        if self.owner.state().tree.handle(ROOT).is_some() {
+            return Ok(());
+        }
+        let cred = Cred::default();
+        let find = || {
+            let mut node = self.client.root(&cred)?;
+            for name in names {
+                node = self.client.lookup(&cred, &node.handle, name)?;
+            }
+            Ok(node)
+        };
+        let deadline = Instant::now() + ROOT_PATIENCE;
+        let node: nfs::Node = loop {
+            match find() {
+                Err(nfs::Error::Later) if Instant::now() < deadline => thread::sleep(PAUSE),
+                found => break found.map_err(|e: nfs::Error| io::Error::other(e))?,
+            }
+        };
+        let handle = handle(&node.handle)?;
+        self.owner.state().tree.root(handle, node.attr)
     }
 
     fn run(&self, request: Request) {

@@ -19,7 +19,7 @@ mod talk;
 pub use crate::nfs::{Cred, Route};
 use crate::{log, owner::Owner, sync::lock, tree::Handle};
 use glidenfs_kernels::ownership::{
-    GrantId, Node,
+    GrantId, Node, Position,
     holder::{Clock, Event},
 };
 use glidenfs_wire::owner::{AdoptLock, Adopted, Made, OwnerId, SessionId};
@@ -81,6 +81,10 @@ pub trait Host: Send + Sync {
     fn lent(&self, fileids: &[u64]) -> Node;
     /// What `grant` alone protects.
     fn adoption(&self, grant: GrantId) -> Adoption;
+    /// The server cannot tell which folder a file of the change at `at` is
+    /// in: look the file up by a name it has there, which makes the server
+    /// remember. False: it has no such name.
+    fn place(&self, at: Position) -> io::Result<bool>;
     /// The server has a page of it, under these stateids.
     fn adopted(&self, grant: GrantId, page: &Adopted) -> io::Result<()>;
 }

@@ -84,7 +84,8 @@ impl Mount {
         }
     }
 
-    /// READDIR of a lent folder, from the tree once it has every name.
+    /// READDIR of a lent folder, from the tree once it has every name; else
+    /// from the server, which has to have what was logged first.
     pub(super) fn list(
         &self,
         asked: &mut Asked<'_, '_>,
@@ -104,7 +105,10 @@ impl Mount {
         {
             return Ok(Some(Reply::Data(data)));
         }
-        self.to_server_after_all(asked, Subject::Object(node))
+        // Listed by the server, once it has what was logged: nothing has to
+        // be given back for that.
+        self.settle(asked.unique)?;
+        Ok(None)
     }
 
     /// The listing from the tree; `None` if it does not have every name.
