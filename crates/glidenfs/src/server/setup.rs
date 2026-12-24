@@ -1,4 +1,5 @@
 //! The command line, checked, and the exports built from it.
+#[cfg(feature = "fixture")]
 use super::access::Peers;
 #[cfg(feature = "krb5i")]
 use super::control;
@@ -7,7 +8,6 @@ use super::{
     access::{Access, attested, tenant_path},
     admission, revocation, run_listeners, usage,
 };
-#[cfg(feature = "fixture")]
 use crate::export::Start;
 use crate::volume::Token;
 use crate::{rpc, volume::VolumeRoot};

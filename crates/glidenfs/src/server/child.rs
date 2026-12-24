@@ -3,7 +3,7 @@
 //! Stdin is a socket: the listener arrives on it (`SCM_RIGHTS`), with it the
 //! namespace and two mounts of a handed-over export, then the controller's
 //! lines. Stdout carries `READY IDENTITY`, `BEAT BUSY` or `BEAT IDLE` and
-//! revocation answers back. The supervisor keeps its own copy of the listener, so a
+//! revocation answers back, and `SAVED TOKEN` as a clean stop ends. The supervisor keeps its own copy of the listener, so a
 //! connection that arrives while no process runs waits instead of being
 //! refused.
 #[cfg(feature = "fixture")]
