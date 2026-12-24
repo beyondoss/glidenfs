@@ -39,7 +39,7 @@ EXPORT = "v000/d000"  # relative to the NFS root: the pseudo-root's v000 export,
 UID = 1000
 SKIP_IDENTICAL = "no unflushed writes, identical to the exact cut"
 SKIP_MAX_RED = "--max-red reached"
-# A second client whose first CREATE_SESSION is the last thing before the first cut, and the file
+# A second client whose first OPEN is the last thing before the first cut, and the file
 # it reclaims: beside the export's directory, so outside what the workload's model sees.
 WITNESS, WITNESS_FILE = 9, "v000/witness"
 # --confined PREPARE: the server runs as a release serves, handed over by
@@ -175,7 +175,8 @@ class Recorder:
             # Its record is the last thing written before the cut at "start": no later sync hides a
             # record the server answered for before it was durable.
             witness = nfs4.Client(self.a.port, WITNESS)
-            witness.setup(reclaim_complete=False)
+            witness.setup()
+            witness.open("v000", "witness", access=1)
             self.mark("start")
             ops = model.random_workload(self.a.workload_seed, self.a.ops) if self.a.workload_seed else model.workload()
             for o in ops:
@@ -525,8 +526,8 @@ class Cutter:
 
     def reclaim(self, res, port):
         """RFC 8881 8.4.3: the server records its clients in stable storage, so a client whose
-        session was created before the failure may reclaim after it; NFS4ERR_NO_GRACE says the
-        record was lost."""
+        OPEN was answered before the failure may reclaim it; NFS4ERR_NO_GRACE says the record
+        was lost."""
         witness = nfs4.Client(port, WITNESS)
         witness.setup(reclaim_complete=False)
         # OPEN4_NOCREATE, CLAIM_PREVIOUS with no delegation, to read.
