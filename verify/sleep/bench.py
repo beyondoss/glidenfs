@@ -194,9 +194,10 @@ class Bench:
 
     def put_away(self):
         """Between cases: no volume stays mounted or attached."""
+        alive = self.gfs.proc.poll() is None
         for v in self.volumes:
             sh("umount", "-l", v.root, check=False)
-            if v.pool and v.attached():
+            if alive and v.pool and v.attached():
                 api("DELETE", f"/api/exports/{v.name}?{v.q()}")
 
     def teardown(self):
