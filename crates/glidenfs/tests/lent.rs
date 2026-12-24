@@ -494,12 +494,17 @@ struct SmallVolume(PathBuf);
 impl SmallVolume {
     fn at(volume: &Path) -> io::Result<Self> {
         let image = volume.with_extension("img");
-        let made = Command::new("truncate")
+        let tool = |name: &str| {
+            let mut command = Command::new(name);
+            command.env("PATH", "/usr/sbin:/sbin:/usr/bin:/bin");
+            command
+        };
+        let made = tool("truncate")
             .args(["-s", SMALL_VOLUME])
             .arg(&image)
             .status()?;
         check(|| format!("truncate: {made}"), made.success())?;
-        let made = Command::new("mkfs.ext4")
+        let made = tool("mkfs.ext4")
             .arg("-q")
             .arg("-F")
             .arg(&image)
@@ -517,7 +522,7 @@ impl SmallVolume {
 
 impl Drop for SmallVolume {
     fn drop(&mut self) {
-        let _ = Command::new("umount").arg(&self.0).status();
+        let _ = Command::new("umount").env("PATH", "/usr/sbin:/sbin:/usr/bin:/bin").arg(&self.0).status();
     }
 }
 
