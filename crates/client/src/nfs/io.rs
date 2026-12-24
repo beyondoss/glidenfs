@@ -1,5 +1,5 @@
-//! READ, WRITE and COMMIT. A large transfer is split over several slots, and
-//! so over several connections: one TCP flow is slower than the disks behind.
+//! READ, WRITE and COMMIT. A large transfer is split over several slots, so
+//! that several parts are at the server at once, on the one connection.
 //!
 //! The client keeps no written data. A WRITE that was not stable is durable
 //! once a COMMIT answers with the verifier its [`Written`] carries; with
@@ -8,7 +8,7 @@ use super::{
     Class, Client, Cred, Error, OpenId, Result, Session, SessionId, Stateid,
     compound::Ops,
     open::Target,
-    session::{Answer, Finished, Pending},
+    session::{Answer, Finished, Patience, Pending},
 };
 use glidenfs_kernels::opcode::OpCode;
 use std::{collections::VecDeque, sync::Arc};
@@ -82,7 +82,7 @@ impl Reader {
         self.ahead = ahead(self.ahead, offset == self.end);
         let wanted = offset.saturating_add(into.len() as u64);
         let mut filled = 0;
-        let deadline = std::time::Instant::now() + self.client.patience;
+        let mut patience = Patience::new(self.client.patience);
         while filled < into.len() {
             let at = offset + filled as u64;
             let rest = into.get_mut(filled..).unwrap_or_default();
@@ -96,11 +96,14 @@ impl Reader {
                     self.ask(wanted.saturating_add(self.ahead.into()))?;
                     self.take()?;
                     self.client.check_revoked();
-                    if std::time::Instant::now() >= deadline {
+                    if patience.out() {
                         return Err(Error::Unreachable(None));
                     }
                 }
-                (copied, _) => filled += copied,
+                (copied, _) => {
+                    filled += copied;
+                    patience.renew();
+                }
             }
         }
         self.end = offset + filled as u64;
@@ -276,7 +279,7 @@ impl Client {
     /// `stable`, else after a [`Client::commit`]. [`Error::Later`]: write it
     /// all again after a pause.
     pub fn write(&self, open: OpenId, offset: u64, data: &[u8], stable: bool) -> Result<Written> {
-        let deadline = std::time::Instant::now() + self.patience;
+        let mut patience = Patience::new(self.patience);
         loop {
             let session = self.session()?;
             match self.write_round(session, open, offset, data, stable)? {
@@ -290,7 +293,7 @@ impl Client {
                     }
                 }
             }
-            if std::time::Instant::now() >= deadline {
+            if patience.out() {
                 return Err(Error::Unreachable(None));
             }
         }

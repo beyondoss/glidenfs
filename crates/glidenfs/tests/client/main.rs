@@ -206,9 +206,8 @@ fn calls_keep_their_connections() -> Outcome {
     for _ in 0..50 {
         one.getattr(&me, &root)?;
     }
-    // EXCHANGE_ID, CREATE_SESSION and at most one for each of the 8 slots.
-    let accepted = faults.accepted.load(Ordering::SeqCst);
-    assert!(accepted <= 10, "{accepted} connections");
+    // EXCHANGE_ID, CREATE_SESSION and every slot's calls on the one.
+    assert_eq!(faults.accepted.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

@@ -10,11 +10,11 @@ use super::{
     Class, Client, Cred, Error, OpenState, Opened, Result, Unique,
     compound::Ops,
     open::{close_ops, opened},
-    session::{Answer, Backoff, Finished, Later, Pending},
+    session::{Answer, Backoff, Finished, Later, Patience, Pending},
 };
 use crate::{log, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
-use std::{collections::HashSet, sync::atomic::Ordering, time::Instant};
+use std::{collections::HashSet, sync::atomic::Ordering};
 
 /// What an earlier process left.
 #[derive(Default)]
@@ -46,7 +46,7 @@ impl Request<'_> {
         client.check_revoked();
         // The request the server still runs.
         let mut running: Option<Pending> = None;
-        let deadline = Instant::now() + client.patience;
+        let mut patience = Patience::new(client.patience);
         let mut backoff = Backoff::new(client.patience);
         loop {
             let ops = build()?;
@@ -86,7 +86,7 @@ impl Request<'_> {
                 }
                 Finished::Again => {}
             }
-            if Instant::now() >= deadline {
+            if patience.out() {
                 return Err(Error::Unreachable(None));
             }
         }

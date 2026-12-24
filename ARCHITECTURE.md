@@ -1851,8 +1851,20 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   is marked lost and counted.
 * **Revoked state** is announced by SEQUENCE's status flags: the client tests
   its stateids, marks the lost opens and frees what was revoked.
-* **Large reads and writes** are split over slots, each with its own TCP
-  connection. Sequential reads fetch ahead, from 128 KiB doubling to 4 MiB.
+* **One connection** carries every slot's calls, matched by xid (the owner
+  link has its own, so a client holds two; while one is replaced the server may
+  briefly count the old one too). There is no thread for it: of those waiting
+  for a reply one reads, leaves the others theirs and passes the reading on. A
+  sender whose socket is full reads meanwhile if nobody else does.
+* **When that connection fails**, every call out on it is unanswered, once, and
+  the next send opens one new connection. It fails when the reader gets no byte
+  for the route's `stall`, when a send makes no progress for as long, or when a
+  call has waited the client's patience: a slow call alone does not fail it
+  while others are answered, as nothing is sent again on the connection it is
+  on. The time for trying again runs from the failure, not from the send.
+* **Large reads and writes** are split over slots, so several parts are at the
+  server at once. Sequential reads fetch ahead, from 128 KiB doubling to
+  4 MiB.
 
 ## What would qualify a release?
 
