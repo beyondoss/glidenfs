@@ -5,12 +5,12 @@ use super::{PATIENCE, again, borrow, check, contents, joined, signal, variable};
 use glidenfs_client::probe::{self, Point};
 use rustix::process::Signal;
 use std::{
+    cell::Cell,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
