@@ -238,6 +238,9 @@ fn mapped(dir: &Path, n: usize) -> io::Result<()> {
 const FLOCK: &str = "73 ";
 const PWRITE: &str = "18 ";
 const MSYNC: &str = "26 ";
+/// No system call: a page fault, where dirtying a mapping waits for the pages
+/// it wrote before to be written back.
+const FAULT: &str = "-1 ";
 
 /// Whether the process is in the system call `number`.
 fn blocked(child: &Child, number: &str) -> bool {
@@ -276,23 +279,8 @@ impl Programs {
 
     fn all_wait(&self) -> bool {
         let each = |all: &[Child], call| all.iter().all(|c| blocked(c, call));
-        each(&self.locking, FLOCK) && each(&self.direct, PWRITE) && each(&self.mapped, MSYNC)
-    }
-
-    /// Where each program that does not wait is, for a failure.
-    fn astray(&mut self) -> String {
-        let calls = std::iter::repeat_n(FLOCK, self.locking.len())
-            .chain(std::iter::repeat_n(PWRITE, self.direct.len()))
-            .chain(std::iter::repeat_n(MSYNC, self.mapped.len()));
-        let mut all = String::new();
-        for (n, (program, call)) in self.all().zip(calls.collect::<Vec<_>>()).enumerate() {
-            if !blocked(program, call) {
-                let at = std::fs::read_to_string(format!("/proc/{}/syscall", program.id()));
-                let ended = program.try_wait();
-                all.push_str(&format!("{n}: {call}not {at:?} {ended:?}; "));
-            }
-        }
-        all
+        let mapped = |c: &Child| blocked(c, MSYNC) || blocked(c, FAULT);
+        each(&self.locking, FLOCK) && each(&self.direct, PWRITE) && self.mapped.iter().all(mapped)
     }
 
     fn all(&mut self) -> impl Iterator<Item = &mut Child> {
@@ -358,8 +346,7 @@ fn cells(
     programs: &mut Programs,
 ) -> io::Result<()> {
     programs.start(dir)?;
-    until("all wait", || programs.all_wait())
-        .map_err(|e| io::Error::other(format!("{e}: {}", programs.astray())))?;
+    until("all wait", || programs.all_wait())?;
     answered(dir)?;
     let first = killed(programs.locking.pop())?;
     // A write that waits is interrupted as a lock is.
