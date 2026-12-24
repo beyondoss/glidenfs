@@ -241,7 +241,8 @@ def reclaimed(step, held):
     check(f"{step}-old-client-writes", ok, why)
     st = open_as(client, "held", 1, 2)
     check(f"{step}-old-open-is-reclaimed", st == SHARE_DENIED, f"a deny-write open answered {st}")
-    st = open_as(client, "victim", 1, 0)
+    # Not `victim`: this client never closes, and what is open keeps its blocks.
+    st = open_as(client, "other", 1, 0)
     check(f"{step}-new-client-opens", st == nfs.OK, f"OPEN answered {st}")
 
 
@@ -260,12 +261,14 @@ ours, server, said = start()
 mount(f"vers=4.1,port={PORT},noac,lookupcache=none")
 seed()
 assert as_user(CLIENT, lambda: put(f"{MNT}/work/victim", 1 << 20))[0] == "ok"
+assert as_user(CLIENT, lambda: put(f"{MNT}/work/other", 4096))[0] == "ok"
 held = os.open(f"{MNT}/work/held", os.O_RDWR | os.O_CREAT | os.O_SYNC, 0o666)
 os.write(held, b"h" * 4096)
 fcntl.lockf(held, fcntl.LOCK_EX)
 print(f"filled: {fill()} volume {free()}", flush=True)
 s = os.statvfs(ROOT)
-check("volume-is-full", (s.f_bavail if mode == "blocks" else s.f_ffree) == 0, free())
+# ext4 can leave a cluster or two that no request fits.
+check("volume-is-full", (s.f_bavail * s.f_frsize < 8192 if mode == "blocks" else s.f_ffree == 0), free())
 kept_from_clients("running")
 
 # The export's process dies: the supervisor starts it again.

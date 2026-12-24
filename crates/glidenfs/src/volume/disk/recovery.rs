@@ -1,7 +1,7 @@
 //! What an export with recovery keeps in its private directory: the key its
 //! handles are checked with, and from it the identity of its records.
-use super::*;
 use super::revocation;
+use super::*;
 use crate::volume::{object, resume, snapshot};
 use std::io::Read;
 
