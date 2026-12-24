@@ -308,6 +308,11 @@ impl Mount {
         if directory && self.is_folder(victim) && !self.fill(asked, victim, grant)? {
             return self.to_server_after_all(asked, Subject::Name(folder, name));
         }
+        // The server holds its own open's file when it removes the last name;
+        // a change applied for a holder does not.
+        if self.open_at_server(victim) {
+            return self.to_server_after_all(asked, Subject::Name(folder, name));
+        }
         let mut state = self.owner.state();
         match (directory, is_folder(&state, victim)) {
             (true, false) => return fail(Errno::NOTDIR),
@@ -365,6 +370,9 @@ impl Mount {
                 return self.to_server_after_all(asked, subject);
             }
         }
+        if over.is_some_and(|over| self.open_at_server(over)) {
+            return self.to_server_after_all(asked, subject);
+        }
         let mut state = self.owner.state();
         if let Some(over) = over {
             match (is_folder(&state, source), is_folder(&state, over)) {
@@ -390,6 +398,11 @@ impl Mount {
             Appended::Done => done(),
             Appended::Elsewhere => Ok(None),
         }
+    }
+
+    /// Whether the server has an open of `node` for this mount.
+    fn open_at_server(&self, node: NodeId) -> bool {
+        crate::sync::lock(&self.opens).values().any(|n| *n == node)
     }
 
     fn is_folder(&self, node: NodeId) -> bool {

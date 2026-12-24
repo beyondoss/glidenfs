@@ -91,11 +91,21 @@ impl Mount {
         size: u32,
     ) -> Owned {
         let node = asked.node;
-        if let Some(handle) = Handle::of(handle)
-            && handle.dropped
-            && self.holding(node) == Some(handle.grant)
+        // A listing goes on from where its cookies are from: one begun at the
+        // server ends there.
+        let Some(ours) = Handle::of(handle) else {
+            self.settle(asked.unique)?;
+            return Ok(None);
+        };
+        if ours.dropped && self.holding(node) == Some(ours.grant) {
+            self.owner.state().tree.listing_read(node, ours.grant)?;
+        }
+        // Past the first page the names that are held will do; a successor
+        // holds none until it has learnt them again.
+        if offset > 0
+            && let Some(data) = self.names_held(node, offset, size).map_err(Step::fail)?
         {
-            self.owner.state().tree.listing_read(node, handle.grant)?;
+            return Ok(Some(Reply::Data(data)));
         }
         if self.filled(asked, node)?.is_some()
             && let Some(data) = self.names_held(node, offset, size).map_err(Step::fail)?
