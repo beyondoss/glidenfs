@@ -361,9 +361,9 @@ impl Followers {
             slot.called = false;
             let failed = broken.take().or_else(|| slot.failed.take());
             drop(slot);
-            let taken = failed.map_or(Ok(()), Err).and_then(|()| {
-                self.take_back(token, conn, idle.filter(|_| expired && !stopping))
-            });
+            let taken = failed
+                .map_or(Ok(()), Err)
+                .and_then(|()| self.take_back(token, conn, idle.filter(|_| expired && !stopping)));
             if let Err(e) = taken {
                 // Put back: the caller finds it here.
                 lock_io(&conn.slot)?.role = Some(role);
