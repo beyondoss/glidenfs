@@ -140,15 +140,15 @@ RELATED = {
     1334446: ("18.36.3", 1334606),
     1335400: ("18.36.3", 1335663),
     1335957: ("18.36.3", 1336150),
-    1431700: ("18.46.4", 1432070),
-    1432538: ("18.46.4", 1432829),
+    1431705: ("18.46.4", 1432075),
+    1432543: ("18.46.4", 1432834),
 }
 
 
 COMPOUND = (1080503, 1080660, 1082079)
 CURRENT_STATEID = 1086830
 LOSS_PROSE = 1268772
-PERSIST_PROSE = (57805, 942817, 1431700, 1432538)
+PERSIST_PROSE = (57805, 942817, 1431705, 1432543)
 PERSIST_SOURCES = (*PERSIST_PROSE, 153455, 153861, 1330013)
 CHANNEL_PROSE = (135621, 147679, 148048, 148720, 1332961, 1333403, 1333677, 1334208, 1335400)
 
@@ -757,11 +757,11 @@ def render(facts=None, *, verified=None, persistence=None):
         lines.append(f"| {name} | {code} | {candidate} | {linux} | {condition} | {observation} | {remaining} |")
     lines += ["", "#### Persistent sessions and DEADSESSION", "",
               f"- {source(1330013)} · A server without a persistent reply cache must leave PERSIST clear.",
-              f"- {source(57805)}, {source(942817)}, {source(1431700)} · A dead persistent session "
+              f"- {source(57805)}, {source(942817)}, {source(1431705)} · A dead persistent session "
               "can replay cached results. It cannot perform new operations after restart.",
               f"- {source(153455)}, {source(153861)} · New requests fail at SEQUENCE if only the "
               "slot table and session ID survive. Reanimation needs additional persistent state.",
-              f"- {source(1432538)} · COMMIT itself can return DEADSESSION when replay reaches "
+              f"- {source(1432543)} · COMMIT itself can return DEADSESSION when replay reaches "
               "a previously unexecuted COMMIT in a partially executed compound on such a session."]
     if "reopen" in facts:
         lines += ["", "**Local storage errors · excluded from wire counts** · " + facts["reopen"]]
