@@ -230,6 +230,61 @@ fn a_file_with_two_names_is_reached_where_the_owner_found_it() {
     assert_eq!(reach(1, None, false), Reach::Look);
 }
 
+/// A server that crashes can undo a create its holder has the handle of.
+#[test]
+fn a_new_object_is_named_by_id_until_its_create_is_durable() {
+    assert!(!holder::named_by_handle(Some(Position(3)), Position(2)));
+    assert!(holder::named_by_handle(Some(Position(3)), Position(3)));
+    assert!(holder::named_by_handle(None, Position(0)));
+}
+
+/// A holder of nothing, asked for a grant back: the server may be waiting for
+/// it, so it is told at once.
+#[test]
+fn a_grant_the_holder_does_not_have_is_given_back_at_once() {
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let number = GrantId(7);
+    let (_, tell) = holder::step(holder, holder::Event::Recalled { number }, clock);
+    assert_eq!(tell, holder::Tell::Release { number });
+}
+
+/// A request that crosses a grant waits until the grant is given back: sent with
+/// the grant still held, the server would have to take it from under it.
+#[test]
+fn a_crossing_is_not_sent_while_its_own_grant_is_held() {
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let event = holder::Event::Granted {
+        number: GrantId(1),
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        room: Room {
+            opens: 0,
+            locks: 0,
+            blocks: 0,
+            inodes: 0,
+        },
+    };
+    let (holder, _) = holder::step(holder, event, clock);
+    let rename = holder::Call {
+        names: vec![chain(&[1, 2]), chain(&[3, 4])],
+        links: 1,
+        opened: None,
+        kind: holder::Kind::Outside,
+    };
+    let (_, answer) = holder::call(holder, rename, clock);
+    assert_eq!(answer, holder::Answer::Wait);
+}
+
 // Kept: the shell asks `clear` in place of a step, and no wire test reaches a
 // waiter left by one who is let through.
 #[test]
