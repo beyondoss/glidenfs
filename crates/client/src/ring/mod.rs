@@ -250,6 +250,11 @@ impl Ring {
         self.entries.back().map(|m| m.stamp.position)
     }
 
+    /// The owner id the log is under.
+    pub fn owner(&self) -> OwnerId {
+        self.owner
+    }
+
     /// The stamps of the entries held, oldest first.
     pub fn stamps(&self) -> impl DoubleEndedIterator<Item = &Stamp> {
         self.entries.iter().map(|m| &m.stamp)
@@ -349,6 +354,21 @@ impl Ring {
         while let Some((first, _)) = self.segments.pop_back() {
             let from = name(&self.folder, first);
             std::fs::rename(&from, name(&aside, first))?;
+        }
+        self.entries.clear();
+        self.data.clear();
+        self.released += 1;
+        self.end = PAGE;
+        self.owner = new_identity(&self.folder)?;
+        Ok(self.owner)
+    }
+
+    /// Forget every entry and take a new owner id: the server holds nothing of
+    /// this log that is still wanted.
+    pub fn begin_again(&mut self) -> io::Result<OwnerId> {
+        // Newest first, so that what a death leaves behind is a prefix.
+        while let Some((first, _)) = self.segments.pop_back() {
+            std::fs::remove_file(name(&self.folder, first))?;
         }
         self.entries.clear();
         self.data.clear();

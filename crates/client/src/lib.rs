@@ -17,6 +17,7 @@ pub mod nfs;
 pub mod notices;
 pub mod owner;
 pub mod privileges;
+pub mod probe;
 pub mod ring;
 pub mod supervisor;
 mod sync;

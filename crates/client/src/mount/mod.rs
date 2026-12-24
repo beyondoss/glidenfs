@@ -9,18 +9,19 @@ mod replay;
 mod rule;
 mod worker;
 
-pub use worker::{FUSE, Settings, attach, work};
+pub use worker::{BOOT_ID, FUSE, Settings, attach, work};
 
 use crate::{
     fuse::{self, Call, Notifier, Request, reply},
     log,
     nfs::{self, Client, Cred, Unique},
     owner::Owner,
+    probe::{self, Point},
     ring,
     sync::lock,
     tree::{Handle, ROOT},
 };
-use glidenfs_kernels::ownership::{NodeId, OwnerId};
+use glidenfs_kernels::ownership::NodeId;
 use glidenfs_wire::attr::Attr;
 use rustix::io::Errno;
 use std::{
@@ -122,8 +123,6 @@ pub struct Mount {
     listings: Mutex<HashMap<NodeId, [u8; 8]>>,
     later: OnceLock<later::Later>,
     link: Mutex<Option<Arc<crate::link::Link>>>,
-    /// The owner id a loss made, for the link that is to use it.
-    renewed: Mutex<Option<OwnerId>>,
     /// Held while a lent folder's names are learnt.
     filling: Mutex<()>,
     /// When each folder was last asked for.
@@ -158,6 +157,7 @@ impl Mount {
             owner.event(event, owner.clock())?;
         }
         let opens = client.opens();
+        let locals = client.locals();
         let mount = Arc::new(Self {
             client,
             owner,
@@ -167,12 +167,19 @@ impl Mount {
             listings: Mutex::default(),
             later: OnceLock::new(),
             link: Mutex::default(),
-            renewed: Mutex::default(),
             filling: Mutex::default(),
             asked: Mutex::default(),
         });
         {
-            let state = mount.owner.state();
+            let mut state = mount.owner.state();
+            // The tree's count of opens is memory: say again what is kept. One
+            // whose create was never logged has no node, and runs again.
+            for open in locals {
+                let node = NodeId(open.node);
+                if state.tree.attr(node).is_some() {
+                    state.tree.opened(node, open.id.0)?;
+                }
+            }
             let mut known = lock(&mount.opens);
             for (id, held) in opens {
                 let handle = Handle(held.try_into().unwrap_or_default());
@@ -267,6 +274,7 @@ impl Mount {
             Step::Done(reply) => {
                 self.ruled(unique);
                 let once = asked.once;
+                probe::at(Point::Replying, unique);
                 match reply {
                     Reply::Data(data) => {
                         // The slots are held until the program has its answer.
@@ -277,6 +285,7 @@ impl Mount {
                     }
                     Reply::Nothing => request.done(),
                 }
+                probe::at(Point::Replied, unique);
                 self.answered(unique);
                 self.clear_if_done();
             }
@@ -332,13 +341,12 @@ impl Mount {
             return;
         }
         match self.owner.clear() {
-            Ok(Some(owner)) => {
-                *lock(&self.renewed) = Some(owner);
+            Ok(true) => {
                 if let Some(link) = lock(&self.link).as_ref() {
                     link.renew();
                 }
             }
-            Ok(None) => {}
+            Ok(false) => {}
             Err(e) => log(format_args!("a lost log could not be set aside: {e}")),
         }
     }
@@ -480,5 +488,9 @@ fn held(state: &crate::owner::State, node: NodeId) -> Result<Handle, Step> {
 impl fuse::Filesystem for Mount {
     fn handle(&self, request: Request) {
         self.run(request);
+    }
+
+    fn refused(&self, unique: u64) {
+        self.answered(unique);
     }
 }

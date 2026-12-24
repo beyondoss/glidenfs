@@ -184,12 +184,8 @@ impl Mount {
         Ok(Some(Reply::Data(Vec::new())))
     }
 
-    /// Put right what a dead worker left: unlist every lock it listed and did
-    /// not record, and count its opens again, which only memory held.
+    /// Unlist every lock a dead worker listed and did not record.
     pub(crate) fn reconcile(&self) -> std::io::Result<()> {
-        for open in self.client.locals() {
-            self.owner.state().tree.opened(NodeId(open.node))?;
-        }
         let recorded: std::collections::HashSet<u64> = self
             .client
             .locals()

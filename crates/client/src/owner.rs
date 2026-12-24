@@ -9,13 +9,14 @@
 use crate::{
     holder::{Draft, Owned},
     notices::Notices,
+    probe::{self, Point},
     ring::{Entry, Mount, Stamp},
     sync::lock,
     tree::{Handle, Tree},
 };
 use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
-    GrantId, Node, NodeId, OwnerId, Position,
+    Boot, GrantId, Node, NodeId, OwnerId, Position,
     holder::{Answer, Call, Clock, Due, Event, Holder, Tell, log_end},
 };
 use glidenfs_wire::{
@@ -51,9 +52,6 @@ pub struct Progress {
 pub struct Handled {
     /// Every create at or before this has its handle.
     pub upto: Position,
-    /// Where the log ended then: an entry up to here may still name such an
-    /// object as made here.
-    pub end: Position,
 }
 
 /// The state of one worker's owner.
@@ -74,6 +72,8 @@ pub(crate) struct State {
     /// The creates still in the ring whose object the server has given no
     /// handle for: the ring is not let go past the first.
     unhandled: BTreeMap<Position, NodeId>,
+    /// Objects the log made, by the entry that did, until that is durable.
+    unsynced: BTreeMap<NodeId, Position>,
     /// Counts what may have changed what is due.
     changes: u64,
     /// Counts the events that may end a wait.
@@ -91,6 +91,13 @@ struct Serving {
     requests: HashSet<u64>,
 }
 
+impl Serving {
+    /// Whether the request that wrote `stamp` in boot `boot` is one of these.
+    fn awaits(&self, boot: Boot, stamp: &Stamp) -> bool {
+        stamp.boot == boot && stamp.mount == self.mount && self.requests.contains(&stamp.unique)
+    }
+}
+
 impl Owner {
     /// Take up `owned` and `tree`, laying what the ring holds over the records.
     pub fn new(owned: Owned, tree: Tree) -> io::Result<Self> {
@@ -100,6 +107,7 @@ impl Owner {
             tree,
             parked: Vec::new(),
             unhandled: BTreeMap::new(),
+            unsynced: BTreeMap::new(),
             changes: 0,
             ends: 0,
             serving: Serving::default(),
@@ -117,6 +125,7 @@ impl Owner {
                     state.show(position, node, time, &change)?;
                 } else if matches!(change, Change::Create { .. }) {
                     state.unhandled.insert(position, node);
+                    state.unsynced.insert(node, position);
                 }
             }
         }
@@ -158,26 +167,59 @@ impl Owner {
         state.release()
     }
 
+    /// The owner id the log is under: another after a loss or a renewal.
+    pub fn id(&self) -> OwnerId {
+        self.state().owned.ring().owner()
+    }
+
     /// No file a loss took is open: set the lost log aside and begin again
-    /// under a new owner id, which is returned.
-    pub fn clear(&self) -> io::Result<Option<OwnerId>> {
+    /// under a new owner id. False: nothing was lost, or a request is still to
+    /// be answered from the log.
+    pub fn clear(&self) -> io::Result<bool> {
         let clock = self.clock();
-        let (owner, woken) = {
+        let (cleared, woken) = {
             let mut state = self.state();
-            let owner = state.owned.clear(clock)?;
-            let woken = if owner.is_some() {
+            let boot = state.owned.holder().boot;
+            let awaited = state.awaits(boot);
+            let cleared = state.owned.clear(awaited, clock)?.is_some();
+            let woken = if cleared {
                 state.tree.new_log()?;
                 state.unhandled.clear();
+                state.unsynced.clear();
                 state.ends += 1;
                 self.stir(&mut state);
                 std::mem::take(&mut state.parked)
             } else {
                 Vec::new()
             };
-            (owner, woken)
+            (cleared, woken)
         };
         woken.into_iter().for_each(|wake| wake());
-        Ok(owner)
+        Ok(cleared)
+    }
+
+    /// With nothing lost and nothing unsent, after a link that ended because
+    /// its id is spent: a new id, and a log that starts again. False:
+    /// something is lost or unsent, or a request is still to be answered from
+    /// the log.
+    pub fn renew(&self) -> io::Result<bool> {
+        let mut state = self.state();
+        let holder = state.owned.holder();
+        if holder.lost || !holder.entries.is_empty() {
+            return Ok(false);
+        }
+        let boot = holder.boot;
+        if state.awaits(boot) {
+            return Ok(false);
+        }
+        // What is left is durable: it was kept for handles the old id's
+        // server calls would have brought.
+        state.owned.begin_again()?;
+        state.tree.new_log()?;
+        state.unhandled.clear();
+        state.unsynced.clear();
+        self.stir(&mut state);
+        Ok(true)
     }
 
     /// The time, and the generation last told with [`Owner::woke`].
@@ -308,13 +350,23 @@ impl Owner {
     }
 
     /// The server's handles of objects made here. When this returns they are
-    /// kept in the memory file.
-    pub fn handles(&self, made: &[(Made, Handle)]) -> io::Result<Handled> {
+    /// kept in the memory file. A create repeated after a server crash makes
+    /// another object: `replaced` is told the handle that was and the one that
+    /// is, before the node is.
+    pub fn handles(
+        &self,
+        made: &[(Made, Handle)],
+        mut replaced: impl FnMut(&Handle, &Handle) -> io::Result<()>,
+    ) -> io::Result<Handled> {
         let mut state = self.state();
         for (id, handle) in made {
             let node = NodeId(id.0);
-            // Said again after it was taken, or of a node since evicted.
-            if state.tree.handle(node).is_none() && state.tree.attr(node).is_some() {
+            let had = state.tree.handle(node);
+            // Said of a node since evicted: nothing of it is left.
+            if had != Some(*handle) && state.tree.attr(node).is_some() {
+                if let Some(had) = had {
+                    replaced(&had, handle)?;
+                }
                 state.tree.handled(node, *handle)?;
             }
             state.unhandled.retain(|_, waiting| *waiting != node);
@@ -324,7 +376,7 @@ impl Owner {
         let upto = waiting.map_or(end, |p| Position(p.0.saturating_sub(1)));
         state.release()?;
         self.stir(&mut state);
-        Ok(Handled { upto, end })
+        Ok(Handled { upto })
     }
 }
 
@@ -338,8 +390,11 @@ impl State {
         change: &Change<'_>,
     ) -> io::Result<()> {
         self.tree.apply(position, node, time, change)?;
-        if matches!(change, Change::Create { .. }) && self.tree.handle(node).is_none() {
-            self.unhandled.insert(position, node);
+        if matches!(change, Change::Create { .. }) {
+            self.unsynced.insert(node, position);
+            if self.tree.handle(node).is_none() {
+                self.unhandled.insert(position, node);
+            }
         }
         Ok(())
     }
@@ -356,8 +411,15 @@ impl State {
         if let (Answer::Local, Some(draft)) = (answer, draft) {
             let position = log_end(self.owned.holder());
             self.show(position, draft.stamp.node, draft.time, &draft.change)?;
+            probe::at(Point::Shown, draft.stamp.unique);
         }
         Ok(answer)
+    }
+
+    /// Whether a request is still to be answered from an entry of boot `boot`.
+    fn awaits(&self, boot: Boot) -> bool {
+        let mut stamps = self.owned.ring().stamps();
+        stamps.any(|s| self.serving.awaits(boot, s))
     }
 
     /// How many objects made here the server has given no handle for.
@@ -365,9 +427,26 @@ impl State {
         self.unhandled.len() as u64
     }
 
+    /// The handle that names `node` in anything sent, if one may yet.
+    pub(crate) fn named(&self, node: NodeId) -> Option<Handle> {
+        let create = self.unsynced.get(&node).copied();
+        let handle = self.tree.handle(node);
+        handle.filter(|_| holder::named_by_handle(create, self.owned.holder().base))
+    }
+
     /// The id of the object the next entry of the log makes.
     pub(crate) fn next_made(&self) -> NodeId {
-        crate::tree::made(self.owned.holder().losses, self.next_position())
+        // A log begun again numbers from where the server says: never an id
+        // that still names something.
+        let position = self.next_position();
+        let mut era = self.owned.holder().losses;
+        loop {
+            let id = crate::tree::made(era, position);
+            if self.tree.attr(id).is_none() {
+                return id;
+            }
+            era = era.wrapping_add(1);
+        }
     }
 
     /// The position the next entry of the log takes.
@@ -393,17 +472,14 @@ impl State {
 
     /// Unlink what the server holds durably and nothing here still needs.
     fn release(&mut self) -> io::Result<()> {
-        let waiting = self.unhandled.keys().next().copied();
+        let durable = self.owned.holder().base;
+        self.unsynced.retain(|_, create| *create > durable);
+        let unhandled = self.unhandled.keys().next().copied();
         let serving = &self.serving;
         let boot = self.owned.holder().boot;
-        let held = |stamp: &Stamp| {
-            waiting.is_some_and(|first| stamp.position >= first)
-                || stamp.boot == boot
-                    && stamp.mount == serving.mount
-                    && serving.requests.contains(&stamp.unique)
-        };
         let tree = &mut self.tree;
-        self.owned.release(held, |entry| {
+        let awaited = |stamp: &Stamp| serving.awaits(boot, stamp);
+        self.owned.release(unhandled, awaited, |entry| {
             let (time, change) = entry.change()?;
             tree.lay(entry.stamp.position, entry.stamp.node, time, &change)
         })

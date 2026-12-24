@@ -193,7 +193,7 @@ impl Sandbox {
         for due in self.owned.due(clock(now)) {
             did |= self.pay(server, due, now)?;
         }
-        self.owned.release(|_| false, |_| Ok(()))?;
+        self.owned.release(None, |_| false, |_| Ok(()))?;
         Ok(did)
     }
 
@@ -521,13 +521,13 @@ fn a_lost_log_is_set_aside_under_a_new_owner() -> io::Result<()> {
     a.grant(&mut server, vec![ROOT], Vec::new(), 0)?;
     assert_eq!(a.write(&vec![ROOT], 10, 1)?, Answer::Local);
     a.owned.event(Event::Failed, clock(2))?;
-    let next = a.owned.clear(clock(3))?;
+    let next = a.owned.clear(false, clock(3))?;
     assert!(next.is_some_and(|owner| owner != a.owner));
     let holder = a.owned.holder();
     assert!(!holder.lost && holder.entries.is_empty() && holder.losses == 1);
     assert_eq!(a.owned.ring().stamps().count(), 0);
     let kept = std::fs::read_dir(a.folder.join("lost-1"))?.count();
     assert_eq!(kept, 1, "the segment is beside the new log");
-    assert_eq!(a.owned.clear(clock(4))?, None);
+    assert_eq!(a.owned.clear(false, clock(4))?, None);
     Ok(())
 }

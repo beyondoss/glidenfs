@@ -84,6 +84,23 @@ fn only_a_file_with_one_name_is_remembered() {
     }
 }
 
+#[test]
+fn a_file_open_at_a_loss_stays_gone() {
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let mut h = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, Boot(1));
+    let since = h.losses;
+    for event in [Event::Failed, Event::Failed, Event::Cleared] {
+        h = step(h, event, clock).0;
+        assert!(gone(since, h.losses), "gone for good");
+    }
+    assert!(!h.lost, "a cleared holder starts again");
+    assert_eq!(h.losses, since + 1, "one loss, however often it is said");
+    assert!(!gone(h.losses, h.losses), "a file opened since is served");
+}
+
 fn chain(nodes: &[u64]) -> Node {
     nodes.iter().map(|&n| NodeId(n)).collect()
 }
@@ -170,23 +187,6 @@ fn due_lists_the_same_until_the_time_it_says() {
     assert_eq!(holder::next_due(&holder, at(renew)), None);
 }
 
-#[test]
-fn a_file_open_at_a_loss_stays_gone() {
-    let clock = Clock {
-        now: Millis(0),
-        generation: 0,
-    };
-    let mut h = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, Boot(1));
-    let since = h.losses;
-    for event in [Event::Failed, Event::Failed, Event::Cleared] {
-        h = step(h, event, clock).0;
-        assert!(gone(since, h.losses), "gone for good");
-    }
-    assert!(!h.lost, "a cleared holder starts again");
-    assert_eq!(h.losses, since + 1, "one loss, however often it is said");
-    assert!(!gone(h.losses, h.losses), "a file opened since is served");
-}
-
 /// Only a file with one name is in one folder: only it is refused for being in
 /// another, and one with two is looked up, then runs where the owner reached
 /// it.
@@ -199,4 +199,12 @@ fn a_file_with_two_names_is_reached_where_the_owner_found_it() {
     assert_eq!(reach(2, Some(false), true), Reach::Run);
     assert_eq!(reach(2, Some(true), false), Reach::Look);
     assert_eq!(reach(1, None, false), Reach::Look);
+}
+
+/// A server that crashes can undo a create its holder has the handle of.
+#[test]
+fn a_new_object_is_named_by_id_until_its_create_is_durable() {
+    assert!(!holder::named_by_handle(Some(Position(3)), Position(2)));
+    assert!(holder::named_by_handle(Some(Position(3)), Position(3)));
+    assert!(holder::named_by_handle(None, Position(0)));
 }

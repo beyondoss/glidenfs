@@ -173,7 +173,7 @@ impl Mount {
             Ok(set) => set,
             Err(e) => return fail(e),
         };
-        let handle = state.tree.handle(node);
+        let handle = state.named(node);
         let named = self.object_named(&state, node);
         let said = Said {
             size_before: attr.size,
@@ -269,7 +269,7 @@ impl Mount {
         } else {
             mode
         };
-        let handle = state.tree.handle(folder);
+        let handle = state.named(folder);
         let named = self.subject_named(state, Subject::Name(folder, name));
         let said = Said {
             cost: (0, 1),
@@ -321,7 +321,7 @@ impl Mount {
             _ => {}
         }
         let keep = state.tree.keeps(victim).then_some(Made(victim.0));
-        let handle = state.tree.handle(folder);
+        let handle = state.named(folder);
         let named = self.subject_named(&state, Subject::Name(folder, name));
         let change = Change::Remove {
             parent: object(&handle, folder),
@@ -385,7 +385,7 @@ impl Mount {
         let keep = over
             .filter(|over| state.tree.keeps(*over))
             .map(|over| Made(over.0));
-        let (old_parent, new_parent) = (state.tree.handle(from), state.tree.handle(to));
+        let (old_parent, new_parent) = (state.named(from), state.named(to));
         let named = self.subject_named(&state, subject);
         let change = Change::Rename {
             from: object(&old_parent, from),
@@ -448,7 +448,7 @@ impl Mount {
             drop(state);
             return self.to_server_after_all(asked, subject);
         }
-        let (target, parent) = (state.tree.handle(node), state.tree.handle(folder));
+        let (target, parent) = (state.named(node), state.named(folder));
         let named = self.subject_named(&state, subject);
         let change = Change::Link {
             object: object(&target, node),

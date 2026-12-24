@@ -48,7 +48,7 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
             ..Attr::default()
         },
     )?;
-    tree.opened(old)?;
+    tree.opened(old, 1)?;
     assert!(tree.keeps(old));
 
     let new = made(0, Position(1));
@@ -95,7 +95,7 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
     assert_eq!(tree.chains(new), [vec![ROOT, new]]);
     let shown = [tree.attr(ROOT), tree.attr(new)];
     assert_eq!(shown[1].map(|a| (a.size, a.modified)), Some((2, at(4))));
-    assert!(tree.closed(old)?);
+    assert!(tree.closed(old, 1)?);
 
     // Two entries leave, the second laid twice by a death between the record
     // and the unlink.
@@ -128,7 +128,7 @@ fn a_full_table_drops_only_what_nothing_uses() -> io::Result<()> {
     tree.root(Handle([1; 16]), folder)?;
     let learnt = |tree: &mut Tree, n: u8| tree.learn(ROOT, &[n], Handle([n; 16]), Attr::default());
     let open = learnt(&mut tree, 2)?;
-    tree.opened(open)?;
+    tree.opened(open, 2)?;
     let changed = learnt(&mut tree, 3)?;
     let set = SetAttr {
         size: Some(7),

@@ -25,7 +25,7 @@ use glidenfs_wire::{
 };
 use record::NodeRecord;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
 };
 
@@ -78,7 +78,9 @@ struct Known {
     record: NodeRecord,
     /// The record's attributes with the ring over them.
     now: Attr,
-    opens: u32,
+    /// The opens of it, by their ids: saying one twice changes nothing, so a
+    /// successor may say again what it finds kept.
+    opens: BTreeSet<u64>,
     names: Names,
     /// The grant under which the names of this folder are all here.
     filled: Option<GrantId>,
@@ -132,7 +134,7 @@ impl Tree {
             slot,
             record,
             now: record.base,
-            opens: 0,
+            opens: BTreeSet::new(),
             names: Names::default(),
             filled: None,
             fresh: None,
@@ -507,7 +509,7 @@ impl Tree {
     fn unused(&self, node: NodeId, known: &Known) -> bool {
         node != ROOT
             && known.record.lookups == 0
-            && known.opens == 0
+            && known.opens.is_empty()
             && known.record.handle.is_some()
             && known.now == known.record.base
     }
@@ -602,29 +604,33 @@ impl Tree {
             })
     }
 
-    /// A program opened `node`.
-    pub fn opened(&mut self, node: NodeId) -> io::Result<()> {
-        self.known(node)?.opens += 1;
+    /// A program opened `node`, as the open `id`.
+    pub fn opened(&mut self, node: NodeId, id: u64) -> io::Result<()> {
+        self.known(node)?.opens.insert(id);
         Ok(())
     }
 
     /// A program closed it. True: it has no name left and this was its last
     /// open, so the server's hidden copy may be dropped.
-    pub fn closed(&mut self, node: NodeId) -> io::Result<bool> {
+    pub fn closed(&mut self, node: NodeId, id: u64) -> io::Result<bool> {
         let known = self.known(node)?;
-        known.opens = known.opens.saturating_sub(1);
-        Ok(known.opens == 0 && known.now.links == 0)
+        known.opens.remove(&id);
+        Ok(known.opens.is_empty() && known.now.links == 0)
     }
 
     /// Whether a change that takes `node`'s last name must have it kept.
     pub fn keeps(&self, node: NodeId) -> bool {
         self.nodes.get(&node).is_some_and(|known| {
-            known.opens > 0 && (known.now.links == 1 || known.now.kind == FileType::Directory)
+            !known.opens.is_empty()
+                && (known.now.links == 1 || known.now.kind == FileType::Directory)
         })
     }
 
     /// The server's handle of an object made here has come.
     pub fn handled(&mut self, node: NodeId, handle: Handle) -> io::Result<()> {
+        if let Some(had) = self.handle(node) {
+            self.by_handle.remove(&had);
+        }
         self.record(node, |record| record.handle = Some(handle))?;
         self.by_handle.insert(handle, node);
         Ok(())

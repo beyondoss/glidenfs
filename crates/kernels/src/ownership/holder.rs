@@ -47,6 +47,8 @@
 //!   without being held until it is done;
 //! * lost changes are never reported as saved, and a lost holder stays lost,
 //!   holding no grant, until [`Event::Cleared`];
+//! * an entry leaves the log only once it is durable and its request has its
+//!   answer ([`leaves`], [`sets_aside`]);
 //! * a grant is given back only with none of its changes unsent, its opens and
 //!   locks adopted, none of its locks still local, and every name lent under
 //!   it run out;
@@ -68,6 +70,7 @@ use super::{Boot, CrossId, GrantId, LockId, Millis, Node, Position, is_covered};
 mod call;
 mod due;
 mod grants;
+mod keep;
 mod life;
 mod locks;
 mod log;
@@ -77,6 +80,7 @@ use super::covers;
 
 pub use call::{Answer, BLOCK, CROSSINGS, Call, Kind, call};
 pub use due::{Due, Why, due, next_due};
+pub use keep::{leaves, named_by_handle, sets_aside};
 
 use grants::{adopted, give_back, granted, recall, refused, renewed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};

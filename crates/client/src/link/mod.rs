@@ -87,6 +87,9 @@ pub trait Host: Send + Sync {
     /// in: look the file up by a name it has there, which makes the server
     /// remember. False: it has no such name.
     fn place(&self, at: Position) -> io::Result<bool>;
+    /// The server made an object again, after a crash: what was open on
+    /// `old` is open on `new`.
+    fn rehandled(&self, old: &Handle, new: &Handle) -> io::Result<()>;
     /// The server has a page of it, under these stateids.
     fn adopted(&self, grant: GrantId, page: &Adopted) -> io::Result<()>;
 }

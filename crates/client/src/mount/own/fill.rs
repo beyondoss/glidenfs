@@ -159,7 +159,7 @@ impl Mount {
             if super::route::grant_over(&state, &rule::chain(&state, folder)).is_some() {
                 return;
             }
-            (folder, state.tree.handle(folder))
+            (folder, state.named(folder))
         };
         let Some(handle) = handle else { return };
         let mut last = lock(&self.asked);

@@ -75,7 +75,7 @@ impl Mount {
             }
             Answer::Server => return Ok(None),
         }
-        let handle = state.tree.handle(node);
+        let handle = state.named(node);
         let id = self.client.local_open(
             nfs::Unique(asked.unique),
             &asked.cred,
@@ -83,7 +83,7 @@ impl Mount {
             (node.0, grant.0),
             handle.as_ref().map_or(&[], |h| &h.0),
         )?;
-        state.tree.opened(node)?;
+        state.tree.opened(node, id.0)?;
         Ok(Some(id))
     }
 
@@ -164,7 +164,7 @@ impl Mount {
             }
         };
         state.tree.fresh(made, grant)?;
-        state.tree.opened(made)?;
+        state.tree.opened(made, id.0)?;
         drop(state);
         self.created(made, id)
     }
@@ -203,7 +203,7 @@ impl Mount {
                 let length = u64::from(size.min(MOST_READ)).min(left);
                 let mut data = vec![0; usize::try_from(length).unwrap_or(0)];
                 let plan = state.owned.ring().read(node, offset, &mut data)?;
-                (plan, data, state.tree.handle(node))
+                (plan, data, state.named(node))
             };
             for range in &plan.server {
                 let at = |x: u64| usize::try_from(x - offset).unwrap_or(usize::MAX);
@@ -244,7 +244,7 @@ impl Mount {
         if at.checked_add(length).is_none_or(|end| end > FILE_MOST) {
             return Ok(Some(Reply::Fail(Errno::FBIG)));
         }
-        let handle = state.tree.handle(node);
+        let handle = state.named(node);
         if kill && attr.kind == FileType::Regular && attr.mode & SET_ID != 0 {
             let member = attr.gid == asked.cred.gid || asked.cred.groups.contains(&attr.gid);
             let set = SetAttr {
@@ -318,13 +318,13 @@ impl Mount {
             // Its changes are lost with it: there is nothing to drop at the
             // server, and the tree may have forgotten the file.
             if state.tree.attr(node).is_some() {
-                state.tree.closed(node)?;
+                state.tree.closed(node, open.id.0)?;
             }
             drop(state);
             self.client.local_close(open.id);
             return Ok(());
         }
-        let unnamed = state.tree.closed(node)?;
+        let unnamed = state.tree.closed(node, open.id.0)?;
         // The server keeps what had this open's name aside, and drops it now.
         if unnamed && held_still(&state, open) {
             let named = Named {

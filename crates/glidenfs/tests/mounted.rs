@@ -432,6 +432,7 @@ fn worker(dir: &Path) -> io::Result<()> {
             folder: vec![b"v000".to_vec()],
             ring: dir.join("ring"),
             patience: Duration::from_secs(120),
+            boot_id: mount::BOOT_ID.into(),
         },
     )
 }
@@ -644,10 +645,7 @@ fn taken_back(dir: &Path, address: SocketAddr, seconds: u64) -> io::Result<()> {
     result?;
     // A folder taken back is not lent again for half a minute, so once is what
     // there is to see.
-    check(
-        || "nothing was taken back".into(),
-        asked_back()? > before,
-    )
+    check(|| "nothing was taken back".into(), asked_back()? > before)
 }
 
 fn parent() -> io::Result<()> {
