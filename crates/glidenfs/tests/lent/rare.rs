@@ -535,7 +535,7 @@ fn delayed_by_a_full_volume(holder: &Path, export: &Path, there: &Path) -> io::R
     thread::sleep(DURABLE);
     check(
         || "the big file reached a full volume".into(),
-        fs::metadata(there.join("big")).is_ok_and(|m| m.len() == UNSENT as u64) == false,
+        !fs::metadata(there.join("big")).is_ok_and(|m| m.len() == UNSENT as u64),
     )?;
     drop(filler);
     fs::remove_file(export.join("filler"))?;
