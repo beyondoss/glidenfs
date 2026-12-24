@@ -1,8 +1,8 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED, RETURNED,
-    REVOKED, SERVED, STREAMED, TWO, check,
+    ACROSS, ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LOCAL, LOST, OPEN, REBOOTED,
+    RETURNED, REVOKED, SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -572,4 +572,22 @@ fn company() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, ASIDE]);
+}
+
+/// One client alone renames a file the server cannot place while it is lent a
+/// folder: the folder stays lent.
+#[test]
+fn own_rename_of_an_unplaced_file() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        files: [&[At::F], &[]],
+        unplaced: true,
+        alone: true,
+        borders: true,
+        asked: 1,
+        writes: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[ACROSS]);
 }

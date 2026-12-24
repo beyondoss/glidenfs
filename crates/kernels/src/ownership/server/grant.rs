@@ -6,7 +6,11 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::lend::{lend, prefix};
+#[cfg(verus_keep_ghost)]
+use super::cooling::contended;
+#[cfg(verus_keep_ghost)]
+use super::lend::waited_on;
+use super::lend::{lend, prefix, why};
 #[cfg(verus_keep_ghost)]
 use super::list::pushed;
 use super::list::{find_log, listed, with};
@@ -15,6 +19,8 @@ use super::{Grant, Log, MAX_GRANTS, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use super::{disjoint, has_owner, inv, live};
 use crate::ownership::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal};
+#[cfg(verus_keep_ghost)]
+use crate::ownership::{covers, overlapping};
 
 verus! {
 
@@ -34,15 +40,98 @@ pub fn promised(grants: &Vec<Grant>, but: OwnerId) -> u64 {
     owners.len() as u64
 }
 
-pub(super) struct Ask {
-    pub(super) owner: OwnerId,
-    pub(super) principal: Principal,
-    pub(super) boot: Boot,
-    pub(super) chain: Node,
-    pub(super) busy: Vec<Node>,
-    pub(super) moving: Vec<Node>,
-    pub(super) revoked: bool,
-    pub(super) room: u64,
+/// Why a GRANT was refused. Exactly one is given, and it holds
+/// ([`refused_for`]); where several do, the first of this list.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Reason {
+    /// The owner's log takes nothing more, or is another boot's.
+    Log,
+    /// The chain was read before a move that has since ended.
+    Moved,
+    /// The server has just restarted.
+    Grace,
+    /// The export has its most grants, or has no number left.
+    MaxGrants,
+    /// State of the owner's was revoked and it has not heard.
+    Revoked,
+    /// The owner announced a sleep.
+    Sleeping,
+    /// The volume can promise no more unsent changes.
+    NoRoom,
+    /// The asker holds a grant over it.
+    OverlapOwn,
+    /// Another owner does.
+    OverlapOther,
+    /// Something in use has a folder that is not known.
+    BusyUnplaced,
+    /// A request is running on something at or below it.
+    BusyRunning,
+    /// Another client has something at or below it open or locked.
+    BusyHeld,
+    /// A move is running at, above or below it.
+    Moving,
+    /// Another one waits for it.
+    Waiter,
+    /// Another one touched it lately.
+    Cooled,
+}
+
+/// Something in `nodes` lies at or below `chain`.
+pub open spec fn used_below(nodes: Seq<Node>, chain: Seq<crate::ownership::NodeId>) -> bool {
+    exists|i: int| 0 <= i < nodes.len() && covers(chain, (#[trigger] nodes[i])@)
+}
+
+/// Something in `nodes` has a folder that is not known.
+pub open spec fn unplaced(nodes: Seq<Node>) -> bool {
+    exists|i: int| 0 <= i < nodes.len() && (#[trigger] nodes[i])@.len() == 0
+}
+
+/// Whether what `reason` says is so, of the table and of what was asked.
+pub open spec fn refused_for(s: Server, ask: Ask, reason: Reason, now: Millis) -> bool {
+    let chain = ask.chain@;
+    match reason {
+        Reason::Log => exists|i: int|
+            0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == ask.owner && (s.logs@[i].failed
+                is Some || s.logs@[i].unsaved || s.logs@[i].ending || s.logs@[i].fenced is Some
+                || !s.logs@[i].heard || s.logs@[i].boot != ask.boot),
+        Reason::Moved => ask.stale,
+        Reason::Grace => s.grace,
+        Reason::MaxGrants => s.grants@.len() >= MAX_GRANTS || s.last.0 == u64::MAX,
+        Reason::Revoked => ask.revoked,
+        Reason::Sleeping => s.sleeping@.contains(ask.owner),
+        // The count is [`promised`]'s.
+        Reason::NoRoom => true,
+        Reason::OverlapOwn => exists|i: int|
+            0 <= i < s.grants@.len() && (#[trigger] s.grants@[i]).owner == ask.owner && overlapping(
+                s.grants@[i].node@,
+                chain,
+            ),
+        Reason::OverlapOther => exists|i: int|
+            0 <= i < s.grants@.len() && (#[trigger] s.grants@[i]).owner != ask.owner && overlapping(
+                s.grants@[i].node@,
+                chain,
+            ),
+        Reason::BusyRunning => used_below(ask.busy@, chain),
+        Reason::BusyHeld => used_below(ask.held@, chain),
+        Reason::BusyUnplaced => chain.len() == 0 || unplaced(ask.busy@) || unplaced(ask.held@),
+        Reason::Moving => exists|i: int|
+            0 <= i < ask.moving@.len() && overlapping((#[trigger] ask.moving@[i])@, chain),
+        Reason::Waiter => waited_on(s.waiters@, ask.owner, chain),
+        Reason::Cooled => contended(s.cooled@, chain, now),
+    }
+}
+
+pub struct Ask {
+    pub owner: OwnerId,
+    pub principal: Principal,
+    pub boot: Boot,
+    pub chain: Node,
+    pub busy: Vec<Node>,
+    pub held: Vec<Node>,
+    pub moving: Vec<Node>,
+    pub revoked: bool,
+    pub stale: bool,
+    pub room: u64,
 }
 
 pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply))
@@ -52,12 +141,14 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         inv(result.0),
         result.0.last.0 >= s.last.0,
         result.1 is Refused || result.1 is Granted || result.1 is NotYours,
+        // A refusal names what holds.
+        result.1 matches Reply::Refused(reason) ==> refused_for(s, ask, reason, now),
         !(result.1 is Granted) ==> result.0 == s,
         result.1 is Granted ==> !super::fenced(s.logs@, ask.owner),
         result.1 matches Reply::Granted { number, depth, .. } ==> number.0 > s.last.0
             && result.0.last == number && live(result.0, ask.owner, number) && !s.grace
             && !ask.revoked && !s.sleeping@.contains(ask.owner) && s.grants@.len() < MAX_GRANTS
-            && 1 <= depth <= ask.chain@.len() && (forall|i: int|
+            && !ask.stale && 1 <= depth <= ask.chain@.len() && (forall|i: int|
             0 <= i < s.grants@.len() ==> !crate::ownership::overlapping(
                 (#[trigger] s.grants@[i]).node@,
                 ask.chain@.subrange(0, depth as int),
@@ -65,7 +156,8 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
             0 <= k < ask.moving@.len() ==> !crate::ownership::overlapping(
                 (#[trigger] ask.moving@[k])@,
                 ask.chain@.subrange(0, depth as int),
-            )) && (forall|k: int| 0 <= k < ask.busy@.len() ==> (#[trigger] ask.busy@[k])@.len() > 0),
+            )) && (forall|k: int| 0 <= k < ask.busy@.len() ==> (#[trigger] ask.busy@[k])@.len() > 0)
+            && (forall|k: int| 0 <= k < ask.held@.len() ==> (#[trigger] ask.held@[k])@.len() > 0),
         forall|i: int|
             0 <= i < s.grants@.len() ==> result.0.grants@.contains(#[trigger] s.grants@[i]),
         forall|i: int|
@@ -96,17 +188,36 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         }
         if log.failed.is_some() || log.unsaved || log.ending || log.fenced.is_some() || !log.heard
             || log.boot.0 != ask.boot.0 {
-            return (s, Reply::Refused);
+            assert(s.logs@[i as int].owner == ask.owner);
+            return (s, Reply::Refused(Reason::Log));
         }
     }
-    if s.grace || s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS || ask.revoked || listed(
-        &s.sleeping,
-        ask.owner,
-    ) || promised(&s.grants, ask.owner) >= ask.room {
-        return (s, Reply::Refused);
+    let unmet = if ask.stale {
+        Some(Reason::Moved)
+    } else if s.grace {
+        Some(Reason::Grace)
+    } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS {
+        Some(Reason::MaxGrants)
+    } else if ask.revoked {
+        Some(Reason::Revoked)
+    } else if listed(&s.sleeping, ask.owner) {
+        Some(Reason::Sleeping)
+    } else if promised(&s.grants, ask.owner) >= ask.room {
+        Some(Reason::NoRoom)
+    } else {
+        None
+    };
+    if let Some(reason) = unmet {
+        return (s, Reply::Refused(reason));
     }
-    let Some(depth) = lend(&s, &ask.busy, &ask.moving, ask.owner, &ask.chain, now) else {
-        return (s, Reply::Refused);
+    // A chain that is not known names no folder to lend.
+    if ask.chain.len() == 0 {
+        return (s, Reply::Refused(Reason::BusyUnplaced));
+    }
+    let Some(depth) = lend(&s, &ask.busy, &ask.held, &ask.moving, ask.owner, &ask.chain, now) else {
+        assert(ask.chain@.subrange(0, ask.chain@.len() as int) =~= ask.chain@);
+        let reason = why(&s, &ask, now);
+        return (s, Reply::Refused(reason));
     };
     let node = prefix(&ask.chain, depth);
     // One that asks is here: what it is given now is not for the taking.

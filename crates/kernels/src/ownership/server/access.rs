@@ -39,6 +39,16 @@ pub open spec fn cooled_until(now: Millis) -> int {
     }
 }
 
+/// Whether a REMOVE or RENAME claims what it takes the name of as moved, with
+/// all below it. Only a folder has anything below it: claiming any other as
+/// moved would put its own holder's grants in the way of a place not known.
+pub fn moves_below(folder: bool) -> (moves: bool)
+    ensures
+        moves == folder,
+{
+    folder
+}
+
 /// The first grant in the way of any of `touched`.
 fn blocker(grants: &Vec<Grant>, who: OwnerId, touched: &Vec<Node>, moves: bool) -> (found: Option<usize>)
     ensures

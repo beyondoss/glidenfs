@@ -214,10 +214,6 @@ impl Ownership {
             // noted as running by now, or looks after the grant is there.
             let mut view = self.looks.exclude()?;
             let mut table = lock(&self.table)?;
-            // A chain read before a move that has since ended is stale.
-            if table.moved != moved {
-                return Ok(None);
-            }
             let moving: Vec<Node> = table
                 .running
                 .values()
@@ -227,18 +223,22 @@ impl Ownership {
             table.step(Event::Tick, now);
             let mut busy: Vec<Node> = table.running.values().map(|c| c.node.clone()).collect();
             busy.extend(self.looks.running()?);
-            busy.extend(held);
             let event = Event::Grant {
                 owner: caller.owner,
                 principal: caller.principal,
                 boot: Boot(caller.boot),
                 chain: chain.clone(),
                 busy,
+                held,
                 moving,
                 revoked,
+                stale: table.moved != moved,
                 room,
             };
             let out = table.step(event, now);
+            if let Reply::Refused(reason) = out.reply {
+                table.count_refused_grant(caller.owner, reason);
+            }
             *view = View::of(&table);
             (out.reply, Self::effects(&mut table, &out.proceed, false))
         };

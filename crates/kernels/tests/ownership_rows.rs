@@ -2,7 +2,9 @@
 #![allow(clippy::panic, reason = "a wrong reply fails the test")]
 use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, Millis, NodeId, OwnerId, Position, Principal,
-    server::{Event, Grant, MAX_COOLED, MAX_GRANTS, MAX_WAITERS, Reply, Server, step},
+    server::{
+        Event, Grant, MAX_COOLED, MAX_GRANTS, MAX_WAITERS, Reason, Reply, Server, moves_below, step,
+    },
 };
 use std::time::{Duration, Instant};
 
@@ -26,8 +28,10 @@ fn ask(server: Server, who: u64, node: &[u64], now: Millis) -> (Server, Reply) {
         boot: Boot(1),
         chain: chain(node),
         busy: Vec::new(),
+        held: Vec::new(),
         moving: Vec::new(),
         revoked: false,
+        stale: false,
         room: u64::MAX,
     };
     run(server, event, now)
@@ -99,7 +103,7 @@ fn grants_are_bounded_and_the_walk_over_them_is_timed() {
         });
     }
     let (mut server, reply) = ask(server, 9_999_999, &folder(u64::MAX), Millis(0));
-    assert_eq!(reply, Reply::Refused);
+    assert_eq!(reply, Reply::Refused(Reason::MaxGrants));
     let rounds = 10_000;
     let started = Instant::now();
     for _ in 0..rounds {
@@ -147,8 +151,10 @@ fn room_is_promised_once() {
             boot: Boot(1),
             chain: chain(node),
             busy: vec![chain(&[1, 9])],
+            held: Vec::new(),
             moving: Vec::new(),
             revoked: false,
+            stale: false,
             room,
         };
         run(server, event, Millis(0))
@@ -156,7 +162,7 @@ fn room_is_promised_once() {
     let (server, reply) = ask(new(), 1, &[1, 2], 1);
     assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
     let (server, reply) = ask(server, 2, &[1, 3], 1);
-    assert_eq!(reply, Reply::Refused);
+    assert_eq!(reply, Reply::Refused(Reason::NoRoom));
     let (_, reply) = ask(server, 2, &[1, 3], 2);
     assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
 }
@@ -189,7 +195,7 @@ fn a_failed_owner_is_not_waited_for() {
 fn lent(server: &Server, node: &[u64]) -> Option<usize> {
     match ask(server.clone(), 1, node, Millis(0)).1 {
         Reply::Granted { depth, .. } => Some(depth),
-        Reply::Refused => None,
+        Reply::Refused(_) => None,
         other => panic!("{other:?}"),
     }
 }
@@ -244,4 +250,58 @@ fn a_full_list_of_places_forgets_none() {
     }
     assert_eq!(lent(&server, &[0]), None);
     assert_eq!(lent(&server, &[0, 3]), Some(2));
+}
+
+/// A REMOVE or RENAME of something whose folder is not known leaves its own
+/// sender's grant alone unless it is a folder, which may hold what is lent.
+#[test]
+fn a_name_that_is_not_a_folders_takes_nothing_of_its_senders() {
+    let (server, _) = ask(new(), 1, &[1], Millis(0));
+    for (folder, expected) in [(false, Reply::Admit), (true, Reply::Wait)] {
+        let event = Event::Access {
+            who: owner(1),
+            touched: vec![Vec::new()],
+            moves: moves_below(folder),
+        };
+        let (next, reply) = run(server.clone(), event, Millis(0));
+        assert_eq!(reply, expected, "{folder}");
+        assert_eq!(next.recalled.is_empty(), !folder);
+    }
+}
+
+/// Every refusal names what stands against the folder.
+#[test]
+fn a_refusal_says_why() {
+    let why = |server: &Server, who, node: &[u64]| match ask(server.clone(), who, node, Millis(0)).1
+    {
+        Reply::Refused(reason) => reason,
+        other => panic!("{other:?}"),
+    };
+    let (held, _) = ask(new(), 1, &[1], Millis(0));
+    assert_eq!(why(&held, 1, &[1, 2]), Reason::OverlapOwn);
+    assert_eq!(why(&held, 2, &[1, 2]), Reason::OverlapOther);
+    let (waited, _) = access(held, 2, &[1], Millis(0));
+    let (cooling, _) = run(waited, Event::OwnerEnded { owner: owner(1) }, Millis(0));
+    assert_eq!(why(&cooling, 3, &[1]), Reason::Waiter);
+    let (cooled, _) = run(cooling, Event::Gone { who: owner(2) }, Millis(0));
+    assert_eq!(why(&cooled, 3, &[1]), Reason::Cooled);
+    for (busy, held, reason) in [
+        (vec![chain(&[1, 2])], Vec::new(), Reason::BusyRunning),
+        (Vec::new(), vec![chain(&[1, 2])], Reason::BusyHeld),
+        (Vec::new(), vec![Vec::new()], Reason::BusyUnplaced),
+    ] {
+        let event = Event::Grant {
+            owner: owner(1),
+            principal: Principal(1),
+            boot: Boot(1),
+            chain: chain(&[1]),
+            busy,
+            held,
+            moving: Vec::new(),
+            revoked: false,
+            stale: false,
+            room: u64::MAX,
+        };
+        assert_eq!(run(new(), event, Millis(0)).1, Reply::Refused(reason));
+    }
 }

@@ -108,6 +108,8 @@ pub(crate) struct Table {
     ended: Counter,
     /// APPLYs answered with an error.
     refused: Counter,
+    /// GRANTs refused, by [`Reason`](server::Reason).
+    grant_refused: [Counter; refusal::REASONS],
     /// Owners found keeping what somebody waited for.
     overdue: Counter,
     /// A kept file may have no owner and no open left.
@@ -165,6 +167,8 @@ struct Claim {
     node: Node,
     /// It moves or removes what is there: no grant at, above or below.
     moves: bool,
+    /// It takes a name away: chains read before it ends are stale.
+    renames: bool,
 }
 
 /// What a plain request holds while it runs.
@@ -189,7 +193,7 @@ impl Drop for Running<'_> {
             && let Ok(mut table) = lock(&self.owners.table)
         {
             for id in &self.ids {
-                if table.running.remove(id).is_some_and(|claim| claim.moves) {
+                if table.running.remove(id).is_some_and(|claim| claim.renames) {
                     table.moved += 1;
                 }
             }
@@ -358,6 +362,7 @@ impl Ownership {
             walks: HashMap::new(),
             ended: Counter::new(),
             refused: Counter::new(),
+            grant_refused: std::array::from_fn(|_| Counter::new()),
             overdue: Counter::new(),
             // An earlier instance may have left kept files.
             unswept: true,
@@ -688,7 +693,9 @@ impl Ownership {
     }
 
     /// A plain request of `client` is about to touch `touched` (names and
-    /// objects it reads or changes) and to move or remove `moved`. It runs
+    /// objects it reads or changes) and to move or remove `moved` (folders, and
+    /// all below them) and `unnamed` (anything else, of which only the name
+    /// goes). It runs
     /// only if no grant is in the way, and is remembered in `pass` until it is
     /// dropped. NFS4ERR_DELAY otherwise.
     pub(crate) fn access(
@@ -698,8 +705,9 @@ impl Ownership {
         client: ClientId,
         touched: Vec<Node>,
         moved: Vec<Node>,
+        unnamed: Vec<Node>,
     ) -> Result<()> {
-        if moved.is_empty() && self.looks.admit(pass, client, &touched)? {
+        if moved.is_empty() && unnamed.is_empty() && self.looks.admit(pass, client, &touched)? {
             return Ok(());
         }
         self.end_grace(core)?;
@@ -712,7 +720,8 @@ impl Ownership {
                 let who = Self::who(&table, client);
                 let mut admitted = true;
                 let mut proceed = Vec::new();
-                for (nodes, moves) in [(&touched, false), (&moved, true)] {
+                for (nodes, folders) in [(&touched, false), (&unnamed, false), (&moved, true)] {
+                    let moves = server::moves_below(folders);
                     if nodes.is_empty() || !admitted {
                         continue;
                     }
@@ -728,13 +737,16 @@ impl Ownership {
                     proceed.extend(out.proceed);
                 }
                 if admitted {
-                    let claims = touched.iter().map(|n| (n, false));
-                    for (node, moves) in claims.chain(moved.iter().map(|n| (n, true))) {
+                    let claims = touched.iter().map(|n| (n, false, false));
+                    let unnamed = unnamed.iter().map(|n| (n, false, true));
+                    let moved = moved.iter().map(|n| (n, true, true));
+                    for (node, folder, renames) in claims.chain(unnamed).chain(moved) {
                         let id = table.next_running;
                         table.next_running += 1;
                         let claim = Claim {
                             node: node.clone(),
-                            moves,
+                            moves: server::moves_below(folder),
+                            renames,
                         };
                         table.running.insert(id, claim);
                         pass.ids.push(id);

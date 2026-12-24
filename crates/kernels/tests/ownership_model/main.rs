@@ -635,6 +635,13 @@ impl Model for Owned {
                         .aside
                         .is_some_and(|at| w.server.grants.iter().any(|g| g.node == at.node()))
             }),
+            Property::sometimes(ACROSS, |_, w: &World| {
+                (0..2).any(|h| {
+                    w.ready(h)
+                        && matches!(w.holders[h].blocked, Some((At::F, _)))
+                        && w.owns(w.owner(h))
+                })
+            }),
             Property::sometimes(FULL, |m: &Owned, w: &World| {
                 w.holders[0].h.entries.len() as u64 == m.0.cap
             }),
@@ -654,6 +661,7 @@ const REVOKED: &str = "a lock is revoked";
 const ALONE: &str = "a lock is held without the server";
 const HANDED: &str = "a local lock is taken at the server on recall";
 const ASIDE: &str = "the folder beside the touched file is lent again";
+const ACROSS: &str = "a file not under it is renamed while its owner holds a folder";
 const FULL: &str = "the log reaches its cap";
 const LAPSED: &str = "a lapsed owner keeps what nobody wants";
 const ENDED: &str = "an owner silent for a day is ended";

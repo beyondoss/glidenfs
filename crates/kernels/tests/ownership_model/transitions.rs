@@ -151,13 +151,27 @@ impl World {
         let Some((at, Some(cross))) = self.holders[h].blocked else {
             return;
         };
-        let touched = World::crossing_names(s, h, at);
+        let names = World::crossing_names(s, h, at);
+        // The server may not know the folder of what moves; where it goes it
+        // does know.
+        let touched: Vec<Node> = if s.unplaced {
+            std::iter::once(Node::new())
+                .chain(s.into[h].map(At::node))
+                .collect()
+        } else {
+            names.clone()
+        };
         let access = server::Event::Access {
             who: oid(self.owner(h)),
-            touched: touched.clone(),
-            moves: true,
+            touched,
+            moves: server::moves_below(at.folder()),
         };
-        if self.serve(access) != Reply::Admit {
+        let recalled = self.server.recalled.len();
+        let reply = self.serve(access);
+        if s.alone && self.server.recalled.len() > recalled {
+            self.broken = Some("a client's own request took back its own folder");
+        }
+        if reply != Reply::Admit {
             // D1: one told to wait is said `Crossed` at once and asked again
             // as a new call, so it never holds back a take back.
             self.drop_crossing(h);
@@ -169,7 +183,7 @@ impl World {
             World::names(s, c.at)
                 .0
                 .iter()
-                .any(|n| touched.iter().any(|t| n.starts_with(t)))
+                .any(|n| names.iter().any(|t| n.starts_with(t)))
         });
         if raced {
             self.broken = Some("a local change raced a rename at the server");
@@ -1022,11 +1036,12 @@ impl World {
 
     fn grant(&mut self, s: &Scenario, owner: u64, boot: u64, at: At, sent: u64, generation: u64) {
         let h = World::holder_of(owner);
-        let mut busy = match self.delegated {
-            Some(held) if self.known && s.unplaced => vec![World::chain(s, held)],
-            Some(held) if self.known => World::names(s, held).0,
+        let mut held = match self.delegated {
+            Some(at) if self.known && s.unplaced => vec![World::chain(s, at)],
+            Some(at) if self.known => World::names(s, at).0,
             _ => Vec::new(),
         };
+        let mut busy = Vec::new();
         // A running move is listed as a use and as a move, as the server does.
         let moving: Vec<Node> = self
             .moving
@@ -1036,7 +1051,7 @@ impl World {
         busy.extend(moving.iter().cloned());
         // A lock at the server, another's, is a use of the file.
         if self.plain_locked || self.lock.is_some_and(|by| by != h) {
-            busy.extend(World::names(s, At::F).0);
+            held.extend(World::names(s, At::F).0);
         }
         let event = server::Event::Grant {
             owner: oid(owner),
@@ -1044,8 +1059,10 @@ impl World {
             boot: Boot(boot),
             chain: at.node(),
             busy,
+            held,
             moving,
             revoked: self.holders[h].revoked || self.ended.contains(&owner),
+            stale: false,
             room: s.room,
         };
         let held = self.owns(owner);
