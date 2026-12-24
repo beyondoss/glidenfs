@@ -2,7 +2,7 @@
 # Run the `cache` test as PID 1 of a Firecracker guest, on the kernel sandboxes
 # run (6.1). Needs KVM and sudo. Arguments after the two paths go on the kernel
 # command line, which hands `KEY=value` to init as environment.
-#   guest.sh <vmlinux> <firecracker> [GNFS_WRITEBACK=1]
+#   guest.sh <vmlinux> <firecracker> [GNFS_RULE=wb|ids|push]
 set -euo pipefail
 kernel=$(realpath "$1") firecracker=$(realpath "$2")
 shift 2

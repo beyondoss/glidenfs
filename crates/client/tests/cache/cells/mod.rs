@@ -2,6 +2,7 @@
 //! under test, `b` the other one.
 mod held;
 mod locked;
+mod old;
 mod shared;
 
 use super::{again, map::Map};
@@ -97,6 +98,7 @@ impl Mounts {
 type Cell = fn(&Mounts) -> io::Result<()>;
 
 const CELLS: &[(&str, Cell)] = &[
+    ("requests to write a file", shared::requests_to_write),
     (
         "owned: names and attributes",
         held::owned_names_and_attributes,
@@ -126,6 +128,28 @@ const CELLS: &[(&str, Cell)] = &[
     ("restored: mapping only", held::restored_mapping),
     ("lost: dirty mapped pages", held::lost_dirty_pages),
     ("16 writers lock, append, unlock", locked::appenders),
+    ("old fd: flock and read after an append", old::lock_and_read),
+    ("old fd: fstat after an append", old::length),
+    ("old fd: lseek(SEEK_END)", old::seek_end),
+    (
+        "old fd: lseek(SEEK_END) a second later",
+        old::seek_end_later,
+    ),
+    ("old fd: O_APPEND under a lock", old::append),
+    ("old fd: position after O_APPEND", old::position),
+    ("old fd: mmap after fstat", old::mapping),
+    ("old fd: fstat and read after a truncate", old::truncated),
+    (
+        "old fd: O_APPEND after a truncate",
+        old::append_after_truncate,
+    ),
+    ("old fd: mtime after a change", old::mtime),
+    ("new open after a truncate", old::new_open),
+    (
+        "descriptors from before and after share a mapping",
+        old::shared_mapping,
+    ),
+    ("MAP_SHARED on a file opened DIRECT_IO", old::direct_mapping),
 ];
 
 /// A cell that has not ended by now hangs.

@@ -62,6 +62,26 @@ pub(super) fn shared_dirty_pages(m: &Mounts) -> io::Result<()> {
     Ok(())
 }
 
+/// Not a rule: what writing one small file in sixteen writes asks of us, by
+/// opcode (fuse.h). What the writeback cache is wanted for.
+pub(super) fn requests_to_write(m: &Mounts) -> io::Result<()> {
+    let (_, b) = m.file("counted", b"")?;
+    let before = server(&b, "user.asked")?;
+    let mut file = File::create(m.a.join("written"))?;
+    for _ in 0..16 {
+        file.write_all(&[b'w'; 256])?;
+    }
+    drop(file);
+    thread::sleep(Duration::from_millis(50));
+    let after = server(&b, "user.asked")?;
+    println!(
+        "NOTE asked before {} after {}",
+        String::from_utf8_lossy(&before),
+        String::from_utf8_lossy(&after)
+    );
+    Ok(())
+}
+
 /// Not owned: a program with the file open sees a change at its next read.
 pub(super) fn open_across_a_change(m: &Mounts) -> io::Result<()> {
     let (a, b) = m.file("held-open", &[b'1'; 5000])?;
@@ -101,6 +121,8 @@ pub(super) fn append_with_an_old_size(m: &Mounts) -> io::Result<()> {
         .open(&b)?
         .write_all(&[b'b'; 100])?;
     file.write_all(&[b'c'; 100])?;
+    // With the writeback cache the bytes are still in the kernel.
+    file.sync_data()?;
     let at = file.stream_position()?;
     let want = [[b'x'; 100], [b'b'; 100], [b'c'; 100]].concat();
     same("server", &server(&b, "user.server")?, &want)?;

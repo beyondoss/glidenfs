@@ -131,7 +131,11 @@ pub(super) fn lost_dirty_pages(m: &Mounts) -> io::Result<()> {
     control(&b, "lose")?;
     let synced = map.sync();
     control(&b, "found")?;
-    check("msync succeeded", synced.is_err())?;
+    let at_server = server(&b, "user.server")?;
+    check(
+        &format!("msync gave {synced:?}, server has {:?}", &at_server[..6]),
+        synced.is_err(),
+    )?;
     same("server", &server(&b, "user.server")?[..6], b"------")?;
     // Forgetting the file, as taking it back does, drops what was refused.
     control(&b, "recall")?;
