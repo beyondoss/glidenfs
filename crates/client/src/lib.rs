@@ -12,6 +12,7 @@ pub mod fuse;
 pub mod holder;
 pub mod kept;
 pub mod nfs;
+pub mod owner;
 pub mod privileges;
 pub mod ring;
 pub mod supervisor;
