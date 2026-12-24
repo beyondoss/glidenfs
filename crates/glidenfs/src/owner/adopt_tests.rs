@@ -289,7 +289,9 @@ fn a_failed_sync_ends_the_owner() -> Result<()> {
     fixture.grant(&mut holder)?.ok_or(ACCESS)?;
     // The mark cannot be written where a folder lies.
     let private = fixture.root.with_extension("private");
-    fs::create_dir(private.join(format!("mark-{OWNER:032x}")))?;
+    let mark = private.join(format!("mark-{OWNER:032x}"));
+    fs::remove_file(&mark)?;
+    fs::create_dir(&mark)?;
     let args = wire::SyncArgs {
         session: wire::SessionId(holder.session),
         upto: wire::Position {

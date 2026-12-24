@@ -1,6 +1,6 @@
 //! The export's single recovery writer replaces the entire client map.
 //! Only the committed name is authoritative, even after an interrupted rename.
-use super::durable::Directory;
+use super::durable::{Directory, NONE};
 use rustix::fs::OFlags;
 use std::{
     collections::BTreeMap,
@@ -40,6 +40,11 @@ fn validate<'a>(records: impl Iterator<Item = &'a [u8]>) -> io::Result<()> {
     Ok(())
 }
 
+/// Make the record's two files, if a volume does not have them yet.
+pub(super) fn provision(private: &File) -> io::Result<()> {
+    Directory::of(private)?.provision(FILE, TEMP)
+}
+
 /// Remove the client records of a folder that is a restored copy, durably:
 /// nobody then reclaims what it says they held.
 pub(crate) fn discard(private: &File) -> io::Result<()> {
@@ -74,10 +79,13 @@ impl Snapshot {
         else {
             return Ok((snapshot, Records::new()));
         };
-        snapshot.loaded = Some(0);
         let mut bytes = Vec::new();
         file.take(u64::try_from(MAX_BYTES + 1).map_err(io::Error::other)?)
             .read_to_end(&mut bytes)?;
+        if bytes == NONE {
+            return Ok((snapshot, Records::new()));
+        }
+        snapshot.loaded = Some(0);
         let (body, tag) = bytes
             .split_last_chunk::<32>()
             .ok_or_else(|| crate::invalid(BAD_SNAPSHOT))?;

@@ -1,16 +1,16 @@
 //! The private `State`, and `step`, the only way it changes.
 
-use crate::bounded::{Bounded, Limit, Weigh};
+use crate::bounded::{Bounded, Limit};
 use crate::files::{Forgotten, Node};
-use crate::holding::Holding;
-use crate::op::{MAX_OWNER, Op, StateId};
+use crate::holding::{Holding, Locked};
+use crate::op::{Op, StateId};
 use crate::plan::{Done, Outcome, Owner, Plan, Ticket, Turn, Work};
 use crate::recovery::{Book, Recovery};
 use crate::reserve::{Reservations, Resource};
 use crate::session::{Client, Request, Session};
 use crate::types::{ClientId, Conn, Handle, Key, RequestId, SessionId, Types};
 use alloc::collections::{BTreeMap, VecDeque};
-use glidenfs_kernels::{courtesy::Standing, range::Range, session_replay::IDENTITY_BYTES};
+use glidenfs_kernels::{courtesy::Standing, session_replay::IDENTITY_BYTES};
 
 /// Most slots one session is granted.
 pub const SLOTS: u32 = 64;
@@ -83,9 +83,11 @@ impl Limits {
             clients: limit(4096, 4 << 20, 2048),
             sessions: limit(4096, 64 << 20, 2048),
             bare: 256,
-            states: limit(65_536, (65_536 / 16) * MAX_OWNER, 16_384),
+            // Opens, and a lock state for each of `lock_states`.
+            states: limit(66_560, 8 << 20, 66_560),
             opens: 1024,
-            lock_states: 4096,
+            // What EFS allows one mount.
+            lock_states: 65_536,
             ranges: limit(65_536, 4 << 20, 65_536),
             ranges_per_state: 4096,
             handles: limit(65_536, 16 << 20, 65_536),
@@ -110,7 +112,7 @@ pub struct State<T: Types> {
     /// Open and lock stateids, by the `other` of the stateid.
     pub(crate) states: Bounded<u64, Holding<T>>,
     /// Locked ranges, by lock stateid and first byte.
-    pub(crate) ranges: Bounded<(u64, u64), Range>,
+    pub(crate) ranges: Bounded<(u64, u64), Locked<T>>,
     pub(crate) nodes: Bounded<T::Object, Node<T>>,
     /// Handles by last use, oldest first: what a full table gives up.
     pub(crate) idle: BTreeMap<u64, T::Object>,
@@ -327,12 +329,5 @@ impl<T: Types> State<T> {
             seq: 1,
             other: self.issued,
         }
-    }
-}
-impl Weigh for Range {
-    /// The lock stateid it is under is the first half of its key.
-    type By = ();
-    fn weight(&self) -> usize {
-        size_of::<Self>()
     }
 }

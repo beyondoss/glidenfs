@@ -43,9 +43,11 @@ start_owners() { # BINDIR CLIENT_IP IP [IP2]
     # A release build insists on limits, in a cgroup it is started inside and
     # has delegated to it.
     local cg=/sys/fs/cgroup/gnfs-real
+    # A directory gets only the controllers that the one above it passes on.
+    echo "+cpu +io +memory +pids" >/sys/fs/cgroup/cgroup.subtree_control || return 1
     mkdir -p $cg/supervisor
     nohup sh -c 'echo $$ >"$0/supervisor/cgroup.procs" && exec "$@"' $cg \
-        "$bin/glidenfs-prepare" --user 5000:5000 --cgroup $cg "${args[@]}" -- "$bin/glidenfs" --cgroup $cg 536870912 512 --recovery --attested \
+        "$bin/glidenfs-prepare" --user 5000:5000 --cgroup $cg "${args[@]}" -- "$bin/glidenfs" --cgroup $cg 536870912 1280 --recovery --attested \
         </dev/null >/var/tmp/glide.out 2>/var/tmp/glide.err &
     for _ in $(seq 100); do grep -qx READY /var/tmp/glide.out && return 0; sleep 0.2; done
     cat /var/tmp/glide.err

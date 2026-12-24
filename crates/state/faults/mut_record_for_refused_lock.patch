@@ -2,10 +2,10 @@ model: refused-lock-unrecorded
 red: a refusal after a loss writes no record
 --- a/crates/state/src/holding/lock.rs
 +++ b/crates/state/src/holding/lock.rs
-@@ -194,6 +194,10 @@
-         let holders = self.lock_holders((client, &target.owner), file, want);
-         let ids = holders.iter().map(|(id, _)| *id).collect();
-         let claimants = self.claimants(ids, ctx.now);
+@@ -259,6 +259,10 @@ impl<T: Types> State<T> {
+             _ => return Next::fail(Status::OpenMode),
+         }
+         let (claimants, held) = self.contest((client, &target.owner), file, want, ctx.now);
 +        // Faulty: put the client on record before knowing it gets anything.
 +        if let Some(next) = self.record_eligible(ctx, key, client, wanted.reclaim) {
 +            return next;

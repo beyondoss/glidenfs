@@ -1,8 +1,13 @@
 //! What of the table must survive a restart: the grants, the numbers never to
 //! be given again, and who each owner is and how far its log is durable. And
-//! each owner's mark, a file of its own: the position up to which what it sent
-//! is on disk, with a count that never stands still.
-use crate::{invalid, volume::DurableDirectory, xdr::Input, xdr::Output};
+//! each owner's mark, an attribute of a file of its own: the position up to
+//! which what it sent is on disk, with a count that never stands still.
+//!
+//! The clients may leave the volume no room: the table's two files are made
+//! at start and saved by exchange, and an owner's mark file is made before its
+//! first grant is answered, so that no later save needs an inode or a
+//! directory entry.
+use crate::{invalid, volume::DurableDirectory, volume::NO_RECORD, xdr::Input, xdr::Output};
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
@@ -15,6 +20,7 @@ use std::{io, io::Read};
 const NAME: &str = "ownership";
 const TEMPORARY: &str = "ownership.new";
 const VERSION: u32 = 1;
+const MARK_PREFIX: &str = "mark-";
 /// The attribute of an owner's mark file that holds its mark.
 const MARK: &str = "user.glidenfs.mark";
 /// Above what `MAX_GRANTS` grants with chains of thousands encode to.
@@ -31,6 +37,33 @@ impl Store {
             directory,
             written: 0,
         }
+    }
+
+    /// Make the table's files, if a volume does not have them yet.
+    pub(super) fn provision(&self) -> io::Result<()> {
+        self.directory.provision(NAME, TEMPORARY)
+    }
+
+    /// The file the owner's mark is set on.
+    pub(super) fn ensure_mark(&self, owner: OwnerId) -> io::Result<()> {
+        self.directory.create(&mark_name(owner))
+    }
+
+    /// The owner's log has gone.
+    pub(super) fn remove_mark(&self, owner: OwnerId) -> io::Result<()> {
+        self.directory.remove(&mark_name(owner))
+    }
+
+    /// Every owner that has a mark file.
+    pub(super) fn marked_owners(&self) -> io::Result<Vec<OwnerId>> {
+        Ok(self
+            .directory
+            .names()?
+            .iter()
+            .filter_map(|name| name.strip_prefix(MARK_PREFIX))
+            .filter_map(|owner| u128::from_str_radix(owner, 16).ok())
+            .map(OwnerId)
+            .collect())
     }
 
     pub(super) fn written(&self) -> u64 {
@@ -87,6 +120,9 @@ impl Store {
         if u64::try_from(bytes.len()).map_or(true, |n| n > LARGEST) {
             return Err(invalid("ownership table too large"));
         }
+        if bytes == NO_RECORD {
+            return Ok((Server::new(lease), false));
+        }
         let server =
             decode(&bytes, lease).map_err(|Malformed| invalid("ownership table malformed"))?;
         let held = !server.grants.is_empty() || !server.logs.is_empty();
@@ -96,7 +132,7 @@ impl Store {
 }
 
 fn mark_name(owner: OwnerId) -> String {
-    format!("mark-{:032x}", owner.0)
+    format!("{MARK_PREFIX}{:032x}", owner.0)
 }
 
 fn wide(out: &mut Output, value: u128) {

@@ -252,7 +252,7 @@ impl Gate<'_> {
         };
         // One address cannot take the whole listener (Linux nconnect
         // stays legal), whether it is a Kerberos client or an attested
-        // peer: a grant names up to 64 of them.
+        // peer: a grant names up to 1,024 of them.
         let source = self.sources.acquire(&peer.ip())?;
         let permit = self.pool.acquire(self.index)?;
         Some(Admission {
@@ -448,7 +448,9 @@ fn connection(
     if let Err(e) = handle(&held.socket, preauth, principal, staff)
         && e.kind() != io::ErrorKind::UnexpectedEof
     {
-        if e.get_ref().is_some_and(|why| why.is::<rpc::stream::Idle>()) {
+        if e.get_ref()
+            .is_some_and(|why| why.is::<rpc::stream::Idle>() || why.is::<rpc::stream::Late>())
+        {
             report(format_args!("{e}"));
         } else {
             report(format_args!("connection: {e}"));

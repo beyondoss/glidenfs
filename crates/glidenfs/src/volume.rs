@@ -74,6 +74,7 @@ mod snapshot;
 mod stat;
 use attribute_table::Attribute;
 use creation::Creation;
+pub(crate) use disk::durable::NONE as NO_RECORD;
 use disk::{AsCaller, AsServer, durable, recovery};
 use handles::directory_or;
 pub(crate) use snapshot::discard as discard_records;

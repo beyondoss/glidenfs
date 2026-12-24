@@ -5,6 +5,7 @@ mut_identity_ignores_rest
 mut_stateid_accepts_old
 mut_range_one_past
 mut_range_reads_conflict_never
+mut_lowest_start_skips
 mut_callback_downgrade
 mut_complete_twice
 mut_reclaim_after_complete

@@ -85,7 +85,7 @@ impl Cgroup {
             std::process::id()
         ));
         let script = format!(
-            "echo '+cpu +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control && \
+            "echo '+cpu +io +memory +pids' > /sys/fs/cgroup/cgroup.subtree_control && \
              mkdir -p {0}/supervisor && chown -R {1} {0}",
             dir.display(),
             rustix::process::geteuid().as_raw()
@@ -145,7 +145,7 @@ impl Server {
                 ]);
                 shell.arg(&cgroup.0).arg(binary);
                 shell.arg("--cgroup").arg(&cgroup.0);
-                shell.args(["268435456", "512"]);
+                shell.args(["268435456", "1280"]);
                 shell
             }
         };
@@ -356,6 +356,21 @@ fn exports_that_share_a_port_have_their_own_cgroups() -> Result<()> {
         assert_eq!(held.lines().count(), 1, "{address}: {held}");
     }
     assert!(server.stop()?.success());
+    Ok(())
+}
+
+// ARCHITECTURE.md: a directory has only the controllers the group above passes
+// on. A server given one that lacks some says which, and serves nothing.
+#[test]
+fn a_cgroup_without_its_controllers_is_refused_by_name() -> Result<()> {
+    let above = Cgroup::new("controllers")?;
+    std::fs::write(above.0.join("cgroup.subtree_control"), "+memory +pids")?;
+    let inner = Cgroup(above.0.join("inner"));
+    std::fs::create_dir_all(inner.0.join("supervisor"))?;
+    let (port, root) = (free_port()?, root("controllers")?);
+    let mut server = Server::spawn(&[(port, &root)], Some(&inner))?;
+    server.says("missing controllers: cpu, io: the group above must pass them on")?;
+    assert!(!server.exit()?.success(), "it served without its limits");
     Ok(())
 }
 

@@ -9,6 +9,7 @@
 //! [`Image::files`] lists and hands them to [`State::resume`], which decides
 //! who is loaded and what is revoked.
 
+use crate::holding::Locked;
 use crate::holding::{Grants, Held, Holding, Stored};
 use crate::plan::{Entry, Outcome};
 use crate::reply::Res;
@@ -235,16 +236,21 @@ impl<T: Types> State<T> {
                 Some((
                     matches!(h.held, Held::Lock { .. }),
                     h.client,
+                    h.file,
                     state.clients.owner(h.client)?,
                 ))
             });
-            if let Some((true, client, who)) = locked {
+            if let Some((true, client, file, who)) = locked {
                 let who = who.clone();
                 // Room was there for it in the instance that stopped. A
                 // range that finds none now takes its client's state down
                 // with it rather than be silently free.
-                if state.ranges.insert((other, range.lo), &who, range).is_err() {
-                    state.revoke(&mut crate::state::Ctx::new(image.time), [other].into());
+                if state
+                    .ranges
+                    .insert((other, range.lo), &who, Locked { file, range })
+                    .is_err()
+                {
+                    state.revoke(&mut crate::state::Ctx::new(image.time), &[other]);
                     state.forfeit_record(client);
                     revoked += 1;
                 }

@@ -16,7 +16,7 @@ failed=0
 # A plain directory stands in for the delegated cgroup: nothing is started.
 mkdir "$dir/cgroup"
 touch "$dir/cgroup/cgroup.procs" "$dir/cgroup/cgroup.subtree_control"
-limits=(--cgroup "$dir/cgroup" 536870912 512)
+limits=(--cgroup "$dir/cgroup" 536870912 1280)
 check() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1: $(tail -3 "$dir/said")"; failed=1; fi; }
 refused() { # args...: the server exits unclean and names the preparation program
     ! timeout 20 "$bin" "$@" </dev/null >"$dir/said" 2>&1 && grep -q 'glidenfs-prepare' "$dir/said" && ! grep -qx READY "$dir/said"

@@ -2,12 +2,14 @@ model: lock-lost
 red: freeing its revoked opens clears a client
 --- a/crates/state/src/holding/conflict.rs
 +++ b/crates/state/src/holding/conflict.rs
-@@ -72,7 +72,7 @@
-                 })
-                 .collect();
-             let locks = under.into_iter().map(|id| (id, Some(open)));
--            for (id, under) in locks.chain([(open, None)]) {
-+            for (id, under) in locks.chain([(open, None)]).filter(|(e, _)| *e != open || id == open) {
-                 self.unlock_all(id);
-                 if let Some(holding) = self.states.get_mut(id) {
-                     retire(&holding.held, &mut ctx.out.retired);
+@@ -80,7 +80,9 @@ impl<T: Types> State<T> {
+             })
+             .collect();
+         // A lock state goes before its open.
+-        taken.extend(opens.iter().map(|open| (*open, None)));
++        // Faulty: take an open only when it conflicts itself.
++        let named = opens.iter().filter(|open| ids.contains(open));
++        taken.extend(named.map(|open| (*open, None)));
+         for (id, under) in taken {
+             self.unlock_all(id);
+             if let Some(holding) = self.states.get_mut(id) {

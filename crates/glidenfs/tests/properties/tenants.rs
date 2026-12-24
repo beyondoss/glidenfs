@@ -217,7 +217,7 @@ fn an_export_out_of_lock_owners_leaves_the_other_export_its_locks() {
                 break status;
             }
             granted += 1;
-            if granted > 5000 {
+            if granted > 70_000 {
                 return Err("tenant A was never refused".to_string());
             }
         };

@@ -1,7 +1,8 @@
 //! Byte-range locks: LOCK, LOCKT and LOCKU (§§9, 18.10 to 18.12). The range
 //! arithmetic is the `range` kernel's. A lock never blocks I/O.
 
-use super::{Claimants, Held, Holding, Named, Wants};
+use super::{Claimants, Held, Holding, Kind, Named, Wants};
+use crate::bounded::Weigh;
 use crate::op::{Locker, MAX_OWNER, StateId};
 use crate::plan::Table;
 use crate::reply::{Res, Status};
@@ -11,9 +12,30 @@ use crate::state::{Ctx, State};
 use crate::types::{ClientId, Key, Types};
 use alloc::vec::Vec;
 use glidenfs_kernels::{
-    range::{Range, conflicts, denied, overlaps, range, subtract},
+    range::{Range, conflicts, denied, lowest_start, overlaps, range, span, subtract},
     stateid::next,
 };
+
+/// A locked range, on the file it is locked on.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct Locked<T: Types> {
+    pub file: T::Object,
+    pub range: Range,
+}
+
+/// A file's ranges by kind, by how long they are and by first byte.
+pub(crate) type Place<F> = (F, bool, u64, u64);
+
+impl<T: Types> Weigh for Locked<T> {
+    type By = Place<T::Object>;
+    fn weight(&self) -> usize {
+        size_of::<Self>()
+    }
+    fn by(&self) -> [Option<Self::By>; 2] {
+        let r = self.range;
+        [Some((self.file, r.write, span(r), r.lo)), None]
+    }
+}
 
 /// The lock a LOCK names: under which open, for which owner, and its lock
 /// stateid when it has one.
@@ -51,7 +73,7 @@ impl Change {
         who: &glidenfs_kernels::admission::Principal,
     ) -> bool {
         let more = self.add.len().saturating_sub(self.remove.len());
-        state.ranges.fits(who, more, more * size_of::<Range>())
+        state.ranges.fits(who, more, more * size_of::<Locked<T>>())
     }
 }
 
@@ -68,7 +90,9 @@ pub(crate) struct Wanted<'a> {
 impl<T: Types> State<T> {
     /// The ranges under one lock stateid, lowest first.
     pub(crate) fn ranges_of(&self, id: u64) -> impl Iterator<Item = Range> {
-        self.ranges.range((id, 0)..=(id, u64::MAX)).map(|(_, r)| *r)
+        self.ranges
+            .range((id, 0)..=(id, u64::MAX))
+            .map(|(_, l)| l.range)
     }
 
     /// The ranges of `id` that reach into `lo..=hi`, highest first. A state's
@@ -78,7 +102,7 @@ impl<T: Types> State<T> {
         self.ranges
             .range((id, 0)..=(id, hi))
             .rev()
-            .map(|(_, r)| *r)
+            .map(|(_, l)| l.range)
             .take_while(move |r| r.hi >= lo)
     }
 
@@ -91,34 +115,76 @@ impl<T: Types> State<T> {
 
     /// The lock stateids of one lock-owner on one file, under any open.
     fn siblings(&self, client: ClientId, owner: &[u8], file: T::Object) -> Vec<u64> {
-        self.on_file(file)
-            .filter(|(_, h)| {
-                h.client == client && h.owner == owner && matches!(h.held, Held::Lock { .. })
-            })
+        self.of_owner(file, Kind::Lock, client, owner)
+            .filter(|(_, h)| matches!(h.held, Held::Lock { .. }))
             .map(|(id, _)| id)
             .collect()
     }
 
-    /// Lock states of other owners holding something that conflicts, with the
-    /// first such range.
-    fn lock_holders(
+    /// The ranges of `file` of one kind that share a byte with `want`, with
+    /// their lock stateids. Each length class is searched from the lowest
+    /// start that could reach `want`, so what lies elsewhere in the file is
+    /// not passed over.
+    fn over(
         &self,
-        (client, owner): (ClientId, &[u8]),
+        file: T::Object,
+        write: bool,
+        want: Range,
+    ) -> impl Iterator<Item = (u64, Range)> {
+        let next_class = move |from: u64| {
+            let (&(f, w, class, _), _) = self.ranges.from((file, write, from, 0)).next()?;
+            (f == file && w == write).then_some(class)
+        };
+        core::iter::successors(next_class(0), move |class| {
+            next_class(class.checked_add(1)?)
+        })
+        .flat_map(move |class| {
+            self.ranges
+                .from((file, write, class, lowest_start(want, class)))
+                .take_while(move |((f, w, c, lo), _)| {
+                    (*f, *w, *c) == (file, write, class) && *lo <= want.hi
+                })
+                .filter_map(move |(_, key)| Some((key.0, self.ranges.get(key)?.range)))
+                .filter(move |(_, r)| overlaps(*r, want))
+        })
+    }
+
+    /// Other owners' ranges that conflict with `want`, with their lock
+    /// stateids.
+    fn lock_holders<'a>(
+        &'a self,
+        (client, owner): (ClientId, &'a [u8]),
         file: T::Object,
         want: Range,
-    ) -> Vec<(u64, Range)> {
-        self.on_file(file)
-            .filter(|(_, h)| matches!(h.held, Held::Lock { .. }))
-            .filter(|(_, h)| h.client != client || h.owner != owner)
-            .filter_map(|(id, _)| {
-                // The lowest one that conflicts.
-                let held = self
-                    .reaching(id, want.lo, want.hi)
-                    .filter(|r| conflicts(*r, want))
-                    .last()?;
-                Some((id, held))
+    ) -> impl Iterator<Item = (u64, Range)> + 'a {
+        // Read ranges stand in the way of a write alone.
+        let reads = want.write.then(|| self.over(file, false, want));
+        self.over(file, true, want)
+            .chain(reads.into_iter().flatten())
+            .filter(move |(_, held)| conflicts(*held, want))
+            .filter(move |(id, _)| {
+                self.states
+                    .get(*id)
+                    .is_some_and(|h| h.client != client || h.owner != owner)
             })
-            .collect()
+    }
+
+    /// The holder that refuses `want`, if one does, or what must be done with
+    /// those that do not.
+    fn contest(
+        &self,
+        by: (ClientId, &[u8]),
+        file: T::Object,
+        want: Range,
+        now: u64,
+    ) -> (Claimants, Range) {
+        let mut held = want;
+        let holders = self.lock_holders(by, file, want).map(|(id, range)| {
+            held = range;
+            id
+        });
+        let claimants = self.claimants(holders, now);
+        (claimants, held)
     }
 
     fn denial(&self, id: u64, held: Range, want: Range) -> Next<T> {
@@ -192,15 +258,12 @@ impl<T: Types> State<T> {
             Some(Held::Open { modes, .. }) if modes.access & need != 0 => {}
             _ => return Next::fail(Status::OpenMode),
         }
-        let holders = self.lock_holders((client, &target.owner), file, want);
-        let ids = holders.iter().map(|(id, _)| *id).collect();
-        let claimants = self.claimants(ids, ctx.now);
+        let (claimants, held) = self.contest((client, &target.owner), file, want, ctx.now);
         if let Claimants::Refuse(id) = claimants {
             if wanted.reclaim {
                 return Next::fail(Status::ReclaimConflict);
             }
-            let held = holders.iter().find(|(h, _)| *h == id).map(|(_, r)| *r);
-            return self.denial(id, held.unwrap_or(want), want);
+            return self.denial(id, held, want);
         }
         if let Some(next) = self.record_eligible(ctx, key, client, wanted.reclaim) {
             return next;
@@ -208,7 +271,7 @@ impl<T: Types> State<T> {
         match claimants {
             Claimants::Refuse(_) => return Next::fail(Status::ServerFault),
             Claimants::Record(loser) => return self.record_first(ctx, key, loser),
-            Claimants::Revoke(ids) => self.revoke(ctx, ids),
+            Claimants::Revoke(ids) => self.revoke(ctx, &ids),
         }
         let next = self.grant_lock(ctx, key, (client, file), target, want);
         if wanted.reclaim && matches!(next, Next::Done(Res::Stateid(_))) {
@@ -288,7 +351,7 @@ impl<T: Types> State<T> {
                 stateid
             }
         };
-        self.apply_change(change, &who, stateid.other);
+        self.apply_change(change, (&who, file), stateid.other);
         Next::Done(Res::Stateid(stateid))
     }
 
@@ -335,7 +398,7 @@ impl<T: Types> State<T> {
     fn apply_change(
         &mut self,
         change: Change,
-        who: &glidenfs_kernels::admission::Principal,
+        (who, file): (&glidenfs_kernels::admission::Principal, T::Object),
         new: u64,
     ) {
         for key in change.remove {
@@ -343,7 +406,8 @@ impl<T: Types> State<T> {
         }
         for (id, range) in change.add {
             let id = if id == NEW { new } else { id };
-            let kept = self.ranges.insert((id, range.lo), who, range);
+            let locked = Locked { file, range };
+            let kept = self.ranges.insert((id, range.lo), who, locked);
             debug_assert!(kept.is_ok(), "room was checked");
         }
     }
@@ -363,10 +427,8 @@ impl<T: Types> State<T> {
         let Some(want) = range(wanted.offset, wanted.length, wanted.write) else {
             return Next::fail(Status::Inval);
         };
-        for (id, held) in self.lock_holders((client, owner), file, want) {
-            if matches!(self.claimants([id].into(), ctx.now), Claimants::Refuse(_)) {
-                return self.denial(id, held, want);
-            }
+        if let (Claimants::Refuse(id), held) = self.contest((client, owner), file, want, ctx.now) {
+            return self.denial(id, held, want);
         }
         Next::Done(Res::Ok)
     }
@@ -400,7 +462,7 @@ impl<T: Types> State<T> {
             // §18.12.4: the client keeps every lock and can release a whole one.
             return Next::fail(Status::LockRange);
         }
-        self.apply_change(change, &who, NEW);
+        self.apply_change(change, (&who, file), NEW);
         let Some(holding) = self.states.get_mut(named) else {
             return Next::fail(Status::BadStateid);
         };

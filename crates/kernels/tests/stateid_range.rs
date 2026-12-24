@@ -1,7 +1,7 @@
 //! The stateid and byte-range kernels at the values the RFC names.
 
 use glidenfs_kernels::{
-    range::{Range, conflicts, denied, range, subtract},
+    range::{Range, conflicts, denied, lowest_start, range, span, subtract},
     stateid::{Seqid, check, next},
 };
 
@@ -44,4 +44,33 @@ fn ranges_follow_the_wire_rules() {
     // A finite range as long as "to end of file" is reported in part.
     let whole = held(0, u64::MAX - 1, true);
     assert_eq!(denied(whole, held(0, 0, true)), (0, u64::MAX - 1));
+}
+
+/// Locks are indexed by their length class and first byte (§18.10.3 names a
+/// lock by offset and length). A held lock that shares a byte with the one
+/// asked for must not start below where its class is searched, or two owners
+/// would hold the same byte. `mut_lowest_start_skips`.
+#[test]
+fn no_overlapping_range_starts_below_the_search() {
+    let edges = [0_u64, 1, 2, 3, 4, 7, 8, 9, 100, u64::MAX - 1, u64::MAX];
+    let all: Vec<Range> = edges
+        .iter()
+        .flat_map(|&lo| edges.iter().map(move |&hi| (lo, hi)))
+        .filter(|(lo, hi)| lo <= hi)
+        .map(|(lo, hi)| Range {
+            lo,
+            hi,
+            write: true,
+        })
+        .collect();
+    for &held in &all {
+        let class = span(held);
+        assert!(held.hi - held.lo <= class, "{held:?}");
+        for &want in all.iter().filter(|w| w.lo <= held.hi && held.lo <= w.hi) {
+            assert!(
+                lowest_start(want, class) <= held.lo,
+                "{held:?} under {want:?}"
+            );
+        }
+    }
 }

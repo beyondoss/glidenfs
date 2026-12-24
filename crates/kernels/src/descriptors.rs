@@ -18,8 +18,10 @@ pub const STANDING: usize = 8;
 pub const PER_EXPORT: usize = 3;
 /// A socket and the two eventfds that may wake its threads.
 pub const PER_CONNECTION: usize = 3;
-/// Connections of the process, at most.
-pub const MAX_CONNECTIONS: usize = 512;
+/// Connections of the process, at most: one for each client an export records
+/// for a restart (1,024) and 64 to spare, so that the client one past them is
+/// told why at its mount instead of finding the connection closed.
+pub const MAX_CONNECTIONS: usize = 1088;
 /// Connections of the process, at least (and two per export).
 pub const MIN_CONNECTIONS: usize = 8;
 /// Writeback descriptors of the process, at most.
@@ -27,9 +29,9 @@ pub const MAX_WRITEBACK: usize = 1024;
 /// Writeback descriptors of one export, at most.
 pub const MAX_WRITEBACK_PER_EXPORT: usize = 128;
 /// Descriptors held only while a request runs, when the limit allows: six for
-/// each of 512 connection readers and 1,024 workers. With less a request can
+/// each of 1,088 connection readers and 1,024 workers. With less a request can
 /// meet `EMFILE`, which another request's end cures.
-pub const MAX_TRANSIENT: usize = 9216;
+pub const MAX_TRANSIENT: usize = 12_672;
 /// Transient descriptors kept however small the limit.
 pub const MIN_TRANSIENT: usize = 8;
 /// Largest resident table of one export: what its State may pin, however high

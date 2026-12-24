@@ -20,6 +20,12 @@ const WRITE: u32 = 2;
 const READ: u32 = 1;
 const OPEN_CLAIM_FH: u32 = 4;
 const STATE: &str = ".glidenfs-state";
+
+/// The saved file holds no state: a start leaves only the mark that says so.
+fn emptied(root: &std::path::Path) -> Res<bool> {
+    let bytes = std::fs::read(root.join(STATE)).map_err(|e| e.to_string())?;
+    Ok(bytes == b"GNFSNONE")
+}
 /// What a test does to the saved bytes.
 type Change = fn(&mut Vec<u8>);
 
@@ -121,7 +127,7 @@ fn a_resumed_export_keeps_clients_opens_and_locks() -> Res<()> {
         server = Launched::start(1, &[])?;
         server.ready(&[])?;
         server.serve(&a, &resume)?;
-        assert!(!a.root.join(STATE).exists(), "round {round}: still there");
+        assert!(emptied(&a.root)?, "round {round}: still there");
         rejoin(&mut holder.client, &a)?;
         rejoin(&mut other, &a)?;
         assert_eq!(holder.write(holder.lock)?, nfs::OK, "round {round}");
@@ -147,7 +153,7 @@ fn only_the_last_stops_token_resumes() -> Res<()> {
     let first = server.resume()?;
     for (case, words) in [("no token", ""), ("an earlier token", first.as_str())] {
         server.serve(&a, words)?;
-        assert!(!a.root.join(STATE).exists(), "{case}: still there");
+        assert!(emptied(&a.root)?, "{case}: still there");
         let stale = rejoin(&mut holder.client, &a);
         assert!(stale.is_err(), "{case}: resumed");
         let mut other = a.client(case.as_bytes(), false)?;
@@ -180,7 +186,7 @@ fn a_saved_state_that_was_changed_is_not_loaded() -> Res<()> {
         change(&mut bytes);
         std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
         server.serve(&a, &resume)?;
-        assert!(!file.exists(), "{case}: still there");
+        assert!(emptied(&a.root)?, "{case}: still there");
         assert!(rejoin(&mut holder.client, &a).is_err(), "{case}: resumed");
         let mut other = a.client(b"other", false)?;
         let refused = status_of_a_new_open(&mut other, b"after")?;

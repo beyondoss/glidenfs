@@ -66,6 +66,28 @@ impl Load {
     }
 }
 
+// The slot count of a launcher divides nothing: each export is a process of
+// its own with the budget of one served alone (ARCHITECTURE.md, "Limits").
+// A server of 256 slots once gave each export 2 connections and under 900
+// open files; a ninth mount hung and an OPEN failed.
+#[test]
+fn an_export_of_a_256_slot_server_has_the_budget_of_one() -> Res<()> {
+    let folders = folders("slots", 1)?;
+    let folder = folders.first().ok_or("no folder")?;
+    let server = Launched::start(256, &[folder])?;
+    server.ready(&[folder])?;
+    let mut clients = (0..8_u8)
+        .map(|n| folder.client(&[b'c', n], false))
+        .collect::<Res<Vec<_>>>()?;
+    for (at, client) in clients.iter_mut().enumerate() {
+        for n in 0..150 {
+            let name = format!("f{at}-{n}");
+            client.open(BOTH, DENY_NONE, b"o", How::Create(name.as_bytes()))?;
+        }
+    }
+    Ok(())
+}
+
 // STOP ends one export: its listener is gone and nothing holds its folder by
 // the time `STOPPED ... clean` is said; the other exports' processes are the
 // same ones and their clients see no failed call. A repeated STOP has the same

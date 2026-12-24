@@ -237,6 +237,19 @@ impl Ownership {
             (out.reply, Self::effects(&mut table, &out.proceed, false))
         };
         self.apply(&export.core, effects)?;
+        // The mark's file is made while there may still be room for it, and is
+        // on disk before the holder can send anything.
+        if let Reply::Granted { number, .. } = reply
+            && let Err(e) = lock(&self.store)?.ensure_mark(caller.owner)
+        {
+            crate::report::report(format_args!("grant refused, no mark file: {e}"));
+            let (_, effects) = self.step(Event::Release {
+                owner: caller.owner,
+                number,
+            })?;
+            self.apply(&export.core, effects)?;
+            return Ok(None);
+        }
         match reply {
             Reply::Granted {
                 number,

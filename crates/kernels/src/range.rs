@@ -77,6 +77,34 @@ pub fn conflicts(a: Range, b: Range) -> (result: bool)
     (a.write || b.write) && overlaps(a, b)
 }
 
+/// How far below its first byte a range is looked for: the least all-ones
+/// number its length less one fits. Ranges are indexed by it, so that a search
+/// of one such class starts near the bytes asked for.
+pub fn span(r: Range) -> (s: u64)
+    requires r.wf(),
+    ensures r.hi - r.lo <= s,
+{
+    let length = r.hi - r.lo;
+    let mut s: u64 = 0;
+    while s < length
+        decreases u64::MAX - s,
+    {
+        s = if s < u64::MAX / 2 { 2 * s + 1 } else { u64::MAX };
+    }
+    s
+}
+
+/// The lowest first byte a range of at most `span` can have and still reach
+/// into `want`. With `want.hi` as the highest, no overlapping range is outside.
+pub fn lowest_start(want: Range, span: u64) -> (lo: u64)
+    requires want.wf(),
+    ensures
+        forall|r: Range| #![trigger r.wf()]
+            r.wf() && r.hi - r.lo <= span && r.lo <= want.hi && want.lo <= r.hi ==> lo <= r.lo,
+{
+    want.lo.saturating_sub(span)
+}
+
 /// What is left of `held` once `cut`'s bytes are taken: the part below it and
 /// the part above it.
 pub fn subtract(held: Range, cut: Range) -> (left: (Option<Range>, Option<Range>))

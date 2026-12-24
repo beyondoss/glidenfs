@@ -225,6 +225,7 @@ mod tests {
             assert_eq!(book.record(&owner, 2, Some(Kind::Eligible)), Ok(()));
             // A non-file blocks replacement of the staging name.
             let staging = root.join(".glidenfs-clients.tmp");
+            std::fs::remove_file(&staging)?;
             std::fs::create_dir(&staging)?;
             assert_eq!(book.record(&owner, 2, None), Err(NotWritten::Uncertain));
             std::fs::remove_dir(&staging)?;

@@ -84,6 +84,8 @@ struct Table {
     /// Counts the changes of what must be on disk.
     generation: u64,
     peers: HashMap<OwnerId, Peer>,
+    /// Owners whose log a step removed and of which something may be left.
+    gone: Vec<OwnerId>,
     /// The NFS client of each owner that holds something or is connected, so
     /// that State is told when it holds nothing any more.
     clients: HashMap<OwnerId, ClientId>,
@@ -203,8 +205,14 @@ impl Table {
     fn step(&mut self, event: Event, now: Millis) -> Out {
         let before = durable(&self.server);
         let asked_for = matches!(event, Event::Release { .. });
+        let logs: Vec<OwnerId> = self.server.logs.iter().map(|log| log.owner).collect();
         let (server, out) = server::step(std::mem::take(&mut self.server), event, now);
         self.server = server;
+        let left = &self.server.logs;
+        self.gone.extend(
+            logs.into_iter()
+                .filter(|owner| !left.iter().any(|log| log.owner == *owner)),
+        );
         if self.server.grants.len() < before.grants {
             self.unswept = true;
         }
@@ -245,6 +253,8 @@ struct Effects {
     generation: u64,
     /// Owners to tell to ask again, and recalls to send.
     pushes: Vec<(Arc<dyn Pusher>, push::Call)>,
+    /// Owners of which nothing may be left behind.
+    gone: Vec<OwnerId>,
     /// Whether each owner and its client hold a grant now.
     holds: Vec<(OwnerId, ClientId, bool)>,
     /// How many owners hold a grant.
@@ -260,7 +270,14 @@ impl Ownership {
         lease: Millis,
     ) -> io::Result<Self> {
         let store = store::Store::new(directory);
+        store.provision()?;
         let (server, watched) = store.load(lease)?;
+        // A stop between a log's end and its mark's removal left the file.
+        for owner in store.marked_owners()? {
+            if !server.logs.iter().any(|log| log.owner == owner) {
+                store.remove_mark(owner)?;
+            }
+        }
         let holders = holders(&server);
         let unreplayed = server.logs.iter().map(|log| log.owner).collect();
         Ok(Self {
@@ -269,6 +286,7 @@ impl Ownership {
                 generation: 0,
                 peers: HashMap::new(),
                 clients: HashMap::new(),
+                gone: Vec::new(),
                 heard: HashMap::new(),
                 walks: HashMap::new(),
                 ended: Counter::new(),
@@ -377,6 +395,10 @@ impl Ownership {
             .map(|(owner, client)| (*owner, *client, holding(owner)))
             .collect();
         effects.holders = holders(server);
+        effects.gone = std::mem::take(&mut table.gone);
+        table
+            .unreplayed
+            .retain(|owner| server.logs.iter().any(|log| log.owner == *owner));
         let peers = &table.peers;
         table
             .clients
@@ -398,8 +420,17 @@ impl Ownership {
         loop {
             if let Err(status) = self.persist(effects.generation) {
                 // Not dropped: the kernel waits for each of them.
-                lock(&self.table)?.flushes.append(&mut effects.flushes);
+                let mut table = lock(&self.table)?;
+                table.flushes.append(&mut effects.flushes);
+                table.gone.append(&mut effects.gone);
                 return Err(status);
+            }
+            // After the table that no longer has their logs is on disk.
+            for owner in effects.gone.drain(..) {
+                if let Err(status) = self.forget(owner) {
+                    // The next start removes the mark that was left.
+                    report(format_args!("an ended owner not forgotten: {}", status.0));
+                }
             }
             for (owner, client, holds) in effects.holds.drain(..) {
                 if !holds {
@@ -429,6 +460,28 @@ impl Ownership {
             effects.flushes.append(&mut rest);
             self.holders.store(effects.holders, Ordering::Release);
         }
+    }
+
+    /// An owner whose log has gone leaves nothing of it behind: no ids it
+    /// made, no repeat under way, no mark. One that comes again starts as any
+    /// new owner.
+    fn forget(&self, owner: OwnerId) -> Result<()> {
+        lock(&self.applying)?.remove(&owner);
+        self.reached.drop_owner(owner);
+        let store = lock(&self.store)?;
+        // Checked under the store's lock: a new grant makes its file after.
+        let back = lock(&self.table)?
+            .server
+            .logs
+            .iter()
+            .any(|log| log.owner == owner);
+        if !back {
+            store.remove_mark(owner).map_err(|e| {
+                report(format_args!("an owner's mark not removed: {e}"));
+                SERVERFAULT
+            })?;
+        }
+        Ok(())
     }
 
     /// Write out what the server has applied, then move the owner's mark.

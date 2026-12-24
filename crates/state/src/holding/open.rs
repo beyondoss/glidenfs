@@ -1,7 +1,7 @@
 //! Share reservations: OPEN's grant and upgrade, OPEN_DOWNGRADE and CLOSE
 //! (§§9.7, 9.9, 18.2, 18.16, 18.18).
 
-use super::{Grants, Held, Holding, Stored};
+use super::{Grants, Held, Holding, Kind, Stored};
 use crate::op::{Share, StateId};
 use crate::reply::{Change, Res, Status};
 use crate::reserve::{Claim, Resource};
@@ -17,10 +17,8 @@ use glidenfs_kernels::{
 impl<T: Types> State<T> {
     /// The open entry of an open-owner on a file.
     pub(crate) fn open_of(&self, client: ClientId, owner: &[u8], file: T::Object) -> Option<u64> {
-        self.on_file(file)
-            .find(|(_, h)| {
-                h.client == client && h.owner == owner && matches!(h.held, Held::Open { .. })
-            })
+        self.of_owner(file, Kind::Open, client, owner)
+            .find(|(_, h)| matches!(h.held, Held::Open { .. }))
             .map(|(id, _)| id)
     }
 
@@ -32,9 +30,8 @@ impl<T: Types> State<T> {
         file: T::Object,
         is: impl Fn(&T::Fd) -> bool,
     ) -> bool {
-        self.on_file(file).any(|(_, h)| {
-            h.client == client
-                && matches!(&h.held, Held::Open { fds: [_, write], .. } if write.as_ref().is_some_and(&is))
+        self.on_file(file, Kind::Open, Some(client)).any(|(_, h)| {
+            matches!(&h.held, Held::Open { fds: [_, write], .. } if write.as_ref().is_some_and(&is))
         })
     }
 
@@ -52,7 +49,7 @@ impl<T: Types> State<T> {
         //= rfc8881.txt#section-9.7
         //# file_state used in the algorithm includes bits that reflect all
         //# current opens, including those for the open-owner making the new OPEN request.
-        self.on_file(file)
+        self.on_file(file, Kind::Open, None)
             .filter(|(_, h)| Some(h.client) != own)
             .filter_map(|(id, h)| match h.held {
                 Held::Open { modes, .. } => (!scan.add(modes.into(), false)).then_some(id),
@@ -149,8 +146,11 @@ impl<T: Types> State<T> {
         if !self.acquire(ctx, key, &[Claim::exclusive(Resource::Object(file))]) {
             return Next::Wait;
         }
+        let Some(client) = self.states.get(open).map(|h| h.client) else {
+            return Next::fail(Status::BadStateid);
+        };
         let under: Vec<u64> = self
-            .on_file(file)
+            .on_file(file, Kind::Lock, Some(client))
             .filter(|(_, h)| matches!(h.held, Held::Lock { open: o } if o == open))
             .map(|(id, _)| id)
             .collect();

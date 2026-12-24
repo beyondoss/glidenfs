@@ -1,0 +1,13 @@
+verus: refused
+tests: no_overlapping_range_starts_below_the_search
+--- a/crates/kernels/src/range.rs
++++ b/crates/kernels/src/range.rs
+@@ -102,7 +102,7 @@ pub fn lowest_start(want: Range, span: u64) -> (lo: u64)
+         forall|r: Range| #![trigger r.wf()]
+             r.wf() && r.hi - r.lo <= span && r.lo <= want.hi && want.lo <= r.hi ==> lo <= r.lo,
+ {
+-    want.lo.saturating_sub(span)
++    want.lo
+ }
+ 
+ /// What is left of `held` once `cut`'s bytes are taken: the part below it and

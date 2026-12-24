@@ -29,7 +29,7 @@ pub(crate) mod workers;
 use crate::{
     buffers::{Buffer, Buffers, Share},
     export::Export,
-    limits::{AUTH_BODY_MAX, LARGE_RECORD_DEADLINE, MAX_RECORD, SMALL_RECORD},
+    limits::{AUTH_BODY_MAX, MAX_RECORD, RECORD_DEADLINE, SMALL_RECORD},
     nfs::placement::{Placement, Thread},
     xdr::{BAD_XDR, Input, Output, Result},
 };
@@ -44,7 +44,7 @@ use std::{
     thread,
     time::Instant,
 };
-use stream::{Inbound, ReplyStream, Running, Transport, socket::Socket};
+use stream::{Deadlined, Inbound, ReplyStream, Running, Transport, socket::Socket};
 use workers::Workers;
 
 /// The record mark's last-fragment bit (RFC 5531 §11).
@@ -73,25 +73,34 @@ fn malformed(reason: impl std::fmt::Debug) -> io::Error {
 
 /// Read one record into a small buffer, or, when a fragment does not fit it,
 /// into the large one `enlarge` makes of it. A record above `max` is refused
-/// from its mark, before its body is read or stored; a large one must arrive
-/// within [`LARGE_RECORD_DEADLINE`].
+/// from its mark, before its body is read or stored. From its first byte, all
+/// of it must arrive within [`RECORD_DEADLINE`]; a wait for the large buffer
+/// is the server's own, so the time starts again after it.
 fn read_record(
-    input: &mut impl Read,
+    input: &mut impl Deadlined,
     record: &mut Buffer,
     max: usize,
     mut enlarge: impl FnMut(&mut Buffer) -> io::Result<()>,
 ) -> io::Result<()> {
     record.0.clear();
-    let mut deadline = None;
-    for _ in 0..MAX_FRAGMENTS {
-        let mut header = [0; 4];
-        input.read_exact(&mut header)?;
+    let mut header = [0; 4];
+    // Waiting for a record to begin is the idle timeout's business.
+    let (first, rest) = header.split_at_mut(1);
+    input.read_exact(first)?;
+    let mut deadline = Instant::now() + RECORD_DEADLINE;
+    input.read_by(Some(deadline));
+    read_body(input, rest, deadline)?;
+    for fragment in 0..MAX_FRAGMENTS {
+        if fragment != 0 {
+            read_body(input, &mut header, deadline)?;
+        }
         let mark = u32::from_be_bytes(header);
         let start = record.0.len();
         let end = start.saturating_add((mark & !LAST) as usize);
         if end > SMALL_RECORD && end <= max && !record.is_large() {
             enlarge(record)?;
-            deadline = Some(Instant::now() + LARGE_RECORD_DEADLINE);
+            deadline = Instant::now() + RECORD_DEADLINE;
+            input.read_by(Some(deadline));
         }
         if !glidenfs_kernels::session_replay::reserve_fragment(&mut record.0, mark, max) {
             return Err(crate::invalid(BAD_RECORD));
@@ -102,6 +111,7 @@ fn read_record(
             .ok_or_else(|| crate::invalid(BAD_RECORD))?;
         read_body(input, body, deadline)?;
         if mark & LAST != 0 {
+            input.read_by(None);
             return Ok(());
         }
     }
@@ -109,17 +119,10 @@ fn read_record(
 }
 
 /// `read_exact` that gives up at `deadline`, however slowly the bytes trickle.
-fn read_body(
-    input: &mut impl Read,
-    mut body: &mut [u8],
-    deadline: Option<Instant>,
-) -> io::Result<()> {
-    let Some(deadline) = deadline else {
-        return input.read_exact(body);
-    };
+fn read_body(input: &mut impl Read, mut body: &mut [u8], deadline: Instant) -> io::Result<()> {
     while !body.is_empty() {
         if Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
+            return Err(io::Error::new(io::ErrorKind::TimedOut, stream::Late));
         }
         match input.read(body) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -504,21 +507,19 @@ fn drive<T: Transport>(
     bindings: &mut crate::session::Bindings,
     link: &mut Link<'_>,
 ) -> io::Result<()> {
-    let mut request = serving.buffers.take();
-    let mut out = serving.frame();
     let mut callback = Output::default();
     let mut placement = Placement::default();
     while !serving.stop.load(Ordering::Acquire) {
-        // A large buffer is one of few: none is held between records.
-        if request.is_large() {
-            request = serving.buffers.take();
-        }
         serving.replies.failure()?;
         bindings.back.flush(&mut callback, &mut Records(serving))?;
         serving.replies.wait_for_room(serving.buffers)?;
         if !input.next_record(bindings)? {
             continue;
         }
+        // Taken only for a record that is arriving. A connection that is
+        // waiting holds none of the export's buffer bytes, however many wait.
+        let mut request = serving.buffers.take();
+        let mut out = serving.frame();
         serving.receive(&mut input, &mut request)?;
         // Admission point. A stop after this check lets this RPC finish,
         // including its send, but never dispatches another buffered record.
@@ -540,8 +541,9 @@ fn drive<T: Transport>(
             _ => return Err(crate::invalid(BAD_RECORD)),
         }
         match call_record(&mut request, xid, &mut out, serving, bindings, link)? {
-            // Nothing keeps the grant entered for a reply that never comes.
-            Step::Silent => out = serving.frame(),
+            // Dropping the frame takes with it the grant entered for a
+            // reply that never comes.
+            Step::Silent => {}
             Step::Reply => serving.send(&mut out)?,
             Step::Admitted(admitted) => {
                 let thread = placement.place(

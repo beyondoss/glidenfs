@@ -354,7 +354,11 @@ fn a_lock_reclaim_that_conflicts_with_a_reclaimed_lock_is_reclaim_conflict() -> 
 #[test]
 fn completing_an_already_eligible_client_rewrites_nothing() -> Result<()> {
     let r = recovery(&[(b"first", Before::Published)])?;
-    fs::create_dir(r._before.root.join(".glidenfs-clients.tmp"))?;
+    let staging = r._before.root.join(".glidenfs-clients.tmp");
+    if staging.try_exists()? {
+        fs::remove_file(&staging)?;
+    }
+    fs::create_dir(&staging)?;
     let mut first = r.client(b"first")?;
     r.complete(&mut first)
 }
