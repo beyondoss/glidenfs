@@ -323,6 +323,12 @@ impl Launcher {
     fn replace(&mut self) -> io::Result<()> {
         let gone = self.server.generation;
         say("-", format_args!("server {gone} ended"));
+        if !self.server.served() {
+            return Err(io::Error::other(format!(
+                "server {gone} ended before READY: see {}",
+                self.args.state.join("glidenfs.log").display(),
+            )));
+        }
         self.server = Server::start(&self.args, gone.saturating_add(1))?;
         for at in 0..self.volumes.len() {
             let Some(volume) = self.volumes.get_mut(at) else {

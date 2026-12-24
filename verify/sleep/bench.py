@@ -467,6 +467,12 @@ class Launcher:
                                      text=True)
         threading.Thread(target=self.follow, args=(self.proc,), daemon=True).start()
 
+    def keep_log(self):
+        """The servers' stderr goes where the other logs are."""
+        log = f"{self.state}/glidenfs.log"
+        if os.path.exists(log):
+            shutil.copy(log, f"{self.bench.out}/glidenfs-{os.path.basename(self.state)}.log")
+
     def follow(self, proc):
         with open(f"{self.bench.out}/launcher.log", "a") as log:
             for line in proc.stdout:

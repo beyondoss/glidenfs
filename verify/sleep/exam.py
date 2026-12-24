@@ -632,6 +632,7 @@ def main():
                 b.rec("error", case=case, error=traceback.format_exc()[-3000:])
             for l in b.launchers:
                 l.kill()
+                l.keep_log()
             for g in b.guests:
                 g.kill()
             time.sleep(5)

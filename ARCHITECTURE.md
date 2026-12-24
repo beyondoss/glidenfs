@@ -92,7 +92,9 @@ claim on the export's host ids, and a server given another `DIR` does not start
 that export. The server creates `DIR/export-BASE` with `memory.max = MEMORY_BYTES`, `memory.oom.group = 1`,
 no swap and `pids.max = THREADS`, and equal CPU weight. A release build does
 not start without `--cgroup`. If it starts in `DIR` itself it moves to
-`DIR/supervisor`. A process joins its cgroup before it is given its listener,
+`DIR/supervisor`. A launcher that starts a server again on the same `DIR`
+starts it in `DIR/supervisor`: `DIR` now passes its controllers on, so no
+process can join it. A process joins its cgroup before it is given its listener,
 so it never serves without its limits. Use `--recovery`: without it a
 restarted export is a new server and its clients' handles go stale.
 

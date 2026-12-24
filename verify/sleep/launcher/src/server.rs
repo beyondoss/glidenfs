@@ -45,10 +45,12 @@ pub(crate) fn listen(address: &str, port: u16) -> io::Result<TcpListener> {
 impl Server {
     pub(crate) fn start(args: &Args, generation: u64) -> io::Result<Self> {
         let (ours, theirs) = UnixStream::pair()?;
-        // The shell joins the cgroup before it gives up root.
+        // The shell joins the cgroup before it gives up root. It joins the
+        // leaf the server would move to: after the first server the directory
+        // passes its controllers on, and holds no process of its own.
         let join = format!(
-            "echo $$ > {}/cgroup.procs && exec setpriv --reuid={user} --regid={user} --clear-groups -- \"$@\"",
-            args.cgroup.display(),
+            "mkdir -p {dir}/supervisor && echo $$ > {dir}/supervisor/cgroup.procs && exec setpriv --reuid={user} --regid={user} --clear-groups -- \"$@\"",
+            dir = args.cgroup.display(),
             user = args.user,
         );
         let log = File::options()
@@ -78,6 +80,11 @@ impl Server {
             stdout,
             buffer: Vec::new(),
         })
+    }
+
+    /// It said `READY` at least once.
+    pub(crate) fn served(&self) -> bool {
+        self.ready
     }
 
     pub(crate) fn reading(&self) -> bool {
