@@ -154,7 +154,8 @@ impl Owner {
     /// Read the generation from `counter` from here on.
     pub(crate) fn counting(mut self, counter: Counter) -> Self {
         self.counter = counter;
-        *self.told.get_mut() = self.holder(|h| h.generation);
+        let generation = self.holder(|h| h.generation);
+        *self.told.get_mut() = generation;
         self
     }
 

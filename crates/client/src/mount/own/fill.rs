@@ -246,7 +246,7 @@ impl Mount {
             return true;
         };
         // Without the platform's counter a restore would go unnoticed.
-        if self.platform.get().is_some_and(|(_, borrows)| !borrows) {
+        if self.platform.get().is_some_and(|(_, borrows, _)| !borrows) {
             return true;
         }
         let (handle, given) = {

@@ -192,7 +192,7 @@ impl Client {
             {
                 let pending = self.kept_request(slot, kept)?;
                 // Of a session since replaced, which may be another machine's.
-                if held == Some(pending.sent.ticket.session) {
+                if held == Some(pending.session()) {
                     resumed.kept.push(pending);
                 } else {
                     resumed.doubtful.extend(pending.sent.keep);
@@ -262,7 +262,7 @@ impl Client {
         };
         let mut pending = self.kept_request(slot, kept)?;
         let held = self.store.session().map(|session| session.id);
-        if held != Some(pending.sent.ticket.session) {
+        if held != Some(pending.session()) {
             return Ok(false);
         }
         self.transmit(&mut pending);

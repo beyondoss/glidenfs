@@ -183,6 +183,11 @@ pub(super) struct Sent {
 }
 
 impl Pending {
+    /// The session the request is made under.
+    pub(super) fn session(&self) -> SessionId {
+        self.sent.ticket.session
+    }
+
     /// The slot and the sequence number the request took.
     pub(super) fn used(&self) -> (u32, u32) {
         (self.sent.ticket.slot, self.sent.ticket.sequence)
