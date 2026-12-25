@@ -5,13 +5,12 @@ Each case stands alone, uses the launcher of launcher/ (which runs kernels::slee
 `RESULT CASE NAME PASS|FAIL what was compared`. Exit status 1 if any check failed. Cases: see CASES at the end."""
 import os, re, signal, sys, threading, time, traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves it out
-from bench import (CG, HOST, STRANGER, WORK, Async, Bench, Mount, attempt, check, cgroup_pids, cmdline, digest, kill_cgroup,
+from bench import (CG, HOST, STRANGER, WORK, Async, Bench, Mount, attempt, check, cgroup_pids, digest, kill_cgroup,
                    null_call, read, result, serving, sh, sha, ungate, wait_for, FAILED)
 
 def export_pids(v, helper=False):
-    """The export process of `v`, or its open helper, from the export's cgroup."""
-    pids = cgroup_pids(f"{CG}/export-{v.base}")
-    return [p for p in pids if any(a in (b"--open", b"--open-detach") for a in cmdline(p)) == helper]
+    """The processes of `v`'s export, or of its open helper, which has a cgroup of its own."""
+    return cgroup_pids(f"{CG}/export-{v.base}" + (".open" if helper else ""))
 
 
 def supervisor_pids():
@@ -351,6 +350,7 @@ def kills(b, plant, cycles, victims=VICTIMS):
         else:
             b.power_cut()
             killed.append("machine")
+        check(killed, f"nothing of the {victim} was there to kill")
         time.sleep(1)
         if victim == "glidefs":
             b.gfs.start()
