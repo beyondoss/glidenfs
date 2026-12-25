@@ -449,7 +449,7 @@ impl Talk {
         if self.given.up {
             // Nothing is borrowed for an id that is going.
             self.wanted.clear();
-            self.asks(&mut out, session, clock, base)?;
+            self.asks(&mut out, host, session, clock, base)?;
             return Ok(Turn::Send(out));
         }
         if self.restart.is_some() {
@@ -485,7 +485,7 @@ impl Talk {
                 Due::Renew => {}
             }
         }
-        self.asks(&mut out, session, clock, base)?;
+        self.asks(&mut out, host, session, clock, base)?;
         Ok(Turn::Send(out))
     }
 
@@ -574,6 +574,7 @@ impl Talk {
     fn asks(
         &mut self,
         out: &mut Vec<Vec<u8>>,
+        host: &dyn Host,
         session: SessionId,
         clock: Clock,
         base: Position,
@@ -602,13 +603,15 @@ impl Talk {
                 self.sleep = Sleep::Awake;
             }
             Sleep::Awake => {
-                // One at a time, and none while a grant is on its way back:
-                // the server lends a folder above the one named, and would
-                // refuse the next as our own.
+                // One at a time, none while a grant is on its way back, and
+                // none that what was lent meanwhile covers: the server lends
+                // a folder above the one named, and would refuse each as our
+                // own.
                 let grant = |call: &Call| matches!(call.asked, Asked::Grant { .. });
                 if self.releasing.is_empty()
                     && !self.asked.values().any(grant)
-                    && let Some(folder) = self.wanted.pop_front()
+                    && let Some(folder) = std::iter::from_fn(|| self.wanted.pop_front())
+                        .find(|folder| host.askable(*folder))
                 {
                     let args = GrantArgs {
                         session,
@@ -984,9 +987,6 @@ impl Talk {
             } => {
                 match answer::<Option<Granted>>(results)? {
                     Answer::Done(Some(granted)) => {
-                        // Those still to be asked for are most likely under
-                        // it; one that is not is asked for by a later call.
-                        self.wanted.clear();
                         if rolled_back(Position(granted.applied.seq.0), base) {
                             self.given.grants.insert(GrantId(granted.grant.0));
                             return self.forgot(owner, host, granted.applied.seq.0, base);

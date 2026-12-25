@@ -79,6 +79,8 @@ pub trait Host: Send + Sync {
     /// `asked`, which the server names by the fileids from the export root to
     /// it. None: it is no folder the holder knows.
     fn lent(&self, asked: Handle, fileids: &[u64]) -> Option<Node>;
+    /// Whether `folder`, queued to be asked for, still overlaps nothing held.
+    fn askable(&self, folder: Handle) -> bool;
     /// What `grant` alone protects.
     fn adoption(&self, grant: GrantId) -> Adoption;
     /// The server cannot tell which folder a file of the change at `at` is

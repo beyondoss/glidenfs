@@ -576,6 +576,9 @@ impl Host for Worker {
         let knows = !self.knows_nothing.load(Ordering::Acquire);
         knows.then(|| fileids.iter().map(|id| NodeId(*id)).collect())
     }
+    fn askable(&self, _: Handle) -> bool {
+        true
+    }
     fn adoption(&self, _: GrantId) -> Adoption {
         let open = |id: &u64| LocalOpen {
             id: *id,
