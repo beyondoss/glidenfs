@@ -82,10 +82,10 @@ impl Owned {
         if !side.locked && !side.announced && side.taken < s.locks[h] {
             out.push(Action::Lock(h));
         }
-        if side.locked && !side.revoked {
+        if side.locked && !side.no_session {
             out.push(Action::Unlock(h));
         }
-        if side.revoked {
+        if side.no_session {
             out.push(Action::Heard(h));
         }
         if side.generation != side.h.generation {
@@ -99,7 +99,7 @@ impl Owned {
         }
         let due = owed(&side.h, side.greet, w.clock(h));
         out.extend(due.into_iter().map(|d| Action::Pump(h, d)));
-        if side.paused == Paused::No && w.ready(h) {
+        if side.paused == Paused::No && !side.no_session && w.ready(h) {
             out.push(Action::Execute(h));
         }
     }
@@ -119,7 +119,10 @@ impl Owned {
         }
 
         if w.left.pauses > 0 && present && side.paused == Paused::No && !side.announced {
-            out.push(Action::Announce(h));
+            // The server has to hear it, on a session.
+            if !side.no_session {
+                out.push(Action::Announce(h));
+            }
             out.push(Action::Pause(h));
         }
         if side.announced && side.paused == Paused::No {
@@ -156,8 +159,11 @@ impl Owned {
             if w.holders[h].generation != w.holders[h].h.generation {
                 go(w, Action::Wake(h));
             }
-            if w.holders[h].locked && !w.holders[h].revoked {
+            if w.holders[h].locked && !w.holders[h].no_session {
                 go(w, Action::Unlock(h));
+            }
+            if w.holders[h].no_session {
+                go(w, Action::Heard(h));
             }
             go(w, Action::Written(h));
             for due in owed(&w.holders[h].h, w.holders[h].greet, w.clock(h)) {
@@ -273,7 +279,7 @@ fn exclusive(m: &Owned, w: &World) -> bool {
                     .map(|g| g.number.0)
                     .max();
                 let stale = newest.is_some_and(|number| w.dirty.contains(&(number, file)));
-                !(stale || delegated || w.holders[h].revoked && file == At::F)
+                !(stale || delegated || w.holders[h].no_session && file == At::F)
             })
     })
 }
@@ -398,7 +404,7 @@ fn acts_locked(m: &Owned, w: &World, h: usize) -> bool {
     } else {
         w.answer(&m.0, h, At::F, Kind::Read).1 != Answer::Wait
     };
-    side.locked && !side.revoked && !side.h.lost && side.paused == Paused::No && protected
+    side.locked && !side.no_session && !side.h.lost && side.paused == Paused::No && protected
 }
 
 /// R5: one party can act under the lock, and a holder whose lock was given to
@@ -414,7 +420,7 @@ fn one_lock(m: &Owned, w: &World) -> bool {
 fn lock_never_silent(_: &Owned, w: &World) -> bool {
     w.holders.iter().enumerate().all(|(h, side)| {
         !side.locked
-            || side.revoked
+            || side.no_session
             || side.dead
             || side.h.lost
             || w.lock == Some(h)
@@ -623,7 +629,7 @@ impl Model for Owned {
             }),
             Property::sometimes(CUT, |_, w: &World| !w.cut.is_empty()),
             Property::sometimes(LOST, |_, w: &World| w.holders.iter().any(|s| s.h.lost)),
-            Property::sometimes(REVOKED, |_, w: &World| w.holders[0].revoked),
+            Property::sometimes(REVOKED, |_, w: &World| w.holders[0].no_session),
             Property::sometimes(ALONE, |_, w: &World| !w.holders[0].h.locks.is_empty()),
             Property::sometimes(HANDED, |_, w: &World| {
                 w.holders[0].locked && w.lock == Some(0) && w.server.recalled.len() == 1
