@@ -371,8 +371,8 @@ pub(super) fn why(s: &Server, ask: &Ask, _now: Millis) -> (reason: Reason)
 
 fn is_free(
     s: &Server,
-    busy: &Vec<Node>,
-    held: &Vec<Node>,
+    busy: Ghost<Seq<Node>>,
+    held: Ghost<Seq<Node>>,
     moving: &Vec<Node>,
     who: OwnerId,
     node: &Node,
@@ -552,7 +552,7 @@ pub fn lend(
         let node = prefix(chain, depth);
         assert(!used_below(busy@, chain@.subrange(0, depth as int)));
         assert(!used_below(held@, chain@.subrange(0, depth as int)));
-        if is_free(s, busy, held, moving, who, &node, now) {
+        if is_free(s, Ghost(busy@), Ghost(held@), moving, who, &node, now) {
             return Some(depth);
         }
     }
