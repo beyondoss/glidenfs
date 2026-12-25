@@ -63,7 +63,10 @@ pub(super) fn run(dir: &Path) -> io::Result<()> {
         file.write_all_at(b"MORE", 0)?;
         file.sync_all()?;
         file.read_exact_at(&mut read, 0)?;
-        check(|| format!("open f{n} lost a write"), read.starts_with(b"MORE"))?;
+        check(
+            || format!("open f{n} lost a write"),
+            read.starts_with(b"MORE"),
+        )?;
     }
     // As many as it said it had room for, and not one more.
     let kept = fs::read_dir(export.join(".glidenfs-new-kept"))?.count();

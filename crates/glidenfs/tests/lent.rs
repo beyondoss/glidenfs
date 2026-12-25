@@ -739,7 +739,10 @@ fn parent() -> io::Result<()> {
         let mut phase = again("kept")?;
         phase.env(DIR, &dir).env(PID, few.id().to_string());
         let status = phase.status()?;
-        check(|| format!("the kept files ended: {status}"), status.success())?;
+        check(
+            || format!("the kept files ended: {status}"),
+            status.success(),
+        )?;
         unmounted(&dir, "k", k)?;
         fs::remove_dir_all(&dir)?;
     }

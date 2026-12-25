@@ -21,12 +21,7 @@ pub(crate) struct Server {
     keeps: Option<usize>,
 }
 
-fn start(
-    root: &std::path::Path,
-    port: u16,
-    lends: bool,
-    keeps: Option<usize>,
-) -> Result<Child> {
+fn start(root: &std::path::Path, port: u16, lends: bool, keeps: Option<usize>) -> Result<Child> {
     let flags: &[&str] = if lends {
         &["--recovery", "--attested", "--owners"]
     } else {

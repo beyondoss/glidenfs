@@ -72,6 +72,7 @@ pub open spec fn less_kept(keeps: u64, h: Holder, upto: Position) -> int {
 /// Take the server's count of the deleted files it can still keep, with a grant
 /// that is taken. One counted before the log moved past `upto` may miss some of
 /// those kept since, which the log no longer has: the count stays as it was.
+#[allow(clippy::cast_possible_truncation)] // Under the log's length.
 pub(super) fn counted(h: Holder, number: GrantId, upto: Position, keeps: u64) -> (result: Holder)
     requires
         inv(h),
@@ -114,6 +115,7 @@ pub(super) fn granted(
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
         result.base == if number.0 > h.seen.0 && !h.lost && !h.rejoining && h.entries@.len() == 0
@@ -148,6 +150,7 @@ pub(super) fn renewed(h: Holder, sent: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
         result.base == h.base,
@@ -166,6 +169,7 @@ pub(super) fn refused(h: Holder) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
         inv(result),
         result.base == h.base,
         result.entries == h.entries,
@@ -197,6 +201,7 @@ pub(super) fn recall(h: Holder, number: GrantId, cause: Cause, now: Millis) -> (
     requires
         inv(h),
     ensures
+        result.0.keeps == h.keeps,
         result.0.losses == h.losses,
         inv(result.0),
         result.0.base == h.base,
@@ -237,6 +242,7 @@ pub(super) fn adopted(h: Holder, number: GrantId) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
         result.base == h.base,
@@ -276,6 +282,7 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
     requires
         inv(h),
     ensures
+        result.0.keeps == h.keeps,
         result.0.losses == h.losses,
         inv(result.0),
         result.0.base == h.base,

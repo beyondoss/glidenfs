@@ -64,6 +64,7 @@ pub(super) fn unlocked(h: Holder, id: LockId, keeps: bool, going_back: bool) -> 
     requires
         super::inv(h),
     ensures
+        result.0.keeps == h.keeps,
         result.0.losses == h.losses,
         super::inv(result.0),
         result.0.base == h.base,

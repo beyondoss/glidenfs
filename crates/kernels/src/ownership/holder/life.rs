@@ -20,6 +20,7 @@ pub(super) fn worker_restarted(h: Holder) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
         result.base == h.base,
@@ -42,6 +43,7 @@ pub(super) fn guest_restarted(h: Holder, kept: Position, boot: Boot, generation:
     requires
         inv(h),
     ensures
+        result.keeps <= h.keeps,
         result.losses == h.losses,
         inv(result),
         result.base == h.base,
@@ -78,6 +80,7 @@ pub(super) fn rejoined(h: Holder, boot: Boot, upto: Position, now: Millis) -> (r
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
         result.lost == h.lost,
@@ -110,6 +113,7 @@ fn fresh(h: Holder) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
         result.base.0 == 0,
@@ -137,6 +141,7 @@ pub(super) fn unknown(h: Holder) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
+        result.0.keeps <= h.keeps,
         !h.lost && result.0.lost && h.losses < u64::MAX ==> result.0.losses > h.losses,
         result.0.losses >= h.losses,
         inv(result.0),
@@ -168,6 +173,7 @@ pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, 
     requires
         inv(h),
     ensures
+        result.0.keeps <= h.keeps,
         !h.lost && result.0.lost && h.losses < u64::MAX ==> result.0.losses > h.losses,
         result.0.losses >= h.losses,
         inv(result.0),
@@ -200,6 +206,7 @@ pub(super) fn expired(h: Holder, at: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
         !h.lost && result.lost && h.losses < u64::MAX ==> result.losses > h.losses,
         result.losses >= h.losses,
         inv(result),
@@ -219,6 +226,7 @@ pub(super) fn cleared(h: Holder) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
+        result.0.keeps <= h.keeps,
         result.0.losses == h.losses,
         inv(result.0),
         result.0.crossings == h.crossings,

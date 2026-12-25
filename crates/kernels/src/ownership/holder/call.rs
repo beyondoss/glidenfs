@@ -631,13 +631,11 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
     }
     // The server has no room to keep one more deleted file: the change is
     // made there instead, its grants given back first, as with a full grant.
-    if let Kind::Change { keeps: true, .. } = asked.kind {
-        if h.keeps == 0 {
-            let ghost before = h.crossings@;
-            let (h, answer) = cross(h, asked.names, Cause::OtherRoom, clock.now);
-            assert(answer is After ==> h.crossings@[before.len() as int].names == asked.names);
-            return (h, answer);
-        }
+    if matches!(asked.kind, Kind::Change { keeps: true, .. }) && h.keeps == 0 {
+        let ghost before = h.crossings@;
+        let (h, answer) = cross(h, asked.names, Cause::OtherRoom, clock.now);
+        assert(answer is After ==> h.crossings@[before.len() as int].names == asked.names);
+        return (h, answer);
     }
     let cost = cost(asked.kind);
     // More than the grant has left: through the server, like the rest.
