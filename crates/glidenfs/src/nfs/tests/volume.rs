@@ -22,6 +22,7 @@ mod open;
 mod persist;
 mod publication;
 mod reclaim;
+mod rfc_fx;
 mod rows;
 mod staged;
 mod state;
