@@ -11,3 +11,5 @@ own_refused_slot_counted
 own_crossing_held_through_delay
 own_follow_up_starts_over
 own_forced_open_relends
+tree_lends_by_number
+link_unplaced_grant_held

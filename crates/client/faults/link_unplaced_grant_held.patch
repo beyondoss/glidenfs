@@ -1,0 +1,20 @@
+A grant of no folder known here is held, and its folder refused as this holder's own for as long.
+client: link::tests::a_grant_of_no_folder_known_here_is_given_back
+
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -1107,13 +1107,7 @@
+         // One that covers nothing here would be held for nothing, and the
+         // folder asked for refused as this holder's own: it is as one recalled
+         // that is not held, and goes back at once.
+-        let Some(node) = host.lent(folder, &granted.node) else {
+-            log(format_args!(
+-                "lent: grant {} is of no folder here",
+-                number.0
+-            ));
+-            return self.event(owner, host, Event::Recalled { number });
+-        };
++        let node = host.lent(folder, &granted.node).unwrap_or_else(|| vec![crate::tree::ROOT, glidenfs_kernels::ownership::NodeId(0)]);
+         self.given.grants.insert(number);
+         let event = Event::Granted {
+             number,

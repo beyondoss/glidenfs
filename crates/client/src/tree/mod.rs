@@ -378,12 +378,27 @@ impl Tree {
         Ok(())
     }
 
-    /// The node the server numbers `fileid`.
-    pub fn of_fileid(&self, fileid: u64) -> Option<NodeId> {
-        let mut known = self.nodes.values().filter(|k| k.record.handle.is_some());
-        known
-            .find(|k| k.record.base.fileid == fileid)
-            .map(|k| k.record.id)
+    /// Our chain of the folder the server lends, when asked for `asked`: that
+    /// folder or one above it, told by the fileids from the export's root to
+    /// it. A fileid is used again once its object is gone, so it names none
+    /// alone: the folder is found by the handle asked with, and each folder
+    /// down to the lent one must have the fileid the server says. None: what
+    /// is lent is no folder known here.
+    pub fn lent(&self, asked: Handle, fileids: &[u64]) -> Option<Chain> {
+        let chain = self.chains(*self.by_handle.get(&asked)?);
+        let mut chain = chain.into_iter().next()?;
+        let fileid = |node: &NodeId| Some(self.nodes.get(node)?.record.base.fileid);
+        let root = fileid(&ROOT)?;
+        // A folder above the mount's root covers all of it.
+        let at = fileids.iter().position(|id| *id == root);
+        let below = at.and_then(|at| fileids.get(at + 1..)).unwrap_or_default();
+        let ours = chain.get(1..=below.len())?;
+        let same = ours
+            .iter()
+            .zip(below)
+            .all(|(node, id)| fileid(node) == Some(*id));
+        chain.truncate(below.len() + 1);
+        same.then_some(chain)
     }
 
     /// The folder that names `node`, the first of them.

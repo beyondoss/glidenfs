@@ -192,3 +192,35 @@ fn an_evicted_nodes_last_change_stays_with_its_folder() -> io::Result<()> {
     assert!(tree.changed_since(ROOT, asked));
     Ok(())
 }
+
+/// A file system gives a new folder the number of an object that is gone, while
+/// the kernel still knows that object. What is lent is found by what was asked
+/// for, never by the number alone.
+#[test]
+fn a_number_used_again_lends_the_folder_asked_for() -> io::Result<()> {
+    let file = Kept::create(memory()?, GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let folder = |fileid| Attr {
+        kind: FileType::Directory,
+        fileid,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), folder(1))?;
+    let gone = tree.learn(ROOT, b"gone", Handle([2; 16]), folder(7))?;
+    tree.looked_up(gone)?;
+    tree.removed(ROOT, b"gone")?;
+    let new = tree.learn(ROOT, b"new", Handle([3; 16]), folder(7))?;
+    assert_eq!(tree.lent(Handle([3; 16]), &[1, 7]), Some(vec![ROOT, new]));
+    assert_eq!(tree.lent(Handle([2; 16]), &[1, 7]), None);
+    // A folder above the one asked for, and one above the mount's root.
+    let below = tree.learn(new, b"below", Handle([4; 16]), folder(8))?;
+    let asked = Handle([4; 16]);
+    assert_eq!(tree.lent(asked, &[1, 7, 8]), Some(vec![ROOT, new, below]));
+    assert_eq!(tree.lent(asked, &[1, 7]), Some(vec![ROOT, new]));
+    assert_eq!(tree.lent(asked, &[9]), Some(vec![ROOT]));
+    // Not where the server says it is.
+    assert_eq!(tree.lent(asked, &[1, 9, 8]), None);
+    assert_eq!(tree.lent(asked, &[1, 7, 8, 10]), None);
+    Ok(())
+}
