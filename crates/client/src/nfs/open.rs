@@ -8,7 +8,7 @@ use super::{
     files::{describe, described, skip_change},
     locks,
 };
-use crate::sync::lock;
+use crate::{log, sync::lock};
 use glidenfs_kernels::{opcode::OpCode, ownership::holder::gone};
 use glidenfs_wire::xdr::Output;
 use std::{
@@ -18,6 +18,10 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+
+/// The `since` of an open taken by itself ([`Client::lose_open`]): no count of
+/// losses reaches it.
+const TAKEN: u64 = u64::MAX;
 
 /// How an open by name treats a missing or an existing file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,12 +218,32 @@ impl Client {
         let _first = self.losses.set(count);
     }
 
+    /// Take the open `id` with a change of its file that cannot be made: it
+    /// is lost, as by a loss of the whole log, and stays so for a successor.
+    pub fn lose_open(&self, id: OpenId) {
+        let mut newly = false;
+        let kept = self.store.change_open(id, &mut |open| {
+            newly = open.since != TAKEN;
+            open.since = TAKEN;
+        });
+        if let Err(e) = kept {
+            log(format_args!(
+                "open {} is lost, and that was not kept: {e:?}",
+                id.0
+            ));
+        }
+        if newly {
+            self.counts.lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Whether a loss took the open `id`: calls through it fail from then on.
     pub fn lost(&self, id: OpenId) -> bool {
         let losses = self.losses();
         let mut lost = false;
-        self.store
-            .with_open(id, &mut |open| lost = gone(open.since, losses));
+        self.store.with_open(id, &mut |open| {
+            lost = open.since == TAKEN || gone(open.since, losses)
+        });
         lost
     }
 
@@ -227,7 +251,9 @@ impl Client {
     pub fn any_lost(&self) -> bool {
         let losses = self.losses();
         let opens = self.store.opens();
-        opens.iter().any(|open| gone(open.since, losses))
+        opens
+            .iter()
+            .any(|open| open.since == TAKEN || gone(open.since, losses))
     }
 
     /// How many opens are kept.

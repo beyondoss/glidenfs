@@ -587,8 +587,8 @@ impl Host for Worker {
             locks: Vec::new(),
         }
     }
-    fn place(&self, _: Position) -> io::Result<bool> {
-        Ok(false)
+    fn place(&self, _: Position) -> io::Result<Placed> {
+        Ok(Placed::Nowhere)
     }
     fn rehandled(&self, _: &Handle, _: &Handle) -> io::Result<()> {
         Ok(())

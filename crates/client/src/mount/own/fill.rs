@@ -149,7 +149,7 @@ impl Mount {
     }
 
     /// Every name of `folder` at the server, with its object.
-    fn everything(
+    pub(super) fn everything(
         &self,
         cred: &nfs::Cred,
         folder: &[u8],

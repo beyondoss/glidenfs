@@ -6,7 +6,7 @@
 //! kernel's due list. What must not be forgotten (a grant to give back) stays.
 mod leaving;
 
-use super::{Adoption, Ended, File, Host, Identity, restart::Restart, rpc};
+use super::{Adoption, Ended, File, Host, Identity, Placed, restart::Restart, rpc};
 use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
@@ -33,6 +33,8 @@ use std::{
 
 /// Changes put on the wire before the sender looks again for a recall.
 const BATCH: u64 = 64;
+/// The holder's name for no file: dropping it changes nothing at the server.
+const NOTHING: u64 = u64::MAX;
 /// The first and the longest wait after the server said "not now".
 const HOLD_MS: u64 = 10;
 const LONGEST_HOLD_MS: u64 = 1_000;
@@ -155,6 +157,11 @@ pub(super) struct Talk {
     /// Rises when the log is sent again from further back: the replies of the
     /// pass before are not acted on a second time.
     pass: u32,
+    /// The last entry whose file was looked up for the server.
+    looked: Option<Position>,
+    /// The entries whose file the server no longer has: each is sent as a
+    /// change of nothing, so that the log goes on past it.
+    skipped: BTreeSet<Position>,
     applies_out: usize,
     applied_heard: Millis,
     syncing: bool,
@@ -256,6 +263,8 @@ impl Talk {
             restart: None,
             sent: 0,
             pass: 0,
+            looked: None,
+            skipped: BTreeSet::new(),
             applies_out: 0,
             applied_heard: Millis(0),
             syncing: false,
@@ -646,7 +655,12 @@ impl Talk {
             let Some(entry) = owner.entry(Position(seq))? else {
                 return Err(bad("an entry that is due is not in the ring"));
             };
-            let (time, change) = entry.change()?;
+            let (time, mut change) = entry.change()?;
+            if self.skipped.contains(&Position(seq)) {
+                change = wire::Change::Drop {
+                    id: wire::Made(NOTHING),
+                };
+            }
             let number = entry.stamp.grant;
             let args = ApplyArgs {
                 session,
@@ -893,12 +907,26 @@ impl Talk {
                     // Of a pass already abandoned: that change was sent again.
                     Answer::Done(Apply::Unplaced { .. }) if pass != self.pass => Ok(()),
                     Answer::Done(Apply::Unplaced { at }) => {
-                        if !host.place(Position(at.seq.0))? {
-                            log(format_args!(
-                                "owner link: the server cannot place {}",
-                                at.seq.0
-                            ));
-                            return self.event(owner, host, Event::Failed);
+                        let at = Position(at.seq.0);
+                        // Looked up for this entry already and still not
+                        // placed: again, but not at once.
+                        let again = self.looked == Some(at);
+                        match host.place(at)? {
+                            // That file's loss, which the worker has told its
+                            // programs, and no other's.
+                            Placed::Nowhere => {
+                                let done = owner.holder(|h| h.base);
+                                self.skipped.retain(|skipped| *skipped > done);
+                                self.skipped.insert(at);
+                            }
+                            Placed::Found if !again => self.looked = Some(at),
+                            Placed::Found | Placed::Later => {
+                                log(format_args!(
+                                    "owner link: the server has not placed {} yet",
+                                    at.0
+                                ));
+                                self.hold(now);
+                            }
                         }
                         self.applies_out = 0;
                         self.rewind();

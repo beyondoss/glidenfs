@@ -2195,8 +2195,21 @@ of a file with unsent changes still counts, computed from the log.
 remembered only while it has one name; otherwise everything lent is taken back.
 Where an owner may change a file is a second memory, per owner and grant: the
 folders its log made, moved or linked it in, or its own LOOKUP found it in. A
-file with two names is written there and nowhere else; after a restart the
-holder is told to look it up once.
+file with two names is written there and nowhere else. The newest two are kept.
+
+When the server knows no folder for a file it runs nothing and answers
+`Unplaced`; the holder looks the file up
+([`host.rs`](crates/client/src/mount/own/host.rs)): by the names it knows and
+those later entries take, then by reading every folder it knows the file to be
+in. It does not ask for a listing of its own, which goes with a grant and with
+any node dropped from it. No answer from the server, or an answer of
+`Unplaced` again after it was found, waits and asks again. Only a file that is
+in none of those folders is given up: something removed it past the log. Its
+change is sent as a change of nothing, so the rest of the log runs, and only
+that file is lost: its open files answer `EIO` at the next write, `fsync` or
+`close`, as after a lapsed lease. A file already closed has no program to
+tell; the loss is logged. A write or `setattr` of a file that is gone is
+answered `Unplaced` by the server, not refused.
 
 The wiring must provide: the volume sync a `Flush` asks for; every request of a
 non-holder through the server; a mark per owner, written after each batch of

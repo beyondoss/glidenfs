@@ -67,6 +67,18 @@ pub struct Adoption {
     pub locks: Vec<AdoptLock>,
 }
 
+/// What became of looking a file up for the server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Placed {
+    /// The server was asked for one of its names and answered with it.
+    Found,
+    /// The server did not answer: nothing is known, ask again.
+    Later,
+    /// Every folder it is known to be in was read and none has it: the server
+    /// no longer has the file.
+    Nowhere,
+}
+
 /// What the link asks of the worker round it.
 pub trait Host: Send + Sync {
     /// The NFS session the calls are made under, once there is one.
@@ -83,8 +95,8 @@ pub trait Host: Send + Sync {
     fn adoption(&self, grant: GrantId) -> Adoption;
     /// The server cannot tell which folder a file of the change at `at` is
     /// in: look the file up by a name it has there, which makes the server
-    /// remember. False: it has no such name.
-    fn place(&self, at: Position) -> io::Result<bool>;
+    /// remember.
+    fn place(&self, at: Position) -> io::Result<Placed>;
     /// The server made an object again, after a crash: what was open on
     /// `old` is open on `new`.
     fn rehandled(&self, old: &Handle, new: &Handle) -> io::Result<()>;

@@ -3,7 +3,7 @@
 use super::Mount;
 use crate::mount::Served;
 use crate::{
-    link::{self, Adoption, Ended, File, Identity, Link, LocalOpen},
+    link::{self, Adoption, Ended, File, Identity, Link, LocalOpen, Placed},
     log,
     nfs::{self, OpenId, Route},
     sync::lock,
@@ -14,7 +14,10 @@ use glidenfs_kernels::ownership::{
     holder::{Clock, log_end},
     is_covered,
 };
-use glidenfs_wire::owner::{AdoptLock, Adopted, Change, Made, Object, OwnerId, SessionId};
+use glidenfs_wire::{
+    owner::{AdoptLock, Adopted, Change, Made, Object, OwnerId, SessionId},
+    status::{NOENT, NOTDIR, STALE},
+};
 use std::{
     io,
     sync::{
@@ -32,6 +35,20 @@ const RENEWAL: Duration = Duration::from_millis(100);
 const LEAVE: Duration = Duration::from_secs(10);
 /// How often an unmount looks whether the server took something more.
 const LOOK: Duration = Duration::from_millis(100);
+
+/// The server did not say.
+struct Unanswered;
+
+/// What the server said of a name or a folder: `None` when it is not there.
+fn answered<T>(said: nfs::Result<T>) -> Result<Option<T>, Unanswered> {
+    match said {
+        Ok(found) => Ok(Some(found)),
+        Err(nfs::Error::Status { status, .. }) if [NOENT, STALE, NOTDIR].contains(&status) => {
+            Ok(None)
+        }
+        Err(_) => Err(Unanswered),
+    }
+}
 
 /// The link must not keep the mount alive.
 struct Lent(Weak<Mount>);
@@ -75,10 +92,11 @@ impl link::Host for Lent {
             .map_or_else(Adoption::default, |mount| mount.adoption(grant))
     }
 
-    fn place(&self, at: Position) -> io::Result<bool> {
+    fn place(&self, at: Position) -> io::Result<Placed> {
         match self.0.upgrade() {
             Some(mount) => mount.place(at),
-            None => Ok(false),
+            // The mount is going: the log stays for the next.
+            None => Ok(Placed::Later),
         }
     }
 
@@ -228,34 +246,66 @@ impl Mount {
         link
     }
 
-    /// Look up the file of the change at `at` where the server, which has the
-    /// log only up to there, may still name it: by the names it has here, and
-    /// by those that later entries take from it.
-    fn place(&self, at: Position) -> io::Result<bool> {
+    /// Look for the file of the change at `at`, and where the server no
+    /// longer has it, fail every open of it: that change is not made.
+    fn place(&self, at: Position) -> io::Result<Placed> {
         let Some(entry) = self.owner.entry(at)? else {
-            return Ok(false);
+            return Ok(Placed::Later);
         };
         let node = entry.stamp.node;
-        let (handle, mut names) = {
+        let placed = self.look(at, node)?;
+        if placed == Placed::Nowhere {
+            self.lose_file(at, node);
+        }
+        Ok(placed)
+    }
+
+    /// The server no longer has `node`, so its change at `at` cannot be made:
+    /// every call through an open of it fails from here on.
+    fn lose_file(&self, at: Position, node: NodeId) {
+        log(format_args!(
+            "LOST: the server no longer has file {}: its change {} is not made",
+            node.0, at.0
+        ));
+        let served: Vec<u64> = {
+            let opens = lock(&self.opens);
+            let of = opens.iter().filter(|(_, served)| served.node == node);
+            of.map(|(id, _)| *id).collect()
+        };
+        let local = self.client.locals_of(|of| of == node.0);
+        for open in served
+            .into_iter()
+            .map(OpenId)
+            .chain(local.iter().map(|o| o.id))
+        {
+            self.client.lose_open(open);
+        }
+    }
+
+    /// Look `node` up where the server, which has the log only up to `at`,
+    /// may still name it: by the names it has here and
+    /// those that later entries take from it, then in every folder it is known
+    /// to be in. A folder need not be listed: what is known of one goes with
+    /// its grant and with any node dropped from it.
+    fn look(&self, at: Position, node: NodeId) -> io::Result<Placed> {
+        let (handle, mut names, mut folders) = {
             let state = self.owner.state();
+            // Its create's answer has not been read: nothing is known yet.
             let Some(handle) = state.tree.handle(node) else {
-                return Ok(false);
+                return Ok(Placed::Later);
             };
-            let mut names = Vec::new();
-            for chain in state.tree.chains(node) {
-                let Some(folder) = chain.iter().rev().nth(1) else {
-                    continue;
-                };
-                let (Some(at), Some(all)) = (state.tree.handle(*folder), state.tree.names(*folder))
-                else {
-                    continue;
-                };
-                names.extend(
-                    all.filter(|(_, named)| *named == node)
-                        .map(|(name, _)| (at, name.to_vec())),
-                );
-            }
-            (handle, names)
+            let names: Vec<(Handle, Vec<u8>)> = state
+                .tree
+                .names_of(node)
+                .filter_map(|(folder, name)| Some((state.tree.handle(folder)?, name.to_vec())))
+                .collect();
+            let folders: Vec<Handle> = state
+                .tree
+                .folders(node)
+                .into_iter()
+                .filter_map(|folder| state.tree.handle(folder))
+                .collect();
+            (handle, names, folders)
         };
         let end = self.owner.holder(log_end);
         for position in at.0 + 1..=end.0 {
@@ -263,11 +313,38 @@ impl Mount {
                 self.names_taken(&later.change()?.1, &mut names);
             }
         }
+        folders.extend(names.iter().map(|(folder, _)| *folder));
+        folders.sort_unstable_by_key(|folder| folder.0);
+        folders.dedup();
         let cred = nfs::Cred::default();
-        Ok(names.iter().any(|(folder, name)| {
-            let found = self.client.lookup(&cred, &folder.0, name);
-            found.is_ok_and(|found| found.handle == handle.0)
-        }))
+        // Only a LOOKUP makes the server remember.
+        let shows = |folder: &Handle, name: &[u8]| {
+            answered(self.client.lookup(&cred, &folder.0, name))
+                .map(|found| found.is_some_and(|found| found.handle == handle.0))
+        };
+        for (folder, name) in &names {
+            match shows(folder, name) {
+                Ok(true) => return Ok(Placed::Found),
+                Ok(false) => {}
+                Err(Unanswered) => return Ok(Placed::Later),
+            }
+        }
+        for folder in &folders {
+            let Ok(listed) = answered(self.everything(&cred, &folder.0)) else {
+                return Ok(Placed::Later);
+            };
+            for (name, object) in listed.into_iter().flatten() {
+                if object.handle != handle.0 {
+                    continue;
+                }
+                match shows(folder, &name) {
+                    Ok(true) => return Ok(Placed::Found),
+                    Ok(false) => {}
+                    Err(Unanswered) => return Ok(Placed::Later),
+                }
+            }
+        }
+        Ok(Placed::Nowhere)
     }
 
     /// The names `change` takes away or gives to something else.

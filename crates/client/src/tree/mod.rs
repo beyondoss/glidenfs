@@ -389,6 +389,16 @@ impl Tree {
         }
     }
 
+    /// The names known for `node`, whether or not their folders are listed.
+    pub fn names_of(&self, node: NodeId) -> impl Iterator<Item = (NodeId, &[u8])> {
+        let at = self
+            .nodes
+            .get(&node)
+            .into_iter()
+            .flat_map(|known| &known.at);
+        at.map(|(folder, name)| (*folder, &**name))
+    }
+
     /// The names of a listed folder, in order.
     pub fn names(&self, folder: NodeId) -> Option<impl Iterator<Item = (&[u8], NodeId)>> {
         let names = &self.nodes.get(&folder)?.names;

@@ -79,3 +79,5 @@ owners_sync_holds_every_log
 owners_apply_chmod_without_fsetid
 own_mark_past_the_log
 owners_unsaved_change_left_started
+own_a_write_to_a_gone_file_ends_the_owner
+own_later_lookups_unheard

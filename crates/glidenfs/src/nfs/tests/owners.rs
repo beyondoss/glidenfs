@@ -938,6 +938,70 @@ fn a_kept_file_is_known_after_a_restart() -> Result<()> {
     Ok(())
 }
 
+/// A file that went without the log saying so is the holder's to give up: the
+/// write is answered as one the server cannot place, a change of nothing takes
+/// its number, and what follows runs.
+#[test]
+fn a_write_to_a_gone_file_ends_nothing() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("lent/gone"), b"")?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let file = fs::File::open(fixture.root.join("lent/gone"))?;
+    let gone = crate::volume::handle_for_test(&fixture.export.volume, &file)?;
+    drop(file);
+    let lent = fixture.lent_handle()?;
+    fs::remove_file(fixture.root.join("lent/gone"))?;
+    // (unplaced, taken)
+    let mut apply = |seq, change| -> Result<(bool, bool)> {
+        let args = wire::ApplyArgs {
+            session: wire::SessionId(holder.session),
+            grant,
+            at: wire::Position {
+                boot: wire::Boot(1),
+                seq: wire::Seq(seq),
+            },
+            time: glidenfs_wire::attr::Time::default(),
+            change,
+        };
+        let mut results = Output::default();
+        let args = encoded(&args)?;
+        let answer: Answer<wire::Apply> =
+            fixture.call(&mut holder, procedure::APPLY, &args, &mut results)?;
+        Ok((
+            matches!(answer, Answer::Done(wire::Apply::Unplaced { .. })),
+            matches!(answer, Answer::Done(wire::Apply::Taken(_))),
+        ))
+    };
+    let write = wire::Change::Write {
+        file: wire::Object::Held {
+            handle: Bytes(&gone),
+        },
+        offset: 0,
+        data: Bytes(b"new"),
+    };
+    assert_eq!(apply(1, write)?, (true, false));
+    let nothing = wire::Change::Drop {
+        id: wire::Made(u64::MAX),
+    };
+    assert_eq!(apply(1, nothing)?, (false, true));
+    let next = wire::Change::Create {
+        parent: wire::Object::Held {
+            handle: Bytes(&lent),
+        },
+        name: Bytes(b"next"),
+        id: wire::Made(1),
+        new: wire::New::File {},
+        mode: 0o644,
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+    };
+    assert_eq!(apply(2, next)?, (false, true));
+    assert!(fixture.root.join("lent/next").exists());
+    Ok(())
+}
+
 /// What is kept of an object to spare a look up goes with its name, and with
 /// the grant.
 #[test]
