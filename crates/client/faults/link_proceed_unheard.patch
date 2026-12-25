@@ -1,0 +1,12 @@
+The server says to ask again and no call does: each waits out its pause.
+client: link::tests::a_proceed_is_passed_on
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -766,7 +766,6 @@
+                 coded(wire::Proceed::decode(&mut x))?;
+                 self.hold_until = Millis(0);
+                 self.hold_ms = HOLD_MS;
+-                host.proceed();
+             }
+             _ => return Err(bad("a call this side does not serve")),
+         }

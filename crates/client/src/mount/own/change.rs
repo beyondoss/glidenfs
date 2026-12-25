@@ -110,17 +110,13 @@ impl Mount {
             change,
         };
         let seen = state.ends();
-        match state.call(call, Some(draft), self.owner.clock())? {
-            Answer::Local => {
-                self.owner.stir(state);
-                Ok(Appended::Done)
-            }
-            Answer::Wait => {
-                self.owner.stir(state);
-                Err(Step::Park { seen })
-            }
+        match self
+            .owner
+            .call(state, call, Some(draft), self.owner.clock())?
+        {
+            Answer::Local => Ok(Appended::Done),
+            Answer::Wait => Err(Step::Park { seen }),
             Answer::After { upto, id } => {
-                self.owner.stir(state);
                 let losses = state.owned.holder().losses;
                 self.remember(asked.unique, |note| {
                     note.crossing = Some((upto, id, losses))

@@ -202,6 +202,55 @@ fn a_folder_is_not_lent_under_a_running_move() {
     assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
 }
 
+/// A give-back that cannot be made yet is not owed, or the link asks for it
+/// again and again with nothing between.
+#[test]
+fn a_give_back_held_back_by_a_request_is_not_due() {
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let at = |now| Clock {
+        now: Millis(now),
+        generation: 0,
+    };
+    let sent = holder::Call {
+        names: vec![chain(&[1, 2])],
+        links: 1,
+        opened: None,
+        kind: holder::Kind::Outside,
+    };
+    let (holder, answer) = holder::call(holder, sent, at(0));
+    let id = match answer {
+        holder::Answer::After { id, .. } => Some(id),
+        _ => None,
+    };
+    assert!(id.is_some(), "{answer:?}");
+    let Some(id) = id else { return };
+    let number = GrantId(1);
+    let event = holder::Event::Granted {
+        number,
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        ids: u32::MAX,
+        room: Room {
+            opens: 0,
+            locks: 0,
+            blocks: 0,
+            inodes: 0,
+        },
+    };
+    let (holder, _) = holder::step(holder, event, at(0));
+    let (holder, _) = holder::step(holder, Event::Recalled { number }, at(0));
+    let (holder, _) = holder::step(holder, Event::Adopted { number }, at(0));
+    let over = at(LEND.0 + 1);
+    let back = Due::GiveBack { number };
+    assert!(!holder::due(&holder, over).contains(&back));
+    let (holder, _) = holder::step(holder, Event::Crossed { id }, over);
+    assert!(holder::due(&holder, over).contains(&back));
+    let (_, tell) = holder::step(holder, Event::GiveBack { number }, over);
+    assert_eq!(tell, holder::Tell::Release { number });
+}
+
 #[test]
 fn due_lists_the_same_until_the_time_it_says() {
     let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));

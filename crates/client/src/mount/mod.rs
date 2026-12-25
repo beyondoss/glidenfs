@@ -243,6 +243,13 @@ impl Mount {
         Ok(mount)
     }
 
+    /// The server says what it told to wait may be asked again.
+    fn proceed(&self) {
+        if let Some(later) = self.later.get() {
+            later.proceed();
+        }
+    }
+
     /// Learn which folder the mount's root is, unless a predecessor did. The
     /// server may hold it lent to this very owner, and then answers once the
     /// link has given it back: so the link runs first.
@@ -302,6 +309,8 @@ impl Mount {
                 .request(Unique(unique), &let_go)
                 .for_program(waiter(&request)),
         };
+        // Before anything is sent: a PROCEED from here on is for this call too.
+        let told = self.later.get().map(later::Later::told).unwrap_or_default();
         let handled = match self.replayed(&asked, &call) {
             Some(handled) => handled,
             None => self.dispatch(&mut asked, call),
@@ -353,7 +362,7 @@ impl Mount {
                     return self.over(unique);
                 };
                 if let Some(later) = self.later.get() {
-                    later.after(pause(tries), waiting, free);
+                    later.after(pause(tries), told, waiting, free);
                 }
             }
         }

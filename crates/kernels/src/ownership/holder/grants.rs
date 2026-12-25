@@ -13,6 +13,8 @@ use super::call::held;
 use super::call::runs_under;
 use super::call::under;
 #[cfg(verus_keep_ghost)]
+use super::due::{Due, grant_due};
+#[cfg(verus_keep_ghost)]
 use super::inv;
 #[cfg(verus_keep_ghost)]
 use super::locks::binds;
@@ -243,6 +245,15 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
             0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number
                 && h.grants@[i].adopted && (h.grants@[i].recalled matches Some(at) && at.0 + h.lend.0
                 <= now.0),
+        // What `due` lists is taken: the link never asks in vain, again and again.
+        forall|i: int|
+            0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number && (forall|k: int|
+                0 <= k < i ==> (#[trigger] h.grants@[k]).number != number) && grant_due(
+                h,
+                h.grants@[i],
+                now.0 as int,
+            ).len() == 1 && grant_due(h, h.grants@[i], now.0 as int)[0] == (Due::GiveBack { number })
+                ==> result.1 is Release,
 {
     let Some(i) = held(&h.grants, number) else {
         return (h, Tell::Done);

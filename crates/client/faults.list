@@ -11,3 +11,6 @@ own_refused_slot_counted
 own_crossing_held_through_delay
 own_follow_up_starts_over
 own_forced_open_relends
+own_call_wakes_nobody
+link_proceed_unheard
+own_proceed_wakes_no_call

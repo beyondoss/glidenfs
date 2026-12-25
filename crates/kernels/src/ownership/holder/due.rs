@@ -7,6 +7,12 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use super::call::runs_under;
+use super::call::under;
+#[cfg(verus_keep_ghost)]
+use super::locks::binds;
+use super::locks::locked;
+#[cfg(verus_keep_ghost)]
 use super::log::has_unsent;
 use super::log::unsent;
 use super::{Clock, Holder, log_end};
@@ -112,7 +118,10 @@ pub open spec fn grant_due(h: Holder, g: Held, now: int) -> Seq<Due> {
             seq![]
         } else if !g.adopted {
             seq![Due::Adopt { number: g.number }]
-        } else if now >= later(at.0, h.lend.0) {
+        } else if now >= at.0 + h.lend.0 && !runs_under(h.crossings@, g.node@) && !binds(
+            h.locks@,
+            g.number,
+        ) {
             seq![Due::GiveBack { number: g.number }]
         } else {
             seq![]
@@ -304,7 +313,10 @@ pub fn due(h: &Holder, clock: Clock) -> (result: Vec<Due>)
             if !unsent(&h.entries, grant.number) {
                 if !grant.adopted {
                     due.push(Due::Adopt { number: grant.number });
-                } else if clock.now.0 >= at.0.saturating_add(h.lend.0) {
+                } else if h.lend.0 <= clock.now.0 && at.0 <= clock.now.0 - h.lend.0 && !under(
+                    &h.crossings,
+                    &grant.node,
+                ) && !locked(&h.locks, grant.number) {
                     due.push(Due::GiveBack { number: grant.number });
                 }
             }
@@ -379,7 +391,8 @@ pub fn next_due(h: &Holder, clock: Clock) -> (result: Option<Millis>)
             // Every grant seen so far owes the same until `best`.
             forall|k: int, m: int|
                 #![trigger grant_due(*h, h.grants@[k], m)]
-                0 <= k < i && now <= m && (best matches Some(t) ==> m < t.0) ==> grant_due(
+                0 <= k < i && now <= m <= u64::MAX && (best matches Some(t) ==> m < t.0)
+                    ==> grant_due(
                     *h,
                     h.grants@[k],
                     m,
@@ -396,8 +409,10 @@ pub fn next_due(h: &Holder, clock: Clock) -> (result: Option<Millis>)
         let grant = &h.grants[i];
         let ghost before = best;
         if let Some(at) = grant.recalled {
-            if grant.adopted && !unsent(&h.entries, grant.number) {
-                let back = at.0.saturating_add(h.lend.0);
+            // One held back by a request or a lock is let go by an event.
+            if grant.adopted && !unsent(&h.entries, grant.number) && !under(&h.crossings, &grant.node)
+                && !locked(&h.locks, grant.number) && at.0 <= u64::MAX - h.lend.0 {
+                let back = at.0 + h.lend.0;
                 best = sooner(best, back, now);
                 proof {
                     if best != before {

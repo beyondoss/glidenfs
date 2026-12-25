@@ -81,7 +81,7 @@ impl Mount {
             .any(|held| subtract(*held, cut) != (None, None));
         let call = unlock(LockId(nfs::Local::held_as(locks)), keeps);
         let seen = state.ends();
-        if state.call(call, None, self.owner.clock())? == Answer::Wait {
+        if self.owner.call(state, call, None, self.owner.clock())? == Answer::Wait {
             return Err(Step::Park { seen });
         }
         self.client.local_unlock(open.id, owner, cut)?;
@@ -180,7 +180,9 @@ impl Mount {
         }
         if let Err(e) = self.client.local_lock(id, owner, range(lock), listed) {
             if had.is_none() {
-                state.call(unlock(LockId(listed), false), None, self.owner.clock())?;
+                let call = unlock(LockId(listed), false);
+                self.owner
+                    .call(&mut state, call, None, self.owner.clock())?;
             }
             return Err(e.into());
         }
@@ -199,9 +201,9 @@ impl Mount {
             .owner
             .holder(|h| h.locks.iter().map(|l| l.id).collect());
         for id in listed.into_iter().filter(|id| !recorded.contains(&id.0)) {
+            let mut state = self.owner.state();
             self.owner
-                .state()
-                .call(unlock(id, false), None, self.owner.clock())?;
+                .call(&mut state, unlock(id, false), None, self.owner.clock())?;
         }
         Ok(())
     }

@@ -129,10 +129,12 @@ impl Mount {
             opened: named.opened,
             kind,
         };
-        let mut answer = state.call(asked(kind), None, clock);
+        let mut answer = self.owner.call(&mut state, asked(kind), None, clock);
         // A change to what is not held is held until it is done.
         if changes && matches!(answer, Ok(Answer::Server)) {
-            answer = state.call(asked(Kind::Outside), None, clock);
+            answer = self
+                .owner
+                .call(&mut state, asked(Kind::Outside), None, clock);
         }
         let answer = match answer {
             Ok(answer) => answer,
@@ -143,7 +145,6 @@ impl Mount {
             Answer::After { upto, id } => {
                 let saved = state.owned.saved(upto);
                 let losses = state.owned.holder().losses;
-                self.owner.stir(&mut state);
                 drop(state);
                 self.remember(unique, |note| note.crossing = Some((upto, id, losses)));
                 match saved {
@@ -167,12 +168,11 @@ impl Mount {
         call: Call,
     ) -> Result<bool, Step> {
         let seen = state.ends();
-        match state.call(call, None, self.owner.clock())? {
+        match self.owner.call(state, call, None, self.owner.clock())? {
             Answer::Local => Ok(true),
             Answer::Server => Ok(false),
             Answer::Wait => Err(Step::Park { seen }),
             Answer::After { upto, id } => {
-                self.owner.stir(state);
                 let losses = state.owned.holder().losses;
                 self.remember(unique, |note| note.crossing = Some((upto, id, losses)));
                 match state.owned.saved(upto) {

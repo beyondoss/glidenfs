@@ -766,6 +766,7 @@ impl Talk {
                 coded(wire::Proceed::decode(&mut x))?;
                 self.hold_until = Millis(0);
                 self.hold_ms = HOLD_MS;
+                host.proceed();
             }
             _ => return Err(bad("a call this side does not serve")),
         }

@@ -1,0 +1,29 @@
+A give-back the kernel would refuse is owed: the link asks for it without a pause.
+verus: refused
+tests: a_give_back_held_back_by_a_request_is_not_due
+--- a/crates/kernels/src/ownership/holder/due.rs
++++ b/crates/kernels/src/ownership/holder/due.rs
+@@ -118,10 +118,7 @@
+             seq![]
+         } else if !g.adopted {
+             seq![Due::Adopt { number: g.number }]
+-        } else if now >= at.0 + h.lend.0 && !runs_under(h.crossings@, g.node@) && !binds(
+-            h.locks@,
+-            g.number,
+-        ) {
++        } else if now >= at.0 + h.lend.0 {
+             seq![Due::GiveBack { number: g.number }]
+         } else {
+             seq![]
+@@ -313,10 +310,7 @@
+             if !unsent(&h.entries, grant.number) {
+                 if !grant.adopted {
+                     due.push(Due::Adopt { number: grant.number });
+-                } else if h.lend.0 <= clock.now.0 && at.0 <= clock.now.0 - h.lend.0 && !under(
+-                    &h.crossings,
+-                    &grant.node,
+-                ) && !locked(&h.locks, grant.number) {
++                } else if h.lend.0 <= clock.now.0 && at.0 <= clock.now.0 - h.lend.0 {
+                     due.push(Due::GiveBack { number: grant.number });
+                 }
+             }
