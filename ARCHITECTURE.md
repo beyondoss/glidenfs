@@ -2207,9 +2207,17 @@ any node dropped from it. No answer from the server, or an answer of
 in none of those folders is given up: something removed it past the log. Its
 change is sent as a change of nothing, so the rest of the log runs, and only
 that file is lost: its open files answer `EIO` at the next write, `fsync` or
-`close`, as after a lapsed lease. A file already closed has no program to
-tell; the loss is logged. A write or `setattr` of a file that is gone is
+`close`, as after a lapsed lease. A write or `setattr` of a file that is gone is
 answered `Unplaced` by the server, not refused.
+
+**A lost change of a closed file is told later, once** (Linux's rule for a
+failed write back). Each file with a change the server does not hold when it is
+lost, whichever way, is marked in its node record. The next `fsync` of the
+file, through any open, answers `EIO` once, also one opened after the loss; a
+`close` or `fsync` that fails on an open the loss took counts as that. A `close`
+of a later open does not report it. The mark goes with the node, when the guest
+kernel forgets the file: a file never looked up again is told to nobody, and the
+loss is logged.
 
 The wiring must provide: the volume sync a `Flush` asks for; every request of a
 non-holder through the server; a mark per owner, written after each batch of

@@ -255,18 +255,19 @@ impl Mount {
         let node = entry.stamp.node;
         let placed = self.look(at, node)?;
         if placed == Placed::Nowhere {
-            self.lose_file(at, node);
+            self.lose_file(at, node)?;
         }
         Ok(placed)
     }
 
     /// The server no longer has `node`, so its change at `at` cannot be made:
     /// every call through an open of it fails from here on.
-    fn lose_file(&self, at: Position, node: NodeId) {
+    fn lose_file(&self, at: Position, node: NodeId) -> io::Result<()> {
         log(format_args!(
             "LOST: the server no longer has file {}: its change {} is not made",
             node.0, at.0
         ));
+        self.owner.state().tree.lose(node)?;
         let served: Vec<u64> = {
             let opens = lock(&self.opens);
             let of = opens.iter().filter(|(_, served)| served.node == node);
@@ -280,6 +281,7 @@ impl Mount {
         {
             self.client.lose_open(open);
         }
+        Ok(())
     }
 
     /// Look `node` up where the server, which has the log only up to `at`,

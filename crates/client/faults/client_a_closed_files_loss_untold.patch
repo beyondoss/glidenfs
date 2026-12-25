@@ -1,0 +1,14 @@
+A change of a closed file is lost and nobody is told: its next fsync says OK.
+lent: silence
+diff --git a/crates/client/src/mount/files.rs b/crates/client/src/mount/files.rs
+--- a/crates/client/src/mount/files.rs
++++ b/crates/client/src/mount/files.rs
+@@ -230,7 +230,7 @@
+             // Read first: a loss after this is found below.
+             let lost = self.owner.holder(|h| h.lost);
+             let taken = self.client.lost(OpenId(file));
+-            if self.told(asked)? || taken {
++            if taken {
+                 return Ok(Reply::Fail(Errno::IO));
+             }
+             // Opened since the loss: the lost log holds nothing of this open.

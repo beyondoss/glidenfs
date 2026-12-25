@@ -163,6 +163,10 @@ impl Mount {
             self.drop_local(asked, &open)?;
             return Ok(Some(Reply::Data(Vec::new())));
         }
+        // A close says the loss, so it is seen.
+        if matches!(call, Call::Flush { .. }) {
+            self.told(asked)?;
+        }
         Ok(Some(Reply::Fail(Errno::IO)))
     }
 

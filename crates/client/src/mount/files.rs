@@ -203,18 +203,40 @@ impl Mount {
                 Ok(()) | Err(nfs::Error::NotOpen) => {}
                 // Another open of the file is what was lost, not this one.
                 Err(nfs::Error::Lost) if open != file => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    if matches!(e, nfs::Error::Lost) {
+                        self.told(asked)?;
+                    }
+                    return Err(e.into());
+                }
             }
         }
         Ok(Reply::Data(Vec::new()))
     }
 
+    /// Whether this request is the one told that a change of its file was
+    /// lost. A call that fails for a loss asks too: the error is seen then.
+    pub(super) fn told(&self, asked: &Asked<'_, '_>) -> Result<bool, Step> {
+        let again = asked.request.recovered();
+        let mut state = self.owner.state();
+        Ok(state.tree.told(asked.node, asked.unique, again)?)
+    }
+
     /// Everything logged before the call is durable at the server: what is not
     /// owned was written stable. A loss since then, or one that took `file`,
-    /// fails it.
+    /// fails it, and so does a loss of the file's changes nobody has heard of.
     pub(super) fn fsync(&self, asked: &mut Asked<'_, '_>, file: Option<u64>) -> Handled {
-        if file.is_some_and(|file| self.client.lost(OpenId(file))) {
-            return Ok(Reply::Fail(Errno::IO));
+        if let Some(file) = file {
+            // Read first: a loss after this is found below.
+            let lost = self.owner.holder(|h| h.lost);
+            let taken = self.client.lost(OpenId(file));
+            if self.told(asked)? || taken {
+                return Ok(Reply::Fail(Errno::IO));
+            }
+            // Opened since the loss: the lost log holds nothing of this open.
+            if lost {
+                return Ok(Reply::Data(Vec::new()));
+            }
         }
         let noted = self.note(asked.unique).fsync;
         let (upto, losses, saved, seen) = {
