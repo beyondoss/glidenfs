@@ -71,7 +71,7 @@ impl Step {
     /// holder.
     fn io(error: &io::Error) -> Self {
         log(format_args!("what is kept: {error}"));
-        let refused = error.get_ref().and_then(|e| e.downcast_ref());
+        let refused = error.get_ref().and_then(|e| e.downcast_ref::<tree::Error>());
         Self::fail(match refused {
             Some(tree::Error::Full) => Errno::NFILE,
             Some(tree::Error::Unknown) => Errno::STALE,
@@ -216,7 +216,7 @@ impl Mount {
             }
             let mut known = lock(&mount.opens);
             for (id, held) in opens {
-                let held = held.try_into().map_err(|_| {
+                let held: [u8; 16] = held.try_into().map_err(|_| {
                     let why = "a kept handle of the wrong length";
                     io::Error::new(io::ErrorKind::InvalidData, why)
                 })?;

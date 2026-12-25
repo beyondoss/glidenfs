@@ -3,7 +3,10 @@
 //! laid position have no other observer.
 use super::*;
 use crate::kept::{Geometry, Medium};
-use glidenfs_wire::owner::{New, SetAttr};
+use glidenfs_wire::{
+    codec::Bytes,
+    owner::{Made, New, SetAttr},
+};
 use std::{fs::File, sync::Arc};
 
 const GEOMETRY: Geometry = Geometry {
@@ -101,9 +104,19 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
     // and the unlink.
     for (i, change) in changes.iter().enumerate().take(2) {
         let position = Position(i as u64 + 1);
-        tree.lay(position, new, at(position.0), change)?;
-        tree.lay(position, new, at(position.0), change)?;
+        // The write as the ring's index gives it: where it ends.
+        for _ in 0..2 {
+            match change {
+                Change::Write { offset, data, .. } => {
+                    let end = offset + data.0.len() as u64;
+                    tree.lay_write(position, new, at(position.0), end)?;
+                }
+                other => tree.lay(position, new, at(position.0), other)?,
+            }
+        }
     }
+    let record = tree.nodes.get(&new).map(|known| known.record.base);
+    assert_eq!(record.map(|a| (a.size, a.modified)), Some((103, at(2))));
     let mut next = Tree::open(&Kept::open(memory, GEOMETRY)?)?;
     // The whole ring over the records: what left is not counted twice.
     for (i, change) in changes.iter().enumerate() {

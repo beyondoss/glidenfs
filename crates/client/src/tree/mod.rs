@@ -20,8 +20,7 @@ use effect::Role;
 use glidenfs_kernels::ownership::{GrantId, Node as Chain, NodeId, Position, valid};
 use glidenfs_wire::{
     attr::{Attr, FileType, Time},
-    codec::Bytes,
-    owner::{Change, Made, Object},
+    owner::{Change, Object},
 };
 use record::NodeRecord;
 use std::{
