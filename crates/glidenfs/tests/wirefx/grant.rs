@@ -21,6 +21,7 @@ const OTHER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 const ONE_PEER: &str = "127.0.0.1";
 const TWO_PEERS: &str = "127.0.0.1,127.0.0.3";
 
+const READ_LT: u32 = 1;
 const WRITE_LT: u32 = 2;
 const READ: u32 = 1;
 const DENY_WRITE: u32 = 2;
@@ -134,7 +135,8 @@ fn a_peer_added_after_a_crash_leaves_the_first_its_state() -> Res<()> {
     let writer = open_now(&mut b, &fh, (BOTH, DENY_NONE), b"w")?;
     assert_eq!(writer, rfc::SHARE_DENIED);
     let reader = open_to_read(&mut b, &fh)?;
-    let lock = lock_new(&mut b, &fh, reader, SPAN, b"lb")?;
+    // A read lock: a write lock needs an open for writing (§18.10.3).
+    let lock = lock_new(&mut b, &fh, reader, (READ_LT, SPAN.1, SPAN.2), b"lb")?;
     assert!(matches!(lock, Out::Denied { .. }), "{lock:?}");
     Ok(())
 }

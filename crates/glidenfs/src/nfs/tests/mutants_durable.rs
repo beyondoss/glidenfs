@@ -8,8 +8,8 @@ use super::independent_b::{Reply, Request, Wire};
 use super::*;
 use crate::seam::{self, Site};
 use crate::volume::{
-    DurableDirectory, Entry, Records, SNAPSHOT_LIMIT, Snapshot, SnapshotKind, VolumeRoot, arm_fault,
-    ext4::Ext4,
+    DurableDirectory, Entry, Records, SNAPSHOT_LIMIT, Snapshot, SnapshotKind, VolumeRoot,
+    arm_fault, ext4::Ext4,
 };
 use rustix::{
     fs::{OFlags, fcntl_getfl},

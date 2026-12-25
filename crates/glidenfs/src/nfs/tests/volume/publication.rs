@@ -3,7 +3,7 @@
 //! would find is read back from disk.
 use super::*;
 use crate::{
-    nfs::tests::principals::{Who, who},
+    nfs::tests::principals::{Who, anonymous},
     session::test_principal,
     status::{GRACE, IO, NO_GRACE},
     testing::book_keys,
@@ -138,7 +138,8 @@ fn failed_confirmation_leaves_the_previous_incarnation_enrolled() -> Result<()> 
     let before = book.on_disk()?;
     assert_eq!(before.len(), 1);
     let f = book.boot()?;
-    let mut by: Who = who("alice");
+    // The principal that holds the record: no other may take its name.
+    let mut by: Who = anonymous();
     book.obstruct()?;
     // Same owner, new verifier: confirming replaces the old record.
     let (status, id) = f.exchange_as(&mut by, b"first", 2, 0)?;
