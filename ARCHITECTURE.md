@@ -2435,6 +2435,18 @@ The mount's other maps (`notes`, `listings`, `asked`) are leaves. `filling` is
 held while one lent folder's names are read from the server, so that two calls
 do not read them twice; it is the one lock held over the network.
 
+**What this mount does not do**, though the Linux NFS client does:
+
+- **Access times are not kept for reads.** The guest's kernel never moves the
+  atime of a FUSE file, and a read answered from its pages sends no request.
+  `utimes` sets one.
+- **`open_by_handle_at` can answer `ESTALE`.** A handle opens only while the
+  guest kernel still has the file in its cache: the mount does not offer to find
+  a file again by number (`FUSE_EXPORT_SUPPORT`), so it cannot be re-exported.
+- **Locks are not listed in `/proc/locks`.** The client takes `flock` and
+  `fcntl` locks itself, so that they hold against other sandboxes, and the
+  guest's kernel keeps no record of its own.
+
 ## Client FUSE transport
 
 `crates/client` mounts `/dev/fuse` in one process and serves it from another,

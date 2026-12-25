@@ -199,7 +199,8 @@ impl Files<'_> {
         };
         let (change, metadata) = self.core.settled(object, || Volume::metadata(file))?;
         let id: &[u8] = if pseudo { &self.volume.pseudo } else { &object };
-        let stat = Stat::from(&metadata);
+        let mut stat = Stat::from(&metadata);
+        stat.nlink = self.volume.links_shown(object, stat.nlink)?;
         self.encode_metadata((stat, change), pseudo, Some(id), requested, out)
             .map(drop)
     }
