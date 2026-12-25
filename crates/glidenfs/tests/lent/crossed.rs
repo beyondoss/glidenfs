@@ -15,6 +15,8 @@ use std::{
 const NAME: &str = "deleted-once";
 /// NFSv4.1 REMOVE (RFC 8881 §18.25).
 const REMOVE: u32 = 28;
+/// Far longer than the scenario takes.
+const STUCK: Duration = Duration::from_secs(30);
 
 fn until(what: &str, mut done: impl FnMut() -> bool) -> io::Result<()> {
     let began = Instant::now();
@@ -28,7 +30,28 @@ fn until(what: &str, mut done: impl FnMut() -> bool) -> io::Result<()> {
     Ok(())
 }
 
+/// A record that is never ended keeps calls on its names waiting for ever, also
+/// ones made here with no limit on the wait. A new worker ends such records, so
+/// one is started while the scenario is stuck, and the test then fails.
 pub(crate) fn run(dir: &Path, export: &Path) -> io::Result<()> {
+    let worker = dir.join("pid-k");
+    let (ended, running) = mpsc::channel::<()>();
+    let rescue = thread::spawn(move || {
+        let mut stuck = false;
+        while running.recv_timeout(STUCK) == Err(RecvTimeoutError::Timeout) {
+            stuck = true;
+            drop(fs::read_to_string(&worker).and_then(|pid| signal(&pid, Signal::KILL)));
+        }
+        stuck
+    });
+    let done = deleted(dir, export);
+    drop(ended);
+    let stuck = rescue.join().map_err(|_| io::Error::other("the rescue panicked"))?;
+    check(|| "a name was still held after its request".into(), !stuck)?;
+    done
+}
+
+fn deleted(dir: &Path, export: &Path) -> io::Result<()> {
     let (unlent, held) = (dir.join("unlent"), dir.join("held"));
     let (here, there) = (dir.join("k").join("crossed"), export.join("crossed"));
     // Nothing is lent to this mount yet: what it asks to borrow stays on the
@@ -60,18 +83,7 @@ pub(crate) fn run(dir: &Path, export: &Path) -> io::Result<()> {
     // The name made anew with the server stopped: the folder was lent, so the
     // above was about that, and nothing of the delete still holds the name.
     let (_descriptor, inside) = within(&inside)?;
-    // A name still held keeps the write waiting for ever: a new worker ends
-    // the record, so that this fails and does not hang.
-    let worker = fs::read_to_string(dir.join("pid-k"))?;
-    let (written, waiting) = mpsc::channel::<()>();
-    let rescue = thread::spawn(move || {
-        if waiting.recv_timeout(Duration::from_secs(10)) == Err(RecvTimeoutError::Timeout) {
-            drop(signal(&worker, Signal::KILL));
-        }
-    });
     let alone = without_server(move || fs::write(inside.join(NAME), b""))?.is_some();
-    drop(written);
-    rescue.join().map_err(|_| io::Error::other("the rescue panicked"))?;
     println!("LENT a delete over a kill: told {answer:?}, the folder lent: {alone}");
     check(
         || format!("the delete ran, and its program was told: {answer:?}"),

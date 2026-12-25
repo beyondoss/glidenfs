@@ -1,5 +1,5 @@
 A request whose log was lost waits for ever instead of failing.
-client: a_request_whose_log_was_lost_fails
+client: mount::rule::tests::a_request_whose_log_was_lost_fails
 --- a/crates/client/src/mount/rule.rs
 +++ b/crates/client/src/mount/rule.rs
 @@ -66,7 +66,7 @@

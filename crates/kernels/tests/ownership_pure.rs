@@ -465,8 +465,14 @@ fn a_loss_ends_a_request_that_waited_for_the_log() {
     let file = glidenfs_kernels::ownership::room::Takes::File;
     let write = glidenfs_kernels::ownership::room::Takes::Write { offset: 0, len: 1 };
     let kinds = [
-        holder::Kind::Change { bytes: 0, takes: file },
-        holder::Kind::Change { bytes: 1, takes: write },
+        holder::Kind::Change {
+            bytes: 0,
+            takes: file,
+        },
+        holder::Kind::Change {
+            bytes: 1,
+            takes: write,
+        },
         holder::Kind::Open,
     ];
     let mut holder = holder;
