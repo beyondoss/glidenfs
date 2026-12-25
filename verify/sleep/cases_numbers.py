@@ -1,7 +1,7 @@
 """11: numbers. Every time is from the resume of a paused guest to the reply of its first look at a file it has never
 seen, after its volume slept by the core's own rule (lease lapse, then the hold time). Without the power-cut device."""
 import os, statistics, subprocess, time
-from bench import CG, HOST, USER, Mount, attempt, check, serving, sh, wait_for
+from bench import CG, HOST, USER, Mount, attempt, check, serving
 
 FILES = 300
 
@@ -40,17 +40,17 @@ def numbers(b, plant, cycles, count=32, cold=32):
     serving(b, L, vols)
     b.boot(vols, L)
 
-    def asleep(marks):
+    def asleep():
         for v in vols:
-            L.wait(v, r"-> Asleep", marks, 600)
+            L.wait_phase(v, "Asleep", 600)
 
     def rows():
         warm, s3_sleep = [], []
         for round_ in range(2):
-            mark, s3 = L.mark(), b.s3_mark()
+            s3 = b.s3_mark()
             for v in vols:
                 v.guest.pause()
-            asleep(mark)
+            asleep()
             s3_sleep.append({k: round(n / count, 1) for k, n in b.s3_since(s3).items()})
             for v in vols:
                 warm.append(sample(b, L, v, "warm", 10 + round_))
@@ -59,11 +59,9 @@ def numbers(b, plant, cycles, count=32, cold=32):
         cold_rows = []
         for i in range(cold):
             v = vols[i % count]
-            mark = L.mark()
             for u in vols:
                 u.guest.pause()
-            for u in vols:
-                wait_for(lambda: L.phase(u) == "Asleep", 600, f"{u.name} awake")
+            asleep()
             b.gfs.restart_empty()
             cold_rows.append(sample(b, L, v, "cold", 100 + i))
         report("cold", cold_rows)
@@ -106,7 +104,9 @@ def awake(b, plant, cycles, rounds=5, ops=2000):
             got["launcher"].append(measure())
             L.kill()
             time.sleep(3)
-            server = subprocess.Popen([f"{b.bin}/glidenfs-prepare", "--user", f"{USER}:{USER}", "--claims", f"{b.out}/claims{r}", "--cgroup", CG,
+            # As under the launcher, the server starts inside its own cgroup.
+            join = ["sh", "-c", f"echo $$ > {CG}/supervisor/cgroup.procs && exec \"$@\"", "sh"]
+            server = subprocess.Popen([*join, f"{b.bin}/glidenfs-prepare", "--user", f"{USER}:{USER}", "--claims", f"{b.out}/claims{r}", "--cgroup", CG,
                                        "--export", HOST, str(v.port), v.root, HOST, str(v.base), "--", f"{b.bin}/glidenfs", "--cgroup", CG,
                                        str(1 << 30), "2048", "--recovery", "--attested"], stdout=subprocess.PIPE, stderr=open(command, "a"), text=True)
             check(server.stdout.readline().strip().startswith("READY"), "the command-line server never got ready")
