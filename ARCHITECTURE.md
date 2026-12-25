@@ -981,7 +981,10 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   READs then share one small buffer's data, less a page for the results around
   them, so the operations after them still fit. The
   reply's room is also bounded by
-  its buffer's capacity, so no reply grows a buffer. A connection holds up to
+  its buffer's capacity, so no reply grows a buffer. A page of an owner's META
+  is filled to what its buffer holds, large if one is free; the last page of
+  NAMES, which answers with a handle for each CREATE, is told to wait while no
+  buffer at hand holds them (`owner_names_put_off`). A connection holds up to
   `CONNECTION_LARGE_BUFFERS` = 8, and takes more only while 8 stay free: one
   connection has at most 23, and a second still gets its 8. A peer that stops
   reading therefore keeps at most 23 until its send timeout, and one that reads
@@ -2065,6 +2068,10 @@ under it is unsaved, no running crossing is under it, and 500 ms have passed
 since it was recalled. A give-back is owed only then, so the sender is never
 given one the kernel refuses; the crossing that ends, the lock that is let go
 and a call that itself took a grant back each wake it.
+
+The server sends neither RECALL nor PROCEED to a connection whose socket is
+full: each would hold a buffer, and recalls go again every second. What was not
+sent goes with a later step, at the latest the next second's.
 
 A put-off call waits 10 ms, twice as long after each answer, up to 1 s, or
 until the server's PROCEED, which makes every put-off call of the mount at

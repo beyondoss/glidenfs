@@ -131,6 +131,8 @@ pub(crate) struct Table {
     /// that a chain read before one of them is not granted.
     moved: u64,
     recalled: HashMap<u64, Instant>,
+    /// Owners whose PROCEED was not sent: their connection took no data.
+    owed: HashSet<OwnerId>,
     /// What each owner wrote that no sync covers yet.
     touched: HashMap<OwnerId, Touched>,
     kept: Kept,
@@ -356,6 +358,19 @@ impl Table {
 }
 
 impl Table {
+    /// A call to `owner` was dropped: it is sent again by a later step, at the
+    /// latest the next second's.
+    fn not_sent(&mut self, owner: OwnerId, call: push::Call) {
+        match call {
+            push::Call::Proceed => {
+                self.owed.insert(owner);
+            }
+            push::Call::Recall(grant) => {
+                self.recalled.remove(&grant);
+            }
+        }
+    }
+
     /// The owners that are overdue.
     fn fenced(&self) -> impl Iterator<Item = OwnerId> {
         let logs = self.server.logs.iter();
@@ -410,7 +425,7 @@ impl Table {
 struct Effects {
     generation: u64,
     /// Owners to tell to ask again, and recalls to send.
-    pushes: Vec<(Arc<dyn Pusher>, push::Call)>,
+    pushes: Vec<(OwnerId, Arc<dyn Pusher>, push::Call)>,
     /// Owners of which nothing may be left behind.
     gone: Vec<OwnerId>,
     /// Whether each owner and its client hold a grant now.
@@ -460,6 +475,7 @@ impl Ownership {
             next_running: 0,
             moved: 0,
             recalled: HashMap::new(),
+            owed: HashSet::new(),
             touched: HashMap::new(),
             kept: Kept::default(),
             flushes: Vec::new(),
@@ -569,10 +585,21 @@ impl Ownership {
             if let Some(peer) = table.peers.get(owner) {
                 effects
                     .pushes
-                    .push((Arc::clone(&peer.pusher), push::Call::Proceed));
+                    .push((*owner, Arc::clone(&peer.pusher), push::Call::Proceed));
             }
         }
         if recall {
+            // Owed to an owner that is away, too, while the table knows it.
+            let (peers, server) = (&table.peers, &table.server);
+            table.owed.retain(|owner| {
+                let Some(peer) = peers.get(owner) else {
+                    return server.logs.iter().any(|log| log.owner == *owner);
+                };
+                effects
+                    .pushes
+                    .push((*owner, Arc::clone(&peer.pusher), push::Call::Proceed));
+                false
+            });
             let now = Instant::now();
             for grant in &table.server.grants {
                 let due = table.server.recalled.contains(&grant.number)
@@ -582,9 +609,11 @@ impl Ownership {
                         .is_none_or(|sent| now.duration_since(*sent) >= RESEND);
                 if due && let Some(peer) = table.peers.get(&grant.owner) {
                     table.recalled.insert(grant.number.0, now);
-                    effects
-                        .pushes
-                        .push((Arc::clone(&peer.pusher), push::Call::Recall(grant.number.0)));
+                    effects.pushes.push((
+                        grant.owner,
+                        Arc::clone(&peer.pusher),
+                        push::Call::Recall(grant.number.0),
+                    ));
                 }
             }
         }
@@ -643,8 +672,10 @@ impl Ownership {
                 }
                 core.set_owner(client, holds);
             }
-            for (pusher, call) in effects.pushes.drain(..) {
-                pusher.push(&call);
+            for (owner, pusher, call) in effects.pushes.drain(..) {
+                if !pusher.push(&call) {
+                    lock(&self.table)?.not_sent(owner, call);
+                }
             }
             let Some((owner, upto)) = effects.flushes.pop() else {
                 self.publish()?;

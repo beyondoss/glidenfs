@@ -31,6 +31,7 @@ mod adopt;
 mod changes;
 mod crash;
 mod gone;
+mod limits;
 mod moved;
 mod overdue;
 
@@ -39,10 +40,11 @@ mod overdue;
 pub(super) struct Calls(pub(super) Mutex<Vec<Call>>);
 
 impl Pusher for Calls {
-    fn push(&self, call: &Call) {
+    fn push(&self, call: &Call) -> bool {
         if let Ok(mut calls) = self.0.lock() {
             calls.push(*call);
         }
+        true
     }
     fn close(&self) {}
 }
@@ -453,7 +455,9 @@ fn a_hello_closes_the_older_connection() -> Result<()> {
     #[derive(Default)]
     struct Closed(std::sync::atomic::AtomicBool);
     impl Pusher for Closed {
-        fn push(&self, _: &Call) {}
+        fn push(&self, _: &Call) -> bool {
+            true
+        }
         fn close(&self) {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
         }

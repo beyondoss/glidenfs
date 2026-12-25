@@ -60,7 +60,10 @@ impl Ownership {
         };
         // Taken before the names are read: a rename in between forgets them.
         let stamp = self.parents.stamp();
-        let page = export.volume.page(&export.core, &mut walk, args.cursor.0);
+        let room = super::rpc::room(out);
+        let page = export
+            .volume
+            .page(&export.core, &mut walk, args.cursor.0, room);
         self.put_walk(number, walk)?;
         let (listed, next) = page?;
         self.remember(&listed, stamp, (caller.owner, number));
