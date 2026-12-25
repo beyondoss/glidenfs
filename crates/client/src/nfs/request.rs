@@ -185,11 +185,18 @@ impl Client {
     /// Hold the slots whose requests the program still waits for.
     pub(super) fn set_aside(&self, unanswered: &[Unique]) -> Result<()> {
         let mut resumed = lock(&self.resumed);
+        let held = self.store.session().map(|session| session.id);
         for (index, kept) in self.store.kept() {
             if unanswered.contains(&kept.unique)
                 && let Some(slot) = self.slots.reserve(index)
             {
-                resumed.kept.push(self.kept_request(slot, kept)?);
+                let pending = self.kept_request(slot, kept)?;
+                // Of a session since replaced, which may be another machine's.
+                if held == Some(pending.sent.ticket.session) {
+                    resumed.kept.push(pending);
+                } else {
+                    resumed.doubtful.extend(pending.sent.keep);
+                }
             }
         }
         Ok(())
@@ -254,6 +261,10 @@ impl Client {
             return Ok(false);
         };
         let mut pending = self.kept_request(slot, kept)?;
+        let held = self.store.session().map(|session| session.id);
+        if held != Some(pending.sent.ticket.session) {
+            return Ok(false);
+        }
         self.transmit(&mut pending);
         let finished = self.finish_waiting(&mut pending)?;
         drop(pending);

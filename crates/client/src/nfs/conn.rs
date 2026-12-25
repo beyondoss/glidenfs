@@ -87,6 +87,14 @@ impl Channel {
         })
     }
 
+    /// Give up the connection: what was sent on it is not waited for.
+    pub(super) fn retire(&self, why: &'static str) {
+        if let Some(conn) = lock(&self.current).conn.take() {
+            let kind = io::ErrorKind::ConnectionAborted;
+            lock(&conn.inbox).fail(&conn.stream, kind, why);
+        }
+    }
+
     /// The connection to send on. Those who waited while one of them failed
     /// to connect are told that failure, and do not each try again.
     fn conn(&self) -> Result<Arc<Conn>, Lost> {

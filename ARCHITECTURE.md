@@ -2253,8 +2253,10 @@ line and borrows no folder.
 A copy also starts with the original's NFS session and client name, so while the
 word is out every new NFS call waits (at most 10 s), and a copy takes a random
 client name, kept in the ring's folder, and a new session before its next call.
-A call already out when the snapshot was taken is sent again on the session it
-started on: in a copy it can fail, or be answered with the original's reply.
+A call out when the snapshot was taken is never sent on the original's session
+again, so it cannot be answered from that session's reply cache: one that may be
+made twice is made anew on the copy's session, and any other fails to its caller
+and is counted (`Counts::abandoned`).
 
 ### What a holder answers that the server could refuse
 

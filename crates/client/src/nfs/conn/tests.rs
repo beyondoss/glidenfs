@@ -2,10 +2,11 @@
 //! tests, as no real server can be made to reorder, stall or cut on demand.
 #![allow(clippy::expect_used, reason = "a step that fails is a failed test")]
 use super::{
-    super::{Client, ClientId, Config, Limits, Memory, Session, SessionId, Store},
+    super::{Client, ClientId, Config, Error, Limits, Memory, Session, SessionId, Store, Unique},
     Call, Channel,
 };
 use crate::nfs::rpc::{Cred, Route};
+use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::xdr::{Input, Output};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
@@ -286,6 +287,111 @@ fn every_call_out_is_sent_again_once_after_the_connection_fails() {
         caller.join().expect("caller").expect("answered after all");
     }
     assert_eq!(client.counts.connection_errors.load(Ordering::Relaxed), 1);
+    drop(client);
+    server.join().expect("server");
+}
+
+fn words(out: &[u32]) -> Vec<u8> {
+    let mut x = Output::default();
+    x.words(out);
+    x.0
+}
+
+/// The reply to one call of a client that the server does not know yet:
+/// EXCHANGE_ID, CREATE_SESSION, or a SEQUENCE with what follows it. `args` is
+/// COMPOUND4args with an empty tag.
+fn met(args: &[u8]) -> Vec<u8> {
+    let mut x = Input(args);
+    let [_, _, count, first] = [(); 4].map(|()| x.word().expect("head"));
+    if first == OpCode::ExchangeId.wire() {
+        // Client 2, sequence 1, not confirmed.
+        words(&[0, 0, 1, first, 0, 0, 2, 1, 0])
+    } else if first == OpCode::CreateSession.wire() {
+        let granted = [9, 9, 9, 9, 1, 0, 0, 0, 0, 0, 0, 8];
+        [words(&[0, 0, 1, first, 0]), words(&granted)].concat()
+    } else if count == 1 {
+        sequenced()
+    } else {
+        let reclaimed = OpCode::ReclaimComplete.wire();
+        let ran = [0, 0, 2, 53, 0, 9, 9, 9, 9, 1, 0, 0, 0, 0, reclaimed, 0];
+        words(&ran)
+    }
+}
+
+/// The session a call is made under, if it is made under one.
+fn under(args: &[u8]) -> Option<[u8; 16]> {
+    let mut x = Input(args);
+    let [_, _, _, first] = [(); 4].map(|()| x.word().expect("head"));
+    (first == OpCode::Sequence.wire()).then(|| x.fixed().expect("session"))
+}
+
+/// Calls out when the machine is copied never go on the original's session
+/// again: one that may be made twice is made on the copy's own, any other
+/// fails and is counted.
+#[test]
+fn a_call_out_at_the_copy_is_never_sent_again_on_the_original_session() {
+    let (listener, route) = listen();
+    let (out, both) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut first = accept(&listener);
+        for _ in 0..2 {
+            read_call(&mut first).expect("a call out");
+        }
+        out.send(()).expect("told");
+        assert!(read_call(&mut first).is_none(), "sent after the copy");
+        let mut second = accept(&listener);
+        let mut named = 0;
+        while let Some((xid, args)) = read_call(&mut second) {
+            assert_ne!(under(&args), Some([7; 16]), "on the original's session");
+            let remove = words(&[OpCode::Remove.wire()]);
+            assert!(!args.windows(4).any(|w| w == remove), "made twice");
+            if args.windows(8).any(|w| w == b"the-copy") {
+                named += 1;
+            }
+            reply(&mut second, xid, &met(&args));
+        }
+        assert_eq!(named, 1, "one EXCHANGE_ID as the copy");
+    });
+    let store = Arc::new(Memory::default());
+    store
+        .set_session(Session {
+            client: ClientId(1),
+            id: SessionId([7; 16]),
+            slots: 8,
+            reclaiming: false,
+            limits: Some(Limits {
+                lease: Duration::from_secs(90),
+                read: 1 << 20,
+                write: 1 << 20,
+            }),
+        })
+        .expect("kept");
+    let config = Config {
+        route,
+        owner: b"original".to_vec(),
+        verifier: 1,
+        slots: 8,
+        patience: Duration::from_secs(5),
+        unanswered: Vec::new(),
+    };
+    let client = Arc::new(Client::connect(config, store).expect("no wire traffic"));
+    let renewed = {
+        let client = Arc::clone(&client);
+        thread::spawn(move || client.renew().map(drop))
+    };
+    let removed = {
+        let client = Arc::clone(&client);
+        thread::spawn(move || {
+            let mut request = client.request(Unique(5), &|| ());
+            request.remove(&Cred::default(), b"folder", b"name")
+        })
+    };
+    both.recv().expect("both calls out");
+    client.copied(b"the-copy".to_vec()).expect("kept");
+    renewed.join().expect("renewing").expect("made again");
+    let removed = removed.join().expect("removing");
+    assert!(matches!(removed, Err(Error::Indeterminate)), "{removed:?}");
+    assert_eq!(client.counts.abandoned.load(Ordering::Relaxed), 1);
     drop(client);
     server.join().expect("server");
 }

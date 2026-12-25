@@ -74,15 +74,28 @@ impl Client {
     /// The session a call is made under. While the platform's word is out
     /// there is none to use: it may be another machine's.
     pub(super) fn session(&self) -> Result<Session> {
+        if !self.worded() {
+            return Err(Error::Unreachable(None));
+        }
+        self.current()
+    }
+
+    /// Wait while the platform's word is out. False: it did not come.
+    pub(super) fn worded(&self) -> bool {
         let held = Instant::now();
         while self.unworded.get().is_some_and(|unworded| unworded()) {
             // The link takes itself for a copy well within this.
             if held.elapsed() > UNWORDED {
-                return Err(Error::Unreachable(None));
+                return false;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        self.current()
+        true
+    }
+
+    /// Whether `session` is that of the machine this one is a copy of.
+    pub(super) fn disowned(&self, session: SessionId) -> bool {
+        lock(&self.disowned).contains(&session)
     }
 
     /// The session kept, made anew if it is not this client's to use.
@@ -107,9 +120,12 @@ impl Client {
         let mut session = lock(&self.session);
         *lock(&self.owner) = owner;
         if let Some(held) = session.as_mut() {
+            lock(&self.disowned).push(held.id);
             held.reclaiming = true;
             self.store.set_session(*held)?;
         }
+        // Calls waiting on it go again, or fail, now.
+        self.channel.retire("this machine is a copy");
         Ok(())
     }
 

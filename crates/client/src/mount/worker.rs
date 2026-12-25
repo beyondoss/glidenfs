@@ -159,12 +159,14 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     };
     // Up: what it waits for from here on is the server, however long.
     fuse::up(&device)?;
-    let client = Arc::new(Client::connect(config, held).map_err(io::Error::other)?);
     let clock = glidenfs_kernels::ownership::holder::Clock {
         now: Default::default(),
         generation: fresh.generation,
     };
     let owned = Owned::open(&kept, ring, fresh, clock)?;
+    let unworded = counter.again(owned.holder().generation) != owned.holder().generation;
+    let client = Client::connect_while(config, held, unworded).map_err(io::Error::other)?;
+    let client = Arc::new(client);
     let owner_state = Arc::new(Owner::new(owned, tree)?.counting(counter));
     owner_state.resume(name, unanswered);
     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
