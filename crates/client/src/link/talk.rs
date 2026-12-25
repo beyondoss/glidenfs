@@ -308,6 +308,7 @@ impl Talk {
         self.hello_said = false;
         self.unrecorded = false;
         self.greeted = false;
+        self.given.dropped = false;
         self.unheard = false;
         self.restart = None;
         self.sent = 0;
@@ -857,7 +858,12 @@ impl Talk {
             Asked::Names => self.named(owner, host, results, now),
             Asked::Hello(session) => match answer::<Hello>(results)? {
                 Answer::Done(hello) => self.welcomed(owner, host, hello),
-                Answer::Failed { .. } => self.event(owner, host, Event::Failed),
+                Answer::Failed { .. } => {
+                    self.given.dropped = true;
+                    self.given.grants.clear();
+                    self.releasing.clear();
+                    self.event(owner, host, Event::Failed)
+                }
                 // NOT_YOURS.
                 Answer::Refused(ACCESS) => {
                     // Nothing held under this id is ours to send: the kernel

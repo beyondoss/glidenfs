@@ -29,6 +29,9 @@ use std::{collections::BTreeSet, io};
 pub(super) struct Given {
     pub(super) grants: BTreeSet<GrantId>,
     pub(super) up: bool,
+    /// HELLO of this connection was answered with a failure: a failed
+    /// owner's grants are dropped with it.
+    pub(super) dropped: bool,
 }
 
 impl Talk {
@@ -39,7 +42,11 @@ impl Talk {
 
     /// Nothing is held, unsent, or still on its way to or from the server.
     pub(in crate::link) fn gone(&self, owner: &Owner) -> bool {
-        self.releasing.is_empty()
+        // Only the answer to HELLO says what the server holds: an earlier
+        // boot's grants are not known here before it. A link that has ended
+        // hears nothing more.
+        (self.greeted || self.given.dropped || self.ended.is_some())
+            && self.releasing.is_empty()
             // Also what an earlier boot was lent and the server still counts.
             && self.given.grants.is_empty()
             && !self

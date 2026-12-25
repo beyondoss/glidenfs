@@ -2479,6 +2479,9 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   whatever an earlier one left at the server. With one verifier for a whole
   boot, one mount that died without its goodbye kept its session for good, and
   every later unmount was refused NFS4ERR_CLIENTID_BUSY.
+* **An unmount** says goodbye only once the holder's link has an answer to
+  HELLO: only that says what an earlier boot was lent, which is given back
+  first. A server that answers nothing is given up as ever, to the lease.
 * **A lent folder's times** are the ones the volume keeps: each grant says the
   oldest and newest second its file system holds, and a time set outside them
   is the nearer of the two there, as it will be once given back.
