@@ -9,10 +9,10 @@
 mod port;
 pub(crate) use port::{free_port, free_ports};
 use std::{
-    net::{Ipv4Addr, SocketAddrV4},
     ffi::OsString,
     io::{ErrorKind, Read, Write},
     net::TcpStream,
+    net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
     sync::{
         Mutex, OnceLock,

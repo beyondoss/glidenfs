@@ -2,9 +2,7 @@
 //! grant still admits keeps its record and reclaims, one it no longer admits
 //! has none, and grace waits only for those that kept one.
 use crate::{
-    grace::{
-        BOTH, DENY_NONE, lock_reclaim, open_claim_fh, open_now, reclaim, reclaim_complete,
-    },
+    grace::{BOTH, DENY_NONE, lock_reclaim, open_claim_fh, open_now, reclaim, reclaim_complete},
     launched::{Folder, LO, Launched, signal},
     launcher::folders,
     ops::{Out, granted, lock_new},
@@ -36,7 +34,13 @@ const RECORD: u64 = 32 + 1 + 32;
 
 /// Client `owner` of the export on `port`, from `source`, as it comes back
 /// after a restart (`reclaiming`) or as it first joins.
-fn join(port: u16, root: &Path, owner: &[u8], source: Option<Ipv4Addr>, reclaiming: bool) -> Res<Client> {
+fn join(
+    port: u16,
+    root: &Path,
+    owner: &[u8],
+    source: Option<Ipv4Addr>,
+    reclaiming: bool,
+) -> Res<Client> {
     let boot = Boot {
         at: Some((port, root.to_path_buf())),
         source,

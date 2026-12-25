@@ -325,9 +325,15 @@ mod tests {
             let staging = root.join(".glidenfs-clients.tmp");
             std::fs::remove_file(&staging)?;
             std::fs::create_dir(&staging)?;
-            assert_eq!(book.record(&owner, 2, &peer, None), Err(NotWritten::Uncertain));
+            assert_eq!(
+                book.record(&owner, 2, &peer, None),
+                Err(NotWritten::Uncertain)
+            );
             std::fs::remove_dir(&staging)?;
-            assert_eq!(book.record(&owner, 2, &peer, None), Err(NotWritten::Uncertain));
+            assert_eq!(
+                book.record(&owner, 2, &peer, None),
+                Err(NotWritten::Uncertain)
+            );
             let kept = found()?.records;
             assert_eq!(kept.len(), 1);
             assert!(kept.iter().all(|r| r.verifier == 2 && r.owner == owner));

@@ -1,9 +1,9 @@
 //! What `step` takes in and hands out around the disk and the network.
 
-use glidenfs_kernels::admission::Principal;
 use crate::reply::{Res, Status};
 use crate::types::{ClientId, RequestId, SessionId, Types};
 use alloc::vec::Vec;
+use glidenfs_kernels::admission::Principal;
 use glidenfs_kernels::grace::Kind;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

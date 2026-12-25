@@ -1,7 +1,6 @@
 //! Set up an export and its clients the way a client would, for tests: each
 //! session operation is a real COMPOUND of one operation. The few things no
 //! request can read or set go through `glidenfs-state`'s `test-util`.
-use glidenfs_kernels::admission::Principal;
 use crate::{
     core::{Admission, Running},
     export::Export,
@@ -10,6 +9,7 @@ use crate::{
     volume::Volume,
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
+use glidenfs_kernels::admission::Principal;
 use glidenfs_state::{ClientId, Limits};
 
 const OP_BIND_CONN_TO_SESSION: u32 = 41;
@@ -51,8 +51,7 @@ pub(crate) fn export_with_limits(volume: Volume, set: impl FnOnce(&mut Limits)) 
     limits.sessions.bytes = Export::replay_bytes(1);
     limits.lease = crate::lease::lease_units();
     set(&mut limits);
-    export.core =
-        crate::core::Core::new(limits, None, &[], export.volume.change_seed(), [0; 32])?;
+    export.core = crate::core::Core::new(limits, None, &[], export.volume.change_seed(), [0; 32])?;
     export.core.root(export.volume.root_entry()?)?;
     Ok(export)
 }

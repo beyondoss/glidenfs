@@ -47,8 +47,7 @@ pub(crate) struct Snapshot {
 
 const BAD_SNAPSHOT: &str = "invalid recovery client snapshot";
 /// A file of an older server: no migration, so the operator removes it.
-const OLD_SNAPSHOT: &str =
-    "client records of an older server; remove private/.glidenfs-clients";
+const OLD_SNAPSHOT: &str = "client records of an older server; remove private/.glidenfs-clients";
 
 // The first 24 bytes identify the owner. Exactly one incarnation per owner.
 fn validate<'a>(records: impl Iterator<Item = &'a [u8]>) -> io::Result<()> {
@@ -256,7 +255,11 @@ mod tests {
             assert!(!Snapshot::load(&File::open(root)?, &KEY, &[8; 32])?.2);
             restarted.store(&Records::new())?;
             assert_ne!(fs::metadata(path)?.ino(), old.ino());
-            assert!(Snapshot::load(&File::open(root)?, &KEY, &TERMS)?.1.is_empty());
+            assert!(
+                Snapshot::load(&File::open(root)?, &KEY, &TERMS)?
+                    .1
+                    .is_empty()
+            );
             Ok(())
         })
     }
@@ -281,7 +284,9 @@ mod tests {
     #[test]
     fn reject_overflow_and_duplicate_incarnations_before_replacing() -> io::Result<()> {
         fixture(|root, snapshot| {
-            let records: Records = (0..LIMIT).map(|i| (record(i), entry(Kind::Eligible))).collect();
+            let records: Records = (0..LIMIT)
+                .map(|i| (record(i), entry(Kind::Eligible)))
+                .collect();
             snapshot.store(&records)?;
             let mut excess = records.clone();
             excess.insert(record(LIMIT), entry(Kind::Participant));
@@ -289,8 +294,7 @@ mod tests {
             let mut other = record(0);
             let verifier = other.last_mut().ok_or(io::ErrorKind::UnexpectedEof)?;
             *verifier ^= 1;
-            let duplicate =
-                Records::from([
+            let duplicate = Records::from([
                 (record(0), entry(Kind::Eligible)),
                 (other, entry(Kind::Participant)),
             ]);

@@ -8,7 +8,9 @@ use super::server::{self, Cont, Conts, Event};
 use super::wire::{Answer, Call, Header, M, Op, Res};
 use crate::plan::{Entry, Owner};
 use crate::reply::Status;
-use crate::{Caller, ClientId, Conn, Done, Found, Key, Limits, Plan, Recovery, SessionId, State, User};
+use crate::{
+    Caller, ClientId, Conn, Done, Found, Key, Limits, Plan, Recovery, SessionId, State, User,
+};
 use glidenfs_kernels::io_check::File;
 use glidenfs_kernels::{
     admission::Principal, courtesy::Standing, grace::Kind, session_replay::Phase,
@@ -984,8 +986,10 @@ impl Scenario {
             .filter(|id| last.state.states.get(*id).is_none())
             .collect();
         // §8.2.4: an `other` is given out once in a boot.
-        if !matches!(action, Action::Crash(_) | Action::Start(_) | Action::Regrant(_))
-            && new.iter().any(|id| *id <= w.top)
+        if !matches!(
+            action,
+            Action::Crash(_) | Action::Start(_) | Action::Regrant(_)
+        ) && new.iter().any(|id| *id <= w.top)
         {
             w.broke |= super::properties::REUSED_OTHER;
         }

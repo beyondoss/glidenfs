@@ -31,7 +31,9 @@ fn packed(bytes: &[u8]) -> Result<Vec<u32>> {
     let mut words = vec![u32::try_from(bytes.len()).map_err(Error::other)?];
     words.extend(bytes.chunks(4).map(|chunk| {
         let mut word = [0; 4];
-        word.iter_mut().zip(chunk).for_each(|(to, &from)| *to = from);
+        word.iter_mut()
+            .zip(chunk)
+            .for_each(|(to, &from)| *to = from);
         u32::from_be_bytes(word)
     }));
     Ok(words)

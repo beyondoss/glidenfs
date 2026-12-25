@@ -235,9 +235,10 @@ fn progress_extends_recovery_but_cannot_hold_it_indefinitely() -> Result<()> {
 fn full_snapshot_delays_new_clients_without_losing_prior_records() -> Result<()> {
     let book = Book::new()?;
     {
-        let mut records = Records::load(&std::fs::File::open(&book.0.root)?, book_keys(), |epoch| {
-            Ok(epoch.unwrap_or(0))
-        })?;
+        let mut records =
+            Records::load(&std::fs::File::open(&book.0.root)?, book_keys(), |epoch| {
+                Ok(epoch.unwrap_or(0))
+            })?;
         for n in 0..LIMIT {
             let owner = records.owner(&n.to_be_bytes());
             records

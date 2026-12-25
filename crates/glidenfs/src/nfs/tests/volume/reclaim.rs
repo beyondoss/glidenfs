@@ -3,11 +3,11 @@
 //! recovery book; a second server over the same book is the restart, and the
 //! clients return with the same EXCHANGE_ID owners.
 use super::*;
-use crate::{export::Start, volume::ext4::Ext4};
-use glidenfs_kernels::identity::{Credentials, Policy};
 use crate::status::{
     DENIED, GRACE, ISDIR, NO_FH, NO_GRACE, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED,
 };
+use crate::{export::Start, volume::ext4::Ext4};
+use glidenfs_kernels::identity::{Credentials, Policy};
 
 const OP_RECLAIM_COMPLETE: u32 = 58;
 const READ_LT: u32 = 1;
@@ -449,7 +449,11 @@ fn changed_identity_settings_drop_the_records() -> Result<()> {
 
         let after = started(&disk, |policy| change(policy))?;
         // Version, terms, epoch and tag: a snapshot of no record.
-        assert_eq!(fs::read(&records)?.len(), 8 + 32 + 8 + 32, "a record stayed");
+        assert_eq!(
+            fs::read(&records)?.len(),
+            8 + 32 + 8 + 32,
+            "a record stayed"
+        );
         let (session, _) = after.owned_session(b"first", 256, 8192, 256)?;
         let mut back = Peer { session, serial: 0 };
         let reclaim = open_claim(READ_ACCESS, 0, b"first", CLAIM_PREVIOUS)?;
