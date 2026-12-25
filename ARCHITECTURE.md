@@ -2262,13 +2262,60 @@ log. A count in the holder is not enough, because several holders share the
 volume's limit: it has to be reserved with the grant, as room is. It is needed
 before lending is on by default.
 
-## Client FUSE transport (not wired)
+## The client's mount
+
+**A worker that serves the mount may die at any instant, so nothing it alone
+knows matters.** A change in a lent folder happens when its entry is whole in the
+log on disk, and everything else a successor needs is in a memory file that the
+[supervisor](crates/client/src/supervisor.rs) keeps. Whatever is only in the
+worker's memory is rebuilt from those two and from the server.
+
+| Part | What it holds | Where |
+|---|---|---|
+| [`mount/`](crates/client/src/mount/mod.rs) | each request of the guest kernel: put to the holder's kernel, then answered by the server or here ([`own/`](crates/client/src/mount/own/mod.rs)) | memory |
+| [`kept/`](crates/client/src/kept/mod.rs) | what outlives a worker: the holder, the node records, the NFS session, opens and locks | memory file |
+| [`ring/`](crates/client/src/ring/mod.rs) | the log of changes not yet durable at the server | the guest's disk |
+| [`tree/`](crates/client/src/tree/mod.rs) | the objects the guest kernel knows: ids, names, attributes with the log laid over them | records kept, names in memory |
+| [`holder/`](crates/client/src/holder/mod.rs) | the ownership kernels over `kept/` and `ring/` | |
+| [`link/`](crates/client/src/link/mod.rs) | the line to the server that sends the log | memory |
+
+A request takes one of two ways. **A file that is not lent** goes to the server:
+data is written stable, and the kernel may trust no name or attribute. **In a
+lent folder** the answer comes from the tree and a change is an entry of the
+log, sent later by the link.
+
+A call that has to wait (for the server, for the log to be durable, for a lock)
+is parked: it holds no reader, slot or worker, and is made again, and decided
+again, when what it waits for may have come.
+
+**Telling the kernel to forget** can write dirty pages back, which sends WRITE
+to this same mount, so the thread that answers never does it. One thread drops
+kept listings. Four drop a file's pages around a lock held at the server, with
+the lock call parked meanwhile: after the lock is had and before the program
+hears of it, and before the server is told a lock is gone or weaker
+([`pages.rs`](crates/client/src/mount/pages.rs)). From then on only a kill ends
+the call's wait, so no lock is left behind that the program does not know of. A
+page the kernel was already writing back by itself when the unlock came is not
+waited for.
+
+**Who holds which lock.** Taken in this order, never the other way.
+
+1. The link's `talk`: what is out on the connection.
+2. The owner's one lock ([`owner.rs`](crates/client/src/owner.rs)): holder, log,
+   tree and parked calls. Nothing under it touches the network.
+3. Inside that, the lock of the kept NFS records, and the mount's `opens`.
+
+The mount's other maps (`notes`, `listings`, `asked`) are leaves. `filling` is
+held while one lent folder's names are read from the server, so that two calls
+do not read them twice; it is the one lock held over the network.
+
+## Client FUSE transport
 
 `crates/client` mounts `/dev/fuse` in one process and serves it from another,
 so the serving process can be killed at any instant and no program on the mount
 sees it. The parent keeps the device and a memory file; each request is read
-straight into a slot of that file, where a successor finds it. It has no file
-system behind it yet. `fuse::Call` and `fuse::reply` are the requests and
+straight into a slot of that file, where a successor finds it. [The
+mount](#the-clients-mount) is the file system on it. `fuse::Call` and `fuse::reply` are the requests and
 answers as values; `tests/calls.rs` sends each request through a real mount. `src/fuse/mod.rs` states the three conditions the kernel
 needs (pre-faulted, locked, not moved by compaction) and what a file system
 must keep elsewhere; `tests/restart.rs` kills the server 2,000 times under
@@ -2279,7 +2326,7 @@ for each blocked thread and never more than the program itself holds in that
 write; there are at most 32,768 such buffers (`WAITING`, `fuse/slots.rs`), and
 reading stops if one cannot be locked.
 
-## Client NFS (not wired)
+## Client NFS
 
 `crates/client/src/nfs` talks NFSv4.1 to our server only: no backchannel, no
 callbacks, no thread that waits for a lock. The XDR codec is the server's
@@ -2290,8 +2337,7 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   and sequence, so the server's reply cache makes the request run once.
 * **What must outlive a connection** (session, slot sequences, opens and locks)
   lives behind the caller's `Store`, and an open is changed only in one step
-  (`change_open`). The client keeps no written data: a caller compares the
-  verifiers of its writes and its commit.
+  (`change_open`). The client keeps no written data: the mount writes stable.
 * **A request that must not run twice** is made through `Client::request`,
   named by the program's own request. Its bytes are written down before it is
   sent, and its slot is not reused until the caller drops the `Request`. A
@@ -2317,8 +2363,7 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   while others are answered, as nothing is sent again on the connection it is
   on. The time for trying again runs from the failure, not from the send.
 * **Large reads and writes** are split over slots, so several parts are at the
-  server at once. Sequential reads fetch ahead, from 128 KiB doubling to
-  4 MiB.
+  server at once. The mount reads no further ahead than the guest kernel does.
 
 ## What would qualify a release?
 

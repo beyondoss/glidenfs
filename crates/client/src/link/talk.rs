@@ -382,7 +382,6 @@ impl Talk {
         self.pass = self.pass.wrapping_add(1);
     }
 
-    /// What is owed now.
     /// How long the sender may sleep if nothing happens: until the kernel's
     /// due list or one of the link's own deadlines moves with time.
     pub(super) fn sleeps(&self, owner: &Owner, host: &dyn Host) -> Duration {
@@ -396,6 +395,7 @@ impl Talk {
         left.min(IDLE)
     }
 
+    /// What is owed now.
     pub(super) fn turn(&mut self, owner: &Owner, host: &dyn Host) -> io::Result<Turn> {
         if self.silent() {
             let lease = owner.holder(|h| h.lease);
@@ -1020,7 +1020,6 @@ impl Talk {
         }
     }
 
-    /// Keep the handles the server gave of what was made here.
     /// A create is named by its id until it is durable, so entries up to where
     /// the log ends when it is may name it so: the server keeps the id until
     /// those are durable too.
@@ -1033,6 +1032,7 @@ impl Talk {
         }
     }
 
+    /// Keep the handles the server gave of what was made here.
     fn made<const MAX: usize>(
         &mut self,
         owner: &Owner,

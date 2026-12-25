@@ -343,7 +343,7 @@ impl Owner {
         state.owned.ring().stamps().next().map(|s| s.position)
     }
 
-    /// The entry at `position`, to send. Read from the ring, under the lock.
+    /// The entry at `position`, to send.
     pub fn entry(&self, position: Position) -> io::Result<Option<Entry>> {
         // Found under the lock, read and checked outside it: a program's
         // change does not wait for the sender's read.
