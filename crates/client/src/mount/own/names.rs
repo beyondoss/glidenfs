@@ -488,7 +488,7 @@ fn set_of(asked: &Asked<'_, '_>, attr: &Attr, changes: Changes) -> Result<SetAtt
         && attr.mode & SET_ID != 0
     {
         let clear = SetId::Clear {
-            member: member(attr.gid),
+            member: asked.caller.keeps_group_id(attr.gid),
         };
         set.mode = Some(privileges::after_change(attr.mode & 0o7777, clear));
     }
