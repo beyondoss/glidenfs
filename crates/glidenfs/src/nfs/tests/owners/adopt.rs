@@ -630,51 +630,42 @@ fn a_kept_file_adopted_during_the_sweep_stays() -> Result<()> {
     ));
     let mut grant = keep_open(&fixture, &mut second, b"two")?;
     let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
-    // The one the sweep comes to first is held up; the other one adopts.
+    // While the sweep is at the first owner it comes to, the other one adopts.
     let names = fixture.export.volume.kept_names()?;
-    let blocker = names.first().ok_or(BAD_STATE)?.0;
+    let first_swept = names.first().ok_or(BAD_STATE)?.0;
     let mut adopter = second;
-    if blocker == OWNER + 1 {
+    if first_swept == OWNER + 1 {
         fixture.release(&mut adopter, grant)?;
         grant = fixture.grant(&mut first)?.ok_or(ACCESS)?.grant;
         adopter = first;
     }
-    let log = Arc::clone(
-        crate::sync::lock(&owners.applying)?
-            .entry(OwnerId(blocker))
-            .or_default(),
-    );
-    let held = crate::sync::lock(&log)?;
-    std::thread::scope(|scope| -> Result<()> {
-        let sweep = scope.spawn(|| owners.tick(&fixture.export));
-        // The sweep has the blocker's log in hand and waits for it.
-        let from = std::time::Instant::now();
-        while Arc::strong_count(&log) < 3 {
-            assert!(from.elapsed().as_secs() < 30, "the sweep never came");
-            std::thread::yield_now();
+    let args = wire::AdoptArgs {
+        session: wire::SessionId(adopter.session),
+        grant,
+        opens: wire::List::new(vec![wire::AdoptOpen {
+            id: 1,
+            file: wire::Object::Created { id: wire::Made(7) },
+            access: 1,
+        }])
+        .ok_or(BAD_STATE)?,
+        locks: wire::List::new(Vec::new()).ok_or(BAD_STATE)?,
+    };
+    let mut met = false;
+    owners.sweep_names(&fixture.export, |owner| {
+        if owner == OwnerId(first_swept) {
+            let mut results = Output::default();
+            let adopted: Answer<wire::Adopted> =
+                fixture.ask(&mut adopter, procedure::ADOPT, &args, &mut results)?;
+            assert!(matches!(adopted, Answer::Done(_)));
+            fixture.release(&mut adopter, grant)?;
+            met = true;
         }
-        let args = wire::AdoptArgs {
-            session: wire::SessionId(adopter.session),
-            grant,
-            opens: wire::List::new(vec![wire::AdoptOpen {
-                id: 1,
-                file: wire::Object::Created { id: wire::Made(7) },
-                access: 1,
-            }])
-            .ok_or(BAD_STATE)?,
-            locks: wire::List::new(Vec::new()).ok_or(BAD_STATE)?,
-        };
-        let mut results = Output::default();
-        let adopted: Answer<wire::Adopted> =
-            fixture.ask(&mut adopter, procedure::ADOPT, &args, &mut results)?;
-        assert!(matches!(adopted, Answer::Done(_)));
-        fixture.release(&mut adopter, grant)?;
-        drop(held);
-        sweep.join().map_err(|_| BAD_STATE)
+        Ok(())
     })?;
+    assert!(met, "the sweep never came");
     let left = fixture.export.volume.kept_names()?;
     assert_eq!(left.len(), 1, "the file that is open keeps its name");
-    assert_ne!(left.first().ok_or(BAD_STATE)?.0, blocker);
+    assert_ne!(left.first().ok_or(BAD_STATE)?.0, first_swept);
     Ok(())
 }
 
