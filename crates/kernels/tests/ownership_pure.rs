@@ -609,11 +609,11 @@ fn a_grant_looks_at_each_open_once() {
 
     let (mut looks, mut ids) = (0u64, 0u64);
     for depth in 1..=chain.len() {
-        let prefix = &chain[..depth];
+        let prefix = server::prefix(&chain, depth);
         for open in &held {
             looks += 1;
-            ids += compares(prefix, open);
-            if open.starts_with(prefix) {
+            ids += compares(&prefix, open);
+            if open.starts_with(&prefix) {
                 break;
             }
         }
