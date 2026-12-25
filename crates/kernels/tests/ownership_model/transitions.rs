@@ -6,6 +6,7 @@ use glidenfs_kernels::courtesy::{self, Standing};
 use glidenfs_kernels::ownership::{
     Boot, CrossId, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
     expiry::{SILENT_MS, Silent, expired},
+    forgets,
     holder::{self, Answer, Due, Kind, Saved, Tell},
     keeps_left, may_keep,
     server::{self, Reply},
@@ -26,10 +27,30 @@ impl World {
             Action::Write(h, at) => w.change_alone(s, h, at, Keep::No),
             Action::Unlink(h, at) => w.change_alone(s, h, at, Keep::One),
             Action::Shut(h) => {
-                if let Some(c) = w.deleted_open(h) {
+                let oldest = w.deleted_open(h).next();
+                if let Some(c) = oldest {
                     w.change_alone(s, h, c.at, Keep::Drop(c.id));
+                    // One it has at the server is closed there too.
+                    if w.holders[h]
+                        .history
+                        .iter()
+                        .any(|d| d.keep == Keep::Drop(c.id))
+                    {
+                        w.handed.remove(&c.id);
+                    }
                 }
             }
+            Action::ShutHanded(h) => {
+                let handed = w
+                    .deleted_open(h)
+                    .map(|c| c.id)
+                    .find(|id| w.handed.contains(id));
+                if let Some(id) = handed {
+                    w.handed.remove(&id);
+                    w.shut.insert(id);
+                }
+            }
+            Action::Sweep(owner) => w.sweep(owner),
             Action::Border(h, at) => w.border(s, h, at),
             Action::Lock(h) => w.lock(s, h),
             Action::Unlock(h) => w.unlock(h),
@@ -559,6 +580,21 @@ impl World {
         self.serve(server::Event::Lapsed { owner: oid(owner) });
     }
 
+    /// The server removes the hidden names of `owner`'s that nobody will ask
+    /// for. Its log is held meanwhile: no ADOPT of this owner runs between
+    /// the kernel's questions.
+    fn sweep(&mut self, owner: u64) {
+        let gone: Vec<u8> = self
+            .hidden()
+            .filter(|&(o, id)| {
+                let open = self.handed.contains(&id);
+                o == owner && forgets(self.server.grace, self.owns(owner), open)
+            })
+            .map(|(_, id)| id)
+            .collect();
+        self.forgotten.extend(gone);
+    }
+
     /// The server ends the owners it has not heard from for a day.
     fn a_day(&mut self) {
         self.left.days -= 1;
@@ -939,6 +975,8 @@ impl World {
             self.holders[h].no_session = true;
             self.lock = None;
             self.opened[h] = false;
+            let gone: Vec<u8> = self.deleted_open(h).map(|c| c.id).collect();
+            self.handed.retain(|id| !gone.contains(id));
         }
         revoke
     }
@@ -1094,6 +1132,7 @@ impl World {
                     number: number.0,
                     lock,
                     open: self.holders[h].open,
+                    kept: self.deleted_open(h).map(|c| c.id).collect(),
                 });
             }
             Due::Renew => {
@@ -1182,9 +1221,10 @@ impl World {
                 number,
                 lock,
                 open,
+                kept,
             } => {
                 self.heard(owner);
-                self.adopt(owner, number, lock, open);
+                self.adopt(owner, number, lock, open, &kept);
             }
             Msg::Hello { owner, boot } => {
                 self.heard(owner);
@@ -1233,7 +1273,7 @@ impl World {
     }
 
     /// The server takes the opens and locks under a grant.
-    fn adopt(&mut self, owner: u64, number: u64, lock: bool, open: bool) {
+    fn adopt(&mut self, owner: u64, number: u64, lock: bool, open: bool, kept: &BTreeSet<u8>) {
         let h = World::holder_of(owner);
         match self.serve(server::Event::Adopt {
             owner: oid(owner),
@@ -1242,7 +1282,25 @@ impl World {
             Reply::Adopted { .. } => {
                 let new_lock = lock && self.owner(h) == owner && self.lock != Some(h);
                 let new_open = open && self.owner(h) == owner && !self.opened[h];
-                if new_lock || new_open {
+                // A file closed since the page was sent is not there to open.
+                let dropped: Vec<u8> = self
+                    .disk
+                    .iter()
+                    .filter_map(|c| match c.keep {
+                        Keep::Drop(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                if kept.iter().any(|id| self.forgotten.contains(id)) {
+                    self.broken = Some("an adopt was answered for a file the server forgot");
+                }
+                let mut new_kept = false;
+                if self.owner(h) == owner {
+                    for &id in kept.iter().filter(|id| !dropped.contains(id)) {
+                        new_kept |= self.handed.insert(id);
+                    }
+                }
+                if new_lock || new_open || new_kept {
                     self.serve(server::Event::HandedOver { owner: oid(owner) });
                 }
                 if lock && self.owner(h) == owner {
@@ -1257,7 +1315,12 @@ impl World {
                 }
                 self.reply(owner, Msg::Adopted { h, number });
             }
-            reply => self.refuse(owner, reply),
+            reply => {
+                self.late |= matches!(reply, Reply::Stale { .. })
+                    && !kept.is_empty()
+                    && kept.iter().all(|id| self.forgotten.contains(id));
+                self.refuse(owner, reply);
+            }
         }
     }
 

@@ -15,8 +15,9 @@
 //! overdue a lease after someone waits, and ended a lease later.
 //!
 //! What is left out is listed in `ownership`'s header. Of deleted files also:
-//! the server removing one itself once its owner holds nothing and no one has
-//! it open, and ADOPT handing their handles over.
+//! a sandbox's death closing what it had open, and the order in which the
+//! server's sweep reads the grants and the opens: it is one step here, as it
+//! is under the owner's log.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]
 use std::collections::BTreeSet;
 
@@ -78,8 +79,16 @@ impl Owned {
             }
         }
         // A loss leaves nothing of an open file to close.
-        if s.shuts && !side.h.lost && w.deleted_open(h).is_some() {
+        if s.shuts && !side.h.lost && w.deleted_open(h).next().is_some() {
             out.push(Action::Shut(h));
+        }
+        if s.shuts
+            && !side.h.lost
+            && !side.no_session
+            && side.h.grants.is_empty()
+            && w.deleted_open(h).any(|c| w.handed.contains(&c.id))
+        {
+            out.push(Action::ShutHanded(h));
         }
         for &at in s.files[h] {
             if s.looks {
@@ -503,6 +512,21 @@ fn kept_within(m: &Owned, w: &World) -> bool {
     })
 }
 
+/// A deleted file a program still has open keeps its name, unless the program
+/// has been told it lost it.
+fn open_kept(_: &Owned, w: &World) -> bool {
+    (0..2).all(|h| {
+        let side = &w.holders[h];
+        let owner = w.owner(h);
+        side.h.lost
+            || side.dead
+            || side.no_session
+            || w.ended.contains(&owner)
+            || w.failed.contains(&owner)
+            || w.deleted_open(h).all(|c| !w.forgotten.contains(&c.id))
+    })
+}
+
 /// The cap slows the writer.
 fn capped(m: &Owned, w: &World) -> bool {
     w.holders
@@ -579,6 +603,8 @@ impl Model for Owned {
                 out.push(Action::Recall(h, g.number.0));
             }
         }
+        let owners: BTreeSet<u64> = w.hidden().map(|(owner, _)| owner).collect();
+        out.extend(owners.into_iter().map(Action::Sweep));
         if w.waiting.is_some() {
             out.push(Action::Try);
         } else {
@@ -661,6 +687,7 @@ impl Model for Owned {
             Property::always("the cap holds", capped),
             Property::always("no more is kept than the grant allows", kept_within),
             Property::always("nothing is lost without a cause", calm),
+            Property::always("a file open and deleted keeps its name", open_kept),
             Property::always("every waiter is served", served),
             Property::always("company costs one take back in the time", |_, w: &World| {
                 w.recalls <= 1
@@ -735,6 +762,9 @@ impl Model for Owned {
                 w.disk.iter().any(|c| c.keep == Keep::One)
             }),
             Property::sometimes(PAST, |_, w: &World| w.past),
+            Property::sometimes(HANDED_KEPT, |_, w: &World| !w.handed.is_empty()),
+            Property::sometimes(FORGOTTEN, |_, w: &World| !w.forgotten.is_empty()),
+            Property::sometimes(LATE, |_, w: &World| w.late),
             Property::sometimes(CLOSED, |_, w: &World| {
                 w.disk.iter().any(|c| matches!(c.keep, Keep::Drop(_)))
             }),
@@ -763,6 +793,9 @@ const CLOSED: &str = "a kept file is closed and goes";
 const GIVEN_BACK: &str = "a grant goes back with a kept file";
 const RECOVERED: &str = "a kept file outlives a holder's crash";
 const RESTARTED: &str = "a kept file outlives a server restart";
+const HANDED_KEPT: &str = "a file deleted while open is handed to the server";
+const FORGOTTEN: &str = "the server removes a kept file nobody will ask for";
+const LATE: &str = "a late adopt of a forgotten file is refused";
 const REOPENED: &str = "a place given back is taken again";
 const LENT_AGAIN: &str = "a folder given up for its owner's own call is lent to it again";
 const LOCAL: &str = "a change is answered alone";

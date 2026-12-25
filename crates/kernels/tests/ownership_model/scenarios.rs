@@ -1,9 +1,9 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ACROSS, ALONE, ASIDE, CLOSED, CUT, DURABLE, ENDED, FULL, GIVEN_BACK, HANDED, KEPT, LAPSED,
-    LENT_AGAIN, LOCAL, LOST, OPEN, PAST, RACED, REBOOTED, RECOVERED, REOPENED, RESTARTED, RETURNED,
-    REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO, check,
+    ACROSS, ALONE, ASIDE, CLOSED, CUT, DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HANDED,
+    HANDED_KEPT, KEPT, LAPSED, LATE, LENT_AGAIN, LOCAL, LOST, OPEN, PAST, RACED, REBOOTED,
+    RECOVERED, REOPENED, RESTARTED, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -707,6 +707,24 @@ fn kept_files() {
         ..NOTHING
     };
     check(scenario, &[KEPT, PAST, CLOSED, GIVEN_BACK]);
+}
+
+/// A file deleted while open is handed over, the grant goes back, the program
+/// closes it and the server forgets it; an ADOPT of it comes again, late.
+#[test]
+fn kept_files_forgotten() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        unlinks: 1,
+        shuts: true,
+        keeps_most: 1,
+        dups: 1,
+        ..NOTHING
+    };
+    check(scenario, &[KEPT, HANDED_KEPT, FORGOTTEN, LATE]);
 }
 
 /// The holder's process and the server crash with files kept.

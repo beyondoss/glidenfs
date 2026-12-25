@@ -138,6 +138,18 @@ pub fn may_keep(most: u64, kept: u64, again: bool) -> (result: bool)
     again || keeps_left(most, kept) > 0
 }
 
+/// Whether the server removes the hidden name of a file deleted while open:
+/// nobody will ask for it once its owner holds no grant, so has nothing left
+/// to hand over, and no client has it open. Never during grace, while opens
+/// are still being reclaimed. The caller asks `holds` and `open` while nothing
+/// of the owner's can be handed over, and `open` after `holds`.
+pub fn forgets(grace: bool, holds: bool, open: bool) -> (result: bool)
+    ensures
+        result == (!grace && !holds && !open),
+{
+    !grace && !holds && !open
+}
+
 /// The same limit in bytes.
 pub const CAP_BYTES: u64 = 200 * 1024 * 1024;
 

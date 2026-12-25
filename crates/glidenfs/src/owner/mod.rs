@@ -210,7 +210,7 @@ pub(crate) struct Ownership {
     pub(crate) parents: Parents,
     pub(crate) reached: Reached,
     /// One lock per owner: its changes run one after another.
-    applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
+    pub(crate) applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
     /// The export's file system.
     filesystem: File,
     origin: Instant,

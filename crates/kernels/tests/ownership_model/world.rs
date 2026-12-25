@@ -255,6 +255,8 @@ pub enum Msg {
         number: u64,
         lock: bool,
         open: bool,
+        /// The deleted files its programs have open.
+        kept: BTreeSet<u8>,
     },
     Hello {
         owner: u64,
@@ -515,6 +517,15 @@ pub struct World {
     pub left: Left,
     /// A delete went to the server because the holder had no room for it.
     pub past: bool,
+    /// Deleted files the server has open for their holder: ADOPT handed
+    /// them over, and no program has closed them since.
+    pub handed: BTreeSet<u8>,
+    /// Deleted files a program closed at the server.
+    pub shut: BTreeSet<u8>,
+    /// Deleted files whose hidden name the server removed by itself.
+    pub forgotten: BTreeSet<u8>,
+    /// An ADOPT that named only forgotten files was refused.
+    pub late: bool,
     /// Set when something happened that nothing should allow.
     pub broken: Option<&'static str>,
 }
@@ -528,6 +539,10 @@ pub enum Action {
     Unlink(usize, At),
     /// A program closes a file it deleted.
     Shut(usize),
+    /// A program with no grant closes a deleted file it has at the server.
+    ShutHanded(usize),
+    /// The server removes the hidden names it need not keep for this owner.
+    Sweep(u64),
     Lock(usize),
     Unlock(usize),
     /// Another lock under the one listed.
@@ -686,6 +701,10 @@ impl World {
                 unlinks: s.unlinks,
             },
             past: false,
+            handed: BTreeSet::new(),
+            shut: BTreeSet::new(),
+            forgotten: BTreeSet::new(),
+            late: false,
             broken: None,
         }
     }
@@ -845,32 +864,31 @@ impl World {
         }
     }
 
+    /// The deleted files the server keeps a hidden name for, with their
+    /// owners.
+    pub fn hidden(&self) -> impl Iterator<Item = (u64, u8)> + '_ {
+        let dropped = |id| self.disk.iter().any(|c| c.keep == Keep::Drop(id));
+        self.disk
+            .iter()
+            .filter(move |c| {
+                c.keep == Keep::One && !dropped(c.id) && !self.forgotten.contains(&c.id)
+            })
+            .map(|c| (c.by + IDS * u64::from(c.epoch), c.id))
+    }
+
     /// How many deleted files the server keeps for `owner`: the hidden names
     /// on the volume, which a restart reads again.
     pub fn kept_by(&self, owner: u64) -> u64 {
-        let h = World::holder_of(owner) as u64;
-        let mine = self
-            .disk
-            .iter()
-            .filter(|c| c.by == h && u64::from(c.epoch) == owner / IDS);
-        let (mut kept, mut gone) = (0u64, 0u64);
-        for c in mine {
-            match c.keep {
-                Keep::One => kept += 1,
-                Keep::Drop(_) => gone += 1,
-                Keep::No => {}
-            }
-        }
-        kept.saturating_sub(gone)
+        self.hidden().filter(|(o, _)| *o == owner).count() as u64
     }
 
-    /// The oldest file `h`'s programs deleted and have not closed.
-    pub fn deleted_open(&self, h: usize) -> Option<Change> {
+    /// The files `h`'s programs deleted and have not closed, oldest first.
+    pub fn deleted_open(&self, h: usize) -> impl Iterator<Item = Change> + '_ {
         let history = &self.holders[h].history;
         let closed = |id| history.iter().any(|c| c.keep == Keep::Drop(id));
         history
             .iter()
-            .find(|c| c.keep == Keep::One && !closed(c.id))
+            .filter(move |c| c.keep == Keep::One && !closed(c.id) && !self.shut.contains(&c.id))
             .copied()
     }
 

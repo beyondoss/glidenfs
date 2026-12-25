@@ -165,3 +165,5 @@ mut_opens_without_writing
 mut_ownership_give_back_due_blocked
 own_keeps_past_the_servers_room
 mut_ownership_keeps_unspent
+mut_ownership_forgets_open
+mut_ownership_adopt_ungranted
