@@ -2284,6 +2284,11 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   and sends the same bytes: the server answers from its cache. An open is
   written down before OPEN is sent; a successor closes one that has no reply
   and that nobody waits for.
+* **The client's name** at the server (co_ownerid) is the same for the life of
+  the mount. It is the log's owner id as the first worker found it, kept in the
+  memory that survives a worker: after a loss the log gets a new id, and a
+  client under a new name would be given none of its opens back after a server
+  restart.
 * **A server restart** gets a new session, and the opens and locks are
   reclaimed in grace. A request that may have run on the old server and is not
   harmless to repeat answers `Indeterminate`. An open that cannot be reclaimed
