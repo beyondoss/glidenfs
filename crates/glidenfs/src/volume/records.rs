@@ -40,6 +40,12 @@ pub(crate) struct Keys {
     pub(crate) terms: Id,
 }
 
+/// Whether the grant still admits `who`: the one rule for what a client keeps
+/// across a start, resumed or reclaimed.
+pub(crate) fn admits(members: &[Principal], who: &Principal) -> bool {
+    members.contains(who)
+}
+
 pub(crate) struct Records {
     /// What names clients and their principals.
     names: [u8; 32],
@@ -141,7 +147,7 @@ impl Records {
             found,
             deadline,
             same_terms,
-            |who| crate::export::admits(members, who),
+            |who| admits(members, who),
             |kept| {
                 self.keep(kept).map_err(|failed| {
                     io::Error::other(format!(

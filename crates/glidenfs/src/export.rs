@@ -4,7 +4,10 @@ use crate::{
     core::{Core, Server},
     owner::Ownership,
     random::random,
-    volume::{Token, Volume, records::Records},
+    volume::{
+        Token, Volume,
+        records::{Records, admits},
+    },
 };
 use glidenfs_kernels::{admission::Principal, ownership::Millis};
 use glidenfs_state::{Limits, State};
@@ -35,12 +38,6 @@ impl Start<'static> {
             members: &[],
         }
     }
-}
-
-/// Whether the grant still admits `who`: the one rule for what a client keeps
-/// across a start, resumed or reclaimed.
-pub(crate) fn admits(members: &[Principal], who: &Principal) -> bool {
-    members.contains(who)
 }
 
 pub(crate) struct Export {
