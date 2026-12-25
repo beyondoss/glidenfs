@@ -964,6 +964,28 @@ fn what_an_earlier_boot_logged_is_sent_after_a_restart() -> io::Result<()> {
     until("all three", || far.ran(1) == [1, 2, 3])
 }
 
+/// The names of the log cannot be kept, as on a full disk: no HELLO is said,
+/// or a later mount could say the same boot number. Once they are, all goes on.
+#[test]
+fn no_hello_is_said_with_names_that_are_not_on_disk() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "unrecorded", 1)?;
+    // Every write to it answers ENOSPC.
+    let kept = a.folder.join("owner");
+    std::os::unix::fs::symlink("/dev/full", &kept)?;
+    a.start();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        a.wire.heard.load(Ordering::SeqCst),
+        0,
+        "the server was told a number that is not on disk"
+    );
+    std::fs::remove_file(&kept)?;
+    a.ask(2)?;
+    a.writes(2, 1)?;
+    until("sent", || far.ran(1) == [1])
+}
+
 /// A sleep gives every grant back with nothing unsent; the one that slept
 /// wakes and goes on.
 #[test]

@@ -47,6 +47,8 @@ pub struct Owned {
     encoding: Vec<u8>,
     /// Changes the disk had no room for.
     no_room: u64,
+    /// Tries to keep the log's names that failed.
+    unrecorded: u64,
 }
 
 /// A holder with nothing in it, to stand in while the kernel has the real one.
@@ -99,6 +101,7 @@ impl Owned {
             recorded: Vec::new(),
             encoding: Vec::new(),
             no_room: 0,
+            unrecorded: 0,
         };
         if resumed {
             owned.rebuild()?;
@@ -251,6 +254,23 @@ impl Owned {
             self.event(Event::Yield { number }, clock)?;
         }
         Ok(())
+    }
+
+    /// Whether the log's owner and boot number are on disk, kept now if they
+    /// were not ([`Ring::keep_names`]). False is said and counted.
+    pub fn named(&mut self) -> bool {
+        let Err(e) = self.ring.keep_names() else {
+            return true;
+        };
+        self.unrecorded += 1;
+        // Tried again every second: said ever more rarely.
+        if self.unrecorded.is_power_of_two() {
+            crate::log(format_args!(
+                "lent: boot_unrecorded_total={}: {e}; no HELLO until the boot number is on disk, no folder is borrowed and what is logged waits",
+                self.unrecorded
+            ));
+        }
+        false
     }
 
     /// Whether the log has room for another change ([`Ring::room`]).

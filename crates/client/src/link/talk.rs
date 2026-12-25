@@ -134,6 +134,8 @@ pub(super) struct Talk {
     /// Records ready: answers to the server's calls.
     ready: Vec<Vec<u8>>,
     hello_said: bool,
+    /// HELLO waits for the boot number to be on disk.
+    unrecorded: bool,
     /// The session HELLO was last said with.
     said: Option<SessionId>,
     /// The server said on this connection that it does not know who calls.
@@ -228,6 +230,7 @@ impl Talk {
             silences: 0,
             ready: Vec::new(),
             hello_said: false,
+            unrecorded: false,
             said: None,
             unheard: false,
             greeted: false,
@@ -284,6 +287,7 @@ impl Talk {
         self.answered = self.xid;
         self.ready.clear();
         self.hello_said = false;
+        self.unrecorded = false;
         self.greeted = false;
         self.unheard = false;
         self.restart = None;
@@ -384,6 +388,10 @@ impl Talk {
     /// How long the sender may sleep if nothing happens: until the kernel's
     /// due list or one of the link's own deadlines moves with time.
     pub(super) fn sleeps(&self, owner: &Owner, host: &dyn Host) -> Duration {
+        // HELLO is due all along: tried again, not spun on.
+        if self.unrecorded {
+            return IDLE;
+        }
         let clock = host.clock();
         let due = owner.holder(|h| next_due(h, clock));
         let held = (clock.now < self.hold_until).then_some(self.hold_until);
@@ -416,7 +424,11 @@ impl Talk {
         }
         if !self.greeted {
             if !self.hello_said {
-                self.hello(&mut out, owner, session)?;
+                // Never a number that another mount could take again.
+                self.unrecorded = !owner.named();
+                if !self.unrecorded {
+                    self.hello(&mut out, owner, session)?;
+                }
             }
             return Ok(Turn::Send(out));
         }
