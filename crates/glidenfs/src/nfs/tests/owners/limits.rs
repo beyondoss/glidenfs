@@ -1,0 +1,422 @@
+//! What one sandbox, or one slow change, may not do to the server or to
+//! another: hold a lock every owner needs, grow a buffer past what it is
+//! counted as, pile up calls it does not read, or write a log line a request.
+use super::*;
+use crate::{
+    buffers::{Buffers, Share},
+    limits::BUFFER,
+    owner::{Pusher, push::Call},
+    rpc::{ReplyFrame, owner_results},
+};
+use glidenfs_kernels::ownership::OwnerId;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const OTHER: u128 = 8 << 64 | 8;
+/// What a call that nothing holds up is answered within.
+const SOON: Duration = Duration::from_secs(5);
+
+fn another(fixture: &Fixture, pusher: Arc<dyn Pusher>) -> Result<Client> {
+    let mut client = fixture.client(2, b"second")?;
+    client.bindings.pusher = Some(pusher);
+    fixture.hello(&mut client, OTHER, 1)?;
+    Ok(client)
+}
+
+/// APPLY of `change`: whether it was taken at `seq`.
+fn apply(
+    fixture: &Fixture,
+    client: &mut Client,
+    grant: wire::GrantId,
+    seq: u64,
+    change: wire::Change<'_>,
+) -> Result<bool> {
+    let args = wire::ApplyArgs {
+        session: wire::SessionId(client.session),
+        grant,
+        at: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(seq),
+        },
+        time: glidenfs_wire::attr::Time::default(),
+        change,
+    };
+    let mut results = Output::default();
+    let answer: Answer<wire::Apply> =
+        fixture.call(client, procedure::APPLY, &encoded(&args)?, &mut results)?;
+    Ok(matches!(answer, Answer::Done(wire::Apply::Taken(a)) if a.upto.seq.0 == seq))
+}
+
+fn held(handle: &[u8]) -> wire::Object<'_> {
+    wire::Object::Held {
+        handle: Bytes(handle),
+    }
+}
+
+fn until(what: impl Fn() -> bool) -> Result<()> {
+    let began = Instant::now();
+    while !what() {
+        if began.elapsed() > SOON {
+            return Err(SERVERFAULT);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// A SYNC that waits for its owner's running change waits for that owner's log
+/// alone: holding the map of all logs meanwhile is a deadlock with the change,
+/// should it fail, and a stall of every owner if it does not.
+#[test]
+fn a_sync_waiting_for_one_owners_log_holds_up_no_other() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let mut other = another(&fixture, Arc::new(Calls::default()))?;
+    let lent = fixture.lent_handle()?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    let log = owners.log_for_test(OwnerId(OWNER))?;
+    let change = crate::sync::lock(&log)?;
+    let (done, answered) = mpsc::channel();
+    let answered = thread::scope(|scope| -> Result<bool> {
+        let change = change;
+        scope.spawn(|| {
+            let args = wire::SyncArgs {
+                session: wire::SessionId(holder.session),
+                upto: wire::Position {
+                    boot: wire::Boot(1),
+                    seq: wire::Seq(0),
+                },
+                known: wire::Seq(0),
+            };
+            let mut results = Output::default();
+            let _: Result<Answer<wire::Position>> =
+                fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results);
+            Ok::<_, Status>(())
+        });
+        until(|| owners.log_waited_for_for_test(&log))?;
+        scope.spawn(|| {
+            let remove = wire::Change::Remove {
+                parent: held(&lent),
+                name: Bytes(b"none"),
+                directory: false,
+                keep: None,
+            };
+            let _ = apply(&fixture, &mut other, wire::GrantId(999), 1, remove);
+            let _ = done.send(());
+        });
+        let answered = answered.recv_timeout(SOON).is_ok();
+        drop(change);
+        Ok(answered)
+    })?;
+    assert!(
+        answered,
+        "another owner's APPLY waited for this owner's log"
+    );
+    Ok(())
+}
+
+/// The sweep of kept files runs on the thread that accepts connections and
+/// says the server lives: it waits for no owner's log.
+#[test]
+fn the_sweep_leaves_a_busy_owner_for_later() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("lent/f"), b"")?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let lent = fixture.lent_handle()?;
+    let remove = wire::Change::Remove {
+        parent: held(&lent),
+        name: Bytes(b"f"),
+        directory: false,
+        keep: Some(wire::Made(9)),
+    };
+    assert!(apply(&fixture, &mut holder, grant, 1, remove)?);
+    fixture.release(&mut holder, grant)?;
+    let kept = || fixture.export.volume.kept_names().map(|names| names.len());
+    assert_eq!(kept()?, 1);
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    let log = owners.log_for_test(OwnerId(OWNER))?;
+    let change = crate::sync::lock(&log)?;
+    let (done, swept) = mpsc::channel();
+    let swept = thread::scope(|scope| {
+        let change = change;
+        scope.spawn(|| {
+            owners.tick(&fixture.export);
+            let _ = done.send(());
+        });
+        let swept = swept.recv_timeout(SOON).is_ok();
+        drop(change);
+        swept
+    });
+    assert!(swept, "the sweep waited for an owner's log");
+    owners.tick(&fixture.export);
+    assert_eq!(kept()?, 0, "the next second's sweep takes it");
+    Ok(())
+}
+
+/// A grant whose mark file cannot be made is refused. The release of it writes
+/// the table, under the lock the failed call was made with.
+#[test]
+fn a_grant_with_no_mark_file_is_refused() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let private = fixture.root.with_extension("private");
+    fs::create_dir(private.join(format!("mark-{OWNER:032x}")))?;
+    let (done, answered) = mpsc::channel();
+    // Its own thread, left behind if it never comes back.
+    thread::spawn(move || {
+        let granted = fixture.grant(&mut holder).map(|granted| granted.is_some());
+        let _ = done.send(granted);
+    });
+    let granted = answered
+        .recv_timeout(SOON)
+        .map_err(|_| SERVERFAULT)
+        .expect("GRANT never answered");
+    assert!(!granted?, "granted with no mark file");
+    Ok(())
+}
+
+/// A pusher whose connection has large buffers.
+#[derive(Default)]
+struct Lending(Arc<Share>);
+
+impl Pusher for Lending {
+    fn push(&self, _: &Call) -> bool {
+        true
+    }
+    fn close(&self) {}
+    fn share(&self) -> Option<&Arc<Share>> {
+        Some(&self.0)
+    }
+}
+
+/// An owner call answered into a buffer of the export's pool, as the server
+/// answers one.
+fn pooled<'a>(
+    fixture: &Fixture,
+    client: &mut Client,
+    buffers: &Arc<Buffers>,
+    number: u32,
+    args: &Output,
+) -> Result<ReplyFrame> {
+    let mut reply = ReplyFrame::new(buffers.take());
+    owner_results(
+        &fixture.export,
+        &mut client.bindings,
+        None,
+        number,
+        &mut Input(&args.0),
+        &mut reply,
+    )
+    .map_err(|_| crate::xdr::BAD_XDR)?;
+    Ok(reply)
+}
+
+/// The nodes of every page of the grant, and how many pages there were. No
+/// page grows its buffer.
+fn walked(fixture: &Fixture, client: &mut Client, grant: wire::GrantId) -> Result<(usize, usize)> {
+    let buffers = Arc::<Buffers>::default();
+    let (mut nodes, mut pages, mut cursor) = (0, 0, Some(wire::Cursor(0)));
+    while let Some(at) = cursor {
+        let args = wire::MetaArgs {
+            session: wire::SessionId(client.session),
+            grant,
+            cursor: at,
+        };
+        let reply = pooled(fixture, client, &buffers, procedure::META, &encoded(&args)?)?;
+        let size = if reply.is_large() {
+            crate::limits::LARGE_BUFFER
+        } else {
+            BUFFER
+        };
+        assert!(
+            reply.0.capacity() <= size,
+            "page {pages} grew its buffer to {}",
+            reply.0.capacity()
+        );
+        let answer = Answer::<wire::Page<'_>>::decode(&mut Input(&reply.0))
+            .map_err(|_| crate::xdr::BAD_XDR)?;
+        let Answer::Done(page) = answer else {
+            return Err(ACCESS);
+        };
+        nodes += page.nodes.len();
+        pages += 1;
+        cursor = page.next;
+    }
+    Ok((nodes, pages))
+}
+
+/// META and the last page of NAMES list far more than a small buffer holds,
+/// and a buffer is counted at its first size.
+#[test]
+fn a_listing_stays_in_the_buffer_it_is_counted_as() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let long = "n".repeat(200);
+    for file in 0..1500 {
+        fs::write(fixture.root.join(format!("lent/{long}{file}")), b"")?;
+    }
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let (nodes, pages) = walked(&fixture, &mut holder, grant)?;
+    assert_eq!(nodes, 1501);
+    assert!(pages > 1, "small pages: {pages}");
+    holder.bindings.pusher = Some(Arc::new(Lending::default()));
+    assert_eq!(walked(&fixture, &mut holder, grant)?, (1501, 1));
+    Ok(())
+}
+
+/// A last page of NAMES whose results no buffer at hand holds is put off with
+/// nothing taken, and taken once a large one is lent.
+#[test]
+fn names_waits_for_a_buffer_its_handles_fit() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    let lent = fixture.lent_handle()?;
+    let private = fixture.root.with_extension("private");
+    fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
+    let mut holder = fixture.client(1, b"holder")?;
+    holder.bindings.pusher = Some(Arc::new(Calls::default()));
+    fixture.hello(&mut holder, OWNER, 1)?;
+    let names: Vec<String> = (0..2000).map(|n| format!("f{n}")).collect();
+    let page = |holder: &Client, from: usize, to: usize| -> Result<Output> {
+        let named = names
+            .iter()
+            .enumerate()
+            .take(to)
+            .skip(from)
+            .map(|(n, name)| wire::Named {
+                at: wire::Seq(n as u64 + 1),
+                change: wire::Change::Create {
+                    parent: held(&lent),
+                    name: Bytes(name.as_bytes()),
+                    id: wire::Made(n as u64 + 1),
+                    new: wire::New::File {},
+                    mode: 0o644,
+                    uid: 0,
+                    gid: 0,
+                },
+            })
+            .collect();
+        encoded(&wire::NamesArgs {
+            session: wire::SessionId(holder.session),
+            before: u32::try_from(from).map_err(|_| SERVERFAULT)?,
+            last: to == names.len(),
+            names: wire::List::new(named).ok_or(SERVERFAULT)?,
+        })
+    };
+    let buffers = Arc::<Buffers>::default();
+    let mut send = |holder: &mut Client, args: &Output| -> Result<Option<Status>> {
+        let reply = pooled(&fixture, holder, &buffers, procedure::NAMES, args)?;
+        let answer = Answer::<wire::NamesMade<'_>>::decode(&mut Input(&reply.0))
+            .map_err(|_| crate::xdr::BAD_XDR)?;
+        Ok(match answer {
+            Answer::Done(_) => None,
+            Answer::Refused(status) | Answer::Failed { status, .. } => Some(status),
+        })
+    };
+    let first = page(&holder, 0, 1000)?;
+    let last = page(&holder, 1000, 2000)?;
+    assert_eq!(send(&mut holder, &first)?, None);
+    assert_eq!(send(&mut holder, &last)?, Some(DELAY));
+    holder.bindings.pusher = Some(Arc::new(Lending::default()));
+    assert_eq!(send(&mut holder, &last)?, None, "the same page again");
+    Ok(())
+}
+
+/// A connection that takes no data while `full`.
+#[derive(Default)]
+struct Stalling {
+    full: AtomicBool,
+    calls: Calls,
+}
+
+impl Stalling {
+    fn got(&self) -> Vec<Call> {
+        self.calls
+            .0
+            .lock()
+            .map(|c: std::sync::MutexGuard<'_, Vec<Call>>| c.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Pusher for Stalling {
+    fn push(&self, call: &Call) -> bool {
+        !self.full.load(Ordering::SeqCst) && self.calls.push(call)
+    }
+    fn close(&self) {}
+}
+
+/// What was not sent to a holder that took no data is sent once it takes
+/// some: the recall of what another wants, and the PROCEED it waits for.
+#[test]
+fn a_holder_that_takes_no_data_gets_its_recall_and_proceed_later() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let holding = Arc::new(Stalling::default());
+    let mut holder = fixture.client(1, b"holder")?;
+    holder.bindings.pusher = Some(Arc::clone(&holding) as Arc<dyn Pusher>);
+    fixture.hello(&mut holder, OWNER, 1)?;
+    let granted = fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    let waiting = Arc::new(Stalling::default());
+    let mut waiter = another(&fixture, Arc::clone(&waiting) as Arc<dyn Pusher>)?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+
+    holding.full.store(true, Ordering::SeqCst);
+    waiting.full.store(true, Ordering::SeqCst);
+    assert_eq!(fixture.look_into_lent(&mut waiter)?, DELAY);
+    owners.tick(&fixture.export);
+    assert_eq!(holding.got(), [], "sent to a full connection");
+    holding.full.store(false, Ordering::SeqCst);
+    owners.tick(&fixture.export);
+    assert_eq!(holding.got(), [Call::Recall(granted.grant.0)]);
+
+    fixture.release(&mut holder, granted.grant)?;
+    assert_eq!(waiting.got(), [], "sent to a full connection");
+    waiting.full.store(false, Ordering::SeqCst);
+    owners.tick(&fixture.export);
+    assert_eq!(waiting.got(), [Call::Proceed]);
+    owners.tick(&fixture.export);
+    assert_eq!(waiting.got(), [Call::Proceed], "once");
+    Ok(())
+}
+
+/// A holder may send a change that cannot be placed as often as it likes: it
+/// is counted, not logged each time.
+#[test]
+fn the_same_bad_change_is_not_logged_each_time() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("lent/f"), b"")?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let file = fixture.handle_of("lent/f")?;
+    fs::remove_file(fixture.root.join("lent/f"))?;
+    let before = crate::report::reported();
+    for _ in 0..64 {
+        let write = wire::Change::Write {
+            file: held(&file),
+            offset: 0,
+            data: Bytes(b"x"),
+        };
+        let _ = apply(&fixture, &mut holder, grant, 1, write);
+    }
+    let said = crate::report::reports_since(before);
+    let unplaced = said
+        .iter()
+        .filter(|line| line.contains("no place and no removal"));
+    // At most the powers of two up to 64.
+    assert!(unplaced.count() <= 7, "{} lines: {said:?}", said.len());
+    Ok(())
+}

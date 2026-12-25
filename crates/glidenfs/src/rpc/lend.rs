@@ -3,8 +3,11 @@
 use super::{
     Hand, PROC_UNAVAIL, ReplyFrame, Verified, stream::ReplyStream, stream::socket::Socket,
 };
-use crate::{export::Export, xdr::Input};
-use glidenfs_wire::owner as owner_wire;
+use crate::{export::Export, session::SysCred, xdr::Input};
+use glidenfs_wire::{
+    owner::{self as owner_wire, procedure},
+    xdr::Coded,
+};
 use std::sync::Arc;
 
 /// A call of the ownership program, off unless the server lends folders.
@@ -29,7 +32,7 @@ pub(super) fn owner_call(
     let number = verified.procedure;
     let sys = call.sys;
     call.bindings().owner_calls = true;
-    if crate::owner::rpc::call(
+    if owner_results(
         export,
         call.bindings(),
         sys.as_ref(),
@@ -41,6 +44,25 @@ pub(super) fn owner_call(
     {
         out.garbage_args();
     }
+}
+
+/// The results of one owner call into `out`. META and NAMES list more than a
+/// small buffer holds: they are lent a large one if the connection can have
+/// it. Without it META answers a shorter page and NAMES says to wait.
+pub(crate) fn owner_results(
+    export: &Export,
+    bindings: &mut crate::session::Bindings,
+    sys: Option<&SysCred>,
+    number: u32,
+    args: &mut Input<'_>,
+    out: &mut ReplyFrame,
+) -> Coded<()> {
+    let lists = matches!(number, procedure::META | procedure::NAMES);
+    if lists && let Some(share) = bindings.pusher.as_ref().and_then(|p| p.share()) {
+        // `false` is served by the small buffer.
+        out.enlarge(share);
+    }
+    crate::owner::rpc::call(export, bindings, sys, number, args, out)
 }
 
 /// Where a server that lends folders has something to say to the holder of one.

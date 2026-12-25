@@ -101,6 +101,11 @@ impl Buffers {
         Some(spare.unwrap_or_else(|| Vec::with_capacity(LARGE_BUFFER)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn lent_bytes(&self) -> usize {
+        lock(&self.pool).map_or(0, |pool| pool.lent.bytes())
+    }
+
     /// Whether the export has lent its byte limit: its readers stop reading.
     pub(crate) fn exhausted(&self) -> bool {
         lock(&self.pool).is_ok_and(|pool| pool.lent.bytes() >= EXPORT_BUFFER_BYTES)

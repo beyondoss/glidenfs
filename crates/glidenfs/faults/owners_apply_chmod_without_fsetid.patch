@@ -1,0 +1,12 @@
+server: volume::disk::entry::tests::set_group_id_stays_on_what_a_holder_changes
+--- a/crates/glidenfs/src/volume/disk/entry.rs
++++ b/crates/glidenfs/src/volume/disk/entry.rs
+@@ -107,7 +107,7 @@ pub(in crate::volume) fn owner(
+ }
+ 
+ pub(in crate::volume) fn mode(who: &AsServer, pin: &File, mode: u32) -> Result<()> {
+-    who.run_keeping_setgid(|| {
++    who.run(|| {
+         let mode = Mode::from_raw_mode(mode & 0o7777);
+         Ok(fs::chmodat(
+             fs::CWD,

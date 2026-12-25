@@ -6,8 +6,9 @@ use super::{
 };
 use crate::{
     export::Export,
+    limits::BUFFER,
     session::{Bindings, SysCred},
-    status::NOTSUPP,
+    status::{DELAY, NOTSUPP},
     volume::redo::Handles,
     xdr::Input,
     xdr::Output,
@@ -18,6 +19,23 @@ use glidenfs_wire::{
     owner::{self as wire, Answer, procedure},
     xdr::{Coded, Malformed},
 };
+
+/// What a reply's buffer keeps for the headers around what it lists and for
+/// the one entry that may pass the line: a name and a link's text at their
+/// longest.
+const AROUND: usize = 8192;
+/// The bytes of one handle in NAMES' results.
+const KNOWN: usize = 8 + 4 + 32;
+
+/// The bytes a list in a reply may take without growing the buffer under it,
+/// which is counted at its first size.
+pub(super) fn room(out: &Output) -> usize {
+    out.0.capacity().max(BUFFER) - AROUND
+}
+
+/// NAMES pages refused because no buffer could be lent for the last one's
+/// results.
+static NO_ROOM_FOR_NAMES: crate::report::Counter = crate::report::Counter::new();
 
 /// Whether `number` is a procedure an owner may call.
 pub(crate) fn has(number: u32) -> bool {
@@ -156,7 +174,16 @@ pub(crate) fn call(
         ),
         procedure::APPLY => apply(export, owners, &read(args)?, &principal, from, out),
         procedure::NAMES => {
-            let names = read(args)?;
+            let names: wire::NamesArgs<'_> = read(args)?;
+            // Before anything is taken: the last page answers with a handle
+            // for each CREATE of all the pages, and is sent again.
+            let listed = usize::try_from(names.before)
+                .unwrap_or(usize::MAX)
+                .saturating_add(names.names.len());
+            if names.last && listed.saturating_mul(KNOWN) > room(out) {
+                NO_ROOM_FOR_NAMES.bump("owner_names_put_off", &"no large buffer for the handles");
+                return answer::<()>(out, Err(DELAY));
+            }
             match owners.names(export, &names, &principal, from) {
                 Ok(made) => names_made(out, &made),
                 Err(status) => answer::<()>(out, Err(status)),

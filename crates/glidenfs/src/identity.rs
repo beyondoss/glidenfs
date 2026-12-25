@@ -198,6 +198,18 @@ impl AsServer {
     pub(crate) const fn server() -> Self {
         Self(Server(()))
     }
+
+    /// [`As::run`] for a chmod or chown a holder decided on. CAP_FSETID is
+    /// effective while `work` runs, so that set-group-id stays on an object of
+    /// a group the server is not in, as after root's own call. Who may set the
+    /// bit the holder has decided: it checks its program's groups.
+    pub(crate) fn run_keeping_setgid<R>(&self, work: impl FnOnce() -> R) -> R {
+        let confined = OWNED.get().is_some();
+        self.run(|| {
+            let _raised = confined.then(Raised::new);
+            work()
+        })
+    }
 }
 
 impl AsPrivate {

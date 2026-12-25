@@ -93,13 +93,16 @@ fn attributes(metadata: &Metadata, change: u64) -> Attr {
 
 impl Volume {
     /// Page `cursor` of `walk`, and the cursor of the next; none after the
-    /// last. INVAL for a page this walk has not come to.
+    /// last. INVAL for a page this walk has not come to. A page ends with the
+    /// entry that reaches `room` bytes.
     pub(crate) fn page(
         &self,
         core: &Core,
         walk: &mut Walk,
         cursor: u64,
+        room: usize,
     ) -> Result<(Vec<Listed>, Option<u64>)> {
+        let room = room.min(PAGE);
         let mut page = Vec::new();
         let mut bytes = 0;
         let page_number =
@@ -131,9 +134,8 @@ impl Volume {
         walk.marks.truncate(page_number + 1);
         let mut at = start;
         while let Some(&folder) = walk.folders.get(at.folder) {
-            if let Some(position) =
-                self.list_into(core, walk, folder, at.position, &mut page, &mut bytes)?
-            {
+            let filling = (&mut page, &mut bytes, room);
+            if let Some(position) = self.list_into(core, walk, folder, at.position, filling)? {
                 walk.marks.push(Mark {
                     folder: at.folder,
                     position,
@@ -155,8 +157,7 @@ impl Volume {
         walk: &mut Walk,
         folder: ObjectId,
         position: Option<u64>,
-        page: &mut Vec<Listed>,
-        bytes: &mut usize,
+        (page, bytes, room): (&mut Vec<Listed>, &mut usize, usize),
     ) -> Result<Option<Option<u64>>> {
         let server = AsServer::server();
         let pin = self.pin_of(core, folder)?;
@@ -172,7 +173,7 @@ impl Volume {
             if matches!(name, b"." | b"..") || private(name) {
                 continue;
             }
-            if page.len() >= glidenfs_wire::owner::NODES || *bytes >= PAGE {
+            if page.len() >= glidenfs_wire::owner::NODES || *bytes >= room {
                 return Ok(Some(last));
             }
             last = Some(
