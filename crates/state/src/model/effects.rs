@@ -289,12 +289,17 @@ impl Scenario {
             Work::Build {
                 dir,
                 name: Some(name),
+                ..
             } if matches!(fate, Fate::InPlace | Fate::FlushFailed) => {
                 let dir = w.disk.inode_of(dir);
                 if w.disk.get(dir, name).is_some() {
                     return Done::Taken;
                 }
-                let object = w.disk.create(ObjectKind::File);
+                let kind = match whose.op {
+                    Some(Op::Create { kind, .. }) => kind,
+                    _ => ObjectKind::File,
+                };
+                let object = w.disk.create(kind);
                 w.disk.set(dir, name, Some(object), durable);
                 w.calls[index].made = Some(object);
                 w.calls[index].effect |= 1 << op;
@@ -303,7 +308,7 @@ impl Scenario {
                     return Done::FlushFailed;
                 }
                 let entry = Self::entry(w, object);
-                let data = w.disk.open(object);
+                let data = (kind == ObjectKind::File).then(|| w.disk.open(object));
                 Done::Named { entry, data }
             }
             Work::Build { .. } if fate == Fate::Taken => Done::Taken,

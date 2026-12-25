@@ -2,10 +2,10 @@ CREATE (mkdir, symlink, special) replies before the directory entry is durable (
 powercut: --no-server
 --- a/crates/glidenfs/src/volume/execute/names.rs
 +++ b/crates/glidenfs/src/volume/execute/names.rs
-@@ -55,7 +55,9 @@
-             (None, None) => Err(Errno::IO),
-         };
-         made?;
+@@ -58,7 +58,9 @@ impl Volume {
+         if let Some(staged) = staged {
+             self.unstaged(staged);
+         }
 -        self.writeback.sync(&flushable)?;
 +        if staged.is_none() {
 +            self.writeback.sync(&flushable)?;

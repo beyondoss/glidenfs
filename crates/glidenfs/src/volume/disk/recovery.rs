@@ -1,6 +1,7 @@
 //! What an export with recovery keeps in its private directory: the key its
 //! handles are checked with, and from it the identity of its records.
 use super::revocation;
+use super::staging::Staging;
 use super::*;
 use crate::volume::{object, resume, snapshot};
 use std::io::Read;
@@ -10,6 +11,7 @@ pub(in crate::volume) struct Index {
     pub(in crate::volume) private: File,
     pub(in crate::volume) key: [u8; 32],
     pub(in crate::volume) root: ObjectId,
+    pub(in crate::volume) staging: Staging,
 }
 
 fn read_key(on: &AsPrivate, private: &File) -> io::Result<[u8; 32]> {
@@ -50,7 +52,13 @@ impl Index {
         }
         let key = read_key(&AsPrivate::private(), &private)?;
         let root = object::of(&key, file)?;
-        Ok(Self { private, key, root })
+        let staging = Staging::new(&private)?;
+        Ok(Self {
+            private,
+            key,
+            root,
+            staging,
+        })
     }
 }
 
@@ -94,6 +102,8 @@ impl Volume {
     /// under. The grant is not part of them: whom it admits is asked of each
     /// record (`Records::recovery`), so reclaims never cross grants.
     pub(crate) fn configure_recovery(&mut self, security: &[u8]) -> io::Result<[u8; 18]> {
+        // Before anyone is served: a resent create finds nothing of its own.
+        self.clear_staged();
         let terms = resume::digest(&self.identity, security);
         let index = self.recovery.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         let owner = derive(&index.key, b"glidenfs/owner/v1");

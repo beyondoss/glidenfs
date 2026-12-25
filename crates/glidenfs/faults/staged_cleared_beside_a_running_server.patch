@@ -1,0 +1,13 @@
+A start does not lock the tree: a second server takes the running one's staged
+names away.
+server: nfs::tests::volume::staged::a_running_server_keeps_its_staged_name
+--- a/crates/glidenfs/src/volume.rs
++++ b/crates/glidenfs/src/volume.rs
+@@ -285,7 +285,6 @@ impl LockedRoot {
+     pub(crate) fn lock(tree: File) -> io::Result<Self> {
+         // Cooperative exclusion on this host only. The launcher must fence
+         // other writers before attaching persistent storage on another host.
+-        fs::flock(&tree, fs::FlockOperation::NonBlockingLockExclusive)?;
+         Ok(Self(tree))
+     }
+ }

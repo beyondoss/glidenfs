@@ -2,7 +2,7 @@ model: handles-full
 red: reply and disk agree, or undo, or fenced
 --- a/crates/state/src/files/namespace.rs
 +++ b/crates/state/src/files/namespace.rs
-@@ -581,15 +581,6 @@
+@@ -605,15 +605,6 @@ impl<T: Types> State<T> {
              Ok(at) => at,
              Err(status) => return Next::fail(status),
          };
@@ -15,6 +15,6 @@ red: reply and disk agree, or undo, or fenced
 -        if let Some(req) = self.requests.get_mut(key) {
 -            req.node_charged = true;
 -        }
-         Next::Run(Stage::Building, Work::Build { dir: at.pin, name })
-     }
- 
+         let work = Work::Build {
+             dir: at.pin,
+             parent: at.dir,

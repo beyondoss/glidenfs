@@ -371,3 +371,61 @@ thread_local! {
     static ON_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
+
+/// The test `name` of this binary alone, in a process of its own, with `env`:
+/// what a test starts when its server is to be killed. Its output is dropped,
+/// so its lines never run into this test's, and it is killed with the handle,
+/// so a failed test leaves no process holding the run's output open.
+pub(crate) fn child(name: &str, env: &[(&str, &str)]) -> std::io::Result<Child> {
+    std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", name, "--test-threads=1"])
+        .envs(env.iter().copied())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(Child)
+}
+
+/// A process [`child`] started.
+pub(crate) struct Child(std::process::Child);
+
+impl std::ops::Deref for Child {
+    type Target = std::process::Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Child {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        // One already waited for is left alone.
+        if self.0.kill().is_ok() {
+            self.0.wait().ok();
+        }
+    }
+}
+
+/// Every name in the tree under `dir` that starts with the server's private
+/// prefix, the folder of kept files aside.
+pub(crate) fn staged_names(dir: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".glidenfs-new-") && name != ".glidenfs-new-kept" {
+            found.push(entry.path());
+        }
+        if entry.file_type()?.is_dir() {
+            found.extend(staged_names(&entry.path())?);
+        }
+    }
+    Ok(found)
+}

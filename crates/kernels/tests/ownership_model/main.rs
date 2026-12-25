@@ -89,7 +89,7 @@ impl Owned {
         if !side.locked && !side.announced && side.taken < s.locks[h] {
             out.push(Action::Lock(h));
         }
-        if side.locked && !side.revoked {
+        if side.locked && !side.no_session {
             out.push(Action::Unlock(h));
             // Only for a lock taken alone: the server's are not listed.
             if !side.h.locks.is_empty() {
@@ -97,7 +97,7 @@ impl Owned {
                 out.push(Action::Narrow(h));
             }
         }
-        if side.revoked {
+        if side.no_session {
             out.push(Action::Heard(h));
         }
         if side.generation != side.h.generation {
@@ -114,7 +114,7 @@ impl Owned {
         }
         let due = owed(&side.h, side.greet, w.clock(h));
         out.extend(due.into_iter().map(|d| Action::Pump(h, d)));
-        if side.paused == Paused::No && w.ready(h) {
+        if side.paused == Paused::No && !side.no_session && w.ready(h) {
             out.push(Action::Execute(h));
         }
     }
@@ -134,7 +134,10 @@ impl Owned {
         }
 
         if w.left.pauses > 0 && present && side.paused == Paused::No && !side.announced {
-            out.push(Action::Announce(h));
+            // The server has to hear it, on a session.
+            if !side.no_session {
+                out.push(Action::Announce(h));
+            }
             out.push(Action::Pause(h));
         }
         if side.announced && side.paused == Paused::No {
@@ -147,7 +150,7 @@ impl Owned {
     }
 
     /// One round of a fair run.
-    fn round(&self, w: &mut World) {
+    fn round(&self, w: &mut World, tick: bool) {
         let s = &self.0;
         let go = |w: &mut World, action: Action| {
             if let Some(next) = w.apply(s, action) {
@@ -171,8 +174,11 @@ impl Owned {
             if w.holders[h].generation != w.holders[h].h.generation {
                 go(w, Action::Wake(h));
             }
-            if w.holders[h].locked && !w.holders[h].revoked {
+            if w.holders[h].locked && !w.holders[h].no_session {
                 go(w, Action::Unlock(h));
+            }
+            if w.holders[h].no_session {
+                go(w, Action::Heard(h));
             }
             go(w, Action::Written(h));
             go(w, Action::Answer(h));
@@ -243,17 +249,32 @@ impl Owned {
         for owner in lapsed(w) {
             go(w, Action::Lapse(owner));
         }
-        go(w, Action::Tick);
+        if tick {
+            go(w, Action::Tick);
+        }
     }
 
-    /// Whether the fair run gets `done` to hold.
+    /// Whether the fair run gets `done` to hold. In a calm scenario every
+    /// holder answers, so it must get there without the server fencing one as
+    /// overdue: that end would hide holders that wait on each other. Time
+    /// passes there every third round, so an answer is well inside a lease,
+    /// and there are three times the rounds: what a holder left under an
+    /// owner it gave up still has to lapse.
     fn eventually(&self, from: &World, done: impl Fn(&World) -> bool) -> bool {
         let mut w = from.clone();
-        for _ in 0..ROUNDS {
+        let slow = if self.0.calm { 3 } else { 1 };
+        for round in 0..ROUNDS * slow {
             if done(&w) {
                 return true;
             }
-            self.round(&mut w);
+            // Whose they are before it: a fenced holder gives its owner up as
+            // soon as it hears.
+            let owners = [oid(w.owner(0)), oid(w.owner(1))];
+            self.round(&mut w, round % slow == slow - 1);
+            let mut logs = w.server.logs.iter();
+            if self.0.calm && logs.any(|l| l.fenced.is_some() && owners.contains(&l.owner)) {
+                return false;
+            }
         }
         done(&w)
     }
@@ -289,7 +310,7 @@ fn exclusive(m: &Owned, w: &World) -> bool {
                     .map(|g| g.number.0)
                     .max();
                 let stale = newest.is_some_and(|number| w.dirty.contains(&(number, file)));
-                !(stale || delegated || w.holders[h].revoked && file == At::F)
+                !(stale || delegated || w.holders[h].no_session && file == At::F)
             })
     })
 }
@@ -422,7 +443,7 @@ fn acts_locked(m: &Owned, w: &World, h: usize) -> bool {
     } else {
         w.answer(&m.0, h, At::F, Kind::Read).1 != Answer::Wait
     };
-    side.locked && !side.revoked && !side.h.lost && side.paused == Paused::No && protected
+    side.locked && !side.no_session && !side.h.lost && side.paused == Paused::No && protected
 }
 
 /// R5: one party can act under the lock, and a holder whose lock was given to
@@ -438,7 +459,7 @@ fn one_lock(m: &Owned, w: &World) -> bool {
 fn lock_never_silent(_: &Owned, w: &World) -> bool {
     w.holders.iter().enumerate().all(|(h, side)| {
         !side.locked
-            || side.revoked
+            || side.no_session
             || side.dead
             || side.h.lost
             || w.lock == Some(h)
@@ -648,7 +669,7 @@ impl Model for Owned {
             }),
             Property::sometimes(CUT, |_, w: &World| !w.cut.is_empty()),
             Property::sometimes(LOST, |_, w: &World| w.holders.iter().any(|s| s.h.lost)),
-            Property::sometimes(REVOKED, |_, w: &World| w.holders[0].revoked),
+            Property::sometimes(REVOKED, |_, w: &World| w.holders[0].no_session),
             Property::sometimes(ALONE, |_, w: &World| !w.holders[0].h.locks.is_empty()),
             Property::sometimes(HANDED, |_, w: &World| {
                 w.holders[0].locked && w.lock == Some(0) && w.server.recalled.len() == 1

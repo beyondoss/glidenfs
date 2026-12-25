@@ -1,0 +1,13 @@
+An owner's CREATE stages its object without recording the name.
+server: volume::staged::tests::a_server_killed_between_an_owners_create_and_its_rename_leaves_nothing
+--- a/crates/glidenfs/src/volume/entry.rs
++++ b/crates/glidenfs/src/volume/entry.rs
+@@ -610,7 +610,7 @@ impl Volume {
+             wire::New::Socket {} => Staged::Special(fs::FileType::Socket),
+         };
+         let staged = staged_name()?;
+-        self.staging(&server, folder, &staged)?;
++        let _ = folder;
+         disk::entry::stage(&server, dir, &staged, &what).inspect_err(|_| self.unstaged(&staged))?;
+         let publish = || {
+             let pin = disk::server::lookup(&server, dir, &staged, None)?;
