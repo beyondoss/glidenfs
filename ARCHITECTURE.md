@@ -2154,8 +2154,10 @@ server has the log and then goes to it. No program is told: ENOSPC is the
 volume's to say. No grant is asked for while the log cannot take the longest
 entry, so the mount works as plain NFS until there is room. What the log holds
 stays and is sent. The owner id and boot number are written over themselves; a
-worker that finds no block for them starts anyway and writes them before the
-first grant.
+worker that finds no block for them starts anyway, and the mount is plain NFS:
+it says no HELLO and borrows nothing until both are on disk (tried every second,
+said and counted as `boot_unrecorded_total`). A number the server heard is thus
+never taken again by a later mount. What an earlier boot logged waits too.
 The two names of a log, its owner and boot files, are synced with their folder
 when a worker takes the log up (never per call): under another owner or an older
 boot number the server would refuse what the log still has to send. An emptied

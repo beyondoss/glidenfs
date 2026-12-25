@@ -60,7 +60,7 @@ fn keep_at(folder: &Path, file: &str, at: u64, record: &[u8]) -> io::Result<()> 
     sync_folder(folder)
 }
 
-/// [`keep`], or carry on without: [`Ring::room`] keeps it before the log is
+/// [`keep`], or carry on without: [`Ring::keep_names`] keeps it before it is
 /// used. A folder that found no inode is not there.
 fn keep_if_room(folder: &Path, file: &str, record: &[u8]) -> io::Result<()> {
     match keep(folder, file, record) {
@@ -240,7 +240,10 @@ impl Ring {
         }
     }
 
-    fn make_room(&mut self) -> io::Result<()> {
+    /// Put the owner and the boot number on disk, if they are not there yet.
+    /// Until this succeeds neither may be used: a later mount could take the
+    /// same number again, and the server would take it for this one.
+    pub fn keep_names(&mut self) -> io::Result<()> {
         if !self.named {
             std::fs::create_dir_all(&self.folder)?;
             keep(&self.folder, IDENTITY, &self.owner.0.to_le_bytes())?;
@@ -249,6 +252,11 @@ impl Ring {
             }
             self.named = true;
         }
+        Ok(())
+    }
+
+    fn make_room(&mut self) -> io::Result<()> {
+        self.keep_names()?;
         if !self.segments.is_empty() && self.end + LARGEST <= SEGMENT {
             return Ok(());
         }

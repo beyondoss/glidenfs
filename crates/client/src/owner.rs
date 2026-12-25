@@ -164,6 +164,11 @@ impl Owner {
         })
     }
 
+    /// Whether HELLO may be said: the number it says is on disk.
+    pub fn named(&self) -> bool {
+        self.state().owned.named()
+    }
+
     /// The count of losses, kept up with the holder's.
     pub fn losses(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.state().losses)
