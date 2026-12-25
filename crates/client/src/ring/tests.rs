@@ -198,13 +198,13 @@ fn an_id_set_aside_outlives_its_worker() -> io::Result<()> {
     let mut ring = Ring::open(&folder.0, first)?;
     write(&mut ring, 1, 0, &[1; 100], 0)?;
     assert_eq!(ring.spent()?, None);
-    let second = ring.set_aside(1)?;
+    let second = ring.set_aside()?;
     drop(ring);
     assert_eq!(identity(&folder.0, OwnerId(8))?, second);
     let mut ring = Ring::open(&folder.0, second)?;
     assert_eq!(ring.spent()?, Some(first));
     // Lost again before the first one's grants were back.
-    let third = ring.set_aside(2)?;
+    let third = ring.set_aside()?;
     assert_eq!(ring.spent()?, Some(first));
     ring.returned(third)?;
     assert_eq!(ring.spent()?, Some(first));

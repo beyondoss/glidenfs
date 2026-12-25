@@ -557,6 +557,7 @@ fn a_request_that_ran_goes_to_the_server_though_lent_since() {
             blocks: 0,
             inodes: 0,
         },
+        keeps: 0,
     };
     let (holder, _) = step(holder, grant, clock);
     let ask = |holder: &Holder, id| {
