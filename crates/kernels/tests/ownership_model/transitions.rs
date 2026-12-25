@@ -791,15 +791,11 @@ impl World {
         let lost = next.lost;
         // Such a delete gives the grant back, to be made at the server.
         self.past |= full && !matches!(answer, Answer::Local) && !lent(&next);
-        let id_before = self.holders[h].h.next;
         self.holders[h].h = next;
         match answer {
             Answer::After { id, .. } => {
                 // Sent through the server instead: not what this counts.
                 self.tell(h, holder::Event::Crossed { id });
-                // Nobody has the id: counted on beside a crossing that is
-                // still out, every write would make a new state.
-                self.holders[h].h.next = id_before;
             }
             Answer::Local => {
                 self.lend(s, h, at);
