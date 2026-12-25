@@ -120,7 +120,7 @@ pub struct Scenario {
     pub into: [Option<At>; 2],
     /// Flushes that fail.
     pub flush_fails: u8,
-    /// Nothing gives anyone a cause to lose work.
+    /// Nothing gives anyone a cause to lose work, or to be ended as overdue.
     pub calm: bool,
     /// The server does not know which folder the plain client's file is in.
     pub unplaced: bool,
@@ -358,8 +358,10 @@ pub struct Side {
     pub locked: bool,
     /// Locks taken so far; the last one's number is its id.
     pub taken: u8,
-    /// That lock was revoked and the program has not heard.
-    pub revoked: bool,
+    /// A conflict ended its NFS client, and its lock with it: it has no
+    /// session, and nothing it sends is run, until it has a new client, which
+    /// is when its program hears of the loss.
+    pub no_session: bool,
     /// Someone else held the lock while this program believed it did.
     pub stolen: bool,
     /// The sandbox is gone.
@@ -544,7 +546,7 @@ impl World {
             asked: s.asked,
             locked: false,
             taken: 0,
-            revoked: false,
+            no_session: false,
             stolen: false,
             dead: false,
         };

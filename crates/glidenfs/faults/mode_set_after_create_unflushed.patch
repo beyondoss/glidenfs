@@ -12,6 +12,7 @@ server: nfs::tests::volume::open::a_mode_set_after_the_create_is_flushed_with_th
 -                    .sync(if remoded { &file } else { &flushable })?;
 +                let _ = remoded;
 +                self.writeback.sync(&flushable)?;
-                 Ok(Done::Named { entry, data })
-             }
-             Err(status) => {
+                 Ok(Done::Named {
+                     entry,
+                     data: Some(data),
+                 })

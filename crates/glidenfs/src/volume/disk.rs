@@ -26,6 +26,7 @@ pub(crate) mod recovery;
 pub(crate) mod revocation;
 pub(super) mod root;
 pub(super) mod server;
+pub(super) mod staging;
 
 pub(crate) use crate::identity::{self, AsCaller, AsPrivate, AsServer};
 use glidenfs_kernels::identity::NOBODY;

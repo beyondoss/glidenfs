@@ -29,9 +29,7 @@ impl World {
             Action::Open(h) => w.open(s, h),
             Action::Execute(h) => w.execute(s, h),
             Action::Heard(h) => {
-                w.holders[h].locked = false;
-                w.holders[h].revoked = false;
-                w.holders[h].stolen = false;
+                w.recover(h);
             }
             Action::Fsync(h) => {
                 w.left.fsyncs -= 1;
@@ -303,9 +301,30 @@ impl World {
         }
     }
 
+    /// It has a new client and session. What the old one still carries is
+    /// refused, HELLO comes first, and its program hears of the loss.
+    fn recover(&mut self, h: usize) {
+        self.forget_sent(h);
+        let side = &mut self.holders[h];
+        side.locked = false;
+        side.no_session = false;
+        side.stolen = false;
+        side.greet = true;
+    }
+
+    /// Nothing `h` has sent will be taken.
+    fn forget_sent(&mut self, h: usize) {
+        self.net
+            .retain(|m| m.sender().is_none_or(|o| World::holder_of(o) != h));
+    }
+
     /// Stopped time does not show on the holder's clock: only the generation
     /// tells it.
     fn resume(&mut self, h: usize) {
+        // Its WOKE needs a session.
+        if self.holders[h].no_session {
+            self.recover(h);
+        }
         let side = &mut self.holders[h];
         side.clean = side.paused == Paused::Clean;
         side.generation += 1;
@@ -328,6 +347,9 @@ impl World {
     /// The guest dies with its programs, grants and locks, and boots again.
     fn reboot(&mut self, h: usize, all: bool) {
         self.left.reboots -= 1;
+        if self.holders[h].no_session {
+            self.forget_sent(h);
+        }
         let (base, written) = (self.holders[h].h.base.0, self.holders[h].h.written.0);
         let kept = if all { written } else { base };
         let boot = Boot(self.holders[h].h.boot.0 + 1);
@@ -351,7 +373,7 @@ impl World {
         side.greet = false;
         side.lent.clear();
         side.locked = false;
-        side.revoked = false;
+        side.no_session = false;
         side.stolen = false;
         side.want = side.want.min(kept);
         if self.lock == Some(h) {
@@ -602,7 +624,7 @@ impl World {
         self.holders[h].h = next;
         match answer {
             Answer::Local => self.holders[h].open = true,
-            Answer::Server => {
+            Answer::Server if !self.holders[h].no_session => {
                 let access = server::Event::Access {
                     who: oid(self.owner(h)),
                     touched: vec![At::F.node()],
@@ -673,6 +695,9 @@ impl World {
 
     /// OPEN, then the lock, over plain NFS.
     fn server_lock(&mut self, h: usize) -> bool {
+        if self.holders[h].no_session {
+            return false;
+        }
         let access = server::Event::Access {
             who: oid(self.owner(h)),
             touched: vec![At::F.node()],
@@ -728,8 +753,11 @@ impl World {
         let conflict = courtesy::step(lapsed.standing, courtesy::Event::Conflict, self.now);
         let revoke = conflict.action == courtesy::Action::Discard;
         if revoke {
-            self.holders[h].revoked = true;
+            // As State does with the client: all it held goes, and with it
+            // its session.
+            self.holders[h].no_session = true;
             self.lock = None;
+            self.opened[h] = false;
         }
         revoke
     }
@@ -830,7 +858,7 @@ impl World {
                 }
                 self.plain_locked = true;
                 for side in &mut self.holders {
-                    side.stolen |= side.locked && !side.revoked;
+                    side.stolen |= side.locked && !side.no_session;
                 }
             }
         }
@@ -904,6 +932,12 @@ impl World {
     }
 
     fn deliver(&mut self, s: &Scenario, msg: Msg) {
+        // Its session is gone: the ownership server never sees the request.
+        if let Some(owner) = msg.sender()
+            && self.holders[World::holder_of(owner)].no_session
+        {
+            return;
+        }
         match msg {
             Msg::Ask {
                 owner,
@@ -1021,7 +1055,7 @@ impl World {
                 }
                 if lock && self.owner(h) == owner {
                     let other = self.lock.is_some_and(|by| by != h);
-                    if (other || self.plain_locked) && !self.holders[h].revoked {
+                    if other || self.plain_locked {
                         self.broken = Some("an adopted lock met a conflicting one");
                     }
                     self.lock = Some(h);
@@ -1143,9 +1177,8 @@ impl World {
             held,
             moving,
             taking,
-            // A holder whose client a conflict ended is refused at the
-            // session until it has recovered and heard; the same flag.
-            revoked: self.holders[h].revoked || self.ended.contains(&owner),
+            // Stands for an owner the server ended: it is lent nothing more.
+            revoked: self.ended.contains(&owner),
             stale: false,
             room: s.room,
         };
@@ -1299,6 +1332,20 @@ impl Msg {
                 | Msg::Gone { .. }
                 | Msg::Adopted { .. }
         )
+    }
+
+    /// The owner a request to the server is from.
+    pub fn sender(&self) -> Option<u64> {
+        match self {
+            Msg::Ask { owner, .. }
+            | Msg::Change { owner, .. }
+            | Msg::Sync { owner, .. }
+            | Msg::Release { owner, .. }
+            | Msg::Renew { owner, .. }
+            | Msg::Adopt { owner, .. }
+            | Msg::Hello { owner, .. } => Some(*owner),
+            _ => None,
+        }
     }
 
     /// The holder this message is for, if it is for one.

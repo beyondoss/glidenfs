@@ -49,6 +49,8 @@ WITNESS, WITNESS_FILE = 9, "v000/witness"
 PREPARE = None
 # The server lends folders to owners (ownercut.py).
 OWNERS = False
+# The fixture server starts its open helper with sudo (staged.py).
+HELPER_BY_SUDO = False
 PRIVATE = 4294967294
 CGROUP = Path("/sys/fs/cgroup")
 
@@ -107,7 +109,8 @@ class Server:
         self.binary, self.root, self.port = binary, root, port
         flags = ["--recovery"]
         if PREPARE is None:
-            command = ["setpriv", f"--reuid={UID}", f"--regid={UID}", "--clear-groups", "--no-new-privs",
+            command = ["setpriv", f"--reuid={UID}", f"--regid={UID}", "--clear-groups",
+                       *([] if HELPER_BY_SUDO else ["--no-new-privs"]),
                        binary, *flags, "127.0.0.1", str(port), str(root), "127.0.0.1"]
             self.group = None
         else:
@@ -311,6 +314,9 @@ class Recorder:
         elif k == "mkdir":
             d, n = self.split(o["path"])
             c.mkdir(d, n)
+        elif k == "mkfifo":
+            d, n = self.split(o["path"])
+            c.mkfifo(d, n)
         elif k == "symlink":
             d, n = self.split(o["path"])
             c.symlink(d, n, o["target"])
@@ -512,6 +518,8 @@ class Cutter:
                 rel = str(p.relative_to(base))
                 if p.is_symlink():
                     obs[rel] = ("l", os.readlink(p))
+                elif p.is_fifo():  # never read: an open would wait for a writer
+                    obs[rel] = ("p",)
                 elif p.is_dir():
                     if rel != model.ACL_DIR:  # the base image's, like the witness: no operation made it
                         obs[rel] = ("d",)
@@ -695,6 +703,7 @@ def main():
     p.add_argument("--no-server", action="store_true", help="filesystem check only (no GlideNFS restart)")
     p.add_argument("--server-variants", type=int, default=99, help="restart GlideNFS and read over NFS on variants 1..N of each cut too (0: exact cuts only)")
     p.add_argument("--excl", action="store_true", help="retransmit the exclusive create after the cut that follows it")
+    p.add_argument("--staged", metavar="TESTBIN", help="cut inside staged creates instead of the workload (staged.py)")
     p.add_argument("--confined", metavar="PREPARE", help="serve through this glidenfs-prepare; --work below directories only root writes")
     a = p.parse_args()
     global PREPARE
@@ -706,6 +715,9 @@ def main():
     os.umask(0o022)
     if PREPARE:
         (CGROUP / "cgroup.subtree_control").write_text("+cpu +io +memory +pids")
+    if a.staged:
+        import staged
+        sys.exit(staged.run(a))
     rc = 0
     if a.mode in ("record", "all"):
         Recorder(a).run()
