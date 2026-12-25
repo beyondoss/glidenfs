@@ -967,6 +967,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             fs::create_dir(in_a("loaded"))?;
             lost_under_load(&in_a("loaded"), &export.join("loaded"))
         }
+        "crossed" => super::crossed::run(dir, &export),
         "stale" => super::stale::run(dir, &dir.join("p"), &export),
         "locked" => super::locked::run(
             &dir.join("l").join("locked"),

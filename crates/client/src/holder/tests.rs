@@ -9,7 +9,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::room::{Disk as Free, Takes};
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, Millis, Node, NodeId, OwnerId, Principal,
+    Boot, CrossId, GrantId, Millis, Node, NodeId, OwnerId, Principal,
     holder::Room,
     server::{self, Reply, Server},
 };
@@ -162,6 +162,7 @@ impl Sandbox {
         let mut file = chain.clone();
         file.push(NodeId(name));
         let asked = Call {
+            id: CrossId(name),
             names: vec![file],
             links: 1,
             opened: None,
@@ -462,6 +463,7 @@ fn two_holders_cross_into_each_other() -> io::Result<()> {
                 continue;
             }
             let rename = Call {
+                id: CrossId(u64::try_from(i).unwrap_or_default()),
                 names: vec![from.clone(), to.clone()],
                 links: 1,
                 opened: None,

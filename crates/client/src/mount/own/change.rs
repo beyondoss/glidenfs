@@ -1,8 +1,9 @@
 //! One change of a lent folder, logged: the entry is the commit.
 use super::{Asked, Mount, Named, Step};
+use crate::mount::rule::go_after;
 use crate::{holder::Draft, owner::State, ring::Stamp, tree::Handle};
 use glidenfs_kernels::ownership::{
-    NodeId,
+    CrossId, NodeId,
     holder::{Answer, Call, Kind},
 };
 use glidenfs_wire::{
@@ -85,6 +86,7 @@ impl Mount {
         let bytes = change.logged_bytes();
         let linked = named.links > 1;
         let call = Call {
+            id: CrossId(asked.unique),
             names: named.names,
             links: named.links,
             opened: named.opened,
@@ -114,8 +116,8 @@ impl Mount {
         {
             Answer::Local => Ok(Appended::Done),
             Answer::Wait => Err(Step::Park { seen }),
-            Answer::After { upto, id } => {
-                self.crossing(state, asked.unique, (upto, id), seen)?;
+            Answer::After { upto, .. } => {
+                go_after(state.owned.saved(upto), seen)?;
                 Ok(Appended::Elsewhere)
             }
             Answer::Server => Err(Step::fail(Errno::IO)),

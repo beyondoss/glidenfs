@@ -2079,6 +2079,14 @@ until the server's PROCEED, which makes every put-off call of the mount at
 once, one whose answer the PROCEED overtook included. So a mount that wants a
 lent folder waits the 500 ms and one round trip more.
 
+**A crossing is named by the program's request number.** A request asked again
+finds its record, goes to the server with the same number and gets the answer
+the server saved; it is not decided anew. The record ends when the request is
+answered, however, or is put off with nothing of it running. A new worker ends
+the records of requests the FUSE memory no longer holds and keeps the others
+(`Event::Unanswered`); a new guest boot drops them all. One still waiting for
+changes the server does not hold when they are lost never goes: EIO.
+
 **What a mount says of a lent folder.** A name that is not among a folder's
 names is absent only while all of them are known: the guest kernel's FORGET
 drops one, and a call that looks then is made again, after the folder is listed

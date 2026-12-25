@@ -6,8 +6,8 @@ use glidenfs_kernels::ownership::room::{SHARE, Takes};
 use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
 use glidenfs_kernels::ownership::valid::{Data, From, is_source, plan};
 use glidenfs_kernels::ownership::{
-    Boot, CAP_BYTES, CAP_ENTRIES, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId, Position,
-    Principal,
+    Boot, CAP_BYTES, CAP_ENTRIES, CrossId, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId,
+    Position, Principal,
 };
 
 /// Each byte of `lo .. hi` as the plan has it.
@@ -409,7 +409,8 @@ fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
         now: Millis(0),
         generation: 0,
     };
-    let change = |names, kind| holder::Call {
+    let change = |id, names, kind| holder::Call {
+        id: CrossId(id),
         names,
         links: 1,
         opened: None,
@@ -418,7 +419,7 @@ fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
     // P: a create of `1/2`, at the server.
     let (holder, sent) = holder::call(
         holder,
-        change(vec![chain(&[1, 2])], holder::Kind::Outside),
+        change(1, vec![chain(&[1, 2])], holder::Kind::Outside),
         clock,
     );
     assert!(matches!(sent, holder::Answer::After { .. }), "{sent:?}");
@@ -441,7 +442,7 @@ fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
     let (holder, _) = holder::step(holder, event, clock);
     assert!(holder::changing(&holder, &chain(&[1])));
     assert!(!holder::changing(&holder, &chain(&[3])));
-    let dependent = change(vec![chain(&[1, 2, 3])], holder::Kind::Outside);
+    let dependent = change(2, vec![chain(&[1, 2, 3])], holder::Kind::Outside);
     let (holder, answer) = holder::call(holder, dependent, clock);
     assert_eq!(answer, holder::Answer::Wait);
     let (holder, _) = holder::step(holder, holder::Event::Recalled { number }, clock);
@@ -489,6 +490,7 @@ fn a_crossing_is_not_sent_while_its_own_grant_is_held() {
     };
     let (holder, _) = holder::step(holder, event, clock);
     let rename = holder::Call {
+        id: CrossId(1),
         names: vec![chain(&[1, 2]), chain(&[3, 4])],
         links: 1,
         opened: None,
@@ -496,6 +498,128 @@ fn a_crossing_is_not_sent_while_its_own_grant_is_held() {
     };
     let (_, answer) = holder::call(holder, rename, clock);
     assert_eq!(answer, holder::Answer::Wait);
+}
+
+fn at_server(holder: Holder, id: u64, names: &[u64]) -> (Holder, holder::Answer) {
+    let call = holder::Call {
+        id: CrossId(id),
+        names: vec![chain(names)],
+        links: 1,
+        opened: None,
+        kind: holder::Kind::Outside,
+    };
+    holder::call(
+        holder,
+        call,
+        Clock {
+            now: Millis(0),
+            generation: 0,
+        },
+    )
+}
+
+/// What a new worker finds: a request with no answer keeps its record and gets
+/// the same answer whatever it names now; the record of any other is ended.
+#[test]
+fn a_new_worker_keeps_the_record_of_a_request_with_no_answer() {
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let (holder, _) = at_server(holder, 1, &[1, 2]);
+    let (holder, sent) = at_server(holder, 2, &[1, 3]);
+    let held = vec![CrossId(2), CrossId(9)];
+    let (holder, _) = step(holder, Event::Unanswered { held }, clock);
+    assert_eq!(
+        holder.crossings.iter().map(|c| c.id.0).collect::<Vec<_>>(),
+        [2]
+    );
+    let (again, answer) = at_server(holder.clone(), 2, &[1, 4]);
+    assert_eq!(answer, sent);
+    assert_eq!(again, holder);
+}
+
+/// A loss: a request that waited for a change the server does not hold never
+/// goes, also in the next log; one that waited for nothing still does.
+#[test]
+fn a_loss_ends_a_request_that_waited_for_the_log() {
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let (holder, covered) = at_server(holder, 1, &[5]);
+    let grant = Event::Granted {
+        number: GrantId(1),
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        ids: u32::MAX,
+        room: Room {
+            opens: 8,
+            locks: 8,
+            blocks: 8,
+            inodes: 8,
+        },
+    };
+    let (holder, _) = step(holder, grant, clock);
+    let change = holder::Call {
+        id: CrossId(2),
+        names: vec![chain(&[1, 2])],
+        links: 1,
+        opened: None,
+        kind: holder::Kind::Change {
+            bytes: 0,
+            takes: glidenfs_kernels::ownership::room::Takes::File,
+        },
+    };
+    let (holder, answer) = holder::call(holder, change, clock);
+    assert_eq!(answer, holder::Answer::Local);
+    // A create, a write and an open the grant has no room for: each waits at
+    // the border for the change logged above.
+    let file = glidenfs_kernels::ownership::room::Takes::File;
+    let write = glidenfs_kernels::ownership::room::Takes::Write { offset: 0, len: 1 };
+    let kinds = [
+        holder::Kind::Change {
+            bytes: 0,
+            takes: file,
+        },
+        holder::Kind::Change {
+            bytes: 1,
+            takes: write,
+        },
+        holder::Kind::Open,
+    ];
+    let mut holder = holder;
+    let mut waited = Vec::new();
+    for (id, kind) in (3..).zip(kinds) {
+        let call = holder::Call {
+            id: CrossId(id),
+            names: vec![chain(&[6, id])],
+            links: 1,
+            opened: None,
+            kind,
+        };
+        let (next, answer) = holder::call(holder, call, clock);
+        holder = next;
+        waited.push((id, answer, Position(1), holder::Saved::Lost));
+    }
+    let (holder, _) = step(holder, Event::Failed, clock);
+    let (holder, _) = step(holder, Event::Cleared, clock);
+    waited.push((1, covered, Position(0), holder::Saved::Yes));
+    for (id, was, before, now) in waited {
+        assert!(
+            matches!(was, holder::Answer::After { upto, .. } if upto == before),
+            "{id}: {was:?}"
+        );
+        let (_, answer) = at_server(holder.clone(), id, &[7]);
+        assert!(
+            matches!(answer, holder::Answer::After { upto, .. } if holder::saved(&holder, upto) == now),
+            "{id}: {answer:?}"
+        );
+    }
 }
 
 // Kept: the shell asks `clear` in place of a step, and no wire test reaches a

@@ -13,9 +13,10 @@
 //!   listed lock under it or on a linked file, to the server, then says
 //!   [`Event::Adopted`];
 //! * a request answered [`Answer::After`] is sent once the server holds `upto`
-//!   durably, is not asked again, and ends with [`Event::Crossed`], also when
-//!   it fails; one the successor of a dead worker has no record of is said
-//!   crossed by it;
+//!   durably and ends with [`Event::Crossed`], also when it fails; asked again
+//!   under the same [`Call::id`], it gets the same answer;
+//! * the successor of a dead worker says [`Event::Unanswered`] with the
+//!   requests that have no answer: the others are over;
 //! * it names every lock it takes with an `id` it has not used before;
 //! * it lends the guest kernel no name or attribute for longer than `lend`,
 //!   none past `until`, and drops its cache of a node with the grant;
@@ -98,7 +99,7 @@ pub use room::{askable, held_under};
 
 use grants::{adopted, counted, give_back, granted, recall, refused, renewed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
-use locks::crossed;
+use locks::{crossed, unanswered};
 use log::synced;
 use room::{closed, recounted};
 
@@ -217,8 +218,10 @@ pub struct Lock {
 /// until it is done.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Crossing {
+    /// The program's request number: no two share one.
     pub id: CrossId,
-    /// The server holds this much durably before the request is sent.
+    /// The server holds this much durably before the request is sent; the
+    /// largest number: it never will.
     pub upto: Position,
     pub names: Vec<Node>,
 }
@@ -244,8 +247,6 @@ pub struct Holder {
     /// Locks taken here that only the grant still protects.
     pub locks: Vec<Lock>,
     pub crossings: Vec<Crossing>,
-    /// The next crossing's name.
-    pub next: CrossId,
     /// Changes or locks were refused: every call fails until cleared.
     pub lost: bool,
     /// How often it has been lost: never goes back. A file opened when this
@@ -334,6 +335,8 @@ pub enum Event {
     Adopted { number: GrantId },
     /// A request answered [`Answer::After`] is done.
     Crossed { id: CrossId },
+    /// The requests a new worker found with no answer.
+    Unanswered { held: Vec<CrossId> },
     /// The server has applied this many changes.
     Position { upto: Position },
     /// The server holds this many durably.
@@ -378,6 +381,92 @@ pub open spec fn inv(h: Holder) -> bool {
     &&& h.base.0 <= h.applied.0 <= h.written.0 <= end(h)
     &&& end(h) <= u64::MAX
     &&& h.lost ==> h.grants@.len() == 0
+    &&& named_once(h.crossings@)
+}
+
+pub open spec fn named_once(crossings: Seq<Crossing>) -> bool {
+    forall|i: int, j: int|
+        0 <= i < j < crossings.len() ==> (#[trigger] crossings[i]).id != (#[trigger] crossings[j]).id
+}
+
+/// Some request at the server is named `id`.
+pub open spec fn has_crossing(crossings: Seq<Crossing>, id: CrossId) -> bool {
+    exists|i: int| 0 <= i < crossings.len() && (#[trigger] crossings[i]).id == id
+}
+
+/// What a crossing's position becomes: one up to `at_most` stays, or is
+/// `kept`; a later one is `over`; one the server never gets stays so.
+pub open spec fn remapped(upto: u64, at_most: u64, kept: Option<u64>, over: u64) -> u64 {
+    if upto <= at_most {
+        match kept {
+            Some(to) => to,
+            None => upto,
+        }
+    } else if upto == u64::MAX {
+        upto
+    } else {
+        over
+    }
+}
+
+/// `after` is `before` with every position [`remapped`].
+pub open spec fn moved(
+    before: Seq<Crossing>,
+    after: Seq<Crossing>,
+    at_most: u64,
+    kept: Option<u64>,
+    over: u64,
+) -> bool {
+    &&& after.len() == before.len()
+    &&& forall|i: int|
+        0 <= i < before.len() ==> (#[trigger] after[i]).id == before[i].id && after[i].names
+            == before[i].names && after[i].upto.0 == remapped(before[i].upto.0, at_most, kept, over)
+}
+
+/// The same requests naming the same things, whatever their positions.
+pub open spec fn same_crossings(before: Seq<Crossing>, after: Seq<Crossing>) -> bool {
+    &&& after.len() == before.len()
+    &&& forall|i: int|
+        0 <= i < before.len() ==> (#[trigger] after[i]).id == before[i].id && after[i].names
+            == before[i].names
+}
+
+pub(super) fn remap(crossings: Vec<Crossing>, at_most: u64, kept: Option<u64>, over: u64) -> (result:
+    Vec<Crossing>)
+    ensures
+        moved(crossings@, result@, at_most, kept, over),
+{
+    let ghost before = crossings@;
+    let mut crossings = crossings;
+    let mut i: usize = 0;
+    while i < crossings.len()
+        invariant
+            i <= crossings@.len(),
+            crossings@.len() == before.len(),
+            forall|k: int| i <= k < before.len() ==> #[trigger] crossings@[k] == before[k],
+            forall|k: int|
+                0 <= k < i ==> (#[trigger] crossings@[k]).id == before[k].id && crossings@[k].names
+                    == before[k].names && crossings@[k].upto.0 == remapped(
+                    before[k].upto.0,
+                    at_most,
+                    kept,
+                    over,
+                ),
+        decreases crossings@.len() - i,
+    {
+        let mut crossing = crossings.remove(i);
+        let upto = crossing.upto.0;
+        if upto <= at_most {
+            if let Some(to) = kept {
+                crossing.upto = Position(to);
+            }
+        } else if upto != u64::MAX {
+            crossing.upto = Position(over);
+        }
+        crossings.insert(i, crossing);
+        i += 1;
+    }
+    crossings
 }
 
 /// A grant under which `node` may be answered alone.
@@ -425,7 +514,6 @@ impl Holder {
             bytes: 0,
             locks: Vec::new(),
             crossings: Vec::new(),
-            next: CrossId(0),
             lost: false,
             losses: 0,
             generation: 0,
@@ -464,14 +552,21 @@ pub fn gone(since: u64, losses: u64) -> (result: bool)
     since < losses
 }
 
-/// Record a loss: calls on files open now fail from here on.
+/// Record a loss: calls on files open now fail from here on, and a request
+/// waiting for changes the server does not hold never goes.
 pub(super) fn lose(h: Holder) -> (result: Holder)
     requires
         inv(h),
         h.grants@.len() == 0,
     ensures
         inv(result),
-        result == (Holder { lost: true, losses: result.losses, ..h }),
+        result == (Holder {
+            lost: true,
+            losses: result.losses,
+            crossings: result.crossings,
+            ..h
+        }),
+        moved(h.crossings@, result.crossings@, h.base.0, None, u64::MAX),
         result.losses >= h.losses,
         !h.lost && h.losses < u64::MAX ==> result.losses > h.losses,
         h.lost ==> result.losses == h.losses,
@@ -481,16 +576,19 @@ pub(super) fn lose(h: Holder) -> (result: Holder)
         h.losses += 1;
     }
     h.lost = true;
+    h.crossings = remap(h.crossings, h.base.0, None, u64::MAX);
     h
 }
 
 /// Whether an fsync that saw the log end at `upto` may return.
 pub fn saved(h: &Holder, upto: Position) -> (result: Saved)
     ensures
-        result is Yes <==> upto.0 <= h.base.0,
-        result is Lost <==> upto.0 > h.base.0 && h.lost,
+        result is Yes <==> upto.0 <= h.base.0 && upto.0 < u64::MAX,
+        result is Lost <==> upto.0 == u64::MAX || (upto.0 > h.base.0 && h.lost),
 {
-    if upto.0 <= h.base.0 {
+    if upto.0 == u64::MAX {
+        Saved::Lost
+    } else if upto.0 <= h.base.0 {
         Saved::Yes
     } else if h.lost {
         Saved::Lost
@@ -542,12 +640,39 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
             ==> result.0.locks@.len() >= h.locks@.len(),
         // What a request at the server names is held until it is done, or the
         // programs are gone.
-        !(event is Crossed || event is GuestRestarted) ==> result.0.crossings == h.crossings,
         // Only the server's word makes room to keep a deleted file, and that
         // is its count less the changes logged past what it had applied.
         event matches Event::Granted { upto, keeps, .. } ==> result.0.keeps == h.keeps || (
         h.base.0 <= upto.0 && result.0.keeps as int == less_kept(keeps, h, upto)),
         result.0.keeps > h.keeps ==> event is Granted,
+        !(event is Crossed || event is Unanswered || event is GuestRestarted) ==> same_crossings(
+            h.crossings@,
+            result.0.crossings@,
+        ),
+        // A new worker ends the requests that are over, and no other.
+        event matches Event::Unanswered { held } ==> (forall|i: int|
+            0 <= i < h.crossings@.len() && held@.contains((#[trigger] h.crossings@[i]).id)
+                ==> result.0.crossings@.contains(h.crossings@[i])) && (forall|j: int|
+            0 <= j < result.0.crossings@.len() ==> held@.contains(
+                (#[trigger] result.0.crossings@[j]).id,
+            ) && h.crossings@.contains(result.0.crossings@[j])),
+        event matches Event::Crossed { id } ==> !has_crossing(result.0.crossings@, id),
+        // At a loss, one that still waited never goes.
+        !h.lost && result.0.lost ==> moved(
+            h.crossings@,
+            result.0.crossings@,
+            h.base.0,
+            None,
+            u64::MAX,
+        ),
+        // In a log that starts again, one that was covered stays covered.
+        event is Cleared && h.lost ==> forall|i: int|
+            0 <= i < h.crossings@.len() ==> (#[trigger] result.0.crossings@[i]).upto.0 == (
+            if h.crossings@[i].upto.0 <= h.base.0 && h.crossings@[i].upto.0 < u64::MAX {
+                0u64
+            } else {
+                u64::MAX
+            }),
         // A grant is given back only once it is adopted and every name lent
         // under it has run out.
         event matches Event::GiveBack { number } ==> (result.1 is Release ==> exists|i: int|
@@ -561,6 +686,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         Event::Woke { .. } | Event::Written { .. } | Event::Wanted { .. } | Event::WorkerRestarted
             | Event::Closed { .. } | Event::Opens { .. }
             | Event::GuestRestarted { .. } | Event::Cleared | Event::Crossed { .. }
+            | Event::Unanswered { .. }
     );
     if !heard {
         return (h, Tell::Done);
@@ -587,6 +713,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         Event::GiveBack { number } => give_back(h, number, clock.now),
         Event::Adopted { number } => (adopted(h, number), Tell::Done),
         Event::Crossed { id } => (crossed(h, id), Tell::Done),
+        Event::Unanswered { held } => (unanswered(h, held), Tell::Done),
         Event::Position { upto } => {
             let mut h = h;
             if !h.lost && h.base.0 <= upto.0 && upto.0 <= h.written.0 {

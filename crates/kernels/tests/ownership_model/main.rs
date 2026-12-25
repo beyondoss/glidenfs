@@ -28,7 +28,7 @@ use glidenfs_kernels::ownership::{
 };
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
-use world::{Action, At, Change, Msg, Paused, Scenario, World, id_of, oid};
+use world::{Action, At, Change, Flight, Msg, Paused, Scenario, World, id_of, oid};
 
 struct Owned(Scenario);
 
@@ -115,7 +115,22 @@ impl Owned {
         let due = owed(&side.h, side.greet, w.clock(h));
         out.extend(due.into_iter().map(|d| Action::Pump(h, d)));
         if side.paused == Paused::No && !side.no_session && w.ready(h) {
+            if !s.unanswered {
+                out.push(Action::Execute(h));
+            } else if side.flight == Flight::Unsent && !side.again {
+                out.push(Action::Send(h));
+            }
+        }
+        // What the server has, it runs whatever became of the worker; an
+        // answer is taken by the worker that waits for it.
+        if side.flight == Flight::Sent {
             out.push(Action::Execute(h));
+        }
+        if side.flight == Flight::Ran && !side.again {
+            out.push(Action::Returned(h));
+        }
+        if side.again {
+            out.push(Action::Replay(h));
         }
     }
 
@@ -202,8 +217,17 @@ impl Owned {
             }
         }
         for h in 0..2 {
-            if w.holders[h].paused == Paused::No && w.ready(h) {
-                go(w, Action::Execute(h));
+            if w.holders[h].paused == Paused::No {
+                go(w, Action::Replay(h));
+                if s.unanswered && w.ready(h) && w.holders[h].flight == Flight::Unsent {
+                    go(w, Action::Send(h));
+                }
+                if w.ready(h) || w.holders[h].flight == Flight::Sent {
+                    go(w, Action::Execute(h));
+                }
+                if w.holders[h].flight == Flight::Ran {
+                    go(w, Action::Returned(h));
+                }
             }
         }
         for msg in w.net.clone() {
@@ -679,6 +703,9 @@ impl Model for Owned {
             }),
             Property::sometimes(ENDED, |m: &Owned, w: &World| w.left.days < m.0.days),
             Property::sometimes(OPEN, |_, w: &World| w.opened[0] && w.holders[0].open),
+            Property::sometimes(REPLAYED, |_, w: &World| {
+                w.holders.iter().any(|side| side.again)
+            }),
             Property::sometimes(CROSSED, |_, w: &World| {
                 (0..2).any(|h| w.ready(h)) && !w.holders[0].h.entries.is_empty()
             }),
@@ -714,6 +741,7 @@ impl Model for Owned {
     }
 }
 
+const REPLAYED: &str = "a successor has a request the server was sent";
 const REOPENED: &str = "a place given back is taken again";
 const LENT_AGAIN: &str = "a folder given up for its owner's own call is lent to it again";
 const LOCAL: &str = "a change is answered alone";

@@ -9,6 +9,8 @@ use crate::ownership::room::{Takes, takes};
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::has_crossing;
 use super::locks::{lock_at, unlocked};
 #[cfg(verus_keep_ghost)]
 use super::log;
@@ -55,6 +57,8 @@ pub enum Kind {
 /// One call.
 #[derive(Debug)]
 pub struct Call {
+    /// The program's request number: a request at the server is known by it.
+    pub id: CrossId,
     /// Every name of the object, after the change for a change. A folder has
     /// one. A rename or link also gives the names it makes.
     pub names: Vec<Node>,
@@ -445,17 +449,42 @@ fn give_up(h: Holder, names: &Vec<Node>, cause: Cause, now: Millis) -> (result: 
     (h, any)
 }
 
+/// Where the request `id` is among those at the server.
+fn crossing_of(crossings: &Vec<Crossing>, id: CrossId) -> (result: Option<usize>)
+    ensures
+        result matches Some(i) ==> i < crossings@.len() && crossings@[i as int].id == id,
+        result is None ==> !has_crossing(crossings@, id),
+{
+    let mut i: usize = 0;
+    while i < crossings.len()
+        invariant
+            i <= crossings@.len(),
+            forall|k: int| 0 <= k < i ==> (#[trigger] crossings@[k]).id != id,
+        decreases crossings@.len() - i,
+    {
+        if crossings[i].id.0 == id.0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// To the server, after the log as it stands, holding what it names until it
 /// is done.
-fn cross(h: Holder, names: Vec<Node>, cause: Cause, now: Millis) -> (result: (Holder, Answer))
+fn cross(h: Holder, id: CrossId, names: Vec<Node>, cause: Cause, now: Millis) -> (result: (
+    Holder,
+    Answer,
+))
     requires
         inv(h),
+        !has_crossing(h.crossings@, id),
     ensures
         result.0.losses == h.losses,
         inv(result.0),
         result.1 is Wait ==> result.0.crossings == h.crossings,
-        result.1 matches Answer::After { upto, id } ==> upto.0 == end(h) && result.0.crossings@
-            == h.crossings@.push(Crossing { id, upto, names }),
+        result.1 matches Answer::After { upto, id: named } ==> named == id && upto.0 == end(h)
+            && result.0.crossings@ == h.crossings@.push(Crossing { id, upto, names }),
         result.1 is Wait || result.1 is After,
         result.0.entries == h.entries,
         result.0.locks == h.locks,
@@ -469,13 +498,12 @@ fn cross(h: Holder, names: Vec<Node>, cause: Cause, now: Millis) -> (result: (Ho
     if gave {
         return (h, Answer::Wait);
     }
-    if h.crossings.len() >= CROSSINGS || h.next.0 == u64::MAX {
+    // The largest position says the server never gets it.
+    if h.crossings.len() >= CROSSINGS || log_end(&h).0 == u64::MAX {
         return (h, Answer::Wait);
     }
     let upto = log_end(&h);
     let mut h = wants(h, upto);
-    let id = h.next;
-    h.next = CrossId(id.0 + 1);
     h.crossings.push(Crossing { id, upto, names });
     (h, Answer::After { upto, id })
 }
@@ -548,7 +576,11 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         same_held(result.0.grants@, h.grants@),
         // A lost holder holds nothing: what a program does next is the
         // server's, as for plain NFS.
-        h.lost && !(asked.kind is Unlock) ==> result.1 is Server && result.0 == h,
+        h.lost && !(asked.kind is Unlock) && !has_crossing(h.crossings@, asked.id) ==> result.1 is Server
+            && result.0 == h,
+        // A request asked again gets what it had.
+        !(asked.kind is Unlock) && has_crossing(h.crossings@, asked.id) ==> result.0 == h
+            && result.1 is After,
         result.1 is Local && !(asked.kind is Unlock) ==> !h.lost && !h.rejoining && !(
         asked.kind is Outside) && clock.generation == h.generation && clock.now.0 < h.until.0
             && asked.names@.len() >= asked.links && (forall|k: int|
@@ -579,15 +611,20 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         // Nothing that changes state goes to the server except held, after
         // the log.
         !h.lost && !(asked.kind is Read || asked.kind is Unlock) ==> !(result.1 is Server),
-        result.1 matches Answer::After { upto, id } ==> upto.0 == end(h) && exists|i: int|
+        result.1 matches Answer::After { upto, id } ==> id == asked.id && (exists|i: int|
             0 <= i < result.0.crossings@.len() && (#[trigger] result.0.crossings@[i]).id == id
-                && result.0.crossings@[i].names == asked.names,
+                && result.0.crossings@[i].upto == upto && (!has_crossing(h.crossings@, id)
+                ==> result.0.crossings@[i].names == asked.names && upto.0 == end(h))),
         result.1 is Server ==> result.0 == h,
 {
     // Letting go is never refused.
     if let Kind::Unlock { id, keeps } = asked.kind {
         let back = going_back(&h.grants);
         return unlocked(h, id, keeps, back);
+    }
+    if let Some(i) = crossing_of(&h.crossings, asked.id) {
+        let upto = h.crossings[i].upto;
+        return (h, Answer::After { upto, id: asked.id });
     }
     // There is no log to go after. A file that was open at the loss is refused
     // by the shell, which asks [`super::gone`].
@@ -613,8 +650,12 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
                 return (h, Answer::Server);
             }
             let ghost before = h.crossings@;
-            let (h, answer) = cross(h, asked.names, Cause::OwnCall, clock.now);
-            assert(answer is After ==> h.crossings@[before.len() as int].names == asked.names);
+            let (h, answer) = cross(h, asked.id, asked.names, Cause::OwnCall, clock.now);
+            assert(answer is After ==> h.crossings@[before.len() as int] == Crossing {
+                id: asked.id,
+                upto: answer->upto,
+                names: asked.names,
+            });
             return (h, answer);
         },
     };
@@ -654,8 +695,12 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
                     return (h, Answer::Server);
                 }
                 let ghost before = h.crossings@;
-                let (h, answer) = cross(h, asked.names, short, clock.now);
-                assert(answer is After ==> h.crossings@[before.len() as int].names == asked.names);
+                let (h, answer) = cross(h, asked.id, asked.names, short, clock.now);
+                assert(answer is After ==> h.crossings@[before.len() as int] == Crossing {
+                id: asked.id,
+                upto: answer->upto,
+                names: asked.names,
+            });
                 return (h, answer);
             }
             h

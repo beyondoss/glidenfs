@@ -145,6 +145,9 @@ pub struct Scenario {
     pub opens_room: u64,
     /// A program closes `f` again, and may open it again.
     pub reopens: bool,
+    /// A request at the server is sent, run and answered in steps of their
+    /// own, so a crash can fall between them.
+    pub unanswered: bool,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -192,6 +195,7 @@ pub const NOTHING: Scenario = Scenario {
     pending: false,
     opens_room: 100,
     reopens: false,
+    unanswered: false,
 };
 
 /// What the plain client does.
@@ -324,13 +328,28 @@ pub enum Paused {
     Cut,
 }
 
+/// The numbers of a program's requests: the rename sent beside the log, and
+/// any other call, which is over at once.
+pub const BORDER: CrossId = CrossId(1);
+pub const OTHER: CrossId = CrossId(2);
+
 /// A rename sent beside the log.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Cross {
-    pub upto: u64,
-    pub id: CrossId,
     /// How long its program's history was when the kernel let it go.
     pub since: usize,
+}
+
+/// A request let go to the server, where [`Scenario::unanswered`] tells its
+/// steps apart.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum Flight {
+    #[default]
+    Unsent,
+    /// The server has it and will run it.
+    Sent,
+    /// The server ran it; no answer is back.
+    Ran,
 }
 
 /// One holder, and what its programs have seen.
@@ -347,6 +366,10 @@ pub struct Side {
     /// A rename or link not yet made: sent beside the log, or, with no
     /// crossing, to be asked again.
     pub blocked: Option<(At, Option<Cross>)>,
+    /// Where the request `blocked` let go has got to.
+    pub flight: Flight,
+    /// A successor has that request again and has not put it to the kernel.
+    pub again: bool,
     /// Names lent to the guest kernel, and until when.
     pub lent: BTreeMap<At, u64>,
     /// Its program holds `f` open.
@@ -400,6 +423,8 @@ impl Side {
         self.want = 0;
         self.kept = None;
         self.blocked = None;
+        self.flight = Flight::Unsent;
+        self.again = false;
         self.awaited = None;
         self.kept_from = 1;
     }
@@ -525,6 +550,12 @@ pub enum Action {
     Swap,
     /// The server runs a rename sent beside the log.
     Execute(usize),
+    /// The rename leaves for the server.
+    Send(usize),
+    /// Its answer arrives.
+    Returned(usize),
+    /// A successor puts the request it was left with to the kernel.
+    Replay(usize),
     Deliver(Msg),
     Dup(Msg),
     Drop(Msg),
@@ -577,6 +608,8 @@ impl World {
             epoch: 0,
             kept: None,
             blocked: None,
+            flight: Flight::Unsent,
+            again: false,
             lent: BTreeMap::new(),
             open: false,
             under: None,
@@ -729,20 +762,24 @@ impl World {
     }
 
     pub fn drop_crossing(&mut self, h: usize) {
-        if let Some((_, Some(cross))) = self.holders[h].blocked.take() {
-            self.tell(h, holder::Event::Crossed { id: cross.id });
+        (self.holders[h].flight, self.holders[h].again) = (Flight::Unsent, false);
+        if let Some((_, Some(_))) = self.holders[h].blocked.take() {
+            self.tell(h, holder::Event::Crossed { id: BORDER });
         }
-        // Ids only tell crossings apart: start again once there are none, or
-        // the states never close.
-        if self.holders[h].h.crossings.is_empty() {
-            self.holders[h].h.next = CrossId(0);
-        }
+    }
+
+    /// What the log must hold at the server before holder `h`'s request there
+    /// goes; `None` when the holder has no record of it.
+    pub fn border_upto(&self, h: usize) -> Option<Position> {
+        let crossings = &self.holders[h].h.crossings;
+        crossings.iter().find(|c| c.id == BORDER).map(|c| c.upto)
     }
 
     /// What holder `h` answers to a call, without doing it.
     pub fn answer(&self, s: &Scenario, h: usize, at: At, kind: Kind) -> (Holder, Answer) {
         let (names, links) = World::told(s, at);
         let call = Call {
+            id: OTHER,
             names,
             links,
             opened: None,

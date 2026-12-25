@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
 use glidenfs_kernels::ownership::{
-    Boot, CrossId, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
+    Boot, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
     expiry::{SILENT_MS, Silent, expired},
     holder::{self, Answer, Due, Kind, Saved, Tell},
     server::{self, Reply},
@@ -12,7 +12,8 @@ use glidenfs_kernels::ownership::{
 
 use crate::silent;
 use crate::world::{
-    Action, At, Change, Cross, Msg, PLAIN, Paused, Scenario, TICK, Use, World, oid,
+    Action, At, BORDER, Change, Cross, Flight, Msg, OTHER, PLAIN, Paused, Scenario, TICK, Use,
+    World, oid,
 };
 
 impl World {
@@ -38,6 +39,9 @@ impl World {
             Action::Open(h) => w.open(s, h),
             Action::Close(h) => w.close(h),
             Action::Execute(h) => w.execute(s, h),
+            Action::Send(h) => w.holders[h].flight = Flight::Sent,
+            Action::Returned(h) => w.returned(h),
+            Action::Replay(h) => w.replay(s, h),
             Action::Heard(h) => {
                 w.recover(h);
             }
@@ -109,11 +113,9 @@ impl World {
                 w.deliver_replies(&sent);
             }
         }
-        // A crossing's name matters only while it is at the server; counting
-        // on for ever would make every state new.
-        for side in &mut w.holders {
-            if side.h.crossings.is_empty() {
-                side.h.next = CrossId(0);
+        for h in 0..w.holders.len() {
+            if matches!(w.holders[h].blocked, Some((_, Some(_)))) && w.border_upto(h).is_none() {
+                w.broken = Some("a request at the server lost its record");
             }
         }
         // Spent room decides nothing here: a grant is given a whole share or
@@ -159,13 +161,14 @@ impl World {
     /// given up when its changes were lost.
     fn unblock(&mut self, s: &Scenario) {
         for h in 0..2 {
+            // One that was sent, or that no successor has asked about yet, is
+            // moved on by its own steps.
+            if self.holders[h].flight != Flight::Unsent || self.holders[h].again {
+                continue;
+            }
             match self.holders[h].blocked {
                 Some((at, None)) => self.border(s, h, at),
-                Some((_, Some(cross)))
-                    if holder::saved(&self.holders[h].h, Position(cross.upto)) == Saved::Lost =>
-                {
-                    self.drop_crossing(h);
-                }
+                Some((_, Some(_))) if self.saved(h) == Some(Saved::Lost) => self.drop_crossing(h),
                 _ => {}
             }
         }
@@ -173,8 +176,12 @@ impl World {
 
     /// Whether the rename sent beside the log may run now.
     pub fn ready(&self, h: usize) -> bool {
-        matches!(self.holders[h].blocked, Some((_, Some(cross)))
-            if holder::saved(&self.holders[h].h, Position(cross.upto)) == Saved::Yes)
+        matches!(self.holders[h].blocked, Some((_, Some(_)))) && self.saved(h) == Some(Saved::Yes)
+    }
+
+    fn saved(&self, h: usize) -> Option<Saved> {
+        let upto = self.border_upto(h)?;
+        Some(holder::saved(&self.holders[h].h, upto))
     }
 
     fn execute(&mut self, s: &Scenario, h: usize) {
@@ -204,9 +211,13 @@ impl World {
         }
         if reply != Reply::Admit {
             // D1: one told to wait is said `Crossed` at once and asked again
-            // as a new call, so it never holds back a take back.
-            self.drop_crossing(h);
-            self.holders[h].blocked = Some((at, None));
+            // as a new call, so it never holds back a take back. With the
+            // worker that sent it gone, nobody says so yet.
+            self.holders[h].flight = Flight::Unsent;
+            if !self.holders[h].again {
+                self.drop_crossing(h);
+                self.holders[h].blocked = Some((at, None));
+            }
             return;
         }
         // H8: nothing logged since it was let go may be about what it moves.
@@ -221,7 +232,42 @@ impl World {
         }
         self.left.writes = self.left.writes.saturating_sub(1);
         self.changed(h as u64, at);
+        if s.unanswered {
+            self.holders[h].flight = Flight::Ran;
+        } else {
+            self.drop_crossing(h);
+        }
+    }
+
+    /// The answer of a request that ran: its program is told, and it is over.
+    fn returned(&mut self, h: usize) {
+        self.holders[h].flight = Flight::Unsent;
         self.drop_crossing(h);
+    }
+
+    /// The request a dead worker had at the server, put to the kernel as the
+    /// successor does: it finds its record, whatever it names now
+    /// (`mount/rule.rs` `decided`). Told to the server again, it is the same
+    /// request on the same slot, and runs once.
+    fn replay(&mut self, s: &Scenario, h: usize) {
+        let Some((at, Some(_))) = self.holders[h].blocked else {
+            return;
+        };
+        let (names, links) = World::told(s, at);
+        let call = holder::Call {
+            id: BORDER,
+            names,
+            links,
+            opened: None,
+            kind: Kind::Read,
+        };
+        let had = self.border_upto(h);
+        let (next, answer) = holder::call(self.holders[h].h.clone(), call, self.clock(h));
+        let found = matches!(answer, Answer::After { upto, id: BORDER } if Some(upto) == had);
+        if !found || next != self.holders[h].h {
+            self.broken = Some("a request asked again did not find its record");
+        }
+        self.holders[h].again = false;
     }
 
     /// What holder `h`'s rename of `at` is about.
@@ -246,6 +292,12 @@ impl World {
             Action::Crash(h) => {
                 self.left.crashes -= 1;
                 self.tell(h, holder::Event::WorkerRestarted);
+                // As a new worker does: the records of requests with no answer
+                // stay, and it has those requests again.
+                let waiting = matches!(self.holders[h].blocked, Some((_, Some(_))));
+                let held = waiting.then_some(BORDER).into_iter().collect();
+                self.tell(h, holder::Event::Unanswered { held });
+                self.holders[h].again = waiting;
                 // The successor counts the places again from the opens kept.
                 let held = self.holders[h].under.into_iter().collect();
                 self.tell(h, holder::Event::Opens { held });
@@ -294,6 +346,7 @@ impl World {
                 let side = &mut self.holders[h];
                 (side.dead, side.paused) = (true, Paused::Cut);
                 side.blocked = None;
+                (side.flight, side.again) = (Flight::Unsent, false);
                 side.awaited = None;
                 side.open = false;
                 side.under = None;
@@ -414,6 +467,7 @@ impl World {
         side.kept = Some(kept);
         side.awaited = None;
         side.blocked = None;
+        (side.flight, side.again) = (Flight::Unsent, false);
         side.open = false;
         side.under = None;
         side.greet = false;
@@ -764,6 +818,7 @@ impl World {
         let (mut names, links) = World::told(s, at);
         names.extend(s.into[h].map(At::node));
         let call = holder::Call {
+            id: BORDER,
             names,
             links,
             opened: None,
@@ -778,10 +833,8 @@ impl World {
                 self.broken = Some("a change across the grant's edge was not held");
                 None
             }
-            Answer::After { upto, id } => {
+            Answer::After { .. } => {
                 let cross = Cross {
-                    upto: upto.0,
-                    id,
                     since: self.holders[h].history.len(),
                 };
                 Some((at, Some(cross)))
@@ -858,6 +911,7 @@ impl World {
     fn unlock(&mut self, h: usize) {
         let id = LockId(u64::from(self.holders[h].taken));
         let call = holder::Call {
+            id: OTHER,
             names: Vec::new(),
             links: 1,
             opened: None,

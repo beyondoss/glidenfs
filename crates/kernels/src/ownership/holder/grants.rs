@@ -24,6 +24,8 @@ use super::log::keeping;
 use super::log::{kept_from, numbered_in, unsent};
 use super::lose;
 use super::{Cause, Held, Holder, Node, Tell};
+#[cfg(verus_keep_ghost)]
+use super::{moved, same_crossings};
 use crate::ownership::{GrantId, Millis, Position};
 
 verus! {
@@ -175,7 +177,9 @@ pub(super) fn refused(h: Holder) -> (result: Holder)
         result.entries == h.entries,
         result.grants@.len() == 0,
         result.locks == h.locks,
-        result.crossings == h.crossings,
+        same_crossings(h.crossings@, result.crossings@),
+        !h.lost && result.lost ==> moved(h.crossings@, result.crossings@, h.base.0, None, u64::MAX),
+        !result.lost ==> result.crossings == h.crossings,
         result.lost == (h.lost || h.entries@.len() > 0 || h.locks@.len() > 0),
         result.losses >= h.losses,
         !h.lost && result.lost && h.losses < u64::MAX ==> result.losses > h.losses,

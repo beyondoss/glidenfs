@@ -17,3 +17,6 @@ own_call_wakes_nobody
 link_proceed_unheard
 own_proceed_wakes_no_call
 client_keeps_go_uncounted
+own_record_never_ended
+own_record_ended_at_start
+own_lost_request_waits

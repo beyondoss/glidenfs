@@ -15,7 +15,7 @@ use crate::{
     privileges::{self, SET_ID, SetId},
 };
 use glidenfs_kernels::ownership::{
-    GrantId, NodeId,
+    CrossId, GrantId, NodeId,
     holder::{Call, Event, Kind},
 };
 use glidenfs_wire::{
@@ -42,12 +42,13 @@ impl Mount {
             return Ok(None);
         };
         let call = Call {
+            id: CrossId(asked.unique),
             names: named.names,
             links: named.links,
             opened: named.opened,
             kind: Kind::Open,
         };
-        if !self.answered_here(&mut state, asked.unique, call)? {
+        if !self.answered_here(&mut state, call)? {
             return Ok(None);
         }
         let handle = state.named(node);
@@ -114,12 +115,13 @@ impl Mount {
         let node = state.next_made();
         let named = self.subject_named(&state, subject);
         let room = Call {
+            id: CrossId(asked.unique),
             names: named.names,
             links: named.links,
             opened: named.opened,
             kind: Kind::Open,
         };
-        if !self.answered_here(&mut state, asked.unique, room)? {
+        if !self.answered_here(&mut state, room)? {
             drop(state);
             return self.to_server_after_all(asked, subject);
         }

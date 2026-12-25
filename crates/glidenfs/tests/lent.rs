@@ -6,6 +6,8 @@
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #[path = "client/counts.rs"]
 mod counts;
+#[path = "lent/crossed.rs"]
+mod crossed;
 #[path = "lent/full.rs"]
 mod full;
 #[allow(dead_code, reason = "shared with the client tests")]
@@ -765,6 +767,14 @@ fn parent() -> io::Result<()> {
             status.success(),
         )?;
         unmounted(&dir, "w", w)?;
+    }
+    if wanted("crossed") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let k = mounted(&dir, "k", way)?;
+        let done = rare::run(&dir, "crossed", server.id());
+        // Also after a failure: a mount left behind keeps the test from ending.
+        unmounted(&dir, "k", k)?;
+        done?;
     }
     if wanted("stale") {
         let way = through(server.address(), dir.join("cut"))?;
