@@ -34,10 +34,6 @@ MIT Kerberos development headers, pkg-config and libclang. The default
 mise run check
 ```
 
-A server to release is built one way, `mise run release`
-(`verify/release.sh`): static-pie, then each built file is checked to be that.
-See [the release build](ARCHITECTURE.md#the-release-build).
-
 Rustup reads the pin in `rust-toolchain.toml`. To reuse Rust compilations
 across worktrees, install [Mr Boxington](https://mr-boxington.jdx.dev/setup)
 and run `mbx setup` once. Mise picks up its Cargo shim. Use

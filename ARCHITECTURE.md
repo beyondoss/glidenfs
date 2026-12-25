@@ -1271,30 +1271,31 @@ A helper that is gone cannot be replaced by the export: its process ends with
 status 3, the supervisor's report says the open helper is gone, restarts fail
 the check at start, and the export goes down until a launcher adds it again.
 
-## The release build
+## What an idle volume costs
 
-`verify/release.sh` (`mise run release`) is the one way the released server and
-preparation program are built: `glidenfs` and `glidenfs-prepare` linked
-static-pie, and each file then asked that it is one (position independent, no
-dynamic loader, no shared library). Cargo cannot refuse a plain
-`cargo build --release`, which links dynamically: do not release its files.
+887 KiB of the server's cgroup, at 96 idle volumes on 16 CPUs (the ext4 mount,
+its loop device and the storage under it are not in it). Largest first:
 
-Measured at 96 idle volumes it takes 117 KiB a volume off the server's cgroup
-(887 to 770), most of it the helper's and the export's own pages of libc. Speed
-is the same. The server looks up no names and loads no library; the preparation
-program still runs the host's `getent` and `mount`.
+| Owner | KiB | Why it stays |
+|---|---|---|
+| Export process, its own pages | 264 | Two threads' stacks, allocator, relocated data. Goes only if an idle volume has no process. |
+| Two cgroups (export, helper): per-CPU memory and objects | about 130 | One out-of-memory kill takes one of the two, and a helper cannot be replaced. The `cpu` controller shares CPU between volumes. Grows with the CPU count. |
+| Open helper, its own pages | 154 | One process per volume holds the capability, for that volume alone. |
+| Page tables | 114 | Two processes. |
+| Unix sockets | about 90 | 16 lanes are 65 of it ([the open helper](#the-open-helper)); the rest control the two processes. |
+| Tasks: kernel stacks, task structures, file tables | about 85 | Three threads. |
+| Inodes, dentries, open files | about 30 | Mostly reclaimable. |
+| Two seccomp filters, the user namespace, mappings, epoll, mounts | the rest | Confinement. |
 
-Address randomisation stays but is weaker for the server: Linux 6.12 places a
-static-pie file of 2 MiB or more on a 2 MiB boundary, so `glidenfs` has 19 bits
-of load address where the dynamic build has 28 (`glidenfs-prepare`, which is
-smaller, keeps 28).
+The totals are from the cgroup's `memory.stat`; the split of kernel objects is
+from tracing allocations, which sees more than the cgroup is charged, so read
+those rows as a ranking. A build with `krb5i` costs 150 to 190 KiB more: the
+written pages of eight more shared libraries, libkrb5 the largest.
 
-A build with `krb5i` needs the system's Kerberos library, which Debian ships
-only as shared objects, so it stays dynamic. It costs 150 to 190 KiB more a
-volume than the dynamic build without it: the relocated data of the eight
-libraries it brings, libkrb5 the largest.
-
-The tests and the other checks run dynamic builds.
+A static-pie build was measured and not taken: it saved 117 KiB a volume, but
+Linux places a static-pie image of 2 MiB or more on a 2 MiB boundary, leaving
+`glidenfs` (over 3 MiB of code) 19 bits of load address instead of 28, with libc
+at the same base, in the process that reads tenants' bytes.
 
 ## Filehandles
 
