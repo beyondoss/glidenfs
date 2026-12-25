@@ -495,6 +495,17 @@ fn nowhere(holder: &Path, export: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether closing `file` fails with EIO: closed by another program, as a
+/// drop here tells nothing.
+fn close_fails(file: File) -> io::Result<bool> {
+    let close = "import errno, os\ntry: os.close(0)\nexcept OSError as e: raise SystemExit(e.errno != errno.EIO)\nraise SystemExit(1)";
+    let status = Command::new("python3")
+        .args(["-c", close])
+        .stdin(file)
+        .status()?;
+    Ok(status.success())
+}
+
 fn eio(result: io::Result<()>) -> bool {
     result.is_err_and(|e| e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()))
 }
@@ -941,9 +952,14 @@ fn chattr(flag: &str, path: &Path) -> io::Result<()> {
 fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
     let (dirty, idle) = lost_files(holder)?;
     dirty.lock()?;
+    let closed = File::create(holder.join("closed"))?;
+    File::open(holder)?.sync_all()?;
     let cut = dir.join("cut");
     fs::write(&cut, b"")?;
     dirty.write_all_at(b"unsent", 0)?;
+    // Closed before anything is lost.
+    closed.write_all_at(b"unsent", 0)?;
+    drop(closed);
     let other = other.to_path_buf();
     let rival = thread::spawn(move || fs::write(other.join("rival"), b"rival"));
     let began = Instant::now();
@@ -954,6 +970,19 @@ fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
     joined("the rival", rival)?;
     println!("LENT the rival waited {:?}", began.elapsed());
     fs::remove_file(cut)?;
+    until("the loss is heard of", LONG, || dirty.sync_all().is_err())?;
+    check(
+        || "open at the loss: close".into(),
+        close_fails(dirty.try_clone()?)?,
+    )?;
+    let closed = File::open(holder.join("closed"))?;
+    check(
+        || "closed at the loss, opened again: fsync".into(),
+        eio(closed.sync_all()),
+    )?;
+    closed.sync_all()?;
+    File::open(holder.join("closed"))?.sync_all()?;
+    println!("LENT a loss of a closed file is told once, to the next fsync");
     after_the_loss(holder, dirty, idle)?;
     check(
         || "the rival's file".into(),

@@ -22,7 +22,7 @@ use glidenfs_wire::{
     attr::{Attr, FileType, Time},
     owner::{Change, Object},
 };
-use record::NodeRecord;
+use record::{Loss, NodeRecord};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
@@ -262,6 +262,7 @@ impl Tree {
             lookups: 1,
             listings: 0,
             listed_under: 0,
+            loss: Loss::None,
         };
         self.keep(record, None)
     }
@@ -314,6 +315,7 @@ impl Tree {
                     lookups: 0,
                     listings: 0,
                     listed_under: 0,
+                    loss: Loss::None,
                 };
                 self.keep(record, spare)?;
                 self.next += 1;
@@ -693,6 +695,30 @@ impl Tree {
         Ok(())
     }
 
+    /// A change of `node` will not be made. Of a node no longer here there is
+    /// nobody to tell.
+    pub fn lose(&mut self, node: NodeId) -> Result<()> {
+        match self.nodes.get(&node) {
+            Some(known) if known.record.loss != Loss::Unseen => {
+                self.record(node, |record| record.loss = Loss::Unseen)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the request `unique` is told that a change of `node` was lost:
+    /// the first to ask is, and no other but its own rerun (`again`).
+    pub fn told(&mut self, node: NodeId, unique: u64, again: bool) -> Result<bool> {
+        match self.nodes.get(&node).map(|known| known.record.loss) {
+            Some(Loss::Unseen) => {
+                self.record(node, |record| record.loss = Loss::Told(unique))?;
+                Ok(true)
+            }
+            Some(Loss::Told(of)) => Ok(again && of == unique),
+            Some(Loss::None) | None => Ok(false),
+        }
+    }
+
     /// Record that the kernel is being told of `node`, before the reply.
     pub fn looked_up(&mut self, node: NodeId) -> Result<()> {
         self.kept.remove(&node);
@@ -972,6 +998,7 @@ impl Tree {
                     lookups: 0,
                     listings: 0,
                     listed_under: 0,
+                    loss: Loss::None,
                 };
                 self.keep(record, None)?;
                 // Nothing made here has names the tree does not know.

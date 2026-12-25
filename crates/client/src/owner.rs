@@ -145,6 +145,10 @@ impl Owner {
                 }
             }
         }
+        // An earlier worker may have died between a loss and saying so here.
+        if state.owned.holder().lost {
+            state.lose_unsent()?;
+        }
         Ok(Self {
             state: Mutex::new(state),
             changed: Condvar::new(),
@@ -427,6 +431,7 @@ impl Owner {
                 // Said under the lock: a file opened from here on is not one
                 // of the lost.
                 state.losses.store(after, Ordering::Release);
+                state.lose_unsent()?;
                 state.tree.forget_unsent();
                 state.unhandled.clear();
                 state.said = Position(0);
@@ -558,6 +563,19 @@ impl State {
             if self.tree.handle(node).is_none() {
                 self.unhandled.insert(position, node);
             }
+        }
+        Ok(())
+    }
+
+    /// The log is lost: each file with a change the server does not hold
+    /// durably has an error nobody has seen.
+    fn lose_unsent(&mut self) -> io::Result<()> {
+        let durable = self.owned.holder().base;
+        let stamps = self.owned.ring().stamps();
+        let unsent = stamps.filter(|stamp| stamp.position > durable);
+        let nodes: Vec<NodeId> = unsent.map(|stamp| stamp.node).collect();
+        for node in nodes {
+            self.tree.lose(node)?;
         }
         Ok(())
     }
