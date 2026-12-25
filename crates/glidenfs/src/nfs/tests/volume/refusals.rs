@@ -3,6 +3,7 @@
 //! come from the RFC 8881 text quoted at each test. Rows: `verify/audit/`
 //! remainder.md (SN02, SN03, SN07, DG03, DG10, DG14, PN05, PN07, PN12).
 use super::namespace::{raw, typed_tree};
+use super::state_rows::ACCESS_READ;
 use super::*;
 use crate::status::{BAD_XDR as BADXDR, GRACE, NOENT, NOTSUPP};
 

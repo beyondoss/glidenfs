@@ -135,7 +135,7 @@ fn status_flags(f: &Fixture, session: [u8; 16], serial: u32) -> Result<u32> {
     x.opaque(1024)?;
     // count, opcode, status, sessionid, sequence, slot, highest, target
     x.take(12 + 16 + 16)?;
-    x.word()
+    Ok(x.word()?)
 }
 
 // Rows SQ18 and SQ21. This server holds no GSS callback context for an

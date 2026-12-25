@@ -131,7 +131,7 @@ fn delegation_type(body: &[u8]) -> Result<u32> {
     x.word()?; // rflags
     let attrs = x.word()?; // attrset bitmap length
     x.take(4 * usize::try_from(attrs).map_err(|_| BAD_XDR)?)?;
-    x.word()
+    Ok(x.word()?)
 }
 
 //= rfc8881.txt#section-10.2

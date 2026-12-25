@@ -28,8 +28,8 @@ mod limited;
 mod ports;
 mod readonly;
 mod restored;
-mod rfc_li;
 mod resume;
+mod rfc_li;
 mod session;
 mod tenants;
 
