@@ -1,0 +1,14 @@
+An interrupted read begins again with a whole idle timeout, so a peer outstays it for as
+long as the server keeps being stopped.
+server: rpc::tests::interrupted::an_interrupted_read_ends_at_the_idle_timeout
+--- a/crates/glidenfs/src/rpc/stream.rs
++++ b/crates/glidenfs/src/rpc/stream.rs
+@@ -762,7 +762,7 @@
+                 // A stopped and continued (or frozen, or traced) process
+                 // gets EINTR from a read with a timeout, SA_RESTART or not
+                 // (signal(7)). The `poll` below finishes it.
+-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => return self.read(buf),
+                 done => return done.map_err(|e| self.name_idle(e)),
+             }
+         }
