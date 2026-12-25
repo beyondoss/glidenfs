@@ -1,4 +1,4 @@
-model: forfeit-restart
+model: ended-restart
 red: a grant that writes its record said it would
 --- a/crates/state/src/recovery.rs
 +++ b/crates/state/src/recovery.rs

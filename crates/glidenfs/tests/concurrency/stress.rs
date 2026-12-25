@@ -40,7 +40,6 @@ const LOCK_SPAN: u64 = 48;
 const REPLAY_EVERY: u32 = 5;
 /// Sizes SETATTR draws from.
 const LOCKED: u32 = 10012;
-const EXPIRED: u32 = 10011;
 /// Longer than the 2 s lease of the courtesy run.
 const PAUSE: std::time::Duration = std::time::Duration::from_millis(2600);
 const DELAY: u32 = 10008;
@@ -417,12 +416,11 @@ impl Actor {
         Ok(())
     }
 
-    /// Go silent for longer than the lease, with state held. Meanwhile the
-    /// others may conflict with it, and the server then revokes it (RFC 8881
-    /// §8.4.3); if they do not, it stays. Either way the client's CLOSE is
-    /// answered OK or EXPIRED (revoked), a revoked stateid is acknowledged by
-    /// FREE_STATEID, and nothing is left. The ledger forgets the state first:
-    /// a silent client's state may stop binding others at any moment.
+    /// Go silent for longer than the lease, with state held. A request of
+    /// another that conflicts meanwhile ends this client whole (RFC 8881
+    /// §8.4.3): its session is gone. Otherwise it keeps all it had. The ledger
+    /// forgets the state first: a silent client's state may stop binding
+    /// others at any moment.
     fn pause(&mut self, w: &World) -> Res<()> {
         let held = std::mem::take(&mut self.opens);
         {
@@ -432,22 +430,19 @@ impl Actor {
             }
         }
         std::thread::sleep(PAUSE);
+        match self.client.run(&Enc::default(), 0) {
+            Ok(_) => {}
+            Err(e) if e.contains(&nfs::BADSESSION.to_string()) => return self.start_again(w),
+            Err(e) => return Err(e),
+        }
         for m in held {
             let file = &w.files[m.file];
             let status = ops::close(&mut self.client, file, m.id)?;
-            match status {
-                nfs::OK => {}
-                EXPIRED => {
-                    let freed = ops::free_stateid(&mut self.client, file, m.id)?;
-                    if freed != nfs::OK {
-                        return self.why(format!("FREE_STATEID of a revoked open: {freed}"));
-                    }
-                }
-                other => return self.why(format!("CLOSE after a pause: {other}")),
+            if status != nfs::OK {
+                return self.why(format!("CLOSE after a pause: {status}"));
             }
             for l in &m.locks {
-                // Revoked lock stateids are acknowledged; the others went
-                // with the CLOSE (BAD_STATEID).
+                // They went with the CLOSE.
                 let freed = ops::free_stateid(&mut self.client, file, l.id)?;
                 if freed != nfs::OK && freed != nfs::BAD_STATEID {
                     return self.why(format!(
@@ -456,6 +451,20 @@ impl Actor {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// A new client in the ended one's place, with the shared file open.
+    fn start_again(&mut self, w: &World) -> Res<()> {
+        let mut client = Client::new(2)?;
+        client.replay_every = self.client.replay_every;
+        let serial = self.fresh();
+        let owner = format!("t{}-{serial}", self.idx);
+        let (status, id) = open_modes(&mut client, &w.tfile, 3, 0, owner.as_bytes())?;
+        self.topen = id.ok_or_else(|| format!("OPEN of the shared file: {status}"))?;
+        // The ended one cannot leave, and its directory holds the shared files.
+        self.client.abandon = true;
+        self.client = client;
         Ok(())
     }
 
@@ -1003,6 +1012,6 @@ fn concurrent_clients_hold_no_incompatible_state() {
 /// Threaded runner with a 2 s lease and clients that go silent past it with
 /// state held: revocation by conflict races the others' OPEN and LOCK.
 #[test]
-fn clients_that_lapse_mid_run_are_revoked_or_kept_never_half_revoked() {
+fn clients_that_lapse_mid_run_are_ended_or_kept_whole() {
     seeds("courtesy", true, true, COURTESY_SEEDS, 200);
 }

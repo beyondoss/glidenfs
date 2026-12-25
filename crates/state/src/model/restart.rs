@@ -5,7 +5,7 @@
 use super::properties::{NOT_RESUMED, POLICY_LOADED, RESUMED_OTHERWISE, STALE_LOADED};
 use super::wire::{Call, Header, M, Op};
 use super::world::SLOTS;
-use super::world::{Action, Scenario, Witness, World, index_of, principal, session_id};
+use super::world::{Action, Scenario, Witness, World, bit, index_of, principal, session_id};
 use crate::holding::Held;
 use crate::plan::Entry;
 use crate::{Caller, ClientId, Conn, HeldImage, Image, Opened, State};
@@ -203,8 +203,8 @@ impl Scenario {
         for record in &mut w.disk.records {
             *record = None;
         }
-        for (owner, _, kind) in resumed.records {
-            w.disk.records[usize::from(owner[0])] = Some(kind);
+        for record in resumed.records {
+            w.disk.records[usize::from(record.owner[0])] = Some(record.kind);
         }
         w.loaded.clear();
         w.epoch += 1;
@@ -266,6 +266,19 @@ impl Scenario {
         w.crashes -= 1;
         self.restart(w, cache_survived);
         w.witness(Witness::Crashed);
+    }
+
+    /// Killed, and started with a grant that admits `admits`.
+    pub(super) fn regrant(&self, w: &mut World, admits: u32) {
+        w.admits = admits;
+        for client in 0..self.clients {
+            if admits & bit(client) == 0 {
+                w.barred |= bit(client);
+            }
+        }
+        w.crashes -= 1;
+        self.restart(w, true);
+        w.witness(Witness::Regranted);
     }
 
     pub(super) fn restart(&self, w: &mut World, cache_survived: bool) {

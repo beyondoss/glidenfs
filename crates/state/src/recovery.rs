@@ -9,8 +9,9 @@ use crate::state::{Ctx, State};
 use crate::types::{ClientId, Key, Types};
 use alloc::vec::Vec;
 use glidenfs_kernels::{
-    admission::Principal,
-    grace::{self, Admission, Completion, Kind, Place, Request, Standing},
+    admission::{Principal, same_principal},
+    grace::{self, Admission, Completion, Kind, Opening, Place, Request, Standing},
+    principal::{self as binding, Exchange, Held},
 };
 
 /// One client's record as the previous instance left it.
@@ -22,6 +23,21 @@ pub struct Recovered {
     pub verifier: u64,
     /// What it may do.
     pub kind: Kind,
+    /// Who established it. Only this principal takes it up.
+    pub principal: Principal,
+}
+
+/// One record as it was read from disk, before the grant has been asked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Found {
+    /// co_ownerid.
+    pub owner: Vec<u8>,
+    /// co_verifier.
+    pub verifier: u64,
+    /// What it may do.
+    pub kind: Kind,
+    /// Who established it; `None` when nobody the grant names did.
+    pub principal: Option<Principal>,
 }
 
 /// What a server start found on disk.
@@ -33,10 +49,50 @@ pub struct Recovery {
     pub deadline: u64,
 }
 
+impl Recovery {
+    /// The records `found` that are still their clients' under this start's
+    /// grant (`grace::carried`): `admits` says whether it admits a principal,
+    /// `same_terms` whether the export acts for callers as it did when they
+    /// were written. When any is lost, `write` puts the rest on disk before
+    /// this returns, so no later start finds what this one lost; when none is,
+    /// nothing is written. A failed write gives no records: nothing may be
+    /// served.
+    pub fn under_grant<E>(
+        found: Vec<Found>,
+        deadline: u64,
+        same_terms: bool,
+        admits: impl Fn(&Principal) -> bool,
+        write: impl FnOnce(&[Recovered]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let count = found.len();
+        let records: Vec<Recovered> = found
+            .into_iter()
+            .filter_map(|f| {
+                let principal = f.principal?;
+                grace::carried(admits(&principal), same_terms).then_some(Recovered {
+                    owner: f.owner,
+                    verifier: f.verifier,
+                    kind: f.kind,
+                    principal,
+                })
+            })
+            .collect();
+        match grace::opening(count.saturating_sub(records.len())) {
+            Opening::Rewrite => write(&records)?,
+            Opening::AsItIs => {}
+        }
+        Ok(Self { records, deadline })
+    }
+}
+
 impl Weigh for Recovered {
     type By = Vec<u8>;
     fn weight(&self) -> usize {
-        size_of::<Self>() + self.owner.len()
+        let name = match &self.principal {
+            Principal::Gss(name) => name.len(),
+            Principal::Peer(_) => 0,
+        };
+        size_of::<Self>() + self.owner.len() + name
     }
     fn by(&self) -> [Option<Vec<u8>>; 2] {
         [Some(self.owner.clone()), None]
@@ -106,16 +162,44 @@ impl Book {
 
     /// A client confirmed. Returns its durable record; one of an earlier
     /// incarnation is gone.
-    pub(crate) fn confirm(&mut self, owner: &Vec<u8>, verifier: u64) -> Option<Kind> {
+    pub(crate) fn confirm(
+        &mut self,
+        owner: &Vec<u8>,
+        verifier: u64,
+        who: &Principal,
+    ) -> Option<Kind> {
         if !self.enabled {
             return Some(Kind::Eligible);
         }
         let (at, record) = self.at(owner)?;
-        if record.verifier == verifier {
+        if record.verifier == verifier && same_principal(&record.principal, who) {
             return (!self.expiring(owner)).then_some(record.kind);
         }
         self.pending.remove(at);
         None
+    }
+
+    /// What EXCHANGE_ID by `who` for `owner`, which has no confirmed client,
+    /// answers while grace still waits for a record of another principal: what
+    /// it would answer were that client confirmed and its lease running
+    /// (§18.35.4). `None` when the name is free: no record, or `who`'s own.
+    pub(crate) fn held_by_another(
+        &self,
+        owner: &Vec<u8>,
+        who: &Principal,
+        verifier: u64,
+        update: bool,
+    ) -> Option<Exchange> {
+        let (_, record) = self.at(owner)?;
+        if same_principal(&record.principal, who) {
+            return None;
+        }
+        let held = Held {
+            same_principal: false,
+            same_verifier: record.verifier == verifier,
+            live: true,
+        };
+        Some(binding::exchange(Some(held), update))
     }
 
     /// Whether `owner`'s record is on its way out.

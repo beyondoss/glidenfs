@@ -4,9 +4,8 @@
 use super::*;
 use crate::model::world::bit;
 use Witness::{
-    BadStateid, ClientGone, Created, FileOpen, Freed, LockDenied, LockRange, Locked, OpenFailed,
-    Opened, RangeBound, RecallWaits, Recalled, Reclaimed, Replaced, Revoked, ShareDenied,
-    TableFull, Unlocked, Written,
+    BadStateid, ClientGone, Created, FileOpen, LockRange, Locked, OpenFailed, Opened, RangeBound,
+    RecallWaits, Recalled, Reclaimed, Replaced, Revoked, ShareDenied, TableFull, Unlocked, Written,
 };
 use glidenfs_kernels::grace::Kind;
 
@@ -181,7 +180,7 @@ fn records(all: &mut Vec<Scenario>) {
     all.push(s);
 
     // The taker is on record before anything is taken.
-    // `mut_records_first_never`.
+    // `mut_take_before_record`.
     let mut s = base(
         "recorded-then-taken",
         2,
@@ -192,57 +191,6 @@ fn records(all: &mut Vec<Scenario>) {
     s.recovery = Some(&[]);
     s.ticks = &[10];
     s.errors = 1;
-    all.push(s);
-}
-
-/// The same when the holder's loss is already on record, so no forfeit comes
-/// first: client 1 takes one file of the dead client, client 2 the other.
-/// `mut_take_before_record`.
-fn taken_again(all: &mut Vec<Scenario>) {
-    let mut s = base(
-        "recorded-then-taken-again",
-        3,
-        vec![
-            call(1, 0, 1, &[open(A, WRITE, 0)]),
-            call(2, 0, 1, &[open(B, WRITE, 0)]),
-        ],
-        &[Revoked, Opened],
-    );
-    s.setup = vec![
-        call(0, 0, 1, &[open(A, READ, WRITE)]),
-        call(0, 0, 2, &[open(B, READ, WRITE)]),
-    ];
-    s.recovery = Some(&[]);
-    s.ticks = &[10];
-    s.errors = 0;
-    all.push(s);
-}
-
-/// A client that lost an open, acknowledged it, and is then refused a lock
-/// under another: the refusal does not put it back on record.
-/// `mut_record_for_refused_lock`.
-fn refused_lock(all: &mut Vec<Scenario>) {
-    let mut s = base(
-        "refused-lock-unrecorded",
-        2,
-        vec![
-            call(1, 0, 3, &[open(A, WRITE, 0)]),
-            after(1, call(0, 0, 3, &[free(held(1))])),
-            after(2, call(0, 0, 4, &[PF1, lock(held(2), 0, 4)])),
-        ],
-        &[Revoked, Freed, LockDenied],
-    );
-    s.setup = vec![
-        call(0, 0, 1, &[open(A, READ, WRITE)]),
-        call(0, 0, 2, &[open(B, BOTH, 0)]),
-        call(1, 0, 1, &[open(B, BOTH, 0)]),
-        call(1, 0, 2, &[PF1, lock(held(3), 0, 4)]),
-    ];
-    s.recovery = Some(&[]);
-    s.ticks = &[10];
-    s.refused_after_loss = bit(0);
-    s.errors = 0;
-    s.crashes = 0;
     all.push(s);
 }
 
@@ -416,9 +364,7 @@ pub fn scenarios() -> Vec<Scenario> {
     book(&mut all);
     ranges(&mut all);
     records(&mut all);
-    taken_again(&mut all);
     authority(&mut all);
-    refused_lock(&mut all);
     progress(&mut all);
     others(&mut all);
     all

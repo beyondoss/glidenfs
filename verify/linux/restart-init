@@ -55,9 +55,7 @@ snapshot() {
     test "$(stat -c '%a:%u:%h:%s' "$key")" = "600:$(private_owner):1:32"
     size=$(stat -c %s "$records")
     case "$(head -c 8 "$records")" in
-        GNFSCL01) width=32 head=40 ;;
-        GNFSCL02) width=33 head=40 ;;
-        GNFSCL03) width=33 head=48 ;;
+        GNFSCL04) width=65 head=80 ;;
         *) exit 1 ;;
     esac
     test "$size" -ge "$((head+width))"
@@ -65,12 +63,12 @@ snapshot() {
     test "$(((size-head)%width))" -eq 0
     if [ -n "${KRB5_KTNAME:-}" ]; then
         # Two eligible client owners, checked independently of the server.
-        test "$width:$size" = "33:$((head+66))"
-        for offset in 40 73; do
+        test "$size" = "$((head+2*width))"
+        for offset in 72 137; do
             test "$(od -An -tu1 -j "$offset" -N 1 "$records" | tr -d ' ')" = 1
         done
-        dd if="$records" of=/run/owner1 bs=1 skip=8 count=24 2>/dev/null
-        dd if="$records" of=/run/owner2 bs=1 skip=41 count=24 2>/dev/null
+        dd if="$records" of=/run/owner1 bs=1 skip=40 count=24 2>/dev/null
+        dd if="$records" of=/run/owner2 bs=1 skip=105 count=24 2>/dev/null
         ! cmp -s /run/owner1 /run/owner2 || exit 1
     fi
     sha256sum "$key" "$records" >/run/digests

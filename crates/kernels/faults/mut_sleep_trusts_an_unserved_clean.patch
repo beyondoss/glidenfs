@@ -1,0 +1,20 @@
+verus: refused
+tests: a_disk_is_released_only_after_a_clean_stop the_sleep_kernel_holds_under_every_interleaving
+--- a/crates/kernels/src/sleep.rs
++++ b/crates/kernels/src/sleep.rs
+@@ -441,12 +441,12 @@
+             End::Clean => start(v, token),
+             End::Killed | End::Failed | End::Crashed | End::Down => crashed(v, now),
+         },
+-        (Phase::Stopping { again: false }, Event::Stopped { end, token }) => match end {
++        (Phase::Stopping { again: false }, Event::Stopped { end, token })
++        | (Phase::Starting { .. }, Event::Stopped { end, token }) => match end {
+             End::Clean => (Volume { phase: Phase::Resting { token }, ..v }, Action::Nothing),
+             End::Killed | End::Failed | End::Crashed | End::Down => crashed(v, now),
+         },
+-        (Phase::Stopping { again: true }, Event::Stopped { .. })
+-        | (Phase::Starting { .. }, Event::Stopped { .. }) => crashed(v, now),
++        (Phase::Stopping { again: true }, Event::Stopped { .. }) => crashed(v, now),
+         (Phase::Awake { .. }, Event::Down)
+         | (Phase::Stopping { .. }, Event::Down)
+         | (Phase::Starting { .. }, Event::Down) => {

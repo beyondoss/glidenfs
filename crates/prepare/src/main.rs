@@ -39,6 +39,7 @@ use std::{
     },
     path::Path,
     process::{Command, ExitCode, Stdio},
+    thread,
 };
 
 /// Room for every export's message before anyone reads them.
@@ -98,10 +99,14 @@ fn run(args: &[OsString]) -> io::Result<()> {
     if !rustix::process::geteuid().is_root() {
         return Err(io::Error::other("must run as root"));
     }
-    mounts::require_util_linux()?;
+    // Neither needs the other: the version of `mount` and the host's users.
+    let claims = thread::scope(|scope| {
+        let version = scope.spawn(mounts::require_util_linux);
+        let claims = ranges::Claims::open(&args.claims);
+        joined(version).and(claims)
+    })?;
     open_files_to_the_limit()?;
     checks::apart(&args.exports)?;
-    let claims = ranges::Claims::open(&args.claims)?;
     let mut ready = Vec::with_capacity(args.exports.len());
     for request in &args.exports {
         match prepare(&args, &claims, request) {
@@ -112,7 +117,6 @@ fn run(args: &[OsString]) -> io::Result<()> {
             )),
         }
     }
-    drop(claims);
     if ready.is_empty() {
         return Err(io::Error::other("no export could be prepared"));
     }
@@ -193,12 +197,16 @@ fn prepare<'a>(
         .base
         .checked_add(args.window)
         .ok_or(io::ErrorKind::InvalidInput)?;
-    reserve::give(&request.root, private)?;
-    let held = namespace::Held::make(args.user, request.base, args.window)?;
-    let [tree, private] = mounts::idmapped(
-        &held.path(),
-        &[request.root.join("v000"), request.root.join("private")],
-    )?;
+    // The reserve remounts the volume, which takes longer than the rest here
+    // and needs none of it: side by side, and both done before the helper,
+    // so that a volume refused for its reserve gets no cgroup.
+    let (reserved, mapped) = thread::scope(|scope| {
+        let reserve = scope.spawn(|| reserve::give(&request.root, private));
+        let mapped = idmapped(args, request);
+        (joined(reserve), mapped)
+    });
+    reserved?;
+    let (held, [tree, private]) = mapped?;
     let opener = opener::start(&tree, &handover::opener_cell(&cell), args.user, args.group)?;
     Ok(Prepared {
         request,
@@ -208,6 +216,23 @@ fn prepare<'a>(
         claim,
         opener,
     })
+}
+
+/// The export's user namespace, and its two mounts mapped by it.
+fn idmapped(args: &Arguments, request: &Request) -> io::Result<(namespace::Held, [OwnedFd; 2])> {
+    let held = namespace::Held::make(args.user, request.base, args.window)?;
+    let mounts = mounts::idmapped(
+        &held.path(),
+        &[request.root.join("v000"), request.root.join("private")],
+    )?;
+    Ok((held, mounts))
+}
+
+/// What `thread` returned; its panic goes on here.
+fn joined<T>(thread: thread::ScopedJoinHandle<'_, T>) -> T {
+    thread
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 /// Give the supervisor's user the files of a delegated cgroup subtree, as a

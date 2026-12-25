@@ -1,0 +1,12 @@
+The new claim is not locked: once the directory is free its ids can go to another.
+prepare: ranges::tests::ids_of_a_preparation_at_work_go_to_no_other
+--- a/crates/prepare/src/ranges.rs
++++ b/crates/prepare/src/ranges.rs
+@@ -124,7 +124,6 @@ impl Claims {
+         // Read only: the supervisor that gets it changes nothing.
+         let held = File::open(&path)?;
+         // Shared, as a restart overlaps what is left of the last one.
+-        flock(&held, FlockOperation::NonBlockingLockShared)?;
+         Ok(held)
+     }
+ 

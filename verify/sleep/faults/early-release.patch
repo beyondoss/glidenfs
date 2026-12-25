@@ -1,0 +1,16 @@
+Planted: the release is said done before the disk layer has drained and released. exam storage:at-release is red.
+diff --git a/verify/sleep/launcher/src/main.rs b/verify/sleep/launcher/src/main.rs
+index 1a46af2c..0beca1d5 100644
+--- a/verify/sleep/launcher/src/main.rs
++++ b/verify/sleep/launcher/src/main.rs
+@@ -200,7 +200,9 @@ impl Launcher {
+             let ended = if attach {
+                 disks.attach(&spec, &gates)
+             } else {
+-                disks.release(&spec, &gates)
++                let (disks, spec, gates) = (disks.clone(), spec.clone(), gates.clone());
++                std::thread::spawn(move || disks.release(&spec, &gates));
++                Ok(())
+             };
+             if let Err(e) = &ended {
+                 say(&spec.name, format_args!("disk attach={attach} failed: {e}"));

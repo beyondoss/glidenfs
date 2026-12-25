@@ -171,10 +171,10 @@ pub(super) fn run(dir: &Path, binary: &Path, workload: Workload) -> Result<()> {
     }
     for (i, (root, image)) in roots.iter().zip(images).enumerate() {
         if recovery {
-            // Every client completed DESTROY_CLIENTID. An empty V3
-            // snapshot is the header, an 8-byte epoch stamp and the 32-byte tag.
+            // Every client completed DESTROY_CLIENTID. An empty snapshot is
+            // the magic, the 32-byte terms, an 8-byte epoch stamp and the tag.
             let snapshot = fs::read(root.join(".glidenfs-clients"))?;
-            if snapshot.len() != 48 || !snapshot.starts_with(b"GNFSCL03") {
+            if snapshot.len() != 80 || !snapshot.starts_with(b"GNFSCL04") {
                 return Err(
                     format!("export {i} has unexpected recovery state after teardown").into(),
                 );

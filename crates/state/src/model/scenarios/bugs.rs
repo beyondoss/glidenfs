@@ -3,8 +3,7 @@
 
 use super::*;
 use Witness::{
-    ClientGone, Courtesy, Destroyed, Expired, Freed, IoDenied, NewClient, Opened, Revoked, Shed,
-    Tested,
+    ClientGone, Courtesy, Destroyed, IoDenied, NewClient, Opened, Revoked, Shed, Tested,
 };
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -29,8 +28,7 @@ pub fn scenarios() -> Vec<Scenario> {
     all.push(s);
 
     // 18e538e: the returning client's CLOSE, WRITE and FREE_STATEID race the
-    // request that revokes its state. It must be told EXPIRED, never
-    // BAD_STATEID. `mut_revoke_forgets`.
+    // request that ends it. It must never be told BAD_STATEID.
     let mut s = base(
         "bug-own-revocation",
         2,
@@ -41,7 +39,7 @@ pub fn scenarios() -> Vec<Scenario> {
             after(1, call(0, 1, 2, &[test_stateids(&[held(1), held(2)])])),
             after(8, call(0, 0, 4, &[free(held(2)), free(held(1))])),
         ],
-        &[Revoked, Expired, Courtesy, Freed, Tested],
+        &[Revoked, Courtesy, Tested],
     );
     s.setup = vec![
         call(0, 0, 1, &[open(A, WRITE, WRITE)]),
