@@ -887,7 +887,7 @@ pub(crate) struct Client {
     /// The sessions [`Self::add_session`] made, which leave with the client.
     extra: Vec<[u8; 16]>,
     name: String,
-    abandon: bool,
+    pub(crate) abandon: bool,
     opens: Vec<(Vec<u8>, [u8; 12])>,
     /// The listener this client talks to and the export root behind it.
     port: u16,
