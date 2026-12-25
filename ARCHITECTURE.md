@@ -2290,8 +2290,7 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   and sequence, so the server's reply cache makes the request run once.
 * **What must outlive a connection** (session, slot sequences, opens and locks)
   lives behind the caller's `Store`, and an open is changed only in one step
-  (`change_open`). The client keeps no written data: a caller compares the
-  verifiers of its writes and its commit.
+  (`change_open`). The client keeps no written data: every WRITE is stable.
 * **A request that must not run twice** is made through `Client::request`,
   named by the program's own request. Its bytes are written down before it is
   sent, and its slot is not reused until the caller drops the `Request`. A
@@ -2317,8 +2316,7 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   while others are answered, as nothing is sent again on the connection it is
   on. The time for trying again runs from the failure, not from the send.
 * **Large reads and writes** are split over slots, so several parts are at the
-  server at once. Sequential reads fetch ahead, from 128 KiB doubling to
-  4 MiB.
+  server at once. Nothing is read ahead: the guest's kernel does that.
 
 ## What would qualify a release?
 
