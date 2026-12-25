@@ -94,6 +94,18 @@ fn fx_wrongsec_waits_for_a_following_lookup_lookupp_or_open_by_name() -> Result<
     Ok(())
 }
 
+// NF-06. A refused OPEN by name does not run: a create makes no file.
+#[test]
+fn fx_wrongsec_refuses_an_open_create_before_it_makes_the_file() -> Result<()> {
+    let f = Fixture::new()?;
+    // OPEN4_CREATE, UNCHECKED4, createattrs {}, CLAIM_NULL.
+    let create = open_named(3, 0, b"owner", &[1, 0, 0, 0, 0], b"new")?;
+    let got = refused_service(&f, &[&putfh(&f, b"")?, &create])?;
+    assert_eq!(got, (WRONGSEC.0, 3));
+    assert!(!f.root.join("new").exists(), "the refused OPEN made a file");
+    Ok(())
+}
+
 // NF-06. A put-filehandle operation with nothing after it, or only SAVEFH, and
 // every put operation but the last of a series, never answers WRONGSEC.
 //= rfc8881.txt#section-2.6.3.1.1.6

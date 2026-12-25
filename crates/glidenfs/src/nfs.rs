@@ -38,8 +38,8 @@ pub(crate) struct Call<'a> {
     #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
     pub(crate) authenticated: bool,
     /// The RPC security service of this call is one the export refuses
-    /// (RFC 8881 §2.6.3.1): operations that set the current filehandle
-    /// answer NFS4ERR_WRONGSEC unless SECINFO or SECINFO_NO_NAME follows.
+    /// (RFC 8881 §2.6.3.1): puts and name lookups answer NFS4ERR_WRONGSEC
+    /// where §2.6.3.1.1 places it.
     pub(crate) wrongsec: bool,
     /// The AUTH_SYS user of this RPC, when that is its flavor.
     pub(crate) sys: Option<crate::session::SysCred>,

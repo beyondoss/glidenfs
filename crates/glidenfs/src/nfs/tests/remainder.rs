@@ -246,12 +246,12 @@ fn with_wrongsec(f: &Fixture, request: &Output) -> Result<Output> {
     Ok(out)
 }
 
-// RFC 8881 §2.6.3.1.1.5: under a service the export refuses, a put-filehandle
-// operation answers NFS4ERR_WRONGSEC unless SECINFO or SECINFO_NO_NAME follows
-// it; SEQUENCE and the operations that take no filehandle still run, and SECINFO
-// itself never returns WRONGSEC (R-1).
+// RFC 8881 §2.6.3.1.1: under a service the export refuses, a put-filehandle
+// operation or the name lookup after it answers NFS4ERR_WRONGSEC; SEQUENCE and
+// the operations that take no filehandle still run, and SECINFO itself never
+// returns WRONGSEC (R-1).
 #[test]
-fn a_refused_service_gets_wrongsec_from_put_operations_only() -> Result<()> {
+fn a_refused_service_gets_wrongsec_where_the_rfc_places_it() -> Result<()> {
     let f = Fixture::new()?;
     let ops =
         |req: &Output| -> Result<(u32, Vec<(u32, u32)>)> { result_ops(&with_wrongsec(&f, req)?) };
@@ -263,10 +263,19 @@ fn a_refused_service_gets_wrongsec_from_put_operations_only() -> Result<()> {
     req = f.session_request(&[24, 52, 0])?;
     let (status, ops_) = ops(&req)?;
     assert_eq!((status, ops_.last().copied()), (0, Some((52, 0))));
-    // PUTROOTFH, LOOKUP v000, GETFH: still WRONGSEC at the put.
+    // PUTROOTFH, LOOKUP v000, GETFH: WRONGSEC from the LOOKUP.
     req = f.session_request(&[24, 15, 4, 0x7630_3030, 10])?;
     let (status, ops_) = ops(&req)?;
+    assert_eq!((status, ops_.last().copied()), (10016, Some((15, 10016))));
+    // SAVEFH is looked past: GETFH decides, and the put is refused.
+    req = f.session_request(&[24, 32, 10])?;
+    let (status, ops_) = ops(&req)?;
     assert_eq!((status, ops_.last().copied()), (10016, Some((24, 10016))));
+    // SECINFO_NO_NAME took the filehandle: a LOOKUP has none (§2.6.3.1.1.8).
+    req = f.session_request(&[24, 52, 0, 15, 4, 0x7630_3030])?;
+    // SECINFO_NO_NAME's results are not walked: the LOOKUP is the fourth.
+    let (status, _, count) = header(&with_wrongsec(&f, &req)?)?;
+    assert_eq!((status, count), (10020, 4));
     // The same requests without a refused service never see WRONGSEC.
     let (status, _) = result_ops(&f.dispatch(&f.session_request(&[24, 10])?)?)?;
     assert_ne!(status, 10016);
