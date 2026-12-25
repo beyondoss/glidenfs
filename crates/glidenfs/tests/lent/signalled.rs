@@ -62,7 +62,10 @@ pub(super) fn program(dir: &Path) -> io::Result<()> {
     let began = Instant::now();
     child.kill()?;
     while child.try_wait()?.is_none() {
-        check(|| "a killed program stays".into(), began.elapsed() < AT_ONCE)?;
+        check(
+            || "a killed program stays".into(),
+            began.elapsed() < AT_ONCE,
+        )?;
         thread::sleep(Duration::from_millis(10));
     }
     let killed = began.elapsed();

@@ -31,7 +31,6 @@ mod server;
 mod signals;
 mod slots;
 
-pub(crate) use signals::ends_wait;
 pub use abi::{Header, flag, fopen, opcode};
 pub use call::{Call, Changes, Lock, LockKind};
 pub use mount::{Device, attach, detach};
@@ -39,6 +38,7 @@ pub use notify::Notifier;
 pub use refuse::refuse;
 pub use request::{Request, Waiting};
 pub use server::{serve, up};
+pub(crate) use signals::ends_wait;
 
 /// What both processes must agree on.
 #[derive(Clone, Copy, Debug)]

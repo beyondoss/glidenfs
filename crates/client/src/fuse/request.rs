@@ -131,7 +131,9 @@ impl Shared {
         let started = thread::Builder::new().spawn(move || while shared.end_the_killed() {});
         match started {
             Ok(_) => room.watching = true,
-            Err(e) => log(format_args!("a kill of a waiting program may not be seen: {e}")),
+            Err(e) => log(format_args!(
+                "a kill of a waiting program may not be seen: {e}"
+            )),
         }
     }
 
