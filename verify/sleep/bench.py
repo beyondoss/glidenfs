@@ -225,9 +225,9 @@ class Bench:
         for l in self.launchers:
             l.kill()
         kill_cgroup(CG)
-        self.gfs.kill()
-        for v in self.volumes:
+        for v in self.volumes:  # while GlideFS answers: even a shut down file system touches its device to unmount
             sh("umount", "-l", v.root, check=False)
+        self.gfs.kill()
         time.sleep(2)
         sh("umount", DURABLE)
         sh("dmsetup", "suspend", "durable")
