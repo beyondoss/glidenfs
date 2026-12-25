@@ -127,8 +127,8 @@ def lent(b, plant, cycles):
         attempt(b, "lent", name, "nothing that was sent is lost; unsent changes are applied, or lost with the holder told", back)
 
     def same():
-        differ = {k: (outcomes.get(k + (True,)), outcomes.get(k + (False,))) for k in {o[:2] for o in outcomes}
-                  if outcomes.get(k + (True,)) != outcomes.get(k + (False,))}
+        both = {o[:2] for o in outcomes if o[:2] + (not o[2],) in outcomes}  # a variant not set up is already red
+        differ = {k: (outcomes[k + (True,)], outcomes[k + (False,)]) for k in both if outcomes[k + (True,)] != outcomes[k + (False,)]}
         check(outcomes and not differ, f"asleep and awake differ: {differ}")
         return str(outcomes)
     attempt(b, "lent", "sleep-changes-nothing", "each variant ends the same whether the volume slept or not", same)

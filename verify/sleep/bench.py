@@ -1,7 +1,7 @@
 """The machine the exam runs on: object store, GlideFS, volumes on ext4 on ublk, the launcher, sandboxes and callers.
 Root, on a throwaway machine only. <dir> holds bin/{glidefs,glidenfs,glidenfs-prepare,launcher[-PLANT]},
 kit/{firecracker,vmlinux-x86_64} and out/."""
-import ast, base64, collections, json, os, re, secrets, select, shutil, signal, socket, struct, subprocess, threading, time
+import ast, base64, collections, fcntl, json, os, re, secrets, select, shutil, signal, socket, struct, subprocess, threading, time
 import hashlib, http.client, traceback, urllib.error, urllib.request
 
 WORK = "/srv/sl"                # every parent of a volume root is root's and writable by no one else
@@ -220,6 +220,8 @@ class Bench:
         sh("dmsetup", "suspend", "--noflush", "--nolockfs", "durable")
         sh("dmsetup", "load", "durable", "--table", f"0 {self.sectors} flakey {self.loop} 0 0 1000 1 drop_writes")
         sh("dmsetup", "resume", "durable")
+        for v in self.volumes:
+            v.shut_down()
         for l in self.launchers:
             l.kill()
         kill_cgroup(CG)
@@ -402,6 +404,10 @@ class Volume:
         sh("umount", self.root)
         must("POST", f"/api/exports/{self.name}/drain?{self.q()}")
         must("DELETE", f"/api/exports/{self.name}?{self.q()}")
+
+    def shut_down(self):
+        if os.path.ismount(self.root):
+            shut_down_fs(self.root)
 
     def attached(self):
         return self.name in self.bench.gfs.exports()
@@ -661,6 +667,16 @@ def null_call(port, source=None, limit=200, server=HOST):
         return False
     finally:
         s.close()
+
+
+def shut_down_fs(path):
+    """EXT4_IOC_SHUTDOWN without a log flush: from here the file system writes nothing, so what is only in its page
+    cache is lost, and unmounting it needs no disk."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.ioctl(fd, 0x8004587D, struct.pack("I", 2))
+    finally:
+        os.close(fd)
 
 
 class Mount:
