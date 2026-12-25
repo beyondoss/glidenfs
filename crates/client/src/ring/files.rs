@@ -24,6 +24,8 @@ pub(super) enum Effect {
     },
     /// The length set.
     Truncate { size: u64 },
+    /// Names, which count this much against the holder's cap of bytes.
+    Name(u64),
 }
 
 impl Effect {
@@ -52,20 +54,25 @@ impl Effect {
             Change::Setattr { set, .. } => {
                 set.size.map_or(Self::None, |size| Self::Truncate { size })
             }
-            _ => Self::None,
+            _ => match change.logged_bytes() {
+                0 => Self::None,
+                counted => Self::Name(counted),
+            },
         }
     }
 
-    /// Bytes of data written.
-    pub(super) fn written(self) -> u64 {
+    /// What the entry counts against the holder's cap of bytes
+    /// ([`Change::logged_bytes`]).
+    pub(super) fn counted(self) -> u64 {
         match self {
             Self::Write { length, .. } => length as u64,
+            Self::Name(counted) => counted,
             Self::None | Self::Truncate { .. } => 0,
         }
     }
 
     pub(super) fn is_data(self) -> bool {
-        !matches!(self, Self::None)
+        matches!(self, Self::Write { .. } | Self::Truncate { .. })
     }
 }
 
@@ -121,7 +128,7 @@ impl Ring {
                     len: length as u64,
                 },
                 Effect::Truncate { size } => Data::Truncate { size },
-                Effect::None => Data::Write { at: 0, len: 0 },
+                Effect::None | Effect::Name(_) => Data::Write { at: 0, len: 0 },
             })
             .collect();
         for run in valid::plan(&data, size_then, offset, end) {

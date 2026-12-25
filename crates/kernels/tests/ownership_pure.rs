@@ -581,3 +581,54 @@ fn nobody_waiting_for_a_lease_starts_the_time_again() {
     let (_, reply) = access(s, NOW + 2 * LEASE.0);
     assert_eq!(reply, Reply::Wait);
 }
+
+fn chain_of(ids: &[u64]) -> Node {
+    ids.iter().copied().map(NodeId).collect()
+}
+
+/// The ids [`is_covered`](glidenfs_kernels::ownership::is_covered) compares.
+fn compares(a: &[NodeId], b: &[NodeId]) -> u64 {
+    if a.len() > b.len() {
+        return 0;
+    }
+    let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    (same + usize::from(same < a.len())) as u64
+}
+
+/// 1,000 opens and a chain of 10, the free folder the last: 999 elsewhere and
+/// one, seen last, in the folder above. A look for each depth, as `lend` made
+/// until it took one pass, costs 9,001 looks and 18,037 ids compared; one pass
+/// costs 1,000 looks and 2,008.
+#[test]
+fn a_grant_looks_at_each_open_once() {
+    let chain = chain_of(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    let mut held: Vec<Node> = (0..999)
+        .map(|i| chain_of(&[1, 99, 3, 4, 5, 6, 7, 8, 9, 10, 1000 + i]))
+        .collect();
+    held.push(chain_of(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 77]));
+
+    let (mut looks, mut ids) = (0u64, 0u64);
+    for depth in 1..=chain.len() {
+        let prefix = &chain[..depth];
+        for open in &held {
+            looks += 1;
+            ids += compares(prefix, open);
+            if open.starts_with(prefix) {
+                break;
+            }
+        }
+    }
+    assert_eq!((looks, ids), (9_001, 18_037));
+
+    assert_eq!(server::used_to(&held, &chain), (Some(9), 2_008));
+    let free = server::lend(
+        &Server::default(),
+        &Vec::new(),
+        &held,
+        &Vec::new(),
+        OwnerId(1),
+        &chain,
+        Millis(0),
+    );
+    assert_eq!(free, Some(10));
+}

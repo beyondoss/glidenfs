@@ -304,7 +304,7 @@ impl Ring {
     /// Of each entry held, oldest first, its stamp and how many bytes of data
     /// it writes.
     pub fn sizes(&self) -> impl Iterator<Item = (&Stamp, u64)> {
-        self.entries.iter().map(|m| (&m.stamp, m.effect.written()))
+        self.entries.iter().map(|m| (&m.stamp, m.effect.counted()))
     }
 
     /// Commit one change. When this returns it has happened.

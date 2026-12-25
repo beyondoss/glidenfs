@@ -18,7 +18,9 @@
 //! 1. the holder sends the name changes (create, rename, link, remove, drop;
 //!    no writes or attributes) of **every** entry it still has, those at or
 //!    before `applied` too, oldest first, as [`procedure::NAMES`] pages of at
-//!    most [`NAMES`] entries, [`NAME_ENTRIES`] in all, one call at a time.
+//!    most [`NAMES`] entries, [`NAME_ENTRIES`] in all, one call at a time. All
+//!    their names are at most the holder's cap of bytes divided by
+//!    [`NAME_WEIGHT`], and a folder is made before anything is made in it.
 //!    [`NamesArgs::before`] says how many went before this page, so a lost or
 //!    repeated page is refused (NFS4ERR_INVAL); `before == 0` starts over. An
 //!    owner with none sends one empty page. The last has
@@ -69,6 +71,10 @@ pub const CHANGED: usize = 4096;
 pub const NAMES: usize = 1024;
 /// The most name changes of one owner: all a holder may have unsent.
 pub const NAME_ENTRIES: usize = 20_000;
+/// What a byte of a name counts against a holder's cap of bytes. So all the
+/// names of a log, symlink targets among them, are at most that cap divided by
+/// this, which is what a server takes of one owner.
+pub const NAME_WEIGHT: u64 = 8;
 /// The most opens, and the most locks, in one page of ADOPT.
 pub const ADOPTS: usize = 256;
 
