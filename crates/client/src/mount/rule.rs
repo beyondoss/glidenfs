@@ -36,7 +36,7 @@ pub(super) struct Note {
 /// Why a lock call had the kernel forget a file's pages.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Forgotten {
-    /// Mapped writes are out: the server may be told the lock is gone, or
+    /// Every write of the file is answered: the lock may be said gone, or
     /// smaller.
     Written,
     /// The lock is had: the program may be told.

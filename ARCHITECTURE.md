@@ -2317,9 +2317,38 @@ kept listings. Four drop a file's pages around a lock held at the server, with
 the lock call parked meanwhile: after the lock is had and before the program
 hears of it, and before the server is told a lock is gone or weaker
 ([`pages.rs`](crates/client/src/mount/pages.rs)). From then on only a kill ends
-the call's wait, so no lock is left behind that the program does not know of. A
-page the kernel was already writing back by itself when the unlock came is not
-waited for.
+the call's wait, so no lock is left behind that the program does not know of.
+
+**A lock is let go only once every write of its file is answered.** Telling the
+kernel to forget does not wait for a page it is already writing back: FUSE ends
+a page's writeback when it has copied it for the request. So the same four
+threads first have an `fdatasync` made of the file, which waits for every WRITE,
+begun or not. A lock of a lent file needs it only if it was a write lock, and
+drops no page. A thread waiting on its own mount cannot be killed, so the
+worker does not make the call: a thread of the supervisor does, asked over a
+socket ([`syncer.rs`](crates/client/src/syncer.rs)). It opens the file by its
+node, so one with no name left is found too. The requests this makes (OPENDIR,
+OPEN, FSYNC, FLUSH, RELEASE) are answered by the worker and reach no server.
+
+**A recall waits the same way.** Dirty mapped pages of a lent file, and pages
+on their way from them, are not in the log, and after the holder hears of the
+recall nothing more is answered here. So when the server asks for a grant, the
+link first has each file under it that is open for writing synced, on a thread
+of its own, and only then tells the holder
+([`talk.rs`](crates/client/src/link/talk.rs)). A file closed but still mapped is
+still open. The wait is at most 10 s a file, then the grant goes back and it is
+logged: a program's call can hold the file's lock in the kernel while it waits
+for the grant. A grant this mount gives back for a call of its own does not
+wait, for the same reason: what it wrote with no lock, `msync` or `close` may
+reach the server after another sandbox reads.
+
+| Failure | What the program gets |
+|---|---|
+| A write under the lock failed | the lock is let go; its `fsync` or `close` says it; logged |
+| The sync could not be made (no supervisor, the mount gone from its target) | the unlock fails with EIO, the lock is still held; logged |
+| The worker dies meanwhile | the successor answers the writes, so the supervisor's call ends; the unlock is made again |
+| A recall's sync not done in 10 s, or not possible | the grant goes back; logged |
+| The supervisor and the worker both die while it waits | the waiting thread stays until the FUSE connection is aborted |
 
 **Who holds which lock.** Taken in this order, never the other way.
 

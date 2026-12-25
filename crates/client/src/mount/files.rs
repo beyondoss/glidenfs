@@ -290,6 +290,7 @@ impl Mount {
                 node: asked.node,
                 grown: None,
                 then: Forgotten::Written,
+                drop_pages: true,
             });
         }
         if lock.kind == LockKind::Unlock {
@@ -301,6 +302,7 @@ impl Mount {
                 node: asked.node,
                 grown: self.grown(asked),
                 then: Forgotten::Locked,
+                drop_pages: true,
             }),
             Err(nfs::Error::Status { status, .. }) if status == glidenfs_wire::status::DENIED => {
                 if wait {

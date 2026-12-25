@@ -5,7 +5,8 @@ use crate::mount::Served;
 use crate::{
     link::{self, Adoption, Ended, File, Identity, Link, LocalOpen},
     log,
-    nfs::{self, OpenId, Route},
+    nfs::{self, Access, OpenId, Route},
+    owner::State,
     sync::lock,
     tree::Handle,
 };
@@ -19,7 +20,7 @@ use std::{
     io,
     sync::{
         Arc, Weak,
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
@@ -67,6 +68,10 @@ impl link::Host for Lent {
 
     fn lent(&self, asked: Handle, fileids: &[u64]) -> Option<Node> {
         self.0.upgrade()?.owner.state().tree.lent(asked, fileids)
+    }
+
+    fn flush(&self, grant: GrantId) -> Option<Arc<AtomicBool>> {
+        self.0.upgrade()?.flush_under(grant)
     }
 
     fn adoption(&self, grant: GrantId) -> Adoption {
@@ -282,6 +287,55 @@ impl Mount {
         );
     }
 
+    /// Before the holder hears that `number` is asked back, after which no
+    /// write is answered here: what its files hold in mapped pages, or on the
+    /// way from them, goes into the log. A file a program closed but still has
+    /// mapped is still open to the kernel, and here.
+    fn flush_under(self: &Arc<Self>, number: GrantId) -> Option<Arc<AtomicBool>> {
+        let mut nodes: Vec<NodeId> = {
+            let state = self.owner.state();
+            let grants = &state.owned.holder().grants;
+            let grant = grants.iter().find(|g| g.number == number)?;
+            if grant.recalled.is_some() {
+                return None;
+            }
+            let under = self.under(&state, number, &grant.node);
+            let written = under.into_iter().filter(|o| o.access != Access::Read);
+            written.map(|open| NodeId(open.node)).collect()
+        };
+        nodes.sort_unstable_by_key(|node| node.0);
+        nodes.dedup_by_key(|node| node.0);
+        if nodes.is_empty() {
+            return None;
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let (written, owner) = (Arc::clone(&done), Arc::clone(&self.owner));
+        self.pages.get()?.flush(nodes, move || {
+            written.store(true, Ordering::Release);
+            owner.poke();
+        });
+        Some(done)
+    }
+
+    /// The opens answered here that only `grant`, of `node`, protects.
+    fn under(&self, state: &State, number: GrantId, node: &Node) -> Vec<nfs::Local> {
+        let locals = self.client.locals().into_iter();
+        let covered = locals.filter(|open| {
+            if self.client.lost(open.id) {
+                return false;
+            }
+            let names = state.tree.named_chains(NodeId(open.node));
+            // Locks on a file of several names go with the first grant given
+            // back, and their opens with them.
+            match names.as_slice() {
+                [] => open.grant == number.0,
+                [one] => is_covered(node, one),
+                many => many.iter().any(|chain| is_covered(node, chain)) || !open.locks.is_empty(),
+            }
+        });
+        covered.collect()
+    }
+
     fn adoption(&self, number: GrantId) -> Adoption {
         let state = self.owner.state();
         let grants = &state.owned.holder().grants;
@@ -289,22 +343,8 @@ impl Mount {
             return Adoption::default();
         };
         let mut adoption = Adoption::default();
-        for open in self.client.locals() {
-            if self.client.lost(open.id) {
-                continue;
-            }
+        for open in self.under(&state, number, node) {
             let of = NodeId(open.node);
-            let names = state.tree.named_chains(of);
-            // Locks on a file of several names go with the first grant given
-            // back, and their opens with them.
-            let under = match names.as_slice() {
-                [] => open.grant == number.0,
-                [one] => is_covered(node, one),
-                many => many.iter().any(|chain| is_covered(node, chain)) || !open.locks.is_empty(),
-            };
-            if !under {
-                continue;
-            }
             let file = state
                 .named(of)
                 .map_or(File::Made(Made(open.node)), File::Held);

@@ -16,6 +16,7 @@ pub use worker::{BOOT_ID, FUSE, Settings, attach, work};
 use caller::Caller;
 
 use crate::{
+    cache,
     fuse::{self, Call, Notifier, Request, reply},
     log,
     nfs::{self, Client, Cred, Unique},
@@ -23,6 +24,7 @@ use crate::{
     probe::{self, Point},
     ring,
     sync::lock,
+    syncer,
     tree::{self, Handle, ROOT},
 };
 use glidenfs_kernels::ownership::{GrantId, NodeId};
@@ -60,12 +62,13 @@ enum Step {
     Park { seen: u64 },
     /// The server says not now: make it again after a pause.
     Again,
-    /// The kernel has to forget the pages of `node` first; `grown` moves its
-    /// length up. The call is made again after.
+    /// The writes of `node` have to be answered, or the kernel to forget its
+    /// pages, first; `grown` moves its length up. The call is made again after.
     Pages {
         node: NodeId,
         grown: Option<pages::Last>,
         then: rule::Forgotten,
+        drop_pages: bool,
     },
 }
 
@@ -321,6 +324,10 @@ impl Mount {
             request.fail(Errno::NOSYS);
             return self.answered(unique);
         };
+        if let Some(reply) = self.of_a_sync(header.pid, &call) {
+            request.reply(&reply);
+            return self.answered(unique);
+        }
         let let_go = || {
             self.let_go(unique);
         };
@@ -338,6 +345,7 @@ impl Mount {
         let told = self.later.get().map(later::Later::told).unwrap_or_default();
         let handled = match self.replayed(&asked, &call) {
             Some(handled) => handled,
+            None if self.unsynced(unique) => Ok(Reply::Fail(Errno::IO)),
             None => self.dispatch(&mut asked, call),
         };
         let step = match handled {
@@ -368,7 +376,12 @@ impl Mount {
                 drop(asked);
                 self.park(request, seen);
             }
-            Step::Pages { node, grown, then } => {
+            Step::Pages {
+                node,
+                grown,
+                then,
+                drop_pages,
+            } => {
                 drop(asked);
                 // Writing pages out is a change of the file, which whatever
                 // this call holds at the server must not be in the way of.
@@ -384,6 +397,8 @@ impl Mount {
                     Some(pages) => pages.forget(pages::Forget {
                         node,
                         grown,
+                        then,
+                        drop_pages,
                         waiting,
                     }),
                     None => drop(waiting),
@@ -412,6 +427,34 @@ impl Mount {
                 }
             }
         }
+    }
+
+    /// The answer to a request that our own `fdatasync` of a file made
+    /// (`syncer.rs`): it asks nothing of anybody.
+    fn of_a_sync(&self, pid: u32, call: &Call<'_>) -> Option<Vec<u8>> {
+        let asked_by_us = || {
+            let pages = self.pages.get();
+            pages.is_some_and(|p| p.asking.is_asking(pid))
+        };
+        match *call {
+            Call::Open { .. } if asked_by_us() => {
+                Some(reply::opened(syncer::HANDLE, cache::OPEN_FLAGS).to_vec())
+            }
+            Call::Fsync { handle, .. }
+            | Call::Flush { handle, .. }
+            | Call::Release { handle, .. }
+                if handle == syncer::HANDLE =>
+            {
+                Some(Vec::new())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the writes `unique` waited for are not known to be answered.
+    fn unsynced(&self, unique: u64) -> bool {
+        let pages = self.pages.get();
+        pages.is_some_and(|p| lock(&p.unsynced).remove(&unique))
     }
 
     fn park(&self, request: Request, seen: u64) {

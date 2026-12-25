@@ -2,6 +2,7 @@
 Each command prints what it saw and exits 1 if a lock let two in or a commit
 was lost."""
 
+import ctypes
 import errno
 import fcntl
 import mmap
@@ -255,6 +256,61 @@ def mapped(mine, theirs, server):
     told(wrong)
 
 
+def flight(mine, theirs, server):
+    """An unlock waits for mapped writes the kernel is already writing back:
+    the server has all of them as soon as it returns."""
+    a = os.open(mine, os.O_RDWR)
+    b = os.open(theirs, os.O_RDWR)
+    pages = mmap.mmap(a, 0)
+    length = len(pages)
+    start = ctypes.CDLL(None, use_errno=True).sync_file_range
+    start.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+    wrong = []
+    for byte in (b"2", b"3", b"4", b"5"):
+        fcntl.lockf(a, fcntl.LOCK_EX)
+        pages[:] = byte * length
+        # SYNC_FILE_RANGE_WRITE: begun, not waited for.
+        same(wrong, "writeback begun", start(a, 0, 0, 2), 0)
+        fcntl.lockf(a, fcntl.LOCK_UN)
+        with open(server, "rb") as file:
+            missing = length - file.read().count(byte)
+        same(wrong, f"round {byte}: bytes the server lacks after the unlock", missing, 0)
+        fcntl.lockf(b, fcntl.LOCK_EX)
+        same(wrong, f"round {byte}: the next holder", os.pread(b, 4096, length - 4096), byte * 4096)
+        fcntl.lockf(b, fcntl.LOCK_UN)
+    told(wrong)
+
+
+def unflushed(mine, theirs):
+    """What is written to a mapping under a lock of a lent file is read by the
+    next holder in another sandbox."""
+    a = os.open(mine, os.O_RDWR)
+    pages = mmap.mmap(a, 0)
+    wrong = []
+    fcntl.lockf(a, fcntl.LOCK_EX)
+    pages[10:16] = b"mapped"
+    fcntl.lockf(a, fcntl.LOCK_UN)
+    # Only now: the other's open is what takes the file back.
+    b = os.open(theirs, os.O_RDWR)
+    fcntl.lockf(b, fcntl.LOCK_SH)
+    same(wrong, "the next holder", os.pread(b, 6, 10), b"mapped")
+    fcntl.lockf(b, fcntl.LOCK_UN)
+    told(wrong)
+
+
+def recalled(mine, theirs):
+    """What is only in a mapping of a lent file, with no lock and the file
+    closed, is written before the file is given back."""
+    a = os.open(mine, os.O_RDWR)
+    pages = mmap.mmap(a, 0)
+    os.close(a)
+    pages[10:16] = b"mapped"
+    b = os.open(theirs, os.O_RDONLY)
+    wrong = []
+    same(wrong, "the other sandbox", os.pread(b, 6, 10), b"mapped")
+    told(wrong)
+
+
 def appended(mine, theirs, server):
     """O_APPEND under a lock, after another sandbox made the file longer: the
     position and the end are right, not only the bytes."""
@@ -281,6 +337,9 @@ commands = {
     "storm": storm,
     "sqlite": sqlite,
     "mapped": mapped,
+    "flight": flight,
+    "unflushed": unflushed,
+    "recalled": recalled,
     "appended": appended,
 }
 commands[sys.argv[1]](*sys.argv[2:])

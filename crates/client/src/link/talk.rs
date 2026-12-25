@@ -23,8 +23,12 @@ use glidenfs_wire::{
     xdr::{Input, Status},
 };
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -143,6 +147,9 @@ pub(super) struct Talk {
     adopting: Option<Adopting>,
     /// Grants to tell the server are given back, until it says it heard.
     releasing: BTreeSet<GrantId>,
+    /// Grants asked back whose files are still being written out: the holder
+    /// hears of the recall once they are, and until then answers here.
+    recalls: BTreeMap<GrantId, Arc<AtomicBool>>,
     given: leaving::Given,
     /// The mount is gone: every grant goes back.
     leaving: bool,
@@ -240,6 +247,7 @@ impl Talk {
             renewing: false,
             adopting: None,
             releasing: BTreeSet::new(),
+            recalls: BTreeMap::new(),
             given: leaving::Given::default(),
             leaving: false,
             released_out: BTreeSet::new(),
@@ -314,6 +322,38 @@ impl Talk {
                 self.releasing.insert(number);
             }
             Tell::NewOwner => self.ended = Some(Ended::NewOwner),
+        }
+        Ok(())
+    }
+
+    /// The server asks for `number` back.
+    fn recalled(&mut self, owner: &Owner, host: &dyn Host, number: GrantId) -> io::Result<()> {
+        if self.recalls.contains_key(&number) {
+            return Ok(());
+        }
+        match host.flush(number) {
+            Some(written) => {
+                self.recalls.insert(number, written);
+                Ok(())
+            }
+            None => self.event(owner, host, Event::Recalled { number }),
+        }
+    }
+
+    /// Tell the holder of the recalls whose writes are in.
+    fn settle(&mut self, owner: &Owner, host: &dyn Host) -> io::Result<()> {
+        let done: Vec<GrantId> = self
+            .recalls
+            .iter()
+            // A thread that never started left the only other hold.
+            .filter(|(_, written)| {
+                written.load(Ordering::Acquire) || Arc::strong_count(written) == 1
+            })
+            .map(|(number, _)| *number)
+            .collect();
+        for number in done {
+            self.recalls.remove(&number);
+            self.event(owner, host, Event::Recalled { number })?;
         }
         Ok(())
     }
@@ -420,6 +460,7 @@ impl Talk {
             self.names(&mut out, owner, session)?;
             return Ok(Turn::Send(out));
         }
+        self.settle(owner, host)?;
         if self.leaving {
             self.hand_back(owner, host)?;
         }
@@ -769,7 +810,7 @@ impl Talk {
                 let recall = coded(wire::Recall::decode(&mut x))?;
                 let number = GrantId(recall.grant.0);
                 log(format_args!("lent: grant {} is asked back", number.0));
-                self.event(owner, host, Event::Recalled { number })?;
+                self.recalled(owner, host, number)?;
             }
             procedure::PROCEED => {
                 coded(wire::Proceed::decode(&mut x))?;
@@ -894,7 +935,7 @@ impl Talk {
                         self.event(owner, host, Event::Renewed { sent, generation })?;
                         for grant in renewed.recalled {
                             let number = GrantId(grant.0);
-                            self.event(owner, host, Event::Recalled { number })?;
+                            self.recalled(owner, host, number)?;
                         }
                         for grant in renewed.stale {
                             let number = GrantId(grant.0);

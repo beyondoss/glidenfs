@@ -155,6 +155,20 @@ fn at_server(
     Script::start(&[case, path(&file)?, path(&theirs)?, path(&server)?])?.ended(case)
 }
 
+/// What was written to a mapping of a lent file and is still only there:
+/// `case` of the script under a lock it let go, or with none at all.
+fn unflushed(case: &str, folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
+    match fs::remove_file(unlent) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    borrow(folder)?;
+    let file = folder.join(case);
+    fs::write(&file, [b'1'; 8192])?;
+    let theirs = other.join(case);
+    Script::start(&[case, path(&file)?, path(&theirs)?])?.ended(case)
+}
+
 /// Processes of both kinds take and let go of locks while the folder is lent,
 /// taken back and lent again.
 fn stormed(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
@@ -275,11 +289,24 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
     let mut failed = Vec::new();
     fs::write(unlent, b"")?;
     fs::create_dir(a)?;
-    let cases: [(&str, &dyn Fn() -> io::Result<()>); 10] = [
+    let cases: [(&str, &dyn Fn() -> io::Result<()>); 13] = [
         ("mapped", &|| {
             let folder = made(a, "mapped")?;
             let at = (&*folder, &*b.join("mapped"), unlent);
             at_server("mapped", at, &export.join("mapped"), &[b'1'; 8192])
+        }),
+        ("flight", &|| {
+            let folder = made(a, "flight")?;
+            let at = (&*folder, &*b.join("flight"), unlent);
+            at_server("flight", at, &export.join("flight"), &vec![b'1'; 32 << 20])
+        }),
+        ("unflushed", &|| {
+            let folder = made(a, "unflushed")?;
+            unflushed("unflushed", &folder, &b.join("unflushed"), unlent)
+        }),
+        ("recalled", &|| {
+            let folder = made(a, "recalled")?;
+            unflushed("recalled", &folder, &b.join("recalled"), unlent)
         }),
         ("appended", &|| {
             let folder = made(a, "appended")?;

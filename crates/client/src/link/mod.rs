@@ -79,6 +79,12 @@ pub trait Host: Send + Sync {
     /// `asked`, which the server names by the fileids from the export root to
     /// it. None: it is no folder the holder knows.
     fn lent(&self, asked: Handle, fileids: &[u64]) -> Option<Node>;
+    /// `grant` is asked back: have every write of a file it covers that is
+    /// still only in the guest's kernel answered here. None: there is none to
+    /// wait for. Else the flag goes up once they are, and the link is poked.
+    fn flush(&self, _grant: GrantId) -> Option<Arc<AtomicBool>> {
+        None
+    }
     /// What `grant` alone protects.
     fn adoption(&self, grant: GrantId) -> Adoption;
     /// The server cannot tell which folder a file of the change at `at` is

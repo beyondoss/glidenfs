@@ -25,6 +25,7 @@ pub mod probe;
 pub mod ring;
 pub mod supervisor;
 mod sync;
+mod syncer;
 pub mod tree;
 
 /// The first 8 bytes of the hash of `bytes`.
