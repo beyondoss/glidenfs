@@ -156,6 +156,16 @@ fn mount_of(dir: &Path, folder: &Path) -> io::Result<String> {
     Ok(name.to_string_lossy().into_owned())
 }
 
+/// A descriptor of `folder`, and the path to it through that descriptor. A
+/// lent folder is worked in like this with the server silent: the folders above
+/// need not be lent to this mount, and a path through one that is not asks the
+/// server. The path holds while the descriptor is open.
+fn within(folder: &Path) -> io::Result<(File, PathBuf)> {
+    let held = File::open(folder)?;
+    let path = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+    Ok((held, path))
+}
+
 /// Work in `folder` until it is lent: a file is made with the server stopped,
 /// and one written and synced reaches the server by APPLY and no plain way.
 fn borrow(folder: &Path) -> io::Result<()> {
@@ -168,11 +178,8 @@ fn borrow(folder: &Path) -> io::Result<()> {
             break;
         }
         let probe = folder.join(format!("probe{attempt}"));
-        // Through a descriptor: the folders above need not be lent to this
-        // mount, and a path through one that is not asks the server.
-        let held = File::open(folder)?;
-        let made = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()))
-            .join(format!("probe{attempt}"));
+        let (_held, path) = within(folder)?;
+        let made = path.join(format!("probe{attempt}"));
         let alone = without_server(move || fs::write(made, b"probe"))?;
         fs::remove_file(&probe)?;
         if alone.is_some() {

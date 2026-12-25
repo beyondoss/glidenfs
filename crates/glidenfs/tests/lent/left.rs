@@ -1,6 +1,8 @@
 //! An unmount hands everything back, so the next mount waits for nothing; and
 //! with a server that does not answer it still ends.
-use super::{PID, borrow, check, mounted, rare, signal_server, through, unmounted, variable};
+use super::{
+    PID, borrow, check, mounted, rare, signal_server, through, unmounted, variable, within,
+};
 use rustix::process::Signal;
 use std::{
     fs::{self, File},
@@ -27,10 +29,11 @@ pub(super) fn backlog(dir: &Path) -> io::Result<()> {
     let folder = dir.join("e").join("backlog");
     fs::create_dir(&folder)?;
     borrow(&folder)?;
+    let (_held, path) = within(&folder)?;
     let cut = dir.join("cut");
     fs::write(&cut, b"")?;
     for i in 0..BACKLOG {
-        fs::write(folder.join(format!("{i}")), format!("{i}"))?;
+        fs::write(path.join(format!("{i}")), format!("{i}"))?;
     }
     fs::write(dir.join("slow"), b"")?;
     fs::remove_file(&cut)
