@@ -1,6 +1,8 @@
 //! What the kernel reads back, laid out as `fuse.h` has it.
 use super::{Lock, abi::packed};
+use crate::privileges::SET_ID;
 use glidenfs_wire::attr::Time;
+use rustix::fs::FileType;
 use std::time::Duration;
 
 /// `struct fuse_attr`.
@@ -53,23 +55,39 @@ fn attr(a: &Stat) -> [u8; 88] {
     ])
 }
 
+/// How long the kernel may trust the attributes `a`, told with `valid`: not at
+/// all for a file with a set-id bit. A WRITE takes those
+/// ([`privileges`](crate::privileges)), but after one the kernel holds only
+/// size and times to be old, and answers `statx` for the mode alone from what
+/// it was told before.
+fn kept(valid: Duration, a: &Stat) -> Duration {
+    let program = FileType::from_raw_mode(a.mode) == FileType::RegularFile;
+    if program && a.mode & SET_ID != 0 {
+        Duration::ZERO
+    } else {
+        valid
+    }
+}
+
 /// A name's answer: the node, and for how long the kernel may trust the name
 /// and the attributes.
 pub fn entry(node: u64, generation: u64, valid: Duration, a: &Stat) -> [u8; 128] {
     let (seconds, nanos) = (valid.as_secs(), valid.subsec_nanos());
+    let attrs = kept(valid, a);
     packed(&[
         &node.to_ne_bytes(),
         &generation.to_ne_bytes(),
         &seconds.to_ne_bytes(),
-        &seconds.to_ne_bytes(),
+        &attrs.as_secs().to_ne_bytes(),
         &nanos.to_ne_bytes(),
-        &nanos.to_ne_bytes(),
+        &attrs.subsec_nanos().to_ne_bytes(),
         &attr(a),
     ])
 }
 
 /// GETATTR's and SETATTR's answer.
 pub fn attributes(valid: Duration, a: &Stat) -> [u8; 104] {
+    let valid = kept(valid, a);
     packed(&[
         &valid.as_secs().to_ne_bytes(),
         &valid.subsec_nanos().to_ne_bytes(),
@@ -170,5 +188,43 @@ impl Dirents {
     /// The reply.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The attributes' validity as GETATTR's and LOOKUP's answers say it, and
+    /// the name's.
+    fn said(mode: u32) -> (u64, u64, u64) {
+        let (valid, a) = (
+            Duration::from_secs(1),
+            Stat {
+                mode,
+                ..Stat::default()
+            },
+        );
+        let word = |bytes: &[u8], at: usize| {
+            let word = bytes.get(at..at + 8).and_then(|w| w.try_into().ok());
+            word.map_or(u64::MAX, u64::from_ne_bytes)
+        };
+        let entry = entry(1, 0, valid, &a);
+        (
+            word(&attributes(valid, &a), 0),
+            word(&entry, 24),
+            word(&entry, 16),
+        )
+    }
+
+    #[test]
+    fn a_file_with_a_set_id_bit_is_asked_about_each_time() {
+        for mode in [0o104_644, 0o102_644, 0o106_755] {
+            assert_eq!(said(mode), (0, 0, 1), "{mode:o}");
+        }
+        // No set-id bit; a set-group-id folder, which no write changes.
+        for mode in [0o100_755, 0o101_644, 0o042_775] {
+            assert_eq!(said(mode), (1, 1, 1), "{mode:o}");
+        }
     }
 }

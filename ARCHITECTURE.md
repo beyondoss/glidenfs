@@ -479,6 +479,11 @@ applies size, owner, mode, then times.
 `CAP_FSETID` is effective only around a uid-0 caller's chmod and chown: root
 keeps a setgid on a file whose group it is not in, as with nfsd; anyone else's
 chmod drops it; and a write clears set-ID bits, root's too.
+The client drops them from a write only where the kernel asks, which is from a
+program without `CAP_FSETID`, so in a lent folder root's write keeps them there
+and loses them when the server writes it. The kernel is told to keep no
+attributes of a file with such a bit: after a WRITE it holds only size and
+times to be old, and would answer `statx` for the mode alone with the old bits.
 It is also effective around the server's own chmod and chown of a change from a
 holder's log: the server is in no group of the volume's, and the holder has
 already decided, by its program's groups, who keeps the bit.
