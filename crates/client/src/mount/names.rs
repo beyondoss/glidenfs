@@ -10,7 +10,7 @@ use crate::{
     fuse::{Changes, reply},
     nfs::{self, How, OpenId, Special},
     privileges::{self, SetId},
-    tree::{Handle, Mark},
+    tree::{self, Handle, Mark},
 };
 use glidenfs_kernels::ownership::NodeId;
 use glidenfs_wire::{attr::FileType, owner::SetAttr};
@@ -80,7 +80,7 @@ impl Mount {
                 .forget(node, count)
                 .and_then(|()| state.tree.evict(node));
             if let Err(e) = forgotten
-                && e.kind() != std::io::ErrorKind::NotFound
+                && !matches!(e, tree::Error::Unknown)
             {
                 crate::log(format_args!("a node could not be forgotten: {e}"));
             }

@@ -22,7 +22,7 @@ use crate::{
     probe::{self, Point},
     ring,
     sync::lock,
-    tree::{Handle, ROOT},
+    tree::{self, Handle, ROOT},
 };
 use glidenfs_kernels::ownership::{GrantId, NodeId};
 use glidenfs_wire::attr::Attr;
@@ -71,11 +71,18 @@ impl Step {
     /// holder.
     fn io(error: &io::Error) -> Self {
         log(format_args!("what is kept: {error}"));
-        Self::fail(match error.kind() {
-            io::ErrorKind::OutOfMemory => Errno::NFILE,
-            io::ErrorKind::NotFound => Errno::STALE,
-            _ => Errno::IO,
+        let refused = error.get_ref().and_then(|e| e.downcast_ref());
+        Self::fail(match refused {
+            Some(tree::Error::Full) => Errno::NFILE,
+            Some(tree::Error::Unknown) => Errno::STALE,
+            Some(tree::Error::Io(_)) | None => Errno::IO,
         })
+    }
+}
+
+impl From<tree::Error> for Step {
+    fn from(error: tree::Error) -> Self {
+        Self::io(&error.into())
     }
 }
 
@@ -209,7 +216,11 @@ impl Mount {
             }
             let mut known = lock(&mount.opens);
             for (id, held) in opens {
-                let handle = Handle(held.try_into().unwrap_or_default());
+                let held = held.try_into().map_err(|_| {
+                    let why = "a kept handle of the wrong length";
+                    io::Error::new(io::ErrorKind::InvalidData, why)
+                })?;
+                let handle = Handle(held);
                 if let Some(node) = state.tree.of_handle(handle) {
                     known.insert(id.0, Served::of(node));
                 }
@@ -285,7 +296,7 @@ impl Mount {
             }
         };
         let handle = handle(&node.handle)?;
-        self.owner.state().tree.root(handle, node.attr)
+        Ok(self.owner.state().tree.root(handle, node.attr)?)
     }
 
     fn run(&self, request: Request) {

@@ -37,7 +37,7 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
         ..Attr::default()
     };
     tree.root(Handle([1; 16]), root)?;
-    tree.listed(ROOT)?;
+    tree.filled(ROOT, GrantId(1))?;
     let old = tree.learn(
         ROOT,
         b"old",
@@ -154,8 +154,8 @@ fn a_full_table_drops_only_what_nothing_uses() -> io::Result<()> {
     assert!(tree.attr(open).is_some() && tree.attr(changed).is_some());
     let next = learnt(&mut tree, 18)?;
     tree.looked_up(next)?;
-    let full = learnt(&mut tree, 19).map_err(|e| e.kind());
-    assert_eq!(full, Err(io::ErrorKind::OutOfMemory));
+    let full = learnt(&mut tree, 19);
+    assert!(matches!(full, Err(Error::Full)), "{full:?}");
     Ok(())
 }
 

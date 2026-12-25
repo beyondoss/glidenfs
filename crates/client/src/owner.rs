@@ -581,11 +581,11 @@ impl State {
         let awaited = |stamp: &Stamp| serving.awaits(boot, stamp);
         self.owned.release(unhandled, awaited, |leaving| match leaving {
             Leaving::Write { stamp, time, end } => {
-                tree.lay_write(stamp.position, stamp.node, time, end)
+                Ok(tree.lay_write(stamp.position, stamp.node, time, end)?)
             }
             Leaving::Read(entry) => {
                 let (time, change) = entry.change()?;
-                tree.lay(entry.stamp.position, entry.stamp.node, time, &change)
+                Ok(tree.lay(entry.stamp.position, entry.stamp.node, time, &change)?)
             }
         })
     }
