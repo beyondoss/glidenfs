@@ -275,8 +275,14 @@ fn killed(dir: &Path, folder: &Path, export: &Path) -> io::Result<()> {
     )?;
     let began = Instant::now();
     loop {
-        let there = contents(export)?;
-        if there == contents(folder)? {
+        // The server is still applying: a name it listed can be renamed before
+        // it is opened. That is not the same yet. The mount has no such excuse.
+        let there = match contents(export) {
+            Ok(there) => Some(there),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if there.as_ref() == Some(&contents(folder)?) {
             return Ok(());
         }
         check(
@@ -743,10 +749,19 @@ fn parent() -> io::Result<()> {
     }
     if wanted("forgotten") {
         rare::run(&dir, "before-forgotten", server.id())?;
+        let mut lost = rare::command(&dir, "lost-forgotten", server.id())?.spawn()?;
+        let began = Instant::now();
+        while !dir.join("opened").exists() {
+            check(
+                || "the folder was not opened".into(),
+                began.elapsed() < PATIENCE && lost.try_wait()?.is_none(),
+            )?;
+            thread::sleep(Duration::from_millis(10));
+        }
         server.kill()?;
         let forgotten = forget_owners(server.root())?;
         check(|| "the server kept no owners".into(), forgotten > 0)?;
-        let mut lost = rare::command(&dir, "lost-forgotten", server.id())?.spawn()?;
+        fs::write(dir.join("down"), "")?;
         let began = Instant::now();
         while !dir.join("written").exists() {
             check(
