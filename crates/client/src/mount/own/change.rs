@@ -1,9 +1,10 @@
 //! One change of a lent folder, logged: the entry is the commit.
 use super::{Asked, Mount, Named, Step};
+use crate::mount::rule::go_after;
 use crate::{holder::Draft, owner::State, ring::Stamp, tree::Handle};
 use glidenfs_kernels::ownership::{
     CrossId, NodeId,
-    holder::{Answer, Call, Kind, Saved},
+    holder::{Answer, Call, Kind},
 };
 use glidenfs_wire::{
     attr::Time,
@@ -122,10 +123,8 @@ impl Mount {
             }
             Answer::After { upto, .. } => {
                 self.owner.stir(state);
-                match state.owned.saved(upto) {
-                    Saved::Yes => Ok(Appended::Elsewhere),
-                    _ => Err(Step::Park { seen }),
-                }
+                go_after(state.owned.saved(upto), seen)?;
+                Ok(Appended::Elsewhere)
             }
             Answer::Server => Err(Step::fail(Errno::IO)),
         }

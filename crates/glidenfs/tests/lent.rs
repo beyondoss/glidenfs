@@ -683,8 +683,10 @@ fn parent() -> io::Result<()> {
     if wanted("crossed") {
         let way = through(server.address(), dir.join("cut"))?;
         let k = mounted(&dir, "k", way)?;
-        rare::run(&dir, "crossed", server.id())?;
+        let done = rare::run(&dir, "crossed", server.id());
+        // Also after a failure: a mount left behind keeps the test from ending.
         unmounted(&dir, "k", k)?;
+        done?;
     }
     if wanted("stale") {
         let way = through(server.address(), dir.join("cut"))?;

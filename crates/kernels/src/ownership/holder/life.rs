@@ -10,9 +10,9 @@ use super::log;
 use super::log::{synced, truncate};
 use super::{Holder, Tell, remap};
 #[cfg(verus_keep_ghost)]
-use super::{moved, same_crossings};
-#[cfg(verus_keep_ghost)]
 use super::{end, inv};
+#[cfg(verus_keep_ghost)]
+use super::{moved, same_crossings};
 use crate::ownership::{Boot, Millis, Position};
 
 verus! {

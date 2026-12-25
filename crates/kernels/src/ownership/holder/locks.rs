@@ -7,10 +7,10 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::{Answer, Holder, Lock};
-use crate::ownership::{CrossId, GrantId, LockId};
 #[cfg(verus_keep_ghost)]
 use super::has_crossing;
+use super::{Answer, Holder, Lock};
+use crate::ownership::{CrossId, GrantId, LockId};
 
 verus! {
 

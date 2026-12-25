@@ -6,6 +6,7 @@ use std::{
     fs::{self, File},
     io,
     path::Path,
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
@@ -59,7 +60,18 @@ pub(crate) fn run(dir: &Path, export: &Path) -> io::Result<()> {
     // The name made anew with the server stopped: the folder was lent, so the
     // above was about that, and nothing of the delete still holds the name.
     let (_descriptor, inside) = within(&inside)?;
+    // A name still held keeps the write waiting for ever: a new worker ends
+    // the record, so that this fails and does not hang.
+    let worker = fs::read_to_string(dir.join("pid-k"))?;
+    let (written, waiting) = mpsc::channel::<()>();
+    let rescue = thread::spawn(move || {
+        if waiting.recv_timeout(Duration::from_secs(10)) == Err(RecvTimeoutError::Timeout) {
+            drop(signal(&worker, Signal::KILL));
+        }
+    });
     let alone = without_server(move || fs::write(inside.join(NAME), b""))?.is_some();
+    drop(written);
+    rescue.join().map_err(|_| io::Error::other("the rescue panicked"))?;
     println!("LENT a delete over a kill: told {answer:?}, the folder lent: {alone}");
     check(
         || format!("the delete ran, and its program was told: {answer:?}"),

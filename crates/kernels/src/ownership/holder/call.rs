@@ -9,14 +9,14 @@ use crate::ownership::room::{Takes, takes};
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::has_crossing;
 use super::locks::{lock_at, unlocked};
 #[cfg(verus_keep_ghost)]
 use super::log;
 use super::{Cause, Clock, Crossing, Entry, Held, Holder, Lock, Node, Room, is_covered, log_end};
 #[cfg(verus_keep_ghost)]
 use super::{covered, crossed_by, end, enough, holds_back, inv, same_held};
-#[cfg(verus_keep_ghost)]
-use super::has_crossing;
 #[cfg(verus_keep_ghost)]
 use crate::ownership::NodeId;
 #[cfg(verus_keep_ghost)]

@@ -12,7 +12,8 @@ use glidenfs_kernels::ownership::{
 
 use crate::silent;
 use crate::world::{
-    Action, At, BORDER, Change, Cross, Flight, Msg, OTHER, PLAIN, Paused, Scenario, TICK, Use, World, oid,
+    Action, At, BORDER, Change, Cross, Flight, Msg, OTHER, PLAIN, Paused, Scenario, TICK, Use,
+    World, oid,
 };
 
 impl World {
@@ -175,8 +176,7 @@ impl World {
 
     /// Whether the rename sent beside the log may run now.
     pub fn ready(&self, h: usize) -> bool {
-        matches!(self.holders[h].blocked, Some((_, Some(_))))
-            && self.saved(h) == Some(Saved::Yes)
+        matches!(self.holders[h].blocked, Some((_, Some(_)))) && self.saved(h) == Some(Saved::Yes)
     }
 
     fn saved(&self, h: usize) -> Option<Saved> {

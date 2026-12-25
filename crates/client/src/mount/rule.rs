@@ -59,6 +59,17 @@ pub(super) fn key(state: &State, folder: NodeId, name: &[u8]) -> Node {
 /// the server while it holds a lent folder.
 pub(super) struct LetGo(());
 
+/// What a request at the server does now, `saved` being whether the server
+/// holds what it goes after.
+pub(super) fn go_after(saved: Saved, seen: u64) -> Result<(), Step> {
+    match saved {
+        Saved::Yes => Ok(()),
+        Saved::NotYet => Err(Step::Park { seen }),
+        // It was lost: the server never gets it, and waiting would not end.
+        Saved::Lost => Err(Step::fail(Errno::IO)),
+    }
+}
+
 /// Where the kernel sends a call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Ruling {
@@ -123,12 +134,8 @@ impl Mount {
             Answer::After { upto, .. } => {
                 let saved = state.owned.saved(upto);
                 self.owner.stir(&mut state);
-                match saved {
-                    Saved::Yes => Ok(Ruling::Server),
-                    Saved::NotYet => Err(Step::Park { seen }),
-                    // What it was to go after is lost.
-                    Saved::Lost => Err(Step::fail(Errno::IO)),
-                }
+                go_after(saved, seen)?;
+                Ok(Ruling::Server)
             }
             Answer::Wait => Err(Step::Park { seen }),
             Answer::Local => Ok(Ruling::Owned),
@@ -138,11 +145,7 @@ impl Mount {
     /// Put a call that no log entry finishes to the holder's kernel: whether
     /// it is answered here. One held as a request at the server waits for the
     /// log it is to go after.
-    pub(super) fn answered_here(
-        &self,
-        state: &mut State,
-        call: Call,
-    ) -> Result<bool, Step> {
+    pub(super) fn answered_here(&self, state: &mut State, call: Call) -> Result<bool, Step> {
         let seen = state.ends();
         match state.call(call, None, self.owner.clock())? {
             Answer::Local => Ok(true),
@@ -150,10 +153,8 @@ impl Mount {
             Answer::Wait => Err(Step::Park { seen }),
             Answer::After { upto, .. } => {
                 self.owner.stir(state);
-                match state.owned.saved(upto) {
-                    Saved::Yes => Ok(false),
-                    _ => Err(Step::Park { seen }),
-                }
+                go_after(state.owned.saved(upto), seen)?;
+                Ok(false)
             }
         }
     }
@@ -169,7 +170,9 @@ impl Mount {
     pub(super) fn cross_done(&self, unique: u64) {
         let id = CrossId(unique);
         // Asked first: an event wakes every parked call.
-        if self.owner.holder(|h| h.crossings.iter().any(|c| c.id == id))
+        if self
+            .owner
+            .holder(|h| h.crossings.iter().any(|c| c.id == id))
             && let Err(e) = self.owner.event(Event::Crossed { id }, self.owner.clock())
         {
             crate::log(format_args!("a finished request could not be kept: {e}"));
@@ -185,5 +188,21 @@ impl Mount {
 
     pub(super) fn remember(&self, unique: u64, change: impl FnOnce(&mut Note)) {
         change(crate::sync::lock(&self.notes).entry(unique).or_default());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mount::Reply;
+
+    #[test]
+    fn a_request_whose_log_was_lost_fails() {
+        assert!(go_after(Saved::Yes, 1).is_ok());
+        let waits = go_after(Saved::NotYet, 1);
+        assert!(matches!(waits, Err(Step::Park { seen: 1 })), "{waits:?}");
+        let lost = go_after(Saved::Lost, 1);
+        let failed = matches!(lost, Err(Step::Done(Reply::Fail(Errno::IO))));
+        assert!(failed, "{lost:?}");
     }
 }

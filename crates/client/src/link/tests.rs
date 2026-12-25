@@ -863,7 +863,7 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
                 continue;
             }
             let rename = Call {
-                id: CrossId(u64::from(from)),
+                id: CrossId(from),
                 names: vec![vec![ROOT, NodeId(from)], vec![ROOT, NodeId(to)]],
                 links: 1,
                 opened: None,
