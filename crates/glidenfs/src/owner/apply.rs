@@ -239,13 +239,7 @@ impl Ownership {
             Where::Unplaced => return Ok(Ran::Unplaced { at: args.at }),
             Where::Known(planned) => planned,
         };
-        let (reply, effects) = self.step(Event::Change {
-            owner,
-            boot: Boot(caller.boot),
-            number,
-            seq,
-        })?;
-        self.apply(&export.core, effects)?;
+        let reply = self.start(export, owner, Boot(caller.boot), number, seq)?;
         let Reply::Apply { seq } = reply else {
             return not_next(reply, caller.boot, again(&made, &args.change, seq));
         };
@@ -276,6 +270,31 @@ impl Ownership {
             self.apply(&export.core, effects)?;
         }
         Ok(outcome.booted(caller.boot))
+    }
+
+    /// Tell the kernel a change came: whether it is to run.
+    fn start(
+        &self,
+        export: &Export,
+        owner: OwnerId,
+        boot: Boot,
+        number: GrantId,
+        seq: Position,
+    ) -> Result<Reply> {
+        let (reply, effects) = self.step(Event::Change {
+            owner,
+            boot,
+            number,
+            seq,
+        })?;
+        let saved = self.apply(&export.core, effects);
+        // Noted as started and not run: the kernel must hear that it was not,
+        // or every later change and the next boot wait for it for ever.
+        if let (Reply::Apply { seq }, Err(status)) = (&reply, &saved) {
+            self.postponed(export, owner, *seq, *status)?;
+        }
+        saved?;
+        Ok(reply)
     }
 
     /// Tell the kernel the change ran, or could not.
