@@ -794,13 +794,15 @@ fn set_id(dir: &Path, export: &Path) -> io::Result<()> {
     let at_server = export.join("v000/setid-user/left-6644-oflag=direct");
     let mode = fs::metadata(at_server)?.mode() & 0o7777;
     check(|| format!("the server holds {mode:o}"), mode == 0o2644)?;
-    // Root's write is replayed by the server: this fixture's is not confined
-    // and keeps the bits, a confined one has no CAP_FSETID and drops them.
-    // Said, not judged.
+    // Root's write keeps them at the server too. This fixture's server is not
+    // confined; `volume::disk::entry` holds a confined one to it.
     File::open(lent.join("setid-root"))?.sync_all()?;
     let at_server = export.join("v000/setid-root/left-6644-oflag=direct");
     let mode = fs::metadata(at_server)?.mode() & 0o7777;
-    println!("MOUNTED root's write in the lent folder, at the server: {mode:o}");
+    check(
+        || format!("the server holds {mode:o} after root's write"),
+        mode == 0o6644,
+    )?;
 
     let server = Server::new("mounted-setid")?;
     let other = server.root().with_extension("mount");
