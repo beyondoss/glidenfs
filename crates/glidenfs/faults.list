@@ -46,6 +46,7 @@ staged_cleared_beside_a_running_server
 owners_staged_name_not_recorded
 mode_set_after_create_unflushed
 powercut_create_parent_nosync
+powercut_staged_recorded_late
 powercut_link_nosync
 powercut_setsize_nosync
 powercut_filesync_write_nosync

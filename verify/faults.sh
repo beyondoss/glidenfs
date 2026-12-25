@@ -104,6 +104,13 @@ powercut() {
         why+=" it does not build;"
         return
     fi
+    if [[ $flags == *--staged* ]]; then
+        # The owner's creates are applied by the crate's own test binary.
+        out=$(cargo test --locked --release -p glidenfs --features fixture --lib --no-run --message-format=json 2>/dev/null |
+            sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
+        { [ -n "$out" ] && cargo build --locked --release -p glidenfs-prepare >/dev/null 2>&1; } || { why+=" it does not build;"; return; }
+        flags=${flags/--staged/--staged $out}
+    fi
     port=$((port + 400))
     # shellcheck disable=SC2086 # the flags are words
     sudo -n -E env "PATH=$PATH" python3 -B verify/powercut/powercut.py all --work "/var/tmp/pc-$name" \
