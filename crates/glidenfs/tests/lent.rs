@@ -890,7 +890,7 @@ fn parent() -> io::Result<()> {
         rare::run(&dir, "before-forgotten", server.id())?;
         let mut lost = rare::command(&dir, "lost-forgotten", server.id())?.spawn()?;
         let began = Instant::now();
-        while !dir.join("opened").exists() {
+        while !dir.join("opened-forgotten").exists() {
             check(
                 || "the folder was not opened".into(),
                 began.elapsed() < PATIENCE && lost.try_wait()?.is_none(),
@@ -948,7 +948,7 @@ fn parent() -> io::Result<()> {
     if wanted("named") {
         let mut named = rare::command(&dir, "named", server.id())?.spawn()?;
         let began = Instant::now();
-        while !dir.join("opened").exists() {
+        while !dir.join("opened-named").exists() {
             check(
                 || "no file was opened".into(),
                 began.elapsed() < LENDS && named.try_wait()?.is_none(),

@@ -666,7 +666,7 @@ fn kept_its_name(dir: &Path, holder: &Path, other: &Path, export: &Path) -> io::
     let open = File::create(holder.join("held-open"))?;
     open.write_all_at(b"before", 0)?;
     open.sync_all()?;
-    fs::write(dir.join("opened"), b"")?;
+    fs::write(dir.join("opened-named"), b"")?;
     until("the server restarted", LONG, || {
         dir.join("restarted-named").exists()
     })?;
@@ -977,7 +977,7 @@ fn lost_forgotten(dir: &Path, holder: &Path) -> io::Result<()> {
     // Opened while the server answers: only the folder is lent, so a path to
     // it through the folders above asks the server.
     let held = File::open(holder)?;
-    fs::write(dir.join("opened"), "")?;
+    fs::write(dir.join("opened-forgotten"), "")?;
     until("the server is down", PATIENCE, || dir.join("down").exists())?;
     let holder = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
     let unsent = File::create(holder.join("unsent"))?;
@@ -1076,8 +1076,16 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "saved-o" => super::crashed::saved(&in_i("o")),
         "given-back-i" => super::crashed::given_back(&in_i("i"), &in_i("ir")),
         "given-back-o" => super::crashed::given_back(&in_i("o"), &in_i("or")),
-        "restored-i" => super::crashed::after_restore(&in_i("i"), &export.join("restored-i")),
-        "restored-o" => super::crashed::after_restore(&in_i("o"), &export.join("restored-o")),
+        "restored-i" => super::crashed::after_restore(
+            &in_i("i"),
+            &export.join("restored-i"),
+            &dir.join("said-i"),
+        ),
+        "restored-o" => super::crashed::after_restore(
+            &in_i("o"),
+            &export.join("restored-o"),
+            &dir.join("said-o"),
+        ),
         "before-both" => {
             super::crashed::before_both(&dir.join("m").join("both"), &export.join("both"))
         }

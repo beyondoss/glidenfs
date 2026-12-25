@@ -1,8 +1,8 @@
 //! A guest, a server or both crash with changes unsaved. Saving goes on, and
 //! nothing is told it is saved that is not.
 use super::{
-    PATIENCE, borrow, check, forget_owners, joined, mounted, mounted_saying, rare, server::Server,
-    signal_server, unmounted, variable,
+    LENDS, PATIENCE, borrow, check, forget_owners, joined, mounted, mounted_saying, rare,
+    server::Server, signal_server, unmounted, variable,
 };
 use rustix::process::Signal;
 use std::{
@@ -269,7 +269,14 @@ pub(super) fn restored(dir: &Path, server: &mut Server) -> io::Result<()> {
             copy(&kept, &copied)?;
         }
         rare::run(dir, &format!("given-back-{name}"), server.id())?;
+        // Open at the server when it dies, and closed while it is down: the
+        // CLOSE fails, and must not leave the holder waiting for it for good.
+        let open = File::open(dir.join(name).join(format!("restored-{name}/second")))?;
         server.kill()?;
+        let closing = thread::spawn(move || {
+            drop(open);
+            io::Result::Ok(())
+        });
         if older {
             copy(&copied, &kept)?;
         } else {
@@ -277,7 +284,11 @@ pub(super) fn restored(dir: &Path, server: &mut Server) -> io::Result<()> {
             check(|| "the server kept no owners".into(), forgotten > 0)?;
         }
         server.restart()?;
-        rare::run(dir, &format!("restored-{name}"), server.id())?;
+        joined("closing", closing)?;
+        if let Err(e) = rare::run(dir, &format!("restored-{name}"), server.id()) {
+            println!("LENT {name} said: {}", fs::read_to_string(&said)?);
+            return Err(e);
+        }
         unmounted(dir, name, holder)?;
         unmounted(dir, reader, other)?;
         let said = fs::read_to_string(said)?;
@@ -319,9 +330,21 @@ pub(super) fn given_back(holder: &Path, elsewhere: &Path) -> io::Result<()> {
 
 /// The holder is lent the folder again, and what it saves then reaches the
 /// server.
-pub(super) fn after_restore(holder: &Path, export: &Path) -> io::Result<()> {
-    let (holder, export) = (holder.to_path_buf(), export.to_path_buf());
+pub(super) fn after_restore(holder: &Path, export: &Path, said: &Path) -> io::Result<()> {
+    let (holder, export, said) = (
+        holder.to_path_buf(),
+        export.to_path_buf(),
+        said.to_path_buf(),
+    );
     bounded("saving after the table of owners went back", move || {
+        // The holder learns of its loss when it next asks for a folder, and
+        // what is open then fails: so these writes may, and the saving that
+        // is checked begins once the loss is said.
+        rare::until("the loss to be said", LENDS, || {
+            let _written = fs::write(holder.join("asking"), b"asking");
+            let _removed = fs::remove_file(holder.join("asking"));
+            fs::read_to_string(&said).is_ok_and(|said| said.contains("that it had saved: lost"))
+        })?;
         borrow(&holder)?;
         let file = File::create(holder.join("after"))?;
         file.write_all_at(b"after", 0)?;
