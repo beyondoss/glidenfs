@@ -487,8 +487,18 @@ impl Ring {
         self.data.clear();
         self.released += 1;
         self.end = PAGE;
-        self.owner = disk::new_identity(&self.folder)?;
+        self.owner = disk::new_identity(&self.folder, Some(self.owner))?;
         Ok(self.owner)
+    }
+
+    /// The owner id set aside whose grants the server has not all got back.
+    pub fn spent(&self) -> io::Result<Option<OwnerId>> {
+        disk::spent(&self.folder)
+    }
+
+    /// The server has back every grant it gave `owner`.
+    pub fn returned(&self, owner: OwnerId) -> io::Result<()> {
+        disk::returned(&self.folder, owner)
     }
 
     /// Forget every entry and take a new owner id: the server holds nothing of
@@ -502,7 +512,7 @@ impl Ring {
         self.data.clear();
         self.released += 1;
         self.end = PAGE;
-        self.owner = disk::new_identity(&self.folder)?;
+        self.owner = disk::new_identity(&self.folder, None)?;
         Ok(self.owner)
     }
 

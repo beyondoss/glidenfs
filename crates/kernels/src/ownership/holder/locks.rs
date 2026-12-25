@@ -131,6 +131,48 @@ pub(super) fn crossed(h: Holder, id: CrossId) -> (result: Holder)
     h
 }
 
+/// A call of the request has run: its record stays, naming nothing.
+#[verifier::loop_isolation(false)]
+pub(super) fn ran(h: Holder, id: CrossId) -> (result: Holder)
+    requires
+        super::inv(h),
+    ensures
+        super::inv(result),
+        result == (Holder { crossings: result.crossings, ..h }),
+        super::ran_one(h.crossings@, result.crossings@, id),
+{
+    let ghost before = h.crossings@;
+    let mut h = h;
+    let mut i: usize = 0;
+    while i < h.crossings.len()
+        invariant
+            i <= h.crossings@.len(),
+            h.crossings@.len() == before.len(),
+            forall|k: int| i <= k < before.len() ==> #[trigger] h.crossings@[k] == before[k],
+            forall|k: int|
+                0 <= k < i ==> (#[trigger] h.crossings@[k]).id == before[k].id && h.crossings@[k].upto
+                    == before[k].upto && if before[k].id == id {
+                    h.crossings@[k].names@.len() == 0
+                } else {
+                    h.crossings@[k].names == before[k].names
+                },
+        decreases h.crossings@.len() - i,
+    {
+        if h.crossings[i].id.0 == id.0 {
+            let mut crossing = h.crossings.remove(i);
+            crossing.names = Vec::new();
+            h.crossings.insert(i, crossing);
+        }
+        i += 1;
+    }
+    assert forall|a: int, b: int| 0 <= a < b < h.crossings@.len() implies (
+    #[trigger] h.crossings@[a]).id != (#[trigger] h.crossings@[b]).id by {
+        assert(h.crossings@[a].id == before[a].id);
+        assert(h.crossings@[b].id == before[b].id);
+    }
+    h
+}
+
 fn has(held: &Vec<CrossId>, id: CrossId) -> (result: bool)
     ensures
         result == held@.contains(id),

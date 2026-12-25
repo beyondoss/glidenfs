@@ -938,6 +938,39 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
     Ok(())
 }
 
+/// A loss of which the server has heard nothing, its grant still lent, and the
+/// worker dies: the next one says HELLO under the id set aside, learns the
+/// grant from the answer and gives it back.
+#[test]
+fn a_successor_gives_back_the_grants_of_an_id_set_aside() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "owed", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    a.writes(2, 2)?;
+    let clock = a.worker.clock();
+    a.owner.event(Event::Failed, clock)?;
+    assert!(a.owner.clear()?);
+    assert_eq!(a.owner.spent()?, Some(KernelOwner(1)));
+    assert_eq!(lock(&far.table).server.grants.len(), 1);
+    let memory = a.memory.try_clone()?;
+    let disk = std::mem::take(&mut a.folder);
+    drop(a);
+    let mut b = Sandbox::over(&far, 1, 1, memory, disk, 0, BOOT)?;
+    b.link.renew();
+    b.start();
+    assert!(matches!(
+        b.running.take().map(std::thread::JoinHandle::join),
+        Some(Ok(Ended::NewOwner))
+    ));
+    assert!(lock(&far.table).server.grants.is_empty());
+    Ok(())
+}
+
 /// The guest dies with changes logged and not sent, and boots again: a new
 /// memory, the same disk. The new boot sends them all.
 #[test]

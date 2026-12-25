@@ -82,6 +82,7 @@ mut_ownership_ends_running
 mut_ownership_release_running
 mut_ownership_applied_on_start
 mut_ownership_worker_loses_answered
+mut_ownership_ran_forgotten
 mut_ownership_boot_unchecked
 mut_ownership_lock_silent
 mut_ownership_loss_silent

@@ -18,8 +18,8 @@ use crate::{
 use glidenfs_kernels::ownership::{GrantId, Millis, holder::Event};
 use glidenfs_wire::{
     codec::Xdr as _,
-    owner::{Granted, Released},
-    status::STALE,
+    owner::{Granted, Hello, Released},
+    status::{ACCESS, BAD_SESSION, DEAD_SESSION, STALE},
     xdr::Input,
 };
 use std::{collections::BTreeSet, io};
@@ -89,14 +89,44 @@ impl Talk {
     }
 
     pub(in crate::link) fn ended(&self) -> Option<Ended> {
-        let left = self.given.up && self.releasing.is_empty();
+        // Heard from the server first: a successor of the worker that borrowed
+        // learns the grants from the answer to its HELLO, as does one whose
+        // GRANT was answered to nobody.
+        let left = self.given.up && self.greeted && self.releasing.is_empty();
         self.ended.or(left.then_some(Ended::NewOwner))
     }
 
     /// A reply that comes to an id given up.
-    pub(super) fn left(&mut self, asked: Asked, results: &[u8], now: Millis) -> io::Result<()> {
+    pub(super) fn left(
+        &mut self,
+        host: &dyn Host,
+        asked: Asked,
+        results: &[u8],
+        now: Millis,
+    ) -> io::Result<()> {
         match asked {
-            Asked::Hello(_) => self.greeted = true,
+            Asked::Hello(session) => match answer::<Hello>(results)? {
+                Answer::Done(Hello::Welcome { held, .. } | Hello::Restarted { held, .. }) => {
+                    self.greeted = true;
+                    self.releasing.extend(held.iter().map(|g| GrantId(g.0)));
+                }
+                // It has no log of this id, drops a failed one's grants with
+                // this HELLO, or the id is another's: nothing of it is left.
+                Answer::Done(Hello::Unknown) | Answer::Failed { .. } | Answer::Refused(ACCESS) => {
+                    self.greeted = true;
+                    self.releasing.clear();
+                }
+                Answer::Done(Hello::Version(version)) => {
+                    self.ended = Some(Ended::Version(version));
+                }
+                Answer::Refused(status) => {
+                    if status == BAD_SESSION || status == DEAD_SESSION {
+                        host.session_gone(session);
+                    }
+                    self.hello_said = false;
+                    self.refused("HELLO", status, now);
+                }
+            },
             Asked::Release { number } => {
                 self.released_out.remove(&number);
                 match answer::<Released>(results)? {

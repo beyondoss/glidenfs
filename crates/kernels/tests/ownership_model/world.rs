@@ -394,6 +394,9 @@ pub struct Side {
     pub blocked: Option<(At, Option<Cross>)>,
     /// Where the request `blocked` let go has got to.
     pub flight: Flight,
+    /// A call of that request has run and the next one is waited for: nothing
+    /// of it runs at the server.
+    pub put_off: bool,
     /// A successor has that request again and has not put it to the kernel.
     pub again: bool,
     /// Names lent to the guest kernel, and until when.
@@ -450,6 +453,7 @@ impl Side {
         self.kept = None;
         self.blocked = None;
         self.flight = Flight::Unsent;
+        self.put_off = false;
         self.again = false;
         self.awaited = None;
         self.kept_from = 1;
@@ -598,6 +602,9 @@ pub enum Action {
     Execute(usize),
     /// The rename leaves for the server.
     Send(usize),
+    /// The call ran and the next one of the request is put off: the worker
+    /// waits for it, holding nothing back.
+    PutOff(usize),
     /// Its answer arrives.
     Returned(usize),
     /// A successor puts the request it was left with to the kernel.
@@ -658,6 +665,7 @@ impl World {
             kept: None,
             blocked: None,
             flight: Flight::Unsent,
+            put_off: false,
             again: false,
             lent: BTreeMap::new(),
             open: false,
@@ -818,9 +826,24 @@ impl World {
 
     pub fn drop_crossing(&mut self, h: usize) {
         (self.holders[h].flight, self.holders[h].again) = (Flight::Unsent, false);
+        self.holders[h].put_off = false;
         if let Some((_, Some(_))) = self.holders[h].blocked.take() {
             self.tell(h, holder::Event::Crossed { id: BORDER });
         }
+    }
+
+    /// Whether holder `h`'s request at the server still holds its names back.
+    pub fn holds_back(&self, h: usize) -> bool {
+        let crossings = &self.holders[h].h.crossings;
+        crossings
+            .iter()
+            .any(|c| c.id == BORDER && !c.names.is_empty())
+    }
+
+    /// As the mount does it between two calls of one request.
+    pub fn tell_ran(&mut self, h: usize) {
+        self.holders[h].put_off = true;
+        self.tell(h, holder::Event::Ran { id: BORDER });
     }
 
     /// What the log must hold at the server before holder `h`'s request there

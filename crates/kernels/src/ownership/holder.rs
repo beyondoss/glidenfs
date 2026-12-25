@@ -15,6 +15,9 @@
 //! * a request answered [`Answer::After`] is sent once the server holds `upto`
 //!   durably and ends with [`Event::Crossed`], also when it fails; asked again
 //!   under the same [`Call::id`], it gets the same answer;
+//! * once a call of such a request has run and another is still to be made, it
+//!   says [`Event::Ran`] before it waits: a successor still sends the request
+//!   to the server, and nothing is held back for it;
 //! * the successor of a dead worker says [`Event::Unanswered`] with the
 //!   requests that have no answer: the others are over;
 //! * it names every lock it takes with an `id` it has not used before;
@@ -99,7 +102,7 @@ pub use room::{askable, held_under};
 
 use grants::{adopted, counted, give_back, granted, recall, refused, renewed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
-use locks::{crossed, unanswered};
+use locks::{crossed, ran, unanswered};
 use log::synced;
 use room::{closed, recounted};
 
@@ -335,6 +338,9 @@ pub enum Event {
     Adopted { number: GrantId },
     /// A request answered [`Answer::After`] is done.
     Crossed { id: CrossId },
+    /// A call of the request at the server has run, and the worker waits to
+    /// make the next one.
+    Ran { id: CrossId },
     /// The requests a new worker found with no answer.
     Unanswered { held: Vec<CrossId> },
     /// The server has applied this many changes.
@@ -421,6 +427,18 @@ pub open spec fn moved(
     &&& forall|i: int|
         0 <= i < before.len() ==> (#[trigger] after[i]).id == before[i].id && after[i].names
             == before[i].names && after[i].upto.0 == remapped(before[i].upto.0, at_most, kept, over)
+}
+
+/// `after` is `before` with the request `id` naming nothing.
+pub open spec fn ran_one(before: Seq<Crossing>, after: Seq<Crossing>, id: CrossId) -> bool {
+    &&& after.len() == before.len()
+    &&& forall|i: int|
+        0 <= i < before.len() ==> (#[trigger] after[i]).id == before[i].id && after[i].upto
+            == before[i].upto && if before[i].id == id {
+            after[i].names@.len() == 0
+        } else {
+            after[i].names == before[i].names
+        }
 }
 
 /// The same requests naming the same things, whatever their positions.
@@ -645,7 +663,8 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         event matches Event::Granted { upto, keeps, .. } ==> result.0.keeps == h.keeps || (
         h.base.0 <= upto.0 && result.0.keeps as int == less_kept(keeps, h, upto)),
         result.0.keeps > h.keeps ==> event is Granted,
-        !(event is Crossed || event is Unanswered || event is GuestRestarted) ==> same_crossings(
+        !(event is Crossed || event is Ran || event is Unanswered || event is GuestRestarted)
+            ==> same_crossings(
             h.crossings@,
             result.0.crossings@,
         ),
@@ -657,6 +676,8 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
                 (#[trigger] result.0.crossings@[j]).id,
             ) && h.crossings@.contains(result.0.crossings@[j])),
         event matches Event::Crossed { id } ==> !has_crossing(result.0.crossings@, id),
+        // One that has run keeps its record, which holds nothing back.
+        event matches Event::Ran { id } ==> ran_one(h.crossings@, result.0.crossings@, id),
         // At a loss, one that still waited never goes.
         !h.lost && result.0.lost ==> moved(
             h.crossings@,
@@ -686,7 +707,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         Event::Woke { .. } | Event::Written { .. } | Event::Wanted { .. } | Event::WorkerRestarted
             | Event::Closed { .. } | Event::Opens { .. }
             | Event::GuestRestarted { .. } | Event::Cleared | Event::Crossed { .. }
-            | Event::Unanswered { .. }
+            | Event::Unanswered { .. } | Event::Ran { .. }
     );
     if !heard {
         return (h, Tell::Done);
@@ -713,6 +734,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         Event::GiveBack { number } => give_back(h, number, clock.now),
         Event::Adopted { number } => (adopted(h, number), Tell::Done),
         Event::Crossed { id } => (crossed(h, id), Tell::Done),
+        Event::Ran { id } => (ran(h, id), Tell::Done),
         Event::Unanswered { held } => (unanswered(h, held), Tell::Done),
         Event::Position { upto } => {
             let mut h = h;

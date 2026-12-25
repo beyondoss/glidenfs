@@ -2118,7 +2118,9 @@ request the server puts off ends its crossing and is made again as a new one,
 decided again: what it waits for may be a folder lent to the holder itself,
 asked for before the crossing and given after it. A request of which a call has
 already run cannot be made again (LINK's LOOKUP, the CLOSE of a file made by
-name): it ends its crossing and waits where it is. A request the server may
+name): its crossing is kept but names nothing (`Event::Ran`), so the folder can
+go back while it waits where it is, and a successor of the worker still sends it
+to the server. A request the server may
 still be running keeps its crossing until its answer is known. However long it
 takes, a put-off call is not given up, as by a hard mount; a signal ends one
 that did not run.
@@ -2136,6 +2138,12 @@ The two names of a log, its owner and boot files, are synced with their folder
 when a worker takes the log up (never per call): under another owner or an older
 boot number the server would refuse what the log still has to send. An emptied
 owner file is read back from the log.
+
+**An id set aside is remembered until the server has its grants back.** It is
+written beside the new id in the owner file, in one write. A successor of the
+worker says HELLO under it first, learns its grants from the answer and releases
+them: the NFS client that carries the id lives on, so nothing else ends them
+until whoever waits has sat out a lease.
 
 A lock on an owned file is the holder's alone: nobody else can hold one that
 conflicts, because their open recalls the grant first. Adoption hands the

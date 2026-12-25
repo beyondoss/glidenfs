@@ -69,6 +69,7 @@ impl World {
             Action::Execute(h) => w.execute(s, h),
             Action::Send(h) => w.holders[h].flight = Flight::Sent,
             Action::Returned(h) => w.returned(h),
+            Action::PutOff(h) => w.tell_ran(h),
             Action::Replay(h) => w.replay(s, h),
             Action::Heard(h) => {
                 w.recover(h);
@@ -375,6 +376,7 @@ impl World {
                 (side.dead, side.paused) = (true, Paused::Cut);
                 side.blocked = None;
                 (side.flight, side.again) = (Flight::Unsent, false);
+                side.put_off = false;
                 side.awaited = None;
                 side.open = false;
                 side.under = None;
@@ -496,6 +498,7 @@ impl World {
         side.awaited = None;
         side.blocked = None;
         (side.flight, side.again) = (Flight::Unsent, false);
+        side.put_off = false;
         side.open = false;
         side.under = None;
         side.greet = false;
@@ -702,6 +705,7 @@ impl World {
         // that decides whether to ask.
         if let Some((moving, Some(_))) = self.holders[h].blocked
             && moving.node().starts_with(&at.node())
+            && !self.holders[h].put_off
         {
             self.broken = Some("a folder was asked for under a call of its asker's own");
         }

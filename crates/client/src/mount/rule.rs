@@ -4,7 +4,7 @@ use super::{Mount, Step, own::Named};
 use crate::owner::State;
 use glidenfs_kernels::ownership::{
     CrossId, Node, NodeId, Position,
-    holder::{Answer, Call, Event, Kind, Saved},
+    holder::{Answer, Call, Event, Holder, Kind, Saved},
 };
 use rustix::io::Errno;
 use std::time::Instant;
@@ -172,6 +172,22 @@ impl Mount {
     pub(super) fn let_go(&self, unique: u64) -> LetGo {
         self.cross_done(unique);
         LetGo(())
+    }
+
+    /// A call of the request `unique` has run and the next one is waited for
+    /// here: a folder it names may be given back, and its record stays, so that
+    /// a successor of this worker sends it to the server again.
+    pub(super) fn ran(&self, unique: u64) {
+        let id = CrossId(unique);
+        let names_something = |h: &Holder| {
+            let mut crossings = h.crossings.iter();
+            crossings.any(|c| c.id == id && !c.names.is_empty())
+        };
+        if self.owner.holder(names_something)
+            && let Err(e) = self.owner.event(Event::Ran { id }, self.owner.clock())
+        {
+            crate::log(format_args!("a request that ran could not be kept: {e}"));
+        }
     }
 
     pub(super) fn cross_done(&self, unique: u64) {
