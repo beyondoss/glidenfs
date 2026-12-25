@@ -159,6 +159,43 @@ fn a_full_table_drops_only_what_nothing_uses() -> io::Result<()> {
     Ok(())
 }
 
+/// A file with two names in one folder is held twice, and the folder stays its
+/// parent until both are gone. A unit test: the count of names has no other
+/// observer short of two sandboxes.
+#[test]
+fn two_names_in_one_folder_are_counted_until_both_are_gone() -> io::Result<()> {
+    let file = Kept::create(memory()?, GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let folder = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), folder)?;
+    let two = Attr {
+        links: 2,
+        ..Attr::default()
+    };
+    let node = tree.learn(ROOT, b"a", Handle([2; 16]), two)?;
+    assert_eq!(tree.learn(ROOT, b"b", Handle([2; 16]), two)?, node);
+    let chain = vec![ROOT, node];
+    assert_eq!(tree.named_chains(node), [chain.clone(), chain.clone()]);
+    let remove = |name| Change::Remove {
+        parent: Object::Held {
+            handle: Bytes(&[1; 16]),
+        },
+        name: Bytes(name),
+        directory: false,
+        keep: None,
+    };
+    tree.apply(Position(1), node, at(1), &remove(b"a"))?;
+    assert_eq!(tree.find(ROOT, b"b"), Find::Node(node));
+    assert_eq!(tree.named_chains(node), [chain]);
+    tree.apply(Position(2), node, at(2), &remove(b"b"))?;
+    assert_eq!(tree.parent(node), None);
+    Ok(())
+}
+
 /// An answer asked before a file was written, arriving after the file left the
 /// tree, is one for its folder to ask again.
 #[test]

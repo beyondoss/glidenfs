@@ -27,6 +27,7 @@ use record::NodeRecord;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
+    sync::Arc,
 };
 
 /// The export's root, as FUSE numbers it.
@@ -95,7 +96,7 @@ impl Refreshed {
 
 #[derive(Default)]
 struct Names {
-    by_name: BTreeMap<Vec<u8>, NodeId>,
+    by_name: BTreeMap<Arc<[u8]>, NodeId>,
     /// Every name of the folder is here.
     complete: bool,
 }
@@ -109,6 +110,9 @@ struct Known {
     /// successor may say again what it finds kept.
     opens: BTreeSet<u64>,
     names: Names,
+    /// The names the folders here have for this one, so that none is searched
+    /// for it: the other side of [`Names::by_name`].
+    at: Vec<(NodeId, Arc<[u8]>)>,
     /// The last entry of the log that changed it or, a folder, its names.
     changed: Position,
     /// The grant under which the names of this folder are all here.
@@ -168,6 +172,7 @@ impl Tree {
             now: record.base,
             opens: BTreeSet::new(),
             names: Names::default(),
+            at: Vec::new(),
             changed: Position(0),
             filled: None,
             fresh: None,
@@ -260,10 +265,15 @@ impl Tree {
     }
 
     fn name(&mut self, folder: NodeId, name: &[u8], node: NodeId) -> io::Result<()> {
-        self.known(folder)?
-            .names
-            .by_name
-            .insert(name.to_vec(), node);
+        let name: Arc<[u8]> = name.into();
+        let by_name = &mut self.known(folder)?.names.by_name;
+        let had = by_name.insert(Arc::clone(&name), node);
+        if had != Some(node) {
+            if let Some(had) = had {
+                self.drop_name(folder, &name, had);
+            }
+            self.known(node)?.at.push((folder, name));
+        }
         let parents = self.known(node)?.record.parents;
         if !parents.contains(&folder) {
             let free = parents.iter().position(|p| p.0 == 0);
@@ -282,15 +292,29 @@ impl Tree {
         let Some(node) = names.by_name.remove(name) else {
             return Ok(None);
         };
-        // Another name in the same folder keeps it a parent.
-        if !names.by_name.values().any(|n| *n == node) && self.nodes.contains_key(&node) {
-            self.record(node, |record| {
-                if let Some(parent) = record.parents.iter_mut().find(|p| **p == folder) {
-                    *parent = NodeId(0);
-                }
-            })?;
-        }
+        self.drop_name(folder, name, node);
+        self.orphan(folder, node)?;
         Ok(Some(node))
+    }
+
+    /// `name`, gone from `folder`'s map, is no longer one of `node`'s.
+    fn drop_name(&mut self, folder: NodeId, name: &[u8], node: NodeId) {
+        if let Some(known) = self.nodes.get_mut(&node) {
+            known.at.retain(|(f, n)| (*f, &**n) != (folder, name));
+        }
+    }
+
+    /// With no name left for `node` in `folder`, it is no parent of it.
+    fn orphan(&mut self, folder: NodeId, node: NodeId) -> io::Result<()> {
+        let named = |known: &Known| known.at.iter().any(|(f, _)| *f == folder);
+        if self.nodes.get(&node).is_none_or(named) {
+            return Ok(());
+        }
+        self.record(node, |record| {
+            if let Some(parent) = record.parents.iter_mut().find(|p| **p == folder) {
+                *parent = NodeId(0);
+            }
+        })
     }
 
     /// What `name` of `folder` is.
@@ -308,7 +332,7 @@ impl Tree {
     /// The names of a listed folder, in order.
     pub fn names(&self, folder: NodeId) -> Option<impl Iterator<Item = (&[u8], NodeId)>> {
         let names = &self.nodes.get(&folder)?.names;
-        let all = || names.by_name.iter().map(|(n, id)| (n.as_slice(), *id));
+        let all = || names.by_name.iter().map(|(n, id)| (&**n, *id));
         names.complete.then(all)
     }
 
@@ -338,11 +362,15 @@ impl Tree {
             !self.has_unanswered(folder),
             "a folder is listed anew while a create in it is unanswered"
         );
-        let names: Vec<Vec<u8>> = self.known(folder)?.names.by_name.keys().cloned().collect();
-        for name in names {
-            self.unname(folder, &name)?;
+        let known = self.known(folder)?;
+        known.names.complete = false;
+        let names = std::mem::take(&mut known.names.by_name);
+        for (name, node) in &names {
+            self.drop_name(folder, name, *node);
         }
-        self.known(folder)?.names.complete = false;
+        for node in names.into_values() {
+            self.orphan(folder, node)?;
+        }
         Ok(())
     }
 
@@ -411,19 +439,14 @@ impl Tree {
     /// are its chain twice.
     pub fn named_chains(&self, node: NodeId) -> Vec<Chain> {
         let chains = self.chains(node);
-        // An object with one name is in one folder once: nothing to count, and
-        // counting reads every name of the folder.
-        if self.nodes.get(&node).is_some_and(|k| k.now.links <= 1) {
+        // An object with one name is in one folder once.
+        let Some(known) = self.nodes.get(&node).filter(|k| k.now.links > 1) else {
             return chains;
-        }
+        };
         let mut all = Vec::new();
         for chain in chains {
             let folder = chain.len().checked_sub(2).and_then(|at| chain.get(at));
-            let names = folder
-                .and_then(|folder| self.nodes.get(folder))
-                .map_or(0, |k| {
-                    k.names.by_name.values().filter(|n| **n == node).count()
-                });
+            let names = known.at.iter().filter(|(f, _)| Some(f) == folder).count();
             all.extend(std::iter::repeat_n(chain, names.max(1)));
         }
         all
@@ -580,6 +603,7 @@ impl Tree {
     pub fn forget_unsent(&mut self) {
         for known in self.nodes.values_mut() {
             known.names = Names::default();
+            known.at.clear();
             known.now = known.record.base;
             known.changed = Position(0);
         }
@@ -663,18 +687,24 @@ impl Tree {
             ..
         } = *known;
         self.records.remove(slot)?;
-        self.nodes.remove(&node);
+        let at = self.nodes.remove(&node).map(|known| known.at);
+        let at = at.unwrap_or_default();
         if let Some(handle) = record.handle {
             self.by_handle.remove(&handle);
         }
-        for folder in record.parents {
+        let folders = at.iter().map(|(folder, _)| *folder);
+        for folder in record.parents.into_iter().chain(folders) {
             if let Some(folder) = self.nodes.get_mut(&folder) {
                 // What it knew of its last change goes with it, so the
                 // folder keeps that: an older answer for the name is not to
                 // be learnt as new.
                 folder.changed = folder.changed.max(changed);
-                folder.names.by_name.retain(|_, id| *id != node);
                 folder.names.complete = false;
+            }
+        }
+        for (folder, name) in at {
+            if let Some(folder) = self.nodes.get_mut(&folder) {
+                folder.names.by_name.remove(&name);
             }
         }
         Ok(true)
