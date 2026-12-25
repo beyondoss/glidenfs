@@ -89,8 +89,7 @@ fn walk(root: &Path, below: &Path, into: &mut Tree) -> io::Result<()> {
 /// between making an object under one and renaming it leaves it there.
 fn same(what: &str, root: &Path, model: &Tree, mut left: usize) -> io::Result<()> {
     let mut found = Tree::new();
-    walk(root, Path::new(""), &mut found)
-        .map_err(|e| io::Error::other(format!("{what}: {e}")))?;
+    walk(root, Path::new(""), &mut found).map_err(|e| io::Error::other(format!("{what}: {e}")))?;
     found.retain(|path, _| {
         let name = path.file_name().and_then(|n| n.to_str());
         let staged = left > 0 && name.is_some_and(|n| n.starts_with(".glidenfs-new-"));
