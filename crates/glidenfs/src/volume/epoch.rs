@@ -415,18 +415,22 @@ mod tests {
     // Kept: the epoch file's on-disk format and startup refusals; no wire path writes or damages that file.
     #[test]
     fn a_restored_older_snapshot_file_is_refused_at_startup() -> io::Result<()> {
-        use super::super::snapshot::{Kind, Records, Snapshot};
+        use super::super::snapshot::{Entry, Kind, Records, Snapshot};
         fixture(|dir| {
             create(&dir.join(FILE), NEW)?;
             let boot = || -> io::Result<(Snapshot, Records)> {
                 reserve(&File::open(dir)?, &KEY, ROOT, 0)?;
-                let (mut snapshot, records) = Snapshot::load(&File::open(dir)?, &KEY)?;
+                let (mut snapshot, records, _) = Snapshot::load(&File::open(dir)?, &KEY, &KEY)?;
                 let epoch = bind(&File::open(dir)?, &KEY, ROOT, snapshot.loaded())?;
                 snapshot.stamp_with(epoch);
                 Ok((snapshot, records))
             };
-            let a = Records::from([([1; 32], Kind::Eligible)]);
-            let b = Records::from([([1; 32], Kind::Eligible), ([2; 32], Kind::Participant)]);
+            let held = |kind| Entry { kind, who: [9; 32] };
+            let a = Records::from([([1; 32], held(Kind::Eligible))]);
+            let b = Records::from([
+                ([1; 32], held(Kind::Eligible)),
+                ([2; 32], held(Kind::Participant)),
+            ]);
             let (snapshot, _) = boot()?;
             snapshot.store(&a)?;
             let first = fs::read(dir.join(".glidenfs-clients"))?;

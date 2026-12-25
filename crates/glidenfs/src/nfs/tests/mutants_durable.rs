@@ -8,7 +8,7 @@ use super::independent_b::{Reply, Request, Wire};
 use super::*;
 use crate::seam::{self, Site};
 use crate::volume::{
-    DurableDirectory, Records, SNAPSHOT_LIMIT, Snapshot, SnapshotKind, VolumeRoot, arm_fault,
+    DurableDirectory, Entry, Records, SNAPSHOT_LIMIT, Snapshot, SnapshotKind, VolumeRoot, arm_fault,
     ext4::Ext4,
 };
 use rustix::{
@@ -325,18 +325,22 @@ fn the_pseudo_root_handle_depends_on_the_export_key() -> Result<()> {
 fn the_snapshot_file_is_bounded_and_never_blocks_the_reader() -> Result<()> {
     const KEY: [u8; 32] = [3; 32];
     let scratch = Scratch::new()?;
-    let (mut snapshot, _) = Snapshot::load(&fs::File::open(&scratch.0)?, &KEY)?;
+    let (mut snapshot, ..) = Snapshot::load(&fs::File::open(&scratch.0)?, &KEY, &KEY)?;
     snapshot.stamp_with(1);
     let full: Records = (0..SNAPSHOT_LIMIT)
         .map(|i| {
             let mut record = [0; 32];
             record[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            (record, SnapshotKind::Participant)
+            let entry = Entry {
+                kind: SnapshotKind::Participant,
+                who: record,
+            };
+            (record, entry)
         })
         .collect();
     snapshot.store(&full)?;
     assert_eq!(
-        Snapshot::load(&fs::File::open(&scratch.0)?, &KEY)?.1,
+        Snapshot::load(&fs::File::open(&scratch.0)?, &KEY, &KEY)?.1,
         full,
         "a full snapshot loads"
     );
@@ -344,7 +348,7 @@ fn the_snapshot_file_is_bounded_and_never_blocks_the_reader() -> Result<()> {
     let mut open = std::fs::OpenOptions::new().append(true).open(&file)?;
     std::io::Write::write_all(&mut open, b"x")?;
     assert!(
-        Snapshot::load(&fs::File::open(&scratch.0)?, &KEY).is_err(),
+        Snapshot::load(&fs::File::open(&scratch.0)?, &KEY, &KEY).is_err(),
         "bytes after a full snapshot"
     );
     fs::remove_file(&file)?;
@@ -353,7 +357,7 @@ fn the_snapshot_file_is_bounded_and_never_blocks_the_reader() -> Result<()> {
     let (done, result) = std::sync::mpsc::channel();
     let root = fs::File::open(&scratch.0)?;
     std::thread::spawn(move || {
-        done.send(Snapshot::load(&root, &KEY).is_err()).ok();
+        done.send(Snapshot::load(&root, &KEY, &KEY).is_err()).ok();
     });
     assert_eq!(
         result.recv_timeout(std::time::Duration::from_secs(20)),
