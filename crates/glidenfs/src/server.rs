@@ -91,32 +91,60 @@ struct Serving<'a> {
     woken: Option<&'a OwnedFd>,
 }
 
-/// Run every listener on its own thread until `stop`, then drain each export.
-/// `started` runs once all of them are up.
+/// What the thread that runs the listeners does once all of them are up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    /// Serves the last listener itself: nothing else is asked of it, and a
+    /// process of one export then has no thread that only waits for another.
+    Serves,
+    /// Is kept by `started`, which reads the controller until `stop`.
+    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
+    Kept,
+}
+
+/// Run every listener until `stop`, then drain each export. Each has a thread
+/// of its own, but for the one `caller` serves. `started` runs once all of
+/// them are listening.
 fn run_listeners(
-    listeners: Vec<(TcpListener, Option<Arc<Export>>, Access)>,
+    mut listeners: Vec<(TcpListener, Option<Arc<Export>>, Access)>,
     serving: &Serving<'_>,
+    caller: Caller,
     started: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let stop = serving.stop;
+    let mine = match caller {
+        Caller::Serves => listeners.pop(),
+        Caller::Kept => None,
+    };
     thread::scope(|scope| {
         // Also stop listeners started before a spawn or READY failure.
         let _stop = StopOnExit(stop);
-        let mut workers = Vec::new();
-        for (index, (listener, export, access)) in listeners.into_iter().enumerate() {
-            if let Some(export) = &export {
-                // Starts State's clock, so grace runs from here.
+        let run = move |index, (listener, export, access): (_, Option<Arc<Export>>, _)| {
+            let _stop = StopOnExit(stop);
+            let result = listen(listener, export.as_deref(), &access, serving, index);
+            stop.store(true, Ordering::Release);
+            let drained = export.map_or(Ok(()), |export| export.drain());
+            result.and(drained)
+        };
+        // Starts State's clock, so grace runs from here.
+        let tick = |export: &Option<Arc<Export>>| {
+            if let Some(export) = export {
                 export.core.tick();
             }
-            workers.push(thread::Builder::new().spawn_scoped(scope, move || {
-                let _stop = StopOnExit(stop);
-                let result = listen(listener, export.as_deref(), &access, serving, index);
-                stop.store(true, Ordering::Release);
-                let drained = export.map_or(Ok(()), |export| export.drain());
-                result.and(drained)
-            })?);
+        };
+        let mut workers = Vec::new();
+        let others = listeners.len();
+        for (index, one) in listeners.into_iter().enumerate() {
+            tick(&one.1);
+            workers.push(thread::Builder::new().spawn_scoped(scope, move || run(index, one))?);
+        }
+        if let Some(one) = &mine {
+            tick(&one.1);
         }
         started()?;
+        if let Some(one) = mine {
+            run(others, one)?;
+        }
         for worker in workers {
             joined("listener", worker.join())??;
         }

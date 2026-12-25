@@ -1,0 +1,13 @@
+server: nfs::tests::owners::gone::a_holder_whose_client_rebooted_has_its_lease_to_come_back
+--- a/crates/glidenfs/src/owner/mod.rs
++++ b/crates/glidenfs/src/owner/mod.rs
+@@ -856,7 +856,8 @@ impl Ownership {
+         holders
+             .into_iter()
+             .filter(|(_, client, heard)| {
+-                core.client_lapsed(*client) && holder_over(core.client_gone(*client), *heard, now)
++                let _ = (holder_over(core.client_gone(*client), *heard, now), heard);
++                core.client_lapsed(*client)
+             })
+             .map(|(owner, _, _)| owner)
+             .collect()

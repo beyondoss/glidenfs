@@ -564,6 +564,10 @@ impl Core {
         self.lock().set_owner(client, owner);
     }
 
+    pub(crate) fn client_gone(&self, client: ClientId) -> bool {
+        self.lock().client_gone(client)
+    }
+
     /// Its lease ran out, or its record is gone.
     pub(crate) fn client_lapsed(&self, client: ClientId) -> bool {
         self.lock().client_lapsed(client)
@@ -648,10 +652,11 @@ impl Core {
         running: &Running,
         dir: ObjectId,
         token: u64,
+        name: &[u8],
         entry: Entry<Server>,
     ) -> Result<()> {
         let handle = running.handle.as_ref().ok_or(status::SERVERFAULT)?;
-        let (result, outcome) = self.lock().found(handle, dir, token, entry);
+        let (result, outcome) = self.lock().found(handle, dir, token, name, entry);
         drop(outcome);
         result.map_err(wire)
     }

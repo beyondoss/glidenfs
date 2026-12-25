@@ -249,7 +249,7 @@ class Client:
     def lookup(self, path):
         return self.run(self._root(path) + [Out().w(OP["GETFH"])])[-1]
 
-    def open(self, dirpath, name, create=False, mode=0o600, how=UNCHECKED4, verifier=None, access=3):
+    def open(self, dirpath, name, create=False, mode=0o600, how=UNCHECKED4, verifier=None, access=3, size=None):
         o = Out().w(OP["OPEN"], 0, access, 0).q(self.clientid).opaque(self.owner + b"/" + dirpath.encode() + b"/" + name.encode())
         if create:
             o.w(1, how)
@@ -258,7 +258,7 @@ class Client:
                 if how == EXCLUSIVE4_1:
                     o.fixed(fattr(mode=mode).b)
             else:
-                o.fixed(fattr(mode=mode).b)
+                o.fixed(fattr(size=size, mode=mode).b)
         else:
             o.w(0)
         o.w(0).opaque(name.encode())

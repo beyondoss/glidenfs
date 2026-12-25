@@ -792,7 +792,7 @@ descriptors per export and two pipes per running process.
 **What the launcher must give.** `pids.max` (`THREADS`) of at least 1,280, or
 the server does not start: each connection has a reader thread. `memory.max`
 (`MEMORY_BYTES`) of at least 1 GiB. Measured with one export: 400 KiB idle (and
-720 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
+some 220 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
 lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. Writes
 fill the rest with cached pages, up to the limit. The host's
 worst case is `MEMORY_BYTES` times the exports.
@@ -967,11 +967,14 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   connection. Between records the 180 s idle timeout applies. A peer that keeps
   sending parts of records on new connections still occupies buffers, 30 s at a
   time; it delays its own export alone.
-* **Threads** are one reader per connection (at most 1,088), one for the
-  listener, and at most 64 workers, started when a request
-  needs one and gone after a second without work, so an idle export holds none, or one
-  follower while a connection has lent its reading side (above).
-  `pids.max` of the export's cgroup caps them all.
+* **Threads** are one reader per connection (at most 1,088) and at most 64
+  workers, started when a request needs one and gone after a second without
+  work, so an idle export holds neither, or one follower while a connection
+  has lent its reading side (above). Besides these it has two: the main
+  thread, which does no disk work, and the one that opened the volume, which
+  then accepts the connections (under `--control-stdin` that one reads the
+  controller, and the listener has a thread of its own). `pids.max` of the
+  export's cgroup caps them all.
 * **Memory** of the whole export process, page cache included, is capped by
   `memory.max` of its cgroup: each export is its own process, so one export's
   64 MiB of buffers is not another's problem. Without a cgroup limit the worst
@@ -1300,13 +1303,30 @@ needs `CAP_DAC_READ_SEARCH` in the host's user namespace. The preparation
 program starts it on the export's idmapped `v000` mount, in the cgroup
 `export-BASE.open`, and hands the supervisor its control socket. The supervisor
 gives it one socket pair a lane, `min(16, workers)` of them, and hands every
-process of the export the other ends. One thread answers each lane, one request
-at a time, with a descriptor that only names the object (`O_PATH`). It ends
-when the last copy of any lane closes, never serving with fewer. An export does
-not say `READY` unless the helper opens its `v000`.
+process of the export the other ends. A lane is answered one request at a time,
+with a descriptor that only names the object (`O_PATH`). The helper ends when
+the last copy of any lane closes, never serving with fewer. An export does not
+say `READY` unless the helper opens its `v000`.
+
+An idle helper has one thread. Every lane is in one epoll set, armed for one
+event, so one thread takes a request and no other is at that lane until it
+gives it back. It stays at the lane for a tick after each reply (a request that
+follows wakes it alone; through the shared wait, 16 opens at once had up to
+twice the p95), and the export asks on the first free lane, so the threads
+follow how many requests overlap. A thread that takes a request while none waits makes another first
+(`glidenfs_kernels::handle::Crew`, Verus), so a slow or stuck open delays no
+other lane, and there are never more threads than lanes. A made thread ends
+after 1 s without a request if another still waits; the first request after that
+pays for making one. A thread that cannot be made is counted on the
+supervisor's stderr, and requests on other lanes then wait for one that is
+running. Its cgroup's `pids.max` is two threads a lane, so that threads still
+ending do not refuse new ones.
 
 The helper runs as the supervisor's user with that one capability, an empty
-bounding set, not dumpable and under a seccomp allowlist. It refuses inodes
+bounding set, not dumpable and under a seccomp allowlist. The allowlist lets it
+make threads and no process: `clone` must carry `CLONE_THREAD`, and `clone3`,
+whose flags a filter cannot read, is answered `ENOSYS` so that libc uses
+`clone`. It refuses inodes
 below 11: 2 is the volume root, whose mode a holder could widen, and the rest
 are the file system's own. A compromised export can name anything on its own
 file system from inode 11 up, `private/` and `lost+found` included. That gives
@@ -1564,8 +1584,8 @@ SERVERFAULT before it takes effect). `change_attr_type` is not advertised, so no
 
 ### Exclusive creation
 
-OPEN stages a new file with Linux O_TMPFILE. On exclusive creation, the
-server records the verifier and applied attribute mask in the name of
+For exclusive creation, OPEN stages the new file with Linux O_TMPFILE and
+records the verifier and applied attribute mask in the name of
 an empty user extended attribute on that inode. A matching
 [retry](verify/protocol.md#exclusive-creation)
 reports the original mask without resetting the file's size or mode.
@@ -1620,7 +1640,7 @@ relies on the mounted file system and the device to honour it
 | WRITE, UNSTABLE4 | none; the batch's witness was opened before its first byte |
 | WRITE, FILE_SYNC4 (also answers DATA_SYNC4) | fsync of the file, and of the witness when a batch was pending |
 | COMMIT | fsync of the whole file |
-| OPEN that creates, CREATE | fsync of the parent directory, which commits the object and its name in one journal transaction (ext4 `data=ordered`; nothing is flushed while the object is still private) |
+| OPEN that creates, CREATE | fsync of the parent directory, which commits the object and its name in one journal transaction (ext4 `data=ordered`; nothing is flushed while the object is still private). A plain create whose mode had to be set again after the name (a folder's default ACL narrowed it) syncs the file instead, which commits the mode and the name before it |
 | Replay of an exclusive create | fsync of the parent directory |
 | OPEN that truncates | fsync of the file |
 | LINK, REMOVE | fsync of the directory |
@@ -1632,10 +1652,25 @@ relies on the mounted file system and the device to honour it
 Sessions, slots, stateids, opens and byte-range locks are memory. A restart
 loses them, and clients [reclaim](#restart-on-ext4).
 
-The publication order for a new file is in [exclusive creation](#exclusive-creation):
-it is built under no name (`O_TMPFILE`), then linked, then its directory is
-synced. A directory, symlink or special file is built under a private name and
-renamed into place without replacing.
+An OPEN that creates a plain file (UNCHECKED4 or GUARDED4 with a mode, a size
+of zero or nothing) makes it in one `openat2(O_CREAT | O_EXCL)` call under its
+name, as the caller, then syncs the directory: the name, the file and its mode
+commit in one journal transaction, and there is no name before it. It costs one
+ext4 create, no orphan list, link or mode change. State's exclusive claim on the
+directory keeps other OPENs and name changes out, a LOOKUP of the name is told
+DELAY until the open is recorded, and the directory reads as changing. What can
+still fail (the descriptor budget, the identity check) takes the name back and
+syncs, if it still shows that inode; a name that cannot be taken back fences the
+export. A name found there, made by something outside the server, sends the OPEN
+back to look, at most as often as any other restart. A default ACL on the folder
+can narrow the mode at creation; the server then sets it, and a power cut between
+the two leaves the narrower mode.
+
+Any other new file (exclusive creation, or times, an owner, a group or a size
+above zero asked) is built under no name (`O_TMPFILE`), then linked, then its
+directory is synced ([exclusive creation](#exclusive-creation)). A directory,
+symlink or special file is built under a private name and renamed into place
+without replacing.
 
 ## Writeback and COMMIT
 

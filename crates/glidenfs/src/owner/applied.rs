@@ -6,7 +6,7 @@ use super::replay::{Expect, Kind, Names};
 use crate::{core::ObjectId, status::DQUOT, xdr::Result};
 use glidenfs_kernels::ownership::{
     CAP_ENTRIES, GrantId,
-    redo::{Replay, Touch, batch_end},
+    redo::{Batch, Replay, Touch},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -45,9 +45,8 @@ pub(crate) struct Made {
     handed: HashSet<Handed>,
     /// The kept files an earlier instance left have been taken up.
     pub(crate) restored: bool,
-    /// The name changes run since the mark. Nothing in it names what another
-    /// names.
-    batch: Vec<Touch>,
+    /// The name changes run since the mark.
+    batch: Batch,
     /// The pages of names as they come.
     pub(crate) names: Names,
     /// Set by the last page.
@@ -110,19 +109,13 @@ impl Made {
     /// until the mark has moved ([`Self::joined`]), so that a mark that fails
     /// is asked for again by the same change.
     pub(crate) fn must_mark(&self, change: &Touch) -> bool {
-        let mut next = self.batch.clone();
-        next.push(change.clone());
-        batch_end(&next, 0) < next.len()
+        self.batch.ends_before(change)
     }
 
     /// The change is about to run, the mark having moved where it had to: it
     /// is in the batch, and what the mark covers is not.
     pub(crate) fn joined(&mut self, change: Touch) {
-        self.batch.push(change);
-        let end = batch_end(&self.batch, 0);
-        if end < self.batch.len() {
-            self.batch.drain(..end);
-        }
+        self.batch.join(change);
     }
 
     pub(crate) fn keeps(&self, object: ObjectId) -> bool {
@@ -174,7 +167,7 @@ mod tests {
             // It moved: the old batch is behind the mark.
             made.joined(next.clone());
             assert!(!made.must_mark(&touch(&[9], &[])));
-            assert_eq!(made.batch.len(), 1);
+            assert!(made.must_mark(&next), "{next:?}");
         }
     }
 }

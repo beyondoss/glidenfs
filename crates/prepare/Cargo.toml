@@ -18,4 +18,4 @@ name-to-handle-at = "0.1.0"
 seccompiler = "0.5.0"
 # `unshare` only: rustix has no safe one. The server never links this crate.
 nix = { version = "0.31.4", default-features = false, features = ["sched"] }
-rustix = { version = "1.1.6", features = ["fs", "mount", "net", "process", "stdio", "thread"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "mount", "net", "process", "stdio", "thread"] }

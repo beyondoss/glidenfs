@@ -103,5 +103,24 @@ class StableWriteOverPendingUnstable(unittest.TestCase):
             self.assertEqual(img[100:150], self.mine[:50])
 
 
+class AnAnsweredCreateKeepsItsMode(unittest.TestCase):
+    """RFC 8881 18.16.3: the createattrs are those of the new file."""
+
+    MADE = dict(id=0, kind="create", path="acl/f", mode=0o666)
+
+    def seen(self, mode):
+        return {"acl/f": ("f", 0, b"", mode)}
+
+    def test_the_narrowed_mode_is_red_once_answered(self):
+        w = world((self.MADE, 0))
+        self.assertEqual(model.match(self.seen(0o666), w), [])
+        self.assertTrue(model.match(self.seen(0o640), w))
+
+    def test_the_narrowed_mode_may_be_left_before_the_answer(self):
+        w = model.World().apply(self.MADE, {}, loose=True)
+        for mode in (0o666, 0o640):
+            self.assertEqual(model.match(self.seen(mode), w), [])
+
+
 if __name__ == "__main__":
     unittest.main()

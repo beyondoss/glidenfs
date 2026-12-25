@@ -440,7 +440,7 @@ fn lookup(
         return;
     };
     let object = entry.object;
-    let (result, outcome) = state.found(&cont.handle, dir, token, entry);
+    let (result, outcome) = state.found(&cont.handle, dir, token, &name, entry);
     out.retired.extend(outcome.retired);
     match result {
         Ok(()) => {

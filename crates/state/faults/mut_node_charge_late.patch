@@ -15,6 +15,6 @@ red: reply and disk agree, or undo, or fenced
 -        if let Some(req) = self.requests.get_mut(key) {
 -            req.node_charged = true;
 -        }
-         Next::Run(Stage::Building, Work::Build { dir: at.pin })
+         Next::Run(Stage::Building, Work::Build { dir: at.pin, name })
      }
  

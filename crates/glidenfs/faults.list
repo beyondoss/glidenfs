@@ -8,6 +8,7 @@ krb_permit_left_early
 krb_signed_read_on_reader
 owners_access_uses_real_ids
 owners_apply_silent
+owners_rebooted_holder_ended_at_once
 owners_mark_batch_dropped_early
 owners_anonymous_read_runs_as_server
 owners_commit_unchecked
@@ -38,6 +39,8 @@ powercut_commit_nosync
 powercut_remove_nosync
 powercut_rename_nosync
 powercut_open_create_nosync
+powercut_create_in_place_nosync
+mode_set_after_create_unflushed
 powercut_create_parent_nosync
 powercut_link_nosync
 powercut_setsize_nosync
