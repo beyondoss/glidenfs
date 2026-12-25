@@ -755,16 +755,18 @@ impl Read for ReadHalf {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // A blocking read knows only the idle timeout, which every byte
         // restarts: under a record's deadline the wait is a `poll`.
+        // Taken first: a read that is interrupted goes on with what is left.
+        let idle = self.idle_deadline();
         if self.record_by.is_none() && self.replies.quiet()? {
-            return self
-                .socket
-                .read_blocking(buf)
-                .map_err(|e| self.name_idle(e));
+            match self.socket.read_blocking(buf) {
+                // A stopped and continued (or frozen, or traced) process
+                // gets EINTR from a read with a timeout, SA_RESTART or not
+                // (signal(7)). The `poll` below finishes it.
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                done => return done.map_err(|e| self.name_idle(e)),
+            }
         }
-        let deadline = [self.idle_deadline(), self.record_by]
-            .into_iter()
-            .flatten()
-            .min();
+        let deadline = [idle, self.record_by].into_iter().flatten().min();
         loop {
             match self.socket.read_now(buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}

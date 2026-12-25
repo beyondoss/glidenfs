@@ -1005,6 +1005,12 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   connection. Between records the 180 s idle timeout applies. A peer that keeps
   sending parts of records on new connections still occupies buffers, 30 s at a
   time; it delays its own export alone.
+* **A stopped server drops nobody.** A process that was stopped and continued,
+  frozen (`cgroup.freeze`) or traced gets `EINTR` from a read that has a
+  timeout. The reader goes on with what was left of the idle timeout and of the
+  pre-authentication deadline, in `rpc::stream::ReadHalf`; the other waits
+  (`poll`, `epoll_wait`) already look again. A volume's sleep is a controller
+  message, not a signal.
 * **Threads** are one reader per connection (at most 1,088) and at most 64
   workers, started when a request needs one and gone after a second without
   work, so an idle export holds neither, or one follower while a connection
