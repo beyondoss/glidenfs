@@ -190,13 +190,20 @@ fn borrow(folder: &Path) -> io::Result<()> {
     )))
 }
 
+/// An error that says what it was about.
+fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
+    move |e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
 /// Every name of `folder` with what is in it, but for the probes.
 fn contents(folder: &Path) -> io::Result<BTreeSet<(String, Vec<u8>)>> {
     let mut all = BTreeSet::new();
-    for entry in fs::read_dir(folder)? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
+    for entry in fs::read_dir(folder).map_err(at(folder))? {
+        let name = entry.map_err(at(folder))?.file_name();
+        let name = name.to_string_lossy().into_owned();
         if !name.starts_with("probe") {
-            let bytes = fs::read(folder.join(&name))?;
+            let file = folder.join(&name);
+            let bytes = fs::read(&file).map_err(at(&file))?;
             let listed = (name.clone(), bytes);
             let new = all.insert(listed);
             check(
@@ -245,12 +252,15 @@ fn killed(dir: &Path, folder: &Path, export: &Path) -> io::Result<()> {
     let (made, pid) = (folder.to_path_buf(), dir.join("pid-a"));
     let alone = without_server(move || {
         for i in 0..20 {
-            fs::write(made.join(format!("unsent{i}")), format!("{i}"))?;
+            let file = made.join(format!("unsent{i}"));
+            fs::write(&file, format!("{i}")).map_err(at(&file))?;
         }
-        fs::rename(made.join("unsent0"), made.join("renamed0"))?;
-        signal(&fs::read_to_string(pid)?, Signal::KILL)?;
+        let renamed = made.join("unsent0");
+        fs::rename(&renamed, made.join("renamed0")).map_err(at(&renamed))?;
+        signal(&fs::read_to_string(&pid).map_err(at(&pid))?, Signal::KILL)?;
         // The successor answers from what its predecessor logged.
-        fs::write(made.join("after"), b"after")?;
+        let after = made.join("after");
+        fs::write(&after, b"after").map_err(at(&after))?;
         contents(&made)
     })?;
     let seen = match alone {
