@@ -552,12 +552,7 @@ fn free(tree: &Tree, folder: NodeId, name: &[u8]) -> Result<bool, Errno> {
 
 /// Whether `name` of `folder` may be made, as the server's file system says;
 /// false when it is not known whether the name is taken.
-fn vacant(
-    tree: &Tree,
-    folder: NodeId,
-    name: &[u8],
-    new: &New<'_>,
-) -> Result<bool, Errno> {
+fn vacant(tree: &Tree, folder: NodeId, name: &[u8], new: &New<'_>) -> Result<bool, Errno> {
     let attr = tree.attr(folder).ok_or(Errno::STALE)?;
     if attr.links == 0 {
         return Err(Errno::NOENT);
