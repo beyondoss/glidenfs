@@ -1,13 +1,15 @@
 A create sent again is answered without the handle of what it made.
 lent: unanswered
+diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
+index c7d90327..839f7b86 100644
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
-@@ -255,7 +255,7 @@
-                 }
-                 _ => None,
-             };
--            return not_next(reply, caller.boot, again);
-+            return not_next(reply, caller.boot, again.filter(|_| false));
+@@ -247,7 +247,7 @@ impl Ownership {
+         })?;
+         self.apply(&export.core, effects)?;
+         let Reply::Apply { seq } = reply else {
+-            return not_next(reply, caller.boot, again(&made, &args.change, seq));
++            return not_next(reply, caller.boot, again(&made, &args.change, seq).filter(|_| false));
          };
          lock(&self.table)?.unreplayed.remove(&owner);
          let ran = match (lent.as_mut(), planned) {
