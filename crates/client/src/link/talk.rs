@@ -39,7 +39,7 @@ const RESEND_MS: u64 = 1_000;
 /// sent after it answered, means a new connection. Twice as long after each, up
 /// to a lease, until the changes and syncs out are all answered: a server that
 /// is only slow is not asked afresh for ever.
-const SILENCE: Duration = Duration::from_secs(30);
+pub(crate) const SILENCE: Duration = Duration::from_secs(30);
 /// The longest the sender sleeps: what else it watches (silence, the clock's
 /// generation, the session) is coarser than this.
 const IDLE: Duration = Duration::from_secs(1);
@@ -123,6 +123,8 @@ pub(super) struct Talk {
     answered: u32,
     /// How long a call is waited for now.
     patience: Duration,
+    /// The first wait for an answer, before a silence has made it longer.
+    first: Duration,
     /// Connections given up because a call went unanswered.
     silences: u64,
     /// Records ready: answers to the server's calls.
@@ -160,6 +162,10 @@ pub(super) struct Talk {
     known: Position,
     /// Events given so far: each moves the owner's count once.
     events: u64,
+    /// Turns the sender has taken and written out: what a test that expects
+    /// silence waits for.
+    #[cfg(test)]
+    pub(super) turns: u32,
 }
 
 fn bad(why: &'static str) -> io::Error {
@@ -207,14 +213,23 @@ fn adopt_open(open: &super::LocalOpen) -> AdoptOpen<'_> {
 }
 
 impl Talk {
-    pub(super) fn new(identity: Identity) -> Self {
+    /// Calls composed so far.
+    #[cfg(test)]
+    pub(super) fn calls(&self) -> u32 {
+        self.xid
+    }
+
+    pub(super) fn new(identity: Identity, first: Duration) -> Self {
         Self {
             identity,
             ended: None,
             xid: 0,
             asked: HashMap::new(),
             answered: 0,
-            patience: SILENCE,
+            patience: first,
+            first,
+            #[cfg(test)]
+            turns: 0,
             silences: 0,
             ready: Vec::new(),
             hello_said: false,
@@ -346,13 +361,13 @@ impl Talk {
     /// The next connection waits longer. Said the first time.
     fn wait_longer(&mut self, lease: Duration) {
         self.silences += 1;
-        if self.patience == SILENCE {
+        if self.patience == self.first {
             log(format_args!(
                 "owner link: a call is unanswered after {} s: it is asked again, and waited for longer",
-                SILENCE.as_secs()
+                self.first.as_secs()
             ));
         }
-        self.patience = (self.patience * 2).min(lease.max(SILENCE));
+        self.patience = (self.patience * 2).min(lease.max(self.first));
     }
 
     /// The server said not now.
@@ -736,7 +751,7 @@ impl Talk {
                 let slow = matches!(asked, Asked::Apply { .. } | Asked::Sync);
                 self.replied(owner, host, asked, results)?;
                 if slow && self.applies_out == 0 && !self.syncing {
-                    self.patience = SILENCE;
+                    self.patience = self.first;
                 }
                 Ok(())
             }

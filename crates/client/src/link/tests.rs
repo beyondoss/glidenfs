@@ -32,6 +32,8 @@ use std::{
 
 const ROOT: NodeId = NodeId(1);
 const LEASE: Millis = Millis(90_000);
+/// The first wait for an answer of a test that loses or delays one.
+const FIRST_WAIT: Duration = Duration::from_secs(2);
 const BOOT: Boot = Boot(1);
 /// The tests' time runs this much faster than the wall's.
 const SPEED: u128 = 10;
@@ -651,6 +653,19 @@ impl Sandbox {
         Self::over(far, number, principal, memfd()?, folder, 0, BOOT)
     }
 
+    /// Have the link wait `first` for an answer. Before it is started.
+    fn waits_first(&mut self, first: Duration) {
+        self.link = Arc::new(Link::waiting(
+            self.owner.clone(),
+            self.worker.clone(),
+            Identity {
+                owner: OwnerId(self.number.to_be_bytes()),
+                cred: Cred::default(),
+            },
+            first,
+        ));
+    }
+
     fn start(&mut self) {
         let (link, wire) = (self.link.clone(), self.wire.clone());
         self.running = Some(std::thread::spawn(move || link.run(&*wire)));
@@ -745,8 +760,16 @@ fn taken_back(far: &Far, folder: u64) -> io::Result<()> {
 
 /// Grant, write, sync and give back, whatever happens to the connection.
 fn whole_life(faults: Faults, name: &str) -> io::Result<usize> {
+    lived(faults, name, None)
+}
+
+/// [`whole_life`], with a link that waits `first` for an answer, not the 30 s a sandbox waits.
+fn lived(faults: Faults, name: &str, first: Option<Duration>) -> io::Result<usize> {
     let far = Far::new(faults);
     let mut a = Sandbox::new(&far, name, 1)?;
+    if let Some(first) = first {
+        a.waits_first(first);
+    }
     a.start();
     a.ask(2)?;
     a.writes(2, 12)?;
@@ -783,7 +806,7 @@ fn lost_on_the_way(procedure: u32, name: &str) -> io::Result<()> {
         swallow: Some(procedure),
         ..Faults::default()
     };
-    whole_life(faults, name).map(|_| ())
+    lived(faults, name, Some(FIRST_WAIT)).map(|_| ())
 }
 
 #[test]
@@ -796,21 +819,20 @@ fn a_sync_lost_on_the_way_is_sent_again() -> io::Result<()> {
     lost_on_the_way(procedure::SYNC, "lost-sync")
 }
 
-/// Each try of the SYNC is answered after 45 s, longer than the first wait:
-/// the next waits longer, and no change is run a second time.
+/// Each try of the SYNC is answered after longer than the first wait: the next
+/// waits longer, and no change is run a second time.
 #[test]
 fn a_server_slower_than_the_first_wait_is_waited_for() -> io::Result<()> {
     let far = Far::new(Faults {
-        slow: Some((procedure::SYNC, Duration::from_secs(45))),
+        slow: Some((procedure::SYNC, FIRST_WAIT * 3 / 2)),
         ..Faults::default()
     });
     let mut a = Sandbox::new(&far, "slow", 1)?;
+    a.waits_first(FIRST_WAIT);
     a.start();
     a.ask(2)?;
     a.writes(2, 12)?;
-    until_within("durable", Duration::from_secs(150), || {
-        a.owner.progress().base.0 >= 12
-    })?;
+    until("durable", || a.owner.progress().base.0 >= 12)?;
     assert_eq!(far.ran(1), (1..=12).collect::<Vec<_>>());
     assert!(a.link.silences() >= 1, "it was never asked again");
     Ok(())
@@ -1068,7 +1090,11 @@ fn a_copy_writes_nothing() -> io::Result<()> {
     // The copy's platform has moved the generation on.
     let mut copy = Sandbox::over(&far, 1, 77, copy_memory, folder, 1, BOOT)?;
     copy.start();
-    std::thread::sleep(Duration::from_millis(200));
+    until("the copy's sender has had a turn", || {
+        lock(&copy.link.talk).turns > 0
+    })?;
+    // Nothing was composed, so nothing was written.
+    assert_eq!(lock(&copy.link.talk).calls(), 0);
     assert_eq!(copy.wire.heard.load(Ordering::SeqCst), 0);
     copy.link.woke(true)?;
     let ended = copy.running.take().map(std::thread::JoinHandle::join);
