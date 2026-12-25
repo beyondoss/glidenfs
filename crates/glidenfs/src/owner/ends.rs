@@ -67,15 +67,20 @@ impl Ownership {
             }
             table.unswept = false;
         }
-        let swept = self.sweep_names(export);
+        let swept = self.sweep_names(export, |_| Ok(()));
         if !matches!(swept, Ok(false)) {
             lock(&self.table)?.unswept = true;
         }
         swept.map(drop)
     }
 
-    /// Whether a name that may go later is left.
-    fn sweep_names(&self, export: &Export) -> Result<bool> {
+    /// Whether a name that may go later is left. `reached` hears each owner
+    /// as the sweep comes to it, with nothing locked: a test acts there.
+    pub(crate) fn sweep_names(
+        &self,
+        export: &Export,
+        mut reached: impl FnMut(OwnerId) -> Result<()>,
+    ) -> Result<bool> {
         let kept = export.volume.kept_names()?;
         if kept.is_empty() {
             return Ok(false);
@@ -95,6 +100,7 @@ impl Ownership {
         }
         let mut left = false;
         for (owner, files) in owners {
+            reached(owner)?;
             // Held so that no change or ADOPT of this owner's runs meanwhile.
             // Never waited for: this is the thread that accepts connections and
             // says the server lives, and a change may run for long. A busy owner
