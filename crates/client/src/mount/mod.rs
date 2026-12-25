@@ -182,9 +182,8 @@ pub struct Mount {
     platform: OnceLock<(Platform, bool, PathBuf)>,
     /// Held, one for each folder, while its names are learnt.
     filling: Mutex<HashMap<NodeId, Arc<Mutex<()>>>>,
-    /// When each folder was last asked for, and how many grants had been
-    /// given back then.
-    asked: Mutex<HashMap<NodeId, (std::time::Instant, u64)>>,
+    /// When folders were last asked for.
+    asked: Mutex<own::Asks>,
 }
 
 impl Mount {

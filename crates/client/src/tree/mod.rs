@@ -483,6 +483,11 @@ impl Tree {
         Ok(())
     }
 
+    /// The node the server's `handle` names, if one is known.
+    pub fn node_of(&self, handle: Handle) -> Option<NodeId> {
+        self.by_handle.get(&handle).copied()
+    }
+
     /// Our chain of the folder the server lends, when asked for `asked`: that
     /// folder or one above it, told by the fileids from the export's root to
     /// it. A fileid is used again once its object is gone, so it names none

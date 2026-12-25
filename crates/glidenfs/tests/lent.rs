@@ -4,6 +4,8 @@
 //!
 //! One process per role, all this binary, as `mounted.rs`.
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
+#[path = "lent/churn.rs"]
+mod churn;
 #[path = "client/counts.rs"]
 mod counts;
 #[path = "lent/crashed.rs"]
@@ -486,6 +488,17 @@ fn asks_to_borrow(record: &[u8]) -> bool {
         .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
 }
 
+/// Count, in the file `asks` beside `cut`, a request to borrow.
+fn note_ask(cut: &Path) {
+    let file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(cut.with_file_name("asks"));
+    if let Err(e) = file.and_then(|mut file| file.write_all(b".")) {
+        eprintln!("not counted: {e}");
+    }
+}
+
 /// What the relay holds each request for while the file `slow` is there.
 const SLOWED: Duration = Duration::from_millis(100);
 
@@ -535,6 +548,9 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
         // nothing behind it on its connection.
         while of_ownership(&chunk) && deaf.exists() {
             thread::sleep(Duration::from_millis(50));
+        }
+        if asks_to_borrow(&chunk) {
+            note_ask(cut);
         }
         // Noted before the request leaves, so before any answer to it.
         if cut.with_file_name("counting").exists() && asked_for(&chunk, b"") {
@@ -669,7 +685,7 @@ fn unmounted(dir: &Path, name: &str, serving: JoinHandle<io::Result<()>>) -> io:
 /// each has its own server, and in one shard the phases run in one order.
 const SHARDS: [&[&str]; 4] = [
     // `waiting` lists what `shared` made.
-    &["shared", "waiting", "kept"],
+    &["shared", "waiting", "kept", "churn"],
     &[
         "putoff",
         "unanswered",
@@ -814,6 +830,13 @@ fn parent() -> io::Result<()> {
             status.success(),
         )?;
         unmounted(&dir, "w", w)?;
+    }
+    if wanted("churn") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let said = File::create(dir.join("said-q"))?;
+        let q = mounted_saying(&dir, "q", way, Some(said))?;
+        rare::run(&dir, "churn", server.id())?;
+        unmounted(&dir, "q", q)?;
     }
     if wanted("crossed") {
         let way = through(server.address(), dir.join("cut"))?;

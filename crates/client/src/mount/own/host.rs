@@ -1,7 +1,7 @@
 //! What the link asks of the mount: the session, where a lent folder is, and
 //! the opens and locks only its grant protects.
 use super::Mount;
-use crate::mount::{Served, Step};
+use crate::mount::{Served, Step, rule};
 use crate::platform::{Platform, Word};
 use crate::{
     link::{self, Adoption, Ended, File, Identity, Link, LocalOpen, Placed},
@@ -101,6 +101,21 @@ impl link::Host for Lent {
     fn recall(&self, grant: GrantId) -> bool {
         let mount = self.0.upgrade();
         mount.is_some_and(|m| m.writes_first(grant, false))
+    }
+
+    fn askable(&self, folder: Handle) -> bool {
+        let Some(mount) = self.0.upgrade() else {
+            return false;
+        };
+        let state = mount.owner.state();
+        let node = state.tree.node_of(folder);
+        // Only what is held: the rest was looked at when it was queued, and a
+        // request of ours under it since does not take the ask back.
+        let Some(chain) = node.map(|node| rule::chain(&state, node)) else {
+            return true;
+        };
+        let mut grants = state.owned.holder().grants.iter();
+        !grants.any(|g| is_covered(&g.node, &chain) || is_covered(&chain, &g.node))
     }
 
     fn adoption(&self, grant: GrantId) -> Adoption {

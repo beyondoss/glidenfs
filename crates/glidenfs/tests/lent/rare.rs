@@ -1186,6 +1186,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),
+        "churn" => super::churn::run(),
         "before-cut" => super::crashed::before_cut(&dir.join("k").join("cut"), &export.join("cut")),
         "after-cut" => super::crashed::after_cut(&dir.join("k"), &export),
         "unread" => super::crashed::answers_unread(dir, &export),

@@ -100,6 +100,8 @@ pub trait Host: Send + Sync {
     fn recall(&self, _grant: GrantId) -> bool {
         false
     }
+    /// Whether `folder`, queued to be asked for, still overlaps nothing held.
+    fn askable(&self, folder: Handle) -> bool;
     /// What `grant` alone protects.
     fn adoption(&self, grant: GrantId) -> Adoption;
     /// The server cannot tell which folder a file of the change at `at` is
