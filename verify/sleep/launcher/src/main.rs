@@ -27,7 +27,10 @@ use glidenfs_kernels::{
     sleep::{self, Action, Event, Phase},
     supervise::End,
 };
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    process::{Resource, getrlimit, setrlimit},
+};
 use server::Server;
 use std::{
     io::{self, Read, Write},
@@ -457,8 +460,17 @@ fn waiting(listener: &TcpListener) -> io::Result<bool> {
     }
 }
 
+/// A volume holds a socket here and, while its disk is changed, a thread's
+/// pipes: many at once pass the usual limit of 1024.
+fn all_the_descriptors() -> io::Result<()> {
+    let mut limit = getrlimit(Resource::Nofile);
+    limit.current = limit.maximum;
+    Ok(setrlimit(Resource::Nofile, limit)?)
+}
+
 fn main() -> ExitCode {
-    match Args::parse(std::env::args_os().skip(1))
+    match all_the_descriptors()
+        .and_then(|()| Args::parse(std::env::args_os().skip(1)))
         .and_then(Launcher::start)
         .and_then(Launcher::run)
     {
