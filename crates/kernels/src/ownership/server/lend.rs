@@ -371,8 +371,8 @@ pub(super) fn why(s: &Server, ask: &Ask, _now: Millis) -> (reason: Reason)
 
 fn is_free(
     s: &Server,
-    busy: &Vec<Node>,
-    held: &Vec<Node>,
+    _busy: &Vec<Node>,
+    _held: &Vec<Node>,
     moving: &Vec<Node>,
     who: OwnerId,
     node: &Node,
@@ -381,11 +381,11 @@ fn is_free(
     requires
         // Of what is in use, [`used_to`] has answered for this depth.
         forall|i: int|
-            0 <= i < busy@.len() ==> (#[trigger] busy@[i])@.len() > 0 && !covers(node@, busy@[i]@),
+            0 <= i < _busy@.len() ==> (#[trigger] _busy@[i])@.len() > 0 && !covers(node@, _busy@[i]@),
         forall|i: int|
-            0 <= i < held@.len() ==> (#[trigger] held@[i])@.len() > 0 && !covers(node@, held@[i]@),
+            0 <= i < _held@.len() ==> (#[trigger] _held@[i])@.len() > 0 && !covers(node@, _held@[i]@),
     ensures
-        result == free(s.grants@, busy@, held@, moving@, s.waiters@, s.cooled@, who, node@, now),
+        result == free(s.grants@, _busy@, _held@, moving@, s.waiters@, s.cooled@, who, node@, now),
 {
     let mut i: usize = 0;
     while i < s.grants.len()
