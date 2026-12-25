@@ -234,7 +234,10 @@ impl Platform {
         let patience = u32::try_from(patience.as_millis()).unwrap_or(u32::MAX);
         page.word(PATIENCE).store(patience, Ordering::Release);
         page.word(WORD).store(word, Ordering::Release);
-        let said = page.word(SAID).fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let said = page
+            .word(SAID)
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         wake(page.word(SAID));
         let began = Instant::now();
         loop {

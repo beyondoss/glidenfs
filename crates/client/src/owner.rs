@@ -154,6 +154,15 @@ impl Owner {
         self
     }
 
+    /// The machine was stopped: what the guest kernel kept from before goes.
+    pub(crate) fn stopped(&self) {
+        self.forget_kept(&self.state());
+    }
+
+    fn forget_kept(&self, state: &State) {
+        self.notices.forget(state.tree.known());
+    }
+
     /// What the guest kernel is to forget, for the thread that tells it.
     pub fn notices(&self) -> Arc<Notices> {
         Arc::clone(&self.notices)
@@ -398,9 +407,8 @@ impl Owner {
                     self.notices.forget(state.tree.listings_under(&node));
                 }
             }
-            // What the guest kernel kept from before it was stopped.
             if woke {
-                self.notices.forget(state.tree.known());
+                self.forget_kept(&state);
             }
             state.release()?;
             self.stir(&mut state);

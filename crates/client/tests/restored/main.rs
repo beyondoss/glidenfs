@@ -151,7 +151,9 @@ impl<T: Send + 'static> Out<T> {
 
     fn done(self) -> io::Result<T> {
         check("a call hangs", self.within(Duration::from_secs(300)))?;
-        self.0.join().map_err(|_| io::Error::other("a call panicked"))?
+        self.0
+            .join()
+            .map_err(|_| io::Error::other("a call panicked"))?
     }
 }
 
@@ -230,7 +232,10 @@ fn program() -> io::Result<()> {
     let (open, folder) = held("/tmp/main/d")?;
     borrow(&folder)?;
     kill_worker(&folder)?;
-    check("a successor lost the folder", alone(&folder, "after-death")?)?;
+    check(
+        "a successor lost the folder",
+        alone(&folder, "after-death")?,
+    )?;
     println!("RESTORED a successor holds the folder");
     check("not ready to sleep", ask("!sleep")? == "ok true")?;
     kill_worker(&folder)?;
@@ -264,7 +269,10 @@ fn program() -> io::Result<()> {
         let made = folder.join("after");
         move || fs::write(made, b"after")
     });
-    let early = (read.within(Duration::from_secs(2)), write.within(Duration::ZERO));
+    let early = (
+        read.within(Duration::from_secs(2)),
+        write.within(Duration::ZERO),
+    );
     let word = ask(&format!("@early read={} wrote={}", early.0, early.1))?;
     if word == "same" {
         ask("!woke")?;

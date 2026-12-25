@@ -2243,9 +2243,9 @@ the mount takes before it supervises: `prepare_sleep(patience)` and
 `woke(copy)` write a word into a page of the memory file, on which a worker's
 thread sleeps (a futex). A word a dead worker had not finished is its
 successor's, and a sleep stands, in every worker and link, until `woke`. A
-changed counter with no word for 5 s is a copy. When the holder is told, the
-guest kernel is told to forget every node, so what it cached before the stop
-goes. The one who mounts says which machine this is
+changed counter with no word for 5 s is a copy. The guest kernel is told to
+forget every node when the link first sees the counter moved, and again when
+the holder is told, so what it cached before the stop goes. The one who mounts says which machine this is
 (`mount::Snapshots`): `Told(/dev/vmclock0)`, or `Never` for one that is never
 snapshotted. A mount that is `Told` and cannot read the page says so in one
 line and borrows no folder.

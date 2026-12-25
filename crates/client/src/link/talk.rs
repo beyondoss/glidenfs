@@ -470,7 +470,10 @@ impl Talk {
                     self.woke(owner, host, true)?;
                 }
             }
-            _ => self.unworded = Some((moved, Instant::now())),
+            _ => {
+                self.unworded = Some((moved, Instant::now()));
+                owner.stopped();
+            }
         }
         Ok(())
     }
