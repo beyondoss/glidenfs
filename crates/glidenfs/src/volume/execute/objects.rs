@@ -2,10 +2,11 @@
 
 use super::*;
 use crate::status::{ACCESS, EXIST, INVAL};
+use crate::volume::staged::{staged_name, unstage_flags};
 use attributes::{Attributes, OWNERSHIP, SET_TIMES};
 use creation::{Creation, Record};
 use glidenfs_kernels::io_check::Access;
-use glidenfs_state::{Entry, STAGED_PREFIX};
+use glidenfs_state::Entry;
 use rustix::io::Errno;
 
 /// CREATE never grants set-ID bits; SETATTR does (`apply_mode`).
@@ -23,6 +24,16 @@ pub(crate) enum New<'a> {
     Directory,
     Link(&'a [u8]),
     Special(fs::FileType),
+}
+
+impl New<'_> {
+    fn file_type(self) -> fs::FileType {
+        match self {
+            Self::Directory => fs::FileType::Directory,
+            Self::Link(_) => fs::FileType::Symlink,
+            Self::Special(kind) => kind,
+        }
+    }
 }
 
 /// CREATE's own arguments, and what it made.
@@ -46,6 +57,16 @@ pub(crate) struct Opening<'r> {
     pub(crate) first: bool,
     /// The attributes that apply to what was found: the reply's attrset.
     pub(crate) attrset: u128,
+}
+
+impl Make<'_, '_> {
+    /// Whether one call makes all the object is to be: a directory or a
+    /// symlink with a mode or nothing. An owner or times would be set after
+    /// its name shows, and a special file cannot be opened to be flushed
+    /// where a default ACL has its mode set again.
+    fn plain(&self) -> bool {
+        !matches!(self.new, New::Special(_)) && self.attrs.bits & !Attribute::Mode.bit() == 0
+    }
 }
 
 impl Opening<'_> {
@@ -113,20 +134,6 @@ pub(crate) struct Setting<'r> {
     pub(crate) failed: Option<Status>,
 }
 
-pub(super) fn unstage_flags(directory: bool) -> AtFlags {
-    if directory {
-        AtFlags::REMOVEDIR
-    } else {
-        AtFlags::empty()
-    }
-}
-
-fn staged_name() -> Result<Vec<u8>> {
-    let mut name = STAGED_PREFIX.to_vec();
-    name.extend_from_slice(format!("{:016x}", u64::from_be_bytes(random()?)).as_bytes());
-    Ok(name)
-}
-
 /// The mode an OPEN's create ends with: what was asked, set-ID bits and all.
 fn create_bits(asked: Option<u32>) -> Mode {
     Mode::from_bits_truncate(asked.unwrap_or(OWNER_ONLY))
@@ -136,7 +143,7 @@ fn create_mode(asked: Option<u32>) -> Mode {
     Mode::from_bits_truncate(asked.unwrap_or(DEFAULT_MODE) & CREATE_MODE_BITS)
 }
 
-/// Make the object under its private name.
+/// Make the object under `name`.
 fn make(who: &AsCaller<'_>, dir: &File, new: New<'_>, name: &[u8], mode: Mode) -> Result<()> {
     match new {
         New::Directory => {
@@ -148,26 +155,21 @@ fn make(who: &AsCaller<'_>, dir: &File, new: New<'_>, name: &[u8], mode: Mode) -
     Ok(())
 }
 
-/// What a restrictive umask or a setgid parent left to correct.
-fn settle(who: &AsCaller<'_>, pinned: &File, new: New<'_>, mode: Mode) -> Result<()> {
+/// Correct what a restrictive umask, a default ACL or a setgid parent left.
+/// Whether the mode had to be set again.
+fn settle(who: &AsCaller<'_>, pinned: &File, new: New<'_>, mode: Mode) -> Result<bool> {
     let actual = Mode::from_raw_mode(fs::fstat(pinned)?.st_mode);
-    match new {
-        New::Link(_) => {}
+    let intended = match new {
+        New::Link(_) => return Ok(false),
         // mkdir inherits SGID. Even a redundant chmod can clear it when the
         // caller is outside that group.
-        New::Directory => {
-            let intended = mode | (actual & Mode::SGID);
-            if actual != intended {
-                disk::caller::chmod(who, pinned, intended)?;
-            }
-        }
-        New::Special(_) => {
-            if actual != mode {
-                disk::caller::chmod(who, pinned, mode)?;
-            }
-        }
+        New::Directory => mode | (actual & Mode::SGID),
+        New::Special(_) => mode,
+    };
+    if actual != intended {
+        disk::caller::chmod(who, pinned, intended)?;
     }
-    Ok(())
+    Ok(actual != intended)
 }
 
 impl Volume {
@@ -177,12 +179,15 @@ impl Volume {
     pub(super) fn build_object(
         &self,
         who: &AsCaller<'_>,
-        dir: &File,
+        (parent, dir): (ObjectId, &File),
         name: Option<&[u8]>,
         args: &mut Args<'_, '_>,
     ) -> Outcome {
         match args {
-            Args::Create(request) => self.build_named(who, dir, request),
+            Args::Create(request) => match name {
+                Some(name) if request.plain() => self.make_plain(who, dir, name, request),
+                _ => self.build_named(who, (parent, dir), request),
+            },
             Args::Open(request) => match name {
                 Some(name) if request.plain() => self.create_plain(who, dir, name, request),
                 _ => self.build_file(who, dir, request),
@@ -191,26 +196,33 @@ impl Volume {
         }
     }
 
-    fn build_named(&self, who: &AsCaller<'_>, dir: &File, request: &mut Make<'_, '_>) -> Outcome {
+    fn build_named(
+        &self,
+        who: &AsCaller<'_>,
+        (parent, dir): (ObjectId, &File),
+        request: &mut Make<'_, '_>,
+    ) -> Outcome {
         let Make { new, attrs, .. } = *request;
         let mode = create_mode(attrs.mode);
         let name = staged_name()?;
-        make(who, dir, new, &name, mode)?;
+        self.staging(who, parent, &name)?;
+        make(who, dir, new, &name, mode).inspect_err(|_| self.unstaged(&name))?;
         let finished = durable::fault::hit(durable::fault::Point::Created)
             .map_err(Status::from)
             .and_then(|()| self.finish(who, dir, new, &name, attrs, mode));
         match finished {
-            Ok(pinned) => Ok(Done::Built {
+            Ok((pinned, _)) => Ok(Done::Built {
                 entry: pinned.entry(),
                 staged: Some(name),
                 data: None,
             }),
             Err(status) => {
                 let flags = unstage_flags(matches!(new, New::Directory));
-                if let Err(e) = disk::server::unlink(&AsServer::server(), dir, &name, flags) {
-                    crate::report::report(format_args!(
+                match disk::server::unlink(&AsServer::server(), dir, &name, flags) {
+                    Ok(()) => self.unstaged(&name),
+                    Err(e) => crate::report::report(format_args!(
                         "a staged object was left for startup: {e}"
-                    ));
+                    )),
                 }
                 Err(status.into())
             }
@@ -225,17 +237,17 @@ impl Volume {
         name: &[u8],
         attrs: &Attributes,
         mode: Mode,
-    ) -> Result<Pinned> {
+    ) -> Result<(Pinned, bool)> {
         crate::seam::before_settle();
         let pinned = disk::caller::lookup(who, dir, name, None)?;
-        if let New::Special(kind) = new
-            && fs::FileType::from_raw_mode(fs::fstat(&pinned)?.st_mode) != kind
-        {
+        // A process on the host can replace the name: what is fixed up below
+        // must be what was asked for.
+        if fs::FileType::from_raw_mode(fs::fstat(&pinned)?.st_mode) != new.file_type() {
             return Err(STALE);
         }
         // Before the mode: a chown clears set-ID bits.
         attrs.chown(who, &pinned)?;
-        settle(who, &pinned, new, mode)?;
+        let remoded = settle(who, &pinned, new, mode)?;
         if let Some(times) = attrs
             .times
             .as_ref()
@@ -243,7 +255,67 @@ impl Volume {
         {
             disk::caller::set_times(who, &pinned, times)?;
         }
-        self.identify(pinned)
+        Ok((self.identify(pinned)?, remoded))
+    }
+
+    /// A plain CREATE of a directory or symlink: one call makes it under its
+    /// name, as the caller and with its mode, so that a server killed here
+    /// leaves nothing under another name. The flush of the folder commits
+    /// both. What can fail after that takes the name back.
+    fn make_plain(
+        &self,
+        who: &AsCaller<'_>,
+        dir: &File,
+        name: &[u8],
+        request: &Make<'_, '_>,
+    ) -> Outcome {
+        let Make { new, attrs, .. } = *request;
+        let mode = create_mode(attrs.mode);
+        let server = AsServer::server();
+        let flushable = disk::server::flushable(&server, dir)?;
+        match make(who, dir, new, name, mode) {
+            Ok(()) => {}
+            // Something that is not this server's request made the name.
+            Err(EXIST) => return Ok(Done::Taken),
+            Err(status) => return Err(status.into()),
+        }
+        let made = match disk::server::lookup(&server, dir, name, None) {
+            Ok(made) => made,
+            // A name that cannot be looked at cannot be taken back.
+            Err(status) => {
+                let lost = io::Error::other(format!("status {}", status.0));
+                self.writeback.finish(Err(lost))?;
+                return Err(status.into());
+            }
+        };
+        let finished = durable::fault::hit(durable::fault::Point::Created)
+            .map_err(Status::from)
+            .and_then(|()| self.finish(who, dir, new, name, attrs, mode));
+        match finished {
+            Ok((pinned, remoded)) => {
+                // As in `create_plain`: a mode set after the name was made
+                // may be in a later transaction, which syncing the object it
+                // was set on commits.
+                if remoded {
+                    self.writeback
+                        .sync(&disk::server::flushable(&server, &pinned.file)?)?;
+                } else {
+                    self.writeback.sync(&flushable)?;
+                }
+                Ok(Done::Named {
+                    entry: pinned.entry(),
+                    data: None,
+                })
+            }
+            Err(status) => {
+                // A directory is still empty: the CREATE holds its parent
+                // alone, so no listing gives out its handle, and a LOOKUP of
+                // the name is told DELAY.
+                let flags = unstage_flags(matches!(new, New::Directory));
+                self.take_back(&flushable, name, &made, flags)?;
+                Err(status.into())
+            }
+        }
     }
 
     fn build_file(&self, who: &AsCaller<'_>, dir: &File, request: &mut Opening<'_>) -> Outcome {
@@ -314,10 +386,13 @@ impl Volume {
                 // the name before it.
                 self.writeback
                     .sync(if remoded { &file } else { &flushable })?;
-                Ok(Done::Named { entry, data })
+                Ok(Done::Named {
+                    entry,
+                    data: Some(data),
+                })
             }
             Err(status) => {
-                self.take_back(&flushable, name, &file)?;
+                self.take_back(&flushable, name, &file, AtFlags::empty())?;
                 Err(status.into())
             }
         }
@@ -347,9 +422,15 @@ impl Volume {
         Ok((pinned.entry(), data, remoded))
     }
 
-    /// Remove `name` if it still shows `file`, so that a failed OPEN leaves
+    /// Remove `name` if it still shows `file`, so that a failed create leaves
     /// nothing. A name that cannot be taken back fences the export.
-    fn take_back(&self, dir: &File, name: &[u8], file: &File) -> std::result::Result<(), Failure> {
+    fn take_back(
+        &self,
+        dir: &File,
+        name: &[u8],
+        file: &File,
+        flags: AtFlags,
+    ) -> std::result::Result<(), Failure> {
         let server = AsServer::server();
         let gone = (|| -> io::Result<bool> {
             let made = file.metadata()?;
@@ -361,7 +442,7 @@ impl Volume {
             if (shown.st_dev, shown.st_ino) != (made.dev(), made.ino()) {
                 return Ok(false);
             }
-            disk::server::unlink(&server, dir, name, AtFlags::empty())?;
+            disk::server::unlink(&server, dir, name, flags)?;
             Ok(true)
         })();
         match gone {

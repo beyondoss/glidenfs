@@ -178,6 +178,8 @@ fn create_never_changes_the_mode_of_what_took_the_new_name() -> Result<()> {
         let record = std::rc::Rc::clone(&swapped);
         let _armed = crate::seam::arm_before_settle(move || {
             let result = (|| -> std::io::Result<()> {
+                // The server has made the name by now: take it first.
+                fs::remove_dir(&swap)?;
                 if kind == "file" {
                     fs::write(&swap, b"not a directory")?;
                     fs::set_permissions(&swap, fs::Permissions::from_mode(0o644))
