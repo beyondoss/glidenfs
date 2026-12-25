@@ -22,7 +22,7 @@ use std::{
         fs::{DirBuilderExt, MetadataExt},
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 const GETENT: &str = "/usr/bin/getent";
@@ -49,28 +49,32 @@ pub(crate) struct Wanted<'a> {
     pub(crate) group: u32,
 }
 
-/// The claims directory, locked against every other preparation until dropped.
+/// The claims directory, and the ids of the host's own users, read once.
 pub(crate) struct Claims {
     path: PathBuf,
-    directory: File,
+    host: Vec<Claim>,
 }
 
 impl Claims {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        Self::owned_by(path, 0)
+    }
+
+    /// [`Self::open`] of a directory `owner` alone can write: root, but for
+    /// the tests.
+    fn owned_by(path: &Path, owner: u32) -> io::Result<Self> {
         // A cgroup that is not there counts as empty: only where they would be.
         if statfs(CGROUPS)?.f_type != CGROUP2_MAGIC {
             return Err(invalid(Path::new(CGROUPS)));
         }
         DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-        let directory = File::open(path)?;
-        let metadata = directory.metadata()?;
-        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        let metadata = fs::metadata(path)?;
+        if metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
             return Err(invalid(path));
         }
-        flock(&directory, FlockOperation::LockExclusive)?;
         Ok(Self {
             path: path.into(),
-            directory,
+            host: host()?,
         })
     }
 
@@ -86,7 +90,11 @@ impl Claims {
             user,
             group,
         } = wanted;
-        let mut claims = host()?;
+        // Against every other preparation, from reading the claims until this
+        // one's file is locked, and no longer: that lock then holds the ids.
+        let directory = File::open(&self.path)?;
+        flock(&directory, FlockOperation::LockExclusive)?;
+        let mut claims = self.host.clone();
         // Ids of the supervisor's own would let an export write its cgroups.
         claims.extend([user, group].map(one));
         self.exports(&mut claims)?;
@@ -111,7 +119,7 @@ impl Claims {
             file.write_all(root)?;
             file.sync_all()?;
             fs::rename(&temp, &path)?;
-            self.directory.sync_all()?;
+            directory.sync_all()?;
         }
         // Read only: the supervisor that gets it changes nothing.
         let held = File::open(&path)?;
@@ -196,8 +204,20 @@ fn one(id: u32) -> Claim {
 /// The host's users and groups, and its subordinate id ranges.
 fn host() -> io::Result<Vec<Claim>> {
     let mut claims = Vec::new();
-    for database in ["passwd", "group"] {
-        let output = Command::new(GETENT).arg(database).env_clear().output()?;
+    // Both asked before either answer is waited for.
+    let asked = ["passwd", "group"].map(|database| {
+        let child = Command::new(GETENT)
+            .arg(database)
+            .env_clear()
+            // Under `--add` stdin is the server's socket.
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        (database, child)
+    });
+    for (database, child) in asked {
+        let output = child?.wait_with_output()?;
         if !output.status.success() {
             return Err(io::Error::other(format!("getent {database} failed")));
         }
@@ -225,4 +245,103 @@ fn host() -> io::Result<Vec<Claim>> {
         }
     }
     Ok(claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// Ids no user of a test machine has.
+    const BASE: u32 = 3_000_000_000;
+    const WINDOW: u32 = 100;
+
+    /// A claims directory of the test's own.
+    fn directory(name: &str) -> io::Result<PathBuf> {
+        let path = std::env::temp_dir().join(format!("gnfs-claims-{name}-{}", std::process::id()));
+        DirBuilder::new().recursive(true).mode(0o700).create(&path)?;
+        Ok(path)
+    }
+
+    fn open(path: &Path) -> io::Result<Claims> {
+        Claims::owned_by(path, rustix::process::geteuid().as_raw())
+    }
+
+    /// The export `name` asking for the ids from `base`.
+    fn claim(claims: &Claims, name: &str, base: u32) -> io::Result<File> {
+        claims.claim(&Wanted {
+            root: &Path::new("/srv").join(name),
+            cgroup: &Path::new(CGROUPS).join(format!("gnfs-test-none/{name}")),
+            base,
+            window: WINDOW,
+            user: 1,
+            group: 1,
+        })
+    }
+
+    #[test]
+    fn a_preparation_at_work_holds_up_no_other() -> io::Result<()> {
+        let path = directory("overlap")?;
+        let first = open(&path)?;
+        let held = claim(&first, "one", BASE)?;
+        // The first has its claim and goes on: the directory must be free.
+        let probe = File::open(&path)?;
+        flock(&probe, FlockOperation::NonBlockingLockExclusive)
+            .map_err(|e| io::Error::other(format!("the first still holds the directory: {e}")))?;
+        drop(probe);
+        let other = claim(&open(&path)?, "two", BASE + 1000)?;
+        drop((held, other));
+        fs::remove_dir_all(&path)
+    }
+
+    #[test]
+    fn ids_of_a_preparation_at_work_go_to_no_other() -> io::Result<()> {
+        let path = directory("taken")?;
+        let first = open(&path)?;
+        let held = claim(&first, "one", BASE)?;
+        for base in [BASE, BASE + WINDOW, BASE - WINDOW] {
+            let second = claim(&open(&path)?, "two", base);
+            assert!(second.is_err(), "{base}: {second:?}");
+        }
+        // Its own again, as a restart overlaps the last start.
+        let again = claim(&open(&path)?, "one", BASE)?;
+        drop((held, again));
+        fs::remove_dir_all(&path)
+    }
+
+    #[test]
+    fn of_two_preparations_at_once_one_gets_the_ids() -> io::Result<()> {
+        const ROUNDS: u32 = 200;
+        let path = directory("race")?;
+        let both = [("one", BASE), ("two", BASE + WINDOW / 2)];
+        let claims = [open(&path)?, open(&path)?];
+        for round in 0..ROUNDS {
+            let start = Barrier::new(both.len());
+            // Both claims are returned, so the winner's is still held when the
+            // other asks.
+            let got = std::thread::scope(|scope| {
+                let racing: Vec<_> = both
+                    .iter()
+                    .zip(&claims)
+                    .map(|(&(name, base), claims)| {
+                        let start = &start;
+                        scope.spawn(move || {
+                            start.wait();
+                            claim(claims, name, base)
+                        })
+                    })
+                    .collect();
+                racing.into_iter().map(|side| side.join()).collect::<Vec<_>>()
+            });
+            // One has the ids, the other was told why not.
+            let won = got.iter().filter(|side| matches!(side, Ok(Ok(_)))).count();
+            let refused = |e: &io::Error| e.to_string().ends_with("are not free");
+            let lost = got
+                .iter()
+                .filter(|side| matches!(side, Ok(Err(e)) if refused(e)))
+                .count();
+            assert_eq!((won, lost), (1, 1), "round {round}: {got:?}");
+        }
+        fs::remove_dir_all(&path)
+    }
 }
