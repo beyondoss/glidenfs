@@ -369,11 +369,12 @@ impl Tree {
         let root = fileid(&ROOT)?;
         // A folder above the mount's root covers all of it.
         let at = fileids.iter().position(|id| *id == root);
-        let below = at
-            .and_then(|at| fileids.get(at + 1..))
-            .unwrap_or_default();
+        let below = at.and_then(|at| fileids.get(at + 1..)).unwrap_or_default();
         let ours = chain.get(1..=below.len())?;
-        let same = ours.iter().zip(below).all(|(node, id)| fileid(node) == Some(*id));
+        let same = ours
+            .iter()
+            .zip(below)
+            .all(|(node, id)| fileid(node) == Some(*id));
         chain.truncate(below.len() + 1);
         same.then_some(chain)
     }

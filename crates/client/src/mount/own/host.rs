@@ -6,7 +6,7 @@ use crate::{
     log,
     nfs::{self, OpenId, Route},
     sync::lock,
-    tree::{Handle, ROOT},
+    tree::Handle,
 };
 use glidenfs_kernels::ownership::{
     self, GrantId, Node, NodeId, Position,

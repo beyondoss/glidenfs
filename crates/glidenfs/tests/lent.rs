@@ -630,8 +630,7 @@ fn asked_phases() -> io::Result<Vec<String>> {
         (None, Some(shard)) => {
             let number: usize = shard.parse().map_err(io::Error::other)?;
             let phases = number.checked_sub(1).and_then(|at| SHARDS.get(at));
-            let phases =
-                phases.ok_or_else(|| io::Error::other(format!("no shard {shard}")))?;
+            let phases = phases.ok_or_else(|| io::Error::other(format!("no shard {shard}")))?;
             println!("LENT shard {number} of {}: {phases:?}", SHARDS.len());
             phases.iter().map(|p| (*p).to_owned()).collect()
         }

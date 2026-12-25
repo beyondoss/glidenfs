@@ -949,7 +949,9 @@ fn a_grant_of_no_folder_known_here_is_given_back() -> io::Result<()> {
     handle[0] = 2;
     sandbox.link.ask(Handle(handle));
     until("the grant goes back", || {
-        sandbox.owner.holder(|h| h.seen.0 > 0 && h.grants.is_empty())
+        sandbox
+            .owner
+            .holder(|h| h.seen.0 > 0 && h.grants.is_empty())
             && lock(&far.table).server.grants.is_empty()
     })
 }

@@ -1108,7 +1108,10 @@ impl Talk {
         // folder asked for refused as this holder's own: it is as one recalled
         // that is not held, and goes back at once.
         let Some(node) = host.lent(folder, &granted.node) else {
-            log(format_args!("lent: grant {} is of no folder here", number.0));
+            log(format_args!(
+                "lent: grant {} is of no folder here",
+                number.0
+            ));
             return self.event(owner, host, Event::Recalled { number });
         };
         self.given.grants.insert(number);
