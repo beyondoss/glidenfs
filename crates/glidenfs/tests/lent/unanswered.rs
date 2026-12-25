@@ -151,12 +151,40 @@ fn link(dir: &Path, export: &Path) -> io::Result<()> {
     check(|| format!("reads {text:?}"), text.as_bytes() == b"the-text")
 }
 
+/// The successor's create is on its way again, its answer kept back: the
+/// folder is not listed from the server before the handle is here.
+fn resent(dir: &Path, export: &Path) -> io::Result<()> {
+    let folder = Folder::lent(dir, export, "unanswered-resent")?;
+    let path = folder.here.join(LOST);
+    let open = folder.unanswered(|| File::create_new(&path), |there| there.join(LOST).exists())?;
+    let held = dir.join("held");
+    signal(&fs::read_to_string(dir.join("pid-r"))?, Signal::KILL)?;
+    fs::remove_file(&held)?;
+    fs::write(dir.join("lose"), LOST)?;
+    until("the create sent again", || held.exists())?;
+    let here = folder.here.clone();
+    let listing = thread::spawn(move || -> io::Result<Vec<u64>> {
+        let found = fs::read_dir(here)?.filter_map(Result::ok);
+        Ok(found.filter(|e| e.file_name() == LOST).map(|e| e.ino()).collect())
+    });
+    thread::sleep(Duration::from_secs(2));
+    let early = listing.is_finished();
+    fs::remove_file(&held)?;
+    let listed = joined("the listing", listing)?;
+    let made = open.metadata()?.ino();
+    check(
+        || format!("listed {listed:x?} {}, made as {made:#x}", if early { "early" } else { "after" }),
+        !early && listed == [made],
+    )
+}
+
 pub(crate) fn run(dir: &Path, export: &Path) -> io::Result<()> {
     let mut wrong = Vec::new();
     for (name, case) in [
         ("file", file as fn(&Path, &Path) -> io::Result<()>),
         ("folder", folder),
         ("link", link),
+        ("resent", resent),
     ] {
         let (dir, export) = (dir.to_owned(), export.to_owned());
         match joined(name, thread::spawn(move || case(&dir, &export))) {

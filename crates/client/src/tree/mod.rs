@@ -227,6 +227,10 @@ impl Tree {
         handle: Handle,
         attr: Attr,
     ) -> io::Result<NodeId> {
+        debug_assert!(
+            !matches!(self.find(folder, name), Find::Node(node) if self.unanswered(node)),
+            "a second node for a name whose create is unanswered"
+        );
         let id = match self.by_handle.get(&handle) {
             Some(id) => *id,
             None => {
@@ -314,9 +318,23 @@ impl Tree {
         known.is_some_and(|k| k.filled == Some(grant) && k.names.complete)
     }
 
+    /// Made here, and the server's handle for it has not come.
+    fn unanswered(&self, node: NodeId) -> bool {
+        let known = self.nodes.get(&node);
+        known.is_some_and(|k| k.record.id.0 >= MADE && k.record.handle.is_none())
+    }
+
     /// Forget the names of `folder`, before they are all learnt again.
     pub fn refill(&mut self, folder: NodeId) -> io::Result<()> {
-        let names: Vec<Vec<u8>> = self.known(folder)?.names.by_name.keys().cloned().collect();
+        let by_name = &self.known(folder)?.names.by_name;
+        let names: Vec<Vec<u8>> = by_name.keys().cloned().collect();
+        // One forgotten here would be learnt again as a second node. The
+        // caller waits until the server has what was logged, and nothing is
+        // durable past a create whose handle is not here (`holder::heard`).
+        debug_assert!(
+            !by_name.values().any(|node| self.unanswered(*node)),
+            "a folder is listed anew while a create in it is unanswered"
+        );
         for name in names {
             self.unname(folder, &name)?;
         }
