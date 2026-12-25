@@ -1,6 +1,7 @@
 //! Set up an export and its clients the way a client would, for tests: each
 //! session operation is a real COMPOUND of one operation. The few things no
 //! request can read or set go through `glidenfs-state`'s `test-util`.
+use glidenfs_kernels::admission::Principal;
 use crate::{
     core::{Admission, Running},
     export::Export,
@@ -50,7 +51,8 @@ pub(crate) fn export_with_limits(volume: Volume, set: impl FnOnce(&mut Limits)) 
     limits.sessions.bytes = Export::replay_bytes(1);
     limits.lease = crate::lease::lease_units();
     set(&mut limits);
-    export.core = crate::core::Core::new(limits, None, export.volume.change_seed(), [0; 32]);
+    export.core =
+        crate::core::Core::new(limits, None, &[], export.volume.change_seed(), [0; 32])?;
     export.core.root(export.volume.root_entry()?)?;
     Ok(export)
 }
@@ -239,19 +241,41 @@ impl Export {
     pub(crate) fn recover_from(&mut self, root: &std::path::Path) -> Result<()> {
         let records = crate::volume::records::Records::load(
             &std::fs::File::open(root)?,
-            [7; 32],
-            [7; 32],
+            book_keys(),
             |epoch| Ok(epoch.unwrap_or(0)),
         )?;
         let mut limits = self.volume.limits();
         limits.sessions.bytes = Export::replay_bytes(1);
         limits.lease = crate::lease::lease_units();
-        self.core =
-            crate::core::Core::new(limits, Some(records), self.volume.change_seed(), [0; 32]);
+        self.core = crate::core::Core::new(
+            limits,
+            Some(records),
+            &members(),
+            self.volume.change_seed(),
+            [0; 32],
+        )?;
         self.core.root(self.volume.root_entry()?)?;
         self.core.tick();
         Ok(())
     }
+}
+
+/// The keys and terms the test recovery books are read and written under.
+pub(crate) fn book_keys() -> crate::volume::records::Keys {
+    crate::volume::records::Keys {
+        tag: [7; 32],
+        names: [7; 32],
+        terms: [0; 32],
+    }
+}
+
+/// Every principal the wire tests' clients use, as a grant naming them all.
+pub(crate) fn members() -> Vec<Principal> {
+    let named = ["alice", "bob", "flooder", "newcomer"]
+        .map(|name| Principal::Gss(format!("{name}@GLIDENFS.TEST").into_bytes()));
+    std::iter::once(crate::session::test_principal())
+        .chain(named)
+        .collect()
 }
 
 impl Export {

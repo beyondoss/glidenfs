@@ -28,6 +28,15 @@ impl Peers {
         }
     }
 
+    fn addresses(self) -> &'static [Ipv4Addr] {
+        const GUESTS: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 0, 2, 2), Ipv4Addr::new(10, 0, 2, 3)];
+        match self {
+            Self::Single(Ipv4Addr::LOCALHOST) => &[Ipv4Addr::LOCALHOST],
+            Self::Single(_) => &[Ipv4Addr::new(10, 0, 2, 2)],
+            Self::RestartGuests => &GUESTS,
+        }
+    }
+
     pub(super) fn contains(self, addr: Ipv4Addr) -> bool {
         match self {
             Self::Single(allowed) => allowed == addr,
@@ -54,6 +63,21 @@ pub(super) enum Access {
     Fixture(Peers),
 }
 
+/// The exported names of a Kerberos grant, as a context's source name is
+/// compared with them.
+#[cfg(feature = "krb5i")]
+fn principals(grant: &str) -> io::Result<Vec<Principal>> {
+    Ok(crate::rpc::krb5i::names(grant)?
+        .into_iter()
+        .map(Principal::Gss)
+        .collect())
+}
+
+#[cfg(not(feature = "krb5i"))]
+fn principals(_grant: &str) -> io::Result<Vec<Principal>> {
+    Err(usage())
+}
+
 /// The outcome of admission at accept.
 pub(super) enum Admitted {
     /// No reply bytes, connection closed.
@@ -76,19 +100,20 @@ impl Access {
         }
     }
 
-    /// Whether state kept for `who` is still an admitted client's. A GSS
-    /// principal is asked again when it makes its context.
-    pub(super) fn still_admits(&self, who: &Principal) -> bool {
-        match (self, who) {
-            (Self::Principals, Principal::Gss(_)) => true,
-            (Self::Attested(Grant::Attested { peers, .. }), Principal::Peer(peer)) => {
-                peers.contains(peer)
+    /// The principals `grant`, the listener's, admits.
+    pub(super) fn members(&self, grant: &str) -> io::Result<Vec<Principal>> {
+        match self {
+            Self::Principals => principals(grant),
+            Self::Attested(Grant::Attested { peers, .. }) => {
+                Ok(peers.iter().map(|&p| Principal::Peer(p)).collect())
             }
+            Self::Attested(Grant::Krb5i { .. }) => Err(usage()),
             #[cfg(feature = "fixture")]
-            (Self::Fixture(allowed), Principal::Peer(peer)) => {
-                allowed.contains(Ipv4Addr::from(*peer))
-            }
-            _ => false,
+            Self::Fixture(peers) => Ok(peers
+                .addresses()
+                .iter()
+                .map(|&a| Principal::Peer(a.into()))
+                .collect()),
         }
     }
 

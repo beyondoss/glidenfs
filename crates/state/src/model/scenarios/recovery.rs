@@ -170,6 +170,29 @@ pub fn scenarios() -> Vec<Scenario> {
     s.errors = 1;
     all.push(s);
 
+    // Both may reclaim. The server is killed and started with a grant that
+    // leaves client 1 out, or with both again: client 0 reclaims either way,
+    // and client 1, once left out, never does.
+    let mut s = base(
+        "regrant",
+        2,
+        vec![
+            restarted(call(0, 0, 1, &[PF0, reclaim_open(WRITE, 0)])),
+            Spec {
+                epoch: 2,
+                ..call(1, 0, 1, &[PF0, reclaim_open(WRITE, 0)])
+            },
+        ],
+        &[Crashed, Reclaimed, NoGrace, Witness::Regranted],
+    );
+    s.recovery = Some(&[(0, Kind::Eligible), (1, Kind::Eligible)]);
+    s.complete = false;
+    s.grants = &[0b01, 0b11];
+    s.ticks = &[10];
+    s.errors = 0;
+    s.crashes = 2;
+    all.push(s);
+
     all.extend(resumes());
     all
 }

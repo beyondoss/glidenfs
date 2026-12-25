@@ -166,6 +166,7 @@ impl<T: Types> State<T> {
             client,
             owner: c.owner.clone(),
             verifier: c.verifier,
+            principal: c.principal.clone(),
             kind: None,
         };
         Next::Run(Stage::Forgetting(client), work)

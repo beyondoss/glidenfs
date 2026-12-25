@@ -2,6 +2,7 @@
 #![allow(clippy::panic)]
 
 use super::wire::M;
+use crate::Recovered;
 use crate::session::{Admission, Arrival, Sequence, Slot};
 use crate::{
     Caller, Channel, ClientId, ClientImage, Conn, Done, Handle, HeldImage, Host, Image, Limits, Op,
@@ -390,7 +391,12 @@ fn a_start_without_room_for_a_saved_lock_forfeits_the_record() {
         );
         assert_eq!(
             resumed.records,
-            Vec::from([(Vec::from([1]), 1, kind)]),
+            Vec::from([Recovered {
+                owner: Vec::from([1]),
+                verifier: 1,
+                kind,
+                principal: Principal::Peer(1),
+            }]),
             "{case}"
         );
     }

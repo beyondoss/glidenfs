@@ -531,6 +531,7 @@ impl Scenario {
                 owner,
                 verifier,
                 replaces,
+                principal: _,
             } => {
                 Self::named(w, client, &owner, verifier);
                 if durable {
@@ -548,6 +549,7 @@ impl Scenario {
                 owner,
                 verifier,
                 kind,
+                principal: _,
             } => {
                 Self::named(w, client, &owner, verifier);
                 if durable {

@@ -4,13 +4,14 @@
 use super::*;
 use crate::{
     nfs::tests::principals::{Who, who},
+    session::test_principal,
     status::{GRACE, IO, NO_GRACE},
+    testing::book_keys,
     volume::records::{LIMIT, Records},
 };
 use glidenfs_kernels::grace::Kind;
 
 const ITEM: &[u8] = b"item";
-const KEY: [u8; 32] = [7; 32];
 /// Longer than any step takes when nothing blocks it.
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -33,15 +34,10 @@ impl Book {
     }
 
     fn on_disk(&self) -> Result<Vec<(Vec<u8>, u64, Kind)>> {
-        let records = Records::load(&std::fs::File::open(&self.0.root)?, KEY, KEY, |epoch| {
+        let records = Records::load(&std::fs::File::open(&self.0.root)?, book_keys(), |epoch| {
             Ok(epoch.unwrap_or(0))
         })?;
-        let mut found: Vec<_> = records
-            .recovery(0)
-            .records
-            .into_iter()
-            .map(|r| (r.owner, r.verifier, r.kind))
-            .collect();
+        let mut found = records.found();
         found.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(found)
     }
@@ -174,7 +170,7 @@ fn deadline_withdraws_clients_before_new_grants() -> Result<()> {
 }
 
 fn book_owner(book: &Book, co_ownerid: &[u8]) -> Result<Vec<u8>> {
-    let records = Records::load(&std::fs::File::open(&book.0.root)?, KEY, KEY, |epoch| {
+    let records = Records::load(&std::fs::File::open(&book.0.root)?, book_keys(), |epoch| {
         Ok(epoch.unwrap_or(0))
     })?;
     Ok(records.owner(co_ownerid))
@@ -239,13 +235,13 @@ fn progress_extends_recovery_but_cannot_hold_it_indefinitely() -> Result<()> {
 fn full_snapshot_delays_new_clients_without_losing_prior_records() -> Result<()> {
     let book = Book::new()?;
     {
-        let mut records = Records::load(&std::fs::File::open(&book.0.root)?, KEY, KEY, |epoch| {
+        let mut records = Records::load(&std::fs::File::open(&book.0.root)?, book_keys(), |epoch| {
             Ok(epoch.unwrap_or(0))
         })?;
         for n in 0..LIMIT {
             let owner = records.owner(&n.to_be_bytes());
             records
-                .record(&owner, 1, Some(Kind::Eligible))
+                .record(&owner, 1, &test_principal(), Some(Kind::Eligible))
                 .map_err(|_| BAD_XDR)?;
         }
     }
