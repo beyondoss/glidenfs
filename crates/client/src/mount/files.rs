@@ -165,12 +165,13 @@ impl Mount {
         file: u64,
         flock: Option<u64>,
     ) -> Handled {
-        if let Some(owner) = flock {
-            match asked.once.unlock(OpenId(file), LockOwner(owner), ALL) {
-                Err(e @ (nfs::Error::Later | nfs::Error::NotRun)) => return Err(e.into()),
-                // Its close lets the lock go.
-                Ok(()) | Err(_) => {}
-            }
+        // Only a call that is made again is waited for: the close below lets
+        // the lock go however this ends.
+        if let Some(owner) = flock
+            && let Err(e @ (nfs::Error::Later | nfs::Error::NotRun)) =
+                asked.once.unlock(OpenId(file), LockOwner(owner), ALL)
+        {
+            return Err(e.into());
         }
         // The kernel releases an open once: whatever the server answers, this
         // is the end of it here, unless the call is made again.

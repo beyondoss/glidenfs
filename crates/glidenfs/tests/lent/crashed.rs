@@ -285,6 +285,14 @@ pub(super) fn restored(dir: &Path, server: &mut Server) -> io::Result<()> {
         }
         server.restart()?;
         joined("closing", closing)?;
+        let heard =
+            || fs::read_to_string(&said).is_ok_and(|s| s.contains("that it had saved: lost"));
+        // The older table still has the holder, short of what it saved, and the
+        // server says so to its HELLO: with nothing asking for a folder yet. A
+        // destroyed one has no holder, and the loss is heard at the next grant.
+        if older {
+            until("the loss to be said to a HELLO", heard)?;
+        }
         if let Err(e) = rare::run(dir, &format!("restored-{name}"), server.id()) {
             println!("LENT {name} said: {}", fs::read_to_string(&said)?);
             return Err(e);
@@ -341,9 +349,13 @@ pub(super) fn after_restore(holder: &Path, export: &Path, said: &Path) -> io::Re
         // what is open then fails: so these writes may, and the saving that
         // is checked begins once the loss is said.
         rare::until("the loss to be said", LENDS, || {
-            let _written = fs::write(holder.join("asking"), b"asking");
-            let _removed = fs::remove_file(holder.join("asking"));
-            fs::read_to_string(&said).is_ok_and(|said| said.contains("that it had saved: lost"))
+            let heard = fs::read_to_string(&said)
+                .is_ok_and(|said| said.contains("that it had saved: lost"));
+            if !heard {
+                let _written = fs::write(holder.join("asking"), b"asking");
+                let _removed = fs::remove_file(holder.join("asking"));
+            }
+            heard
         })?;
         borrow(&holder)?;
         let file = File::create(holder.join("after"))?;
