@@ -479,6 +479,9 @@ applies size, owner, mode, then times.
 `CAP_FSETID` is effective only around a uid-0 caller's chmod and chown: root
 keeps a setgid on a file whose group it is not in, as with nfsd; anyone else's
 chmod drops it; and a write clears set-ID bits, root's too.
+It is also effective around the server's own chmod and chown of a change from a
+holder's log: the server is in no group of the volume's, and the holder has
+already decided, by its program's groups, who keeps the bit.
 
 ### How it is checked
 
