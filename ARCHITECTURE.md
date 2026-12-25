@@ -2001,7 +2001,8 @@ saved      Sync -> Flush -> (write-out and mark, no lock held) -> SyncDone -> Sy
 ```
 
 The server lends the highest folder of the asked chain that nobody else uses,
-waits for or contended in the last 30 s. A refusal names its reason, counted
+waits for or contended in the last 30 s. It looks at each open and request in
+progress once, whatever the depth of the chain (`server::used_to`). A refusal names its reason, counted
 as `owner_grant_refused{reason}`. A grant says how many opens it may hold at
 once, a place coming back at each close, and how many locks, blocks and inodes
 it is good for; a call that needs more goes through the server. A holder does
@@ -2195,6 +2196,12 @@ until a name in the folder moves or goes or the grant ends.
   file the server cannot place, the user's own permission is asked, and no
   other owner may hold a grant. A page asked again changes nothing.
 * RENEW keeps the owner known and names the grants wanted back and the gone.
+  It takes one step of the table for the whole list, and none where no number
+  in it is live.
+* NAMES, after a restart, takes at most 20,000 name changes and 25 MiB of names
+  from one owner, symlink targets included. A holder cannot have more: a byte of
+  a name counts eight against its cap of 200 MiB. A log in which something is
+  made in a folder before the folder is, is refused.
 * META lists a lent folder in pages, a folder before what is in it.
 * RELEASE answers the lent folder's change attribute.
 * A file removed while open keeps a hidden name. ADOPT makes it an ordinary

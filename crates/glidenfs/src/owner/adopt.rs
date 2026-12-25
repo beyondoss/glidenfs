@@ -25,7 +25,7 @@ use glidenfs_kernels::{
 };
 use glidenfs_state::Conn;
 use glidenfs_wire::owner as wire;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 impl Ownership {
@@ -44,28 +44,48 @@ impl Ownership {
             .renew(glidenfs_state::SessionId(u128::from_be_bytes(
                 args.session.0,
             )));
-        let mut recalled = Vec::new();
-        let mut stale = Vec::new();
-        for &grant in args.grants.iter() {
-            let number = GrantId(grant.0);
+        // One step answers for all: what a RENEW does and says turns on the
+        // owner's log, and on the number only for whether it is live. A list of
+        // numbers that are not takes no step at all.
+        let live = self.live(caller.owner)?;
+        let asked = args.grants.iter().map(|grant| GrantId(grant.0));
+        let mut lives = false;
+        if let Some(number) = asked.clone().find(|number| live.contains(number)) {
             let (reply, effects) = self.step(Event::Renew {
                 owner: caller.owner,
                 number,
             })?;
             self.apply(&export.core, effects)?;
-            match reply {
-                Reply::Renewed { .. } => {
-                    if lock(&self.table)?.server.recalled.contains(&number) {
-                        recalled.push(grant);
-                    }
-                }
-                _ => stale.push(grant),
+            lives = matches!(reply, Reply::Renewed { .. });
+        }
+        let mut recalled = Vec::new();
+        let mut stale = Vec::new();
+        // The step may have ended some.
+        let live = self.live(caller.owner)?;
+        let table = lock(&self.table)?;
+        for &grant in args.grants.iter() {
+            let number = GrantId(grant.0);
+            if !lives || !live.contains(&number) {
+                stale.push(grant);
+            } else if table.server.recalled.contains(&number) {
+                recalled.push(grant);
             }
         }
+        drop(table);
         Ok(wire::Renewed {
             recalled: wire::List::new(recalled).ok_or(SERVERFAULT)?,
             stale: wire::List::new(stale).ok_or(SERVERFAULT)?,
         })
+    }
+
+    /// The numbers of `owner`'s grants.
+    fn live(&self, owner: OwnerId) -> Result<HashSet<GrantId>> {
+        let table = lock(&self.table)?;
+        let grants = table.server.grants.iter();
+        Ok(grants
+            .filter(|grant| grant.owner == owner)
+            .map(|grant| grant.number)
+            .collect())
     }
 
     /// The folder `owner`'s live grant `number` lends.

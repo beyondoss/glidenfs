@@ -180,26 +180,85 @@ pub proof fn rest_is_free(
     }
 }
 
-/// Nothing in `nodes` is at or below `node`, and all of it is placed.
-fn unused(nodes: &Vec<Node>, node: &Node) -> (result: bool)
+/// How far down `chain` something in `nodes` is in use: every start of it up to
+/// that length has one at or below it, and none longer has. One look at each, so
+/// that the work does not grow with the depth. None where something has no known
+/// folder. `compared` counts the ids compared, for the test that bounds it.
+pub fn used_to(nodes: &Vec<Node>, chain: &Node) -> (result: (Option<usize>, u64))
     ensures
-        result == forall|i: int|
-            0 <= i < nodes@.len() ==> (#[trigger] nodes@[i])@.len() > 0 && !covers(node@, nodes@[i]@),
+        result.0 is None <==> unplaced(nodes@),
+        result.0 matches Some(far) ==> far <= chain@.len() && forall|d: int|
+            1 <= d <= chain@.len() ==> (d <= far <==> used_below(
+                nodes@,
+                #[trigger] chain@.subrange(0, d),
+            )),
 {
+    let mut far: usize = 0;
+    let mut compared: u64 = 0;
     let mut i: usize = 0;
     while i < nodes.len()
         invariant
             i <= nodes.len(),
-            forall|k: int|
-                0 <= k < i ==> (#[trigger] nodes@[k])@.len() > 0 && !covers(node@, nodes@[k]@),
+            far <= chain@.len(),
+            forall|k: int| 0 <= k < i ==> (#[trigger] nodes@[k])@.len() > 0,
+            forall|d: int, k: int|
+                1 <= d <= chain@.len() && 0 <= k < i && covers(
+                    #[trigger] chain@.subrange(0, d),
+                    (#[trigger] nodes@[k])@,
+                ) ==> d <= far,
+            far > 0 ==> exists|k: int|
+                0 <= k < i && covers(chain@.subrange(0, far as int), (#[trigger] nodes@[k])@),
         decreases nodes.len() - i,
     {
-        if nodes[i].len() == 0 || is_covered(node, &nodes[i]) {
-            return false;
+        let node = &nodes[i];
+        if node.len() == 0 {
+            return (None, compared);
+        }
+        let mut same: usize = 0;
+        while same < chain.len() && same < node.len() && chain[same].0 == node[same].0
+            invariant
+                same <= chain@.len(),
+                same <= node@.len(),
+                forall|j: int| 0 <= j < same ==> #[trigger] chain@[j] == node@[j],
+            decreases chain@.len() - same,
+        {
+            same += 1;
+            compared = compared.saturating_add(1);
+        }
+        // The one that told them apart.
+        if same < chain.len() && same < node.len() {
+            compared = compared.saturating_add(1);
+        }
+        assert forall|d: int| 1 <= d <= chain@.len() && covers(
+            #[trigger] chain@.subrange(0, d),
+            node@,
+        ) implies d <= same by {
+            if d > same {
+                assert(chain@.subrange(0, d)[same as int] == node@[same as int]);
+            }
+        }
+        if same > far {
+            far = same;
+            assert(covers(chain@.subrange(0, far as int), nodes@[i as int]@));
         }
         i += 1;
     }
-    true
+    assert forall|d: int| 1 <= d <= chain@.len() && d <= far implies used_below(
+        nodes@,
+        #[trigger] chain@.subrange(0, d),
+    ) by {
+        let k = choose|k: int|
+            0 <= k < nodes@.len() && covers(chain@.subrange(0, far as int), (#[trigger] nodes@[k])@);
+        assert(covers(chain@.subrange(0, d), nodes@[k]@));
+    }
+    assert forall|d: int| 1 <= d <= chain@.len() && used_below(
+        nodes@,
+        #[trigger] chain@.subrange(0, d),
+    ) implies d <= far by {
+        let k = choose|k: int|
+            0 <= k < nodes@.len() && covers(chain@.subrange(0, d), (#[trigger] nodes@[k])@);
+    }
+    (Some(far), compared)
 }
 
 /// Whether something in `nodes` has no known folder, and whether something
@@ -319,6 +378,12 @@ fn is_free(
     node: &Node,
     now: Millis,
 ) -> (result: bool)
+    requires
+        // Of what is in use, [`used_to`] has answered for this depth.
+        forall|i: int|
+            0 <= i < busy@.len() ==> (#[trigger] busy@[i])@.len() > 0 && !covers(node@, busy@[i]@),
+        forall|i: int|
+            0 <= i < held@.len() ==> (#[trigger] held@[i])@.len() > 0 && !covers(node@, held@[i]@),
     ensures
         result == free(s.grants@, busy@, held@, moving@, s.waiters@, s.cooled@, who, node@, now),
 {
@@ -333,9 +398,6 @@ fn is_free(
             return false;
         }
         i += 1;
-    }
-    if !unused(busy, node) || !unused(held, node) {
-        return false;
     }
     let mut i: usize = 0;
     while i < moving.len()
@@ -427,10 +489,51 @@ pub fn lend(
                 now,
             ),
 {
-    let mut depth: usize = 0;
+    // What is in use bars every start of the chain down to where it lies, so
+    // the depths below that are the ones to look at.
+    let (running, opened) = match (used_to(busy, chain).0, used_to(held, chain).0) {
+        (Some(running), Some(opened)) => (running, opened),
+        _ => {
+            assert(unplaced(busy@) || unplaced(held@));
+            return None;
+        },
+    };
+    let mut depth: usize = if running > opened { running } else { opened };
+    assert forall|d: int| 1 <= d <= depth implies !free(
+        s.grants@,
+        busy@,
+        held@,
+        moving@,
+        s.waiters@,
+        s.cooled@,
+        who,
+        #[trigger] chain@.subrange(0, d),
+        now,
+    ) by {
+        if d <= running {
+            assert(used_below(busy@, chain@.subrange(0, d)));
+        } else {
+            assert(used_below(held@, chain@.subrange(0, d)));
+        }
+    }
+    let ghost first = depth;
     while depth < chain.len()
         invariant
-            depth <= chain@.len(),
+            first <= depth <= chain@.len(),
+            running <= first,
+            opened <= first,
+            !unplaced(busy@),
+            !unplaced(held@),
+            forall|d: int|
+                1 <= d <= chain@.len() ==> (d <= running <==> used_below(
+                    busy@,
+                    #[trigger] chain@.subrange(0, d),
+                )),
+            forall|d: int|
+                1 <= d <= chain@.len() ==> (d <= opened <==> used_below(
+                    held@,
+                    #[trigger] chain@.subrange(0, d),
+                )),
             forall|d: int|
                 1 <= d <= depth ==> !free(
                     s.grants@,
@@ -447,6 +550,8 @@ pub fn lend(
     {
         depth += 1;
         let node = prefix(chain, depth);
+        assert(!used_below(busy@, chain@.subrange(0, depth as int)));
+        assert(!used_below(held@, chain@.subrange(0, depth as int)));
         if is_free(s, busy, held, moving, who, &node, now) {
             return Some(depth);
         }

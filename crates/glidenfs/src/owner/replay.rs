@@ -7,7 +7,7 @@ use crate::{
     xdr::Result,
 };
 use glidenfs_kernels::ownership::{
-    NodeId,
+    CAP_BYTES, NodeId,
     redo::{Class, Name, Touch},
 };
 use glidenfs_wire::owner as wire;
@@ -210,35 +210,61 @@ impl NameChange {
 
 /// The pages of NAMES as they come.
 #[derive(Default)]
-pub(crate) struct Names(BTreeMap<u64, NameChange>);
+pub(crate) struct Names {
+    entries: BTreeMap<u64, NameChange>,
+    /// The bytes of the names in `entries`.
+    bytes: u64,
+    /// The ids of the log made so far.
+    made: HashSet<u64>,
+    /// The ids something was made in before they were.
+    early: HashSet<u64>,
+}
+
+/// The most bytes of names of one owner: all a holder's cap of bytes lets it
+/// have unsent ([`wire::NAME_WEIGHT`]).
+pub(crate) const NAME_BYTES: u64 = CAP_BYTES / wire::NAME_WEIGHT;
 
 impl Names {
     /// Take one page: `before` entries came in earlier ones, 0 starting over.
-    /// Places rise, and all of them are at most a holder's cap.
+    /// Places rise, and all of them are at most a holder's cap, in number and
+    /// in bytes of names. A folder is made before anything is made in it, so
+    /// that the folders of a log are found in one round, in its order.
     pub(crate) fn page(&mut self, before: u32, page: &[wire::Named<'_>]) -> Result<()> {
         if before == 0 {
-            self.0.clear();
+            *self = Self::default();
         }
-        let held = self.0.len();
+        let held = self.entries.len();
         if usize::try_from(before) != Ok(held) || held + page.len() > wire::NAME_ENTRIES {
             return Err(INVAL);
         }
         for named in page {
             let rises = self
-                .0
+                .entries
                 .last_key_value()
                 .is_none_or(|(at, _)| *at < named.at.0);
             let change = NameChange::of(&named.change)?.ok_or(INVAL)?;
-            if !rises {
+            self.bytes = self.bytes.saturating_add(named.change.name_bytes());
+            if !rises || self.bytes > NAME_BYTES {
                 return Err(INVAL);
             }
-            self.0.insert(named.at.0, change);
+            if let NameChange::Create { parent, id, .. } = &change {
+                if let Obj::Made(folder) = parent {
+                    if !self.made.contains(folder) {
+                        self.early.insert(*folder);
+                    }
+                }
+                if self.early.contains(id) {
+                    return Err(INVAL);
+                }
+                self.made.insert(*id);
+            }
+            self.entries.insert(named.at.0, change);
         }
         Ok(())
     }
 
     pub(crate) fn into_entries(self) -> BTreeMap<u64, NameChange> {
-        self.0
+        self.entries
     }
 }
 
@@ -404,5 +430,57 @@ impl<'a> Walk<'a> {
             .copied()
             .collect();
         history
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glidenfs_wire::codec::Bytes;
+
+    fn made<'a>(at: u64, parent: u64, id: u64, new: wire::New<'a>) -> wire::Named<'a> {
+        wire::Named {
+            at: wire::Seq(at),
+            change: wire::Change::Create {
+                parent: wire::Object::Created {
+                    id: wire::Made(parent),
+                },
+                name: Bytes(b"n"),
+                id: wire::Made(id),
+                new,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn a_folder_made_after_what_is_in_it_is_refused() {
+        // Folder 9 was made before this log began.
+        let in_order = [
+            made(1, 9, 1, wire::New::Folder {}),
+            made(2, 1, 2, wire::New::File {}),
+        ];
+        assert!(Names::default().page(0, &in_order).is_ok());
+        let child_first = [
+            made(1, 2, 1, wire::New::File {}),
+            made(2, 9, 2, wire::New::Folder {}),
+        ];
+        assert!(Names::default().page(0, &child_first).is_err());
+    }
+
+    #[test]
+    fn names_past_the_byte_limit_are_refused() {
+        let target = vec![b'x'; 4095];
+        let symlink = wire::New::Symlink {
+            target: Bytes(&target),
+        };
+        // 4 KiB of names each.
+        let most = NAME_BYTES / 4096;
+        let page: Vec<_> = (1..=most + 1).map(|at| made(at, 0, at, symlink)).collect();
+        let under = &page[..page.len() - 1];
+        assert!(Names::default().page(0, under).is_ok());
+        assert!(Names::default().page(0, &page).is_err());
     }
 }

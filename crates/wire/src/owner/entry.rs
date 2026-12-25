@@ -1,4 +1,5 @@
 //! One change a holder made, as it sends it and as it keeps it on its disk.
+use super::NAME_WEIGHT;
 use crate::{
     attr::Time,
     codec::{Data, Handle, Name, Target, id, record, union},
@@ -169,6 +170,34 @@ union! {
 
 impl Change<'_> {
     /// What the change takes of the volume. The holder counts it and the
+    /// The bytes of the names this change holds, a symlink's target among
+    /// them. A server that restarted keeps them all in memory.
+    pub fn name_bytes(&self) -> u64 {
+        let length = match *self {
+            Self::Create { name, new, .. } => {
+                name.0.len()
+                    + match new {
+                        New::Symlink { target } => target.0.len(),
+                        New::File {} | New::Folder {} | New::Fifo {} | New::Socket {} => 0,
+                    }
+            }
+            Self::Rename { old, new, .. } => old.0.len() + new.0.len(),
+            Self::Link { name, .. } | Self::Remove { name, .. } => name.0.len(),
+            Self::Write { .. } | Self::Setattr { .. } | Self::Drop { .. } => 0,
+        };
+        u64::try_from(length).unwrap_or(u64::MAX)
+    }
+
+    /// What this change counts against a holder's cap of bytes: the data it
+    /// writes, or its names [`NAME_WEIGHT`] times over, so that the names of a
+    /// whole log stay within the cap divided by that.
+    pub fn logged_bytes(&self) -> u64 {
+        match *self {
+            Self::Write { data, .. } => u64::try_from(data.0.len()).unwrap_or(u64::MAX),
+            _ => self.name_bytes().saturating_mul(NAME_WEIGHT),
+        }
+    }
+
     /// server takes it, both with this, so the two cannot differ.
     pub fn takes(&self) -> Takes {
         match *self {

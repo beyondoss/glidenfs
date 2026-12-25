@@ -82,10 +82,7 @@ impl Mount {
         if let Some(status) = change.refused(state.owned.holder().ids) {
             return Err(Step::fail(errno(status)));
         }
-        let bytes = match change {
-            Change::Write { data, .. } => u64::try_from(data.0.len()).unwrap_or(u64::MAX),
-            _ => 0,
-        };
+        let bytes = change.logged_bytes();
         let linked = named.links > 1;
         let call = Call {
             names: named.names,
