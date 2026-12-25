@@ -90,6 +90,7 @@ mut_ownership_lock_silent
 mut_ownership_loss_silent
 mut_ownership_linked_release
 mut_ownership_release_unsynced
+mut_ownership_release_undrained
 mut_ownership_numbers_restart
 mut_ownership_plain_passes
 mut_ownership_revoked_granted
