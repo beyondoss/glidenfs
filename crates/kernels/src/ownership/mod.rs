@@ -116,6 +116,28 @@ pub const CAP_ENTRIES: u64 = 20_000;
 /// says how many of these are free, and a holder sends the server a change
 /// that would keep one more than that.
 pub const KEPT_MOST: u64 = 2 * CAP_ENTRIES;
+/// How many more files deleted while open may be kept for an owner that has
+/// `kept` of `most`: what a GRANT says.
+pub fn keeps_left(most: u64, kept: u64) -> (result: u64)
+    ensures
+        result == if kept < most {
+            most - kept
+        } else {
+            0int
+        },
+{
+    most.saturating_sub(kept)
+}
+
+/// Whether the server keeps one more for an owner that has `kept` of `most`.
+/// `again`: this one is kept already, and a repeat keeps it again.
+pub fn may_keep(most: u64, kept: u64, again: bool) -> (result: bool)
+    ensures
+        result == (again || kept < most),
+{
+    again || keeps_left(most, kept) > 0
+}
+
 /// The same limit in bytes.
 pub const CAP_BYTES: u64 = 200 * 1024 * 1024;
 

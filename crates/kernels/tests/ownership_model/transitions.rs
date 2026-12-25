@@ -7,12 +7,13 @@ use glidenfs_kernels::ownership::{
     Boot, CrossId, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
     expiry::{SILENT_MS, Silent, expired},
     holder::{self, Answer, Due, Kind, Saved, Tell},
+    keeps_left, may_keep,
     server::{self, Reply},
 };
 
 use crate::silent;
 use crate::world::{
-    Action, At, Change, Cross, Msg, PLAIN, Paused, Scenario, TICK, Use, World, oid,
+    Action, At, Change, Cross, Keep, Msg, PLAIN, Paused, Scenario, TICK, Use, World, oid,
 };
 
 impl World {
@@ -22,7 +23,13 @@ impl World {
         let sent = w.net.clone();
         match action {
             Action::Ask(h, at) => w.ask(h, at),
-            Action::Write(h, at) => w.write(s, h, at),
+            Action::Write(h, at) => w.change_alone(s, h, at, Keep::No),
+            Action::Unlink(h, at) => w.change_alone(s, h, at, Keep::One),
+            Action::Shut(h) => {
+                if let Some(c) = w.deleted_open(h) {
+                    w.change_alone(s, h, c.at, Keep::Drop(c.id));
+                }
+            }
             Action::Border(h, at) => w.border(s, h, at),
             Action::Lock(h) => w.lock(s, h),
             Action::Unlock(h) => w.unlock(h),
@@ -48,7 +55,7 @@ impl World {
                 w.tell(h, holder::Event::Wanted { upto });
             }
             Action::Pump(h, due) => w.pump(h, due),
-            Action::Finish(owner, ran) => w.finish(owner, ran),
+            Action::Finish(owner, ran) => w.finish(owner, ran, s.keeps_most),
             Action::Postpone(owner) => w.postpone(owner),
             Action::Flushed(owner, upto, disk, ok) => w.flushed(owner, upto, disk, ok),
             Action::Lapse(owner) => w.lapse(owner),
@@ -104,7 +111,7 @@ impl World {
             w.broken = Some("a folder was moved from under its grant");
         }
         if !s.slow {
-            w.settle();
+            w.settle(s.keeps_most);
             if s.eager {
                 w.deliver_replies(&sent);
             }
@@ -125,10 +132,10 @@ impl World {
     }
 
     /// A server that does not take its time finishes what it started.
-    fn settle(&mut self) {
+    fn settle(&mut self, most: u64) {
         loop {
             if let Some(&(owner, ..)) = self.running.first() {
-                self.finish(owner, true);
+                self.finish(owner, true, most);
             } else if let Some(&(owner, upto, disk)) = self.flushes.first() {
                 self.flushed(owner, upto, disk, true);
             } else {
@@ -473,12 +480,15 @@ impl World {
         });
     }
 
-    fn finish(&mut self, owner: u64, ran: bool) {
+    fn finish(&mut self, owner: u64, ran: bool, most: u64) {
         let h = World::holder_of(owner);
         let Some(index) = self.running.iter().position(|(o, ..)| *o == owner) else {
             return;
         };
         let (_, number, change) = self.running.remove(index);
+        if ran && change.keep == Keep::One && !may_keep(most, self.kept_by(owner), false) {
+            self.broken = Some("a delete answered alone found no place at the server");
+        }
         let seq = self
             .server
             .logs
@@ -503,7 +513,11 @@ impl World {
         if ran {
             self.serve(server::Event::Spent {
                 number: GrantId(number),
-                took: takes(Takes::Write { offset: 0, len: 1 }),
+                took: takes(match change.keep {
+                    Keep::No => Takes::Write { offset: 0, len: 1 },
+                    Keep::One => Takes::Name,
+                    Keep::Drop(_) => Takes::Nothing,
+                }),
             });
         }
         match reply {
@@ -613,21 +627,34 @@ impl World {
         }
     }
 
-    fn write(&mut self, s: &Scenario, h: usize, at: At) {
+    /// A write, a delete of an open file, or the close of one.
+    fn change_alone(&mut self, s: &Scenario, h: usize, at: At, keep: Keep) {
         if self.holders[h].awaited.is_some() {
             return;
         }
-        let (next, answer) = self.answer(
-            s,
-            h,
-            at,
-            Kind::Change {
-                bytes: 1,
-                takes: Takes::Write { offset: 0, len: 1 },
-                keeps: false,
-            },
-        );
+        // A close only gives back: the server's own drop takes nothing.
+        let (bytes, took) = match keep {
+            Keep::No => (1, Takes::Write { offset: 0, len: 1 }),
+            Keep::One => (0, Takes::Name),
+            Keep::Drop(_) => (0, Takes::Nothing),
+        };
+        let keeps = keep == Keep::One;
+        // Under a grant, and with no place left to keep one more.
+        let lent = |h: &holder::Holder| {
+            h.grants
+                .iter()
+                .any(|g| g.recalled.is_none() && at.node().starts_with(&g.node))
+        };
+        let full = keeps && self.holders[h].h.keeps == 0 && lent(&self.holders[h].h);
+        let kind = Kind::Change {
+            bytes,
+            takes: took,
+            keeps,
+        };
+        let (next, answer) = self.answer(s, h, at, kind);
         let lost = next.lost;
+        // Such a delete gives the grant back, to be made at the server.
+        self.past |= full && !matches!(answer, Answer::Local) && !lent(&next);
         self.holders[h].h = next;
         match answer {
             Answer::After { id, .. } => {
@@ -636,7 +663,11 @@ impl World {
             }
             Answer::Local => {
                 self.lend(s, h, at);
-                self.left.writes = self.left.writes.saturating_sub(1);
+                match keep {
+                    Keep::No => self.left.writes = self.left.writes.saturating_sub(1),
+                    Keep::One => self.left.unlinks = self.left.unlinks.saturating_sub(1),
+                    Keep::Drop(_) => {}
+                }
                 // Only a crash can tell an entry from its data being in place.
                 if s.crashes == 0 && s.reboots == 0 {
                     let upto = holder::log_end(&self.holders[h].h);
@@ -646,7 +677,13 @@ impl World {
                 self.next_id = self.next_id.wrapping_add(1);
                 let by = h as u64;
                 let epoch = self.holders[h].epoch;
-                self.holders[h].history.push(Change { by, epoch, id, at });
+                self.holders[h].history.push(Change {
+                    by,
+                    epoch,
+                    id,
+                    at,
+                    keep,
+                });
                 if s.pending {
                     let end = holder::log_end(&self.holders[h].h).0;
                     self.holders[h].awaited = Some(end);
@@ -1028,6 +1065,7 @@ impl World {
                         seq,
                         id: c.id,
                         at: c.at,
+                        keep: c.keep,
                     };
                     self.net.insert(msg);
                 } else {
@@ -1100,9 +1138,19 @@ impl World {
                 seq,
                 id,
                 at,
+                keep,
             } => {
                 self.heard(owner);
-                self.change(owner, boot, number, seq, id, at);
+                let by = World::holder_of(owner) as u64;
+                let epoch = u8::try_from(owner / 16).unwrap_or(u8::MAX);
+                let change = Change {
+                    by,
+                    epoch,
+                    id,
+                    at,
+                    keep,
+                };
+                self.change(owner, boot, number, seq, change);
             }
             Msg::Sync { owner, upto } => {
                 self.heard(owner);
@@ -1241,7 +1289,7 @@ impl World {
         }
     }
 
-    fn change(&mut self, owner: u64, boot: u64, number: u64, seq: u64, id: u8, at: At) {
+    fn change(&mut self, owner: u64, boot: u64, number: u64, seq: u64, change: Change) {
         let h = World::holder_of(owner);
         let live = self
             .server
@@ -1259,12 +1307,6 @@ impl World {
                 if !live {
                     self.broken = Some("a change under an old number was applied");
                 }
-                let change = Change {
-                    by: h as u64,
-                    epoch: u8::try_from(owner / 16).unwrap_or(u8::MAX),
-                    id,
-                    at,
-                };
                 self.running.push((owner, number, change));
             }
             Reply::Position { upto } => self.reply(owner, Msg::Position { h, upto: upto.0 }),
@@ -1355,6 +1397,7 @@ impl World {
                     sent,
                     generation,
                     room: s.opens_room,
+                    keeps: keeps_left(s.keeps_most, self.kept_by(owner)),
                 },
             );
         }
@@ -1372,12 +1415,12 @@ impl World {
                 sent,
                 generation,
                 room,
+                keeps,
                 ..
             } => holder::Event::Granted {
                 // Of the rest, more than any scenario uses.
                 ids: u32::MAX,
-                // No change of the model keeps a deleted file.
-                keeps: 0,
+                keeps,
                 room: holder::Room {
                     opens: room,
                     locks: 100,

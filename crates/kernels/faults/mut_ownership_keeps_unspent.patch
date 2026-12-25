@@ -1,0 +1,14 @@
+A delete answered alone does not spend its place.
+verus: refused
+tests: scenarios::kept_files
+--- a/crates/kernels/src/ownership/holder/call.rs
++++ b/crates/kernels/src/ownership/holder/call.rs
+@@ -678,7 +678,7 @@
+             let mut h = append(h, Entry { number, bytes, linked, keeps });
+             assert(h.entries@.subrange(0, before.len() as int) =~= before);
+             if keeps {
+-                h.keeps -= 1;
++                h.keeps -= 0;
+             }
+             (h, Answer::Local)
+         },
