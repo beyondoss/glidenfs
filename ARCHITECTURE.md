@@ -231,7 +231,7 @@ loads it only if the bytes hash to the token, this instance's epoch is the one
 after the writer's (nothing served in between), and the identity settings and
 RPC flavors are the same; a `restored` folder is never resumed. A peer taken
 off the grant is not loaded, and its reclaim record goes
-([whom a start keeps](#whom-a-start-keeps)). An open whose file cannot be
+([whom a start keeps](#a-restart-nobody-waits-for)). An open whose file cannot be
 opened again for any reason but being gone means a grace period for the whole
 export. State's clock goes on from the stop: time the server was down is
 against nobody's lease.
@@ -1734,7 +1734,7 @@ If some places are records grace still waits for, it answers DELAY, which ends
 with grace. Otherwise every place is a live client's and CREATE_SESSION answers
 NOSPC (`client_places_refused`), so the mount fails instead of hanging. A clean
 unmount frees its place at once. The volume's key and root bind the snapshot
-to its export; [whom a start keeps](#whom-a-start-keeps) says what a changed
+to its export; [whom a start keeps](#a-restart-nobody-waits-for) says what a changed
 grant does to it.
 Changes use file sync, atomic rename and directory sync. A failed write fences
 the export: nothing reports success until a restart. Confirmation of a

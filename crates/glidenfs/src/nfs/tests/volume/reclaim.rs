@@ -3,6 +3,8 @@
 //! recovery book; a second server over the same book is the restart, and the
 //! clients return with the same EXCHANGE_ID owners.
 use super::*;
+use crate::{export::Start, volume::ext4::Ext4};
+use glidenfs_kernels::identity::{Credentials, Policy};
 use crate::status::{
     DENIED, GRACE, ISDIR, NO_FH, NO_GRACE, RECLAIM_BAD, RECLAIM_CONFLICT, SHARE_DENIED,
 };
@@ -384,5 +386,77 @@ fn grace_lasts_at_least_one_lease_period() -> Result<()> {
     let mut new = r.client(b"new")?;
     r.complete(&mut new)?;
     assert_eq!(r.item(&mut new, &open)?, 0, "grace over");
+    Ok(())
+}
+
+/// One start over `disk` under its own identity settings, or those after
+/// `change`, through the server's own recovery set-up.
+fn started(disk: &Ext4, change: impl FnOnce(&mut Policy)) -> Result<Fixture> {
+    let mut volume = disk.attach()?;
+    let mut policy = volume.policy().clone();
+    change(&mut policy);
+    volume.act_under(policy);
+    volume.configure_recovery(b"scope")?;
+    let members = crate::testing::members();
+    let start = Start {
+        token: None,
+        security: b"scope",
+        members: &members,
+    };
+    let export = Export::new(volume, Export::replay_bytes(1), start)?;
+    // No root of its own: what it serves outlives it, for the next start.
+    Ok(Fixture {
+        root: PathBuf::new(),
+        export,
+        disk: None,
+    })
+}
+
+// RFC 8881 §8.4.3: what a client held was held as the ids the export then acted
+// with. A start under other identity settings, for the same principals, serves,
+// has the old record off the disk before anyone is answered, and answers its
+// reclaim NFS4ERR_NO_GRACE. A start under the same settings keeps it.
+#[test]
+fn changed_identity_settings_drop_the_records() -> Result<()> {
+    let squash = |policy: &mut Policy| policy.root_squash = true;
+    let identity = |policy: &mut Policy| {
+        policy.forced = Some(Credentials {
+            uid: 1000,
+            gid: 1000,
+            groups: Vec::new(),
+        });
+    };
+    let changes: [&dyn Fn(&mut Policy); 2] = [&squash, &identity];
+    for change in changes {
+        let disk = Ext4::new()?;
+        fs::write(disk.export().join("item"), b"data")?;
+        // The server's own files are beside the tree it serves.
+        let records = disk.export().with_file_name(".glidenfs-clients");
+
+        let before = started(&disk, |_| {})?;
+        let (session, _) = before.owned_session(b"first", 256, 8192, 256)?;
+        let mut peer = Peer { session, serial: 0 };
+        let mut done = Output::default();
+        done.words(&[OP_RECLAIM_COMPLETE, 0]);
+        assert_eq!(before.at(&mut peer, Place::Nothing, &done)?.status, 0);
+        let open = open_named(1, 0, b"first", &[0, 0], b"item")?;
+        assert_eq!(before.at(&mut peer, Place::Root, &open)?.status, 0);
+        drop(before);
+        let held = fs::read(&records)?;
+
+        drop(started(&disk, |_| {})?);
+        assert_eq!(fs::read(&records)?, held, "an unchanged start wrote");
+
+        let after = started(&disk, |policy| change(policy))?;
+        // Version, terms, epoch and tag: a snapshot of no record.
+        assert_eq!(fs::read(&records)?.len(), 8 + 32 + 8 + 32, "a record stayed");
+        let (session, _) = after.owned_session(b"first", 256, 8192, 256)?;
+        let mut back = Peer { session, serial: 0 };
+        let reclaim = open_claim(READ_ACCESS, 0, b"first", CLAIM_PREVIOUS)?;
+        assert_eq!(
+            after.at(&mut back, Place::Child(ITEM), &reclaim)?.status,
+            NO_GRACE.0
+        );
+    }
     Ok(())
 }

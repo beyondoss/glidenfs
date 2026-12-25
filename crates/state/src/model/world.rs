@@ -499,9 +499,9 @@ impl Scenario {
             .collect();
         let admits = w.admits;
         let records = &mut w.disk.records;
-        let admitted = |who: &Principal| {
-            (0..self.clients).any(|c| admits & bit(c) != 0 && *who == principal(c))
-        };
+        // A record may be of a client no script drives: it has a bit too.
+        let admitted =
+            |who: &Principal| (0..32).any(|c| admits & bit(c) != 0 && *who == principal(c));
         let write = |kept: &[crate::Recovered]| {
             records.fill(None);
             for record in kept {
