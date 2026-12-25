@@ -648,7 +648,14 @@ const SHARDS: [&[&str]; 4] = [
         "loaded",
     ],
     &["stale", "silence", "locked"],
-    &["signalled", "left", "reboot", "forgotten", "guestfull"],
+    &[
+        "signalled",
+        "left",
+        "reboot",
+        "forgotten",
+        "restarted",
+        "guestfull",
+    ],
 ];
 
 /// The phases to run: those `GNFS_LENT_ONLY` names, or those of shard
@@ -810,6 +817,17 @@ fn parent() -> io::Result<()> {
             status.success(),
         )?;
         rare::run(&dir, "after-forgotten", server.id())?;
+    }
+    // A mount with nothing to do while the server restarts twice: its link's
+    // connection and session are gone when a program next works there, and it
+    // is lent folders again.
+    if wanted("restarted") {
+        rare::run(&dir, "before-restarts", server.id())?;
+        for _ in 0..2 {
+            server.kill()?;
+            server.restart()?;
+        }
+        rare::run(&dir, "after-restarts", server.id())?;
     }
     // Last: a mount that has gone leaves what it holds to its lease.
     if wanted("guestfull") {

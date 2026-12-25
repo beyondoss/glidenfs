@@ -319,6 +319,12 @@ impl Link {
                     log(format_args!("owner link: the server stopped answering"));
                     return;
                 }
+                Ok(Turn::Anew) => {
+                    log(format_args!(
+                        "owner link: the server is to be told who this is: a new connection"
+                    ));
+                    return;
+                }
                 Err(e) => {
                     log(format_args!("owner link: {e}"));
                     return;

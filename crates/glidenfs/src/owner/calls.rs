@@ -3,7 +3,7 @@
 use super::{Effects, Ownership, Peer, Pusher, looks::View};
 use crate::{
     export::Export,
-    status::{ACCESS, BAD_SESSION, DELAY, INVAL, SERVERFAULT, STALE},
+    status::{ACCESS, BAD_SESSION, DELAY, INVAL, SERVERFAULT, STALE, STALE_CLIENT},
     sync::lock,
     xdr::{Result, Status},
 };
@@ -167,6 +167,8 @@ impl Ownership {
     }
 
     /// The owner of this connection, if `session` is its client's.
+    /// STALE_CLIENT if the server does not know who calls: the holder says HELLO
+    /// again. STALE is for a grant that is gone.
     pub(super) fn caller(
         &self,
         export: &Export,
@@ -175,13 +177,13 @@ impl Ownership {
         from: From,
     ) -> Result<Caller> {
         let (client, principal) = Self::session(export, session, principal)?;
-        let owner = from.owner.ok_or(STALE)?;
+        let owner = from.owner.ok_or(STALE_CLIENT)?;
         let now = self.now();
         let mut table = lock(&self.table)?;
         table.heard.insert(owner, now);
-        let peer = table.peers.get(&owner).ok_or(STALE)?;
+        let peer = table.peers.get(&owner).ok_or(STALE_CLIENT)?;
         if peer.conn != from.conn || peer.client != client || peer.principal != principal {
-            return Err(STALE);
+            return Err(STALE_CLIENT);
         }
         Ok(Caller {
             owner,
