@@ -14,8 +14,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The least a volume may keep back. A save of the client records and of the
-/// write verifier takes under 128 KiB; the rest is for the opens and locks a
+/// The least a volume may keep back. A save of the client records (at most
+/// 66,640 bytes, twice) and of the write verifier takes under 192 KiB; the
+/// rest is for the opens and locks a
 /// clean stop saves, about 200 bytes each. `mkfs.ext4` keeps 5 % by default.
 const LEAST: u64 = 512 << 10;
 

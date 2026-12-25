@@ -2,6 +2,7 @@
 #![allow(clippy::panic)]
 
 use super::wire::M;
+use crate::Recovered;
 use crate::session::{Admission, Arrival, Sequence, Slot};
 use crate::{
     Caller, Channel, ClientId, ClientImage, Conn, Done, Handle, HeldImage, Host, How, Image,
@@ -353,10 +354,10 @@ fn a_clients_state_is_charged_to_its_principal_whoever_sends() {
 
 /// RFC 8881 §8.4.3: once another may be granted a lock a client held, "the
 /// server must reject a reclaim from client A with NFS4ERR_NO_GRACE". A start
-/// with limits too small for what was saved loses state on a file that is
-/// still there, so the client's record may not reclaim.
+/// with limits too small for what was saved would lose state on a file that is
+/// still there, so it does not load the client: no state, and no record.
 #[test]
-fn a_start_without_room_for_a_saved_lock_forfeits_the_record() {
+fn a_start_without_room_for_a_saved_lock_drops_the_client() {
     let held = |other, held| StateImage {
         other,
         client: ClientId(1),
@@ -395,13 +396,13 @@ fn a_start_without_room_for_a_saved_lock_forfeits_the_record() {
         )]),
     };
     type Shrink = fn(&mut Limits);
-    let cases: [(&str, Shrink, Kind); 4] = [
-        ("all fits", |_| {}, Kind::Eligible),
-        ("no range", |l| l.ranges.count = 0, Kind::Participant),
-        ("no lock stateid", |l| l.states.count = 1, Kind::Participant),
-        ("no handle", |l| l.handles.count = 0, Kind::Participant),
+    let cases: [(&str, Shrink, bool); 4] = [
+        ("all fits", |_| {}, true),
+        ("no range", |l| l.ranges.count = 0, false),
+        ("no lock stateid", |l| l.states.count = 1, false),
+        ("no handle", |l| l.handles.count = 0, false),
     ];
-    for (case, shrink, kind) in cases {
+    for (case, shrink, loaded) in cases {
         let mut limits = Limits::export();
         shrink(&mut limits);
         let resumed = State::<M>::resume(
@@ -420,11 +421,19 @@ fn a_start_without_room_for_a_saved_lock_forfeits_the_record() {
                 })
             },
         );
+        let record = Recovered {
+            owner: Vec::from([1]),
+            verifier: 1,
+            kind: Kind::Eligible,
+            principal: Principal::Peer(1),
+        };
         assert_eq!(
             resumed.records,
-            Vec::from([(Vec::from([1]), 1, kind)]),
+            Vec::from_iter(loaded.then_some(record)),
             "{case}"
         );
+        assert_eq!(resumed.dropped, usize::from(!loaded), "{case}");
+        assert_eq!(resumed.state.states.iter().count() == 0, !loaded, "{case}");
     }
 }
 

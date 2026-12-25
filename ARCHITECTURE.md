@@ -73,7 +73,7 @@ take everything. Both parts are kept from them:
   gives them to the export's private id (`resuid`, with `resgid` 0), by a
   remount it repeats every time. No id a client can act as may use them. A
   volume that keeps back less than 512 KiB is refused, so do not make one with
-  `-m 0`. The records a restart and a new client need take under 128 KiB; a
+  `-m 0`. The records a restart and a new client need take under 192 KiB; a
   clean stop saves about 200 bytes an open or lock, and when those do not fit
   the next start has a grace period instead.
 - **Inodes.** ext4 keeps no inode back. The first start makes every private
@@ -92,7 +92,9 @@ claim on the export's host ids, and a server given another `DIR` does not start
 that export. The server creates `DIR/export-BASE` with `memory.max = MEMORY_BYTES`, `memory.oom.group = 1`,
 no swap and `pids.max = THREADS`, and equal CPU weight. A release build does
 not start without `--cgroup`. If it starts in `DIR` itself it moves to
-`DIR/supervisor`. A process joins its cgroup before it is given its listener,
+`DIR/supervisor`. A launcher that starts a server again on the same `DIR`
+starts it in `DIR/supervisor`: `DIR` now passes its controllers on, so no
+process can join it. A process joins its cgroup before it is given its listener,
 so it never serves without its limits. Use `--recovery`: without it a
 restarted export is a new server and its clients' handles go stale.
 
@@ -164,7 +166,7 @@ Without it nothing below is read or written. An export is named
 | `STOPPED A P clean [TOKEN]` (out) | `TOKEN`: the process also saved its clients, opens and locks ([below](#a-restart-nobody-waits-for)). No process and no connection is left, the server holds no descriptor of the folder (it may be unmounted), and the last process synced the filesystem after its last request. |
 | `STOPPED A P unclean REASON` (out) | The same, but no data is promised: `killed` (did not drain in 30 s, or had stopped beating), `failed` (its drain ended in an error), `crashed` (a process that served died and none drained since), `down` (given up), `unknown` (not served here). |
 
-A repeated `ADD` with the same words repeats `READY`. A running server binds
+A repeated `ADD` with the same words repeats `READY`, and `DOWN A P` for an export that was given up. A running server binds
 an added address at once or refuses; it never waits on it. The command line may
 name no export at all.
 
@@ -230,11 +232,38 @@ did before. Every start reads the file once and empties it before it serves. It
 loads it only if the bytes hash to the token, this instance's epoch is the one
 after the writer's (nothing served in between), and the identity settings and
 RPC flavors are the same; a `restored` folder is never resumed. A peer taken
-off the grant is not loaded, and its reclaim record goes; so clients are named
-under a key of the volume, not of the grant. An open whose file cannot be
+off the grant is not loaded, and its reclaim record goes
+([whom a start keeps](#a-restart-nobody-waits-for)). An open whose file cannot be
 opened again for any reason but being gone means a grace period for the whole
 export. State's clock goes on from the stop: time the server was down is
 against nobody's lease.
+
+**Whom a start keeps.** A client record holds the hash of the co_ownerid, the
+verifier, what the client may do and the hash of its principal; the file's
+header holds the hash of the terms (identity settings and RPC flavors). The
+file is tagged under a key of the volume alone, so a changed grant opens it.
+A record stays only if the grant admits its principal (the attested address,
+or the Kerberos name) and the terms are the same (`grace::carried`, Verus).
+A record that stays may reclaim as before, so adding a peer costs the clients
+already there nothing, and grace waits for them only. One that goes cannot
+reclaim, and its locks are free at once. A peer added has no record. The same
+list of members decides what a resume loads.
+
+If any record goes, the rest is written (temp, rename, directory sync) before
+the listener serves; a failed write stops the start. Otherwise a start writes
+nothing. So a record on disk was admitted under the same terms by every start
+since it was written (`grace::no_record_crosses_a_grant`, Verus): a peer taken
+off and put back finds nothing to reclaim. A crash before the rename leaves the
+old file, under which nothing was served or granted.
+
+While grace waits for a record, EXCHANGE_ID by another principal naming the
+same co_ownerid (a forked sandbox carries its parent's name) is answered as for
+a live confirmed client (§18.35.4, NFS4ERR_CLID_INUSE). Once grace gives the
+record up, the name is free.
+
+The file is at most 66,640 bytes (1,024 records of 65), kept twice (the
+file and its staged successor) in the ext4 reserve. A file of an older server
+is refused by name; remove `private/.glidenfs-clients`.
 
 **What State keeps.** `State::image` is the
 clients, their sessions' CREATE_SESSION replay, stateids and lock ranges of an
@@ -248,6 +277,78 @@ has. `kernels::resume::admit` loads it only if it is what the last stop wrote,
 no instance started since, and the export acts for callers as it did. The
 model stops and resumes with the real `image`, `resume` and `admit`
 (`model/restart.rs`, `mut_resume_*`).
+
+#### Sleeping volumes
+
+The server learns nothing about sleeping: to it a sleep is a `STOP` and a wake
+is an `ADD`. A launcher can do both to any volume, then release its disk, and
+keep one listening socket. The decisions are
+[`sleep`](crates/kernels/src/sleep.rs); in production Beyond's instd will call
+it. The one caller here is the [test launcher](verify/sleep/launcher/src/main.rs),
+written to be read as the example of a real one.
+
+| Who | Does |
+| --- | --- |
+| `sleep::step` | decides, one value per volume: what happened in, one action out |
+| Launcher | keeps the socket and `poll`s it (never accepts or reads), tells the time, stores `sleep::kept` before it acts, attaches and releases the disk |
+| Server | `STOP`, `ADD`, `IDLE`/`BUSY`, the state file and its token: all as above |
+
+| Phase | Server | Disk | Leaves it |
+| --- | --- | --- | --- |
+| Awake | serves | mounted | `STOP` after the hold time with no client; an unasked clean `STOPPED`: Starting, with its token; an unclean one: started again |
+| Stopping | `STOP` sent | mounted | a clean `STOPPED`: Resting, unless the server had given up; else started again |
+| Resting | none | mounted | a call: Starting; else release |
+| Releasing | none | being released | done: Asleep; failed: Waiting, still mounted |
+| Asleep | none | none | a call: Attaching |
+| Attaching | none | being attached | mounted: Starting |
+| Starting | `ADD` sent | mounted | `READY`: Awake |
+| Waiting | none | as the step needs | when due, the step again; a failed release also on a call |
+
+A disk is released only after a stop the core itself asked for. A server that
+ends by itself or is replaced says a `STOPPED` nobody asked for, and the core
+answers a clean one with a start.
+
+**What a launcher owes the core.**
+
+- Store `kept` durably before each action; it holds no token once an `ADD` is
+  sent.
+- A `STOPPED` it did not ask for says its server is ending. Hold the `ADD` back
+  until the next server reads, so the token is not spent on one that will not
+  take it, and report no `Down` for the server that ended. Sent too early, the
+  start costs a grace period and nothing else.
+- After its own restart, hand `sleep::recover` that token and whether the disk
+  is there. A disk that is attached and not mounted, or that still has data to
+  upload, it mounts first and calls attached.
+- An attach and a release must be safe to repeat, and a release that fails
+  leaves the disk mounted.
+- Have one `STOP` of an export outstanding at a time, and map `STOPPED ...
+  unclean unknown` to `End::Down`.
+- A call is level triggered: say `Called` for as long as a connection waits.
+
+| Failure | What happens |
+| --- | --- |
+| Upload fails at release | The disk stays; tried again with a doubling delay up to 30 s; a call meanwhile starts the volume. |
+| Attach fails, `ADD` refused | The same, never an empty volume: the server refuses a folder that is not one. |
+| Ten failures in a row | An alert, once; tries go on. |
+| Server replaced, or ends by itself | Each export says `STOPPED` unasked. A clean one is started on the next server with its token; nothing is released. |
+| Export given up, or server gone | `STOP`, then a start without the token: a grace period, as for any crash. Nothing is released. |
+| Launcher dies | Its server drains by itself. A stored token means a clean stop; without one the volume is started again. |
+| Machine dies | A stored token: asleep until a call. None: attached and started at once. |
+
+[`verify/sleep/exam.py`](verify/sleep/exam.py) runs that launcher on GlideFS
+disks with real Linux clients in paused guests (`verify/sleep/remote.sh`, on a
+throwaway machine; needs the GlideFS binary and a Firecracker kit beside it);
+`verify/sleep/faults/` are the launcher's planted bugs. What it measured of a storm: 256 volumes woken at once
+take 20 s (one by one 104 s), because `glidenfs-prepare` holds the claims directory's lock until it ends, so prepares
+run one at a time; their disks are all mounted 3.6 s in.
+
+Verus proves the core's eight rules with no bound, and that with a caller
+waiting and steps that succeed at last the volume is served. A
+[model](crates/kernels/tests/sleep_model.rs) drives the same `step` against a
+server, disk, state file and socket kept apart from what the launcher
+believes, through crashes of all three; `mut_sleep_*` are its planted bugs.
+The model does not cover the launcher's own code or the disk layer, which the
+exam runs, nor the server's `STOP` and `resume`, which have their own tests.
 
 ## Real file owners
 
@@ -272,7 +373,9 @@ its own user namespace and two mounts.
   marker writer checks that it is in that cgroup before it takes the ids.
   Otherwise the claim is free and the next preparation removes it: a reboot, or
   the last process gone, needs no cleaner.
-  [`range_claim`](crates/kernels/src/claim.rs) decides. The same ROOT, BASE,
+  [`range_claim`](crates/kernels/src/claim.rs) decides. The claims directory
+  is locked only from reading the claims until the new one's file is locked,
+  so preparations of different exports work side by side. The same ROOT, BASE,
   IDS and cgroup share a claim, so a restart never waits for what is left of
   the last one; with another `--cgroup` it waits until that is gone. Every
   preparation that shares a claims directory must see one `/sys/fs/cgroup`.
@@ -1061,34 +1164,31 @@ field of the client record.
   service with the state it held.
 * **Conflict.** An OPEN share check (§9.7), a LOCK range, a REMOVE or RENAME over
   a denied file, and an anonymous I/O check against a deny mode never wait on a
-  courtesy holder ([`holding/conflict.rs`](crates/state/src/holding/conflict.rs)).
-  The holder's conflicting state is revoked and the request proceeds: §8.4.3 says
-  expired locks "do not prevent such a conflicting lock from being granted".
-  LOCKT ignores a courtesy holder, as the LOCK it predicts would succeed.
-* **Revocation takes the open.** A conflict revokes the open that the
-  conflicting state is, or stands under, with every lock state under it; the
-  client's other opens stay. §8.4.3 lets the server take more than the
-  conflicting lock. The table entries say they are revoked, so revoking needs
-  no room and no request can find the state gone without finding why:
-  operations on them fail with EXPIRED, SEQUENCE replies carry
+  courtesy holder ([`holding/conflict.rs`](crates/state/src/holding/conflict.rs)):
+  §8.4.3 says expired locks "do not prevent such a conflicting lock from being
+  granted". LOCKT ignores a courtesy holder, as the LOCK it predicts would
+  succeed, and takes nothing.
+* **A conflict ends the whole client**, as Linux nfsd does: every open, lock and
+  session and the client ID. Its record is deleted first and the request waits
+  for that write; the client's own requests are told DELAY meanwhile, and after
+  it BADSESSION, then STALE_CLIENTID at CREATE_SESSION, so it starts again with
+  EXCHANGE_ID. It has no request running then: a client with one is not a
+  courtesy client. The cost is all its other opens and locks, and the data of
+  files it held open after their last name was removed.
+
+  Taking less is not safe with the Linux client. When only the open behind the
+  lock was revoked, the client kept its ID, opened the file again and resent
+  under the new open stateid a WRITE it had made under the lost lock, and the
+  program never learned of the loss. A client that lost its ID writes nothing
+  until it has recovered, and a lock it lost is EIO.
+* **One way out.** A conflict, the 24 hour hold and a full pool all discard the
+  client through the same record deletion. A start with no room for something a
+  saved client held does not load that client. A stateid is *revoked*, and kept
+  for its client to find, only when a start cannot give an open its file (§8.5):
+  operations on it fail with EXPIRED, SEQUENCE replies carry
   SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED (§18.46.3), and FREE_STATEID of the
   open frees its lock states too, which clears the bit once none is left.
   ALL_STATE_REVOKED is never sent.
-  The open goes because of the Linux client: on that bit it forgets every
-  lock stateid without TEST_STATEID or FREE_STATEID, but it does test and
-  free a revoked open. A lock state revoked alone was never freed, so the bit
-  stayed and each later lock on the mount was lost. Such a client also reports
-  every lock it held as lost (EIO to their holders) whatever the server took;
-  its opens, unlocked I/O and later locks go on.
-* **Reclaim authority is forfeited first.** A conflicting grant that takes a
-  courtesy client's state ends that client's right to reclaim it
-  (§8.4.3 edge condition 1: "the server must reject a reclaim from client A
-  with NFS4ERR_NO_GRACE"). The record write that demotes the client from
-  `Eligible` to `Participant` (`glidenfs_kernels::grace::forfeit`, Verus) is a
-  plan the request waits for; the state is taken only in a later step, after the
-  write. The client is made eligible again by a new grant only once it has freed
-  every revoked stateid (§18.38.3: "once all such revoked state is
-  acknowledged").
 * **Bounds.** An export keeps at most 128 courtesy clients. When another lease
   lapses, the one whose lease lapsed first is discarded, and a hold lasts at most
   24 hours from the lapse. Discarding is expiry: the sessions go and the client
@@ -1096,7 +1196,7 @@ field of the client record.
   ([`room.rs`](crates/state/src/room.rs)).
 * **Restart.** Courtesy standing is in memory. A restart goes through grace and
   reclaim as for any client, and the recovery records of courtesy clients are
-  kept while they hold state, except those forfeited above.
+  kept while they hold state.
 
 ### Callback probes
 
@@ -1234,7 +1334,10 @@ gives it one socket pair a lane, `min(16, workers)` of them, and hands every
 process of the export the other ends. A lane is answered one request at a time,
 with a descriptor that only names the object (`O_PATH`). The helper ends when
 the last copy of any lane closes, never serving with fewer. An export does not
-say `READY` unless the helper opens its `v000`.
+say `READY` unless the helper opens its `v000`. The lanes are all made before the
+helper confines itself, and stay: making one later would take new permissions in
+its seccomp filter (`recvmsg` or `socketpair`, and `EPOLL_CTL_ADD`), too much to
+give a process holding that capability for the 65 KiB a volume the idle ones cost.
 
 An idle helper has one thread. Every lane is in one epoll set, armed for one
 event, so one thread takes a request and no other is at that lane until it
@@ -1267,6 +1370,32 @@ the reply; after that it is answered DELAY and counted as `open_helper_slow`.
 A helper that is gone cannot be replaced by the export: its process ends with
 status 3, the supervisor's report says the open helper is gone, restarts fail
 the check at start, and the export goes down until a launcher adds it again.
+
+## What an idle volume costs
+
+887 KiB of the server's cgroup, at 96 idle volumes on 16 CPUs (the ext4 mount,
+its loop device and the storage under it are not in it). Largest first:
+
+| Owner | KiB | Why it stays |
+|---|---|---|
+| Export process, its own pages | 264 | Two threads' stacks, allocator, relocated data. Goes only if an idle volume has no process. |
+| Two cgroups (export, helper): per-CPU memory and objects | about 130 | One out-of-memory kill takes one of the two, and a helper cannot be replaced. The `cpu` controller shares CPU between volumes. Grows with the CPU count. |
+| Open helper, its own pages | 154 | One process per volume holds the capability, for that volume alone. |
+| Page tables | 114 | Two processes. |
+| Unix sockets | about 90 | 16 lanes are 65 of it ([the open helper](#the-open-helper)); the rest control the two processes. |
+| Tasks: kernel stacks, task structures, file tables | about 85 | Three threads. |
+| Inodes, dentries, open files | about 30 | Mostly reclaimable. |
+| Two seccomp filters, the user namespace, mappings, epoll, mounts | the rest | Confinement. |
+
+The totals are from the cgroup's `memory.stat`; the split of kernel objects is
+from tracing allocations, which sees more than the cgroup is charged, so read
+those rows as a ranking. A build with `krb5i` costs 150 to 190 KiB more: the
+written pages of eight more shared libraries, libkrb5 the largest.
+
+A static-pie build was measured and not taken: it saved 117 KiB a volume, but
+Linux places a static-pie image of 2 MiB or more on a 2 MiB boundary, leaving
+`glidenfs` (over 3 MiB of code) 19 bits of load address instead of 28, with libc
+at the same base, in the process that reads tenants' bytes.
 
 ## Filehandles
 
@@ -1721,8 +1850,9 @@ RECLAIM_COMPLETE, which writes it, no such error. A new client with no place
 If some places are records grace still waits for, it answers DELAY, which ends
 with grace. Otherwise every place is a live client's and CREATE_SESSION answers
 NOSPC (`client_places_refused`), so the mount fails instead of hanging. A clean
-unmount frees its place at once. The authentication
-mode, principal, service and root bind the snapshot to its intended export.
+unmount frees its place at once. The volume's key and root bind the snapshot
+to its export; [whom a start keeps](#a-restart-nobody-waits-for) says what a changed
+grant does to it.
 Changes use file sync, atomic rename and directory sync. A failed write fences
 the export: nothing reports success until a restart. Confirmation of a
 replacement, expiry and client destruction withdraw old eligibility before state

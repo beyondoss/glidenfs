@@ -1,12 +1,15 @@
-model: lock-courtesy
+model: resume-lost
 red: the tally matches the table
---- a/crates/state/src/holding/conflict.rs
-+++ b/crates/state/src/holding/conflict.rs
-@@ -88,7 +88,6 @@ impl<T: Types> State<T> {
-                 let file = holding.file;
-                 let was = core::mem::replace(&mut holding.held, Held::Revoked { under });
-                 self.uncount(&was);
--                self.count(&Held::Revoked { under });
-                 self.reap(&mut ctx.out, file);
-             }
+--- a/crates/state/src/image.rs
++++ b/crates/state/src/image.rs
+@@ -395,7 +395,9 @@
+             held: held.clone(),
+         };
+         if self.states.insert(image.other, &who, holding).is_ok() {
+-            self.count(&held);
++            if !matches!(held, Held::Revoked { .. }) {
++                self.count(&held);
++            }
+         } else if !matches!(held, Held::Revoked { .. }) {
+             full.insert(image.client);
          }

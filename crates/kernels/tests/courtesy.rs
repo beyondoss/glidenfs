@@ -5,12 +5,15 @@ use glidenfs_kernels::courtesy::{Action, Event, MAX_HOLD, Standing, oldest, step
 const LAPSED: Standing = Standing::Courtesy { since: 100 };
 
 /// §8.4.3: "locks associated with an expired lease do not prevent such a
-/// conflicting lock from being granted but MUST be revoked as necessary".
+/// conflicting lock from being granted", and the server "may free all locks
+/// held for the client".
 #[test]
-fn a_conflict_with_a_courtesy_client_revokes_and_proceeds() {
+fn a_conflict_with_a_courtesy_client_ends_it_and_proceeds() {
     let out = step(LAPSED, Event::Conflict, 200);
-    assert_eq!(out.action, Action::Revoke);
-    assert_eq!(out.standing, LAPSED);
+    assert_eq!(
+        (out.standing, out.action),
+        (Standing::Expired, Action::Discard)
+    );
     // A client with a current lease still blocks.
     let out = step(Standing::Active, Event::Conflict, 200);
     assert_eq!((out.standing, out.action), (Standing::Active, Action::Deny));

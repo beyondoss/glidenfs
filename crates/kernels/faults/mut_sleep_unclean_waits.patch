@@ -1,0 +1,13 @@
+verus: refused
+tests: an_unclean_stop_starts_again_at_once_without_a_token
+--- a/crates/kernels/src/sleep.rs
++++ b/crates/kernels/src/sleep.rs
+@@ -300,7 +300,7 @@
+                 Action::<T>::Nothing
+             }),
+ {
+-    if v.failures == 0 {
++    if v.failures == u32::MAX {
+         let phase = Phase::Starting { token: None };
+         (Volume { phase, failures: 1, ..v }, Action::Start { token: None })
+     } else {

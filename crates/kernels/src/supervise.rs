@@ -226,7 +226,7 @@ pub fn delay_ms(failures: u32) -> (ms: u64)
     }
 }
 
-fn after(now: u64, ms: u64) -> (at: u64)
+pub(crate) fn after(now: u64, ms: u64) -> (at: u64)
     ensures at as int == if now + ms > u64::MAX { u64::MAX as int } else { now + ms },
 {
     if now > u64::MAX - ms { u64::MAX } else { now + ms }

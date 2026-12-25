@@ -3,6 +3,7 @@
 use crate::reply::{Res, Status};
 use crate::types::{ClientId, RequestId, SessionId, Types};
 use alloc::vec::Vec;
+use glidenfs_kernels::admission::Principal;
 use glidenfs_kernels::grace::Kind;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -219,6 +220,8 @@ pub enum Work<T: Types> {
         owner: Vec<u8>,
         /// Its co_verifier.
         verifier: u64,
+        /// Who established it.
+        principal: Principal,
         /// The record it replaces.
         replaces: Option<ClientId>,
     },
@@ -230,6 +233,8 @@ pub enum Work<T: Types> {
         owner: Vec<u8>,
         /// Its co_verifier.
         verifier: u64,
+        /// Who established it.
+        principal: Principal,
         /// What it may do after a restart; `None` deletes the record.
         kind: Option<Kind>,
     },

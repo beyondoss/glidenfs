@@ -332,6 +332,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "glidenfs-sleep-launcher"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "glidenfs-kernels",
+ "rustix",
+ "serde_json",
+]
+
+[[package]]
 name = "glidenfs-state"
 version = "0.1.0"
 dependencies = [

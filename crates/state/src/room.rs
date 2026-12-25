@@ -76,10 +76,10 @@ impl<T: Types> State<T> {
             })
             .min_by_key(|(_, c)| c.renewed)
             .map(|(id, c)| (id, c.confirmed))?;
-        self.release(ctx, key);
         if confirmed {
             return Some(self.record_first_forget(ctx, key, victim));
         }
+        self.release(ctx, key);
         self.drop_state(ctx, victim);
         Some(Next::Again(Stage::Start))
     }

@@ -1,18 +1,14 @@
-model: recorded-then-taken-again
+model: recorded-then-taken
 red: nothing is taken for a client not yet on record
 --- a/crates/state/src/files/namespace.rs
 +++ b/crates/state/src/files/namespace.rs
-@@ -484,6 +484,13 @@ impl<T: Types> State<T> {
+@@ -503,6 +503,9 @@
          if let Claimants::Refuse(_) = claimants {
              return Some(Next::fail(refusal));
          }
-+        let claimants = match claimants {
-+            Claimants::Revoke(ids) => {
-+                self.revoke(ctx, &ids);
-+                Claimants::Revoke(Vec::new())
-+            }
-+            other => other,
-+        };
++        if let Claimants::End(loser) = claimants {
++            self.drop_state(ctx, loser);
++        }
          if let Some((client, reclaim)) = grant
              && let Some(next) = self.record_eligible(ctx, key, client, reclaim)
          {

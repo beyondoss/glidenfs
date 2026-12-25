@@ -299,6 +299,7 @@ fn base(
         errors: 2,
         crashes: 1,
         stops: 0,
+        grants: &[],
         retries: 0,
         false_retries: 0,
         timeouts: 0,
@@ -327,7 +328,6 @@ fn base(
         watch: false,
         unrecorded: 0,
         ungranted: 0,
-        refused_after_loss: 0,
         recalls: 0,
         mode: None,
     }

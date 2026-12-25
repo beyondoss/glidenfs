@@ -53,7 +53,7 @@ pub use op::{How, Locker, MAX_OPS, MAX_OWNER, Op, Sets, Share, Stable, StateId};
 pub use plan::{
     At, Done, Entry, Moved, ObjectKind, Outcome, Plan, Table, Ticket, Turn, Undo, Work,
 };
-pub use recovery::{Recovered, Recovery};
+pub use recovery::{Found, Recovered, Recovery};
 pub use reply::{Change, Flags, Res, Status};
 pub use session::{Admission, Admitted, Arrival, Sequence, SessionView};
 pub use state::{

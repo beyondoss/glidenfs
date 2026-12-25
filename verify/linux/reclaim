@@ -31,9 +31,9 @@ reclaim_state() {
     # Hash only durable state. SQLite's shared memory is a transient index.
     if [ -x /bin/glidenfs ]; then
         test "$(stat -c '%a:%u:%h:%s' "$key")" = "600:$(private_owner):1:32"
-        test "$(stat -c '%a:%u:%h:%s' "$records")" = "600:$(private_owner):1:81"
-        test "$(head -c 8 "$records")" = GNFSCL03
-        test "$(od -An -tu1 -j 40 -N 1 "$records" | tr -d ' ')" = 1
+        test "$(stat -c '%a:%u:%h:%s' "$records")" = "600:$(private_owner):1:145"
+        test "$(head -c 8 "$records")" = GNFSCL04
+        test "$(od -An -tu1 -j 72 -N 1 "$records" | tr -d ' ')" = 1
         reclaim_epoch
         sha256sum "$key" "$records" "$epoch" >/run/digests
     else

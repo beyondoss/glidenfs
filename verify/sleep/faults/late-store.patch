@@ -1,0 +1,17 @@
+Planted: the token is stored only after the action, at the next event. exam boundaries:added is red (the ADD is sent and the old token is still kept).
+diff --git a/verify/sleep/launcher/src/main.rs b/verify/sleep/launcher/src/main.rs
+index 1a46af2c..9936bcd2 100644
+--- a/verify/sleep/launcher/src/main.rs
++++ b/verify/sleep/launcher/src/main.rs
+@@ -162,10 +162,8 @@ impl Launcher {
+                 format_args!("{event:?} -> {:?} {action:?}", core.phase),
+             );
+         }
++        let keep = sleep::kept(volume.core);
+         volume.core = core;
+-        // Stored before the action: a launcher that dies in between recovers
+-        // from what the action may have done.
+-        let keep = sleep::kept(core);
+         if keep != volume.stored {
+             store::write(&self.args.state, &volume.name, keep)?;
+             volume.stored = keep;

@@ -2,12 +2,14 @@ model: lock-courtesy
 red: no state lost without a record
 --- a/crates/state/src/holding/conflict.rs
 +++ b/crates/state/src/holding/conflict.rs
-@@ -47,7 +47,7 @@ impl<T: Types> State<T> {
-             }
+@@ -60,6 +60,9 @@
+         if matches!(busy, Some(Busy::Confirming | Busy::Forgetting)) {
+             return Next::fail(Status::Delay);
          }
-         match record {
--            Some(client) => Claimants::Record(client),
-+            Some(client) if false => Claimants::Record(client),
-             _ => Claimants::Revoke(lapsed),
-         }
+-        self.record_first_forget(ctx, key, loser)
++        // Faulty: take the state while the record still lets it reclaim.
++        self.release(ctx, key);
++        self.drop_state(ctx, loser);
++        Next::Again(crate::session::Stage::Start)
      }
+ }
