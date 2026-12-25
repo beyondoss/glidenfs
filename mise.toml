@@ -25,7 +25,12 @@ cargo clippy --workspace --locked --features "$features" --all-targets -- -D war
 cargo test --workspace --locked --features "$features"
 cargo doc --workspace --locked --features "$features" --no-deps
 cargo build --workspace --locked --features "$features" --release
+bash verify/release.sh
 """
+
+[tasks.release]
+description = "Build the server as it is released (static-pie) and check the files"
+run = "bash verify/release.sh"
 
 [tasks."verify:requirements"]
 description = "Audit NFS requirement extraction and source links with Duvet"

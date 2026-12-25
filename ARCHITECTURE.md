@@ -1234,7 +1234,10 @@ gives it one socket pair a lane, `min(16, workers)` of them, and hands every
 process of the export the other ends. A lane is answered one request at a time,
 with a descriptor that only names the object (`O_PATH`). The helper ends when
 the last copy of any lane closes, never serving with fewer. An export does not
-say `READY` unless the helper opens its `v000`.
+say `READY` unless the helper opens its `v000`. The lanes are all made before the
+helper confines itself, and stay: making one later would take new permissions in
+its seccomp filter (`recvmsg` or `socketpair`, and `EPOLL_CTL_ADD`), too much to
+give a process holding that capability for the 65 KiB a volume the idle ones cost.
 
 An idle helper has one thread. Every lane is in one epoll set, armed for one
 event, so one thread takes a request and no other is at that lane until it
@@ -1267,6 +1270,31 @@ the reply; after that it is answered DELAY and counted as `open_helper_slow`.
 A helper that is gone cannot be replaced by the export: its process ends with
 status 3, the supervisor's report says the open helper is gone, restarts fail
 the check at start, and the export goes down until a launcher adds it again.
+
+## The release build
+
+`verify/release.sh` (`mise run release`) is the one way the released server and
+preparation program are built: `glidenfs` and `glidenfs-prepare` linked
+static-pie, and each file then asked that it is one (position independent, no
+dynamic loader, no shared library). Cargo cannot refuse a plain
+`cargo build --release`, which links dynamically: do not release its files.
+
+Measured at 96 idle volumes it takes 117 KiB a volume off the server's cgroup
+(887 to 770), most of it the helper's and the export's own pages of libc. Speed
+is the same. The server looks up no names and loads no library; the preparation
+program still runs the host's `getent` and `mount`.
+
+Address randomisation stays but is weaker for the server: Linux 6.12 places a
+static-pie file of 2 MiB or more on a 2 MiB boundary, so `glidenfs` has 19 bits
+of load address where the dynamic build has 28 (`glidenfs-prepare`, which is
+smaller, keeps 28).
+
+A build with `krb5i` needs the system's Kerberos library, which Debian ships
+only as shared objects, so it stays dynamic. It costs 150 to 190 KiB more a
+volume than the dynamic build without it: the relocated data of the eight
+libraries it brings, libkrb5 the largest.
+
+The tests and the other checks run dynamic builds.
 
 ## Filehandles
 
