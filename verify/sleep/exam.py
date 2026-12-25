@@ -469,7 +469,13 @@ def rivals(b, plant, cycles):
 
     def take(v, name):
         m = Mount(b, v)
-        rival = wait_for(lambda: (r := m.try_lock("lk")) != "waiting" and r, 200, "the second client never got an answer", every=1)
+
+        def answered():
+            got = m.hold_lock("lk")
+            return got[0] != "waiting" and got
+
+        # A given lock stays held until the first holder's write is judged: only then would two hold it at once.
+        rival, holding = wait_for(answered, 200, "the second client never got an answer", every=1)
         v.guest.resume()
         holder = v.guest.run("""
 try:
@@ -477,6 +483,8 @@ try:
 except OSError as e:
     out = errno.errorcode[e.errno]
 """, limit=300)
+        if holding:
+            holding.communicate(timeout=30)
         m.umount()
         outcome[name] = (rival, holder)
         check(not (rival == "GIVEN" and holder == "held"), f"two holders: rival {rival}, holder {holder}")
@@ -628,8 +636,10 @@ def many(b, plant, cycles, count=256):
         b.rec("glidefs_anon_by_sleeps", cache_gb=CACHE_GB, points=points)
         slept = growth.slept
         check(slept >= SLEEPS, f"only {slept} sleeps")
-        same = ("glidefs_fds", "server_processes", "server_fds", "mounts", "cgroups")
-        check(all(end[k] == start[k] for k in same) and end["mounts"] == 0, f"start {start}, end {end}")
+        same = ("server_processes", "server_fds", "mounts", "cgroups")
+        # GlideFS's may fall below the first reading: it closes the idle connections of a start in its own time.
+        check(all(end[k] == start[k] for k in same) and end["mounts"] == 0 and end["glidefs_fds"] <= start["glidefs_fds"],
+              f"start {start}, end {end}")
         grown = {k: end[k] - start[k] for k in ("glidefs_anon", "server_anon", "slab", "pagetables", "kernelstack")}
         b.rec("growth_kib", **grown)
         # Peak against peak: it rises while volumes are attached and falls back.
@@ -638,8 +648,8 @@ def many(b, plant, cycles, count=256):
               f"memory grew: {grown} KiB; GlideFS's peak rose {later} KiB in the second half of {slept} sleeps")
         return (f"{slept} sleeps; all woken in {times} s; grown KiB {grown}; GlideFS's peak anonymous memory rose {later} KiB "
                 f"in the second half (limit {LATER_KIB})")
-    attempt(b, "many", "256", f"{count} volumes asleep, woken at once and one by one; over {SLEEPS} sleeps: descriptors, processes, mounts and "
-            f"cgroups equal to the first all-asleep; the server's anonymous memory +<2 MiB, slab +<64 MiB; GlideFS's (cache {CACHE_GB} GiB) "
+    attempt(b, "many", "256", f"{count} volumes asleep, woken at once and one by one; over {SLEEPS} sleeps: processes, mounts, cgroups and the "
+            f"server's descriptors equal to the first all-asleep, GlideFS's descriptors not above it; the server's anonymous memory +<2 MiB, slab +<64 MiB; GlideFS's (cache {CACHE_GB} GiB) "
             f"peak rises <{LATER_KIB // 1024} MiB from the first half of the sleeps to the second", run)
 
 

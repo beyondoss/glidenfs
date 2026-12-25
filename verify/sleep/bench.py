@@ -694,11 +694,25 @@ class Mount:
         sh("umount", self.path)
 
     def try_lock(self, name, how="flock", limit=30):
-        """'GIVEN', 'refused', or 'waiting' (the server answers neither within `limit`, as in a grace period)."""
+        """'GIVEN', 'refused', or 'waiting' (the server answers neither within `limit`, as in a grace period).
+        A given lock is let go of at once: `hold_lock` keeps it."""
+        answer, holder = self.hold_lock(name, how, limit)
+        if holder:
+            holder.communicate(timeout=limit)
+        return answer
+
+    def hold_lock(self, name, how="flock", limit=30):
+        """As `try_lock`, with the process that holds a given lock until its stdin is closed (else None)."""
         code = (f"import fcntl,os,sys\nfd=os.open({self.path + '/' + name!r},os.O_RDWR)\n"
-                f"try: fcntl.{how}(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept OSError: sys.exit(0)\nsys.exit(3)")
-        try:
-            rc = subprocess.run(["python3", "-c", code], timeout=limit).returncode
-        except subprocess.TimeoutExpired:
-            return "waiting"
-        return {0: "refused", 3: "GIVEN"}.get(rc, f"error {rc}")
+                f"try: fcntl.{how}(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept OSError: sys.exit(3)\n"
+                "print(flush=True)\nsys.stdin.read()")
+        p = subprocess.Popen(["python3", "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        if not select.select([p.stdout], [], [], limit)[0]:
+            p.kill()
+            p.communicate()
+            return "waiting", None
+        if p.stdout.readline():
+            return "GIVEN", p
+        rc = p.wait()
+        p.communicate()
+        return "refused" if rc == 3 else f"error {rc}", None

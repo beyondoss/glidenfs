@@ -1,1 +1,4 @@
 prepare_device_rdev_unchecked
+prepare_claim_directory_kept
+prepare_claim_written_unlocked
+prepare_claim_file_unlocked

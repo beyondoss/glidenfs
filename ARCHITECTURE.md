@@ -373,7 +373,9 @@ its own user namespace and two mounts.
   marker writer checks that it is in that cgroup before it takes the ids.
   Otherwise the claim is free and the next preparation removes it: a reboot, or
   the last process gone, needs no cleaner.
-  [`range_claim`](crates/kernels/src/claim.rs) decides. The same ROOT, BASE,
+  [`range_claim`](crates/kernels/src/claim.rs) decides. The claims directory
+  is locked only from reading the claims until the new one's file is locked,
+  so preparations of different exports work side by side. The same ROOT, BASE,
   IDS and cgroup share a claim, so a restart never waits for what is left of
   the last one; with another `--cgroup` it waits until that is gone. Every
   preparation that shares a claims directory must see one `/sys/fs/cgroup`.
