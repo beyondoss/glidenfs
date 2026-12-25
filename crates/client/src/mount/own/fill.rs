@@ -1,7 +1,7 @@
 //! What a grant makes true has first to be learnt: every name of a lent folder
 //! and the attributes of what is in it, from the server, which by then has
 //! everything this holder logged before it asked.
-use super::{Asked, Mount, Step, held, route::Subject};
+use super::{Asked, Mount, Step, held, names::certain, route::Subject};
 use crate::{
     mount::{Served, rule},
     nfs,
@@ -276,11 +276,25 @@ impl Mount {
         true
     }
 
-    /// What `name` of a filled folder is.
-    pub(super) fn named_in(&self, folder: NodeId, name: &[u8]) -> Option<NodeId> {
-        match self.owner.state().tree.find(folder, name) {
-            Find::Node(node) => Some(node),
-            Find::Absent | Find::Unknown => None,
+    /// What `name` of `folder` is by what is known here.
+    pub(super) fn named_in(&self, folder: NodeId, name: &[u8]) -> Find {
+        self.owner.state().tree.find(folder, name)
+    }
+
+    /// What `name` of a folder [`Mount::filled`] said yes to names; `None`: it
+    /// has no such name. A FORGET since may have dropped a name of it: the call
+    /// is then made again. That one finds the folder not listed (the eviction
+    /// cleared `complete`) and lists it, so only a FORGET between that listing
+    /// and this look can put it off once more.
+    pub(super) fn known_in(
+        &self,
+        unique: u64,
+        folder: NodeId,
+        name: &[u8],
+    ) -> Result<Option<NodeId>, Step> {
+        match certain(self.named_in(folder, name)) {
+            Some(node) => Ok(node),
+            None => Err(self.ask_again(unique)),
         }
     }
 }

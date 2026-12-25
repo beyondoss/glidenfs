@@ -292,3 +292,13 @@ fn a_full_table_of_opens_or_locks_says_which() -> io::Result<()> {
     assert!(matches!(locked, Err(Unkept::Locks)), "{locked:?}");
     Ok(())
 }
+
+/// Every worker of a mount goes to the server under the first one's name,
+/// whatever it would offer itself. A unit test: the file alone keeps it.
+#[test]
+fn the_name_at_the_server_is_the_first_workers() -> io::Result<()> {
+    let memory = Dying::new(usize::MAX);
+    assert_eq!(Kept::create(memory.clone(), GEOMETRY)?.named(7)?, 7);
+    assert_eq!(Kept::open(memory, GEOMETRY)?.named(8)?, 7);
+    Ok(())
+}

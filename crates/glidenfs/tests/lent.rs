@@ -812,6 +812,22 @@ fn parent() -> io::Result<()> {
         rare::run(&dir, "after-forgotten", server.id())?;
     }
     // Last: a mount that has gone leaves what it holds to its lease.
+    if wanted("named") {
+        let mut named = rare::command(&dir, "named", server.id())?.spawn()?;
+        let began = Instant::now();
+        while !dir.join("opened").exists() {
+            check(
+                || "no file was opened".into(),
+                began.elapsed() < LENDS && named.try_wait()?.is_none(),
+            )?;
+            thread::sleep(Duration::from_millis(10));
+        }
+        server.kill()?;
+        server.restart()?;
+        fs::write(dir.join("restarted-named"), "")?;
+        let status = named.wait()?;
+        check(|| format!("named ended: {status}"), status.success())?;
+    }
     if wanted("guestfull") {
         full::run(&dir, server.address(), server.id())?;
     }

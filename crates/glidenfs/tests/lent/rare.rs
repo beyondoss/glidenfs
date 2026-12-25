@@ -635,6 +635,43 @@ fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A loss gives the log a new owner id, then the worker dies: the next one
+/// still goes to the server under the mount's name, so that a server that
+/// restarts gives it its open files back.
+fn kept_its_name(dir: &Path, holder: &Path, other: &Path, export: &Path) -> io::Result<()> {
+    let identity = dir.join("ring-a").join("owner");
+    let before = fs::read(&identity)?;
+    lost_to_a_failure(holder, export)?;
+    until("a new owner id", PATIENCE, || {
+        fs::read(&identity).is_ok_and(|now| now != before)
+    })?;
+    let pid = dir.join("pid-a");
+    let worker = fs::read_to_string(&pid)?;
+    thread::sleep(LIVED);
+    super::signal(&worker, Signal::KILL)?;
+    until("the next worker", PATIENCE, || {
+        fs::read_to_string(&pid).is_ok_and(|now| now != worker)
+    })?;
+    // The folder is another's for a while: what is opened now is the server's.
+    fs::write(other.join("beside"), b"beside")?;
+    let open = File::create(holder.join("held-open"))?;
+    open.write_all_at(b"before", 0)?;
+    open.sync_all()?;
+    fs::write(dir.join("opened"), b"")?;
+    until("the server restarted", LONG, || {
+        dir.join("restarted-named").exists()
+    })?;
+    open.write_all_at(b"after!", 0)
+        .and_then(|()| open.sync_all())
+        .map_err(|e| io::Error::other(format!("the open file after the restart: {e}")))?;
+    check(
+        || "the server has something else".into(),
+        fs::read(export.join("held-open"))? == b"after!",
+    )?;
+    println!("LENT an open file kept over a loss, a new worker and a restart");
+    Ok(())
+}
+
 /// Programs at work in a lent folder while the server ends the owner.
 const WRITERS: usize = 6;
 /// Files each keeps open, so some are open at any loss.
@@ -919,6 +956,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "answerable" => only_what_runs(&in_a("answerable"), &export.join("answerable")),
         "unanswered" => super::unanswered::run(dir, &export),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
+        "named" => kept_its_name(dir, &in_a("named"), &in_b("named"), &export.join("named")),
         "loaded" => {
             fs::create_dir(in_a("loaded"))?;
             lost_under_load(&in_a("loaded"), &export.join("loaded"))

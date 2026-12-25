@@ -113,7 +113,7 @@ impl Mount {
         let Some(grant) = self.filled(asked, folder)? else {
             return self.to_server_after_all(asked, subject);
         };
-        if let Some(there) = self.named_in(folder, name) {
+        if let Some(there) = self.known_in(asked.unique, folder, name)? {
             if flags & EXCLUSIVE != 0 {
                 return Ok(Some(Reply::Fail(Errno::EXIST)));
             }

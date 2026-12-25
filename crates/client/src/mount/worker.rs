@@ -110,7 +110,8 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     let unanswered = device.unanswered(FUSE)?;
     let config = nfs::Config {
         route: settings.route,
-        owner: [b"glidenfs-", owner.0.to_le_bytes().as_slice()].concat(),
+        // Not the log's id of now: the same for the life of the mount.
+        owner: [b"glidenfs-", kept.named(owner.0)?.to_le_bytes().as_slice()].concat(),
         verifier: booted.name,
         slots: GEOMETRY.slots,
         patience: settings.patience,

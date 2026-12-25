@@ -39,6 +39,8 @@ const MAGIC: [u8; 8] = *b"GNFSKEPT";
 const PREFIX: usize = 28;
 /// Where the mount's name is.
 const MOUNT: u64 = 32;
+/// Where the name the mount has at the server is.
+const NAMED: u64 = 40;
 /// Where the high-water marks start: one for each table, 8 bytes each.
 const MARKS: u64 = 64;
 /// Where the first table starts.
@@ -132,6 +134,22 @@ impl Kept {
         let mut mount = [0; 8];
         self.medium.read_at(&mut mount, MOUNT)?;
         Ok(Mount(u64::from_le_bytes(mount)))
+    }
+
+    /// The name this mount has at the server: what its first worker `offered`,
+    /// kept here for every later one. What a worker would offer changes when a
+    /// log is set aside, and the server gives opens back only to a client it
+    /// knows. 0 is no name, and is what a file not yet named holds.
+    pub fn named(&self, offered: u128) -> io::Result<u128> {
+        let mut kept = [0; 16];
+        self.medium.read_at(&mut kept, NAMED)?;
+        match u128::from_le_bytes(kept) {
+            0 => {
+                self.medium.write_at(&offered.to_le_bytes(), NAMED)?;
+                Ok(offered)
+            }
+            name => Ok(name),
+        }
     }
 
     fn place(&self, table: Table) -> Place {

@@ -2068,6 +2068,12 @@ until the server's PROCEED, which makes every put-off call of the mount at
 once, one whose answer the PROCEED overtook included. So a mount that wants a
 lent folder waits the 500 ms and one round trip more.
 
+**What a mount says of a lent folder.** A name that is not among a folder's
+names is absent only while all of them are known: the guest kernel's FORGET
+drops one, and a call that looks then is made again, after the folder is listed
+again. The guest kernel is trusted with a name or an attribute only if, at the
+reply, the grant over the node is still held and the node was taken under it.
+
 **Nothing holds a lent folder while it waits for the server to be ready.** A
 request the server puts off ends its crossing and is made again as a new one,
 decided again: what it waits for may be a folder lent to the holder itself,
@@ -2299,6 +2305,11 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   and sends the same bytes: the server answers from its cache. An open is
   written down before OPEN is sent; a successor closes one that has no reply
   and that nobody waits for.
+* **The client's name** at the server (co_ownerid) is the same for the life of
+  the mount. It is the log's owner id as the first worker found it, kept in the
+  memory that survives a worker: after a loss the log gets a new id, and a
+  client under a new name would be given none of its opens back after a server
+  restart.
 * **A server restart** gets a new session, and the opens and locks are
   reclaimed in grace. A request that may have run on the old server and is not
   harmless to repeat answers `Indeterminate`. An open that cannot be reclaimed
