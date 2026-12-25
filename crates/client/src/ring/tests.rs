@@ -189,6 +189,31 @@ fn a_read_is_the_file_the_changes_make() -> io::Result<()> {
     Ok(())
 }
 
+/// The id a loss sets aside is found by the next worker until it is said to
+/// be given back, however many ids follow it.
+#[test]
+fn an_id_set_aside_outlives_its_worker() -> io::Result<()> {
+    let folder = Folder::new("spent")?;
+    let first = identity(&folder.0, OWNER)?;
+    let mut ring = Ring::open(&folder.0, first)?;
+    write(&mut ring, 1, 0, &[1; 100], 0)?;
+    assert_eq!(ring.spent()?, None);
+    let second = ring.set_aside()?;
+    drop(ring);
+    assert_eq!(identity(&folder.0, OwnerId(8))?, second);
+    let mut ring = Ring::open(&folder.0, second)?;
+    assert_eq!(ring.spent()?, Some(first));
+    // Lost again before the first one's grants were back.
+    let third = ring.set_aside()?;
+    assert_eq!(ring.spent()?, Some(first));
+    ring.returned(third)?;
+    assert_eq!(ring.spent()?, Some(first));
+    ring.returned(first)?;
+    assert_eq!(ring.spent()?, None);
+    assert_eq!(identity(&folder.0, OwnerId(8))?, third);
+    Ok(())
+}
+
 /// Two workers of one log, with a power cut that left `lost` empty between
 /// them, the guest booting again: the second is the same owner, finds what was
 /// logged, and numbers its boot past the first's.

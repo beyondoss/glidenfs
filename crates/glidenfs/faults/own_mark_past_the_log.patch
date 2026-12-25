@@ -1,0 +1,15 @@
+The mark stays past the end of a cut log: new name changes are skipped as run.
+lent: bothcrashed
+diff --git a/crates/glidenfs/src/owner/store.rs b/crates/glidenfs/src/owner/store.rs
+index 64070e78..f532ff35 100644
+--- a/crates/glidenfs/src/owner/store.rs
++++ b/crates/glidenfs/src/owner/store.rs
+@@ -124,7 +124,7 @@ impl Store {
+     pub(super) fn mark_within(&self, owner: OwnerId, end: Position) -> io::Result<Mark> {
+         let old = self.mark_of(owner)?;
+         let new = redo::cut(old, end);
+-        if new.position == old.position {
++        if new.position == old.position || old.count > 0 {
+             return Ok(old);
+         }
+         self.set_mark(owner, new, true)?;

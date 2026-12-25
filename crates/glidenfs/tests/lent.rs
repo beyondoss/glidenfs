@@ -6,19 +6,29 @@
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #[path = "client/counts.rs"]
 mod counts;
+#[path = "lent/crashed.rs"]
+mod crashed;
+#[path = "lent/crossed.rs"]
+mod crossed;
 #[path = "lent/full.rs"]
 mod full;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
+#[path = "lent/kept.rs"]
+mod kept;
 #[path = "lent/left.rs"]
 mod left;
 #[path = "lent/locked.rs"]
 mod locked;
+#[path = "lent/names.rs"]
+mod names_kept;
 #[path = "wirefx/port.rs"]
 mod port;
 #[path = "lent/rare.rs"]
 mod rare;
+#[path = "lent/roomy.rs"]
+mod roomy;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "client/server.rs"]
 mod server;
@@ -509,6 +519,7 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     let slow = cut.with_file_name("slow");
     let unlent = cut.with_file_name("unlent");
     let deaf = cut.with_file_name("deaf");
+    let mute = cut.with_file_name("mute");
     let (stall, stalled) = (cut.with_file_name("stall"), cut.with_file_name("stalled"));
     let lose = cut.with_file_name("lose");
     let to = Arc::new(Mutex::new(to));
@@ -523,6 +534,22 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
         // nothing behind it on its connection.
         while of_ownership(&chunk) && deaf.exists() {
             thread::sleep(Duration::from_millis(50));
+        }
+        // Noted before the request leaves, so before any answer to it.
+        if cut.with_file_name("counting").exists() && asked_for(&chunk, b"") {
+            let noted = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(cut.with_file_name("requests"))
+                .and_then(|mut file| file.write_all(b"."));
+            if let Err(e) = noted {
+                eprintln!("not counted: {e}");
+            }
+        }
+        // Dropped, not held: what a worker that dies meanwhile had said must
+        // never arrive.
+        if mute.exists() && of_ownership(&chunk) {
+            continue;
         }
         if asks_to_borrow(&chunk) && unlent.exists() {
             kept_while(Arc::clone(&to), unlent.clone(), chunk);
@@ -568,8 +595,13 @@ fn answered(mut from: TcpStream, mut to: TcpStream, cut: &Path, kept: &AtomicBoo
         while cut.exists() {
             thread::sleep(Duration::from_millis(50));
         }
+        let was_kept = kept.load(Ordering::Acquire);
         while kept.load(Ordering::Acquire) && held.exists() {
             thread::sleep(Duration::from_millis(5));
+        }
+        // `drop` there as it is let go: what was kept back never arrives.
+        if was_kept && cut.with_file_name("drop").exists() {
+            break;
         }
         kept.store(false, Ordering::Release);
         if to
@@ -585,7 +617,7 @@ fn answered(mut from: TcpStream, mut to: TcpStream, cut: &Path, kept: &AtomicBoo
 
 /// A way to the server that carries nothing while the file `cut` is there, asks
 /// it to lend nothing while `unlent` beside it is, carries no call of the
-/// ownership program while `deaf` is, holds the answers from the APPLY that
+/// ownership program while `deaf` is and drops those made while `mute` is, holds the answers from the APPLY that
 /// `lose` names as `hold` does, and
 /// keeps back the answers of the connection whose request the file `hold` beside
 /// it asks for, while the file `held` is there.
@@ -636,7 +668,7 @@ fn unmounted(dir: &Path, name: &str, serving: JoinHandle<io::Result<()>>) -> io:
 /// each has its own server, and in one shard the phases run in one order.
 const SHARDS: [&[&str]; 4] = [
     // `waiting` lists what `shared` made.
-    &["shared", "waiting"],
+    &["shared", "waiting", "kept"],
     &[
         "putoff",
         "unanswered",
@@ -648,8 +680,22 @@ const SHARDS: [&[&str]; 4] = [
         "refused",
         "loaded",
     ],
-    &["stale", "silence", "locked"],
-    &["signalled", "left", "reboot", "forgotten", "guestfull"],
+    &["stale", "silence", "locked", "names", "crossed"],
+    &[
+        "signalled",
+        "left",
+        "reboot",
+        "cutshort",
+        "owed",
+        "forgotten",
+        // These restart the server, after the phases that borrow through the
+        // first two mounts.
+        "unread",
+        "bothcrashed",
+        "named",
+        "roomy",
+        "guestfull",
+    ],
 ];
 
 /// The phases to run: those `GNFS_LENT_ONLY` names, or those of shard
@@ -731,6 +777,27 @@ fn parent() -> io::Result<()> {
             rare::run(&dir, phase, server.id())?;
         }
     }
+    if wanted("kept") {
+        // A server of its own: it keeps fewer deleted files than any other.
+        let few = Server::lending_keeping("few", kept::MOST)?;
+        let dir = few.root().with_extension("mount");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("export"),
+            few.root().as_os_str().as_encoded_bytes(),
+        )?;
+        kept::made(few.root())?;
+        let k = mounted(&dir, "k", few.address())?;
+        let mut phase = again("kept")?;
+        phase.env(DIR, &dir).env(PID, few.id().to_string());
+        let status = phase.status()?;
+        check(
+            || format!("the kept files ended: {status}"),
+            status.success(),
+        )?;
+        unmounted(&dir, "k", k)?;
+        fs::remove_dir_all(&dir)?;
+    }
     if wanted("waiting") {
         let way = through(server.address(), dir.join("cut"))?;
         let w = mounted(&dir, "w", way)?;
@@ -742,6 +809,14 @@ fn parent() -> io::Result<()> {
             status.success(),
         )?;
         unmounted(&dir, "w", w)?;
+    }
+    if wanted("crossed") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let k = mounted(&dir, "k", way)?;
+        let done = rare::run(&dir, "crossed", server.id());
+        // Also after a failure: a mount left behind keeps the test from ending.
+        unmounted(&dir, "k", k)?;
+        done?;
     }
     if wanted("stale") {
         let way = through(server.address(), dir.join("cut"))?;
@@ -760,6 +835,12 @@ fn parent() -> io::Result<()> {
         fs::read_dir(dir.join("d"))?;
         unmounted(&dir, "d", d)?;
         println!("LENT a mount made while a silent holder's lease ran came up");
+    }
+    if wanted("names") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let k = mounted(&dir, "k", way)?;
+        rare::run(&dir, "names", server.id())?;
+        unmounted(&dir, "k", k)?;
     }
     if wanted("locked") {
         let way = through(server.address(), dir.join("cut"))?;
@@ -783,9 +864,25 @@ fn parent() -> io::Result<()> {
         unmounted(&dir, "g", g)?;
         signal_server(&server.id().to_string(), Signal::CONT)?;
         fs::write(dir.join("boot-g"), "the second boot")?;
-        let g = mounted(&dir, "g", server.address())?;
+        let said = dir.join("said-g");
+        let g = mounted_saying(&dir, "g", server.address(), Some(File::create(&said)?))?;
         rare::run(&dir, "after-reboot", server.id())?;
         unmounted(&dir, "g", g)?;
+        let said = fs::read_to_string(said)?;
+        check(
+            || format!("the unmount after a boot: {said}"),
+            !said.contains("without a goodbye"),
+        )?;
+    }
+    if wanted("cutshort") {
+        crashed::cut_short(&dir, server.address(), server.id())?;
+    }
+    if wanted("owed") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let o = mounted(&dir, "o", way)?;
+        let done = rare::run(&dir, "owed", server.id());
+        unmounted(&dir, "o", o)?;
+        done?;
     }
     if wanted("forgotten") {
         rare::run(&dir, "before-forgotten", server.id())?;
@@ -818,6 +915,18 @@ fn parent() -> io::Result<()> {
             status.success(),
         )?;
         rare::run(&dir, "after-forgotten", server.id())?;
+    }
+    if wanted("unread") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let u = mounted(&dir, "u", way)?;
+        crashed::unread(&dir, &mut server)?;
+        unmounted(&dir, "u", u)?;
+    }
+    if wanted("bothcrashed") {
+        crashed::both(&dir, &mut server)?;
+    }
+    if wanted("roomy") {
+        roomy::run()?;
     }
     // Last: a mount that has gone leaves what it holds to its lease.
     if wanted("named") {
@@ -863,6 +972,7 @@ fn main() -> io::Result<()> {
         Ok("parent") => parent(),
         Ok("writer") => waiting::program(&dir()?),
         Ok("waiting") => waiting::run(&dir()?),
+        Ok("kept") => kept::run(&dir()?),
         _ if guest::is_init() => guest::init(|| {
             Command::new("ip")
                 .args(["link", "set", "lo", "up"])

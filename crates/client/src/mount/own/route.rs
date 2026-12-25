@@ -4,6 +4,7 @@ use crate::{
     fuse::{Call, LockKind},
     mount::rule,
     owner::State,
+    tree,
 };
 use glidenfs_kernels::ownership::{GrantId, Node, NodeId, is_covered};
 use glidenfs_wire::attr::FileType;
@@ -97,6 +98,25 @@ pub(super) fn grant_over(state: &State, chain: &Node) -> Option<GrantId> {
         .iter()
         .filter(|g| g.recalled.is_none() && is_covered(&g.node, chain));
     covering.next().map(|g| g.number)
+}
+
+impl State {
+    /// Drop each of `nodes` that the kernel has forgotten and nothing here
+    /// wants: one named in a folder that is lent and listed stays, and so does
+    /// the listing. A folder left with no name of it is looked at again.
+    pub(crate) fn drop_unwanted(&mut self, mut nodes: Vec<NodeId>) -> tree::Result<()> {
+        while let Some(node) = nodes.pop() {
+            let lent = |folder| grant_over(self, &rule::chain(self, folder));
+            if self.tree.wanted(node, lent) {
+                continue;
+            }
+            let folders = self.tree.folders(node);
+            if self.tree.evict(node)? {
+                nodes.extend(folders);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Mount {

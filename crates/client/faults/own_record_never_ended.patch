@@ -1,0 +1,12 @@
+An answered request keeps its record at the server, so its name is never free again.
+lent: crossed
+--- a/crates/client/src/mount/mod.rs
++++ b/crates/client/src/mount/mod.rs
+@@ -371,7 +371,6 @@
+     /// The program has its answer to `unique`: its request at the server is
+     /// over, its entry may leave the ring, and what it wanted is asked for.
+     fn answered(&self, unique: u64) {
+-        self.cross_done(unique);
+         if let Err(e) = self.owner.answered(unique) {
+             log(format_args!(
+                 "what the server holds could not be let go: {e}"

@@ -220,7 +220,8 @@ impl Fixture {
             owner: wire::OwnerId(owner.to_be_bytes()),
             at: wire::Position {
                 boot: wire::Boot(boot),
-                seq: wire::Seq(0),
+                // A log that reaches past anything: nothing of it was lost.
+                seq: wire::Seq(u64::MAX),
             },
         };
         self.call(
@@ -471,6 +472,73 @@ fn a_hello_closes_the_older_connection() -> Result<()> {
     again.bindings.pusher = Some(Arc::new(Calls::default()));
     fixture.hello(&mut again, OWNER, 1)?;
     assert!(old.0.load(std::sync::atomic::Ordering::SeqCst));
+    Ok(())
+}
+
+/// A deleted file that is still open has a hidden name the server keeps, and
+/// it keeps only so many for one owner: a GRANT says how many are free, and a
+/// change that would keep one more is refused. What a log has created and not
+/// yet synced takes none of them.
+#[test]
+fn a_grant_says_how_many_deleted_files_can_still_be_kept() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.export.owners.as_mut().ok_or(ACCESS)?.kept_most = 2;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let granted = fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    assert_eq!(granted.keeps, 2);
+    let grant = granted.grant;
+    let lent = fixture.lent_handle()?;
+    let lent = wire::Object::Held {
+        handle: Bytes(&lent),
+    };
+    let session = wire::SessionId(holder.session);
+    let mut send = |seq, change| -> Result<bool> {
+        let args = wire::ApplyArgs {
+            session,
+            grant,
+            at: wire::Position {
+                boot: wire::Boot(1),
+                seq: wire::Seq(seq),
+            },
+            time: glidenfs_wire::attr::Time {
+                seconds: 1_000 + seq,
+                nanos: 0,
+            },
+            change,
+        };
+        let mut results = Output::default();
+        let answer: Answer<wire::Apply> = fixture.call(
+            &mut holder,
+            procedure::APPLY,
+            &encoded(&args)?,
+            &mut results,
+        )?;
+        Ok(matches!(answer, Answer::Done(wire::Apply::Taken(applied)) if applied.upto.seq.0 == seq))
+    };
+    let names: [&[u8]; 3] = [b"a", b"b", b"c"];
+    for (name, id) in names.into_iter().zip(1..) {
+        let create = wire::Change::Create {
+            parent: lent,
+            name: Bytes(name),
+            id: wire::Made(id),
+            new: wire::New::File {},
+            mode: 0o644,
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        };
+        assert!(send(id, create)?, "create {id}");
+    }
+    for (name, id) in names.into_iter().zip(1..) {
+        let remove = wire::Change::Remove {
+            parent: lent,
+            name: Bytes(name),
+            directory: false,
+            keep: Some(wire::Made(id)),
+        };
+        assert_eq!(send(3 + id, remove)?, id <= 2, "keep {id}");
+    }
+    assert!(fixture.root.join("lent/c").exists());
     Ok(())
 }
 

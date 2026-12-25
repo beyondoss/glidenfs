@@ -46,6 +46,36 @@ pub fn heard(said: Position, durable: Position, unhandled: Option<Position>) -> 
     }
 }
 
+/// Whether a create with no handle is still waited for: only while it is past
+/// what the server holds durably (`durable`), for nothing at or before that is
+/// sent again. A new boot is greeted past creates it has no handle for.
+pub fn waits(create: Position, durable: Position) -> (result: bool)
+    ensures
+        result <==> create.0 > durable.0,
+{
+    create.0 > durable.0
+}
+
+/// Whether no handle will ever come for the create at `create`: the server
+/// said it is taken (`taken`, how far it has applied) and gave none (`named`).
+/// Sent again it would be told the same, the object being gone or forgotten.
+pub fn never_named(create: Position, taken: Position, named: bool) -> (result: bool)
+    ensures
+        result <==> !named && create.0 <= taken.0,
+{
+    !named && create.0 <= taken.0
+}
+
+/// Whether the server is behind what it said before: it says `said` to a
+/// request sent when the holder already knew `known` to be durable. Its disk or
+/// its table of owners went back, and nothing sent would be taken.
+pub fn rolled_back(said: Position, known: Position) -> (result: bool)
+    ensures
+        result <==> said.0 < known.0,
+{
+    said.0 < known.0
+}
+
 /// Whether an object's handle may name it in anything sent. `create` is where
 /// the entry that made it is, if this log made it. Until the server holds that
 /// durably (`durable`), a crash of the server can undo the object and the repeat

@@ -76,7 +76,8 @@ impl Mount {
             let forgotten = state
                 .tree
                 .forget(node, count)
-                .and_then(|()| state.tree.evict(node));
+                .and_then(|()| state.drop_unwanted(vec![node]))
+                .and_then(|()| state.tree.keep_forgotten(node));
             if let Err(e) = forgotten
                 && !matches!(e, tree::Error::Unknown)
             {
@@ -116,7 +117,7 @@ impl Mount {
         if attr.kind != FileType::Regular || attr.mode & SET_ID == 0 {
             return Ok(None);
         }
-        let member = asked.caller.member(attr.gid);
+        let member = asked.caller.keeps_group_id(attr.gid);
         let mode = privileges::after_change(attr.mode, SetId::Clear { member });
         Ok((mode != attr.mode).then_some(mode))
     }

@@ -121,6 +121,8 @@ struct Meta {
     /// When the program made it.
     time: Time,
     effect: files::Effect,
+    /// The server keeps a file for it ([`Change::keeps`]).
+    keeps: bool,
 }
 
 /// Where one entry is. It can be read without the log: a segment is never
@@ -283,7 +285,7 @@ impl Ring {
         segment: u64,
         at: u64,
         length: usize,
-        (time, effect): (Time, files::Effect),
+        (time, effect, keeps): (Time, files::Effect, bool),
     ) {
         if effect.is_data() {
             let positions = self.data.entry(stamp.node).or_default();
@@ -296,6 +298,7 @@ impl Ring {
             length,
             time,
             effect,
+            keeps,
         });
     }
 
@@ -326,10 +329,12 @@ impl Ring {
         self.entries.iter().map(|m| &m.stamp)
     }
 
-    /// Of each entry held, oldest first, its stamp and how many bytes of data
-    /// it writes.
-    pub fn sizes(&self) -> impl Iterator<Item = (&Stamp, u64)> {
-        self.entries.iter().map(|m| (&m.stamp, m.effect.counted()))
+    /// Of each entry held, oldest first, its stamp, how many bytes of data it
+    /// writes, and whether the server keeps a file for it.
+    pub fn sizes(&self) -> impl Iterator<Item = (&Stamp, u64, bool)> {
+        self.entries
+            .iter()
+            .map(|m| (&m.stamp, m.effect.counted(), m.keeps))
     }
 
     /// Commit one change. When this returns it has happened.
@@ -363,6 +368,7 @@ impl Ring {
             })?;
         let length = out.0.len();
         let effect = files::Effect::written_as(change, length - format::HEADER);
+        let keeps = change.keeps();
         format::seal(&stamp, &mut out.0)?;
         let pages = out.0.len() as u64;
         if self.segments.is_empty() || self.end + pages > SEGMENT {
@@ -374,7 +380,7 @@ impl Ring {
         file.write_all_at(&out.0, self.end)?;
         let (segment, at) = (*segment, self.end);
         self.end += pages;
-        self.index(stamp, segment, at, length, (time, effect));
+        self.index(stamp, segment, at, length, (time, effect, keeps));
         Ok(())
     }
 
@@ -450,28 +456,49 @@ impl Ring {
         newest_first.find(|s| s.boot == boot && s.mount == mount && s.unique == unique)
     }
 
-    /// The files that keep what was lost the `loss`th time, as a pattern.
-    pub fn aside(&self, loss: u64) -> PathBuf {
-        self.folder.join(format!("*.lost-{loss}"))
+    /// The files that will keep this log if it is lost, as a pattern.
+    pub fn aside(&self) -> PathBuf {
+        self.folder.join(format!("*.lost-{:032x}", self.owner.0))
     }
 
     /// What this log was lost with is kept beside it, and a new one begins
     /// under a new owner id: the server may still get an old change under the
     /// old one. Returns the new id.
-    pub fn set_aside(&mut self, loss: u64) -> io::Result<OwnerId> {
+    /// Only the latest lost log is kept: a disk that fills with them would
+    /// stop the next one.
+    pub fn set_aside(&mut self) -> io::Result<OwnerId> {
+        let lost = format!("lost-{:032x}", self.owner.0);
+        for entry in std::fs::read_dir(&self.folder)? {
+            let path = entry?.path();
+            let suffix = path.extension().and_then(|e| e.to_str());
+            // This owner's own are what a death during this left behind.
+            if suffix.is_some_and(|s| s.starts_with("lost-") && s != lost) {
+                std::fs::remove_file(path)?;
+            }
+        }
         // Beside the new one under another suffix: no folder to make on a disk
         // that may be full.
         // Newest first, so that what a death leaves behind is a prefix.
         while let Some((first, _)) = self.segments.pop_back() {
             let from = name(&self.folder, first);
-            std::fs::rename(&from, from.with_extension(format!("lost-{loss}")))?;
+            std::fs::rename(&from, from.with_extension(&lost))?;
         }
         self.entries.clear();
         self.data.clear();
         self.released += 1;
         self.end = PAGE;
-        self.owner = disk::new_identity(&self.folder)?;
+        self.owner = disk::new_identity(&self.folder, Some(self.owner))?;
         Ok(self.owner)
+    }
+
+    /// The owner id set aside whose grants the server has not all got back.
+    pub fn spent(&self) -> io::Result<Option<OwnerId>> {
+        disk::spent(&self.folder)
+    }
+
+    /// The server has back every grant it gave `owner`.
+    pub fn returned(&self, owner: OwnerId) -> io::Result<()> {
+        disk::returned(&self.folder, owner)
     }
 
     /// Forget every entry and take a new owner id: the server holds nothing of
@@ -485,7 +512,7 @@ impl Ring {
         self.data.clear();
         self.released += 1;
         self.end = PAGE;
-        self.owner = disk::new_identity(&self.folder)?;
+        self.owner = disk::new_identity(&self.folder, None)?;
         Ok(self.owner)
     }
 

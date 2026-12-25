@@ -274,3 +274,190 @@ fn a_number_used_again_lends_the_folder_asked_for() -> io::Result<()> {
     assert_eq!(tree.lent(asked, &[1, 7, 8, 10]), None);
     Ok(())
 }
+
+/// Five nodes beside the root: a folder under a grant keeps what the kernel
+/// forgot until the grant ends, and a full table takes it first. A unit test:
+/// no mount can be made with so small a table.
+#[test]
+fn a_forgotten_name_stays_while_its_folder_is_lent_and_listed() -> io::Result<()> {
+    const SMALL: Geometry = Geometry {
+        nodes: 6,
+        ..GEOMETRY
+    };
+    let fd = rustix::fs::memfd_create("tree", rustix::fs::MemfdFlags::CLOEXEC)?;
+    rustix::fs::ftruncate(&fd, Kept::length(SMALL))?;
+    let file = Kept::create(Arc::new(File::from(fd)), SMALL)?;
+    let mut tree = Tree::open(&file)?;
+    let folder = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    let plain = Attr {
+        links: 1,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), folder)?;
+    let dir = tree.learn(ROOT, b"dir", Handle([2; 16]), folder)?;
+    let mut files = Vec::new();
+    for (name, n) in [(b"a", 3), (b"b", 4), (b"c", 5)] {
+        files.push(tree.learn(dir, name, Handle([n; 16]), plain)?);
+    }
+    tree.filled(dir, GrantId(1))?;
+    let &[a, b, c] = files.as_slice() else {
+        return Err(io::Error::other("three files"));
+    };
+    let lent = |_| Some(GrantId(1));
+    let gone = |_| None;
+    // The file, and the listed folder itself.
+    assert!(tree.wanted(a, lent) && tree.wanted(dir, lent));
+    assert!(!tree.wanted(a, gone));
+    assert!(!tree.wanted(a, |_| Some(GrantId(2))));
+    // A folder with names here is not dropped from under them.
+    assert!(tree.wanted(dir, gone));
+    assert_eq!(tree.find(dir, b"a"), Find::Node(a));
+    assert_eq!(tree.find(dir, b"z"), Find::Absent);
+
+    // A rename and a remove of kept names leave the folder listed.
+    let held = Object::Held {
+        handle: Bytes(&[2; 16]),
+    };
+    let rename = Change::Rename {
+        from: held,
+        old: Bytes(b"a"),
+        to: held,
+        new: Bytes(b"d"),
+        keep: None,
+    };
+    tree.apply(Position(1), a, at(1), &rename)?;
+    let remove = Change::Remove {
+        parent: held,
+        name: Bytes(b"b"),
+        directory: false,
+        keep: None,
+    };
+    tree.apply(Position(2), b, at(2), &remove)?;
+    assert_eq!(tree.find(dir, b"d"), Find::Node(a));
+    assert_eq!(tree.find(dir, b"a"), Find::Absent);
+    assert_eq!(tree.find(dir, b"b"), Find::Absent);
+    assert!(tree.wanted(a, lent) && !tree.wanted(b, lent));
+    tree.lay(Position(1), a, at(1), &rename)?;
+    tree.lay(Position(2), b, at(2), &remove)?;
+
+    // The table is full: what was forgotten goes, but not a name of the folder
+    // being learnt, and another folder it was in is then not listed.
+    let other = tree.learn(ROOT, b"other", Handle([7; 16]), folder)?;
+    assert_eq!(tree.find(dir, b"d"), Find::Node(a));
+    tree.learn_listed(other, b"new", Handle([8; 16]), plain)?;
+    assert_eq!(tree.find(dir, b"z"), Find::Unknown);
+    assert_eq!(tree.attr(a), None);
+    assert!(tree.attr(c).is_none() && tree.attr(dir).is_some());
+
+    // Its names gone and its grant over, the folder is unused.
+    assert!(!tree.wanted(dir, gone));
+    assert!(tree.unused_nodes().contains(&dir));
+    // Learnt into a full table, a folder keeps what was learnt of it before.
+    let x = tree.learn_listed(dir, b"x", Handle([9; 16]), plain)?;
+    tree.learn_listed(dir, b"y", Handle([10; 16]), plain)?;
+    tree.learn_listed(dir, b"w", Handle([11; 16]), plain)?;
+    assert_eq!(tree.find(dir, b"x"), Find::Node(x));
+    assert_eq!(tree.find(other, b"new"), Find::Unknown);
+    println!(
+        "a kept name: {} bytes of record, {} of node, and its name twice",
+        crate::kept::NODE_CAPACITY,
+        std::mem::size_of::<Known>()
+    );
+    Ok(())
+}
+
+/// A folder renamed over another, which a program may hold open (xfstests
+/// generic/035): the one replaced has no link, and each folder counts the
+/// folders in it, from the same folder and from another.
+#[test]
+fn a_folder_renamed_over_one_leaves_it_with_no_link() -> io::Result<()> {
+    let file = Kept::create(memory()?, GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let folder = |links| Attr {
+        kind: FileType::Directory,
+        links,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), folder(5))?;
+    let a = tree.learn(ROOT, b"a", Handle([2; 16]), folder(2))?;
+    let b = tree.learn(ROOT, b"b", Handle([3; 16]), folder(2))?;
+    let other = tree.learn(ROOT, b"other", Handle([4; 16]), folder(3))?;
+    let c = tree.learn(other, b"c", Handle([5; 16]), folder(2))?;
+    let held = |handle: &'static [u8; 16]| Object::Held {
+        handle: Bytes(handle),
+    };
+    let links = |tree: &Tree, node| tree.attr(node).map(|a| a.links);
+    let rename = |from, old, to, new| Change::Rename {
+        from,
+        old: Bytes(old),
+        to,
+        new: Bytes(new),
+        keep: None,
+    };
+    let root = held(&[1; 16]);
+    let within = rename(root, b"a", root, b"b");
+    tree.apply(Position(1), a, at(1), &within)?;
+    assert_eq!(links(&tree, b), Some(0));
+    assert_eq!(links(&tree, ROOT), Some(4));
+    let across = rename(root, b"b", held(&[4; 16]), b"c");
+    tree.apply(Position(2), a, at(2), &across)?;
+    assert_eq!(links(&tree, c), Some(0));
+    assert_eq!(links(&tree, ROOT), Some(3));
+    assert_eq!(links(&tree, other), Some(3));
+    // Moved within its folder with nothing replaced: nothing is counted.
+    let plain = rename(held(&[4; 16]), b"c", held(&[4; 16]), b"d");
+    tree.apply(Position(3), a, at(3), &plain)?;
+    tree.lay(Position(3), a, at(3), &plain)?;
+    assert_eq!(links(&tree, other), Some(3));
+    Ok(())
+}
+
+/// Names kept after FORGET have their own limit, far below the table's. A unit
+/// test: a mount would need more than that many files.
+#[test]
+fn names_kept_after_forget_stop_at_their_limit() -> io::Result<()> {
+    const ROOMY: Geometry = Geometry {
+        nodes: 1 << 17,
+        ..GEOMETRY
+    };
+    let fd = rustix::fs::memfd_create("tree", rustix::fs::MemfdFlags::CLOEXEC)?;
+    rustix::fs::ftruncate(&fd, Kept::length(ROOMY))?;
+    let file = Kept::create(Arc::new(File::from(fd)), ROOMY)?;
+    let mut tree = Tree::open(&file)?;
+    let folder = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([0; 16]), folder)?;
+    tree.filled(ROOT, GrantId(1))?;
+    let learnt = |tree: &mut Tree, n: usize| {
+        let handle = Handle((n as u128 + 1).to_le_bytes());
+        tree.learn(ROOT, &n.to_le_bytes(), handle, Attr::default())
+    };
+    // One the kernel asked for again is not counted while it knows it.
+    let back = learnt(&mut tree, 0)?;
+    tree.keep_forgotten(back)?;
+    tree.looked_up(back)?;
+    let mut first = back;
+    for n in 1..=KEPT_MOST {
+        let node = learnt(&mut tree, n)?;
+        tree.keep_forgotten(node)?;
+        if n == 1 {
+            first = node;
+        }
+    }
+    assert!(tree.attr(first).is_some(), "as many as the limit stay");
+    assert_eq!(tree.find(ROOT, b"never"), Find::Absent);
+    let over = learnt(&mut tree, KEPT_MOST + 1)?;
+    tree.keep_forgotten(over)?;
+    assert!(tree.attr(first).is_none() && tree.attr(over).is_none());
+    assert!(tree.attr(back).is_some(), "the kernel knows it");
+    // The folder is listed again before a name is said to be absent.
+    assert_eq!(tree.find(ROOT, &1_usize.to_le_bytes()), Find::Unknown);
+    Ok(())
+}

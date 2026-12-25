@@ -28,7 +28,8 @@ pub(crate) const KEPT: CapabilitySet = CapabilitySet::SETUID
     .union(CapabilitySet::FOWNER)
     .union(CapabilitySet::DAC_OVERRIDE)
     .union(CapabilitySet::DAC_READ_SEARCH);
-/// Permitted, and effective only around a root caller's chmod and chown.
+/// Permitted, and effective only around a root caller's chmod and chown and a
+/// holder's logged changes.
 pub(crate) const RAISED: CapabilitySet = CapabilitySet::FSETID;
 
 /// Supplementary groups an identity may hold (RFC 5531 §14, AUTH_SYS).
@@ -199,10 +200,10 @@ impl AsServer {
         Self(Server(()))
     }
 
-    /// [`As::run`] for a chmod or chown a holder decided on. CAP_FSETID is
-    /// effective while `work` runs, so that set-group-id stays on an object of
-    /// a group the server is not in, as after root's own call. Who may set the
-    /// bit the holder has decided: it checks its program's groups.
+    /// [`As::run`] for a change a holder decided on: a chmod, chown, write or
+    /// truncation. CAP_FSETID is effective while `work` runs, so that no set-ID
+    /// bit goes but those the holder logged: it knows its program's groups and
+    /// whether it has CAP_FSETID.
     pub(crate) fn run_keeping_setgid<R>(&self, work: impl FnOnce() -> R) -> R {
         let confined = OWNED.get().is_some();
         self.run(|| {

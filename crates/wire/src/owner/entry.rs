@@ -169,6 +169,15 @@ union! {
 }
 
 impl Change<'_> {
+    /// Whether the server keeps a file for it: one deleted while open. The
+    /// holder counts these against what a GRANT says the server has room for.
+    pub fn keeps(&self) -> bool {
+        matches!(
+            self,
+            Self::Rename { keep: Some(_), .. } | Self::Remove { keep: Some(_), .. }
+        )
+    }
+
     /// What the change takes of the volume. The holder counts it and the
     /// The bytes of the names this change holds, a symlink's target among
     /// them. A server that restarted keeps them all in memory.

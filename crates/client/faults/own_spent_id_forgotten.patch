@@ -1,0 +1,14 @@
+A new worker does not say the owner id an earlier one set aside, whose grants
+the server still has.
+lent: owed
+--- a/crates/client/src/mount/own/host.rs
++++ b/crates/client/src/mount/own/host.rs
+@@ -102,7 +102,7 @@
+         self.reconcile()?;
+         // An id set aside is said first, until the server has its grants back:
+         // the client that carries it lives on, so nothing else ends them.
+-        let unreturned = self.owner.spent()?;
++        let unreturned = self.owner.spent()?.filter(|_| false);
+         let mut spent = unreturned.unwrap_or(owner);
+         let mut link = self.line(spent);
+         if unreturned.is_some() {

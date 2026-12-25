@@ -16,3 +16,11 @@ link_unplaced_grant_held
 own_call_wakes_nobody
 link_proceed_unheard
 own_proceed_wakes_no_call
+client_keeps_go_uncounted
+own_record_never_ended
+own_record_ended_at_start
+own_lost_request_waits
+own_greeted_waits_for_handles
+own_create_waited_for_ever
+own_spent_id_forgotten
+own_owed_grants_unheard

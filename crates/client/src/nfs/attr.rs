@@ -11,6 +11,8 @@ use glidenfs_wire::{
 const TYPE: u32 = 1;
 const CHANGE: u32 = 3;
 const SIZE: u32 = 4;
+const RDATTR_ERROR: u32 = 11;
+const FILEHANDLE: u32 = 19;
 const LEASE_TIME: u32 = 10;
 const FILEID: u32 = 20;
 const MAXREAD: u32 = 30;
@@ -50,6 +52,25 @@ const WANTED: [u32; 13] = [
     TIME_MODIFY,
 ];
 
+/// [`WANTED`] with the filehandle, and with why an entry has neither.
+const FOUND: [u32; 15] = [
+    TYPE,
+    CHANGE,
+    SIZE,
+    RDATTR_ERROR,
+    FILEHANDLE,
+    FILEID,
+    MODE,
+    NUMLINKS,
+    OWNER,
+    OWNER_GROUP,
+    RAWDEV,
+    SPACE_USED,
+    TIME_ACCESS,
+    TIME_METADATA,
+    TIME_MODIFY,
+];
+
 fn bitmap(out: &mut Output, bits: &[u32]) {
     let mut words = [0_u32; 3];
     for bit in bits {
@@ -65,6 +86,35 @@ fn bitmap(out: &mut Output, bits: &[u32]) {
 /// The bitmap that asks for [`Attr`].
 pub(super) fn wanted(out: &mut Output) {
     bitmap(out, &WANTED);
+}
+
+/// The bitmap READDIR asks with when it is to find the objects.
+pub(super) fn wanted_found(out: &mut Output) {
+    bitmap(out, &FOUND);
+}
+
+/// An entry's fattr4 asked for with [`wanted_found`]: the handle and the
+/// attributes, or `None` when the server says only why it has neither.
+pub(super) fn read_found(x: &mut Input<'_>) -> Result<Option<(Vec<u8>, Attr)>> {
+    let given = read_bitmap(x)?;
+    let mut x = Input(x.opaque(4096)?);
+    let asked = |bits: &[u32]| {
+        let mut out = Output::default();
+        bitmap(&mut out, bits);
+        read_bitmap(&mut Input(&out.0))
+    };
+    if given == asked(&[RDATTR_ERROR])? {
+        return Ok(None);
+    }
+    if given != asked(&FOUND)? {
+        return Err(Error::Protocol("other attributes than asked for"));
+    }
+    let (kind, change, size) = (FileType::decode(&mut x)?, x.quad()?, x.quad()?);
+    if x.word()? != 0 {
+        return Err(Error::Protocol("an entry both found and not"));
+    }
+    let handle = x.opaque(128)?.to_vec();
+    Ok(Some((handle, rest(x, kind, change, size)?)))
 }
 
 /// The bitmap that asks for the lease and the transfer sizes.
@@ -149,10 +199,16 @@ pub(super) fn read_space(x: &mut Input<'_>) -> Result<Usage> {
 /// A fattr4 asked for with [`wanted`].
 pub(super) fn read(x: &mut Input<'_>) -> Result<Attr> {
     let mut x = values(x, &WANTED)?;
+    let (kind, change, size) = (FileType::decode(&mut x)?, x.quad()?, x.quad()?);
+    rest(x, kind, change, size)
+}
+
+/// The values from the fileid on, which end a fattr4.
+fn rest(mut x: Input<'_>, kind: FileType, change: u64, size: u64) -> Result<Attr> {
     let attr = Attr {
-        kind: FileType::decode(&mut x)?,
-        change: x.quad()?,
-        size: x.quad()?,
+        kind,
+        change,
+        size,
         fileid: x.quad()?,
         mode: x.word()?,
         links: x.word()?,

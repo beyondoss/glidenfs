@@ -29,10 +29,13 @@ use server::Server;
 use std::sync::{Mutex, Once, OnceLock, PoisonError};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, Permissions},
     io::{self, Read, Write},
     net::SocketAddr,
-    os::{fd::AsRawFd, unix::fs::FileExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::atomic::{AtomicBool, Ordering},
@@ -721,6 +724,95 @@ fn permissions(dir: &Path) -> io::Result<()> {
     )
 }
 
+/// A write takes the set-id bits from a file, unless its program has
+/// `CAP_FSETID`. `stat -c %A` asks the kernel for the mode alone, which it may
+/// answer from what it was told before the write. `$1`: who writes.
+const SET_ID: &str = r#"
+exec 2>&1
+umask 022
+u="setpriv --reuid=1000 --regid=1000 --clear-groups --"
+w() {
+  printf a >f; chown 1000:1000 f; chmod $2 f
+  before=$(stat -c %A f)
+  $1 dd if=/dev/zero of=f bs=4096 count=1 $3 conv=notrunc status=none || echo "status $?"
+  after=$(stat -c %A f)
+  echo "$2 $3 $before -> $after, $(stat -c '%a %s' f)"
+  mv f "left-$2-$3"
+}
+for how in oflag=direct iflag=fullblock; do
+  for mode in 6644 6755; do
+    case $0 in
+      user) w "$u" $mode $how ;;
+      root) w "" $mode $how ;;
+    esac
+  done
+done
+"#;
+
+const USER_WRITES: &str = "\
+6644 oflag=direct -rwSr-Sr-- -> -rw-r-Sr--, 2644 4096
+6755 oflag=direct -rwsr-sr-x -> -rwxr-xr-x, 755 4096
+6644 iflag=fullblock -rwSr-Sr-- -> -rw-r-Sr--, 2644 4096
+6755 iflag=fullblock -rwsr-sr-x -> -rwxr-xr-x, 755 4096
+";
+
+const ROOT_WRITES: &str = "\
+6644 oflag=direct -rwSr-Sr-- -> -rwSr-Sr--, 6644 4096
+6755 oflag=direct -rwsr-sr-x -> -rwsr-sr-x, 6755 4096
+6644 iflag=fullblock -rwSr-Sr-- -> -rwSr-Sr--, 6644 4096
+6755 iflag=fullblock -rwsr-sr-x -> -rwsr-sr-x, 6755 4096
+";
+
+fn set_id_in(folder: &Path, who: &str, expected: &str) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    fs::set_permissions(folder, Permissions::from_mode(0o755))?;
+    let out = Command::new("sh")
+        .args(["-c", SET_ID, who])
+        .current_dir(folder)
+        .output()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    check(
+        || format!("{who} writing in {}:\n{said}", folder.display()),
+        said == expected,
+    )
+}
+
+/// On the server's own file system, in the lent folder, and through a server
+/// that lends nothing, where the server's write takes the bits.
+fn set_id(dir: &Path, export: &Path) -> io::Result<()> {
+    let lent = dir.join("mnt");
+    let before = counts::read(dir, "mnt")?;
+    for (who, expected) in [("user", USER_WRITES), ("root", ROOT_WRITES)] {
+        set_id_in(&dir.join(format!("plain-{who}")), who, expected)?;
+        set_id_in(&lent.join(format!("setid-{who}")), who, expected)?;
+    }
+    check(
+        || "set-id: the folder was not lent".into(),
+        counts::read(dir, "mnt")?.0 > before.0,
+    )?;
+    File::open(lent.join("setid-user"))?.sync_all()?;
+    let at_server = export.join("v000/setid-user/left-6644-oflag=direct");
+    let mode = fs::metadata(at_server)?.mode() & 0o7777;
+    check(|| format!("the server holds {mode:o}"), mode == 0o2644)?;
+    // Root's write keeps them at the server too. This fixture's server is not
+    // confined; `volume::disk::entry` holds a confined one to it.
+    File::open(lent.join("setid-root"))?.sync_all()?;
+    let at_server = export.join("v000/setid-root/left-6644-oflag=direct");
+    let mode = fs::metadata(at_server)?.mode() & 0o7777;
+    check(
+        || format!("the server holds {mode:o} after root's write"),
+        mode == 0o6644,
+    )?;
+
+    let server = Server::new("mounted-setid")?;
+    let other = server.root().with_extension("mount");
+    let target = other.join("mnt");
+    let supervisor = mounted(&other, &target, server.address())?;
+    let result = set_id_in(&target.join("setid"), "user", USER_WRITES);
+    unmounted(&target, supervisor)?;
+    result
+}
+
 /// The model's program for `seconds`, then the real ones where they are.
 fn programs(dir: &Path, server: &mut Server) -> io::Result<()> {
     let (export, address) = (server.root().to_owned(), server.address());
@@ -741,6 +833,7 @@ fn programs(dir: &Path, server: &mut Server) -> io::Result<()> {
     };
     model(15, false, false)?;
     permissions(dir)?;
+    set_id(dir, export)?;
     model(40, true, false)?;
     // The server dies and comes back under the program: what was answered from
     // the lent folder is there all the same.

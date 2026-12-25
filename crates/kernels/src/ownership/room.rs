@@ -240,24 +240,25 @@ pub open spec fn least_of(a: int, b: int) -> int {
 }
 
 /// The room a new grant is given out of `free`, of which `promised` is kept
-/// already: never more than is free and not promised, and none where that is
-/// less than [`LEAST`].
+/// already: at most half of what is free and not promised, so that the rest of
+/// a short volume stays everybody's, and none where that half is less than
+/// [`LEAST`].
 pub fn offer(free: Disk, promised: Disk) -> (result: Option<Disk>)
     ensures
         result matches Some(room) ==> room.blocks == least_of(
-            less(free.blocks as int, promised.blocks as int),
+            less(free.blocks as int, promised.blocks as int) / 2,
             SHARE.blocks as int,
         ) && room.inodes == least_of(
-            less(free.inodes as int, promised.inodes as int),
+            less(free.inodes as int, promised.inodes as int) / 2,
             SHARE.inodes as int,
         ) && room.blocks >= LEAST.blocks && room.inodes >= LEAST.inodes,
-        result is None ==> less(free.blocks as int, promised.blocks as int) < LEAST.blocks || less(
+        result is None ==> less(free.blocks as int, promised.blocks as int) / 2 < LEAST.blocks || less(
             free.inodes as int,
             promised.inodes as int,
-        ) < LEAST.inodes,
+        ) / 2 < LEAST.inodes,
 {
-    let blocks = free.blocks.saturating_sub(promised.blocks);
-    let inodes = free.inodes.saturating_sub(promised.inodes);
+    let blocks = free.blocks.saturating_sub(promised.blocks) / 2;
+    let inodes = free.inodes.saturating_sub(promised.inodes) / 2;
     let room = Disk {
         blocks: if blocks < SHARE.blocks { blocks } else { SHARE.blocks },
         inodes: if inodes < SHARE.inodes { inodes } else { SHARE.inodes },
@@ -325,6 +326,57 @@ pub fn spent(grants: &Vec<Grant>, rooms: &Vec<Promise>, from: GrantId, took: Dis
         i += 1;
     }
     result
+}
+
+/// What becomes of a plain request that takes of the volume while room is kept.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Plain {
+    /// What is free holds it beside what is kept.
+    Runs,
+    /// Only what is kept is in the way: grants are taken back and it is asked
+    /// again.
+    Waits,
+    /// The volume has no room for it, whatever is taken back.
+    Full,
+}
+
+/// `free` holds `need` beside `kept` and the server's [`OWN`].
+pub open spec fn fits(free: Disk, kept: Disk, need: Disk) -> bool {
+    &&& free.blocks >= kept.blocks + need.blocks + OWN.blocks
+    &&& free.inodes >= kept.inodes + need.inodes + OWN.inodes
+}
+
+fn holds(free: u64, kept: u64, need: u64, own: u64) -> (result: bool)
+    ensures
+        result == (free >= kept + need + own),
+{
+    free >= kept && free - kept >= need && free - kept - need >= own
+}
+
+/// "No space" is said only of a volume that is full.
+pub fn plain(free: Disk, kept: Disk, need: Disk) -> (result: Plain)
+    ensures
+        result is Runs <==> fits(free, kept, need),
+        result is Waits <==> !fits(free, kept, need) && fits(free, Disk { blocks: 0, inodes: 0 }, need),
+        result is Full <==> !fits(free, Disk { blocks: 0, inodes: 0 }, need),
+{
+    if holds(free.blocks, kept.blocks, need.blocks, OWN.blocks) && holds(
+        free.inodes,
+        kept.inodes,
+        need.inodes,
+        OWN.inodes,
+    ) {
+        Plain::Runs
+    } else if holds(free.blocks, 0, need.blocks, OWN.blocks) && holds(
+        free.inodes,
+        0,
+        need.inodes,
+        OWN.inodes,
+    ) {
+        Plain::Waits
+    } else {
+        Plain::Full
+    }
 }
 
 }

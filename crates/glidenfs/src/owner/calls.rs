@@ -1,6 +1,6 @@
 //! What the owner procedures do: HELLO, GRANT, SYNC, RELEASE, SLEEP and WOKE
 //! (`apply` has NAMES and APPLY). A call is checked (connection, session, principal) before anything is looked at.
-use super::{Effects, Ownership, Peer, Pusher, looks::View};
+use super::{Effects, Ownership, Peer, Pusher, SLEEPERS, looks::View};
 use crate::{
     export::Export,
     status::{ACCESS, BAD_SESSION, DELAY, INVAL, SERVERFAULT, STALE},
@@ -8,7 +8,7 @@ use crate::{
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, Node, OwnerId, Position, Principal,
+    Boot, GrantId, Millis, Node, OwnerId, Position, Principal,
     parents::running_at,
     room::Disk,
     server::{Event, Reply, bars},
@@ -42,6 +42,7 @@ pub(super) struct Caller {
     pub(super) client: ClientId,
     principal: Principal,
     pub(super) boot: u64,
+    pub(super) end: u64,
 }
 
 /// What became of a HELLO.
@@ -129,11 +130,10 @@ impl Ownership {
                     principal,
                     conn,
                     boot: args.at.boot.0,
+                    end: args.at.seq.0,
                     pusher,
                 };
-                table.clients.insert(owner, client);
-                table.heard.insert(owner, now);
-                old = table.peers.insert(owner, peer).filter(|o| o.conn != conn);
+                old = table.connected(owner, peer, now);
             }
             let held = table.held(owner);
             let effects = Self::effects(&mut table, &out.proceed, true);
@@ -188,6 +188,7 @@ impl Ownership {
             client,
             principal,
             boot: peer.boot,
+            end: peer.end,
         })
     }
 
@@ -290,6 +291,18 @@ impl Ownership {
                 return Ok(None);
             }
         }
+        // After the step that said `upto`: every change up to it is counted.
+        let keeps = match reply {
+            Reply::Granted { .. } => match self.keeps_left(export, caller.owner) {
+                Ok(keeps) => keeps,
+                // None: what would be kept goes to the server.
+                Err(status) => {
+                    crate::report::report(format_args!("kept files not counted: {}", status.0));
+                    0
+                }
+            },
+            _ => 0,
+        };
         match reply {
             Reply::Granted {
                 number,
@@ -303,10 +316,21 @@ impl Ownership {
                     .ok_or(SERVERFAULT)?,
                 room: told(room),
                 ids: crate::identity::ids(),
+                keeps,
             })),
             Reply::NotYours => Err(ACCESS),
             _ => Ok(None),
         }
+    }
+
+    /// How many more deleted files may be kept for `owner`.
+    fn keeps_left(&self, export: &Export, owner: OwnerId) -> Result<u64> {
+        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
+        let mut made = lock(&log)?;
+        if !made.restored {
+            export.volume.restore_kept(owner.0, &mut made)?;
+        }
+        Ok(made.keeps_left(self.kept_most))
     }
 
     pub(super) fn release(
@@ -352,12 +376,19 @@ impl Ownership {
     ) -> Result<()> {
         let caller = self.caller(export, session, principal, from)?;
         let owner = caller.owner;
-        let (_, effects) = self.step(if sleeping {
+        // An owner with no grant yet is remembered too: its GRANT may be on
+        // the way. So the bound is by sandbox, not by log.
+        let forgotten = lock(&self.table)?.slept(caller.principal, owner, sleeping);
+        let announced = if sleeping {
             Event::WillSleep { owner }
         } else {
             Event::Woke { owner }
-        })?;
-        self.apply(&export.core, effects)?;
+        };
+        let woken = forgotten.map(|owner| Event::Woke { owner });
+        for event in woken.into_iter().chain([announced]) {
+            let (_, effects) = self.step(event)?;
+            self.apply(&export.core, effects)?;
+        }
         Ok(())
     }
 
@@ -416,6 +447,35 @@ pub(super) fn position(boot: u64, seq: u64) -> wire::Position {
 }
 
 impl super::Table {
+    /// `owner` said HELLO as `peer`; the connection it had before, if any, is
+    /// returned to be closed. A connection is one owner's: an earlier one of
+    /// this connection is no longer connected, and is among the silent.
+    fn connected(&mut self, owner: OwnerId, peer: Peer, now: Millis) -> Option<Peer> {
+        let conn = peer.conn;
+        self.clients.insert(owner, peer.client);
+        self.heard.insert(owner, now);
+        let old = self.peers.insert(owner, peer).filter(|o| o.conn != conn);
+        self.peers
+            .retain(|other, peer| *other == owner || peer.conn != conn);
+        old
+    }
+
+    /// Note that `owner` of the sandbox `by` sleeps or woke; the owner that
+    /// no longer fits is returned to be woken.
+    fn slept(&mut self, by: Principal, owner: OwnerId, sleeping: bool) -> Option<OwnerId> {
+        let theirs = self.sleepers.entry(by).or_default();
+        theirs.retain(|other| *other != owner);
+        if sleeping {
+            theirs.push(owner);
+        }
+        let forgotten = (theirs.len() > SLEEPERS).then(|| theirs.remove(0));
+        // A sandbox with none asleep leaves no entry behind.
+        if theirs.is_empty() {
+            self.sleepers.remove(&by);
+        }
+        forgotten
+    }
+
     /// Where moves and removes are running.
     fn moving(&self) -> Vec<Node> {
         let claims = self.running.values().filter(|claim| claim.moves);

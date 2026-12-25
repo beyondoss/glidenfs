@@ -9,7 +9,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::room::{Disk as Free, Takes};
 use glidenfs_kernels::ownership::{
-    Boot, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
+    Boot, CrossId, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
     holder::{Answer as Said, Call, Event, Holder, Kind},
     server::{self, Reply, Server},
 };
@@ -328,6 +328,7 @@ fn handle(
                     node: List::new(chain.iter().take(depth).map(|n| n.0).collect())
                         .unwrap_or_default(),
                     ids: u32::MAX,
+                    keeps: 1 << 20,
                     room: Room {
                         opens: 1 << 20,
                         locks: 1 << 20,
@@ -690,12 +691,14 @@ impl Sandbox {
     /// Write one byte to the file `name` of `folder`.
     fn write(&self, folder: u64, name: u64) -> io::Result<Said> {
         let asked = Call {
+            id: CrossId(name),
             names: vec![vec![ROOT, NodeId(folder), NodeId(name)]],
             links: 1,
             opened: None,
             kind: Kind::Change {
                 bytes: 1,
                 takes: Takes::Write { offset: 0, len: 1 },
+                keeps: false,
             },
         };
         let draft = Draft {
@@ -898,6 +901,7 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
                 continue;
             }
             let rename = Call {
+                id: CrossId(from),
                 names: vec![vec![ROOT, NodeId(from)], vec![ROOT, NodeId(to)]],
                 links: 1,
                 opened: None,
@@ -931,6 +935,39 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
     })?;
     assert_eq!(far.ran(1), [1]);
     assert_eq!(far.ran(2), [1]);
+    Ok(())
+}
+
+/// A loss of which the server has heard nothing, its grant still lent, and the
+/// worker dies: the next one says HELLO under the id set aside, learns the
+/// grant from the answer and gives it back.
+#[test]
+fn a_successor_gives_back_the_grants_of_an_id_set_aside() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "owed", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    a.writes(2, 2)?;
+    let clock = a.worker.clock();
+    a.owner.event(Event::Failed, clock)?;
+    assert!(a.owner.clear()?);
+    assert_eq!(a.owner.spent()?, Some(KernelOwner(1)));
+    assert_eq!(lock(&far.table).server.grants.len(), 1);
+    let memory = a.memory.try_clone()?;
+    let disk = std::mem::take(&mut a.folder);
+    drop(a);
+    let mut b = Sandbox::over(&far, 1, 1, memory, disk, 0, BOOT)?;
+    b.link.renew();
+    b.start();
+    assert!(matches!(
+        b.running.take().map(std::thread::JoinHandle::join),
+        Some(Ok(Ended::NewOwner))
+    ));
+    assert!(lock(&far.table).server.grants.is_empty());
     Ok(())
 }
 
@@ -1017,12 +1054,14 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
     a.ask(2)?;
     let made = tree::made(0, Position(1));
     let asked = Call {
+        id: CrossId(1),
         names: vec![vec![ROOT, NodeId(2), made]],
         links: 1,
         opened: None,
         kind: Kind::Change {
             bytes: 0,
             takes: Takes::File,
+            keeps: false,
         },
     };
     let draft = Draft {
@@ -1142,6 +1181,7 @@ fn a_call_that_takes_a_grant_back_wakes_the_sender() -> io::Result<()> {
     }
     let before = a.owner.changes();
     let outside = Call {
+        id: CrossId(9),
         names: vec![vec![ROOT, NodeId(2), NodeId(9)]],
         links: 1,
         opened: None,
