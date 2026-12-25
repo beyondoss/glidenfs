@@ -250,11 +250,18 @@ fn host() -> io::Result<Vec<Claim>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
+    use std::sync::{Barrier, Mutex, MutexGuard, PoisonError};
 
     /// Ids no user of a test machine has.
     const BASE: u32 = 3_000_000_000;
     const WINDOW: u32 = 100;
+
+    /// One test at a time: a `getent` another one starts holds, until it
+    /// execs, a copy of every descriptor, and so a lock just closed.
+    fn alone() -> MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// A claims directory of the test's own.
     fn directory(name: &str) -> io::Result<PathBuf> {
@@ -291,6 +298,7 @@ mod tests {
 
     #[test]
     fn a_preparation_at_work_holds_up_no_other() -> io::Result<()> {
+        let _alone = alone();
         let path = directory("overlap")?;
         let first = open(&path)?;
         let held = claim(&first, "one", BASE)?;
@@ -303,6 +311,7 @@ mod tests {
 
     #[test]
     fn ids_of_a_preparation_at_work_go_to_no_other() -> io::Result<()> {
+        let _alone = alone();
         let path = directory("taken")?;
         let first = open(&path)?;
         let held = claim(&first, "one", BASE)?;
@@ -320,6 +329,7 @@ mod tests {
     #[test]
     fn of_two_preparations_at_once_one_gets_the_ids() -> io::Result<()> {
         const ROUNDS: u32 = 200;
+        let _alone = alone();
         let path = directory("race")?;
         let both = [("one", BASE), ("two", BASE + WINDOW / 2)];
         let claims = [open(&path)?, open(&path)?];

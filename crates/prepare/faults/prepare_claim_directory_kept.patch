@@ -1,3 +1,5 @@
+The claims directory stays locked after the claim: every other preparation waits.
+prepare: ranges::tests::a_preparation_at_work_holds_up_no_other
 --- a/crates/prepare/src/ranges.rs
 +++ b/crates/prepare/src/ranges.rs
 @@ -94,6 +94,7 @@ impl Claims {
