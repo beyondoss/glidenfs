@@ -1,5 +1,6 @@
 //! Records in and out of an in-memory transport.
 use super::*;
+mod interrupted;
 struct Writer<'a>(&'a AtomicBool, Vec<u8>);
 impl Write for Writer<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {

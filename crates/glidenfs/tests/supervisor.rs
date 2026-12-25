@@ -317,6 +317,56 @@ fn a_panicking_tenant_is_restarted_alone() -> Result<()> {
     Ok(())
 }
 
+// A server that was stopped and continued, as by a debugger, a freezer or a
+// checkpoint, serves every connection it had: three idle ones and one in the
+// middle of a record (RFC 5531 section 11). A read with a timeout ends with
+// EINTR there (signal(7)), which is not the peer's doing.
+#[test]
+fn a_server_stopped_and_continued_keeps_its_connections() -> Result<()> {
+    use rustix::process::Signal;
+    let root = root("stopped")?;
+    let port = free_port()?;
+    let mut server = Server::start(&[(port, &root)], None)?;
+    let mut idle = [
+        Peer::connect(port)?,
+        Peer::connect(port)?,
+        Peer::connect(port)?,
+    ];
+    let mut halfway = Peer::connect(port)?;
+    let words: [u32; 10] = [2, 0, 2, 100_003, 4, 0, 0, 0, 0, 0];
+    let body = words.map(u32::to_be_bytes).concat();
+    let mark = (0x8000_0000 | u32::try_from(body.len()).map_err(Error::other)?).to_be_bytes();
+    let record = [mark.to_vec(), body].concat();
+    let (first, rest) = record.split_at(10);
+    halfway.0.write_all(first)?;
+    let pids = [server.child.id(), server.process(port)?];
+    for _ in 0..3 {
+        // Every reader is back in its wait before the next stop.
+        std::thread::sleep(Duration::from_millis(100));
+        for pid in pids {
+            Server::signal(pid, Signal::STOP)?;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        for pid in pids {
+            Server::signal(pid, Signal::CONT)?;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    halfway.0.write_all(rest)?;
+    let mut reply = [0; 4];
+    halfway.0.read_exact(&mut reply)?;
+    let length = (u32::from_be_bytes(reply) & 0x7fff_ffff) as usize;
+    halfway.0.read_exact(&mut vec![0; length])?;
+    for peer in idle.iter_mut().chain([&mut halfway]) {
+        peer.null()?;
+    }
+    let said = server.said.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(!said.contains("connection:"), "{said}");
+    drop(said);
+    assert!(server.stop()?.success());
+    Ok(())
+}
+
 // Failure table, "child is killed for memory": the cgroup limit kills only the
 // export that reached it, the report says so, and it is restarted.
 #[test]

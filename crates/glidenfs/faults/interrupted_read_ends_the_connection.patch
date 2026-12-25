@@ -1,0 +1,13 @@
+EINTR from the blocking read ends the connection, as after a stop and continue.
+server: rpc::tests::interrupted::an_interrupted_read_ends_at_the_idle_timeout rpc::tests::interrupted::an_interrupted_read_ends_at_the_pre_authentication_deadline
+--- a/crates/glidenfs/src/rpc/stream.rs
++++ b/crates/glidenfs/src/rpc/stream.rs
+@@ -762,7 +762,7 @@
+                 // A stopped and continued (or frozen, or traced) process
+                 // gets EINTR from a read with a timeout, SA_RESTART or not
+                 // (signal(7)). The `poll` below finishes it.
+-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                 done => return done.map_err(|e| self.name_idle(e)),
+             }
+         }
