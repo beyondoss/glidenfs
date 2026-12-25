@@ -1,4 +1,0 @@
-The counter is not looked at before a local answer: a restored guest answers from what it held.
-client: tests/restored.sh (a Firecracker guest)
---- a/crates/client/src/owner.rs
-+++ b/crates/client/src/owner.rs
