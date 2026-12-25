@@ -18,6 +18,7 @@ use crate::{
     nfs::{self, OpenId},
     tree::Find,
 };
+pub(in crate::mount) use fill::Asks;
 use glidenfs_kernels::ownership::{GrantId, NodeId, holder::Event};
 use route::About;
 pub(in crate::mount) use route::Named;

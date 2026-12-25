@@ -977,6 +977,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),
+        "churn" => super::churn::run(),
         "left" => super::left::written(&dir.join("e").join("left")),
         "signalled" => super::signalled::program(dir),
         "backlog" => super::left::backlog(dir),

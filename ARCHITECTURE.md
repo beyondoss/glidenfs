@@ -2013,8 +2013,11 @@ as `owner_grant_refused{reason}`. A grant says how many opens it may hold at
 once, a place coming back at each close, and how many locks, blocks and inodes
 it is good for; a call that needs more goes through the server. A holder does
 not ask for a folder that overlaps one it holds, nor for one under which a call
-of its own is at the server. It counts what it gave back by cause
-(`giveback_total{cause}`). A holder sends its whole written log without waiting; the server says
+of its own is at the server. One ask is out at a time, none while a grant is on
+its way back, and those waiting are dropped when a grant is made. It counts what it gave back by cause
+(`giveback_total{cause}`). After a grant given back for a call of its own it
+asks for nothing for 5 s, so a program that keeps making such calls works as
+plain NFS instead of being lent and taken back without end. A holder sends its whole written log without waiting; the server says
 to run only the next position. One flush is out for an owner at a time.
 
 **When an owner's grants end.** When it releases one; when the sandbox is gone;

@@ -564,7 +564,14 @@ impl Talk {
                 self.sleep = Sleep::Awake;
             }
             Sleep::Awake => {
-                while let Some(folder) = self.wanted.pop_front() {
+                // One at a time, and none while a grant is on its way back:
+                // the server lends a folder above the one named, and would
+                // refuse the next as our own.
+                let grant = |call: &Call| matches!(call.asked, Asked::Grant { .. });
+                if self.releasing.is_empty()
+                    && !self.asked.values().any(grant)
+                    && let Some(folder) = self.wanted.pop_front()
+                {
                     let args = GrantArgs {
                         session,
                         handle: Bytes(&folder.0),
@@ -916,6 +923,9 @@ impl Talk {
             } => {
                 match answer::<Option<Granted>>(results)? {
                     Answer::Done(Some(granted)) => {
+                        // Those still to be asked for are most likely under
+                        // it; one that is not is asked for by a later call.
+                        self.wanted.clear();
                         self.granted(owner, host, folder, granted, sent, generation)
                     }
                     // Refused: carry on with plain NFS.

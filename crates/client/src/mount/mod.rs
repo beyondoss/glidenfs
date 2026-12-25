@@ -174,9 +174,8 @@ pub struct Mount {
     link: Mutex<Option<Arc<crate::link::Link>>>,
     /// Held while a lent folder's names are learnt.
     filling: Mutex<()>,
-    /// When each folder was last asked for, and how many grants had been
-    /// given back then.
-    asked: Mutex<HashMap<NodeId, (std::time::Instant, u64)>>,
+    /// When folders were last asked for.
+    asked: Mutex<own::Asks>,
 }
 
 impl Mount {
