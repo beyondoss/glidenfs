@@ -336,6 +336,10 @@ impl Mount {
             Call::Write {
                 writeback: true, ..
             } => Some(WriteBack::Back),
+            // A `close`: the writes of the file were answered before it was
+            // sent, and what is waited for may need it (a program started
+            // with the file inherited closes it first).
+            Call::Flush { .. } => Some(WriteBack::Back),
             // The kernel holds the file's write backs until this is answered:
             // one of a file nothing has open holds none, and waits like any.
             Call::Setattr { changes, .. }
