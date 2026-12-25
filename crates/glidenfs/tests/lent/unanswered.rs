@@ -156,7 +156,10 @@ fn link(dir: &Path, export: &Path) -> io::Result<()> {
 fn resent(dir: &Path, export: &Path) -> io::Result<()> {
     let folder = Folder::lent(dir, export, "unanswered-resent")?;
     let path = folder.here.join(LOST);
-    let open = folder.unanswered(|| File::create_new(&path), |there| there.join(LOST).exists())?;
+    let open = folder.unanswered(
+        || File::create_new(&path),
+        |there| there.join(LOST).exists(),
+    )?;
     let held = dir.join("held");
     signal(&fs::read_to_string(dir.join("pid-r"))?, Signal::KILL)?;
     fs::remove_file(&held)?;
@@ -165,7 +168,10 @@ fn resent(dir: &Path, export: &Path) -> io::Result<()> {
     let here = folder.here.clone();
     let listing = thread::spawn(move || -> io::Result<Vec<u64>> {
         let found = fs::read_dir(here)?.filter_map(Result::ok);
-        Ok(found.filter(|e| e.file_name() == LOST).map(|e| e.ino()).collect())
+        Ok(found
+            .filter(|e| e.file_name() == LOST)
+            .map(|e| e.ino())
+            .collect())
     });
     thread::sleep(Duration::from_secs(2));
     let early = listing.is_finished();
@@ -173,7 +179,12 @@ fn resent(dir: &Path, export: &Path) -> io::Result<()> {
     let listed = joined("the listing", listing)?;
     let made = open.metadata()?.ino();
     check(
-        || format!("listed {listed:x?} {}, made as {made:#x}", if early { "early" } else { "after" }),
+        || {
+            format!(
+                "listed {listed:x?} {}, made as {made:#x}",
+                if early { "early" } else { "after" }
+            )
+        },
         !early && listed == [made],
     )
 }
