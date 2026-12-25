@@ -3,6 +3,7 @@
 //! this file does to the world what their answers say.
 use std::collections::{BTreeMap, BTreeSet};
 
+use glidenfs_kernels::ownership::room::{LEAST, Takes, takes};
 use glidenfs_kernels::ownership::{
     Boot, CrossId, GrantId, LEASE, Millis, Node, NodeId, OwnerId, Position,
     holder::{self, Answer, Call, Clock, Holder, Kind, Tell},
@@ -559,6 +560,15 @@ pub enum Action {
 
 impl World {
     pub fn new(s: &Scenario) -> World {
+        // What lets [`World::apply`] drop what is spent of a grant's room:
+        // every write run, and run again after a restart, takes less than the
+        // least a grant is made with.
+        let one = takes(Takes::Write { offset: 0, len: 1 });
+        let writes = u64::from(s.writes) * (1 + u64::from(s.restarts));
+        assert!(
+            writes * one.blocks < LEAST.blocks && one.inodes == 0,
+            "a scenario spends room that decides something"
+        );
         let side = |_| Side {
             h: Holder::new(LEASE, Millis(s.lend), s.cap, u64::MAX, Boot(1)),
             history: Vec::new(),

@@ -118,6 +118,11 @@ impl World {
                 side.h.next = CrossId(0);
             }
         }
+        // Spent room decides nothing here: a grant is given a whole share or
+        // none, and what a scenario spends of one ([`World::new`] bounds it) is
+        // too little to give another on. Kept, it would only tell apart worlds
+        // that behave alike. A grant with no row has a whole share.
+        w.server.rooms.clear();
         (w != *self).then_some(w)
     }
 
