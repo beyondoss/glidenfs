@@ -189,6 +189,8 @@ fn every_call_and_result_survives() -> Coded<()> {
             inodes: 4,
         },
         ids: 65_536,
+        oldest: u64::MAX,
+        newest: 15_032_385_535,
         keeps: 40_000,
     }));
     survives!(MetaArgs {

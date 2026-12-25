@@ -167,6 +167,14 @@ impl Given {
     }
 }
 
+/// The oldest and newest whole seconds since 1970 the server's file system
+/// keeps: a time set outside them is the nearer of the two.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Times {
+    pub oldest: i64,
+    pub newest: i64,
+}
+
 /// What a grant is good for. A call that needs more than is left crosses.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Room {
@@ -280,6 +288,8 @@ pub struct Holder {
     pub given: Given,
     /// The volume's user and group ids are `0..ids`, as the last grant said.
     pub ids: u32,
+    /// The times the volume keeps, as the last grant said.
+    pub times: Times,
     /// How many more deleted files the server has room to keep for this
     /// owner, whichever of its grants they are deleted under.
     pub keeps: u64,
@@ -316,6 +326,7 @@ pub enum Event {
         generation: u64,
         room: Room,
         ids: u32,
+        times: Times,
         /// The deleted files the server can still keep, counted after `upto`
         /// was.
         keeps: u64,
@@ -549,6 +560,7 @@ impl Holder {
             cap_bytes,
             given: Given { opens_room: 0, other_room: 0, own_call: 0, server: 0 },
             ids: 0,
+            times: Times { oldest: 0, newest: 0 },
             keeps: 0,
         }
     }
@@ -830,12 +842,12 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         return (h, Tell::Done);
     }
     match event {
-        Event::Granted { number, node, upto, sent, generation, room, ids, keeps } => {
+        Event::Granted { number, node, upto, sent, generation, room, ids, times, keeps } => {
             if generation != h.generation || sent.0 < h.since.0 {
                 (h, Tell::Done)
             } else {
                 let h = counted(h, number, upto, keeps);
-                (Holder { ids, ..granted(h, number, node, upto, sent, room) }, Tell::Done)
+                (Holder { ids, times, ..granted(h, number, node, upto, sent, room) }, Tell::Done)
             }
         },
         Event::Renewed { sent, generation } => if generation == h.generation {

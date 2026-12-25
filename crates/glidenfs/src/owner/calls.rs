@@ -279,20 +279,32 @@ impl Ownership {
     ) -> Result<Option<wire::Granted>> {
         // The mark's file is made while there may still be room for it, and is
         // on disk before the holder can send anything.
-        if let Reply::Granted { number, .. } = reply {
+        let times = if let Reply::Granted { number, .. } = reply {
             // The store's guard goes with this statement: the release below
             // writes the table under the same lock.
             let marked = lock(&self.store)?.ensure_mark(caller.owner);
-            if let Err(e) = marked {
-                crate::report::report(format_args!("grant refused, no mark file: {e}"));
-                let (_, effects) = self.step(Event::Release {
-                    owner: caller.owner,
-                    number,
-                })?;
-                self.apply(&export.core, effects)?;
-                return Ok(None);
+            // What the holder must hear with the grant, too.
+            let ready = marked
+                .map_err(|e| format!("no mark file: {e}"))
+                .and_then(|()| {
+                    let times = export.volume.time_range();
+                    times.map_err(|status| format!("file times not read: {}", status.0))
+                });
+            match ready {
+                Ok(times) => times,
+                Err(e) => {
+                    crate::report::report(format_args!("grant refused, {e}"));
+                    let (_, effects) = self.step(Event::Release {
+                        owner: caller.owner,
+                        number,
+                    })?;
+                    self.apply(&export.core, effects)?;
+                    return Ok(None);
+                }
             }
-        }
+        } else {
+            (0, 0)
+        };
         // After the step that said `upto`: every change up to it is counted.
         let keeps = match reply {
             Reply::Granted { .. } => match self.keeps_left(export, caller.owner) {
@@ -318,6 +330,8 @@ impl Ownership {
                     .ok_or(SERVERFAULT)?,
                 room: told(room),
                 ids: crate::identity::ids(),
+                oldest: times.0.cast_unsigned(),
+                newest: times.1.cast_unsigned(),
                 keeps,
             })),
             Reply::NotYours => Err(ACCESS),

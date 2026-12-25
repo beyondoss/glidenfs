@@ -126,6 +126,10 @@ fn no_more_is_kept_alone_than_the_server_has_room_for() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        times: holder::Times {
+            oldest: i64::MIN,
+            newest: i64::MAX,
+        },
         keeps,
         room: Room {
             opens: 8,
@@ -298,6 +302,10 @@ fn a_give_back_held_back_by_a_request_is_not_due() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        times: holder::Times {
+            oldest: i64::MIN,
+            newest: i64::MAX,
+        },
         keeps: 0,
         room: Room {
             opens: 0,
@@ -333,6 +341,10 @@ fn due_lists_the_same_until_the_time_it_says() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        times: holder::Times {
+            oldest: i64::MIN,
+            newest: i64::MAX,
+        },
         keeps: 0,
         room: Room {
             opens: 0,
@@ -445,6 +457,10 @@ fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        times: holder::Times {
+            oldest: i64::MIN,
+            newest: i64::MAX,
+        },
         keeps: 0,
         room: Room {
             opens: 8,
@@ -494,6 +510,10 @@ fn a_crossing_is_not_sent_while_its_own_grant_is_held() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        times: holder::Times {
+            oldest: i64::MIN,
+            newest: i64::MAX,
+        },
         keeps: 0,
         room: Room {
             opens: 0,
@@ -551,6 +571,10 @@ fn a_request_that_ran_goes_to_the_server_though_lent_since() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        times: holder::Times {
+            oldest: i64::MIN,
+            newest: i64::MAX,
+        },
         room: Room {
             opens: 0,
             locks: 0,
@@ -613,6 +637,10 @@ fn a_loss_ends_a_request_that_waited_for_the_log() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        times: holder::Times {
+            oldest: i64::MIN,
+            newest: i64::MAX,
+        },
         room: Room {
             opens: 8,
             locks: 8,

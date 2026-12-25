@@ -160,7 +160,9 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
         // Not the log's id of now: the same for the life of the mount. A copy
         // of the machine takes its own name instead.
         owner: [b"glidenfs-", called.as_slice()].concat(),
-        verifier: booted.name,
+        // New at every mount: a mount that died without its goodbye left a
+        // session under this client's name, and one of a new verifier ends it.
+        verifier: name.0,
         slots: GEOMETRY.slots,
         patience: settings.patience,
         unanswered: unanswered.iter().copied().map(nfs::Unique).collect(),

@@ -130,6 +130,11 @@ record! {
         /// The volume's user and group ids are `0..ids`
         /// ([`super::Change::refused`]).
         ids: u32,
+        /// The oldest whole second since 1970 the volume keeps of a file's
+        /// times, two's complement, as [`crate::attr::Time::seconds`].
+        oldest: u64,
+        /// The newest, likewise.
+        newest: u64,
         /// How many more files deleted while open the server can keep for this
         /// owner ([`super::Change::keeps`]), counted after `applied` was.
         keeps: u64,

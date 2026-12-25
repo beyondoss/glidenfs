@@ -1,13 +1,18 @@
 //! An unmount hands everything back, so the next mount waits for nothing; and
 //! with a server that does not answer it still ends.
 use super::{
-    PID, borrow, check, mounted, rare, signal_server, through, unmounted, variable, within,
+    PID, borrow, check, mounted, mounted_saying, rare, signal_server, through, unmounted, variable,
+    within,
 };
-use rustix::process::Signal;
+use rustix::{
+    fs::{Timespec, Timestamps, futimens},
+    process::Signal,
+};
 use std::{
     fs::{self, File},
     io::{self, Write},
     net::SocketAddr,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -22,6 +27,43 @@ const SYNCED: &[u8] = b"fsynced before the server stopped";
 /// way, so twice an unmount's ten seconds in all.
 const BACKLOG: usize = 100;
 const LIMIT: Duration = Duration::from_secs(10);
+/// Years 0 and 2147483647 (generic/634): past what ext4 keeps.
+const FAR: [(&str, i64); 2] = [
+    ("oldest", -62_167_219_200),
+    ("newest", 67_767_976_233_532_799),
+];
+
+/// What the mount says the times of the files of [`FAR`] are.
+fn times(folder: &Path) -> io::Result<String> {
+    let mut all = String::new();
+    for (name, _) in FAR {
+        let had = fs::metadata(folder.join(name))?;
+        all += &format!("{name}: {} {}\n", had.mtime(), had.mtime_nsec());
+    }
+    Ok(all)
+}
+
+/// Set times out of range while lent, and note what the lent folder then says.
+fn set_far(folder: &Path) -> io::Result<()> {
+    for (name, seconds) in FAR {
+        let file = File::create(folder.join(name))?;
+        let time = Timespec {
+            tv_sec: seconds,
+            tv_nsec: 7,
+        };
+        let times = Timestamps {
+            last_access: time,
+            last_modification: time,
+        };
+        futimens(&file, &times)?;
+    }
+    // Beside the mounts, where the test reads it with this one gone.
+    let beside = folder
+        .ancestors()
+        .nth(2)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    fs::write(beside.join("times"), times(folder)?)
+}
 
 /// Changes logged while the server cannot be reached, which then takes them
 /// one slowly after another.
@@ -43,7 +85,8 @@ pub(super) fn backlog(dir: &Path) -> io::Result<()> {
 pub(super) fn written(folder: &Path) -> io::Result<()> {
     fs::create_dir(folder)?;
     borrow(folder)?;
-    fs::write(folder.join("unsynced"), UNSYNCED)
+    fs::write(folder.join("unsynced"), UNSYNCED)?;
+    set_far(folder)
 }
 
 /// One file fsynced, one not, and the server stops answering.
@@ -59,9 +102,16 @@ pub(super) fn cut_off(folder: &Path) -> io::Result<()> {
 }
 
 pub(super) fn run(dir: &Path, server: u32, address: SocketAddr) -> io::Result<()> {
-    let e = mounted(dir, "e", address)?;
+    let said = dir.join("said-e");
+    let e = mounted_saying(dir, "e", address, Some(File::create(&said)?))?;
     rare::run(dir, "left", server)?;
     unmounted(dir, "e", e)?;
+    // The server took the goodbye: every grant went back before it was said.
+    let said = fs::read_to_string(said)?;
+    check(
+        || format!("an unmount with nothing left said: {said}"),
+        !said.contains("without a goodbye"),
+    )?;
     let began = Instant::now();
     let f = mounted(dir, "f", address)?;
     fs::metadata(dir.join("f"))?;
@@ -69,6 +119,12 @@ pub(super) fn run(dir: &Path, server: u32, address: SocketAddr) -> io::Result<()
     let took = began.elapsed();
     check(|| format!("after the unmount: {read:?}"), read == UNSYNCED)?;
     check(|| format!("the next mount took {took:?}"), took < AT_ONCE)?;
+    let lent = fs::read_to_string(dir.join("times"))?;
+    let kept = times(&dir.join("f").join("left"))?;
+    check(
+        || format!("times in the lent folder:\n{lent}after it went back:\n{kept}"),
+        lent == kept,
+    )?;
     unmounted(dir, "f", f)?;
     println!("LENT unmounted, and the next mount was answered in {took:?}");
 
@@ -85,7 +141,10 @@ pub(super) fn run(dir: &Path, server: u32, address: SocketAddr) -> io::Result<()
     unmounted(dir, "f", f)?;
     println!("LENT unmounted past a stopped server in {took:?}");
 
-    let e = mounted(dir, "e", through(address, dir.join("cut"))?)?;
+    // The mount before this one is the one that ended without a goodbye.
+    let said = dir.join("said-after");
+    let log = File::create(&said)?;
+    let e = mounted_saying(dir, "e", through(address, dir.join("cut"))?, Some(log))?;
     rare::run(dir, "backlog", server)?;
     let began = Instant::now();
     unmounted(dir, "e", e)?;
@@ -102,6 +161,11 @@ pub(super) fn run(dir: &Path, server: u32, address: SocketAddr) -> io::Result<()
     }
     fs::remove_file(dir.join("slow"))?;
     check(|| format!("the unmount took only {took:?}"), took > LIMIT)?;
+    let said = fs::read_to_string(said)?;
+    check(
+        || format!("after a mount that said no goodbye: {said}"),
+        !said.contains("without a goodbye"),
+    )?;
     println!("LENT unmounted after the server had taken it all, {took:?}");
     Ok(())
 }

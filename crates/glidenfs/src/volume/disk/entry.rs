@@ -1,9 +1,12 @@
 //! The calls that carry out one change of a holder's log, under the server's
 //! own authority: the holder has decided that the program may.
 use super::*;
-use crate::status::INVAL;
+use crate::status::{INVAL, IO};
 use rustix::fs::{Gid, RenameFlags, Timestamps, Uid};
-use std::{io, os::unix::fs::FileExt};
+use std::{
+    io,
+    os::unix::fs::{FileExt, MetadataExt},
+};
 
 pub(in crate::volume) enum Staged<'a> {
     Folder,
@@ -128,6 +131,21 @@ pub(in crate::volume) fn times(who: &AsServer, pin: &File, times: &Timestamps) -
             AtFlags::empty(),
         )?)
     })
+}
+
+/// The oldest and newest whole seconds since 1970 the file system of `dir`
+/// keeps of a file's times: what is set outside them reads back as the nearer
+/// of the two. Asked of a file with no name, which goes with this call.
+pub(in crate::volume) fn time_range(who: &AsServer, dir: &File) -> Result<(i64, i64)> {
+    let file = unnamed(who, dir)?;
+    let at = |tv_sec| fs::Timespec { tv_sec, tv_nsec: 0 };
+    let ends = Timestamps {
+        last_access: at(i64::MIN),
+        last_modification: at(i64::MAX),
+    };
+    times(who, &file, &ends)?;
+    let had = file.metadata().map_err(|_| IO)?;
+    Ok((had.atime(), had.mtime()))
 }
 
 /// A write a holder logged. CAP_FSETID is effective while it runs, so that the

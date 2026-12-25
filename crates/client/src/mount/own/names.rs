@@ -15,9 +15,9 @@ use crate::{
     privileges::{self, SET_ID, SetId},
     tree::{self, Tree},
 };
-use glidenfs_kernels::ownership::{GrantId, Millis, NodeId};
+use glidenfs_kernels::ownership::{GrantId, Millis, NodeId, holder::Times};
 use glidenfs_wire::{
-    attr::{Attr, FileType},
+    attr::{Attr, FileType, Time},
     codec::Bytes,
     owner::{Change, Made, New, SetAttr, SetTime},
 };
@@ -192,7 +192,7 @@ impl Mount {
             .tree
             .attr(node)
             .ok_or_else(|| Step::fail(Errno::STALE))?;
-        let set = match set_of(asked, &attr, changes) {
+        let set = match set_of(asked, &attr, changes, state.owned.holder().times) {
             Ok(set) => set,
             Err(e) => return fail(e),
         };
@@ -504,7 +504,12 @@ impl Mount {
 }
 
 /// What the server would set for `changes` made by this caller.
-fn set_of(asked: &Asked<'_, '_>, attr: &Attr, changes: Changes) -> Result<SetAttr, Errno> {
+fn set_of(
+    asked: &Asked<'_, '_>,
+    attr: &Attr,
+    changes: Changes,
+    times: Times,
+) -> Result<SetAttr, Errno> {
     let mut set = SetAttr {
         mode: changes.set.mode.map(|mode| mode & 0o7777),
         ..changes.set
@@ -539,11 +544,27 @@ fn set_of(asked: &Asked<'_, '_>, attr: &Attr, changes: Changes) -> Result<SetAtt
     }
     let client = |to: SetTime| match to {
         SetTime::Server {} => SetTime::Client { time: now() },
-        given @ SetTime::Client { .. } => given,
+        SetTime::Client { time } => SetTime::Client {
+            time: kept(times, time),
+        },
     };
     set.accessed = set.accessed.map(client);
     set.modified = set.modified.map(client);
     Ok(set)
+}
+
+/// `time` as the server's file system will have it (Linux
+/// `timestamp_truncate`): outside what it keeps it is the nearer end, and at an
+/// end it has no nanoseconds. A lent folder shows from the start what it will
+/// show once given back.
+fn kept(times: Times, time: Time) -> Time {
+    let seconds = time.seconds.cast_signed();
+    let held = seconds.max(times.oldest).min(times.newest);
+    let end = held == times.oldest || held == times.newest;
+    Time {
+        seconds: held.cast_unsigned(),
+        nanos: if end { 0 } else { time.nanos },
+    }
 }
 
 /// What a folder's names say of one: `None` when they are not all known and it

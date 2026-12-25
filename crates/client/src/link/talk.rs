@@ -11,7 +11,7 @@ use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{
-        Clock, Due, Event, Holder, Room, Tell, hello_again, log_end, never_named, next_due,
+        Clock, Due, Event, Holder, Room, Tell, Times, hello_again, log_end, never_named, next_due,
         renewal, rolled_back,
     },
 };
@@ -1269,6 +1269,10 @@ impl Talk {
             generation,
             room,
             ids: granted.ids,
+            times: Times {
+                oldest: granted.oldest.cast_signed(),
+                newest: granted.newest.cast_signed(),
+            },
             keeps: granted.keeps,
         };
         self.event(owner, host, event)
