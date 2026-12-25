@@ -107,7 +107,7 @@ def awake(b, plant, cycles, rounds=5, ops=2000):
             # As under the launcher, the server starts inside its own cgroup.
             join = ["sh", "-c", f"echo $$ > {CG}/supervisor/cgroup.procs && exec \"$@\"", "sh"]
             server = subprocess.Popen([*join, f"{b.bin}/glidenfs-prepare", "--user", f"{USER}:{USER}", "--claims", f"{b.out}/claims{r}", "--cgroup", CG,
-                                       "--export", HOST, str(v.port), v.root, HOST, str(v.base), "--", f"{b.bin}/glidenfs", "--cgroup", CG,
+                                       "--export", HOST, str(v.port), v.root, ",".join(v.grant), str(v.base), "--", f"{b.bin}/glidenfs", "--cgroup", CG,
                                        str(1 << 30), "2048", "--recovery", "--attested"], stdout=subprocess.PIPE, stderr=open(command, "a"), text=True)
             check(server.stdout.readline().strip().startswith("READY"), "the command-line server never got ready")
             got["command-line"].append(measure())
