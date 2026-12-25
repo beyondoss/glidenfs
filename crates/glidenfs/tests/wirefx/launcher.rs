@@ -205,6 +205,33 @@ fn a_stop_after_a_failure_promises_no_data() -> Res<()> {
     Ok(())
 }
 
+// A launcher adds again when it has not heard: one given up after it served must
+// answer `DOWN` again, or the launcher believes a volume with no process serves
+// and its clients wait in the backlog.
+#[test]
+fn an_add_of_a_served_export_given_up_says_down_again() -> Res<()> {
+    let _turn = Turn::real_lease();
+    let folders = folders("launcher-gave-up", 1)?;
+    let folder = &folders[0];
+    let mut server = Launched::start(1, &[])?;
+    server.expect("READY")?;
+    server.serve(folder, "")?;
+    fault(&folder.root, "start")?;
+    signal(server.process(folder)?, rustix::process::Signal::KILL)?;
+    // Ten restarts with their doubling delays, then the give-up.
+    server
+        .says("down after")
+        .or_else(|_| server.says("down after"))?;
+    let down = format!("DOWN {LO} {}", folder.port);
+    server.expect(&down)?;
+    server.add(folder, "")?;
+    server.expect(&down)?;
+    assert_eq!(server.stop(folder)?, "unclean down");
+    server.terminate()?;
+    assert!(server.exit()?.success(), "{}", server.stderr());
+    Ok(())
+}
+
 // A launcher that goes away takes the server with it, drained, and a line that
 // is no command is the same as going away.
 #[test]

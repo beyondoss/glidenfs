@@ -25,6 +25,7 @@ pub mod reply;
 pub mod resume;
 pub mod session_replay;
 pub mod shares;
+pub mod sleep;
 pub mod stateid;
 pub mod status;
 pub mod supervise;

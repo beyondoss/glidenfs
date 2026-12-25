@@ -14,6 +14,7 @@ use crate::{
     report::report,
     server::{self, Flags, owned::Settings, say},
 };
+use glidenfs_kernels::supervise::Phase;
 use std::{
     ffi::OsString,
     io,
@@ -168,7 +169,7 @@ impl Supervisor {
     }
 
     /// `ADD`: start one more export, or say why not. Repeating one that runs
-    /// repeats its `READY`. An `Err` is the launcher's pipe.
+    /// repeats its `READY`, and one given up its `DOWN`. An `Err` is the launcher's pipe.
     pub(super) fn add(&mut self, add: Add, fds: Vec<OwnedFd>) -> io::Result<()> {
         let name = add.name;
         // Taken whatever becomes of this ADD: a refused one is sent again, in
@@ -186,6 +187,9 @@ impl Supervisor {
                 Refusal::Stopping.say(name)
             } else if tenant.asked_with != asked_with {
                 Refusal::Exists.say(name)
+            } else if tenant.state.phase == Phase::GaveUp {
+                // Given up is not served, whatever it was before.
+                say(format_args!("DOWN {} {}", name.0, name.1))
             } else if tenant.state.served {
                 say(format_args!("READY {} {}", name.0, name.1))
             } else {

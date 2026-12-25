@@ -1,0 +1,15 @@
+Planted: the launcher accepts the waiting connection instead of only polling. exam boundaries:asleep is red (the call's own connection is closed).
+diff --git a/verify/sleep/launcher/src/main.rs b/verify/sleep/launcher/src/main.rs
+index 1a46af2c..a71f0ead 100644
+--- a/verify/sleep/launcher/src/main.rs
++++ b/verify/sleep/launcher/src/main.rs
+@@ -349,6 +349,9 @@ impl Launcher {
+                 continue;
+             };
+             if waiting(&volume.listener)? {
++                if matches!(volume.core.phase, Phase::Resting { .. } | Phase::Asleep { .. }) {
++                    drop(volume.listener.accept());
++                }
+                 self.feed(at, Event::Called)?;
+             }
+         }

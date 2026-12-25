@@ -92,7 +92,9 @@ claim on the export's host ids, and a server given another `DIR` does not start
 that export. The server creates `DIR/export-BASE` with `memory.max = MEMORY_BYTES`, `memory.oom.group = 1`,
 no swap and `pids.max = THREADS`, and equal CPU weight. A release build does
 not start without `--cgroup`. If it starts in `DIR` itself it moves to
-`DIR/supervisor`. A process joins its cgroup before it is given its listener,
+`DIR/supervisor`. A launcher that starts a server again on the same `DIR`
+starts it in `DIR/supervisor`: `DIR` now passes its controllers on, so no
+process can join it. A process joins its cgroup before it is given its listener,
 so it never serves without its limits. Use `--recovery`: without it a
 restarted export is a new server and its clients' handles go stale.
 
@@ -164,7 +166,7 @@ Without it nothing below is read or written. An export is named
 | `STOPPED A P clean [TOKEN]` (out) | `TOKEN`: the process also saved its clients, opens and locks ([below](#a-restart-nobody-waits-for)). No process and no connection is left, the server holds no descriptor of the folder (it may be unmounted), and the last process synced the filesystem after its last request. |
 | `STOPPED A P unclean REASON` (out) | The same, but no data is promised: `killed` (did not drain in 30 s, or had stopped beating), `failed` (its drain ended in an error), `crashed` (a process that served died and none drained since), `down` (given up), `unknown` (not served here). |
 
-A repeated `ADD` with the same words repeats `READY`. A running server binds
+A repeated `ADD` with the same words repeats `READY`, and `DOWN A P` for an export that was given up. A running server binds
 an added address at once or refuses; it never waits on it. The command line may
 name no export at all.
 
@@ -275,6 +277,78 @@ has. `kernels::resume::admit` loads it only if it is what the last stop wrote,
 no instance started since, and the export acts for callers as it did. The
 model stops and resumes with the real `image`, `resume` and `admit`
 (`model/restart.rs`, `mut_resume_*`).
+
+#### Sleeping volumes
+
+The server learns nothing about sleeping: to it a sleep is a `STOP` and a wake
+is an `ADD`. A launcher can do both to any volume, then release its disk, and
+keep one listening socket. The decisions are
+[`sleep`](crates/kernels/src/sleep.rs); in production Beyond's instd will call
+it. The one caller here is the [test launcher](verify/sleep/launcher/src/main.rs),
+written to be read as the example of a real one.
+
+| Who | Does |
+| --- | --- |
+| `sleep::step` | decides, one value per volume: what happened in, one action out |
+| Launcher | keeps the socket and `poll`s it (never accepts or reads), tells the time, stores `sleep::kept` before it acts, attaches and releases the disk |
+| Server | `STOP`, `ADD`, `IDLE`/`BUSY`, the state file and its token: all as above |
+
+| Phase | Server | Disk | Leaves it |
+| --- | --- | --- | --- |
+| Awake | serves | mounted | `STOP` after the hold time with no client; an unasked clean `STOPPED`: Starting, with its token; an unclean one: started again |
+| Stopping | `STOP` sent | mounted | a clean `STOPPED`: Resting, unless the server had given up; else started again |
+| Resting | none | mounted | a call: Starting; else release |
+| Releasing | none | being released | done: Asleep; failed: Waiting, still mounted |
+| Asleep | none | none | a call: Attaching |
+| Attaching | none | being attached | mounted: Starting |
+| Starting | `ADD` sent | mounted | `READY`: Awake |
+| Waiting | none | as the step needs | when due, the step again; a failed release also on a call |
+
+A disk is released only after a stop the core itself asked for. A server that
+ends by itself or is replaced says a `STOPPED` nobody asked for, and the core
+answers a clean one with a start.
+
+**What a launcher owes the core.**
+
+- Store `kept` durably before each action; it holds no token once an `ADD` is
+  sent.
+- A `STOPPED` it did not ask for says its server is ending. Hold the `ADD` back
+  until the next server reads, so the token is not spent on one that will not
+  take it, and report no `Down` for the server that ended. Sent too early, the
+  start costs a grace period and nothing else.
+- After its own restart, hand `sleep::recover` that token and whether the disk
+  is there. A disk that is attached and not mounted, or that still has data to
+  upload, it mounts first and calls attached.
+- An attach and a release must be safe to repeat, and a release that fails
+  leaves the disk mounted.
+- Have one `STOP` of an export outstanding at a time, and map `STOPPED ...
+  unclean unknown` to `End::Down`.
+- A call is level triggered: say `Called` for as long as a connection waits.
+
+| Failure | What happens |
+| --- | --- |
+| Upload fails at release | The disk stays; tried again with a doubling delay up to 30 s; a call meanwhile starts the volume. |
+| Attach fails, `ADD` refused | The same, never an empty volume: the server refuses a folder that is not one. |
+| Ten failures in a row | An alert, once; tries go on. |
+| Server replaced, or ends by itself | Each export says `STOPPED` unasked. A clean one is started on the next server with its token; nothing is released. |
+| Export given up, or server gone | `STOP`, then a start without the token: a grace period, as for any crash. Nothing is released. |
+| Launcher dies | Its server drains by itself. A stored token means a clean stop; without one the volume is started again. |
+| Machine dies | A stored token: asleep until a call. None: attached and started at once. |
+
+[`verify/sleep/exam.py`](verify/sleep/exam.py) runs that launcher on GlideFS
+disks with real Linux clients in paused guests (`verify/sleep/remote.sh`, on a
+throwaway machine; needs the GlideFS binary and a Firecracker kit beside it);
+`verify/sleep/faults/` are the launcher's planted bugs. What it measured of a storm: 256 volumes woken at once
+take 20 s (one by one 104 s), because `glidenfs-prepare` holds the claims directory's lock until it ends, so prepares
+run one at a time; their disks are all mounted 3.6 s in.
+
+Verus proves the core's eight rules with no bound, and that with a caller
+waiting and steps that succeed at last the volume is served. A
+[model](crates/kernels/tests/sleep_model.rs) drives the same `step` against a
+server, disk, state file and socket kept apart from what the launcher
+believes, through crashes of all three; `mut_sleep_*` are its planted bugs.
+The model does not cover the launcher's own code or the disk layer, which the
+exam runs, nor the server's `STOP` and `resume`, which have their own tests.
 
 ## Real file owners
 
