@@ -1192,10 +1192,16 @@ fn ds7_destroy_with_a_callback_outstanding_refuses_only_for_the_backchannel() ->
     )?;
     let status = Input(reply.0.get(28..).ok_or(BAD_XDR)?).word()?;
     let after = fore_sequence(&export, id, 1)?.0;
-    match status {
-        0 => assert_eq!(after, crate::status::BAD_SESSION.0, "destroyed"),
-        CB_PATH_DOWN_ERROR | BACK_CHAN_BUSY => assert_eq!(after, 0, "kept"),
-        other => panic!("DESTROY_SESSION: {other}"),
-    }
+    assert!(
+        [0, CB_PATH_DOWN_ERROR, BACK_CHAN_BUSY].contains(&status),
+        "DESTROY_SESSION: {status}"
+    );
+    // Destroyed, or refused and kept.
+    let want = if status == 0 {
+        crate::status::BAD_SESSION.0
+    } else {
+        0
+    };
+    assert_eq!(after, want, "SEQUENCE after DESTROY_SESSION: {status}");
     Ok(())
 }
