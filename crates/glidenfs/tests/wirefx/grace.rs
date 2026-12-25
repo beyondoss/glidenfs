@@ -52,6 +52,16 @@ fn open_claim(
     Ok((status, id))
 }
 
+/// An OPEN of `fh` by its handle (CLAIM_FH): the status and the stateid.
+pub(crate) fn open_claim_fh(
+    c: &mut Client,
+    fh: &[u8],
+    share: (u32, u32),
+    owner: &[u8],
+) -> Res<(u32, Option<StateId>)> {
+    open_claim(c, fh, OPEN_CLAIM_FH, share, owner)
+}
+
 /// A reclaim OPEN, as a returning client sends it.
 pub(crate) fn reclaim(
     c: &mut Client,
@@ -63,7 +73,7 @@ pub(crate) fn reclaim(
 }
 
 /// An ordinary OPEN, which the server may refuse while a grace period runs.
-fn open_now(c: &mut Client, fh: &[u8], share: (u32, u32), owner: &[u8]) -> Res<u32> {
+pub(crate) fn open_now(c: &mut Client, fh: &[u8], share: (u32, u32), owner: &[u8]) -> Res<u32> {
     Ok(open_claim(c, fh, OPEN_CLAIM_FH, share, owner)?.0)
 }
 
@@ -175,7 +185,7 @@ fn g_05_a_client_whose_lease_expired_cannot_reclaim_after_b_took_its_place() -> 
 
 /// A reclaim LOCK (§18.10.1: `reclaim` true) by a new lock-owner through the
 /// reclaimed OPEN `open`.
-fn lock_reclaim(
+pub(crate) fn lock_reclaim(
     c: &mut Client,
     fh: &[u8],
     open: StateId,
