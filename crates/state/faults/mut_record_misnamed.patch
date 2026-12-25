@@ -2,12 +2,12 @@ model: courtesy-pool
 red: a record write names its client
 --- a/crates/state/src/session/record.rs
 +++ b/crates/state/src/session/record.rs
-@@ -33,7 +33,7 @@
+@@ -33,7 +33,7 @@ impl<T: Types> State<T> {
              let work = Work::Record {
                  client,
                  owner: c.owner.clone(),
 -                verifier: c.verifier,
 +                verifier: c.verifier ^ 1,
+                 principal: c.principal.clone(),
                  kind,
              };
-             ctx.plan(work, Owner::Client(client));

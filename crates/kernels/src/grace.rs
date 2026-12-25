@@ -13,6 +13,141 @@ pub enum Kind {
     Eligible = 1,
 }
 
+/// Whether a record found at a start is still its client's: the grant admits
+/// the principal it was written for, and the export acts for callers as it did
+/// then (the terms: identity mapping and RPC flavors).
+pub open spec fn kept(admitted: bool, same_terms: bool) -> bool {
+    admitted && same_terms
+}
+
+/// Decide [`kept`] for one record.
+pub fn carried(admitted: bool, same_terms: bool) -> (result: bool)
+    ensures
+        result == kept(admitted, same_terms),
+        result <==> (admitted && same_terms),
+{
+    admitted && same_terms
+}
+
+/// What a start does to the records on disk before it serves.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Opening {
+    /// Some record is lost: write those that are kept, and only then serve.
+    Rewrite,
+    /// Every record is kept: the disk already says so, and nothing is written.
+    AsItIs,
+}
+
+/// Decide [`Opening`] from the number of records a start lost.
+pub fn opening(lost: usize) -> (result: Opening)
+    ensures
+        result == opens(lost as nat),
+        result is Rewrite <==> lost > 0,
+{
+    if lost > 0 {
+        Opening::Rewrite
+    } else {
+        Opening::AsItIs
+    }
+}
+
+/// [`opening`], as a proof says it.
+pub open spec fn opens(lost: nat) -> Opening {
+    if lost > 0 {
+        Opening::Rewrite
+    } else {
+        Opening::AsItIs
+    }
+}
+
+/// The records on disk once a start has done what [`opening`] says, before it
+/// serves. `holds` says which of `disk` the start keeps.
+pub open spec fn disk_after_start(disk: Set<int>, holds: spec_fn(int) -> bool) -> Set<int> {
+    let survivors = disk.filter(holds);
+    match opens(disk.difference(survivors).len()) {
+        Opening::Rewrite => survivors,
+        Opening::AsItIs => disk,
+    }
+}
+
+/// The records on disk after the starts `starts`, one after another.
+pub open spec fn disk_after(disk: Set<int>, starts: Seq<spec_fn(int) -> bool>) -> Set<int>
+    decreases starts.len(),
+{
+    if starts.len() == 0 {
+        disk
+    } else {
+        disk_after_start(disk_after(disk, starts.drop_last()), starts.last())
+    }
+}
+
+/// What a start serves is what it leaves on disk: nothing it lost can come
+/// back at a later start, under any grant.
+pub proof fn start_leaves_what_it_serves(disk: Set<int>, holds: spec_fn(int) -> bool)
+    requires
+        disk.finite(),
+    ensures
+        disk_after_start(disk, holds) =~= disk.filter(holds),
+        disk_after_start(disk, holds).finite(),
+{
+    broadcast use vstd::set::group_set_lemmas;
+    broadcast use vstd::set_lib::group_set_lib_default;
+
+    let survivors = disk.filter(holds);
+    if disk.difference(survivors).len() == 0 {
+        assert(disk.difference(survivors).finite());
+        assert(disk.difference(survivors) =~= Set::empty());
+        assert forall|r: int| disk.contains(r) implies survivors.contains(r) by {
+            assert(!disk.difference(survivors).contains(r));
+        }
+        assert(disk =~= survivors);
+    }
+}
+
+/// No reclaim crosses grants: a record still on disk after any sequence of
+/// starts was kept (its principal admitted, under the same terms) by every
+/// one of them.
+pub proof fn no_record_crosses_a_grant(disk: Set<int>, starts: Seq<spec_fn(int) -> bool>, r: int)
+    requires
+        disk.finite(),
+        disk_after(disk, starts).contains(r),
+    ensures
+        disk.contains(r),
+        disk_after(disk, starts).finite(),
+        forall|i: int| 0 <= i < starts.len() ==> #[trigger] starts[i](r),
+    decreases starts.len(),
+{
+    broadcast use vstd::set::group_set_lemmas;
+
+    if starts.len() > 0 {
+        let before = disk_after(disk, starts.drop_last());
+        disk_after_finite(disk, starts.drop_last());
+        start_leaves_what_it_serves(before, starts.last());
+        assert(before.contains(r) && starts.last()(r));
+        no_record_crosses_a_grant(disk, starts.drop_last(), r);
+        assert forall|i: int| 0 <= i < starts.len() implies #[trigger] starts[i](r) by {
+            if i < starts.len() - 1 {
+                assert(starts[i] == starts.drop_last()[i]);
+            }
+        }
+    }
+    disk_after_finite(disk, starts);
+}
+
+/// The disk stays finite over any starts.
+pub proof fn disk_after_finite(disk: Set<int>, starts: Seq<spec_fn(int) -> bool>)
+    requires
+        disk.finite(),
+    ensures
+        disk_after(disk, starts).finite(),
+    decreases starts.len(),
+{
+    if starts.len() > 0 {
+        disk_after_finite(disk, starts.drop_last());
+        start_leaves_what_it_serves(disk_after(disk, starts.drop_last()), starts.last());
+    }
+}
+
 /// A decision while holding the recovery book lock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Admission {

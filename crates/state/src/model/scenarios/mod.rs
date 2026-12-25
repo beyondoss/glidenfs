@@ -299,6 +299,7 @@ fn base(
         errors: 2,
         crashes: 1,
         stops: 0,
+        grants: &[],
         retries: 0,
         false_retries: 0,
         timeouts: 0,

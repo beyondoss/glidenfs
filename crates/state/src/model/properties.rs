@@ -4,7 +4,7 @@ use super::disk::{ROOT, STAGED};
 use super::server::{Cont, Conts, Event, Out};
 use super::wire::M;
 use super::wire::{Op, Res};
-use super::world::{Action, Content, Scenario, Witness, World, bit, index_of};
+use super::world::{Action, Content, Scenario, Witness, World, bit, client_id, index_of};
 use crate::holding::Held;
 use crate::plan::Work;
 use crate::session::Stage;
@@ -662,7 +662,7 @@ fn cap_properties() -> [Property<Scenario>; 4] {
 }
 
 /// What recovery promises, read from the whole world.
-fn recovery_properties() -> [Property<Scenario>; 7] {
+fn recovery_properties() -> [Property<Scenario>; 8] {
     [
         always("a refusal after a loss writes no record", |m, w| {
             !quiet(w)
@@ -692,6 +692,14 @@ fn recovery_properties() -> [Property<Scenario>; 7] {
                         || w.disk.replaced & bit(t.client) != 0
                         || w.disk.records[usize::from(t.client)] != Some(Kind::Participant)
                 })
+        }),
+        // No reclaim crosses grants: whatever a later start admits, a client
+        // some start did not admit has lost its record for good.
+        always("a client a start did not admit may not reclaim", |m, w| {
+            (0..m.clients).all(|c| {
+                w.barred & w.admits & bit(c) == 0
+                    || w.state.grace_refusal(w.now, client_id(c), true).is_some()
+            })
         }),
         always("grace waits only for a client on record", |_, w| {
             !w.pending.is_empty()

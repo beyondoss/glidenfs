@@ -73,7 +73,7 @@ take everything. Both parts are kept from them:
   gives them to the export's private id (`resuid`, with `resgid` 0), by a
   remount it repeats every time. No id a client can act as may use them. A
   volume that keeps back less than 512 KiB is refused, so do not make one with
-  `-m 0`. The records a restart and a new client need take under 128 KiB; a
+  `-m 0`. The records a restart and a new client need take under 192 KiB; a
   clean stop saves about 200 bytes an open or lock, and when those do not fit
   the next start has a grace period instead.
 - **Inodes.** ext4 keeps no inode back. The first start makes every private
@@ -230,11 +230,38 @@ did before. Every start reads the file once and empties it before it serves. It
 loads it only if the bytes hash to the token, this instance's epoch is the one
 after the writer's (nothing served in between), and the identity settings and
 RPC flavors are the same; a `restored` folder is never resumed. A peer taken
-off the grant is not loaded, and its reclaim record goes; so clients are named
-under a key of the volume, not of the grant. An open whose file cannot be
+off the grant is not loaded, and its reclaim record goes
+([whom a start keeps](#a-restart-nobody-waits-for)). An open whose file cannot be
 opened again for any reason but being gone means a grace period for the whole
 export. State's clock goes on from the stop: time the server was down is
 against nobody's lease.
+
+**Whom a start keeps.** A client record holds the hash of the co_ownerid, the
+verifier, what the client may do and the hash of its principal; the file's
+header holds the hash of the terms (identity settings and RPC flavors). The
+file is tagged under a key of the volume alone, so a changed grant opens it.
+A record stays only if the grant admits its principal (the attested address,
+or the Kerberos name) and the terms are the same (`grace::carried`, Verus).
+A record that stays may reclaim as before, so adding a peer costs the clients
+already there nothing, and grace waits for them only. One that goes cannot
+reclaim, and its locks are free at once. A peer added has no record. The same
+list of members decides what a resume loads.
+
+If any record goes, the rest is written (temp, rename, directory sync) before
+the listener serves; a failed write stops the start. Otherwise a start writes
+nothing. So a record on disk was admitted under the same terms by every start
+since it was written (`grace::no_record_crosses_a_grant`, Verus): a peer taken
+off and put back finds nothing to reclaim. A crash before the rename leaves the
+old file, under which nothing was served or granted.
+
+While grace waits for a record, EXCHANGE_ID by another principal naming the
+same co_ownerid (a forked sandbox carries its parent's name) is answered as for
+a live confirmed client (§18.35.4, NFS4ERR_CLID_INUSE). Once grace gives the
+record up, the name is free.
+
+The file is at most 66,640 bytes (1,024 records of 65), kept twice (the
+file and its staged successor) in the ext4 reserve. A file of an older server
+is refused by name; remove `private/.glidenfs-clients`.
 
 **What State keeps.** `State::image` is the
 clients, their sessions' CREATE_SESSION replay, stateids and lock ranges of an
@@ -1234,7 +1261,10 @@ gives it one socket pair a lane, `min(16, workers)` of them, and hands every
 process of the export the other ends. A lane is answered one request at a time,
 with a descriptor that only names the object (`O_PATH`). The helper ends when
 the last copy of any lane closes, never serving with fewer. An export does not
-say `READY` unless the helper opens its `v000`.
+say `READY` unless the helper opens its `v000`. The lanes are all made before the
+helper confines itself, and stay: making one later would take new permissions in
+its seccomp filter (`recvmsg` or `socketpair`, and `EPOLL_CTL_ADD`), too much to
+give a process holding that capability for the 65 KiB a volume the idle ones cost.
 
 An idle helper has one thread. Every lane is in one epoll set, armed for one
 event, so one thread takes a request and no other is at that lane until it
@@ -1267,6 +1297,32 @@ the reply; after that it is answered DELAY and counted as `open_helper_slow`.
 A helper that is gone cannot be replaced by the export: its process ends with
 status 3, the supervisor's report says the open helper is gone, restarts fail
 the check at start, and the export goes down until a launcher adds it again.
+
+## What an idle volume costs
+
+887 KiB of the server's cgroup, at 96 idle volumes on 16 CPUs (the ext4 mount,
+its loop device and the storage under it are not in it). Largest first:
+
+| Owner | KiB | Why it stays |
+|---|---|---|
+| Export process, its own pages | 264 | Two threads' stacks, allocator, relocated data. Goes only if an idle volume has no process. |
+| Two cgroups (export, helper): per-CPU memory and objects | about 130 | One out-of-memory kill takes one of the two, and a helper cannot be replaced. The `cpu` controller shares CPU between volumes. Grows with the CPU count. |
+| Open helper, its own pages | 154 | One process per volume holds the capability, for that volume alone. |
+| Page tables | 114 | Two processes. |
+| Unix sockets | about 90 | 16 lanes are 65 of it ([the open helper](#the-open-helper)); the rest control the two processes. |
+| Tasks: kernel stacks, task structures, file tables | about 85 | Three threads. |
+| Inodes, dentries, open files | about 30 | Mostly reclaimable. |
+| Two seccomp filters, the user namespace, mappings, epoll, mounts | the rest | Confinement. |
+
+The totals are from the cgroup's `memory.stat`; the split of kernel objects is
+from tracing allocations, which sees more than the cgroup is charged, so read
+those rows as a ranking. A build with `krb5i` costs 150 to 190 KiB more: the
+written pages of eight more shared libraries, libkrb5 the largest.
+
+A static-pie build was measured and not taken: it saved 117 KiB a volume, but
+Linux places a static-pie image of 2 MiB or more on a 2 MiB boundary, leaving
+`glidenfs` (over 3 MiB of code) 19 bits of load address instead of 28, with libc
+at the same base, in the process that reads tenants' bytes.
 
 ## Filehandles
 
@@ -1721,8 +1777,9 @@ RECLAIM_COMPLETE, which writes it, no such error. A new client with no place
 If some places are records grace still waits for, it answers DELAY, which ends
 with grace. Otherwise every place is a live client's and CREATE_SESSION answers
 NOSPC (`client_places_refused`), so the mount fails instead of hanging. A clean
-unmount frees its place at once. The authentication
-mode, principal, service and root bind the snapshot to its intended export.
+unmount frees its place at once. The volume's key and root bind the snapshot
+to its export; [whom a start keeps](#a-restart-nobody-waits-for) says what a changed
+grant does to it.
 Changes use file sync, atomic rename and directory sync. A failed write fences
 the export: nothing reports success until a restart. Confirmation of a
 replacement, expiry and client destruction withdraw old eligibility before state

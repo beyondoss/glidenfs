@@ -30,7 +30,6 @@ pub(crate) struct Group<'a> {
     pub(crate) root: &'a Path,
     bind: Ipv4Addr,
     access: Access,
-    scope: Vec<u8>,
     grant: &'a str,
 }
 
@@ -98,7 +97,7 @@ pub(crate) fn group<'a>(
     };
     let address = address.to_str().ok_or_else(usage)?;
     let grant = grant.to_str().ok_or_else(usage)?;
-    let (bind, access, scope) = access(flags, exports, address, grant)?;
+    let (bind, access) = access(flags, exports, address, grant)?;
     let root = Path::new(root);
     let port = port
         .to_str()
@@ -111,29 +110,23 @@ pub(crate) fn group<'a>(
         root,
         bind,
         access,
-        scope,
         grant,
     })
 }
 
-/// The bind address, admission mode and recovery scope of one group of a
-/// command line that names `exports` of them.
+/// The bind address and admission mode of one group of a command line that
+/// names `exports` of them.
 fn access(
     flags: &Flags<'_>,
     #[cfg_attr(not(feature = "fixture"), allow(unused_variables))] exports: usize,
     address: &str,
     grant: &str,
-) -> io::Result<(Ipv4Addr, Access, Vec<u8>)> {
+) -> io::Result<(Ipv4Addr, Access)> {
     Ok(match flags.service {
-        Some(name) => (
-            tenant_path(address)?,
-            Access::Principals,
-            [b"krb5i\0", name.as_bytes(), b"\0", grant.as_bytes()].concat(),
-        ),
+        Some(_) => (tenant_path(address)?, Access::Principals),
         None if flags.attestation => {
             let bind = tenant_path(address)?;
-            let access = Access::Attested(attested(bind, grant)?);
-            (bind, access, [b"attested\0", grant.as_bytes()].concat())
+            (bind, Access::Attested(attested(bind, grant)?))
         }
         #[cfg(feature = "fixture")]
         None => {
@@ -148,7 +141,7 @@ fn access(
                 return Err(usage());
             }
             let peers = Peers::fixture(guest, flags.recovery, grant)?;
-            (local, Access::Fixture(peers), b"trusted fixture".to_vec())
+            (local, Access::Fixture(peers))
         }
         #[cfg(not(feature = "fixture"))]
         None => return Err(usage()),
@@ -415,8 +408,15 @@ impl<'a> Setup<'a> {
         if self.flags.service.is_some() {
             volume.advertise_protected();
         }
+        // A saved state and the client records are compared under the flavors
+        // the export takes.
+        #[cfg(feature = "krb5i")]
+        let security = format!("{:?} {:?}", self.flags.service, self.flags.services);
+        #[cfg(not(feature = "krb5i"))]
+        let security = format!("{:?}", self.flags.service);
+        let members = group.access.members(group.grant)?;
         let owner = if self.flags.recovery {
-            let owner = volume.configure_recovery(&group.scope)?;
+            let owner = volume.configure_recovery(security.as_bytes())?;
             if !self.identities.insert(owner) {
                 return Err(io::Error::other("duplicate export identity"));
             }
@@ -424,18 +424,13 @@ impl<'a> Setup<'a> {
         } else {
             None
         };
-        #[cfg_attr(not(feature = "krb5i"), allow(unused_mut))]
-        // A saved state is compared under the flavors the export takes.
-        #[cfg(feature = "krb5i")]
-        let security = format!("{:?} {:?}", self.flags.service, self.flags.services);
-        #[cfg(not(feature = "krb5i"))]
-        let security = format!("{:?}", self.flags.service);
         let start = Start {
             // A restored copy takes up nothing its original saved.
             token: saved.filter(|_| !self.restored),
             security: security.as_bytes(),
-            admitted: &|who| group.access.still_admits(who),
+            members: &members,
         };
+        #[cfg_attr(not(feature = "krb5i"), allow(unused_mut))]
         let mut export = Export::new(volume, Export::replay_bytes(self.exports), start)?;
         export.owner = owner.unwrap_or(export.owner);
         #[cfg(feature = "krb5i")]

@@ -197,6 +197,24 @@ fn principal(name: &str) -> io::Result<Name> {
         .map_err(io::Error::other)
 }
 
+/// The exported names of a grant: a comma-separated list of 1 to 64 explicit
+/// principals.
+pub(crate) fn names(principals: &str) -> io::Result<Vec<Vec<u8>>> {
+    let names = principals
+        .split(',')
+        .map(|p| {
+            principal(p)?
+                .export()
+                .map(|n| n.to_vec())
+                .map_err(io::Error::other)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if !(1..=64).contains(&names.len()) {
+        return Err(io::Error::other("expected 1 to 64 principals"));
+    }
+    Ok(names)
+}
+
 /// Whether another context may start negotiating (before authentication).
 /// A context whose state is locked may be mid-step: it counts against the
 /// export, not against any one source. Established contexts never count, so
@@ -276,18 +294,7 @@ impl Acceptor {
 
     /// `principals` is a comma-separated list of 1 to 64 explicit names.
     pub(crate) fn new(service: &str, principals: &str) -> io::Result<Self> {
-        let principals = principals
-            .split(',')
-            .map(|p| {
-                principal(p)?
-                    .export()
-                    .map(|n| n.to_vec())
-                    .map_err(io::Error::other)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        if !(1..=64).contains(&principals.len()) {
-            return Err(io::Error::other("expected 1 to 64 principals"));
-        }
+        let principals = names(principals)?;
         let target = principal(service)?;
         let mechs = OidSet::singleton(GSS_MECH_KRB5).map_err(io::Error::other)?;
         let service = Cred::acquire(Some(&target), None, CredUsage::Accept, Some(&mechs))

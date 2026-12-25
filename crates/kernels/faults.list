@@ -137,3 +137,6 @@ mut_ownership_postpone_names_part
 mut_ownership_postpone_final
 mut_ownership_stale_move_answered
 mut_ownership_taken_name_lent
+mut_keeps_removed
+mut_keeps_other_terms
+mut_opens_without_writing

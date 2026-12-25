@@ -9,7 +9,7 @@ use super::wire::{Answer, Call, Header, M, Op, Res};
 use crate::plan::{Entry, Owner};
 use crate::reply::Status;
 use crate::{
-    Caller, ClientId, Conn, Done, Key, Limits, Plan, Recovered, Recovery, SessionId, State, User,
+    Caller, ClientId, Conn, Done, Found, Key, Limits, Plan, Recovery, SessionId, State, User,
 };
 use glidenfs_kernels::io_check::File;
 use glidenfs_kernels::{
@@ -123,6 +123,7 @@ witnesses! {
     ImageRefused = "reaches: a saved state not loaded",
     ResumeRevoked = "reaches: an open revoked for a file that is gone",
     ResumeDropped = "reaches: a peer no longer admitted",
+    Regranted = "reaches: a start under another grant",
 }
 
 /// One request a client sends.
@@ -192,6 +193,9 @@ pub struct Scenario {
     pub mode: Option<u32>,
     /// Clean stops.
     pub stops: u8,
+    /// The grants a start may come with, each as a bit set of the clients it
+    /// admits. Empty: every start admits every client.
+    pub grants: &'static [u32],
 }
 
 /// The slots of a session; the last carries the setup's RECLAIM_COMPLETE.
@@ -282,6 +286,10 @@ pub struct World {
     /// Sleepers resumed and not heard from since: client and the serial its
     /// CREATE_SESSION will carry.
     pub asleep: Vec<(u8, ClientId, u32)>,
+    /// The clients the running server's grant admits.
+    pub admits: u32,
+    /// Clients some start did not admit: none of them may ever reclaim.
+    pub barred: u32,
 }
 
 /// An object's bytes and listing.
@@ -321,6 +329,8 @@ pub enum Action {
     Stop,
     /// A start given a saved file.
     Start(Given),
+    /// The server is killed and started with a grant that admits these.
+    Regrant(u32),
 }
 
 impl World {
@@ -463,22 +473,7 @@ impl Scenario {
     /// The server as it starts: with the disk's records, and every client
     /// connected.
     pub(super) fn start(&self, w: &mut World) {
-        let recovery = self.recovery.map(|_| Recovery {
-            records: w
-                .disk
-                .records
-                .iter()
-                .zip(0..)
-                .filter_map(|(kind, client): (&Option<Kind>, u8)| {
-                    Some(Recovered {
-                        owner: vec![client],
-                        verifier: 1,
-                        kind: (*kind)?,
-                    })
-                })
-                .collect(),
-            deadline: w.now + self.limits.lease,
-        });
+        let recovery = self.recovery.map(|_| self.recovery_of(w));
         w.loaded = recovery
             .iter()
             .flat_map(|r| r.records.iter().map(|r| r.owner[0]))
@@ -486,6 +481,41 @@ impl Scenario {
         w.state = State::new(self.limits, recovery, 1);
         self.admit_all(w);
         self.greet(w);
+    }
+
+    /// The disk's records under this start's grant, as the server reads them.
+    fn recovery_of(&self, w: &mut World) -> Recovery {
+        let found = w
+            .disk
+            .records
+            .iter()
+            .zip(0..)
+            .filter_map(|(kind, client): (&Option<Kind>, u8)| {
+                Some(Found {
+                    owner: vec![client],
+                    verifier: 1,
+                    kind: (*kind)?,
+                    principal: Some(principal(client)),
+                })
+            })
+            .collect();
+        let admits = w.admits;
+        let records = &mut w.disk.records;
+        // A record may be of a client no script drives: it has a bit too.
+        let admitted =
+            |who: &Principal| (0..32).any(|c| admits & bit(c) != 0 && *who == principal(c));
+        let write = |kept: &[crate::Recovered]| {
+            records.fill(None);
+            for record in kept {
+                records[usize::from(record.owner[0])] = Some(record.kind);
+            }
+            Ok::<_, core::convert::Infallible>(())
+        };
+        let deadline = w.now + self.limits.lease;
+        match Recovery::under_grant(found, deadline, true, admitted, write) {
+            Ok(recovery) => recovery,
+            Err(never) => match never {},
+        }
     }
 
     /// The server's root, and the objects a lookup has already found.
@@ -520,6 +550,9 @@ impl Scenario {
             .collect();
         w.bad_offers = 0;
         for client in 0..self.clients {
+            if w.admits & bit(client) == 0 {
+                continue;
+            }
             let exchange = Op::ExchangeId {
                 owner: vec![client],
                 verifier: 1,
@@ -608,6 +641,8 @@ impl Scenario {
             stops: self.stops,
             top: 0,
             asleep: Vec::new(),
+            admits: u32::MAX,
+            barred: 0,
         };
         self.start(&mut w);
         for index in 0..self.setup.len() {
@@ -658,6 +693,9 @@ impl Scenario {
         for index in self.setup.len()..w.calls.len() {
             let track = &w.calls[index];
             let spec = self.spec(index);
+            if w.admits & bit(spec.client) == 0 {
+                continue;
+            }
             let ready = spec.epoch == w.epoch
                 && (0..self.calls.len())
                     .filter(|i| spec.after & (1 << i) != 0)
@@ -702,6 +740,7 @@ impl Scenario {
         }
         if w.crashes > 0 {
             actions.extend([Action::Crash(false), Action::Crash(true)]);
+            actions.extend(self.grants.iter().map(|&admits| Action::Regrant(admits)));
         }
     }
 
@@ -940,14 +979,17 @@ impl Scenario {
             Action::Crash(cache) => self.crash(&mut w, cache),
             Action::Stop => self.stop(&mut w),
             Action::Start(given) => self.start_given(&mut w, given),
+            Action::Regrant(admits) => self.regrant(&mut w, admits),
         }
         let new = w.state.states.iter().map(|(id, _)| id);
         let new: Vec<u64> = new
             .filter(|id| last.state.states.get(*id).is_none())
             .collect();
         // §8.2.4: an `other` is given out once in a boot.
-        if !matches!(action, Action::Crash(_) | Action::Start(_))
-            && new.iter().any(|id| *id <= w.top)
+        if !matches!(
+            action,
+            Action::Crash(_) | Action::Start(_) | Action::Regrant(_)
+        ) && new.iter().any(|id| *id <= w.top)
         {
             w.broke |= super::properties::REUSED_OTHER;
         }
