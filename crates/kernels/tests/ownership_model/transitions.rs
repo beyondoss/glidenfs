@@ -12,7 +12,7 @@ use glidenfs_kernels::ownership::{
 
 use crate::silent;
 use crate::world::{
-    Action, At, Change, Cross, Msg, PLAIN, Paused, Scenario, TICK, Use, World, oid,
+    Action, At, Change, Cross, Flight, Msg, PLAIN, Paused, Scenario, TICK, Use, World, oid,
 };
 
 impl World {
@@ -38,6 +38,9 @@ impl World {
             Action::Open(h) => w.open(s, h),
             Action::Close(h) => w.close(h),
             Action::Execute(h) => w.execute(s, h),
+            Action::Send(h) => w.holders[h].flight = Flight::Sent,
+            Action::Returned(h) => w.returned(h),
+            Action::Replay(h) => w.replay(s, h),
             Action::Heard(h) => {
                 w.recover(h);
             }
@@ -159,6 +162,11 @@ impl World {
     /// given up when its changes were lost.
     fn unblock(&mut self, s: &Scenario) {
         for h in 0..2 {
+            // One that was sent, or that no successor has asked about yet, is
+            // moved on by its own steps.
+            if self.holders[h].flight != Flight::Unsent || self.holders[h].again {
+                continue;
+            }
             match self.holders[h].blocked {
                 Some((at, None)) => self.border(s, h, at),
                 Some((_, Some(cross)))
@@ -204,9 +212,13 @@ impl World {
         }
         if reply != Reply::Admit {
             // D1: one told to wait is said `Crossed` at once and asked again
-            // as a new call, so it never holds back a take back.
-            self.drop_crossing(h);
-            self.holders[h].blocked = Some((at, None));
+            // as a new call, so it never holds back a take back. With the
+            // worker that sent it gone, nobody says so yet.
+            self.holders[h].flight = Flight::Unsent;
+            if !self.holders[h].again {
+                self.drop_crossing(h);
+                self.holders[h].blocked = Some((at, None));
+            }
             return;
         }
         // H8: nothing logged since it was let go may be about what it moves.
@@ -221,7 +233,47 @@ impl World {
         }
         self.left.writes = self.left.writes.saturating_sub(1);
         self.changed(h as u64, at);
+        if s.unanswered {
+            self.holders[h].flight = Flight::Ran;
+        } else {
+            self.drop_crossing(h);
+        }
+    }
+
+    /// The answer of a request that ran: its program is told, and it is over.
+    fn returned(&mut self, h: usize) {
+        self.holders[h].flight = Flight::Unsent;
         self.drop_crossing(h);
+    }
+
+    /// The request a dead worker sent, put to the kernel as the successor
+    /// does: no log entry answers it, so it is decided as any call
+    /// (`mount/rule.rs` `decided`, asked as a read). Told to the server again,
+    /// it is the same request on the same slot, and runs once.
+    fn replay(&mut self, s: &Scenario, h: usize) {
+        let Some((at, _)) = self.holders[h].blocked else {
+            return;
+        };
+        let (_, answer) = self.answer(s, h, at, Kind::Read);
+        if answer == Answer::Wait {
+            return;
+        }
+        self.holders[h].again = false;
+        let flight = self.holders[h].flight;
+        if answer == Answer::Local {
+            // One the server refused changed nothing and may be answered here.
+            if flight == Flight::Unsent {
+                self.holders[h].blocked = None;
+            } else {
+                self.broken = Some("a request sent to the server was answered here");
+            }
+            return;
+        }
+        self.border(s, h, at);
+        // Held again: the server has it as far as it did.
+        if matches!(self.holders[h].blocked, Some((_, Some(_)))) {
+            self.holders[h].flight = flight;
+        }
     }
 
     /// What holder `h`'s rename of `at` is about.
@@ -246,6 +298,25 @@ impl World {
             Action::Crash(h) => {
                 self.left.crashes -= 1;
                 self.tell(h, holder::Event::WorkerRestarted);
+                // As `Mount::new` does: every request at the server of the dead
+                // worker is said to be over.
+                let crossed: Vec<_> = self.holders[h].h.crossings.iter().map(|c| c.id).collect();
+                for id in crossed {
+                    self.tell(h, holder::Event::Crossed { id });
+                }
+                if self.holders[h].h.crossings.is_empty() {
+                    self.holders[h].h.next = CrossId(0);
+                }
+                // The successor has that request again. One the server never
+                // got is asked about as a new call; one it did get may have
+                // run, or may yet.
+                if let Some((at, Some(_))) = self.holders[h].blocked {
+                    if self.holders[h].flight == Flight::Unsent {
+                        self.holders[h].blocked = Some((at, None));
+                    } else {
+                        self.holders[h].again = true;
+                    }
+                }
                 // The successor counts the places again from the opens kept.
                 let held = self.holders[h].under.into_iter().collect();
                 self.tell(h, holder::Event::Opens { held });
@@ -294,6 +365,7 @@ impl World {
                 let side = &mut self.holders[h];
                 (side.dead, side.paused) = (true, Paused::Cut);
                 side.blocked = None;
+                (side.flight, side.again) = (Flight::Unsent, false);
                 side.awaited = None;
                 side.open = false;
                 side.under = None;
@@ -414,6 +486,7 @@ impl World {
         side.kept = Some(kept);
         side.awaited = None;
         side.blocked = None;
+        (side.flight, side.again) = (Flight::Unsent, false);
         side.open = false;
         side.under = None;
         side.greet = false;
@@ -596,7 +669,10 @@ impl World {
     fn ask(&mut self, h: usize, at: At) {
         // Said from what the program still has at the server, not by the kernel
         // that decides whether to ask.
+        // Not while a successor has yet to ask about the request: that the
+        // crossing is gone by then is judged by what `replay` is told.
         if let Some((moving, Some(_))) = self.holders[h].blocked
+            && !self.holders[h].again
             && moving.node().starts_with(&at.node())
         {
             self.broken = Some("a folder was asked for under a call of its asker's own");

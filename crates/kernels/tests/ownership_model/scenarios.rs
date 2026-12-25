@@ -2,7 +2,8 @@
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
     ACROSS, ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LENT_AGAIN, LOCAL, LOST, OPEN,
-    RACED, REBOOTED, REOPENED, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO, check,
+    RACED, REBOOTED, REOPENED, REPLAYED, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO,
+    check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -72,6 +73,25 @@ fn borders() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, DURABLE, SERVED]);
+}
+
+/// A change sent to the server before the folder is lent, the grant arriving
+/// after it, and the worker killed before the answer is here: the successor
+/// does not answer it from what it was lent.
+#[test]
+fn a_crash_with_a_request_at_the_server() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 1,
+        writes: 1,
+        crashes: 1,
+        borders: true,
+        unanswered: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[REPLAYED]);
 }
 
 /// The holder crashes with changes unsent.
