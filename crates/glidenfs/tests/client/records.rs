@@ -2,11 +2,11 @@
 //! process that follows one that died, and when the server takes state away.
 use crate::{
     FIRST_BYTES, Outcome, refused,
-    rig::{Ask, Faults, Server, ShortLease, client, client_on, me, relay, settled, volume},
+    rig::{Ask, Faults, Memory, Server, ShortLease, client, client_on, me, relay, settled, volume},
 };
 use glidenfs_client::nfs::{
-    Access, Error, How, Kept, KeptRef, LockOwner, Memory, OpenId, OpenState, Opened, Range,
-    Session, Special, Store, Unique, Unkept,
+    Access, Error, How, Kept, KeptRef, LockOwner, OpenId, OpenState, Opened, Range, Session,
+    Special, Store, Unique, Unkept,
 };
 use glidenfs_wire::status::{NOENT, STALE};
 use std::{
@@ -35,8 +35,8 @@ impl Store for Slow {
     fn kept(&self) -> Vec<(u32, Kept)> {
         self.0.kept()
     }
-    fn opens(&self) -> Vec<Opened> {
-        self.0.opens()
+    fn opens_if(&self, wanted: &mut dyn FnMut(OpenState, &[u8]) -> bool) -> Vec<Opened> {
+        self.0.opens_if(wanted)
     }
     fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool {
         let found = self.0.with_open(id, look);

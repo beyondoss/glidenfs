@@ -9,9 +9,10 @@ use super::{
 use crate::{
     cache,
     fuse::reply,
-    nfs::{self, Access, OpenId},
+    mount::files::{EXCLUSIVE, MOST_READ, access},
+    nfs::{self, OpenId},
     owner::State,
-    privileges::{self, SetId},
+    privileges::{self, SET_ID, SetId},
 };
 use glidenfs_kernels::ownership::{
     GrantId, NodeId,
@@ -24,22 +25,6 @@ use glidenfs_wire::{
 };
 use rustix::io::Errno;
 use std::cell::OnceCell;
-
-/// `O_ACCMODE` and `O_EXCL`.
-const ACCESS_MODE: u32 = 3;
-const EXCLUSIVE: u32 = 0o200;
-/// The most bytes of one READ answered.
-const MOST_READ: u32 = 1 << 20;
-/// The set-user-id and set-group-id bits.
-const SET_ID: u32 = 0o6000;
-
-fn access(flags: u32) -> Access {
-    match flags & ACCESS_MODE {
-        0 => Access::Read,
-        1 => Access::Write,
-        _ => Access::Both,
-    }
-}
 
 impl Mount {
     /// An open of `node` that the server hears of only if the grant goes back.

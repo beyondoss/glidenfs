@@ -215,3 +215,31 @@ fn an_emptied_name_does_not_orphan_the_log() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// A write leaves the log from what the index keeps, also in an index rebuilt
+/// from the segments; any other change is read back.
+#[test]
+fn a_write_leaves_from_the_index() -> io::Result<()> {
+    let folder = Folder::new("leaving")?;
+    let time = Time {
+        seconds: 5,
+        nanos: 6,
+    };
+    let change = Change::Write {
+        file: FILE,
+        offset: 100,
+        data: Bytes(b"abc"),
+    };
+    let mut ring = Ring::open(&folder.0, OWNER)?;
+    ring.append(stamp(1, 0), time, &change)?;
+    truncate(&mut ring, 2, 1, 103)?;
+    for ring in [ring, Ring::open(&folder.0, OWNER)?] {
+        let left = ring.leaving(Position(1))?;
+        assert!(
+            matches!(left, Some(Leaving::Write { time: t, end: 103, .. }) if t == time),
+            "the write"
+        );
+        assert!(matches!(ring.leaving(Position(2))?, Some(Leaving::Read(_))));
+    }
+    Ok(())
+}

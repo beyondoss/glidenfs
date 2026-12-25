@@ -5,26 +5,26 @@ use super::{Asked, Handled, Mount, Reply, Served, Step, attr, held, pages::Last,
 use crate::{
     cache,
     fuse::{Lock, LockKind, reply},
-    nfs::{self, Access, How, LockOwner, OpenId, Range},
+    nfs::{self, ALL, Access, How, LockOwner, OpenId, Range},
     tree,
 };
 use glidenfs_kernels::ownership::{
     NodeId,
-    holder::{Event, Saved, gone, log_end},
+    holder::{Event, Saved},
 };
 use glidenfs_wire::attr::{Attr, FileType};
 use rustix::io::Errno;
 
 /// `O_ACCMODE` and `O_EXCL`.
 const ACCESS_MODE: u32 = 3;
-const EXCLUSIVE: u32 = 0o200;
+pub(super) const EXCLUSIVE: u32 = 0o200;
 /// The most bytes of one READ answered.
-const MOST_READ: u32 = 1 << 20;
+pub(super) const MOST_READ: u32 = 1 << 20;
 /// The offsets of `.` and `..`; the server's cookies start at 3.
 const DOT: u64 = 1;
 const DOT_DOT: u64 = 2;
 
-fn access(flags: u32) -> Access {
+pub(super) fn access(flags: u32) -> Access {
     match flags & ACCESS_MODE {
         0 => Access::Read,
         1 => Access::Write,
@@ -32,7 +32,7 @@ fn access(flags: u32) -> Access {
     }
 }
 
-fn range(lock: Lock) -> Range {
+pub(super) fn range(lock: Lock) -> Range {
     Range {
         lo: lock.start,
         hi: lock.end,
@@ -64,13 +64,6 @@ pub(super) fn answered(asked: Lock, held: Option<Range>) -> Lock {
         },
     }
 }
-
-/// Every byte.
-const ALL: Range = Range {
-    lo: 0,
-    hi: u64::MAX,
-    write: false,
-};
 
 impl Mount {
     pub(super) fn open(&self, asked: &mut Asked<'_, '_>, flags: u32) -> Handled {
@@ -161,7 +154,7 @@ impl Mount {
         } else {
             offset
         };
-        self.client.write(OpenId(file), at, data, true)?;
+        self.client.write(OpenId(file), at, data)?;
         let written = u32::try_from(data.len()).unwrap_or(u32::MAX);
         Ok(Reply::Data(reply::size(written).to_vec()))
     }
@@ -228,13 +221,7 @@ impl Mount {
         let noted = self.note(asked.unique).fsync;
         let (upto, losses, saved, seen) = {
             let state = self.owner.state();
-            let holder = state.owned.holder();
-            let (upto, losses) = noted.unwrap_or_else(|| (log_end(holder), holder.losses));
-            let saved = if gone(losses, holder.losses) {
-                Saved::Lost
-            } else {
-                state.owned.saved(upto)
-            };
+            let (upto, losses, saved) = state.saving(noted);
             (upto, losses, saved, state.ends())
         };
         match saved {
@@ -383,7 +370,7 @@ impl Mount {
         for (next, name) in dots {
             if offset < next && !filling.full {
                 let kind = attr::entry_type(FileType::Directory);
-                filling.full = !filling.out.push(tree::ino(node), next, kind, name, None);
+                filling.full = !filling.out.push(tree::ino(node), next, kind, name);
             }
         }
         let mut cookie = if offset > DOT_DOT { offset } else { 0 };
@@ -410,7 +397,7 @@ impl Mount {
                     tree::Find::Absent | tree::Find::Unknown => None,
                 };
                 let (ino, kind) = listed(known, entry);
-                if !filling.out.push(ino, entry.cookie, kind, &entry.name, None) {
+                if !filling.out.push(ino, entry.cookie, kind, &entry.name) {
                     filling.full = true;
                     break;
                 }

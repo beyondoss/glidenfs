@@ -5,6 +5,8 @@
 
 const SET_USER: u32 = 0o4000;
 const SET_GROUP: u32 = 0o2000;
+/// The set-user-id and set-group-id bits.
+pub const SET_ID: u32 = SET_USER | SET_GROUP;
 const GROUP_EXECUTE: u32 = 0o010;
 
 /// What the kernel asks of the set-id bits with a change

@@ -3,7 +3,10 @@
 //! laid position have no other observer.
 use super::*;
 use crate::kept::{Geometry, Medium};
-use glidenfs_wire::owner::{New, SetAttr};
+use glidenfs_wire::{
+    codec::Bytes,
+    owner::{Made, New, SetAttr},
+};
 use std::{fs::File, sync::Arc};
 
 const GEOMETRY: Geometry = Geometry {
@@ -37,7 +40,7 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
         ..Attr::default()
     };
     tree.root(Handle([1; 16]), root)?;
-    tree.listed(ROOT)?;
+    tree.filled(ROOT, GrantId(1))?;
     let old = tree.learn(
         ROOT,
         b"old",
@@ -101,9 +104,19 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
     // and the unlink.
     for (i, change) in changes.iter().enumerate().take(2) {
         let position = Position(i as u64 + 1);
-        tree.lay(position, new, at(position.0), change)?;
-        tree.lay(position, new, at(position.0), change)?;
+        // The write as the ring's index gives it: where it ends.
+        for _ in 0..2 {
+            match change {
+                Change::Write { offset, data, .. } => {
+                    let end = offset + data.0.len() as u64;
+                    tree.lay_write(position, new, at(position.0), end)?;
+                }
+                other => tree.lay(position, new, at(position.0), other)?,
+            }
+        }
     }
+    let record = tree.nodes.get(&new).map(|known| known.record.base);
+    assert_eq!(record.map(|a| (a.size, a.modified)), Some((103, at(2))));
     let mut next = Tree::open(&Kept::open(memory, GEOMETRY)?)?;
     // The whole ring over the records: what left is not counted twice.
     for (i, change) in changes.iter().enumerate() {
@@ -154,8 +167,45 @@ fn a_full_table_drops_only_what_nothing_uses() -> io::Result<()> {
     assert!(tree.attr(open).is_some() && tree.attr(changed).is_some());
     let next = learnt(&mut tree, 18)?;
     tree.looked_up(next)?;
-    let full = learnt(&mut tree, 19).map_err(|e| e.kind());
-    assert_eq!(full, Err(io::ErrorKind::OutOfMemory));
+    let full = learnt(&mut tree, 19);
+    assert!(matches!(full, Err(Error::Full)), "{full:?}");
+    Ok(())
+}
+
+/// A file with two names in one folder is held twice, and the folder stays its
+/// parent until both are gone. A unit test: the count of names has no other
+/// observer short of two sandboxes.
+#[test]
+fn two_names_in_one_folder_are_counted_until_both_are_gone() -> io::Result<()> {
+    let file = Kept::create(memory()?, GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let folder = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), folder)?;
+    let two = Attr {
+        links: 2,
+        ..Attr::default()
+    };
+    let node = tree.learn(ROOT, b"a", Handle([2; 16]), two)?;
+    assert_eq!(tree.learn(ROOT, b"b", Handle([2; 16]), two)?, node);
+    let chain = vec![ROOT, node];
+    assert_eq!(tree.named_chains(node), [chain.clone(), chain.clone()]);
+    let remove = |name| Change::Remove {
+        parent: Object::Held {
+            handle: Bytes(&[1; 16]),
+        },
+        name: Bytes(name),
+        directory: false,
+        keep: None,
+    };
+    tree.apply(Position(1), node, at(1), &remove(b"a"))?;
+    assert_eq!(tree.find(ROOT, b"b"), Find::Node(node));
+    assert_eq!(tree.named_chains(node), [chain]);
+    tree.apply(Position(2), node, at(2), &remove(b"b"))?;
+    assert_eq!(tree.parent(node), None);
     Ok(())
 }
 

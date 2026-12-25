@@ -4,7 +4,7 @@ use super::{Mount, Step, own::Named};
 use crate::owner::State;
 use glidenfs_kernels::ownership::{
     CrossId, Node, NodeId, Position,
-    holder::{Answer, Call, Event, Kind, Saved, gone},
+    holder::{Answer, Call, Event, Kind, Saved},
 };
 use rustix::io::Errno;
 use std::time::Instant;
@@ -60,11 +60,7 @@ pub(super) fn chain(state: &State, node: NodeId) -> Node {
 /// The chain that stands for `name` of `folder`.
 pub(super) fn key(state: &State, folder: NodeId, name: &[u8]) -> Node {
     let mut key = chain(state, folder);
-    let hash = blake3::hash(name);
-    let low = hash
-        .as_bytes()
-        .first_chunk()
-        .map_or(0, |b| u64::from_le_bytes(*b));
+    let low = crate::hash64(name);
     key.push(NodeId(NAME | (low & (NAME - 1))));
     key
 }
@@ -119,12 +115,7 @@ impl Mount {
         let seen = state.ends();
         if let Some((upto, id, losses)) = note.crossing {
             // What it was to go after is lost.
-            let saved = if gone(losses, state.owned.holder().losses) {
-                Saved::Lost
-            } else {
-                state.owned.saved(upto)
-            };
-            return match saved {
+            return match state.saved_since(upto, losses) {
                 Saved::Yes => Ok(Ruling::Server),
                 Saved::NotYet => Err(Step::Park { seen }),
                 Saved::Lost => {
@@ -155,14 +146,8 @@ impl Mount {
         match answer {
             Answer::Server => Ok(Ruling::Server),
             Answer::After { upto, id } => {
-                let saved = state.owned.saved(upto);
-                let losses = state.owned.holder().losses;
-                drop(state);
-                self.remember(unique, |note| note.crossing = Some((upto, id, losses)));
-                match saved {
-                    Saved::Yes => Ok(Ruling::Server),
-                    _ => Err(Step::Park { seen }),
-                }
+                self.crossing(&state, unique, (upto, id), seen)?;
+                Ok(Ruling::Server)
             }
             Answer::Wait => Err(Step::Park { seen }),
             Answer::Local => Ok(Ruling::Owned),
@@ -185,13 +170,27 @@ impl Mount {
             Answer::Server => Ok(false),
             Answer::Wait => Err(Step::Park { seen }),
             Answer::After { upto, id } => {
-                let losses = state.owned.holder().losses;
-                self.remember(unique, |note| note.crossing = Some((upto, id, losses)));
-                match state.owned.saved(upto) {
-                    Saved::Yes => Ok(false),
-                    _ => Err(Step::Park { seen }),
-                }
+                self.crossing(state, unique, (upto, id), seen)?;
+                Ok(false)
             }
+        }
+    }
+
+    /// The call `unique` goes to the server after the log up to `upto`, as
+    /// the request `id`: remembered, so that it is ended when the call is, and
+    /// parked until that much is durable.
+    pub(super) fn crossing(
+        &self,
+        state: &State,
+        unique: u64,
+        (upto, id): (Position, CrossId),
+        seen: u64,
+    ) -> Result<(), Step> {
+        let losses = state.owned.holder().losses;
+        self.remember(unique, |note| note.crossing = Some((upto, id, losses)));
+        match state.owned.saved(upto) {
+            Saved::Yes => Ok(()),
+            _ => Err(Step::Park { seen }),
         }
     }
 

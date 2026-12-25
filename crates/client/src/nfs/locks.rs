@@ -12,6 +12,13 @@ use glidenfs_kernels::{
 };
 use glidenfs_wire::status::{DENIED, OK};
 
+/// Every byte.
+pub const ALL: Range = Range {
+    lo: 0,
+    hi: u64::MAX,
+    write: false,
+};
+
 /// How LOCK names its owner.
 #[derive(Clone, Copy)]
 pub(super) enum Locker {
@@ -231,17 +238,12 @@ impl Request<'_> {
 
     /// Release every lock of every owner under `open`, as CLOSE needs.
     pub(super) fn unlock_all(&mut self, open: OpenId) -> Result<()> {
-        let all = Range {
-            lo: 0,
-            hi: u64::MAX,
-            write: false,
-        };
         let owners: Vec<LockOwner> = self.client.view_any(open, |now, _| {
             let holding = now.locks.iter().filter(|locks| !locks.held.is_empty());
             holding.map(|locks| locks.owner).collect()
         })?;
         for owner in owners {
-            self.unlock_any(open, owner, all)?;
+            self.unlock_any(open, owner, ALL)?;
         }
         Ok(())
     }

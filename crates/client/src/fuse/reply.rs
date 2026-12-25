@@ -89,11 +89,6 @@ pub fn size(size: u32) -> [u8; 8] {
     packed(&[&size.to_ne_bytes(), &[0; 4]])
 }
 
-/// Where an LSEEK lands.
-pub fn offset(offset: u64) -> [u8; 8] {
-    offset.to_ne_bytes()
-}
-
 /// GETLK's answer: the lock in the way, or one of kind `F_UNLCK`.
 pub fn lock(l: Lock) -> [u8; 24] {
     packed(&[
@@ -153,26 +148,14 @@ impl Dirents {
     }
 
     /// Add `name`; `next` is the offset that continues after it, `kind` a
-    /// `DT_*`. For READDIRPLUS, `entry` is its [`entry`]. False: it does not
-    /// fit and was not added.
-    pub fn push(
-        &mut self,
-        ino: u64,
-        next: u64,
-        kind: u32,
-        name: &[u8],
-        entry: Option<&[u8; 128]>,
-    ) -> bool {
-        let plus = entry.map_or(0, |e| e.len());
+    /// `DT_*`. False: it does not fit and was not added.
+    pub fn push(&mut self, ino: u64, next: u64, kind: u32, name: &[u8]) -> bool {
         let record = (DIRENT + name.len()).next_multiple_of(8);
         let Ok(len) = u32::try_from(name.len()) else {
             return false;
         };
-        if self.bytes.len() + plus + record > self.limit {
+        if self.bytes.len() + record > self.limit {
             return false;
-        }
-        if let Some(entry) = entry {
-            self.bytes.extend_from_slice(entry);
         }
         let start = self.bytes.len();
         self.bytes.extend_from_slice(&ino.to_ne_bytes());

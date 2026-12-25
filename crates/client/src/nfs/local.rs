@@ -85,22 +85,26 @@ impl Client {
 
     /// Every open the server does not have.
     pub fn locals(&self) -> Vec<Local> {
-        self.store
-            .opens()
-            .into_iter()
-            .filter_map(Local::of)
-            .collect()
+        self.locals_of(|_| true)
+    }
+
+    /// Those of them on a node `wanted` says of: no other open is copied.
+    pub fn locals_of(&self, wanted: impl Fn(u64) -> bool) -> Vec<Local> {
+        let of = self.store.opens_if(
+            &mut |state, _| matches!(state, OpenState::Local { node, .. } if wanted(node)),
+        );
+        of.into_iter().filter_map(Local::of).collect()
     }
 
     /// Every lock this client holds on the file that is `node` to the opens
     /// answered here and `handle` to the server's.
     pub fn locks_of(&self, node: u64, handle: &[u8]) -> Vec<Locks> {
-        let mut of = self.store.opens();
-        of.retain(|open| match open.state {
-            OpenState::Local { node: theirs, .. } => theirs == node && !self.lost(open.id),
-            OpenState::Open(_) => open.handle == handle,
+        let mut of = self.store.opens_if(&mut |state, theirs| match state {
+            OpenState::Local { node: of, .. } => of == node,
+            OpenState::Open(_) => theirs == handle,
             OpenState::Pending | OpenState::Lost => false,
         });
+        of.retain(|open| !matches!(open.state, OpenState::Local { .. }) || !self.lost(open.id));
         of.into_iter().flat_map(|open| open.locks).collect()
     }
 

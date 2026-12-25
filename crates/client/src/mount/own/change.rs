@@ -3,7 +3,7 @@ use super::{Asked, Mount, Named, Step};
 use crate::{holder::Draft, owner::State, ring::Stamp, tree::Handle};
 use glidenfs_kernels::ownership::{
     NodeId,
-    holder::{Answer, Call, Kind, Saved},
+    holder::{Answer, Call, Kind},
 };
 use glidenfs_wire::{
     attr::Time,
@@ -114,14 +114,8 @@ impl Mount {
             Answer::Local => Ok(Appended::Done),
             Answer::Wait => Err(Step::Park { seen }),
             Answer::After { upto, id } => {
-                let losses = state.owned.holder().losses;
-                self.remember(asked.unique, |note| {
-                    note.crossing = Some((upto, id, losses))
-                });
-                match state.owned.saved(upto) {
-                    Saved::Yes => Ok(Appended::Elsewhere),
-                    _ => Err(Step::Park { seen }),
-                }
+                self.crossing(state, asked.unique, (upto, id), seen)?;
+                Ok(Appended::Elsewhere)
             }
             Answer::Server => Err(Step::fail(Errno::IO)),
         }

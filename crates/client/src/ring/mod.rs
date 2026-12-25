@@ -93,6 +93,21 @@ impl Entry {
     }
 }
 
+/// What an entry leaving the log still has to say.
+pub enum Leaving {
+    /// A write, from what the index keeps: its data is not read back.
+    Write {
+        /// What it says of itself.
+        stamp: Stamp,
+        /// When the program made it.
+        time: Time,
+        /// The byte its data ends before.
+        end: u64,
+    },
+    /// Any other change, read back.
+    Read(Entry),
+}
+
 /// What the index keeps of one entry.
 #[derive(Clone, Copy, Debug)]
 struct Meta {
@@ -103,6 +118,8 @@ struct Meta {
     at: u64,
     /// Header and change, without the padding.
     length: usize,
+    /// When the program made it.
+    time: Time,
     effect: files::Effect,
 }
 
@@ -260,7 +277,14 @@ impl Ring {
         Ok(whole_to_its_end)
     }
 
-    fn index(&mut self, stamp: Stamp, segment: u64, at: u64, length: usize, effect: files::Effect) {
+    fn index(
+        &mut self,
+        stamp: Stamp,
+        segment: u64,
+        at: u64,
+        length: usize,
+        (time, effect): (Time, files::Effect),
+    ) {
         if effect.is_data() {
             let positions = self.data.entry(stamp.node).or_default();
             positions.push_back(stamp.position);
@@ -270,6 +294,7 @@ impl Ring {
             segment,
             at,
             length,
+            time,
             effect,
         });
     }
@@ -349,7 +374,7 @@ impl Ring {
         file.write_all_at(&out.0, self.end)?;
         let (segment, at) = (*segment, self.end);
         self.end += pages;
-        self.index(stamp, segment, at, length, effect);
+        self.index(stamp, segment, at, length, (time, effect));
         Ok(())
     }
 
@@ -402,6 +427,20 @@ impl Ring {
     pub fn entry(&self, position: Position) -> io::Result<Option<Entry>> {
         let found = self.locate(position)?;
         found.map(|found| found.read()).transpose()
+    }
+
+    /// What the entry at `position` says as it leaves, if the log holds it.
+    pub fn leaving(&self, position: Position) -> io::Result<Option<Leaving>> {
+        if let Some(meta) = self.meta(position)
+            && let files::Effect::Write { offset, length, .. } = meta.effect
+        {
+            return Ok(Some(Leaving::Write {
+                stamp: meta.stamp,
+                time: meta.time,
+                end: offset.saturating_add(length as u64),
+            }));
+        }
+        Ok(self.entry(position)?.map(Leaving::Read))
     }
 
     /// The entry that request `unique` of this boot and mount wrote, if it

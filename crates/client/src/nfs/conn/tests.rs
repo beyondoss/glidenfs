@@ -1,8 +1,11 @@
 //! The shared connection against a server that answers as it is told: unit
 //! tests, as no real server can be made to reorder, stall or cut on demand.
 #![allow(clippy::expect_used, reason = "a step that fails is a failed test")]
+use super::super::{Kept, KeptRef, OpenId, OpenState, Opened, Unkept};
+#[path = "../../../tests/memory/mod.rs"]
+mod memory;
 use super::{
-    super::{Client, ClientId, Config, Limits, Memory, Session, SessionId, Store},
+    super::{Client, ClientId, Config, Limits, Session, SessionId, Store},
     Call, Channel,
 };
 use crate::nfs::rpc::{Cred, Route};
@@ -15,6 +18,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+use memory::Memory;
 
 fn listen() -> (TcpListener, Route) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");

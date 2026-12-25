@@ -16,9 +16,8 @@ pub(super) enum Role {
 
 /// The attributes after `change`, made at `time`, of an object that had
 /// `attr`. The server sets the same times when it applies the change.
-pub(super) fn after(mut attr: Attr, role: Role, change: &Change<'_>, time: Time) -> Attr {
-    attr.change = attr.change.saturating_add(1);
-    attr.changed = time;
+pub(super) fn after(attr: Attr, role: Role, change: &Change<'_>, time: Time) -> Attr {
+    let mut attr = touched(attr, time);
     let folder = match role {
         Role::Folder { folders } => {
             attr.links = attr.links.saturating_add_signed(folders.into());
@@ -29,10 +28,7 @@ pub(super) fn after(mut attr: Attr, role: Role, change: &Change<'_>, time: Time)
     };
     match *change {
         Change::Write { offset, data, .. } => {
-            let end = offset.saturating_add(data.0.len() as u64);
-            let size = attr.size.max(end);
-            resize(&mut attr, size);
-            attr.modified = time;
+            grow(&mut attr, offset.saturating_add(data.0.len() as u64), time);
         }
         Change::Setattr { set, .. } => {
             attr.mode = set.mode.unwrap_or(attr.mode);
@@ -63,6 +59,26 @@ pub(super) fn after(mut attr: Attr, role: Role, change: &Change<'_>, time: Time)
         Change::Rename { .. } | Change::Drop { .. } => {}
     }
     attr
+}
+
+/// The attributes after a write made at `time` that ends before byte `end`.
+pub(super) fn written(attr: Attr, end: u64, time: Time) -> Attr {
+    let mut attr = touched(attr, time);
+    grow(&mut attr, end, time);
+    attr
+}
+
+/// Every change counts and is timed.
+fn touched(mut attr: Attr, time: Time) -> Attr {
+    attr.change = attr.change.saturating_add(1);
+    attr.changed = time;
+    attr
+}
+
+fn grow(attr: &mut Attr, end: u64, time: Time) {
+    let size = attr.size.max(end);
+    resize(attr, size);
+    attr.modified = time;
 }
 
 /// A file's length set, and the storage that goes with it as far as it is

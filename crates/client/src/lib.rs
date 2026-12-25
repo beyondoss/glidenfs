@@ -27,6 +27,13 @@ pub mod supervisor;
 mod sync;
 pub mod tree;
 
+/// The first 8 bytes of the hash of `bytes`.
+pub(crate) fn hash64(bytes: &[u8]) -> u64 {
+    let hash = blake3::hash(bytes);
+    let first = hash.as_bytes().first_chunk();
+    first.map_or(0, |b| u64::from_le_bytes(*b))
+}
+
 /// One line for whoever watches the process.
 pub(crate) fn log(line: std::fmt::Arguments<'_>) {
     use std::io::Write;

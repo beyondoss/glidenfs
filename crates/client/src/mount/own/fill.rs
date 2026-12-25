@@ -11,7 +11,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     GrantId, Node, NodeId,
-    holder::{Event, Saved, changing, gone, log_end, may_ask},
+    holder::{Event, Saved, changing, may_ask},
 };
 use glidenfs_wire::{attr::FileType, status::ACCESS};
 use rustix::io::Errno;
@@ -65,13 +65,7 @@ impl Mount {
         let noted = self.note(unique).settle;
         let (upto, losses, saved, seen) = {
             let state = self.owner.state();
-            let holder = state.owned.holder();
-            let (upto, losses) = noted.unwrap_or_else(|| (log_end(holder), holder.losses));
-            let saved = if gone(losses, holder.losses) {
-                Saved::Lost
-            } else {
-                state.owned.saved(upto)
-            };
+            let (upto, losses, saved) = state.saving(noted);
             (upto, losses, saved, state.ends())
         };
         match saved {

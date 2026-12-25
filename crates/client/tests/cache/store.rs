@@ -310,7 +310,7 @@ impl Store {
             let names = state.nodes.get(&node).and_then(|n| n.names.as_ref());
             let skip = usize::try_from(offset).unwrap_or(usize::MAX);
             for (at, (name, child)) in names.into_iter().flatten().enumerate().skip(skip) {
-                if !listing.push(*child, at as u64 + 1, 0, name, None) {
+                if !listing.push(*child, at as u64 + 1, 0, name) {
                     break;
                 }
             }

@@ -9,8 +9,8 @@ use crate::{
     cache,
     fuse::{Changes, reply},
     nfs::{self, How, OpenId, Special},
-    privileges::{self, SetId},
-    tree::{Handle, Mark},
+    privileges::{self, SET_ID, SetId},
+    tree::{self, Handle, Mark},
 };
 use glidenfs_kernels::ownership::NodeId;
 use glidenfs_wire::{attr::FileType, owner::SetAttr};
@@ -18,9 +18,7 @@ use rustix::io::Errno;
 use std::time::Duration;
 
 /// RENAME_NOREPLACE and RENAME_EXCHANGE, which NFS has no word for.
-const UNSUPPORTED_RENAME: u32 = 0b111;
-/// The set-user-id and set-group-id bits.
-const SET_ID: u32 = 0o6000;
+pub(super) const UNSUPPORTED_RENAME: u32 = 0b111;
 
 /// How long the kernel may trust a file that is not owned: not at all.
 fn valid() -> Duration {
@@ -80,7 +78,7 @@ impl Mount {
                 .forget(node, count)
                 .and_then(|()| state.tree.evict(node));
             if let Err(e) = forgotten
-                && e.kind() != std::io::ErrorKind::NotFound
+                && !matches!(e, tree::Error::Unknown)
             {
                 crate::log(format_args!("a node could not be forgotten: {e}"));
             }

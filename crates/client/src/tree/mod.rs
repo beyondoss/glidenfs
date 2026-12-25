@@ -20,13 +20,13 @@ use effect::Role;
 use glidenfs_kernels::ownership::{GrantId, Node as Chain, NodeId, Position, valid};
 use glidenfs_wire::{
     attr::{Attr, FileType, Time},
-    codec::Bytes,
-    owner::{Change, Made, Object},
+    owner::{Change, Object},
 };
 use record::NodeRecord;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io,
+    sync::Arc,
 };
 
 /// The export's root, as FUSE numbers it.
@@ -95,7 +95,7 @@ impl Refreshed {
 
 #[derive(Default)]
 struct Names {
-    by_name: BTreeMap<Vec<u8>, NodeId>,
+    by_name: BTreeMap<Arc<[u8]>, NodeId>,
     /// Every name of the folder is here.
     complete: bool,
 }
@@ -109,6 +109,9 @@ struct Known {
     /// successor may say again what it finds kept.
     opens: BTreeSet<u64>,
     names: Names,
+    /// The names the folders here have for this one, so that none is searched
+    /// for it: the other side of [`Names::by_name`].
+    at: Vec<(NodeId, Arc<[u8]>)>,
     /// The last entry of the log that changed it or, a folder, its names.
     changed: Position,
     /// The grant under which the names of this folder are all here.
@@ -129,18 +132,52 @@ pub struct Tree {
     log: u64,
 }
 
-fn full() -> io::Error {
-    io::Error::new(io::ErrorKind::OutOfMemory, "every node record is taken")
+/// Why the tree could not.
+#[derive(Debug)]
+pub enum Error {
+    /// Every node record is taken.
+    Full,
+    /// No such node.
+    Unknown,
+    /// A record could not be read or written.
+    Io(io::Error),
 }
 
-fn unknown() -> io::Error {
-    io::Error::new(io::ErrorKind::NotFound, "no such node")
+/// What the tree answers.
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => f.write_str("every node record is taken"),
+            Self::Unknown => f.write_str("no such node"),
+            Self::Io(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Carried whole, so that the mount can tell it from an error of a file.
+impl From<Error> for io::Error {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Io(e) => e,
+            refused => Self::other(refused),
+        }
+    }
 }
 
 impl Tree {
     /// Take up the nodes `file` keeps. Their attributes are the records' until
     /// [`Tree::apply`] has laid the ring's entries over them.
-    pub fn open(file: &Kept) -> io::Result<Self> {
+    pub fn open(file: &Kept) -> Result<Self> {
         let (records, live) = file.nodes::<NodeRecord>()?;
         let mut tree = Self {
             records,
@@ -168,6 +205,7 @@ impl Tree {
             now: record.base,
             opens: BTreeSet::new(),
             names: Names::default(),
+            at: Vec::new(),
             changed: Position(0),
             filled: None,
             fresh: None,
@@ -176,25 +214,25 @@ impl Tree {
         self.nodes.insert(record.id, known);
     }
 
-    fn keep(&mut self, record: NodeRecord) -> io::Result<()> {
+    fn keep(&mut self, record: NodeRecord) -> Result<()> {
         let slot = match self.records.insert(&record)? {
             Some(slot) => slot,
             None => {
                 self.sweep()?;
-                self.records.insert(&record)?.ok_or_else(full)?
+                self.records.insert(&record)?.ok_or(Error::Full)?
             }
         };
         self.hold(slot, record);
         Ok(())
     }
 
-    fn known(&mut self, node: NodeId) -> io::Result<&mut Known> {
-        self.nodes.get_mut(&node).ok_or_else(unknown)
+    fn known(&mut self, node: NodeId) -> Result<&mut Known> {
+        self.nodes.get_mut(&node).ok_or(Error::Unknown)
     }
 
     /// Change a node's record and keep it.
-    fn record(&mut self, node: NodeId, change: impl FnOnce(&mut NodeRecord)) -> io::Result<()> {
-        let known = self.nodes.get_mut(&node).ok_or_else(unknown)?;
+    fn record(&mut self, node: NodeId, change: impl FnOnce(&mut NodeRecord)) -> Result<()> {
+        let known = self.nodes.get_mut(&node).ok_or(Error::Unknown)?;
         let mut record = known.record;
         change(&mut record);
         self.records.write(known.slot, &record)?;
@@ -203,7 +241,7 @@ impl Tree {
     }
 
     /// The export's root, once.
-    pub fn root(&mut self, handle: Handle, attr: Attr) -> io::Result<()> {
+    pub fn root(&mut self, handle: Handle, attr: Attr) -> Result<()> {
         if self.nodes.contains_key(&ROOT) {
             return Ok(());
         }
@@ -226,7 +264,7 @@ impl Tree {
         name: &[u8],
         handle: Handle,
         attr: Attr,
-    ) -> io::Result<NodeId> {
+    ) -> Result<NodeId> {
         debug_assert!(
             !matches!(self.find(folder, name), Find::Node(node) if self.unanswered(node)),
             "a second node for a name whose create is unanswered"
@@ -253,17 +291,16 @@ impl Tree {
         Ok(id)
     }
 
-    /// The names learnt of `folder` are all it has.
-    pub fn listed(&mut self, folder: NodeId) -> io::Result<()> {
-        self.known(folder)?.names.complete = true;
-        Ok(())
-    }
-
-    fn name(&mut self, folder: NodeId, name: &[u8], node: NodeId) -> io::Result<()> {
-        self.known(folder)?
-            .names
-            .by_name
-            .insert(name.to_vec(), node);
+    fn name(&mut self, folder: NodeId, name: &[u8], node: NodeId) -> Result<()> {
+        let name: Arc<[u8]> = name.into();
+        let by_name = &mut self.known(folder)?.names.by_name;
+        let had = by_name.insert(Arc::clone(&name), node);
+        if had != Some(node) {
+            if let Some(had) = had {
+                self.drop_name(folder, &name, had);
+            }
+            self.known(node)?.at.push((folder, name));
+        }
         let parents = self.known(node)?.record.parents;
         if !parents.contains(&folder) {
             let free = parents.iter().position(|p| p.0 == 0);
@@ -277,20 +314,34 @@ impl Tree {
     }
 
     /// Take `name` out of `folder`, and say what it named.
-    fn unname(&mut self, folder: NodeId, name: &[u8]) -> io::Result<Option<NodeId>> {
+    fn unname(&mut self, folder: NodeId, name: &[u8]) -> Result<Option<NodeId>> {
         let names = &mut self.known(folder)?.names;
         let Some(node) = names.by_name.remove(name) else {
             return Ok(None);
         };
-        // Another name in the same folder keeps it a parent.
-        if !names.by_name.values().any(|n| *n == node) && self.nodes.contains_key(&node) {
-            self.record(node, |record| {
-                if let Some(parent) = record.parents.iter_mut().find(|p| **p == folder) {
-                    *parent = NodeId(0);
-                }
-            })?;
-        }
+        self.drop_name(folder, name, node);
+        self.orphan(folder, node)?;
         Ok(Some(node))
+    }
+
+    /// `name`, gone from `folder`'s map, is no longer one of `node`'s.
+    fn drop_name(&mut self, folder: NodeId, name: &[u8], node: NodeId) {
+        if let Some(known) = self.nodes.get_mut(&node) {
+            known.at.retain(|(f, n)| (*f, &**n) != (folder, name));
+        }
+    }
+
+    /// With no name left for `node` in `folder`, it is no parent of it.
+    fn orphan(&mut self, folder: NodeId, node: NodeId) -> Result<()> {
+        let named = |known: &Known| known.at.iter().any(|(f, _)| *f == folder);
+        if self.nodes.get(&node).is_none_or(named) {
+            return Ok(());
+        }
+        self.record(node, |record| {
+            if let Some(parent) = record.parents.iter_mut().find(|p| **p == folder) {
+                *parent = NodeId(0);
+            }
+        })
     }
 
     /// What `name` of `folder` is.
@@ -308,7 +359,7 @@ impl Tree {
     /// The names of a listed folder, in order.
     pub fn names(&self, folder: NodeId) -> Option<impl Iterator<Item = (&[u8], NodeId)>> {
         let names = &self.nodes.get(&folder)?.names;
-        let all = || names.by_name.iter().map(|(n, id)| (n.as_slice(), *id));
+        let all = || names.by_name.iter().map(|(n, id)| (&**n, *id));
         names.complete.then(all)
     }
 
@@ -332,22 +383,26 @@ impl Tree {
     }
 
     /// Forget the names of `folder`, before they are all learnt again.
-    pub fn refill(&mut self, folder: NodeId) -> io::Result<()> {
+    pub fn refill(&mut self, folder: NodeId) -> Result<()> {
         // One forgotten here would be learnt again as a second node.
         debug_assert!(
             !self.has_unanswered(folder),
             "a folder is listed anew while a create in it is unanswered"
         );
-        let names: Vec<Vec<u8>> = self.known(folder)?.names.by_name.keys().cloned().collect();
-        for name in names {
-            self.unname(folder, &name)?;
+        let known = self.known(folder)?;
+        known.names.complete = false;
+        let names = std::mem::take(&mut known.names.by_name);
+        for (name, node) in &names {
+            self.drop_name(folder, name, *node);
         }
-        self.known(folder)?.names.complete = false;
+        for node in names.into_values() {
+            self.orphan(folder, node)?;
+        }
         Ok(())
     }
 
     /// Every name of `folder` is here: it was listed, or made, under `grant`.
-    pub fn filled(&mut self, folder: NodeId, grant: GrantId) -> io::Result<()> {
+    pub fn filled(&mut self, folder: NodeId, grant: GrantId) -> Result<()> {
         let known = self.known(folder)?;
         known.names.complete = true;
         known.filled = Some(grant);
@@ -362,7 +417,7 @@ impl Tree {
     }
 
     /// The attributes of `node` are right under `grant`.
-    pub fn fresh(&mut self, node: NodeId, grant: GrantId) -> io::Result<()> {
+    pub fn fresh(&mut self, node: NodeId, grant: GrantId) -> Result<()> {
         self.known(node)?.fresh = Some(grant);
         Ok(())
     }
@@ -373,7 +428,7 @@ impl Tree {
     }
 
     /// The server's text of the symbolic link `node`.
-    pub fn set_target(&mut self, node: NodeId, target: Vec<u8>) -> io::Result<()> {
+    pub fn set_target(&mut self, node: NodeId, target: Vec<u8>) -> Result<()> {
         self.known(node)?.target = Some(target);
         Ok(())
     }
@@ -411,19 +466,14 @@ impl Tree {
     /// are its chain twice.
     pub fn named_chains(&self, node: NodeId) -> Vec<Chain> {
         let chains = self.chains(node);
-        // An object with one name is in one folder once: nothing to count, and
-        // counting reads every name of the folder.
-        if self.nodes.get(&node).is_some_and(|k| k.now.links <= 1) {
+        // An object with one name is in one folder once.
+        let Some(known) = self.nodes.get(&node).filter(|k| k.now.links > 1) else {
             return chains;
-        }
+        };
         let mut all = Vec::new();
         for chain in chains {
             let folder = chain.len().checked_sub(2).and_then(|at| chain.get(at));
-            let names = folder
-                .and_then(|folder| self.nodes.get(folder))
-                .map_or(0, |k| {
-                    k.names.by_name.values().filter(|n| **n == node).count()
-                });
+            let names = known.at.iter().filter(|(f, _)| Some(f) == folder).count();
             all.extend(std::iter::repeat_n(chain, names.max(1)));
         }
         all
@@ -437,17 +487,6 @@ impl Tree {
     /// The server's handle of `node`, if it has one.
     pub fn handle(&self, node: NodeId) -> Option<Handle> {
         self.nodes.get(&node)?.record.handle
-    }
-
-    /// How a change names `node`.
-    pub fn object(&self, node: NodeId) -> io::Result<Object<'_>> {
-        let known = self.nodes.get(&node).ok_or_else(unknown)?;
-        Ok(match &known.record.handle {
-            Some(handle) => Object::Held {
-                handle: Bytes(&handle.0),
-            },
-            None => Object::Created { id: Made(node.0) },
-        })
     }
 
     fn lookup_object(&self, object: Object<'_>) -> Option<NodeId> {
@@ -489,7 +528,7 @@ impl Tree {
     }
 
     /// The server says `name` of `folder` is gone.
-    pub fn removed(&mut self, folder: NodeId, name: &[u8]) -> io::Result<()> {
+    pub fn removed(&mut self, folder: NodeId, name: &[u8]) -> Result<()> {
         if self.nodes.contains_key(&folder) {
             self.unname(folder, name)?;
         }
@@ -497,7 +536,7 @@ impl Tree {
     }
 
     /// The server moved `old` of `from` to `new` of `to`.
-    pub fn renamed(&mut self, from: NodeId, old: &[u8], to: NodeId, new: &[u8]) -> io::Result<()> {
+    pub fn renamed(&mut self, from: NodeId, old: &[u8], to: NodeId, new: &[u8]) -> Result<()> {
         let moved = match self.nodes.contains_key(&from) {
             true => self.unname(from, old)?,
             false => None,
@@ -542,9 +581,9 @@ impl Tree {
         server: Attr,
         mark: Mark,
         held: Option<GrantId>,
-    ) -> io::Result<Refreshed> {
+    ) -> Result<Refreshed> {
         let stale = self.changed_since(node, mark);
-        let known = self.nodes.get(&node).ok_or_else(unknown)?;
+        let known = self.nodes.get(&node).ok_or(Error::Unknown)?;
         if stale || held.is_some_and(|grant| known.fresh == Some(grant)) {
             return Ok(Refreshed::Kept(known.now));
         }
@@ -580,6 +619,7 @@ impl Tree {
     pub fn forget_unsent(&mut self) {
         for known in self.nodes.values_mut() {
             known.names = Names::default();
+            known.at.clear();
             known.now = known.record.base;
             known.changed = Position(0);
         }
@@ -588,7 +628,7 @@ impl Tree {
 
     /// A new log numbers its entries from wherever the server says: no record
     /// has seen any of them.
-    pub fn new_log(&mut self) -> io::Result<()> {
+    pub fn new_log(&mut self) -> Result<()> {
         self.log += 1;
         self.nodes
             .values_mut()
@@ -606,12 +646,12 @@ impl Tree {
     }
 
     /// Record that the kernel is being told of `node`, before the reply.
-    pub fn looked_up(&mut self, node: NodeId) -> io::Result<()> {
+    pub fn looked_up(&mut self, node: NodeId) -> Result<()> {
         self.record(node, |record| record.lookups += 1)
     }
 
     /// FORGET: the kernel drops `count` of what it was told.
-    pub fn forget(&mut self, node: NodeId, count: u64) -> io::Result<()> {
+    pub fn forget(&mut self, node: NodeId, count: u64) -> Result<()> {
         self.record(node, |record| {
             record.lookups = record.lookups.saturating_sub(count);
         })
@@ -630,7 +670,7 @@ impl Tree {
 
     /// Every record is taken: drop those that were forgotten while something
     /// still needed them. A folder of a node that stays, stays.
-    fn sweep(&mut self) -> io::Result<()> {
+    fn sweep(&mut self) -> Result<()> {
         let parents: HashSet<NodeId> = self
             .nodes
             .values()
@@ -649,7 +689,7 @@ impl Tree {
     }
 
     /// Drop a node nothing uses: its folders are then not fully listed.
-    pub fn evict(&mut self, node: NodeId) -> io::Result<bool> {
+    pub fn evict(&mut self, node: NodeId) -> Result<bool> {
         let Some(known) = self.nodes.get(&node) else {
             return Ok(false);
         };
@@ -663,39 +703,45 @@ impl Tree {
             ..
         } = *known;
         self.records.remove(slot)?;
-        self.nodes.remove(&node);
+        let at = self.nodes.remove(&node).map(|known| known.at);
+        let at = at.unwrap_or_default();
         if let Some(handle) = record.handle {
             self.by_handle.remove(&handle);
         }
-        for folder in record.parents {
+        let folders = at.iter().map(|(folder, _)| *folder);
+        for folder in record.parents.into_iter().chain(folders) {
             if let Some(folder) = self.nodes.get_mut(&folder) {
                 // What it knew of its last change goes with it, so the
                 // folder keeps that: an older answer for the name is not to
                 // be learnt as new.
                 folder.changed = folder.changed.max(changed);
-                folder.names.by_name.retain(|_, id| *id != node);
                 folder.names.complete = false;
+            }
+        }
+        for (folder, name) in at {
+            if let Some(folder) = self.nodes.get_mut(&folder) {
+                folder.names.by_name.remove(&name);
             }
         }
         Ok(true)
     }
 
     /// A directory handle that keeps a listing is about to be answered.
-    pub fn listing_opened(&mut self, node: NodeId) -> io::Result<()> {
+    pub fn listing_opened(&mut self, node: NodeId) -> Result<()> {
         self.record(node, |record| {
             record.listings = record.listings.saturating_add(1)
         })
     }
 
     /// Such a handle was released.
-    pub fn listing_closed(&mut self, node: NodeId) -> io::Result<()> {
+    pub fn listing_closed(&mut self, node: NodeId) -> Result<()> {
         self.record(node, |record| {
             record.listings = record.listings.saturating_sub(1)
         })
     }
 
     /// The kept listing of `node` was read anew under `grant`.
-    pub fn listing_read(&mut self, node: NodeId, grant: GrantId) -> io::Result<()> {
+    pub fn listing_read(&mut self, node: NodeId, grant: GrantId) -> Result<()> {
         if self.listed_under(node) == Some(grant) {
             return Ok(());
         }
@@ -728,14 +774,14 @@ impl Tree {
     }
 
     /// A program opened `node`, as the open `id`.
-    pub fn opened(&mut self, node: NodeId, id: u64) -> io::Result<()> {
+    pub fn opened(&mut self, node: NodeId, id: u64) -> Result<()> {
         self.known(node)?.opens.insert(id);
         Ok(())
     }
 
     /// A program closed it. True: it has no name left and this was its last
     /// open, so the server's hidden copy may be dropped.
-    pub fn closed(&mut self, node: NodeId, id: u64) -> io::Result<bool> {
+    pub fn closed(&mut self, node: NodeId, id: u64) -> Result<bool> {
         let known = self.known(node)?;
         known.opens.remove(&id);
         Ok(known.opens.is_empty() && known.now.links == 0)
@@ -750,7 +796,7 @@ impl Tree {
     }
 
     /// The server's handle of an object made here has come.
-    pub fn handled(&mut self, node: NodeId, handle: Handle) -> io::Result<()> {
+    pub fn handled(&mut self, node: NodeId, handle: Handle) -> Result<()> {
         if let Some(had) = self.handle(node) {
             self.by_handle.remove(&had);
         }
@@ -796,7 +842,7 @@ impl Tree {
         object: NodeId,
         time: Time,
         change: &Change<'_>,
-    ) -> io::Result<()> {
+    ) -> Result<()> {
         if let Change::Create {
             parent,
             name,
@@ -807,7 +853,7 @@ impl Tree {
             ..
         } = *change
         {
-            let folder = self.lookup_object(parent).ok_or_else(unknown)?;
+            let folder = self.lookup_object(parent).ok_or(Error::Unknown)?;
             if !self.nodes.contains_key(&object) {
                 let base = effect::made(ino(object), new, mode, uid, gid, time);
                 self.keep(NodeRecord {
@@ -881,23 +927,43 @@ impl Tree {
         object: NodeId,
         time: Time,
         change: &Change<'_>,
-    ) -> io::Result<()> {
+    ) -> Result<()> {
         for (node, role) in self.roles(object, change) {
-            let Some(known) = self.nodes.get(&node) else {
-                continue;
-            };
-            if known.record.laid >= position {
-                continue;
-            }
             let creation = matches!(change, Change::Create { .. }) && node == object;
-            self.record(node, |record| {
-                if !creation {
-                    record.base = effect::after(record.base, role, change, time);
-                }
-                record.laid = position;
+            self.lay_on(node, position, |base| match creation {
+                true => base,
+                false => effect::after(base, role, change, time),
             })?;
         }
         Ok(())
+    }
+
+    /// [`Tree::lay`] of a write that ends before byte `end`, which is all of
+    /// it that the record takes.
+    pub fn lay_write(
+        &mut self,
+        position: Position,
+        object: NodeId,
+        time: Time,
+        end: u64,
+    ) -> Result<()> {
+        self.lay_on(object, position, |base| effect::written(base, end, time))
+    }
+
+    fn lay_on(
+        &mut self,
+        node: NodeId,
+        position: Position,
+        after: impl FnOnce(Attr) -> Attr,
+    ) -> Result<()> {
+        let known = self.nodes.get(&node);
+        if known.is_none_or(|known| known.record.laid >= position) {
+            return Ok(());
+        }
+        self.record(node, |record| {
+            record.base = after(record.base);
+            record.laid = position;
+        })
     }
 }
 
