@@ -223,7 +223,7 @@ pub(crate) struct Ownership {
     kept_inodes: AtomicU64,
     pub(crate) parents: Parents,
     pub(crate) reached: Reached,
-    /// One lock per owner: its changes run one after another.
+    /// One lock per owner, taken through [`Self::log_of`].
     pub(crate) applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
     /// The export's file system.
     filesystem: File,
@@ -450,8 +450,10 @@ struct Effects {
     pushes: Vec<(OwnerId, Arc<dyn Pusher>, push::Call)>,
     /// Owners of which nothing may be left behind.
     gone: Vec<OwnerId>,
-    /// Whether each owner and its client hold a grant now.
-    holds: Vec<(OwnerId, ClientId, bool)>,
+    /// Whether each owner's client holds a grant now.
+    holds: Vec<(ClientId, bool)>,
+    /// The owners that hold a grant: no other has reached anything.
+    granted: Vec<OwnerId>,
     /// What is kept for the grants.
     kept: Disk,
     flushes: Vec<(OwnerId, Position)>,
@@ -651,8 +653,9 @@ impl Ownership {
         effects.holds = table
             .clients
             .iter()
-            .map(|(owner, client)| (*owner, *client, holding(owner)))
+            .map(|(owner, client)| (*client, holding(owner)))
             .collect();
+        effects.granted = server.grants.iter().map(|g| g.owner).collect();
         effects.kept = promised(&server.grants, &server.rooms, None);
         effects.gone = std::mem::take(&mut table.gone);
         table
@@ -667,6 +670,9 @@ impl Ownership {
         });
         table
             .touched
+            .retain(|owner, _| server.logs.iter().any(|l| l.owner == *owner));
+        table
+            .stuck
             .retain(|owner, _| server.logs.iter().any(|l| l.owner == *owner));
         table
             .walks
@@ -695,10 +701,8 @@ impl Ownership {
                     report(format_args!("an ended owner not forgotten: {}", status.0));
                 }
             }
-            for (owner, client, holds) in effects.holds.drain(..) {
-                if !holds {
-                    self.reached.drop_owner(owner);
-                }
+            self.reached.retain(&effects.granted);
+            for (client, holds) in effects.holds.drain(..) {
                 core.set_owner(client, holds);
             }
             for (owner, pusher, call) in effects.pushes.drain(..) {

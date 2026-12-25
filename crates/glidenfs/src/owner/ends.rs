@@ -14,10 +14,7 @@ use glidenfs_kernels::ownership::{
     server::Event,
 };
 use glidenfs_state::ClientId;
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    sync::{Arc, TryLockError},
-};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// One owner's hidden names, each with its file.
 type Hidden = (OwnerId, Vec<(Vec<u8>, ObjectId)>);
@@ -105,17 +102,10 @@ impl Ownership {
             // Never waited for: this is the thread that accepts connections and
             // says the server lives, and a change may run for long. A busy owner
             // is looked at again in a second.
-            let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
-            let mut made = match log.try_lock() {
-                Ok(made) => made,
-                Err(TryLockError::WouldBlock) => {
-                    left = true;
-                    continue;
-                }
-                Err(TryLockError::Poisoned(e)) => {
-                    crate::sync::poisoned(&e);
-                    return Err(SERVERFAULT);
-                }
+            let log = self.log_of(owner)?;
+            let Some(mut made) = log.try_lock()? else {
+                left = true;
+                continue;
             };
             let (grace, holds) = {
                 let table = lock(&self.table)?;

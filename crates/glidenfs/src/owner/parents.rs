@@ -135,6 +135,9 @@ impl Reached {
         if entry.is_empty() {
             folders.remove(&file);
         }
+        if folders.is_empty() {
+            owners.remove(&owner);
+        }
     }
 
     /// A LOOKUP found a name of `file` in `folder`.
@@ -180,7 +183,15 @@ impl Reached {
             .collect()
     }
 
-    /// The owner holds no grant.
+    /// Only those that hold a grant keep anything: one may have been found
+    /// for an owner as it ended.
+    pub(crate) fn retain(&self, granted: &[OwnerId]) {
+        if let Ok(mut owners) = lock(&self.owners) {
+            owners.retain(|owner, _| granted.contains(owner));
+        }
+    }
+
+    /// The owner's log has gone.
     pub(crate) fn drop_owner(&self, owner: OwnerId) {
         if let Ok(mut owners) = lock(&self.owners) {
             owners.remove(&owner);

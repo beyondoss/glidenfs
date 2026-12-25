@@ -109,8 +109,8 @@ impl Ownership {
                 .map(|grant| (grant.number, grant.node.clone()))
                 .collect()
         };
-        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
-        let mut made = lock(&log)?;
+        let log = self.log_of(owner)?;
+        let mut made = log.lock()?;
         if args.before == 0 {
             made.recovery = None;
             made.repeat = None;
@@ -215,8 +215,8 @@ impl Ownership {
             return Err(STALE);
         }
         let owner = caller.owner;
-        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
-        let mut made = lock(&log)?;
+        let log = self.log_of(owner)?;
+        let mut made = log.lock()?;
         if !made.restored {
             export.volume.restore_kept(owner.0, &mut made)?;
         }
