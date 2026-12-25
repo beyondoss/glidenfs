@@ -1,1 +1,10 @@
 prepare_device_rdev_unchecked
+prepare_claim_directory_kept
+The claims directory stays locked after the claim: every other preparation waits.
+prepare: ranges::tests::a_preparation_at_work_holds_up_no_other
+prepare_claim_written_unlocked
+The directory lock ends before the claim is written: two preparations read the same claims and both go on to write.
+prepare: ranges::tests::of_two_preparations_at_once_one_gets_the_ids
+prepare_claim_file_unlocked
+The new claim is not locked: once the directory is free its ids can go to another.
+prepare: ranges::tests::ids_of_a_preparation_at_work_go_to_no_other

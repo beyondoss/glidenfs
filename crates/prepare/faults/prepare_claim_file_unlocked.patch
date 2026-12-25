@@ -1,0 +1,10 @@
+--- a/crates/prepare/src/ranges.rs
++++ b/crates/prepare/src/ranges.rs
+@@ -124,7 +124,6 @@ impl Claims {
+         // Read only: the supervisor that gets it changes nothing.
+         let held = File::open(&path)?;
+         // Shared, as a restart overlaps what is left of the last one.
+-        flock(&held, FlockOperation::NonBlockingLockShared)?;
+         Ok(held)
+     }
+ 

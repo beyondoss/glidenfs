@@ -1,0 +1,10 @@
+--- a/crates/prepare/src/ranges.rs
++++ b/crates/prepare/src/ranges.rs
+@@ -94,6 +94,7 @@ impl Claims {
+         // one's file is locked, and no longer: that lock then holds the ids.
+         let directory = File::open(&self.path)?;
+         flock(&directory, FlockOperation::LockExclusive)?;
++        std::mem::forget(directory.try_clone()?);
+         let mut claims = self.host.clone();
+         // Ids of the supervisor's own would let an export write its cgroups.
+         claims.extend([user, group].map(one));
