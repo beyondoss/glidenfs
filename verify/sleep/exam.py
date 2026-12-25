@@ -621,14 +621,16 @@ def main():
     try:
         b.setup(cut=any(n.split(":")[0] == "kills" for n in names))
         for name in names:
+            name, _, own = name.partition("@")  # CASE[:which][@fault]
+            fault = own or plant
             case, _, which = name.partition(":")
             kw = {}
             if which:
                 kw = {"boundaries": "only", "kills": "victims", "many": "count"}[case]
                 kw = {kw: int(which) if case == "many" else tuple(which.split(","))}
-            b.rec("case", name=name, plant=plant)
+            b.rec("case", name=name, plant=fault)
             try:
-                CASES[case](b, plant, cycles, **kw)
+                CASES[case](b, fault, cycles, **kw)
             except Exception as e:
                 result(b, case, "setup", False, f"{e!r:.600}")
                 b.rec("error", case=case, error=traceback.format_exc()[-3000:])
