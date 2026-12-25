@@ -1,0 +1,13 @@
+A client the grant no longer admits keeps its record and reclaims.
+verus: refused
+--- a/crates/kernels/src/grace.rs
++++ b/crates/kernels/src/grace.rs
+@@ -26,7 +26,7 @@ pub fn carried(admitted: bool, same_terms: bool) -> (result: bool)
+         result == kept(admitted, same_terms),
+         result <==> (admitted && same_terms),
+ {
+-    admitted && same_terms
++    same_terms
+ }
+ 
+ /// What a start does to the records on disk before it serves.

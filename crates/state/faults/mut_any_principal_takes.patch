@@ -1,0 +1,13 @@
+Another principal naming a record grace waits for is given the name.
+krb5: wirefx grant::a_copied_name_waits_for_the_record_it_copies
+--- a/crates/state/src/recovery.rs
++++ b/crates/state/src/recovery.rs
+@@ -191,7 +191,7 @@ impl Book {
+         update: bool,
+     ) -> Option<Exchange> {
+         let (_, record) = self.at(owner)?;
+-        if same_principal(&record.principal, who) {
++        if true || same_principal(&record.principal, who) {
+             return None;
+         }
+         let held = Held {

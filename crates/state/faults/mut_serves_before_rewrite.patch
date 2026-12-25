@@ -1,0 +1,15 @@
+The dropped records stay on disk, so the grant that adds the client back
+finds its record and lets it reclaim.
+model: regrant
+red: a client a start did not admit may not reclaim
+--- a/crates/state/src/recovery.rs
++++ b/crates/state/src/recovery.rs
+@@ -78,7 +78,7 @@ impl Recovery {
+             })
+             .collect();
+         match grace::opening(count.saturating_sub(records.len())) {
+-            Opening::Rewrite => write(&records)?,
++            Opening::Rewrite => drop(write),
+             Opening::AsItIs => {}
+         }
+         Ok(Self { records, deadline })
