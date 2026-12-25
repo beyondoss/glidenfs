@@ -40,6 +40,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -167,7 +168,11 @@ fn borrow(folder: &Path) -> io::Result<()> {
             break;
         }
         let probe = folder.join(format!("probe{attempt}"));
-        let made = probe.clone();
+        // Through a descriptor: the folders above need not be lent to this
+        // mount, and a path through one that is not asks the server.
+        let held = File::open(folder)?;
+        let made = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()))
+            .join(format!("probe{attempt}"));
         let alone = without_server(move || fs::write(made, b"probe"))?;
         fs::remove_file(&probe)?;
         if alone.is_some() {

@@ -386,12 +386,18 @@ impl Table {
         }
     }
 
-    /// The owner that `client` is.
+    /// The owner that `client` is, connected or not: a closed connection does
+    /// not make the holder's own requests a stranger's. The connected one
+    /// first, should a client have said HELLO as two.
     fn owner_of(&self, client: ClientId) -> Option<OwnerId> {
-        let mut clients = self.clients.iter();
-        clients
-            .find(|(_, of)| **of == client)
-            .map(|(owner, _)| *owner)
+        let mut peers = self.peers.iter();
+        let connected = peers.find(|(_, peer)| peer.client == client);
+        connected.map(|(owner, _)| *owner).or_else(|| {
+            let mut clients = self.clients.iter();
+            clients
+                .find(|(_, of)| **of == client)
+                .map(|(owner, _)| *owner)
+        })
     }
 }
 
@@ -530,10 +536,8 @@ impl Ownership {
     /// owner's id never has a zero upper half (`rpc` refuses one).
     fn who(table: &Table, client: ClientId) -> OwnerId {
         table
-            .peers
-            .iter()
-            .find(|(_, peer)| peer.client == client)
-            .map_or(OwnerId(u128::from(client.0)), |(owner, _)| *owner)
+            .owner_of(client)
+            .unwrap_or(OwnerId(u128::from(client.0)))
     }
 
     /// What is left to do after steps that may have changed the grants and
