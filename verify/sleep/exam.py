@@ -560,9 +560,41 @@ def holdings(b):
                 cgroups=len([d for d in os.listdir(CG) if d.startswith("export-")]))
 
 
+SLEEPS = 2048       # at least this many in `many`
+SAMPLE_EVERY = 64   # sleeps between two looks at GlideFS's memory
+LATER_KIB = 65536   # the most its second half may add: 64 KiB a sleep
+CACHE_GB = 0.0625   # GlideFS's memory cache in `many`: small, so that it is full long before the run is half over
+
+
+class Growth:
+    """GlideFS's anonymous memory against the number of sleeps, looked at every SAMPLE_EVERY of them."""
+    def __init__(self, b, L):
+        self.b, self.L, self.points, self.read_to, self.slept, self.done = b, L, [], 0, 0, False
+        self.thread = threading.Thread(target=self.follow, daemon=True)
+        self.thread.start()
+
+    def follow(self):
+        while not self.done:
+            end = len(self.L.lines)
+            self.slept += sum("-> Asleep" in text for _, _, text in self.L.lines[self.read_to:end])
+            self.read_to = end
+            if not self.points or self.slept >= self.points[-1][0] + SAMPLE_EVERY:
+                self.points.append((self.slept, anon_kib(self.b.gfs.proc.pid)))
+            time.sleep(0.2)
+
+    def stop(self):
+        self.done = True
+        self.thread.join(10)
+        return self.points
+
+
 def many(b, plant, cycles, count=256):
+    b.gfs.stop()
+    b.gfs.memory_gb = CACHE_GB
+    b.gfs.start()
     vols = [b.volume(attach=False) for _ in range(count)]
     L = b.launcher(vols, plant=plant)
+    growth = Growth(b, L)
 
     def all_asleep(since=0, limit=900):
         for v in vols:
@@ -573,30 +605,38 @@ def many(b, plant, cycles, count=256):
         start = holdings(b)
         b.rec("holdings", at="first all asleep", **start)
         times = {}
-        for how in ("at-once", "one-by-one", "at-once"):
+        hows = ["at-once", "one-by-one"] + ["at-once"] * (SLEEPS // count - 1)
+        for how in hows:
             mark, t = L.mark(), time.monotonic()
             if how == "at-once":
                 calls = [Async(null_call, v.port, limit=900) for v in vols]
                 answered = sum(bool(c.join(900)) for c in calls)
             else:
                 answered = sum(bool(null_call(v.port)) for v in vols)
-            times[how] = round(time.monotonic() - t, 1)
+            times.setdefault(how, []).append(round(time.monotonic() - t, 1))
             check(answered == count, f"{how}: {answered} of {count} answered")
             all_asleep(mark)
             for v in vols:
                 never_leaves_attached(L, v)
+        points = growth.stop()
         end = holdings(b)
         b.rec("holdings", at="after", **end)
-        slept = sum(1 for _, _, text in L.lines if "-> Asleep" in text)
-        check(slept >= 1000, f"only {slept} sleeps")
+        b.rec("glidefs_anon_by_sleeps", cache_gb=CACHE_GB, points=points)
+        slept = growth.slept
+        check(slept >= SLEEPS, f"only {slept} sleeps")
         same = ("glidefs_fds", "server_processes", "server_fds", "mounts", "cgroups")
         check(all(end[k] == start[k] for k in same) and end["mounts"] == 0, f"start {start}, end {end}")
         grown = {k: end[k] - start[k] for k in ("glidefs_anon", "server_anon", "slab", "pagetables", "kernelstack")}
         b.rec("growth_kib", **grown)
-        check(grown["server_anon"] < 2048 and grown["slab"] < 65536, f"memory grew: {grown} KiB")
-        return f"{slept} sleeps; all woken in {times} s; grown KiB {grown}"
-    attempt(b, "many", "256", f"{count} volumes asleep, woken at once and one by one; over 1,000 sleeps: descriptors, processes, mounts and "
-            "cgroups equal to the start, memory not grown", run)
+        half = next(kib for n, kib in points if n >= slept // 2)
+        later = points[-1][1] - half
+        check(grown["server_anon"] < 2048 and grown["slab"] < 65536 and later < LATER_KIB,
+              f"memory grew: {grown} KiB; GlideFS added {later} KiB over the second half of {slept} sleeps")
+        return (f"{slept} sleeps; all woken in {times} s; grown KiB {grown}; GlideFS's anonymous memory added {later} KiB "
+                f"over the second half (limit {LATER_KIB})")
+    attempt(b, "many", "256", f"{count} volumes asleep, woken at once and one by one; over {SLEEPS} sleeps: descriptors, processes, mounts and "
+            f"cgroups equal to the first all-asleep; the server's anonymous memory +<2 MiB, slab +<64 MiB; GlideFS's (cache {CACHE_GB} GiB) "
+            f"adds <{LATER_KIB // 1024} MiB over the second half of the sleeps", run)
 
 
 from cases_krb5 import krb5

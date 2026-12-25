@@ -310,12 +310,13 @@ class GlideFS:
     def __init__(self, bench, suffix="", port=9113):
         self.bench, self.proc, self.cache = bench, None, f"{DURABLE}/cache{suffix}"
         self.suffix, self.port, self.url = suffix, port, f"http://{HOST}:{port}"
+        self.memory_gb = 1.0
 
     def start(self):
         os.makedirs(f"{self.cache}/tmp", exist_ok=True)
         cfg = f"{WORK}/glidefs{self.suffix}.toml"
         with open(cfg, "w") as f:
-            f.write(f'[cache]\ndir = "{self.cache}"\ndisk_size_gb = 30\nmemory_size_gb = 1.0\nssd_cache_size_gb = 10\n\n'
+            f.write(f'[cache]\ndir = "{self.cache}"\ndisk_size_gb = 30\nmemory_size_gb = {self.memory_gb}\nssd_cache_size_gb = 10\n\n'
                     f'[storage]\nurl = "s3://glide/data"\n\n[aws]\nendpoint = "http://127.0.0.1:7070"\nallow_http = "true"\n'
                     f'region = "us-east-1"\naccess_key_id = "{KEY}"\nsecret_access_key = "{KEYSECRET}"\n\n'
                     f'[servers.nbd]\nmax_s3_uploads = 16\napi_address = "{HOST}:{self.port}"\n\n[servers.ublk]\nnr_queues = 1\n')
