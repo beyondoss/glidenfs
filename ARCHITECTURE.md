@@ -113,7 +113,7 @@ start, restart, kill and give-up; a
 | --- | --- |
 | Supervisor dies | The kernel kills its processes (`PR_SET_PDEATHSIG`). The launcher starts a new one, which waits up to 5 s for the addresses. |
 | Process exits, panics or is killed | Reported; restarted with recovery, at once if it had been ready for 30 s, else after 0.1 s doubling to 30 s. |
-| Process hangs | No heartbeat for 30 s: killed, then as above. The heartbeat comes from the accept loop after it has taken the lease sweep's locks. A deadlock that leaves that loop running is not detected. |
+| Process hangs | No heartbeat for 30 s: killed, then as above. The heartbeat comes from the accept loop after it has taken the lease sweep's locks. That loop waits for no owner's log: its sweep of kept files leaves a busy owner for the next second. A deadlock that leaves that loop running is not detected. |
 | Process exceeds its memory | The cgroup kills it; the report says `killed for memory`; then as above. |
 | An export's process cannot be watched (its pipe, its status) or its cgroup is gone | Reported under its port and counted as that export's exit, so it is restarted and then given up. Only the launcher's pipe and `poll` end the whole server. |
 | Crash loop | Given up after 10 restarts in a row (5 if it never was ready): the listener closes and `DOWN PORT` is printed. Only a new supervisor starts it again. |

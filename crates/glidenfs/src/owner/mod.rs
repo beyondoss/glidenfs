@@ -3,8 +3,12 @@
 //! of it, the connections of the owners, and what each plain request is
 //! touching.
 //!
-//! Lock order: `gate`, then `table`, then `store`; none is held across a call
-//! into `core`, the disk or a connection.
+//! Lock order: `gate`, then an owner's log (a value of `applying`), then the
+//! map `applying`, then `store`, then `table`. `gate`, `store` and `table` are
+//! not held across a call into `core`, the disk or a connection; an owner's
+//! log is held for a whole change. So the map is held only to take a log out
+//! or to remove one, never while a log is waited for, and no thread holds two
+//! logs.
 //!
 //! Where the kernel answers `Flush`, the files the owner wrote are written
 //! out, then its mark moved and synced, then the kernel told ([`touched`]);
@@ -491,6 +495,19 @@ impl Ownership {
     #[cfg(test)]
     pub(crate) fn pass_for_test(&self, time: Millis) {
         self.skipped.fetch_add(time.0, Ordering::AcqRel);
+    }
+
+    /// The log of `owner`, for a test to hold as a long change does.
+    #[cfg(test)]
+    pub(crate) fn log_for_test(&self, owner: OwnerId) -> Result<Arc<Mutex<applied::Made>>> {
+        Ok(Arc::clone(lock(&self.applying)?.entry(owner).or_default()))
+    }
+
+    /// Whether somebody has come for `log`, which the caller holds: it has
+    /// taken it out of the map, or waits for it with the map in hand.
+    #[cfg(test)]
+    pub(crate) fn log_waited_for_for_test(&self, log: &Arc<Mutex<applied::Made>>) -> bool {
+        Arc::strong_count(log) > 2 || self.applying.try_lock().is_err()
     }
 
     /// The last table written, to tell whether a call wrote one.

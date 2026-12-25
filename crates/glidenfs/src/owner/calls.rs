@@ -276,16 +276,19 @@ impl Ownership {
     ) -> Result<Option<wire::Granted>> {
         // The mark's file is made while there may still be room for it, and is
         // on disk before the holder can send anything.
-        if let Reply::Granted { number, .. } = reply
-            && let Err(e) = lock(&self.store)?.ensure_mark(caller.owner)
-        {
-            crate::report::report(format_args!("grant refused, no mark file: {e}"));
-            let (_, effects) = self.step(Event::Release {
-                owner: caller.owner,
-                number,
-            })?;
-            self.apply(&export.core, effects)?;
-            return Ok(None);
+        if let Reply::Granted { number, .. } = reply {
+            // The store's guard goes with this statement: the release below
+            // writes the table under the same lock.
+            let marked = lock(&self.store)?.ensure_mark(caller.owner);
+            if let Err(e) = marked {
+                crate::report::report(format_args!("grant refused, no mark file: {e}"));
+                let (_, effects) = self.step(Event::Release {
+                    owner: caller.owner,
+                    number,
+                })?;
+                self.apply(&export.core, effects)?;
+                return Ok(None);
+            }
         }
         match reply {
             Reply::Granted {
@@ -368,8 +371,11 @@ impl Ownership {
     ) -> Result<wire::Answer<wire::Position>> {
         let caller = self.caller(export, args.session, principal, from)?;
         let owner = caller.owner;
-        if let Some(log) = lock(&self.applying)?.get(&owner) {
-            lock(log)?.known(args.known.0);
+        // Taken out first: the map is every owner's, and a change holds this
+        // log for as long as it runs.
+        let log = lock(&self.applying)?.get(&owner).map(Arc::clone);
+        if let Some(log) = log {
+            lock(&log)?.known(args.known.0);
         }
         let upto = Position(args.upto.seq.0);
         let (reply, effects) = self.step(Event::Sync { owner, upto })?;
