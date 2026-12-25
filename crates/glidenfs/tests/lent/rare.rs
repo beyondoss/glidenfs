@@ -928,6 +928,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             &dir.join("l").join("locked"),
             &in_b("locked"),
             &dir.join("unlent"),
+            &export.join("locked"),
         ),
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),

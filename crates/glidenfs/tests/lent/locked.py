@@ -213,5 +213,74 @@ def sqlite(path, seconds, number, reconnect):
     sys.exit(1 if bad or wrong or rows != acked or not acked else 0)
 
 
-commands = {"held": held, "ask": ask, "try": tried, "storm": storm, "sqlite": sqlite}
+def told(wrong):
+    for line in wrong:
+        print(f"LOCKED {line}", flush=True)
+    sys.exit(1 if wrong else 0)
+
+
+def same(wrong, what, got, want):
+    if got != want:
+        wrong.append(f"{what}: {got!r}, want {want!r}")
+
+
+def mapped(mine, theirs, server):
+    """What another wrote under a lock is read through a mapping made before
+    it, once locked; what is written to the mapping is at the server before
+    anybody else has the lock."""
+    a = os.open(mine, os.O_RDWR)
+    b = os.open(theirs, os.O_RDWR)
+    pages = mmap.mmap(a, 0)
+
+    def at_server(at, count):
+        with open(server, "rb") as file:
+            file.seek(at)
+            return file.read(count)
+
+    wrong = []
+    # Both pages are in this kernel before the other writes.
+    same(wrong, "first", pages[0:1] + pages[4096:4097], b"11")
+    for name, lock, at in (("fcntl", fcntl.lockf, 0), ("flock", fcntl.flock, 4096)):
+        lock(b, fcntl.LOCK_EX)
+        os.pwrite(b, b"2", at)
+        lock(b, fcntl.LOCK_UN)
+        lock(a, fcntl.LOCK_EX)
+        same(wrong, f"{name}: the mapping under the lock", pages[at : at + 1], b"2")
+        pages[at + 10 : at + 16] = b"mapped"
+        lock(a, fcntl.LOCK_UN)
+        same(wrong, f"{name}: the server after the unlock", at_server(at + 10, 6), b"mapped")
+        lock(b, fcntl.LOCK_EX)
+        same(wrong, f"{name}: the next holder", os.pread(b, 6, at + 10), b"mapped")
+        lock(b, fcntl.LOCK_UN)
+    told(wrong)
+
+
+def appended(mine, theirs, server):
+    """O_APPEND under a lock, after another sandbox made the file longer: the
+    position and the end are right, not only the bytes."""
+    a = os.open(mine, os.O_RDWR | os.O_APPEND)
+    os.pread(a, 5000, 0)
+    with open(theirs, "ab") as other:
+        other.write(b"b" * 5000)
+    wrong = []
+    fcntl.lockf(a, fcntl.LOCK_EX)
+    os.write(a, b"c" * 100)
+    at = os.lseek(a, 0, os.SEEK_CUR)
+    end = os.lseek(a, 0, os.SEEK_END)
+    fcntl.lockf(a, fcntl.LOCK_UN)
+    same(wrong, "position and end", (at, end), (10100, 10100))
+    with open(server, "rb") as file:
+        same(wrong, "the server", file.read(), b"x" * 5000 + b"b" * 5000 + b"c" * 100)
+    told(wrong)
+
+
+commands = {
+    "held": held,
+    "ask": ask,
+    "try": tried,
+    "storm": storm,
+    "sqlite": sqlite,
+    "mapped": mapped,
+    "appended": appended,
+}
 commands[sys.argv[1]](*sys.argv[2:])

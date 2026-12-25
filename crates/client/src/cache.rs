@@ -9,9 +9,9 @@
 //! - taking a file back: nothing is dropped, as dropping a name needs a lock a
 //!   waiting program holds; no new name or attribute is lent, and it is given
 //!   up only once all that was lent has run out;
-//! - a lock: forget the file before the program is told it has the lock, and
-//!   again before the server is told it is gone, which writes dirty mapped
-//!   pages back while the lock is still held;
+//! - a lock held at the server: forget the file before the program is told it
+//!   has the lock, and again before the server is told it is gone or weaker,
+//!   which writes dirty mapped pages back while the lock is still held;
 //! - a lock on a file not owned that has grown: then also store its last byte
 //!   ([`grown`]), so that an `O_APPEND` under the lock starts from the true end;
 //! - a new VMClock generation: forget every file, at the next request and on a

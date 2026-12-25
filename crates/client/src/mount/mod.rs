@@ -6,6 +6,7 @@ mod files;
 mod later;
 mod names;
 mod own;
+mod pages;
 mod replay;
 mod rule;
 mod worker;
@@ -59,6 +60,13 @@ enum Step {
     Park { seen: u64 },
     /// The server says not now: make it again after a pause.
     Again,
+    /// The kernel has to forget the pages of `node` first; `grown` moves its
+    /// length up. The call is made again after.
+    Pages {
+        node: NodeId,
+        grown: Option<pages::Last>,
+        then: rule::Forgotten,
+    },
 }
 
 impl Step {
@@ -153,6 +161,7 @@ pub struct Mount {
     /// The verifier of each folder that is being listed.
     listings: Mutex<HashMap<NodeId, [u8; 8]>>,
     later: OnceLock<later::Later>,
+    pages: OnceLock<pages::Pages>,
     link: Mutex<Option<Arc<crate::link::Link>>>,
     /// Held while a lent folder's names are learnt.
     filling: Mutex<()>,
@@ -193,6 +202,7 @@ impl Mount {
             opens: Mutex::default(),
             listings: Mutex::default(),
             later: OnceLock::new(),
+            pages: OnceLock::new(),
             link: Mutex::default(),
             filling: Mutex::default(),
             asked: Mutex::default(),
@@ -215,11 +225,13 @@ impl Mount {
                 }
             }
         }
+        let notifier = Arc::new(notifier);
         let notices = mount.owner.notices();
+        let listings = Arc::clone(&notifier);
         thread::Builder::new().spawn(move || {
             loop {
                 let node = notices.next();
-                if let Err(e) = notifier.inode(node.0) {
+                if let Err(e) = listings.inode(node.0) {
                     log(format_args!("the kernel kept a listing of {}: {e}", node.0));
                 }
             }
@@ -236,10 +248,10 @@ impl Mount {
                 None => mount.over(unique),
             }
         })?;
-        mount
-            .later
-            .set(later)
-            .map_err(|_| io::Error::other("started twice"))?;
+        let pages = pages::Pages::start(&notifier, &later)?;
+        let twice = || io::Error::other("started twice");
+        mount.later.set(later).map_err(|_| twice())?;
+        mount.pages.set(pages).map_err(|_| twice())?;
         Ok(mount)
     }
 
@@ -342,6 +354,27 @@ impl Mount {
             Step::Park { seen } => {
                 drop(asked);
                 self.park(request, seen);
+            }
+            Step::Pages { node, grown, then } => {
+                drop(asked);
+                // Writing pages out is a change of the file, which whatever
+                // this call holds at the server must not be in the way of.
+                self.let_go(unique);
+                self.remember(unique, |note| note.forgotten = Some(then));
+                // A signal that would end a wait for another's lock would here
+                // leave the lock held, or not let go: only a kill does, and
+                // the program's close lets go.
+                let Some(waiting) = request.wait_until_killed() else {
+                    return self.over(unique);
+                };
+                match self.pages.get() {
+                    Some(pages) => pages.forget(pages::Forget {
+                        node,
+                        grown,
+                        waiting,
+                    }),
+                    None => drop(waiting),
+                }
             }
             Step::Again => {
                 drop(asked);

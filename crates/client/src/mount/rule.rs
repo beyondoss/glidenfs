@@ -29,6 +29,18 @@ pub(super) struct Note {
     /// Since when, and whether the length of the wait was said.
     pub(super) put_off: Option<Instant>,
     pub(super) told: bool,
+    /// The last time the kernel forgot the file's pages for this call.
+    pub(super) forgotten: Option<Forgotten>,
+}
+
+/// Why a lock call had the kernel forget a file's pages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Forgotten {
+    /// Mapped writes are out: the server may be told the lock is gone, or
+    /// smaller.
+    Written,
+    /// The lock is had: the program may be told.
+    Locked,
 }
 
 /// Ids in chains that stand for a name, which is what a change of names is
