@@ -93,6 +93,12 @@ impl Made {
         self.created.get(&id).map(|(_, object)| *object)
     }
 
+    /// What the create at `at` made under `id`, if it is still told apart.
+    pub(crate) fn made_at(&self, id: u64, at: u64) -> Option<ObjectId> {
+        let made = self.created.get(&id).filter(|(seq, _)| *seq == at);
+        made.map(|(_, object)| *object)
+    }
+
     /// What the holder's own id `id` names: something it made, or keeps.
     pub(crate) fn named(&self, id: u64) -> Option<ObjectId> {
         self.get(id).or_else(|| self.kept.get(&id).copied())

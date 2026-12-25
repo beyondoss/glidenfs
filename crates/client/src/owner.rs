@@ -17,7 +17,7 @@ use crate::{
 use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, NodeId, OwnerId, Position,
-    holder::{Answer, Call, Clock, Due, Event, Holder, Tell, log_end, named_by_handle},
+    holder::{Answer, Call, Clock, Due, Event, Holder, Tell, heard, log_end, named_by_handle},
 };
 use glidenfs_wire::{
     attr::Time,
@@ -72,6 +72,9 @@ pub(crate) struct State {
     /// The creates still in the ring whose object the server has given no
     /// handle for: the ring is not let go past the first.
     unhandled: BTreeMap<Position, NodeId>,
+    /// How far the server last said it has applied, which the holder takes
+    /// only as far as [`heard`] lets it.
+    said: Position,
     /// Objects the log made, by the entry that did, until that is durable.
     unsynced: BTreeMap<NodeId, Position>,
     /// The durable position `unsynced` was last swept to.
@@ -111,6 +114,7 @@ impl Owner {
             tree,
             parked: Vec::new(),
             unhandled: BTreeMap::new(),
+            said: Position(0),
             unsynced: BTreeMap::new(),
             swept: Position(0),
             waiting: 0,
@@ -201,6 +205,7 @@ impl Owner {
                 state.tree.new_log()?;
                 state.unhandled.clear();
                 state.unsynced.clear();
+                state.said = Position(0);
                 state.ends += 1;
                 self.stir(&mut state);
                 std::mem::take(&mut state.parked)
@@ -233,6 +238,7 @@ impl Owner {
         state.tree.new_log()?;
         state.unhandled.clear();
         state.unsynced.clear();
+        state.said = Position(0);
         self.stir(&mut state);
         Ok(true)
     }
@@ -343,6 +349,7 @@ impl Owner {
                 .iter()
                 .map(|g| (g.number, g.node.clone()))
                 .collect();
+            let event = state.heard(event);
             let tell = state.owned.event(event, clock)?;
             let after = state.owned.holder().losses;
             if after != before {
@@ -351,6 +358,7 @@ impl Owner {
                 state.losses.store(after, Ordering::Release);
                 state.tree.forget_unsent();
                 state.unhandled.clear();
+                state.said = Position(0);
             }
             // What was lent under a grant that is gone, however it went.
             let grants = &state.owned.holder().grants;
@@ -400,6 +408,13 @@ impl Owner {
                 None => state.unhandled.retain(|_, waiting| *waiting != node),
             }
         }
+        // What a handle held back is applied now.
+        let applied = state.owned.holder().applied;
+        let said = state.said;
+        if said > applied {
+            let upto = state.bounded(said);
+            state.owned.event(Event::Position { upto }, self.clock())?;
+        }
         let end = log_end(state.owned.holder());
         let waiting = state.unhandled.keys().next();
         let upto = waiting.map_or(end, |p| Position(p.0.saturating_sub(1)));
@@ -410,6 +425,36 @@ impl Owner {
 }
 
 impl State {
+    /// `said`, as far as the holder may take it.
+    fn bounded(&self, said: Position) -> Position {
+        let first = self.unhandled.keys().next().copied();
+        heard(said, self.owned.holder().base, first)
+    }
+
+    /// The server's word on how far the log is, as the holder takes it.
+    fn heard(&mut self, event: Event) -> Event {
+        match event {
+            Event::Position { upto } => {
+                self.said = self.said.max(upto);
+                Event::Position {
+                    upto: self.bounded(upto),
+                }
+            }
+            Event::Synced { upto } => Event::Synced {
+                upto: self.bounded(upto),
+            },
+            // The server begins again from here: what it said before is void.
+            Event::Greeted { boot, upto } => {
+                self.said = upto;
+                Event::Greeted {
+                    boot,
+                    upto: self.bounded(upto),
+                }
+            }
+            other => other,
+        }
+    }
+
     /// Show a change the ring holds, and hold the ring for a handle it needs.
     fn show(
         &mut self,

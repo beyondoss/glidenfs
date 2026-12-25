@@ -255,6 +255,21 @@ fn a_new_object_is_named_by_id_until_its_create_is_durable() {
     assert!(holder::named_by_handle(None, Position(0)));
 }
 
+/// What the server says it has is taken only up to the first create with no
+/// handle, or the answer that gives it is never asked for again.
+#[test]
+fn a_holder_takes_no_create_as_applied_without_its_handle() {
+    let heard = |said, durable, unmade: Option<u64>| {
+        holder::heard(Position(said), Position(durable), unmade.map(Position)).0
+    };
+    assert_eq!(heard(9, 2, Some(5)), 4);
+    assert_eq!(heard(5, 4, Some(5)), 4);
+    assert_eq!(heard(4, 2, Some(5)), 4);
+    assert_eq!(heard(9, 2, None), 9);
+    // Durable already: nothing sends it again, so it holds nothing back.
+    assert_eq!(heard(9, 5, Some(5)), 9);
+}
+
 /// A client that keeps working in a folder asks for it while its own request is
 /// there.
 #[test]

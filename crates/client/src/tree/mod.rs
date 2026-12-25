@@ -785,9 +785,10 @@ impl Tree {
                 })?;
                 // Nothing made here has names the tree does not know.
                 self.known(object)?.names.complete = true;
-                if let glidenfs_wire::owner::New::Symlink { target } = new {
-                    self.known(object)?.target = Some(target.0.to_vec());
-                }
+            }
+            // Text is memory: one kept from an earlier worker has lost it.
+            if let glidenfs_wire::owner::New::Symlink { target } = new {
+                self.known(object)?.target = Some(target.0.to_vec());
             }
             self.name(folder, name.0, object)?;
         }

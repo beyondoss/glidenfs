@@ -24,6 +24,28 @@ pub fn leaves(position: Position, durable: Position, unhandled: Option<Position>
     position.0 <= durable.0 && !awaited && handled
 }
 
+/// How much of what the server says it has (`said`) the holder takes: never
+/// past a create it has no handle for (`unhandled`, the first such). The
+/// answer that gave the handle may be lost, with the worker or the connection,
+/// and only an entry the holder still counts as unsent is sent and answered
+/// again. So a create is applied, or durable, only together with its handle.
+/// One already durable (at or before `durable`) is left out: nothing sends it
+/// again, and holding back for it would stop the log for good.
+pub fn heard(said: Position, durable: Position, unhandled: Option<Position>) -> (result: Position)
+    ensures
+        result.0 <= said.0,
+        unhandled matches Some(first) ==> durable.0 < first.0 && first.0 <= said.0 ==> result.0
+            == first.0 - 1,
+        unhandled matches Some(first) ==> !(durable.0 < first.0 && first.0 <= said.0) ==> result
+            == said,
+        unhandled is None ==> result == said,
+{
+    match unhandled {
+        Some(first) if durable.0 < first.0 && first.0 <= said.0 => Position(first.0 - 1),
+        _ => said,
+    }
+}
+
 /// Whether an object's handle may name it in anything sent. `create` is where
 /// the entry that made it is, if this log made it. Until the server holds that
 /// durably (`durable`), a crash of the server can undo the object and the repeat

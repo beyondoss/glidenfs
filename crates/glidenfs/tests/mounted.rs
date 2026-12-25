@@ -138,6 +138,8 @@ struct Program {
     made: u32,
     /// What it did, one line a step, off the mount: read when a run fails.
     steps: File,
+    /// Where that and what a wrong read leaves are.
+    beside: PathBuf,
 }
 
 impl Program {
@@ -295,16 +297,57 @@ impl Program {
         }
         let mut read = vec![0; held.bytes.len()];
         held.file.read_exact_at(&mut read, 0)?;
-        check(
-            || "the held file reads otherwise".into(),
-            read == held.bytes,
-        )?;
+        if read != held.bytes {
+            let path = held.path.clone();
+            return Err(self.otherwise("the held file", path.as_deref(), &read, &held.bytes));
+        }
         if let Some(path) = &held.path {
             self.model
                 .insert(path.clone(), Node::File(held.bytes.clone()));
         }
         self.held = Some(held);
         Ok(())
+    }
+
+    /// Keep what was read, what was written, what the server's disk has and
+    /// what a second read says with the guest's cached pages dropped.
+    fn otherwise(&self, what: &str, path: Option<&Path>, read: &[u8], written: &[u8]) -> io::Error {
+        let at = read.iter().zip(written).position(|(a, b)| a != b);
+        let mut said = format!(
+            "{what} reads otherwise: {} bytes, {} written, first other at {at:?}",
+            read.len(),
+            written.len()
+        );
+        let kept = |name: &str, bytes: &[u8]| fs::write(self.beside.join(name), bytes);
+        let after = || -> io::Result<String> {
+            kept("read.bin", read)?;
+            kept("written.bin", written)?;
+            let Some(path) = path else {
+                return Ok("; no name".into());
+            };
+            let export = PathBuf::from(fs::read_to_string(self.beside.join("export"))?);
+            let work = self.mount.file_name().unwrap_or_default();
+            let there = fs::read(export.join("v000").join(work).join(path))?;
+            kept("server.bin", &there)?;
+            let file = File::open(self.at(path))?;
+            rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed)?;
+            let mut again = Vec::new();
+            (&file).read_to_end(&mut again)?;
+            kept("again.bin", &again)?;
+            Ok(format!(
+                "; server {} bytes, as written {}; read again {} bytes, as written {}, ino {}",
+                there.len(),
+                there == written,
+                again.len(),
+                again == written,
+                std::os::unix::fs::MetadataExt::ino(&file.metadata()?),
+            ))
+        };
+        match after() {
+            Ok(more) => said.push_str(&more),
+            Err(e) => said.push_str(&format!("; then {e}")),
+        }
+        io::Error::other(said)
     }
 
     fn say(&mut self, what: std::fmt::Arguments<'_>) -> io::Result<()> {
@@ -365,10 +408,11 @@ impl Program {
                     let mut read = Vec::new();
                     self.say(format_args!("read {path:?}"))?;
                     File::open(self.at(&path))?.read_to_end(&mut read)?;
-                    check(
-                        || format!("{} reads otherwise", path.display()),
-                        read == self.bytes_of(&path),
-                    )?;
+                    let written = self.bytes_of(&path);
+                    if read != written {
+                        let what = path.display().to_string();
+                        return Err(self.otherwise(&what, Some(&path), &read, &written));
+                    }
                 }
             }
             10 => {
@@ -409,6 +453,7 @@ fn program(dir: &Path, seconds: u64) -> io::Result<()> {
         mount,
         model: Tree::new(),
         held: None,
+        beside: dir.to_owned(),
         dice: Dice(seed),
         made: 0,
         steps: OpenOptions::new()
@@ -589,6 +634,11 @@ fn evidence(server: &Path) -> io::Result<()> {
         .args(["-exec", "cp", "--parents", "{}"])
         .arg(&kept)
         .arg(";")
+        .status()?;
+    Command::new("cp")
+        .arg("-a")
+        .arg(server.join("v000"))
+        .arg(&kept)
         .status()?;
     Ok(())
 }
@@ -820,6 +870,7 @@ fn parent() -> io::Result<()> {
     let supervisor = mounted(&dir, &target, address)?;
     let result = programs(&dir, &mut server);
     if result.is_err() {
+        println!("MOUNTED evidence {}", dir.display());
         evidence(server.root())?;
     }
     let ended = unmounted(&target, supervisor);

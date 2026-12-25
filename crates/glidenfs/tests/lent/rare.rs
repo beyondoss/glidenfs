@@ -907,6 +907,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             renamed_across(&dir.join("v").join("across"), &in_b("across"), &across)
         }
         "answerable" => only_what_runs(&in_a("answerable"), &export.join("answerable")),
+        "unanswered" => super::unanswered::run(dir, &export),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
         "loaded" => {
             fs::create_dir(in_a("loaded"))?;

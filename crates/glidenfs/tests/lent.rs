@@ -26,6 +26,8 @@ mod server;
 mod signalled;
 #[path = "lent/stale.rs"]
 mod stale;
+#[path = "lent/unanswered.rs"]
+mod unanswered;
 #[path = "lent/waiting.rs"]
 mod waiting;
 
@@ -443,6 +445,15 @@ fn asks_to_borrow(record: &[u8]) -> bool {
 /// What the relay holds each request for while the file `slow` is there.
 const SLOWED: Duration = Duration::from_millis(100);
 
+/// Whether `record` applies a change that says `naming`.
+fn applies(record: &[u8], naming: &[u8]) -> bool {
+    let words = [(16, PROGRAM), (24, procedure::APPLY)];
+    words
+        .iter()
+        .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
+        && record.windows(naming.len()).any(|w| w == naming)
+}
+
 /// Send `record` once the file `there` is gone.
 fn kept_while(to: Arc<Mutex<TcpStream>>, there: PathBuf, record: Vec<u8>) {
     thread::spawn(move || {
@@ -465,6 +476,7 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     let slow = cut.with_file_name("slow");
     let unlent = cut.with_file_name("unlent");
     let (stall, stalled) = (cut.with_file_name("stall"), cut.with_file_name("stalled"));
+    let lose = cut.with_file_name("lose");
     let to = Arc::new(Mutex::new(to));
     while let Ok(chunk) = record(&mut from) {
         while cut.exists() {
@@ -488,6 +500,12 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
             // Said before the request leaves, so before any answer to it.
             kept.store(true, Ordering::Release);
             if fs::rename(&hold, &held).is_err() {
+                kept.store(false, Ordering::Release);
+            }
+        }
+        if fs::read(&lose).is_ok_and(|naming| applies(&chunk, &naming)) {
+            kept.store(true, Ordering::Release);
+            if fs::rename(&lose, &held).is_err() {
                 kept.store(false, Ordering::Release);
             }
         }
@@ -527,7 +545,8 @@ fn answered(mut from: TcpStream, mut to: TcpStream, cut: &Path, kept: &AtomicBoo
 }
 
 /// A way to the server that carries nothing while the file `cut` is there, asks
-/// it to lend nothing while `unlent` beside it is, and
+/// it to lend nothing while `unlent` beside it is, holds the answers from the
+/// APPLY that `lose` names as `hold` does, and
 /// keeps back the answers of the connection whose request the file `hold` beside
 /// it asks for, while the file `held` is there.
 fn through(server: SocketAddr, cut: PathBuf) -> io::Result<SocketAddr> {
@@ -596,6 +615,12 @@ fn parent() -> io::Result<()> {
         let v = mounted_saying(&dir, "v", way, Some(said))?;
         rare::run(&dir, "putoff", server.id())?;
         unmounted(&dir, "v", v)?;
+    }
+    if wanted("unanswered") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let r = mounted(&dir, "r", way)?;
+        rare::run(&dir, "unanswered", server.id())?;
+        unmounted(&dir, "r", r)?;
     }
     if wanted("shared") {
         let status = again("program")?

@@ -247,7 +247,15 @@ impl Ownership {
         })?;
         self.apply(&export.core, effects)?;
         let Reply::Apply { seq } = reply else {
-            return not_next(reply, caller.boot);
+            // A create that ran is sent again by a holder that never read its
+            // handle: the answer has it again.
+            let again = match args.change {
+                wire::Change::Create { id, .. } => {
+                    made.made_at(id.0, seq.0).map(|object| (id, object))
+                }
+                _ => None,
+            };
+            return not_next(reply, caller.boot, again);
         };
         lock(&self.table)?.unreplayed.remove(&owner);
         let ran = match (lent.as_mut(), planned) {
@@ -436,12 +444,12 @@ impl Outcome {
 }
 
 /// The answer to a change that is not the one to run.
-fn not_next(reply: Reply, boot: u64) -> Result<Ran> {
+fn not_next(reply: Reply, boot: u64, made: Option<(wire::Made, ObjectId)>) -> Result<Ran> {
     match reply {
         // Not the next: the holder sends from what is answered here.
         Reply::Position { upto } => Ok(Ran::Done {
             upto: position(boot, upto.0),
-            made: None,
+            made,
         }),
         Reply::Failed {
             position: at,
