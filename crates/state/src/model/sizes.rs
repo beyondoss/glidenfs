@@ -120,7 +120,7 @@ impl Host<M> for Server {
                         kind: ObjectKind::File,
                         fd: 5,
                     },
-                    data: 6,
+                    data: Some(6),
                 }
             }
             Work::Build { .. } => Done::Built {

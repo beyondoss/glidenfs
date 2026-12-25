@@ -98,6 +98,7 @@ def workload():
     op("symlink", path="sl", target="fs")
     op("link", old="sl", new="sl.lnk")  # a second name of the link itself
     op("remove", path="sl")
+    op("mkfifo", path="pp")  # made under a private name and renamed, unlike a folder or symlink
     op("link", old="fs", new="fs.lnk")
     op("write", path="fs.lnk", off=65536, len=4096, stable=FILE_SYNC)
     op("remove", path="fs.lnk")
@@ -232,6 +233,8 @@ class World:
                 node.mode.add(mode & ACL_LEAVES)  # unanswered: as ext4 made it
         elif k == "mkdir":
             ns[o["path"]] = Node("d")
+        elif k == "mkfifo":
+            ns[o["path"]] = Node("p")
         elif k == "symlink":
             ns[o["path"]] = Node("l", o["target"])
         elif k == "remove":
@@ -330,7 +333,7 @@ def worlds(acks):
 
 
 def match(obs, world):
-    """Reasons `obs` (path -> ('d',) | ('l', target) | ('f', size, bytes[, mode])) is not `world`; [] if it is.
+    """Reasons `obs` (path -> ('d',) | ('p',) | ('l', target) | ('f', size, bytes[, mode])) is not `world`; [] if it is.
     An observation made over the wire has no mode."""
     why = []
     for p in sorted(set(obs) | set(world.ns)):

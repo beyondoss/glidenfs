@@ -3,6 +3,7 @@
 //! refused, never guessed.
 use super::execute::Pinned;
 use super::redo::{MADE, made_value};
+use super::staged::staged_name;
 use super::*;
 use crate::owner::{
     Ownership,
@@ -194,7 +195,8 @@ impl Volume {
                 let (folder, dir) = Self::folder(first()?)?;
                 lent.made.room()?;
                 let mark = made_value(lent.owner, id.0);
-                let pin = self.create_whole(&dir, name, new, (mode, uid, gid), &mark)?;
+                let at: (ObjectId, &File) = (folder, &dir);
+                let pin = self.create_whole(at, name, new, (mode, uid, gid), &mark)?;
                 Self::dated(lent, &pin)?;
                 Self::dated(lent, &dir)?;
                 return Ok(Some(self.made_at(lent, pin, folder, id.0)?));
@@ -584,9 +586,9 @@ impl Volume {
 
     /// Make `new` complete, then give it `name`: a name implies a whole
     /// object.
-    fn create_whole(
+    pub(super) fn create_whole(
         &self,
-        dir: &File,
+        (folder, dir): (ObjectId, &File),
         name: &[u8],
         new: wire::New<'_>,
         (mode, uid, gid): (u32, u32, u32),
@@ -607,9 +609,9 @@ impl Volume {
             wire::New::Fifo {} => Staged::Special(fs::FileType::Fifo),
             wire::New::Socket {} => Staged::Special(fs::FileType::Socket),
         };
-        let mut staged = glidenfs_state::STAGED_PREFIX.to_vec();
-        staged.extend_from_slice(format!("{:016x}", u64::from_be_bytes(random()?)).as_bytes());
-        disk::entry::stage(&server, dir, &staged, &what)?;
+        let staged = staged_name()?;
+        self.staging(&server, folder, &staged)?;
+        disk::entry::stage(&server, dir, &staged, &what).inspect_err(|_| self.unstaged(&staged))?;
         let publish = || {
             let pin = disk::server::lookup(&server, dir, &staged, None)?;
             if matches!(what, Staged::Folder) {
@@ -620,7 +622,9 @@ impl Volume {
             if !matches!(what, Staged::Symlink(_)) {
                 disk::entry::mode(&server, &pin, mode)?;
             }
+            durable::fault::hit(durable::fault::Point::Created)?;
             disk::entry::rename(&server, (dir, &staged), (dir, name), RenameFlags::NOREPLACE)?;
+            self.unstaged(&staged);
             Ok(pin)
         };
         publish().inspect_err(|_| {
@@ -628,8 +632,9 @@ impl Volume {
                 Staged::Folder => AtFlags::REMOVEDIR,
                 Staged::Symlink(_) | Staged::Special(_) => AtFlags::empty(),
             };
-            if let Err(e) = disk::server::unlink(&server, dir, &staged, flags) {
-                crate::report::report(format_args!("a staged object was left: {e}"));
+            match disk::server::unlink(&server, dir, &staged, flags) {
+                Ok(()) => self.unstaged(&staged),
+                Err(e) => crate::report::report(format_args!("a staged object was left: {e}")),
             }
         })
     }
@@ -687,7 +692,7 @@ impl Volume {
     }
 }
 
-fn kept_folder_name() -> Vec<u8> {
+pub(super) fn kept_folder_name() -> Vec<u8> {
     let mut name = glidenfs_state::STAGED_PREFIX.to_vec();
     name.extend_from_slice(KEPT);
     name
