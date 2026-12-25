@@ -665,7 +665,7 @@ const SHARDS: [&[&str]; 4] = [
         "refused",
         "loaded",
     ],
-    &["stale", "silence", "locked", "names"],
+    &["stale", "silence", "locked", "names", "crossed"],
     &[
         "signalled",
         "left",
