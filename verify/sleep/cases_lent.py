@@ -85,7 +85,7 @@ def lent(b, plant, cycles):
     mark = L.mark()
     for key, v in vols.items():
         if key[2]:
-            L.wait(v, r"-> Asleep", 0, 600)
+            L.wait_phase(v, "Asleep", 600)
     time.sleep(100)  # past the lease, on every volume, slept or not
     for key, v in vols.items():
         unsent, first, sleeps = key

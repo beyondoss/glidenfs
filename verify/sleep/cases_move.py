@@ -31,6 +31,8 @@ def take(service, old, new):
     """Off the old server's wire (it keeps it to itself, so that it can still be asked), onto the new one's."""
     sh("ip", "-n", old, "addr", "del", f"{service}/16", "dev", "eth0")
     sh("ip", "-n", old, "addr", "add", f"{service}/32", "dev", "lo")
+    # Moving an address moves the traffic: a client that still has the old link address is not heard there.
+    inside(old, "iptables", "-I", "INPUT", "-i", "eth0", "-d", service, "-j", "DROP")
     give(service, new)
 
 

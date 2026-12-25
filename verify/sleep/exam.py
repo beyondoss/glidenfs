@@ -270,7 +270,7 @@ def update(b, plant, cycles):
     def replaced():
         held.guest.run("os.chdir('/mnt/s'); fd = os.open('lk', os.O_RDWR | os.O_CREAT, 0o644); fcntl.flock(fd, fcntl.LOCK_EX); "
                        "os.pwrite(fd, b'one', 0); os.fsync(fd)")
-        L.wait(asleep, r"-> Asleep", 0)
+        L.wait_phase(asleep, "Asleep")
         L.gate("rest", resting)
         null_call(resting.port)
         L.arrived("rest", resting)
@@ -426,7 +426,7 @@ def storage(b, plant, cycles):
             "and a node with an empty cache reads every file", at_release)
 
     def at_wake():
-        L.wait(v, r"-> Asleep", 0)
+        L.wait_phase(v, "Asleep")
         b.gfs.restart_empty()
         token = L.kept(v)
         b.s3_down()
@@ -519,7 +519,7 @@ def stranger(b, plant, cycles):
     serving(b, L, [v, other])
 
     def calls():
-        L.wait(v, r"-> Asleep", 0)
+        L.wait_phase(v, "Asleep")
         got = []
         for source in (STRANGER, other.peer):
             mark = L.mark()
