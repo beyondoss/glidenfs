@@ -1,9 +1,10 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ACROSS, ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LENT_AGAIN, LOCAL, LOST, OPEN,
-    RACED, REBOOTED, REOPENED, REPLAYED, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO,
-    check,
+    ACROSS, ALONE, ASIDE, CLOSED, CUT, DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HANDED,
+    HANDED_KEPT, KEPT, LAPSED, LATE, LENT_AGAIN, LOCAL, LOST, OPEN, PAST, RACED, REBOOTED,
+    RECOVERED, REOPENED, REPLAYED, RESTARTED, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED,
+    TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -707,4 +708,60 @@ fn a_name_that_changes_under_a_move() {
         ..NOTHING
     };
     check(scenario, &[RACED, RUNS_SWAPPED]);
+}
+
+/// Files deleted while open, one place to keep them: the next delete goes to
+/// the server, a close gives the place back, and the grant goes back with one
+/// kept.
+#[test]
+fn kept_files() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 2,
+        unlinks: 2,
+        shuts: true,
+        keeps_most: 1,
+        fsyncs: 1,
+        ..NOTHING
+    };
+    check(scenario, &[KEPT, PAST, CLOSED, GIVEN_BACK]);
+}
+
+/// A file deleted while open is handed over, the grant goes back, the program
+/// closes it and the server forgets it; an ADOPT of it comes again, late.
+#[test]
+fn kept_files_forgotten() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        unlinks: 1,
+        shuts: true,
+        keeps_most: 1,
+        dups: 1,
+        ..NOTHING
+    };
+    check(scenario, &[KEPT, HANDED_KEPT, FORGOTTEN, LATE]);
+}
+
+/// The holder's process and the server crash with files kept.
+#[test]
+fn kept_files_and_crashes() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 2,
+        unlinks: 2,
+        keeps_most: 1,
+        fsyncs: 1,
+        crashes: 1,
+        restarts: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[KEPT, PAST, RECOVERED, RESTARTED]);
 }

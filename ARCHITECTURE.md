@@ -2256,7 +2256,9 @@ until a name in the folder moves or goes or the grant ends.
 * RELEASE answers the lent folder's change attribute.
 * A file removed while open keeps a hidden name. ADOPT makes it an ordinary
   open; the name goes once its owner holds no grant and nobody has the file
-  open (looked at once a second after a grant ends, and after a restart).
+  open (looked at once a second after a grant ends, and after a restart;
+  the decision is `ownership::forgets`, and what is open is asked only with
+  the owner's log held and no grant seen, so an ADOPT cannot slip between).
 * An owner whose client has lapsed is ended after a day of silence, and the
   longest silent past 128 of them
   ([`expiry`](crates/kernels/src/ownership/expiry.rs), Verus).

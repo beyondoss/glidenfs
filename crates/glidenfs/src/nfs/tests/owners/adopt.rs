@@ -531,6 +531,105 @@ fn a_kept_file_is_adopted_and_goes_with_its_last_open() -> Result<()> {
     Ok(())
 }
 
+/// An owner's holder removes `lent/{name}`, keeping it open as `Made(7)`.
+fn keep_open(fixture: &Fixture, holder: &mut Client, name: &[u8]) -> Result<wire::GrantId> {
+    let grant = fixture.grant(holder)?.ok_or(ACCESS)?.grant;
+    let lent = fixture.lent_handle()?;
+    let remove = wire::ApplyArgs {
+        session: wire::SessionId(holder.session),
+        grant,
+        at: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(1),
+        },
+        time: glidenfs_wire::attr::Time {
+            seconds: 1,
+            nanos: 0,
+        },
+        change: wire::Change::Remove {
+            parent: wire::Object::Held {
+                handle: Bytes(&lent),
+            },
+            name: Bytes(name),
+            directory: false,
+            keep: Some(wire::Made(7)),
+        },
+    };
+    let mut results = Output::default();
+    let applied: Answer<wire::Apply> =
+        fixture.ask(holder, procedure::APPLY, &remove, &mut results)?;
+    assert!(matches!(applied, Answer::Done(wire::Apply::Taken(_))));
+    Ok(grant)
+}
+
+/// The sweep of kept files asks what is open only once nothing more of the
+/// owner's can be handed over: a file adopted while it works on another
+/// owner's keeps its name.
+#[test]
+fn a_kept_file_adopted_during_the_sweep_stays() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("lent/one"), b"x")?;
+    fs::write(fixture.root.join("lent/two"), b"x")?;
+    let calls = Arc::new(Calls::default());
+    let mut first = owner(&fixture, &calls)?;
+    let grant = keep_open(&fixture, &mut first, b"one")?;
+    fixture.release(&mut first, grant)?;
+    let mut second = fixture.client(3, b"second")?;
+    second.bindings.pusher = Some(Arc::clone(&calls) as Arc<dyn Pusher>);
+    assert!(matches!(
+        fixture.hello(&mut second, OWNER + 1, 1)?,
+        Answer::Done(wire::Hello::Unknown)
+    ));
+    let mut grant = keep_open(&fixture, &mut second, b"two")?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    // The one the sweep comes to first is held up; the other one adopts.
+    let names = fixture.export.volume.kept_names()?;
+    let blocker = names.first().ok_or(BAD_STATE)?.0;
+    let mut adopter = second;
+    if blocker == OWNER + 1 {
+        fixture.release(&mut adopter, grant)?;
+        grant = fixture.grant(&mut first)?.ok_or(ACCESS)?.grant;
+        adopter = first;
+    }
+    let log = Arc::clone(
+        crate::sync::lock(&owners.applying)?
+            .entry(OwnerId(blocker))
+            .or_default(),
+    );
+    let held = crate::sync::lock(&log)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let sweep = scope.spawn(|| owners.tick(&fixture.export));
+        // The sweep has the blocker's log in hand and waits for it.
+        let from = std::time::Instant::now();
+        while Arc::strong_count(&log) < 3 {
+            assert!(from.elapsed().as_secs() < 30, "the sweep never came");
+            std::thread::yield_now();
+        }
+        let args = wire::AdoptArgs {
+            session: wire::SessionId(adopter.session),
+            grant,
+            opens: wire::List::new(vec![wire::AdoptOpen {
+                id: 1,
+                file: wire::Object::Created { id: wire::Made(7) },
+                access: 1,
+            }])
+            .ok_or(BAD_STATE)?,
+            locks: wire::List::new(Vec::new()).ok_or(BAD_STATE)?,
+        };
+        let mut results = Output::default();
+        let adopted: Answer<wire::Adopted> =
+            fixture.ask(&mut adopter, procedure::ADOPT, &args, &mut results)?;
+        assert!(matches!(adopted, Answer::Done(_)));
+        fixture.release(&mut adopter, grant)?;
+        drop(held);
+        sweep.join().map_err(|_| BAD_STATE)
+    })?;
+    let left = fixture.export.volume.kept_names()?;
+    assert_eq!(left.len(), 1, "the file that is open keeps its name");
+    assert_ne!(left.first().ok_or(BAD_STATE)?.0, blocker);
+    Ok(())
+}
+
 /// Under a grant an open is made without asking permission. Where no folder is
 /// lent there is no grant to make it under: a file nobody may open stays shut.
 #[test]

@@ -14,7 +14,10 @@
 //! assumption a holder that never answers a recall (`mute`) needs: it is
 //! overdue a lease after someone waits, and ended a lease later.
 //!
-//! What is left out is listed in `ownership`'s header.
+//! What is left out is listed in `ownership`'s header. Of deleted files also:
+//! a sandbox's death closing what it had open, and the order in which the
+//! server's sweep reads the grants and the opens: it is one step here, as it
+//! is under the owner's log.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]
 use std::collections::BTreeSet;
 
@@ -28,7 +31,7 @@ use glidenfs_kernels::ownership::{
 };
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
-use world::{Action, At, Change, Flight, Msg, Paused, Scenario, World, id_of, oid};
+use world::{Action, At, Change, Flight, IDS, Keep, Msg, Paused, Scenario, World, id_of, oid};
 
 struct Owned(Scenario);
 
@@ -71,6 +74,21 @@ impl Owned {
                     out.push(Action::Border(h, at));
                 }
             }
+            if w.left.unlinks > 0 {
+                out.push(Action::Unlink(h, at));
+            }
+        }
+        // A loss leaves nothing of an open file to close.
+        if s.shuts && !side.h.lost && w.deleted_open(h).next().is_some() {
+            out.push(Action::Shut(h));
+        }
+        if s.shuts
+            && !side.h.lost
+            && !side.no_session
+            && side.h.grants.is_empty()
+            && w.deleted_open(h).any(|c| w.handed.contains(&c.id))
+        {
+            out.push(Action::ShutHanded(h));
         }
         for &at in s.files[h] {
             if s.looks {
@@ -504,6 +522,35 @@ fn room(m: &Owned, w: &World) -> bool {
     w.server.grants.len() as u64 <= m.0.room
 }
 
+/// The server keeps no more deleted files for an owner than a GRANT counts
+/// against, and keeps each of them once.
+fn kept_within(m: &Owned, w: &World) -> bool {
+    let kept = |c: &&Change| c.keep == Keep::One;
+    w.disk.iter().filter(kept).all(|c| {
+        let owner = c.by + IDS * u64::from(c.epoch);
+        let once = w
+            .disk
+            .iter()
+            .filter(|d| d.by == c.by && d.id == c.id && d.epoch == c.epoch);
+        w.kept_by(owner) <= m.0.keeps_most && once.count() == 1
+    })
+}
+
+/// A deleted file a program still has open keeps its name, unless the program
+/// has been told it lost it.
+fn open_kept(_: &Owned, w: &World) -> bool {
+    (0..2).all(|h| {
+        let side = &w.holders[h];
+        let owner = w.owner(h);
+        side.h.lost
+            || side.dead
+            || side.no_session
+            || w.ended.contains(&owner)
+            || w.failed.contains(&owner)
+            || w.deleted_open(h).all(|c| !w.forgotten.contains(&c.id))
+    })
+}
+
 /// The cap slows the writer.
 fn capped(m: &Owned, w: &World) -> bool {
     w.holders
@@ -580,6 +627,8 @@ impl Model for Owned {
                 out.push(Action::Recall(h, g.number.0));
             }
         }
+        let owners: BTreeSet<u64> = w.hidden().map(|(owner, _)| owner).collect();
+        out.extend(owners.into_iter().map(Action::Sweep));
         if w.waiting.is_some() {
             out.push(Action::Try);
         } else {
@@ -660,7 +709,9 @@ impl Model for Owned {
             Property::always("an announced sleeper owns nothing", clean_sleep),
             Property::always("room was promised", room),
             Property::always("the cap holds", capped),
+            Property::always("no more is kept than the grant allows", kept_within),
             Property::always("nothing is lost without a cause", calm),
+            Property::always("a file open and deleted keeps its name", open_kept),
             Property::always("every waiter is served", served),
             Property::always("company costs one take back in the time", |_, w: &World| {
                 w.recalls <= 1
@@ -734,6 +785,28 @@ impl Model for Owned {
                         && w.owns(w.owner(h))
                 })
             }),
+            Property::sometimes(KEPT, |_, w: &World| {
+                w.disk.iter().any(|c| c.keep == Keep::One)
+            }),
+            Property::sometimes(PAST, |_, w: &World| w.past),
+            Property::sometimes(HANDED_KEPT, |_, w: &World| !w.handed.is_empty()),
+            Property::sometimes(FORGOTTEN, |_, w: &World| !w.forgotten.is_empty()),
+            Property::sometimes(LATE, |_, w: &World| w.late),
+            Property::sometimes(CLOSED, |_, w: &World| {
+                w.disk.iter().any(|c| matches!(c.keep, Keep::Drop(_)))
+            }),
+            Property::sometimes(GIVEN_BACK, |_, w: &World| {
+                w.holders[0].h.base.0 > 0
+                    && w.server.grants.is_empty()
+                    && w.cut.is_empty()
+                    && w.disk.iter().any(|c| c.keep == Keep::One)
+            }),
+            Property::sometimes(RECOVERED, |m: &Owned, w: &World| {
+                w.left.crashes < m.0.crashes && w.disk.iter().any(|c| c.keep == Keep::One)
+            }),
+            Property::sometimes(RESTARTED, |m: &Owned, w: &World| {
+                w.left.restarts < m.0.restarts && w.disk.iter().any(|c| c.keep == Keep::One)
+            }),
             Property::sometimes(FULL, |m: &Owned, w: &World| {
                 w.holders[0].h.entries.len() as u64 == m.0.cap
             }),
@@ -742,6 +815,15 @@ impl Model for Owned {
 }
 
 const REPLAYED: &str = "a successor has a request the server was sent";
+const KEPT: &str = "a file deleted while open is kept";
+const PAST: &str = "a delete past the count goes to the server";
+const CLOSED: &str = "a kept file is closed and goes";
+const GIVEN_BACK: &str = "a grant goes back with a kept file";
+const RECOVERED: &str = "a kept file outlives a holder's crash";
+const RESTARTED: &str = "a kept file outlives a server restart";
+const HANDED_KEPT: &str = "a file deleted while open is handed to the server";
+const FORGOTTEN: &str = "the server removes a kept file nobody will ask for";
+const LATE: &str = "a late adopt of a forgotten file is refused";
 const REOPENED: &str = "a place given back is taken again";
 const LENT_AGAIN: &str = "a folder given up for its owner's own call is lent to it again";
 const LOCAL: &str = "a change is answered alone";

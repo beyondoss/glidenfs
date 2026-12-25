@@ -5,7 +5,7 @@
 use super::replay::{Expect, Kind, Names};
 use crate::{core::ObjectId, status::DQUOT, xdr::Result};
 use glidenfs_kernels::ownership::{
-    CAP_ENTRIES, GrantId,
+    CAP_ENTRIES, GrantId, keeps_left, may_keep,
     redo::{Batch, Replay, Touch},
 };
 use std::{
@@ -77,7 +77,7 @@ impl Made {
     /// Room to keep one more file, of `most`; the one `id` already keeps is
     /// kept again by a repeat.
     pub(crate) fn room_to_keep(&self, id: u64, most: u64) -> Result<()> {
-        if self.keeps_left(most) == 0 && !self.kept.contains_key(&id) {
+        if !may_keep(most, count(self.kept.len()), self.kept.contains_key(&id)) {
             return Err(DQUOT);
         }
         Ok(())
@@ -85,7 +85,7 @@ impl Made {
 
     /// How many more files may be kept, of `most`.
     pub(crate) fn keeps_left(&self, most: u64) -> u64 {
-        most.saturating_sub(count(self.kept.len()))
+        keeps_left(most, count(self.kept.len()))
     }
 
     pub(crate) fn created(&mut self, id: u64, at: u64, object: ObjectId) {

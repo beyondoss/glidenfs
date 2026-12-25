@@ -13,7 +13,7 @@ use glidenfs_kernels::ownership::{
 /// One step of the model's clock: two make a lease.
 pub const TICK: u64 = LEASE.0 / 2;
 /// Owner ids of holder `h` are `h` plus multiples of this.
-const IDS: u64 = 16;
+pub const IDS: u64 = 16;
 /// The plain client's owner number.
 pub const PLAIN: u64 = 9;
 
@@ -148,6 +148,13 @@ pub struct Scenario {
     /// A request at the server is sent, run and answered in steps of their
     /// own, so a crash can fall between them.
     pub unanswered: bool,
+    /// Files a holder's programs delete while they have them open. The
+    /// server keeps each until it is closed.
+    pub unlinks: u8,
+    /// The programs close them again.
+    pub shuts: bool,
+    /// The most of them the server keeps for one owner.
+    pub keeps_most: u64,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -196,6 +203,9 @@ pub const NOTHING: Scenario = Scenario {
     opens_room: 100,
     reopens: false,
     unanswered: false,
+    unlinks: 0,
+    shuts: false,
+    keeps_most: 0,
 };
 
 /// What the plain client does.
@@ -227,6 +237,7 @@ pub enum Msg {
         seq: u64,
         id: u8,
         at: At,
+        keep: Keep,
     },
     Sync {
         owner: u64,
@@ -248,6 +259,8 @@ pub enum Msg {
         number: u64,
         lock: bool,
         open: bool,
+        /// The deleted files its programs have open.
+        kept: BTreeSet<u8>,
     },
     Hello {
         owner: u64,
@@ -270,6 +283,7 @@ pub enum Msg {
         sent: u64,
         generation: u64,
         room: u64,
+        keeps: u64,
     },
     Position {
         h: usize,
@@ -308,6 +322,17 @@ pub enum Msg {
     },
 }
 
+/// What a change does to the files the server keeps for its owner.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Keep {
+    /// Nothing.
+    No,
+    /// It deletes a file that is open: one more is kept.
+    One,
+    /// The file the change of this id deleted is closed: it goes.
+    Drop(u8),
+}
+
 /// One change to the file system.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Change {
@@ -316,6 +341,7 @@ pub struct Change {
     pub epoch: u8,
     pub id: u8,
     pub at: At,
+    pub keep: Keep,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -450,6 +476,7 @@ pub struct Left {
     pub flush_fails: u8,
     /// Days an owner can stay silent.
     pub days: u8,
+    pub unlinks: u8,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -513,6 +540,17 @@ pub struct World {
     pub linked: bool,
     pub next_id: u8,
     pub left: Left,
+    /// A delete went to the server because the holder had no room for it.
+    pub past: bool,
+    /// Deleted files the server has open for their holder: ADOPT handed
+    /// them over, and no program has closed them since.
+    pub handed: BTreeSet<u8>,
+    /// Deleted files a program closed at the server.
+    pub shut: BTreeSet<u8>,
+    /// Deleted files whose hidden name the server removed by itself.
+    pub forgotten: BTreeSet<u8>,
+    /// An ADOPT that named only forgotten files was refused.
+    pub late: bool,
     /// Set when something happened that nothing should allow.
     pub broken: Option<&'static str>,
 }
@@ -522,6 +560,14 @@ pub enum Action {
     Ask(usize, At),
     Write(usize, At),
     Border(usize, At),
+    /// A program deletes a file it has open.
+    Unlink(usize, At),
+    /// A program closes a file it deleted.
+    Shut(usize),
+    /// A program with no grant closes a deleted file it has at the server.
+    ShutHanded(usize),
+    /// The server removes the hidden names it need not keep for this owner.
+    Sweep(u64),
     Lock(usize),
     Unlock(usize),
     /// Another lock under the one listed.
@@ -597,9 +643,12 @@ impl World {
         // every write run, and run again after a restart, takes less than the
         // least a grant is made with.
         let one = takes(Takes::Write { offset: 0, len: 1 });
-        let writes = u64::from(s.writes) * (1 + u64::from(s.restarts));
+        let name = takes(Takes::Name);
+        let writes = u64::from(s.writes) * one.blocks + u64::from(s.unlinks) * name.blocks;
         assert!(
-            writes * one.blocks < LEAST.blocks && one.inodes == 0,
+            writes * (1 + u64::from(s.restarts)) < LEAST.blocks
+                && one.inodes == 0
+                && name.inodes == 0,
             "a scenario spends room that decides something"
         );
         let side = |_| Side {
@@ -682,7 +731,13 @@ impl World {
                 copies: s.copies,
                 flush_fails: s.flush_fails,
                 days: s.days,
+                unlinks: s.unlinks,
             },
+            past: false,
+            handed: BTreeSet::new(),
+            shut: BTreeSet::new(),
+            forgotten: BTreeSet::new(),
+            late: false,
             broken: None,
         }
     }
@@ -846,6 +901,34 @@ impl World {
         }
     }
 
+    /// The deleted files the server keeps a hidden name for, with their
+    /// owners.
+    pub fn hidden(&self) -> impl Iterator<Item = (u64, u8)> + '_ {
+        let dropped = |id| self.disk.iter().any(|c| c.keep == Keep::Drop(id));
+        self.disk
+            .iter()
+            .filter(move |c| {
+                c.keep == Keep::One && !dropped(c.id) && !self.forgotten.contains(&c.id)
+            })
+            .map(|c| (c.by + IDS * u64::from(c.epoch), c.id))
+    }
+
+    /// How many deleted files the server keeps for `owner`: the hidden names
+    /// on the volume, which a restart reads again.
+    pub fn kept_by(&self, owner: u64) -> u64 {
+        self.hidden().filter(|(o, _)| *o == owner).count() as u64
+    }
+
+    /// The files `h`'s programs deleted and have not closed, oldest first.
+    pub fn deleted_open(&self, h: usize) -> impl Iterator<Item = Change> + '_ {
+        let history = &self.holders[h].history;
+        let closed = |id| history.iter().any(|c| c.keep == Keep::Drop(id));
+        history
+            .iter()
+            .filter(move |c| c.keep == Keep::One && !closed(c.id) && !self.shut.contains(&c.id))
+            .copied()
+    }
+
     /// Someone other than the owner of each grant changed `at` and all below.
     pub fn changed(&mut self, by: u64, at: At) {
         let node = at.node();
@@ -880,6 +963,7 @@ impl World {
             epoch: 0,
             id,
             at,
+            keep: Keep::No,
         });
     }
 }
