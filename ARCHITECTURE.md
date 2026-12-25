@@ -73,7 +73,7 @@ take everything. Both parts are kept from them:
   gives them to the export's private id (`resuid`, with `resgid` 0), by a
   remount it repeats every time. No id a client can act as may use them. A
   volume that keeps back less than 512 KiB is refused, so do not make one with
-  `-m 0`. The records a restart and a new client need take under 128 KiB; a
+  `-m 0`. The records a restart and a new client need take under 192 KiB; a
   clean stop saves about 200 bytes an open or lock, and when those do not fit
   the next start has a grace period instead.
 - **Inodes.** ext4 keeps no inode back. The first start makes every private
@@ -230,11 +230,38 @@ did before. Every start reads the file once and empties it before it serves. It
 loads it only if the bytes hash to the token, this instance's epoch is the one
 after the writer's (nothing served in between), and the identity settings and
 RPC flavors are the same; a `restored` folder is never resumed. A peer taken
-off the grant is not loaded, and its reclaim record goes; so clients are named
-under a key of the volume, not of the grant. An open whose file cannot be
+off the grant is not loaded, and its reclaim record goes
+([whom a start keeps](#whom-a-start-keeps)). An open whose file cannot be
 opened again for any reason but being gone means a grace period for the whole
 export. State's clock goes on from the stop: time the server was down is
 against nobody's lease.
+
+**Whom a start keeps.** A client record holds the hash of the co_ownerid, the
+verifier, what the client may do and the hash of its principal; the file's
+header holds the hash of the terms (identity settings and RPC flavors). The
+file is tagged under a key of the volume alone, so a changed grant opens it.
+A record stays only if the grant admits its principal (the attested address,
+or the Kerberos name) and the terms are the same (`grace::carried`, Verus).
+A record that stays may reclaim as before, so adding a peer costs the clients
+already there nothing, and grace waits for them only. One that goes cannot
+reclaim, and its locks are free at once. A peer added has no record. The same
+list of members decides what a resume loads.
+
+If any record goes, the rest is written (temp, rename, directory sync) before
+the listener serves; a failed write stops the start. Otherwise a start writes
+nothing. So a record on disk was admitted under the same terms by every start
+since it was written (`grace::no_record_crosses_a_grant`, Verus): a peer taken
+off and put back finds nothing to reclaim. A crash before the rename leaves the
+old file, under which nothing was served or granted.
+
+While grace waits for a record, EXCHANGE_ID by another principal naming the
+same co_ownerid (a forked sandbox carries its parent's name) is answered as for
+a live confirmed client (§18.35.4, NFS4ERR_CLID_INUSE). Once grace gives the
+record up, the name is free.
+
+The file is at most 66,640 bytes (1,024 records of 65), kept twice (the
+file and its staged successor) in the ext4 reserve. A file of an older server
+is refused by name; remove `private/.glidenfs-clients`.
 
 **What State keeps.** `State::image` is the
 clients, their sessions' CREATE_SESSION replay, stateids and lock ranges of an
@@ -1706,8 +1733,9 @@ RECLAIM_COMPLETE, which writes it, no such error. A new client with no place
 If some places are records grace still waits for, it answers DELAY, which ends
 with grace. Otherwise every place is a live client's and CREATE_SESSION answers
 NOSPC (`client_places_refused`), so the mount fails instead of hanging. A clean
-unmount frees its place at once. The authentication
-mode, principal, service and root bind the snapshot to its intended export.
+unmount frees its place at once. The volume's key and root bind the snapshot
+to its export; [whom a start keeps](#whom-a-start-keeps) says what a changed
+grant does to it.
 Changes use file sync, atomic rename and directory sync. A failed write fences
 the export: nothing reports success until a restart. Confirmation of a
 replacement, expiry and client destruction withdraw old eligibility before state

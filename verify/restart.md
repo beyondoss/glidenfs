@@ -402,13 +402,12 @@ server's reach.
 The server manages
 `.glidenfs-clients` and its staging file next to the export. Keep the
 entire directory together. A missing snapshot authorizes no reclaims.
-An invalid snapshot prevents startup. The server reads `GNFSCL01`
-records as eligible and writes `GNFSCL03` on the next update (`GNFSCL02`
-loads with stamp zero). The record body is followed by the eight-byte
-epoch stamp and the tag. Each
-32-byte owner and verifier record now carries one additional byte
-indicating participation (0) or reclaim eligibility (1). Older builds
-cannot load the new format. Never reuse a key for a clone,
+An invalid snapshot prevents startup. A `GNFSCL04` snapshot is the hash of
+the terms, the records, the eight-byte epoch stamp and the tag. Each record
+is the 32-byte owner and verifier, one byte indicating participation (0) or
+reclaim eligibility (1), and the hash of the principal. Files of older
+builds (`GNFSCL01` to `03`) are refused by name: remove them. Never reuse a
+key for a clone,
 rollback or replacement. Fence competing writers before activation.
 The advisory lock on the export directory provides only local exclusion.
 Do not alternate between ephemeral and recovery servers on the same data.
