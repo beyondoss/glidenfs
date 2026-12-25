@@ -54,7 +54,7 @@ fn after_dots(node: NodeId, offset: u64, size: u32) -> reply::Dirents {
     let folder = attr::entry_type(FileType::Directory);
     let dots: [(u64, &[u8]); 2] = [(1, b"."), (2, b"..")];
     for (next, name) in dots {
-        if offset < next && !out.push(tree::ino(node), next, folder, name, None) {
+        if offset < next && !out.push(tree::ino(node), next, folder, name) {
             break;
         }
     }
@@ -187,7 +187,7 @@ impl Mount {
         after.sort_unstable_by(|(a, x, ..), (b, y, ..)| (a, x).cmp(&(b, y)));
         let mut out = after_dots(node, offset, size);
         for (next, name, ino, kind) in &after {
-            if !out.push(*ino, *next, *kind, name, None) {
+            if !out.push(*ino, *next, *kind, name) {
                 break;
             }
         }
@@ -209,7 +209,7 @@ impl Mount {
         for (next, name, child) in after {
             let shown = state.tree.attr(child).ok_or(Errno::STALE)?;
             let kind = attr::entry_type(shown.kind);
-            if !out.push(tree::ino(child), next, kind, name, None) {
+            if !out.push(tree::ino(child), next, kind, name) {
                 break;
             }
         }

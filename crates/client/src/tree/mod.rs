@@ -292,12 +292,6 @@ impl Tree {
         Ok(id)
     }
 
-    /// The names learnt of `folder` are all it has.
-    pub fn listed(&mut self, folder: NodeId) -> Result<()> {
-        self.known(folder)?.names.complete = true;
-        Ok(())
-    }
-
     fn name(&mut self, folder: NodeId, name: &[u8], node: NodeId) -> Result<()> {
         let name: Arc<[u8]> = name.into();
         let by_name = &mut self.known(folder)?.names.by_name;
@@ -494,17 +488,6 @@ impl Tree {
     /// The server's handle of `node`, if it has one.
     pub fn handle(&self, node: NodeId) -> Option<Handle> {
         self.nodes.get(&node)?.record.handle
-    }
-
-    /// How a change names `node`.
-    pub fn object(&self, node: NodeId) -> Result<Object<'_>> {
-        let known = self.nodes.get(&node).ok_or(Error::Unknown)?;
-        Ok(match &known.record.handle {
-            Some(handle) => Object::Held {
-                handle: Bytes(&handle.0),
-            },
-            None => Object::Created { id: Made(node.0) },
-        })
     }
 
     fn lookup_object(&self, object: Object<'_>) -> Option<NodeId> {

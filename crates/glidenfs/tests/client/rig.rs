@@ -3,7 +3,12 @@
 use crate::port::free_port;
 pub(crate) use crate::server::Server;
 use crate::server::fresh_root;
-use glidenfs_client::nfs::{Client, Config, Cred, Error, Memory, Request, Route, Store, Unique};
+#[path = "../../../client/tests/memory/mod.rs"]
+mod memory;
+
+use glidenfs_client::nfs::{Client, Config, Cred, Error, Request, Route, Store, Unique};
+use glidenfs_client::nfs::{Kept, KeptRef, OpenId, OpenState, Opened, Session, Unkept};
+pub(crate) use memory::Memory;
 use std::{
     io::{Read, Result, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},

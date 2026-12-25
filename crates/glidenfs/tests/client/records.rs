@@ -2,10 +2,10 @@
 //! process that follows one that died, and when the server takes state away.
 use crate::{
     FIRST_BYTES, Outcome, refused,
-    rig::{Ask, Faults, Server, ShortLease, client, client_on, me, relay, settled, volume},
+    rig::{Ask, Faults, Memory, Server, ShortLease, client, client_on, me, relay, settled, volume},
 };
 use glidenfs_client::nfs::{
-    Access, Error, How, Kept, KeptRef, LockOwner, Memory, OpenId, OpenState, Opened, Range,
+    Access, Error, How, Kept, KeptRef, LockOwner, OpenId, OpenState, Opened, Range,
     Session, Special, Store, Unique, Unkept,
 };
 use glidenfs_wire::status::{NOENT, STALE};

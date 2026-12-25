@@ -502,11 +502,7 @@ impl Store for NfsStore {
         let record = SlotRecord {
             session: state.session.1.map(|s| s.id).unwrap_or_default(),
             sequence,
-            kept: request.map(|request| KeptRequest {
-                unique: request.unique,
-                cred: request.cred.clone(),
-                request: request.request.to_vec(),
-            }),
+            kept: request.map(KeptRef::to_kept),
         };
         state
             .slots

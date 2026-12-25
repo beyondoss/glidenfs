@@ -161,7 +161,7 @@ impl Mount {
         } else {
             offset
         };
-        self.client.write(OpenId(file), at, data, true)?;
+        self.client.write(OpenId(file), at, data)?;
         let written = u32::try_from(data.len()).unwrap_or(u32::MAX);
         Ok(Reply::Data(reply::size(written).to_vec()))
     }
@@ -334,7 +334,7 @@ impl Mount {
         for (next, name) in dots {
             if offset < next && !filling.full {
                 let kind = attr::entry_type(glidenfs_wire::attr::FileType::Directory);
-                filling.full = !filling.out.push(tree::ino(node), next, kind, name, None);
+                filling.full = !filling.out.push(tree::ino(node), next, kind, name);
             }
         }
         let mut cookie = if offset > DOT_DOT { offset } else { 0 };
@@ -361,7 +361,7 @@ impl Mount {
                     tree::Find::Absent | tree::Find::Unknown => None,
                 };
                 let (ino, kind) = listed(known, entry);
-                if !filling.out.push(ino, entry.cookie, kind, &entry.name, None) {
+                if !filling.out.push(ino, entry.cookie, kind, &entry.name) {
                     filling.full = true;
                     break;
                 }

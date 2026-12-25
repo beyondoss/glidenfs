@@ -21,7 +21,7 @@ pub use crate::nfs::{Cred, Route};
 use crate::{log, owner::Owner, sync::lock, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Node, Position,
-    holder::{Clock, Event},
+    holder::Clock,
 };
 use glidenfs_wire::owner::{AdoptLock, Adopted, Made, OwnerId, SessionId};
 use std::{
@@ -165,11 +165,6 @@ impl Link {
             talk: Mutex::new(Talk::new(identity)),
             stop: AtomicBool::new(false),
         }
-    }
-
-    /// Connections given up because the server left a call unanswered.
-    pub fn silences(&self) -> u64 {
-        lock(&self.talk).silences()
     }
 
     /// End [`Link::run`].
@@ -334,12 +329,6 @@ impl Link {
                 self.owner.wait(before, sleeps);
             }
         }
-    }
-
-    /// The owner's event, for what the worker hears elsewhere (a request that
-    /// crossed, a lock let go).
-    pub fn event(&self, event: Event) -> io::Result<()> {
-        lock(&self.talk).event(&self.owner, self.host.as_ref(), event)
     }
 }
 

@@ -123,8 +123,6 @@ pub(super) struct Talk {
     answered: u32,
     /// How long a call is waited for now.
     patience: Duration,
-    /// Connections given up because a call went unanswered.
-    silences: u64,
     /// Records ready: answers to the server's calls.
     ready: Vec<Vec<u8>>,
     hello_said: bool,
@@ -215,7 +213,6 @@ impl Talk {
             asked: HashMap::new(),
             answered: 0,
             patience: SILENCE,
-            silences: 0,
             ready: Vec::new(),
             hello_said: false,
             greeted: false,
@@ -339,13 +336,8 @@ impl Talk {
                 }))
     }
 
-    pub(super) fn silences(&self) -> u64 {
-        self.silences
-    }
-
     /// The next connection waits longer. Said the first time.
     fn wait_longer(&mut self, lease: Duration) {
-        self.silences += 1;
         if self.patience == SILENCE {
             log(format_args!(
                 "owner link: a call is unanswered after {} s: it is asked again, and waited for longer",

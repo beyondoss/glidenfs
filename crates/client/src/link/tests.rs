@@ -10,7 +10,7 @@ use crate::{
 use glidenfs_kernels::ownership::room::{Disk as Free, Takes};
 use glidenfs_kernels::ownership::{
     Boot, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
-    holder::{Answer as Said, Call, Holder, Kind},
+    holder::{Answer as Said, Call, Event, Holder, Kind},
     server::{self, Reply, Server},
 };
 use glidenfs_wire::{
@@ -66,6 +66,8 @@ struct Table {
     /// Each change run, in order.
     ran: Vec<(KernelOwner, u64)>,
     adopted: Vec<u64>,
+    /// HELLOs answered: one a connection.
+    hellos: usize,
     /// Creates whose handle the holder has not said it knows.
     made: Vec<(u64, Made)>,
 }
@@ -85,6 +87,7 @@ impl Far {
                 server: Server::new(LEASE),
                 ran: Vec::new(),
                 adopted: Vec::new(),
+                hellos: 0,
                 made: Vec::new(),
             }),
             faults,
@@ -280,6 +283,7 @@ fn handle(
         let Ok(hello) = HelloArgs::decode(&mut x) else {
             return Vec::new();
         };
+        table.hellos += 1;
         return greet(&mut table, peer, principal, &hello, at);
     }
     let Some(Peer { owner, boot }) = *lock(peer) else {
@@ -812,7 +816,7 @@ fn a_server_slower_than_the_first_wait_is_waited_for() -> io::Result<()> {
         a.owner.progress().base.0 >= 12
     })?;
     assert_eq!(far.ran(1), (1..=12).collect::<Vec<_>>());
-    assert!(a.link.silences() >= 1, "it was never asked again");
+    assert!(lock(&far.table).hellos >= 2, "it was never asked again");
     Ok(())
 }
 
@@ -898,7 +902,8 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
             {
                 *w = false;
             }
-            drop(sandbox.link.event(Event::Crossed { id }));
+            let owner = &sandbox.owner;
+            drop(owner.event(Event::Crossed { id }, owner.clock()));
         }
         waiting == [false, false]
     })?;
