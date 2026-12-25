@@ -510,6 +510,8 @@ struct Worker {
     /// Opens to hand over with the next grant given back.
     opens: Vec<u64>,
     adopted: Mutex<Vec<u64>>,
+    /// No folder the server names is one known here.
+    knows_nothing: AtomicBool,
 }
 
 impl Host for Worker {
@@ -523,8 +525,9 @@ impl Host for Worker {
             generation: self.generation.load(Ordering::Acquire),
         }
     }
-    fn lent(&self, fileids: &[u64]) -> Node {
-        fileids.iter().map(|id| NodeId(*id)).collect()
+    fn lent(&self, _: Handle, fileids: &[u64]) -> Option<Node> {
+        let knows = !self.knows_nothing.load(Ordering::Acquire);
+        knows.then(|| fileids.iter().map(|id| NodeId(*id)).collect())
     }
     fn adoption(&self, _: GrantId) -> Adoption {
         let open = |id: &u64| LocalOpen {
@@ -613,6 +616,7 @@ impl Sandbox {
             generation: AtomicU64::new(generation),
             opens: vec![7],
             adopted: Mutex::new(Vec::new()),
+            knows_nothing: AtomicBool::new(false),
         });
         let identity = Identity {
             owner: OwnerId(number.to_be_bytes()),
@@ -933,6 +937,21 @@ fn sleep_gives_everything_back_and_waking_goes_on() -> io::Result<()> {
     a.durable(6)?;
     assert_eq!(far.ran(1), [1, 2, 3, 4, 5, 6]);
     Ok(())
+}
+
+#[test]
+fn a_grant_of_no_folder_known_here_is_given_back() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut sandbox = Sandbox::new(&far, "nowhere", 1)?;
+    sandbox.worker.knows_nothing.store(true, Ordering::Release);
+    sandbox.start();
+    let mut handle = [0; 16];
+    handle[0] = 2;
+    sandbox.link.ask(Handle(handle));
+    until("the grant goes back", || {
+        sandbox.owner.holder(|h| h.seen.0 > 0 && h.grants.is_empty())
+            && lock(&far.table).server.grants.is_empty()
+    })
 }
 
 /// An idle holder keeps its lease by RENEW.

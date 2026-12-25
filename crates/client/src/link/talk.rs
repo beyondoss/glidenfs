@@ -73,6 +73,7 @@ enum Asked {
         generation: u64,
     },
     Grant {
+        folder: Handle,
         sent: Millis,
         generation: u64,
     },
@@ -562,6 +563,7 @@ impl Talk {
                         handle: Bytes(&folder.0),
                     };
                     let asked = Asked::Grant {
+                        folder,
                         sent: now,
                         generation,
                     };
@@ -899,10 +901,14 @@ impl Talk {
                     }
                 }
             }
-            Asked::Grant { sent, generation } => {
+            Asked::Grant {
+                folder,
+                sent,
+                generation,
+            } => {
                 match answer::<Option<Granted>>(results)? {
                     Answer::Done(Some(granted)) => {
-                        self.granted(owner, host, granted, sent, generation)
+                        self.granted(owner, host, folder, granted, sent, generation)
                     }
                     // Refused: carry on with plain NFS.
                     Answer::Done(None) => Ok(()),
@@ -1084,6 +1090,7 @@ impl Talk {
         &mut self,
         owner: &Owner,
         host: &dyn Host,
+        folder: Handle,
         granted: Granted,
         sent: Millis,
         generation: u64,
@@ -1096,10 +1103,18 @@ impl Talk {
         };
         // Said, so that a run shows whether it worked from a lent folder.
         log(format_args!("lent: grant {}", granted.grant.0));
-        self.given.grants.insert(GrantId(granted.grant.0));
+        let number = GrantId(granted.grant.0);
+        // One that covers nothing here would be held for nothing, and the
+        // folder asked for refused as this holder's own: it is as one recalled
+        // that is not held, and goes back at once.
+        let Some(node) = host.lent(folder, &granted.node) else {
+            log(format_args!("lent: grant {} is of no folder here", number.0));
+            return self.event(owner, host, Event::Recalled { number });
+        };
+        self.given.grants.insert(number);
         let event = Event::Granted {
-            number: GrantId(granted.grant.0),
-            node: host.lent(&granted.node),
+            number,
+            node,
             upto: Position(granted.applied.seq.0),
             sent,
             generation,

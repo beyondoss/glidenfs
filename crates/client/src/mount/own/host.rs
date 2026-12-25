@@ -58,10 +58,8 @@ impl link::Host for Lent {
         )
     }
 
-    fn lent(&self, fileids: &[u64]) -> Node {
-        self.0
-            .upgrade()
-            .map_or_else(Vec::new, |mount| mount.lent_chain(fileids))
+    fn lent(&self, asked: Handle, fileids: &[u64]) -> Option<Node> {
+        self.0.upgrade()?.owner.state().tree.lent(asked, fileids)
     }
 
     fn adoption(&self, grant: GrantId) -> Adoption {
@@ -213,23 +211,6 @@ impl Mount {
         let link = Arc::new(Link::new(Arc::clone(&self.owner), host, identity));
         *lock(&self.link) = Some(Arc::clone(&link));
         link
-    }
-
-    /// Our chain of the folder the server names by these fileids, the export's
-    /// root first. A folder above the mount's root covers all of it.
-    fn lent_chain(&self, fileids: &[u64]) -> Node {
-        let state = self.owner.state();
-        let root = state.tree.attr(ROOT).map(|attr| attr.fileid);
-        let below = fileids
-            .iter()
-            .position(|id| Some(*id) == root)
-            .and_then(|at| fileids.get(at + 1..))
-            .unwrap_or_default();
-        let ours = below.iter().map(|id| {
-            // A folder this mount does not know covers nothing it does.
-            state.tree.of_fileid(*id).unwrap_or(NodeId(0))
-        });
-        std::iter::once(ROOT).chain(ours).collect()
     }
 
     /// Look up the file of the change at `at` where the server, which has the

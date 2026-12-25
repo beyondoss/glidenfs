@@ -78,9 +78,10 @@ pub trait Host: Send + Sync {
     fn session_gone(&self, old: SessionId);
     /// The time and the platform's generation.
     fn clock(&self) -> Clock;
-    /// The holder's own chain of the folder the server names by these fileids,
-    /// the export root first.
-    fn lent(&self, fileids: &[u64]) -> Node;
+    /// The holder's own chain of the folder lent in answer to a GRANT of
+    /// `asked`, which the server names by the fileids from the export root to
+    /// it. None: it is no folder the holder knows.
+    fn lent(&self, asked: Handle, fileids: &[u64]) -> Option<Node>;
     /// What `grant` alone protects.
     fn adoption(&self, grant: GrantId) -> Adoption;
     /// The server cannot tell which folder a file of the change at `at` is

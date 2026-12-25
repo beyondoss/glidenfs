@@ -2076,6 +2076,14 @@ A lock on an owned file is the holder's alone: nobody else can hold one that
 conflicts, because their open recalls the grant first. Adoption hands the
 opens and locks to the server before the grant goes.
 
+**Which folder a grant is of.** GRANT is asked with a folder's handle, and the
+answer names the lent folder, that one or one above it, by the fileids from the
+export root. The file system gives a fileid to a new object once the old one is
+gone, while a client may still know the old one, so a fileid names nothing
+alone: the client takes its own chain of the handle it asked with and requires
+every fileid down to the lent folder to agree. A grant of no folder it knows is
+given back at once, as one recalled that is not held.
+
 **The small kernels.** [`redo`](crates/kernels/src/ownership/redo.rs): where a
 batch of name entries ends and what a repeat does with each after a restart;
 the mark, which only moves forward; what is left of keeping an open file whose

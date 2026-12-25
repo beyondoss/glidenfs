@@ -590,12 +590,54 @@ fn unmounted(dir: &Path, name: &str, serving: JoinHandle<io::Result<()>>) -> io:
     fs::remove_file(dir.join(format!("pid-{name}")))
 }
 
-/// Whether `test` is to run: all of them, or those `GNFS_LENT_ONLY` names.
-fn wanted(test: &str) -> bool {
-    std::env::var("GNFS_LENT_ONLY").map_or(true, |only| only.split(',').any(|o| o == test))
+/// Every phase, in the shards that may each run on a machine of their own:
+/// each has its own server, and in one shard the phases run in one order.
+const SHARDS: [&[&str]; 4] = [
+    // `waiting` lists what `shared` made.
+    &["shared", "waiting"],
+    &[
+        "putoff",
+        "paged",
+        "points",
+        "listed",
+        "mapped",
+        "answerable",
+        "refused",
+        "loaded",
+    ],
+    &["stale", "silence", "locked"],
+    &["signalled", "left", "reboot", "forgotten", "guestfull"],
+];
+
+/// The phases to run: those `GNFS_LENT_ONLY` names, or those of shard
+/// `GNFS_LENT_SHARD`, counted from one, or all. A name of no phase fails.
+fn asked_phases() -> io::Result<Vec<String>> {
+    let all = || SHARDS.iter().flat_map(|shard| shard.iter());
+    let shard = std::env::var("GNFS_LENT_SHARD").ok();
+    let only = std::env::var("GNFS_LENT_ONLY").ok();
+    let asked: Vec<String> = match (only, shard) {
+        (Some(only), None) => only.split(',').map(str::to_owned).collect(),
+        (None, Some(shard)) => {
+            let number: usize = shard.parse().map_err(io::Error::other)?;
+            let phases = number.checked_sub(1).and_then(|at| SHARDS.get(at));
+            let phases =
+                phases.ok_or_else(|| io::Error::other(format!("no shard {shard}")))?;
+            println!("LENT shard {number} of {}: {phases:?}", SHARDS.len());
+            phases.iter().map(|p| (*p).to_owned()).collect()
+        }
+        (None, None) => all().map(|p| (*p).to_owned()).collect(),
+        (Some(_), Some(_)) => return Err(io::Error::other("phases and a shard both asked")),
+    };
+    for phase in &asked {
+        check(|| format!("no phase {phase}"), all().any(|p| p == phase))?;
+    }
+    Ok(asked)
 }
 
 fn parent() -> io::Result<()> {
+    let asked = asked_phases()?;
+    let mut unrun: BTreeSet<&str> = asked.iter().map(String::as_str).collect();
+    let mut wanted = |phase: &str| unrun.remove(phase);
     let mut server = Server::lending("lent")?;
     let dir = server.root().with_extension("mount");
     fs::create_dir_all(&dir)?;
@@ -722,7 +764,11 @@ fn parent() -> io::Result<()> {
     }
     joined("mount a", a)?;
     joined("mount b", b)?;
-    fs::remove_dir_all(&dir)
+    fs::remove_dir_all(&dir)?;
+    // A phase listed and run by nothing above would pass without having run.
+    check(|| format!("never run: {unrun:?}"), unrun.is_empty())?;
+    println!("LENT ran {asked:?}");
+    Ok(())
 }
 
 fn main() -> io::Result<()> {
@@ -754,7 +800,7 @@ fn main() -> io::Result<()> {
                 "RUSTUP_TOOLCHAIN",
             ]
             .into_iter()
-            .chain(["GNFS_LENT_ONLY", "GNFS_LOCKED_ONLY"])
+            .chain(["GNFS_LENT_ONLY", "GNFS_LENT_SHARD", "GNFS_LOCKED_ONLY"])
             .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)));
             let status = Command::new("sudo")
                 .args(["-n", "env", &format!("{ROLE}=parent")])
