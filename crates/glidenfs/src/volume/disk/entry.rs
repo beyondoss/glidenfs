@@ -3,6 +3,7 @@
 use super::*;
 use crate::status::INVAL;
 use rustix::fs::{Gid, RenameFlags, Timestamps, Uid};
+use std::{io, os::unix::fs::FileExt};
 
 pub(in crate::volume) enum Staged<'a> {
     Folder,
@@ -129,6 +130,18 @@ pub(in crate::volume) fn times(who: &AsServer, pin: &File, times: &Timestamps) -
     })
 }
 
+/// A write a holder logged. CAP_FSETID is effective while it runs, so that the
+/// set-ID bits stay: a holder logs, as a change of mode, the ones its
+/// program's write takes, and none for a program with CAP_FSETID.
+pub(crate) fn write(server: &AsServer, file: &File, data: &[u8], offset: u64) -> io::Result<()> {
+    server.run_keeping_setgid(|| file.write_all_at(data, offset))
+}
+
+/// A truncation a holder logged, which keeps the bits as [`write`] does.
+pub(crate) fn resize(server: &AsServer, file: &File, size: u64) -> io::Result<()> {
+    server.run_keeping_setgid(|| file.set_len(size))
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "a test makes its own files")]
 mod tests {
@@ -136,7 +149,7 @@ mod tests {
     use crate::identity::{Owned, act_as_owners};
     use glidenfs_kernels::{claim::PortPolicy, identity::Policy};
     use std::{
-        io, os::unix::fs::MetadataExt, os::unix::fs::PermissionsExt, path::Path, process::Command,
+        os::unix::fs::MetadataExt, os::unix::fs::PermissionsExt, path::Path, process::Command,
     };
 
     /// Marks the child process: root, and confined as a server is.
@@ -172,7 +185,15 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("glidenfs-setgid-{}", std::process::id()));
         let (folder, file, marked) = (dir.join("folder"), dir.join("file"), dir.join("marked"));
+        // Programs that run as another: written, truncated, and written with
+        // no CAP_FSETID, which shows the thread had none.
+        let programs = ["written", "cut", "plain"].map(|name| dir.join(name));
         std::fs::create_dir_all(&folder)?;
+        for program in &programs {
+            std::fs::write(program, b"program")?;
+            std::os::unix::fs::chown(program, Some(1000), Some(1000))?;
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o6755))?;
+        }
         std::fs::write(&file, b"")?;
         std::fs::write(&marked, b"")?;
         made(&folder, 0o755, 50)?;
@@ -188,19 +209,37 @@ mod tests {
             ports: PortPolicy::Privileged,
         })?;
         let paths = [folder.clone(), file.clone(), marked.clone()];
+        let held = programs.clone();
         // Not this thread: the main one may not switch.
         std::thread::spawn(move || -> Result<()> {
             let server = AsServer::server();
             let [folder, file, marked] = paths.map(File::open);
             mode(&server, &folder?, 0o2775)?;
             mode(&server, &file?, 0o2755)?;
-            owner(&server, &marked?, None, Some(50))
+            owner(&server, &marked?, None, Some(50))?;
+            let [written, cut, plain] =
+                held.map(|at| std::fs::OpenOptions::new().write(true).open(at));
+            write(&server, &written?, b"root's", 0)?;
+            resize(&server, &cut?, 1)?;
+            let plain = plain?;
+            server.run(|| plain.write_all_at(b"x", 0))?;
+            Ok(())
         })
         .join()
         .map_err(|_| io::Error::other("panicked"))?
         .map_err(|status| io::Error::other(format!("status {}", status.0)))?;
         let got = (mode_of(&folder)?, mode_of(&file)?, mode_of(&marked)?);
+        let [written, cut, plain] = programs.map(|at| mode_of(&at));
+        let kept = (written?, cut?, plain?);
         std::fs::remove_dir_all(&dir)?;
+        assert_eq!(
+            kept,
+            (0o6755, 0o6755, 0o755),
+            "written {:o}, cut {:o}, plain {:o}",
+            kept.0,
+            kept.1,
+            kept.2
+        );
         assert_eq!(
             got,
             (0o2775, 0o2755, 0o2644),
