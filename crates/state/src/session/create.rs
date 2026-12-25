@@ -36,6 +36,7 @@ struct Confirming {
     confirmed: bool,
     owner: Vec<u8>,
     verifier: u64,
+    principal: Principal,
     replaces: Option<ClientId>,
 }
 
@@ -236,6 +237,7 @@ impl<T: Types> State<T> {
             confirmed: record.confirmed,
             owner: record.owner.clone(),
             verifier: record.verifier,
+            principal: record.principal.clone(),
             replaces,
         })
     }
@@ -281,6 +283,7 @@ impl<T: Types> State<T> {
             client,
             owner,
             verifier,
+            principal,
             replaces,
             ..
         } = confirming;
@@ -300,6 +303,7 @@ impl<T: Types> State<T> {
             client,
             owner,
             verifier,
+            principal,
             replaces,
         };
         Next::Run(stage, work)
@@ -366,7 +370,7 @@ impl<T: Types> State<T> {
         if let Some(c) = self.clients.get_mut(client) {
             c.confirmed = true;
             c.renewed = ctx.now;
-            c.record = self.book.confirm(&c.owner, c.verifier);
+            c.record = self.book.confirm(&c.owner, c.verifier, &c.principal);
         }
         if let Some(old) = replaces {
             self.unpin(key);

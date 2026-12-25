@@ -104,6 +104,7 @@ impl Disks {
                 Self::query(spec)
             );
             self.call("PUT", &path, Some(&body))?;
+            crate::say(&spec.name, format_args!("disk put"));
         }
         gates.pass("attached", &spec.name);
         self.mount(&spec.name, &spec.root)

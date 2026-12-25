@@ -4,7 +4,10 @@ use crate::{
     core::{Core, Server},
     owner::Ownership,
     random::random,
-    volume::{Token, Volume, records::Records},
+    volume::{
+        Token, Volume,
+        records::{Records, admits},
+    },
 };
 use glidenfs_kernels::{admission::Principal, ownership::Millis};
 use glidenfs_state::{Limits, State};
@@ -21,8 +24,8 @@ pub(crate) struct Start<'a> {
     pub token: Option<&'a Token>,
     /// The flavors the export takes.
     pub security: &'a [u8],
-    /// Whether a client of this principal is still admitted.
-    pub admitted: &'a dyn Fn(&Principal) -> bool,
+    /// The principals the grant admits now.
+    pub members: &'a [Principal],
 }
 
 #[cfg(test)]
@@ -32,7 +35,7 @@ impl Start<'static> {
         Self {
             token: None,
             security: b"",
-            admitted: &|_| false,
+            members: &[],
         }
     }
 }
@@ -66,7 +69,7 @@ impl Export {
         let resumed = match (saved, records) {
             (Some(saved), Some(records)) => {
                 let boot = saved.boot;
-                match Self::resumed(&volume, limits, saved, records, start.admitted)? {
+                match Self::resumed(&volume, limits, saved, records, start.members)? {
                     Ok(core) => {
                         volume.keep_stateids(boot);
                         Ok(core)
@@ -78,7 +81,13 @@ impl Export {
         };
         let core = match resumed {
             Ok(core) => core,
-            Err(records) => Core::new(limits, records, volume.change_seed(), random()?),
+            Err(records) => Core::new(
+                limits,
+                records,
+                start.members,
+                volume.change_seed(),
+                random()?,
+            )?,
         };
         core.root(volume.root_entry()?)
             .map_err(|status| io::Error::other(format!("export root refused: {}", status.0)))?;
@@ -118,7 +127,7 @@ impl Export {
         limits: Limits,
         saved: crate::volume::Saved,
         records: Records,
-        admitted: &dyn Fn(&Principal) -> bool,
+        members: &[Principal],
     ) -> io::Result<Result<Arc<Core>, Records>> {
         let since = saved.image.time;
         let mut refused = None;
@@ -126,7 +135,7 @@ impl Export {
             limits,
             volume.change_seed(),
             saved.image,
-            admitted,
+            |who| admits(members, who),
             |object, wanted| match volume.reopen_open(object, wanted) {
                 Ok(opened) => opened,
                 Err(status) => {

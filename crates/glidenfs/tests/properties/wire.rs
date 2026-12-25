@@ -12,6 +12,7 @@ use std::{
     ffi::OsString,
     io::{ErrorKind, Read, Write},
     net::TcpStream,
+    net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
     sync::{
         Mutex, OnceLock,
@@ -477,7 +478,17 @@ impl Conn {
 
     /// A connection to the listener on `port`: a fixture server of its own.
     pub(crate) fn open_at(port: u16) -> Res<Self> {
-        let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+        Self::open_from(port, None)
+    }
+
+    /// [`Self::open_at`] from the loopback address `source`: another peer to
+    /// a server that attests its peers.
+    pub(crate) fn open_from(port: u16, source: Option<Ipv4Addr>) -> Res<Self> {
+        let stream = match source {
+            None => TcpStream::connect(("127.0.0.1", port)),
+            Some(source) => connect_bound(port, source),
+        };
+        let stream = stream.map_err(|e| e.to_string())?;
         let ok = stream
             .set_nodelay(true)
             .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(60))))
@@ -712,6 +723,14 @@ fn is_closed(e: &std::io::Error) -> bool {
     )
 }
 
+fn connect_bound(port: u16, source: Ipv4Addr) -> std::io::Result<TcpStream> {
+    use rustix::net::{AddressFamily, SocketType, bind, connect, socket};
+    let fd = socket(AddressFamily::INET, SocketType::STREAM, None)?;
+    bind(&fd, &SocketAddrV4::new(source, 0))?;
+    connect(&fd, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
+    Ok(TcpStream::from(fd))
+}
+
 // ---------------------------------------------------------------- client
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -831,6 +850,8 @@ pub(crate) fn create_session_for(
 pub(crate) struct Boot {
     /// The listener, when it is not the shared server.
     pub(crate) at: Option<(u16, PathBuf)>,
+    /// The loopback address to connect from, when it is not 127.0.0.1.
+    pub(crate) source: Option<Ipv4Addr>,
     /// The EXCHANGE_ID verifier; a different one is a new incarnation.
     pub(crate) verifier: Option<u64>,
     /// Leave RECLAIM_COMPLETE and the private directory to the test, as a
@@ -928,7 +949,7 @@ impl Client {
                 (server()?.port, properties_root())
             }
         };
-        let mut conn = Conn::open_at(port)?;
+        let mut conn = Conn::open_from(port, boot.source)?;
         let verifier = boot.verifier.unwrap_or(n);
 
         let mut ops = Enc::default();

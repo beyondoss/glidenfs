@@ -26,6 +26,7 @@ use glidenfs_state::{
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
+    io,
     ops::Deref,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
@@ -197,15 +198,21 @@ impl Core {
     /// `records` is what the previous instance left; without it nothing can
     /// be reclaimed. Grace ends one lease after the clock starts. `seed` is
     /// the first change value of this instance.
+    /// `members` are the principals the grant admits: a record of anyone else
+    /// is off the disk before this returns.
     pub(crate) fn new(
         limits: Limits,
-        records: Option<Records>,
+        mut records: Option<Records>,
+        members: &[Principal],
         seed: u64,
         digest_key: [u8; 32],
-    ) -> Arc<Self> {
-        let recovery = records.as_ref().map(|r| r.recovery(limits.lease));
+    ) -> io::Result<Arc<Self>> {
+        let recovery = records
+            .as_mut()
+            .map(|r| r.recovery(limits.lease, members))
+            .transpose()?;
         let state = State::new(limits, recovery, seed);
-        Self::around(state, records, 0, digest_key)
+        Ok(Self::around(state, records, 0, digest_key))
     }
 
     /// The same around the State a clean stop saved, whose clock goes on from

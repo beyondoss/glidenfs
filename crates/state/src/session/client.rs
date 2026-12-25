@@ -150,11 +150,18 @@ impl<T: Types> State<T> {
                 live: !same && self.in_use(id, c, ctx.now),
             }
         });
-        let next = match (binding::exchange(held, update), record) {
-            (Exchange::NoEnt, _) => Next::fail(Status::NoEnt),
-            (Exchange::NotSame, _) => Next::fail(Status::NotSame),
-            (Exchange::Perm, _) => Next::fail(Status::Perm),
-            (Exchange::InUse, _) => Next::fail(Status::ClidInUse),
+        // Grace still waits for another principal's client of this name: the
+        // answer is the one a confirmed client's would get.
+        if record.is_none()
+            && let Some(verdict) = self.book.held_by_another(owner, who, verifier, update)
+        {
+            return refused(verdict);
+        }
+        let exchange = binding::exchange(held, update);
+        if let Some(next) = refused(exchange) {
+            return Some(next);
+        }
+        let next = match (exchange, record) {
             (Exchange::Reuse | Exchange::Update, Some((id, c))) => Next::Done(Res::Client {
                 client: id,
                 serial: serial_after(c.create),
@@ -253,4 +260,20 @@ impl<T: Types> State<T> {
             .get(binding::pending_victim(&counts, total)?)
             .map(|h| h.2)
     }
+}
+
+/// The answer to an EXCHANGE_ID the principal rules refuse (§18.35.4).
+fn refused<T: Types>(verdict: Exchange) -> Option<Next<T>> {
+    let status = match verdict {
+        Exchange::NoEnt => Status::NoEnt,
+        Exchange::NotSame => Status::NotSame,
+        Exchange::Perm => Status::Perm,
+        Exchange::InUse => Status::ClidInUse,
+        Exchange::New
+        | Exchange::Reuse
+        | Exchange::Restart
+        | Exchange::Replace
+        | Exchange::Update => return None,
+    };
+    Some(Next::fail(status))
 }

@@ -465,6 +465,17 @@ impl Controlled {
         Ok(server)
     }
 
+    /// A launcher's server with recovery and no export yet: `ADD` and `STOP`
+    /// go down the pipe.
+    pub fn launcher() -> Result<Self> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
+        command.args(["--launcher", "1", "--recovery", "--krb5i", SERVICE]);
+        command.arg("--control-stdin");
+        let mut server = Self::piped(command)?;
+        server.expect("READY")?;
+        Ok(server)
+    }
+
     /// As [`Self::start_on`] without waiting for `READY`, for a server whose
     /// first lines name exports that are down.
     pub fn spawn_on(roots: &[(u16, PathBuf)]) -> Result<Self> {
@@ -480,6 +491,10 @@ impl Controlled {
             command.arg("127.0.0.1").arg(port.to_string());
             command.arg(root).arg(PRINCIPAL);
         }
+        Self::piped(command)
+    }
+
+    fn piped(mut command: Command) -> Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

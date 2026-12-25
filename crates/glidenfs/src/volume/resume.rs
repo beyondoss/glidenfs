@@ -53,7 +53,7 @@ const SLOTS: [u32; 2] = [1, 2];
 /// The export's policy for its callers and `security`, the flavors it takes,
 /// as one hash. The peers it admits are not part of it: state is kept for
 /// those still admitted.
-fn digest(policy: &Policy, security: &[u8]) -> [u8; 32] {
+pub(in crate::volume) fn digest(policy: &Policy, security: &[u8]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&policy.window.to_be_bytes());
     hash.update(&[u8::from(policy.root_squash)]);
