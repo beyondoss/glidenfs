@@ -1009,6 +1009,13 @@ fn after_forgotten(holder: &Path, export: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A folder lent after two restarts of a server the mount said nothing to.
+fn after_restarts(holder: &Path) -> io::Result<()> {
+    borrow(holder)?;
+    println!("LENT lent again after two restarts");
+    Ok(())
+}
+
 pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?).join("v000");
     let in_a = |name: &str| dir.join("a").join(name);
@@ -1081,6 +1088,10 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "signalled" => super::signalled::program(dir),
         "backlog" => super::left::backlog(dir),
         "cut-off" => super::left::cut_off(&dir.join("e").join("cut-off")),
+        "before-restarts" => {
+            fs::create_dir(in_a("restarted")).and_then(|()| borrow(&in_a("restarted")))
+        }
+        "after-restarts" => after_restarts(&in_a("restarted")),
         "before-forgotten" => before_forgotten(&in_a("forgotten")),
         "lost-forgotten" => lost_forgotten(dir, &in_a("forgotten")),
         "after-forgotten" => after_forgotten(&in_a("forgotten"), &export.join("forgotten")),

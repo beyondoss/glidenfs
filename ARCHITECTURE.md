@@ -2088,6 +2088,15 @@ A holder that hears of a failure is lost. It answers alone for two thirds of a
 lease from the time it sent the request that renewed it. A guest that boots
 again keeps its id and part of its log; the new boot's grants are recalled, and
 a grant with unsent changes under it is not given back until they are sent.
+A second mount in the same boot holds no more than a new boot does, and takes
+the next boot number too: the server makes what it applied durable before it
+takes a higher number, so what it says it has is on disk.
+
+A RENEW's answer is taken in order: what is gone, then what is wanted back, and
+the lease runs longer only if nothing was gone. A call refused because the
+server does not know who sent it (STALE_CLIENTID; STALE is for a grant that is
+gone), and a mount with a new NFS session, each end the link's connection, and
+HELLO is said again on the next.
 
 **Changes that are not entries.** A rename or link that reaches outside a grant
 is a crossing: the holder first gives back its own grants over both ends, holds
@@ -2282,6 +2291,8 @@ until a name in the folder moves or goes or the grant ends.
   from one owner, symlink targets included. A holder cannot have more: a byte of
   a name counts eight against its cap of 200 MiB. A log in which something is
   made in a folder before the folder is, is refused.
+* A call from a client that has said no HELLO on the connection is refused
+  STALE_CLIENTID.
 * META lists a lent folder in pages, a folder before what is in it.
 * RELEASE answers the lent folder's change attribute.
 * A file removed while open keeps a hidden name. ADOPT makes it an ordinary

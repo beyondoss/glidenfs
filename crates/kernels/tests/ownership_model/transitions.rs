@@ -7,16 +7,16 @@ use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
     expiry::{SILENT_MS, Silent, expired},
     forgets,
-    holder::{self, Answer, Due, Kind, Saved, Tell},
+    holder::{self, Answer, Due, Kind, Mounted, Saved, Tell},
     keeps_left, may_keep,
     server::{self, Reply},
 };
 
-use crate::silent;
 use crate::world::{
     Action, At, BORDER, Change, Cross, Flight, Keep, Msg, OTHER, PLAIN, Paused, Scenario, TICK,
     Use, World, oid,
 };
+use crate::{Owned, exclusive, silent};
 
 impl World {
     /// Apply one action; `None` if it changes nothing.
@@ -139,7 +139,7 @@ impl World {
         if !s.slow {
             w.settle(s.keeps_most);
             if s.eager {
-                w.deliver_replies(&sent);
+                w.deliver_replies(s, &sent);
             }
         }
         for h in 0..w.holders.len() {
@@ -168,7 +168,7 @@ impl World {
         }
     }
 
-    fn deliver_replies(&mut self, sent: &BTreeSet<Msg>) {
+    fn deliver_replies(&mut self, s: &Scenario, sent: &BTreeSet<Msg>) {
         let replies: Vec<Msg> = self
             .net
             .difference(sent)
@@ -181,7 +181,7 @@ impl World {
                 .is_some_and(|h| self.holders[h].paused == Paused::No)
             {
                 self.net.remove(&msg);
-                self.receive(msg);
+                self.receive(s, msg);
             }
         }
     }
@@ -346,7 +346,24 @@ impl World {
                 }
             }
             Action::Answer(h) => self.holders[h].awaited = None,
-            Action::Reboot(h, all) => self.reboot(h, all),
+            Action::Reboot(h, all) => {
+                self.left.reboots -= 1;
+                self.mount_again(h, all, true);
+            }
+            Action::Remount(h) => {
+                self.left.remounts -= 1;
+                self.mount_again(h, true, false);
+            }
+            Action::Forget(h) => {
+                self.left.forgets -= 1;
+                self.holders[h].anew = true;
+            }
+            Action::Notice(h) => {
+                // The session it said HELLO with, and the one there is now.
+                if holder::hello_again(0, u128::from(self.holders[h].anew), None) {
+                    self.say_hello_again(h);
+                }
+            }
             Action::Drift => {
                 self.left.drifts -= 1;
                 let side = &mut self.holders[0];
@@ -439,6 +456,18 @@ impl World {
         side.greet = true;
     }
 
+    /// The link ends its connection, and says HELLO on the next: what was out
+    /// is forgotten, but what is owed (a grant to give back) stays.
+    fn say_hello_again(&mut self, h: usize) {
+        if !self.holders[h].anew || self.holders[h].greet {
+            return;
+        }
+        self.net.retain(|m| {
+            matches!(m, Msg::Release { .. }) || m.sender().is_none_or(|o| World::holder_of(o) != h)
+        });
+        self.holders[h].greet = true;
+    }
+
     /// Nothing `h` has sent will be taken.
     fn forget_sent(&mut self, h: usize) {
         self.net
@@ -471,15 +500,28 @@ impl World {
         self.holders[h].is_copy = false;
     }
 
-    /// The guest dies with its programs, grants and locks, and boots again.
-    fn reboot(&mut self, h: usize, all: bool) {
-        self.left.reboots -= 1;
+    /// The file system is mounted anew over the log: its programs, grants and
+    /// locks are gone, and its guest has booted again if `booted`.
+    fn mount_again(&mut self, h: usize, all: bool, booted: bool) {
         if self.holders[h].no_session {
             self.forget_sent(h);
         }
         let (base, written) = (self.holders[h].h.base.0, self.holders[h].h.written.0);
         let kept = if all { written } else { base };
-        let boot = Boot(self.holders[h].h.boot.0 + 1);
+        let side = &self.holders[h];
+        let before = Mounted {
+            boot: side.guest,
+            mount: side.mount,
+        };
+        let now = Mounted {
+            boot: side.guest + u64::from(booted),
+            mount: side.mount + 1,
+        };
+        let boot = holder::boot_number(Some((before, side.h.boot)), now, None);
+        self.holders[h].guest = now.boot;
+        self.holders[h].mount = now.mount;
+        // Its new link says HELLO with its own session.
+        self.holders[h].anew = false;
         // The guest's connection ended with it.
         self.net.retain(|m| m.for_holder() != Some(h));
         self.tell(
@@ -749,11 +791,15 @@ impl World {
         let lost = next.lost;
         // Such a delete gives the grant back, to be made at the server.
         self.past |= full && !matches!(answer, Answer::Local) && !lent(&next);
+        let id_before = self.holders[h].h.next;
         self.holders[h].h = next;
         match answer {
             Answer::After { id, .. } => {
                 // Sent through the server instead: not what this counts.
                 self.tell(h, holder::Event::Crossed { id });
+                // Nobody has the id: counted on beside a crossing that is
+                // still out, every write would make a new state.
+                self.holders[h].h.next = id_before;
             }
             Answer::Local => {
                 self.lend(s, h, at);
@@ -1195,10 +1241,13 @@ impl World {
             }
             Due::Renew => {
                 let (sent, generation) = (self.clock(h).now.0, self.holders[h].generation);
+                let grants = self.holders[h].h.grants.iter().map(|g| g.number.0);
+                let grants = grants.collect();
                 self.net.insert(Msg::Renew {
                     owner,
                     sent,
                     generation,
+                    grants,
                 });
             }
             Due::Hello { boot, .. } => {
@@ -1216,6 +1265,20 @@ impl World {
             && self.holders[World::holder_of(owner)].no_session
         {
             return;
+        }
+        // As the server's look at who calls, before anything else: all but
+        // HELLO is refused from a client it has not been told of.
+        if let Some(owner) = msg.sender()
+            && !matches!(msg, Msg::Hello { .. })
+        {
+            let h = World::holder_of(owner);
+            if self.holders[h].anew {
+                if matches!(msg, Msg::Release { .. }) {
+                    self.net.insert(msg);
+                }
+                self.reply(owner, Msg::Unheard { h });
+                return;
+            }
         }
         match msg {
             Msg::Ask {
@@ -1273,7 +1336,8 @@ impl World {
                 owner,
                 sent,
                 generation,
-            } => self.renew(owner, sent, generation),
+                grants,
+            } => self.renew(owner, sent, generation, &grants),
             Msg::Adopt {
                 owner,
                 number,
@@ -1285,10 +1349,11 @@ impl World {
                 self.adopt(owner, number, lock, open, &kept);
             }
             Msg::Hello { owner, boot } => {
+                self.holders[World::holder_of(owner)].anew = false;
                 self.heard(owner);
                 self.hello(owner, boot);
             }
-            other => self.receive(other),
+            other => self.receive(s, other),
         }
     }
 
@@ -1304,30 +1369,35 @@ impl World {
         }
     }
 
-    /// State renews the lease of an owner that still has something.
-    fn renew(&mut self, owner: u64, sent: u64, generation: u64) {
+    /// State renews the owner's lease, and each grant said is answered for.
+    fn renew(&mut self, owner: u64, sent: u64, generation: u64, grants: &[u64]) {
         let h = World::holder_of(owner);
         self.heard(owner);
-        let held = self.server.grants.iter().find(|g| g.owner == oid(owner));
-        let Some(number) = held.map(|g| g.number) else {
-            self.reply(owner, Msg::Expired { h });
-            return;
-        };
-        match self.serve(server::Event::Renew {
-            owner: oid(owner),
-            number,
-        }) {
-            Reply::Renewed { .. } => self.reply(
-                owner,
-                Msg::Renewed {
-                    h,
-                    sent,
-                    generation,
-                },
-            ),
-            Reply::Stale { .. } => self.reply(owner, Msg::Expired { h }),
-            reply => self.refuse(owner, reply),
+        let (mut recalled, mut stale) = (Vec::new(), Vec::new());
+        for &number in grants {
+            let event = server::Event::Renew {
+                owner: oid(owner),
+                number: GrantId(number),
+            };
+            match self.serve(event) {
+                Reply::Renewed { .. } => {
+                    if self.server.recalled.contains(&GrantId(number)) {
+                        recalled.push(number);
+                    }
+                }
+                _ => stale.push(number),
+            }
         }
+        self.reply(
+            owner,
+            Msg::Renewed {
+                h,
+                sent,
+                generation,
+                recalled,
+                stale,
+            },
+        );
     }
 
     /// The server takes the opens and locks under a grant.
@@ -1525,7 +1595,7 @@ impl World {
     }
 
     /// A message to a holder; a paused one receives nothing.
-    fn receive(&mut self, msg: Msg) {
+    fn receive(&mut self, s: &Scenario, msg: Msg) {
         let Some(h) = msg.for_holder() else { return };
         let event = match msg {
             Msg::Granted {
@@ -1561,14 +1631,31 @@ impl World {
                 upto: Position(upto),
             },
             Msg::Renewed {
-                sent, generation, ..
-            } => holder::Event::Renewed {
-                sent: Millis(sent),
+                sent,
                 generation,
-            },
-            Msg::Expired { .. } => holder::Event::Expired {
-                at: self.clock(h).now,
-            },
+                recalled,
+                stale,
+                ..
+            } => {
+                let ids = |of: Vec<u64>| -> Vec<GrantId> { of.into_iter().map(GrantId).collect() };
+                let events = holder::renewal(&ids(recalled), &ids(stale), Millis(sent), generation);
+                let last = events.len();
+                for (i, event) in events.into_iter().enumerate() {
+                    self.hear(h, event);
+                    // Programs are answered between one event and the next.
+                    if i + 1 < last && !exclusive(&Owned(*s), self) {
+                        self.broken = Some("answered alone between the events of one renewal");
+                    }
+                }
+                return;
+            }
+            Msg::Unheard { .. } => {
+                // STALE_CLIENT.
+                if holder::hello_again(0, 0, Some(10022)) {
+                    self.say_hello_again(h);
+                }
+                return;
+            }
             Msg::Stale { number, .. } => holder::Event::Stale {
                 number: GrantId(number),
             },
@@ -1606,12 +1693,14 @@ impl World {
             },
             _ => return,
         };
+        self.hear(h, event);
+    }
+
+    /// Give holder `h` what it was told, and do what follows.
+    fn hear(&mut self, h: usize, event: holder::Event) {
         let base = self.holders[h].h.base.0;
         let granted = matches!(event, holder::Event::Granted { .. });
         let rejoining = self.holders[h].h.rejoining;
-        // One that has not been told what it woke as hears nothing.
-        let expired = matches!(event, holder::Event::Expired { .. })
-            && self.holders[h].generation == self.holders[h].h.generation;
         if let Tell::Release { number } = self.tell(h, event) {
             self.net.insert(Msg::Release {
                 owner: self.owner(h),
@@ -1620,10 +1709,6 @@ impl World {
         }
         if granted {
             self.holders[h].skipped += self.holders[h].h.base.0 - base;
-        }
-        // An expired client is a new one.
-        if expired && !self.holders[h].h.lost && holder::log_end(&self.holders[h].h).0 == 0 {
-            self.new_owner(h);
         }
         if rejoining && !self.holders[h].h.rejoining && holder::log_end(&self.holders[h].h).0 > 0 {
             let upto = self.holders[h].h.base.0;
@@ -1641,7 +1726,7 @@ impl Msg {
             Msg::Position { .. }
                 | Msg::Synced { .. }
                 | Msg::Renewed { .. }
-                | Msg::Expired { .. }
+                | Msg::Unheard { .. }
                 | Msg::Stale { .. }
                 | Msg::Failed { .. }
                 | Msg::Greeted { .. }
@@ -1672,7 +1757,7 @@ impl Msg {
             | Msg::Position { h, .. }
             | Msg::Synced { h, .. }
             | Msg::Renewed { h, .. }
-            | Msg::Expired { h }
+            | Msg::Unheard { h }
             | Msg::Stale { h, .. }
             | Msg::Failed { h }
             | Msg::Greeted { h, .. }

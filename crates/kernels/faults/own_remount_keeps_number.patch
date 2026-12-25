@@ -1,0 +1,17 @@
+A second mount in one boot keeps the boot's number: the server takes what it applied for durable.
+verus: refused
+client: link::tests::a_second_mount_in_one_boot_takes_nothing_for_durable_that_is_not
+tests: scenarios::remount_and_server
+diff --git a/crates/kernels/src/ownership/holder.rs b/crates/kernels/src/ownership/holder.rs
+index 83773875..2cbbd974 100644
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -468,7 +468,7 @@ pub fn boot_number(kept: Option<(Mounted, Boot)>, now: Mounted, logged: Option<B
+ {
+     let mut last: u64 = 0;
+     if let Some((at, number)) = kept {
+-        if at.boot == now.boot && at.mount == now.mount {
++        if at.boot == now.boot {
+             return number;
+         }
+         last = number.0;

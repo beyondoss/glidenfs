@@ -224,7 +224,7 @@ fn an_emptied_name_does_not_orphan_the_log() -> io::Result<()> {
         let id = folder.0.join("boot-id");
         std::fs::write(&id, "one")?;
         identity(&folder.0, OWNER)?;
-        let first = Booted::of(&folder.0, &id, None)?;
+        let first = Booted::of(&folder.0, &id, Mount(1), None)?;
         let mut ring = Ring::open(&folder.0, OWNER)?;
         write(&mut ring, 1, 0, &[1; 100], 0)?;
         drop(ring);
@@ -235,7 +235,7 @@ fn an_emptied_name_does_not_orphan_the_log() -> io::Result<()> {
         assert_eq!(owner, OWNER, "with {lost} empty");
         let ring = Ring::open(&folder.0, owner)?;
         assert_eq!(ring.last(), Some(Position(1)), "with {lost} empty");
-        let second = Booted::of(&folder.0, &id, ring.latest_boot())?;
+        let second = Booted::of(&folder.0, &id, Mount(2), ring.latest_boot())?;
         assert!(second.number > first.number, "with {lost} empty");
     }
     Ok(())
