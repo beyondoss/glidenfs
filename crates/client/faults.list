@@ -16,3 +16,5 @@ link_unplaced_grant_held
 own_call_wakes_nobody
 link_proceed_unheard
 own_proceed_wakes_no_call
+own_greeted_waits_for_handles
+own_create_waited_for_ever

@@ -69,7 +69,11 @@ pub(crate) fn watch() {
     });
 }
 
-fn until(what: &str, patience: Duration, mut done: impl FnMut() -> bool) -> io::Result<()> {
+pub(super) fn until(
+    what: &str,
+    patience: Duration,
+    mut done: impl FnMut() -> bool,
+) -> io::Result<()> {
     let began = Instant::now();
     while !done() {
         check(
@@ -110,7 +114,7 @@ fn tree(root: &Path, below: &Path, into: &mut Vec<String>) -> io::Result<()> {
 }
 
 /// The mount and the server's disk come to hold the same.
-fn same_at_the_server(mount: &Path, export: &Path) -> io::Result<()> {
+pub(super) fn same_at_the_server(mount: &Path, export: &Path) -> io::Result<()> {
     let began = Instant::now();
     loop {
         let (mut here, mut there) = (Vec::new(), Vec::new());
@@ -808,12 +812,33 @@ fn before_reboot(holder: &Path) -> io::Result<()> {
         file.sync_all()?;
     }
     File::open(holder)?.sync_all()?;
+    // Something is unsent at every moment from here to the end, so the log is
+    // never let go whole: what was durable long ago is still in it at the boot.
+    // Changes come faster than a sync is answered, and slower than they would
+    // fill a segment of the log while this runs.
+    let busy = File::create(holder.join("w"))?;
+    busy.write_all_at(b"w", 0)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    let writer = thread::spawn(move || {
+        while !stopped.load(Ordering::Acquire) {
+            busy.set_permissions(fs::Permissions::from_mode(0o644))?;
+            thread::sleep(Duration::from_micros(200));
+        }
+        Ok(())
+    });
+    for i in 10..15 {
+        let file = File::create(holder.join(format!("synced{i}")))?;
+        file.write_all_at(format!("synced{i}").as_bytes(), 0)?;
+        file.sync_all()?;
+    }
     let (_held, path) = within(holder)?;
     signal_server(&variable(super::PID)?, Signal::STOP)?;
     for i in 0..10 {
         fs::write(path.join(format!("unsent{i}")), format!("unsent{i}"))?;
     }
-    Ok(())
+    stop.store(true, Ordering::Release);
+    joined("the writer", writer)
 }
 
 /// What the next boot sees: all of it, nothing half.
@@ -822,7 +847,7 @@ fn after_reboot(holder: &Path, export: &Path) -> io::Result<()> {
     loop {
         let found = contents(holder);
         if let Ok(found) = &found
-            && found.len() == 20
+            && found.len() == 26
             && found.iter().all(|(name, bytes)| name.as_bytes() == bytes)
         {
             break;
@@ -840,7 +865,19 @@ fn after_reboot(holder: &Path, export: &Path) -> io::Result<()> {
         thread::sleep(Duration::from_millis(200));
     }
     same_at_the_server(holder, export)?;
-    println!("LENT all of it after a guest restart");
+    let (holder, export) = (holder.to_path_buf(), export.to_path_buf());
+    let saving = thread::spawn(move || {
+        let file = File::create(holder.join("after"))?;
+        file.write_all_at(b"after", 0)?;
+        file.sync_all()?;
+        // Out of the folder: the server does it.
+        let above = holder.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        fs::rename(holder.join("synced0"), above.join("moved0"))?;
+        File::open(&holder)?.sync_all()?;
+        same_at_the_server(&holder, &export)
+    });
+    joined("saving after a guest restart", saving)?;
+    println!("LENT all of it after a guest restart, and saving goes on");
     Ok(())
 }
 
@@ -932,6 +969,15 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),
+        "before-cut" => super::crashed::before_cut(&dir.join("k").join("cut"), &export.join("cut")),
+        "after-cut" => super::crashed::after_cut(&dir.join("k"), &export),
+        "unread" => super::crashed::answers_unread(dir, &export),
+        "before-both" => {
+            super::crashed::before_both(&dir.join("m").join("both"), &export.join("both"))
+        }
+        "after-both" => {
+            super::crashed::after_both(&dir.join("m").join("both"), &export.join("both"))
+        }
         "left" => super::left::written(&dir.join("e").join("left")),
         "signalled" => super::signalled::program(dir),
         "backlog" => super::left::backlog(dir),

@@ -85,7 +85,7 @@ use super::covers;
 
 pub use call::{Answer, CROSSINGS, Call, Kind, call, changing};
 pub use due::{Due, Why, due, next_due};
-pub use keep::{heard, leaves, named_by_handle, sets_aside};
+pub use keep::{heard, leaves, named_by_handle, never_named, rolled_back, sets_aside, waits};
 pub use room::may_ask;
 #[cfg(verus_keep_ghost)]
 pub use room::{askable, held_under};
