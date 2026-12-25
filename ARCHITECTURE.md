@@ -2058,7 +2058,8 @@ since it was recalled.
 **What a mount says of a lent folder.** A name that is not among a folder's
 names is absent only while all of them are known: the guest kernel's FORGET
 drops one, and a call that looks then is made again, after the folder is listed
-again.
+again. The guest kernel is trusted with a name or an attribute only if, at the
+reply, the grant over the node is still held and the node was taken under it.
 
 **Nothing holds a lent folder while it waits for the server to be ready.** A
 request the server puts off ends its crossing and is made again as a new one,

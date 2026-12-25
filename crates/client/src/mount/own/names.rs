@@ -52,8 +52,16 @@ pub(super) fn too_long(name: &[u8]) -> bool {
 }
 
 impl Mount {
-    /// How long the kernel may trust what it is told of a lent file.
-    fn lent(&self, state: &State) -> Duration {
+    /// How long the kernel may trust what it is told of `node`: not at all
+    /// unless the grant over it is still held and what is said of it was taken
+    /// under that grant. A call that waited for the server may answer after the
+    /// folder went back. `state` is the caller's lock, so the reply is made
+    /// from what was looked at.
+    fn lent(&self, state: &State, node: NodeId) -> Duration {
+        let held = self.holding_in(state, node);
+        if !held.is_some_and(|grant| state.tree.is_fresh(node, grant)) {
+            return cache::valid(None);
+        }
         let now = self.owner.clock().now;
         let until = state.owned.holder().until;
         let Millis(left) = Millis(until.0.saturating_sub(now.0));
@@ -67,7 +75,7 @@ impl Mount {
             .attr(node)
             .ok_or_else(|| Step::fail(Errno::STALE))?;
         state.tree.looked_up(node)?;
-        let valid = self.lent(state);
+        let valid = self.lent(state, node);
         Ok(reply::entry(node.0, 0, valid, &stat(node, &attr)))
     }
 
@@ -75,7 +83,7 @@ impl Mount {
         let state = self.owner.state();
         let attr = state.tree.attr(node);
         let attr = attr.ok_or_else(|| Step::fail(Errno::STALE))?;
-        let reply = reply::attributes(self.lent(&state), &stat(node, &attr));
+        let reply = reply::attributes(self.lent(&state, node), &stat(node, &attr));
         Ok(Some(Reply::Data(reply.to_vec())))
     }
 
