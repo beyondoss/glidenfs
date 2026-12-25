@@ -2088,9 +2088,15 @@ the records of requests the FUSE memory no longer holds and keeps the others
 changes the server does not hold when they are lost never goes: EIO.
 
 **What a mount says of a lent folder.** A name that is not among a folder's
-names is absent only while all of them are known: the guest kernel's FORGET
-drops one, and a call that looks then is made again, after the folder is listed
-again. The guest kernel is trusted with a name or an attribute only if, at the
+names is absent only while all of them are known. A file the guest kernel's
+FORGET drops keeps its node and name while its folder is lent and listed: they go
+when the grant ends, when more than 65,536 are kept so, or when the node table
+(2^20 nodes) is full, and the folder is then not listed. A call that looks for a name lost so is made again, after
+the folder is listed again. A listing is READDIR with each entry's filehandle and
+attributes, with LOOKUP only for an entry that comes without them; one caller
+lists a folder at a time, other folders beside it. A folder removed or renamed
+over while a program holds it has no link: its getattr is answered from the tree,
+for it has no name to be lent by and the server no longer has it. The guest kernel is trusted with a name or an attribute only if, at the
 reply, the grant over the node is still held and the node was taken under it.
 
 **Nothing holds a lent folder while it waits for the server to be ready.** A

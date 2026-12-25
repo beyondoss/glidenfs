@@ -7,7 +7,7 @@ use super::{
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
     attr::{Attr, FileType},
-    xdr::Input,
+    xdr::{Input, Output},
 };
 use std::time::Duration;
 
@@ -22,20 +22,20 @@ pub struct Node {
 
 /// One name of a folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
+pub struct Entry<A = Attr> {
     /// The name.
     pub name: Vec<u8>,
     /// Where a listing goes on from after this name.
     pub cookie: u64,
-    /// The object's attributes.
-    pub attr: Attr,
+    /// What was asked for of the object.
+    pub object: A,
 }
 
 /// Part of a folder.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Listing {
+pub struct Listing<A = Attr> {
     /// The names.
-    pub entries: Vec<Entry>,
+    pub entries: Vec<Entry<A>>,
     /// To go on: pass with the last entry's cookie.
     pub verifier: [u8; 8],
     /// There are no more.
@@ -167,29 +167,58 @@ impl Client {
         cookie: u64,
         verifier: [u8; 8],
     ) -> Result<Listing> {
+        self.page(cred, folder, (cookie, verifier), attr::wanted, attr::read)
+    }
+
+    /// [`Client::readdir`] with each name's object, so that none is looked up:
+    /// `None` for one the server could not describe.
+    pub fn readdir_found(
+        &self,
+        cred: &Cred,
+        folder: &[u8],
+        cookie: u64,
+        verifier: [u8; 8],
+    ) -> Result<Listing<Option<Node>>> {
+        let found = |x: &mut Input<'_>| {
+            let found = attr::read_found(x)?;
+            Ok(found.map(|(handle, attr)| Node { handle, attr }))
+        };
+        self.page(cred, folder, (cookie, verifier), attr::wanted_found, found)
+    }
+
+    fn page<A>(
+        &self,
+        cred: &Cred,
+        folder: &[u8],
+        (cookie, verifier): (u64, [u8; 8]),
+        wanted: fn(&mut Output),
+        read: impl Fn(&mut Input<'_>) -> Result<A>,
+    ) -> Result<Listing<A>> {
         let answer = self.call(cred, || {
             let mut ops = Ops::on(folder, OpCode::Readdir)?;
             ops.bytes.quad(cookie);
             ops.bytes.0.extend_from_slice(&verifier);
             ops.bytes.words(&[LISTING, LISTING]);
-            attr::wanted(&mut ops.bytes);
+            wanted(&mut ops.bytes);
             Ok(ops)
         })?;
         let mut results = answer.results();
         let x = results.on(OpCode::Readdir)?;
-        let mut listing = Listing {
-            verifier: x.fixed()?,
-            ..Listing::default()
-        };
+        let verifier = x.fixed()?;
+        let mut entries = Vec::new();
         while x.boolean()? {
-            listing.entries.push(Entry {
+            entries.push(Entry {
                 cookie: x.quad()?,
                 name: x.opaque(255)?.to_vec(),
-                attr: attr::read(x)?,
+                object: read(x)?,
             });
         }
-        listing.end = x.boolean()?;
-        Ok(listing)
+        let end = x.boolean()?;
+        Ok(Listing {
+            entries,
+            verifier,
+            end,
+        })
     }
 
     /// The text of the symbolic link `handle`.

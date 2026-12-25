@@ -131,9 +131,29 @@ impl Mount {
         let Some(node) = self.known_in(asked.unique, folder, name)? else {
             return fail(Errno::NOENT);
         };
-        self.freshen(asked, node, grant)?;
-        let entry = self.entry(&mut self.owner.state(), node)?;
+        let fresh = self.freshen(asked, node, grant);
+        let mut state = self.owner.state();
+        // Nothing holds a node the kernel was not told of: a grant that ended
+        // during the wait has dropped it.
+        if state.tree.find(folder, name) != tree::Find::Node(node) {
+            drop(state);
+            return Err(self.ask_again(asked.unique));
+        }
+        fresh?;
+        let entry = self.entry(&mut state, node)?;
         Ok(Some(Reply::Data(entry.to_vec())))
+    }
+
+    /// A folder removed or renamed over here while a program holds it has no
+    /// link and will not change: it has no name to be lent by, and the server
+    /// no longer has it.
+    pub(super) fn removed_folder(&self, node: NodeId) -> Option<Reply> {
+        let state = self.owner.state();
+        let attr = state.tree.attr(node)?;
+        (attr.kind == FileType::Directory && attr.links == 0).then(|| {
+            let reply = reply::attributes(cache::valid(None), &stat(node, &attr));
+            Reply::Data(reply.to_vec())
+        })
     }
 
     pub(super) fn own_getattr(&self, asked: &mut Asked<'_, '_>) -> Owned {

@@ -386,12 +386,19 @@ impl Owner {
             }
             // What was lent under a grant that is gone, however it went.
             let grants = &state.owned.holder().grants;
+            let mut ended = false;
             for (number, node) in had {
                 if !grants.iter().any(|g| g.number == number) {
+                    ended = true;
                     self.notices.forget(state.tree.listings_under(&node));
                 }
             }
             state.release()?;
+            // Names kept for a forgotten node were kept for its grant.
+            if ended {
+                let unused = state.tree.unused_nodes();
+                state.drop_unwanted(unused)?;
+            }
             self.stir(&mut state);
             let woken = if ends_waits {
                 state.ends += 1;

@@ -50,6 +50,11 @@ impl Mount {
         if let Some(lost) = self.through_lost(asked, call)? {
             return Ok(Some(lost));
         }
+        if matches!(call, Call::Getattr { .. })
+            && let Some(gone) = self.removed_folder(asked.node)
+        {
+            return Ok(Some(gone));
+        }
         let Some(about) = route::about(asked.node, call) else {
             return Ok(None);
         };

@@ -348,8 +348,8 @@ impl Mount {
 
 /// The inode number and `d_type` of a listed name.
 pub(in crate::mount) fn listed(node: Option<NodeId>, entry: &nfs::Entry) -> (u64, u32) {
-    let ino = node.map_or(entry.attr.fileid, tree::ino);
-    (ino, attr::entry_type(entry.attr.kind))
+    let ino = node.map_or(entry.object.fileid, tree::ino);
+    (ino, attr::entry_type(entry.object.kind))
 }
 
 /// A listing's reply being filled from the server's pages.
