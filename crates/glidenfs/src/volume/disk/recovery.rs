@@ -89,20 +89,26 @@ impl Volume {
         held(Self::from_root(tree, None, exports, shares))
     }
 
-    /// `scope` names the listener's grant. A changed grant starts a new
-    /// recovery epoch, so reclaims never cross grants.
-    pub(crate) fn configure_recovery(&mut self, scope: &[u8]) -> io::Result<[u8; 18]> {
+    /// Read the export's client records. `security` names the RPC flavors it
+    /// takes, which with its identity settings are the terms they were written
+    /// under. The grant is not part of them: whom it admits is asked of each
+    /// record (`Records::recovery`), so reclaims never cross grants.
+    pub(crate) fn configure_recovery(&mut self, security: &[u8]) -> io::Result<[u8; 18]> {
+        let terms = resume::digest(&self.identity, security);
         let index = self.recovery.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
         let owner = derive(&index.key, b"glidenfs/owner/v1");
-        let mut binding = blake3::Hasher::new_keyed(&index.key);
-        binding.update(b"glidenfs/reclaims/v1").update(&index.root);
-        binding.update(scope);
+        let mut tag = blake3::Hasher::new_keyed(&index.key);
+        tag.update(b"glidenfs/reclaims/v2").update(&index.root);
         let private = &index.private;
-        // A client's name does not change with the grant: what a clean stop
-        // saved is found under it after peers were added or removed.
-        let names = derive(&index.key, b"glidenfs/client-names/v1");
+        let keys = records::Keys {
+            tag: tag.finalize().into(),
+            // A client's name does not change with the grant: what a clean
+            // stop saved is found under it after peers were added or removed.
+            names: derive(&index.key, b"glidenfs/client-names/v1"),
+            terms,
+        };
         let mut counted = 0;
-        let records = records::Records::load(private, binding.finalize().into(), names, |stamp| {
+        let records = records::Records::load(private, keys, |stamp| {
             counted = epoch::bind(private, &index.key, &index.root, stamp)?;
             Ok(counted)
         })?;

@@ -15,7 +15,7 @@ use crate::plan::{Entry, Outcome};
 use crate::reply::Res;
 use crate::state::{Limits, State};
 use crate::types::{Channel, ClientId, SessionId, Types};
-use crate::{Recovery, session::Client};
+use crate::{Recovered, Recovery, session::Client};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use glidenfs_kernels::{
@@ -147,7 +147,7 @@ pub struct Resumed<T: Types> {
     /// The records to put on disk before serving, in place of what is there:
     /// each loaded client's name, verifier and kind, forfeited if it lost
     /// state for lack of room.
-    pub records: Vec<(Vec<u8>, u64, Kind)>,
+    pub records: Vec<Recovered>,
     /// Clients not loaded.
     pub dropped: usize,
     /// Stateids loaded as revoked that were not.
@@ -407,7 +407,7 @@ impl<T: Types> State<T> {
     /// The record of each loaded client that has one. It is forfeited already
     /// if the client lost state for lack of room; a file gone at start
     /// forfeits nothing, as nobody can hold a file that no longer exists.
-    fn resumed_records(&mut self) -> Vec<(Vec<u8>, u64, Kind)> {
+    fn resumed_records(&mut self) -> Vec<Recovered> {
         let ids: Vec<ClientId> = self.clients.iter().map(|(id, _)| id).collect();
         let mut records = Vec::new();
         for id in ids {
@@ -415,7 +415,12 @@ impl<T: Types> State<T> {
                 continue;
             };
             if let Some(kind) = c.record {
-                records.push((c.owner.clone(), c.verifier, kind));
+                records.push(Recovered {
+                    owner: c.owner.clone(),
+                    verifier: c.verifier,
+                    kind,
+                    principal: c.principal.clone(),
+                });
             }
         }
         records

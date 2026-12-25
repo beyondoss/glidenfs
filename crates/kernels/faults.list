@@ -150,3 +150,6 @@ mut_sleep_ignores_hold
 mut_sleep_ignores_busy
 mut_sleep_stores_a_refused_token
 mut_sleep_unasked_clean_rests
+mut_keeps_removed
+mut_keeps_other_terms
+mut_opens_without_writing

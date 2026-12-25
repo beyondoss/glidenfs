@@ -79,7 +79,9 @@ use disk::{AsCaller, AsServer, durable, recovery};
 use handles::directory_or;
 pub(crate) use snapshot::discard as discard_records;
 #[cfg(test)]
-pub(crate) use snapshot::{Kind as SnapshotKind, LIMIT as SNAPSHOT_LIMIT, Records, Snapshot};
+pub(crate) use snapshot::{
+    Entry, Kind as SnapshotKind, LIMIT as SNAPSHOT_LIMIT, Records, Snapshot,
+};
 #[cfg(all(test, feature = "fixture"))]
 #[cfg(test)]
 mod gaps;

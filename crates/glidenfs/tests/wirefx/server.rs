@@ -111,6 +111,9 @@ pub(crate) struct Who {
 pub(crate) struct Server {
     roots: Vec<PathBuf>,
     recovery: bool,
+    /// The peers every export admits, attested by the server itself; `None`
+    /// is the fixture's one address.
+    peers: Option<String>,
     ports: Vec<u16>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<std::io::Result<()>>>,
@@ -121,17 +124,30 @@ impl Server {
     /// records (RFC 8881 §8.4.2.1) in the roots, so a later [`Self::restart`]
     /// is a server restart a client can reclaim across.
     pub(crate) fn start(roots: &[PathBuf], recovery: bool) -> Res<Self> {
+        Self::serve(roots, recovery, None)
+    }
+
+    /// One export over `root`, with recovery, whose grant attests `peers`.
+    pub(crate) fn attesting(root: PathBuf, peers: &str) -> Res<Self> {
+        Self::serve(&[root], true, Some(peers.to_string()))
+    }
+
+    fn serve(roots: &[PathBuf], recovery: bool, peers: Option<String>) -> Res<Self> {
         let mut args: Vec<OsString> = Vec::new();
         if recovery {
             args.push("--recovery".into());
         }
+        if peers.is_some() {
+            args.push("--attested".into());
+        }
+        let grant = peers.as_deref().unwrap_or("127.0.0.1");
         let ports = free_ports(roots.len()).map_err(|e| e.to_string())?;
         for (root, port) in roots.iter().zip(&ports) {
             args.extend([
                 "127.0.0.1".into(),
                 port.to_string().into(),
                 root.clone().into_os_string(),
-                "127.0.0.1".into(),
+                grant.into(),
             ]);
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -140,6 +156,7 @@ impl Server {
         let mut server = Self {
             roots: roots.to_vec(),
             recovery,
+            peers,
             ports,
             stop,
             thread: Some(thread),
@@ -245,9 +262,16 @@ impl Server {
     /// Stop and start again on the same roots, on new ports: the old
     /// instance's sessions and client IDs are gone, what it stored is not.
     pub(crate) fn restart(self) -> Res<Self> {
+        let (recovery, peers) = (self.recovery, self.peers.clone());
+        let roots = self.stop()?;
+        Self::serve(&roots, recovery, peers)
+    }
+
+    /// [`Self::restart`] under a grant that attests `peers`.
+    pub(crate) fn restart_attesting(self, peers: &str) -> Res<Self> {
         let recovery = self.recovery;
         let roots = self.stop()?;
-        Self::start(&roots, recovery)
+        Self::serve(&roots, recovery, Some(peers.to_string()))
     }
 }
 

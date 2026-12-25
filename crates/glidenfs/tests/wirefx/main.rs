@@ -21,6 +21,7 @@ mod wire;
 
 mod descriptors;
 mod grace;
+mod grant;
 mod launched;
 mod launcher;
 mod limited;
@@ -38,6 +39,7 @@ pub(crate) mod rfc {
     pub(crate) const BADHANDLE: u32 = 10001;
     pub(crate) const GRACE: u32 = 10013;
     pub(crate) const SHARE_DENIED: u32 = 10015;
+    pub(crate) const CLID_INUSE: u32 = 10017;
     pub(crate) const STALE_CLIENTID: u32 = 10022;
     pub(crate) const NO_GRACE: u32 = 10033;
     pub(crate) const RECLAIM_CONFLICT: u32 = 10035;
