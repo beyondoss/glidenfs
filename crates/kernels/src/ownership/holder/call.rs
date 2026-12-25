@@ -121,9 +121,15 @@ fn covering(grants: &Vec<Held>, node: &Node) -> (found: Option<usize>)
             grants@[i as int].node@,
             node@,
         ),
+        found is None ==> forall|k: int|
+            0 <= k < grants@.len() ==> !crate::ownership::covers((#[trigger] grants@[k]).node@, node@),
 {
     let mut i: usize = 0;
     while i < grants.len()
+        invariant
+            i <= grants.len(),
+            forall|k: int|
+                0 <= k < i ==> !crate::ownership::covers((#[trigger] grants@[k]).node@, node@),
         decreases grants.len() - i,
     {
         if is_covered(&grants[i].node, node) {
@@ -494,7 +500,19 @@ fn give_up(h: Holder, names: &Vec<Node>, behind: bool, cause: Cause, now: Millis
         decreases h.grants.len() - i,
     {
         let node = vec![h.grants[i].node.clone()];
-        assert(node@ =~= seq![before[i as int].node]);
+        assert(node@.len() == 1 && node@[0]@ =~= before[i as int].node@);
+        proof {
+            let one = seq![before[i as int].node];
+            if holds_back(one, names@, false) {
+                let (x, y) = choose|x: int, y: int|
+                    0 <= x < one.len() && 0 <= y < names@.len() && (crate::ownership::covers(
+                        (#[trigger] one[x])@,
+                        (#[trigger] names@[y])@,
+                    ) || (!false && crate::ownership::covers(names@[y]@, one[x]@)));
+                assert(one[x]@ == node@[0]@);
+                assert(holds_back(node@, names@, false));
+            }
+        }
         if blocks(&node, names, false) {
             any = true;
             let first = h.grants[i].recalled.is_none();

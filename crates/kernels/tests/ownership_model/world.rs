@@ -911,6 +911,11 @@ impl World {
             write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
             kind,
         };
+        self.asked_of(h, call)
+    }
+
+    /// The holder's answer to `call`.
+    pub fn asked_of(&self, h: usize, call: Call) -> (Holder, Answer) {
         holder::call(self.holders[h].h.clone(), call, self.clock(h))
     }
 

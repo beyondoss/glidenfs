@@ -345,7 +345,7 @@ impl Mount {
             }
             _ => None,
         };
-        if pages.is_some() {
+        if write_back.is_some() {
             self.remember(unique, |note| note.write_back = write_back);
         }
         // Before anything is sent: a PROCEED from here on is for this call too.

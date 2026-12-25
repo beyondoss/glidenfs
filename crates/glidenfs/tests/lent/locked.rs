@@ -341,8 +341,10 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
             let folder = made(a, "shortened")?;
             let linked = folder.join("linked");
             fs::write(&linked, [b'1'; 8192])?;
-            // A name the grant over the folder does not cover.
-            fs::hard_link(&linked, a.join("shortened-out"))?;
+            // A name the grant over the folder does not cover, made through the
+            // other mount.
+            let theirs = b.join("shortened");
+            fs::hard_link(theirs.join("linked"), b.join("shortened-out"))?;
             let more = [&*b.join("shortened").join("shortened"), &*linked];
             lent_file("shortened", (&folder, unlent), more)
         }),

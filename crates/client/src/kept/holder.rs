@@ -50,6 +50,7 @@ fn put_grant(grant: &holder::Held, out: &mut Output) -> Coded<()> {
         out.quad(at.0);
     }
     out.word(u32::from(grant.adopted));
+    out.word(u32::from(grant.drained));
     let Room {
         opens,
         locks,
@@ -68,6 +69,7 @@ fn grant(x: &mut Input<'_>) -> Coded<holder::Held> {
         node: node(x)?,
         recalled: x.boolean()?.then(|| x.quad().map(Millis)).transpose()?,
         adopted: x.boolean()?,
+        drained: x.boolean()?,
         room: Room {
             opens: x.quad()?,
             locks: x.quad()?,
