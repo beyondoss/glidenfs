@@ -9,6 +9,7 @@ powercut: --no-server
 -                self.writeback
 -                    .sync(if remoded { &file } else { &flushable })?;
 +                let _ = remoded;
-                 Ok(Done::Named { entry, data })
-             }
-             Err(status) => {
+                 Ok(Done::Named {
+                     entry,
+                     data: Some(data),
+                 })

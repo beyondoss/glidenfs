@@ -23,6 +23,7 @@ mod persist;
 mod publication;
 mod reclaim;
 mod rows;
+mod staged;
 mod state;
 mod state_rows;
 mod writeback_wire;

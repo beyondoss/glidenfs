@@ -1,0 +1,14 @@
+A start does not remove what an earlier run recorded: a server killed inside a
+CREATE leaves its private name for as long as the folder lives.
+server: nfs::tests::volume::staged::a_server_killed_inside_a_create_leaves_no_private_name volume::staged::tests::a_server_killed_between_an_owners_create_and_its_rename_leaves_nothing
+--- a/crates/glidenfs/src/volume/staged.rs
++++ b/crates/glidenfs/src/volume/staged.rs
+@@ -54,7 +54,7 @@ impl Volume {
+                 return;
+             }
+         };
+-        for (dir, name) in records {
++        for (dir, name) in records.into_iter().take(0) {
+             match self.clear(&dir, &name) {
+                 Ok(()) => self.unstaged(&name),
+                 Err(e) => crate::report::report(format_args!(

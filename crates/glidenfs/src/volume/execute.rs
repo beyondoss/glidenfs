@@ -139,7 +139,9 @@ impl Volume {
         let server = AsServer::server();
         match work {
             Work::Lookup { first, second } => self.lookup_names(who, &first, second.as_ref(), args),
-            Work::Build { dir, name } => self.build_object(who, &dir, name.as_deref(), args),
+            Work::Build { dir, parent, name } => {
+                self.build_object(who, (parent, &dir), name.as_deref(), args)
+            }
             Work::Publish { at, staged, data } => {
                 self.publish(who, &at, staged.as_deref(), data.as_deref())
             }

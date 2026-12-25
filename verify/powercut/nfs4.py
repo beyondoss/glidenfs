@@ -14,7 +14,7 @@ OP = dict(ACCESS=3, CLOSE=4, COMMIT=5, CREATE=6, GETATTR=9, GETFH=10, LINK=11, L
 ANON = bytes(16)  # RFC 8881 section 8.2.3 anonymous special stateid
 UNSTABLE, DATA_SYNC, FILE_SYNC = 0, 1, 2
 OK, NOENT, EXIST, GRACE, DELAY = 0, 2, 17, 10013, 10008
-NF4DIR, NF4LNK = 2, 5
+NF4DIR, NF4LNK, NF4FIFO = 2, 5, 7
 UNCHECKED4, GUARDED4, EXCLUSIVE4, EXCLUSIVE4_1 = 0, 1, 2, 3
 ATTR_SIZE, ATTR_MODE = 4, 33
 
@@ -296,6 +296,9 @@ class Client:
 
     def symlink(self, dirpath, name, target):
         self.run(self._root(dirpath) + [Out().w(OP["CREATE"], NF4LNK).opaque(target.encode()).opaque(name.encode()).fixed(fattr(mode=0o777).b)])
+
+    def mkfifo(self, dirpath, name, mode=0o600):
+        self.run(self._root(dirpath) + [Out().w(OP["CREATE"], NF4FIFO).opaque(name.encode()).fixed(fattr(mode=mode).b)])
 
     def remove(self, dirpath, name):
         self.run(self._root(dirpath) + [Out().w(OP["REMOVE"]).opaque(name.encode())])

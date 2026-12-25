@@ -321,10 +321,11 @@ fn a_refusal_says_why() {
     assert_eq!(why(&cooling, 3, &[1]), Reason::Waiter);
     let (cooled, _) = run(cooling, Event::Gone { who: owner(2) }, Millis(0));
     assert_eq!(why(&cooled, 3, &[1]), Reason::Cooled);
-    for (busy, held, reason) in [
-        (vec![chain(&[1, 2])], Vec::new(), Reason::BusyRunning),
-        (Vec::new(), vec![chain(&[1, 2])], Reason::BusyHeld),
-        (Vec::new(), vec![Vec::new()], Reason::BusyUnplaced),
+    for (busy, held, revoked, reason) in [
+        (vec![chain(&[1, 2])], Vec::new(), false, Reason::BusyRunning),
+        (Vec::new(), vec![chain(&[1, 2])], false, Reason::BusyHeld),
+        (Vec::new(), vec![Vec::new()], false, Reason::BusyUnplaced),
+        (Vec::new(), Vec::new(), true, Reason::Revoked),
     ] {
         let event = Event::Grant {
             owner: owner(1),
@@ -335,7 +336,7 @@ fn a_refusal_says_why() {
             held,
             moving: Vec::new(),
             taking: Vec::new(),
-            revoked: false,
+            revoked,
             stale: false,
             free: PLENTY,
         };

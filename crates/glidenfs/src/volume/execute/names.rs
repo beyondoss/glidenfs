@@ -2,9 +2,9 @@
 //! for its flush before the change, so the only failure after a change is the
 //! flush's own.
 
-use super::objects::unstage_flags;
 use super::*;
 use crate::status::EXIST;
+use crate::volume::staged::unstage_flags;
 use glidenfs_state::Undo;
 use rustix::io::Errno;
 
@@ -55,6 +55,9 @@ impl Volume {
             (None, None) => Err(Errno::IO),
         };
         made?;
+        if let Some(staged) = staged {
+            self.unstaged(staged);
+        }
         self.writeback.sync(&flushable)?;
         Ok(Done::Ok)
     }
@@ -64,6 +67,7 @@ impl Volume {
             crate::report::report(format_args!("a staged object was left for startup: {e}"));
             return Err(e.into());
         }
+        self.unstaged(&at.name);
         Ok(Done::Ok)
     }
 

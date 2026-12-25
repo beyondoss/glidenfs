@@ -1,0 +1,37 @@
+A staged object is recorded after it is made: a power cut between leaves a private name no start knows of.
+powercut: --staged
+--- a/crates/glidenfs/src/volume/entry.rs
++++ b/crates/glidenfs/src/volume/entry.rs
+@@ -610,8 +610,7 @@ impl Volume {
+             wire::New::Socket {} => Staged::Special(fs::FileType::Socket),
+         };
+         let staged = staged_name()?;
+-        self.staging(&server, folder, &staged)?;
+-        disk::entry::stage(&server, dir, &staged, &what).inspect_err(|_| self.unstaged(&staged))?;
++        disk::entry::stage(&server, dir, &staged, &what)?;
+         let publish = || {
+             let pin = disk::server::lookup(&server, dir, &staged, None)?;
+             if matches!(what, Staged::Folder) {
+@@ -623,6 +622,7 @@ impl Volume {
+                 disk::entry::mode(&server, &pin, mode)?;
+             }
+             durable::fault::hit(durable::fault::Point::Created)?;
++            self.staging(&server, folder, &staged)?;
+             disk::entry::rename(&server, (dir, &staged), (dir, name), RenameFlags::NOREPLACE)?;
+             self.unstaged(&staged);
+             Ok(pin)
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -205,10 +205,10 @@ impl Volume {
+         let Make { new, attrs, .. } = *request;
+         let mode = create_mode(attrs.mode);
+         let name = staged_name()?;
+-        self.staging(who, parent, &name)?;
+-        make(who, dir, new, &name, mode).inspect_err(|_| self.unstaged(&name))?;
++        make(who, dir, new, &name, mode)?;
+         let finished = durable::fault::hit(durable::fault::Point::Created)
+             .map_err(Status::from)
++            .and_then(|()| self.staging(who, parent, &name))
+             .and_then(|()| self.finish(who, dir, new, &name, attrs, mode));
+         match finished {
+             Ok((pinned, _)) => Ok(Done::Built {

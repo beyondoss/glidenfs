@@ -1,5 +1,5 @@
 verus: refused
-tests: scenarios::locks
+tests: a_refusal_says_why
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
 @@ -231,7 +231,7 @@
