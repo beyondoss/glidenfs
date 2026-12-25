@@ -53,20 +53,32 @@ def ask(path):
     print(", ".join(said), flush=True)
 
 
-def one(path, until):
+def one(path, until, ready=None, gate=None):
     """As a SQLite connection in WAL: a shared lock held for life, and under
     it an exclusive one taken and let go around each change."""
     fd = os.open(path, os.O_RDWR)
+    if gate is not None:
+        os.write(ready, b"o")
+        os.read(gate, 1)
     shared = time.monotonic() + STUCK
     while not take(fd, fcntl.LOCK_SH, ALWAYS):
         if time.monotonic() > shared:
             return 0, "stuck on the shared lock"
         time.sleep(0.005)
     page = mmap.mmap(fd, 4096)
-    count, wanted = 0, time.monotonic()
+    count, wanted, call, worst = 0, time.monotonic(), 0.0, 0.0
+
+    def said():
+        print(f"LOCKED worker {os.getpid()}: takes={count} longest_call={call:.2f}s longest_wait={worst:.2f}s", flush=True)
+
     while time.monotonic() < until:
-        if not take(fd, fcntl.LOCK_EX, GUARD):
+        began = time.monotonic()
+        got = take(fd, fcntl.LOCK_EX, GUARD)
+        call = max(call, time.monotonic() - began)
+        worst = max(worst, time.monotonic() - wanted)
+        if not got:
             if time.monotonic() - wanted > STUCK:
+                said()
                 return count, "stuck"
             time.sleep(random.random() / 500)
             continue
@@ -80,6 +92,7 @@ def one(path, until):
         fcntl.lockf(fd, fcntl.LOCK_UN, 1, GUARD)
         wanted = time.monotonic()
         time.sleep(random.random() / 500)
+    said()
     return count, ""
 
 
@@ -117,12 +130,20 @@ def gathered(pipes):
 
 
 def storm(path, seconds, number):
-    """A first wave now, a second when a line says so."""
+    """A first wave opens now and locks, with a second that opens then, when a
+    line says so."""
     until = time.monotonic() + float(seconds)
-    first = workers(int(number), lambda _: one(path, until))
+    opened, ready = os.pipe()
+    gate, go = os.pipe()
+    first = workers(int(number), lambda _: one(path, until, ready, gate))
+    for _ in range(int(number)):
+        os.read(opened, 1)
     print("started", flush=True)
     sys.stdin.readline()
-    second = workers(int(number), lambda _: one(path, until))
+    second = workers(int(number), lambda _: one(path, until, ready, gate))
+    for _ in range(int(number)):
+        os.read(opened, 1)
+    os.write(go, b"g" * 2 * int(number))
     total, wrong = gathered(first + second)
     with open(path, "rb") as f:
         (counted,) = struct.unpack("Q", f.read(8))
