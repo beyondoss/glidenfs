@@ -1728,7 +1728,10 @@ fn a_turn_ends_though_more_has_arrived() -> Result<()> {
             answered(client, n + 2)?;
         }
         let turns = turns.load(Ordering::SeqCst);
-        assert!(turns >= (SENT as usize).div_ceil(CONNECTION_REPLIES), "{turns}");
+        assert!(
+            turns >= (SENT as usize).div_ceil(CONNECTION_REPLIES),
+            "{turns}"
+        );
         lent.gate.open();
         answered(client, 1)
     })
