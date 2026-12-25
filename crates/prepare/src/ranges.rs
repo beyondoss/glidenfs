@@ -279,16 +279,20 @@ mod tests {
         })
     }
 
+    /// Fails, where a second claim would wait for ever, if a preparation still
+    /// holds the directory.
+    fn free(path: &Path) -> io::Result<()> {
+        flock(File::open(path)?, FlockOperation::NonBlockingLockExclusive)
+            .map_err(|e| io::Error::other(format!("the directory is still held: {e}")))
+    }
+
     #[test]
     fn a_preparation_at_work_holds_up_no_other() -> io::Result<()> {
         let path = directory("overlap")?;
         let first = open(&path)?;
         let held = claim(&first, "one", BASE)?;
-        // The first has its claim and goes on: the directory must be free.
-        let probe = File::open(&path)?;
-        flock(&probe, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|e| io::Error::other(format!("the first still holds the directory: {e}")))?;
-        drop(probe);
+        // The first has its claim and goes on.
+        free(&path)?;
         let other = claim(&open(&path)?, "two", BASE + 1000)?;
         drop((held, other));
         fs::remove_dir_all(&path)
@@ -299,6 +303,7 @@ mod tests {
         let path = directory("taken")?;
         let first = open(&path)?;
         let held = claim(&first, "one", BASE)?;
+        free(&path)?;
         for base in [BASE, BASE + WINDOW, BASE - WINDOW] {
             let second = claim(&open(&path)?, "two", base);
             assert!(second.is_err(), "{base}: {second:?}");
@@ -315,6 +320,8 @@ mod tests {
         let path = directory("race")?;
         let both = [("one", BASE), ("two", BASE + WINDOW / 2)];
         let claims = [open(&path)?, open(&path)?];
+        drop(claim(&claims[0], "one", BASE)?);
+        free(&path)?;
         for round in 0..ROUNDS {
             let start = Barrier::new(both.len());
             // Both claims are returned, so the winner's is still held when the
