@@ -3,7 +3,7 @@
 use super::*;
 use crate::testing::{child, staged_names};
 use crate::volume::ext4::Ext4;
-use glidenfs_wire::{owner as wire, xdr::Bytes};
+use glidenfs_wire::{codec::Bytes, owner as wire};
 use std::{os::unix::process::ExitStatusExt, path::Path};
 
 const ROOT: &str = "GNFS_STAGED_OWNER_ROOT";

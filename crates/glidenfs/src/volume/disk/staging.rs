@@ -94,6 +94,22 @@ impl Staging {
         Ok(slots.made - 1)
     }
 
+    /// A slot file nothing is in. A file already there is one of an earlier
+    /// run that this start did not read: its record stays.
+    fn new_slot(&self) -> io::Result<File> {
+        loop {
+            let number = self.number()?;
+            match self.slot(number, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL) {
+                Ok(slot) => return Ok(slot),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    crate::sync::lock_io(&self.slots)?.spare.push(number);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     /// Record that `name` is about to be made in the folder `dir` names. It
     /// runs as `who`, the identity that makes the name.
     pub(in crate::volume) fn note<I: Identity>(
@@ -105,16 +121,7 @@ impl Staging {
         let free = crate::sync::lock_io(&self.slots)?.free.pop();
         let slot = match free {
             Some(slot) => slot,
-            None => {
-                let number = self.number()?;
-                match self.slot(number, OFlags::WRONLY | OFlags::CREATE) {
-                    Ok(slot) => slot,
-                    Err(e) => {
-                        crate::sync::lock_io(&self.slots)?.spare.push(number);
-                        return Err(e);
-                    }
-                }
-            }
+            None => self.new_slot()?,
         };
         let mut value = Vec::with_capacity(1 + dir.len() + name.len());
         value.push(u8::try_from(dir.len()).map_err(io::Error::other)?);
@@ -143,6 +150,31 @@ impl Staging {
         }
     }
 
+    /// Read one slot an earlier run left: taken if it records a name.
+    fn read(&self, number: usize) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let file = self.slot(number, OFlags::RDWR)?;
+        let mut value = [0; 512];
+        let length = AsPrivate::private().run(|| fs::fgetxattr(&file, RECORD, &mut value));
+        let record = match length {
+            Ok(length) => value.get(..length).and_then(|value| {
+                let (&dir, rest) = value.split_first()?;
+                let (dir, name) = rest.split_at_checked(usize::from(dir))?;
+                Some((dir.to_vec(), name.to_vec()))
+            }),
+            Err(rustix::io::Errno::NODATA) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let mut slots = crate::sync::lock_io(&self.slots)?;
+        slots.made = slots.made.max(number.saturating_add(1));
+        match &record {
+            Some((_, name)) => {
+                slots.busy.insert(name.clone(), file);
+            }
+            None => slots.free.push(file),
+        }
+        Ok(record)
+    }
+
     /// Read the slots an earlier run left, before anything is staged: every
     /// recorded folder handle and name. Each stays taken until [`Self::forget`].
     pub(in crate::volume) fn recorded(&self) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -151,34 +183,44 @@ impl Staging {
             let mut numbers = Vec::new();
             for entry in fs::Dir::read_from(folder)? {
                 let entry = entry?;
-                numbers.extend(entry.file_name().to_str().ok().and_then(|n| n.parse().ok()));
+                let name = entry.file_name().to_str().ok();
+                numbers.extend(name.and_then(|name| name.parse::<usize>().ok()));
             }
             Ok(numbers)
         })?;
         let mut found = Vec::new();
-        let mut slots = crate::sync::lock_io(&self.slots)?;
         for number in numbers {
-            let file = self.slot(number, OFlags::RDWR)?;
-            let mut value = [0; 512];
-            let length = AsPrivate::private().run(|| fs::fgetxattr(&file, RECORD, &mut value));
-            let record = match length {
-                Ok(length) => value.get(..length).and_then(|value| {
-                    let (&dir, rest) = value.split_first()?;
-                    let (dir, name) = rest.split_at_checked(usize::from(dir))?;
-                    Some((dir.to_vec(), name.to_vec()))
-                }),
-                Err(rustix::io::Errno::NODATA) => None,
-                Err(e) => return Err(e.into()),
-            };
-            slots.made = slots.made.max(number.saturating_add(1));
-            match record {
-                Some((dir, name)) => {
-                    slots.busy.insert(name.clone(), file);
-                    found.push((dir, name));
-                }
-                None => slots.free.push(file),
+            match self.read(number) {
+                Ok(Some(record)) => found.push(record),
+                Ok(None) => {}
+                Err(e) => crate::report::report(format_args!(
+                    "staged slot {number} not read, its record stays: {e}"
+                )),
             }
         }
         Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::volume::ext4::Ext4;
+
+    // Kept: a start that could not read the slots cannot be made over the
+    // wire.
+    #[test]
+    fn a_slot_this_start_did_not_read_is_never_written_over() -> io::Result<()> {
+        let disk = Ext4::new()?;
+        let private = File::open(disk.export())?;
+        let who = AsServer::server();
+        Staging::new(&private)?.note(&who, b"dir", b"earlier")?;
+        let unread = Staging::new(&private)?;
+        unread.note(&who, b"dir", b"later")?;
+        let mut found = Staging::new(&private)?.recorded()?;
+        found.sort();
+        let record = |name: &[u8]| (b"dir".to_vec(), name.to_vec());
+        assert_eq!(found, [record(b"earlier"), record(b"later")]);
+        Ok(())
     }
 }

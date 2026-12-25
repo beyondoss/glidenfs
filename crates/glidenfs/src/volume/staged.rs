@@ -7,8 +7,6 @@ use super::*;
 use crate::identity::{As, Identity};
 use crate::status::STALE;
 use glidenfs_state::STAGED_PREFIX;
-use rustix::io::Errno;
-use rustix::io::Errno;
 
 /// A private name no other create has.
 pub(super) fn staged_name() -> Result<Vec<u8>> {
@@ -40,9 +38,9 @@ impl Volume {
     }
 
     /// Remove every private name an earlier run recorded. One that cannot be
-    /// removed keeps its record and is tried again at the next start; a record
-    /// folder that cannot be made or read leaves creates that stage to fail,
-    /// and the export serves.
+    /// read or removed keeps its record for the next start: a create takes
+    /// only a slot that holds no record. Where the record folder cannot be
+    /// made, creates that stage fail. The export serves either way.
     pub(super) fn clear_staged(&self) {
         let Some(index) = &self.recovery else {
             return;
@@ -64,6 +62,19 @@ impl Volume {
         }
     }
 
+    /// The folder whose handle is `dir`, if it is still there: one that is
+    /// gone had nothing left in it. The export's root is never reopened.
+    fn staged_in(&self, native: &[u8; object::NATIVE], dir: &[u8]) -> io::Result<Option<File>> {
+        if *self.root.id == *dir {
+            return self.root.file.try_clone().map(Some);
+        }
+        match self.reopen(native) {
+            Ok(folder) if *folder.id == *dir => Ok(Some(folder.file)),
+            Ok(_) | Err(STALE) => Ok(None),
+            Err(status) => Err(io::Error::other(format!("status {}", status.0))),
+        }
+    }
+
     /// Remove `name` from the folder whose handle is `dir`, if both are there.
     fn clear(&self, dir: &[u8], name: &[u8]) -> io::Result<()> {
         let invalid =
@@ -73,12 +84,8 @@ impl Volume {
         if !name.starts_with(STAGED_PREFIX) || name == entry::kept_folder_name() {
             return Err(invalid());
         }
-        let refused = |status: Status| io::Error::other(format!("status {}", status.0));
-        let folder = match self.reopen(&native) {
-            Ok(folder) if *folder.id == *dir => folder.file,
-            // The folder is gone, and nothing was left in it.
-            Ok(_) | Err(STALE) => return Ok(()),
-            Err(status) => return Err(refused(status)),
+        let Some(folder) = self.staged_in(&native, dir)? else {
+            return Ok(());
         };
         let server = AsServer::server();
         let flags = match disk::server::stat(&server, &folder, name) {

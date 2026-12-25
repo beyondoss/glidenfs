@@ -3,8 +3,8 @@
 //! flush's own.
 
 use super::*;
-use crate::volume::staged::unstage_flags;
 use crate::status::EXIST;
+use crate::volume::staged::unstage_flags;
 use glidenfs_state::Undo;
 use rustix::io::Errno;
 

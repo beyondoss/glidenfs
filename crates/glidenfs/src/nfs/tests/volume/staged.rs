@@ -7,7 +7,7 @@ use super::*;
 use crate::status::EXIST;
 use crate::{
     export::Start,
-    testing::{child, staged_names},
+    testing::{Child, child, staged_names},
     volume::{LockedRoot, Shares, VolumeRoot, ext4::Ext4},
 };
 use std::{os::unix::process::ExitStatusExt, path::Path, time::Duration};
@@ -110,8 +110,11 @@ fn killed_server() -> Result<()> {
     Err(SERVERFAULT)
 }
 
-fn killed_in(root: &Path, kind: Kind, fault: &str) -> Result<std::process::Child> {
-    let test = format!("{}::killed_server", module_path!().split_once("::").map_or("", |p| p.1));
+fn killed_in(root: &Path, kind: Kind, fault: &str) -> Result<Child> {
+    let test = format!(
+        "{}::killed_server",
+        module_path!().split_once("::").map_or("", |p| p.1)
+    );
     let root = root.to_str().ok_or(SERVERFAULT)?;
     let kind = format!("{kind:?}");
     Ok(child(
@@ -186,7 +189,13 @@ fn the_record_does_not_grow_and_a_full_volume_fails_the_create_alone() -> Result
         let mut peer = server.caller(true)?;
         for n in 0..50 {
             let name = format!("f{n}");
-            server.expect(&mut peer, b"", &Kind::Fifo.create(name.as_bytes())?, 0, "CREATE")?;
+            server.expect(
+                &mut peer,
+                b"",
+                &Kind::Fifo.create(name.as_bytes())?,
+                0,
+                "CREATE",
+            )?;
         }
         assert_eq!(fs::read_dir(&records)?.count(), 1, "one slot, used again");
     }
@@ -199,7 +208,11 @@ fn the_record_does_not_grow_and_a_full_volume_fails_the_create_alone() -> Result
     let server = start(&root)?;
     let mut peer = server.caller(true)?;
     let reply = server.on(&mut peer, b"", &Kind::Fifo.create(b"more")?)?;
-    assert_eq!(reply.status, crate::status::NO_SPACE.0, "CREATE with no room");
+    assert_eq!(
+        reply.status,
+        crate::status::NO_SPACE.0,
+        "CREATE with no room"
+    );
     assert_eq!(staged_names(&tree)?, Vec::<PathBuf>::new());
     assert!(!tree.join("more").exists());
     Ok(())

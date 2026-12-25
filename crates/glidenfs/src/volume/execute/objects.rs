@@ -2,10 +2,10 @@
 
 use super::*;
 use crate::status::{ACCESS, EXIST, INVAL};
+use crate::volume::staged::{staged_name, unstage_flags};
 use attributes::{Attributes, OWNERSHIP, SET_TIMES};
 use creation::{Creation, Record};
 use glidenfs_kernels::io_check::Access;
-use crate::volume::staged::{staged_name, unstage_flags};
 use glidenfs_state::Entry;
 use rustix::io::Errno;
 
@@ -24,6 +24,16 @@ pub(crate) enum New<'a> {
     Directory,
     Link(&'a [u8]),
     Special(fs::FileType),
+}
+
+impl New<'_> {
+    fn file_type(self) -> fs::FileType {
+        match self {
+            Self::Directory => fs::FileType::Directory,
+            Self::Link(_) => fs::FileType::Symlink,
+            Self::Special(kind) => kind,
+        }
+    }
 }
 
 /// CREATE's own arguments, and what it made.
@@ -230,9 +240,9 @@ impl Volume {
     ) -> Result<(Pinned, bool)> {
         crate::seam::before_settle();
         let pinned = disk::caller::lookup(who, dir, name, None)?;
-        if let New::Special(kind) = new
-            && fs::FileType::from_raw_mode(fs::fstat(&pinned)?.st_mode) != kind
-        {
+        // A process on the host can replace the name: what is fixed up below
+        // must be what was asked for.
+        if fs::FileType::from_raw_mode(fs::fstat(&pinned)?.st_mode) != new.file_type() {
             return Err(STALE);
         }
         // Before the mode: a chown clears set-ID bits.
@@ -298,6 +308,9 @@ impl Volume {
                 })
             }
             Err(status) => {
+                // A directory is still empty: the CREATE holds its parent
+                // alone, so no listing gives out its handle, and a LOOKUP of
+                // the name is told DELAY.
                 let flags = unstage_flags(matches!(new, New::Directory));
                 self.take_back(&flushable, name, &made, flags)?;
                 Err(status.into())

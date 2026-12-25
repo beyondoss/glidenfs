@@ -311,6 +311,9 @@ class Recorder:
         elif k == "mkdir":
             d, n = self.split(o["path"])
             c.mkdir(d, n)
+        elif k == "mkfifo":
+            d, n = self.split(o["path"])
+            c.mkfifo(d, n)
         elif k == "symlink":
             d, n = self.split(o["path"])
             c.symlink(d, n, o["target"])
@@ -512,6 +515,8 @@ class Cutter:
                 rel = str(p.relative_to(base))
                 if p.is_symlink():
                     obs[rel] = ("l", os.readlink(p))
+                elif p.is_fifo():  # never read: an open would wait for a writer
+                    obs[rel] = ("p",)
                 elif p.is_dir():
                     if rel != model.ACL_DIR:  # the base image's, like the witness: no operation made it
                         obs[rel] = ("d",)

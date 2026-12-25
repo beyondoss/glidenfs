@@ -195,7 +195,7 @@ impl Volume {
                 let (folder, dir) = Self::folder(first()?)?;
                 lent.made.room()?;
                 let mark = made_value(lent.owner, id.0);
-                let at = (folder, &*dir);
+                let at: (ObjectId, &File) = (folder, &dir);
                 let pin = self.create_whole(at, name, new, (mode, uid, gid), &mark)?;
                 Self::dated(lent, &pin)?;
                 Self::dated(lent, &dir)?;
