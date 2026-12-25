@@ -469,7 +469,13 @@ def rivals(b, plant, cycles):
 
     def take(v, name):
         m = Mount(b, v)
-        rival = wait_for(lambda: (r := m.try_lock("lk")) != "waiting" and r, 200, "the second client never got an answer", every=1)
+
+        def answered():
+            got = m.hold_lock("lk")
+            return got[0] != "waiting" and got
+
+        # A given lock stays held until the first holder's write is judged: only then would two hold it at once.
+        rival, holding = wait_for(answered, 200, "the second client never got an answer", every=1)
         v.guest.resume()
         holder = v.guest.run("""
 try:
@@ -477,6 +483,8 @@ try:
 except OSError as e:
     out = errno.errorcode[e.errno]
 """, limit=300)
+        if holding:
+            holding.communicate(timeout=30)
         m.umount()
         outcome[name] = (rival, holder)
         check(not (rival == "GIVEN" and holder == "held"), f"two holders: rival {rival}, holder {holder}")
