@@ -369,23 +369,27 @@ pub(super) fn why(s: &Server, ask: &Ask, _now: Millis) -> (reason: Reason)
     Reason::Cooled
 }
 
+/// Whether `node` is free where nothing in use is at or below it, which
+/// [`used_to`] answers.
 fn is_free(
     s: &Server,
-    busy: Ghost<Seq<Node>>,
-    held: Ghost<Seq<Node>>,
     moving: &Vec<Node>,
     who: OwnerId,
     node: &Node,
     now: Millis,
 ) -> (result: bool)
-    requires
-        // Of what is in use, [`used_to`] has answered for this depth.
-        forall|i: int|
-            0 <= i < busy@.len() ==> (#[trigger] busy@[i])@.len() > 0 && !covers(node@, busy@[i]@),
-        forall|i: int|
-            0 <= i < held@.len() ==> (#[trigger] held@[i])@.len() > 0 && !covers(node@, held@[i]@),
     ensures
-        result == free(s.grants@, busy@, held@, moving@, s.waiters@, s.cooled@, who, node@, now),
+        result == free(
+            s.grants@,
+            Seq::empty(),
+            Seq::empty(),
+            moving@,
+            s.waiters@,
+            s.cooled@,
+            who,
+            node@,
+            now,
+        ),
 {
     let mut i: usize = 0;
     while i < s.grants.len()
@@ -552,7 +556,11 @@ pub fn lend(
         let node = prefix(chain, depth);
         assert(!used_below(busy@, chain@.subrange(0, depth as int)));
         assert(!used_below(held@, chain@.subrange(0, depth as int)));
-        if is_free(s, Ghost(busy@), Ghost(held@), moving, who, &node, now) {
+        assert forall|i: int| 0 <= i < busy@.len() implies (#[trigger] busy@[i])@.len() > 0
+            && !covers(node@, busy@[i]@) by {}
+        assert forall|i: int| 0 <= i < held@.len() implies (#[trigger] held@[i])@.len() > 0
+            && !covers(node@, held@[i]@) by {}
+        if is_free(s, moving, who, &node, now) {
             return Some(depth);
         }
     }
