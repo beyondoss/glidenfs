@@ -30,7 +30,9 @@ impl Volume {
             let status = command.status()?;
             check(|| format!("no small volume: {status}"), status.success())
         };
-        run(Command::new("/usr/sbin/mkfs.ext4").args(["-q", "-F"]).arg(&image))?;
+        run(Command::new("/usr/sbin/mkfs.ext4")
+            .args(["-q", "-F"])
+            .arg(&image))?;
         run(Command::new("mount")
             .args(["-o", "loop"])
             .arg(&image)

@@ -1,6 +1,6 @@
 //! What the owner procedures do: HELLO, GRANT, SYNC, RELEASE, SLEEP and WOKE
 //! (`apply` has NAMES and APPLY). A call is checked (connection, session, principal) before anything is looked at.
-use super::{Effects, Ownership, Peer, Pusher, looks::View};
+use super::{Effects, Ownership, Peer, Pusher, SLEEPERS, looks::View};
 use crate::{
     export::Export,
     status::{ACCESS, BAD_SESSION, DELAY, INVAL, SERVERFAULT, STALE},

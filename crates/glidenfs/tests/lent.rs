@@ -650,7 +650,14 @@ const SHARDS: [&[&str]; 4] = [
         "loaded",
     ],
     &["stale", "silence", "locked"],
-    &["signalled", "left", "reboot", "forgotten", "roomy", "guestfull"],
+    &[
+        "signalled",
+        "left",
+        "reboot",
+        "forgotten",
+        "roomy",
+        "guestfull",
+    ],
 ];
 
 /// The phases to run: those `GNFS_LENT_ONLY` names, or those of shard

@@ -410,7 +410,13 @@ fn a_sandbox_has_only_so_many_sleeps_remembered() -> Result<()> {
         assert!(matches!(slept, Answer::Done(())));
     }
     let owners = fixture.export.owners.as_ref().ok_or(BAD_STATE)?;
-    let sleeping = owners.table.lock().map_err(|_| BAD_STATE)?.server.sleeping.clone();
+    let sleeping = owners
+        .table
+        .lock()
+        .map_err(|_| BAD_STATE)?
+        .server
+        .sleeping
+        .clone();
     assert_eq!(sleeping.len(), 8);
     assert!(sleeping.contains(&OwnerId(OWNER + 100)));
     Ok(())

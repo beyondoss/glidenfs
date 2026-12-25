@@ -11,9 +11,9 @@ use super::cooling::contended;
 #[cfg(verus_keep_ghost)]
 use super::lend::waited_on;
 use super::lend::{lend, prefix, why};
+use super::list::{find_log, listed};
 #[cfg(verus_keep_ghost)]
 use super::list::{no_more, pushed};
-use super::list::{find_log, listed};
 use super::log::put;
 use super::{Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Reply, Server};
 #[cfg(verus_keep_ghost)]
