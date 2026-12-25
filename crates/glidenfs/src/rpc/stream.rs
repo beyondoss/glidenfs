@@ -762,7 +762,7 @@ impl Read for ReadHalf {
                 // A stopped and continued (or frozen, or traced) process
                 // gets EINTR from a read with a timeout, SA_RESTART or not
                 // (signal(7)). The `poll` below finishes it.
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 done => return done.map_err(|e| self.name_idle(e)),
             }
         }
