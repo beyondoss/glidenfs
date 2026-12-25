@@ -420,7 +420,8 @@ fn a_start_without_room_for_a_saved_lock_drops_the_client() {
                     fds: wanted.map(|wanted| wanted.then_some(2)),
                 })
             },
-        );
+        )
+        .unwrap();
         let record = Recovered {
             owner: Vec::from([1]),
             verifier: 1,

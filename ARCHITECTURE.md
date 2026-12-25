@@ -268,12 +268,19 @@ is refused by name; remove `private/.glidenfs-clients`.
 **What State keeps.** `State::image` is the
 clients, their sessions' CREATE_SESSION replay, stateids and lock ranges of an
 export at rest: nothing running or waiting, no record write, no grace period,
-nothing failed. `State::resume` loads it: a peer no longer admitted is not
-loaded, an open whose file is gone is loaded revoked with its lock states (no
-record changes: nothing can reclaim an unlinked file), a courtesy client keeps
-its age, and no stateid `other` is given out again. Sessions and slots are not
-kept: the client gets BADSESSION and sends CREATE_SESSION on the client ID it
-has. `kernels::resume::admit` loads it only if it is what the last stop wrote,
+nothing failed. An open whose file has no name left at the stop is saved
+revoked (one `stat` of each open's pin, no I/O): nobody else can ever open that
+file, so no record changes. `State::resume` loads it: a peer no longer admitted
+is not loaded, a revoked open and its lock states stay revoked, a courtesy
+client keeps its age, and no stateid `other` is given out again. Sessions and
+slots are not kept: the client gets BADSESSION and sends CREATE_SESSION on the
+client ID it has. Every other open must be made again. If one cannot be, for
+whatever reason, nothing is resumed and the export starts as after a kill, with
+a grace period in which clients reclaim what they held: ext4 answers ESTALE for
+a file it could not read, so a failed open never says the file is gone, and a
+lock taken from its holder on that word could be given to another while the
+holder may still reclaim it. A file the host removed while no server ran is
+such a case. `kernels::resume::admit` loads it only if it is what the last stop wrote,
 no instance started since, and the export acts for callers as it did. The
 model stops and resumes with the real `image`, `resume` and `admit`
 (`model/restart.rs`, `mut_resume_*`).
@@ -1184,7 +1191,7 @@ field of the client record.
 * **One way out.** A conflict, the 24 hour hold and a full pool all discard the
   client through the same record deletion. A start with no room for something a
   saved client held does not load that client. A stateid is *revoked*, and kept
-  for its client to find, only when a start cannot give an open its file (§8.5):
+  for its client to find, only when its file had no name left at a stop (§8.5):
   operations on it fail with EXPIRED, SEQUENCE replies carry
   SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED (§18.46.3), and FREE_STATEID of the
   open frees its lock states too, which clears the bit once none is left.

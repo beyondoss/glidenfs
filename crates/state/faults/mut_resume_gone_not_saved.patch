@@ -1,0 +1,14 @@
+The stop does not say which opens are of files that are gone.
+model: resume-lost
+unreached: reaches: an open revoked for a file that is gone
+--- a/crates/state/src/image.rs
++++ b/crates/state/src/image.rs
+@@ -187,7 +187,7 @@
+             .map(|(other, h)| {
+                 let mut image = state_image(other, h);
+                 if matches!(h.held, Held::Open { .. })
+-                    && self.nodes.get(h.file).is_some_and(|n| gone(&n.pin))
++                    && self.nodes.get(h.file).is_some_and(|n| gone(&n.pin) && false)
+                 {
+                     // Its lock states are loaded revoked with it.
+                     image.held = HeldImage::Revoked { under: None };

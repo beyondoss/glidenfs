@@ -61,6 +61,24 @@ for name, mode in [("home", 0o700), ("pub", 0o755), ("tmp", 0o1777), ("list", 0o
 # By a member: root here keeps no CAP_FSETID, so a chmod by a non-member,
 # root included, drops setgid.
 ok(c, cred(1000, 1000, (3000,)), walk("sg") + [setattr_(mode=0o2775)], "setgid directory")
+
+
+def opened(name, create):
+    return opening(name, 3, create=create, clientid=c.clientid, owner=b"own" + name.encode())
+
+
+# What each call that makes a name makes is its caller's. Before anything a
+# file of the server's would stop.
+for label, name, op in [
+    ("create open", "made-file", opened("made-file", 1)),
+    ("exclusive create", "made-once", opened("made-once", 2)),
+    ("mkdir", "made-dir", mkdir("made-dir")),
+    ("symlink", "made-link", symlink("made-link", "x")),
+    ("mknod", "made-fifo", mkfifo("made-fifo")),
+]:
+    st, _ = c.call(STRANGER, walk("tmp") + [op])
+    owner = attributes(c, f"tmp/{name}")[1] if st == OK else None
+    check(f"{label} makes the caller's own", (OK, "2000"), (st, owner))
 fsid = make(c, OWNER, "home", "f", 0o600)
 ok(c, OWNER, walk("home") + [mkdir("d", 0o700)], "home/d")
 ok(c, OWNER, walk("home") + [symlink("l", "f")], "home/l")
@@ -102,7 +120,14 @@ for label, op in [
 both(c, "open by name in a closed directory", ACCESS, [putfh(home), opening("f", 1, clientid=c.clientid, owner=b"s")])
 both(c, "rename in a closed directory", ACCESS, [putfh(home), u32(32), putfh(home), rename("f", "g")])
 both(c, "link into a closed directory", ACCESS, walk("tmp/mine") + [u32(32), putfh(home), link("x")])
-for label, op in [("remove", remove("secret")), ("mkdir", mkdir("x"))]:
+for label, op in [
+    ("remove", remove("secret")),
+    ("mkdir", mkdir("x")),
+    ("symlink", symlink("x", "y")),
+    ("mknod", mkfifo("x")),
+    ("create open", opening("x", 3, create=1, clientid=c.clientid, owner=b"s")),
+    ("exclusive create", opening("x", 3, create=2, clientid=c.clientid, owner=b"s")),
+]:
     both(c, f"{label} in another user's directory", ACCESS, walk("pub") + [op])
 both(c, "rename in another user's directory", ACCESS, walk("pub") + [u32(32)] + walk("pub") + [rename("secret", "g")])
 both(c, "link a file the stranger may not use", {PERM, ACCESS}, walk("pub/secret") + [u32(32)] + walk("tmp") + [link("stolen")])
