@@ -607,7 +607,7 @@ mod tests {
             ..Attr::default()
         };
         tree.root(Handle([1; 16]), folder)?;
-        tree.listed(ROOT)?;
+        tree.filled(ROOT, GrantId(1))?;
         let file = New::File {};
         let a = tree.learn(ROOT, b"a", Handle([2; 16]), Attr::default())?;
         assert_eq!(certain(tree.find(ROOT, b"b")), Some(None));
