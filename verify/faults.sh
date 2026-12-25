@@ -21,6 +21,7 @@
 #   ownercut: <flags>  the power cut under an owner, likewise (verify/powercut/ownercut.py)
 # The sweep, the gate and the power cut run as root: only with GNFS_THROWAWAY=1,
 # on a machine that is thrown away. Without it their faults fail, never pass.
+# A patch that names none of these checks is a failure: it would turn nothing red.
 # A patch that does not apply, a build that fails or a run that does not finish
 # is a failure, never a red.
 # --check runs no fault: it asks only that each one still applies and that every
@@ -139,6 +140,13 @@ ownercut() {
     { [ "$status" = 1 ] && grep -q '^RED ' "$log" && grep -qE '^owner power cut: .*, 0 NOT RUN$' "$log"; } ||
         why+=" the owner power cut was not red (exit $status);"
 }
+# What the patch says of one kind of check, into `said`. Every kind is read
+# through here, in both modes, so a patch that names none is known.
+want() {
+    said=$(sed -n "s/^$1: //p" "$patch")
+    [ -z "$said" ] || named=1
+    [ -n "$said" ]
+}
 # The packages a fault's run would build: those it touches and those its
 # header names.
 packages() {
@@ -146,6 +154,8 @@ packages() {
         sed -n 's|^+++ b/crates/\([^/]*\)/.*|\1|p' "$1" |
             while read -r dir; do sed -n 's/^name = "\(.*\)"/\1/p' "crates/$dir/Cargo.toml" | head -1; done
         grep -q '^tests: ' "$1" && echo glidenfs-kernels
+        grep -q '^client: ' "$1" && echo glidenfs-client
+        grep -q '^lent: ' "$1" && printf 'glidenfs\nglidenfs-prepare\n'
         grep -q '^model: ' "$1" && echo glidenfs-state
         grep -qE '^(surface|server|krb5|sweep|gate|powercut|ownercut): ' "$1" && echo glidenfs
         grep -qE '^(sweep|gate|ownercut): ' "$1" && echo glidenfs-prepare
@@ -177,91 +187,83 @@ for name in $names; do
     grep offset <<<"$applied" | sed "s/^/  $name: /"
     why=
     out=
-    if [ -n "$check" ]; then
-        compiles "$patch"
-        if [ -z "$why" ]; then
-            echo "ok   $name"
-        else
-            echo "FAIL $name:$why"
-            grep -m5 -A8 -E '^error' <<<"$out"
-            bad=1
-        fi
-        patch -p1 -F0 -R --no-backup-if-mismatch -s -i "$patch" || exit 1
-        continue
-    fi
-    if grep -qx 'verus: refused' "$patch"; then
+    named=
+    if want verus && [ -z "$check" ]; then
         out=$(CARGO_TARGET_DIR=$work/verus RUSTFLAGS= RUSTUP_TOOLCHAIN=1.99.1 \
             cargo verus verify --locked -p glidenfs-kernels 2>&1)
-        { [ $? -ne 0 ] && grep -qE 'verification results::.* [1-9][0-9]* errors' <<<"$out"; } ||
+        { [ $? -ne 0 ] && [ "$said" = refused ] &&
+            grep -qE 'verification results::.* [1-9][0-9]* errors' <<<"$out"; } ||
             why+=" verus did not refuse it;"
     fi
-    tests=$(sed -n 's/^tests: //p' "$patch")
-    if [ -n "$tests" ]; then
-        out=$(cargo test --locked -p glidenfs-kernels --tests --no-fail-fast -- $tests 2>&1)
-        for test in $tests; do
+    if want tests && [ -z "$check" ]; then
+        out=$(cargo test --locked -p glidenfs-kernels --tests --no-fail-fast -- $said 2>&1)
+        for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi
-    tests=$(sed -n 's/^prepare: //p' "$patch")
-    if [ -n "$tests" ]; then
+    if want prepare && [ -z "$check" ]; then
         out=$(cargo test --locked -p glidenfs-prepare --no-fail-fast 2>&1)
-        for test in $tests; do
+        for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi
-    tests=$(sed -n 's/^client: //p' "$patch")
-    if [ -n "$tests" ]; then
-        out=$(cargo test --locked -p glidenfs-client --lib --no-fail-fast -- $tests 2>&1)
-        for test in $tests; do
+    if want client && [ -z "$check" ]; then
+        out=$(cargo test --locked -p glidenfs-client --lib --no-fail-fast -- $said 2>&1)
+        for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi
-    tests=$(sed -n 's/^surface: //p' "$patch")
-    if [ -n "$tests" ]; then
+    if want surface && [ -z "$check" ]; then
         out=$(cargo test --locked -p glidenfs --test surface --no-fail-fast 2>&1)
-        for test in $tests; do
+        for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi
-    phase=$(sed -n 's/^lent: //p' "$patch")
-    if [ -n "$phase" ]; then
+    if want lent && [ -z "$check" ]; then
         # A phase run alone must not spend its first call building the open helper.
         cargo build -q --locked -p glidenfs-prepare
-        out=$(GNFS_LENT_ONLY=$phase timeout 900 cargo test --locked -p glidenfs --test lent 2>&1)
+        out=$(GNFS_LENT_ONLY=$said timeout 900 cargo test --locked -p glidenfs --test lent 2>&1)
         { [ $? -ne 0 ] && grep -q 'the mount test ended' <<<"$out"; } ||
-            why+=" the lent phase $phase did not fail;"
+            why+=" the lent phase $said did not fail;"
     fi
-    server=$(sed -n 's/^server: //p' "$patch")
-    if [ -n "$server" ]; then
+    if want server && [ -z "$check" ]; then
         out=$(bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
-            --lib --no-fail-fast -- --exact $server 2>&1)
-        for test in $server; do
+            --lib --no-fail-fast -- --exact $said 2>&1)
+        for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi
-    read -r target tests <<<"$(sed -n 's/^krb5: //p' "$patch")"
-    if [ -n "$target" ]; then
+    if want krb5 && [ -z "$check" ]; then
+        read -r target tests <<<"$said"
         out=$(bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
             --test "$target" --no-fail-fast 2>&1)
         for test in $tests; do
             grep -qE "test $test \.\.\. .*FAILED|^    $test$" <<<"$out" || why+=" $test did not fail;"
         done
     fi
-    scenario=$(sed -n 's/^model: //p' "$patch")
-    [ -z "$scenario" ] || model "$scenario" "$patch"
+    if want model && [ -z "$check" ]; then
+        model "$said" "$patch"
+    fi
     for script in sweep gate; do
-        want=$(sed -n "s/^$script: //p" "$patch")
-        [ -z "$want" ] || owners "$script" "$want"
+        if want "$script" && [ -z "$check" ]; then
+            owners "$script" "$said"
+        fi
     done
-    flags=$(sed -n 's/^powercut: //p' "$patch")
-    [ -z "$flags" ] || powercut "$name" "$flags"
-    flags=$(sed -n 's/^ownercut: //p' "$patch")
-    [ -z "$flags" ] || ownercut "$name" "$flags"
-    if [ -z "$why" ]; then
-        echo "RED  $name"
+    if want powercut && [ -z "$check" ]; then
+        powercut "$name" "$said"
+    fi
+    if want ownercut && [ -z "$check" ]; then
+        ownercut "$name" "$said"
+    fi
+    [ -z "$check" ] || compiles "$patch"
+    if [ -z "$named" ]; then
+        echo "FAIL $name: says nothing that must go red"
+        bad=1
+    elif [ -z "$why" ]; then
+        if [ -n "$check" ]; then echo "ok   $name"; else echo "RED  $name"; fi
     else
-        echo "GREEN $name:$why"
-        grep -m5 -E '^error' <<<"$out"
+        if [ -n "$check" ]; then echo "FAIL $name:$why"; else echo "GREEN $name:$why"; fi
+        grep -m5 -A8 -E '^error' <<<"$out"
         bad=1
     fi
     patch -p1 -F0 -R --no-backup-if-mismatch -s -i "$patch" || exit 1

@@ -7,18 +7,29 @@
 //! cgroup CELL (unless it is `-`), starts `--open UID GID` and leaves, so that
 //! init reaps it. Stdin of both is a `SOCK_SEQPACKET` control socket, stdout
 //! the volume's mount. The helper takes its lanes from the control socket: K messages of one byte, K, each with one `SOCK_SEQPACKET`
-//! socket, and with the first one the stderr it reports on. One thread answers each lane, so the process has K threads. A
+//! socket, and with the first one the stderr it reports on. One thread waits for
+//! a request on any of them; a thread that takes one leaves the waiting to
+//! another, made if none waits, and stays at its lane for a moment after it has
+//! replied. So the process has one thread when idle and at most K under load. A request on one lane never waits for one
+//! on another, unless a thread cannot be made. A
 //! request on a lane is the eight bytes of an ext4 handle: inode and
 //! generation, little-endian. The reply is the same eight bytes and an errno,
-//! with the descriptor when the errno is 0. It never runs with fewer lanes
-//! than it took: the end of any one ends the process.
+//! with the descriptor when the errno is 0. It never serves fewer lanes than it
+//! took: the end of any one ends the process.
 use crate::arguments::word;
-use glidenfs_kernels::handle::{MAX_LANES, openable};
+use glidenfs_kernels::handle::{Crew, MAX_LANES, openable};
 use name_to_handle_at::{FileHandle, open_by_handle_at};
 use rustix::{
+    event::{
+        Timespec,
+        epoll::{self, EventData, EventFlags},
+    },
     fs::{self, Mode, OFlags},
     io::Errno,
-    net::{AddressFamily, RecvFlags, SocketFlags, SocketType, recv, socketpair},
+    net::{
+        AddressFamily, RecvFlags, SocketFlags, SocketType, recv, socketpair,
+        sockopt::{Timeout, set_socket_timeout},
+    },
     process::{DumpableBehavior, set_dumpable_behavior},
     thread::{
         CapabilitySet, CapabilitySets, Gid, Uid, remove_capability_from_bounding_set,
@@ -33,11 +44,13 @@ use seccompiler::{
 use std::{
     ffi::OsString,
     io,
+    mem::MaybeUninit,
     os::fd::{AsFd, OwnedFd},
     path::Path,
     process::{Command, Stdio},
-    sync::Barrier,
-    thread,
+    sync::{Mutex, MutexGuard},
+    thread::{self, Scope},
+    time::Duration,
 };
 
 /// A helper in no cgroup of its own, as tests run it.
@@ -52,6 +65,17 @@ const EXT4_HANDLE: i32 = 1;
 const REQUEST: usize = 8;
 /// The only way an object is opened: a name for it, no access to it.
 const FLAGS: i32 = libc::O_PATH | libc::O_CLOEXEC;
+/// What makes a lane's next request one event, for one thread.
+const ARMED: EventFlags = EventFlags::IN.union(EventFlags::ONESHOT);
+/// How long a thread that answered stays at its lane for the next request,
+/// before it gives the lane back to the shared wait. Requests that follow on
+/// each other then wake it alone, as fast as a thread a lane did. The kernel
+/// rounds it up to a tick.
+const LINGER: Duration = Duration::from_millis(1);
+/// How long a thread that does not stay waits for a request before it ends.
+const IDLE: Duration = Duration::from_secs(1);
+/// The stack of a thread that is made: it opens one handle and replies.
+const STACK: usize = 64 << 10;
 
 /// What the supervisor writes to limit the helper.
 const LIMITS: [&str; 4] = [
@@ -115,6 +139,10 @@ pub(crate) fn detach(args: &[OsString]) -> io::Result<()> {
     Command::new("/proc/self/exe")
         .arg(HELPER)
         .args([user, group])
+        // One arena for all its threads: a second one costs page tables, and
+        // past the eighth libc reads `/sys` to set its limit, which the
+        // filter kills.
+        .env("MALLOC_ARENA_MAX", "1")
         // It outlives its starter, whose caller may wait for this pipe to
         // close. The first lane brings the server's.
         .stderr(Stdio::null())
@@ -131,13 +159,25 @@ pub(crate) fn serve(args: &[OsString]) -> io::Result<()> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let mount = fs::openat(io::stdout(), c".", flags, Mode::empty())?;
     drop_to(Uid::from_raw(word(user)?), Gid::from_raw(word(group)?))?;
-    let (first, rest) = lanes()?;
-    serve_lanes(&mount, &first, &rest, &filter().map_err(io::Error::other)?)
+    let desk = Desk::new(mount, lanes()?)?;
+    // libc installs a signal handler at a process's first thread, which the
+    // filter does not let it do: that one is made before it.
+    thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {})?
+        .join()
+        .map_err(|_panic| io::Error::other("the first thread"))?;
+    confine().map_err(io::Error::other)?;
+    thread::scope(|scope| {
+        work(&desk, scope, true);
+        // Only a thread that does not stay returns.
+        whole(Err(io::Error::other("the helper stopped waiting")))
+    })
 }
 
 /// The sockets the control socket brings, one a message, each saying how many
 /// there are.
-fn lanes() -> io::Result<(OwnedFd, Vec<OwnedFd>)> {
+fn lanes() -> io::Result<Vec<OwnedFd>> {
     let next = || -> io::Result<(usize, OwnedFd)> {
         let mut count = [0u8];
         let (_, [lane]) = crate::handover::receive::<1>(io::stdin(), &mut count)?;
@@ -151,46 +191,128 @@ fn lanes() -> io::Result<(OwnedFd, Vec<OwnedFd>)> {
     if !(1..=MAX_LANES).contains(&count) {
         return Err(other());
     }
-    let mut rest = Vec::with_capacity(count - 1);
+    let mut lanes = Vec::with_capacity(count);
+    lanes.push(first);
     for _ in 1..count {
         match next()? {
-            (same, lane) if same == count => rest.push(lane),
+            (same, lane) if same == count => lanes.push(lane),
             _ => return Err(other()),
         }
     }
-    Ok((first, rest))
+    Ok(lanes)
 }
 
-/// One thread a lane, this one included, every one of them under `filter`
-/// before it answers.
-fn serve_lanes(
-    mount: &OwnedFd,
-    first: &OwnedFd,
-    rest: &[OwnedFd],
-    filter: &BpfProgram,
-) -> io::Result<()> {
-    // Met twice: once every thread has started, whose calls the filter does
-    // not have, and once the filter is on all of them.
-    let gate = Barrier::new(rest.len() + 1);
-    thread::scope(|scope| {
-        for lane in rest {
-            let gate = &gate;
-            let started = thread::Builder::new().spawn_scoped(scope, move || {
-                gate.wait();
-                gate.wait();
-                whole(answer(mount, lane));
-            });
-            if let Err(e) = started {
-                whole(Err(e));
+/// What the threads of the helper share.
+struct Desk {
+    mount: OwnedFd,
+    lanes: Vec<OwnedFd>,
+    /// Every lane, each armed for one event: the thread that gets it is the
+    /// only one at that lane until it arms it again.
+    requests: OwnedFd,
+    staff: Mutex<Staff>,
+}
+
+struct Staff {
+    crew: Crew,
+    /// Threads that could not be made.
+    unmade: u64,
+}
+
+impl Desk {
+    fn new(mount: OwnedFd, lanes: Vec<OwnedFd>) -> io::Result<Self> {
+        let requests = epoll::create(epoll::CreateFlags::CLOEXEC)?;
+        for (number, lane) in (0..).zip(&lanes) {
+            set_socket_timeout(lane, Timeout::Recv, Some(LINGER))?;
+            epoll::add(&requests, lane, EventData::new_u64(number), ARMED)?;
+        }
+        Ok(Self {
+            mount,
+            lanes,
+            requests,
+            staff: Mutex::new(Staff {
+                crew: Crew::starting(),
+                unmade: 0,
+            }),
+        })
+    }
+
+    fn staff(&self) -> io::Result<MutexGuard<'_, Staff>> {
+        self.staff
+            .lock()
+            .map_err(|_poisoned| io::Error::other("a poisoned lock"))
+    }
+
+    /// The lane with a request, or none if none came in `wait`.
+    fn request(&self, wait: Option<&Timespec>) -> io::Result<Option<u64>> {
+        let mut events = [MaybeUninit::<epoll::Event>::uninit()];
+        loop {
+            match epoll::wait(&self.requests, &mut events[..], wait) {
+                Ok((got, _)) => return Ok(got.first().map(|event| event.data.u64())),
+                // A tracer or a freezer, not a signal of this process's.
+                Err(Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
             }
         }
-        gate.wait();
-        if let Err(e) = seccompiler::apply_filter_all_threads(filter) {
-            whole(Err(io::Error::other(e)));
+    }
+}
+
+/// Answer requests on whichever lane has one. A thread that does not stay
+/// ends after [`IDLE`] without one, if another waits.
+fn work<'scope>(desk: &'scope Desk, scope: &'scope Scope<'scope, '_>, stays: bool) {
+    // A panic unwinds one thread only.
+    let _abort = AbortOnPanic;
+    if let Err(e) = serve_requests(desk, scope, stays) {
+        whole(Err(e));
+    }
+}
+
+fn serve_requests<'scope>(
+    desk: &'scope Desk,
+    scope: &'scope Scope<'scope, '_>,
+    stays: bool,
+) -> io::Result<()> {
+    let idle = Timespec::try_from(IDLE).map_err(io::Error::other)?;
+    let count = desk.lanes.len();
+    loop {
+        let Some(number) = desk.request((!stays).then_some(&idle))? else {
+            if desk.staff()?.crew.idle() {
+                return Ok(());
+            }
+            continue;
+        };
+        let lane = usize::try_from(number)
+            .ok()
+            .and_then(|n| desk.lanes.get(n))
+            .ok_or_else(|| io::Error::other("an event of no lane"))?;
+        {
+            // Held while the thread is made, so that no other sees it counted
+            // and not yet there.
+            let mut staff = desk.staff()?;
+            if staff.crew.take(count)
+                && let Err(e) = thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn_scoped(scope, move || work(desk, scope, false))
+            {
+                // The request waits for a thread that is running.
+                staff.crew.unmade();
+                staff.unmade += 1;
+                if staff.unmade.is_power_of_two() {
+                    let unmade = staff.unmade;
+                    crate::report(format_args!("opener: threads not made: {unmade}: {e}"));
+                }
+            }
         }
-        gate.wait();
-        whole(answer(mount, first))
-    })
+        loop {
+            match answer(&desk.mount, lane) {
+                Ok(true) => {}
+                Ok(false) => whole(Ok(())),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+        desk.staff()?.crew.done();
+        epoll::modify(&desk.requests, lane, EventData::new_u64(number), ARMED)?;
+    }
 }
 
 /// End the process with what ended one lane, so that none is served without
@@ -235,11 +357,26 @@ fn drop_to(user: Uid, group: Gid) -> io::Result<()> {
     Ok(set_no_new_privs(true)?)
 }
 
-/// The calls the loop makes. Anything else kills the process.
+/// Put the process under its two filters. Threads made later inherit them.
+fn confine() -> Result<(), seccompiler::Error> {
+    // `clone3` hides its flags from a filter: answered as unknown, so that
+    // libc makes threads with `clone`, whose flags [`filter`] reads.
+    let unknown = SeccompFilter::new(
+        [(libc::SYS_clone3, Vec::new())].into_iter().collect(),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::ENOSYS.unsigned_abs()),
+        std::env::consts::ARCH.try_into()?,
+    )?;
+    seccompiler::apply_filter(&BpfProgram::try_from(unknown)?)?;
+    seccompiler::apply_filter(&filter()?)
+}
+
+/// The calls the helper makes. Anything else kills the process.
 fn filter() -> Result<BpfProgram, seccompiler::BackendError> {
     let any = [
         libc::SYS_recvfrom,
         libc::SYS_sendmsg,
+        libc::SYS_epoll_pwait,
         libc::SYS_close,
         libc::SYS_exit,
         libc::SYS_exit_group,
@@ -253,28 +390,52 @@ fn filter() -> Result<BpfProgram, seccompiler::BackendError> {
         libc::SYS_sigaltstack,
         libc::SYS_brk,
         libc::SYS_mmap,
+        libc::SYS_mprotect,
         libc::SYS_munmap,
         libc::SYS_mremap,
         libc::SYS_madvise,
         libc::SYS_futex,
+        // What a new thread does before its first request.
+        libc::SYS_rseq,
+        libc::SYS_set_robust_list,
+        libc::SYS_sched_getaffinity,
+        // Answered ENOSYS by the other filter, which wins over this.
+        libc::SYS_clone3,
     ];
-    // One argument of a call, which must be `value`.
-    let only = |argument, value: i32| {
+    // One argument of a call, of which the bits of `mask` must be `value`.
+    let only = |argument, mask: u32, value: i32| {
         SeccompCondition::new(
             argument,
             SeccompCmpArgLen::Dword,
-            SeccompCmpOp::Eq,
+            SeccompCmpOp::MaskedEq(u64::from(mask)),
             u64::from(value.unsigned_abs()),
         )
         .and_then(|c| SeccompRule::new(vec![c]))
     };
     let mut rules: std::collections::BTreeMap<i64, Vec<SeccompRule>> =
         any.into_iter().map(|call| (call, Vec::new())).collect();
-    rules.insert(libc::SYS_open_by_handle_at, vec![only(2, FLAGS)?]);
+    rules.insert(libc::SYS_open_by_handle_at, vec![only(2, u32::MAX, FLAGS)?]);
+    // Threads of this process, never another process.
+    rules.insert(
+        libc::SYS_clone,
+        vec![only(
+            0,
+            libc::CLONE_THREAD.unsigned_abs(),
+            libc::CLONE_THREAD,
+        )?],
+    );
+    // A lane armed again.
+    rules.insert(
+        libc::SYS_epoll_ctl,
+        vec![only(1, u32::MAX, libc::EPOLL_CTL_MOD)?],
+    );
     // Its own complaint, and nothing else it may hold open.
-    rules.insert(libc::SYS_write, vec![only(0, libc::STDERR_FILENO)?]);
+    rules.insert(
+        libc::SYS_write,
+        vec![only(0, u32::MAX, libc::STDERR_FILENO)?],
+    );
     // The standard library's check of a descriptor it closes, in debug builds.
-    rules.insert(libc::SYS_fcntl, vec![only(1, libc::F_GETFD)?]);
+    rules.insert(libc::SYS_fcntl, vec![only(1, u32::MAX, libc::F_GETFD)?]);
     SeccompFilter::new(
         rules,
         SeccompAction::KillProcess,
@@ -284,32 +445,31 @@ fn filter() -> Result<BpfProgram, seccompiler::BackendError> {
     .try_into()
 }
 
-fn answer(mount: &OwnedFd, socket: &OwnedFd) -> io::Result<()> {
-    // A panic unwinds one thread only.
-    let _abort = AbortOnPanic;
-    loop {
-        // One byte more than a request, so that a longer one is seen.
-        let mut request = [0u8; REQUEST + 1];
-        // No room for descriptors: any the peer sends are dropped.
-        let (_, length) = recv(socket, &mut request[..], RecvFlags::TRUNC)?;
-        if length == 0 {
-            return Ok(());
-        }
-        let Some((asked, [])) = request
-            .get(..length)
-            .and_then(<[u8]>::split_first_chunk::<REQUEST>)
-        else {
-            return Err(io::Error::other("a request that is no handle"));
-        };
-        let opened = open(mount, asked);
-        let mut reply = [0u8; REQUEST + 4];
-        let errno = opened.as_ref().err().map_or(0, |e| e.raw_os_error());
-        let (echo, status) = reply.split_at_mut(REQUEST);
-        echo.copy_from_slice(asked);
-        status.copy_from_slice(&errno.to_le_bytes());
-        let fds: Vec<_> = opened.iter().map(AsFd::as_fd).collect();
-        crate::handover::send(socket, &reply, &fds)?;
+/// Answer the next request on `socket`, waiting [`LINGER`] for it. False when
+/// its last other end closed.
+fn answer(mount: &OwnedFd, socket: &OwnedFd) -> io::Result<bool> {
+    // One byte more than a request, so that a longer one is seen.
+    let mut request = [0u8; REQUEST + 1];
+    // No room for descriptors: any the peer sends are dropped.
+    let (_, length) = recv(socket, &mut request[..], RecvFlags::TRUNC)?;
+    if length == 0 {
+        return Ok(false);
     }
+    let Some((asked, [])) = request
+        .get(..length)
+        .and_then(<[u8]>::split_first_chunk::<REQUEST>)
+    else {
+        return Err(io::Error::other("a request that is no handle"));
+    };
+    let opened = open(mount, asked);
+    let mut reply = [0u8; REQUEST + 4];
+    let errno = opened.as_ref().err().map_or(0, |e| e.raw_os_error());
+    let (echo, status) = reply.split_at_mut(REQUEST);
+    echo.copy_from_slice(asked);
+    status.copy_from_slice(&errno.to_le_bytes());
+    let fds: Vec<_> = opened.iter().map(AsFd::as_fd).collect();
+    crate::handover::send(socket, &reply, &fds)?;
+    Ok(true)
 }
 
 struct AbortOnPanic;

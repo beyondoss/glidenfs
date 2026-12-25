@@ -720,7 +720,7 @@ descriptors per export and two pipes per running process.
 **What the launcher must give.** `pids.max` (`THREADS`) of at least 1,280, or
 the server does not start: each connection has a reader thread. `memory.max`
 (`MEMORY_BYTES`) of at least 1 GiB. Measured with one export: 400 KiB idle (and
-720 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
+some 220 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
 lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. Writes
 fill the rest with cached pages, up to the limit. The host's
 worst case is `MEMORY_BYTES` times the exports.
@@ -895,11 +895,14 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   connection. Between records the 180 s idle timeout applies. A peer that keeps
   sending parts of records on new connections still occupies buffers, 30 s at a
   time; it delays its own export alone.
-* **Threads** are one reader per connection (at most 1,088), one for the
-  listener, and at most 64 workers, started when a request
-  needs one and gone after a second without work, so an idle export holds none, or one
-  follower while a connection has lent its reading side (above).
-  `pids.max` of the export's cgroup caps them all.
+* **Threads** are one reader per connection (at most 1,088) and at most 64
+  workers, started when a request needs one and gone after a second without
+  work, so an idle export holds neither, or one follower while a connection
+  has lent its reading side (above). Besides these it has two: the main
+  thread, which does no disk work, and the one that opened the volume, which
+  then accepts the connections (under `--control-stdin` that one reads the
+  controller, and the listener has a thread of its own). `pids.max` of the
+  export's cgroup caps them all.
 * **Memory** of the whole export process, page cache included, is capped by
   `memory.max` of its cgroup: each export is its own process, so one export's
   64 MiB of buffers is not another's problem. Without a cgroup limit the worst
@@ -1228,13 +1231,30 @@ needs `CAP_DAC_READ_SEARCH` in the host's user namespace. The preparation
 program starts it on the export's idmapped `v000` mount, in the cgroup
 `export-BASE.open`, and hands the supervisor its control socket. The supervisor
 gives it one socket pair a lane, `min(16, workers)` of them, and hands every
-process of the export the other ends. One thread answers each lane, one request
-at a time, with a descriptor that only names the object (`O_PATH`). It ends
-when the last copy of any lane closes, never serving with fewer. An export does
-not say `READY` unless the helper opens its `v000`.
+process of the export the other ends. A lane is answered one request at a time,
+with a descriptor that only names the object (`O_PATH`). The helper ends when
+the last copy of any lane closes, never serving with fewer. An export does not
+say `READY` unless the helper opens its `v000`.
+
+An idle helper has one thread. Every lane is in one epoll set, armed for one
+event, so one thread takes a request and no other is at that lane until it
+gives it back. It stays at the lane for a tick after each reply (a request that
+follows wakes it alone; through the shared wait, 16 opens at once had up to
+twice the p95), and the export asks on the first free lane, so the threads
+follow how many requests overlap. A thread that takes a request while none waits makes another first
+(`glidenfs_kernels::handle::Crew`, Verus), so a slow or stuck open delays no
+other lane, and there are never more threads than lanes. A made thread ends
+after 1 s without a request if another still waits; the first request after that
+pays for making one. A thread that cannot be made is counted on the
+supervisor's stderr, and requests on other lanes then wait for one that is
+running. Its cgroup's `pids.max` is two threads a lane, so that threads still
+ending do not refuse new ones.
 
 The helper runs as the supervisor's user with that one capability, an empty
-bounding set, not dumpable and under a seccomp allowlist. It refuses inodes
+bounding set, not dumpable and under a seccomp allowlist. The allowlist lets it
+make threads and no process: `clone` must carry `CLONE_THREAD`, and `clone3`,
+whose flags a filter cannot read, is answered `ENOSYS` so that libc uses
+`clone`. It refuses inodes
 below 11: 2 is the volume root, whose mode a holder could widen, and the rest
 are the file system's own. A compromised export can name anything on its own
 file system from inode 11 up, `private/` and `lost+found` included. That gives

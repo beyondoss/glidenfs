@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::{Millis, OwnerId};
+use super::{LEASE, Millis, OwnerId};
 
 verus! {
 
@@ -19,6 +19,17 @@ pub struct Silent {
     pub owner: OwnerId,
     /// When it was last heard.
     pub since: Millis,
+}
+
+/// Whether a holder whose NFS client lapsed is over. One whose lease ran out
+/// is. One whose record is `gone` may only have booted again, and the log its
+/// disk kept is still to come: it has a lease of its own from when it was last
+/// `heard` of.
+pub fn holder_over(gone: bool, heard: Millis, now: Millis) -> (over: bool)
+    ensures
+        over == (!gone || now.0 >= heard.0 && now.0 - heard.0 >= LEASE.0),
+{
+    !gone || now.0 >= heard.0 && now.0 - heard.0 >= LEASE.0
 }
 
 /// `a` was heard of after `b`; the id decides between two heard together.
