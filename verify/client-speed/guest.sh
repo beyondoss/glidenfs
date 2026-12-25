@@ -1,19 +1,23 @@
 #!/bin/bash
 # PID 1 of the measuring guest. The kernel command line gives SIDE (A local
-# ext4, B our client, C stock client on our server, D stock client on nfsd),
-# SERVER (address), TRIAL and LOADS. Results go to the console as lines
+# ext4, B our client, C stock client on our server, D stock client on nfsd,
+# E AWS EFS at EFS_IP; M<MiB> is B built with m3.py's counters in a guest of
+# that size, S is B under strace -c), SERVER (address), TRIAL and LOADS. Results go to the console as lines
 # "R<tab>side<tab>trial<tab>name<tab>value<tab>unit".
 export PATH=/srv/toolchain/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
 mkdir -p /dev/shm /dev/pts; mount -t tmpfs shm /dev/shm; mount -t devpts pts /dev/pts
 mount -t tmpfs tmp /tmp; mount -t tmpfs run /run
 ip link set lo up; ip addr add 172.16.0.2/30 dev eth0; ip link set eth0 up; ip route add default via 172.16.0.1
-for arg in $(cat /proc/cmdline); do case $arg in SIDE=*|SERVER=*|CLIENT=*|TRIAL=*|LOADS=*|DIAG=*) export "$arg" ;; esac; done
-LOADS=${LOADS:-git,npm,untar,cargo,sqlite,meta,seq}
+for arg in $(cat /proc/cmdline); do case $arg in SIDE=*|SERVER=*|CLIENT=*|TRIAL=*|LOADS=*|EFS_IP=*) export "$arg" ;; esac; done
+LOADS=${LOADS:-git,npm,untar,cargo,sqlite,meta,seq,hand}
 S=/srv/speed
-# E is B with the client in /srv/new; F is a mount that does nothing.
-LABEL=$SIDE BIN=/srv/br_mount
-if [ "$SIDE" = E ]; then SIDE=B BIN=/srv/new/br_mount; fi
+# F is a mount that does nothing.
+LABEL=$SIDE BIN=/srv/br_mount STRACE=
+case $SIDE in
+M*) SIDE=B BIN=/srv/m3/br_mount ;;
+S) SIDE=B STRACE=1 ;;
+esac
 rec() { printf 'R\t%s\t%s\t%s\t%s\t%s\n' "$LABEL" "$TRIAL" "$1" "$2" "$3"; }
 die() { echo "GUEST-FAIL $*"; sync; reboot -f; }
 remote() { ssh -i /srv/key -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "root@$SERVER" "$@"; }
@@ -30,7 +34,13 @@ F) MNT=/mnt/b; W=/mnt/b; EXPORT= ;;
 B) MNT=/mnt/b; W=/mnt/b/w; EXPORT=/data/real/e1/v000 ;;
 C) MNT=/mnt/s; W=/mnt/s/w; EXPORT=/data/real/e1/v000; SPEC=$SERVER:/v000 ;;
 D) MNT=/mnt/s; W=/mnt/s/w; EXPORT=/data/real/e1/v000; SPEC=$SERVER:/data/real/e1/v000 ;;
+E) MNT=/mnt/s; W=/mnt/s/w; EXPORT=/mnt/efs/v000; SPEC=$EFS_IP:/v000
+  # AWS's own mount options for a client without their helper.
+  opts=nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport ;;
 esac
+# The calls are captured where the server is ours to capture on.
+CAP=$EXPORT; [ "$SIDE" != E ] || CAP=
+kernel() { case $SIDE in C|D|E) return 0 ;; esac; return 1; }
 case $SIDE in
 B)
   mkdir -p /mnt/local/ring
@@ -41,7 +51,7 @@ B)
   for _ in $(seq 300); do grep -q "lent: grant" /tmp/client.log && break; ls /mnt/b >/dev/null; sleep 0.2; done
   grep -q "lent: grant" /tmp/client.log || die "never lent: $(tail -20 /tmp/client.log)"
   ;;
-C|D)
+C|D|E)
   mount -t nfs4 -o $opts $SPEC /mnt/s || die mount
   mkdir $W || die mkdir ;;
 A) mkdir $W ;;
@@ -55,23 +65,45 @@ durable() { if [ "$SIDE" = B ]; then sync $MNT; else sync -f $MNT; fi; }
 # Nothing is answered from what this guest or the server's disk cache holds.
 cold() {
   durable
-  if [ "$SIDE" = C ] || [ "$SIDE" = D ]; then umount $MNT || die umount; fi
+  if kernel; then umount $MNT || die umount; fi
   [ -z "$EXPORT" ] || remote 'sync; echo 3 >/proc/sys/vm/drop_caches' || die server-drop
   sync; echo 3 >/proc/sys/vm/drop_caches
-  if [ "$SIDE" = C ] || [ "$SIDE" = D ]; then mount -t nfs4 -o $opts $SPEC $MNT || die remount; fi
+  if kernel; then mount -t nfs4 -o $opts $SPEC $MNT || die remount; fi
 }
 # The calls the server received from this client, over one load.
-wire_start() { [ -z "$EXPORT" ] || remote sh /root/cs/cap.sh start $CLIENT || die capture; }
-wire_stop() { [ -z "$EXPORT" ] || echo "WIRE $SIDE $TRIAL $1 $(remote sh /root/cs/cap.sh stop)"; }
+wire_start() { [ -z "$CAP" ] || remote sh /root/cs/cap.sh start $CLIENT || die capture; }
+wire_stop() { [ -z "$CAP" ] || echo "WIRE $SIDE $TRIAL $1 $(remote sh /root/cs/cap.sh stop)"; }
 busy() { awk '/^cpu /{print ($2+$3+$4+$7+$8+$9)/100}' /proc/stat; }
-srvbusy() { if [ -n "$EXPORT" ]; then remote "awk '/^cpu /{print (\$2+\$3+\$4+\$7+\$8+\$9)/100}' /proc/stat"; else echo 0; fi; }
+srvbusy() { if [ -n "$CAP" ]; then remote "awk '/^cpu /{print (\$2+\$3+\$4+\$7+\$8+\$9)/100}' /proc/stat"; else echo 0; fi; }
 cli() { local t=0 p; for p in $(pgrep -x br_mount); do t=$(awk -v t=$t '{print t+($14+$15)/100}' /proc/$p/stat); done; echo $t; }
 ops() { awk -v m="$MNT" '$1=="device"{on=($5==m)} on && /^\t *[A-Z_0-9]+: /{n=$1; sub(":","",n); print n, $2}' /proc/self/mountstats; }
 sub() { awk "BEGIN{printf \"%.3f\", $1-$2}"; }
+# Side S: the client's system calls over one load.
+st_start() {
+  [ -n "$STRACE" ] || return 0
+  strace -f -c -S calls -o /tmp/strace $(pgrep -x br_mount | sed 's/^/-p /') 2>/dev/null & STPID=$!
+  sleep 1
+}
+st_stop() {
+  [ -n "$STRACE" ] || return 0
+  kill -INT $STPID; wait $STPID 2>/dev/null
+  head -25 /tmp/strace | sed "s/^/STRACE $1 /"
+}
+# Side M: lent folders listed again over one load, from m3.py's log lines.
+m3_start() { M3AT=$(cat /tmp/client.log 2>/dev/null | wc -l); }
+m3_stop() {
+  case $LABEL in M*) ;; *) return 0 ;; esac
+  tail -n +$((M3AT + 1)) /tmp/client.log | awk '
+    /M3 dropped/ {dropped++}
+    /M3 listed/ {a=n=u=0; k=split($0, f, /[ =]+/); for (i=1;i<k;i++) {if (f[i]=="again") a=f[i+1]; if (f[i]=="names") n=f[i+1]; if (f[i]=="us") u=f[i+1]}
+      if (a+0) {again++; names+=n; us+=u} else {first++; fu+=u}}
+    END {printf "dropped %d calls\nrelisted %d times\nrelisted-names %d names\nrelisted-ms %.1f ms\nlisted-first %d times\nlisted-first-ms %.1f ms\n", dropped, again, names, us/1000, first, fu/1000}' >/tmp/m3.v
+  while read -r what value unit; do rec "$1.m3-$what" "$value" "$unit"; done </tmp/m3.v
+}
 # timed NAME CMD...: NAME the call's time, NAME.durable until it is durable.
 timed() {
   local name=$1 t0 t1 t2 g0 s0 c0; shift
-  durable; wire_start; ops >/tmp/ops.0; g0=$(busy); s0=$(srvbusy); c0=$(cli)
+  durable; m3_start; st_start; wire_start; ops >/tmp/ops.0; g0=$(busy); s0=$(srvbusy); c0=$(cli)
   t0=$(date +%s.%N)
   "$@" >/tmp/load.out 2>&1 || { rec "$name" FAIL -; echo "GUEST-LOADFAIL $name: $(tail -5 /tmp/load.out)"; return 1; }
   t1=$(date +%s.%N)
@@ -80,13 +112,13 @@ timed() {
   rec "$name" "$(sub $t1 $t0)" s
   rec "$name.durable" "$(sub $t2 $t0)" s
   rec "$name.guestcpu" "$(sub $(busy) $g0)" cpu-s
-  [ -z "$EXPORT" ] || rec "$name.servercpu" "$(sub $(srvbusy) $s0)" cpu-s
+  [ -z "$CAP" ] || rec "$name.servercpu" "$(sub $(srvbusy) $s0)" cpu-s
   [ "$SIDE" != B ] || rec "$name.clientcpu" "$(sub $(cli) $c0)" cpu-s
-  if [ "$SIDE" = C ] || [ "$SIDE" = D ]; then
+  if kernel; then
     ops | awk 'NR==FNR{a[$1]=$2;next} $2-a[$1]>0{printf "%s=%d ",$1,$2-a[$1]}' /tmp/ops.0 - >/tmp/ops.d
     echo "OPS $SIDE $TRIAL $name $(cat /tmp/ops.d)"
   fi
-  wire_stop $name
+  wire_stop $name; st_stop $name; m3_stop $name
 }
 # The server's tree below the load's folder is what this guest sees.
 same() {
@@ -157,22 +189,22 @@ fi
 if has sqlite; then
   for n in 1 16; do
     mkdir $W/sq$n; python3 -I $S/sqlite_load.py init $W/sq$n/db wal || die sqlite-init
-    durable; wire_start; ops >/tmp/ops.0; g0=$(busy); s0=$(srvbusy); c0=$(cli)
+    durable; st_start; wire_start; ops >/tmp/ops.0; g0=$(busy); s0=$(srvbusy); c0=$(cli)
     if v=$(python3 -I $S/sqlite_load.py bench $W/sq$n/db 30 $n 2>/tmp/load.out); then
       commits=$(echo "$v" | sed -n 's/.*commits=\([0-9]*\).*/\1/p')
       rec sqlite-full-$n "$(echo "$v" | sed -n 's/.*per_second=//p')" commits/s
       rec sqlite-full-$n.guestcpu "$(sub $(busy) $g0)" cpu-s
-      [ -z "$EXPORT" ] || rec sqlite-full-$n.servercpu "$(sub $(srvbusy) $s0)" cpu-s
+      [ -z "$CAP" ] || rec sqlite-full-$n.servercpu "$(sub $(srvbusy) $s0)" cpu-s
       [ "$SIDE" != B ] || rec sqlite-full-$n.clientcpu "$(sub $(cli) $c0)" cpu-s
-      if [ "$SIDE" = C ] || [ "$SIDE" = D ]; then echo "OPS $SIDE $TRIAL sqlite-$n commits=$commits $(ops | awk 'NR==FNR{a[$1]=$2;next} $2-a[$1]>0{printf "%s=%d ",$1,$2-a[$1]}' /tmp/ops.0 -)"; fi
+      if kernel; then echo "OPS $SIDE $TRIAL sqlite-$n commits=$commits $(ops | awk 'NR==FNR{a[$1]=$2;next} $2-a[$1]>0{printf "%s=%d ",$1,$2-a[$1]}' /tmp/ops.0 -)"; fi
     else rec sqlite-full-$n FAIL -; echo "GUEST-LOADFAIL sqlite $(tail -5 /tmp/load.out)"; fi
-    durable; wire_stop sqlite-full-$n
+    durable; wire_stop sqlite-full-$n; st_stop sqlite-full-$n
     same sq$n
   done
 fi
 if has meta; then
   for p in 1 16; do
-    mkdir $W/meta$p; durable; cold; wire_start; g0=$(busy); s0=$(srvbusy); c0=$(cli); ops >/tmp/ops.0
+    mkdir $W/meta$p; durable; cold; st_start; wire_start; g0=$(busy); s0=$(srvbusy); c0=$(cli); ops >/tmp/ops.0
     t0=$(date +%s.%N)
     if python3 -I $S/meta.py $W/meta$p $p 4000 >/tmp/meta.v 2>/tmp/load.out; then
       t1=$(date +%s.%N)
@@ -180,11 +212,11 @@ if has meta; then
       durable; t2=$(date +%s.%N)
       rec meta$p.total.durable "$(sub $t2 $t0)" s
       rec meta$p.guestcpu "$(sub $(busy) $g0)" cpu-s
-      [ -z "$EXPORT" ] || rec meta$p.servercpu "$(sub $(srvbusy) $s0)" cpu-s
+      [ -z "$CAP" ] || rec meta$p.servercpu "$(sub $(srvbusy) $s0)" cpu-s
       [ "$SIDE" != B ] || rec meta$p.clientcpu "$(sub $(cli) $c0)" cpu-s
-      if [ "$SIDE" = C ] || [ "$SIDE" = D ]; then echo "OPS $SIDE $TRIAL meta$p $(ops | awk 'NR==FNR{a[$1]=$2;next} $2-a[$1]>0{printf "%s=%d ",$1,$2-a[$1]}' /tmp/ops.0 -)"; fi
+      if kernel; then echo "OPS $SIDE $TRIAL meta$p $(ops | awk 'NR==FNR{a[$1]=$2;next} $2-a[$1]>0{printf "%s=%d ",$1,$2-a[$1]}' /tmp/ops.0 -)"; fi
     else rec meta$p FAIL -; echo "GUEST-LOADFAIL meta $(tail -5 /tmp/load.out)"; fi
-    durable; wire_stop meta$p
+    durable; wire_stop meta$p; st_stop meta$p
     same meta$p
   done
 fi
@@ -203,9 +235,39 @@ if has seq; then
   else rec small-during-read FAIL -; echo "GUEST-LOADFAIL during $(tail -3 /tmp/load.out)"; fi
   same seq
 fi
+if has hand; then
+  case $SIDE in
+  A) OTHER=$W ;;
+  B) mkdir -p /mnt/b2 /mnt/local/ring2
+    $BIN /mnt/b2 /mnt/local/ring2 "$SERVER:2049" v000 2>/tmp/client2.log &
+    for _ in $(seq 200); do mountpoint -q /mnt/b2 && break; sleep 0.1; done
+    mountpoint -q /mnt/b2 || die "second mount: $(cat /tmp/client2.log)"
+    OTHER=/mnt/b2/w ;;
+  # The kernel is one client to the server: a second mount, with its own cache.
+  *) mkdir -p /mnt/s2 && mount -t nfs4 -o $opts,nosharecache $SPEC /mnt/s2 || die "second mount"
+    OTHER=/mnt/s2/w ;;
+  esac
+  mkdir $W/hand
+  durable; wire_start
+  if python3 -I $S/hand.py $W/hand $OTHER/hand 20 >/tmp/hand.v 2>/tmp/load.out; then
+    while read -r what value; do
+      case $what in held-*) rec hand-$what $value tries ;; *) rec hand-$what $value ms ;; esac
+    done </tmp/hand.v
+  else
+    grep -q DIFFER /tmp/load.out && { echo "DIFFER $LABEL $TRIAL hand $(tail -1 /tmp/load.out)"; die "hand"; }
+    rec hand-read FAIL -; echo "GUEST-LOADFAIL hand $(tail -3 /tmp/load.out)"
+  fi
+  wire_stop hand
+  # What the second mount did is made durable, and the first looks afresh.
+  case $SIDE in B) sync /mnt/b2 ;; C|D|E) sync -f /mnt/s2 ;; esac
+  cold
+  same hand
+  case $SIDE in B) umount /mnt/b2 ;; C|D|E) umount /mnt/s2 ;; esac
+fi
 if [ "$SIDE" = B ]; then
+  echo "CLIENTLOG-GRANTS $(grep -c 'lent: grant' /tmp/client.log)"
   grep -c . /tmp/client.log | sed 's/^/CLIENTLOG-LINES /'
-  grep -v "lent: grant" /tmp/client.log | head -200 | sed 's/^/CLIENTLOG /'
+  grep -vE "lent: grant|M3 " /tmp/client.log | head -200 | sed 's/^/CLIENTLOG /'
   echo "CLIENTLOG-COUNT lost=$(grep -ci 'lost' /tmp/client.log) eio=$(grep -ciE 'EIO|input/output' /tmp/client.log) never-lent=$(grep -c 'never lent' /tmp/client.log)"
 fi
 [ "$SIDE" = A ] || { umount $MNT || echo "GUEST-FAIL umount"; }
