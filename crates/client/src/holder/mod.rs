@@ -329,17 +329,17 @@ impl Owned {
         if !holder::sets_aside(&self.holder, awaited) {
             return Ok(None);
         }
-        let (losses, unsent) = (self.holder.losses, self.holder.entries.len());
+        let unsent = self.holder.entries.len();
         crate::log(format_args!(
             "LOST: {unsent} changes past position {} never reached the server, among them \
              those naming [{}]; kept in {}",
             self.holder.base.0,
             self.unsent_names().join(", "),
-            self.ring.aside(losses).display()
+            self.ring.aside().display()
         ));
         // The ring first: a death between leaves a lost holder with an empty
         // log, which is cleared again.
-        let owner = self.ring.set_aside(losses)?;
+        let owner = self.ring.set_aside()?;
         self.event(Event::Cleared, clock)?;
         Ok(Some(owner))
     }

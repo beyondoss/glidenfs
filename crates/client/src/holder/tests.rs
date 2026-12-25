@@ -570,7 +570,11 @@ fn a_lost_log_is_set_aside_under_a_new_owner() -> io::Result<()> {
     assert_eq!(a.owned.ring().stamps().count(), 0);
     let kept = std::fs::read_dir(&a.folder)?
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "lost-1"))
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| x.to_string_lossy() == format!("lost-{:032x}", a.owner.0))
+        })
         .count();
     assert_eq!(kept, 1, "the segment is beside the new log");
     assert_eq!(a.owned.clear(false, clock(4))?, None);
