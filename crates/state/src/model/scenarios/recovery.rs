@@ -2,7 +2,7 @@
 
 use super::*;
 use Witness::{
-    Crashed, Expired, GraceOver, InGrace, IoInGrace, Locked, NoGrace, Opened, Reclaimed, Revoked,
+    Crashed, GraceOver, InGrace, IoInGrace, Locked, NoGrace, Opened, Reclaimed, Revoked,
 };
 use glidenfs_kernels::grace::Kind;
 
@@ -149,20 +149,19 @@ pub fn scenarios() -> Vec<Scenario> {
     s.crashes = 0;
     all.push(s);
 
-    // A conflicting OPEN takes a lapsed client's state, then the server
-    // restarts at any point: the loser may not reclaim.
+    // A conflicting OPEN ends a lapsed client, then the server restarts at
+    // any point: the loser may not reclaim.
     let mut s = base(
-        "forfeit-restart",
+        "ended-restart",
         2,
         vec![
             call(1, 0, 1, &[open(A, WRITE, 0)]),
             call(0, 1, 1, &[PF0, write_as(held(1))]),
             restarted(call(0, 0, 1, &[PF0, reclaim_open(WRITE, WRITE)])),
-            // Back before it has freed what it lost: new state does not make
-            // it eligible again.
+            // What the ended client still sends is refused.
             call(0, 2, 2, &[open(B, READ, 0)]),
         ],
-        &[Revoked, Expired, Crashed],
+        &[Revoked, Crashed],
     );
     s.setup = vec![call(0, 0, 1, &[open(A, WRITE, WRITE)])];
     s.recovery = Some(&[]);
@@ -233,8 +232,42 @@ fn resumes() -> Vec<Scenario> {
     s.errors = 2;
     all.push(s);
 
-    // A sleeper stays one across the restart, and loses its state to a
-    // conflict after it as before it.
+    // A file goes while no server runs. Its holder then does what the Linux
+    // client does: tests its opens, frees the revoked one alone, and locks
+    // another file. `mut_free_keeps_locks` and `mut_revoked_uncounted`.
+    let mut s = base(
+        "resume-lost",
+        1,
+        vec![restarted(call(
+            0,
+            0,
+            1,
+            &[
+                test_stateids(&[held(1)]),
+                free(held(1)),
+                PF1,
+                lock(held(3), 0, 4),
+            ],
+        ))],
+        &[
+            Witness::Resumed,
+            Witness::ResumeRevoked,
+            Witness::Tested,
+            Witness::Freed,
+            Witness::Locked,
+        ],
+    );
+    s.setup = vec![
+        call(0, 0, 1, &[open(A, BOTH, 0)]),
+        call(0, 0, 2, &[PF0, lock(held(1), 0, 4)]),
+        call(0, 0, 3, &[open(B, BOTH, 0)]),
+    ];
+    s.stops = 1;
+    s.errors = 1;
+    all.push(s);
+
+    // A sleeper stays one across the restart, and is ended by a conflict
+    // after it as before it.
     let mut s = base(
         "resume-courtesy",
         2,
@@ -242,7 +275,7 @@ fn resumes() -> Vec<Scenario> {
             restarted(call(1, 0, 1, &[open(A, WRITE, 0)])),
             after(1, restarted(call(0, 0, 1, &[PF0, write_as(held(1))]))),
         ],
-        &[Witness::Resumed, Witness::Courtesy, Revoked, Expired],
+        &[Witness::Resumed, Witness::Courtesy, Revoked],
     );
     s.setup = vec![call(0, 0, 1, &[open(A, WRITE, WRITE)])];
     s.recovery = Some(&[]);

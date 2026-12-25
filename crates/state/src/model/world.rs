@@ -186,8 +186,6 @@ pub struct Scenario {
     pub ungranted: u32,
     /// CB_RECALL_SLOTs the server may complete.
     pub recalls: u8,
-    /// Clients whose every request for state after a loss is refused.
-    pub refused_after_loss: u32,
     /// With real owners, the mode of `F0` and `F1` at the start; they belong
     /// to the owner and the group of `owners`.
     pub mode: Option<u32>,

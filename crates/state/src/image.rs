@@ -13,17 +13,13 @@ use crate::holding::Locked;
 use crate::holding::{Grants, Held, Holding, Stored};
 use crate::plan::{Entry, Outcome};
 use crate::reply::Res;
-use crate::state::{Limits, State};
+use crate::state::{Ctx, Limits, State};
 use crate::types::{Channel, ClientId, SessionId, Types};
 use crate::{Recovered, Recovery, session::Client};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use glidenfs_kernels::{
-    admission::Principal,
-    courtesy::Standing,
-    grace::{Kind, forfeit},
-    range::Range,
-    session_replay::Phase,
+    admission::Principal, courtesy::Standing, grace::Kind, range::Range, session_replay::Phase,
 };
 
 /// The state of one export at a clean stop.
@@ -145,8 +141,7 @@ pub struct Resumed<T: Types> {
     /// The state to serve with.
     pub state: State<T>,
     /// The records to put on disk before serving, in place of what is there:
-    /// each loaded client's name, verifier and kind, forfeited if it lost
-    /// state for lack of room.
+    /// each loaded client's name, verifier and kind.
     pub records: Vec<Recovered>,
     /// Clients not loaded.
     pub dropped: usize,
@@ -203,9 +198,9 @@ impl<T: Types> State<T> {
     /// goes. `open` is asked once for each open, with its file and whether
     /// it read and wrote it. One it cannot give with those descriptors is
     /// loaded revoked, with its lock states: its client is told (§8.5), and
-    /// nobody holds what it held. A saved open or lock that finds no room
-    /// within `limits` is lost too, and as its file is still there for
-    /// another to lock, its client may not reclaim after a crash (§8.4.3).
+    /// nobody holds what it held. A client with a saved open or lock that
+    /// finds no room within `limits` is not loaded at all: its file is still
+    /// there for another to lock, so it starts again, as after a conflict.
     pub fn resume(
         limits: Limits,
         seed: u64,
@@ -226,10 +221,12 @@ impl<T: Types> State<T> {
                 dropped += 1;
             }
         }
-        let mut opened = state.reopen(&mut outcome, &image, &mut open);
+        // Clients something of which found no room.
+        let mut full = BTreeSet::new();
+        let mut opened = state.reopen(&mut outcome, &image, &mut open, &mut full);
         let mut revoked = 0;
         for stateid in &image.stateids {
-            revoked += usize::from(state.load_stateid(stateid, &mut opened));
+            revoked += usize::from(state.load_stateid(stateid, &mut opened, &mut full));
         }
         for (other, range) in image.ranges {
             let locked = state.states.get(other).and_then(|h| {
@@ -242,20 +239,22 @@ impl<T: Types> State<T> {
             });
             if let Some((true, client, file, who)) = locked {
                 let who = who.clone();
-                // Room was there for it in the instance that stopped. A
-                // range that finds none now takes its client's state down
-                // with it rather than be silently free.
+                // Room was there for it in the instance that stopped.
                 if state
                     .ranges
                     .insert((other, range.lo), &who, Locked { file, range })
                     .is_err()
                 {
-                    state.revoke(&mut crate::state::Ctx::new(image.time), &[other]);
-                    state.forfeit_record(client);
-                    revoked += 1;
+                    full.insert(client);
                 }
             }
         }
+        dropped += full.len();
+        let mut ctx = Ctx::new(image.time);
+        for client in full {
+            state.drop_state(&mut ctx, client);
+        }
+        outcome.retired.append(&mut ctx.out.retired);
         for fds in opened.into_values() {
             outcome.retired.extend(fds.into_iter().flatten());
         }
@@ -318,6 +317,7 @@ impl<T: Types> State<T> {
         out: &mut Outcome<T>,
         image: &Image<T::Object>,
         open: &mut impl FnMut(T::Object, [bool; 2]) -> Option<Opened<T>>,
+        full: &mut BTreeSet<ClientId>,
     ) -> BTreeMap<u64, [Option<T::Fd>; 2]> {
         let mut found = BTreeMap::new();
         for stateid in &image.stateids {
@@ -346,7 +346,7 @@ impl<T: Types> State<T> {
                 found.insert(stateid.other, fds);
             } else {
                 out.retired.extend(fds.into_iter().flatten());
-                self.forfeit_record(stateid.client);
+                full.insert(stateid.client);
             }
         }
         found
@@ -357,6 +357,7 @@ impl<T: Types> State<T> {
         &mut self,
         image: &StateImage<T::Object>,
         opened: &mut BTreeMap<u64, [Option<T::Fd>; 2]>,
+        full: &mut BTreeSet<ClientId>,
     ) -> bool {
         let Some(who) = self.clients.owner(image.client).cloned() else {
             return false;
@@ -393,20 +394,14 @@ impl<T: Types> State<T> {
         if self.states.insert(image.other, &who, holding).is_ok() {
             self.count(&held);
         } else if !matches!(held, Held::Revoked { .. }) {
-            self.forfeit_record(image.client);
+            full.insert(image.client);
         }
         newly
     }
 
-    fn forfeit_record(&mut self, client: ClientId) {
-        if let Some(c) = self.clients.get_mut(client) {
-            c.record = forfeit(c.record);
-        }
-    }
-
-    /// The record of each loaded client that has one. It is forfeited already
-    /// if the client lost state for lack of room; a file gone at start
-    /// forfeits nothing, as nobody can hold a file that no longer exists.
+    /// The record of each loaded client that has one. A file gone at start
+    /// costs a client nothing of it: nobody can hold a file that no longer
+    /// exists.
     fn resumed_records(&mut self) -> Vec<Recovered> {
         let ids: Vec<ClientId> = self.clients.iter().map(|(id, _)| id).collect();
         let mut records = Vec::new();

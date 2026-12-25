@@ -1,5 +1,5 @@
 verus: refused
-tests: a_conflict_with_a_courtesy_client_revokes_and_proceeds
+tests: a_conflict_with_a_courtesy_client_ends_it_and_proceeds
 --- a/crates/kernels/src/courtesy.rs
 +++ b/crates/kernels/src/courtesy.rs
 @@ -129,8 +129,15 @@

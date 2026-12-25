@@ -1,6 +1,6 @@
 //! Opens and byte-range locks: one table of stateids (RFC 8881 §§8.2, 9).
-//! A revoked stateid keeps its entry until its client frees it, so revoking
-//! needs no room and can always answer for itself.
+//! A revoked stateid keeps its entry until its client frees it, so it can
+//! always answer for itself.
 
 mod conflict;
 mod free;
@@ -106,8 +106,8 @@ pub(crate) enum Held<T: Types> {
         /// The `other` of the open it is under.
         open: u64,
     },
-    /// Taken by a conflicting request from a client whose lease had lapsed.
-    /// A lock state is only ever revoked with its open, and `under` names it
+    /// Lost at a start: its file was not there to be held again (§8.5). A
+    /// lock state is only ever revoked with its open, and `under` names it
     /// (`None` for the open itself): freeing the open frees them too.
     Revoked { under: Option<u64> },
 }
