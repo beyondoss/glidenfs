@@ -7,14 +7,14 @@
 # thrown away.
 #
 #   sudo bash verify/owners/setgid-lent.sh BINDIR
-#   BINDIR holds glidenfs, glidenfs-prepare and br_mount
+#   BINDIR holds glidenfs (feature fixture), glidenfs-prepare and br_mount
 set -uo pipefail
 bin=${1:?BINDIR}
 here=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root on a throwaway machine"; exit 2; }
 ip=$(ip -4 -o route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 w=/srv/lent-setgid
-fail() { echo "FAIL setgid lent: $*"; tail -15 $w/server.err $w/mount.err 2>/dev/null; exit 1; }
+fail() { echo "FAIL setgid lent: $*"; for f in $w/server.err $w/mount.err; do [ -f $f ] && { echo "== $f"; tail -n 15 $f; }; done; exit 1; }
 rm -rf $w && mkdir -p $w/ring /mnt/lent /mnt/plain && chmod 755 /srv $w
 
 work() {
@@ -39,7 +39,8 @@ umount /mnt/plain
 systemctl stop nfs-server
 (cd /srv/nfsd-lent && modes) >$w/nfsd.stat
 
-sh "$here/ext4root.sh" $w/e || fail "no ext4"
+# Room for more than one grant keeps (434 MiB), or the loan takes it all.
+sh "$here/ext4root.sh" $w/e 4G || fail "no ext4"
 mkdir -p $w/e/v000 $w/e/private && chmod 700 $w/e $w/e/private && chmod 755 $w/e/v000
 head -c 32 /dev/urandom >$w/e/private/.glidenfs-key
 printf GNFSNEW1 >$w/e/private/.glidenfs-epoch
