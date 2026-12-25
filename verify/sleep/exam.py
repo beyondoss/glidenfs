@@ -560,17 +560,6 @@ def holdings(b):
                 cgroups=len([d for d in os.listdir(CG) if d.startswith("export-")]))
 
 
-def settled(b, quiet=100):
-    """Wait until GlideFS has closed no descriptor for `quiet` seconds. It keeps idle connections to the store for a
-    while after the attaches of a start, and the first reading of `many` must not count them."""
-    count = lambda: len(os.listdir(f"/proc/{b.gfs.proc.pid}/fd"))
-    low, since = count(), time.monotonic()
-    while time.monotonic() - since < quiet:
-        time.sleep(1)
-        if (now := count()) < low:
-            low, since = now, time.monotonic()
-
-
 # What `many` judges of memory. The server's anonymous memory and the kernel's slab are compared between the first
 # all-asleep and the end (+2 MiB and +64 MiB at most). GlideFS's rises while volumes are attached and falls back, so
 # its peak in the second half of the sleeps is compared with its peak in the first, with a memory cache small enough to
@@ -617,7 +606,6 @@ def many(b, plant, cycles, count=256):
 
     def run():
         all_asleep()
-        settled(b)
         start = holdings(b)
         b.rec("holdings", at="first all asleep", **start)
         times = {}
