@@ -743,6 +743,9 @@ fn lost_under_load(holder: &Path, export: &Path) -> io::Result<()> {
         );
         fs::create_dir_all(&folder)?;
         borrow(&folder).map_err(|e| io::Error::other(format!("round {round}: borrow: {e}")))?;
+        let dir = PathBuf::from(variable(super::DIR)?);
+        let mount = super::mount_of(&dir, &folder)?;
+        let logged = counts::logged(&dir, &mount)?;
         let stop = Arc::new(AtomicBool::new(false));
         let writers: Vec<_> = (0..WRITERS)
             .map(|id| {
@@ -756,12 +759,21 @@ fn lost_under_load(holder: &Path, export: &Path) -> io::Result<()> {
                 (thread, seen)
             })
             .collect();
-        // While the grant still has room: past it the folder is given back and
+        // Changes of theirs that are logged here, more each round, and no more
+        // than a grant has room for: past that the folder is given back and
         // nothing of it can be lost.
-        thread::sleep(Duration::from_millis(100 + 200 * round));
+        until("changes are logged", PATIENCE, || {
+            counts::logged(&dir, &mount).is_ok_and(|now| now > logged + 200 * round)
+        })?;
         chattr("+i", &there)?;
-        thread::sleep(Duration::from_secs(2));
+        // The server refuses them until a program has been told of the loss.
+        let told = until("a program is told of the loss", PATIENCE, || {
+            writers
+                .iter()
+                .any(|(_, seen)| seen.lock().unwrap_or_else(PoisonError::into_inner).lost)
+        });
         chattr("-i", &there)?;
+        told.map_err(|e| io::Error::other(format!("round {round}: {e}")))?;
         let went_on = Instant::now() + Duration::from_secs(10);
         loop {
             let done = Instant::now() > went_on;
@@ -783,12 +795,6 @@ fn lost_under_load(holder: &Path, export: &Path) -> io::Result<()> {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        check(
-            || format!("round {round}: nobody lost anything"),
-            writers
-                .iter()
-                .any(|(_, seen)| seen.lock().unwrap_or_else(PoisonError::into_inner).lost),
-        )?;
         let fresh = folder.join("after-the-storm");
         let new_work = |what: &str, e: io::Error| {
             io::Error::other(format!("round {round}: new work, {what}: {e}"))
@@ -966,6 +972,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             &dir.join("l").join("locked"),
             &in_b("locked"),
             &dir.join("unlent"),
+            &export.join("locked"),
         ),
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),

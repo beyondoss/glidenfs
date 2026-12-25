@@ -1,7 +1,7 @@
 //! Opens, data, listings and locks of files that are not owned. Data is
 //! written stable, so nothing is kept here that a restarted server could lose
 //! and fsync has only the log to wait for.
-use super::{Asked, Handled, Mount, Reply, Served, Step, attr, held};
+use super::{Asked, Handled, Mount, Reply, Served, Step, attr, held, pages::Last, rule::Forgotten};
 use crate::{
     cache,
     fuse::{Lock, LockKind, reply},
@@ -12,7 +12,7 @@ use glidenfs_kernels::ownership::{
     NodeId,
     holder::{Event, Saved, gone, log_end},
 };
-use glidenfs_wire::attr::Attr;
+use glidenfs_wire::attr::{Attr, FileType};
 use rustix::io::Errno;
 
 /// `O_ACCMODE` and `O_EXCL`.
@@ -292,12 +292,29 @@ impl Mount {
         wait: bool,
     ) -> Handled {
         let (id, owner) = (OpenId(file), LockOwner(owner));
+        let done = self.note(asked.unique).forgotten;
+        if done == Some(Forgotten::Locked) {
+            return Ok(Reply::Data(Vec::new()));
+        }
+        // Another may read or write what is let go of, all of it or its
+        // being written: our mapped writes go first.
+        if lock.kind != LockKind::Write && done.is_none() {
+            return Err(Step::Pages {
+                node: asked.node,
+                grown: None,
+                then: Forgotten::Written,
+            });
+        }
         if lock.kind == LockKind::Unlock {
             asked.once.unlock(id, owner, range(lock))?;
             return Ok(Reply::Data(Vec::new()));
         }
         match asked.once.lock(id, owner, range(lock)) {
-            Ok(()) => Ok(Reply::Data(Vec::new())),
+            Ok(()) => Err(Step::Pages {
+                node: asked.node,
+                grown: self.grown(asked),
+                then: Forgotten::Locked,
+            }),
             Err(nfs::Error::Status { status, .. }) if status == glidenfs_wire::status::DENIED => {
                 if wait {
                     Err(Step::Again)
@@ -307,6 +324,38 @@ impl Mount {
             }
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+impl Mount {
+    /// The last byte of a file the server has longer than the kernel was last
+    /// told, so that an `O_APPEND` under the lock starts from the true end.
+    /// The lock is had either way: a file that cannot be asked about keeps its
+    /// old length until the next request for its attributes, and it is said.
+    fn grown(&self, asked: &Asked<'_, '_>) -> Option<Last> {
+        let (told, handle) = {
+            let state = self.owner.state();
+            let told = state.tree.attr(asked.node)?;
+            (told, state.tree.handle(asked.node)?)
+        };
+        if told.kind != FileType::Regular {
+            return None;
+        }
+        let cred = asked.caller.cred();
+        let last = || -> nfs::Result<Option<Last>> {
+            let size = self.client.getattr(cred, &handle.0)?.size;
+            let Some(at) = cache::grown(told.size, size) else {
+                return Ok(None);
+            };
+            let mut byte = [0];
+            let read = self.client.read_handle(cred, &handle.0, at, &mut byte)?;
+            let byte = u8::from_ne_bytes(byte);
+            Ok((read == 1).then_some(Last { at, byte }))
+        };
+        last().unwrap_or_else(|e| {
+            crate::log(format_args!("the length under a lock is not known: {e}"));
+            None
+        })
     }
 }
 
@@ -333,7 +382,7 @@ impl Mount {
         let dots: [(u64, &[u8]); 2] = [(DOT, b"."), (DOT_DOT, b"..")];
         for (next, name) in dots {
             if offset < next && !filling.full {
-                let kind = attr::entry_type(glidenfs_wire::attr::FileType::Directory);
+                let kind = attr::entry_type(FileType::Directory);
                 filling.full = !filling.out.push(tree::ino(node), next, kind, name, None);
             }
         }

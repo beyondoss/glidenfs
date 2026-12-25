@@ -159,10 +159,21 @@ pub struct Link {
 impl Link {
     /// A link for `owner`, which [`Link::run`] keeps up.
     pub fn new(owner: Arc<Owner>, host: Arc<dyn Host>, identity: Identity) -> Self {
+        Self::waiting(owner, host, identity, talk::SILENCE)
+    }
+
+    /// [`Link::new`] that waits `first` for an answer before it takes the
+    /// connection for silent.
+    fn waiting(
+        owner: Arc<Owner>,
+        host: Arc<dyn Host>,
+        identity: Identity,
+        first: Duration,
+    ) -> Self {
         Self {
             owner,
             host,
-            talk: Mutex::new(Talk::new(identity)),
+            talk: Mutex::new(Talk::new(identity, first)),
             stop: AtomicBool::new(false),
         }
     }
@@ -328,6 +339,10 @@ impl Link {
             if let Err(e) = sent {
                 log(format_args!("owner link: {e}"));
                 return;
+            }
+            #[cfg(test)]
+            {
+                lock(&self.talk).turns += 1;
             }
             // An event of this turn may have made something due at once.
             if records.is_empty() && own == 0 {

@@ -140,6 +140,21 @@ fn across_the_lending(folder: &Path, other: &Path, unlent: &Path) -> io::Result<
     )
 }
 
+/// A file held at the server, through this mount and the other: `case` of the
+/// script on it, `filled` with what it starts with.
+fn at_server(
+    case: &str,
+    (folder, other, unlent): (&Path, &Path, &Path),
+    export: &Path,
+    filled: &[u8],
+) -> io::Result<()> {
+    taken_and_kept(other, unlent)?;
+    let file = folder.join(case);
+    fs::write(&file, filled)?;
+    let (theirs, server) = (other.join(case), export.join(case));
+    Script::start(&[case, path(&file)?, path(&theirs)?, path(&server)?])?.ended(case)
+}
+
 /// Processes of both kinds take and let go of locks while the folder is lent,
 /// taken back and lent again.
 fn stormed(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
@@ -254,13 +269,23 @@ fn all_found(folder: &Path, unlent: &Path) -> io::Result<()> {
     )
 }
 
-/// `a` and `b` are one folder through two mounts; `unlent` keeps the first
-/// from being lent anything while it is there.
-pub(crate) fn run(a: &Path, b: &Path, unlent: &Path) -> io::Result<()> {
+/// `a` and `b` are one folder through two mounts, and `export` it at the
+/// server; `unlent` keeps the first from being lent anything while it is there.
+pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Result<()> {
     let mut failed = Vec::new();
     fs::write(unlent, b"")?;
     fs::create_dir(a)?;
-    let cases: [(&str, &dyn Fn() -> io::Result<()>); 8] = [
+    let cases: [(&str, &dyn Fn() -> io::Result<()>); 10] = [
+        ("mapped", &|| {
+            let folder = made(a, "mapped")?;
+            let at = (&*folder, &*b.join("mapped"), unlent);
+            at_server("mapped", at, &export.join("mapped"), &[b'1'; 8192])
+        }),
+        ("appended", &|| {
+            let folder = made(a, "appended")?;
+            let at = (&*folder, &*b.join("appended"), unlent);
+            at_server("appended", at, &export.join("appended"), &[b'x'; 5000])
+        }),
         ("asked", &|| {
             asked_about(&made(a, "asked")?, &b.join("asked"), unlent)
         }),

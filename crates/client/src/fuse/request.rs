@@ -191,6 +191,7 @@ impl Shared {
         let mut in_place = false;
         let mut room = self.room();
         let signalled = slot.notes().interrupted.load(Ordering::Relaxed);
+        let bound = slot.notes().bound.load(Ordering::Relaxed);
         if signalled != 0 && ends(&slot) {
             return Err(slot);
         }
@@ -214,6 +215,7 @@ impl Shared {
         kept.notes().tries.store(0, Ordering::Relaxed);
         // A parked copy starts with notes of its own.
         kept.notes().interrupted.store(signalled, Ordering::Relaxed);
+        kept.notes().bound.store(bound, Ordering::Relaxed);
         room.live.insert(unique, Live::Waiting(kept));
         if signalled != 0 {
             self.watch(&mut room);
@@ -246,8 +248,12 @@ impl Shared {
 
 /// Whether the signalled program of the request in `slot` waits no longer.
 fn ends(slot: &Slot) -> bool {
-    slot.header()
-        .is_none_or(|header| ends_wait(header.opcode, header.pid))
+    let bound = slot.notes().bound.load(Ordering::Relaxed) != 0;
+    slot.header().is_none_or(|header| {
+        // A call that did what it was asked is ended only by a kill.
+        let opcode = if bound { 0 } else { header.opcode };
+        ends_wait(opcode, header.pid)
+    })
 }
 
 /// One request the kernel waits on.
@@ -321,6 +327,16 @@ impl Request {
         Call::read(self.header.opcode, self.body())
     }
 
+    /// [`Request::wait`] for something this process does itself, after which
+    /// the call must still be answered with what it did: only a kill ends it,
+    /// whatever the call.
+    pub fn wait_until_killed(self) -> Option<Waiting> {
+        if let Some(slot) = &self.slot {
+            slot.notes().bound.store(1, Ordering::Relaxed);
+        }
+        self.wait()
+    }
+
     /// Answer with a result.
     pub fn reply(mut self, data: &[u8]) {
         self.finish(0, data);
@@ -392,6 +408,8 @@ impl Waiting {
     fn take(&self) -> Option<Slot> {
         let mut room = self.shared.room();
         let slot = self.shared.unpark(&mut room, self.header.unique)?;
+        // What waits next waits on its own terms.
+        slot.notes().bound.store(0, Ordering::Relaxed);
         room.live
             .insert(self.header.unique, Live::Running(slot.notes()));
         Some(slot)

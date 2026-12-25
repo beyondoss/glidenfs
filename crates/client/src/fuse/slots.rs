@@ -84,6 +84,9 @@ pub(super) struct Notes {
     /// What the server chose for this request and a successor must choose
     /// again, plus one; 0 for nothing.
     pub(super) noted: AtomicU64,
+    /// It waits for this process to finish what it did for it: a signal that
+    /// does not kill does not end the wait.
+    pub(super) bound: AtomicU8,
 }
 
 /// Where each part of the file is.
@@ -545,6 +548,7 @@ impl Slot {
         self.notes.tries.store(0, Ordering::Relaxed);
         self.notes.interrupted.store(0, Ordering::Relaxed);
         self.notes.noted.store(0, Ordering::Relaxed);
+        self.notes.bound.store(0, Ordering::Relaxed);
         if let Some(pool) = self.pool.take() {
             pool.put(self);
         }

@@ -1,12 +1,16 @@
 //! The GlideNFS client that runs inside a sandbox.
 //!
-//! So far these are its parts: [`fuse`], a file system process that can be
-//! killed at any instant and replaced without a program seeing an error;
-//! [`supervisor`], which keeps one running; [`nfs`], its NFSv4.1 client for
-//! our server only; and, for folders the sandbox owns, [`kept`] (what outlives
-//! a worker), [`ring`] (the log of changes), [`tree`] (the objects the guest
-//! kernel knows) and [`holder`] (the ownership kernels over the log). Nothing
-//! serves FUSE requests from them yet.
+//! [`mount`] is the file system a program sees. A file it is not lent is read
+//! and written at the server; in a lent folder the answer is made here and each
+//! change goes to a log that is sent later. The process that serves it can be
+//! killed at any instant and replaced without a program seeing an error.
+//!
+//! Under it: [`fuse`] and [`supervisor`] (the transport and the process that
+//! keeps a worker running), [`nfs`] (the NFSv4.1 client, for our server only),
+//! [`kept`] (what outlives a worker), [`ring`] (the log), [`tree`] (the
+//! objects the guest kernel knows), [`holder`] and [`owner`] (the ownership
+//! kernels over the log), [`link`] (the line that sends it) and [`cache`] (what
+//! the guest kernel may answer without us).
 pub mod cache;
 pub mod fuse;
 pub mod holder;
