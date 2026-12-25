@@ -598,14 +598,15 @@ impl State {
         let boot = self.owned.holder().boot;
         let tree = &mut self.tree;
         let awaited = |stamp: &Stamp| serving.awaits(boot, stamp);
-        self.owned.release(unhandled, awaited, |leaving| match leaving {
-            Leaving::Write { stamp, time, end } => {
-                Ok(tree.lay_write(stamp.position, stamp.node, time, end)?)
-            }
-            Leaving::Read(entry) => {
-                let (time, change) = entry.change()?;
-                Ok(tree.lay(entry.stamp.position, entry.stamp.node, time, &change)?)
-            }
-        })
+        self.owned
+            .release(unhandled, awaited, |leaving| match leaving {
+                Leaving::Write { stamp, time, end } => {
+                    Ok(tree.lay_write(stamp.position, stamp.node, time, end)?)
+                }
+                Leaving::Read(entry) => {
+                    let (time, change) = entry.change()?;
+                    Ok(tree.lay(entry.stamp.position, entry.stamp.node, time, &change)?)
+                }
+            })
     }
 }

@@ -2,8 +2,8 @@
 //! slot's sequence number and the request on it, and the opens and locks to
 //! reclaim. The caller keeps them (in the sandbox, in the memory its
 //! supervisor holds).
-use glidenfs_kernels::range::Range;
 use super::{Access, Limits, rpc::Cred};
+use glidenfs_kernels::range::Range;
 
 /// A client ID (RFC 8881 §2.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

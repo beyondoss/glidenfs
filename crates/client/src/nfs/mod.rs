@@ -45,8 +45,8 @@ pub use request::Request;
 pub(crate) use rpc::dial;
 pub use rpc::{Cred, Route};
 pub use store::{
-    ClientId, Kept, KeptRef, LockOwner, Locks, OpenId, OpenState, Opened, Session,
-    SessionId, Stateid, Store, Unique, Unkept,
+    ClientId, Kept, KeptRef, LockOwner, Locks, OpenId, OpenState, Opened, Session, SessionId,
+    Stateid, Store, Unique, Unkept,
 };
 pub use waiter::Waiter;
 

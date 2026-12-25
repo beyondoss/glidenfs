@@ -5,8 +5,8 @@ use crate::{
     rig::{Ask, Faults, Memory, Server, ShortLease, client, client_on, me, relay, settled, volume},
 };
 use glidenfs_client::nfs::{
-    Access, Error, How, Kept, KeptRef, LockOwner, OpenId, OpenState, Opened, Range,
-    Session, Special, Store, Unique, Unkept,
+    Access, Error, How, Kept, KeptRef, LockOwner, OpenId, OpenState, Opened, Range, Session,
+    Special, Store, Unique, Unkept,
 };
 use glidenfs_wire::status::{NOENT, STALE};
 use std::{

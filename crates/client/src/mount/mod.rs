@@ -71,7 +71,9 @@ impl Step {
     /// holder.
     fn io(error: &io::Error) -> Self {
         log(format_args!("what is kept: {error}"));
-        let refused = error.get_ref().and_then(|e| e.downcast_ref::<tree::Error>());
+        let refused = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<tree::Error>());
         Self::fail(match refused {
             Some(tree::Error::Full) => Errno::NFILE,
             Some(tree::Error::Unknown) => Errno::STALE,

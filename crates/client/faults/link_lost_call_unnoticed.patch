@@ -12,4 +12,4 @@ client: link::tests::an_apply_lost_on_the_way_is_sent_again link::tests::a_sync_
 +)
      }
  
-     pub(super) fn silences(&self) -> u64 {
+     /// The next connection waits longer. Said the first time.
