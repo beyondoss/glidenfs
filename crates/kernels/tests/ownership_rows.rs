@@ -4,7 +4,8 @@ use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, Millis, NodeId, OwnerId, Position, Principal,
     room::{Disk, LEAST, SHARE, Takes, promised, takes},
     server::{
-        Event, Grant, MAX_COOLED, MAX_GRANTS, MAX_WAITERS, Reason, Reply, Server, moves_below, step,
+        Event, Grant, MAX_CHAINS, MAX_COOLED, MAX_GRANTS, MAX_LOGS, MAX_WAITERS, Reason, Reply,
+        Server, moves_below, step,
     },
 };
 use std::time::{Duration, Instant};
@@ -177,17 +178,18 @@ fn room_is_promised_once() {
         inodes: PLENTY.inodes,
     };
     let kept = |server: &Server| promised(&server.grants, &server.rooms, None).blocks;
-    let (server, reply) = ask(new(), 1, &[1, 2], free(1, 0));
+    // Half of what is free and not kept is offered.
+    let (server, reply) = ask(new(), 1, &[1, 2], free(2, 0));
     let Reply::Granted { number, room, .. } = reply else {
         panic!("{reply:?}");
     };
     assert_eq!(room, SHARE);
     // Its own second grant needs room of its own.
     for who in [1, 2] {
-        let (_, reply) = ask(server.clone(), who, &[1, 3], free(1, LEAST.blocks - 1));
+        let (_, reply) = ask(server.clone(), who, &[1, 3], free(1, 2 * LEAST.blocks - 1));
         assert_eq!(reply, Reply::Refused(Reason::NoRoom), "{who}");
     }
-    let (two, reply) = ask(server.clone(), 1, &[1, 3], free(1, LEAST.blocks));
+    let (two, reply) = ask(server.clone(), 1, &[1, 3], free(1, 2 * LEAST.blocks));
     assert!(
         matches!(reply, Reply::Granted { room, .. } if room.blocks == LEAST.blocks),
         "{reply:?}"
@@ -200,6 +202,42 @@ fn room_is_promised_once() {
     assert_eq!(took.blocks, 3, "two blocks and one of the extent tree");
     let (server, _) = run(server, Event::Spent { number, took }, Millis(0));
     assert_eq!(kept(&server), SHARE.blocks - took.blocks);
+}
+
+/// No GRANT makes a table larger than one that is read back: not more logs,
+/// and not more folders in the grants' chains.
+#[test]
+fn a_grant_past_the_tables_limits_is_refused() {
+    let mut server = new();
+    for n in 0..MAX_LOGS as u64 {
+        let (next, reply) = ask(server, n, &[n], Millis(0));
+        let Reply::Granted { number, .. } = reply else {
+            panic!("{n}: {reply:?}");
+        };
+        let release = Event::Release {
+            owner: owner(n),
+            number,
+        };
+        server = run(next, release, Millis(0)).0;
+    }
+    assert_eq!(server.logs.len(), MAX_LOGS);
+    let (server, reply) = ask(server, 1_000_000, &[1_000_000], Millis(0));
+    assert_eq!(reply, Reply::Refused(Reason::MaxGrants));
+    // An owner that has its row still borrows.
+    let (_, reply) = ask(server, 7, &[7], Millis(0));
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
+
+    let mut server = new();
+    server.grants.push(Grant {
+        number: GrantId(1),
+        owner: owner(1),
+        node: chain(&vec![1; MAX_CHAINS - 1]),
+    });
+    server.last = GrantId(1);
+    let (server, reply) = ask(server, 2, &[2, 3], Millis(0));
+    assert_eq!(reply, Reply::Refused(Reason::MaxGrants));
+    let (_, reply) = ask(server, 2, &[2], Millis(0));
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
 }
 
 /// F5: an owner whose change failed keeps nothing anyone must wait for.

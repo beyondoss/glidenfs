@@ -16,8 +16,8 @@ use super::log::put;
 use super::tidy::{owns, settle};
 #[cfg(verus_keep_ghost)]
 use super::{
-    Event, disjoint, ending, explained, has_owner, inv, kept, numbered, positions, rival, running,
-    sound, told, unique,
+    Event, disjoint, ending, explained, folders, has_owner, inv, kept, numbered, positions, rival,
+    running, sound, told, unique,
 };
 use super::{Grant, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
@@ -64,6 +64,7 @@ spec fn taking(
     &&& disjoint(left)
     &&& kept(left, all)
     &&& left.len() <= all.len()
+    &&& folders(left) <= folders(all)
     &&& forall|j: int|
         0 <= j < all.len() && !selects(#[trigger] all[j], owner, which) ==> left.contains(all[j])
     &&& (exists|j: int|
@@ -198,6 +199,8 @@ pub(super) fn drop_grants(s: Server, owner: OwnerId, which: Which, proceed: Vec<
         unique(s.logs@),
         s.waiters@.len() <= super::MAX_WAITERS,
         s.cooled@.len() <= super::MAX_COOLED,
+        folders(s.grants@) <= super::MAX_CHAINS,
+        s.logs@.len() <= super::MAX_LOGS,
     ensures
         inv(result.0),
         result.0.last == s.last,

@@ -8,7 +8,7 @@ use crate::{
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, Node, OwnerId, Position, Principal,
+    Boot, GrantId, Millis, Node, OwnerId, Position, Principal,
     parents::running_at,
     room::Disk,
     server::{Event, Reply, bars},
@@ -131,9 +131,7 @@ impl Ownership {
                     boot: args.at.boot.0,
                     pusher,
                 };
-                table.clients.insert(owner, client);
-                table.heard.insert(owner, now);
-                old = table.peers.insert(owner, peer).filter(|o| o.conn != conn);
+                old = table.connected(owner, peer, now);
             }
             let held = table.held(owner);
             let effects = Self::effects(&mut table, &out.proceed, true);
@@ -349,12 +347,19 @@ impl Ownership {
     ) -> Result<()> {
         let caller = self.caller(export, session, principal, from)?;
         let owner = caller.owner;
-        let (_, effects) = self.step(if sleeping {
+        // An owner with no grant yet is remembered too: its GRANT may be on
+        // the way. So the bound is by sandbox, not by log.
+        let forgotten = lock(&self.table)?.slept(caller.principal, owner, sleeping);
+        let announced = if sleeping {
             Event::WillSleep { owner }
         } else {
             Event::Woke { owner }
-        })?;
-        self.apply(&export.core, effects)?;
+        };
+        let woken = forgotten.map(|owner| Event::Woke { owner });
+        for event in woken.into_iter().chain([announced]) {
+            let (_, effects) = self.step(event)?;
+            self.apply(&export.core, effects)?;
+        }
         Ok(())
     }
 
@@ -410,6 +415,35 @@ pub(super) fn position(boot: u64, seq: u64) -> wire::Position {
 }
 
 impl super::Table {
+    /// `owner` said HELLO as `peer`; the connection it had before, if any, is
+    /// returned to be closed. A connection is one owner's: an earlier one of
+    /// this connection is no longer connected, and is among the silent.
+    fn connected(&mut self, owner: OwnerId, peer: Peer, now: Millis) -> Option<Peer> {
+        let conn = peer.conn;
+        self.clients.insert(owner, peer.client);
+        self.heard.insert(owner, now);
+        let old = self.peers.insert(owner, peer).filter(|o| o.conn != conn);
+        self.peers
+            .retain(|other, peer| *other == owner || peer.conn != conn);
+        old
+    }
+
+    /// Note that `owner` of the sandbox `by` sleeps or woke; the owner that
+    /// no longer fits is returned to be woken.
+    fn slept(&mut self, by: Principal, owner: OwnerId, sleeping: bool) -> Option<OwnerId> {
+        let theirs = self.sleepers.entry(by).or_default();
+        theirs.retain(|other| *other != owner);
+        if sleeping {
+            theirs.push(owner);
+        }
+        let forgotten = (theirs.len() > SLEEPERS).then(|| theirs.remove(0));
+        // A sandbox with none asleep leaves no entry behind.
+        if theirs.is_empty() {
+            self.sleepers.remove(&by);
+        }
+        forgotten
+    }
+
     /// Where moves and removes are running.
     fn moving(&self) -> Vec<Node> {
         let claims = self.running.values().filter(|claim| claim.moves);

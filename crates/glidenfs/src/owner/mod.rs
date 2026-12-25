@@ -82,6 +82,10 @@ use std::{
 /// How often a recall that was not answered is sent again.
 const RESEND: Duration = Duration::from_secs(1);
 
+/// The most owners of one sandbox remembered as sleeping: one more and the
+/// longest remembered is taken as awake.
+const SLEEPERS: usize = 8;
+
 /// An owner that said HELLO.
 struct Peer {
     client: ClientId,
@@ -135,6 +139,8 @@ pub(crate) struct Table {
     /// Owners whose log an earlier instance left and of which nothing has
     /// been applied since: they send their names first.
     unreplayed: HashSet<OwnerId>,
+    /// The owners each sandbox announced a sleep of, the latest last.
+    sleepers: HashMap<Principal, Vec<OwnerId>>,
 }
 
 impl Table {
@@ -460,6 +466,7 @@ impl Ownership {
             kept: Kept::default(),
             flushes: Vec::new(),
             unreplayed,
+            sleepers: HashMap::new(),
         };
         Ok(Self {
             looks: Looks::new(View::of(&table)),
@@ -491,6 +498,11 @@ impl Ownership {
     #[cfg(test)]
     pub(crate) fn pass_for_test(&self, time: Millis) {
         self.skipped.fetch_add(time.0, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peers_for_test(&self) -> Result<usize> {
+        Ok(lock(&self.table)?.peers.len())
     }
 
     /// The last table written, to tell whether a call wrote one.
