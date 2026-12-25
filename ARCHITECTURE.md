@@ -2223,9 +2223,10 @@ once, also one opened after the loss; a `close` or `fsync` that fails on an open
 the loss took counts as that. A reader's `close` does not take it. Where the
 loss took the making of a file, or the server never named it, there may be
 nothing to open again: the folder that names it is marked too, and its `fsync`
-answers `EIO` once. The mark goes with the node, when the guest
-kernel forgets the file: a file never looked up again is told to nobody, and the
-loss is logged.
+answers `EIO` once. The record of a marked file or folder is kept though the
+guest kernel forgets it, until the error is told, so a later lookup of the same
+object hears it. Marks nobody asks for stay, and a full table of records fails
+a call with `ENFILE`.
 
 The wiring must provide: the volume sync a `Flush` asks for; every request of a
 non-holder through the server; a mark per owner, written after each batch of

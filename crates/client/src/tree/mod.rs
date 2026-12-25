@@ -772,12 +772,15 @@ impl Tree {
     }
 
     /// Whether `node` may be forgotten: not one the kernel knows, a program
-    /// has open, or the ring still says something of. One made here without a
-    /// handle yet, or showing more than its record, is the last.
+    /// has open, the ring still says something of, or one with a loss nobody
+    /// has heard of, which a later lookup of its handle must find. One made
+    /// here without a handle yet, or showing more than its record, is the
+    /// last.
     fn unused(&self, node: NodeId, known: &Known) -> bool {
         node != ROOT
             && known.record.lookups == 0
             && known.opens.is_empty()
+            && known.record.loss != Loss::Unseen
             && known.record.handle.is_some()
             && known.now == known.record.base
     }

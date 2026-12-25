@@ -461,3 +461,32 @@ fn names_kept_after_forget_stop_at_their_limit() -> io::Result<()> {
     assert_eq!(tree.find(ROOT, &1_usize.to_le_bytes()), Find::Unknown);
     Ok(())
 }
+
+/// The guest kernel drops a file whose lost change nobody has heard of, and
+/// looks it up again.
+#[test]
+fn a_loss_nobody_heard_outlives_the_kernels_forget() -> io::Result<()> {
+    let memory = memory()?;
+    let file = Kept::create(Arc::clone(&memory), GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let root = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), root)?;
+    let attr = Attr {
+        links: 1,
+        ..Attr::default()
+    };
+    let child = tree.learn(ROOT, b"child", Handle([2; 16]), attr)?;
+    tree.looked_up(child)?;
+    tree.lose(child)?;
+    tree.forget(child, 1)?;
+    tree.keep_forgotten(child)?;
+    assert!(!tree.evict(child)?, "an unheard loss was dropped");
+    assert_eq!(tree.learn(ROOT, b"child", Handle([2; 16]), attr)?, child);
+    assert!(tree.told(child, 7, false)?);
+    assert!(tree.evict(child)?, "a told loss keeps its record");
+    Ok(())
+}
