@@ -2032,6 +2032,15 @@ of an owner's log outlives its grants, so a late message still meets the boot
 and position it belongs to; it goes when the owner is over. A server that has
 no row says so, and the holder gives up what it had.
 
+**A saved table is always read back.** The table holds at most 1,024 grants,
+2^20 folders in their chains together and 4,096 logs (a grant past either of
+the last two is refused and the folder stays plain NFS; Verus), and
+`store::LARGEST`, the most that is read, is computed from the three. A
+connection is one owner's: HELLO under a new id drops the earlier one, which is
+then among the silent. Sleeps are not saved, and at most 8 of one sandbox are
+remembered: an owner with no log yet is remembered too, since its GRANT may be
+on the way.
+
 **A server whose table is destroyed** keeps every synced file. What a holder
 answered alone and had not synced is lost: no holder can know of it before the
 server answers again, and the program hears it at its next fsync. HELLO goes
@@ -2263,14 +2272,14 @@ until a name in the folder moves or goes or the grant ends.
   longest silent past 128 of them
   ([`expiry`](crates/kernels/src/ownership/expiry.rs), Verus).
 * The room kept for a grant ([`room`](crates/kernels/src/ownership/room.rs),
-  Verus) is taken off the free space and inodes that other clients read, and
-  plain writes meet NOSPC that much sooner.
+  Verus) is taken off the free space and inodes that other clients read.
 
 **The room of a grant.** What a holder answers alone must still find disk when
 it arrives, or its log could never run. So a grant is given room, in blocks and
 inodes of the file system: a share (the cap of data, and the cap of entries at
-what the dearest takes: 434 MiB and 20,000 inodes), or less where less is free
-and not kept for another grant, or none below 4 MiB. Every grant has its own,
+what the dearest takes: 434 MiB and 20,000 inodes), or half of what is free and
+not kept for another grant where that is less, or none where the half is below
+4 MiB. Every grant has its own,
 a second one of the same owner too. No plain request may take it, the holder's
 own included: only a change of the log does, and then that much less is kept.
 Holder and server count a change with one function (`room::takes`): the blocks
@@ -2278,7 +2287,30 @@ a write touches and its extent tree, a new name's growth of its folder, a new
 folder's block. A GRANT and every plain request leave two blocks and two
 inodes over (`room::OWN`) for what the server makes beside a grant: the folder
 of hidden names and an owner's mark file. A holder whose room is spent sends the change to the server
-like any plain request, and its program hears NOSPC there. What the function
+like any plain request.
+
+**A short volume.** A plain request that the volume holds, but not beside what
+is kept, waits (NFS4ERR_DELAY) while every grant is asked back, all at once;
+it gets NOSPC only when the volume has no room for it whatever is given back
+(`room::plain`, Verus). The holder's own plain requests are no different: it
+has given back every grant over what it asks for before it asks, so none of
+its grants waits for the request, and it can give back the rest. The server
+asks by the access of a folder that is not known (`Event::Access`), so that the
+same rules end a holder that does not answer: the wait is the longest of one
+hand-over among the holders, not their sum. A holder that answers takes a
+round trip and the sending of its unsent log; one that has lapsed ends at
+once; one that renews and does nothing is ended within two leases; one that
+keeps moving, within six ("When an owner's grants end"). Nothing is lent again
+at once: the whole volume counts as contended for 30 s after the last such
+request asked, and no grant is made while it is remembered as waiting, up to a
+lease after. After that a grant takes at most half of what is free, so only a
+writer that needs more than the other half asks for it back again, and each
+time it goes on. A holder loses nothing by being asked: its log runs from the
+room kept for it before the grant ends. Each retry of a waiting request takes
+one step of the table for each grant, up to 1,025, each of which walks the
+grants and logs, under the table's lock.
+
+What the function
 says of ext4 is assumed, not proven. Only a writer on the server's own disk,
 past glidenfs, can then leave a logged change no room: it is tried again, and
 if somebody waits for the folder the owner becomes overdue, which the server's

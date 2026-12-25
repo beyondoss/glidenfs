@@ -31,6 +31,7 @@ owners_lookup_runs_as_server
 owners_open_mode_after_the_owner
 owners_readdir_opens_as_server
 owners_room_own_share
+owners_room_waits_unasked
 owners_reclaim_without_the_owner_allowance
 owners_source_port_unchecked
 owners_stateid_io_skips_check

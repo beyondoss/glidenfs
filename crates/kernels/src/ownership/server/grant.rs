@@ -11,13 +11,13 @@ use super::cooling::contended;
 #[cfg(verus_keep_ghost)]
 use super::lend::waited_on;
 use super::lend::{lend, prefix, why};
-#[cfg(verus_keep_ghost)]
-use super::list::pushed;
 use super::list::{find_log, listed};
-use super::log::put;
-use super::{Grant, Log, MAX_GRANTS, Reply, Server};
 #[cfg(verus_keep_ghost)]
-use super::{disjoint, has_owner, inv, live};
+use super::list::{no_more, pushed};
+use super::log::put;
+use super::{Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Reply, Server};
+#[cfg(verus_keep_ghost)]
+use super::{disjoint, folders, has_owner, inv, live};
 use crate::ownership::room::{Disk, Promise, offer, promised, spent};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::room::{LEAST, capped, kept_for, less};
@@ -37,7 +37,8 @@ pub enum Reason {
     Moved,
     /// The server has just restarted.
     Grace,
-    /// The export has its most grants, or has no number left.
+    /// The table has its most grants, logs or folders in grants' chains, or
+    /// has no number left.
     MaxGrants,
     /// State of the owner's was revoked and it has not heard.
     Revoked,
@@ -83,15 +84,18 @@ pub open spec fn refused_for(s: Server, ask: Ask, reason: Reason, now: Millis) -
                 || !s.logs@[i].heard || s.logs@[i].boot != ask.boot),
         Reason::Moved => ask.stale,
         Reason::Grace => s.grace,
-        Reason::MaxGrants => s.grants@.len() >= MAX_GRANTS || s.last.0 == u64::MAX,
+        Reason::MaxGrants => s.grants@.len() >= MAX_GRANTS || s.last.0 == u64::MAX || folders(
+            s.grants@,
+        ) + chain.len() > MAX_CHAINS || (s.logs@.len() >= MAX_LOGS && forall|i: int|
+            0 <= i < s.logs@.len() ==> (#[trigger] s.logs@[i]).owner != ask.owner),
         Reason::Revoked => ask.revoked,
         Reason::Sleeping => s.sleeping@.contains(ask.owner),
         Reason::NoRoom => {
             let kept = kept_for(s.grants@, s.rooms@, None);
-            less(ask.free.blocks as int, capped(kept.0) as int) < LEAST.blocks || less(
+            less(ask.free.blocks as int, capped(kept.0) as int) / 2 < LEAST.blocks || less(
                 ask.free.inodes as int,
                 capped(kept.1) as int,
-            ) < LEAST.inodes
+            ) / 2 < LEAST.inodes
         },
         Reason::OverlapOwn => exists|i: int|
             0 <= i < s.grants@.len() && (#[trigger] s.grants@[i]).owner == ask.owner && overlapping(
@@ -153,6 +157,35 @@ fn passed(folders: &Vec<Node>, chain: &Node) -> (result: bool)
         i += 1;
     }
     false
+}
+
+/// Whether one more grant over `chain`, or one more log, is more than a saved
+/// table may hold.
+fn crowded(s: &Server, new_log: bool, chain: usize) -> (result: bool)
+    requires
+        inv(*s),
+    ensures
+        result == (folders(s.grants@) + chain > MAX_CHAINS || (new_log && s.logs@.len()
+            >= MAX_LOGS)),
+{
+    let mut sum: usize = 0;
+    let mut i: usize = 0;
+    while i < s.grants.len()
+        invariant
+            i <= s.grants@.len(),
+            sum == folders(s.grants@.take(i as int)),
+            folders(s.grants@) <= MAX_CHAINS,
+        decreases s.grants@.len() - i,
+    {
+        proof {
+            no_more(s.grants@, i + 1);
+        }
+        assert(s.grants@.take(i + 1).drop_last() =~= s.grants@.take(i as int));
+        sum += s.grants[i].node.len();
+        i += 1;
+    }
+    assert(s.grants@.take(i as int) =~= s.grants@);
+    chain > MAX_CHAINS - sum || (new_log && s.logs.len() >= MAX_LOGS)
 }
 
 pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply))
@@ -228,7 +261,11 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         Some(Reason::Moving)
     } else if s.grace {
         Some(Reason::Grace)
-    } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS {
+    } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS || crowded(
+        &s,
+        row.is_none(),
+        ask.chain.len(),
+    ) {
         Some(Reason::MaxGrants)
     } else if ask.revoked {
         Some(Reason::Revoked)
@@ -303,6 +340,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
     proof {
         pushed(before, made);
     }
+    assert(s.grants@.drop_last() =~= before);
     assert(has_owner(s.grants@, ask.owner));
     let upto = match row {
         Some(i) => s.logs[i].applied,

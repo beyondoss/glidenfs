@@ -27,6 +27,8 @@ mod names_kept;
 mod port;
 #[path = "lent/rare.rs"]
 mod rare;
+#[path = "lent/roomy.rs"]
+mod roomy;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "client/server.rs"]
 mod server;
@@ -684,6 +686,7 @@ const SHARDS: [&[&str]; 4] = [
         "unread",
         "bothcrashed",
         "named",
+        "roomy",
         "guestfull",
     ],
 ];
@@ -907,6 +910,9 @@ fn parent() -> io::Result<()> {
     }
     if wanted("bothcrashed") {
         crashed::both(&dir, &mut server)?;
+    }
+    if wanted("roomy") {
+        roomy::run()?;
     }
     // Last: a mount that has gone leaves what it holds to its lease.
     if wanted("named") {

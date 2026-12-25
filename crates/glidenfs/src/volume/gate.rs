@@ -256,7 +256,7 @@ impl<'a> Files<'a> {
         let current = self.current_object();
         match takes(op) {
             Takes::Nothing => {}
-            change => owners.room_for(change)?,
+            change => owners.room_for(core, client, change)?,
         }
         Ok(Some(Watch {
             owners,

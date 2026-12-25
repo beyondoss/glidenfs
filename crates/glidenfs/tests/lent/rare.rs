@@ -985,6 +985,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         }
         "guestfull" => super::full::program(dir),
         "names" => super::names_kept::run(dir, &export),
+        "roomy" => super::roomy::program(dir),
         "guestfull-start" => super::full::from_the_start(dir),
         "paged" => taken_back_while_listing(&in_a("paged"), &in_b("paged")),
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),

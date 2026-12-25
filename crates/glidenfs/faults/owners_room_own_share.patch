@@ -5,10 +5,10 @@ server: nfs::tests::owners::adopt::room_set_aside_is_not_a_plain_clients_to_take
          let current = self.current_object();
          match takes(op) {
              Takes::Nothing => {}
--            change => owners.room_for(change)?,
+-            change => owners.room_for(core, client, change)?,
 +            change => {
-+                if owners.promised_from(self.running.client()) != Disk::default() {
-+                    owners.room_for(change)?;
++                if owners.promised_from(Some(client)) != Disk::default() {
++                    owners.room_for(core, client, change)?;
 +                }
 +            }
          }

@@ -2,12 +2,12 @@ verus: refused
 tests: room_is_promised_once
 --- a/crates/kernels/src/ownership/room.rs
 +++ b/crates/kernels/src/ownership/room.rs
-@@ -236,7 +236,7 @@
+@@ -257,7 +257,7 @@
              promised.inodes as int,
-         ) < LEAST.inodes,
+         ) / 2 < LEAST.inodes,
  {
--    let blocks = free.blocks.saturating_sub(promised.blocks);
-+    let blocks = free.blocks;
-     let inodes = free.inodes.saturating_sub(promised.inodes);
+-    let blocks = free.blocks.saturating_sub(promised.blocks) / 2;
++    let blocks = free.blocks / 2;
+     let inodes = free.inodes.saturating_sub(promised.inodes) / 2;
      let room = Disk {
          blocks: if blocks < SHARE.blocks { blocks } else { SHARE.blocks },
