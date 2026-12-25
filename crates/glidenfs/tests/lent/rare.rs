@@ -10,6 +10,7 @@ use std::{
     cell::Cell,
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    os::fd::AsRawFd,
     os::unix::{
         fs::{FileExt, MetadataExt, PermissionsExt, symlink},
         process::CommandExt,
@@ -858,6 +859,12 @@ fn before_forgotten(holder: &Path) -> io::Result<()> {
 
 /// With no server: write, say so, and sync once it is back.
 fn lost_forgotten(dir: &Path, holder: &Path) -> io::Result<()> {
+    // Opened while the server answers: only the folder is lent, so a path to
+    // it through the folders above asks the server.
+    let held = File::open(holder)?;
+    fs::write(dir.join("opened"), "")?;
+    until("the server is down", PATIENCE, || dir.join("down").exists())?;
+    let holder = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
     let unsent = File::create(holder.join("unsent"))?;
     unsent.write_all_at(b"unsent", 0)?;
     fs::write(dir.join("written"), "")?;
