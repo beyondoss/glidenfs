@@ -1,7 +1,7 @@
 """The machine the exam runs on: object store, GlideFS, volumes on ext4 on ublk, the launcher, sandboxes and callers.
 Root, on a throwaway machine only. <dir> holds bin/{glidefs,glidenfs,glidenfs-prepare,launcher[-PLANT]},
 kit/{firecracker,vmlinux-x86_64} and out/."""
-import ast, base64, collections, fcntl, json, os, re, secrets, select, shutil, signal, socket, struct, subprocess, threading, time
+import ast, base64, collections, fcntl, json, os, re, resource, secrets, select, shutil, signal, socket, struct, subprocess, threading, time
 import hashlib, http.client, traceback, urllib.error, urllib.request
 
 WORK = "/srv/sl"                # every parent of a volume root is root's and writable by no one else
@@ -137,6 +137,9 @@ class Bench:
     def setup(self, cut):
         """`cut`: GlideFS's cache and the launcher's state go on a device a power cut can take writes from. It costs time
         on every flush, so numbers are taken without it."""
+        # GlideFS and the servers hold descriptors per volume: as under their units.
+        _, most = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
         for d in (f"{WORK}/vol", f"{WORK}/s3/glide", DURABLE, self.out):
             os.makedirs(d, exist_ok=True)
         sh("modprobe", "ublk_drv", "ublks_max=1024")

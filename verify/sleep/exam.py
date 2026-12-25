@@ -355,6 +355,7 @@ def kills(b, plant, cycles, victims=VICTIMS):
         if victim == "glidefs":
             b.gfs.start()
         L.open_all()
+        restarted = L.mark()
         if victim in ("launcher", "power"):
             L.start()  # the same state directory: what it kept is all it knows
         for s, v in vols.items():
@@ -373,6 +374,9 @@ except OSError as e:
                 m.umount()
                 check(not (rival == "GIVEN" and holder == "held"), f"the lock is given to two (holder {holder}, rival {rival})")
                 check(v.attached(), "served with no disk")
+                # The token of a clean stop is on disk before the core's next action.
+                if victim in ("launcher", "power") and s in ("rest", "umounted", "drained", "attached"):
+                    check(L.seen(v, r"^recover .*token=true", restarted), "the clean stop's token was lost with the launcher")
                 never_leaves_attached(L, v)
                 if holder != "held":
                     v.guest.run("os.close(lk); lk = os.open('lk', os.O_RDWR); fcntl.flock(lk, fcntl.LOCK_EX)")
