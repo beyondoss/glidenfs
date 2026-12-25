@@ -22,6 +22,11 @@ server="" mounted=""
 address=10.200.0.1 port=20490
 
 finish() {
+  local status=$?
+  if [ "$status" != 0 ]; then
+    tail -n 30 "$work/server.log" "$work/other.log" 2>/dev/null || true
+    for c in "$work"/*/console; do echo "== $c"; tail -n 30 "$c"; done
+  fi
   for p in "$work"/*/pid; do [ -e "$p" ] && sudo kill -9 "$(cat "$p")" 2>/dev/null || true; done
   [ -z "$mounted" ] || sudo umount -l "$work/other" 2>/dev/null || true
   [ -z "$server" ] || { sudo kill -CONT -- "-$server"; sudo kill -9 -- "-$server"; } 2>/dev/null || true
@@ -56,10 +61,15 @@ mkdir -p "$export_dir/v000/d"
 printf 'old\n' >"$export_dir/v000/d/f"
 (umask 077 && head -c 32 /dev/urandom >"$export_dir/.glidenfs-key" && printf GNFSNEW1 >"$export_dir/.glidenfs-epoch")
 sudo chown -R 0:0 "$export_dir"
+# It serves while its stdin is open.
+mkfifo "$work/server.in"
+exec {held}<>"$work/server.in"
 sudo setsid env GLIDENFS_FIXTURE_AS_CLAIMED=1 GLIDENFS_FIXTURE_IDS=65536 sh -c 'echo $$ >"$0"; exec "$@"' "$work/server.pid" \
   "$target/debug/glidenfs" --recovery --attested --owners "$address" "$port" "$export_dir" "$address" 10.1.0.2 10.2.0.2 \
-  </dev/null >"$work/server.log" 2>&1 &
-for _ in $(seq 300); do (exec 9<>"/dev/tcp/$address/$port") 2>/dev/null && break; sleep 0.1; done
+  <&"$held" >"$work/server.log" 2>&1 &
+up=""
+for _ in $(seq 300); do (exec 9<>"/dev/tcp/$address/$port") 2>/dev/null && up=1 && break; sleep 0.1; done
+[ -n "$up" ] || { echo "the server did not start"; exit 1; }
 server=$(cat "$work/server.pid")
 
 mkdir -p "$work"/root/{dev,proc,sys,tmp,var/tmp} "$work"/a "$work"/b "$work"/c
@@ -149,5 +159,5 @@ echo "one told nothing: $c_early"
 # At most one goes on as the old owner: the one told nothing never does.
 sudo grep -a "taken for a copy" "$work/c/console" || { echo "the copy with no word never took itself for one"; failed=1; }
 ! sudo grep -a "taken for a copy" "$work/b/console" || { echo "the word was not taken"; failed=1; }
-[ "$failed" = 0 ] || { sudo tail -n 40 "$work/b/console" "$work/c/console" "$work/server.log"; echo "RESTORED FAILED"; exit 1; }
+[ "$failed" = 0 ] || { echo "RESTORED FAILED"; exit 1; }
 echo "RESTORED PASSED"

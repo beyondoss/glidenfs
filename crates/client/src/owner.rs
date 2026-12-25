@@ -300,7 +300,7 @@ impl Owner {
         // Looked at again here, the last step before a local answer: a call
         // that waited for the lock may have slept through a restore.
         let clock = Clock {
-            generation: self.counter.generation(),
+            generation: self.counter.again(clock.generation),
             ..clock
         };
         let answer = state.decide(asked, draft, clock)?;

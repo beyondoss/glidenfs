@@ -149,6 +149,15 @@ impl Counter {
             Self::Unreadable => u64::MAX,
         }
     }
+
+    /// The generation as it is now, where `seen` was read a moment ago. With
+    /// no counter to look at, what was seen stands.
+    pub(crate) fn again(&self, seen: u64) -> u64 {
+        match self {
+            Self::Still => seen,
+            Self::Page(_) | Self::Unreadable => self.generation(),
+        }
+    }
 }
 
 // The words of the platform's page in the memory file.
@@ -193,7 +202,7 @@ fn sleep_on(word: &AtomicU32, seen: u32, most: Option<Duration>) {
         tv_nsec: d.subsec_nanos().into(),
     });
     // Woken, changed already, interrupted or out of time: the caller looks.
-    drop(futex::wait(word, Flags::empty(), seen, most.as_ref()));
+    let _ = futex::wait(word, Flags::empty(), seen, most.as_ref());
 }
 
 fn wake(word: &AtomicU32) {
