@@ -88,6 +88,12 @@ impl Mount {
         if self.owner.state().tree.is_filled(folder, grant) {
             return Ok(true);
         }
+        // The wait above was for what the log held when this call first asked,
+        // which a worker before this one may have noted: a create made after
+        // that and never answered would be listed here as a second object.
+        if self.owner.state().tree.has_unanswered(folder) {
+            return Err(self.ask_again(asked.unique));
+        }
         if self.changing(folder) {
             return Ok(false);
         }

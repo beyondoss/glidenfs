@@ -324,17 +324,21 @@ impl Tree {
         known.is_some_and(|k| k.record.id.0 >= MADE && k.record.handle.is_none())
     }
 
+    /// Whether `folder` names something made here that the server has not yet
+    /// answered for: it is not to be listed from the server until then.
+    pub fn has_unanswered(&self, folder: NodeId) -> bool {
+        let known = self.nodes.get(&folder);
+        known.is_some_and(|k| k.names.by_name.values().any(|n| self.unanswered(*n)))
+    }
+
     /// Forget the names of `folder`, before they are all learnt again.
     pub fn refill(&mut self, folder: NodeId) -> io::Result<()> {
-        let by_name = &self.known(folder)?.names.by_name;
-        let names: Vec<Vec<u8>> = by_name.keys().cloned().collect();
-        // One forgotten here would be learnt again as a second node. The
-        // caller waits until the server has what was logged, and nothing is
-        // durable past a create whose handle is not here (`holder::heard`).
+        // One forgotten here would be learnt again as a second node.
         debug_assert!(
-            !by_name.values().any(|node| self.unanswered(*node)),
+            !self.has_unanswered(folder),
             "a folder is listed anew while a create in it is unanswered"
         );
+        let names: Vec<Vec<u8>> = self.known(folder)?.names.by_name.keys().cloned().collect();
         for name in names {
             self.unname(folder, &name)?;
         }
