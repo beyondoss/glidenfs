@@ -19,6 +19,8 @@ mod locked;
 mod port;
 #[path = "lent/rare.rs"]
 mod rare;
+#[path = "lent/roomy.rs"]
+mod roomy;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "client/server.rs"]
 mod server;
@@ -649,7 +651,14 @@ const SHARDS: [&[&str]; 4] = [
         "loaded",
     ],
     &["stale", "silence", "locked"],
-    &["signalled", "left", "reboot", "forgotten", "guestfull"],
+    &[
+        "signalled",
+        "left",
+        "reboot",
+        "forgotten",
+        "roomy",
+        "guestfull",
+    ],
 ];
 
 /// The phases to run: those `GNFS_LENT_ONLY` names, or those of shard
@@ -818,6 +827,9 @@ fn parent() -> io::Result<()> {
             status.success(),
         )?;
         rare::run(&dir, "after-forgotten", server.id())?;
+    }
+    if wanted("roomy") {
+        roomy::run()?;
     }
     // Last: a mount that has gone leaves what it holds to its lease.
     if wanted("named") {

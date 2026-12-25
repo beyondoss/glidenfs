@@ -2,12 +2,12 @@ verus: refused
 tests: scenarios::server_restart
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -265,7 +265,7 @@
+@@ -309,7 +309,7 @@
          // A name is being taken in a folder on the way: what is asked for may
          // be what it names by now.
          Some(Reason::Moving)
 -    } else if s.grace {
 +    } else if s.grace && !s.grace {
          Some(Reason::Grace)
-     } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS {
+     } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS || client_spent(ask.free, own) {
          Some(Reason::Share)

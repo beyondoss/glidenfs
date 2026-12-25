@@ -1,0 +1,13 @@
+A plain request waits on room kept for grants nobody is asked to give back.
+server: nfs::tests::owners::adopt::room_set_aside_is_not_a_plain_clients_to_take
+--- a/crates/glidenfs/src/owner/room.rs
++++ b/crates/glidenfs/src/owner/room.rs
+@@ -67,7 +67,7 @@
+         match plain(free, kept, need) {
+             Plain::Runs => Ok(()),
+             Plain::Waits => {
+-                self.take_back(core, client)?;
++                let _ = (core, client);
+                 Err(DELAY)
+             }
+             Plain::Full => Err(NO_SPACE),

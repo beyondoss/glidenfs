@@ -11,7 +11,7 @@ use super::lend::prefix;
 use super::overdue::holds;
 use super::{Grant, Log, MAX_WAITERS, Waiter};
 #[cfg(verus_keep_ghost)]
-use super::{disjoint, has_owner, holding, kept, numbered, numbers};
+use super::{disjoint, folders, has_owner, holding, kept, numbered, numbers};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::Principal;
 #[cfg(verus_keep_ghost)]
@@ -19,6 +19,39 @@ use crate::ownership::overlapping;
 use crate::ownership::{GrantId, Millis, Node, OwnerId, is_covered, overlaps};
 
 verus! {
+
+/// The chains of the first grants are no longer than those of all.
+pub(super) proof fn no_more(grants: Seq<Grant>, n: int)
+    requires
+        0 <= n <= grants.len(),
+    ensures
+        folders(grants.take(n)) <= folders(grants),
+    decreases grants.len() - n,
+{
+    if n < grants.len() {
+        no_more(grants, n + 1);
+        assert(grants.take(n + 1).drop_last() =~= grants.take(n));
+    } else {
+        assert(grants.take(n) =~= grants);
+    }
+}
+
+/// A grant gone takes its chain's folders with it.
+proof fn fewer(grants: Seq<Grant>, i: int)
+    requires
+        0 <= i < grants.len(),
+    ensures
+        folders(grants.remove(i)) == folders(grants) - grants[i].node@.len(),
+    decreases grants.len(),
+{
+    if i == grants.len() - 1 {
+        assert(grants.remove(i) =~= grants.drop_last());
+    } else {
+        fewer(grants.drop_last(), i);
+        assert(grants.remove(i).drop_last() =~= grants.drop_last().remove(i));
+        assert(grants.remove(i).last() == grants.last());
+    }
+}
 
 /// Removing a grant leaves the rest disjoint.
 pub(super) proof fn removal(grants: Seq<Grant>, i: int)
@@ -29,8 +62,10 @@ pub(super) proof fn removal(grants: Seq<Grant>, i: int)
         disjoint(grants.remove(i)),
         forall|last: GrantId| numbered(grants, last) ==> #[trigger] numbered(grants.remove(i), last),
         kept(grants.remove(i), grants),
+        folders(grants.remove(i)) <= folders(grants),
 {
     let rest = grants.remove(i);
+    fewer(grants, i);
     assert forall|k: int| 0 <= k < rest.len() implies grants.contains(#[trigger] rest[k]) by {
         if k < i {
             assert(rest[k] == grants[k]);

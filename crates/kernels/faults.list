@@ -68,6 +68,7 @@ mut_later_forgets
 mut_ownership_any_owner
 mut_ownership_border_local
 mut_ownership_share_unchecked
+mut_ownership_room_one_client
 mut_ownership_cap_ignored
 mut_ownership_delegation_ignored
 mut_ownership_floor_ignored
@@ -96,6 +97,7 @@ mut_ownership_room_unpromised
 mut_ownership_rows_kept
 mut_ownership_unbounded_grants
 mut_ownership_unbounded_waiters
+mut_ownership_table_unbounded
 mut_ownership_forgets_all_waits
 mut_ownership_sleep_not_recalled
 mut_ownership_lapsed_taken

@@ -60,7 +60,10 @@
 //!   contended lately;
 //! * one client holds at most [`CLIENT_GRANTS`] of them, under however many
 //!   owner ids it asks, and a client under that is never refused for its share
-//!   ([`refused_for`]);
+//!   ([`refused_for`]); and no grant leaves its client's grants keeping more
+//!   than half of what is free;
+//! * there are at most [`MAX_LOGS`] logs and [`MAX_CHAINS`] folders in the
+//!   grants' chains, so that a saved table has a largest size;
 //! * `durable <= applied <= started`: a change counts as applied only once it
 //!   has run, and as saved only once the volume says so;
 //! * a sync asked up to a position is not answered with less;
@@ -78,6 +81,8 @@
     reason = "Verus proves every index in bounds and reads `len` and `Vec` directly"
 )]
 use super::room::{Disk, Promise, spent};
+#[cfg(verus_keep_ghost)]
+use super::room::{capped, kept_by};
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
@@ -127,6 +132,12 @@ pub const CLIENT_GRANTS: usize = 64;
 
 /// The most requests remembered as waiting. Past it they wait all the same.
 pub const MAX_WAITERS: usize = 4096;
+/// The most logs a table holds: those of owners with a grant, and those of
+/// owners that gave theirs back and have not gone.
+pub const MAX_LOGS: usize = 4096;
+/// The most folders all grants' chains have together. With [`MAX_GRANTS`] and
+/// [`MAX_LOGS`] it bounds what a saved table takes.
+pub const MAX_CHAINS: usize = 1 << 20;
 /// Places contended lately that are told apart; past that, those closest
 /// together are one folder.
 pub const MAX_COOLED: usize = 64;
@@ -434,7 +445,20 @@ pub open spec fn unique(logs: Seq<Log>) -> bool {
         0 <= i < j < logs.len() ==> (#[trigger] logs[i]).owner != (#[trigger] logs[j]).owner
 }
 
+/// The folders in the chains of `grants`.
+pub open spec fn folders(grants: Seq<Grant>) -> int
+    decreases grants.len(),
+{
+    if grants.len() == 0 {
+        0
+    } else {
+        folders(grants.drop_last()) + grants.last().node@.len()
+    }
+}
+
 pub open spec fn inv(s: Server) -> bool {
+    &&& folders(s.grants@) <= MAX_CHAINS
+    &&& s.logs@.len() <= MAX_LOGS
     &&& tidy(s)
     &&& disjoint(s.grants@)
     &&& numbered(s.grants@, s.last)
@@ -621,6 +645,12 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
             s.grants@,
             principal,
         ) < CLIENT_GRANTS),
+        result.1.reply matches Reply::Granted { room, .. } ==> (event matches Event::Grant {
+            principal,
+            free,
+            ..
+        } && room.blocks + capped(kept_by(s.grants@, s.rooms@, principal).0) <= free.blocks / 2
+            && room.inodes + capped(kept_by(s.grants@, s.rooms@, principal).1) <= free.inodes / 2),
         // A grant in the new table was there before, or has a number never
         // given: a dropped number never comes back.
         forall|i: int|

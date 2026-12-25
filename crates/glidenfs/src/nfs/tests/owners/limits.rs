@@ -423,7 +423,7 @@ fn the_same_bad_change_is_not_logged_each_time() -> Result<()> {
 #[test]
 fn one_client_under_many_owners_leaves_grants_for_the_others() -> Result<()> {
     // Room is kept for every grant, or that is what refuses first.
-    let disk = crate::volume::ext4::Ext4::sized(64 << 30)?;
+    let disk = crate::volume::ext4::Ext4::sized(96 << 30)?;
     let mut fixture = Fixture::within(&disk.export(), None)?;
     fixture._disk = Some(disk);
     let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;

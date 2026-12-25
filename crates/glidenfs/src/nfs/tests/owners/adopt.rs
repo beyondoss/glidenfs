@@ -4,7 +4,7 @@
 use super::{Calls, Client, Fixture, OWNER, encoded, owner, owners, untrusting};
 use crate::{
     owner::{Pusher, push::Call},
-    status::{ACCESS, BAD_STATE, DELAY, NO_SPACE, OK},
+    status::{ACCESS, BAD_STATE, DELAY, OK},
     volume,
     xdr::{Input, Output, Result, Status},
 };
@@ -365,12 +365,60 @@ fn room_set_aside_is_not_a_plain_clients_to_take() -> Result<()> {
         )?;
         Ok(Status(Input(&reply.0).word()?))
     };
-    assert_eq!(create(&mut plain)?, NO_SPACE);
+    // Only what is kept is in the way: it waits, and the grant is asked back.
+    assert_eq!(create(&mut plain)?, DELAY);
+    let asked = calls
+        .0
+        .lock()
+        .is_ok_and(|calls| calls.iter().any(|call| matches!(call, Call::Recall(_))));
+    assert!(asked, "the holder was not asked");
     // The holder's own plain requests are held to the same: what it takes this
     // way would leave its log no room.
-    assert_eq!(create(&mut holder)?, NO_SPACE);
+    assert_eq!(create(&mut holder)?, DELAY);
     fixture.release(&mut holder, grant)?;
     assert_eq!(create(&mut plain)?, OK);
+    Ok(())
+}
+
+/// A connection is one owner's: HELLO under a new id drops the earlier one.
+#[test]
+fn a_connection_says_hello_as_one_owner_at_a_time() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    for n in 1..=1_000 {
+        fixture.hello(&mut holder, OWNER + n, 1)?;
+    }
+    let owners = fixture.export.owners.as_ref().ok_or(BAD_STATE)?;
+    assert_eq!(owners.peers_for_test()?, 1);
+    Ok(())
+}
+
+/// HELLO under new ids and a sleep of each, without end, leaves a sandbox its
+/// bound of sleeps and no more, and its last is among them.
+#[test]
+fn a_sandbox_has_only_so_many_sleeps_remembered() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    for n in 1..=100 {
+        fixture.hello(&mut holder, OWNER + n, 1)?;
+        let session = wire::SessionId(holder.session);
+        let mut results = Output::default();
+        let slept: Answer<()> =
+            fixture.ask(&mut holder, procedure::SLEEP, &session, &mut results)?;
+        assert!(matches!(slept, Answer::Done(())));
+    }
+    let owners = fixture.export.owners.as_ref().ok_or(BAD_STATE)?;
+    let sleeping = owners
+        .table
+        .lock()
+        .map_err(|_| BAD_STATE)?
+        .server
+        .sleeping
+        .clone();
+    assert_eq!(sleeping.len(), 8);
+    assert!(sleeping.contains(&OwnerId(OWNER + 100)));
     Ok(())
 }
 
