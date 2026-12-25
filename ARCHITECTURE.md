@@ -311,7 +311,9 @@ answers a clean one with a start.
 [`verify/sleep/exam.py`](verify/sleep/exam.py) runs that launcher on GlideFS
 disks with real Linux clients in paused guests (`verify/sleep/remote.sh`, on a
 throwaway machine; needs the GlideFS binary and a Firecracker kit beside it);
-`verify/sleep/faults/` are the launcher's planted bugs.
+`verify/sleep/faults/` are the launcher's planted bugs. What it measured of a storm: 256 volumes woken at once
+take 20 s (one by one 104 s), because `glidenfs-prepare` holds the claims directory's lock until it ends, so prepares
+run one at a time; their disks are all mounted 3.6 s in.
 
 Verus proves the core's eight rules with no bound, and that with a caller
 waiting and steps that succeed at last the volume is served. A

@@ -560,6 +560,10 @@ def holdings(b):
                 cgroups=len([d for d in os.listdir(CG) if d.startswith("export-")]))
 
 
+# What `many` judges of memory. The server's anonymous memory and the kernel's slab are compared between the first
+# all-asleep and the end (+2 MiB and +64 MiB at most). GlideFS's rises while volumes are attached and falls back, so
+# its peak in the second half of the sleeps is compared with its peak in the first, with a memory cache small enough to
+# be full early. A growth per sleep would show as a rise of about half the sleeps times that growth.
 SLEEPS = 2048       # at least this many in `many`
 SAMPLE_EVERY = 64   # sleeps between two looks at GlideFS's memory
 LATER_KIB = 65536   # the most its second half may add: 64 KiB a sleep
