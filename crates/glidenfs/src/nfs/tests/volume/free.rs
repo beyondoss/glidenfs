@@ -249,6 +249,7 @@ fn lk_a_finite_lock_ending_below_the_maximum_is_never_reported_as_eof() -> Resul
     assert_eq!(denied.status, DENIED.0);
     let (offset, length) = denial(&denied)?;
     assert_ne!(length, MAX);
+    assert!(length > 0, "the range covers byte 0, which was asked about");
     assert_eq!(offset, 0);
     let last = probe(&mut other, READ_LT, MAX - 1, 1)?;
     assert_eq!(last.status, DENIED.0);

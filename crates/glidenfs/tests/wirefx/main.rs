@@ -28,6 +28,7 @@ mod limited;
 mod ports;
 mod readonly;
 mod restored;
+mod rfc_li;
 mod resume;
 mod session;
 mod tenants;
