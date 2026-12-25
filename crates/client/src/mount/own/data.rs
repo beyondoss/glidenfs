@@ -13,6 +13,7 @@ use crate::{
     nfs::{self, OpenId},
     owner::State,
     privileges::{self, SET_ID, SetId},
+    tree::Find,
 };
 use glidenfs_kernels::ownership::{
     GrantId, NodeId,
@@ -36,6 +37,11 @@ impl Mount {
         flags: u32,
     ) -> Result<Option<OpenId>, Step> {
         let mut state = self.owner.state();
+        // A grant that ended drops a node only a listing knew.
+        if state.tree.attr(node).is_none() {
+            drop(state);
+            return Err(self.ask_again(asked.unique));
+        }
         let named = self.object_named(&state, node);
         let grant = named.names.first();
         let Some(grant) = grant.and_then(|chain| grant_over(&state, chain)) else {
@@ -98,11 +104,15 @@ impl Mount {
         let Some(grant) = self.filled(asked, folder)? else {
             return self.to_server_after_all(asked, subject);
         };
-        if let Some(there) = self.named_in(folder, name) {
+        if let Some(there) = self.known_in(asked.unique, folder, name)? {
             if flags & EXCLUSIVE != 0 {
                 return Ok(Some(Reply::Fail(Errno::EXIST)));
             }
-            self.freshen(asked, there, grant)?;
+            let fresh = self.freshen(asked, there, grant);
+            if self.named_in(folder, name) != Find::Node(there) {
+                return Err(self.ask_again(asked.unique));
+            }
+            fresh?;
             let Some(id) = self.open_here(asked, there, flags)? else {
                 return self.to_server_after_all(asked, subject);
             };

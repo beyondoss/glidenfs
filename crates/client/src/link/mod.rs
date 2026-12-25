@@ -19,10 +19,7 @@ mod talk;
 
 pub use crate::nfs::{Cred, Route};
 use crate::{log, owner::Owner, sync::lock, tree::Handle};
-use glidenfs_kernels::ownership::{
-    GrantId, Node, Position,
-    holder::Clock,
-};
+use glidenfs_kernels::ownership::{GrantId, Node, Position, holder::Clock};
 use glidenfs_wire::owner::{AdoptLock, Adopted, Made, OwnerId, SessionId};
 use std::{
     io::{self, Read, Write},

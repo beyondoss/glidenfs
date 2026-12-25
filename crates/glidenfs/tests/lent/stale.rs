@@ -89,16 +89,17 @@ fn written_under<T>(
 }
 
 pub(crate) fn run(dir: &Path, mount: &Path, export: &Path) -> io::Result<()> {
-    let folders = ["plain", "attributes", "learnt"];
+    let folders = ["plain", "attributes", "learnt", "trusted"];
     plant(export, &folders)?;
     // Everything is opened with nothing lent, so that once the export is lent
     // no `sub` has been learnt and no `target` is known to be up to date.
     let unlent = dir.join("unlent");
     File::create(&unlent)?;
-    let [plain, attributes, learnt] = folders.map(|folder| mount.join(folder));
+    let [plain, attributes, learnt, trusted] = folders.map(|folder| mount.join(folder));
     let _plain = opened(&plain)?;
     let kept = opened(&attributes)?;
     let written = opened(&learnt)?;
+    let asked_late = opened(&trusted)?;
     let mut old = Vec::new();
 
     // A lookup sent the plain way, answered after the folder is lent and the
@@ -117,14 +118,43 @@ pub(crate) fn run(dir: &Path, mount: &Path, export: &Path) -> io::Result<()> {
     let asking = held(dir, "", move || kept.metadata())?;
     written_under("getattr", dir, &path, None, asking, &mut old)?;
 
-    // The object's attributes among those of a folder being learnt. An open
-    // made here would wait for the folder to be learnt, so the old one writes.
+    // The object's attributes among those of a folder being learnt: the first
+    // request here is its listing, the folder itself being known. An open made
+    // here would wait for the folder to be learnt, so the old one writes.
     let path = learnt.join("sub/target");
     let other = learnt.join("sub/other");
-    let asking = held(dir, "target", move || fs::metadata(other))?;
+    fs::metadata(learnt.join("sub"))?;
+    let asking = held(dir, "", move || fs::metadata(other))?;
     written_under("folder learnt", dir, &path, Some(written), asking, &mut old)?;
     check(
         || format!("old answers laid over writes: {old:?}"),
         old.is_empty(),
-    )
+    )?;
+    given_back_meanwhile(dir, asked_late)
+}
+
+/// The attributes of an open file are asked for under the grant, and the
+/// folder goes to another before the answer is here: the guest kernel is not
+/// trusted with them, and asks again.
+fn given_back_meanwhile(dir: &Path, file: File) -> io::Result<()> {
+    let asking = held(dir, "", move || file.metadata().map(|_| file))?;
+    // Returns once the folder has been given back: the holder's own calls are
+    // on another connection.
+    let rival = dir.join("b").join("trusted").join("beside");
+    joined("the rival", thread::spawn(move || fs::write(rival, b"b")))?;
+    fs::remove_file(dir.join("held"))?;
+    let file = joined("the held getattr", asking)?;
+    // Nothing gets through: only what the kernel was trusted with answers.
+    fs::write(dir.join("cut"), b"")?;
+    let again = thread::spawn(move || file.metadata().map(drop));
+    thread::sleep(Duration::from_millis(500));
+    let trusted = again.is_finished();
+    fs::remove_file(dir.join("cut"))?;
+    joined("the getattr again", again)?;
+    check(
+        || "the kernel was trusted with a file of a folder given back".into(),
+        !trusted,
+    )?;
+    println!("LENT no trust after the folder went back");
+    Ok(())
 }

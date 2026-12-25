@@ -15,6 +15,8 @@ mod guest;
 mod left;
 #[path = "lent/locked.rs"]
 mod locked;
+#[path = "lent/names.rs"]
+mod names_kept;
 #[path = "wirefx/port.rs"]
 mod port;
 #[path = "lent/rare.rs"]
@@ -524,6 +526,17 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
         while of_ownership(&chunk) && deaf.exists() {
             thread::sleep(Duration::from_millis(50));
         }
+        // Noted before the request leaves, so before any answer to it.
+        if cut.with_file_name("counting").exists() && asked_for(&chunk, b"") {
+            let noted = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(cut.with_file_name("requests"))
+                .and_then(|mut file| file.write_all(b"."));
+            if let Err(e) = noted {
+                eprintln!("not counted: {e}");
+            }
+        }
         if asks_to_borrow(&chunk) && unlent.exists() {
             kept_while(Arc::clone(&to), unlent.clone(), chunk);
             continue;
@@ -639,6 +652,7 @@ const SHARDS: [&[&str]; 4] = [
     &["shared", "waiting"],
     &[
         "putoff",
+        "unanswered",
         "paged",
         "points",
         "listed",
@@ -647,8 +661,15 @@ const SHARDS: [&[&str]; 4] = [
         "refused",
         "loaded",
     ],
-    &["stale", "silence", "locked"],
-    &["signalled", "left", "reboot", "forgotten", "guestfull"],
+    &["stale", "silence", "locked", "names"],
+    &[
+        "signalled",
+        "left",
+        "reboot",
+        "forgotten",
+        "named",
+        "guestfull",
+    ],
 ];
 
 /// The phases to run: those `GNFS_LENT_ONLY` names, or those of shard
@@ -753,6 +774,12 @@ fn parent() -> io::Result<()> {
         unmounted(&dir, "d", d)?;
         println!("LENT a mount made while a silent holder's lease ran came up");
     }
+    if wanted("names") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let k = mounted(&dir, "k", way)?;
+        rare::run(&dir, "names", server.id())?;
+        unmounted(&dir, "k", k)?;
+    }
     if wanted("locked") {
         let way = through(server.address(), dir.join("cut"))?;
         let l = mounted(&dir, "l", way)?;
@@ -812,6 +839,22 @@ fn parent() -> io::Result<()> {
         rare::run(&dir, "after-forgotten", server.id())?;
     }
     // Last: a mount that has gone leaves what it holds to its lease.
+    if wanted("named") {
+        let mut named = rare::command(&dir, "named", server.id())?.spawn()?;
+        let began = Instant::now();
+        while !dir.join("opened").exists() {
+            check(
+                || "no file was opened".into(),
+                began.elapsed() < LENDS && named.try_wait()?.is_none(),
+            )?;
+            thread::sleep(Duration::from_millis(10));
+        }
+        server.kill()?;
+        server.restart()?;
+        fs::write(dir.join("restarted-named"), "")?;
+        let status = named.wait()?;
+        check(|| format!("named ended: {status}"), status.success())?;
+    }
     if wanted("guestfull") {
         full::run(&dir, server.address(), server.id())?;
     }

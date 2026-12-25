@@ -1,7 +1,7 @@
 //! What a grant makes true has first to be learnt: every name of a lent folder
 //! and the attributes of what is in it, from the server, which by then has
 //! everything this holder logged before it asked.
-use super::{Asked, Mount, Step, held, route::Subject};
+use super::{Asked, Mount, Step, held, names::certain, route::Subject};
 use crate::{
     mount::{Served, rule},
     nfs,
@@ -17,6 +17,7 @@ use glidenfs_wire::{attr::FileType, status::ACCESS};
 use rustix::io::Errno;
 use std::{
     collections::HashMap,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -96,7 +97,8 @@ impl Mount {
             return Ok(true);
         }
         self.settle(asked.unique)?;
-        let _one = lock(&self.filling);
+        let one = self.one_filler(folder);
+        let _one = lock(&one);
         if self.owner.state().tree.is_filled(folder, grant) {
             return Ok(true);
         }
@@ -125,7 +127,9 @@ impl Mount {
         state.tree.refill(folder)?;
         for (name, object) in found {
             let handle = crate::mount::handle(&object.handle)?;
-            let node = state.tree.learn(folder, &name, handle, object.attr)?;
+            let node = state
+                .tree
+                .learn_listed(folder, &name, handle, object.attr)?;
             // One that is not laid keeps what it has, and whether that is
             // up to date is said already or asked when it is next looked at.
             let refreshed = state.tree.refresh(node, object.attr, mark, Some(grant))?;
@@ -137,6 +141,13 @@ impl Mount {
         Ok(true)
     }
 
+    /// The lock of those who learn `folder`'s names: one at a time.
+    fn one_filler(&self, folder: NodeId) -> Arc<Mutex<()>> {
+        let mut filling = lock(&self.filling);
+        filling.retain(|_, held| Arc::strong_count(held) > 1);
+        Arc::clone(filling.entry(folder).or_default())
+    }
+
     /// Every name of `folder` at the server, with its object.
     fn everything(
         &self,
@@ -146,11 +157,15 @@ impl Mount {
         let mut all = Vec::new();
         let (mut cookie, mut verifier) = (0, [0; 8]);
         loop {
-            let page = self.client.readdir(cred, folder, cookie, verifier)?;
+            let page = self.client.readdir_found(cred, folder, cookie, verifier)?;
             verifier = page.verifier;
             let last = page.entries.last().map(|entry| entry.cookie);
             for entry in page.entries {
-                let object = self.client.lookup(cred, folder, &entry.name)?;
+                // Only an entry the server could not describe is asked for.
+                let object = match entry.object {
+                    Some(object) => object,
+                    None => self.client.lookup(cred, folder, &entry.name)?,
+                };
                 all.push((entry.name, object));
             }
             match last {
@@ -270,11 +285,24 @@ impl Mount {
         true
     }
 
-    /// What `name` of a filled folder is.
-    pub(super) fn named_in(&self, folder: NodeId, name: &[u8]) -> Option<NodeId> {
-        match self.owner.state().tree.find(folder, name) {
-            Find::Node(node) => Some(node),
-            Find::Absent | Find::Unknown => None,
+    /// What `name` of `folder` is by what is known here.
+    pub(super) fn named_in(&self, folder: NodeId, name: &[u8]) -> Find {
+        self.owner.state().tree.find(folder, name)
+    }
+
+    /// What `name` of a folder [`Mount::filled`] said yes to names; `None`: it
+    /// has no such name. A full node table, or a grant that ended, may have
+    /// dropped a name of it since: the call is then made again. That one finds
+    /// the folder not listed (the eviction cleared `complete`) and lists it.
+    pub(super) fn known_in(
+        &self,
+        unique: u64,
+        folder: NodeId,
+        name: &[u8],
+    ) -> Result<Option<NodeId>, Step> {
+        match certain(self.named_in(folder, name)) {
+            Some(node) => Ok(node),
+            None => Err(self.ask_again(unique)),
         }
     }
 }

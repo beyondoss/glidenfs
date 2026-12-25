@@ -386,12 +386,19 @@ impl Owner {
             }
             // What was lent under a grant that is gone, however it went.
             let grants = &state.owned.holder().grants;
+            let mut ended = false;
             for (number, node) in had {
                 if !grants.iter().any(|g| g.number == number) {
+                    ended = true;
                     self.notices.forget(state.tree.listings_under(&node));
                 }
             }
             state.release()?;
+            // Names kept for a forgotten node were kept for its grant.
+            if ended {
+                let unused = state.tree.unused_nodes();
+                state.drop_unwanted(unused)?;
+            }
             self.stir(&mut state);
             let woken = if ends_waits {
                 state.ends += 1;
@@ -598,14 +605,15 @@ impl State {
         let boot = self.owned.holder().boot;
         let tree = &mut self.tree;
         let awaited = |stamp: &Stamp| serving.awaits(boot, stamp);
-        self.owned.release(unhandled, awaited, |leaving| match leaving {
-            Leaving::Write { stamp, time, end } => {
-                Ok(tree.lay_write(stamp.position, stamp.node, time, end)?)
-            }
-            Leaving::Read(entry) => {
-                let (time, change) = entry.change()?;
-                Ok(tree.lay(entry.stamp.position, entry.stamp.node, time, &change)?)
-            }
-        })
+        self.owned
+            .release(unhandled, awaited, |leaving| match leaving {
+                Leaving::Write { stamp, time, end } => {
+                    Ok(tree.lay_write(stamp.position, stamp.node, time, end)?)
+                }
+                Leaving::Read(entry) => {
+                    let (time, change) = entry.change()?;
+                    Ok(tree.lay(entry.stamp.position, entry.stamp.node, time, &change)?)
+                }
+            })
     }
 }

@@ -13,7 +13,7 @@ use crate::{
     mount::{attr::stat, names::UNSUPPORTED_RENAME, rule},
     owner::State,
     privileges::{self, SET_ID, SetId},
-    tree,
+    tree::{self, Tree},
 };
 use glidenfs_kernels::ownership::{GrantId, Millis, NodeId};
 use glidenfs_wire::{
@@ -48,8 +48,16 @@ pub(super) fn too_long(name: &[u8]) -> bool {
 }
 
 impl Mount {
-    /// How long the kernel may trust what it is told of a lent file.
-    fn lent(&self, state: &State) -> Duration {
+    /// How long the kernel may trust what it is told of `node`: not at all
+    /// unless the grant over it is still held and what is said of it was taken
+    /// under that grant. A call that waited for the server may answer after the
+    /// folder went back. `state` is the caller's lock, so the reply is made
+    /// from what was looked at.
+    fn lent(&self, state: &State, node: NodeId) -> Duration {
+        let held = self.holding_in(state, node);
+        if !held.is_some_and(|grant| state.tree.is_fresh(node, grant)) {
+            return cache::valid(None);
+        }
         let now = self.owner.clock().now;
         let until = state.owned.holder().until;
         let Millis(left) = Millis(until.0.saturating_sub(now.0));
@@ -63,7 +71,7 @@ impl Mount {
             .attr(node)
             .ok_or_else(|| Step::fail(Errno::STALE))?;
         state.tree.looked_up(node)?;
-        let valid = self.lent(state);
+        let valid = self.lent(state, node);
         Ok(reply::entry(node.0, 0, valid, &stat(node, &attr)))
     }
 
@@ -71,7 +79,7 @@ impl Mount {
         let state = self.owner.state();
         let attr = state.tree.attr(node);
         let attr = attr.ok_or_else(|| Step::fail(Errno::STALE))?;
-        let reply = reply::attributes(self.lent(&state), &stat(node, &attr));
+        let reply = reply::attributes(self.lent(&state, node), &stat(node, &attr));
         Ok(Some(Reply::Data(reply.to_vec())))
     }
 
@@ -120,12 +128,32 @@ impl Mount {
         let Some(grant) = self.filled(asked, folder)? else {
             return self.to_server_after_all(asked, Subject::Name(folder, name));
         };
-        let Some(node) = self.named_in(folder, name) else {
+        let Some(node) = self.known_in(asked.unique, folder, name)? else {
             return fail(Errno::NOENT);
         };
-        self.freshen(asked, node, grant)?;
-        let entry = self.entry(&mut self.owner.state(), node)?;
+        let fresh = self.freshen(asked, node, grant);
+        let mut state = self.owner.state();
+        // Nothing holds a node the kernel was not told of: a grant that ended
+        // during the wait has dropped it.
+        if state.tree.find(folder, name) != tree::Find::Node(node) {
+            drop(state);
+            return Err(self.ask_again(asked.unique));
+        }
+        fresh?;
+        let entry = self.entry(&mut state, node)?;
         Ok(Some(Reply::Data(entry.to_vec())))
+    }
+
+    /// A folder removed or renamed over here while a program holds it has no
+    /// link and will not change: it has no name to be lent by, and the server
+    /// no longer has it.
+    pub(super) fn removed_folder(&self, node: NodeId) -> Option<Reply> {
+        let state = self.owner.state();
+        let attr = state.tree.attr(node)?;
+        (attr.kind == FileType::Directory && attr.links == 0).then(|| {
+            let reply = reply::attributes(cache::valid(None), &stat(node, &attr));
+            Reply::Data(reply.to_vec())
+        })
     }
 
     pub(super) fn own_getattr(&self, asked: &mut Asked<'_, '_>) -> Owned {
@@ -226,8 +254,13 @@ impl Mount {
             return self.to_server_after_all(asked, Subject::Name(folder, name));
         };
         let mut state = self.owner.state();
-        if let Err(e) = vacant(&state, folder, name, &new) {
-            return fail(e);
+        match vacant(&state.tree, folder, name, &new) {
+            Ok(true) => {}
+            Ok(false) => {
+                drop(state);
+                return Err(self.ask_again(asked.unique));
+            }
+            Err(e) => return fail(e),
         }
         let Some(node) = self.create_in(asked, &mut state, (folder, name), new, mode, Some(0))?
         else {
@@ -299,7 +332,7 @@ impl Mount {
         let Some(grant) = self.filled(asked, folder)? else {
             return self.to_server_after_all(asked, Subject::Name(folder, name));
         };
-        let Some(victim) = self.named_in(folder, name) else {
+        let Some(victim) = self.known_in(asked.unique, folder, name)? else {
             return fail(Errno::NOENT);
         };
         self.freshen(asked, victim, grant)?;
@@ -354,10 +387,10 @@ impl Mount {
         let (Some(grant), Some(_)) = (self.filled(asked, from)?, self.filled(asked, to)?) else {
             return self.to_server_after_all(asked, subject);
         };
-        let Some(source) = self.named_in(from, name) else {
+        let Some(source) = self.known_in(asked.unique, from, name)? else {
             return fail(Errno::NOENT);
         };
-        let over = self.named_in(to, new);
+        let over = self.known_in(asked.unique, to, new)?;
         if over == Some(source) {
             return done();
         }
@@ -433,8 +466,13 @@ impl Mount {
         if attr.links >= LINKS_MOST {
             return fail(Errno::MLINK);
         }
-        if let tree::Find::Node(_) = state.tree.find(folder, name) {
-            return fail(Errno::EXIST);
+        match free(&state.tree, folder, name) {
+            Ok(true) => {}
+            Ok(false) => {
+                drop(state);
+                return Err(self.ask_again(asked.unique));
+            }
+            Err(e) => return fail(e),
         }
         // A node keeps two folders: a third is the server's to keep.
         let parents = state.tree.chains(node);
@@ -508,19 +546,40 @@ fn set_of(asked: &Asked<'_, '_>, attr: &Attr, changes: Changes) -> Result<SetAtt
     Ok(set)
 }
 
-/// Whether `name` of `folder` may be made: as the server's file system says.
-fn vacant(state: &State, folder: NodeId, name: &[u8], new: &New<'_>) -> Result<(), Errno> {
-    let attr = state.tree.attr(folder).ok_or(Errno::STALE)?;
+/// What a folder's names say of one: `None` when they are not all known and it
+/// is not among them, which is not that there is no such name.
+pub(super) fn certain(found: tree::Find) -> Option<Option<NodeId>> {
+    match found {
+        tree::Find::Node(node) => Some(Some(node)),
+        tree::Find::Absent => Some(None),
+        tree::Find::Unknown => None,
+    }
+}
+
+/// Whether `name` of `folder` is free: EEXIST if it is taken, and false when
+/// that is not known.
+fn free(tree: &Tree, folder: NodeId, name: &[u8]) -> Result<bool, Errno> {
+    match certain(tree.find(folder, name)) {
+        Some(Some(_)) => Err(Errno::EXIST),
+        Some(None) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+/// Whether `name` of `folder` may be made, as the server's file system says;
+/// false when it is not known whether the name is taken.
+fn vacant(tree: &Tree, folder: NodeId, name: &[u8], new: &New<'_>) -> Result<bool, Errno> {
+    let attr = tree.attr(folder).ok_or(Errno::STALE)?;
     if attr.links == 0 {
         return Err(Errno::NOENT);
     }
-    if matches!(state.tree.find(folder, name), tree::Find::Node(_)) {
-        return Err(Errno::EXIST);
+    if !free(tree, folder, name)? {
+        return Ok(false);
     }
     if matches!(new, New::Folder {}) && attr.links >= LINKS_MOST {
         return Err(Errno::MLINK);
     }
-    Ok(())
+    Ok(true)
 }
 
 fn is_folder(state: &State, node: NodeId) -> bool {
@@ -534,4 +593,52 @@ fn empty(state: &State, folder: NodeId) -> bool {
         .tree
         .names(folder)
         .is_some_and(|mut names| names.next().is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        kept::{Geometry, Kept},
+        tree::{Handle, ROOT},
+    };
+    use std::{fs::File, io, sync::Arc};
+
+    const GEOMETRY: Geometry = Geometry {
+        slots: 1,
+        opens: 1,
+        locks: 1,
+        nodes: 4,
+    };
+
+    /// A listed folder that had a name of it forgotten: what is not among its
+    /// names is not known to be absent, so nothing is made or refused by it. A
+    /// unit test: a FORGET between a listing and the look is a race no mount
+    /// can be made to run.
+    #[test]
+    fn a_forgotten_name_leaves_the_others_unknown() -> io::Result<()> {
+        let memory = rustix::fs::memfd_create("names", rustix::fs::MemfdFlags::CLOEXEC)?;
+        rustix::fs::ftruncate(&memory, Kept::length(GEOMETRY))?;
+        let kept = Kept::create(Arc::new(File::from(memory)), GEOMETRY)?;
+        let mut tree = Tree::open(&kept)?;
+        let folder = Attr {
+            kind: FileType::Directory,
+            links: 2,
+            ..Attr::default()
+        };
+        tree.root(Handle([1; 16]), folder)?;
+        tree.filled(ROOT, GrantId(1))?;
+        let file = New::File {};
+        let a = tree.learn(ROOT, b"a", Handle([2; 16]), Attr::default())?;
+        assert_eq!(certain(tree.find(ROOT, b"b")), Some(None));
+        assert_eq!(vacant(&tree, ROOT, b"b", &file), Ok(true));
+        assert_eq!(vacant(&tree, ROOT, b"a", &file), Err(Errno::EXIST));
+        assert!(tree.evict(a)?);
+        for name in [b"a", b"b"] {
+            assert_eq!(certain(tree.find(ROOT, name)), None);
+            assert_eq!(free(&tree, ROOT, name), Ok(false));
+            assert_eq!(vacant(&tree, ROOT, name, &file), Ok(false));
+        }
+        Ok(())
+    }
 }

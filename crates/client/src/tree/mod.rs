@@ -214,11 +214,13 @@ impl Tree {
         self.nodes.insert(record.id, known);
     }
 
-    fn keep(&mut self, record: NodeRecord) -> Result<()> {
+    /// A full table drops what nothing uses, but neither `spare` nor a name of
+    /// it: that is the folder being learnt.
+    fn keep(&mut self, record: NodeRecord, spare: Option<NodeId>) -> Result<()> {
         let slot = match self.records.insert(&record)? {
             Some(slot) => slot,
             None => {
-                self.sweep()?;
+                self.sweep(spare)?;
                 self.records.insert(&record)?.ok_or(Error::Full)?
             }
         };
@@ -245,7 +247,7 @@ impl Tree {
         if self.nodes.contains_key(&ROOT) {
             return Ok(());
         }
-        self.keep(NodeRecord {
+        let record = NodeRecord {
             id: ROOT,
             handle: Some(handle),
             parents: [NodeId(0); 2],
@@ -254,7 +256,8 @@ impl Tree {
             lookups: 1,
             listings: 0,
             listed_under: 0,
-        })
+        };
+        self.keep(record, None)
     }
 
     /// The server says `name` of `folder` is the object of `handle`.
@@ -265,6 +268,29 @@ impl Tree {
         handle: Handle,
         attr: Attr,
     ) -> Result<NodeId> {
+        self.learn_sparing(folder, name, handle, attr, None)
+    }
+
+    /// [`Tree::learn`] while `folder` is listed: a full table drops no name of
+    /// it, or the listing would lose what it had learnt and pass for whole.
+    pub fn learn_listed(
+        &mut self,
+        folder: NodeId,
+        name: &[u8],
+        handle: Handle,
+        attr: Attr,
+    ) -> Result<NodeId> {
+        self.learn_sparing(folder, name, handle, attr, Some(folder))
+    }
+
+    fn learn_sparing(
+        &mut self,
+        folder: NodeId,
+        name: &[u8],
+        handle: Handle,
+        attr: Attr,
+        spare: Option<NodeId>,
+    ) -> Result<NodeId> {
         debug_assert!(
             !matches!(self.find(folder, name), Find::Node(node) if self.unanswered(node)),
             "a second node for a name whose create is unanswered"
@@ -273,7 +299,7 @@ impl Tree {
             Some(id) => *id,
             None => {
                 let id = NodeId(self.next);
-                self.keep(NodeRecord {
+                let record = NodeRecord {
                     id,
                     handle: Some(handle),
                     parents: [folder, NodeId(0)],
@@ -282,7 +308,8 @@ impl Tree {
                     lookups: 0,
                     listings: 0,
                     listed_under: 0,
-                })?;
+                };
+                self.keep(record, spare)?;
                 self.next += 1;
                 id
             }
@@ -668,9 +695,43 @@ impl Tree {
             && known.now == known.record.base
     }
 
-    /// Every record is taken: drop those that were forgotten while something
-    /// still needed them. A folder of a node that stays, stays.
-    fn sweep(&mut self) -> Result<()> {
+    /// Every node that nothing uses.
+    pub fn unused_nodes(&self) -> Vec<NodeId> {
+        let unused = |(node, known): &(&NodeId, &Known)| self.unused(**node, known);
+        self.nodes.iter().filter(unused).map(|(n, _)| *n).collect()
+    }
+
+    /// Whether a forgotten `node` is still to be kept: a folder with names
+    /// here, or a node that is, or is named in, a folder listed under the grant
+    /// `lent` says it is under now.
+    pub fn wanted(&self, node: NodeId, lent: impl Fn(NodeId) -> Option<GrantId>) -> bool {
+        let Some(known) = self.nodes.get(&node) else {
+            return false;
+        };
+        let listed = |folder: NodeId| {
+            self.nodes
+                .get(&folder)
+                .is_some_and(|k| k.names.complete && k.filled.is_some() && k.filled == lent(folder))
+        };
+        !known.names.by_name.is_empty()
+            || listed(node)
+            || known.at.iter().any(|(folder, _)| listed(*folder))
+    }
+
+    /// The folders that have a name or a record of `node`.
+    pub fn folders(&self, node: NodeId) -> Vec<NodeId> {
+        let Some(known) = self.nodes.get(&node) else {
+            return Vec::new();
+        };
+        let named = known.at.iter().map(|(folder, _)| *folder);
+        let parents = known.record.parents.into_iter().filter(|p| p.0 != 0);
+        named.chain(parents).collect()
+    }
+
+    /// Every record is taken: drop those that were forgotten, kept names among
+    /// them, but not `spare` or a name of it. A folder of a node that stays,
+    /// stays.
+    fn sweep(&mut self, spare: Option<NodeId>) -> Result<()> {
         let parents: HashSet<NodeId> = self
             .nodes
             .values()
@@ -679,7 +740,11 @@ impl Tree {
         let unused: Vec<NodeId> = self
             .nodes
             .iter()
-            .filter(|(node, known)| !parents.contains(node) && self.unused(**node, known))
+            .filter(|(node, known)| {
+                let spared = Some(**node) == spare
+                    || known.at.iter().any(|(folder, _)| Some(*folder) == spare);
+                !spared && !parents.contains(node) && self.unused(**node, known)
+            })
             .map(|(node, _)| *node)
             .collect();
         for node in unused {
@@ -818,6 +883,12 @@ impl Tree {
                 .map(|id| (id, Role::Folder { folders }))
         };
         let folders = match *change {
+            // One folder once: laid on its record, it takes one role.
+            Change::Rename { from, to, .. }
+                if self.lookup_object(from) == self.lookup_object(to) =>
+            {
+                [role(from, 0), None]
+            }
             Change::Rename { from, to, .. } => [role(from, -counted), role(to, counted)],
             Change::Link { parent, .. } => [role(parent, 0), None],
             Change::Remove {
@@ -856,7 +927,7 @@ impl Tree {
             let folder = self.lookup_object(parent).ok_or(Error::Unknown)?;
             if !self.nodes.contains_key(&object) {
                 let base = effect::made(ino(object), new, mode, uid, gid, time);
-                self.keep(NodeRecord {
+                let record = NodeRecord {
                     id: object,
                     handle: None,
                     parents: [folder, NodeId(0)],
@@ -865,7 +936,8 @@ impl Tree {
                     lookups: 0,
                     listings: 0,
                     listed_under: 0,
-                })?;
+                };
+                self.keep(record, None)?;
                 // Nothing made here has names the tree does not know.
                 self.known(object)?.names.complete = true;
             }
@@ -895,11 +967,17 @@ impl Tree {
                     self.unname(from, old.0)?;
                 }
                 if let Some(to) = to {
-                    if let Some(over) = self.unname(to, new.0)?
-                        && let Some(known) = self.nodes.get_mut(&over)
-                    {
-                        known.now.links = known.now.links.saturating_sub(1);
+                    let over = self.unname(to, new.0)?;
+                    if let Some(known) = over.and_then(|over| self.nodes.get_mut(&over)) {
+                        // A folder has one name: under another, nothing names
+                        // it, and the folder it was in has one folder fewer.
+                        let folder = known.now.kind == FileType::Directory;
+                        let left = known.now.links.saturating_sub(1);
+                        known.now.links = if folder { 0 } else { left };
                         known.changed = position;
+                        if folder && let Some(into) = self.nodes.get_mut(&to) {
+                            into.now.links = into.now.links.saturating_sub(1);
+                        }
                     }
                     self.name(to, new.0, object)?;
                 }

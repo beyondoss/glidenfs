@@ -76,7 +76,7 @@ impl Mount {
             let forgotten = state
                 .tree
                 .forget(node, count)
-                .and_then(|()| state.tree.evict(node));
+                .and_then(|()| state.drop_unwanted(vec![node]));
             if let Err(e) = forgotten
                 && !matches!(e, tree::Error::Unknown)
             {

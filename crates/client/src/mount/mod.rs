@@ -71,7 +71,9 @@ impl Step {
     /// holder.
     fn io(error: &io::Error) -> Self {
         log(format_args!("what is kept: {error}"));
-        let refused = error.get_ref().and_then(|e| e.downcast_ref::<tree::Error>());
+        let refused = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<tree::Error>());
         Self::fail(match refused {
             Some(tree::Error::Full) => Errno::NFILE,
             Some(tree::Error::Unknown) => Errno::STALE,
@@ -161,8 +163,8 @@ pub struct Mount {
     listings: Mutex<HashMap<NodeId, [u8; 8]>>,
     later: OnceLock<later::Later>,
     link: Mutex<Option<Arc<crate::link::Link>>>,
-    /// Held while a lent folder's names are learnt.
-    filling: Mutex<()>,
+    /// Held, one for each folder, while its names are learnt.
+    filling: Mutex<HashMap<NodeId, Arc<Mutex<()>>>>,
     /// When each folder was last asked for, and how many grants had been
     /// given back then.
     asked: Mutex<HashMap<NodeId, (std::time::Instant, u64)>>,

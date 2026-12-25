@@ -90,9 +90,9 @@ impl Client {
 
     /// Those of them on a node `wanted` says of: no other open is copied.
     pub fn locals_of(&self, wanted: impl Fn(u64) -> bool) -> Vec<Local> {
-        let of = self.store.opens_if(&mut |state, _| {
-            matches!(state, OpenState::Local { node, .. } if wanted(node))
-        });
+        let of = self.store.opens_if(
+            &mut |state, _| matches!(state, OpenState::Local { node, .. } if wanted(node)),
+        );
         of.into_iter().filter_map(Local::of).collect()
     }
 
