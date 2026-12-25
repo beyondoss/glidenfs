@@ -6,8 +6,10 @@ use crate::{
     fuse::{self, Device},
     holder::Owned,
     kept::{Geometry, Kept, Medium, NfsStore},
+    log,
     nfs::{self, Client, Route},
     owner::Owner,
+    platform::{self, Counter, Platform, Snapshots, VmClock},
     ring::{self, Ring},
     tree::Tree,
 };

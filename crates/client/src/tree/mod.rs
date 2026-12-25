@@ -294,7 +294,7 @@ impl Tree {
     }
 
     /// Every node the kernel may know.
-    pub fn known(&self) -> impl Iterator<Item = NodeId> {
+    pub fn every(&self) -> impl Iterator<Item = NodeId> {
         self.nodes.keys().copied()
     }
 

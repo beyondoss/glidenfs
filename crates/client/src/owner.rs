@@ -160,7 +160,7 @@ impl Owner {
     }
 
     fn forget_kept(&self, state: &State) {
-        self.notices.forget(state.tree.known());
+        self.notices.forget(state.tree.every());
     }
 
     /// What the guest kernel is to forget, for the thread that tells it.
