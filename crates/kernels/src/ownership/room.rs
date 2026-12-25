@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 use super::server::Grant;
-use super::{CAP_BYTES, CAP_ENTRIES, GrantId, OwnerId};
+use super::{CAP_BYTES, CAP_ENTRIES, GrantId, OwnerId, Principal};
 
 verus! {
 
@@ -223,6 +223,54 @@ pub fn promised(grants: &Vec<Grant>, rooms: &Vec<Promise>, but: Option<OwnerId>)
     sum
 }
 
+/// All that is kept for `client`'s grants.
+pub open spec fn kept_by(grants: Seq<Grant>, rooms: Seq<Promise>, client: Principal) -> (int, int)
+    decreases grants.len(),
+{
+    if grants.len() == 0 {
+        (0, 0)
+    } else {
+        let before = kept_by(grants.drop_last(), rooms, client);
+        if grants.last().principal == client {
+            let room = left(rooms, grants.last().number);
+            (before.0 + room.blocks, before.1 + room.inodes)
+        } else {
+            before
+        }
+    }
+}
+
+/// What the volume keeps for `client`'s grants.
+pub fn promised_to(grants: &Vec<Grant>, rooms: &Vec<Promise>, client: Principal) -> (result: Disk)
+    ensures
+        result.blocks == capped(kept_by(grants@, rooms@, client).0),
+        result.inodes == capped(kept_by(grants@, rooms@, client).1),
+{
+    let mut sum = Disk { blocks: 0, inodes: 0 };
+    let mut i: usize = 0;
+    while i < grants.len()
+        invariant
+            i <= grants@.len(),
+            sum.blocks == capped(kept_by(grants@.take(i as int), rooms@, client).0),
+            sum.inodes == capped(kept_by(grants@.take(i as int), rooms@, client).1),
+            kept_by(grants@.take(i as int), rooms@, client).0 >= 0,
+            kept_by(grants@.take(i as int), rooms@, client).1 >= 0,
+        decreases grants@.len() - i,
+    {
+        assert(grants@.take(i + 1).drop_last() =~= grants@.take(i as int));
+        if grants[i].principal.0 == client.0 {
+            let room = left_of(rooms, grants[i].number);
+            sum = Disk {
+                blocks: sum.blocks.saturating_add(room.blocks),
+                inodes: sum.inodes.saturating_add(room.inodes),
+            };
+        }
+        i += 1;
+    }
+    assert(grants@.take(i as int) =~= grants@);
+    sum
+}
+
 pub open spec fn less(a: int, b: int) -> int {
     if a > b {
         a - b
@@ -239,26 +287,52 @@ pub open spec fn least_of(a: int, b: int) -> int {
     }
 }
 
+/// Whether what one client may still have kept, of a volume with `free`, is
+/// too little for a grant: all its grants together keep at most half.
+pub open spec fn half_spent(free: Disk, own: Disk) -> bool {
+    less(free.blocks as int / 2, own.blocks as int) < LEAST.blocks || less(
+        free.inodes as int / 2,
+        own.inodes as int,
+    ) < LEAST.inodes
+}
+
+/// [`half_spent`], decided.
+pub fn client_spent(free: Disk, own: Disk) -> (result: bool)
+    ensures
+        result == half_spent(free, own),
+{
+    (free.blocks / 2).saturating_sub(own.blocks) < LEAST.blocks || (free.inodes / 2).saturating_sub(
+        own.inodes,
+    ) < LEAST.inodes
+}
+
 /// The room a new grant is given out of `free`, of which `promised` is kept
-/// already: at most half of what is free and not promised, so that the rest of
-/// a short volume stays everybody's, and none where that half is less than
-/// [`LEAST`].
-pub fn offer(free: Disk, promised: Disk) -> (result: Option<Disk>)
+/// already, `own` of that for the asker's client. At most half of what is free
+/// and not promised, so that the rest of a short volume stays everybody's; and
+/// no more than leaves the client's grants keeping half of what is free, so
+/// that the other clients are still offered theirs. None where that is less
+/// than [`LEAST`].
+pub fn offer(free: Disk, promised: Disk, own: Disk) -> (result: Option<Disk>)
     ensures
         result matches Some(room) ==> room.blocks == least_of(
-            less(free.blocks as int, promised.blocks as int) / 2,
-            SHARE.blocks as int,
+            least_of(less(free.blocks as int, promised.blocks as int) / 2, SHARE.blocks as int),
+            less(free.blocks as int / 2, own.blocks as int),
         ) && room.inodes == least_of(
-            less(free.inodes as int, promised.inodes as int) / 2,
-            SHARE.inodes as int,
+            least_of(less(free.inodes as int, promised.inodes as int) / 2, SHARE.inodes as int),
+            less(free.inodes as int / 2, own.inodes as int),
         ) && room.blocks >= LEAST.blocks && room.inodes >= LEAST.inodes,
-        result is None ==> less(free.blocks as int, promised.blocks as int) / 2 < LEAST.blocks || less(
-            free.inodes as int,
-            promised.inodes as int,
-        ) / 2 < LEAST.inodes,
+        result is None ==> half_spent(free, own) || less(
+            free.blocks as int,
+            promised.blocks as int,
+        ) / 2 < LEAST.blocks || less(free.inodes as int, promised.inodes as int) / 2
+            < LEAST.inodes,
 {
     let blocks = free.blocks.saturating_sub(promised.blocks) / 2;
     let inodes = free.inodes.saturating_sub(promised.inodes) / 2;
+    let mine = (free.blocks / 2).saturating_sub(own.blocks);
+    let mine_inodes = (free.inodes / 2).saturating_sub(own.inodes);
+    let blocks = if blocks < mine { blocks } else { mine };
+    let inodes = if inodes < mine_inodes { inodes } else { mine_inodes };
     let room = Disk {
         blocks: if blocks < SHARE.blocks { blocks } else { SHARE.blocks },
         inodes: if inodes < SHARE.inodes { inodes } else { SHARE.inodes },
