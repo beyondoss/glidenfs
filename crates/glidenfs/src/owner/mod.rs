@@ -61,7 +61,7 @@ use crate::{
 use glidenfs_kernels::{
     identity::{self, Policy},
     ownership::{
-        GrantId, Millis, Node, OwnerId, Position, Principal,
+        GrantId, KEPT_MOST, Millis, Node, OwnerId, Position, Principal,
         expiry::holder_over,
         room::{Disk, promised},
         server::{self, Event, Out, Reply, Server},
@@ -201,6 +201,8 @@ pub(crate) struct Ownership {
     watched: AtomicBool,
     /// Whether the export's policy lets a folder be lent.
     lends: bool,
+    /// The most deleted files kept for one owner.
+    pub(crate) kept_most: u64,
     /// What is kept for the grants, for plain requests to read without the
     /// table.
     kept_blocks: AtomicU64,
@@ -215,6 +217,18 @@ pub(crate) struct Ownership {
     /// Time a test has made pass.
     #[cfg(test)]
     skipped: AtomicU64,
+}
+
+/// [`KEPT_MOST`], unless a test gives a fixture server fewer.
+fn kept_most() -> u64 {
+    #[cfg(any(test, feature = "fixture"))]
+    if let Some(most) = std::env::var("GLIDENFS_FIXTURE_KEPT")
+        .ok()
+        .and_then(|most| most.parse().ok())
+    {
+        return most;
+    }
+    KEPT_MOST
 }
 
 /// What one running request has its hands on.
@@ -468,6 +482,7 @@ impl Ownership {
             gate: RwLock::new(()),
             watched: AtomicBool::new(watched),
             lends,
+            kept_most: kept_most(),
             kept_blocks: AtomicU64::new(kept_room.blocks),
             kept_inodes: AtomicU64::new(kept_room.inodes),
             parents: Parents::default(),

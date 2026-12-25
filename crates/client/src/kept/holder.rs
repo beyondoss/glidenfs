@@ -108,6 +108,7 @@ impl<'a> Xdr<'a> for Held {
             cap_bytes,
             given,
             ids,
+            keeps,
         } = &self.0;
         for number in [
             seen.0,
@@ -130,6 +131,7 @@ impl<'a> Xdr<'a> for Held {
             given.other_room,
             given.own_call,
             given.server,
+            *keeps,
         ] {
             out.quad(number);
         }
@@ -153,7 +155,7 @@ impl<'a> Xdr<'a> for Held {
     }
 
     fn decode(x: &mut Input<'a>) -> Coded<Self> {
-        let mut numbers = [0; 20];
+        let mut numbers = [0; 21];
         for number in &mut numbers {
             *number = x.quad()?;
         }
@@ -178,6 +180,7 @@ impl<'a> Xdr<'a> for Held {
             other_room,
             own_call,
             server,
+            keeps,
         ] = numbers;
         let (lost, rejoining, ids) = (x.boolean()?, x.boolean()?, x.word()?);
         Ok(Self(Holder {
@@ -217,6 +220,7 @@ impl<'a> Xdr<'a> for Held {
             cap_entries,
             cap_bytes,
             ids,
+            keeps,
             given: Given {
                 opens_room,
                 other_room,

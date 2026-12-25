@@ -104,6 +104,8 @@ struct Meta {
     /// Header and change, without the padding.
     length: usize,
     effect: files::Effect,
+    /// The server keeps a file for it ([`Change::keeps`]).
+    keeps: bool,
 }
 
 /// Where one entry is. It can be read without the log: a segment is never
@@ -260,7 +262,14 @@ impl Ring {
         Ok(whole_to_its_end)
     }
 
-    fn index(&mut self, stamp: Stamp, segment: u64, at: u64, length: usize, effect: files::Effect) {
+    fn index(
+        &mut self,
+        stamp: Stamp,
+        segment: u64,
+        at: u64,
+        length: usize,
+        (effect, keeps): (files::Effect, bool),
+    ) {
         if effect.is_data() {
             let positions = self.data.entry(stamp.node).or_default();
             positions.push_back(stamp.position);
@@ -271,6 +280,7 @@ impl Ring {
             at,
             length,
             effect,
+            keeps,
         });
     }
 
@@ -301,10 +311,12 @@ impl Ring {
         self.entries.iter().map(|m| &m.stamp)
     }
 
-    /// Of each entry held, oldest first, its stamp and how many bytes of data
-    /// it writes.
-    pub fn sizes(&self) -> impl Iterator<Item = (&Stamp, u64)> {
-        self.entries.iter().map(|m| (&m.stamp, m.effect.written()))
+    /// Of each entry held, oldest first, its stamp, how many bytes of data it
+    /// writes, and whether the server keeps a file for it.
+    pub fn sizes(&self) -> impl Iterator<Item = (&Stamp, u64, bool)> {
+        self.entries
+            .iter()
+            .map(|m| (&m.stamp, m.effect.written(), m.keeps))
     }
 
     /// Commit one change. When this returns it has happened.
@@ -337,7 +349,10 @@ impl Ring {
                 io::Error::new(io::ErrorKind::InvalidInput, "a change too long to log")
             })?;
         let length = out.0.len();
-        let effect = files::Effect::written_as(change, length - format::HEADER);
+        let effect = (
+            files::Effect::written_as(change, length - format::HEADER),
+            change.keeps(),
+        );
         format::seal(&stamp, &mut out.0)?;
         let pages = out.0.len() as u64;
         if self.segments.is_empty() || self.end + pages > SEGMENT {

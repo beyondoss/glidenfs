@@ -624,6 +624,7 @@ impl World {
             Kind::Change {
                 bytes: 1,
                 takes: Takes::Write { offset: 0, len: 1 },
+                keeps: false,
             },
         );
         let lost = next.lost;
@@ -1375,6 +1376,8 @@ impl World {
             } => holder::Event::Granted {
                 // Of the rest, more than any scenario uses.
                 ids: u32::MAX,
+                // No change of the model keeps a deleted file.
+                keeps: 0,
                 room: holder::Room {
                     opens: room,
                     locks: 100,

@@ -111,6 +111,11 @@ pub const LEND: Millis = Millis(500);
 /// Unsent changes a holder may keep before writers wait (measured: 50,000
 /// take over 2 s to give back).
 pub const CAP_ENTRIES: u64 = 20_000;
+
+/// The most files deleted while open the server keeps for one owner. A GRANT
+/// says how many of these are free, and a holder sends the server a change
+/// that would keep one more than that.
+pub const KEPT_MOST: u64 = 2 * CAP_ENTRIES;
 /// The same limit in bytes.
 pub const CAP_BYTES: u64 = 200 * 1024 * 1024;
 

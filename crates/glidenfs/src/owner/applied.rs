@@ -65,13 +65,27 @@ impl Made {
         self.handed.len() > before
     }
 
-    /// Room for one more: at most what a holder can have unsent, twice over.
+    /// Room for one more create still told apart: at most what a holder can
+    /// have unsent, twice over.
     pub(crate) fn room(&self) -> Result<()> {
-        let held = u64::try_from(self.created.len() + self.kept.len()).unwrap_or(u64::MAX);
-        if held >= 2 * CAP_ENTRIES {
+        if count(self.created.len()) >= 2 * CAP_ENTRIES {
             return Err(DQUOT);
         }
         Ok(())
+    }
+
+    /// Room to keep one more file, of `most`; the one `id` already keeps is
+    /// kept again by a repeat.
+    pub(crate) fn room_to_keep(&self, id: u64, most: u64) -> Result<()> {
+        if self.keeps_left(most) == 0 && !self.kept.contains_key(&id) {
+            return Err(DQUOT);
+        }
+        Ok(())
+    }
+
+    /// How many more files may be kept, of `most`.
+    pub(crate) fn keeps_left(&self, most: u64) -> u64 {
+        most.saturating_sub(count(self.kept.len()))
     }
 
     pub(crate) fn created(&mut self, id: u64, at: u64, object: ObjectId) {
@@ -132,6 +146,10 @@ impl Made {
     pub(crate) fn known(&mut self, known: u64) {
         self.created.retain(|_, (at, _)| *at > known);
     }
+}
+
+fn count(entries: usize) -> u64 {
+    u64::try_from(entries).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

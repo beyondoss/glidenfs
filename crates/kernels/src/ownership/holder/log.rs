@@ -65,6 +65,50 @@ pub(super) proof fn pushed(entries: Seq<super::Entry>, entry: super::Entry)
     assert(total(tail.subrange(1, 1)) == 0);
 }
 
+/// How many of `entries` keep a deleted file.
+pub open spec fn keeping(entries: Seq<Entry>) -> int
+    decreases entries.len(),
+{
+    if entries.len() == 0 {
+        0
+    } else {
+        keeping(entries.drop_last()) + if entries.last().keeps {
+            1int
+        } else {
+            0int
+        }
+    }
+}
+
+/// [`keeping`] the entries from `from` on.
+pub(super) fn kept_from(entries: &VecDeque<Entry>, from: usize) -> (result: u64)
+    requires
+        from <= entries@.len(),
+    ensures
+        result == keeping(entries@.subrange(from as int, entries@.len() as int)),
+{
+    let mut i = from;
+    let mut n: u64 = 0;
+    assert(entries@.subrange(from as int, from as int).len() == 0);
+    while i < entries.len()
+        invariant
+            from <= i <= entries@.len(),
+            n == keeping(entries@.subrange(from as int, i as int)),
+            n <= i - from,
+        decreases entries@.len() - i,
+    {
+        assert(entries@.subrange(from as int, i + 1).drop_last() =~= entries@.subrange(
+            from as int,
+            i as int,
+        ));
+        if entries[i].keeps {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
 /// Some change in the log was made under `number`, or to a file that may also
 /// be named under it.
 pub open spec fn has_unsent(entries: Seq<Entry>, number: GrantId) -> bool {

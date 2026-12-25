@@ -35,8 +35,9 @@ pub const CROSSINGS: usize = 64;
 pub enum Kind {
     Read,
     /// A change inside the holder's grants: `bytes` of data its log keeps,
-    /// and what it takes of the volume.
-    Change { bytes: u64, takes: Takes },
+    /// and what it takes of the volume. `keeps`: it deletes a file that is
+    /// open, which the server then keeps.
+    Change { bytes: u64, takes: Takes, keeps: bool },
     /// An open of a file, which the server sets aside room for.
     Open,
     /// A byte-range or whole-file lock, named by the holder. Every further
@@ -344,7 +345,7 @@ fn cost(kind: Kind) -> (result: Room)
         }),
 {
     match kind {
-        Kind::Change { bytes: _, takes: change } => {
+        Kind::Change { takes: change, .. } => {
             let disk = takes(change);
             Room { opens: 0, locks: 0, blocks: disk.blocks, inodes: disk.inodes }
         },
@@ -459,6 +460,7 @@ fn cross(h: Holder, names: Vec<Node>, cause: Cause, now: Millis) -> (result: (Ho
         result.0.entries == h.entries,
         result.0.locks == h.locks,
         result.0.base == h.base,
+        result.0.keeps == h.keeps,
         same_held(result.0.grants@, h.grants@),
         result.0.lost == h.lost,
         forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == h.grants@[i].opens,
@@ -522,6 +524,7 @@ fn append(h: Holder, entry: Entry) -> (result: Holder)
         result.locks == h.locks,
         result.grants == h.grants,
         result.lost == h.lost,
+        result.keeps == h.keeps,
 {
     let ghost before = h.entries@;
     let mut h = h;
@@ -561,6 +564,18 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         asked.kind is Change && result.1 is Local ==> result.0.entries@.len() == h.entries@.len() + 1
             && result.0.entries@.subrange(0, h.entries@.len() as int) == h.entries@,
         !(asked.kind is Lock || asked.kind is Unlock) ==> result.0.locks == h.locks,
+        // A deleted file the server has to keep takes one of its places, and
+        // none is answered here without one.
+        asked.kind matches Kind::Change { keeps, .. } ==> (result.1 is Local ==> {
+            &&& keeps ==> h.keeps > 0
+            &&& result.0.keeps == h.keeps - if keeps {
+                1int
+            } else {
+                0int
+            }
+            &&& result.0.entries@.last().keeps == keeps
+        }),
+        !(asked.kind is Change && result.1 is Local) ==> result.0.keeps == h.keeps,
         // Nothing that changes state goes to the server except held, after
         // the log.
         !h.lost && !(asked.kind is Read || asked.kind is Unlock) ==> !(result.1 is Server),
@@ -614,6 +629,16 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
             return (h, Answer::Local);
         }
     }
+    // The server has no room to keep one more deleted file: the change is
+    // made there instead, its grants given back first, as with a full grant.
+    if let Kind::Change { keeps: true, .. } = asked.kind {
+        if h.keeps == 0 {
+            let ghost before = h.crossings@;
+            let (h, answer) = cross(h, asked.names, Cause::OtherRoom, clock.now);
+            assert(answer is After ==> h.crossings@[before.len() as int].names == asked.names);
+            return (h, answer);
+        }
+    }
     let cost = cost(asked.kind);
     // More than the grant has left: through the server, like the rest.
     let at = held(&h.grants, number);
@@ -640,7 +665,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         None => return (h, Answer::Wait),
     };
     match asked.kind {
-        Kind::Change { bytes, takes: _ } => {
+        Kind::Change { bytes, takes: _, keeps } => {
             if h.entries.len() > 0 && (full(&h, bytes) || log_end(&h).0 == u64::MAX) {
                 if h.base.0 == u64::MAX {
                     return (h, Answer::Wait);
@@ -652,8 +677,11 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
                 return (h, Answer::Wait);
             }
             let ghost before = h.entries@;
-            let h = append(h, Entry { number, bytes, linked });
+            let mut h = append(h, Entry { number, bytes, linked, keeps });
             assert(h.entries@.subrange(0, before.len() as int) =~= before);
+            if keeps {
+                h.keeps -= 1;
+            }
             (h, Answer::Local)
         },
         Kind::Lock { id } => {

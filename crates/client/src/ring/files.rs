@@ -28,13 +28,13 @@ pub(super) enum Effect {
 
 impl Effect {
     /// Of an entry's XDR: a time and a change.
-    pub(super) fn of(bytes: &[u8]) -> io::Result<Self> {
+    pub(super) fn of(bytes: &[u8]) -> io::Result<(Self, bool)> {
         let malformed =
             |_| io::Error::new(io::ErrorKind::InvalidData, "a whole entry does not decode");
         let mut input = Input(bytes);
         Time::decode(&mut input).map_err(malformed)?;
         let change = Change::decode(&mut input).map_err(malformed)?;
-        Ok(Self::written_as(&change, bytes.len()))
+        Ok((Self::written_as(&change, bytes.len()), change.keeps()))
     }
 
     /// Of `change`, logged as `length` bytes of XDR.

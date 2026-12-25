@@ -322,6 +322,7 @@ fn handle(
                     node: List::new(chain.iter().take(depth).map(|n| n.0).collect())
                         .unwrap_or_default(),
                     ids: u32::MAX,
+                    keeps: 1 << 20,
                     room: Room {
                         opens: 1 << 20,
                         locks: 1 << 20,
@@ -677,6 +678,7 @@ impl Sandbox {
             kind: Kind::Change {
                 bytes: 1,
                 takes: Takes::Write { offset: 0, len: 1 },
+                keeps: false,
             },
         };
         let draft = Draft {
@@ -996,6 +998,7 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
         kind: Kind::Change {
             bytes: 0,
             takes: Takes::File,
+            keeps: false,
         },
     };
     let draft = Draft {

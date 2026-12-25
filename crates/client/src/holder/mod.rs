@@ -133,7 +133,7 @@ impl Owned {
     fn rebuild(&mut self) -> io::Result<()> {
         let base = self.holder.base;
         let mut end = base;
-        for (stamp, bytes) in self.ring.sizes().filter(|(s, _)| s.position > base) {
+        for (stamp, bytes, keeps) in self.ring.sizes().filter(|(s, ..)| s.position > base) {
             if stamp.position.0 != end.0 + 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -146,6 +146,7 @@ impl Owned {
                 number: stamp.grant,
                 bytes,
                 linked: stamp.linked,
+                keeps,
             });
         }
         // What is in the ring is written. What the record says of the rest was

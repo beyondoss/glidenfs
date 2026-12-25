@@ -666,7 +666,7 @@ impl Volume {
         take: bool,
     ) -> Result<()> {
         let server = AsServer::server();
-        lent.made.room()?;
+        lent.made.room_to_keep(id, lent.owners.kept_most)?;
         let pin = disk::server::lookup(&server, dir, name, None)?;
         let object = self.identify(pin.try_clone()?)?.id;
         let hidden = self.kept_folder()?;

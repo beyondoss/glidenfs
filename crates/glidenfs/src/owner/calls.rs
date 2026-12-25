@@ -287,6 +287,18 @@ impl Ownership {
             self.apply(&export.core, effects)?;
             return Ok(None);
         }
+        // After the step that said `upto`: every change up to it is counted.
+        let keeps = match reply {
+            Reply::Granted { .. } => match self.keeps_left(export, caller.owner) {
+                Ok(keeps) => keeps,
+                // None: what would be kept goes to the server.
+                Err(status) => {
+                    crate::report::report(format_args!("kept files not counted: {}", status.0));
+                    0
+                }
+            },
+            _ => 0,
+        };
         match reply {
             Reply::Granted {
                 number,
@@ -300,10 +312,21 @@ impl Ownership {
                     .ok_or(SERVERFAULT)?,
                 room: told(room),
                 ids: crate::identity::ids(),
+                keeps,
             })),
             Reply::NotYours => Err(ACCESS),
             _ => Ok(None),
         }
+    }
+
+    /// How many more deleted files may be kept for `owner`.
+    fn keeps_left(&self, export: &Export, owner: OwnerId) -> Result<u64> {
+        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
+        let mut made = lock(&log)?;
+        if !made.restored {
+            export.volume.restore_kept(owner.0, &mut made)?;
+        }
+        Ok(made.keeps_left(self.kept_most))
     }
 
     pub(super) fn release(

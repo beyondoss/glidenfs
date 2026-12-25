@@ -1124,6 +1124,7 @@ impl Talk {
             generation,
             room,
             ids: granted.ids,
+            keeps: granted.keeps,
         };
         self.event(owner, host, event)
     }

@@ -19,7 +19,9 @@ use super::inv;
 #[cfg(verus_keep_ghost)]
 use super::locks::binds;
 use super::locks::locked;
-use super::log::{numbered_in, unsent};
+#[cfg(verus_keep_ghost)]
+use super::log::keeping;
+use super::log::{kept_from, numbered_in, unsent};
 use super::lose;
 use super::{Cause, Held, Holder, Node, Tell};
 use crate::ownership::{GrantId, Millis, Position};
@@ -48,6 +50,54 @@ fn extend(h: Holder, sent: Millis) -> (result: Holder)
     if h.until.0 < until {
         h.until = Millis(until);
     }
+    h
+}
+
+/// The room to keep deleted files that the server's `keeps` leaves, counted
+/// after it applied `upto`: less those the log keeps past that.
+pub open spec fn less_kept(keeps: u64, h: Holder, upto: Position) -> int {
+    let past = if upto.0 - h.base.0 < h.entries@.len() {
+        upto.0 - h.base.0
+    } else {
+        h.entries@.len() as int
+    };
+    let left = keeps - keeping(h.entries@.subrange(past, h.entries@.len() as int));
+    if left > 0 {
+        left
+    } else {
+        0
+    }
+}
+
+/// Take the server's count of the deleted files it can still keep, with a grant
+/// that is taken. One counted before the log moved past `upto` may miss some of
+/// those kept since, which the log no longer has: the count stays as it was.
+pub(super) fn counted(h: Holder, number: GrantId, upto: Position, keeps: u64) -> (result: Holder)
+    requires
+        inv(h),
+    ensures
+        inv(result),
+        result == (Holder { keeps: result.keeps, ..h }),
+        result.keeps == h.keeps || (h.base.0 <= upto.0 && result.keeps as int == less_kept(
+            keeps,
+            h,
+            upto,
+        )),
+        number.0 > h.seen.0 && !h.lost && !h.rejoining && h.base.0 <= upto.0 ==> result.keeps as int
+            == less_kept(keeps, h, upto),
+{
+    if number.0 <= h.seen.0 || h.lost || h.rejoining || h.base.0 > upto.0 {
+        return h;
+    }
+    let past = upto.0 - h.base.0;
+    let from = if past < h.entries.len() as u64 {
+        past as usize
+    } else {
+        h.entries.len()
+    };
+    let logged = kept_from(&h.entries, from);
+    let mut h = h;
+    h.keeps = keeps.saturating_sub(logged);
     h
 }
 
