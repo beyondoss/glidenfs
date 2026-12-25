@@ -421,24 +421,38 @@ impl Request<'_> {
     }
 
     /// Close an open, after unlocking what it holds. One that is gone already
-    /// is closed. One a loss took is closed too: the server has it, and a
-    /// record that stayed would keep the log from being set aside.
+    /// is closed, as is one a loss took. No one asks twice to close an open, so
+    /// the record goes however the server answers, unless the call is to be
+    /// made again: one that stayed would keep a lost log from being set aside
+    /// for good.
     pub fn close(&mut self, id: OpenId) -> Result<()> {
-        let client = self.client;
-        let open = match client.target_any(id) {
-            Err(Error::Lost) => {
-                client.store.drop_open(id);
-                return Ok(());
+        loop {
+            match self.close_at_server(id) {
+                // It restarted with the CLOSE unanswered: say it to the new
+                // one, with what reclaiming made of the open.
+                Err(Error::Indeterminate) => {}
+                Err(e @ (Error::Later | Error::NotRun)) => return Err(e),
+                closed => {
+                    let kept = self.client.store.with_open(id, &mut |_| ());
+                    self.client.store.drop_open(id);
+                    return match closed {
+                        Err(Error::Lost) => Ok(()),
+                        Err(Error::NotOpen) if !kept => Ok(()),
+                        closed => closed,
+                    };
+                }
             }
-            Err(_) if !client.store.with_open(id, &mut |_| ()) => return Ok(()),
-            open => open?,
-        };
+        }
+    }
+
+    fn close_at_server(&mut self, id: OpenId) -> Result<()> {
+        let client = self.client;
+        let open = client.target_any(id)?;
         self.unlock_all(id)?;
         let answer = self.once(&open.cred, || {
             close_ops(&open.handle, client.view_any(id, |_, stateid| stateid)?)
         })?;
         answer.results().on(OpCode::Close)?;
-        client.store.drop_open(id);
         Ok(())
     }
 }

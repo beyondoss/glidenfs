@@ -165,20 +165,28 @@ impl Mount {
         file: u64,
         flock: Option<u64>,
     ) -> Handled {
-        if let Some(owner) = flock {
-            match asked.once.unlock(OpenId(file), LockOwner(owner), ALL) {
-                // Its close lets the lock go.
-                Ok(()) | Err(nfs::Error::Lost) => {}
-                Err(e) => return Err(e.into()),
-            }
+        // Only a call that is made again is waited for: the close below lets
+        // the lock go however this ends.
+        if let Some(owner) = flock
+            && let Err(e @ (nfs::Error::Later | nfs::Error::NotRun)) =
+                asked.once.unlock(OpenId(file), LockOwner(owner), ALL)
+        {
+            return Err(e.into());
         }
-        asked.once.close(OpenId(file))?;
+        // The kernel releases an open once: whatever the server answers, this
+        // is the end of it here, unless the call is made again.
+        let closed = asked.once.close(OpenId(file));
+        if let Err(e @ (nfs::Error::Later | nfs::Error::NotRun)) = closed {
+            return Err(e.into());
+        }
         crate::sync::lock(&self.opens).remove(&file);
         // Counted if it was answered here and then given to the server.
         let mut state = self.owner.state();
         if state.tree.attr(asked.node).is_some() {
             state.tree.closed(asked.node, file)?;
         }
+        drop(state);
+        closed?;
         Ok(Reply::Data(Vec::new()))
     }
 
