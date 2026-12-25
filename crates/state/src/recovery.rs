@@ -281,10 +281,10 @@ impl<T: Types> State<T> {
             Admission::Wait => Err(Status::Grace),
             // A client with no record that completed was never confirmed
             // against the book.
-            Admission::Inconsistent => Ok(true),
-            // §18.38.3: it may reclaim again only once every revoked stateid
-            // is acknowledged.
-            Admission::First => Ok(!self.has_revoked(client)),
+            // One with a first state may be recorded with losses it has not
+            // acknowledged (§18.38.3): what is revoked has no file
+            // (`State::image`), so no reclaim gets what another was given.
+            Admission::Inconsistent | Admission::First => Ok(true),
             Admission::Reclaim | Admission::Ordinary => Ok(false),
         }
     }

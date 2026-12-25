@@ -130,27 +130,24 @@ impl Export {
         members: &[Principal],
     ) -> io::Result<Result<Arc<Core>, Records>> {
         let since = saved.image.time;
-        let mut refused = None;
         let resumed = State::<Server>::resume(
             limits,
             volume.change_seed(),
             saved.image,
             |who| admits(members, who),
-            |object, wanted| match volume.reopen_open(object, wanted) {
-                Ok(opened) => opened,
-                Err(status) => {
-                    refused = Some(status);
-                    None
-                }
+            |object, wanted| {
+                let opened = volume.reopen_open(object, wanted).inspect_err(|status| {
+                    crate::report::report(format_args!(
+                        "a saved open could not be made again ({}): grace",
+                        status.0
+                    ));
+                });
+                opened.ok()
             },
         );
-        if let Some(status) = refused {
-            crate::report::report(format_args!(
-                "a saved open could not be made again ({}): grace",
-                status.0
-            ));
+        let Some(resumed) = resumed else {
             return Ok(Err(records));
-        }
+        };
         match Core::resumed(resumed, records, since, random()?) {
             Some(core) => Ok(Ok(core)),
             None => Err(io::Error::other("the resumed records were not written")),

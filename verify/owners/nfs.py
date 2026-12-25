@@ -270,6 +270,10 @@ def symlink(name, to):
     return u32(6, 5) + opq(to.encode()) + opq(name.encode()) + fattr()
 
 
+def mkfifo(name):
+    return u32(6, 7) + opq(name.encode()) + fattr()
+
+
 def rename(a, b):
     return u32(29) + opq(a.encode()) + opq(b.encode())
 

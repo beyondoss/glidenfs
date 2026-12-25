@@ -7,7 +7,7 @@
 use super::{
     Key, Volume, data, disk,
     disk::AsServer,
-    disk::durable::{Directory, NONE},
+    disk::durable::{Directory, NONE, fault},
     object,
 };
 use crate::core::{ObjectId, Server};
@@ -107,22 +107,15 @@ impl Volume {
     }
 
     /// Open `id` again for an open that reads, writes or both, as the server
-    /// itself: the kernel was asked when the client opened it. `None` when the
-    /// object is gone; an error when it cannot be opened for another reason.
-    pub(crate) fn reopen_open(
-        &self,
-        id: ObjectId,
-        wanted: [bool; 2],
-    ) -> Result<Option<Opened<Server>>> {
+    /// itself: the kernel was asked when the client opened it. No error says
+    /// the file is gone: ext4 answers ESTALE for one it could not read.
+    pub(crate) fn reopen_open(&self, id: ObjectId, wanted: [bool; 2]) -> Result<Opened<Server>> {
         // A handle that does not verify is not one this export saved.
         let native = object::verified(&self.identity_key, &id).ok_or(crate::status::SERVERFAULT)?;
-        let pinned = match self.reopen(&native) {
-            Ok(pinned) => pinned,
-            Err(STALE) => return Ok(None),
-            Err(other) => return Err(other),
-        };
+        fault::hit(fault::Point::ResumeOpen)?;
+        let pinned = self.reopen(&native)?;
         if pinned.id != id || pinned.metadata.nlink() == 0 {
-            return Ok(None);
+            return Err(STALE);
         }
         let key = Key::from(&pinned.metadata);
         // A file made with a mode that admits no writer keeps its right to
@@ -139,10 +132,10 @@ impl Volume {
                 );
             }
         }
-        Ok(Some(Opened {
+        Ok(Opened {
             entry: pinned.entry(),
             fds,
-        }))
+        })
     }
 }
 

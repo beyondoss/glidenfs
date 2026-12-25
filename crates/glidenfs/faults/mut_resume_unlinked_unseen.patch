@@ -1,0 +1,14 @@
+A stop takes a file removed while open for one that is there: the resume
+cannot open it and everyone waits for a grace period.
+krb5: wirefx resume::a_file_removed_while_open_is_revoked_and_nobody_waits
+--- a/crates/glidenfs/src/volume/data.rs
++++ b/crates/glidenfs/src/volume/data.rs
+@@ -46,7 +46,7 @@
+     /// Whether the file has no name left, so that nobody can open it again.
+     /// One call and no I/O, the inode being held. No when it cannot be told.
+     pub(crate) fn unlinked(&self) -> bool {
+-        self.file.metadata().is_ok_and(|m| m.nlink() == 0)
++        self.file.metadata().is_ok_and(|m| m.nlink() == u64::MAX)
+     }
+ 
+     pub(super) fn pin(file: File) -> Arc<Self> {

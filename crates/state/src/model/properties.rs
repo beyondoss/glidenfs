@@ -45,7 +45,7 @@ broken! {
     REFUSED_FOR_THE_DEAD = 17, "the dead make no one else be refused";
     GRANT_IN_GRACE = 18, "no new state during grace";
     STALE_RECLAIM = 19, "no reclaim after a recorded loss";
-    PROMOTED_UNACKED = 20, "not eligible again before the loss is acknowledged";
+    REVOKED_HAS_FILE = 20, "what is revoked has no file";
     PAST_WINDOW = 21, "nothing new runs above the granted slot window";
     REVIVED = 22, "a callback reply renews no lapsed client";
     MISNAMED = 23, "a record write names its client";
@@ -289,6 +289,15 @@ impl Scenario {
             w.broke |= SPUN;
         }
         check_records(w, before, out);
+        // Why a loss need not be acknowledged before a client may reclaim.
+        if revoked(w).iter().any(|(id, _)| {
+            w.state
+                .states
+                .get(*id)
+                .is_some_and(|h| w.disk.links(h.file) > 0)
+        }) {
+            w.broke |= REVOKED_HAS_FILE;
+        }
         check_before(w, out);
         for (object, value, content) in out.read.clone() {
             self.reported(w, object, value, content);
