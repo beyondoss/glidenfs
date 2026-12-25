@@ -21,6 +21,9 @@ use glidenfs_wire::owner as wire;
 use rustix::fs::{RenameFlags, Timestamps};
 use std::os::unix::fs::FileExt;
 
+/// Changes that named an object with no place and no removal.
+static UNPLACED: crate::report::Counter = crate::report::Counter::new();
+
 /// The private folder of the names that open files keep after their last one.
 const KEPT: &[u8] = b"kept";
 
@@ -572,10 +575,14 @@ impl Volume {
         match found(false, removed) {
             Found::Skip => Ok(Located::Gone),
             Found::Use | Found::Fail => {
-                crate::report::report(format_args!(
-                    "owner {:032x}: entry {} names an object with no place and no removal",
-                    lent.owner, lent.at
-                ));
+                // A holder can send the same change as often as it likes.
+                UNPLACED.bump(
+                    "owner_entry_unplaced",
+                    &format_args!(
+                        "owner {:032x}: entry {} names an object with no place and no removal",
+                        lent.owner, lent.at
+                    ),
+                );
                 Err(STALE)
             }
         }
