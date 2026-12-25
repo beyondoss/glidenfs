@@ -94,7 +94,8 @@ impl Ownership {
         principal: &glidenfs_kernels::admission::Principal,
         from: From,
     ) -> Result<Handles> {
-        let owner = self.caller(export, args.session, principal, from)?.owner;
+        let caller = self.caller(export, args.session, principal, from)?;
+        let owner = caller.owner;
         let lent: Vec<(GrantId, Node)> = {
             let table = lock(&self.table)?;
             if !table.unreplayed.contains(&owner) {
@@ -122,10 +123,14 @@ impl Ownership {
         if !made.restored {
             export.volume.restore_kept(owner.0, &mut made)?;
         }
-        let mark = lock(&self.store)?.mark_of(owner).map_err(|e| {
-            crate::report::report(format_args!("an owner's mark not read: {e}"));
-            IO
-        })?;
+        // Before anything is repeated: what the mark says past the holder's log
+        // is of changes that are gone.
+        let mark = lock(&self.store)?
+            .mark_within(owner, Position(caller.end))
+            .map_err(|e| {
+                crate::report::report(format_args!("an owner's mark not read: {e}"));
+                IO
+            })?;
         let recovering = Recovering {
             core: &export.core,
             owners: self,

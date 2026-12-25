@@ -89,6 +89,8 @@ struct Peer {
     /// The connection its calls must come on.
     conn: u64,
     boot: u64,
+    /// Where its log ended when it last said HELLO.
+    end: u64,
     pusher: Arc<dyn Pusher>,
 }
 

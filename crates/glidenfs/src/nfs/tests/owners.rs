@@ -218,7 +218,8 @@ impl Fixture {
             owner: wire::OwnerId(owner.to_be_bytes()),
             at: wire::Position {
                 boot: wire::Boot(boot),
-                seq: wire::Seq(0),
+                // A log that reaches past anything: nothing of it was lost.
+                seq: wire::Seq(u64::MAX),
             },
         };
         self.call(

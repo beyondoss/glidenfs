@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glidenfs_kernels::ownership::redo::{
-    Cause, Class, Did, Looked, Name, Reached, Redo, Replay, Shows, Touch, batch_end, done,
-    postpone, step,
+    Cause, Class, Did, Looked, Mark, Name, Reached, Redo, Replay, Shows, Touch, batch_end, cut,
+    done, postpone, step,
 };
 use glidenfs_kernels::ownership::{NodeId, Position};
 
@@ -203,6 +203,51 @@ fn replay_survives_a_second_crash_and_removed_objects() {
             }
         }
     }
+}
+
+/// The server and the guest crash together: the folder is as after `ran`
+/// entries, the mark says so, and the guest's disk kept only `kept` of them,
+/// none short of what was saved. The new boot's changes take the positions
+/// after those, and the server crashes again during them. All of them run.
+#[test]
+fn a_log_cut_short_of_the_mark_skips_nothing_new() {
+    let log: Vec<Touch> = OPS.into_iter().map(touch).collect();
+    let names: Vec<usize> = (0..OPS.len())
+        .filter(|i| OPS[*i].class() == Class::Names)
+        .collect();
+    for ran in names {
+        for kept in 0..ran {
+            let mark = Mark {
+                position: Position(ran as u64),
+                saved: Position(0),
+                count: 0,
+            };
+            let cut_mark = cut(mark, Position(kept as u64));
+            assert_eq!(cut_mark.position, Position(kept as u64));
+            // The new boot's first name change after what was kept.
+            let next = Position(kept as u64 + 1);
+            let end = Position(batch_end(&log, kept) as u64);
+            for (from, seq) in [
+                (cut_mark.position, next),
+                (cut_mark.position, Position(ran as u64)),
+            ] {
+                let replay = Replay::From { mark: from, end };
+                assert_ne!(
+                    step(replay, Class::Names, seq).1,
+                    Redo::Skip,
+                    "ran {ran}, kept {kept}, entry {seq:?}"
+                );
+            }
+        }
+    }
+    // Never back past what is saved, and nowhere where the log reaches it.
+    let mark = Mark {
+        position: Position(9),
+        saved: Position(4),
+        count: 0,
+    };
+    assert_eq!(cut(mark, Position(2)).position, Position(4));
+    assert_eq!(cut(mark, Position(9)), Mark { count: 1, ..mark });
 }
 
 /// A name that shows somebody else's object is never taken as this entry's
