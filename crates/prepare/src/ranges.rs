@@ -259,7 +259,10 @@ mod tests {
     /// A claims directory of the test's own.
     fn directory(name: &str) -> io::Result<PathBuf> {
         let path = std::env::temp_dir().join(format!("gnfs-claims-{name}-{}", std::process::id()));
-        DirBuilder::new().recursive(true).mode(0o700).create(&path)?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)?;
         Ok(path)
     }
 
@@ -338,7 +341,10 @@ mod tests {
                         })
                     })
                     .collect();
-                racing.into_iter().map(|side| side.join()).collect::<Vec<_>>()
+                racing
+                    .into_iter()
+                    .map(|side| side.join())
+                    .collect::<Vec<_>>()
             });
             // One has the ids, the other was told why not.
             let won = got.iter().filter(|side| matches!(side, Ok(Ok(_)))).count();
