@@ -28,6 +28,7 @@ mod revoked;
 mod rpc;
 mod session;
 mod store;
+mod waiter;
 
 pub use attr::Usage;
 pub use decide::Class;
@@ -47,6 +48,7 @@ pub use store::{
     ClientId, Kept, KeptRef, LockOwner, Locks, Memory, OpenId, OpenState, Opened, Session,
     SessionId, Stateid, Store, Unique, Unkept,
 };
+pub use waiter::Waiter;
 
 use crate::{log, sync::lock};
 use glidenfs_wire::xdr::{Malformed, Status};
@@ -81,6 +83,9 @@ pub enum Error {
     /// the whole request again, after a pause and holding nothing: what the
     /// server waits for may be a folder lent to this very program.
     NotRun,
+    /// The program was signalled while the server was putting its call off:
+    /// the call did not run.
+    Interrupted,
     /// The open or its lock could not be reclaimed after a restart.
     Lost,
     /// No open the server has goes by this id.
@@ -113,6 +118,7 @@ impl std::fmt::Display for Error {
             Self::Unreachable(None) => f.write_str("the server did not answer"),
             Self::Unreachable(Some(e)) => write!(f, "the server did not answer: {e}"),
             Self::Later | Self::NotRun => f.write_str("the server says not now"),
+            Self::Interrupted => f.write_str("the program gave up while the server said to wait"),
             Self::Lost => f.write_str("the file was open when its state was lost"),
             Self::NotOpen => f.write_str("not an open file"),
             Self::Unkept(Unkept::Opens) => f.write_str("too many open files"),
@@ -177,6 +183,10 @@ pub struct Counts {
     pub lost: AtomicU64,
     /// Opens of an earlier process that nobody waited for, and were closed.
     pub orphans: AtomicU64,
+    /// Calls the server put off long enough to be said.
+    pub put_off_long: AtomicU64,
+    /// Unmounts that ended before the server had heard everything.
+    pub left_unfinished: AtomicU64,
 }
 
 /// A client of one export.
@@ -202,11 +212,6 @@ pub struct Client {
 }
 
 impl Client {
-    /// How long a call waits for the server.
-    pub(crate) fn patience(&self) -> Duration {
-        self.patience
-    }
-
     /// Connect, resuming the session `store` holds or establishing one.
     pub fn connect(config: Config, store: Arc<dyn Store>) -> Result<Self> {
         let held = store.session();

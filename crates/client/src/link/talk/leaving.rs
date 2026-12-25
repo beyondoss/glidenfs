@@ -1,11 +1,21 @@
+//! Giving grants back without being asked: at an unmount, and for an owner id
+//! given up.
+//!
+//! An unmount takes the way a recall takes, for every grant: what is unsent
+//! goes up and is SYNCed, and only then is the grant released. Nothing more is
+//! borrowed.
+//!
 //! An owner id given up after a loss. Its link goes on only until the server
 //! has back every grant it gave this id: nothing else ever would, the NFS client
 //! that carries the id living on, and everyone who wants those folders would
 //! wait for good. The holder is already the next owner's, so nothing heard here
 //! is for it.
 use super::{Answer, Asked, Talk, answer, coded, wire};
-use crate::link::Ended;
-use glidenfs_kernels::ownership::{GrantId, Millis};
+use crate::{
+    link::{Ended, Host},
+    owner::Owner,
+};
+use glidenfs_kernels::ownership::{GrantId, Millis, holder::Event};
 use glidenfs_wire::{
     codec::Xdr as _,
     owner::{Granted, Released},
@@ -22,6 +32,35 @@ pub(super) struct Given {
 }
 
 impl Talk {
+    /// The mount is gone.
+    pub(in crate::link) fn leave(&mut self) {
+        self.leaving = true;
+    }
+
+    /// Nothing is held, unsent, or still on its way to or from the server.
+    pub(in crate::link) fn gone(&self, owner: &Owner) -> bool {
+        self.releasing.is_empty()
+            && !self
+                .asked
+                .values()
+                .any(|call| matches!(call.asked, Asked::Grant { .. }))
+            && owner.holder(|h| h.grants.is_empty() && h.entries.is_empty())
+    }
+
+    /// While leaving, every grant held is one asked back, also one whose
+    /// answer only came now.
+    pub(super) fn hand_back(&mut self, owner: &Owner, host: &dyn Host) -> io::Result<()> {
+        self.wanted.clear();
+        let kept: Vec<GrantId> = owner.holder(|h| {
+            let kept = h.grants.iter().filter(|g| g.recalled.is_none());
+            kept.map(|g| g.number).collect()
+        });
+        for number in kept {
+            self.event(owner, host, Event::Recalled { number })?;
+        }
+        Ok(())
+    }
+
     /// Give up the owner id: end once the server has every grant back.
     pub(in crate::link) fn renew(&mut self) {
         // A copy's link has ended already, and the grants are the original's.

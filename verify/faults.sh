@@ -157,6 +157,7 @@ packages() {
         grep -q '^client: ' "$1" && echo glidenfs-client
         grep -q '^lent: ' "$1" && printf 'glidenfs\nglidenfs-prepare\n'
         grep -q '^model: ' "$1" && echo glidenfs-state
+        grep -q '^client: ' "$1" && echo glidenfs-client
         grep -qE '^(surface|server|krb5|sweep|gate|powercut|ownercut): ' "$1" && echo glidenfs
         grep -qE '^(sweep|gate|ownercut): ' "$1" && echo glidenfs-prepare
     } | sort -u

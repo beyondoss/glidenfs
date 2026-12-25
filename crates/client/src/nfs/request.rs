@@ -12,14 +12,14 @@
 //! again. Where the request cannot be made again, a call of it having run, the
 //! wait is here, and the folders held for it are let go first.
 use super::{
-    Class, Client, Cred, Error, Node, OpenState, Opened, Result, Unique,
+    Class, Client, Cred, Error, Node, OpenState, Opened, Result, Unique, Waiter,
     compound::Ops,
     open::{close_ops, opened},
     session::{Answer, Backoff, Finished, Later, Patience, Pending},
 };
 use crate::{log, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
-use std::{collections::HashSet, sync::atomic::Ordering};
+use std::{collections::HashSet, sync::atomic::Ordering, time::Instant};
 
 /// What an earlier process left.
 #[derive(Default)]
@@ -36,6 +36,7 @@ pub struct Request<'a> {
     pub(super) unique: Unique,
     /// The last call that was answered, held for its slot.
     answered: Option<Pending>,
+    waiter: Option<Waiter>,
     /// A call of this request has run, so it cannot be made again.
     ran: bool,
     /// Lets go of every lent folder held for this request.
@@ -43,11 +44,10 @@ pub struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    /// The one wait made here: for a request partly answered, which cannot be
-    /// made again. It holds no lent folder while it waits.
-    fn sit_out(&self, backoff: &mut Backoff) -> bool {
-        (self.let_go)();
-        backoff.wait()
+    /// Whose request this is, for while the server puts it off.
+    pub fn for_program(mut self, waiter: Waiter) -> Self {
+        self.waiter = Some(waiter);
+        self
     }
 
     /// The same request of the program, after a call of it that ran: what it
@@ -58,6 +58,7 @@ impl<'a> Request<'a> {
             client: self.client,
             unique: self.unique,
             answered: None,
+            waiter: self.waiter,
             ran: true,
             let_go: self.let_go,
         }
@@ -67,12 +68,15 @@ impl<'a> Request<'a> {
     /// would make it again.
     pub fn lookup_made(&mut self, cred: &Cred, folder: &[u8], name: &[u8]) -> Result<Node> {
         let mut backoff = Backoff::new(self.client.patience);
+        let (began, mut told) = (Instant::now(), false);
         loop {
             match self.client.lookup(cred, folder, name) {
                 Err(Error::Later) => {
-                    if !self.sit_out(&mut backoff) {
-                        return Err(Error::Unreachable(None));
+                    if let Some(waiter) = &self.waiter {
+                        self.client.put_off_for(waiter, began.elapsed(), &mut told);
                     }
+                    (self.let_go)();
+                    backoff.put_off();
                 }
                 done => return done,
             }
@@ -90,6 +94,9 @@ impl<'a> Request<'a> {
         let mut running: Option<Pending> = None;
         let mut patience = Patience::new(client.patience);
         let mut backoff = Backoff::new(client.patience);
+        // Since when the server has only said to ask again, and whether that
+        // was said.
+        let (mut put_off, mut told) = (None, false);
         loop {
             let ops = build()?;
             let mut pending = match running.take().filter(|p| p.sent.request.asks(&ops)) {
@@ -118,30 +125,40 @@ impl<'a> Request<'a> {
                 Finished::Later(Later::Rebuild) if !self.ran => {
                     let (slot, sequence) = pending.used();
                     client.store.set_slot(slot, sequence, None)?;
-                    return Err(Error::NotRun);
+                    let gave_up = self.waiter.as_ref().is_some_and(Waiter::gave_up);
+                    return Err(if gave_up {
+                        Error::Interrupted
+                    } else {
+                        Error::NotRun
+                    });
                 }
                 Finished::Later(later) => {
-                    let go_on = match later {
-                        // It did not run, and an earlier call did.
-                        Later::Rebuild => self.sit_out(&mut backoff),
-                        // The server still runs it, so it may have run: it
-                        // keeps what it holds until its answer is known.
-                        Later::Resend => backoff.wait(),
-                    };
-                    if !go_on {
-                        return Err(Error::Unreachable(None));
+                    if let Some(waiter) = &self.waiter {
+                        let since = *put_off.get_or_insert_with(Instant::now);
+                        client.put_off_for(waiter, since.elapsed(), &mut told);
                     }
+                    // Did not run, after a call that did: waited for here,
+                    // holding no lent folder. One the server still runs keeps
+                    // what it holds until its answer is known.
+                    if matches!(later, Later::Rebuild) {
+                        (self.let_go)();
+                    }
+                    backoff.put_off();
+                    // An answer to ask again is an answer: the time for none
+                    // starts anew.
+                    patience.renew();
                     // Rebuilt: it did not run, and its slot is free again.
                     running = matches!(later, Later::Resend).then_some(pending);
                 }
                 Finished::Gone { old, repeatable } => {
+                    put_off = None;
                     drop(pending);
                     client.recover(old)?;
                     if !repeatable {
                         return Err(Error::Indeterminate);
                     }
                 }
-                Finished::Again => {}
+                Finished::Again => put_off = None,
             }
             if patience.out() {
                 return Err(Error::Unreachable(None));
@@ -159,6 +176,7 @@ impl Client {
             client: self,
             unique,
             answered: None,
+            waiter: None,
             ran: false,
             let_go,
         }

@@ -206,6 +206,7 @@ impl Mount {
             match self
                 .client
                 .request(once, &let_go)
+                .for_program(super::waiter(asked.request))
                 .unlock(OpenId(open), LockOwner(owner), ALL)
             {
                 Ok(()) | Err(nfs::Error::NotOpen) => {}

@@ -1898,8 +1898,9 @@ decided again: what it waits for may be a folder lent to the holder itself,
 asked for before the crossing and given after it. A request of which a call has
 already run cannot be made again (LINK's LOOKUP, the CLOSE of a file made by
 name): it ends its crossing and waits where it is. A request the server may
-still be running keeps its crossing until its answer is known. Either way a
-program waits no longer than the client's patience.
+still be running keeps its crossing until its answer is known. However long it
+takes, a put-off call is not given up, as by a hard mount; a signal ends one
+that did not run.
 
 **The guest's disk is full** (blocks, inodes or quota). Each change is one
 entry of the holder's log, and one place writes it: when there is no room the

@@ -191,10 +191,11 @@ impl Mount {
             self.let_go(asked.unique);
         };
         let once = nfs::Unique(asked.unique);
-        let (given, _) =
-            self.client
-                .request(once, &let_go)
-                .open_handle(&open.cred, &handle.0, open.access)?;
+        let (given, _) = self
+            .client
+            .request(once, &let_go)
+            .for_program(super::waiter(asked.request))
+            .open_handle(&open.cred, &handle.0, open.access)?;
         self.client.adopt_as(id, given)?;
         Ok(None)
     }

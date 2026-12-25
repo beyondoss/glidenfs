@@ -28,6 +28,9 @@ pub(super) struct Note {
     /// The folder to ask for once the call is over: not while a request of
     /// ours under it is at the server.
     pub(super) wants: Option<NodeId>,
+    /// Since when, and whether the length of the wait was said.
+    pub(super) put_off: Option<std::time::Instant>,
+    pub(super) told: bool,
 }
 
 /// Ids in chains that stand for a name, which is what a change of names is

@@ -11,6 +11,8 @@ mod full;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
+#[path = "lent/left.rs"]
+mod left;
 #[path = "lent/locked.rs"]
 mod locked;
 #[path = "wirefx/port.rs"]
@@ -20,6 +22,8 @@ mod rare;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "client/server.rs"]
 mod server;
+#[path = "lent/signalled.rs"]
+mod signalled;
 #[path = "lent/stale.rs"]
 mod stale;
 #[path = "lent/waiting.rs"]
@@ -436,6 +440,9 @@ fn asks_to_borrow(record: &[u8]) -> bool {
         .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
 }
 
+/// What the relay holds each request for while the file `slow` is there.
+const SLOWED: Duration = Duration::from_millis(100);
+
 /// Send `record` once the file `there` is gone.
 fn kept_while(to: Arc<Mutex<TcpStream>>, there: PathBuf, record: Vec<u8>) {
     thread::spawn(move || {
@@ -455,12 +462,16 @@ fn kept_while(to: Arc<Mutex<TcpStream>>, there: PathBuf, record: Vec<u8>) {
 /// and renewed over the same connection.
 fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     let (hold, held) = (cut.with_file_name("hold"), cut.with_file_name("held"));
+    let slow = cut.with_file_name("slow");
     let unlent = cut.with_file_name("unlent");
     let (stall, stalled) = (cut.with_file_name("stall"), cut.with_file_name("stalled"));
     let to = Arc::new(Mutex::new(to));
     while let Ok(chunk) = record(&mut from) {
         while cut.exists() {
             thread::sleep(Duration::from_millis(50));
+        }
+        if slow.exists() {
+            thread::sleep(SLOWED);
         }
         if asks_to_borrow(&chunk) && unlent.exists() {
             kept_while(Arc::clone(&to), unlent.clone(), chunk);
@@ -606,12 +617,6 @@ fn parent() -> io::Result<()> {
             rare::run(&dir, phase, server.id())?;
         }
     }
-    if wanted("silence") {
-        let way = through(server.address(), dir.join("cut"))?;
-        let c = mounted(&dir, "c", way)?;
-        rare::run(&dir, "silence", server.id())?;
-        unmounted(&dir, "c", c)?;
-    }
     if wanted("waiting") {
         let way = through(server.address(), dir.join("cut"))?;
         let w = mounted(&dir, "w", way)?;
@@ -630,11 +635,32 @@ fn parent() -> io::Result<()> {
         rare::run(&dir, "stale", server.id())?;
         unmounted(&dir, "p", p)?;
     }
+    if wanted("silence") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let c = mounted(&dir, "c", way)?;
+        rare::run(&dir, "silence", server.id())?;
+        unmounted(&dir, "c", c)?;
+        // What it was lent stands until its lease ends. A mount made now is
+        // told to wait, and does: it is not dead, and is not given up.
+        let d = mounted(&dir, "d", server.address())?;
+        fs::read_dir(dir.join("d"))?;
+        unmounted(&dir, "d", d)?;
+        println!("LENT a mount made while a silent holder's lease ran came up");
+    }
     if wanted("locked") {
         let way = through(server.address(), dir.join("cut"))?;
         let l = mounted(&dir, "l", way)?;
         rare::run(&dir, "locked", server.id())?;
         unmounted(&dir, "l", l)?;
+    }
+    if wanted("signalled") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let h = mounted(&dir, "h", way)?;
+        rare::run(&dir, "signalled", server.id())?;
+        unmounted(&dir, "h", h)?;
+    }
+    if wanted("left") {
+        left::run(&dir, server.id(), server.address())?;
     }
     if wanted("reboot") {
         fs::write(dir.join("boot-g"), "the first boot")?;

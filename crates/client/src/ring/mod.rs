@@ -411,6 +411,11 @@ impl Ring {
         newest_first.find(|s| s.boot == boot && s.mount == mount && s.unique == unique)
     }
 
+    /// The files that keep what was lost the `loss`th time, as a pattern.
+    pub fn aside(&self, loss: u64) -> PathBuf {
+        self.folder.join(format!("*.lost-{loss}"))
+    }
+
     /// What this log was lost with is kept beside it, and a new one begins
     /// under a new owner id: the server may still get an old change under the
     /// old one. Returns the new id.

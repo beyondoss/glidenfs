@@ -3,6 +3,7 @@
 use super::{
     Header, abi,
     call::Call,
+    signals::ends_wait,
     slots::{Pool, Slot},
 };
 use crate::log;
@@ -11,8 +12,16 @@ use rustix::io::Errno;
 use std::{
     collections::HashMap,
     os::fd::{AsFd, OwnedFd},
-    sync::{Arc, Mutex, MutexGuard, atomic::Ordering},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU8, Ordering},
+    },
+    thread,
+    time::Duration,
 };
+
+/// How often a signalled call that waits is looked at for a kill.
+const LOOK: Duration = Duration::from_millis(100);
 
 /// Where a request that has not been answered is.
 pub(super) enum Live {
@@ -26,6 +35,8 @@ pub(super) enum Live {
 pub(super) struct Room {
     /// By `unique`.
     pub(super) live: HashMap<u64, Live>,
+    /// A thread is looking after signalled calls that wait.
+    watching: bool,
 }
 
 /// What requests share.
@@ -81,9 +92,10 @@ impl Shared {
         self.answer(slot, abi::error_of(error), &[]);
     }
 
-    /// The request named `unique` is to stop waiting, or never to start.
-    /// False: it is not known here (yet).
-    pub(super) fn interrupt(&self, unique: u64) -> bool {
+    /// The program of the request named `unique` was signalled. If that ends
+    /// its wait ([`ends_wait`]) it stops waiting, or never starts. False: the
+    /// request is not known here (yet).
+    pub(super) fn interrupt(self: &Arc<Self>, unique: u64) -> bool {
         let slot = {
             let mut room = self.room();
             match room.live.get(&unique) {
@@ -92,10 +104,65 @@ impl Shared {
                     notes.interrupted.store(1, Ordering::Relaxed);
                     return true;
                 }
-                Some(Live::Waiting(_)) => self.unpark(&mut room, unique),
+                Some(Live::Waiting(slot)) => {
+                    if ends(slot) {
+                        self.unpark(&mut room, unique)
+                    } else {
+                        slot.notes().interrupted.store(1, Ordering::Relaxed);
+                        self.watch(&mut room);
+                        return true;
+                    }
+                }
             }
         };
         if let Some(slot) = slot {
+            self.refuse(slot, Errno::INTR);
+        }
+        true
+    }
+
+    /// The kernel says once that a program was signalled, and nothing when a
+    /// kill follows: while signalled calls wait, a thread looks.
+    fn watch(self: &Arc<Self>, room: &mut Room) {
+        if room.watching {
+            return;
+        }
+        let shared = Arc::clone(self);
+        let started = thread::Builder::new().spawn(move || while shared.end_the_killed() {});
+        match started {
+            Ok(_) => room.watching = true,
+            Err(e) => log(format_args!(
+                "a kill of a waiting program may not be seen: {e}"
+            )),
+        }
+    }
+
+    /// One look. False: no signalled call waits any more.
+    fn end_the_killed(&self) -> bool {
+        thread::sleep(LOOK);
+        let ending: Vec<Slot> = {
+            let mut room = self.room();
+            let signalled: Vec<(u64, bool)> = room
+                .live
+                .iter()
+                .filter_map(|(unique, live)| match live {
+                    Live::Waiting(slot) => {
+                        let flag = slot.notes().interrupted.load(Ordering::Relaxed);
+                        (flag != 0).then(|| (*unique, ends(slot)))
+                    }
+                    Live::Running(_) => None,
+                })
+                .collect();
+            if signalled.is_empty() {
+                room.watching = false;
+                return false;
+            }
+            let killed = signalled.into_iter().filter(|(_, ends)| *ends);
+            killed
+                .filter_map(|(unique, _)| self.unpark(&mut room, unique))
+                .collect()
+        };
+        for slot in ending {
             self.refuse(slot, Errno::INTR);
         }
         true
@@ -120,10 +187,11 @@ impl Shared {
     /// Put the request in `slot` to wait: in a parked entry if it is small and
     /// one is free, else where it is, with another buffer made ready for the
     /// readers. `Err`: its caller has given up.
-    fn park(&self, slot: Slot, unique: u64) -> Result<(), Slot> {
+    fn park(self: &Arc<Self>, slot: Slot, unique: u64) -> Result<(), Slot> {
         let mut in_place = false;
         let mut room = self.room();
-        if slot.notes().interrupted.load(Ordering::Relaxed) != 0 {
+        let signalled = slot.notes().interrupted.load(Ordering::Relaxed);
+        if signalled != 0 && ends(&slot) {
             return Err(slot);
         }
         let kept = match self.entry_for(&slot) {
@@ -144,7 +212,12 @@ impl Shared {
         };
         // It waits, so it is not what kills its servers.
         kept.notes().tries.store(0, Ordering::Relaxed);
+        // A parked copy starts with notes of its own.
+        kept.notes().interrupted.store(signalled, Ordering::Relaxed);
         room.live.insert(unique, Live::Waiting(kept));
+        if signalled != 0 {
+            self.watch(&mut room);
+        }
         drop(room);
         // Not under the room's lock: it faults a megabyte in.
         if in_place {
@@ -169,6 +242,12 @@ impl Shared {
             None
         }
     }
+}
+
+/// Whether the signalled program of the request in `slot` waits no longer.
+fn ends(slot: &Slot) -> bool {
+    slot.header()
+        .is_none_or(|header| ends_wait(header.opcode, header.pid))
 }
 
 /// One request the kernel waits on.
@@ -201,6 +280,12 @@ impl Request {
     /// The kernel's name for this request, never used twice on one mount.
     pub fn unique(&self) -> u64 {
         self.header.unique
+    }
+
+    /// Set once the program that asked is signalled, for a file system that
+    /// waits on something itself. Good until the request is answered.
+    pub fn interruption(&self) -> Option<&'static AtomicU8> {
+        Some(&self.slot.as_ref()?.notes().interrupted)
     }
 
     /// A process that died held this request: it may have run, and have been

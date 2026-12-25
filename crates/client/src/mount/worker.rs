@@ -116,6 +116,8 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
         patience: settings.patience,
         unanswered: unanswered.iter().copied().map(nfs::Unique).collect(),
     };
+    // Up: what it waits for from here on is the server, however long.
+    fuse::up(&device)?;
     let client = Arc::new(Client::connect(config, held).map_err(io::Error::other)?);
     let clock = glidenfs_kernels::ownership::holder::Clock {
         now: Default::default(),
@@ -129,5 +131,7 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     let mount = Mount::new(client, owner_state, name, notifier)?;
     mount.lend(settings.route, owner)?;
     mount.find_root(&folder)?;
-    fuse::serve(device, FUSE, mount)
+    fuse::serve(device, FUSE, Arc::clone(&mount))?;
+    mount.leave();
+    Ok(())
 }

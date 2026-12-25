@@ -39,8 +39,6 @@ use std::{
 const PAUSE: Duration = Duration::from_millis(10);
 /// And the longest.
 const LONGEST_PAUSE: Duration = Duration::from_secs(1);
-/// The longest a worker waits for the server to give back its root.
-const ROOT_PATIENCE: Duration = Duration::from_secs(120);
 
 /// What a request is answered with.
 #[derive(Debug)]
@@ -61,9 +59,6 @@ enum Step {
     Park { seen: u64 },
     /// The server says not now: make it again after a pause.
     Again,
-    /// [`Step::Again`] for a call that must not run twice and did not run: the
-    /// program waits no longer than the client's patience.
-    PutOff,
 }
 
 impl Step {
@@ -87,8 +82,7 @@ impl Step {
 impl From<nfs::Error> for Step {
     fn from(error: nfs::Error) -> Self {
         match error {
-            nfs::Error::Later => Self::Again,
-            nfs::Error::NotRun => Self::PutOff,
+            nfs::Error::Later | nfs::Error::NotRun => Self::Again,
             error => {
                 if !matches!(error, nfs::Error::Status { .. }) {
                     log(format_args!("the server: {error}"));
@@ -116,6 +110,17 @@ struct Asked<'c, 'r> {
     caller: Caller,
     request: &'r Request,
     once: nfs::Request<'c>,
+}
+
+fn waiter(request: &Request) -> nfs::Waiter {
+    let header = request.header();
+    nfs::Waiter {
+        unique: header.unique,
+        opcode: header.opcode,
+        node: header.nodeid,
+        pid: header.pid,
+        interrupted: request.interruption(),
+    }
 }
 
 /// One mounted export.
@@ -235,10 +240,22 @@ impl Mount {
             }
             Ok(node)
         };
-        let deadline = Instant::now() + ROOT_PATIENCE;
+        // A server that says to ask again is waited for: whoever holds what it
+        // waits on lets go, or its lease ends.
+        let waiter = nfs::Waiter {
+            unique: 0,
+            opcode: fuse::opcode::LOOKUP,
+            node: ROOT.0,
+            pid: 0,
+            interrupted: None,
+        };
+        let (began, mut told) = (Instant::now(), false);
         let node: nfs::Node = loop {
             match find() {
-                Err(nfs::Error::Later) if Instant::now() < deadline => thread::sleep(PAUSE),
+                Err(nfs::Error::Later) => {
+                    self.client.put_off_for(&waiter, began.elapsed(), &mut told);
+                    thread::sleep(PAUSE);
+                }
                 found => break found.map_err(|e: nfs::Error| io::Error::other(e))?,
             }
         };
@@ -262,7 +279,10 @@ impl Mount {
             unique,
             caller: Caller::new(header.pid, header.uid, header.gid),
             request: &request,
-            once: self.client.request(Unique(unique), &let_go),
+            once: self
+                .client
+                .request(Unique(unique), &let_go)
+                .for_program(waiter(&request)),
         };
         let handled = match self.replayed(&asked, &call) {
             Some(handled) => handled,
@@ -270,7 +290,6 @@ impl Mount {
         };
         let step = match handled {
             Ok(reply) => Step::Done(reply),
-            Err(Step::PutOff) if self.out_of_patience(unique) => Step::fail(Errno::IO),
             Err(step) => step,
         };
         let pause = |tries: u32| PAUSE.saturating_mul(1 << tries.min(7)).min(LONGEST_PAUSE);
@@ -297,18 +316,21 @@ impl Mount {
                 drop(asked);
                 self.park(request, seen);
             }
-            Step::Again | Step::PutOff => {
+            Step::Again => {
                 drop(asked);
                 // The server may be waiting for a folder lent to this program:
                 // the call that waits holds none. Made again, it is decided
                 // again.
                 let free = self.let_go(unique);
-                // The server said something else: what it put off, it ran.
-                if matches!(step, Step::Again) {
-                    self.remember(unique, |note| note.put_off = None);
-                }
-                let tries = self.note(unique).tries;
-                self.remember(unique, |note| note.tries = tries.saturating_add(1));
+                let mut note = self.note(unique);
+                let tries = note.tries;
+                let since = *note.put_off.get_or_insert_with(Instant::now);
+                self.client
+                    .put_off_for(&waiter(&request), since.elapsed(), &mut note.told);
+                self.remember(unique, |kept| {
+                    kept.tries = tries.saturating_add(1);
+                    (kept.put_off, kept.told) = (note.put_off, note.told);
+                });
                 let Some(waiting) = request.wait() else {
                     return self.over(unique);
                 };
@@ -340,18 +362,6 @@ impl Mount {
     fn over(&self, unique: u64) {
         self.ruled(unique);
         self.answered(unique);
-    }
-
-    /// Whether `unique` has been put off for as long as a program waits.
-    fn out_of_patience(&self, unique: u64) -> bool {
-        let now = Instant::now();
-        let mut since = now;
-        self.remember(unique, |note| since = *note.put_off.get_or_insert(now));
-        let out = now.duration_since(since) >= self.client.patience();
-        if out {
-            log(format_args!("the server: a call it put off for too long"));
-        }
-        out
     }
 
     /// The program has its answer to `unique`: its entry may leave the ring.

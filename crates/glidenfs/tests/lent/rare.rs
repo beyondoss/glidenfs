@@ -823,8 +823,14 @@ fn after_reboot(holder: &Path, export: &Path) -> io::Result<()> {
         {
             break;
         }
+        // Names and lengths: what is missing matters, not the bytes.
+        let lengths = || {
+            found
+                .as_ref()
+                .map(|f| f.iter().map(|(n, b)| (n, b.len())).collect::<Vec<_>>())
+        };
         check(
-            || format!("after the boot: {found:?}"),
+            || format!("after the boot: {:?}", lengths()),
             began.elapsed() < LONG,
         )?;
         thread::sleep(Duration::from_millis(200));
@@ -915,6 +921,10 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "silence" => lost_to_silence(dir, &dir.join("c").join("silent"), &in_b("silent")),
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),
+        "left" => super::left::written(&dir.join("e").join("left")),
+        "signalled" => super::signalled::program(dir),
+        "backlog" => super::left::backlog(dir),
+        "cut-off" => super::left::cut_off(&dir.join("e").join("cut-off")),
         "before-forgotten" => before_forgotten(&in_a("forgotten")),
         "lost-forgotten" => lost_forgotten(dir, &in_a("forgotten")),
         "after-forgotten" => after_forgotten(&in_a("forgotten"), &export.join("forgotten")),

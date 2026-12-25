@@ -16,13 +16,21 @@ use glidenfs_kernels::ownership::{
 use glidenfs_wire::owner::{AdoptLock, Adopted, Change, Made, Object, OwnerId, SessionId};
 use std::{
     io,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::Ordering,
+        mpsc::{self, Receiver, RecvTimeoutError},
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How often a mount without a link looks whether it may have the next.
 const RENEWAL: Duration = Duration::from_millis(100);
+/// The longest an unmount waits on a server that takes nothing more.
+const LEAVE: Duration = Duration::from_secs(10);
+/// How often an unmount looks whether the server took something more.
+const LOOK: Duration = Duration::from_millis(100);
 
 /// The link must not keep the mount alive.
 struct Lent(Weak<Mount>);
@@ -130,6 +138,69 @@ impl Mount {
             return Ok(None);
         }
         Ok(Some(self.owner.id()))
+    }
+
+    /// The file system is unmounted: give what is lent back and end the
+    /// session, so that the next mount is answered at once. It takes as long
+    /// as the server goes on taking it; one that takes nothing more for
+    /// [`LEAVE`] is left to the lease.
+    pub fn leave(self: &Arc<Self>) {
+        let (done, told) = mpsc::channel();
+        let mount = Arc::clone(self);
+        let link = lock(&self.link).clone();
+        let line = link.clone();
+        let left = thread::Builder::new().spawn(move || {
+            if line.is_none_or(|link| link.leave()) {
+                // Nobody listens once it is given up.
+                let _ = done.send(mount.client.depart());
+            }
+        });
+        let why = match left {
+            Ok(_thread) => self.while_taken(&told),
+            Err(e) => Some(e.to_string()),
+        };
+        let Some(why) = why else {
+            return;
+        };
+        if let Some(link) = link {
+            link.stop();
+        }
+        self.client
+            .counts
+            .left_unfinished
+            .fetch_add(1, Ordering::Relaxed);
+        log(format_args!(
+            "unmounted without a goodbye ({why}); the lease ends what is held, \
+             and what was not fsynced stays in the log"
+        ));
+    }
+
+    /// Wait for the goodbye as long as something of it gets done. `None`: it
+    /// is said; else why not.
+    fn while_taken(&self, told: &Receiver<nfs::Result<()>>) -> Option<String> {
+        let left = || {
+            let progress = self.owner.progress();
+            let grants = self.owner.holder(|h| h.grants.len());
+            let opens = self.client.open_count();
+            (progress.applied, progress.base, grants, opens)
+        };
+        let (mut last, mut since) = (left(), Instant::now());
+        loop {
+            match told.recv_timeout(LOOK) {
+                Ok(Ok(())) => return None,
+                Ok(Err(e)) => return Some(e.to_string()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Some("the link ended first".to_owned());
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let now = left();
+            if now != last {
+                (last, since) = (now, Instant::now());
+            } else if since.elapsed() >= LEAVE {
+                return Some(format!("the server took nothing more for {LEAVE:?}"));
+            }
+        }
     }
 
     /// A link for `owner`, which is now the mount's.
