@@ -2361,6 +2361,28 @@ before its address is changed, so a changed counter stops every local answer
 and every send until the platform says which this is. The one that slept keeps
 what it has and renews before it answers alone; a copy takes a new id.
 
+The counter is loaded again inside the holder's lock before each local answer,
+and compared before each record is written to the server. The platform speaks
+through [`Platform`](crates/client/src/platform.rs), which the process holding
+the mount takes before it supervises: `prepare_sleep(patience)` and
+`woke(copy)` write a word into a page of the memory file, on which a worker's
+thread sleeps (a futex). A word a dead worker had not finished is its
+successor's, and a sleep stands, in every worker and link, until `woke`. A
+changed counter with no word for 5 s is a copy. The guest kernel is told to
+forget every node when the link first sees the counter moved, and again when
+the holder is told, so what it cached before the stop goes. The one who mounts says which machine this is
+(`mount::Snapshots`): `Told(/dev/vmclock0)`, or `Never` for one that is never
+snapshotted. A mount that is `Told` and cannot read the page says so in one
+line and borrows no folder.
+
+A copy also starts with the original's NFS session and client name, so while the
+word is out every new NFS call waits (at most 10 s), and a copy takes a random
+client name, kept in the ring's folder, and a new session before its next call.
+A call out when the snapshot was taken is never sent on the original's session
+again, so it cannot be answered from that session's reply cache: one that may be
+made twice is made anew on the copy's session, and any other fails to its caller
+and is counted (`Counts::abandoned`).
+
 ### What a holder answers that the server could refuse
 
 A change a holder has answered and the server then refuses ends its log, so

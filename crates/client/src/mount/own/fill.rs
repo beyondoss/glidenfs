@@ -254,6 +254,10 @@ impl Mount {
         let Some(link) = lock(&self.link).clone() else {
             return true;
         };
+        // Without the platform's counter a restore would go unnoticed.
+        if self.platform.get().is_some_and(|(_, borrows, _)| !borrows) {
+            return true;
+        }
         let (handle, given) = {
             let state = self.owner.state();
             let holder = state.owned.holder();

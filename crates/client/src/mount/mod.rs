@@ -11,7 +11,8 @@ mod replay;
 mod rule;
 mod worker;
 
-pub use worker::{BOOT_ID, FUSE, Settings, attach, work};
+pub use crate::platform::{Platform, Snapshots, VMCLOCK};
+pub use worker::{BOOT_ID, FUSE, Settings, attach, platform, work};
 
 use caller::Caller;
 
@@ -31,6 +32,7 @@ use rustix::io::Errno;
 use std::{
     collections::HashMap,
     io,
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock, Weak},
     thread,
     time::{Duration, Instant},
@@ -172,6 +174,9 @@ pub struct Mount {
     later: OnceLock<later::Later>,
     pages: OnceLock<pages::Pages>,
     link: Mutex<Option<Arc<crate::link::Link>>>,
+    /// The platform's word, whether a folder may be borrowed at all, and the
+    /// folder a copy keeps its new name in.
+    platform: OnceLock<(Platform, bool, PathBuf)>,
     /// Held, one for each folder, while its names are learnt.
     filling: Mutex<HashMap<NodeId, Arc<Mutex<()>>>>,
     /// When each folder was last asked for, and how many grants had been
@@ -206,6 +211,7 @@ impl Mount {
             later: OnceLock::new(),
             pages: OnceLock::new(),
             link: Mutex::default(),
+            platform: OnceLock::new(),
             filling: Mutex::default(),
             asked: Mutex::default(),
         });

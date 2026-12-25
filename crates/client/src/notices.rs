@@ -8,7 +8,7 @@ use std::{
     sync::{Condvar, Mutex, PoisonError},
 };
 
-/// Folders whose kept listings are to go. A set: saying it twice is one
+/// Nodes whose kept listings, attributes and pages are to go. A set: saying it twice is one
 /// notice, so it never holds more than there are nodes and no one waits for
 /// room.
 #[derive(Default)]

@@ -185,6 +185,9 @@ pub struct Counts {
     pub orphans: AtomicU64,
     /// Calls the server put off long enough to be said.
     pub put_off_long: AtomicU64,
+    /// Calls out when the machine was copied that may not be made twice: each
+    /// failed to its caller.
+    pub abandoned: AtomicU64,
     /// Unmounts that ended before the server had heard everything.
     pub left_unfinished: AtomicU64,
 }
@@ -192,8 +195,13 @@ pub struct Counts {
 /// A client of one export.
 pub struct Client {
     channel: conn::Channel,
-    owner: Vec<u8>,
+    owner: Mutex<Vec<u8>>,
+    /// Says calls wait: the platform resumed this machine, and nobody has
+    /// said yet whether it is a copy.
+    unworded: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     verifier: u64,
+    /// Sessions of the machine this one is a copy of: nothing is sent on them.
+    disowned: Mutex<Vec<SessionId>>,
     patience: Duration,
     store: Arc<dyn Store>,
     slots: Arc<session::Slots>,
@@ -214,10 +222,18 @@ pub struct Client {
 impl Client {
     /// Connect, resuming the session `store` holds or establishing one.
     pub fn connect(config: Config, store: Arc<dyn Store>) -> Result<Self> {
+        Self::connect_while(config, store, false)
+    }
+
+    /// [`Client::connect`], or with `unworded` the same while the platform's
+    /// word is out: then nothing is sent on the session held.
+    pub fn connect_while(config: Config, store: Arc<dyn Store>, unworded: bool) -> Result<Self> {
         let held = store.session();
         let client = Self {
             channel: conn::Channel::new(config.route, config.patience),
-            owner: config.owner,
+            owner: Mutex::new(config.owner),
+            unworded: OnceLock::new(),
+            disowned: Mutex::default(),
             verifier: config.verifier,
             patience: config.patience,
             store: Arc::clone(&store),
@@ -235,10 +251,13 @@ impl Client {
             let mut session = lock(&client.session);
             client.establish(&mut session)?;
         }
-        if client.session()?.limits.is_none() {
-            client.patiently(|| client.read_limits())?;
+        // An orphan left open is reclaimed or dropped with the next session.
+        if !unworded {
+            if client.session()?.limits.is_none() {
+                client.patiently(|| client.read_limits())?;
+            }
+            client.close_orphans(&config.unanswered)?;
         }
-        client.close_orphans(&config.unanswered)?;
         Ok(client)
     }
 

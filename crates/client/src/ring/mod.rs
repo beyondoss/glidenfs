@@ -18,7 +18,7 @@ mod disk;
 mod files;
 mod format;
 
-pub use disk::{Booted, folder, identity, no_room};
+pub use disk::{Booted, client_name, folder, identity, new_client_name, no_room};
 pub use files::Plan;
 
 use glidenfs_kernels::ownership::{Boot, GrantId, NodeId, OwnerId, Position};

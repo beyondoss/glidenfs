@@ -12,7 +12,7 @@ use super::{
     rpc::Cred,
     store::{Kept, KeptRef, Session, SessionId, Unique},
 };
-use crate::sync::lock;
+use crate::{log, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
     status::{MISORDERED, OK},
@@ -183,6 +183,11 @@ pub(super) struct Sent {
 }
 
 impl Pending {
+    /// The session the request is made under.
+    pub(super) fn session(&self) -> SessionId {
+        self.sent.ticket.session
+    }
+
     /// The slot and the sequence number the request took.
     pub(super) fn used(&self) -> (u32, u32) {
         (self.sent.ticket.slot, self.sent.ticket.sequence)
@@ -389,7 +394,21 @@ impl Client {
     /// Send `pending`'s bytes; a failure is told by [`Client::finish`].
     pub(super) fn transmit(&self, pending: &mut Pending) {
         let Pending { slot, sent } = pending;
-        let done = slot.send(self, &sent.cred, sent.request.bytes());
+        // Sent again, a request of the original's session would be answered
+        // from its reply cache.
+        let done = if !self.worded() {
+            Err(Lost {
+                error: io::ErrorKind::TimedOut.into(),
+                first: false,
+            })
+        } else if self.disowned(sent.ticket.session) {
+            Err(Lost {
+                error: io::ErrorKind::NotConnected.into(),
+                first: false,
+            })
+        } else {
+            slot.send(self, &sent.cred, sent.request.bytes())
+        };
         if let Err(lost) = done {
             self.failed(&lost);
             sent.failure = Some(lost);
@@ -431,6 +450,9 @@ impl Client {
                 Some(lost) => Err(lost),
                 None => pending.slot.receive().inspect_err(|e| self.failed(e)),
             };
+            if self.disowned(pending.sent.ticket.session) {
+                return Ok(self.left_behind(&pending.sent));
+            }
             let sent = &mut pending.sent;
             let (seen, reply) = match received {
                 Ok(reply) => {
@@ -483,6 +505,23 @@ impl Client {
                 }
             }
             self.transmit(pending);
+        }
+    }
+
+    /// A call out when the machine was copied. It never goes on that session
+    /// again: one that may be made twice is made anew on the copy's, and any
+    /// other fails, as after a lost session.
+    fn left_behind(&self, sent: &Sent) -> Finished {
+        let repeatable = sent.class == Class::Repeatable;
+        if !repeatable {
+            self.counts.abandoned.fetch_add(1, Ordering::Relaxed);
+            log(format_args!(
+                "a call out when this machine was copied failed: it may not be made twice"
+            ));
+        }
+        Finished::Gone {
+            old: sent.ticket.session,
+            repeatable,
         }
     }
 

@@ -120,6 +120,9 @@ impl Owned {
         }
         if side.generation != side.h.generation {
             out.push(Action::Wake(h));
+            if s.no_word {
+                out.push(Action::NoWord(h));
+            }
         }
         if side.h.written.0 < holder::log_end(&side.h).0 {
             out.push(Action::Written(h));

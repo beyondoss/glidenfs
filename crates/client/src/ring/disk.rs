@@ -18,6 +18,8 @@ use std::{
 const IDENTITY: &str = "owner";
 /// Where the id given up is in it.
 const SPENT: u64 = 16;
+/// The file of the name a copy of a machine took at the server.
+const CLIENT: &str = "client";
 /// The file that numbers the guest's boots.
 const BOOT: &str = "boot";
 /// The file [`Ring::room`] tries a segment's room with.
@@ -115,6 +117,28 @@ pub fn identity(folder: &Path, first: OwnerId) -> io::Result<OwnerId> {
     // Kept again: the worker that wrote it may have died before its sync.
     keep_if_room(folder, IDENTITY, &owner.0.to_le_bytes())?;
     Ok(owner)
+}
+
+/// The name `folder`'s machine took at the server, if it is a copy.
+pub fn client_name(folder: &Path) -> io::Result<Option<[u8; 16]>> {
+    let Some(found) = kept(&folder.join(CLIENT))? else {
+        return Ok(None);
+    };
+    let found = found.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a client name of another length",
+        )
+    })?;
+    Ok(Some(found))
+}
+
+/// A name no other machine has, kept in `folder` if the disk has room.
+pub fn new_client_name(folder: &Path) -> io::Result<[u8; 16]> {
+    let mut bytes = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    keep_if_room(folder, CLIENT, bytes)?;
+    Ok(bytes)
 }
 
 /// The owner id kept in `folder`, and the one given up there.

@@ -73,6 +73,9 @@ pub trait Host: Send + Sync {
     fn session(&self) -> Option<SessionId>;
     /// The server no longer knows session `old`: make another.
     fn session_gone(&self, old: SessionId);
+    /// This machine is a copy of the one the calls were made from: before the
+    /// next, be another client of the server.
+    fn copied(&self) {}
     /// The time and the platform's generation.
     fn clock(&self) -> Clock;
     /// The holder's own chain of the folder lent in answer to a GRANT of
@@ -234,6 +237,13 @@ impl Link {
         }
     }
 
+    /// The sandbox is to sleep, as [`Link::prepare_sleep`] says, with nobody
+    /// waiting for it.
+    pub(crate) fn sleep(&self) {
+        lock(&self.talk).sleep();
+        self.owner.poke();
+    }
+
     /// The platform's word after a resume: this is the sandbox that slept, or
     /// a copy of it. A copy's link ends without a byte sent under the old id.
     pub fn woke(&self, copy: bool) -> io::Result<()> {
@@ -310,6 +320,7 @@ impl Link {
             // What moves the count past this and our own events came from
             // elsewhere, and is looked at before any wait.
             let before = self.owner.changes();
+            let generation = self.host.clock().generation;
             let mut talk = lock(&self.talk);
             let events = talk.events();
             let turn = talk.turn(&self.owner, self.host.as_ref());
@@ -333,7 +344,14 @@ impl Link {
                     return;
                 }
             };
-            let sent = records.iter().try_for_each(|r| write.write_all(r));
+            let sent = records.iter().try_for_each(|r| {
+                // The last step before every send: the sandbox may have been
+                // restored since the records were made.
+                if self.host.clock().generation != generation {
+                    return Err(io::Error::other("restored with records unsent"));
+                }
+                write.write_all(r)
+            });
             if let Err(e) = sent {
                 log(format_args!("owner link: {e}"));
                 return;

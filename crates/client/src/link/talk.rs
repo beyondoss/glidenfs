@@ -46,6 +46,10 @@ pub(crate) const SILENCE: Duration = Duration::from_secs(30);
 /// The longest the sender sleeps: what else it watches (silence, the clock's
 /// generation, the session) is coarser than this.
 const IDLE: Duration = Duration::from_secs(1);
+/// How long the platform may take to say what a changed generation was before
+/// the holder takes itself for a copy. Nothing is answered alone or sent while
+/// it is waited for.
+const WORD: Duration = Duration::from_secs(5);
 
 /// What to do with the connection.
 pub(super) enum Turn {
@@ -168,6 +172,8 @@ pub(super) struct Talk {
     released_out: BTreeSet<GrantId>,
     wanted: VecDeque<Handle>,
     sleep: Sleep,
+    /// A generation the holder was not told about, and since when.
+    unworded: Option<(u64, Instant)>,
     hold_until: Millis,
     hold_ms: u64,
     /// Since the oldest call out, or the last reply.
@@ -267,6 +273,7 @@ impl Talk {
             released_out: BTreeSet::new(),
             wanted: VecDeque::new(),
             sleep: Sleep::Awake,
+            unworded: None,
             hold_until: Millis(0),
             hold_ms: HOLD_MS,
             heard: Instant::now(),
@@ -297,6 +304,10 @@ impl Talk {
 
     pub(super) fn woke(&mut self, owner: &Owner, host: &dyn Host, copy: bool) -> io::Result<()> {
         self.sleep = if copy { Sleep::Awake } else { Sleep::Waking };
+        // Before the event lets anything go on.
+        if copy {
+            host.copied();
+        }
         self.event(owner, host, Event::Woke { copy })
     }
 
@@ -422,11 +433,15 @@ impl Talk {
             self.wait_longer(Duration::from_millis(lease.0));
             return Ok(Turn::Silent);
         }
-        let mut out = std::mem::take(&mut self.ready);
         let clock = host.clock();
         let (generation, boot, base) = owner.holder(|h| (h.generation, h.boot, h.base));
         // Restored or copied, and nobody has said which: not a byte.
-        if self.ended.is_some() || clock.generation != generation || clock.now < self.hold_until {
+        if clock.generation != generation {
+            self.unworded(owner, host, clock.generation)?;
+            return Ok(Turn::Send(Vec::new()));
+        }
+        let mut out = std::mem::take(&mut self.ready);
+        if self.ended.is_some() || clock.now < self.hold_until {
             return Ok(Turn::Send(out));
         }
         let Some(session) = host.session() else {
@@ -487,6 +502,27 @@ impl Talk {
         }
         self.asks(&mut out, session, clock, base)?;
         Ok(Turn::Send(out))
+    }
+
+    /// The generation moved. If the platform does not say what that was, this
+    /// is a copy: the safe word, which only costs what was unsent.
+    fn unworded(&mut self, owner: &Owner, host: &dyn Host, moved: u64) -> io::Result<()> {
+        match self.unworded {
+            Some((generation, since)) if generation == moved => {
+                if self.ended.is_none() && since.elapsed() >= WORD {
+                    log(format_args!(
+                        "owner link: restored or copied, and no word in {} s: taken for a copy",
+                        WORD.as_secs()
+                    ));
+                    self.woke(owner, host, true)?;
+                }
+            }
+            _ => {
+                self.unworded = Some((moved, Instant::now()));
+                owner.stopped();
+            }
+        }
+        Ok(())
     }
 
     fn hello(

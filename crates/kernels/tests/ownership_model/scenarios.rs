@@ -140,6 +140,7 @@ fn pauses() {
         writes: 2,
         ticks: 2,
         pauses: 1,
+        no_word: true,
         eager: true,
         ..NOTHING
     };
@@ -157,6 +158,7 @@ fn copies() {
         writes: 2,
         ticks: 2,
         copies: 1,
+        no_word: true,
         eager: true,
         ..NOTHING
     };

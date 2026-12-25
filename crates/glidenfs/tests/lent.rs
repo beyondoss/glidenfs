@@ -389,6 +389,7 @@ fn worker(dir: &Path) -> io::Result<()> {
             } else {
                 mount::BOOT_ID.into()
             },
+            snapshots: mount::Snapshots::Never,
         },
     )
 }

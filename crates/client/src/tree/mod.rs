@@ -377,6 +377,11 @@ impl Tree {
         })
     }
 
+    /// Every node the kernel may know.
+    pub fn every(&self) -> impl Iterator<Item = NodeId> {
+        self.nodes.keys().copied()
+    }
+
     /// What `name` of `folder` is.
     pub fn find(&self, folder: NodeId, name: &[u8]) -> Find {
         let Some(known) = self.nodes.get(&folder) else {
