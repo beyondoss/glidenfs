@@ -38,62 +38,6 @@ fn left_plain(
     forced.any(|open| names(open.node).iter().any(below))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ROOT: NodeId = NodeId(1);
-    const FOLDER: NodeId = NodeId(2);
-    const SIBLING: NodeId = NodeId(3);
-    const FILE: NodeId = NodeId(4);
-
-    fn open(gave_back: bool) -> HashMap<u64, Served> {
-        let served = Served {
-            node: FILE,
-            gave_back,
-        };
-        HashMap::from([(7, served)])
-    }
-
-    fn under(folder: NodeId) -> impl Fn(NodeId) -> Vec<Node> {
-        move |file| vec![vec![ROOT, folder, file]]
-    }
-
-    #[test]
-    fn a_folder_and_those_above_are_left_plain_while_the_open_lives() {
-        let mut opens = open(true);
-        assert!(left_plain(&[ROOT, FOLDER], &opens, under(FOLDER)));
-        assert!(left_plain(&[ROOT], &opens, under(FOLDER)));
-        opens.remove(&7);
-        assert!(!left_plain(&[ROOT, FOLDER], &opens, under(FOLDER)));
-        assert!(!left_plain(&[ROOT], &opens, under(FOLDER)));
-    }
-
-    #[test]
-    fn a_sibling_of_the_folder_may_be_asked_for() {
-        assert!(!left_plain(&[ROOT, SIBLING], &open(true), under(FOLDER)));
-    }
-
-    #[test]
-    fn an_open_that_made_nothing_be_given_back_leaves_nothing_plain() {
-        assert!(!left_plain(&[ROOT, FOLDER], &open(false), under(FOLDER)));
-    }
-
-    #[test]
-    fn a_file_renamed_out_frees_the_folder_and_takes_the_new_one() {
-        let opens = open(true);
-        assert!(!left_plain(&[ROOT, FOLDER], &opens, under(SIBLING)));
-        assert!(left_plain(&[ROOT, SIBLING], &opens, under(SIBLING)));
-    }
-
-    #[test]
-    fn any_name_of_the_file_counts() {
-        let both = |file| vec![vec![ROOT, FOLDER, file], vec![ROOT, SIBLING, file]];
-        assert!(left_plain(&[ROOT, FOLDER], &open(true), both));
-        assert!(left_plain(&[ROOT, SIBLING], &open(true), both));
-    }
-}
-
 impl Mount {
     /// What to keep before the server is asked about anything it has attributes
     /// or names of.
@@ -332,5 +276,61 @@ impl Mount {
             Find::Node(node) => Some(node),
             Find::Absent | Find::Unknown => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: NodeId = NodeId(1);
+    const FOLDER: NodeId = NodeId(2);
+    const SIBLING: NodeId = NodeId(3);
+    const FILE: NodeId = NodeId(4);
+
+    fn open(gave_back: bool) -> HashMap<u64, Served> {
+        let served = Served {
+            node: FILE,
+            gave_back,
+        };
+        HashMap::from([(7, served)])
+    }
+
+    fn under(folder: NodeId) -> impl Fn(NodeId) -> Vec<Node> {
+        move |file| vec![vec![ROOT, folder, file]]
+    }
+
+    #[test]
+    fn a_folder_and_those_above_are_left_plain_while_the_open_lives() {
+        let mut opens = open(true);
+        assert!(left_plain(&[ROOT, FOLDER], &opens, under(FOLDER)));
+        assert!(left_plain(&[ROOT], &opens, under(FOLDER)));
+        opens.remove(&7);
+        assert!(!left_plain(&[ROOT, FOLDER], &opens, under(FOLDER)));
+        assert!(!left_plain(&[ROOT], &opens, under(FOLDER)));
+    }
+
+    #[test]
+    fn a_sibling_of_the_folder_may_be_asked_for() {
+        assert!(!left_plain(&[ROOT, SIBLING], &open(true), under(FOLDER)));
+    }
+
+    #[test]
+    fn an_open_that_made_nothing_be_given_back_leaves_nothing_plain() {
+        assert!(!left_plain(&[ROOT, FOLDER], &open(false), under(FOLDER)));
+    }
+
+    #[test]
+    fn a_file_renamed_out_frees_the_folder_and_takes_the_new_one() {
+        let opens = open(true);
+        assert!(!left_plain(&[ROOT, FOLDER], &opens, under(SIBLING)));
+        assert!(left_plain(&[ROOT, SIBLING], &opens, under(SIBLING)));
+    }
+
+    #[test]
+    fn any_name_of_the_file_counts() {
+        let both = |file| vec![vec![ROOT, FOLDER, file], vec![ROOT, SIBLING, file]];
+        assert!(left_plain(&[ROOT, FOLDER], &open(true), both));
+        assert!(left_plain(&[ROOT, SIBLING], &open(true), both));
     }
 }
