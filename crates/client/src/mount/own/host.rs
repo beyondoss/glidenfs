@@ -49,6 +49,12 @@ impl link::Host for Lent {
         }
     }
 
+    fn proceed(&self) {
+        if let Some(mount) = self.0.upgrade() {
+            mount.proceed();
+        }
+    }
+
     fn clock(&self) -> Clock {
         self.0.upgrade().map_or(
             Clock {

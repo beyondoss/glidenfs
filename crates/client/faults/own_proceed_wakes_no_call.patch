@@ -1,0 +1,13 @@
+A PROCEED leaves every put-off call to its pause.
+client: mount::later::tests::a_proceed_brings_every_put_off_call_to_now
+--- a/crates/client/src/mount/later.rs
++++ b/crates/client/src/mount/later.rs
+@@ -63,7 +63,7 @@
+ 
+     fn all(&mut self) -> impl Iterator<Item = T> + use<T> {
+         self.order.clear();
+-        std::mem::take(&mut self.held).into_values()
++        BTreeMap::<u64, T>::new().into_values()
+     }
+ }
+ 

@@ -91,6 +91,8 @@ pub trait Host: Send + Sync {
     /// The server made an object again, after a crash: what was open on
     /// `old` is open on `new`.
     fn rehandled(&self, old: &Handle, new: &Handle) -> io::Result<()>;
+    /// The server says to ask again what it told to wait (PROCEED).
+    fn proceed(&self);
     /// The server has a page of it, under these stateids.
     fn adopted(&self, grant: GrantId, page: &Adopted) -> io::Result<()>;
 }

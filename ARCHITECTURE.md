@@ -2059,7 +2059,14 @@ a grant with unsent changes under it is not given back until they are sent.
 is a crossing: the holder first gives back its own grants over both ends, holds
 local calls on those names, and sends it after its log. A grant is given back once its opens and locks are adopted, nothing
 under it is unsaved, no running crossing is under it, and 500 ms have passed
-since it was recalled.
+since it was recalled. A give-back is owed only then, so the sender is never
+given one the kernel refuses; the crossing that ends, the lock that is let go
+and a call that itself took a grant back each wake it.
+
+A put-off call waits 10 ms, twice as long after each answer, up to 1 s, or
+until the server's PROCEED, which makes every put-off call of the mount at
+once, one whose answer the PROCEED overtook included. So a mount that wants a
+lent folder waits the 500 ms and one round trip more.
 
 **Nothing holds a lent folder while it waits for the server to be ready.** A
 request the server puts off ends its crossing and is made again as a new one,

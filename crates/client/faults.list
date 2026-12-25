@@ -13,3 +13,6 @@ own_follow_up_starts_over
 own_forced_open_relends
 tree_lends_by_number
 link_unplaced_grant_held
+own_call_wakes_nobody
+link_proceed_unheard
+own_proceed_wakes_no_call

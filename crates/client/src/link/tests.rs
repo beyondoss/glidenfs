@@ -512,6 +512,7 @@ struct Worker {
     adopted: Mutex<Vec<u64>>,
     /// No folder the server names is one known here.
     knows_nothing: AtomicBool,
+    proceeds: AtomicUsize,
 }
 
 impl Host for Worker {
@@ -519,6 +520,9 @@ impl Host for Worker {
         Some(SessionId([1; 16]))
     }
     fn session_gone(&self, _old: SessionId) {}
+    fn proceed(&self) {
+        self.proceeds.fetch_add(1, Ordering::SeqCst);
+    }
     fn clock(&self) -> Clock {
         Clock {
             now: now(self.origin),
@@ -617,6 +621,7 @@ impl Sandbox {
             opens: vec![7],
             adopted: Mutex::new(Vec::new()),
             knows_nothing: AtomicBool::new(false),
+            proceeds: AtomicUsize::new(0),
         });
         let identity = Identity {
             owner: OwnerId(number.to_be_bytes()),
@@ -689,7 +694,8 @@ impl Sandbox {
             },
         };
         let clock = self.worker.clock();
-        self.owner.state().call(asked, Some(draft), clock)
+        self.owner
+            .call(&mut self.owner.state(), asked, Some(draft), clock)
     }
 
     /// Write `count` files, waiting out what cannot be answered yet.
@@ -872,7 +878,10 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
                 kind: Kind::Outside,
             };
             let clock = sandbox.worker.clock();
-            let Ok(Said::After { upto, id }) = sandbox.owner.state().call(rename, None, clock)
+            let Ok(Said::After { upto, id }) =
+                sandbox
+                    .owner
+                    .call(&mut sandbox.owner.state(), rename, None, clock)
             else {
                 continue;
             };
@@ -1011,7 +1020,8 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
     };
     let clock = a.worker.clock();
     assert_eq!(
-        a.owner.state().call(asked, Some(draft), clock)?,
+        a.owner
+            .call(&mut a.owner.state(), asked, Some(draft), clock)?,
         Said::Local
     );
     until("a handle", || a.owner.state().tree.handle(made).is_some())?;
@@ -1084,5 +1094,57 @@ fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
         let entry = entry?;
         std::fs::copy(entry.path(), to.join(entry.file_name()))?;
     }
+    Ok(())
+}
+
+/// The kernel takes a grant back inside a call, with no event: the sender is
+/// woken, or it sleeps out its wait before it starts to give the grant back.
+#[test]
+fn a_call_that_takes_a_grant_back_wakes_the_sender() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "woken", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    let before = a.owner.changes();
+    let outside = Call {
+        names: vec![vec![ROOT, NodeId(2), NodeId(9)]],
+        links: 1,
+        opened: None,
+        kind: Kind::Outside,
+    };
+    let clock = a.worker.clock();
+    let answer = a.owner.call(&mut a.owner.state(), outside, None, clock)?;
+    assert_eq!(answer, Said::Wait);
+    assert!(a.owner.changes() > before, "nobody was woken");
+    Ok(())
+}
+
+#[test]
+fn a_proceed_is_passed_on() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let a = Sandbox::new(&far, "proceed", 1)?;
+    let mut call = Output::default();
+    // xid, CALL, RPC version, program, version, procedure; no credential.
+    call.words(&[
+        1,
+        0,
+        2,
+        wire::PROGRAM,
+        wire::VERSION,
+        procedure::PROCEED,
+        0,
+        0,
+        0,
+        0,
+    ]);
+    let args = wire::Proceed { handle: Bytes(b"") };
+    args.encode(&mut call)
+        .map_err(|why| io::Error::other(format!("{why:?}")))?;
+    lock(&a.link.talk).received(&a.owner, a.worker.as_ref(), &call.0)?;
+    assert_eq!(a.worker.proceeds.load(Ordering::SeqCst), 1);
     Ok(())
 }

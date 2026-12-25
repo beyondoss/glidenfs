@@ -273,6 +273,28 @@ impl Owner {
         }
     }
 
+    /// Ask the kernel about one call; a change it answers here is logged and
+    /// shown. The kernel takes a grant back, asks for a sync and unlists a
+    /// lock in a call, with no event: whoever waits in [`Owner::wait`] is woken
+    /// when this one did.
+    pub(crate) fn call(
+        &self,
+        state: &mut State,
+        asked: Call,
+        draft: Option<Draft<'_>>,
+        clock: Clock,
+    ) -> io::Result<Answer> {
+        let owes = |h: &Holder| (h.given.total(), h.wanted, log_end(h), h.locks.len());
+        let (given, wanted, end, locks) = owes(state.owned.holder());
+        let answer = state.decide(asked, draft, clock)?;
+        let now = owes(state.owned.holder());
+        // A lock listed owes nothing; one unlisted may let a grant go.
+        if (now.0, now.1, now.2) != (given, wanted, end) || now.3 < locks {
+            self.stir(state);
+        }
+        Ok(answer)
+    }
+
     /// What is owed to the server now.
     pub fn due(&self, clock: Clock) -> Vec<Due> {
         self.state().owned.due(clock)
@@ -473,9 +495,8 @@ impl State {
         Ok(())
     }
 
-    /// Ask the kernel about one call; a change it answers here is logged and
-    /// shown.
-    pub(crate) fn call(
+    /// [`Owner::call`] without the wake, which only it gives.
+    fn decide(
         &mut self,
         asked: Call,
         draft: Option<Draft<'_>>,

@@ -113,10 +113,17 @@ fn covering(grants: &Vec<Held>, node: &Node) -> (found: Option<usize>)
 
 pub(super) fn held(grants: &Vec<Held>, number: GrantId) -> (found: Option<usize>)
     ensures
-        found matches Some(i) ==> i < grants@.len() && grants@[i as int].number == number,
+        found matches Some(i) ==> i < grants@.len() && grants@[i as int].number == number && forall|
+            k: int,
+        | 0 <= k < i ==> (#[trigger] grants@[k]).number != number,
+        found is None ==> forall|k: int|
+            0 <= k < grants@.len() ==> (#[trigger] grants@[k]).number != number,
 {
     let mut i: usize = 0;
     while i < grants.len()
+        invariant
+            i <= grants.len(),
+            forall|k: int| 0 <= k < i ==> (#[trigger] grants@[k]).number != number,
         decreases grants.len() - i,
     {
         if grants[i].number.0 == number.0 {
