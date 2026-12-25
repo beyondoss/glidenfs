@@ -412,6 +412,89 @@ fn mapped_while_taken_back(dir: &Path, holder: &Path, other: &Path) -> io::Resul
     Ok(())
 }
 
+/// A change the server cannot place, the folder's listing incomplete: a file
+/// the server was never asked for by name, opened here, written under a grant
+/// after one that ended and took a forgotten name of the folder with it. It
+/// reaches the server; the log is not given up.
+fn unplaced(holder: &Path, other: &Path, export: &Path) -> io::Result<()> {
+    // Behind the server's back, so that it knows no folder for any of them.
+    fs::create_dir(export)?;
+    fs::write(export.join("held"), b"")?;
+    let others: Vec<String> = (0..8).map(|i| format!("sibling{i}")).collect();
+    for name in &others {
+        fs::write(export.join(name), b"")?;
+    }
+    borrow(holder)?;
+    let held = OpenOptions::new().write(true).open(holder.join("held"))?;
+    for name in &others {
+        fs::metadata(holder.join(name))?;
+    }
+    fs::write("/proc/sys/vm/drop_caches", "3")?;
+    thread::sleep(Duration::from_secs(1));
+    // Names alone: the server is asked for none of them.
+    let listed = fs::read_dir(other)?.count();
+    check(|| format!("{listed} listed"), listed == others.len() + 1)?;
+    // Until a write is answered with the server stopped: it is then in the
+    // log. A write alone asks for the folder and lists nothing.
+    let began = Instant::now();
+    let mut written = 0u8;
+    loop {
+        check(|| "never lent again".into(), began.elapsed() < LONG)?;
+        let file = held.try_clone()?;
+        let at = u64::from(written);
+        written = written.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
+        if super::without_server(move || file.write_all_at(b"x", at))?.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    held.sync_all()?;
+    let there = fs::read(export.join("held"))?;
+    check(
+        || format!("{written} written, {} at the server", there.len()),
+        there == vec![b'x'; usize::from(written)],
+    )?;
+    println!("LENT a change the server could not place reached it");
+    nowhere(holder, export)
+}
+
+/// A file taken from the server behind the log's back: its change is lost, to
+/// its program alone, and what was logged after it reaches the server.
+fn nowhere(holder: &Path, export: &Path) -> io::Result<()> {
+    borrow(holder)?;
+    let write = |name: &str| OpenOptions::new().write(true).open(holder.join(name));
+    let (gone, stays) = (write("sibling1")?, write("sibling2")?);
+    let (first, then) = (gone.try_clone()?, stays.try_clone()?);
+    let taken = export.join("sibling1");
+    let logged = super::without_server(move || {
+        first.write_all_at(b"lost", 0)?;
+        then.write_all_at(b"kept", 0)?;
+        fs::remove_file(taken)
+    })?;
+    check(
+        || "not written with the server stopped".into(),
+        logged.is_some(),
+    )?;
+    check(|| "the lost file: fsync".into(), eio(gone.sync_all()))?;
+    check(
+        || "the lost file: write".into(),
+        eio(gone.write_all_at(b"late", 0)),
+    )?;
+    stays.sync_all()?;
+    check(
+        || "what was logged after the lost change".into(),
+        fs::read(export.join("sibling2"))? == b"kept",
+    )?;
+    fs::write(holder.join("after"), b"after")?;
+    File::open(holder.join("after"))?.sync_all()?;
+    check(
+        || "a change after the loss".into(),
+        fs::read(export.join("after"))? == b"after",
+    )?;
+    println!("LENT one file the server no longer had was lost alone");
+    Ok(())
+}
+
 fn eio(result: io::Result<()>) -> bool {
     result.is_err_and(|e| e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()))
 }
@@ -1039,6 +1122,11 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "roomy" => super::roomy::program(dir),
         "guestfull-start" => super::full::from_the_start(dir),
         "paged" => taken_back_while_listing(&in_a("paged"), &in_b("paged")),
+        "unplaced" => unplaced(
+            &in_a("unplaced"),
+            &in_b("unplaced"),
+            &export.join("unplaced"),
+        ),
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "putoff" => {

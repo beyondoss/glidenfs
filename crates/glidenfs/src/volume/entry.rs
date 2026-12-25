@@ -130,7 +130,17 @@ impl Volume {
         };
         for (object, into) in [(first, &mut placed.first), (second, &mut placed.second)] {
             if let Some(object) = object {
-                match self.placed(lent, object)? {
+                let located = match self.placed(lent, object) {
+                    // Gone, and no log of ours removed it. Of data that is one
+                    // file's loss: the holder looks for it, and finding it
+                    // nowhere sends the rest on. A change refused here ends
+                    // the whole log.
+                    Err(STALE) if matches!(change, C::Write { .. } | C::Setattr { .. }) => {
+                        Located::Unplaced
+                    }
+                    located => located?,
+                };
+                match located {
                     Located::At(target) => *into = Some(target),
                     Located::Unplaced => return Ok(Placing::Unplaced),
                     Located::Gone => return Ok(Placing::Gone),
@@ -339,7 +349,7 @@ impl Volume {
         }
         lent.owners
             .reached
-            .named(OwnerId(lent.owner), id, (lent.grant, into));
+            .found(OwnerId(lent.owner), id, (lent.grant, into));
         Ok(())
     }
 
@@ -348,7 +358,7 @@ impl Volume {
         lent.owners.parents.forget(file);
         lent.owners
             .reached
-            .named(OwnerId(lent.owner), file, (lent.grant, into));
+            .found(OwnerId(lent.owner), file, (lent.grant, into));
     }
 
     /// `file` lost a name in `folder`: where any other is, is not known.
@@ -407,7 +417,7 @@ impl Volume {
         lent.owners.parents.remember(made, folder, stamp);
         lent.owners
             .reached
-            .named(OwnerId(lent.owner), made, (lent.grant, folder));
+            .found(OwnerId(lent.owner), made, (lent.grant, folder));
         lent.made.created(id, lent.at, made);
         Ok(made)
     }

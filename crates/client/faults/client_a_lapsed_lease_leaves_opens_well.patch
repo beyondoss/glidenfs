@@ -1,0 +1,15 @@
+A loss of the log leaves the files that were open answering as if nothing was lost: fsync says OK.
+lent: silence
+diff --git a/crates/client/src/nfs/open.rs b/crates/client/src/nfs/open.rs
+index 300b1452..65b7ecab 100644
+--- a/crates/client/src/nfs/open.rs
++++ b/crates/client/src/nfs/open.rs
+@@ -242,7 +242,7 @@ impl Client {
+         let losses = self.losses();
+         let mut lost = false;
+         self.store.with_open(id, &mut |open| {
+-            lost = open.since == TAKEN || gone(open.since, losses)
++            lost = open.since == TAKEN && gone(open.since, losses)
+         });
+         lost
+     }

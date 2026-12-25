@@ -1,0 +1,23 @@
+A file the server cannot place is looked for only by the names of folders listed here: one dropped node leaves a folder unlisted, and the file is given up.
+lent: unplaced
+diff --git a/crates/client/src/mount/own/host.rs b/crates/client/src/mount/own/host.rs
+index dac32b40..cd783c55 100644
+--- a/crates/client/src/mount/own/host.rs
++++ b/crates/client/src/mount/own/host.rs
+@@ -293,6 +293,7 @@ impl Mount {
+             let names: Vec<(Handle, Vec<u8>)> = state
+                 .tree
+                 .names_of(node)
++                .filter(|(folder, _)| state.tree.names(*folder).is_some())
+                 .filter_map(|(folder, name)| Some((state.tree.handle(folder)?, name.to_vec())))
+                 .collect();
+             let folders: Vec<Handle> = state
+@@ -325,7 +326,7 @@ impl Mount {
+                 Err(Unanswered) => return Ok(Placed::Later),
+             }
+         }
+-        for folder in &folders {
++        for folder in folders.iter().take(0) {
+             let Ok(listed) = answered(self.everything(&cred, &folder.0)) else {
+                 return Ok(Placed::Later);
+             };

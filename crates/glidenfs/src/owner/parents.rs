@@ -104,7 +104,7 @@ impl Parents {
 
 /// The most files one owner's memory holds.
 const REACHED: usize = 1 << 17;
-/// A file with more names is plain NFS to a holder.
+/// The most folders one file is remembered in: the newest.
 const NAMES: usize = 2;
 
 type Folders = HashMap<ObjectId, Vec<(GrantId, ObjectId)>>;
@@ -140,18 +140,12 @@ impl Reached {
         }
     }
 
-    /// A LOOKUP found a name of `file` in `folder`.
+    /// A LOOKUP found a name of `file` in a folder, or a change of the log
+    /// gave it one there. The newest is kept: one that no longer fit would be
+    /// looked up for ever, its holder's earlier grants filling every place.
     pub(crate) fn found(&self, owner: OwnerId, file: ObjectId, at: (GrantId, ObjectId)) {
         self.with(owner, file, |folders| {
-            if !folders.contains(&at) && folders.len() < NAMES {
-                folders.push(at);
-            }
-        });
-    }
-
-    /// A change of the log gave `file` a name in `folder`.
-    pub(crate) fn named(&self, owner: OwnerId, file: ObjectId, at: (GrantId, ObjectId)) {
-        self.with(owner, file, |folders| {
+            folders.retain(|held| *held != at);
             if folders.len() >= NAMES {
                 folders.remove(0);
             }
@@ -205,6 +199,17 @@ mod tests {
 
     // Kept: which rename makes a chain wrong is not told apart, and a read that
     // overlaps one is a race no wire test can time.
+    #[test]
+    #[allow(clippy::unreachable, reason = "one byte is a handle")]
+    fn a_lookup_under_a_later_grant_is_remembered() {
+        let id = |byte| ObjectId::new(&[byte]).unwrap_or_else(|| unreachable!());
+        let (reached, owner) = (Reached::default(), OwnerId(1));
+        for grant in 1..=4 {
+            reached.found(owner, id(1), (GrantId(grant), id(2)));
+            assert_eq!(reached.of(owner, id(1), GrantId(grant)), [id(2)]);
+        }
+    }
+
     #[test]
     #[allow(clippy::unreachable, reason = "one byte is a handle")]
     fn a_kept_chain_goes_with_anything_forgotten() {
