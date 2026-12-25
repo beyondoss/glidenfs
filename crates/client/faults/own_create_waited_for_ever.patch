@@ -1,0 +1,15 @@
+A create the server says it took, with no handle, is still waited for.
+lent: unread
+diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
+index cd5893bc..bda4b4fb 100644
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -1092,7 +1092,7 @@ impl Talk {
+         if let Some(create) = create
+             && never_named(create, upto, !applied.made.is_empty())
+         {
+-            owner.unnamed(create);
++            let _ = create;
+         }
+         probe::at(probe::Point::Applied, 0);
+         self.event(owner, host, Event::Position { upto })

@@ -47,6 +47,8 @@ pub struct Owned {
     encoding: Vec<u8>,
     /// Changes the disk had no room for.
     no_room: u64,
+    /// Tries to keep the log's names that failed.
+    unrecorded: u64,
 }
 
 /// A holder with nothing in it, to stand in while the kernel has the real one.
@@ -99,6 +101,7 @@ impl Owned {
             recorded: Vec::new(),
             encoding: Vec::new(),
             no_room: 0,
+            unrecorded: 0,
         };
         if resumed {
             owned.rebuild()?;
@@ -133,7 +136,7 @@ impl Owned {
     fn rebuild(&mut self) -> io::Result<()> {
         let base = self.holder.base;
         let mut end = base;
-        for (stamp, bytes) in self.ring.sizes().filter(|(s, _)| s.position > base) {
+        for (stamp, bytes, keeps) in self.ring.sizes().filter(|(s, ..)| s.position > base) {
             if stamp.position.0 != end.0 + 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -146,6 +149,7 @@ impl Owned {
                 number: stamp.grant,
                 bytes,
                 linked: stamp.linked,
+                keeps,
             });
         }
         // What is in the ring is written. What the record says of the rest was
@@ -253,6 +257,23 @@ impl Owned {
         Ok(())
     }
 
+    /// Whether the log's owner and boot number are on disk, kept now if they
+    /// were not ([`Ring::keep_names`]). False is said and counted.
+    pub fn named(&mut self) -> bool {
+        let Err(e) = self.ring.keep_names() else {
+            return true;
+        };
+        self.unrecorded += 1;
+        // Tried again every second: said ever more rarely.
+        if self.unrecorded.is_power_of_two() {
+            crate::log(format_args!(
+                "lent: boot_unrecorded_total={}: {e}; no HELLO until the boot number is on disk, no folder is borrowed and what is logged waits",
+                self.unrecorded
+            ));
+        }
+        false
+    }
+
     /// Whether the log has room for another change ([`Ring::room`]).
     pub fn room(&mut self) -> io::Result<bool> {
         self.ring.room()
@@ -329,17 +350,17 @@ impl Owned {
         if !holder::sets_aside(&self.holder, awaited) {
             return Ok(None);
         }
-        let (losses, unsent) = (self.holder.losses, self.holder.entries.len());
+        let unsent = self.holder.entries.len();
         crate::log(format_args!(
             "LOST: {unsent} changes past position {} never reached the server, among them \
              those naming [{}]; kept in {}",
             self.holder.base.0,
             self.unsent_names().join(", "),
-            self.ring.aside(losses).display()
+            self.ring.aside().display()
         ));
         // The ring first: a death between leaves a lost holder with an empty
         // log, which is cleared again.
-        let owner = self.ring.set_aside(losses)?;
+        let owner = self.ring.set_aside()?;
         self.event(Event::Cleared, clock)?;
         Ok(Some(owner))
     }

@@ -9,6 +9,8 @@ use crate::ownership::room::{Takes, takes};
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::has_crossing;
 use super::locks::{lock_at, unlocked};
 #[cfg(verus_keep_ghost)]
 use super::log;
@@ -35,8 +37,9 @@ pub const CROSSINGS: usize = 64;
 pub enum Kind {
     Read,
     /// A change inside the holder's grants: `bytes` of data its log keeps,
-    /// and what it takes of the volume.
-    Change { bytes: u64, takes: Takes },
+    /// and what it takes of the volume. `keeps`: it deletes a file that is
+    /// open, which the server then keeps.
+    Change { bytes: u64, takes: Takes, keeps: bool },
     /// An open of a file, which the server sets aside room for.
     Open,
     /// A byte-range or whole-file lock, named by the holder. Every further
@@ -54,6 +57,8 @@ pub enum Kind {
 /// One call.
 #[derive(Debug)]
 pub struct Call {
+    /// The program's request number: a request at the server is known by it.
+    pub id: CrossId,
     /// Every name of the object, after the change for a change. A folder has
     /// one. A rename or link also gives the names it makes.
     pub names: Vec<Node>,
@@ -344,7 +349,7 @@ fn cost(kind: Kind) -> (result: Room)
         }),
 {
     match kind {
-        Kind::Change { bytes: _, takes: change } => {
+        Kind::Change { takes: change, .. } => {
             let disk = takes(change);
             Room { opens: 0, locks: 0, blocks: disk.blocks, inodes: disk.inodes }
         },
@@ -444,21 +449,47 @@ fn give_up(h: Holder, names: &Vec<Node>, cause: Cause, now: Millis) -> (result: 
     (h, any)
 }
 
+/// Where the request `id` is among those at the server.
+fn crossing_of(crossings: &Vec<Crossing>, id: CrossId) -> (result: Option<usize>)
+    ensures
+        result matches Some(i) ==> i < crossings@.len() && crossings@[i as int].id == id,
+        result is None ==> !has_crossing(crossings@, id),
+{
+    let mut i: usize = 0;
+    while i < crossings.len()
+        invariant
+            i <= crossings@.len(),
+            forall|k: int| 0 <= k < i ==> (#[trigger] crossings@[k]).id != id,
+        decreases crossings@.len() - i,
+    {
+        if crossings[i].id.0 == id.0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// To the server, after the log as it stands, holding what it names until it
 /// is done.
-fn cross(h: Holder, names: Vec<Node>, cause: Cause, now: Millis) -> (result: (Holder, Answer))
+fn cross(h: Holder, id: CrossId, names: Vec<Node>, cause: Cause, now: Millis) -> (result: (
+    Holder,
+    Answer,
+))
     requires
         inv(h),
+        !has_crossing(h.crossings@, id),
     ensures
         result.0.losses == h.losses,
         inv(result.0),
         result.1 is Wait ==> result.0.crossings == h.crossings,
-        result.1 matches Answer::After { upto, id } ==> upto.0 == end(h) && result.0.crossings@
-            == h.crossings@.push(Crossing { id, upto, names }),
+        result.1 matches Answer::After { upto, id: named } ==> named == id && upto.0 == end(h)
+            && result.0.crossings@ == h.crossings@.push(Crossing { id, upto, names }),
         result.1 is Wait || result.1 is After,
         result.0.entries == h.entries,
         result.0.locks == h.locks,
         result.0.base == h.base,
+        result.0.keeps == h.keeps,
         same_held(result.0.grants@, h.grants@),
         result.0.lost == h.lost,
         forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == h.grants@[i].opens,
@@ -467,13 +498,12 @@ fn cross(h: Holder, names: Vec<Node>, cause: Cause, now: Millis) -> (result: (Ho
     if gave {
         return (h, Answer::Wait);
     }
-    if h.crossings.len() >= CROSSINGS || h.next.0 == u64::MAX {
+    // The largest position says the server never gets it.
+    if h.crossings.len() >= CROSSINGS || log_end(&h).0 == u64::MAX {
         return (h, Answer::Wait);
     }
     let upto = log_end(&h);
     let mut h = wants(h, upto);
-    let id = h.next;
-    h.next = CrossId(id.0 + 1);
     h.crossings.push(Crossing { id, upto, names });
     (h, Answer::After { upto, id })
 }
@@ -522,6 +552,7 @@ fn append(h: Holder, entry: Entry) -> (result: Holder)
         result.locks == h.locks,
         result.grants == h.grants,
         result.lost == h.lost,
+        result.keeps == h.keeps,
 {
     let ghost before = h.entries@;
     let mut h = h;
@@ -545,7 +576,11 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         same_held(result.0.grants@, h.grants@),
         // A lost holder holds nothing: what a program does next is the
         // server's, as for plain NFS.
-        h.lost && !(asked.kind is Unlock) ==> result.1 is Server && result.0 == h,
+        h.lost && !(asked.kind is Unlock) && !has_crossing(h.crossings@, asked.id) ==> result.1 is Server
+            && result.0 == h,
+        // A request asked again gets what it had.
+        !(asked.kind is Unlock) && has_crossing(h.crossings@, asked.id) ==> result.0 == h
+            && result.1 is After,
         result.1 is Local && !(asked.kind is Unlock) ==> !h.lost && !h.rejoining && !(
         asked.kind is Outside) && clock.generation == h.generation && clock.now.0 < h.until.0
             && asked.names@.len() >= asked.links && (forall|k: int|
@@ -561,18 +596,35 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         asked.kind is Change && result.1 is Local ==> result.0.entries@.len() == h.entries@.len() + 1
             && result.0.entries@.subrange(0, h.entries@.len() as int) == h.entries@,
         !(asked.kind is Lock || asked.kind is Unlock) ==> result.0.locks == h.locks,
+        // A deleted file the server has to keep takes one of its places, and
+        // none is answered here without one.
+        asked.kind matches Kind::Change { keeps, .. } ==> (result.1 is Local ==> {
+            &&& keeps ==> h.keeps > 0
+            &&& result.0.keeps == h.keeps - if keeps {
+                1int
+            } else {
+                0int
+            }
+            &&& result.0.entries@.last().keeps == keeps
+        }),
+        !(asked.kind is Change && result.1 is Local) ==> result.0.keeps == h.keeps,
         // Nothing that changes state goes to the server except held, after
         // the log.
         !h.lost && !(asked.kind is Read || asked.kind is Unlock) ==> !(result.1 is Server),
-        result.1 matches Answer::After { upto, id } ==> upto.0 == end(h) && exists|i: int|
+        result.1 matches Answer::After { upto, id } ==> id == asked.id && (exists|i: int|
             0 <= i < result.0.crossings@.len() && (#[trigger] result.0.crossings@[i]).id == id
-                && result.0.crossings@[i].names == asked.names,
+                && result.0.crossings@[i].upto == upto && (!has_crossing(h.crossings@, id)
+                ==> result.0.crossings@[i].names == asked.names && upto.0 == end(h))),
         result.1 is Server ==> result.0 == h,
 {
     // Letting go is never refused.
     if let Kind::Unlock { id, keeps } = asked.kind {
         let back = going_back(&h.grants);
         return unlocked(h, id, keeps, back);
+    }
+    if let Some(i) = crossing_of(&h.crossings, asked.id) {
+        let upto = h.crossings[i].upto;
+        return (h, Answer::After { upto, id: asked.id });
     }
     // There is no log to go after. A file that was open at the loss is refused
     // by the shell, which asks [`super::gone`].
@@ -598,8 +650,12 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
                 return (h, Answer::Server);
             }
             let ghost before = h.crossings@;
-            let (h, answer) = cross(h, asked.names, Cause::OwnCall, clock.now);
-            assert(answer is After ==> h.crossings@[before.len() as int].names == asked.names);
+            let (h, answer) = cross(h, asked.id, asked.names, Cause::OwnCall, clock.now);
+            assert(answer is After ==> h.crossings@[before.len() as int] == Crossing {
+                id: asked.id,
+                upto: answer->upto,
+                names: asked.names,
+            });
             return (h, answer);
         },
     };
@@ -613,6 +669,18 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
             }
             return (h, Answer::Local);
         }
+    }
+    // The server has no room to keep one more deleted file: the change is
+    // made there instead, its grants given back first, as with a full grant.
+    if matches!(asked.kind, Kind::Change { keeps: true, .. }) && h.keeps == 0 {
+        let ghost before = h.crossings@;
+        let (h, answer) = cross(h, asked.id, asked.names, Cause::OtherRoom, clock.now);
+        assert(answer is After ==> h.crossings@[before.len() as int] == Crossing {
+            id: asked.id,
+            upto: answer->upto,
+            names: asked.names,
+        });
+        return (h, answer);
     }
     let cost = cost(asked.kind);
     // More than the grant has left: through the server, like the rest.
@@ -631,8 +699,12 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
                     return (h, Answer::Server);
                 }
                 let ghost before = h.crossings@;
-                let (h, answer) = cross(h, asked.names, short, clock.now);
-                assert(answer is After ==> h.crossings@[before.len() as int].names == asked.names);
+                let (h, answer) = cross(h, asked.id, asked.names, short, clock.now);
+                assert(answer is After ==> h.crossings@[before.len() as int] == Crossing {
+                id: asked.id,
+                upto: answer->upto,
+                names: asked.names,
+            });
                 return (h, answer);
             }
             h
@@ -640,7 +712,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         None => return (h, Answer::Wait),
     };
     match asked.kind {
-        Kind::Change { bytes, takes: _ } => {
+        Kind::Change { bytes, takes: _, keeps } => {
             if h.entries.len() > 0 && (full(&h, bytes) || log_end(&h).0 == u64::MAX) {
                 if h.base.0 == u64::MAX {
                     return (h, Answer::Wait);
@@ -652,8 +724,11 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
                 return (h, Answer::Wait);
             }
             let ghost before = h.entries@;
-            let h = append(h, Entry { number, bytes, linked });
+            let mut h = append(h, Entry { number, bytes, linked, keeps });
             assert(h.entries@.subrange(0, before.len() as int) =~= before);
+            if keeps {
+                h.keeps -= 1;
+            }
             (h, Answer::Local)
         },
         Kind::Lock { id } => {

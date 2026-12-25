@@ -1,12 +1,12 @@
 A create sent again is answered without the handle of what it made.
 lent: unanswered
 diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
-index c7d90327..839f7b86 100644
+index 01233ad3..32757c41 100644
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
-@@ -247,7 +247,7 @@ impl Ownership {
-         })?;
-         self.apply(&export.core, effects)?;
+@@ -246,7 +246,7 @@ impl Ownership {
+         };
+         let reply = self.start(export, owner, Boot(caller.boot), number, seq)?;
          let Reply::Apply { seq } = reply else {
 -            return not_next(reply, caller.boot, again(&made, &args.change, seq));
 +            return not_next(reply, caller.boot, again(&made, &args.change, seq).filter(|_| false));

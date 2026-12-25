@@ -13,7 +13,7 @@ use glidenfs_kernels::ownership::{
 /// One step of the model's clock: two make a lease.
 pub const TICK: u64 = LEASE.0 / 2;
 /// Owner ids of holder `h` are `h` plus multiples of this.
-const IDS: u64 = 16;
+pub const IDS: u64 = 16;
 /// The plain client's owner number.
 pub const PLAIN: u64 = 9;
 
@@ -84,6 +84,10 @@ pub struct Scenario {
     pub crashes: u8,
     /// The guest crashes and boots again, keeping all of its log or none.
     pub reboots: u8,
+    /// The file system is mounted again in the same boot, on the same log.
+    pub remounts: u8,
+    /// The mount has a new NFS client and its link's connection is kept.
+    pub forgets: u8,
     /// Holder 0 never answers a recall: it lives, sends its changes and
     /// keeps what it was lent.
     pub mute: bool,
@@ -145,6 +149,16 @@ pub struct Scenario {
     pub opens_room: u64,
     /// A program closes `f` again, and may open it again.
     pub reopens: bool,
+    /// A request at the server is sent, run and answered in steps of their
+    /// own, so a crash can fall between them.
+    pub unanswered: bool,
+    /// Files a holder's programs delete while they have them open. The
+    /// server keeps each until it is closed.
+    pub unlinks: u8,
+    /// The programs close them again.
+    pub shuts: bool,
+    /// The most of them the server keeps for one owner.
+    pub keeps_most: u64,
 }
 
 pub const NOTHING: Scenario = Scenario {
@@ -170,6 +184,8 @@ pub const NOTHING: Scenario = Scenario {
     borders: false,
     eager: false,
     reboots: 0,
+    remounts: 0,
+    forgets: 0,
     mute: false,
     fails: 0,
     postpones: 0,
@@ -192,6 +208,10 @@ pub const NOTHING: Scenario = Scenario {
     pending: false,
     opens_room: 100,
     reopens: false,
+    unanswered: false,
+    unlinks: 0,
+    shuts: false,
+    keeps_most: 0,
 };
 
 /// What the plain client does.
@@ -223,6 +243,7 @@ pub enum Msg {
         seq: u64,
         id: u8,
         at: At,
+        keep: Keep,
     },
     Sync {
         owner: u64,
@@ -237,6 +258,7 @@ pub enum Msg {
         owner: u64,
         sent: u64,
         generation: u64,
+        grants: Vec<u64>,
     },
     /// The opens and locks under a grant.
     Adopt {
@@ -244,6 +266,8 @@ pub enum Msg {
         number: u64,
         lock: bool,
         open: bool,
+        /// The deleted files its programs have open.
+        kept: BTreeSet<u8>,
     },
     Hello {
         owner: u64,
@@ -266,6 +290,7 @@ pub enum Msg {
         sent: u64,
         generation: u64,
         room: u64,
+        keeps: u64,
     },
     Position {
         h: usize,
@@ -279,8 +304,11 @@ pub enum Msg {
         h: usize,
         sent: u64,
         generation: u64,
+        recalled: Vec<u64>,
+        stale: Vec<u64>,
     },
-    Expired {
+    /// A call refused because the server does not know who sent it.
+    Unheard {
         h: usize,
     },
     Stale {
@@ -304,6 +332,17 @@ pub enum Msg {
     },
 }
 
+/// What a change does to the files the server keeps for its owner.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Keep {
+    /// Nothing.
+    No,
+    /// It deletes a file that is open: one more is kept.
+    One,
+    /// The file the change of this id deleted is closed: it goes.
+    Drop(u8),
+}
+
 /// One change to the file system.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Change {
@@ -312,6 +351,7 @@ pub struct Change {
     pub epoch: u8,
     pub id: u8,
     pub at: At,
+    pub keep: Keep,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -324,13 +364,28 @@ pub enum Paused {
     Cut,
 }
 
+/// The numbers of a program's requests: the rename sent beside the log, and
+/// any other call, which is over at once.
+pub const BORDER: CrossId = CrossId(1);
+pub const OTHER: CrossId = CrossId(2);
+
 /// A rename sent beside the log.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Cross {
-    pub upto: u64,
-    pub id: CrossId,
     /// How long its program's history was when the kernel let it go.
     pub since: usize,
+}
+
+/// A request let go to the server, where [`Scenario::unanswered`] tells its
+/// steps apart.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum Flight {
+    #[default]
+    Unsent,
+    /// The server has it and will run it.
+    Sent,
+    /// The server ran it; no answer is back.
+    Ran,
 }
 
 /// One holder, and what its programs have seen.
@@ -347,6 +402,13 @@ pub struct Side {
     /// A rename or link not yet made: sent beside the log, or, with no
     /// crossing, to be asked again.
     pub blocked: Option<(At, Option<Cross>)>,
+    /// Where the request `blocked` let go has got to.
+    pub flight: Flight,
+    /// A call of that request has run and the next one is waited for: nothing
+    /// of it runs at the server.
+    pub put_off: bool,
+    /// A successor has that request again and has not put it to the kernel.
+    pub again: bool,
     /// Names lent to the guest kernel, and until when.
     pub lent: BTreeMap<At, u64>,
     /// Its program holds `f` open.
@@ -371,6 +433,11 @@ pub struct Side {
     /// A copy that has not been told so.
     pub is_copy: bool,
     pub generation: u64,
+    /// Which boot of its guest this is, and which mount.
+    pub guest: u64,
+    pub mount: u64,
+    /// Its mount has a new NFS client that HELLO has not been said with.
+    pub anew: bool,
     /// Time its clock missed while stopped.
     pub lag: u64,
     pub asked: u8,
@@ -400,6 +467,9 @@ impl Side {
         self.want = 0;
         self.kept = None;
         self.blocked = None;
+        self.flight = Flight::Unsent;
+        self.put_off = false;
+        self.again = false;
         self.awaited = None;
         self.kept_from = 1;
     }
@@ -415,6 +485,8 @@ pub struct Left {
     pub dups: u8,
     pub crashes: u8,
     pub reboots: u8,
+    pub remounts: u8,
+    pub forgets: u8,
     pub fails: u8,
     pub postpones: u8,
     pub drifts: u8,
@@ -425,6 +497,7 @@ pub struct Left {
     pub flush_fails: u8,
     /// Days an owner can stay silent.
     pub days: u8,
+    pub unlinks: u8,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -488,6 +561,17 @@ pub struct World {
     pub linked: bool,
     pub next_id: u8,
     pub left: Left,
+    /// A delete went to the server because the holder had no room for it.
+    pub past: bool,
+    /// Deleted files the server has open for their holder: ADOPT handed
+    /// them over, and no program has closed them since.
+    pub handed: BTreeSet<u8>,
+    /// Deleted files a program closed at the server.
+    pub shut: BTreeSet<u8>,
+    /// Deleted files whose hidden name the server removed by itself.
+    pub forgotten: BTreeSet<u8>,
+    /// An ADOPT that named only forgotten files was refused.
+    pub late: bool,
     /// Set when something happened that nothing should allow.
     pub broken: Option<&'static str>,
 }
@@ -497,6 +581,14 @@ pub enum Action {
     Ask(usize, At),
     Write(usize, At),
     Border(usize, At),
+    /// A program deletes a file it has open.
+    Unlink(usize, At),
+    /// A program closes a file it deleted.
+    Shut(usize),
+    /// A program with no grant closes a deleted file it has at the server.
+    ShutHanded(usize),
+    /// The server removes the hidden names it need not keep for this owner.
+    Sweep(u64),
     Lock(usize),
     Unlock(usize),
     /// Another lock under the one listed.
@@ -525,6 +617,15 @@ pub enum Action {
     Swap,
     /// The server runs a rename sent beside the log.
     Execute(usize),
+    /// The rename leaves for the server.
+    Send(usize),
+    /// The call ran and the next one of the request is put off: the worker
+    /// waits for it, holding nothing back.
+    PutOff(usize),
+    /// Its answer arrives.
+    Returned(usize),
+    /// A successor puts the request it was left with to the kernel.
+    Replay(usize),
     Deliver(Msg),
     Dup(Msg),
     Drop(Msg),
@@ -540,6 +641,12 @@ pub enum Action {
     Answer(usize),
     /// The guest crashes and boots again, keeping all its log or none.
     Reboot(usize, bool),
+    /// The file system is mounted again, the guest not booting.
+    Remount(usize),
+    /// The mount has a new NFS client; the link's connection is kept.
+    Forget(usize),
+    /// The link sees that the session is not the one it said HELLO with.
+    Notice(usize),
     Drift,
     /// The data of every entry is in place.
     Written(usize),
@@ -566,9 +673,12 @@ impl World {
         // every write run, and run again after a restart, takes less than the
         // least a grant is made with.
         let one = takes(Takes::Write { offset: 0, len: 1 });
-        let writes = u64::from(s.writes) * (1 + u64::from(s.restarts));
+        let name = takes(Takes::Name);
+        let writes = u64::from(s.writes) * one.blocks + u64::from(s.unlinks) * name.blocks;
         assert!(
-            writes * one.blocks < LEAST.blocks && one.inodes == 0,
+            writes * (1 + u64::from(s.restarts)) < LEAST.blocks
+                && one.inodes == 0
+                && name.inodes == 0,
             "a scenario spends room that decides something"
         );
         let side = |_| Side {
@@ -577,6 +687,9 @@ impl World {
             epoch: 0,
             kept: None,
             blocked: None,
+            flight: Flight::Unsent,
+            put_off: false,
+            again: false,
             lent: BTreeMap::new(),
             open: false,
             under: None,
@@ -590,6 +703,9 @@ impl World {
             clean: false,
             is_copy: false,
             generation: 0,
+            guest: 1,
+            mount: 1,
+            anew: false,
             lag: 0,
             asked: s.asked,
             locked: false,
@@ -640,6 +756,8 @@ impl World {
                 dups: s.dups,
                 crashes: s.crashes,
                 reboots: s.reboots,
+                remounts: s.remounts,
+                forgets: s.forgets,
                 fails: s.fails,
                 postpones: s.postpones,
                 drifts: s.drifts,
@@ -649,7 +767,13 @@ impl World {
                 copies: s.copies,
                 flush_fails: s.flush_fails,
                 days: s.days,
+                unlinks: s.unlinks,
             },
+            past: false,
+            handed: BTreeSet::new(),
+            shut: BTreeSet::new(),
+            forgotten: BTreeSet::new(),
+            late: false,
             broken: None,
         }
     }
@@ -729,20 +853,39 @@ impl World {
     }
 
     pub fn drop_crossing(&mut self, h: usize) {
-        if let Some((_, Some(cross))) = self.holders[h].blocked.take() {
-            self.tell(h, holder::Event::Crossed { id: cross.id });
+        (self.holders[h].flight, self.holders[h].again) = (Flight::Unsent, false);
+        self.holders[h].put_off = false;
+        if let Some((_, Some(_))) = self.holders[h].blocked.take() {
+            self.tell(h, holder::Event::Crossed { id: BORDER });
         }
-        // Ids only tell crossings apart: start again once there are none, or
-        // the states never close.
-        if self.holders[h].h.crossings.is_empty() {
-            self.holders[h].h.next = CrossId(0);
-        }
+    }
+
+    /// Whether holder `h`'s request at the server still holds its names back.
+    pub fn holds_back(&self, h: usize) -> bool {
+        let crossings = &self.holders[h].h.crossings;
+        crossings
+            .iter()
+            .any(|c| c.id == BORDER && !c.names.is_empty())
+    }
+
+    /// As the mount does it between two calls of one request.
+    pub fn tell_ran(&mut self, h: usize) {
+        self.holders[h].put_off = true;
+        self.tell(h, holder::Event::Ran { id: BORDER });
+    }
+
+    /// What the log must hold at the server before holder `h`'s request there
+    /// goes; `None` when the holder has no record of it.
+    pub fn border_upto(&self, h: usize) -> Option<Position> {
+        let crossings = &self.holders[h].h.crossings;
+        crossings.iter().find(|c| c.id == BORDER).map(|c| c.upto)
     }
 
     /// What holder `h` answers to a call, without doing it.
     pub fn answer(&self, s: &Scenario, h: usize, at: At, kind: Kind) -> (Holder, Answer) {
         let (names, links) = World::told(s, at);
         let call = Call {
+            id: OTHER,
             names,
             links,
             opened: None,
@@ -809,6 +952,34 @@ impl World {
         }
     }
 
+    /// The deleted files the server keeps a hidden name for, with their
+    /// owners.
+    pub fn hidden(&self) -> impl Iterator<Item = (u64, u8)> + '_ {
+        let dropped = |id| self.disk.iter().any(|c| c.keep == Keep::Drop(id));
+        self.disk
+            .iter()
+            .filter(move |c| {
+                c.keep == Keep::One && !dropped(c.id) && !self.forgotten.contains(&c.id)
+            })
+            .map(|c| (c.by + IDS * u64::from(c.epoch), c.id))
+    }
+
+    /// How many deleted files the server keeps for `owner`: the hidden names
+    /// on the volume, which a restart reads again.
+    pub fn kept_by(&self, owner: u64) -> u64 {
+        self.hidden().filter(|(o, _)| *o == owner).count() as u64
+    }
+
+    /// The files `h`'s programs deleted and have not closed, oldest first.
+    pub fn deleted_open(&self, h: usize) -> impl Iterator<Item = Change> + '_ {
+        let history = &self.holders[h].history;
+        let closed = |id| history.iter().any(|c| c.keep == Keep::Drop(id));
+        history
+            .iter()
+            .filter(move |c| c.keep == Keep::One && !closed(c.id) && !self.shut.contains(&c.id))
+            .copied()
+    }
+
     /// Someone other than the owner of each grant changed `at` and all below.
     pub fn changed(&mut self, by: u64, at: At) {
         let node = at.node();
@@ -843,6 +1014,7 @@ impl World {
             epoch: 0,
             id,
             at,
+            keep: Keep::No,
         });
     }
 }

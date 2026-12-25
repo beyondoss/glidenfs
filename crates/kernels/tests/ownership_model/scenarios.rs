@@ -1,8 +1,10 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ACROSS, ALONE, ASIDE, CUT, DURABLE, ENDED, FULL, HANDED, LAPSED, LENT_AGAIN, LOCAL, LOST, OPEN,
-    RACED, REBOOTED, REOPENED, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO, check,
+    ACROSS, ALONE, ASIDE, CLOSED, CROSSED, CUT, DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK,
+    HANDED, HANDED_KEPT, KEPT, LAPSED, LATE, LENT_AGAIN, LENT_ANEW, LOCAL, LOST, OPEN, PAST, RACED,
+    REBOOTED, RECOVERED, REMOUNTED, REOPENED, REPLAYED, RESTARTED, RETURNED, REVOKED, RUNS_SWAPPED,
+    SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -72,6 +74,25 @@ fn borders() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, DURABLE, SERVED]);
+}
+
+/// A change sent to the server before the folder is lent, the grant arriving
+/// after it, and the worker killed before the answer is here: the successor
+/// does not answer it from what it was lent.
+#[test]
+fn a_crash_with_a_request_at_the_server() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 1,
+        writes: 1,
+        crashes: 1,
+        borders: true,
+        unanswered: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[REPLAYED]);
 }
 
 /// The holder crashes with changes unsent.
@@ -412,10 +433,12 @@ fn open_files() {
         asked: 1,
         writes: 1,
         opens: true,
+        fails: 1,
+        slow: true,
         eager: true,
         ..NOTHING
     };
-    check(scenario, &[SERVED, OPEN]);
+    check(scenario, &[SERVED, OPEN, LOST]);
 }
 
 /// Each renames out of its own folder into the other's.
@@ -687,4 +710,181 @@ fn a_name_that_changes_under_a_move() {
         ..NOTHING
     };
     check(scenario, &[RACED, RUNS_SWAPPED]);
+}
+
+/// Files deleted while open, one place to keep them: the next delete goes to
+/// the server, a close gives the place back, and the grant goes back with one
+/// kept.
+#[test]
+fn kept_files() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 2,
+        unlinks: 2,
+        shuts: true,
+        keeps_most: 1,
+        fsyncs: 1,
+        ..NOTHING
+    };
+    check(scenario, &[KEPT, PAST, CLOSED, GIVEN_BACK]);
+}
+
+/// A file deleted while open is handed over, the grant goes back, the program
+/// closes it and the server forgets it; an ADOPT of it comes again, late.
+#[test]
+fn kept_files_forgotten() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        unlinks: 1,
+        shuts: true,
+        keeps_most: 1,
+        dups: 1,
+        ..NOTHING
+    };
+    check(scenario, &[KEPT, HANDED_KEPT, FORGOTTEN, LATE]);
+}
+
+/// The holder's process and the server crash with files kept.
+#[test]
+fn kept_files_and_crashes() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 2,
+        unlinks: 2,
+        keeps_most: 1,
+        fsyncs: 1,
+        crashes: 1,
+        restarts: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[KEPT, PAST, RECOVERED, RESTARTED]);
+}
+
+/// The file system is mounted again in the same boot with changes applied and
+/// not yet durable, and the server restarts.
+#[test]
+fn remount_and_server() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        remounts: 1,
+        restarts: 1,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, SERVED, REMOUNTED]);
+}
+
+/// The mount has a new NFS client, holding nothing or a folder, and its link's
+/// connection is kept.
+#[test]
+fn new_client() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 2,
+        writes: 1,
+        forgets: 1,
+        ticks: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, LENT_ANEW]);
+}
+
+/// The worker dies and the lease runs out under its successor.
+#[test]
+fn crash_and_lease() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        crashes: 1,
+        ticks: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED]);
+}
+
+/// The server restarts with a rename across the grant's edge not yet made.
+#[test]
+fn restart_across_a_border() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 1,
+        writes: 2,
+        borders: true,
+        into: [Some(At::E), None],
+        restarts: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE]);
+}
+
+/// A file held open when the server restarts.
+#[test]
+fn open_and_server() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 1,
+        opens: true,
+        restarts: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[SERVED, OPEN]);
+}
+
+/// The server has given a folder away while its holder's lease ran out: the
+/// answer to the holder's RENEW says both that it lives and that the grant is
+/// gone.
+#[test]
+fn renewal_of_a_grant_gone() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 1,
+        ticks: 2,
+        looks: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED]);
+}
+
+/// A holder writes in the folder it holds while its rename of a file outside
+/// it is at the server.
+#[test]
+fn write_beside_a_rename() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        files: [&[At::F, At::G], &[]],
+        asked: 1,
+        writes: 2,
+        borders: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, CROSSED]);
 }

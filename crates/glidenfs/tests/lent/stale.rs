@@ -118,11 +118,13 @@ pub(crate) fn run(dir: &Path, mount: &Path, export: &Path) -> io::Result<()> {
     let asking = held(dir, "", move || kept.metadata())?;
     written_under("getattr", dir, &path, None, asking, &mut old)?;
 
-    // The object's attributes among those of a folder being learnt. An open
-    // made here would wait for the folder to be learnt, so the old one writes.
+    // The object's attributes among those of a folder being learnt: the first
+    // request here is its listing, the folder itself being known. An open made
+    // here would wait for the folder to be learnt, so the old one writes.
     let path = learnt.join("sub/target");
     let other = learnt.join("sub/other");
-    let asking = held(dir, "target", move || fs::metadata(other))?;
+    fs::metadata(learnt.join("sub"))?;
+    let asking = held(dir, "", move || fs::metadata(other))?;
     written_under("folder learnt", dir, &path, Some(written), asking, &mut old)?;
     check(
         || format!("old answers laid over writes: {old:?}"),

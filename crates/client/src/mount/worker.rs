@@ -11,7 +11,10 @@ use crate::{
     ring::{self, Ring},
     tree::Tree,
 };
-use glidenfs_kernels::ownership::{CAP_BYTES, CAP_ENTRIES, LEASE, LEND, OwnerId, holder::Holder};
+use glidenfs_kernels::ownership::{
+    CAP_BYTES, CAP_ENTRIES, CrossId, LEASE, LEND, OwnerId,
+    holder::{Event, Holder},
+};
 use std::{
     fs::File,
     io,
@@ -102,7 +105,7 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     let name = kept.mount()?;
     let owner = ring::identity(&settings.ring, first_owner(name))?;
     let mut ring = Ring::open(&settings.ring, owner)?;
-    let booted = ring::Booted::of(&settings.ring, &settings.boot_id, ring.latest_boot())?;
+    let booted = ring::Booted::of(&settings.ring, &settings.boot_id, name, ring.latest_boot())?;
     ring.booted(booted);
     let fresh = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, booted.number);
     let tree = Tree::open(&kept)?;
@@ -126,7 +129,11 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     };
     let owned = Owned::open(&kept, ring, fresh, clock)?;
     let owner_state = Arc::new(Owner::new(owned, tree)?);
-    owner_state.resume(name, unanswered);
+    owner_state.resume(name, unanswered.iter().copied());
+    // Before any request is served: one the guest kernel no longer has open
+    // is over, and so is what it had at the server.
+    let held = unanswered.into_iter().map(CrossId).collect();
+    owner_state.event(Event::Unanswered { held }, owner_state.clock())?;
     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
     let notifier = fuse::Notifier::new(&device)?;
     let mount = Mount::new(client, owner_state, name, notifier)?;

@@ -189,6 +189,7 @@ fn every_call_and_result_survives() -> Coded<()> {
             inodes: 4,
         },
         ids: 65_536,
+        keeps: 40_000,
     }));
     survives!(MetaArgs {
         session: SESSION,

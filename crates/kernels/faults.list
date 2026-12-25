@@ -67,6 +67,8 @@ mut_no_owner_allowance
 mut_later_forgets
 mut_ownership_any_owner
 mut_ownership_border_local
+mut_ownership_share_unchecked
+mut_ownership_room_one_client
 mut_ownership_cap_ignored
 mut_ownership_delegation_ignored
 mut_ownership_floor_ignored
@@ -82,6 +84,7 @@ mut_ownership_ends_running
 mut_ownership_release_running
 mut_ownership_applied_on_start
 mut_ownership_worker_loses_answered
+mut_ownership_ran_forgotten
 mut_ownership_boot_unchecked
 mut_ownership_lock_silent
 mut_ownership_loss_silent
@@ -95,6 +98,7 @@ mut_ownership_room_unpromised
 mut_ownership_rows_kept
 mut_ownership_unbounded_grants
 mut_ownership_unbounded_waiters
+mut_ownership_table_unbounded
 mut_ownership_forgets_all_waits
 mut_ownership_sleep_not_recalled
 mut_ownership_lapsed_taken
@@ -163,3 +167,9 @@ mut_keeps_removed
 mut_keeps_other_terms
 mut_opens_without_writing
 mut_ownership_give_back_due_blocked
+own_keeps_past_the_servers_room
+mut_ownership_keeps_unspent
+mut_ownership_forgets_open
+mut_ownership_adopt_ungranted
+own_remount_keeps_number
+own_renewed_before_gone

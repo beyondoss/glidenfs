@@ -18,7 +18,8 @@ use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, NodeId, OwnerId, Position,
     holder::{
-        Answer, Call, Clock, Due, Event, Holder, Saved, Tell, gone, heard, log_end, named_by_handle,
+        Answer, Call, Clock, Due, Event, Holder, Saved, Tell, gone, heard, log_end,
+        named_by_handle, waits,
     },
 };
 use glidenfs_wire::{
@@ -163,6 +164,11 @@ impl Owner {
         })
     }
 
+    /// Whether HELLO may be said: the number it says is on disk.
+    pub fn named(&self) -> bool {
+        self.state().owned.named()
+    }
+
     /// The count of losses, kept up with the holder's.
     pub fn losses(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.state().losses)
@@ -191,6 +197,17 @@ impl Owner {
     /// The owner id the log is under: another after a loss or a renewal.
     pub fn id(&self) -> OwnerId {
         self.state().owned.ring().owner()
+    }
+
+    /// The owner id a loss set aside, by this worker or an earlier one, whose
+    /// grants the server has not all got back.
+    pub fn spent(&self) -> io::Result<Option<OwnerId>> {
+        self.state().owned.ring().spent()
+    }
+
+    /// The server has back every grant it gave `owner`.
+    pub fn returned(&self, owner: OwnerId) -> io::Result<()> {
+        self.state().owned.ring().returned(owner)
     }
 
     /// No file a loss took is open: set the lost log aside and begin again
@@ -386,12 +403,19 @@ impl Owner {
             }
             // What was lent under a grant that is gone, however it went.
             let grants = &state.owned.holder().grants;
+            let mut ended = false;
             for (number, node) in had {
                 if !grants.iter().any(|g| g.number == number) {
+                    ended = true;
                     self.notices.forget(state.tree.listings_under(&node));
                 }
             }
             state.release()?;
+            // Names kept for a forgotten node were kept for its grant.
+            if ended {
+                let unused = state.tree.unused_nodes();
+                state.drop_unwanted(unused)?;
+            }
             self.stir(&mut state);
             let woken = if ends_waits {
                 state.ends += 1;
@@ -403,6 +427,12 @@ impl Owner {
         };
         woken.into_iter().for_each(|wake| wake());
         Ok(tell)
+    }
+
+    /// The server has taken the create at `position` and will never give a
+    /// handle for it: it is not waited for.
+    pub(crate) fn unnamed(&self, position: Position) {
+        self.state().unhandled.remove(&position);
     }
 
     /// The server's handles of objects made here. When this returns they are
@@ -468,12 +498,12 @@ impl State {
                 upto: self.bounded(upto),
             },
             // The server begins again from here: what it said before is void.
+            // It gives this to a new boot only once all it applied is durable,
+            // and every mount takes a new boot number: nothing up to here is
+            // sent again, so no handle of it is waited for.
             Event::Greeted { boot, upto } => {
                 self.said = upto;
-                Event::Greeted {
-                    boot,
-                    upto: self.bounded(upto),
-                }
+                Event::Greeted { boot, upto }
             }
             other => other,
         }
@@ -592,6 +622,7 @@ impl State {
         if self.swept != durable {
             self.swept = durable;
             self.unsynced.retain(|_, create| *create > durable);
+            self.unhandled.retain(|create, _| waits(*create, durable));
         }
         let unhandled = self.unhandled.keys().next().copied();
         let serving = &self.serving;

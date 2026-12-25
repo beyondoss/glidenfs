@@ -9,7 +9,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::room::{Disk as Free, Takes};
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, Millis, Node, NodeId, OwnerId, Principal,
+    Boot, CrossId, GrantId, Millis, Node, NodeId, OwnerId, Principal,
     holder::Room,
     server::{self, Reply, Server},
 };
@@ -150,6 +150,7 @@ impl Sandbox {
             sent: Millis(now),
             generation: 0,
             ids: u32::MAX,
+            keeps: 1 << 20,
             room,
         };
         self.owned.event(event, clock(now))?;
@@ -161,12 +162,14 @@ impl Sandbox {
         let mut file = chain.clone();
         file.push(NodeId(name));
         let asked = Call {
+            id: CrossId(name),
             names: vec![file],
             links: 1,
             opened: None,
             kind: Kind::Change {
                 bytes: 1,
                 takes: Takes::Write { offset: 0, len: 1 },
+                keeps: false,
             },
         };
         let draft = Draft {
@@ -460,6 +463,7 @@ fn two_holders_cross_into_each_other() -> io::Result<()> {
                 continue;
             }
             let rename = Call {
+                id: CrossId(u64::try_from(i).unwrap_or_default()),
                 names: vec![from.clone(), to.clone()],
                 links: 1,
                 opened: None,
@@ -570,7 +574,11 @@ fn a_lost_log_is_set_aside_under_a_new_owner() -> io::Result<()> {
     assert_eq!(a.owned.ring().stamps().count(), 0);
     let kept = std::fs::read_dir(&a.folder)?
         .filter_map(Result::ok)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "lost-1"))
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| x.to_string_lossy() == format!("lost-{:032x}", a.owner.0))
+        })
         .count();
     assert_eq!(kept, 1, "the segment is beside the new log");
     assert_eq!(a.owned.clear(false, clock(4))?, None);

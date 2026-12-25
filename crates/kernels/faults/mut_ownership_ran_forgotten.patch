@@ -1,0 +1,13 @@
+A request of which a call ran loses its record at the wait for the next one.
+verus: refused
+tests: a_request_that_ran_goes_to_the_server_though_lent_since scenarios::a_crash_with_a_request_at_the_server
+--- a/crates/kernels/src/ownership/holder/locks.rs
++++ b/crates/kernels/src/ownership/holder/locks.rs
+@@ -160,7 +160,6 @@
+         if h.crossings[i].id.0 == id.0 {
+             let mut crossing = h.crossings.remove(i);
+             crossing.names = Vec::new();
+-            h.crossings.insert(i, crossing);
+         }
+         i += 1;
+     }

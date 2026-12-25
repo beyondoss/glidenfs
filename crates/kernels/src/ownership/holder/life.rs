@@ -8,9 +8,11 @@ use super::grants::refused;
 #[cfg(verus_keep_ghost)]
 use super::log;
 use super::log::{synced, truncate};
-use super::{Holder, Tell};
+use super::{Holder, Tell, remap};
 #[cfg(verus_keep_ghost)]
 use super::{end, inv};
+#[cfg(verus_keep_ghost)]
+use super::{moved, same_crossings};
 use crate::ownership::{Boot, Millis, Position};
 
 verus! {
@@ -20,18 +22,23 @@ pub(super) fn worker_restarted(h: Holder) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
         result.base == h.base,
         result.lost == h.lost,
         result.locks == h.locks,
-        result.crossings == h.crossings,
+        moved(h.crossings@, result.crossings@, h.written.0, None, h.written.0),
         result.grants == h.grants,
         end(result) == h.written.0,
         result.entries@ == h.entries@.subrange(0, h.written.0 - h.base.0),
 {
     let keep = h.written.0 - h.base.0;
-    truncate(h, keep)
+    let end = h.written.0;
+    let mut h = truncate(h, keep);
+    // What was cut was never answered: no request waits for it.
+    h.crossings = remap(h.crossings, end, None, end);
+    h
 }
 
 /// The guest died and booted again: its grants, locks, programs and requests
@@ -42,6 +49,7 @@ pub(super) fn guest_restarted(h: Holder, kept: Position, boot: Boot, generation:
     requires
         inv(h),
     ensures
+        result.keeps <= h.keeps,
         result.losses == h.losses,
         inv(result),
         result.base == h.base,
@@ -78,6 +86,7 @@ pub(super) fn rejoined(h: Holder, boot: Boot, upto: Position, now: Millis) -> (r
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
         result.lost == h.lost,
@@ -110,16 +119,25 @@ fn fresh(h: Holder) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
         result.losses == h.losses,
         inv(result),
         result.base.0 == 0,
         result.entries@.len() == 0,
         result.grants == h.grants,
         result.locks == h.locks,
-        result.crossings == h.crossings,
+        moved(
+            h.crossings@,
+            result.crossings@,
+            if h.base.0 < u64::MAX { h.base.0 } else { (u64::MAX - 1) as u64 },
+            Some(0),
+            u64::MAX,
+        ),
         result.lost == h.lost,
 {
     let mut h = h;
+    let covered = if h.base.0 < u64::MAX { h.base.0 } else { u64::MAX - 1 };
+    h.crossings = remap(h.crossings, covered, Some(0), u64::MAX);
     h.entries = VecDeque::new();
     h.bytes = 0;
     h.base = Position(0);
@@ -137,13 +155,15 @@ pub(super) fn unknown(h: Holder) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
+        result.0.keeps <= h.keeps,
+        !h.lost && result.0.lost ==> moved(h.crossings@, result.0.crossings@, h.base.0, None, u64::MAX),
         !h.lost && result.0.lost && h.losses < u64::MAX ==> result.0.losses > h.losses,
         result.0.losses >= h.losses,
         inv(result.0),
         h.lost ==> result.0.lost && result.0.base == h.base,
         result.0.base != h.base ==> h.entries@.len() == 0 && result.0.base.0 == 0,
         result.0.locks == h.locks,
-        result.0.crossings == h.crossings,
+        same_crossings(h.crossings@, result.0.crossings@),
 {
     // It never had anything there to lose.
     if !h.rejoining && h.entries.len() == 0 && h.grants.len() == 0 && h.locks.len() == 0 {
@@ -168,12 +188,14 @@ pub(super) fn woke(h: Holder, copy: bool, generation: u64) -> (result: (Holder, 
     requires
         inv(h),
     ensures
+        result.0.keeps <= h.keeps,
+        !h.lost && result.0.lost ==> moved(h.crossings@, result.0.crossings@, h.base.0, None, u64::MAX),
         !h.lost && result.0.lost && h.losses < u64::MAX ==> result.0.losses > h.losses,
         result.0.losses >= h.losses,
         inv(result.0),
         h.lost ==> result.0.lost && result.0.base == h.base,
         result.0.base != h.base ==> h.entries@.len() == 0 && result.0.base.0 == 0,
-        result.0.crossings == h.crossings,
+        same_crossings(h.crossings@, result.0.crossings@),
         !copy ==> result.1 is Done && result.0 == (Holder {
             generation,
             until: Millis(0),
@@ -200,13 +222,15 @@ pub(super) fn expired(h: Holder, at: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
+        result.keeps == h.keeps,
+        !h.lost && result.lost ==> moved(h.crossings@, result.crossings@, h.base.0, None, u64::MAX),
         !h.lost && result.lost && h.losses < u64::MAX ==> result.losses > h.losses,
         result.losses >= h.losses,
         inv(result),
         result.base == h.base,
         result.grants@.len() == 0,
         result.locks == h.locks,
-        result.crossings == h.crossings,
+        same_crossings(h.crossings@, result.crossings@),
         h.lost ==> result.lost,
 {
     let mut h = refused(h);
@@ -219,10 +243,18 @@ pub(super) fn cleared(h: Holder) -> (result: (Holder, Tell))
     requires
         inv(h),
     ensures
+        result.0.keeps <= h.keeps,
         result.0.losses == h.losses,
         inv(result.0),
-        result.0.crossings == h.crossings,
+        same_crossings(h.crossings@, result.0.crossings@),
         !h.lost ==> result.0 == h && result.1 is Done,
+        h.lost ==> moved(
+            h.crossings@,
+            result.0.crossings@,
+            if h.base.0 < u64::MAX { h.base.0 } else { (u64::MAX - 1) as u64 },
+            Some(0),
+            u64::MAX,
+        ),
         h.lost ==> !result.0.lost && result.0.base.0 == 0 && result.1 is NewOwner,
 {
     if !h.lost {

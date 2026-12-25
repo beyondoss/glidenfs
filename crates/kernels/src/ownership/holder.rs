@@ -13,9 +13,13 @@
 //!   listed lock under it or on a linked file, to the server, then says
 //!   [`Event::Adopted`];
 //! * a request answered [`Answer::After`] is sent once the server holds `upto`
-//!   durably, is not asked again, and ends with [`Event::Crossed`], also when
-//!   it fails; one the successor of a dead worker has no record of is said
-//!   crossed by it;
+//!   durably and ends with [`Event::Crossed`], also when it fails; asked again
+//!   under the same [`Call::id`], it gets the same answer;
+//! * once a call of such a request has run and another is still to be made, it
+//!   says [`Event::Ran`] before it waits: a successor still sends the request
+//!   to the server, and nothing is held back for it;
+//! * the successor of a dead worker says [`Event::Unanswered`] with the
+//!   requests that have no answer: the others are over;
 //! * it names every lock it takes with an `id` it has not used before;
 //! * it lends the guest kernel no name or attribute for longer than `lend`,
 //!   none past `until`, and drops its cache of a node with the grant;
@@ -49,6 +53,9 @@
 //!   holding no grant, until [`Event::Cleared`];
 //! * an entry leaves the log only once it is durable and its request has its
 //!   answer ([`leaves`], [`sets_aside`]);
+//! * a change that keeps a deleted file is answered alone only while the files
+//!   the server last said it has room to keep, less every one logged since, are
+//!   not used up;
 //! * a grant is given back only with none of its changes unsent, its opens and
 //!   locks adopted, none of its locks still local, and every name lent under
 //!   it run out;
@@ -69,7 +76,11 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use grants::less_kept;
+
 use super::{Boot, CrossId, GrantId, LockId, Millis, Node, Position, is_covered};
+use crate::status::{BADSESSION, DEADSESSION, STALE_CLIENTID};
 
 mod call;
 mod due;
@@ -85,14 +96,14 @@ use super::covers;
 
 pub use call::{Answer, CROSSINGS, Call, Kind, call, changing};
 pub use due::{Due, Why, due, next_due};
-pub use keep::{heard, leaves, named_by_handle, sets_aside};
+pub use keep::{heard, leaves, named_by_handle, never_named, rolled_back, sets_aside, waits};
 pub use room::may_ask;
 #[cfg(verus_keep_ghost)]
 pub use room::{askable, held_under};
 
-use grants::{adopted, give_back, granted, recall, refused, renewed};
+use grants::{adopted, counted, give_back, granted, recall, refused, renewed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
-use locks::crossed;
+use locks::{crossed, ran, unanswered};
 use log::synced;
 use room::{closed, recounted};
 
@@ -191,6 +202,8 @@ pub struct Entry {
     pub bytes: u64,
     /// The file has several names, maybe under several grants.
     pub linked: bool,
+    /// The server keeps a file for it: one deleted while open.
+    pub keeps: bool,
 }
 
 /// A byte-range or whole-file lock taken without the server. Nobody else can
@@ -209,8 +222,10 @@ pub struct Lock {
 /// until it is done.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Crossing {
+    /// The program's request number: no two share one.
     pub id: CrossId,
-    /// The server holds this much durably before the request is sent.
+    /// The server holds this much durably before the request is sent; the
+    /// largest number: it never will.
     pub upto: Position,
     pub names: Vec<Node>,
 }
@@ -236,8 +251,6 @@ pub struct Holder {
     /// Locks taken here that only the grant still protects.
     pub locks: Vec<Lock>,
     pub crossings: Vec<Crossing>,
-    /// The next crossing's name.
-    pub next: CrossId,
     /// Changes or locks were refused: every call fails until cleared.
     pub lost: bool,
     /// How often it has been lost: never goes back. A file opened when this
@@ -267,6 +280,9 @@ pub struct Holder {
     pub given: Given,
     /// The volume's user and group ids are `0..ids`, as the last grant said.
     pub ids: u32,
+    /// How many more deleted files the server has room to keep for this
+    /// owner, whichever of its grants they are deleted under.
+    pub keeps: u64,
 }
 
 /// What the holder reads of time, with every call and event.
@@ -300,6 +316,9 @@ pub enum Event {
         generation: u64,
         room: Room,
         ids: u32,
+        /// The deleted files the server can still keep, counted after `upto`
+        /// was.
+        keeps: u64,
     },
     /// The lease was renewed by a request sent at `sent` in `generation`.
     Renewed { sent: Millis, generation: u64 },
@@ -320,6 +339,11 @@ pub enum Event {
     Adopted { number: GrantId },
     /// A request answered [`Answer::After`] is done.
     Crossed { id: CrossId },
+    /// A call of the request at the server has run, and the worker waits to
+    /// make the next one.
+    Ran { id: CrossId },
+    /// The requests a new worker found with no answer.
+    Unanswered { held: Vec<CrossId> },
     /// The server has applied this many changes.
     Position { upto: Position },
     /// The server holds this many durably.
@@ -327,7 +351,9 @@ pub enum Event {
     Stale { number: GrantId },
     /// A change could not run at the server, and none after it will.
     Failed,
-    /// HELLO of this boot was taken, and the server holds `upto` durably.
+    /// HELLO of this boot was taken. The server takes a boot above its last
+    /// only once it holds `upto` durably, and every new mount says one
+    /// ([`boot_number`]).
     Greeted { boot: Boot, upto: Position },
     /// The server holds nothing for this owner.
     Unknown,
@@ -364,6 +390,104 @@ pub open spec fn inv(h: Holder) -> bool {
     &&& h.base.0 <= h.applied.0 <= h.written.0 <= end(h)
     &&& end(h) <= u64::MAX
     &&& h.lost ==> h.grants@.len() == 0
+    &&& named_once(h.crossings@)
+}
+
+pub open spec fn named_once(crossings: Seq<Crossing>) -> bool {
+    forall|i: int, j: int|
+        0 <= i < j < crossings.len() ==> (#[trigger] crossings[i]).id != (#[trigger] crossings[j]).id
+}
+
+/// Some request at the server is named `id`.
+pub open spec fn has_crossing(crossings: Seq<Crossing>, id: CrossId) -> bool {
+    exists|i: int| 0 <= i < crossings.len() && (#[trigger] crossings[i]).id == id
+}
+
+/// What a crossing's position becomes: one up to `at_most` stays, or is
+/// `kept`; a later one is `over`; one the server never gets stays so.
+pub open spec fn remapped(upto: u64, at_most: u64, kept: Option<u64>, over: u64) -> u64 {
+    if upto <= at_most {
+        match kept {
+            Some(to) => to,
+            None => upto,
+        }
+    } else if upto == u64::MAX {
+        upto
+    } else {
+        over
+    }
+}
+
+/// `after` is `before` with every position [`remapped`].
+pub open spec fn moved(
+    before: Seq<Crossing>,
+    after: Seq<Crossing>,
+    at_most: u64,
+    kept: Option<u64>,
+    over: u64,
+) -> bool {
+    &&& after.len() == before.len()
+    &&& forall|i: int|
+        0 <= i < before.len() ==> (#[trigger] after[i]).id == before[i].id && after[i].names
+            == before[i].names && after[i].upto.0 == remapped(before[i].upto.0, at_most, kept, over)
+}
+
+/// `after` is `before` with the request `id` naming nothing.
+pub open spec fn ran_one(before: Seq<Crossing>, after: Seq<Crossing>, id: CrossId) -> bool {
+    &&& after.len() == before.len()
+    &&& forall|i: int|
+        0 <= i < before.len() ==> (#[trigger] after[i]).id == before[i].id && after[i].upto
+            == before[i].upto && if before[i].id == id {
+            after[i].names@.len() == 0
+        } else {
+            after[i].names == before[i].names
+        }
+}
+
+/// The same requests naming the same things, whatever their positions.
+pub open spec fn same_crossings(before: Seq<Crossing>, after: Seq<Crossing>) -> bool {
+    &&& after.len() == before.len()
+    &&& forall|i: int|
+        0 <= i < before.len() ==> (#[trigger] after[i]).id == before[i].id && after[i].names
+            == before[i].names
+}
+
+pub(super) fn remap(crossings: Vec<Crossing>, at_most: u64, kept: Option<u64>, over: u64) -> (result:
+    Vec<Crossing>)
+    ensures
+        moved(crossings@, result@, at_most, kept, over),
+{
+    let ghost before = crossings@;
+    let mut crossings = crossings;
+    let mut i: usize = 0;
+    while i < crossings.len()
+        invariant
+            i <= crossings@.len(),
+            crossings@.len() == before.len(),
+            forall|k: int| i <= k < before.len() ==> #[trigger] crossings@[k] == before[k],
+            forall|k: int|
+                0 <= k < i ==> (#[trigger] crossings@[k]).id == before[k].id && crossings@[k].names
+                    == before[k].names && crossings@[k].upto.0 == remapped(
+                    before[k].upto.0,
+                    at_most,
+                    kept,
+                    over,
+                ),
+        decreases crossings@.len() - i,
+    {
+        let mut crossing = crossings.remove(i);
+        let upto = crossing.upto.0;
+        if upto <= at_most {
+            if let Some(to) = kept {
+                crossing.upto = Position(to);
+            }
+        } else if upto != u64::MAX {
+            crossing.upto = Position(over);
+        }
+        crossings.insert(i, crossing);
+        i += 1;
+    }
+    crossings
 }
 
 /// A grant under which `node` may be answered alone.
@@ -411,7 +535,6 @@ impl Holder {
             bytes: 0,
             locks: Vec::new(),
             crossings: Vec::new(),
-            next: CrossId(0),
             lost: false,
             losses: 0,
             generation: 0,
@@ -426,6 +549,7 @@ impl Holder {
             cap_bytes,
             given: Given { opens_room: 0, other_room: 0, own_call: 0, server: 0 },
             ids: 0,
+            keeps: 0,
         }
     }
 }
@@ -440,6 +564,120 @@ pub fn log_end(h: &Holder) -> (result: Position)
     Position(h.base.0 + h.entries.len() as u64)
 }
 
+/// One mount of the file system, in one boot of the guest.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Mounted {
+    /// A name no other boot of the guest has.
+    pub boot: u64,
+    /// A name no other mount has.
+    pub mount: u64,
+}
+
+/// The number a worker says HELLO with. `kept` is the mount that last took a
+/// number here and that number, `logged` the number of the log's latest entry.
+/// The workers of one mount share a number. A new mount, of this boot or of a
+/// later one, takes a higher one: it holds nothing of what the one before it
+/// held, and the server makes what it applied durable before it takes it.
+pub fn boot_number(kept: Option<(Mounted, Boot)>, now: Mounted, logged: Option<Boot>) -> (result:
+    Boot)
+    ensures
+        kept matches Some((at, number)) ==> {
+            &&& at == now ==> result == number
+            &&& at != now && number.0 < u64::MAX ==> result.0 > number.0
+        },
+        logged matches Some(last) ==> (last.0 < u64::MAX && !(kept matches Some(k) && k.0 == now)
+            ==> result.0 > last.0),
+{
+    let mut last: u64 = 0;
+    if let Some((at, number)) = kept {
+        if at.boot == now.boot && at.mount == now.mount {
+            return number;
+        }
+        last = number.0;
+    }
+    let logged = match logged {
+        Some(number) => number.0,
+        None => 0,
+    };
+    if logged > last {
+        last = logged;
+    }
+    Boot(last.saturating_add(1))
+}
+
+/// What the holder is told of a RENEW's answer, in this order: each step is
+/// seen by the programs, which are answered between them. What is gone goes
+/// first, and the lease runs longer only if nothing was.
+pub fn renewal(recalled: &Vec<GrantId>, stale: &Vec<GrantId>, sent: Millis, generation: u64) -> (result:
+    Vec<Event>)
+    ensures
+        forall|k: int| 0 <= k < stale@.len() ==> #[trigger] result@[k] == (Event::Stale {
+            number: stale@[k],
+        }),
+        forall|k: int|
+            0 <= k < recalled@.len() ==> result@[stale@.len() + k] == (Event::Recalled {
+                number: #[trigger] recalled@[k],
+            }),
+        forall|k: int|
+            0 <= k < result@.len() && (#[trigger] result@[k]) is Renewed ==> stale@.len() == 0 && k
+                == result@.len() - 1,
+        stale@.len() == 0 ==> result@.len() == recalled@.len() + 1 && result@[result@.len() - 1]
+            == (Event::Renewed { sent, generation }),
+        stale@.len() > 0 ==> result@.len() == stale@.len() + recalled@.len(),
+{
+    let mut out: Vec<Event> = Vec::new();
+    let mut i: usize = 0;
+    while i < stale.len()
+        invariant
+            i <= stale.len(),
+            out@.len() == i,
+            forall|k: int| 0 <= k < i ==> #[trigger] out@[k] == (Event::Stale { number: stale@[k] }),
+        decreases stale.len() - i,
+    {
+        out.push(Event::Stale { number: stale[i] });
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < recalled.len()
+        invariant
+            j <= recalled.len(),
+            out@.len() == stale@.len() + j,
+            forall|k: int|
+                0 <= k < stale@.len() ==> #[trigger] out@[k] == (Event::Stale { number: stale@[k] }),
+            forall|k: int|
+                0 <= k < j ==> out@[stale@.len() + k] == (Event::Recalled {
+                    number: #[trigger] recalled@[k],
+                }),
+            forall|k: int| 0 <= k < out@.len() ==> !((#[trigger] out@[k]) is Renewed),
+        decreases recalled.len() - j,
+    {
+        out.push(Event::Recalled { number: recalled[j] });
+        j += 1;
+    }
+    if stale.len() == 0 {
+        out.push(Event::Renewed { sent, generation });
+    }
+    out
+}
+
+/// Whether the link must say HELLO again, on a new connection: the mount's NFS
+/// session is not the one it said it with, or a call was refused because the
+/// server does not know who sent it. A grant that is gone is refused STALE,
+/// which is another thing.
+pub fn hello_again(said: u128, now: u128, refused: Option<u32>) -> (result: bool)
+    ensures
+        result <==> said != now || (refused matches Some(status) && (status == STALE_CLIENTID
+            || status == BADSESSION || status == DEADSESSION)),
+{
+    if said != now {
+        return true;
+    }
+    match refused {
+        Some(status) => status == STALE_CLIENTID || status == BADSESSION || status == DEADSESSION,
+        None => false,
+    }
+}
+
 /// Whether a file opened when [`Holder::losses`] said `since` is one a loss
 /// took with it: every call through it fails, from the loss on.
 pub fn gone(since: u64, losses: u64) -> (result: bool)
@@ -449,14 +687,21 @@ pub fn gone(since: u64, losses: u64) -> (result: bool)
     since < losses
 }
 
-/// Record a loss: calls on files open now fail from here on.
+/// Record a loss: calls on files open now fail from here on, and a request
+/// waiting for changes the server does not hold never goes.
 pub(super) fn lose(h: Holder) -> (result: Holder)
     requires
         inv(h),
         h.grants@.len() == 0,
     ensures
         inv(result),
-        result == (Holder { lost: true, losses: result.losses, ..h }),
+        result == (Holder {
+            lost: true,
+            losses: result.losses,
+            crossings: result.crossings,
+            ..h
+        }),
+        moved(h.crossings@, result.crossings@, h.base.0, None, u64::MAX),
         result.losses >= h.losses,
         !h.lost && h.losses < u64::MAX ==> result.losses > h.losses,
         h.lost ==> result.losses == h.losses,
@@ -466,16 +711,19 @@ pub(super) fn lose(h: Holder) -> (result: Holder)
         h.losses += 1;
     }
     h.lost = true;
+    h.crossings = remap(h.crossings, h.base.0, None, u64::MAX);
     h
 }
 
 /// Whether an fsync that saw the log end at `upto` may return.
 pub fn saved(h: &Holder, upto: Position) -> (result: Saved)
     ensures
-        result is Yes <==> upto.0 <= h.base.0,
-        result is Lost <==> upto.0 > h.base.0 && h.lost,
+        result is Yes <==> upto.0 <= h.base.0 && upto.0 < u64::MAX,
+        result is Lost <==> upto.0 == u64::MAX || (upto.0 > h.base.0 && h.lost),
 {
-    if upto.0 <= h.base.0 {
+    if upto.0 == u64::MAX {
+        Saved::Lost
+    } else if upto.0 <= h.base.0 {
         Saved::Yes
     } else if h.lost {
         Saved::Lost
@@ -527,7 +775,42 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
             ==> result.0.locks@.len() >= h.locks@.len(),
         // What a request at the server names is held until it is done, or the
         // programs are gone.
-        !(event is Crossed || event is GuestRestarted) ==> result.0.crossings == h.crossings,
+        // Only the server's word makes room to keep a deleted file, and that
+        // is its count less the changes logged past what it had applied.
+        event matches Event::Granted { upto, keeps, .. } ==> result.0.keeps == h.keeps || (
+        h.base.0 <= upto.0 && result.0.keeps as int == less_kept(keeps, h, upto)),
+        result.0.keeps > h.keeps ==> event is Granted,
+        !(event is Crossed || event is Ran || event is Unanswered || event is GuestRestarted)
+            ==> same_crossings(
+            h.crossings@,
+            result.0.crossings@,
+        ),
+        // A new worker ends the requests that are over, and no other.
+        event matches Event::Unanswered { held } ==> (forall|i: int|
+            0 <= i < h.crossings@.len() && held@.contains((#[trigger] h.crossings@[i]).id)
+                ==> result.0.crossings@.contains(h.crossings@[i])) && (forall|j: int|
+            0 <= j < result.0.crossings@.len() ==> held@.contains(
+                (#[trigger] result.0.crossings@[j]).id,
+            ) && h.crossings@.contains(result.0.crossings@[j])),
+        event matches Event::Crossed { id } ==> !has_crossing(result.0.crossings@, id),
+        // One that has run keeps its record, which holds nothing back.
+        event matches Event::Ran { id } ==> ran_one(h.crossings@, result.0.crossings@, id),
+        // At a loss, one that still waited never goes.
+        !h.lost && result.0.lost ==> moved(
+            h.crossings@,
+            result.0.crossings@,
+            h.base.0,
+            None,
+            u64::MAX,
+        ),
+        // In a log that starts again, one that was covered stays covered.
+        event is Cleared && h.lost ==> forall|i: int|
+            0 <= i < h.crossings@.len() ==> (#[trigger] result.0.crossings@[i]).upto.0 == (
+            if h.crossings@[i].upto.0 <= h.base.0 && h.crossings@[i].upto.0 < u64::MAX {
+                0u64
+            } else {
+                u64::MAX
+            }),
         // A grant is given back only once it is adopted and every name lent
         // under it has run out.
         event matches Event::GiveBack { number } ==> (result.1 is Release ==> exists|i: int|
@@ -541,15 +824,17 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         Event::Woke { .. } | Event::Written { .. } | Event::Wanted { .. } | Event::WorkerRestarted
             | Event::Closed { .. } | Event::Opens { .. }
             | Event::GuestRestarted { .. } | Event::Cleared | Event::Crossed { .. }
+            | Event::Unanswered { .. } | Event::Ran { .. }
     );
     if !heard {
         return (h, Tell::Done);
     }
     match event {
-        Event::Granted { number, node, upto, sent, generation, room, ids } => {
+        Event::Granted { number, node, upto, sent, generation, room, ids, keeps } => {
             if generation != h.generation || sent.0 < h.since.0 {
                 (h, Tell::Done)
             } else {
+                let h = counted(h, number, upto, keeps);
                 (Holder { ids, ..granted(h, number, node, upto, sent, room) }, Tell::Done)
             }
         },
@@ -566,6 +851,8 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         Event::GiveBack { number } => give_back(h, number, clock.now),
         Event::Adopted { number } => (adopted(h, number), Tell::Done),
         Event::Crossed { id } => (crossed(h, id), Tell::Done),
+        Event::Ran { id } => (ran(h, id), Tell::Done),
+        Event::Unanswered { held } => (unanswered(h, held), Tell::Done),
         Event::Position { upto } => {
             let mut h = h;
             if !h.lost && h.base.0 <= upto.0 && upto.0 <= h.written.0 {

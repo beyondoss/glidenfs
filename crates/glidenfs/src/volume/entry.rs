@@ -19,7 +19,6 @@ use glidenfs_kernels::ownership::{
 use glidenfs_state::Moved;
 use glidenfs_wire::owner as wire;
 use rustix::fs::{RenameFlags, Timestamps};
-use std::os::unix::fs::FileExt;
 
 /// Changes that named an object with no place and no removal.
 static UNPLACED: crate::report::Counter = crate::report::Counter::new();
@@ -185,7 +184,7 @@ impl Volume {
             wire::Change::Write { offset, data, .. } => {
                 let (_, pin) = first()?;
                 let file = writer.ok_or(SERVERFAULT)?;
-                file.write_all_at(data.0, offset)?;
+                disk::entry::write(&server, &file, data.0, offset)?;
                 Self::dated(lent, &pin)?;
             }
             wire::Change::Setattr { set, .. } => Self::set_attributes(lent, &first()?.1, set)?,
@@ -265,7 +264,7 @@ impl Volume {
             disk::entry::mode(&server, pin, mode)?;
         }
         if let Some(size) = set.size {
-            disk::server::open_allowed(&server, pin, 2)?.set_len(size)?;
+            disk::entry::resize(&server, &disk::server::open_allowed(&server, pin, 2)?, size)?;
             Self::dated(lent, pin)?;
         }
         if set.accessed.is_some() || set.modified.is_some() {
@@ -673,7 +672,7 @@ impl Volume {
         take: bool,
     ) -> Result<()> {
         let server = AsServer::server();
-        lent.made.room()?;
+        lent.made.room_to_keep(id, lent.owners.kept_most)?;
         let pin = disk::server::lookup(&server, dir, name, None)?;
         let object = self.identify(pin.try_clone()?)?.id;
         let hidden = self.kept_folder()?;

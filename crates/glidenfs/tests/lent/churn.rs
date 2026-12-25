@@ -24,7 +24,7 @@ fn counts(dir: &Path) -> io::Result<(u64, u64, u64)> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e),
     };
-    let said = fs::read_to_string(dir.join("said-m"))?;
+    let said = fs::read_to_string(dir.join("said-q"))?;
     let lent = said
         .lines()
         .filter(|line| line.contains("lent: grant ") && !line.contains("of no folder"))
@@ -72,7 +72,7 @@ fn work(folders: &[PathBuf], own: usize) -> io::Result<()> {
 
 pub(super) fn run() -> io::Result<()> {
     let dir = PathBuf::from(variable(DIR)?);
-    let folder = dir.join("m").join("churn");
+    let folder = dir.join("q").join("churn");
     fs::create_dir(&folder)?;
     let folders: Vec<PathBuf> = (0..FOLDERS).map(|i| folder.join(format!("d{i}"))).collect();
     folders.iter().try_for_each(fs::create_dir)?;

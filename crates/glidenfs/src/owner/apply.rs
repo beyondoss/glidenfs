@@ -94,7 +94,8 @@ impl Ownership {
         principal: &glidenfs_kernels::admission::Principal,
         from: From,
     ) -> Result<Handles> {
-        let owner = self.caller(export, args.session, principal, from)?.owner;
+        let caller = self.caller(export, args.session, principal, from)?;
+        let owner = caller.owner;
         let lent: Vec<(GrantId, Node)> = {
             let table = lock(&self.table)?;
             if !table.unreplayed.contains(&owner) {
@@ -122,10 +123,14 @@ impl Ownership {
         if !made.restored {
             export.volume.restore_kept(owner.0, &mut made)?;
         }
-        let mark = lock(&self.store)?.mark_of(owner).map_err(|e| {
-            crate::report::report(format_args!("an owner's mark not read: {e}"));
-            IO
-        })?;
+        // Before anything is repeated: what the mark says past the holder's log
+        // is of changes that are gone.
+        let mark = lock(&self.store)?
+            .mark_within(owner, Position(caller.end))
+            .map_err(|e| {
+                crate::report::report(format_args!("an owner's mark not read: {e}"));
+                IO
+            })?;
         let recovering = Recovering {
             core: &export.core,
             owners: self,
@@ -239,13 +244,7 @@ impl Ownership {
             Where::Unplaced => return Ok(Ran::Unplaced { at: args.at }),
             Where::Known(planned) => planned,
         };
-        let (reply, effects) = self.step(Event::Change {
-            owner,
-            boot: Boot(caller.boot),
-            number,
-            seq,
-        })?;
-        self.apply(&export.core, effects)?;
+        let reply = self.start(export, owner, Boot(caller.boot), number, seq)?;
         let Reply::Apply { seq } = reply else {
             return not_next(reply, caller.boot, again(&made, &args.change, seq));
         };
@@ -276,6 +275,31 @@ impl Ownership {
             self.apply(&export.core, effects)?;
         }
         Ok(outcome.booted(caller.boot))
+    }
+
+    /// Tell the kernel a change came: whether it is to run.
+    fn start(
+        &self,
+        export: &Export,
+        owner: OwnerId,
+        boot: Boot,
+        number: GrantId,
+        seq: Position,
+    ) -> Result<Reply> {
+        let (reply, effects) = self.step(Event::Change {
+            owner,
+            boot,
+            number,
+            seq,
+        })?;
+        let saved = self.apply(&export.core, effects);
+        // Noted as started and not run: the kernel must hear that it was not,
+        // or every later change and the next boot wait for it for ever.
+        if let (Reply::Apply { seq }, Err(status)) = (&reply, &saved) {
+            self.postponed(export, owner, *seq, *status)?;
+        }
+        saved?;
+        Ok(reply)
     }
 
     /// Tell the kernel the change ran, or could not.

@@ -1,0 +1,12 @@
+lent: kept
+--- a/crates/client/src/mount/own/change.rs
++++ b/crates/client/src/mount/own/change.rs
+@@ -94,7 +94,7 @@ impl Mount {
+             kind: Kind::Change {
+                 bytes,
+                 takes: change.takes(),
+-                keeps: change.keeps(),
++                keeps: false,
+             },
+         };
+         let draft = Draft {

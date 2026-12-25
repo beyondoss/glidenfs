@@ -4,12 +4,12 @@ use super::*;
 use crate::{
     holder::{Draft, Owned},
     kept::{Geometry, Kept},
-    ring::{Mount, Ring, Stamp},
+    ring::{Booted, Mount, Ring, Stamp},
     tree::{self, Tree},
 };
 use glidenfs_kernels::ownership::room::{Disk as Free, Takes};
 use glidenfs_kernels::ownership::{
-    Boot, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
+    Boot, CrossId, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
     holder::{Answer as Said, Call, Event, Holder, Kind},
     server::{self, Reply, Server},
 };
@@ -20,14 +20,14 @@ use glidenfs_wire::{
         Granted, Hello, HelloArgs, Known, List, Object, ReleaseArgs, Released, RenewArgs, Renewed,
         Room, SyncArgs, procedure,
     },
-    status::{ACCESS, DELAY, STALE},
+    status::{ACCESS, DELAY, STALE, STALE_CLIENT},
     xdr::{Input, Output, Status},
 };
 use std::{
     fs::File as Disk,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, AtomicUsize},
+    sync::atomic::{AtomicU8, AtomicU64, AtomicUsize},
 };
 
 const ROOT: NodeId = NodeId(1);
@@ -80,6 +80,13 @@ struct Far {
     origin: Instant,
     requests: AtomicUsize,
     swallowed: AtomicBool,
+    /// Refuse every SYNC: what runs stays applied and not durable.
+    no_sync: AtomicBool,
+    /// Every RENEW answers that a grant is gone, one the holder no longer
+    /// has: what else it names is renewed.
+    name_gone_on_renew: AtomicBool,
+    /// RENEWs served.
+    renews: AtomicUsize,
 }
 
 impl Far {
@@ -96,6 +103,9 @@ impl Far {
             origin: Instant::now(),
             requests: AtomicUsize::new(0),
             swallowed: AtomicBool::new(false),
+            no_sync: AtomicBool::new(false),
+            name_gone_on_renew: AtomicBool::new(false),
+            renews: AtomicUsize::new(0),
         })
     }
 
@@ -122,6 +132,7 @@ fn step(table: &mut Table, event: server::Event, at: Millis) -> Reply {
 struct Peer {
     owner: KernelOwner,
     boot: Boot,
+    session: SessionId,
 }
 
 /// Where the server dials from: the principal it attests.
@@ -288,10 +299,20 @@ fn handle(
         table.hellos += 1;
         return greet(&mut table, peer, principal, &hello, at);
     }
-    let Some(Peer { owner, boot }) = *lock(peer) else {
-        return refused(STALE);
+    let Some(Peer {
+        owner,
+        boot,
+        session,
+    }) = *lock(peer)
+    else {
+        return refused(STALE_CLIENT);
     };
+    // Every call starts with the session, which the server knows the owner by.
+    if args.get(..16) != Some(&session.0[..]) {
+        return refused(STALE_CLIENT);
+    }
     match procedure {
+        procedure::SYNC if far.no_sync.load(Ordering::Acquire) => refused(DELAY),
         procedure::GRANT => {
             let Ok(grant) = GrantArgs::decode(&mut x) else {
                 return Vec::new();
@@ -328,6 +349,7 @@ fn handle(
                     node: List::new(chain.iter().take(depth).map(|n| n.0).collect())
                         .unwrap_or_default(),
                     ids: u32::MAX,
+                    keeps: 1 << 20,
                     room: Room {
                         opens: 1 << 20,
                         locks: 1 << 20,
@@ -426,6 +448,10 @@ fn handle(
                     stale.push(*grant);
                 }
             }
+            if far.name_gone_on_renew.load(Ordering::Acquire) {
+                stale.push(wire::GrantId(u64::MAX));
+            }
+            far.renews.fetch_add(1, Ordering::SeqCst);
             put(Answer::Done(Renewed {
                 recalled: List::default(),
                 stale: List::new(stale).unwrap_or_default(),
@@ -491,6 +517,7 @@ fn greet(
     };
     let reply = step(table, event, at);
     let held = held_of(table, owner);
+    let session = hello.session;
     let hello = match reply {
         Reply::Greeted { upto, .. } => Hello::Welcome {
             applied: position(boot, upto),
@@ -498,9 +525,17 @@ fn greet(
         },
         Reply::Unknown { .. } => Hello::Unknown,
         Reply::NotYours => return refused(ACCESS),
+        Reply::Flush { owner, upto } => {
+            step(table, server::Event::SyncDone { owner, upto }, at);
+            return refused(DELAY);
+        }
         _ => return refused(DELAY),
     };
-    *lock(peer) = Some(Peer { owner, boot });
+    *lock(peer) = Some(Peer {
+        owner,
+        boot,
+        session,
+    });
     put(Answer::Done(hello))
 }
 
@@ -513,6 +548,8 @@ fn held_of(table: &Table, owner: KernelOwner) -> List<wire::GrantId, { wire::GRA
 struct Worker {
     origin: Instant,
     generation: AtomicU64,
+    /// The byte its NFS session's id is made of.
+    session: AtomicU8,
     /// Opens to hand over with the next grant given back.
     opens: Vec<u64>,
     adopted: Mutex<Vec<u64>>,
@@ -523,7 +560,7 @@ struct Worker {
 
 impl Host for Worker {
     fn session(&self) -> Option<SessionId> {
-        Some(SessionId([1; 16]))
+        Some(SessionId([self.session.load(Ordering::Acquire); 16]))
     }
     fn session_gone(&self, _old: SessionId) {}
     fn proceed(&self) {
@@ -624,6 +661,7 @@ impl Sandbox {
         let worker = Arc::new(Worker {
             origin,
             generation: AtomicU64::new(generation),
+            session: AtomicU8::new(1),
             opens: vec![7],
             adopted: Mutex::new(Vec::new()),
             knows_nothing: AtomicBool::new(false),
@@ -690,12 +728,14 @@ impl Sandbox {
     /// Write one byte to the file `name` of `folder`.
     fn write(&self, folder: u64, name: u64) -> io::Result<Said> {
         let asked = Call {
+            id: CrossId(name),
             names: vec![vec![ROOT, NodeId(folder), NodeId(name)]],
             links: 1,
             opened: None,
             kind: Kind::Change {
                 bytes: 1,
                 takes: Takes::Write { offset: 0, len: 1 },
+                keeps: false,
             },
         };
         let draft = Draft {
@@ -898,6 +938,7 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
                 continue;
             }
             let rename = Call {
+                id: CrossId(from),
                 names: vec![vec![ROOT, NodeId(from)], vec![ROOT, NodeId(to)]],
                 links: 1,
                 opened: None,
@@ -934,6 +975,39 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
     Ok(())
 }
 
+/// A loss of which the server has heard nothing, its grant still lent, and the
+/// worker dies: the next one says HELLO under the id set aside, learns the
+/// grant from the answer and gives it back.
+#[test]
+fn a_successor_gives_back_the_grants_of_an_id_set_aside() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "owed", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    a.writes(2, 2)?;
+    let clock = a.worker.clock();
+    a.owner.event(Event::Failed, clock)?;
+    assert!(a.owner.clear()?);
+    assert_eq!(a.owner.spent()?, Some(KernelOwner(1)));
+    assert_eq!(lock(&far.table).server.grants.len(), 1);
+    let memory = a.memory.try_clone()?;
+    let disk = std::mem::take(&mut a.folder);
+    drop(a);
+    let mut b = Sandbox::over(&far, 1, 1, memory, disk, 0, BOOT)?;
+    b.link.renew();
+    b.start();
+    assert!(matches!(
+        b.running.take().map(std::thread::JoinHandle::join),
+        Some(Ok(Ended::NewOwner))
+    ));
+    assert!(lock(&far.table).server.grants.is_empty());
+    Ok(())
+}
+
 /// The guest dies with changes logged and not sent, and boots again: a new
 /// memory, the same disk. The new boot sends them all.
 #[test]
@@ -952,6 +1026,28 @@ fn what_an_earlier_boot_logged_is_sent_after_a_restart() -> io::Result<()> {
     let mut b = Sandbox::over(&far, 1, 1, memfd()?, disk, 0, Boot(2))?;
     b.start();
     until("all three", || far.ran(1) == [1, 2, 3])
+}
+
+/// The names of the log cannot be kept, as on a full disk: no HELLO is said,
+/// or a later mount could say the same boot number. Once they are, all goes on.
+#[test]
+fn no_hello_is_said_with_names_that_are_not_on_disk() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "unrecorded", 1)?;
+    // Every write to it answers ENOSPC.
+    let kept = a.folder.join("owner");
+    std::os::unix::fs::symlink("/dev/full", &kept)?;
+    a.start();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        a.wire.heard.load(Ordering::SeqCst),
+        0,
+        "the server was told a number that is not on disk"
+    );
+    std::fs::remove_file(&kept)?;
+    a.ask(2)?;
+    a.writes(2, 1)?;
+    until("sent", || far.ran(1) == [1])
 }
 
 /// A sleep gives every grant back with nothing unsent; the one that slept
@@ -1017,12 +1113,14 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
     a.ask(2)?;
     let made = tree::made(0, Position(1));
     let asked = Call {
+        id: CrossId(1),
         names: vec![vec![ROOT, NodeId(2), made]],
         links: 1,
         opened: None,
         kind: Kind::Change {
             bytes: 0,
             takes: Takes::File,
+            keeps: false,
         },
     };
     let draft = Draft {
@@ -1142,6 +1240,7 @@ fn a_call_that_takes_a_grant_back_wakes_the_sender() -> io::Result<()> {
     }
     let before = a.owner.changes();
     let outside = Call {
+        id: CrossId(9),
         names: vec![vec![ROOT, NodeId(2), NodeId(9)]],
         links: 1,
         opened: None,
@@ -1178,4 +1277,76 @@ fn a_proceed_is_passed_on() -> io::Result<()> {
     lock(&a.link.talk).received(&a.owner, a.worker.as_ref(), &call.0)?;
     assert_eq!(a.worker.proceeds.load(Ordering::SeqCst), 1);
     Ok(())
+}
+
+/// A second mount in the same boot, with changes applied and not durable: it
+/// takes them for durable only once they are, so a server that restarts then
+/// still has them.
+#[test]
+fn a_second_mount_in_one_boot_takes_nothing_for_durable_that_is_not() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    far.no_sync.store(true, Ordering::Release);
+    let mut a = Sandbox::new(&far, "remount", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.writes(2, 3)?;
+    until("applied", || far.ran(1) == [1, 2, 3])?;
+    a.link.stop();
+    drop(a.running.take().map(std::thread::JoinHandle::join));
+    // The numbers the workers of the two mounts take.
+    let numbers = scratch("remount-numbers", 1)?;
+    let id = numbers.join("boot-id");
+    std::fs::write(&id, "one")?;
+    assert_eq!(Booted::of(&numbers, &id, Mount(1), None)?.number, BOOT);
+    let second = Booted::of(&numbers, &id, Mount(2), None)?.number;
+    std::fs::remove_dir_all(&numbers)?;
+    let disk = std::mem::take(&mut a.folder);
+    drop(a);
+    let mut b = Sandbox::over(&far, 1, 1, memfd()?, disk, 0, second)?;
+    b.start();
+    until("greeted", || b.owner.holder(|h| !h.rejoining))?;
+    let durable = lock(&far.table)
+        .server
+        .logs
+        .first()
+        .map(|log| log.durable.0);
+    let dropped = b.owner.progress().base.0;
+    assert!(
+        durable >= Some(dropped),
+        "the server has {durable:?} on disk and the holder dropped up to {dropped}"
+    );
+    Ok(())
+}
+
+/// RENEW names a grant that is gone: the lease does not run longer by it, so
+/// nothing is answered alone before what is gone has been dropped.
+#[test]
+fn a_renewal_that_names_a_grant_gone_renews_nothing() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    far.name_gone_on_renew.store(true, Ordering::Release);
+    let mut a = Sandbox::new(&far, "gone", 1)?;
+    a.start();
+    a.ask(2)?;
+    let had = a.owner.holder(|h| h.until);
+    // The second is sent only after the first is answered.
+    until("two renewals", || far.renews.load(Ordering::SeqCst) >= 2)?;
+    assert!(a.owner.holder(|h| h.until) <= had, "renewed by a refusal");
+    Ok(())
+}
+
+/// The mount has a new NFS client while the link's connection is up: the link
+/// says HELLO with it, and folders are lent again.
+#[test]
+fn a_new_nfs_client_is_lent_folders_again() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "anew", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.worker.session.store(2, Ordering::Release);
+    let mut handle = [0; 16];
+    handle[0] = 3;
+    until("a second grant", || {
+        a.link.ask(Handle(handle));
+        a.owner.holder(|h| h.grants.len() == 2)
+    })
 }

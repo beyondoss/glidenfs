@@ -69,7 +69,11 @@ pub(crate) fn watch() {
     });
 }
 
-fn until(what: &str, patience: Duration, mut done: impl FnMut() -> bool) -> io::Result<()> {
+pub(super) fn until(
+    what: &str,
+    patience: Duration,
+    mut done: impl FnMut() -> bool,
+) -> io::Result<()> {
     let began = Instant::now();
     while !done() {
         check(
@@ -110,7 +114,7 @@ fn tree(root: &Path, below: &Path, into: &mut Vec<String>) -> io::Result<()> {
 }
 
 /// The mount and the server's disk come to hold the same.
-fn same_at_the_server(mount: &Path, export: &Path) -> io::Result<()> {
+pub(super) fn same_at_the_server(mount: &Path, export: &Path) -> io::Result<()> {
     let began = Instant::now();
     loop {
         let (mut here, mut there) = (Vec::new(), Vec::new());
@@ -615,9 +619,8 @@ fn renamed_across(one: &Path, other: &Path, export: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The server cannot run a change: the owner ends.
-fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
-    let (dirty, idle) = lost_files(holder)?;
+/// Have the server refuse a change of `holder`'s, which `dirty` is open in.
+fn refuse(holder: &Path, export: &Path, dirty: &File) -> io::Result<()> {
     dirty.lock()?;
     chattr("+i", export)?;
     // Answered here; the server cannot make it.
@@ -629,7 +632,13 @@ fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
     check(
         || format!("nobody was told: {made:?} {told:?}"),
         made.is_err() || told.is_err(),
-    )?;
+    )
+}
+
+/// The server cannot run a change: the owner ends.
+fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
+    let (dirty, idle) = lost_files(holder)?;
+    refuse(holder, export, &dirty)?;
     after_the_loss(holder, dirty, idle)?;
     println!("LENT lost to a change the server refused");
     Ok(())
@@ -669,6 +678,36 @@ fn kept_its_name(dir: &Path, holder: &Path, other: &Path, export: &Path) -> io::
         fs::read(export.join("held-open"))? == b"after!",
     )?;
     println!("LENT an open file kept over a loss, a new worker and a restart");
+    Ok(())
+}
+
+/// A loss is cleared and the worker dies before the server has heard of it
+/// under the id set aside: the next one still says that id, and only then
+/// forgets it.
+fn owed_past_a_death(dir: &Path, holder: &Path, export: &Path) -> io::Result<()> {
+    let (dirty, idle) = lost_files(holder)?;
+    refuse(holder, export, &dirty)?;
+    until("the loss is heard of", LONG, || dirty.sync_all().is_err())?;
+    // The id, and after it the one set aside.
+    let identity = dir.join("ring-o").join("owner");
+    let set_aside = || fs::read(&identity).is_ok_and(|all| all.iter().skip(16).any(|b| *b != 0));
+    check(|| "an id set aside already".into(), !set_aside())?;
+    // Nothing the holder says of its grants arrives from here.
+    fs::write(dir.join("mute"), b"")?;
+    drop((dirty, idle));
+    until("the lost log set aside", PATIENCE, set_aside)?;
+    let pid = dir.join("pid-o");
+    let worker = fs::read_to_string(&pid)?;
+    thread::sleep(LIVED);
+    super::signal(&worker, Signal::KILL)?;
+    until("the next worker", PATIENCE, || {
+        fs::read_to_string(&pid).is_ok_and(|now| now != worker)
+    })?;
+    fs::remove_file(dir.join("mute"))?;
+    until("the server told of the id set aside", PATIENCE, || {
+        !set_aside()
+    })?;
+    println!("LENT the next worker gave back what the dead one owed");
     Ok(())
 }
 
@@ -851,12 +890,33 @@ fn before_reboot(holder: &Path) -> io::Result<()> {
         file.sync_all()?;
     }
     File::open(holder)?.sync_all()?;
+    // Something is unsent at every moment from here to the end, so the log is
+    // never let go whole: what was durable long ago is still in it at the boot.
+    // Changes come faster than a sync is answered, and slower than they would
+    // fill a segment of the log while this runs.
+    let busy = File::create(holder.join("w"))?;
+    busy.write_all_at(b"w", 0)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    let writer = thread::spawn(move || {
+        while !stopped.load(Ordering::Acquire) {
+            busy.set_permissions(fs::Permissions::from_mode(0o644))?;
+            thread::sleep(Duration::from_micros(200));
+        }
+        Ok(())
+    });
+    for i in 10..15 {
+        let file = File::create(holder.join(format!("synced{i}")))?;
+        file.write_all_at(format!("synced{i}").as_bytes(), 0)?;
+        file.sync_all()?;
+    }
     let (_held, path) = within(holder)?;
     signal_server(&variable(super::PID)?, Signal::STOP)?;
     for i in 0..10 {
         fs::write(path.join(format!("unsent{i}")), format!("unsent{i}"))?;
     }
-    Ok(())
+    stop.store(true, Ordering::Release);
+    joined("the writer", writer)
 }
 
 /// What the next boot sees: all of it, nothing half.
@@ -865,7 +925,7 @@ fn after_reboot(holder: &Path, export: &Path) -> io::Result<()> {
     loop {
         let found = contents(holder);
         if let Ok(found) = &found
-            && found.len() == 20
+            && found.len() == 26
             && found.iter().all(|(name, bytes)| name.as_bytes() == bytes)
         {
             break;
@@ -883,7 +943,19 @@ fn after_reboot(holder: &Path, export: &Path) -> io::Result<()> {
         thread::sleep(Duration::from_millis(200));
     }
     same_at_the_server(holder, export)?;
-    println!("LENT all of it after a guest restart");
+    let (holder, export) = (holder.to_path_buf(), export.to_path_buf());
+    let saving = thread::spawn(move || {
+        let file = File::create(holder.join("after"))?;
+        file.write_all_at(b"after", 0)?;
+        file.sync_all()?;
+        // Out of the folder: the server does it.
+        let above = holder.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        fs::rename(holder.join("synced0"), above.join("moved0"))?;
+        File::open(&holder)?.sync_all()?;
+        same_at_the_server(&holder, &export)
+    });
+    joined("saving after a guest restart", saving)?;
+    println!("LENT all of it after a guest restart, and saving goes on");
     Ok(())
 }
 
@@ -937,16 +1009,34 @@ fn after_forgotten(holder: &Path, export: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A folder lent after two restarts of a server the mount said nothing to.
+fn after_restarts(holder: &Path) -> io::Result<()> {
+    borrow(holder)?;
+    println!("LENT lent again after two restarts");
+    Ok(())
+}
+
 pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?).join("v000");
     let in_a = |name: &str| dir.join("a").join(name);
     let in_b = |name: &str| dir.join("b").join(name);
+    // The `restored` phase's holders and readers: each holder has its folder.
+    let in_i = |mount: &str| {
+        let folder = if mount.starts_with('i') {
+            "restored-i"
+        } else {
+            "restored-o"
+        };
+        dir.join(mount).join(folder)
+    };
     match phase {
         "points" => {
             fs::create_dir(in_a("points"))?;
             every_point(dir, &in_a("points"), &export.join("points"))
         }
         "guestfull" => super::full::program(dir),
+        "names" => super::names_kept::run(dir, &export),
+        "roomy" => super::roomy::program(dir),
         "guestfull-start" => super::full::from_the_start(dir),
         "paged" => taken_back_while_listing(&in_a("paged"), &in_b("paged")),
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
@@ -967,6 +1057,8 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             fs::create_dir(in_a("loaded"))?;
             lost_under_load(&in_a("loaded"), &export.join("loaded"))
         }
+        "owed" => owed_past_a_death(dir, &dir.join("o").join("owed"), &export.join("owed")),
+        "crossed" => super::crossed::run(dir, &export),
         "stale" => super::stale::run(dir, &dir.join("p"), &export),
         "locked" => super::locked::run(
             &dir.join("l").join("locked"),
@@ -978,10 +1070,29 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),
         "churn" => super::churn::run(),
+        "before-cut" => super::crashed::before_cut(&dir.join("k").join("cut"), &export.join("cut")),
+        "after-cut" => super::crashed::after_cut(&dir.join("k"), &export),
+        "unread" => super::crashed::answers_unread(dir, &export),
+        "saved-i" => super::crashed::saved(&in_i("i")),
+        "saved-o" => super::crashed::saved(&in_i("o")),
+        "given-back-i" => super::crashed::given_back(&in_i("i"), &in_i("ir")),
+        "given-back-o" => super::crashed::given_back(&in_i("o"), &in_i("or")),
+        "restored-i" => super::crashed::after_restore(&in_i("i"), &export.join("restored-i")),
+        "restored-o" => super::crashed::after_restore(&in_i("o"), &export.join("restored-o")),
+        "before-both" => {
+            super::crashed::before_both(&dir.join("m").join("both"), &export.join("both"))
+        }
+        "after-both" => {
+            super::crashed::after_both(&dir.join("m").join("both"), &export.join("both"))
+        }
         "left" => super::left::written(&dir.join("e").join("left")),
         "signalled" => super::signalled::program(dir),
         "backlog" => super::left::backlog(dir),
         "cut-off" => super::left::cut_off(&dir.join("e").join("cut-off")),
+        "before-restarts" => {
+            fs::create_dir(in_a("restarted")).and_then(|()| borrow(&in_a("restarted")))
+        }
+        "after-restarts" => after_restarts(&in_a("restarted")),
         "before-forgotten" => before_forgotten(&in_a("forgotten")),
         "lost-forgotten" => lost_forgotten(dir, &in_a("forgotten")),
         "after-forgotten" => after_forgotten(&in_a("forgotten"), &export.join("forgotten")),

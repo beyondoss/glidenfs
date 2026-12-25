@@ -130,6 +130,9 @@ record! {
         /// The volume's user and group ids are `0..ids`
         /// ([`super::Change::refused`]).
         ids: u32,
+        /// How many more files deleted while open the server can keep for this
+        /// owner ([`super::Change::keeps`]), counted after `applied` was.
+        keeps: u64,
     }
 }
 
