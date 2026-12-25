@@ -141,6 +141,7 @@ fn no_more_is_kept_alone_than_the_server_has_room_for() {
             keeps: true,
         };
         let call = holder::Call {
+            id: CrossId(0),
             names: vec![chain(&[folder, 9])],
             links: 1,
             opened: None,
@@ -276,6 +277,7 @@ fn a_give_back_held_back_by_a_request_is_not_due() {
         generation: 0,
     };
     let sent = holder::Call {
+        id: CrossId(1),
         names: vec![chain(&[1, 2])],
         links: 1,
         opened: None,
@@ -563,6 +565,7 @@ fn a_loss_ends_a_request_that_waited_for_the_log() {
             blocks: 8,
             inodes: 8,
         },
+        keeps: 0,
     };
     let (holder, _) = step(holder, grant, clock);
     let change = holder::Call {
@@ -573,6 +576,7 @@ fn a_loss_ends_a_request_that_waited_for_the_log() {
         kind: holder::Kind::Change {
             bytes: 0,
             takes: glidenfs_kernels::ownership::room::Takes::File,
+            keeps: false,
         },
     };
     let (holder, answer) = holder::call(holder, change, clock);
@@ -585,10 +589,12 @@ fn a_loss_ends_a_request_that_waited_for_the_log() {
         holder::Kind::Change {
             bytes: 0,
             takes: file,
+            keeps: false,
         },
         holder::Kind::Change {
             bytes: 1,
             takes: write,
+            keeps: false,
         },
         holder::Kind::Open,
     ];

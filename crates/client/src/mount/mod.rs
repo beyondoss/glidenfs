@@ -370,7 +370,7 @@ impl Mount {
                 // leave the lock held, or not let go: only a kill does, and
                 // the program's close lets go.
                 let Some(waiting) = request.wait_until_killed() else {
-                    return self.over(unique);
+                    return self.answered(unique);
                 };
                 match self.pages.get() {
                     Some(pages) => pages.forget(pages::Forget {

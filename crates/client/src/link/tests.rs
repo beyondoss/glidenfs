@@ -1148,6 +1148,7 @@ fn a_call_that_takes_a_grant_back_wakes_the_sender() -> io::Result<()> {
     }
     let before = a.owner.changes();
     let outside = Call {
+        id: CrossId(9),
         names: vec![vec![ROOT, NodeId(2), NodeId(9)]],
         links: 1,
         opened: None,
