@@ -5,9 +5,9 @@ use super::wire::M;
 use crate::Recovered;
 use crate::session::{Admission, Arrival, Sequence, Slot};
 use crate::{
-    Caller, Channel, ClientId, ClientImage, Conn, Done, Handle, HeldImage, Host, Image, Limits, Op,
-    Opened, Outcome, RECORD_BYTES, RequestId, Res, SESSION_BYTES, SLOT_BYTES, SLOTS, SessionId,
-    Share, State, StateImage, Status, Turn, Work, drive,
+    Caller, Channel, ClientId, ClientImage, Conn, Done, Handle, HeldImage, Host, How, Image,
+    Limits, Op, Opened, Outcome, RECORD_BYTES, RequestId, Res, SESSION_BYTES, SLOT_BYTES, SLOTS,
+    SessionId, Share, State, StateImage, Status, Turn, Work, drive,
 };
 use crate::{Entry, ObjectKind};
 use glidenfs_kernels::{
@@ -16,12 +16,17 @@ use glidenfs_kernels::{
 };
 use std::{println, sync::Arc, vec::Vec};
 
+/// A LOOKUP's answer, and whether the directory read as changing.
+type Told = (Result<(), Status>, bool);
+
 /// `drive` over a disk that always succeeds.
 struct Server {
     state: State<M>,
     /// Turns handed to requests that were parked.
     resumed: Vec<(RequestId, Turn<M>)>,
     executed: usize,
+    /// What another request is told while a file is being made in place.
+    looking: Option<(Handle, Vec<Told>)>,
 }
 
 impl Server {
@@ -38,6 +43,7 @@ impl Server {
             state,
             resumed: Vec::new(),
             executed: 0,
+            looking: None,
         }
     }
 
@@ -91,6 +97,32 @@ impl Host<M> for Server {
         self.executed += 1;
         match work {
             Work::Lookup { .. } => Done::Found([None, None]),
+            Work::Build {
+                name: Some(name), ..
+            } if self.looking.is_some() => {
+                // The file is there: two LOOKUPs, of it and of its neighbour.
+                if let Some((handle, told)) = self.looking.as_mut() {
+                    let token = self.state.view(0).map(|v| v.token).unwrap_or_default();
+                    for (shown, object) in [(name, 60), (name + 1, 61)] {
+                        let entry = Entry {
+                            object,
+                            kind: ObjectKind::File,
+                            fd: object,
+                        };
+                        let (found, _) = self.state.found(handle, 0, token, &shown, entry);
+                        let busy = self.state.report_change(0).1;
+                        told.push((found, busy));
+                    }
+                }
+                Done::Named {
+                    entry: Entry {
+                        object: 60,
+                        kind: ObjectKind::File,
+                        fd: 5,
+                    },
+                    data: 6,
+                }
+            }
             Work::Build { .. } => Done::Built {
                 entry: Entry {
                     object: 50,
@@ -303,7 +335,7 @@ fn a_clients_state_is_charged_to_its_principal_whoever_sends() {
         kind: ObjectKind::File,
         fd: 4,
     };
-    let (found, _) = server.state.found(&handle, 0, token, entry);
+    let (found, _) = server.state.found(&handle, 0, token, &0, entry);
     assert_eq!(found, Ok(()));
     let open = Op::OpenFh {
         file: 7,
@@ -400,4 +432,45 @@ fn a_start_without_room_for_a_saved_lock_forfeits_the_record() {
             "{case}"
         );
     }
+}
+
+/// A file made under its name before State records it may still be taken back:
+/// a LOOKUP of that name waits (NFS4ERR_DELAY), another name in the directory
+/// is found, and the directory reads as changing.
+#[test]
+fn a_file_being_made_in_place_is_not_found_by_its_name() {
+    let mut server = Server::new();
+    let on = |serial| {
+        Some(Sequence {
+            session: SessionId(2),
+            slot: 0,
+            serial,
+            cache: false,
+            highest_granted: u32::MAX,
+            refuse_run: None,
+        })
+    };
+    server.alone(1, exchange(1));
+    server.alone(1, create_session(1, 2, 2));
+    let complete = server.admit(1, on(1), 2);
+    server.run(&complete, Op::ReclaimComplete);
+    server.complete(complete);
+
+    let other = server.admit(2, None, 1);
+    server.looking = Some((other, Vec::new()));
+    let creating = server.admit(1, on(2), 2);
+    let res = server.run(
+        &creating,
+        Op::Open {
+            dir: 0,
+            name: 3,
+            owner: Vec::from([1]),
+            share: Share { access: 2, deny: 0 },
+            how: How::Unchecked,
+            truncate: false,
+        },
+    );
+    assert!(matches!(res, Some(Res::Opened { .. })), "{res:?}");
+    let told = server.looking.map(|(_, told)| told).unwrap_or_default();
+    assert_eq!(told, [(Err(Status::Delay), true), (Ok(()), true)]);
 }

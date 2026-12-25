@@ -1539,8 +1539,8 @@ SERVERFAULT before it takes effect). `change_attr_type` is not advertised, so no
 
 ### Exclusive creation
 
-OPEN stages a new file with Linux O_TMPFILE. On exclusive creation, the
-server records the verifier and applied attribute mask in the name of
+For exclusive creation, OPEN stages the new file with Linux O_TMPFILE and
+records the verifier and applied attribute mask in the name of
 an empty user extended attribute on that inode. A matching
 [retry](verify/protocol.md#exclusive-creation)
 reports the original mask without resetting the file's size or mode.
@@ -1595,7 +1595,7 @@ relies on the mounted file system and the device to honour it
 | WRITE, UNSTABLE4 | none; the batch's witness was opened before its first byte |
 | WRITE, FILE_SYNC4 (also answers DATA_SYNC4) | fsync of the file, and of the witness when a batch was pending |
 | COMMIT | fsync of the whole file |
-| OPEN that creates, CREATE | fsync of the parent directory, which commits the object and its name in one journal transaction (ext4 `data=ordered`; nothing is flushed while the object is still private) |
+| OPEN that creates, CREATE | fsync of the parent directory, which commits the object and its name in one journal transaction (ext4 `data=ordered`; nothing is flushed while the object is still private). A plain create whose mode had to be set again after the name (a folder's default ACL narrowed it) syncs the file instead, which commits the mode and the name before it |
 | Replay of an exclusive create | fsync of the parent directory |
 | OPEN that truncates | fsync of the file |
 | LINK, REMOVE | fsync of the directory |
@@ -1607,10 +1607,25 @@ relies on the mounted file system and the device to honour it
 Sessions, slots, stateids, opens and byte-range locks are memory. A restart
 loses them, and clients [reclaim](#restart-on-ext4).
 
-The publication order for a new file is in [exclusive creation](#exclusive-creation):
-it is built under no name (`O_TMPFILE`), then linked, then its directory is
-synced. A directory, symlink or special file is built under a private name and
-renamed into place without replacing.
+An OPEN that creates a plain file (UNCHECKED4 or GUARDED4 with a mode, a size
+of zero or nothing) makes it in one `openat2(O_CREAT | O_EXCL)` call under its
+name, as the caller, then syncs the directory: the name, the file and its mode
+commit in one journal transaction, and there is no name before it. It costs one
+ext4 create, no orphan list, link or mode change. State's exclusive claim on the
+directory keeps other OPENs and name changes out, a LOOKUP of the name is told
+DELAY until the open is recorded, and the directory reads as changing. What can
+still fail (the descriptor budget, the identity check) takes the name back and
+syncs, if it still shows that inode; a name that cannot be taken back fences the
+export. A name found there, made by something outside the server, sends the OPEN
+back to look, at most as often as any other restart. A default ACL on the folder
+can narrow the mode at creation; the server then sets it, and a power cut between
+the two leaves the narrower mode.
+
+Any other new file (exclusive creation, or times, an owner, a group or a size
+above zero asked) is built under no name (`O_TMPFILE`), then linked, then its
+directory is synced ([exclusive creation](#exclusive-creation)). A directory,
+symlink or special file is built under a private name and renamed into place
+without replacing.
 
 ## Writeback and COMMIT
 

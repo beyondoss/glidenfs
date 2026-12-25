@@ -210,7 +210,8 @@ pub(crate) fn arm_before_settle(hook: impl FnOnce() + 'static) -> Armed {
     Armed(Slot::BeforeSettle)
 }
 
-/// Called by CREATE before it settles the new object.
+/// Called by CREATE before it settles the new object, and by an OPEN that
+/// makes its file in place before it does.
 pub(crate) fn before_settle() {
     if let Some(hook) = BEFORE_SETTLE.with(|armed| armed.borrow_mut().take()) {
         hook();

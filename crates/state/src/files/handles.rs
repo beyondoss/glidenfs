@@ -6,6 +6,7 @@
 //! name went away in between, so nothing removed or undone enters the table.
 
 use super::Flush;
+use super::namespace::makes_in_place;
 use crate::bounded::{Full, Weigh};
 use crate::holding::{Held, Kind};
 use crate::op::Op;
@@ -16,6 +17,7 @@ use crate::session::Stage;
 use crate::state::{Ctx, State};
 use crate::types::{Handle, Types};
 use alloc::vec::Vec;
+use core::borrow::Borrow;
 use glidenfs_kernels::{admission::Principal, change::advance};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -112,6 +114,7 @@ impl<T: Types> State<T> {
             .any(|(key, _)| {
                 self.requests.get(key).is_some_and(|r| match &r.stage {
                     Stage::Writing { .. } | Stage::Publishing(_) | Stage::Undoing { .. } => true,
+                    Stage::Building => r.op.as_ref().and_then(makes_in_place).is_some(),
                     Stage::Applying(_) => r.op.as_ref().is_some_and(|op| {
                         matches!(
                             op,
@@ -150,19 +153,24 @@ impl<T: Types> State<T> {
     /// Record what a lookup in `dir` found, made with nothing reserved after
     /// `view(dir)` gave `token`. The table takes the pin. DELAY means a name
     /// may have gone since: look again.
-    pub fn found(
+    pub fn found<Q>(
         &mut self,
         handle: &Handle,
         dir: T::Object,
         token: u64,
+        name: &Q,
         entry: Entry<T>,
-    ) -> (Result<(), Status>, Outcome<T>) {
+    ) -> (Result<(), Status>, Outcome<T>)
+    where
+        T::Name: Borrow<Q>,
+        Q: ?Sized + PartialEq,
+    {
         let mut out = Outcome::default();
         let who = self.payer(handle.0.key);
         let steady = self.nodes.get(dir).is_some_and(|n| n.unnamed_at <= token);
         let refusal = if self.failed {
             Some(Status::Io)
-        } else if !steady || self.unfinished(dir, entry.object) {
+        } else if !steady || self.unfinished(dir, name, entry.object) {
             Some(Status::Delay)
         } else {
             None
@@ -214,15 +222,26 @@ impl<T: Types> State<T> {
         (result, out)
     }
 
-    /// Whether `object` is one a create in `dir` has made and may still take
-    /// back.
-    fn unfinished(&self, dir: T::Object, object: T::Object) -> bool {
+    /// Whether `object`, which `name` shows, is one a create in `dir` has made
+    /// and may still take back.
+    fn unfinished<Q>(&self, dir: T::Object, name: &Q, object: T::Object) -> bool
+    where
+        T::Name: Borrow<Q>,
+        Q: ?Sized + PartialEq,
+    {
         self.reserved
             .holders(Resource::Object(dir))
             .any(|(key, _)| {
                 self.requests.get(key).is_some_and(|r| match &r.stage {
                     Stage::Publishing(built) => built.entry.object == object,
                     Stage::Undoing { made, .. } => *made == Some(object),
+                    // Made under its name and not yet recorded: only the name
+                    // says which it is.
+                    Stage::Building => {
+                        r.op.as_ref()
+                            .and_then(makes_in_place)
+                            .is_some_and(|made| made.borrow() == name)
+                    }
                     _ => false,
                 })
             })
