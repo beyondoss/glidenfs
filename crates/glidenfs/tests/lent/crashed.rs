@@ -1,8 +1,8 @@
 //! A guest, a server or both crash with changes unsaved. Saving goes on, and
 //! nothing is told it is saved that is not.
 use super::{
-    PATIENCE, borrow, check, joined, mounted, rare, server::Server, signal_server, unmounted,
-    variable,
+    PATIENCE, borrow, check, forget_owners, joined, mounted, mounted_saying, rare, server::Server,
+    signal_server, unmounted, variable,
 };
 use rustix::process::Signal;
 use std::{
@@ -11,6 +11,7 @@ use std::{
     net::SocketAddr,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
+    process::Command,
     thread,
     time::Duration,
 };
@@ -217,4 +218,115 @@ pub(super) fn after_both(holder: &Path, export: &Path) -> io::Result<()> {
     })?;
     println!("LENT deletes and renames after both crashed are done");
     Ok(())
+}
+
+/// The directory under `root` the server keeps its owners in.
+fn owners_kept(root: &Path) -> io::Result<Option<PathBuf>> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_name() == "ownership" {
+            return Ok(Some(root.to_path_buf()));
+        }
+        if entry.file_type()?.is_dir()
+            && let Some(kept) = owners_kept(&entry.path())?
+        {
+            return Ok(Some(kept));
+        }
+    }
+    Ok(None)
+}
+
+/// Copy the table and the marks, a mark's attribute with its file.
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(from)? {
+        let name = entry?.file_name();
+        let kept = name.to_string_lossy();
+        if kept == "ownership" || kept.starts_with("mark-") {
+            let status = Command::new("cp")
+                .arg("-a")
+                .arg(from.join(&name))
+                .arg(to.join(&name))
+                .status()?;
+            check(|| format!("cp ended: {status}"), status.success())?;
+        }
+    }
+    Ok(())
+}
+
+/// The server's table of owners goes back while a holder that has saved is
+/// idle and holds nothing: once destroyed, once to an older copy.
+pub(super) fn restored(dir: &Path, server: &mut Server) -> io::Result<()> {
+    for (name, reader, older) in [("i", "ir", false), ("o", "or", true)] {
+        let said = dir.join(format!("said-{name}"));
+        let holder = mounted_saying(dir, name, server.address(), Some(File::create(&said)?))?;
+        let other = mounted(dir, reader, server.address())?;
+        rare::run(dir, &format!("saved-{name}"), server.id())?;
+        let copied = dir.join("older");
+        let kept = owners_kept(server.root())?;
+        let kept = kept.ok_or_else(|| io::Error::other("the server kept no owners"))?;
+        if older {
+            fs::create_dir(&copied)?;
+            copy(&kept, &copied)?;
+        }
+        rare::run(dir, &format!("given-back-{name}"), server.id())?;
+        server.kill()?;
+        if older {
+            copy(&copied, &kept)?;
+        } else {
+            let forgotten = forget_owners(server.root())?;
+            check(|| "the server kept no owners".into(), forgotten > 0)?;
+        }
+        server.restart()?;
+        rare::run(dir, &format!("restored-{name}"), server.id())?;
+        unmounted(dir, name, holder)?;
+        unmounted(dir, reader, other)?;
+        let said = fs::read_to_string(said)?;
+        check(
+            || format!("the loss was not said: {said}"),
+            said.contains("that it had saved: lost"),
+        )?;
+    }
+    println!("LENT a table of owners destroyed or restored is said, and saving goes on");
+    Ok(())
+}
+
+/// Borrow, and save something.
+pub(super) fn saved(holder: &Path) -> io::Result<()> {
+    fs::create_dir(holder)?;
+    borrow(holder)?;
+    let file = File::create(holder.join("first"))?;
+    file.write_all_at(b"first", 0)?;
+    file.sync_all()?;
+    File::open(holder)?.sync_all()
+}
+
+/// Save more, past any copy taken, and be asked for the folder: nothing is
+/// left unsent and nothing is held.
+pub(super) fn given_back(holder: &Path, elsewhere: &Path) -> io::Result<()> {
+    borrow(holder)?;
+    for i in 0..20 {
+        File::create(holder.join(format!("more{i}")))?;
+    }
+    let file = File::create(holder.join("second"))?;
+    file.write_all_at(b"second", 0)?;
+    file.sync_all()?;
+    File::open(holder)?.sync_all()?;
+    check(
+        || "the other mount reads another second file".into(),
+        fs::read(elsewhere.join("second"))? == b"second",
+    )
+}
+
+/// The holder is lent the folder again, and what it saves then reaches the
+/// server.
+pub(super) fn after_restore(holder: &Path, export: &Path) -> io::Result<()> {
+    let (holder, export) = (holder.to_path_buf(), export.to_path_buf());
+    bounded("saving after the table of owners went back", move || {
+        borrow(&holder)?;
+        let file = File::create(holder.join("after"))?;
+        file.write_all_at(b"after", 0)?;
+        file.sync_all()?;
+        File::open(&holder)?.sync_all()?;
+        rare::same_at_the_server(&holder, &export)
+    })
 }

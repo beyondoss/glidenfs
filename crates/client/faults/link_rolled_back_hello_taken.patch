@@ -1,0 +1,15 @@
+A HELLO short of what was saved is taken: the log is sent for ever and fsync hangs.
+lent: restored
+diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
+index a7f63061..56100a75 100644
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -1000,7 +1000,7 @@ impl Talk {
+                         let ours = h.grants.iter().map(|g| g.number).collect();
+                         (h.rejoining, h.boot, h.base, ours)
+                     });
+-                if rolled_back(upto, base) {
++                if base.0 == u64::MAX && rolled_back(upto, base) {
+                     return self.forgot(owner, host, upto.0, base);
+                 }
+                 if rejoining {
