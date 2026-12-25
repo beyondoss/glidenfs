@@ -111,7 +111,7 @@ impl ReplyFrame {
         false
     }
 
-    pub(super) fn is_large(&self) -> bool {
+    pub(crate) fn is_large(&self) -> bool {
         self.out.is_large()
     }
 

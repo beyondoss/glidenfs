@@ -3,7 +3,7 @@
 //! that have been silent too long (`ownership::expiry`). What the server had
 //! stays; what a holder had not sent is lost, and every end is reported.
 use super::Ownership;
-use crate::{core::Core, sync::lock, xdr::Result};
+use crate::{core::Core, status::SERVERFAULT, sync::lock, xdr::Result};
 use crate::{core::ObjectId, export::Export};
 #[cfg(test)]
 use glidenfs_kernels::ownership::server::Cooled;
@@ -15,7 +15,7 @@ use glidenfs_kernels::ownership::{
 use glidenfs_state::ClientId;
 use std::{
     collections::{BTreeSet, HashSet},
-    sync::Arc,
+    sync::{Arc, TryLockError},
 };
 
 impl Ownership {
@@ -85,9 +85,22 @@ impl Ownership {
         let mut left = false;
         for (owner, name, object) in kept {
             let owner = OwnerId(owner);
-            // Held so that no change of this owner's runs meanwhile.
+            // Held so that no change of this owner's runs meanwhile. Never
+            // waited for: this is the thread that accepts connections and says
+            // the server lives, and a change may run for long. A busy owner is
+            // looked at again in a second.
             let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
-            let mut made = lock(&log)?;
+            let mut made = match log.try_lock() {
+                Ok(made) => made,
+                Err(TryLockError::WouldBlock) => {
+                    left = true;
+                    continue;
+                }
+                Err(TryLockError::Poisoned(e)) => {
+                    crate::sync::poisoned(&e);
+                    return Err(SERVERFAULT);
+                }
+            };
             let holds = lock(&self.table)?
                 .server
                 .grants

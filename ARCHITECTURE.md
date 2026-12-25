@@ -113,7 +113,7 @@ start, restart, kill and give-up; a
 | --- | --- |
 | Supervisor dies | The kernel kills its processes (`PR_SET_PDEATHSIG`). The launcher starts a new one, which waits up to 5 s for the addresses. |
 | Process exits, panics or is killed | Reported; restarted with recovery, at once if it had been ready for 30 s, else after 0.1 s doubling to 30 s. |
-| Process hangs | No heartbeat for 30 s: killed, then as above. The heartbeat comes from the accept loop after it has taken the lease sweep's locks. A deadlock that leaves that loop running is not detected. |
+| Process hangs | No heartbeat for 30 s: killed, then as above. The heartbeat comes from the accept loop after it has taken the lease sweep's locks. That loop waits for no owner's log: its sweep of kept files leaves a busy owner for the next second. A deadlock that leaves that loop running is not detected. |
 | Process exceeds its memory | The cgroup kills it; the report says `killed for memory`; then as above. |
 | An export's process cannot be watched (its pipe, its status) or its cgroup is gone | Reported under its port and counted as that export's exit, so it is restarted and then given up. Only the launcher's pipe and `poll` end the whole server. |
 | Crash loop | Given up after 10 restarts in a row (5 if it never was ready): the listener closes and `DOWN PORT` is printed. Only a new supervisor starts it again. |
@@ -479,6 +479,9 @@ applies size, owner, mode, then times.
 `CAP_FSETID` is effective only around a uid-0 caller's chmod and chown: root
 keeps a setgid on a file whose group it is not in, as with nfsd; anyone else's
 chmod drops it; and a write clears set-ID bits, root's too.
+It is also effective around the server's own chmod and chown of a change from a
+holder's log: the server is in no group of the volume's, and the holder has
+already decided, by its program's groups, who keeps the bit.
 
 ### How it is checked
 
@@ -978,7 +981,10 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   READs then share one small buffer's data, less a page for the results around
   them, so the operations after them still fit. The
   reply's room is also bounded by
-  its buffer's capacity, so no reply grows a buffer. A connection holds up to
+  its buffer's capacity, so no reply grows a buffer. A page of an owner's META
+  is filled to what its buffer holds, large if one is free; the last page of
+  NAMES, which answers with a handle for each CREATE, is told to wait while no
+  buffer at hand holds them (`owner_names_put_off`). A connection holds up to
   `CONNECTION_LARGE_BUFFERS` = 8, and takes more only while 8 stay free: one
   connection has at most 23, and a second still gets its 8. A peer that stops
   reading therefore keeps at most 23 until its send timeout, and one that reads
@@ -2063,6 +2069,10 @@ under it is unsaved, no running crossing is under it, and 500 ms have passed
 since it was recalled. A give-back is owed only then, so the sender is never
 given one the kernel refuses; the crossing that ends, the lock that is let go
 and a call that itself took a grant back each wake it.
+
+The server sends neither RECALL nor PROCEED to a connection whose socket is
+full: each would hold a buffer, and recalls go again every second. What was not
+sent goes with a later step, at the latest the next second's.
 
 A put-off call waits 10 ms, twice as long after each answer, up to 1 s, or
 until the server's PROCEED, which makes every put-off call of the mount at

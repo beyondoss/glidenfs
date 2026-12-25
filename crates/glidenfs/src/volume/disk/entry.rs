@@ -100,14 +100,14 @@ pub(in crate::volume) fn owner(
     if uid == Some(u32::MAX) || gid == Some(u32::MAX) {
         return Err(INVAL);
     }
-    who.run(|| {
+    who.run_keeping_setgid(|| {
         let (uid, gid) = (uid.map(Uid::from_raw), gid.map(Gid::from_raw));
         Ok(fs::chownat(pin, c"", uid, gid, AtFlags::EMPTY_PATH)?)
     })
 }
 
 pub(in crate::volume) fn mode(who: &AsServer, pin: &File, mode: u32) -> Result<()> {
-    who.run(|| {
+    who.run_keeping_setgid(|| {
         let mode = Mode::from_raw_mode(mode & 0o7777);
         Ok(fs::chmodat(
             fs::CWD,
@@ -127,4 +127,88 @@ pub(in crate::volume) fn times(who: &AsServer, pin: &File, times: &Timestamps) -
             AtFlags::empty(),
         )?)
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "a test makes its own files")]
+mod tests {
+    use super::*;
+    use crate::identity::{Owned, act_as_owners};
+    use glidenfs_kernels::{claim::PortPolicy, identity::Policy};
+    use std::{
+        io, os::unix::fs::MetadataExt, os::unix::fs::PermissionsExt, path::Path, process::Command,
+    };
+
+    /// Marks the child process: root, and confined as a server is.
+    const CHILD: &str = "GLIDENFS_SETGID_CHILD";
+    const NAME: &str = "volume::disk::entry::tests::set_group_id_stays_on_what_a_holder_changes";
+
+    fn made(at: &Path, mode: u32, group: u32) -> io::Result<()> {
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode))?;
+        std::os::unix::fs::chown(at, None, Some(group))
+    }
+
+    fn mode_of(at: &Path) -> io::Result<u32> {
+        Ok(std::fs::symlink_metadata(at)?.mode() & 0o7777)
+    }
+
+    /// A unit test because only a confined process switches to the server's
+    /// identity, without CAP_FSETID: then Linux drops set-group-id on a chmod
+    /// or chgrp of anything whose group the server is not in.
+    #[test]
+    fn set_group_id_stays_on_what_a_holder_changes() -> io::Result<()> {
+        if std::env::var_os(CHILD).is_none() {
+            // Root, to give files a group and to keep CAP_FSETID to raise.
+            let status = Command::new("sudo")
+                .args(["-n", "env", &format!("{CHILD}=1")])
+                .arg(std::env::current_exe()?)
+                .args(["--exact", NAME, "--nocapture"])
+                .status()?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("child: {status}")))
+            };
+        }
+        let dir = std::env::temp_dir().join(format!("glidenfs-setgid-{}", std::process::id()));
+        let (folder, file, marked) = (dir.join("folder"), dir.join("file"), dir.join("marked"));
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(&file, b"")?;
+        std::fs::write(&marked, b"")?;
+        made(&folder, 0o755, 50)?;
+        made(&file, 0o644, 50)?;
+        // Set-group-id without group execute stays over a chgrp by root.
+        made(&marked, 0o2644, 0)?;
+        act_as_owners(Owned {
+            policy: Policy {
+                window: u32::MAX,
+                root_squash: false,
+                forced: None,
+            },
+            ports: PortPolicy::Privileged,
+        })?;
+        let paths = [folder.clone(), file.clone(), marked.clone()];
+        // Not this thread: the main one may not switch.
+        std::thread::spawn(move || -> Result<()> {
+            let server = AsServer::server();
+            let [folder, file, marked] = paths.map(File::open);
+            mode(&server, &folder?, 0o2775)?;
+            mode(&server, &file?, 0o2755)?;
+            owner(&server, &marked?, None, Some(50))
+        })
+        .join()
+        .map_err(|_| io::Error::other("panicked"))?
+        .map_err(|status| io::Error::other(format!("status {}", status.0)))?;
+        let got = (mode_of(&folder)?, mode_of(&file)?, mode_of(&marked)?);
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(
+            got,
+            (0o2775, 0o2755, 0o2644),
+            "got {:o} {:o} {:o}",
+            got.0,
+            got.1,
+            got.2
+        );
+        Ok(())
+    }
 }

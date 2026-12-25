@@ -202,7 +202,7 @@ impl<T: Transport> ReplyStream<T> {
     }
 
     /// The socket is full: only the home can finish the send.
-    pub(super) fn stalled(&self) -> bool {
+    pub(crate) fn stalled(&self) -> bool {
         // A poisoned outbox is reported by `lock_io` and fails the home too.
         lock_io(&self.outbox).is_ok_and(|outbox| outbox.stalled.is_some())
     }
