@@ -98,7 +98,7 @@ pub(super) fn run(dir: &Path) -> io::Result<()> {
     })?;
     let before = memory(dir, "VmRSS:")?;
     // The holder's calls go no further, so it cannot give the folder back.
-    fs::write(dir.join("cut"), b"")?;
+    fs::write(dir.join("deaf"), b"")?;
     let listed: PathBuf = other.clone();
     let taking = thread::spawn(move || contents(&listed).map(|_| ()));
     thread::sleep(Duration::from_secs(1));
@@ -114,7 +114,7 @@ pub(super) fn run(dir: &Path) -> io::Result<()> {
         "WAITING {waiting} of {all} writers of {BYTES} bytes; holder VmRSS {before} kB before, \
          {now} kB while they wait, VmHWM {peak} kB"
     );
-    fs::remove_file(dir.join("cut"))?;
+    fs::remove_file(dir.join("deaf"))?;
     for (n, mut writer) in writers.into_iter().enumerate() {
         let began = Instant::now();
         let status = loop {

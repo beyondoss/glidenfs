@@ -433,6 +433,11 @@ fn record(from: &mut impl Read) -> io::Result<Vec<u8>> {
     Ok(record)
 }
 
+/// Whether `record` is a call of the ownership program.
+fn of_ownership(record: &[u8]) -> bool {
+    record.get(16..20) == Some(&PROGRAM.to_be_bytes()[..])
+}
+
 /// Whether `record` asks to be lent a folder.
 fn asks_to_borrow(record: &[u8]) -> bool {
     // Mark, xid, call, RPC version, program, version, procedure.
@@ -475,6 +480,7 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     let (hold, held) = (cut.with_file_name("hold"), cut.with_file_name("held"));
     let slow = cut.with_file_name("slow");
     let unlent = cut.with_file_name("unlent");
+    let deaf = cut.with_file_name("deaf");
     let (stall, stalled) = (cut.with_file_name("stall"), cut.with_file_name("stalled"));
     let lose = cut.with_file_name("lose");
     let to = Arc::new(Mutex::new(to));
@@ -484,6 +490,11 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
         }
         if slow.exists() {
             thread::sleep(SLOWED);
+        }
+        // Nothing of the holder's reaches the server: not this call, and
+        // nothing behind it on its connection.
+        while of_ownership(&chunk) && deaf.exists() {
+            thread::sleep(Duration::from_millis(50));
         }
         if asks_to_borrow(&chunk) && unlent.exists() {
             kept_while(Arc::clone(&to), unlent.clone(), chunk);
@@ -545,8 +556,9 @@ fn answered(mut from: TcpStream, mut to: TcpStream, cut: &Path, kept: &AtomicBoo
 }
 
 /// A way to the server that carries nothing while the file `cut` is there, asks
-/// it to lend nothing while `unlent` beside it is, holds the answers from the
-/// APPLY that `lose` names as `hold` does, and
+/// it to lend nothing while `unlent` beside it is, carries no call of the
+/// ownership program while `deaf` is, holds the answers from the APPLY that
+/// `lose` names as `hold` does, and
 /// keeps back the answers of the connection whose request the file `hold` beside
 /// it asks for, while the file `held` is there.
 fn through(server: SocketAddr, cut: PathBuf) -> io::Result<SocketAddr> {

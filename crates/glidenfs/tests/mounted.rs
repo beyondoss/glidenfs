@@ -65,17 +65,18 @@ enum Node {
 type Tree = BTreeMap<PathBuf, Node>;
 
 fn walk(root: &Path, below: &Path, into: &mut Tree) -> io::Result<()> {
-    for entry in fs::read_dir(root.join(below))? {
-        let entry = entry?;
+    let at = |path: &Path, e: io::Error| io::Error::other(format!("{}: {e}", path.display()));
+    for entry in fs::read_dir(root.join(below)).map_err(|e| at(below, e))? {
+        let entry = entry.map_err(|e| at(below, e))?;
         let path = below.join(entry.file_name());
-        let kind = entry.file_type()?;
+        let kind = entry.file_type().map_err(|e| at(&path, e))?;
         let node = if kind.is_dir() {
             walk(root, &path, into)?;
             Node::Folder
         } else if kind.is_symlink() {
-            Node::Link(fs::read_link(entry.path())?)
+            Node::Link(fs::read_link(entry.path()).map_err(|e| at(&path, e))?)
         } else {
-            Node::File(fs::read(entry.path())?)
+            Node::File(fs::read(entry.path()).map_err(|e| at(&path, e))?)
         };
         check(|| format!("{} is listed twice", path.display()), {
             into.insert(path.clone(), node).is_none()
@@ -84,9 +85,18 @@ fn walk(root: &Path, below: &Path, into: &mut Tree) -> io::Result<()> {
     Ok(())
 }
 
-fn same(what: &str, root: &Path, model: &Tree) -> io::Result<()> {
+/// `left` is how many hidden staged names `root` may hold: a server killed
+/// between making an object under one and renaming it leaves it there.
+fn same(what: &str, root: &Path, model: &Tree, mut left: usize) -> io::Result<()> {
     let mut found = Tree::new();
-    walk(root, Path::new(""), &mut found)?;
+    walk(root, Path::new(""), &mut found)
+        .map_err(|e| io::Error::other(format!("{what}: {e}")))?;
+    found.retain(|path, _| {
+        let name = path.file_name().and_then(|n| n.to_str());
+        let staged = left > 0 && name.is_some_and(|n| n.starts_with(".glidenfs-new-"));
+        left -= usize::from(staged);
+        !staged
+    });
     for (path, node) in model {
         check(
             || format!("{what}: {} is not as written", path.display()),
@@ -470,7 +480,7 @@ fn program(dir: &Path, seconds: u64) -> io::Result<()> {
         steps += 1;
     }
     program.held = None;
-    same("the mount", &program.mount, &program.model)?;
+    same("the mount", &program.mount, &program.model, 0)?;
     // What was answered from the lent folder is at the server once fsync says so.
     File::open(&program.mount)?.sync_all()?;
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?);
@@ -478,6 +488,7 @@ fn program(dir: &Path, seconds: u64) -> io::Result<()> {
         "the server",
         &export.join("v000").join(&work),
         &program.model,
+        usize::from(std::env::var_os(SERVER_KILLED).is_some()),
     )?;
     println!(
         "MOUNTED seed {seed:#x}, {steps} steps, {} names at the end",
@@ -494,6 +505,9 @@ fn again(role: &str) -> io::Result<Command> {
 
 /// Where this worker counts what it asked of the server.
 static COUNTED: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set for the program under which the server is killed, once.
+const SERVER_KILLED: &str = "GNFS_SERVER_KILLED";
 
 /// Once this worker has replied to anything.
 static SERVED: Once = Once::new();
@@ -628,6 +642,11 @@ fn evidence(server: &Path) -> io::Result<()> {
     }
     let kept = server.with_extension("mount").join("server");
     fs::create_dir_all(&kept)?;
+    Command::new("cp")
+        .args(["-a", "--sparse=always"])
+        .arg(server.join("v000"))
+        .arg(kept.join("tree"))
+        .status()?;
     Command::new("find")
         .arg(server)
         .args(["(", "-name", "ownership", "-o", "-name", "mark-*", ")"])
@@ -707,8 +726,11 @@ fn permissions(dir: &Path) -> io::Result<()> {
 fn programs(dir: &Path, server: &mut Server) -> io::Result<()> {
     let (export, address) = (server.root().to_owned(), server.address());
     let export = export.as_path();
-    let model = |seconds: u64, kill| {
+    let model = |seconds: u64, kill, server_killed: bool| {
         let mut command = again("program")?;
+        if server_killed {
+            command.env(SERVER_KILLED, "1");
+        }
         command.env(DIR, dir).env(SECONDS, seconds.to_string());
         let before = counts::read(dir, "mnt")?;
         let kills = run(dir, command, Duration::from_secs(seconds + 120), kill)?;
@@ -718,9 +740,9 @@ fn programs(dir: &Path, server: &mut Server) -> io::Result<()> {
         check(|| "no APPLY: the folder was never lent".into(), applied > 0)?;
         check(|| format!("only {kills} kills"), !kill || kills >= 10)
     };
-    model(15, false)?;
+    model(15, false, false)?;
     permissions(dir)?;
-    model(40, true)?;
+    model(40, true, false)?;
     // The server dies and comes back under the program: what was answered from
     // the lent folder is there all the same.
     thread::scope(|scope| {
@@ -736,7 +758,7 @@ fn programs(dir: &Path, server: &mut Server) -> io::Result<()> {
                 before.iter().all(|pid| !after.contains(pid)) && before.len() > 1,
             )
         });
-        model(20, false)?;
+        model(20, false, true)?;
         restarted
             .join()
             .map_err(|_| io::Error::other("the restart panicked"))?

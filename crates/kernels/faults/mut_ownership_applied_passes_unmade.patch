@@ -4,17 +4,8 @@ tests: a_holder_takes_no_create_as_applied_without_its_handle
 lent: unanswered
 --- a/crates/kernels/src/ownership/holder/keep.rs
 +++ b/crates/kernels/src/ownership/holder/keep.rs
-@@ -34,13 +34,14 @@ pub fn leaves(position: Position, durable: Position, unhandled: Option<Position>
- pub fn heard(said: Position, durable: Position, unhandled: Option<Position>) -> (result: Position)
-     ensures
-         result.0 <= said.0,
--        unhandled matches Some(first) && durable.0 < first.0 && first.0 <= said.0 ==> result.0
-+        unhandled matches Some(first) ==> durable.0 < first.0 && first.0 <= said.0 ==> result.0
-             == first.0 - 1,
--        !(unhandled matches Some(first) && durable.0 < first.0 && first.0 <= said.0) ==> result
-+        unhandled matches Some(first) ==> !(durable.0 < first.0 && first.0 <= said.0) ==> result
-             == said,
-+        unhandled is None ==> result == said,
+@@ -41,7 +41,7 @@ pub fn heard(said: Position, durable: Position, unhandled: Option<Position>) ->
+         unhandled is None ==> result == said,
  {
      match unhandled {
 -        Some(first) if durable.0 < first.0 && first.0 <= said.0 => Position(first.0 - 1),
