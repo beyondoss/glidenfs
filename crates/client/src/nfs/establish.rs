@@ -171,7 +171,7 @@ impl Client {
         // A RELEASE the kernel had not sent when it unmounted never comes, and
         // a client with an open is not forgotten.
         for open in self.store.opens() {
-            if let Err(e) = self.request(Unique(0)).close(open.id) {
+            if let Err(e) = self.request(Unique(0), &|| ()).close(open.id) {
                 log(format_args!(
                     "open {}: not closed at unmount: {e}",
                     open.id.0

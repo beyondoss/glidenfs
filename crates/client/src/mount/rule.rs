@@ -23,13 +23,11 @@ pub(super) struct Note {
     pub(super) settle: Option<(Position, u64)>,
     /// How often it was refused for now.
     pub(super) tries: u32,
-    /// Since when the server has put off a call of it that did not run.
-    pub(super) put_off: Option<Instant>,
     /// The folder to ask for once the call is over: not while a request of
     /// ours under it is at the server.
     pub(super) wants: Option<NodeId>,
     /// Since when, and whether the length of the wait was said.
-    pub(super) put_off: Option<std::time::Instant>,
+    pub(super) put_off: Option<Instant>,
     pub(super) told: bool,
 }
 

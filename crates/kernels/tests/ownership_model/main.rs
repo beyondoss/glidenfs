@@ -26,7 +26,7 @@ use glidenfs_kernels::ownership::{
     Position,
     holder::{self, Answer, Clock, Due, Holder, Kind, Saved},
 };
-use stateright::{Checker, Expectation, Model, Property};
+use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
 use world::{Action, At, Change, Msg, Paused, Scenario, World, id_of, oid};
 
@@ -724,6 +724,8 @@ fn check(scenario: Scenario, witnesses: &[&str]) {
         .checker()
         .threads(std::thread::available_parallelism().map_or(1, usize::from))
         .target_state_count(LIMIT)
+        // A broken property ends the run: a planted bug's space may never close.
+        .finish_when(HasDiscoveries::AnyFailures)
         .spawn_bfs()
         .join();
     println!(
