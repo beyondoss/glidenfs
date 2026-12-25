@@ -9,6 +9,7 @@
 use crate::{
     holder::{Draft, Owned},
     notices::Notices,
+    platform::Counter,
     probe::{self, Point},
     ring::{Entry, Mount, Stamp},
     sync::lock,
@@ -60,7 +61,7 @@ pub struct Owner {
     /// Signalled when something may have become due.
     changed: Condvar,
     /// The platform's generation of this guest.
-    generation: AtomicU64,
+    counter: Counter,
     /// What the guest kernel is to forget.
     notices: Arc<Notices>,
 }
@@ -142,9 +143,15 @@ impl Owner {
         Ok(Self {
             state: Mutex::new(state),
             changed: Condvar::new(),
-            generation: AtomicU64::new(0),
+            counter: Counter::Still,
             notices: Arc::default(),
         })
+    }
+
+    /// Read the generation from `counter` from here on.
+    pub(crate) fn counting(mut self, counter: Counter) -> Self {
+        self.counter = counter;
+        self
     }
 
     /// What the guest kernel is to forget, for the thread that tells it.
@@ -243,20 +250,15 @@ impl Owner {
         Ok(true)
     }
 
-    /// The time, and the generation last told with [`Owner::woke`].
+    /// The time, and the platform's generation as it is now.
     pub fn clock(&self) -> Clock {
         let now = clock_gettime(ClockId::Boottime);
         let millis = u64::try_from(now.tv_sec).unwrap_or(0) * 1000
             + u64::try_from(now.tv_nsec).unwrap_or(0) / 1_000_000;
         Clock {
             now: Millis(millis),
-            generation: self.generation.load(Ordering::Acquire),
+            generation: self.counter.generation(),
         }
-    }
-
-    /// The platform says the sandbox may have been stopped or copied since.
-    pub fn woke(&self, generation: u64) {
-        self.generation.store(generation, Ordering::Release);
     }
 
     pub(crate) fn state(&self) -> MutexGuard<'_, State> {
@@ -286,6 +288,12 @@ impl Owner {
     ) -> io::Result<Answer> {
         let owes = |h: &Holder| (h.given.total(), h.wanted, log_end(h), h.locks.len());
         let (given, wanted, end, locks) = owes(state.owned.holder());
+        // Looked at again here, the last step before a local answer: a call
+        // that waited for the lock may have slept through a restore.
+        let clock = Clock {
+            generation: self.counter.generation(),
+            ..clock
+        };
         let answer = state.decide(asked, draft, clock)?;
         let now = owes(state.owned.holder());
         // A lock listed owes nothing; one unlisted may let a grant go.
@@ -361,6 +369,7 @@ impl Owner {
                 | Event::Wanted { .. }
                 | Event::Recalled { .. }
         );
+        let woke = matches!(event, Event::Woke { .. });
         let (tell, woken) = {
             let mut state = self.state();
             let before = state.owned.holder().losses;
@@ -388,6 +397,10 @@ impl Owner {
                 if !grants.iter().any(|g| g.number == number) {
                     self.notices.forget(state.tree.listings_under(&node));
                 }
+            }
+            // What the guest kernel kept from before it was stopped.
+            if woke {
+                self.notices.forget(state.tree.known());
             }
             state.release()?;
             self.stir(&mut state);

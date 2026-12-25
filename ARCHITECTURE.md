@@ -2236,6 +2236,20 @@ before its address is changed, so a changed counter stops every local answer
 and every send until the platform says which this is. The one that slept keeps
 what it has and renews before it answers alone; a copy takes a new id.
 
+The counter is loaded again inside the holder's lock before each local answer,
+and compared before each record is written to the server. The platform speaks
+through [`Platform`](crates/client/src/platform.rs), which the process holding
+the mount takes before it supervises: `prepare_sleep(patience)` and
+`woke(copy)` write a word into a page of the memory file, on which a worker's
+thread sleeps (a futex). A word a dead worker had not finished is its
+successor's, and a sleep stands, in every worker and link, until `woke`. A
+changed counter with no word for 5 s is a copy. When the holder is told, the
+guest kernel is told to forget every node, so what it cached before the stop
+goes. The one who mounts says which machine this is
+(`mount::Snapshots`): `Told(/dev/vmclock0)`, or `Never` for one that is never
+snapshotted. A mount that is `Told` and cannot read the page says so in one
+line and borrows no folder.
+
 ### What a holder answers that the server could refuse
 
 A change a holder has answered and the server then refuses ends its log, so

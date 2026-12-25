@@ -42,6 +42,8 @@ pub struct Settings {
     pub patience: Duration,
     /// The file that names this boot of the guest: [`BOOT_ID`] but in a test.
     pub boot_id: PathBuf,
+    /// Whether the machine may be snapshotted, and how that is noticed.
+    pub snapshots: Snapshots,
 }
 
 /// Where Linux names the boot.
@@ -78,9 +80,41 @@ fn medium(device: &Device) -> io::Result<Arc<dyn Medium>> {
 /// Mount at `target` and lay out what outlives the workers.
 pub fn attach(target: &Path) -> io::Result<Device> {
     let device = fuse::attach(target, FUSE)?;
-    device.reserve(FUSE, Kept::length(GEOMETRY))?;
+    let (_, base) = device.reserved(FUSE)?;
+    let end = platform_at(base).saturating_add(platform::PAGE as u64);
+    device.reserve(FUSE, end - base)?;
     Kept::create(medium(&device)?, GEOMETRY)?;
     Ok(device)
+}
+
+/// Where in the memory file the platform's page is: past what is kept, and on
+/// a page of any size.
+fn platform_at(base: u64) -> u64 {
+    base.saturating_add(Kept::length(GEOMETRY))
+        .next_multiple_of(1 << 16)
+}
+
+/// How the process holding `device` tells its workers of sleeps and copies.
+/// Taken before [`crate::supervisor::supervise`], which takes the device.
+pub fn platform(device: &Device) -> io::Result<Platform> {
+    let (memory, base) = device.reserved(FUSE)?;
+    Platform::open(&memory, platform_at(base))
+}
+
+fn counter(snapshots: &Snapshots) -> Counter {
+    let Snapshots::Told(path) = snapshots else {
+        return Counter::Still;
+    };
+    match VmClock::open(path) {
+        Ok(page) => Counter::Page(page),
+        Err(e) => {
+            log(format_args!(
+                "no folder is borrowed: {}: {e} (a machine that is never snapshotted says Snapshots::Never)",
+                path.display()
+            ));
+            Counter::Unreadable
+        }
+    }
 }
 
 /// The owner id of a log that has none: the mount's, so that every worker of
@@ -104,7 +138,11 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     let mut ring = Ring::open(&settings.ring, owner)?;
     let booted = ring::Booted::of(&settings.ring, &settings.boot_id, ring.latest_boot())?;
     ring.booted(booted);
-    let fresh = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, booted.number);
+    let platform = platform(&device)?;
+    let counter = counter(&settings.snapshots);
+    let borrows = !matches!(counter, Counter::Unreadable);
+    let mut fresh = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, booted.number);
+    fresh.generation = counter.generation();
     let tree = Tree::open(&kept)?;
     let held = Arc::new(NfsStore::open(&kept)?);
     let unanswered = device.unanswered(FUSE)?;
@@ -121,15 +159,17 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     let client = Arc::new(Client::connect(config, held).map_err(io::Error::other)?);
     let clock = glidenfs_kernels::ownership::holder::Clock {
         now: Default::default(),
-        generation: 0,
+        generation: fresh.generation,
     };
     let owned = Owned::open(&kept, ring, fresh, clock)?;
-    let owner_state = Arc::new(Owner::new(owned, tree)?);
+    let owner_state = Arc::new(Owner::new(owned, tree)?.counting(counter));
     owner_state.resume(name, unanswered);
     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
     let notifier = fuse::Notifier::new(&device)?;
     let mount = Mount::new(client, owner_state, name, notifier)?;
+    mount.hears(platform, borrows);
     mount.lend(settings.route, owner)?;
+    mount.listen()?;
     mount.find_root(&folder)?;
     fuse::serve(device, FUSE, Arc::clone(&mount))?;
     mount.leave();

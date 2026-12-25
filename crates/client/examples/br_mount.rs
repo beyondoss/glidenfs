@@ -24,6 +24,8 @@ fn main() -> io::Result<()> {
                 ring: PathBuf::from(ring),
                 patience: Duration::from_secs(120),
                 boot_id: mount::BOOT_ID.into(),
+                // A measuring rig on a plain machine.
+                snapshots: mount::Snapshots::Never,
             },
         );
     }

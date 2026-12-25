@@ -272,6 +272,10 @@ impl World {
                 side.lag = self.now.min(side.lag + LEASE.0 / 3);
             }
             Action::Wake(h) => self.wake(h),
+            Action::NoWord(h) => {
+                self.tell(h, holder::Event::Woke { copy: true });
+                self.holders[h].is_copy = false;
+            }
             Action::Written(h) => {
                 let upto = holder::log_end(&self.holders[h].h);
                 self.tell(h, holder::Event::Written { upto });

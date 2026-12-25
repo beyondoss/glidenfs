@@ -32,7 +32,7 @@ undocumented_unsafe_blocks = "deny"
 blake3 = "1.8.5"
 glidenfs-kernels = { path = "../kernels" }
 glidenfs-wire = { path = "../wire" }
-rustix = { version = "1.1.6", features = ["event", "fs", "mm", "mount", "net", "process", "stdio", "time"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "mm", "mount", "net", "process", "stdio", "thread", "time"] }
 
 [dev-dependencies]
 rustix = { version = "1.1.6", features = ["system"] }
@@ -56,3 +56,9 @@ harness = false
 [[test]]
 name = "supervisor"
 harness = false
+
+# A Firecracker guest only: `tests/restored.sh`.
+[[test]]
+name = "restored"
+harness = false
+test = false

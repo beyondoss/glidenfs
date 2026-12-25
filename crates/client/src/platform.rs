@@ -1,0 +1,283 @@
+//! What the platform knows and a mount cannot: that the machine was stopped,
+//! restored or copied. It is told two ways. The VMClock page's counter moves at
+//! every restore before any program runs, and costs one load to read. And the
+//! platform says what it did, through [`Platform`], which the process holding
+//! the mount keeps and every worker of it hears.
+//!
+//! This module is `unsafe` for its two shared mappings of one page each.
+#![allow(unsafe_code, reason = "two shared mappings, of one page each")]
+use rustix::{
+    mm::{MapFlags, ProtFlags, mmap, munmap},
+    thread::futex::{self, Flags, Timespec},
+};
+use std::{
+    ffi::c_void,
+    fs::File,
+    io,
+    os::{fd::AsFd, unix::fs::FileExt},
+    path::{Path, PathBuf},
+    ptr::NonNull,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU32, AtomicU64, Ordering, fence},
+    },
+    time::{Duration, Instant},
+};
+
+/// Where Linux has the VMClock page.
+pub const VMCLOCK: &str = "/dev/vmclock0";
+/// Each mapping's length.
+pub(crate) const PAGE: usize = 4096;
+
+/// What the one who mounts knows of this machine.
+#[derive(Clone, Debug)]
+pub enum Snapshots {
+    /// It is never snapshotted, restored or copied: the caller states it.
+    Never,
+    /// It may be, and the VMClock page at this path ([`VMCLOCK`]) says when. A
+    /// mount that cannot read it borrows no folder.
+    Told(PathBuf),
+}
+
+/// One page, mapped.
+struct Map(NonNull<c_void>);
+
+// SAFETY: the mapping is only ever read and written through atomics, and lives
+// until the value is dropped.
+unsafe impl Send for Map {}
+// SAFETY: as above.
+unsafe impl Sync for Map {}
+
+impl Map {
+    fn new(file: &File, at: u64, access: ProtFlags) -> io::Result<Self> {
+        // SAFETY: a new mapping at an address the kernel picks; nothing else
+        // in this process refers to it.
+        let base = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                PAGE,
+                access,
+                MapFlags::SHARED,
+                file.as_fd(),
+                at,
+            )
+        }?;
+        NonNull::new(base)
+            .map(Self)
+            .ok_or_else(|| io::Error::other("a mapping at no address"))
+    }
+
+    /// The word `at` bytes in: a multiple of four below [`PAGE`].
+    fn word(&self, at: usize) -> &AtomicU32 {
+        // SAFETY: inside the mapping and aligned, by the callers' constants.
+        unsafe { &*self.0.as_ptr().cast::<u8>().add(at).cast::<AtomicU32>() }
+    }
+}
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        // SAFETY: mapped by `new` with this length, and borrowed by nobody.
+        if let Err(e) = unsafe { munmap(self.0.as_ptr(), PAGE) } {
+            crate::log(format_args!("a page could not be unmapped: {e}"));
+        }
+    }
+}
+
+// `struct vmclock_abi` of Linux's `uapi/linux/vmclock-abi.h`.
+const MAGIC: u32 = 0x4b4c_4356;
+const VERSION: u16 = 1;
+const VM_GEN_COUNTER_PRESENT: u64 = 1 << 8;
+const GEN_COUNTER: usize = 104;
+
+/// The VMClock page, read-only.
+pub(crate) struct VmClock(Map);
+
+impl VmClock {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let mut head = [0; GEN_COUNTER + 8];
+        file.read_exact_at(&mut head, 0)?;
+        let field = |at: usize, len: usize| {
+            let bytes = head.get(at..at + len).unwrap_or_default();
+            bytes.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b))
+        };
+        if field(0, 4) != u64::from(MAGIC)
+            || field(8, 2) != u64::from(VERSION)
+            || field(24, 8) & VM_GEN_COUNTER_PRESENT == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a VMClock page with a generation counter",
+            ));
+        }
+        Map::new(&file, 0, ProtFlags::READ).map(Self)
+    }
+
+    fn generation(&self) -> u64 {
+        // SAFETY: inside the mapping and aligned. The page is read-only, where
+        // a relaxed load of a word is allowed.
+        let counter = unsafe {
+            &*self
+                .0
+                .0
+                .as_ptr()
+                .cast::<u8>()
+                .add(GEN_COUNTER)
+                .cast::<AtomicU64>()
+        };
+        let value = u64::from_le(counter.load(Ordering::Relaxed));
+        fence(Ordering::Acquire);
+        value
+    }
+}
+
+/// Where a mount reads the generation from.
+pub(crate) enum Counter {
+    /// [`Snapshots::Never`].
+    Still,
+    Page(VmClock),
+    /// The page could not be read: it matches no generation a holder was told,
+    /// so nothing held under an earlier one is answered alone.
+    Unreadable,
+}
+
+impl Counter {
+    pub(crate) fn generation(&self) -> u64 {
+        match self {
+            Self::Still => 0,
+            Self::Page(page) => page.generation(),
+            Self::Unreadable => u64::MAX,
+        }
+    }
+}
+
+// The words of the platform's page in the memory file.
+/// Rises with each thing said.
+const SAID: usize = 0;
+/// The latest thing said.
+const WORD: usize = 4;
+/// `SAID` as of the last thing a worker finished.
+const DONE: usize = 8;
+/// Whether that one was done.
+const OK: usize = 12;
+/// How long a sleep may take, in milliseconds.
+const PATIENCE: usize = 16;
+
+const SLEEP: u32 = 1;
+const WOKE_SAME: u32 = 2;
+const WOKE_COPY: u32 = 3;
+
+/// How much longer than a worker may take its answer is waited for: the time a
+/// successor of a dead one may need to start.
+const SLACK: Duration = Duration::from_secs(15);
+
+/// What a worker is told.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Word {
+    Sleep(Duration),
+    Woke { copy: bool },
+}
+
+/// The platform's word to a mount, said by the process that holds it. A worker
+/// that dies before it answers leaves it for its successor, and a sleep stands
+/// until the mount is told it woke.
+#[derive(Clone)]
+pub struct Platform {
+    page: Arc<Map>,
+    one: Arc<Mutex<()>>,
+}
+
+fn sleep_on(word: &AtomicU32, seen: u32, most: Option<Duration>) {
+    let most = most.map(|d| Timespec {
+        tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: d.subsec_nanos().into(),
+    });
+    // Woken, changed already, interrupted or out of time: the caller looks.
+    drop(futex::wait(word, Flags::empty(), seen, most.as_ref()));
+}
+
+fn wake(word: &AtomicU32) {
+    if let Err(e) = futex::wake(word, Flags::empty(), i32::MAX.unsigned_abs()) {
+        crate::log(format_args!("nobody could be woken: {e}"));
+    }
+}
+
+impl Platform {
+    /// The page at `at` of the memory file.
+    pub(crate) fn open(memory: &File, at: u64) -> io::Result<Self> {
+        let page = Map::new(memory, at, ProtFlags::READ | ProtFlags::WRITE)?;
+        Ok(Self {
+            page: Arc::new(page),
+            one: Arc::default(),
+        })
+    }
+
+    /// The machine is about to sleep or be copied: nothing more is borrowed,
+    /// and this returns once nothing is unsent and nothing is lent. False: not
+    /// within `patience`.
+    pub fn prepare_sleep(&self, patience: Duration) -> io::Result<bool> {
+        self.say(SLEEP, patience, patience.saturating_add(SLACK))
+    }
+
+    /// The machine resumed: this is the one that slept, or a copy of it.
+    pub fn woke(&self, copy: bool) -> io::Result<()> {
+        let word = if copy { WOKE_COPY } else { WOKE_SAME };
+        let taken = self.say(word, Duration::ZERO, SLACK)?;
+        taken
+            .then_some(())
+            .ok_or_else(|| io::Error::other("the mount could not take the word"))
+    }
+
+    fn say(&self, word: u32, patience: Duration, limit: Duration) -> io::Result<bool> {
+        let _one = self.one.lock().unwrap_or_else(PoisonError::into_inner);
+        let page = &self.page;
+        let patience = u32::try_from(patience.as_millis()).unwrap_or(u32::MAX);
+        page.word(PATIENCE).store(patience, Ordering::Release);
+        page.word(WORD).store(word, Ordering::Release);
+        let said = page.word(SAID).fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        wake(page.word(SAID));
+        let began = Instant::now();
+        loop {
+            let done = page.word(DONE).load(Ordering::Acquire);
+            if done == said {
+                return Ok(page.word(OK).load(Ordering::Acquire) != 0);
+            }
+            let Some(left) = limit.checked_sub(began.elapsed()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the mount did not answer the platform",
+                ));
+            };
+            sleep_on(page.word(DONE), done, Some(left));
+        }
+    }
+
+    /// Whether the last thing said is that the machine is to sleep.
+    pub(crate) fn asleep(&self) -> bool {
+        self.page.word(WORD).load(Ordering::Acquire) == SLEEP
+    }
+
+    /// Do what is said with `act`, for ever.
+    pub(crate) fn hear(&self, mut act: impl FnMut(Word) -> bool) {
+        let page = &self.page;
+        loop {
+            let said = page.word(SAID).load(Ordering::Acquire);
+            if said == page.word(DONE).load(Ordering::Acquire) {
+                sleep_on(page.word(SAID), said, None);
+                continue;
+            }
+            let word = match page.word(WORD).load(Ordering::Acquire) {
+                SLEEP => {
+                    let patience = page.word(PATIENCE).load(Ordering::Acquire);
+                    Word::Sleep(Duration::from_millis(patience.into()))
+                }
+                word => Word::Woke {
+                    copy: word != WOKE_SAME,
+                },
+            };
+            page.word(OK).store(u32::from(act(word)), Ordering::Release);
+            page.word(DONE).store(said, Ordering::Release);
+            wake(page.word(DONE));
+        }
+    }
+}

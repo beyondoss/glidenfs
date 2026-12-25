@@ -563,6 +563,7 @@ fn worker(dir: &Path) -> io::Result<()> {
             ring: dir.join("ring"),
             patience: Duration::from_secs(120),
             boot_id: mount::BOOT_ID.into(),
+            snapshots: mount::Snapshots::Never,
         },
     )
 }

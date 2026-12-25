@@ -10,7 +10,8 @@ mod replay;
 mod rule;
 mod worker;
 
-pub use worker::{BOOT_ID, FUSE, Settings, attach, work};
+pub use crate::platform::{Platform, Snapshots, VMCLOCK};
+pub use worker::{BOOT_ID, FUSE, Settings, attach, platform, work};
 
 use caller::Caller;
 
@@ -154,6 +155,8 @@ pub struct Mount {
     listings: Mutex<HashMap<NodeId, [u8; 8]>>,
     later: OnceLock<later::Later>,
     link: Mutex<Option<Arc<crate::link::Link>>>,
+    /// The platform's word, and whether a folder may be borrowed at all.
+    platform: OnceLock<(Platform, bool)>,
     /// Held while a lent folder's names are learnt.
     filling: Mutex<()>,
     /// When each folder was last asked for, and how many grants had been
@@ -194,6 +197,7 @@ impl Mount {
             listings: Mutex::default(),
             later: OnceLock::new(),
             link: Mutex::default(),
+            platform: OnceLock::new(),
             filling: Mutex::default(),
             asked: Mutex::default(),
         });

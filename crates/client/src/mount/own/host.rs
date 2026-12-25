@@ -1,5 +1,6 @@
 //! What the link asks of the mount: the session, where a lent folder is, and
 //! the opens and locks only its grant protects.
+use crate::platform::{Platform, Word};
 use super::Mount;
 use crate::mount::Served;
 use crate::{
@@ -134,6 +135,38 @@ impl Mount {
         Ok(())
     }
 
+    /// Take the platform's word from `platform`, and borrow folders only if
+    /// `borrows`. Before [`Mount::lend`].
+    pub(in crate::mount) fn hears(&self, platform: Platform, borrows: bool) {
+        // Said once, by the worker that made the mount.
+        let _ = self.platform.set((platform, borrows));
+    }
+
+    /// Do what the platform says, on a thread of its own.
+    pub(in crate::mount) fn listen(self: &Arc<Self>) -> io::Result<()> {
+        let Some((platform, _)) = self.platform.get() else {
+            return Ok(());
+        };
+        let (platform, mount) = (platform.clone(), Arc::downgrade(self));
+        thread::Builder::new().spawn(move || {
+            platform.hear(|word| {
+                let Some(mount) = mount.upgrade() else {
+                    return false;
+                };
+                let link = lock(&mount.link).clone();
+                let Some(link) = link else { return false };
+                match word {
+                    Word::Sleep(patience) => link.prepare_sleep(patience),
+                    Word::Woke { copy } => link
+                        .woke(copy)
+                        .inspect_err(|e| log(format_args!("the platform's word: {e}")))
+                        .is_ok(),
+                }
+            });
+        })?;
+        Ok(())
+    }
+
     /// The id of the next link, after the one of `spent`: the one a loss made,
     /// once no file it took is open, or with nothing lost a new one at once.
     /// `None`: not yet.
@@ -216,6 +249,10 @@ impl Mount {
         };
         let host = Arc::new(Lent(Arc::downgrade(self)));
         let link = Arc::new(Link::new(Arc::clone(&self.owner), host, identity));
+        // A sleep said to an earlier worker or link still stands.
+        if self.platform.get().is_some_and(|(p, _)| p.asleep()) {
+            link.sleep();
+        }
         *lock(&self.link) = Some(Arc::clone(&link));
         link
     }

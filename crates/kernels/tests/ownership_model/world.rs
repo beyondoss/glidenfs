@@ -98,6 +98,9 @@ pub struct Scenario {
     pub restarts: u8,
     pub pauses: u8,
     pub copies: u8,
+    /// The platform may never say which a resumed holder is: the holder then
+    /// takes itself for a copy.
+    pub no_word: bool,
     /// Days an owner can stay silent.
     pub days: u8,
     /// Replies to a holder arrive at once; elsewhere they are messages that
@@ -166,6 +169,7 @@ pub const NOTHING: Scenario = Scenario {
     restarts: 0,
     pauses: 0,
     copies: 0,
+    no_word: false,
     locks: [0, 0],
     borders: false,
     eager: false,
@@ -545,6 +549,8 @@ pub enum Action {
     Written(usize),
     /// The platform says which this is.
     Wake(usize),
+    /// The platform said nothing in time.
+    NoWord(usize),
     /// Every file open at the loss is closed.
     Clear(usize),
     Die(usize),

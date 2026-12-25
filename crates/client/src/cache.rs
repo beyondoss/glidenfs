@@ -14,8 +14,9 @@
 //!   pages back while the lock is still held;
 //! - a lock on a file not owned that has grown: then also store its last byte
 //!   ([`grown`]), so that an `O_APPEND` under the lock starts from the true end;
-//! - a new VMClock generation: forget every file, at the next request and on a
-//!   timer, because reads of resident mapped pages send no request.
+//! - a new VMClock generation: forget every file once the holder is told what
+//!   it was ([`Platform`](crate::platform::Platform)), because reads of resident
+//!   mapped pages send no request.
 use crate::fuse::{flag, fopen};
 use glidenfs_wire::attr::Time;
 use std::time::Duration;
