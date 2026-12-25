@@ -1261,7 +1261,10 @@ gives it one socket pair a lane, `min(16, workers)` of them, and hands every
 process of the export the other ends. A lane is answered one request at a time,
 with a descriptor that only names the object (`O_PATH`). The helper ends when
 the last copy of any lane closes, never serving with fewer. An export does not
-say `READY` unless the helper opens its `v000`.
+say `READY` unless the helper opens its `v000`. The lanes are all made before the
+helper confines itself, and stay: making one later would take new permissions in
+its seccomp filter (`recvmsg` or `socketpair`, and `EPOLL_CTL_ADD`), too much to
+give a process holding that capability for the 65 KiB a volume the idle ones cost.
 
 An idle helper has one thread. Every lane is in one epoll set, armed for one
 event, so one thread takes a request and no other is at that lane until it
@@ -1294,6 +1297,32 @@ the reply; after that it is answered DELAY and counted as `open_helper_slow`.
 A helper that is gone cannot be replaced by the export: its process ends with
 status 3, the supervisor's report says the open helper is gone, restarts fail
 the check at start, and the export goes down until a launcher adds it again.
+
+## What an idle volume costs
+
+887 KiB of the server's cgroup, at 96 idle volumes on 16 CPUs (the ext4 mount,
+its loop device and the storage under it are not in it). Largest first:
+
+| Owner | KiB | Why it stays |
+|---|---|---|
+| Export process, its own pages | 264 | Two threads' stacks, allocator, relocated data. Goes only if an idle volume has no process. |
+| Two cgroups (export, helper): per-CPU memory and objects | about 130 | One out-of-memory kill takes one of the two, and a helper cannot be replaced. The `cpu` controller shares CPU between volumes. Grows with the CPU count. |
+| Open helper, its own pages | 154 | One process per volume holds the capability, for that volume alone. |
+| Page tables | 114 | Two processes. |
+| Unix sockets | about 90 | 16 lanes are 65 of it ([the open helper](#the-open-helper)); the rest control the two processes. |
+| Tasks: kernel stacks, task structures, file tables | about 85 | Three threads. |
+| Inodes, dentries, open files | about 30 | Mostly reclaimable. |
+| Two seccomp filters, the user namespace, mappings, epoll, mounts | the rest | Confinement. |
+
+The totals are from the cgroup's `memory.stat`; the split of kernel objects is
+from tracing allocations, which sees more than the cgroup is charged, so read
+those rows as a ranking. A build with `krb5i` costs 150 to 190 KiB more: the
+written pages of eight more shared libraries, libkrb5 the largest.
+
+A static-pie build was measured and not taken: it saved 117 KiB a volume, but
+Linux places a static-pie image of 2 MiB or more on a 2 MiB boundary, leaving
+`glidenfs` (over 3 MiB of code) 19 bits of load address instead of 28, with libc
+at the same base, in the process that reads tenants' bytes.
 
 ## Filehandles
 
