@@ -314,9 +314,7 @@ impl Mount {
             request.fail(Errno::NOSYS);
             return self.answered(unique);
         };
-        let let_go = || {
-            self.let_go(unique);
-        };
+        let ran = || self.ran(unique);
         let mut asked = Asked {
             node: NodeId(header.nodeid),
             unique,
@@ -324,7 +322,7 @@ impl Mount {
             request: &request,
             once: self
                 .client
-                .request(Unique(unique), &let_go)
+                .request(Unique(unique), &ran)
                 .for_program(waiter(&request)),
         };
         // Before anything is sent: a PROCEED from here on is for this call too.

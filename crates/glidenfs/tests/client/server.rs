@@ -82,7 +82,16 @@ impl Server {
     }
 
     fn serving(name: &str, lends: bool, keeps: Option<usize>) -> Result<Self> {
-        let root = fresh_root(name)?;
+        Self::at_keeping(fresh_root(name)?, lends, keeps)
+    }
+
+    /// A server on `root`, which holds only an empty `v000`.
+    #[allow(dead_code, reason = "the lent test serves a small volume")]
+    pub(crate) fn at(root: PathBuf, lends: bool) -> Result<Self> {
+        Self::at_keeping(root, lends, None)
+    }
+
+    fn at_keeping(root: PathBuf, lends: bool, keeps: Option<usize>) -> Result<Self> {
         // The identity key and epoch a new volume starts from.
         let mut key = [0_u8; 32];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;

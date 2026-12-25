@@ -399,6 +399,18 @@ fn a_holder_takes_no_create_as_applied_without_its_handle() {
     assert_eq!(heard(9, 5, Some(5)), 9);
 }
 
+/// A create is waited for only past what is durable; no handle comes for one
+/// the server says it took and names none for; and a server that answers short
+/// of what it had saved has lost it.
+#[test]
+fn what_is_past_waiting_for_and_what_is_rolled_back() {
+    assert!(holder::waits(Position(5), Position(4)) && !holder::waits(Position(5), Position(5)));
+    let never = |taken, named| holder::never_named(Position(5), Position(taken), named);
+    assert!(never(5, false) && never(9, false) && !never(4, false) && !never(9, true));
+    let back = |said, known| holder::rolled_back(Position(said), Position(known));
+    assert!(back(3, 4) && !back(4, 4) && !back(5, 4));
+}
+
 /// A client that keeps working in a folder asks for it while its own request is
 /// there.
 #[test]
@@ -540,6 +552,52 @@ fn at_server(holder: Holder, id: u64, names: &[u64]) -> (Holder, holder::Answer)
     )
 }
 
+/// A call of a request ran and the next one waits: its record holds nothing
+/// back, and asked again, by this worker or a successor, after the folder was
+/// lent, the request still goes to the server and is not made here again.
+#[test]
+fn a_request_that_ran_goes_to_the_server_though_lent_since() {
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let (holder, sent) = at_server(holder, 1, &[1, 2]);
+    let (holder, _) = step(holder, Event::Ran { id: CrossId(1) }, clock);
+    let grant = Event::Granted {
+        number: GrantId(1),
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        ids: u32::MAX,
+        times: holder::Times {
+            oldest: i64::MIN,
+            newest: i64::MAX,
+        },
+        room: Room {
+            opens: 0,
+            locks: 0,
+            blocks: 0,
+            inodes: 0,
+        },
+        keeps: 0,
+    };
+    let (holder, _) = step(holder, grant, clock);
+    let ask = |holder: &Holder, id| {
+        let call = holder::Call {
+            id: CrossId(id),
+            names: vec![chain(&[1, 2])],
+            links: 1,
+            opened: None,
+            kind: holder::Kind::Read,
+        };
+        holder::call(holder.clone(), call, clock).1
+    };
+    assert_eq!(ask(&holder, 1), sent);
+    assert_eq!(ask(&holder, 2), holder::Answer::Local);
+}
+
 /// What a new worker finds: a request with no answer keeps its record and gets
 /// the same answer whatever it names now; the record of any other is ended.
 #[test]
@@ -657,13 +715,14 @@ fn a_loss_ends_a_request_that_waited_for_the_log() {
 #[test]
 fn clear_is_false_where_a_step_would_settle_something() {
     use glidenfs_kernels::ownership::{
-        GrantId, Millis, NodeId, OwnerId,
+        GrantId, Millis, NodeId, OwnerId, Principal,
         server::{Grant, Waiter, clear},
     };
     let node = |ids: &[u64]| ids.iter().copied().map(NodeId).collect::<Vec<_>>();
     let grants = vec![Grant {
         number: GrantId(1),
         owner: OwnerId(1),
+        principal: Principal(1),
         node: node(&[1, 2]),
     }];
     let waiters = vec![Waiter {

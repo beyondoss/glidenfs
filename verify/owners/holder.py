@@ -110,9 +110,10 @@ class Holder(nfs.Client):
     def position(self, seq):
         return u64(self.boot) + u64(seq)
 
-    def hello(self):
-        """(kind, applied): kind is "welcome", "restarted" or "unknown"."""
-        r = self.ask(HELLO, u32(VERSION) + self.session + self.owner + self.position(0))
+    def hello(self, end=1 << 63):
+        """(kind, applied): kind is "welcome", "restarted" or "unknown". `end` is where the holder's log
+        ends: a restarted server takes its mark back to it. By default nothing of the log is lost."""
+        r = self.ask(HELLO, u32(VERSION) + self.session + self.owner + self.position(end))
         status = r.u32()
         if status != 0:
             raise Refused(HELLO, status)

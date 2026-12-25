@@ -1,0 +1,19 @@
+HELLO is said whether or not the boot number is on disk: a later mount can say it again.
+client: link::tests::no_hello_is_said_with_names_that_are_not_on_disk
+diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
+index 7924a690..69f69aa5 100644
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -424,11 +424,7 @@ impl Talk {
+         }
+         if !self.greeted {
+             if !self.hello_said {
+-                // Never a number that another mount could take again.
+-                self.unrecorded = !owner.named();
+-                if !self.unrecorded {
+-                    self.hello(&mut out, owner, session)?;
+-                }
++                self.hello(&mut out, owner, session)?;
+             }
+             return Ok(Turn::Send(out));
+         }

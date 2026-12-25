@@ -6,15 +6,17 @@ use glidenfs_kernels::courtesy::{self, Standing};
 use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
     expiry::{SILENT_MS, Silent, expired},
-    holder::{self, Answer, Due, Kind, Saved, Tell},
+    forgets,
+    holder::{self, Answer, Due, Kind, Mounted, Saved, Tell},
+    keeps_left, may_keep,
     server::{self, Reply},
 };
 
-use crate::silent;
 use crate::world::{
-    Action, At, BORDER, Change, Cross, Flight, Msg, OTHER, PLAIN, Paused, Scenario, TICK, Use,
-    World, oid,
+    Action, At, BORDER, Change, Cross, Flight, Keep, Msg, OTHER, PLAIN, Paused, Scenario, TICK,
+    Use, World, oid,
 };
+use crate::{Owned, exclusive, silent};
 
 impl World {
     /// Apply one action; `None` if it changes nothing.
@@ -23,7 +25,33 @@ impl World {
         let sent = w.net.clone();
         match action {
             Action::Ask(h, at) => w.ask(h, at),
-            Action::Write(h, at) => w.write(s, h, at),
+            Action::Write(h, at) => w.change_alone(s, h, at, Keep::No),
+            Action::Unlink(h, at) => w.change_alone(s, h, at, Keep::One),
+            Action::Shut(h) => {
+                let oldest = w.deleted_open(h).next();
+                if let Some(c) = oldest {
+                    w.change_alone(s, h, c.at, Keep::Drop(c.id));
+                    // One it has at the server is closed there too.
+                    if w.holders[h]
+                        .history
+                        .iter()
+                        .any(|d| d.keep == Keep::Drop(c.id))
+                    {
+                        w.handed.remove(&c.id);
+                    }
+                }
+            }
+            Action::ShutHanded(h) => {
+                let handed = w
+                    .deleted_open(h)
+                    .map(|c| c.id)
+                    .find(|id| w.handed.contains(id));
+                if let Some(id) = handed {
+                    w.handed.remove(&id);
+                    w.shut.insert(id);
+                }
+            }
+            Action::Sweep(owner) => w.sweep(owner),
             Action::Border(h, at) => w.border(s, h, at),
             Action::Lock(h) => w.lock(s, h),
             Action::Unlock(h) => w.unlock(h),
@@ -41,6 +69,7 @@ impl World {
             Action::Execute(h) => w.execute(s, h),
             Action::Send(h) => w.holders[h].flight = Flight::Sent,
             Action::Returned(h) => w.returned(h),
+            Action::PutOff(h) => w.tell_ran(h),
             Action::Replay(h) => w.replay(s, h),
             Action::Heard(h) => {
                 w.recover(h);
@@ -52,7 +81,7 @@ impl World {
                 w.tell(h, holder::Event::Wanted { upto });
             }
             Action::Pump(h, due) => w.pump(h, due),
-            Action::Finish(owner, ran) => w.finish(owner, ran),
+            Action::Finish(owner, ran) => w.finish(owner, ran, s.keeps_most),
             Action::Postpone(owner) => w.postpone(owner),
             Action::Flushed(owner, upto, disk, ok) => w.flushed(owner, upto, disk, ok),
             Action::Lapse(owner) => w.lapse(owner),
@@ -108,9 +137,9 @@ impl World {
             w.broken = Some("a folder was moved from under its grant");
         }
         if !s.slow {
-            w.settle();
+            w.settle(s.keeps_most);
             if s.eager {
-                w.deliver_replies(&sent);
+                w.deliver_replies(s, &sent);
             }
         }
         for h in 0..w.holders.len() {
@@ -127,10 +156,10 @@ impl World {
     }
 
     /// A server that does not take its time finishes what it started.
-    fn settle(&mut self) {
+    fn settle(&mut self, most: u64) {
         loop {
             if let Some(&(owner, ..)) = self.running.first() {
-                self.finish(owner, true);
+                self.finish(owner, true, most);
             } else if let Some(&(owner, upto, disk)) = self.flushes.first() {
                 self.flushed(owner, upto, disk, true);
             } else {
@@ -139,7 +168,7 @@ impl World {
         }
     }
 
-    fn deliver_replies(&mut self, sent: &BTreeSet<Msg>) {
+    fn deliver_replies(&mut self, s: &Scenario, sent: &BTreeSet<Msg>) {
         let replies: Vec<Msg> = self
             .net
             .difference(sent)
@@ -152,7 +181,7 @@ impl World {
                 .is_some_and(|h| self.holders[h].paused == Paused::No)
             {
                 self.net.remove(&msg);
-                self.receive(msg);
+                self.receive(s, msg);
             }
         }
     }
@@ -317,7 +346,24 @@ impl World {
                 }
             }
             Action::Answer(h) => self.holders[h].awaited = None,
-            Action::Reboot(h, all) => self.reboot(h, all),
+            Action::Reboot(h, all) => {
+                self.left.reboots -= 1;
+                self.mount_again(h, all, true);
+            }
+            Action::Remount(h) => {
+                self.left.remounts -= 1;
+                self.mount_again(h, true, false);
+            }
+            Action::Forget(h) => {
+                self.left.forgets -= 1;
+                self.holders[h].anew = true;
+            }
+            Action::Notice(h) => {
+                // The session it said HELLO with, and the one there is now.
+                if holder::hello_again(0, u128::from(self.holders[h].anew), None) {
+                    self.say_hello_again(h);
+                }
+            }
             Action::Drift => {
                 self.left.drifts -= 1;
                 let side = &mut self.holders[0];
@@ -347,6 +393,7 @@ impl World {
                 (side.dead, side.paused) = (true, Paused::Cut);
                 side.blocked = None;
                 (side.flight, side.again) = (Flight::Unsent, false);
+                side.put_off = false;
                 side.awaited = None;
                 side.open = false;
                 side.under = None;
@@ -409,6 +456,18 @@ impl World {
         side.greet = true;
     }
 
+    /// The link ends its connection, and says HELLO on the next: what was out
+    /// is forgotten, but what is owed (a grant to give back) stays.
+    fn say_hello_again(&mut self, h: usize) {
+        if !self.holders[h].anew || self.holders[h].greet {
+            return;
+        }
+        self.net.retain(|m| {
+            matches!(m, Msg::Release { .. }) || m.sender().is_none_or(|o| World::holder_of(o) != h)
+        });
+        self.holders[h].greet = true;
+    }
+
     /// Nothing `h` has sent will be taken.
     fn forget_sent(&mut self, h: usize) {
         self.net
@@ -441,15 +500,28 @@ impl World {
         self.holders[h].is_copy = false;
     }
 
-    /// The guest dies with its programs, grants and locks, and boots again.
-    fn reboot(&mut self, h: usize, all: bool) {
-        self.left.reboots -= 1;
+    /// The file system is mounted anew over the log: its programs, grants and
+    /// locks are gone, and its guest has booted again if `booted`.
+    fn mount_again(&mut self, h: usize, all: bool, booted: bool) {
         if self.holders[h].no_session {
             self.forget_sent(h);
         }
         let (base, written) = (self.holders[h].h.base.0, self.holders[h].h.written.0);
         let kept = if all { written } else { base };
-        let boot = Boot(self.holders[h].h.boot.0 + 1);
+        let side = &self.holders[h];
+        let before = Mounted {
+            boot: side.guest,
+            mount: side.mount,
+        };
+        let now = Mounted {
+            boot: side.guest + u64::from(booted),
+            mount: side.mount + 1,
+        };
+        let boot = holder::boot_number(Some((before, side.h.boot)), now, None);
+        self.holders[h].guest = now.boot;
+        self.holders[h].mount = now.mount;
+        // Its new link says HELLO with its own session.
+        self.holders[h].anew = false;
         // The guest's connection ended with it.
         self.net.retain(|m| m.for_holder() != Some(h));
         self.tell(
@@ -468,6 +540,7 @@ impl World {
         side.awaited = None;
         side.blocked = None;
         (side.flight, side.again) = (Flight::Unsent, false);
+        side.put_off = false;
         side.open = false;
         side.under = None;
         side.greet = false;
@@ -527,12 +600,15 @@ impl World {
         });
     }
 
-    fn finish(&mut self, owner: u64, ran: bool) {
+    fn finish(&mut self, owner: u64, ran: bool, most: u64) {
         let h = World::holder_of(owner);
         let Some(index) = self.running.iter().position(|(o, ..)| *o == owner) else {
             return;
         };
         let (_, number, change) = self.running.remove(index);
+        if ran && change.keep == Keep::One && !may_keep(most, self.kept_by(owner), false) {
+            self.broken = Some("a delete answered alone found no place at the server");
+        }
         let seq = self
             .server
             .logs
@@ -557,7 +633,11 @@ impl World {
         if ran {
             self.serve(server::Event::Spent {
                 number: GrantId(number),
-                took: takes(Takes::Write { offset: 0, len: 1 }),
+                took: takes(match change.keep {
+                    Keep::No => Takes::Write { offset: 0, len: 1 },
+                    Keep::One => Takes::Name,
+                    Keep::Drop(_) => Takes::Nothing,
+                }),
             });
         }
         match reply {
@@ -597,6 +677,21 @@ impl World {
 
     fn lapse(&mut self, owner: u64) {
         self.serve(server::Event::Lapsed { owner: oid(owner) });
+    }
+
+    /// The server removes the hidden names of `owner`'s that nobody will ask
+    /// for. Its log is held meanwhile: no ADOPT of this owner runs between
+    /// the kernel's questions.
+    fn sweep(&mut self, owner: u64) {
+        let gone: Vec<u8> = self
+            .hidden()
+            .filter(|&(o, id)| {
+                let open = self.handed.contains(&id);
+                o == owner && forgets(self.server.grace, self.owns(owner), open)
+            })
+            .map(|(_, id)| id)
+            .collect();
+        self.forgotten.extend(gone);
     }
 
     /// The server ends the owners it has not heard from for a day.
@@ -652,6 +747,7 @@ impl World {
         // that decides whether to ask.
         if let Some((moving, Some(_))) = self.holders[h].blocked
             && moving.node().starts_with(&at.node())
+            && !self.holders[h].put_off
         {
             self.broken = Some("a folder was asked for under a call of its asker's own");
         }
@@ -667,21 +763,34 @@ impl World {
         }
     }
 
-    fn write(&mut self, s: &Scenario, h: usize, at: At) {
+    /// A write, a delete of an open file, or the close of one.
+    fn change_alone(&mut self, s: &Scenario, h: usize, at: At, keep: Keep) {
         if self.holders[h].awaited.is_some() {
             return;
         }
-        let (next, answer) = self.answer(
-            s,
-            h,
-            at,
-            Kind::Change {
-                bytes: 1,
-                takes: Takes::Write { offset: 0, len: 1 },
-                keeps: false,
-            },
-        );
+        // A close only gives back: the server's own drop takes nothing.
+        let (bytes, took) = match keep {
+            Keep::No => (1, Takes::Write { offset: 0, len: 1 }),
+            Keep::One => (0, Takes::Name),
+            Keep::Drop(_) => (0, Takes::Nothing),
+        };
+        let keeps = keep == Keep::One;
+        // Under a grant, and with no place left to keep one more.
+        let lent = |h: &holder::Holder| {
+            h.grants
+                .iter()
+                .any(|g| g.recalled.is_none() && at.node().starts_with(&g.node))
+        };
+        let full = keeps && self.holders[h].h.keeps == 0 && lent(&self.holders[h].h);
+        let kind = Kind::Change {
+            bytes,
+            takes: took,
+            keeps,
+        };
+        let (next, answer) = self.answer(s, h, at, kind);
         let lost = next.lost;
+        // Such a delete gives the grant back, to be made at the server.
+        self.past |= full && !matches!(answer, Answer::Local) && !lent(&next);
         self.holders[h].h = next;
         match answer {
             Answer::After { id, .. } => {
@@ -690,7 +799,11 @@ impl World {
             }
             Answer::Local => {
                 self.lend(s, h, at);
-                self.left.writes = self.left.writes.saturating_sub(1);
+                match keep {
+                    Keep::No => self.left.writes = self.left.writes.saturating_sub(1),
+                    Keep::One => self.left.unlinks = self.left.unlinks.saturating_sub(1),
+                    Keep::Drop(_) => {}
+                }
                 // Only a crash can tell an entry from its data being in place.
                 if s.crashes == 0 && s.reboots == 0 {
                     let upto = holder::log_end(&self.holders[h].h);
@@ -700,7 +813,13 @@ impl World {
                 self.next_id = self.next_id.wrapping_add(1);
                 let by = h as u64;
                 let epoch = self.holders[h].epoch;
-                self.holders[h].history.push(Change { by, epoch, id, at });
+                self.holders[h].history.push(Change {
+                    by,
+                    epoch,
+                    id,
+                    at,
+                    keep,
+                });
                 if s.pending {
                     let end = holder::log_end(&self.holders[h].h).0;
                     self.holders[h].awaited = Some(end);
@@ -956,6 +1075,8 @@ impl World {
             self.holders[h].no_session = true;
             self.lock = None;
             self.opened[h] = false;
+            let gone: Vec<u8> = self.deleted_open(h).map(|c| c.id).collect();
+            self.handed.retain(|id| !gone.contains(id));
         }
         revoke
     }
@@ -1082,6 +1203,7 @@ impl World {
                         seq,
                         id: c.id,
                         at: c.at,
+                        keep: c.keep,
                     };
                     self.net.insert(msg);
                 } else {
@@ -1110,14 +1232,18 @@ impl World {
                     number: number.0,
                     lock,
                     open: self.holders[h].open,
+                    kept: self.deleted_open(h).map(|c| c.id).collect(),
                 });
             }
             Due::Renew => {
                 let (sent, generation) = (self.clock(h).now.0, self.holders[h].generation);
+                let grants = self.holders[h].h.grants.iter().map(|g| g.number.0);
+                let grants = grants.collect();
                 self.net.insert(Msg::Renew {
                     owner,
                     sent,
                     generation,
+                    grants,
                 });
             }
             Due::Hello { boot, .. } => {
@@ -1135,6 +1261,20 @@ impl World {
             && self.holders[World::holder_of(owner)].no_session
         {
             return;
+        }
+        // As the server's look at who calls, before anything else: all but
+        // HELLO is refused from a client it has not been told of.
+        if let Some(owner) = msg.sender()
+            && !matches!(msg, Msg::Hello { .. })
+        {
+            let h = World::holder_of(owner);
+            if self.holders[h].anew {
+                if matches!(msg, Msg::Release { .. }) {
+                    self.net.insert(msg);
+                }
+                self.reply(owner, Msg::Unheard { h });
+                return;
+            }
         }
         match msg {
             Msg::Ask {
@@ -1154,9 +1294,19 @@ impl World {
                 seq,
                 id,
                 at,
+                keep,
             } => {
                 self.heard(owner);
-                self.change(owner, boot, number, seq, id, at);
+                let by = World::holder_of(owner) as u64;
+                let epoch = u8::try_from(owner / 16).unwrap_or(u8::MAX);
+                let change = Change {
+                    by,
+                    epoch,
+                    id,
+                    at,
+                    keep,
+                };
+                self.change(owner, boot, number, seq, change);
             }
             Msg::Sync { owner, upto } => {
                 self.heard(owner);
@@ -1182,21 +1332,24 @@ impl World {
                 owner,
                 sent,
                 generation,
-            } => self.renew(owner, sent, generation),
+                grants,
+            } => self.renew(owner, sent, generation, &grants),
             Msg::Adopt {
                 owner,
                 number,
                 lock,
                 open,
+                kept,
             } => {
                 self.heard(owner);
-                self.adopt(owner, number, lock, open);
+                self.adopt(owner, number, lock, open, &kept);
             }
             Msg::Hello { owner, boot } => {
+                self.holders[World::holder_of(owner)].anew = false;
                 self.heard(owner);
                 self.hello(owner, boot);
             }
-            other => self.receive(other),
+            other => self.receive(s, other),
         }
     }
 
@@ -1212,34 +1365,39 @@ impl World {
         }
     }
 
-    /// State renews the lease of an owner that still has something.
-    fn renew(&mut self, owner: u64, sent: u64, generation: u64) {
+    /// State renews the owner's lease, and each grant said is answered for.
+    fn renew(&mut self, owner: u64, sent: u64, generation: u64, grants: &[u64]) {
         let h = World::holder_of(owner);
         self.heard(owner);
-        let held = self.server.grants.iter().find(|g| g.owner == oid(owner));
-        let Some(number) = held.map(|g| g.number) else {
-            self.reply(owner, Msg::Expired { h });
-            return;
-        };
-        match self.serve(server::Event::Renew {
-            owner: oid(owner),
-            number,
-        }) {
-            Reply::Renewed { .. } => self.reply(
-                owner,
-                Msg::Renewed {
-                    h,
-                    sent,
-                    generation,
-                },
-            ),
-            Reply::Stale { .. } => self.reply(owner, Msg::Expired { h }),
-            reply => self.refuse(owner, reply),
+        let (mut recalled, mut stale) = (Vec::new(), Vec::new());
+        for &number in grants {
+            let event = server::Event::Renew {
+                owner: oid(owner),
+                number: GrantId(number),
+            };
+            match self.serve(event) {
+                Reply::Renewed { .. } => {
+                    if self.server.recalled.contains(&GrantId(number)) {
+                        recalled.push(number);
+                    }
+                }
+                _ => stale.push(number),
+            }
         }
+        self.reply(
+            owner,
+            Msg::Renewed {
+                h,
+                sent,
+                generation,
+                recalled,
+                stale,
+            },
+        );
     }
 
     /// The server takes the opens and locks under a grant.
-    fn adopt(&mut self, owner: u64, number: u64, lock: bool, open: bool) {
+    fn adopt(&mut self, owner: u64, number: u64, lock: bool, open: bool, kept: &BTreeSet<u8>) {
         let h = World::holder_of(owner);
         match self.serve(server::Event::Adopt {
             owner: oid(owner),
@@ -1248,7 +1406,25 @@ impl World {
             Reply::Adopted { .. } => {
                 let new_lock = lock && self.owner(h) == owner && self.lock != Some(h);
                 let new_open = open && self.owner(h) == owner && !self.opened[h];
-                if new_lock || new_open {
+                // A file closed since the page was sent is not there to open.
+                let dropped: Vec<u8> = self
+                    .disk
+                    .iter()
+                    .filter_map(|c| match c.keep {
+                        Keep::Drop(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                if kept.iter().any(|id| self.forgotten.contains(id)) {
+                    self.broken = Some("an adopt was answered for a file the server forgot");
+                }
+                let mut new_kept = false;
+                if self.owner(h) == owner {
+                    for &id in kept.iter().filter(|id| !dropped.contains(id)) {
+                        new_kept |= self.handed.insert(id);
+                    }
+                }
+                if new_lock || new_open || new_kept {
                     self.serve(server::Event::HandedOver { owner: oid(owner) });
                 }
                 if lock && self.owner(h) == owner {
@@ -1263,7 +1439,12 @@ impl World {
                 }
                 self.reply(owner, Msg::Adopted { h, number });
             }
-            reply => self.refuse(owner, reply),
+            reply => {
+                self.late |= matches!(reply, Reply::Stale { .. })
+                    && !kept.is_empty()
+                    && kept.iter().all(|id| self.forgotten.contains(id));
+                self.refuse(owner, reply);
+            }
         }
     }
 
@@ -1295,7 +1476,7 @@ impl World {
         }
     }
 
-    fn change(&mut self, owner: u64, boot: u64, number: u64, seq: u64, id: u8, at: At) {
+    fn change(&mut self, owner: u64, boot: u64, number: u64, seq: u64, change: Change) {
         let h = World::holder_of(owner);
         let live = self
             .server
@@ -1313,12 +1494,6 @@ impl World {
                 if !live {
                     self.broken = Some("a change under an old number was applied");
                 }
-                let change = Change {
-                    by: h as u64,
-                    epoch: u8::try_from(owner / 16).unwrap_or(u8::MAX),
-                    id,
-                    at,
-                };
                 self.running.push((owner, number, change));
             }
             Reply::Position { upto } => self.reply(owner, Msg::Position { h, upto: upto.0 }),
@@ -1409,13 +1584,14 @@ impl World {
                     sent,
                     generation,
                     room: s.opens_room,
+                    keeps: keeps_left(s.keeps_most, self.kept_by(owner)),
                 },
             );
         }
     }
 
     /// A message to a holder; a paused one receives nothing.
-    fn receive(&mut self, msg: Msg) {
+    fn receive(&mut self, s: &Scenario, msg: Msg) {
         let Some(h) = msg.for_holder() else { return };
         let event = match msg {
             Msg::Granted {
@@ -1426,6 +1602,7 @@ impl World {
                 sent,
                 generation,
                 room,
+                keeps,
                 ..
             } => holder::Event::Granted {
                 // Of the rest, more than any scenario uses.
@@ -1434,8 +1611,7 @@ impl World {
                     oldest: i64::MIN,
                     newest: i64::MAX,
                 },
-                // No change of the model keeps a deleted file.
-                keeps: 0,
+                keeps,
                 room: holder::Room {
                     opens: room,
                     locks: 100,
@@ -1455,14 +1631,31 @@ impl World {
                 upto: Position(upto),
             },
             Msg::Renewed {
-                sent, generation, ..
-            } => holder::Event::Renewed {
-                sent: Millis(sent),
+                sent,
                 generation,
-            },
-            Msg::Expired { .. } => holder::Event::Expired {
-                at: self.clock(h).now,
-            },
+                recalled,
+                stale,
+                ..
+            } => {
+                let ids = |of: Vec<u64>| -> Vec<GrantId> { of.into_iter().map(GrantId).collect() };
+                let events = holder::renewal(&ids(recalled), &ids(stale), Millis(sent), generation);
+                let last = events.len();
+                for (i, event) in events.into_iter().enumerate() {
+                    self.hear(h, event);
+                    // Programs are answered between one event and the next.
+                    if i + 1 < last && !exclusive(&Owned(*s), self) {
+                        self.broken = Some("answered alone between the events of one renewal");
+                    }
+                }
+                return;
+            }
+            Msg::Unheard { .. } => {
+                // STALE_CLIENT.
+                if holder::hello_again(0, 0, Some(10022)) {
+                    self.say_hello_again(h);
+                }
+                return;
+            }
             Msg::Stale { number, .. } => holder::Event::Stale {
                 number: GrantId(number),
             },
@@ -1500,12 +1693,14 @@ impl World {
             },
             _ => return,
         };
+        self.hear(h, event);
+    }
+
+    /// Give holder `h` what it was told, and do what follows.
+    fn hear(&mut self, h: usize, event: holder::Event) {
         let base = self.holders[h].h.base.0;
         let granted = matches!(event, holder::Event::Granted { .. });
         let rejoining = self.holders[h].h.rejoining;
-        // One that has not been told what it woke as hears nothing.
-        let expired = matches!(event, holder::Event::Expired { .. })
-            && self.holders[h].generation == self.holders[h].h.generation;
         if let Tell::Release { number } = self.tell(h, event) {
             self.net.insert(Msg::Release {
                 owner: self.owner(h),
@@ -1514,10 +1709,6 @@ impl World {
         }
         if granted {
             self.holders[h].skipped += self.holders[h].h.base.0 - base;
-        }
-        // An expired client is a new one.
-        if expired && !self.holders[h].h.lost && holder::log_end(&self.holders[h].h).0 == 0 {
-            self.new_owner(h);
         }
         if rejoining && !self.holders[h].h.rejoining && holder::log_end(&self.holders[h].h).0 > 0 {
             let upto = self.holders[h].h.base.0;
@@ -1535,7 +1726,7 @@ impl Msg {
             Msg::Position { .. }
                 | Msg::Synced { .. }
                 | Msg::Renewed { .. }
-                | Msg::Expired { .. }
+                | Msg::Unheard { .. }
                 | Msg::Stale { .. }
                 | Msg::Failed { .. }
                 | Msg::Greeted { .. }
@@ -1566,7 +1757,7 @@ impl Msg {
             | Msg::Position { h, .. }
             | Msg::Synced { h, .. }
             | Msg::Renewed { h, .. }
-            | Msg::Expired { h }
+            | Msg::Unheard { h }
             | Msg::Stale { h, .. }
             | Msg::Failed { h }
             | Msg::Greeted { h, .. }

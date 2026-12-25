@@ -15,7 +15,7 @@ use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
     room::{Disk, Promise, left_of},
-    server::{self, Event, Failure, Grant, Log, Server},
+    server::{self, Event, Failure, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Server},
 };
 use glidenfs_wire::xdr::{Coded, Malformed};
 use rustix::fs::OFlags;
@@ -31,8 +31,10 @@ const VERSION: u32 = 2;
 const MARK_PREFIX: &str = "mark-";
 /// The attribute of an owner's mark file that holds its mark.
 const MARK: &str = "user.glidenfs.mark";
-/// Above what `MAX_GRANTS` grants with chains of thousands encode to.
-const LARGEST: u64 = 16 << 20;
+/// What the largest table a server makes takes: its head, then every grant,
+/// every folder of their chains and every log there may be ([`encode`]).
+pub(super) const LARGEST: u64 =
+    (4 + 8 + 8 + 4 + 4 + MAX_GRANTS * 44 + MAX_CHAINS * 8 + MAX_LOGS * 60) as u64;
 
 pub(super) struct Store {
     directory: DurableDirectory,
@@ -115,7 +117,27 @@ impl Store {
     /// the data up to `reached`, it is on disk on return and says that `reached`
     /// is saved.
     pub(super) fn mark(&self, owner: OwnerId, reached: Position, sync: bool) -> io::Result<()> {
-        let new = redo::marked(self.mark_of(owner)?, reached, sync);
+        self.set_mark(
+            owner,
+            redo::marked(self.mark_of(owner)?, reached, sync),
+            sync,
+        )
+    }
+
+    /// The mark of `owner`, whose log a restarted server is told ends at `end`:
+    /// taken back to that where it says more ([`redo::cut`]), on disk on
+    /// return.
+    pub(super) fn mark_within(&self, owner: OwnerId, end: Position) -> io::Result<Mark> {
+        let old = self.mark_of(owner)?;
+        let new = redo::cut(old, end);
+        if new.position == old.position {
+            return Ok(old);
+        }
+        self.set_mark(owner, new, true)?;
+        Ok(new)
+    }
+
+    fn set_mark(&self, owner: OwnerId, new: Mark, sync: bool) -> io::Result<()> {
         let mut bytes = [0; 24];
         bytes[..8].copy_from_slice(&new.position.0.to_be_bytes());
         bytes[8..16].copy_from_slice(&new.saved.0.to_be_bytes());
@@ -250,6 +272,8 @@ fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
         server.grants.push(Grant {
             number,
             owner,
+            // Its owner's log says, below.
+            principal: Principal(0),
             node,
         });
         let left = Disk {
@@ -289,6 +313,74 @@ fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
             flushing: false,
         });
     }
+    for grant in &mut server.grants {
+        let of = server.logs.iter().find(|log| log.owner == grant.owner);
+        grant.principal = of.ok_or(Malformed)?.principal;
+    }
     x.end()?;
     Ok(server)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glidenfs_kernels::ownership::LEASE;
+    use std::{error::Error, fs};
+
+    /// Every grant, every folder of chains and every log a server may hold,
+    /// each log with its failure.
+    fn largest() -> Server {
+        let mut server = Server::new(LEASE);
+        let each = MAX_CHAINS / MAX_GRANTS;
+        for n in 0..MAX_GRANTS as u64 {
+            server.grants.push(Grant {
+                number: GrantId(n + 1),
+                owner: OwnerId(u128::from(n + 1)),
+                principal: Principal(n + 1),
+                node: (0..each).map(|_| NodeId(n + 1)).collect(),
+            });
+        }
+        server.last = GrantId(MAX_GRANTS as u64);
+        for n in 0..MAX_LOGS as u64 {
+            server.logs.push(Log {
+                owner: OwnerId(u128::from(n + 1)),
+                principal: Principal(n + 1),
+                boot: Boot(1),
+                started: Position(0),
+                applied: Position(0),
+                durable: Position(0),
+                failed: Some(Failure {
+                    position: Position(1),
+                    errno: 5,
+                }),
+                unsaved: true,
+                ending: false,
+                lapsed: false,
+                fenced: None,
+                heard: true,
+                asked: Position(0),
+                flushing: false,
+            });
+        }
+        server
+    }
+
+    /// What the server may write, it reads again.
+    #[test]
+    fn the_largest_table_is_saved_and_loaded() -> Result<(), Box<dyn Error>> {
+        let path = std::env::temp_dir().join(format!("gnfs-largest-{}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        let directory = DurableDirectory::of(&fs::File::open(&path)?)?;
+        let mut store = Store::new(directory);
+        store.provision()?;
+        let bytes = encode(&largest()).map_err(|Malformed| "too large to encode")?;
+        assert_eq!(bytes.len() as u64, LARGEST);
+        store.write(1, &bytes)?;
+        let (loaded, held) = store.load(LEASE, true)?;
+        assert!(held);
+        assert_eq!(loaded.grants.len(), MAX_GRANTS);
+        assert_eq!(loaded.logs.len(), MAX_LOGS);
+        fs::remove_dir_all(&path)?;
+        Ok(())
+    }
 }

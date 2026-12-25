@@ -1460,6 +1460,12 @@ everything below, held at once, fits the limit.
 | Running requests (lookups, reopens, directory handles, staged files) | set aside | 12,672: six for each of 1,088 readers and 1,024 workers |
 | Resident objects, one pinned descriptor each | | 131,073 |
 | OPEN data descriptors (the data slots) | as many as resident objects | 131,073 |
+| Owners' files, with `--owners` (**not set aside**) | 128 an owner: 64 written and not yet synced (`touched::HELD`), 64 kept (`KEPT`) | 8,192 one client, 131,072 an export |
+
+The last row is not in the kernel's plan, so its proof does not cover it. Only
+an owner with a grant holds such files, one client has at most 64 grants and so
+owners with one, and an export 1,024. A limit that does not have them on top of
+the rest can run out: the change that opens the file is then not run.
 
 Each export's process has the limit to itself. Above the minimum, connections,
 writeback and running requests grow with it until they reach their maximum;
@@ -2014,7 +2020,14 @@ saved      Sync -> Flush -> (write-out and mark, no lock held) -> SyncDone -> Sy
 The server lends the highest folder of the asked chain that nobody else uses,
 waits for or contended in the last 30 s. It looks at each open and request in
 progress once, whatever the depth of the chain (`server::used_to`). A refusal names its reason, counted
-as `owner_grant_refused{reason}`. A grant says how many opens it may hold at
+as `owner_grant_refused{reason}`. One client (the attested peer, all its owner
+ids together) holds at most 64 of the export's 1,024 grants
+(`server::CLIENT_GRANTS`, Verus), so that no sandbox takes them all from the
+others; past that it is refused as `client_share` and carries on with plain NFS.
+A client under its share is never refused for it: once others give back or end
+their grants it is lent again. The room kept for one client's grants is at most
+half of what is free (`room::offer`, which alone decides room), so on a short
+volume the others are still offered theirs; this too is `client_share`. A grant says how many opens it may hold at
 once, a place coming back at each close, and how many locks, blocks and inodes
 it is good for; a call that needs more goes through the server. A holder does
 not ask for a folder that overlaps one it holds, nor for one under which a call
@@ -2031,6 +2044,15 @@ lapsed, not ended. A grant made to a lapsed owner makes it live again. The row
 of an owner's log outlives its grants, so a late message still meets the boot
 and position it belongs to; it goes when the owner is over. A server that has
 no row says so, and the holder gives up what it had.
+
+**A saved table is always read back.** The table holds at most 1,024 grants,
+2^20 folders in their chains together and 4,096 logs (a grant past either of
+the last two is refused and the folder stays plain NFS; Verus), and
+`store::LARGEST`, the most that is read, is computed from the three. A
+connection is one owner's: HELLO under a new id drops the earlier one, which is
+then among the silent. Sleeps are not saved, and at most 8 of one sandbox are
+remembered: an owner with no log yet is remembered too, since its GRANT may be
+on the way.
 
 **A server whose table is destroyed** keeps every synced file. What a holder
 answered alone and had not synced is lost: no holder can know of it before the
@@ -2066,6 +2088,15 @@ A holder that hears of a failure is lost. It answers alone for two thirds of a
 lease from the time it sent the request that renewed it. A guest that boots
 again keeps its id and part of its log; the new boot's grants are recalled, and
 a grant with unsent changes under it is not given back until they are sent.
+A second mount in the same boot holds no more than a new boot does, and takes
+the next boot number too: the server makes what it applied durable before it
+takes a higher number, so what it says it has is on disk.
+
+A RENEW's answer is taken in order: what is gone, then what is wanted back, and
+the lease runs longer only if nothing was gone. A call refused because the
+server does not know who sent it (STALE_CLIENTID; STALE is for a grant that is
+gone), and a mount with a new NFS session, each end the link's connection, and
+HELLO is said again on the next.
 
 **Changes that are not entries.** A rename or link that reaches outside a grant
 is a crossing: the holder first gives back its own grants over both ends, holds
@@ -2109,7 +2140,9 @@ request the server puts off ends its crossing and is made again as a new one,
 decided again: what it waits for may be a folder lent to the holder itself,
 asked for before the crossing and given after it. A request of which a call has
 already run cannot be made again (LINK's LOOKUP, the CLOSE of a file made by
-name): it ends its crossing and waits where it is. A request the server may
+name): its crossing is kept but names nothing (`Event::Ran`), so the folder can
+go back while it waits where it is, and a successor of the worker still sends it
+to the server. A request the server may
 still be running keeps its crossing until its answer is known. However long it
 takes, a put-off call is not given up, as by a hard mount; a signal ends one
 that did not run.
@@ -2121,12 +2154,20 @@ server has the log and then goes to it. No program is told: ENOSPC is the
 volume's to say. No grant is asked for while the log cannot take the longest
 entry, so the mount works as plain NFS until there is room. What the log holds
 stays and is sent. The owner id and boot number are written over themselves; a
-worker that finds no block for them starts anyway and writes them before the
-first grant.
+worker that finds no block for them starts anyway, and the mount is plain NFS:
+it says no HELLO and borrows nothing until both are on disk (tried every second,
+said and counted as `boot_unrecorded_total`). A number the server heard is thus
+never taken again by a later mount. What an earlier boot logged waits too.
 The two names of a log, its owner and boot files, are synced with their folder
 when a worker takes the log up (never per call): under another owner or an older
 boot number the server would refuse what the log still has to send. An emptied
 owner file is read back from the log.
+
+**An id set aside is remembered until the server has its grants back.** It is
+written beside the new id in the owner file, in one write. A successor of the
+worker says HELLO under it first, learns its grants from the answer and releases
+them: the NFS client that carries the id lives on, so nothing else ends them
+until whoever waits has sat out a lease.
 
 A lock on an owned file is the holder's alone: nobody else can hold one that
 conflicts, because their open recalls the grant first. Adoption hands the
@@ -2145,7 +2186,8 @@ given back at once, as one recalled that is not held.
 
 **The small kernels.** [`redo`](crates/kernels/src/ownership/redo.rs): where a
 batch of name entries ends and what a repeat does with each after a restart;
-the mark, which only moves forward; what is left of keeping an open file whose
+the mark, which only moves forward, but for the one cut after a restart (below);
+what is left of keeping an open file whose
 last name goes; what to do with an id that has no place.
 [`valid`](crates/kernels/src/ownership/valid.rs): how much of the server's copy
 of a file with unsent changes still counts, computed from the log.
@@ -2182,6 +2224,20 @@ first alone, since the data before it may not be written out. A sync therefore
 writes no ownership table, and after a restart a log is saved as far as the
 larger of the table and the mark say, except after a failed flush, where the
 table's word stands.
+
+**After a crash.** A guest that crashed may have lost the end of its log, which
+is never flushed, so the mark of a restarted server can speak of changes nobody
+has, at positions new work will take. HELLO says where the holder's log ends,
+and before anything is repeated the stored mark is taken back to that, never
+past what is saved, and synced (`redo::cut`). A new boot is greeted only once
+all the server applied is durable, so the holder takes that position as it is
+and waits for no handle of a create at or before it (`holder::waits`). Nor does
+it wait for one the server answers as taken without giving
+(`holder::never_named`): the object has gone, and no later answer would have it.
+A HELLO or GRANT that answers short of what the holder already had as durable
+means the server's disk or table went back, and is a loss
+(`holder::rolled_back`). Of the logs set aside after losses only the latest is
+kept.
 
 **Who may be lent a folder.** Under a grant no permission is asked, so the
 server lends only where plain NFS already takes the client's ids as claimed:
@@ -2237,23 +2293,27 @@ until a name in the folder moves or goes or the grant ends.
   from one owner, symlink targets included. A holder cannot have more: a byte of
   a name counts eight against its cap of 200 MiB. A log in which something is
   made in a folder before the folder is, is refused.
+* A call from a client that has said no HELLO on the connection is refused
+  STALE_CLIENTID.
 * META lists a lent folder in pages, a folder before what is in it.
 * RELEASE answers the lent folder's change attribute.
 * A file removed while open keeps a hidden name. ADOPT makes it an ordinary
   open; the name goes once its owner holds no grant and nobody has the file
-  open (looked at once a second after a grant ends, and after a restart).
+  open (looked at once a second after a grant ends, and after a restart;
+  the decision is `ownership::forgets`, and what is open is asked only with
+  the owner's log held and no grant seen, so an ADOPT cannot slip between).
 * An owner whose client has lapsed is ended after a day of silence, and the
   longest silent past 128 of them
   ([`expiry`](crates/kernels/src/ownership/expiry.rs), Verus).
 * The room kept for a grant ([`room`](crates/kernels/src/ownership/room.rs),
-  Verus) is taken off the free space and inodes that other clients read, and
-  plain writes meet NOSPC that much sooner.
+  Verus) is taken off the free space and inodes that other clients read.
 
 **The room of a grant.** What a holder answers alone must still find disk when
 it arrives, or its log could never run. So a grant is given room, in blocks and
 inodes of the file system: a share (the cap of data, and the cap of entries at
-what the dearest takes: 434 MiB and 20,000 inodes), or less where less is free
-and not kept for another grant, or none below 4 MiB. Every grant has its own,
+what the dearest takes: 434 MiB and 20,000 inodes), or half of what is free and
+not kept for another grant where that is less, or none where the half is below
+4 MiB. Every grant has its own,
 a second one of the same owner too. No plain request may take it, the holder's
 own included: only a change of the log does, and then that much less is kept.
 Holder and server count a change with one function (`room::takes`): the blocks
@@ -2261,7 +2321,30 @@ a write touches and its extent tree, a new name's growth of its folder, a new
 folder's block. A GRANT and every plain request leave two blocks and two
 inodes over (`room::OWN`) for what the server makes beside a grant: the folder
 of hidden names and an owner's mark file. A holder whose room is spent sends the change to the server
-like any plain request, and its program hears NOSPC there. What the function
+like any plain request.
+
+**A short volume.** A plain request that the volume holds, but not beside what
+is kept, waits (NFS4ERR_DELAY) while every grant is asked back, all at once;
+it gets NOSPC only when the volume has no room for it whatever is given back
+(`room::plain`, Verus). The holder's own plain requests are no different: it
+has given back every grant over what it asks for before it asks, so none of
+its grants waits for the request, and it can give back the rest. The server
+asks by the access of a folder that is not known (`Event::Access`), so that the
+same rules end a holder that does not answer: the wait is the longest of one
+hand-over among the holders, not their sum. A holder that answers takes a
+round trip and the sending of its unsent log; one that has lapsed ends at
+once; one that renews and does nothing is ended within two leases; one that
+keeps moving, within six ("When an owner's grants end"). Nothing is lent again
+at once: the whole volume counts as contended for 30 s after the last such
+request asked, and no grant is made while it is remembered as waiting, up to a
+lease after. After that a grant takes at most half of what is free, so only a
+writer that needs more than the other half asks for it back again, and each
+time it goes on. A holder loses nothing by being asked: its log runs from the
+room kept for it before the grant ends. Each retry of a waiting request takes
+one step of the table for each grant, up to 1,025, each of which walks the
+grants and logs, under the table's lock.
+
+What the function
 says of ext4 is assumed, not proven. Only a writer on the server's own disk,
 past glidenfs, can then leave a logged change no room: it is tried again, and
 if somebody waits for the folder the owner becomes overdue, which the server's

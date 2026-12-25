@@ -438,6 +438,29 @@ pub fn marked(old: Mark, position: Position, synced: bool) -> (new: Mark)
     Mark { position, saved, count }
 }
 
+/// What to write over `old` when the holder of a server that restarted says its
+/// log ends at `end`, before it repeats any of it. A guest that crashed too may
+/// have lost the end of its log: what the mark says past it speaks of entries
+/// nobody has, and new changes take those positions, so none of them may be
+/// skipped as run. This is the one place a mark goes back, never past what is
+/// saved. It must be on disk before the first change: kept in memory only, a
+/// second restart would skip them.
+pub fn cut(old: Mark, end: Position) -> (new: Mark)
+    ensures
+        new.saved == old.saved,
+        new.position.0 <= old.position.0,
+        old.position.0 <= end.0 ==> new.position == old.position,
+        new.position.0 <= end.0 || new.position.0 <= old.saved.0,
+        new.position == old.position || new.position == end || new.position == old.saved,
+        old.saved.0 <= old.position.0 ==> old.saved.0 <= new.position.0,
+        new.position != old.position ==> new != old,
+{
+    let floor = if end.0 < old.saved.0 { old.saved } else { end };
+    let position = if old.position.0 <= floor.0 { old.position } else { floor };
+    let count = if old.count < u64::MAX { old.count + 1 } else { old.count };
+    Mark { position, saved: old.saved, count }
+}
+
 /// How far an owner's log is saved after a restart. The table is not written at
 /// every sync, so the mark may be ahead of it. After a failed sync nothing past
 /// what the table says ever will be saved.

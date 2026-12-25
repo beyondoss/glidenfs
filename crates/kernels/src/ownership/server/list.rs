@@ -11,12 +11,47 @@ use super::lend::prefix;
 use super::overdue::holds;
 use super::{Grant, Log, MAX_WAITERS, Waiter};
 #[cfg(verus_keep_ghost)]
-use super::{disjoint, has_owner, kept, numbered, numbers};
+use super::{disjoint, folders, has_owner, holding, kept, numbered, numbers};
+#[cfg(verus_keep_ghost)]
+use crate::ownership::Principal;
 #[cfg(verus_keep_ghost)]
 use crate::ownership::overlapping;
 use crate::ownership::{GrantId, Millis, Node, OwnerId, is_covered, overlaps};
 
 verus! {
+
+/// The chains of the first grants are no longer than those of all.
+pub(super) proof fn no_more(grants: Seq<Grant>, n: int)
+    requires
+        0 <= n <= grants.len(),
+    ensures
+        folders(grants.take(n)) <= folders(grants),
+    decreases grants.len() - n,
+{
+    if n < grants.len() {
+        no_more(grants, n + 1);
+        assert(grants.take(n + 1).drop_last() =~= grants.take(n));
+    } else {
+        assert(grants.take(n) =~= grants);
+    }
+}
+
+/// A grant gone takes its chain's folders with it.
+proof fn fewer(grants: Seq<Grant>, i: int)
+    requires
+        0 <= i < grants.len(),
+    ensures
+        folders(grants.remove(i)) == folders(grants) - grants[i].node@.len(),
+    decreases grants.len(),
+{
+    if i == grants.len() - 1 {
+        assert(grants.remove(i) =~= grants.drop_last());
+    } else {
+        fewer(grants.drop_last(), i);
+        assert(grants.remove(i).drop_last() =~= grants.drop_last().remove(i));
+        assert(grants.remove(i).last() == grants.last());
+    }
+}
 
 /// Removing a grant leaves the rest disjoint.
 pub(super) proof fn removal(grants: Seq<Grant>, i: int)
@@ -27,8 +62,10 @@ pub(super) proof fn removal(grants: Seq<Grant>, i: int)
         disjoint(grants.remove(i)),
         forall|last: GrantId| numbered(grants, last) ==> #[trigger] numbered(grants.remove(i), last),
         kept(grants.remove(i), grants),
+        folders(grants.remove(i)) <= folders(grants),
 {
     let rest = grants.remove(i);
+    fewer(grants, i);
     assert forall|k: int| 0 <= k < rest.len() implies grants.contains(#[trigger] rest[k]) by {
         if k < i {
             assert(rest[k] == grants[k]);
@@ -50,6 +87,79 @@ pub(super) proof fn removal(grants: Seq<Grant>, i: int)
             let x = if k < i { k } else { k + 1 };
             assert(rest[k] == grants[x]);
         }
+    }
+}
+
+/// Taking the grant at `j` out takes one from its client's count, and from no
+/// other's.
+proof fn holding_remove(grants: Seq<Grant>, j: int, client: Principal)
+    requires
+        0 <= j < grants.len(),
+    ensures
+        holding(grants, client) == holding(grants.remove(j), client) + if grants[j].principal
+            == client {
+            1int
+        } else {
+            0int
+        },
+    decreases grants.len(),
+{
+    if j == grants.len() - 1 {
+        assert(grants.remove(j) =~= grants.drop_last());
+    } else {
+        holding_remove(grants.drop_last(), j, client);
+        assert(grants.remove(j).drop_last() =~= grants.drop_last().remove(j));
+        assert(grants.remove(j).last() == grants.last());
+    }
+}
+
+/// Grants of different numbers, all of them among `old`, are no more of any
+/// client's than `old` has.
+pub(super) proof fn holding_kept(new: Seq<Grant>, old: Seq<Grant>, client: Principal)
+    requires
+        kept(new, old),
+        forall|a: int, b: int|
+            0 <= a < b < new.len() ==> (#[trigger] new[a]).number != (#[trigger] new[b]).number,
+    ensures
+        0 <= holding(new, client) <= holding(old, client),
+    decreases new.len(),
+{
+    if new.len() == 0 {
+        holding_counts(old, client);
+    } else {
+        let last = new.len() - 1;
+        let rest = new.drop_last();
+        assert(old.contains(new[last]));
+        let j = choose|j: int| 0 <= j < old.len() && old[j] == new[last];
+        let others = old.remove(j);
+        assert forall|i: int| 0 <= i < rest.len() implies others.contains(#[trigger] rest[i]) by {
+            assert(rest[i] == new[i]);
+            assert(old.contains(new[i]));
+            assert(new[i].number != new[last].number);
+            let k = choose|k: int| 0 <= k < old.len() && old[k] == new[i];
+            if k < j {
+                assert(others[k] == old[k]);
+            } else {
+                assert(others[k - 1] == old[k]);
+            }
+        }
+        assert forall|a: int, b: int| 0 <= a < b < rest.len() implies (#[trigger] rest[a]).number
+            != (#[trigger] rest[b]).number by {
+            assert(rest[a] == new[a]);
+            assert(rest[b] == new[b]);
+        }
+        holding_kept(rest, others, client);
+        holding_remove(old, j, client);
+    }
+}
+
+proof fn holding_counts(grants: Seq<Grant>, client: Principal)
+    ensures
+        0 <= holding(grants, client),
+    decreases grants.len(),
+{
+    if grants.len() > 0 {
+        holding_counts(grants.drop_last(), client);
     }
 }
 

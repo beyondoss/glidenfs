@@ -86,6 +86,10 @@ use std::{
 /// How often a recall that was not answered is sent again.
 const RESEND: Duration = Duration::from_secs(1);
 
+/// The most owners of one sandbox remembered as sleeping: one more and the
+/// longest remembered is taken as awake.
+const SLEEPERS: usize = 8;
+
 /// An owner that said HELLO.
 struct Peer {
     client: ClientId,
@@ -93,6 +97,8 @@ struct Peer {
     /// The connection its calls must come on.
     conn: u64,
     boot: u64,
+    /// Where its log ended when it last said HELLO.
+    end: u64,
     pusher: Arc<dyn Pusher>,
 }
 
@@ -141,6 +147,8 @@ pub(crate) struct Table {
     /// Owners whose log an earlier instance left and of which nothing has
     /// been applied since: they send their names first.
     unreplayed: HashSet<OwnerId>,
+    /// The owners each sandbox announced a sleep of, the latest last.
+    sleepers: HashMap<Principal, Vec<OwnerId>>,
 }
 
 impl Table {
@@ -216,7 +224,7 @@ pub(crate) struct Ownership {
     pub(crate) parents: Parents,
     pub(crate) reached: Reached,
     /// One lock per owner: its changes run one after another.
-    applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
+    pub(crate) applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
     /// The export's file system.
     filesystem: File,
     origin: Instant,
@@ -494,6 +502,7 @@ impl Ownership {
             kept: Kept::default(),
             flushes: Vec::new(),
             unreplayed,
+            sleepers: HashMap::new(),
         };
         Ok(Self {
             looks: Looks::new(View::of(&table)),
@@ -539,6 +548,11 @@ impl Ownership {
     #[cfg(test)]
     pub(crate) fn log_waited_for_for_test(&self, log: &Arc<Mutex<applied::Made>>) -> bool {
         Arc::strong_count(log) > 2 || self.applying.try_lock().is_err()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peers_for_test(&self) -> Result<usize> {
+        Ok(lock(&self.table)?.peers.len())
     }
 
     /// The last table written, to tell whether a call wrote one.
