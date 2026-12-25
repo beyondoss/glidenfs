@@ -7,6 +7,7 @@ use crate::{
     link::{self, Adoption, Ended, File, Identity, Link, LocalOpen},
     log,
     nfs::{self, OpenId, Route},
+    ring,
     sync::lock,
     tree::Handle,
 };
@@ -18,6 +19,7 @@ use glidenfs_kernels::ownership::{
 use glidenfs_wire::owner::{AdoptLock, Adopted, Change, Made, Object, OwnerId, SessionId};
 use std::{
     io,
+    path::PathBuf,
     sync::{
         Arc, Weak,
         atomic::Ordering,
@@ -47,6 +49,14 @@ impl link::Host for Lent {
             && let Err(e) = mount.client.session_gone(old.0)
         {
             log(format_args!("owner link: no new session: {e}"));
+        }
+    }
+
+    fn copied(&self) {
+        if let Some(mount) = self.0.upgrade()
+            && let Err(e) = mount.go_on_as_another()
+        {
+            log(format_args!("owner link: no name of a copy's own: {e}"));
         }
     }
 
@@ -137,14 +147,28 @@ impl Mount {
 
     /// Take the platform's word from `platform`, and borrow folders only if
     /// `borrows`. Before [`Mount::lend`].
-    pub(in crate::mount) fn hears(&self, platform: Platform, borrows: bool) {
+    pub(in crate::mount) fn hears(&self, platform: Platform, borrows: bool, ring: PathBuf) {
         // Said once, by the worker that made the mount.
-        let _ = self.platform.set((platform, borrows));
+        let _ = self.platform.set((platform, borrows, ring));
+        let owner = Arc::clone(&self.owner);
+        self.client.hold_while(Box::new(move || owner.unworded()));
+    }
+
+    /// This machine is a copy: the server's session and the client name it
+    /// was made under are the original's.
+    fn go_on_as_another(&self) -> io::Result<()> {
+        let Some((_, _, ring)) = self.platform.get() else {
+            return Ok(());
+        };
+        let name = ring::new_client_name(ring)?;
+        self.client
+            .copied([b"glidenfs-", name.as_slice()].concat())
+            .map_err(io::Error::other)
     }
 
     /// Do what the platform says, on a thread of its own.
     pub(in crate::mount) fn listen(self: &Arc<Self>) -> io::Result<()> {
-        let Some((platform, _)) = self.platform.get() else {
+        let Some((platform, ..)) = self.platform.get() else {
             return Ok(());
         };
         let (platform, mount) = (platform.clone(), Arc::downgrade(self));
@@ -250,7 +274,7 @@ impl Mount {
         let host = Arc::new(Lent(Arc::downgrade(self)));
         let link = Arc::new(Link::new(Arc::clone(&self.owner), host, identity));
         // A sleep said to an earlier worker or link still stands.
-        if self.platform.get().is_some_and(|(p, _)| p.asleep()) {
+        if self.platform.get().is_some_and(|(p, ..)| p.asleep()) {
             link.sleep();
         }
         *lock(&self.link) = Some(Arc::clone(&link));

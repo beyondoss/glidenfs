@@ -31,6 +31,7 @@ use rustix::io::Errno;
 use std::{
     collections::HashMap,
     io,
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock, Weak},
     thread,
     time::{Duration, Instant},
@@ -155,8 +156,9 @@ pub struct Mount {
     listings: Mutex<HashMap<NodeId, [u8; 8]>>,
     later: OnceLock<later::Later>,
     link: Mutex<Option<Arc<crate::link::Link>>>,
-    /// The platform's word, and whether a folder may be borrowed at all.
-    platform: OnceLock<(Platform, bool)>,
+    /// The platform's word, whether a folder may be borrowed at all, and the
+    /// folder a copy keeps its new name in.
+    platform: OnceLock<(Platform, bool, PathBuf)>,
     /// Held while a lent folder's names are learnt.
     filling: Mutex<()>,
     /// When each folder was last asked for, and how many grants had been

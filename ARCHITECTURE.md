@@ -2250,6 +2250,12 @@ the holder is told, so what it cached before the stop goes. The one who mounts s
 snapshotted. A mount that is `Told` and cannot read the page says so in one
 line and borrows no folder.
 
+A copy also starts with the original's NFS session and client name, so while the
+word is out every new NFS call waits (at most 10 s), and a copy takes a random
+client name, kept in the ring's folder, and a new session before its next call.
+A call already out when the snapshot was taken is sent again on the session it
+started on: in a copy it can fail, or be answered with the original's reply.
+
 ### What a holder answers that the server could refuse
 
 A change a holder has answered and the server then refuses ends its log, so

@@ -192,7 +192,10 @@ pub struct Counts {
 /// A client of one export.
 pub struct Client {
     channel: conn::Channel,
-    owner: Vec<u8>,
+    owner: Mutex<Vec<u8>>,
+    /// Says calls wait: the platform resumed this machine, and nobody has
+    /// said yet whether it is a copy.
+    unworded: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     verifier: u64,
     patience: Duration,
     store: Arc<dyn Store>,
@@ -217,7 +220,8 @@ impl Client {
         let held = store.session();
         let client = Self {
             channel: conn::Channel::new(config.route, config.patience),
-            owner: config.owner,
+            owner: Mutex::new(config.owner),
+            unworded: OnceLock::new(),
             verifier: config.verifier,
             patience: config.patience,
             store: Arc::clone(&store),

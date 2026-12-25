@@ -23,6 +23,8 @@ use std::{
 const CONFIRMED: u32 = 0x8000_0000;
 /// The fore channel asked for: one transfer and its headers each way.
 const LARGEST: u32 = (1 << 20) + 4096;
+/// The longest a call waits for the platform's word.
+const UNWORDED: Duration = Duration::from_secs(10);
 /// The longest reply kept for a retry.
 const CACHED: u32 = 2048;
 
@@ -69,8 +71,46 @@ fn bare<T>(
 }
 
 impl Client {
+    /// The session a call is made under. While the platform's word is out
+    /// there is none to use: it may be another machine's.
     pub(super) fn session(&self) -> Result<Session> {
-        lock(&self.session).ok_or(Error::Unreachable(None))
+        let held = Instant::now();
+        while self.unworded.get().is_some_and(|unworded| unworded()) {
+            // The link takes itself for a copy well within this.
+            if held.elapsed() > UNWORDED {
+                return Err(Error::Unreachable(None));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.current()
+    }
+
+    /// The session kept, made anew if it is not this client's to use.
+    pub(super) fn current(&self) -> Result<Session> {
+        let mut session = lock(&self.session);
+        if session.is_some_and(|s| s.reclaiming) {
+            self.establish(&mut session)?;
+        }
+        session.ok_or(Error::Unreachable(None))
+    }
+
+    /// Hold calls while `unworded` says so.
+    pub fn hold_while(&self, unworded: Box<dyn Fn() -> bool + Send + Sync>) {
+        // Set once, before the mount serves anything.
+        let _ = self.unworded.set(unworded);
+    }
+
+    /// This machine is a copy of the one that made the session: go on as the
+    /// client `owner`. The session is the original's, so the next call makes
+    /// another. Kept, so that a successor does so too.
+    pub fn copied(&self, owner: Vec<u8>) -> Result<()> {
+        let mut session = lock(&self.session);
+        *lock(&self.owner) = owner;
+        if let Some(held) = session.as_mut() {
+            held.reclaiming = true;
+            self.store.set_session(*held)?;
+        }
+        Ok(())
     }
 
     /// The server no longer has session `old`. One caller does the work.
@@ -133,7 +173,7 @@ impl Client {
     fn exchange_id(&self) -> Result<(ClientId, u32, bool)> {
         let mut args = Output::default();
         args.quad(self.verifier);
-        args.opaque(&self.owner)?;
+        args.opaque(&lock(&self.owner))?;
         // No flags, SP4_NONE, no implementation ID.
         args.words(&[0, 0, 0]);
         bare(self, OpCode::ExchangeId, &args.0, |x| {

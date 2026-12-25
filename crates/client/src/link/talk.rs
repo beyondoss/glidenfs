@@ -270,6 +270,10 @@ impl Talk {
 
     pub(super) fn woke(&mut self, owner: &Owner, host: &dyn Host, copy: bool) -> io::Result<()> {
         self.sleep = if copy { Sleep::Awake } else { Sleep::Waking };
+        // Before the event lets anything go on.
+        if copy {
+            host.copied();
+        }
         self.event(owner, host, Event::Woke { copy })
     }
 

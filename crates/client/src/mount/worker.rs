@@ -148,9 +148,10 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     let tree = Tree::open(&kept)?;
     let held = Arc::new(NfsStore::open(&kept)?);
     let unanswered = device.unanswered(FUSE)?;
+    let called = ring::client_name(&settings.ring)?.unwrap_or(owner.0.to_le_bytes());
     let config = nfs::Config {
         route: settings.route,
-        owner: [b"glidenfs-", owner.0.to_le_bytes().as_slice()].concat(),
+        owner: [b"glidenfs-", called.as_slice()].concat(),
         verifier: booted.name,
         slots: GEOMETRY.slots,
         patience: settings.patience,
@@ -169,7 +170,7 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
     let notifier = fuse::Notifier::new(&device)?;
     let mount = Mount::new(client, owner_state, name, notifier)?;
-    mount.hears(platform, borrows);
+    mount.hears(platform, borrows, settings.ring.clone());
     mount.lend(settings.route, owner)?;
     mount.listen()?;
     mount.find_root(&folder)?;

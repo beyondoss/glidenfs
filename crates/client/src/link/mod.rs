@@ -76,6 +76,9 @@ pub trait Host: Send + Sync {
     fn session(&self) -> Option<SessionId>;
     /// The server no longer knows session `old`: make another.
     fn session_gone(&self, old: SessionId);
+    /// This machine is a copy of the one the calls were made from: before the
+    /// next, be another client of the server.
+    fn copied(&self) {}
     /// The time and the platform's generation.
     fn clock(&self) -> Clock;
     /// The holder's own chain of the folder lent in answer to a GRANT of

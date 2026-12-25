@@ -62,6 +62,8 @@ pub struct Owner {
     changed: Condvar,
     /// The platform's generation of this guest.
     counter: Counter,
+    /// The generation the holder was last told of, read without the state.
+    told: AtomicU64,
     /// What the guest kernel is to forget.
     notices: Arc<Notices>,
 }
@@ -144,6 +146,7 @@ impl Owner {
             state: Mutex::new(state),
             changed: Condvar::new(),
             counter: Counter::Still,
+            told: AtomicU64::new(0),
             notices: Arc::default(),
         })
     }
@@ -151,6 +154,7 @@ impl Owner {
     /// Read the generation from `counter` from here on.
     pub(crate) fn counting(mut self, counter: Counter) -> Self {
         self.counter = counter;
+        *self.told.get_mut() = self.holder(|h| h.generation);
         self
     }
 
@@ -340,6 +344,13 @@ impl Owner {
         state.changes
     }
 
+    /// Whether the platform resumed this machine and nobody has said yet
+    /// whether it is a copy.
+    pub fn unworded(&self) -> bool {
+        let told = self.told.load(Ordering::Acquire);
+        self.counter.again(told) != told
+    }
+
     /// Look at the holder.
     pub fn holder<T>(&self, look: impl FnOnce(&Holder) -> T) -> T {
         look(self.state().owned.holder())
@@ -408,6 +419,8 @@ impl Owner {
                 }
             }
             if woke {
+                let generation = state.owned.holder().generation;
+                self.told.store(generation, Ordering::Release);
                 self.forget_kept(&state);
             }
             state.release()?;

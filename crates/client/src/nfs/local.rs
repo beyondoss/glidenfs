@@ -182,7 +182,7 @@ impl Client {
 
     /// The NFS session calls are made under, if there is one.
     pub fn session_id(&self) -> Option<[u8; 16]> {
-        self.session().ok().map(|session| session.id.0)
+        self.current().ok().map(|session| session.id.0)
     }
 
     /// The server no longer knows session `old`: make another, reclaiming what
