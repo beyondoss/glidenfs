@@ -37,7 +37,8 @@ struct Noted {
 pub(super) struct View {
     grants: Vec<Grant>,
     waiters: Vec<Waiter>,
-    /// The owners that are connected, by their NFS client.
+    /// The owners that are connected, and those holding a grant, by their NFS
+    /// client.
     holders: Vec<(ClientId, OwnerId)>,
     /// The grace after a restart still runs.
     grace: bool,
@@ -50,6 +51,16 @@ impl View {
             .iter()
             .map(|(owner, peer)| (peer.client, *owner))
             .collect();
+        // A holder between two connections is still itself.
+        let gone: Vec<_> = table
+            .server
+            .grants
+            .iter()
+            .filter(|grant| !table.peers.contains_key(&grant.owner))
+            .filter_map(|grant| Some((*table.clients.get(&grant.owner)?, grant.owner)))
+            .filter(|(client, _)| !holders.iter().any(|(of, _)| of == client))
+            .collect();
+        holders.extend(gone);
         holders.sort_unstable_by_key(|(client, owner)| (client.0, owner.0));
         Self {
             grants: table.server.grants.clone(),

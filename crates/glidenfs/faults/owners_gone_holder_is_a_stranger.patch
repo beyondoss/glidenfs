@@ -1,0 +1,40 @@
+server: nfs::tests::owners::gone::a_holder_between_two_connections_is_not_in_its_own_way
+diff --git a/crates/glidenfs/src/owner/looks.rs b/crates/glidenfs/src/owner/looks.rs
+index aaec6ce8..50db6d03 100644
+--- a/crates/glidenfs/src/owner/looks.rs
++++ b/crates/glidenfs/src/owner/looks.rs
+@@ -51,16 +51,6 @@ impl View {
+             .iter()
+             .map(|(owner, peer)| (peer.client, *owner))
+             .collect();
+-        // A holder between two connections is still itself.
+-        let gone: Vec<_> = table
+-            .server
+-            .grants
+-            .iter()
+-            .filter(|grant| !table.peers.contains_key(&grant.owner))
+-            .filter_map(|grant| Some((*table.clients.get(&grant.owner)?, grant.owner)))
+-            .filter(|(client, _)| !holders.iter().any(|(of, _)| of == client))
+-            .collect();
+-        holders.extend(gone);
+         holders.sort_unstable_by_key(|(client, owner)| (client.0, owner.0));
+         Self {
+             grants: table.server.grants.clone(),
+diff --git a/crates/glidenfs/src/owner/mod.rs b/crates/glidenfs/src/owner/mod.rs
+index 0e7b31b8..dc3be043 100644
+--- a/crates/glidenfs/src/owner/mod.rs
++++ b/crates/glidenfs/src/owner/mod.rs
+@@ -392,12 +392,7 @@ impl Table {
+     fn owner_of(&self, client: ClientId) -> Option<OwnerId> {
+         let mut peers = self.peers.iter();
+         let connected = peers.find(|(_, peer)| peer.client == client);
+-        connected.map(|(owner, _)| *owner).or_else(|| {
+-            let mut clients = self.clients.iter();
+-            clients
+-                .find(|(_, of)| **of == client)
+-                .map(|(owner, _)| *owner)
+-        })
++        connected.map(|(owner, _)| *owner)
+     }
+ }
+ 
