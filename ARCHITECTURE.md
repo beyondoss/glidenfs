@@ -2055,6 +2055,11 @@ local calls on those names, and sends it after its log. A grant is given back on
 under it is unsaved, no running crossing is under it, and 500 ms have passed
 since it was recalled.
 
+**What a mount says of a lent folder.** A name that is not among a folder's
+names is absent only while all of them are known: the guest kernel's FORGET
+drops one, and a call that looks then is made again, after the folder is listed
+again.
+
 **Nothing holds a lent folder while it waits for the server to be ready.** A
 request the server puts off ends its crossing and is made again as a new one,
 decided again: what it waits for may be a folder lent to the holder itself,

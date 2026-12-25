@@ -16,6 +16,7 @@ use super::{Asked, Mount, Reply, Step, held, rule::Ruling};
 use crate::{
     fuse::Call,
     nfs::{self, OpenId},
+    tree::Find,
 };
 use glidenfs_kernels::ownership::{GrantId, NodeId, holder::Event};
 use route::About;
@@ -202,14 +203,17 @@ impl Mount {
 
     /// What `call` moves or takes the name of, which may leave what is lent.
     fn taken(&self, node: NodeId, call: &Call<'_>) -> [Option<NodeId>; 2] {
+        // Only nodes with an open are looked for, and such a node is never
+        // forgotten, nor its name: one not known here has none.
+        let named = |folder, name| match self.named_in(folder, name) {
+            Find::Node(node) => Some(node),
+            Find::Absent | Find::Unknown => None,
+        };
         match *call {
             Call::Rename {
                 name, to, new_name, ..
-            } => [
-                self.named_in(node, name),
-                self.named_in(NodeId(to), new_name),
-            ],
-            Call::Unlink { name } => [self.named_in(node, name), None],
+            } => [named(node, name), named(NodeId(to), new_name)],
+            Call::Unlink { name } => [named(node, name), None],
             Call::Link { node: object, .. } => [Some(NodeId(object)), None],
             _ => [None, None],
         }
