@@ -84,9 +84,15 @@ impl Files<'_> {
 
     /// Tell State what a name showed in the directory `dir`, seen as `view`.
     /// DELAY: look again.
-    pub(super) fn admit(&self, dir: ObjectId, view: &View<Server>, pinned: Pinned) -> Result<()> {
+    pub(super) fn admit(
+        &self,
+        dir: ObjectId,
+        view: &View<Server>,
+        name: &[u8],
+        pinned: Pinned,
+    ) -> Result<()> {
         self.core
-            .found(self.running, dir, view.token, pinned.entry())
+            .found(self.running, dir, view.token, name, pinned.entry())
     }
 
     /// Whether this COMPOUND may not wait and `name` would make it: a test
@@ -122,7 +128,7 @@ impl Files<'_> {
             directory_or(view.kind, NOTDIR)?;
             let pinned = self.pin(&view.pin, name)?;
             let id = pinned.id;
-            match self.admit(dir, &view, pinned) {
+            match self.admit(dir, &view, name, pinned) {
                 Ok(()) => return Ok(id),
                 Err(DELAY) => {}
                 Err(e) => return Err(e),

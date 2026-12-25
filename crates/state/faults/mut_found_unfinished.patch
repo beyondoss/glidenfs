@@ -2,10 +2,10 @@ model: undo
 red: nothing undone was ever seen
 --- a/crates/state/src/files/handles.rs
 +++ b/crates/state/src/files/handles.rs
-@@ -192,6 +192,9 @@
-     /// Whether `object` is one a create in `dir` has made and may still take
-     /// back.
-     fn unfinished(&self, dir: T::Object, object: T::Object) -> bool {
+@@ -229,6 +229,9 @@ impl<T: Types> State<T> {
+         T::Name: Borrow<Q>,
+         Q: ?Sized + PartialEq,
+     {
 +        if true {
 +            return false;
 +        }

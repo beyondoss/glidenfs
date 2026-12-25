@@ -26,6 +26,9 @@ import hashlib
 PAGE = 4096
 ZERO = bytes(PAGE)
 UNSTABLE, DATA_SYNC, FILE_SYNC = 0, 1, 2
+# The folder of the base image with a default ACL, and the permission bits it
+# leaves a file made in it until the server sets the mode asked.
+ACL_DIR, ACL_LEAVES = "acl", 0o750
 
 
 def pat(seed, n):
@@ -115,6 +118,14 @@ def workload():
     op("write", path="fj", off=0, len=8192, stable=UNSTABLE)
     op("write", path="fj", off=4096, len=4096, stable=FILE_SYNC)  # then cut with fj never COMMITted
     op("write", path="fj", off=20000, len=100, stable=FILE_SYNC)  # extends past the pending data
+    # I: a plain create (one ext4 create under the name): the mode asked, GUARDED4, O_CREAT|O_TRUNC
+    # ("trunc": UNCHECKED4 with size 0), a mode that admits no writer, and the same under a default ACL,
+    # where the server sets the mode after the name is made (RFC 8881 18.16.3).
+    plain = [("unchecked", 0o640), ("guarded", 0o604), ("trunc", 0o664), ("unchecked", 0o400)]
+    for i, (how, mode) in enumerate(plain):
+        op("create", path=f"m{i}", how=how, mode=mode)
+    for i, (how, mode) in enumerate([("unchecked", 0o666), ("guarded", 0o664), ("trunc", 0o606), ("unchecked", 0o406)]):
+        op("create", path=f"{ACL_DIR}/m{i}", how=how, mode=mode)
     # G: churn
     for i in range(6):
         op("create", path=f"g{i}")
@@ -194,6 +205,7 @@ class Node:
         self.logical = bytearray()
         self.size = {0} if kind == "f" else set()
         self.cands = {}  # page -> set of allowed page images (trimmed to the file at that time)
+        self.mode = set()  # a file's allowed permission bits
 
     def page_of(self, p):
         return bytes(self.logical[p * PAGE:(p + 1) * PAGE]).ljust(PAGE, b"\0")
@@ -213,7 +225,11 @@ class World:
         k = o["kind"]
         ns = self.ns
         if k in ("create", "excl"):
-            ns[o["path"]] = Node("f")
+            node = ns[o["path"]] = Node("f")
+            mode = o.get("mode", 0o600)
+            node.mode = {mode}
+            if loose and o["path"].startswith(ACL_DIR + "/"):
+                node.mode.add(mode & ACL_LEAVES)  # unanswered: as ext4 made it
         elif k == "mkdir":
             ns[o["path"]] = Node("d")
         elif k == "symlink":
@@ -314,7 +330,8 @@ def worlds(acks):
 
 
 def match(obs, world):
-    """Reasons `obs` (path -> ('d',) | ('l', target) | ('f', size, bytes)) is not `world`; [] if it is."""
+    """Reasons `obs` (path -> ('d',) | ('l', target) | ('f', size, bytes[, mode])) is not `world`; [] if it is.
+    An observation made over the wire has no mode."""
     why = []
     for p in sorted(set(obs) | set(world.ns)):
         if p not in obs:
@@ -336,6 +353,8 @@ def match(obs, world):
             if len(data) != size:
                 why.append(f"{p}: read {len(data)} bytes for size {size}")
                 continue
+            if len(o) > 3 and o[3] not in node.mode:
+                why.append(f"{p}: mode {o[3]:o} want one of {sorted(oct(m) for m in node.mode)}")
             for q in range(-(-size // PAGE)):
                 got = data[q * PAGE:(q + 1) * PAGE]
                 allowed = node.cands.get(q, {ZERO})

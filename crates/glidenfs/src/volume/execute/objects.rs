@@ -5,7 +5,8 @@ use crate::status::{ACCESS, EXIST, INVAL};
 use attributes::{Attributes, OWNERSHIP, SET_TIMES};
 use creation::{Creation, Record};
 use glidenfs_kernels::io_check::Access;
-use glidenfs_state::STAGED_PREFIX;
+use glidenfs_state::{Entry, STAGED_PREFIX};
+use rustix::io::Errno;
 
 /// CREATE never grants set-ID bits; SETATTR does (`apply_mode`).
 const CREATE_MODE_BITS: u32 = 0o1777;
@@ -13,6 +14,8 @@ const CREATE_MODE_BITS: u32 = 0o1777;
 const OWNER_WRITE: u32 = 0o200;
 /// The mode of an object whose creator named none.
 const DEFAULT_MODE: u32 = 0o700;
+/// The mode of a file an OPEN made with none named.
+const OWNER_ONLY: u32 = 0o600;
 
 /// What CREATE makes.
 #[derive(Clone, Copy)]
@@ -46,6 +49,17 @@ pub(crate) struct Opening<'r> {
 }
 
 impl Opening<'_> {
+    /// Whether one create call can make all the file is to be: a mode, a size
+    /// of zero (what a new file has), or nothing, and no verifier to store
+    /// first. A name that turns out to exist is not made plain by this: that
+    /// open truncates under its own checks.
+    fn plain(&self) -> bool {
+        let made_so = Attribute::Mode.bit() | Attribute::Size.bit();
+        matches!(self.create, Creation::Unchecked | Creation::Guarded)
+            && self.asked.bits & !made_so == 0
+            && self.asked.size.is_none_or(|size| size == 0)
+    }
+
     /// Check what the name shows against the createhow (`found` is `None` for
     /// a file not there yet). `Some` is a refusal of this target.
     pub(super) fn look(
@@ -113,6 +127,11 @@ fn staged_name() -> Result<Vec<u8>> {
     Ok(name)
 }
 
+/// The mode an OPEN's create ends with: what was asked, set-ID bits and all.
+fn create_bits(asked: Option<u32>) -> Mode {
+    Mode::from_bits_truncate(asked.unwrap_or(OWNER_ONLY))
+}
+
 fn create_mode(asked: Option<u32>) -> Mode {
     Mode::from_bits_truncate(asked.unwrap_or(DEFAULT_MODE) & CREATE_MODE_BITS)
 }
@@ -159,11 +178,15 @@ impl Volume {
         &self,
         who: &AsCaller<'_>,
         dir: &File,
+        name: Option<&[u8]>,
         args: &mut Args<'_, '_>,
     ) -> Outcome {
         match args {
             Args::Create(request) => self.build_named(who, dir, request),
-            Args::Open(request) => self.build_file(who, dir, request),
+            Args::Open(request) => match name {
+                Some(name) if request.plain() => self.create_plain(who, dir, name, request),
+                _ => self.build_file(who, dir, request),
+            },
             _ => Err(SERVERFAULT.into()),
         }
     }
@@ -262,6 +285,90 @@ impl Volume {
             staged: None,
             data: Some(data),
         })
+    }
+
+    /// A plain OPEN create: one call makes the file under its name, as the
+    /// caller and with its mode, and the flush of the directory commits both.
+    /// What can fail after that takes the name back.
+    fn create_plain(
+        &self,
+        who: &AsCaller<'_>,
+        dir: &File,
+        name: &[u8],
+        request: &mut Opening<'_>,
+    ) -> Outcome {
+        let flushable = disk::server::flushable(&AsServer::server(), dir)?;
+        let mode = create_bits(request.asked.mode);
+        crate::seam::before_settle();
+        let file = match disk::caller::create_new(who, dir, name, mode, request.access) {
+            Ok(file) => file,
+            // Something that is not this server's request made the name.
+            Err(Errno::EXIST) => return Ok(Done::Taken),
+            Err(e) => return Err(e.into()),
+        };
+        match self.held(who, &file, mode, request) {
+            Ok((entry, data, remoded)) => {
+                // Syncing the folder commits the journal up to the change that
+                // made the name. A mode set after that may be in a later
+                // transaction; syncing the file commits up to its mode, and so
+                // the name before it.
+                self.writeback
+                    .sync(if remoded { &file } else { &flushable })?;
+                Ok(Done::Named { entry, data })
+            }
+            Err(status) => {
+                self.take_back(&flushable, name, &file)?;
+                Err(status.into())
+            }
+        }
+    }
+
+    /// The pin and data descriptor of the file [`Self::create_plain`] made.
+    fn held(
+        &self,
+        who: &AsCaller<'_>,
+        file: &File,
+        mode: Mode,
+        request: &Opening<'_>,
+    ) -> Result<(Entry<Server>, Arc<data::Descriptor>, bool)> {
+        durable::fault::hit(durable::fault::Point::Created)?;
+        let pinned = self.identify(disk::caller::pin_staged(who, file)?)?;
+        // A directory's default ACL narrows the mode at creation.
+        let remoded = Mode::from_raw_mode(pinned.metadata.mode()) != mode;
+        if remoded {
+            disk::caller::fchmod(who, file, mode)?;
+        }
+        let data = self.data_slots.retain_as(
+            file.try_clone()?,
+            Key::from(&pinned.metadata),
+            request.access,
+            request.asked.mode.is_some_and(|m| m & OWNER_WRITE == 0),
+        )?;
+        Ok((pinned.entry(), data, remoded))
+    }
+
+    /// Remove `name` if it still shows `file`, so that a failed OPEN leaves
+    /// nothing. A name that cannot be taken back fences the export.
+    fn take_back(&self, dir: &File, name: &[u8], file: &File) -> std::result::Result<(), Failure> {
+        let server = AsServer::server();
+        let gone = (|| -> io::Result<bool> {
+            let made = file.metadata()?;
+            let shown = match disk::server::stat(&server, dir, name) {
+                Ok(shown) => shown,
+                Err(Errno::NOENT) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            };
+            if (shown.st_dev, shown.st_ino) != (made.dev(), made.ino()) {
+                return Ok(false);
+            }
+            disk::server::unlink(&server, dir, name, AtFlags::empty())?;
+            Ok(true)
+        })();
+        match gone {
+            Ok(true) => self.writeback.sync(dir),
+            Ok(false) => Ok(()),
+            Err(e) => self.writeback.finish(Err(e)),
+        }
     }
 
     /// An existing file for an OPEN by name. An exclusive create's replay

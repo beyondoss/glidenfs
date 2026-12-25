@@ -652,10 +652,11 @@ impl Core {
         running: &Running,
         dir: ObjectId,
         token: u64,
+        name: &[u8],
         entry: Entry<Server>,
     ) -> Result<()> {
         let handle = running.handle.as_ref().ok_or(status::SERVERFAULT)?;
-        let (result, outcome) = self.lock().found(handle, dir, token, entry);
+        let (result, outcome) = self.lock().found(handle, dir, token, name, entry);
         drop(outcome);
         result.map_err(wire)
     }

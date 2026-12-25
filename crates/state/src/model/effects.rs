@@ -57,14 +57,16 @@ impl Scenario {
         let changes_names = matches!(
             work,
             Work::Publish { .. } | Work::Link { .. } | Work::Remove { .. } | Work::Rename { .. }
-        );
+        ) || (matches!(work, Work::Build { name: Some(_), .. })
+            && matches!(fate, Fate::InPlace | Fate::FlushFailed));
         if changes_names && w.calls[whose.index].effect & (1 << whose.at) != 0 {
             w.broke |= RAN_TWICE;
         }
         if let Some(key) = whose.key {
             Self::claimed(w, key, &work);
         }
-        if fate != Fate::Ok {
+        // Ok and InPlace are the two ways a plain create succeeds.
+        if !matches!(fate, Fate::Ok | Fate::InPlace) {
             w.errors -= 1;
         }
         let done = if fate == Fate::Err {
@@ -92,6 +94,9 @@ impl Scenario {
         let target = |at: &At<M>| disk.get(at.dir, at.name);
         let changed = match work {
             Work::Publish { at, .. } | Work::Link { at, .. } => [Some(at.dir), None, None],
+            Work::Build {
+                dir, name: Some(_), ..
+            } => [Some(disk.inode_of(*dir)), None, None],
             Work::Remove { at, .. } => [Some(at.dir), target(at), None],
             Work::Rename { from, to } => [Some(from.dir), Some(to.dir), target(to)],
             Work::OpenData {
@@ -281,7 +286,28 @@ impl Scenario {
                 });
                 Done::Found(found)
             }
-            Work::Build { dir } => {
+            Work::Build {
+                dir,
+                name: Some(name),
+            } if matches!(fate, Fate::InPlace | Fate::FlushFailed) => {
+                let dir = w.disk.inode_of(dir);
+                if w.disk.get(dir, name).is_some() {
+                    return Done::Taken;
+                }
+                let object = w.disk.create(ObjectKind::File);
+                w.disk.set(dir, name, Some(object), durable);
+                w.calls[index].made = Some(object);
+                w.calls[index].effect |= 1 << op;
+                // A flush that failed hands State no descriptor.
+                if fate == Fate::FlushFailed {
+                    return Done::FlushFailed;
+                }
+                let entry = Self::entry(w, object);
+                let data = w.disk.open(object);
+                Done::Named { entry, data }
+            }
+            Work::Build { .. } if fate == Fate::Taken => Done::Taken,
+            Work::Build { dir, .. } => {
                 let kind = match whose.op {
                     Some(Op::Create { kind, .. }) => kind,
                     _ => ObjectKind::File,
@@ -569,7 +595,7 @@ impl Scenario {
 pub fn uses(work: &Work<M>) -> ([Option<u8>; 2], [Option<u8>; 2]) {
     let pins = match work {
         Work::Lookup { first, second } => [Some(first.pin), second.as_ref().map(|s| s.pin)],
-        Work::Build { dir } => [Some(*dir), None],
+        Work::Build { dir, .. } => [Some(*dir), None],
         Work::List { pin, .. } => [Some(*pin), None],
         Work::Publish { at, .. } | Work::Discard { at, .. } | Work::Remove { at, .. } => {
             [Some(at.pin), None]

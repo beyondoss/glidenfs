@@ -40,6 +40,8 @@ powercut_commit_nosync
 powercut_remove_nosync
 powercut_rename_nosync
 powercut_open_create_nosync
+powercut_create_in_place_nosync
+mode_set_after_create_unflushed
 powercut_create_parent_nosync
 powercut_link_nosync
 powercut_setsize_nosync
