@@ -26,7 +26,6 @@ use glidenfs_kernels::{
 use glidenfs_state::Conn;
 use glidenfs_wire::owner as wire;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 impl Ownership {
     pub(super) fn renew(
@@ -119,8 +118,8 @@ impl Ownership {
             client: caller.client,
         };
         let opens = {
-            let log = Arc::clone(lock(&self.applying)?.entry(caller.owner).or_default());
-            let mut made = lock(&log)?;
+            let log = self.log_of(caller.owner)?;
+            let mut made = log.lock()?;
             if !made.restored {
                 export.volume.restore_kept(caller.owner.0, &mut made)?;
             }
@@ -184,8 +183,8 @@ impl Ownership {
             .filter(|g| g.owner == owner)
             .map(|g| g.number)
             .collect();
-        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
-        if lock(&log)?.hand_over(&page, &live) {
+        let log = self.log_of(owner)?;
+        if log.lock()?.hand_over(&page, &live) {
             let (_, effects) = self.step(Event::HandedOver { owner })?;
             self.apply(&export.core, effects)?;
         }

@@ -8,7 +8,7 @@ use crate::{
     volume,
     xdr::{Input, Output, Result, Status},
 };
-use glidenfs_kernels::ownership::{CAP_BYTES, OwnerId};
+use glidenfs_kernels::ownership::{CAP_BYTES, Millis, OwnerId};
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{self as wire, Answer, procedure},
@@ -531,16 +531,73 @@ fn a_kept_file_is_adopted_and_goes_with_its_last_open() -> Result<()> {
     Ok(())
 }
 
+/// Owners come and go, each leaving a file it removed and holds open: the
+/// sweep looks at those files once their owners are gone, and nothing of an
+/// owner stays in the server's memory.
+#[test]
+fn an_owner_that_has_gone_leaves_no_lock_behind() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    // One at a time: a folder is not lent while a removed file is open.
+    for n in 0..8_u32 {
+        let file = format!("f{n}");
+        fs::write(fixture.root.join("lent").join(&file), b"x")?;
+        let mut holder = fixture.client(n + 1, file.as_bytes())?;
+        holder.bindings.pusher = Some(Arc::clone(&calls) as Arc<dyn Pusher>);
+        assert!(matches!(
+            fixture.hello(&mut holder, OWNER + u128::from(n), 1)?,
+            Answer::Done(wire::Hello::Unknown)
+        ));
+        let grant = keep_open(&fixture, &mut holder, file.as_bytes())?;
+        let args = wire::AdoptArgs {
+            session: wire::SessionId(holder.session),
+            grant,
+            opens: wire::List::new(vec![wire::AdoptOpen {
+                id: 1,
+                file: wire::Object::Created { id: wire::Made(7) },
+                access: 1,
+            }])
+            .ok_or(BAD_STATE)?,
+            locks: wire::List::new(Vec::new()).ok_or(BAD_STATE)?,
+        };
+        let mut results = Output::default();
+        let adopted: Answer<wire::Adopted> =
+            fixture.ask(&mut holder, procedure::ADOPT, &args, &mut results)?;
+        assert!(matches!(adopted, Answer::Done(_)));
+        let client = crate::sync::lock(&owners.table)?
+            .clients
+            .get(&OwnerId(OWNER + u128::from(n)))
+            .copied()
+            .ok_or(BAD_STATE)?;
+        // Silent, and its client's lease run out: ended with its grant. Its
+        // open stays, and so its file, which the next sweep comes to with the
+        // owner gone.
+        fixture.export.core.advance_for_test(1_000);
+        owners.pass_for_test(Millis(90_000_000));
+        owners.tick(&fixture.export);
+        assert!(crate::sync::lock(&owners.table)?.server.logs.is_empty());
+        owners.tick(&fixture.export);
+        assert_eq!(fixture.export.volume.kept_names()?.len(), 1);
+        fixture.export.core.forget_for_test(client);
+        owners.tick(&fixture.export);
+        assert!(fixture.export.volume.kept_names()?.is_empty());
+    }
+    assert_eq!(crate::sync::lock(&owners.applying)?.len(), 0);
+    Ok(())
+}
+
 /// An owner's holder removes `lent/{name}`, keeping it open as `Made(7)`.
 fn keep_open(fixture: &Fixture, holder: &mut Client, name: &[u8]) -> Result<wire::GrantId> {
-    let grant = fixture.grant(holder)?.ok_or(ACCESS)?.grant;
+    let granted = fixture.grant(holder)?.ok_or(ACCESS)?;
+    let grant = granted.grant;
     let lent = fixture.lent_handle()?;
     let remove = wire::ApplyArgs {
         session: wire::SessionId(holder.session),
         grant,
         at: wire::Position {
             boot: wire::Boot(1),
-            seq: wire::Seq(1),
+            seq: wire::Seq(granted.applied.seq.0 + 1),
         },
         time: glidenfs_wire::attr::Time {
             seconds: 1,

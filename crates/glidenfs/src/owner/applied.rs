@@ -2,16 +2,71 @@
 //! batch of name changes since its mark, and what a repeat after a restart
 //! knows. Held in memory: a restart is answered by the holder sending its
 //! names again (`replay`).
-use super::replay::{Expect, Kind, Names};
-use crate::{core::ObjectId, status::DQUOT, xdr::Result};
+use super::{
+    Ownership,
+    replay::{Expect, Kind, Names},
+};
+use crate::{
+    core::ObjectId,
+    status::{DQUOT, SERVERFAULT},
+    sync::lock,
+    xdr::Result,
+};
 use glidenfs_kernels::ownership::{
-    CAP_ENTRIES, GrantId, keeps_left, may_keep,
+    CAP_ENTRIES, GrantId, OwnerId, keeps_left, may_keep,
     redo::{Batch, Replay, Touch},
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
 };
+
+/// One caller's hold of an owner's lock. Its entry stays while the owner has a
+/// log or somebody holds it, and no longer: owners come and go, and what is
+/// left of one that has gone would never be taken away.
+pub(super) struct LogOf<'a> {
+    owners: &'a Ownership,
+    owner: OwnerId,
+    /// Some until dropped.
+    log: Option<Arc<Mutex<Made>>>,
+}
+
+impl LogOf<'_> {
+    pub(super) fn lock(&self) -> Result<MutexGuard<'_, Made>> {
+        lock(self.log.as_deref().ok_or(SERVERFAULT)?)
+    }
+}
+
+impl Drop for LogOf<'_> {
+    fn drop(&mut self) {
+        let Ok(mut applying) = lock(&self.owners.applying) else {
+            return;
+        };
+        // Let go under the map's lock, so that the last of two sees it is.
+        self.log = None;
+        let unheld = applying
+            .get(&self.owner)
+            .is_some_and(|log| Arc::strong_count(log) == 1);
+        if unheld
+            && let Ok(table) = lock(&self.owners.table)
+            && !table.server.logs.iter().any(|log| log.owner == self.owner)
+        {
+            applying.remove(&self.owner);
+        }
+    }
+}
+
+impl Ownership {
+    /// The lock of `owner`: its changes and ADOPTs run one after another.
+    pub(super) fn log_of(&self, owner: OwnerId) -> Result<LogOf<'_>> {
+        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
+        Ok(LogOf {
+            owners: self,
+            owner,
+            log: Some(log),
+        })
+    }
+}
 
 /// What the names a holder sent say of its log.
 pub(crate) struct Recovery {

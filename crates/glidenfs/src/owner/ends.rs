@@ -14,10 +14,7 @@ use glidenfs_kernels::ownership::{
     server::Event,
 };
 use glidenfs_state::ClientId;
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// One owner's hidden names, each with its file.
 type Hidden = (OwnerId, Vec<(Vec<u8>, ObjectId)>);
@@ -96,8 +93,8 @@ impl Ownership {
         let mut left = false;
         for (owner, files) in owners {
             // Held so that no change or ADOPT of this owner's runs meanwhile.
-            let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
-            let mut made = lock(&log)?;
+            let log = self.log_of(owner)?;
+            let mut made = log.lock()?;
             let (grace, holds) = {
                 let table = lock(&self.table)?;
                 let mut grants = table.server.grants.iter();

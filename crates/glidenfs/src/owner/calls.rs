@@ -321,8 +321,8 @@ impl Ownership {
 
     /// How many more deleted files may be kept for `owner`.
     fn keeps_left(&self, export: &Export, owner: OwnerId) -> Result<u64> {
-        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
-        let mut made = lock(&log)?;
+        let log = self.log_of(owner)?;
+        let mut made = log.lock()?;
         if !made.restored {
             export.volume.restore_kept(owner.0, &mut made)?;
         }
@@ -391,9 +391,8 @@ impl Ownership {
     ) -> Result<wire::Answer<wire::Position>> {
         let caller = self.caller(export, args.session, principal, from)?;
         let owner = caller.owner;
-        if let Some(log) = lock(&self.applying)?.get(&owner) {
-            lock(log)?.known(args.known.0);
-        }
+        // Not locked under the map: whoever has the log may want the map.
+        self.log_of(owner)?.lock()?.known(args.known.0);
         let upto = Position(args.upto.seq.0);
         let (reply, effects) = self.step(Event::Sync { owner, upto })?;
         let answers = self.apply(&export.core, effects)?;
