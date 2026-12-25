@@ -15,8 +15,8 @@ use crate::{
     ring::{self, Entry, Leaving, Located, Plan, Ring, Stamp},
 };
 use glidenfs_kernels::ownership::{
-    NodeId, OwnerId, Position,
-    holder::{self, Answer, Call, Clock, Due, Event, Given, Holder, Kind, Saved, Tell},
+    GrantId, NodeId, OwnerId, Position,
+    holder::{self, Answer, Call, Clock, Due, Event, Given, Holder, Kind, Saved, Tell, WriteBack},
 };
 use glidenfs_wire::{attr::Time, owner::Change};
 use std::io;
@@ -49,6 +49,8 @@ pub struct Owned {
     no_room: u64,
     /// Tries to keep the log's names that failed.
     unrecorded: u64,
+    /// Grants let go with a write back the log could not take.
+    behind: u64,
 }
 
 /// A holder with nothing in it, to stand in while the kernel has the real one.
@@ -102,6 +104,7 @@ impl Owned {
             encoding: Vec::new(),
             no_room: 0,
             unrecorded: 0,
+            behind: 0,
         };
         if resumed {
             owned.rebuild()?;
@@ -205,20 +208,25 @@ impl Owned {
                 "a change, and only a change, has an entry",
             ));
         }
-        let given = self.holder.given;
+        let write_back = asked.write_back;
+        let drained = |h: &Holder| h.grants.iter().filter(|g| g.drained).count();
+        let (given, waited) = (self.holder.given, drained(&self.holder));
         let holder = std::mem::replace(&mut self.holder, placeholder());
         let (holder, answer) = holder::call(holder, asked, clock);
         self.holder = holder;
         say_given(given, self.holder.given);
+        if drained(&self.holder) > waited {
+            self.say_behind();
+        }
         self.keep()?;
         match (answer, draft) {
-            (Answer::Local, Some(draft)) => self.log(draft, clock),
+            (Answer::Local, Some(draft)) => self.log(draft, write_back, clock),
             _ => Ok(answer),
         }
     }
 
     /// Write the entry the kernel has just added.
-    fn log(&mut self, draft: Draft<'_>, clock: Clock) -> io::Result<Answer> {
+    fn log(&mut self, draft: Draft<'_>, write_back: WriteBack, clock: Clock) -> io::Result<Answer> {
         let position = holder::log_end(&self.holder);
         let number = self.holder.entries.back().map(|e| e.number);
         let stamp = Stamp {
@@ -233,7 +241,7 @@ impl Owned {
             if !ring::no_room(&e) || self.holder.grants.is_empty() {
                 return Err(e);
             }
-            self.without_room(&e, clock)?;
+            self.without_room(&e, write_back, clock)?;
             return Ok(Answer::Wait);
         }
         probe::at(Point::Logged, stamp.unique);
@@ -244,17 +252,45 @@ impl Owned {
 
     /// The one way out of a disk with no room: every grant goes back, and what
     /// waits for one is woken when it has. What is logged is sent first.
-    fn without_room(&mut self, why: &io::Error, clock: Clock) -> io::Result<()> {
+    fn without_room(
+        &mut self,
+        why: &io::Error,
+        write_back: WriteBack,
+        clock: Clock,
+    ) -> io::Result<()> {
         self.no_room += 1;
         crate::log(format_args!(
             "lent: log_no_room_total={}: {why}; giving every folder back, the server answers until there is room",
             self.no_room
         ));
         let held: Vec<_> = self.holder.grants.iter().map(|g| g.number).collect();
-        for number in held {
+        for &number in &held {
             self.event(Event::Yield { number }, clock)?;
         }
+        // Other changes may leave room for the write backs; one that found
+        // none cannot be waited for.
+        if write_back != WriteBack::Apart {
+            self.behind(&held, clock)?;
+        }
         Ok(())
+    }
+
+    /// Stop waiting for write backs under `grants`: one cannot be answered
+    /// here, so it reaches the server after the grant has gone back.
+    pub fn behind(&mut self, grants: &[GrantId], clock: Clock) -> io::Result<()> {
+        self.say_behind();
+        for &number in grants {
+            self.event(Event::Drained { number }, clock)?;
+        }
+        Ok(())
+    }
+
+    fn say_behind(&mut self) {
+        self.behind += 1;
+        crate::log(format_args!(
+            "lent: given_back_behind_total={}: a write back cannot be answered here, so it follows its grant",
+            self.behind
+        ));
     }
 
     /// Whether the log's owner and boot number are on disk, kept now if they

@@ -732,6 +732,7 @@ impl Sandbox {
             names: vec![vec![ROOT, NodeId(folder), NodeId(name)]],
             links: 1,
             opened: None,
+            write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
             kind: Kind::Change {
                 bytes: 1,
                 takes: Takes::Write { offset: 0, len: 1 },
@@ -942,6 +943,7 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
                 names: vec![vec![ROOT, NodeId(from)], vec![ROOT, NodeId(to)]],
                 links: 1,
                 opened: None,
+                write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
                 kind: Kind::Outside,
             };
             let clock = sandbox.worker.clock();
@@ -1117,6 +1119,7 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
         names: vec![vec![ROOT, NodeId(2), made]],
         links: 1,
         opened: None,
+        write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
         kind: Kind::Change {
             bytes: 0,
             takes: Takes::File,
@@ -1244,6 +1247,7 @@ fn a_call_that_takes_a_grant_back_wakes_the_sender() -> io::Result<()> {
         names: vec![vec![ROOT, NodeId(2), NodeId(9)]],
         links: 1,
         opened: None,
+        write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
         kind: Kind::Outside,
     };
     let clock = a.worker.clock();

@@ -50,6 +50,10 @@ pub enum Due {
     /// Make everything up to `upto` durable; the server waits until it has
     /// run.
     Sync { upto: Position, why: Why },
+    /// Have the guest kernel write back what it holds of the grant's files,
+    /// and say [`super::Event::Drained`] once that is answered. The liveness
+    /// of a take back rests on it ending.
+    Drain { number: GrantId },
     /// Give the server the opens and locks under the grant.
     Adopt { number: GrantId },
     GiveBack { number: GrantId },
@@ -114,7 +118,9 @@ pub open spec fn renew_from(h: Holder) -> int {
 /// opened there.
 pub open spec fn grant_due(h: Holder, g: Held, now: int) -> Seq<Due> {
     match g.recalled {
-        Some(at) => if has_unsent(h.entries@, g.number) {
+        Some(at) => if !g.drained {
+            seq![Due::Drain { number: g.number }]
+        } else if has_unsent(h.entries@, g.number) {
             seq![]
         } else if !g.adopted {
             seq![Due::Adopt { number: g.number }]
@@ -310,7 +316,9 @@ pub fn due(h: &Holder, clock: Clock) -> (result: Vec<Due>)
         let ghost before = due@;
         if let Some(at) = grant.recalled {
             // Only what the server has can be opened there.
-            if !unsent(&h.entries, grant.number) {
+            if !grant.drained {
+                due.push(Due::Drain { number: grant.number });
+            } else if !unsent(&h.entries, grant.number) {
                 if !grant.adopted {
                     due.push(Due::Adopt { number: grant.number });
                 } else if h.lend.0 <= clock.now.0 && at.0 <= clock.now.0 - h.lend.0 && !under(
@@ -410,7 +418,7 @@ pub fn next_due(h: &Holder, clock: Clock) -> (result: Option<Millis>)
         let ghost before = best;
         if let Some(at) = grant.recalled {
             // One held back by a request or a lock is let go by an event.
-            if grant.adopted && !unsent(&h.entries, grant.number) && !under(&h.crossings, &grant.node)
+            if grant.drained && grant.adopted && !unsent(&h.entries, grant.number) && !under(&h.crossings, &grant.node)
                 && !locked(&h.locks, grant.number) && at.0 <= u64::MAX - h.lend.0 {
                 let back = at.0 + h.lend.0;
                 best = sooner(best, back, now);

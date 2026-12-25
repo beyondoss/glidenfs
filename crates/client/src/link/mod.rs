@@ -79,10 +79,11 @@ pub trait Host: Send + Sync {
     /// `asked`, which the server names by the fileids from the export root to
     /// it. None: it is no folder the holder knows.
     fn lent(&self, asked: Handle, fileids: &[u64]) -> Option<Node>;
-    /// `grant` is asked back. True: what its files still have only in the
-    /// guest's kernel is waited for first, and the holder hears of the recall
-    /// from the host once that is answered.
-    fn recall(&self, _grant: GrantId) -> bool {
+    /// `grant` is going back. True: its files may have writes only in the
+    /// guest's kernel, which are being written back, and the holder hears
+    /// [`Event::Drained`](glidenfs_kernels::ownership::holder::Event::Drained)
+    /// from the host once they are answered. False: it has none.
+    fn drain(&self, _grant: GrantId) -> bool {
         false
     }
     /// What `grant` alone protects.

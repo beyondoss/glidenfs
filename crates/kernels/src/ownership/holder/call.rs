@@ -54,6 +54,19 @@ pub enum Kind {
     Outside,
 }
 
+/// What a call is to the writes the guest kernel still holds. Its programs
+/// were told of those: they were stored in a mapped page.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum WriteBack {
+    /// None of them: a call of a program, which waits while its grant goes
+    /// back.
+    Apart,
+    /// One of them, written back.
+    Back,
+    /// A change of length, for which the kernel holds the file's write backs.
+    Held,
+}
+
 /// One call.
 #[derive(Debug)]
 pub struct Call {
@@ -67,6 +80,9 @@ pub struct Call {
     /// The grant it was opened under, for a file left with no name.
     pub opened: Option<GrantId>,
     pub kind: Kind,
+    /// Unless [`WriteBack::Apart`], it is answered under a grant that is being
+    /// taken back.
+    pub write_back: WriteBack,
 }
 
 /// What to do with it.
@@ -90,8 +106,10 @@ pub enum Answer {
 enum Claim {
     /// Every name is under a fresh grant; the change is logged under this one.
     Alone { number: GrantId },
-    /// Every name is under a grant, but one is being taken back or the lease
-    /// is not fresh.
+    /// Every name is under one grant, which is being taken back, and the
+    /// lease is fresh.
+    Back { number: GrantId },
+    /// Every name is under a grant, but the lease is not fresh.
     Busy,
     /// Some name is not held.
     Elsewhere,
@@ -139,6 +157,11 @@ pub(super) fn held(grants: &Vec<Held>, number: GrantId) -> (found: Option<usize>
     None
 }
 
+/// A grant is over `node`, taken back or not.
+pub open spec fn held_over(grants: Seq<Held>, node: Seq<NodeId>) -> bool {
+    exists|i: int| 0 <= i < grants.len() && crate::ownership::covers((#[trigger] grants[i]).node@, node)
+}
+
 /// The grant `number` is over `node`.
 pub open spec fn under_grant(grants: Seq<Held>, number: GrantId, node: Seq<NodeId>) -> bool {
     exists|i: int|
@@ -153,6 +176,17 @@ fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<Grant
     ensures
         result is Alone ==> fresh && names@.len() >= links && forall|k: int|
             0 <= k < names@.len() ==> covered(grants@, (#[trigger] names@[k])@),
+        result matches Claim::Back { number } ==> fresh && names@.len() >= links && forall|k: int|
+            0 <= k < names@.len() ==> held_over(grants@, (#[trigger] names@[k])@)
+                && under_grant(grants@, number, names@[k]@),
+        // One name under the only grant is this holder's, whether it is being
+        // taken back or not.
+        fresh && names@.len() == 1 && links == 1 && grants@.len() == 1
+            && crate::ownership::covers(grants@[0].node@, names@[0]@) ==> result == (if grants@[0].recalled is None {
+            Claim::Alone { number: grants@[0].number }
+        } else {
+            Claim::Back { number: grants@[0].number }
+        }),
         // A change is logged under one grant, and the server applies it with
         // that grant alone.
         result matches Claim::Alone { number } ==> forall|k: int|
@@ -166,8 +200,13 @@ fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<Grant
         let Some(i) = held(grants, number) else {
             return Claim::Elsewhere;
         };
-        return if grants[i].recalled.is_some() || !fresh {
+        return if !fresh {
             Claim::Busy
+        } else if grants[i].recalled.is_some() {
+            proof {
+                assert(names@.len() == 0);
+            }
+            Claim::Back { number }
         } else {
             Claim::Alone { number }
         };
@@ -176,13 +215,16 @@ fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<Grant
         return Claim::Elsewhere;
     }
     let mut number = GrantId(0);
-    let mut busy = !fresh;
+    let mut back = false;
     let mut k: usize = 0;
     while k < names.len()
         invariant
             k <= names.len(),
-            !busy ==> fresh,
-            !busy ==> forall|j: int| 0 <= j < k ==> covered(grants@, (#[trigger] names@[j])@),
+            !back ==> forall|j: int| 0 <= j < k ==> covered(grants@, (#[trigger] names@[j])@),
+            forall|j: int| 0 <= j < k ==> held_over(grants@, (#[trigger] names@[j])@),
+            names@.len() == 1 && grants@.len() == 1 && k == 1 ==> number == grants@[0].number
+                && back == grants@[0].recalled is Some,
+            k == 0 ==> !back,
             forall|j: int| 0 <= j < k ==> under_grant(grants@, number, (#[trigger] names@[j])@),
         decreases names.len() - k,
     {
@@ -193,16 +235,19 @@ fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<Grant
             return Claim::Elsewhere;
         }
         if grants[i].recalled.is_some() {
-            busy = true;
+            back = true;
         } else {
             assert(covered(grants@, names@[k as int]@));
         }
+        assert(held_over(grants@, names@[k as int]@));
         number = grants[i].number;
         assert(under_grant(grants@, number, names@[k as int]@));
         k += 1;
     }
-    if busy {
+    if !fresh {
         Claim::Busy
+    } else if back {
+        Claim::Back { number }
     } else {
         Claim::Alone { number }
     }
@@ -408,8 +453,12 @@ fn spend(h: Holder, at: usize, cost: Room) -> (result: (Holder, bool))
 }
 
 /// Give back every grant over either end of a request before it goes: it must
-/// not run beside changes logged under one of them.
-fn give_up(h: Holder, names: &Vec<Node>, cause: Cause, now: Millis) -> (result: (Holder, bool))
+/// not run beside changes logged under one of them. `behind`: the request is a
+/// write back, or holds some back, so no write back can be waited for.
+fn give_up(h: Holder, names: &Vec<Node>, behind: bool, cause: Cause, now: Millis) -> (result: (
+    Holder,
+    bool,
+))
     requires
         inv(h),
     ensures
@@ -418,6 +467,12 @@ fn give_up(h: Holder, names: &Vec<Node>, cause: Cause, now: Millis) -> (result: 
         same_held(result.0.grants@, h.grants@),
         !result.1 ==> result.0.grants@ == h.grants@,
         forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == h.grants@[i].opens,
+        // Every grant in its way goes back, and then no write back is waited
+        // for if `behind`.
+        forall|i: int|
+            0 <= i < h.grants@.len() && holds_back(seq![(#[trigger] h.grants@[i]).node], names@, false)
+                ==> result.1 && result.0.grants@[i].recalled is Some && (behind
+                ==> result.0.grants@[i].drained),
 {
     let ghost before = h.grants@;
     let mut h = h;
@@ -432,17 +487,28 @@ fn give_up(h: Holder, names: &Vec<Node>, cause: Cause, now: Millis) -> (result: 
             same_held(h.grants@, before),
             forall|k: int| 0 <= k < before.len() ==> (#[trigger] h.grants@[k]).opens == before[k].opens,
             !any ==> h.grants@ == before,
+            forall|k: int| i <= k < before.len() ==> #[trigger] h.grants@[k] == before[k],
+            forall|k: int|
+                0 <= k < i && holds_back(seq![(#[trigger] before[k]).node], names@, false) ==> any
+                    && h.grants@[k].recalled is Some && (behind ==> h.grants@[k].drained),
         decreases h.grants.len() - i,
     {
         let node = vec![h.grants[i].node.clone()];
+        assert(node@ =~= seq![before[i as int].node]);
         if blocks(&node, names, false) {
             any = true;
-            if h.grants[i].recalled.is_none() {
-                let mut grant = h.grants.remove(i);
+            let first = h.grants[i].recalled.is_none();
+            let ghost was = h.grants@;
+            let mut grant = h.grants.remove(i);
+            if first {
                 grant.recalled = Some(now);
-                h.grants.insert(i, grant);
                 h.given = h.given.count(cause);
             }
+            if behind {
+                grant.drained = true;
+            }
+            h.grants.insert(i, grant);
+            assert(h.grants@ =~= was.update(i as int, grant));
         }
         i += 1;
     }
@@ -472,7 +538,7 @@ fn crossing_of(crossings: &Vec<Crossing>, id: CrossId) -> (result: Option<usize>
 
 /// To the server, after the log as it stands, holding what it names until it
 /// is done.
-fn cross(h: Holder, id: CrossId, names: Vec<Node>, cause: Cause, now: Millis) -> (result: (
+fn cross(h: Holder, id: CrossId, names: Vec<Node>, behind: bool, cause: Cause, now: Millis) -> (result: (
     Holder,
     Answer,
 ))
@@ -494,7 +560,7 @@ fn cross(h: Holder, id: CrossId, names: Vec<Node>, cause: Cause, now: Millis) ->
         result.0.lost == h.lost,
         forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == h.grants@[i].opens,
 {
-    let (h, gave) = give_up(h, &names, cause, now);
+    let (h, gave) = give_up(h, &names, behind, cause, now);
     if gave {
         return (h, Answer::Wait);
     }
@@ -581,11 +647,26 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         // A request asked again gets what it had.
         !(asked.kind is Unlock) && has_crossing(h.crossings@, asked.id) ==> result.0 == h
             && result.1 is After,
+        // Under a grant that is being taken back, only what the guest kernel
+        // still holds of what its programs wrote.
         result.1 is Local && !(asked.kind is Unlock) ==> !h.lost && !h.rejoining && !(
         asked.kind is Outside) && clock.generation == h.generation && clock.now.0 < h.until.0
             && asked.names@.len() >= asked.links && (forall|k: int|
-            0 <= k < asked.names@.len() ==> covered(h.grants@, (#[trigger] asked.names@[k])@))
-            && !crossed_by(h.crossings@, asked.names@, asked.kind is Read),
+            0 <= k < asked.names@.len() ==> covered(h.grants@, (#[trigger] asked.names@[k])@) || (
+            !(asked.write_back is Apart) && (asked.kind is Read || asked.kind is Change) && held_over(
+                h.grants@,
+                asked.names@[k]@,
+            ))) && !crossed_by(h.crossings@, asked.names@, asked.kind is Read),
+        // And such a write is not refused for the take back: with room for it
+        // in the grant and the log, it is answered here.
+        !(asked.write_back is Apart) && (asked.kind matches Kind::Change { bytes, keeps, .. } && !keeps
+            && h.bytes + bytes <= u64::MAX) && !h.lost && !h.rejoining && clock.generation
+            == h.generation && clock.now.0 < h.until.0 && h.crossings@.len() == 0 && h.entries@.len()
+            == 0 && end(h) < u64::MAX && asked.names@.len() == 1 && asked.links == 1
+            && h.grants@.len() == 1 && covers(h.grants@[0].node@, asked.names@[0]@)
+            && h.grants@[0].opens <= h.grants@[0].room.opens && h.grants@[0].room.locks == u64::MAX
+            && h.grants@[0].room.blocks == u64::MAX && h.grants@[0].room.inodes == u64::MAX
+            ==> result.1 is Local,
         // A place for an open is taken only by one answered here, and only
         // while the grant has one.
         forall|i: int|
@@ -641,8 +722,14 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
     let outside = matches!(asked.kind, Kind::Outside);
     let fresh = clock.now.0 < h.until.0;
     let claim = claim(&h.grants, &asked.names, asked.links, asked.opened, fresh);
+    // A write the program was already told of goes into the log under a grant
+    // that is going back, ahead of the RETURN.
+    let writes = !matches!(asked.write_back, WriteBack::Apart) && matches!(asked.kind, Kind::Read | Kind::Change { .. });
+    let behind = !matches!(asked.write_back, WriteBack::Apart);
     let number = match claim {
         Claim::Alone { number } if !outside => number,
+        Claim::Back { number } if writes => number,
+        Claim::Back { .. } if !outside => return (h, Answer::Wait),
         Claim::Busy if !outside => return (h, Answer::Wait),
         _ => {
             // A file with one name that is not held has nothing in the log.
@@ -650,7 +737,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
                 return (h, Answer::Server);
             }
             let ghost before = h.crossings@;
-            let (h, answer) = cross(h, asked.id, asked.names, Cause::OwnCall, clock.now);
+            let (h, answer) = cross(h, asked.id, asked.names, behind, Cause::OwnCall, clock.now);
             assert(answer is After ==> h.crossings@[before.len() as int] == Crossing {
                 id: asked.id,
                 upto: answer->upto,
@@ -674,7 +761,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
     // made there instead, its grants given back first, as with a full grant.
     if matches!(asked.kind, Kind::Change { keeps: true, .. }) && h.keeps == 0 {
         let ghost before = h.crossings@;
-        let (h, answer) = cross(h, asked.id, asked.names, Cause::OtherRoom, clock.now);
+        let (h, answer) = cross(h, asked.id, asked.names, behind, Cause::OtherRoom, clock.now);
         assert(answer is After ==> h.crossings@[before.len() as int] == Crossing {
             id: asked.id,
             upto: answer->upto,
@@ -699,7 +786,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
                     return (h, Answer::Server);
                 }
                 let ghost before = h.crossings@;
-                let (h, answer) = cross(h, asked.id, asked.names, short, clock.now);
+                let (h, answer) = cross(h, asked.id, asked.names, behind, short, clock.now);
                 assert(answer is After ==> h.crossings@[before.len() as int] == Crossing {
                 id: asked.id,
                 upto: answer->upto,

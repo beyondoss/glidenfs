@@ -113,7 +113,13 @@ impl Mount {
 
     /// The node asked about, its attributes right under the grant over it.
     pub(super) fn current(&self, asked: &Asked<'_, '_>) -> Result<Option<GrantId>, Step> {
-        let Some(grant) = self.holding(asked.node) else {
+        // A write the guest kernel still holds is answered under a grant that
+        // is going back.
+        let held = self.holding(asked.node).or_else(|| {
+            self.note(asked.unique).write_back?;
+            self.going(asked.node)
+        });
+        let Some(grant) = held else {
             return Ok(None);
         };
         self.freshen(asked, asked.node, grant)?;

@@ -8,6 +8,7 @@ import fcntl
 import mmap
 import os
 import random
+import resource
 import struct
 import subprocess
 import sys
@@ -326,6 +327,47 @@ def moved(mine, to, theirs):
     told(wrong)
 
 
+def room(mine, theirs):
+    """A call the grant has no room for gives it back only once what is only
+    in a mapping is written."""
+    resource.setrlimit(resource.RLIMIT_NOFILE, (4096, 4096))
+    a = os.open(mine, os.O_RDWR)
+    pages = mmap.mmap(a, 0)
+    # A grant holds 1024 opens: the last of these is one too many.
+    held = [os.open(mine, os.O_RDONLY) for _ in range(1023)]
+    pages[10:16] = b"mapped"
+    held.append(os.open(mine, os.O_RDONLY))
+    b = os.open(theirs, os.O_RDONLY)
+    wrong = []
+    same(wrong, "the other sandbox", os.pread(b, 6, 10), b"mapped")
+    told(wrong)
+
+
+def shortened(mine, theirs, linked):
+    """A change of length that goes past the grant, of a file with a name
+    outside it, gives it back only once what is only in a mapping is written."""
+    a = os.open(mine, os.O_RDWR)
+    pages = mmap.mmap(a, 0)
+    pages[10:16] = b"mapped"
+    os.truncate(linked, 1)
+    b = os.open(theirs, os.O_RDONLY)
+    wrong = []
+    same(wrong, "the other sandbox", os.pread(b, 6, 10), b"mapped")
+    told(wrong)
+
+
+def stored(mine):
+    """Map a file and, told to, store into the mapping; then wait to be told
+    to go."""
+    a = os.open(mine, os.O_RDWR)
+    pages = mmap.mmap(a, 0)
+    print("mapped", flush=True)
+    sys.stdin.readline()
+    pages[10:16] = b"mapped"
+    print("stored", flush=True)
+    sys.stdin.readline()
+
+
 def withheld(mine, theirs, root):
     """While the writes cannot be waited for, a lent file is not given back:
     the other sandbox waits, and never reads old bytes."""
@@ -380,6 +422,9 @@ commands = {
     "recalled": recalled,
     "moved": moved,
     "withheld": withheld,
+    "room": room,
+    "shortened": shortened,
+    "stored": stored,
     "appended": appended,
 }
 commands[sys.argv[1]](*sys.argv[2:])

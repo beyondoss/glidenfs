@@ -125,17 +125,15 @@ impl Pages {
         })
     }
 
-    /// Wait for every write of the mount on a thread of its own, then give
-    /// the holder that the grant `number` is to go: recalled, or with `own`
-    /// yielded for a call of this mount. It is not told until they are
-    /// answered, however long: meanwhile the grant stands, and writes under it
-    /// are answered here. One wait for a grant at a time.
+    /// Wait for every write of the mount on a thread of its own, then say the
+    /// recalled grant `number` is drained. It does not go back until they are
+    /// answered, however long; they are answered here meanwhile. One wait for
+    /// a grant at a time.
     pub(super) fn give_after_writes(
         &self,
         owner: &Arc<Owner>,
         client: &Arc<Client>,
         number: GrantId,
-        own: bool,
     ) -> io::Result<()> {
         if !lock(&self.held_back).insert(number) {
             return Ok(());
@@ -150,19 +148,16 @@ impl Pages {
                     number.0
                 ));
             };
-            let held = || owner.holder(|h| h.grants.iter().any(|g| g.number == number));
+            let held =
+                || owner.holder(|h| h.grants.iter().any(|g| g.number == number && !g.drained));
             let mut line = Line::default();
             let mut tried = 0_u32;
-            // Gone: lost or revoked, which is counted where it happens.
+            // Gone: lost or revoked, which is counted where it happens. Or a
+            // write of it cannot be answered here.
             while held() {
                 let done = line.write_back(&asking);
                 let Err(e) = done.and_then(|()| syncer::written(waits)) else {
-                    let then = if own {
-                        Event::Yield { number }
-                    } else {
-                        Event::Recalled { number }
-                    };
-                    if let Err(e) = owner.event(then, owner.clock()) {
+                    if let Err(e) = owner.event(Event::Drained { number }, owner.clock()) {
                         log(format_args!("lent: grant {} stays: {e}", number.0));
                     }
                     owner.poke();

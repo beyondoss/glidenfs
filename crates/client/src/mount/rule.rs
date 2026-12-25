@@ -4,7 +4,7 @@ use super::{Mount, Step, own::Named};
 use crate::owner::State;
 use glidenfs_kernels::ownership::{
     CrossId, Node, NodeId, Position,
-    holder::{Answer, Call, Event, Holder, Kind, Saved},
+    holder::{Answer, Call, Event, Holder, Kind, Saved, WriteBack},
 };
 use rustix::io::Errno;
 use std::time::Instant;
@@ -28,8 +28,8 @@ pub(super) struct Note {
     pub(super) told: bool,
     /// The last time the kernel forgot the file's pages for this call.
     pub(super) forgotten: Option<Forgotten>,
-    /// The writes of a file wait for this call: it may not wait for them.
-    pub(super) holds_writes: bool,
+    /// The call is a write back, or holds some back ([`WriteBack`]).
+    pub(super) write_back: Option<WriteBack>,
 }
 
 /// Why a lock call had the kernel forget a file's pages.
@@ -123,21 +123,21 @@ impl Mount {
         let mut state = self.owner.state();
         let seen = state.ends();
         let named = named(&state);
+        let write_back = self.write_back_of(unique);
         let asked = |kind| Call {
             id: CrossId(unique),
             names: named.names.clone(),
             links: named.links,
             opened: named.opened,
             kind,
+            write_back,
         };
-        let call = asked(kind);
-        self.writes_before(&state, &call)?;
-        let mut answer = self.owner.call(&mut state, call, None, clock);
+        let mut answer = self.owner.call(&mut state, asked(kind), None, clock);
         // A change to what is not held is held until it is done.
         if changes && matches!(answer, Ok(Answer::Server)) {
-            let call = asked(Kind::Outside);
-            self.writes_before(&state, &call)?;
-            answer = self.owner.call(&mut state, call, None, clock);
+            answer = self
+                .owner
+                .call(&mut state, asked(Kind::Outside), None, clock);
         }
         let answer = match answer {
             Ok(answer) => answer,
@@ -159,7 +159,6 @@ impl Mount {
     /// log it is to go after.
     pub(super) fn answered_here(&self, state: &mut State, call: Call) -> Result<bool, Step> {
         let seen = state.ends();
-        self.writes_before(state, &call)?;
         match self.owner.call(state, call, None, self.owner.clock())? {
             Answer::Local => Ok(true),
             Answer::Server => Ok(false),
@@ -205,6 +204,11 @@ impl Mount {
         {
             crate::log(format_args!("a finished request could not be kept: {e}"));
         }
+    }
+
+    /// What the call `unique` is to the writes the guest kernel holds.
+    pub(super) fn write_back_of(&self, unique: u64) -> WriteBack {
+        self.note(unique).write_back.unwrap_or(WriteBack::Apart)
     }
 
     pub(super) fn note(&self, unique: u64) -> Note {

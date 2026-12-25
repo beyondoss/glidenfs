@@ -145,6 +145,7 @@ fn no_more_is_kept_alone_than_the_server_has_room_for() {
             names: vec![chain(&[folder, 9])],
             links: 1,
             opened: None,
+            write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
             kind,
         };
         holder::call(h, call, clock)
@@ -281,6 +282,7 @@ fn a_give_back_held_back_by_a_request_is_not_due() {
         names: vec![chain(&[1, 2])],
         links: 1,
         opened: None,
+        write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
         kind: holder::Kind::Outside,
     };
     let (holder, answer) = holder::call(holder, sent, at(0));
@@ -308,6 +310,7 @@ fn a_give_back_held_back_by_a_request_is_not_due() {
     };
     let (holder, _) = holder::step(holder, event, at(0));
     let (holder, _) = holder::step(holder, Event::Recalled { number }, at(0));
+    let (holder, _) = holder::step(holder, Event::Drained { number }, at(0));
     let (holder, _) = holder::step(holder, Event::Adopted { number }, at(0));
     let over = at(LEND.0 + 1);
     let back = Due::GiveBack { number };
@@ -428,6 +431,7 @@ fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
         names,
         links: 1,
         opened: None,
+        write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
         kind,
     };
     // P: a create of `1/2`, at the server.
@@ -508,6 +512,7 @@ fn a_crossing_is_not_sent_while_its_own_grant_is_held() {
         names: vec![chain(&[1, 2]), chain(&[3, 4])],
         links: 1,
         opened: None,
+        write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
         kind: holder::Kind::Outside,
     };
     let (_, answer) = holder::call(holder, rename, clock);
@@ -520,6 +525,7 @@ fn at_server(holder: Holder, id: u64, names: &[u64]) -> (Holder, holder::Answer)
         names: vec![chain(names)],
         links: 1,
         opened: None,
+        write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
         kind: holder::Kind::Outside,
     };
     holder::call(
@@ -566,6 +572,7 @@ fn a_request_that_ran_goes_to_the_server_though_lent_since() {
             names: vec![chain(&[1, 2])],
             links: 1,
             opened: None,
+            write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
             kind: holder::Kind::Read,
         };
         holder::call(holder.clone(), call, clock).1
@@ -627,6 +634,7 @@ fn a_loss_ends_a_request_that_waited_for_the_log() {
         names: vec![chain(&[1, 2])],
         links: 1,
         opened: None,
+        write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
         kind: holder::Kind::Change {
             bytes: 0,
             takes: glidenfs_kernels::ownership::room::Takes::File,
@@ -660,6 +668,7 @@ fn a_loss_ends_a_request_that_waited_for_the_log() {
             names: vec![chain(&[6, id])],
             links: 1,
             opened: None,
+            write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
             kind,
         };
         let (next, answer) = holder::call(holder, call, clock);
@@ -884,4 +893,66 @@ fn a_grant_looks_at_each_open_once() {
         Millis(0),
     );
     assert_eq!(free, Some(10));
+}
+
+/// A grant going back answers a write the guest kernel still holds, and waits
+/// for [`Event::Drained`] before it goes.
+#[test]
+fn a_recalled_grant_takes_write_backs_and_waits_for_them() {
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let at = |now| Clock {
+        now: Millis(now),
+        generation: 0,
+    };
+    let number = GrantId(1);
+    let event = holder::Event::Granted {
+        number,
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        ids: u32::MAX,
+        keeps: 0,
+        room: Room {
+            opens: 8,
+            locks: 8,
+            blocks: 8,
+            inodes: 8,
+        },
+    };
+    let (holder, _) = step(holder, event, at(0));
+    let (holder, _) = step(holder, Event::Recalled { number }, at(0));
+    let over = at(LEND.0 + 1);
+    let change = |id, write_back| holder::Call {
+        id: CrossId(id),
+        names: vec![chain(&[1, 2])],
+        links: 1,
+        opened: None,
+        write_back,
+        kind: holder::Kind::Change {
+            bytes: 1,
+            takes: Takes::Write { offset: 0, len: 1 },
+            keeps: false,
+        },
+    };
+    let apart = change(1, holder::WriteBack::Apart);
+    let (holder, answer) = holder::call(holder, apart, at(1));
+    assert_eq!(answer, holder::Answer::Wait);
+    assert_eq!(holder::due(&holder, over), [Due::Drain { number }]);
+    let (holder, tell) = step(holder, Event::Adopted { number }, over);
+    assert_eq!(tell, holder::Tell::Done);
+    let (holder, tell) = step(holder, Event::GiveBack { number }, over);
+    assert_eq!(tell, holder::Tell::Done, "undrained");
+    let back = change(2, holder::WriteBack::Back);
+    let (holder, answer) = holder::call(holder, back, at(1));
+    assert_eq!(answer, holder::Answer::Local);
+    let (holder, _) = step(holder, Event::Written { upto: Position(1) }, over);
+    let (holder, _) = step(holder, Event::Drained { number }, over);
+    let (holder, tell) = step(holder, Event::GiveBack { number }, over);
+    assert_eq!(tell, holder::Tell::Done, "the write is unsent");
+    let (holder, _) = step(holder, Event::Position { upto: Position(1) }, over);
+    let (holder, _) = step(holder, Event::Synced { upto: Position(1) }, over);
+    let (holder, _) = step(holder, Event::Adopted { number }, over);
+    let (_, tell) = step(holder, Event::GiveBack { number }, over);
+    assert_eq!(tell, holder::Tell::Release { number });
 }

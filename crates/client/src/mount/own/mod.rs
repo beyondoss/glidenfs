@@ -18,11 +18,13 @@ use crate::{
     nfs::{self, OpenId},
     tree::Find,
 };
-use glidenfs_kernels::ownership::{GrantId, NodeId, holder::Event};
+use glidenfs_kernels::ownership::{
+    GrantId, NodeId,
+    holder::{Event, WriteBack},
+};
 use route::About;
 pub(in crate::mount) use route::Named;
 use rustix::io::Errno;
-use std::sync::atomic::Ordering;
 
 /// The answer made here; `None` when the server is to make it.
 pub(super) type Owned = Result<Option<Reply>, Step>;
@@ -173,17 +175,10 @@ impl Mount {
     fn at_server(&self, asked: &mut Asked<'_, '_>, call: &Call<'_>) -> Owned {
         let moved = self.taken(asked.node, call);
         let of_moved = |node| moved.contains(&Some(NodeId(node)));
-        // A write from a mapped page cannot wait for the mapped pages to be
-        // written: it is one of them.
-        let mapped = matches!(
-            call,
-            Call::Write {
-                writeback: true,
-                ..
-            }
-        );
+        // A write back, or a call that holds them, cannot wait for them.
+        let behind = self.write_back_of(asked.unique) != WriteBack::Apart;
         for open in self.client.locals_of(of_moved) {
-            self.give_back(GrantId(open.grant), mapped)?;
+            self.give_back(GrantId(open.grant), behind)?;
         }
         let Some(id) = through(call).map(OpenId) else {
             return Ok(None);
@@ -200,7 +195,7 @@ impl Mount {
             Call::Flush { .. } => return Ok(None),
             _ => {}
         }
-        self.give_back(GrantId(open.grant), mapped)?;
+        self.give_back(GrantId(open.grant), behind)?;
         let handle = held(&self.owner.state(), asked.node)?;
         let ran = || self.ran(asked.unique);
         let once = nfs::Unique(asked.unique);
@@ -232,26 +227,22 @@ impl Mount {
     }
 
     /// Have the grant `number` given to the server, and wait until it has been:
-    /// only then does the server know the opens and locks under it.
-    fn give_back(&self, number: GrantId, mapped: bool) -> Result<(), Step> {
-        let (recalled, seen) = {
+    /// only then does the server know the opens and locks under it. `behind`:
+    /// no write back can be waited for before it goes.
+    fn give_back(&self, number: GrantId, behind: bool) -> Result<(), Step> {
+        let (recalled, drained, seen) = {
             let state = self.owner.state();
             let grants = &state.owned.holder().grants;
             let found = grants.iter().find(|grant| grant.number == number);
             let Some(grant) = found else { return Ok(()) };
-            (grant.recalled.is_some(), state.ends())
+            (grant.recalled.is_some(), grant.drained, state.ends())
         };
-        if !recalled && mapped {
-            let counts = &self.client.counts;
-            counts.given_back_behind.fetch_add(1, Ordering::Relaxed);
-            crate::log(format_args!(
-                "lent: grant {} goes back before a mapped page it cannot take is written",
-                number.0
-            ));
-        }
-        if !recalled && (mapped || !self.writes_first(number, true)) {
+        if !recalled {
             self.owner
                 .event(Event::Yield { number }, self.owner.clock())?;
+        }
+        if behind && !drained {
+            self.owner.behind(&[number])?;
         }
         Err(Step::Park { seen })
     }

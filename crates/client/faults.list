@@ -30,5 +30,4 @@ link_earlier_boot_grant_left
 link_hello_before_record
 client_writes_not_waited_for
 client_given_back_unwaited
-client_own_give_back_unwaited
 client_recall_unwaited

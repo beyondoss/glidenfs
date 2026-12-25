@@ -1,7 +1,7 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ACROSS, ALONE, ASIDE, CLOSED, CROSSED, CUT, DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK,
+    ACROSS, ALONE, ASIDE, BACK, CLOSED, CROSSED, CUT, DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK,
     HANDED, HANDED_KEPT, KEPT, LAPSED, LATE, LENT_AGAIN, LENT_ANEW, LOCAL, LOST, OPEN, PAST, RACED,
     REBOOTED, RECOVERED, REMOUNTED, REOPENED, REPLAYED, RESTARTED, RETURNED, REVOKED, RUNS_SWAPPED,
     SERVED, STREAMED, TWO, check,
@@ -57,6 +57,22 @@ fn lossy() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, DURABLE, RETURNED, SERVED, CUT, LOST]);
+}
+
+/// A page stored into a mapping of a lent file is written back while the
+/// folder is taken back: logged and sent before the RETURN.
+#[test]
+fn mapped_writes() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        stores: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[BACK, SERVED]);
 }
 
 /// A rename across the grant's edge behind unsent changes.

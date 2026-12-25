@@ -7,7 +7,7 @@ lent: locked
                  }
                  tried = tried.wrapping_add(1);
 -                thread::sleep(RETRY);
-+                if let Err(e) = owner.event(Event::Recalled { number }, owner.clock()) {
++                if let Err(e) = owner.event(Event::Drained { number }, owner.clock()) {
 +                    log(format_args!("{e}"));
 +                }
 +                owner.poke();

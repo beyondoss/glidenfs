@@ -17,13 +17,13 @@ const STORM: Duration = Duration::from_secs(120);
 const SQLITE: Duration = Duration::from_secs(90);
 
 /// The script, saying what it does a line at a time.
-struct Script {
+pub(super) struct Script {
     child: Child,
     said: BufReader<std::process::ChildStdout>,
 }
 
 impl Script {
-    fn start(args: &[&str]) -> io::Result<Self> {
+    pub(super) fn start(args: &[&str]) -> io::Result<Self> {
         // A process stuck on a lock ends the case, and says so.
         let mut child = Command::new("timeout")
             .args(["-s", "KILL", "400", "python3", "-I", "-c", SCRIPT])
@@ -38,19 +38,19 @@ impl Script {
         })
     }
 
-    fn line(&mut self) -> io::Result<String> {
+    pub(super) fn line(&mut self) -> io::Result<String> {
         let mut line = String::new();
         self.said.read_line(&mut line)?;
         Ok(line.trim().to_owned())
     }
 
-    fn tell(&mut self) -> io::Result<()> {
+    pub(super) fn tell(&mut self) -> io::Result<()> {
         let stdin = self.child.stdin.as_mut();
         stdin.ok_or(io::ErrorKind::BrokenPipe)?.write_all(b"\n")
     }
 
     /// What it says from here on; an error if it failed.
-    fn ended(mut self, what: &str) -> io::Result<()> {
+    pub(super) fn ended(mut self, what: &str) -> io::Result<()> {
         loop {
             let line = self.line()?;
             if line.is_empty() {
@@ -303,7 +303,7 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
     let mut failed = Vec::new();
     fs::write(unlent, b"")?;
     fs::create_dir(a)?;
-    let cases: [(&str, &dyn Fn() -> io::Result<()>); 15] = [
+    let cases: [(&str, &dyn Fn() -> io::Result<()>); 17] = [
         ("mapped", &|| {
             let folder = made(a, "mapped")?;
             let at = (&*folder, &*b.join("mapped"), unlent);
@@ -332,6 +332,19 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
             let root = a.parent().ok_or(io::ErrorKind::InvalidInput)?;
             let more = [&*b.join("withheld").join("withheld"), root];
             lent_file("withheld", (&folder, unlent), more)
+        }),
+        ("room", &|| {
+            let folder = made(a, "room")?;
+            unflushed("room", &folder, &b.join("room"), unlent)
+        }),
+        ("shortened", &|| {
+            let folder = made(a, "shortened")?;
+            let linked = folder.join("linked");
+            fs::write(&linked, [b'1'; 8192])?;
+            // A name the grant over the folder does not cover.
+            fs::hard_link(&linked, a.join("shortened-out"))?;
+            let more = [&*b.join("shortened").join("shortened"), &*linked];
+            lent_file("shortened", (&folder, unlent), more)
         }),
         ("appended", &|| {
             let folder = made(a, "appended")?;
