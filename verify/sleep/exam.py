@@ -628,15 +628,15 @@ def many(b, plant, cycles, count=256):
         check(all(end[k] == start[k] for k in same) and end["mounts"] == 0, f"start {start}, end {end}")
         grown = {k: end[k] - start[k] for k in ("glidefs_anon", "server_anon", "slab", "pagetables", "kernelstack")}
         b.rec("growth_kib", **grown)
-        half = next(kib for n, kib in points if n >= slept // 2)
-        later = points[-1][1] - half
+        # Peak against peak: it rises while volumes are attached and falls back.
+        later = max(kib for n, kib in points if n >= slept // 2) - max(kib for n, kib in points if n < slept // 2)
         check(grown["server_anon"] < 2048 and grown["slab"] < 65536 and later < LATER_KIB,
-              f"memory grew: {grown} KiB; GlideFS added {later} KiB over the second half of {slept} sleeps")
-        return (f"{slept} sleeps; all woken in {times} s; grown KiB {grown}; GlideFS's anonymous memory added {later} KiB "
-                f"over the second half (limit {LATER_KIB})")
+              f"memory grew: {grown} KiB; GlideFS's peak rose {later} KiB in the second half of {slept} sleeps")
+        return (f"{slept} sleeps; all woken in {times} s; grown KiB {grown}; GlideFS's peak anonymous memory rose {later} KiB "
+                f"in the second half (limit {LATER_KIB})")
     attempt(b, "many", "256", f"{count} volumes asleep, woken at once and one by one; over {SLEEPS} sleeps: descriptors, processes, mounts and "
             f"cgroups equal to the first all-asleep; the server's anonymous memory +<2 MiB, slab +<64 MiB; GlideFS's (cache {CACHE_GB} GiB) "
-            f"adds <{LATER_KIB // 1024} MiB over the second half of the sleeps", run)
+            f"peak rises <{LATER_KIB // 1024} MiB from the first half of the sleeps to the second", run)
 
 
 from cases_krb5 import krb5
