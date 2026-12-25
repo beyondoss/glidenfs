@@ -103,6 +103,11 @@ impl Volume {
     pub(crate) fn barriers_for_test(&self) -> (usize, usize) {
         self.writeback.seam.taken()
     }
+
+    /// Arm `hook` for the next fsync of one file.
+    pub(crate) fn hook_next_sync_for_test(&self, hook: crate::seam::SyncHook) {
+        self.writeback.hook_next_sync(hook);
+    }
 }
 
 impl Volume {

@@ -329,3 +329,164 @@ fn open_of_a_non_regular_object_gets_its_specific_type_error() -> Result<()> {
     );
     Ok(())
 }
+
+/// OPEN4_CREATE `how` (0 UNCHECKED4, 1 GUARDED4) of `name` for `access`, with
+/// the mode (attribute 33) and nothing else.
+fn create_with_mode(how: u32, access: u32, mode: u32, name: &[u8]) -> Result<Output> {
+    open_named(access, 0, b"o", &[1, how, 2, 0, 2, 4, mode, 0], name)
+}
+
+// RFC 8881 §18.16.3: the createattrs are those of the new file. A file made by
+// one create call has the mode asked, set-ID bits included, whatever the mode
+// says of the access being opened: the OPEN that made it writes through it.
+// A default ACL of the folder narrows nothing (as for nfsd, which sets the
+// mode after it creates).
+#[test]
+fn a_plain_create_ends_with_the_mode_asked() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new()?;
+    let mut p = f.caller(true)?;
+    for (n, (how, access, mode)) in [(0, 2, 0o444), (1, 3, 0o4750), (0, 1, 0o644)]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("f{n}");
+        let create = create_with_mode(how, access, mode, name.as_bytes())?;
+        let id = f
+            .expect(&mut p, b"", &create, 0, "OPEN CREATE")?
+            .stateid()?;
+        let shown = fs::metadata(f.root.join(&name))?.permissions().mode();
+        assert_eq!(shown & 0o7777, mode, "{name}");
+        if access & 2 != 0 {
+            let write = write(id, 0, 2, b"data")?;
+            f.expect(&mut p, name.as_bytes(), &write, 0, "WRITE")?;
+            assert_eq!(fs::read(f.root.join(&name))?, b"data", "{name}");
+        }
+    }
+    rustix::fs::setxattr(
+        &f.root,
+        "system.posix_acl_default",
+        &closing_default_acl(),
+        rustix::fs::XattrFlags::empty(),
+    )?;
+    let create = create_with_mode(0, 2, 0o644, b"narrowed")?;
+    f.expect(&mut p, b"", &create, 0, "OPEN CREATE under a default ACL")?;
+    let shown = fs::metadata(f.root.join("narrowed"))?.permissions().mode();
+    assert_eq!(shown & 0o7777, 0o644);
+    Ok(())
+}
+
+// RFC 8881 §18.16.3: "the server MUST commit the file to stable storage"
+// before the reply, with the attributes it set. A default ACL narrows the mode
+// ext4 makes the file with; the mode set after that may be in a later journal
+// transaction than the name, which only the file's own flush waits for.
+#[test]
+fn a_mode_set_after_the_create_is_flushed_with_the_file() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new()?;
+    let mut p = f.caller(true)?;
+    rustix::fs::setxattr(
+        &f.root,
+        "system.posix_acl_default",
+        &closing_default_acl(),
+        rustix::fs::XattrFlags::empty(),
+    )?;
+    let flushed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = flushed.clone();
+    f.export
+        .volume
+        .hook_next_sync_for_test(Box::new(move |file| {
+            if let (Ok(mut seen), Ok(metadata)) = (seen.lock(), file.metadata()) {
+                *seen = Some(metadata.ino());
+            }
+            None
+        }));
+    let create = create_with_mode(0, 2, 0o644, b"narrowed")?;
+    f.expect(&mut p, b"", &create, 0, "OPEN CREATE under a default ACL")?;
+    let made = fs::metadata(f.root.join("narrowed"))?.ino();
+    assert_eq!(flushed.lock().ok().and_then(|ino| *ino), Some(made));
+    Ok(())
+}
+
+/// A default ACL: version 2; owner rwx, group and other nothing.
+fn closing_default_acl() -> Vec<u8> {
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm) in [(1u16, 7u16), (4, 0), (0x20, 0)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    acl
+}
+
+// RFC 8881 §18.16.3: a failed OPEN creates nothing. The fault fails the OPEN
+// after its file has its name.
+#[test]
+fn a_create_that_fails_takes_its_name_back() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut p = f.caller(true)?;
+    let create = create_with_mode(0, 2, 0o644, b"n")?;
+    {
+        let _armed = crate::volume::arm_fault("created=errno:5")?;
+        f.expect(&mut p, b"", &create, crate::status::IO.0, "OPEN")?;
+        assert!(!f.root.join("n").exists());
+    }
+    f.expect(&mut p, b"", &create, 0, "OPEN after the fault")?;
+    assert!(f.root.join("n").exists());
+    Ok(())
+}
+
+// RFC 8881 §18.16.3: "If the server finds an existing file": UNCHECKED4 opens
+// it and leaves its bytes, GUARDED4 is NFS4ERR_EXIST. The name is made by a
+// process on the host between the server's last look and its create.
+#[test]
+fn a_name_made_under_a_create_is_an_existing_file() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut p = f.caller(true)?;
+    for (how, name, want) in [(0, "u", 0), (1, "g", crate::status::EXIST.0)] {
+        let path = f.root.join(name);
+        let made = path.clone();
+        let _armed = crate::seam::arm_before_settle(move || {
+            let _ = fs::write(made, b"theirs");
+        });
+        let create = create_with_mode(how, 2, 0o644, name.as_bytes())?;
+        f.expect(&mut p, b"", &create, want, "OPEN")?;
+        assert_eq!(fs::read(&path)?, b"theirs", "{name}");
+    }
+    Ok(())
+}
+
+// RFC 8881 §18.16.3: "a size of zero in createattrs truncates it". The name is
+// made on the host between the server's last look and its create, so the file
+// is one that exists: it is truncated only for an OPEN that may write, and the
+// one that made the new file reads back empty with size among the attributes
+// applied.
+#[test]
+fn a_truncating_create_that_loses_the_race_truncates_under_its_checks() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut p = f.caller(true)?;
+    // UNCHECKED4, attrs: bitmap [size], 8 bytes of 0, CLAIM_NULL.
+    let truncate = [1, 0, 1, 16, 8, 0, 0, 0];
+    let cases = [
+        ("new", false, 3, 0),
+        ("theirs", true, 3, 0),
+        ("kept", true, 1, INVAL.0),
+    ];
+    for (name, raced, access, want) in cases {
+        let path = f.root.join(name);
+        let made = path.clone();
+        let _armed = raced.then(|| {
+            crate::seam::arm_before_settle(move || {
+                let _ = fs::write(made, b"theirs");
+            })
+        });
+        let create = open_named(access, 0, b"o", &truncate, name.as_bytes())?;
+        let reply = f.expect(&mut p, b"", &create, want, "OPEN")?;
+        let left: &[u8] = if want == 0 { b"" } else { b"theirs" };
+        assert_eq!(fs::read(&path)?, left, "{name}");
+        if want == 0 {
+            assert_eq!(reply.words().get(10..12), Some(&[1, 1 << 4][..]), "{name}");
+        }
+    }
+    Ok(())
+}

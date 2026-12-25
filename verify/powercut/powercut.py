@@ -22,6 +22,7 @@ import random
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -165,6 +166,8 @@ def make_base(base):
         root = mnt  # a volume root is the root of its own file system
         (root / "v000" / "d000").mkdir(parents=True)
         (root / WITNESS_FILE).write_bytes(b"w")
+        acl_dir = root / EXPORT / model.ACL_DIR
+        acl_dir.mkdir()
         private = root if PREPARE is None else root / "private"
         private.mkdir(exist_ok=True)
         (private / ".glidenfs-key").write_bytes(os.urandom(32))
@@ -178,6 +181,10 @@ def make_base(base):
             sh("chown", "-R", f"{PRIVATE}:{PRIVATE}", private)
             private.chmod(0o700)
             root.chmod(0o700)
+        # A default ACL (version 2): owner rwx, group r-x, other nothing (model.ACL_LEAVES).
+        entries = ((0x01, 7), (0x04, 5), (0x20, 0))  # USER_OBJ, GROUP_OBJ, OTHER
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, 0xFFFFFFFF) for tag, perm in entries)
+        os.setxattr(acl_dir, "system.posix_acl_default", acl)
         sh("sync")
     finally:
         subprocess.run(["umount", str(mnt)], check=False)
@@ -273,7 +280,9 @@ class Recorder:
             if k == "excl":
                 st, fh = c.open(d, n, create=True, how=nfs4.EXCLUSIVE4_1, verifier=o["verifier"])
             else:
-                st, fh = c.open(d, n, create=True)
+                how = o.get("how", "unchecked")
+                st, fh = c.open(d, n, create=True, mode=o.get("mode", 0o600), size=0 if how == "trunc" else None,
+                                how=nfs4.GUARDED4 if how == "guarded" else nfs4.UNCHECKED4)
             self.handles[o["path"]] = (fh, st)
         elif k == "write":
             fh, st = self.fh_of(c, o["path"])
@@ -504,9 +513,11 @@ class Cutter:
                 if p.is_symlink():
                     obs[rel] = ("l", os.readlink(p))
                 elif p.is_dir():
-                    obs[rel] = ("d",)
+                    if rel != model.ACL_DIR:  # the base image's, like the witness: no operation made it
+                        obs[rel] = ("d",)
                 else:
-                    obs[rel] = ("f", p.stat().st_size, p.read_bytes())
+                    st = p.stat()
+                    obs[rel] = ("f", st.st_size, p.read_bytes(), st.st_mode & 0o7777)
         return obs
 
     def verdict(self, obs, k):

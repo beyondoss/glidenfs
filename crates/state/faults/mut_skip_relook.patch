@@ -6,12 +6,12 @@ red: nothing undone was ever seen
 red: success only when durable
 --- a/crates/state/src/files/namespace.rs
 +++ b/crates/state/src/files/namespace.rs
-@@ -230,7 +230,7 @@
+@@ -244,7 +244,7 @@ impl<T: Types> State<T> {
          let by_name = matches!(op, Op::Open { .. } | Op::Remove { .. } | Op::Rename { .. });
          let [a, b] = &looked;
          let now = [a.as_ref().map(|e| e.object), b.as_ref().map(|e| e.object)];
 -        if by_name && first != now {
 +        if by_name && first != now && false {
              unused(ctx, looked);
-             self.release(ctx, key);
-             let Some(req) = self.requests.get_mut(key) else {
+             return self.look_afresh(ctx, key);
+         }

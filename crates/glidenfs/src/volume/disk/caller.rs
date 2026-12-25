@@ -101,6 +101,24 @@ pub(in crate::volume) fn tmpfile(who: &AsCaller<'_>, dir: &File) -> Result<File>
     })
 }
 
+/// The file `name`, made new, open for `access` (1 reads, 2 writes). A name
+/// that is there, a symbolic link too, is `EXIST`.
+pub(in crate::volume) fn create_new(
+    who: &AsCaller<'_>,
+    dir: &File,
+    name: &[u8],
+    mode: Mode,
+    access: u32,
+) -> rustix::io::Result<File> {
+    let access = match access {
+        1 => OFlags::RDONLY,
+        2 => OFlags::WRONLY,
+        _ => OFlags::RDWR,
+    };
+    let flags = access | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    who.run(|| Ok(File::from(fs::openat2(dir, name, flags, mode, RESOLVE)?)))
+}
+
 pub(in crate::volume) fn mkdir(
     who: &AsCaller<'_>,
     dir: &File,

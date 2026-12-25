@@ -1,0 +1,14 @@
+A plain OPEN create replies before the new name is durable (policy).
+powercut: --no-server
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -312,8 +312,7 @@
+                 // made the name. A mode set after that may be in a later
+                 // transaction; syncing the file commits up to its mode, and so
+                 // the name before it.
+-                self.writeback
+-                    .sync(if remoded { &file } else { &flushable })?;
++                let _ = remoded;
+                 Ok(Done::Named { entry, data })
+             }
+             Err(status) => {

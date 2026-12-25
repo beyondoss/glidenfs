@@ -32,6 +32,19 @@ pub(crate) struct Built<T: Types> {
     pub staged: Option<T::Name>,
 }
 
+/// The name an OPEN may make its file under, if `op` is one that may. A retried
+/// exclusive create must find a whole file, verifier and all.
+pub(crate) fn makes_in_place<T: Types>(op: &Op<T>) -> Option<&T::Name> {
+    match op {
+        Op::Open {
+            name,
+            how: How::Unchecked | How::Guarded,
+            ..
+        } => Some(name),
+        _ => None,
+    }
+}
+
 /// What the second look found.
 type Looked<T> = [Option<Entry<T>>; 2];
 
@@ -233,18 +246,24 @@ impl<T: Types> State<T> {
         let now = [a.as_ref().map(|e| e.object), b.as_ref().map(|e| e.object)];
         if by_name && first != now {
             unused(ctx, looked);
-            self.release(ctx, key);
-            let Some(req) = self.requests.get_mut(key) else {
-                return Next::Wait;
-            };
-            req.restarts = req.restarts.saturating_add(1);
-            return if req.restarts > RESTARTS {
-                Next::fail(Status::Delay)
-            } else {
-                Next::Again(Stage::Start)
-            };
+            return self.look_afresh(ctx, key);
         }
         self.decide(ctx, key, looked)
+    }
+
+    /// The names are not what was reserved for: give everything back and start
+    /// over, [`RESTARTS`] times at most.
+    fn look_afresh(&mut self, ctx: &mut Ctx<T>, key: Key) -> Next<T> {
+        self.release(ctx, key);
+        let Some(req) = self.requests.get_mut(key) else {
+            return Next::Wait;
+        };
+        req.restarts = req.restarts.saturating_add(1);
+        if req.restarts > RESTARTS {
+            Next::fail(Status::Delay)
+        } else {
+            Next::Again(Stage::Start)
+        }
     }
 
     /// Run the effect, now that the reservation is held and the look is true.
@@ -574,7 +593,9 @@ impl<T: Types> State<T> {
 
     /// Charge the new object's handle, then build it privately.
     fn build(&mut self, ctx: &mut Ctx<T>, key: Key) -> Next<T> {
-        let dir = match self.op(key) {
+        let op = self.op(key);
+        let name = op.as_ref().and_then(makes_in_place).cloned();
+        let dir = match op {
             Some(Op::Create { dir, name } | Op::Open { dir, name, .. }) => self.at(dir, name),
             _ => Err(Status::Inval),
         };
@@ -591,7 +612,7 @@ impl<T: Types> State<T> {
         if let Some(req) = self.requests.get_mut(key) {
             req.node_charged = true;
         }
-        Next::Run(Stage::Building, Work::Build { dir: at.pin })
+        Next::Run(Stage::Building, Work::Build { dir: at.pin, name })
     }
 
     pub(crate) fn built(&mut self, ctx: &mut Ctx<T>, key: Key, done: Done<T>) -> Next<T> {
@@ -605,6 +626,15 @@ impl<T: Types> State<T> {
                 data,
                 staged,
             },
+            Done::Named { entry, data } => {
+                let built = Built {
+                    entry,
+                    data: Some(data),
+                    staged: None,
+                };
+                return self.published(ctx, key, built, Done::Ok);
+            }
+            Done::Taken => return self.look_afresh(ctx, key),
             Done::Refused(status) => return Next::fail(status),
             _ => return Next::fail(Status::Io),
         };
