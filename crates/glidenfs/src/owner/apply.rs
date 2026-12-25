@@ -437,11 +437,7 @@ impl Outcome {
 
 /// A create that ran is sent again by a holder that never read its handle: what
 /// it made, for the answer to have it again.
-fn again(
-    made: &Made,
-    change: &wire::Change<'_>,
-    seq: Position,
-) -> Option<(wire::Made, ObjectId)> {
+fn again(made: &Made, change: &wire::Change<'_>, seq: Position) -> Option<(wire::Made, ObjectId)> {
     let wire::Change::Create { id, .. } = *change else {
         return None;
     };
