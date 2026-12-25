@@ -1,0 +1,13 @@
+A call of this mount goes past a grant without waiting for its mapped pages.
+lent: locked
+--- a/crates/client/src/mount/own/host.rs
++++ b/crates/client/src/mount/own/host.rs
+@@ -334,7 +334,7 @@
+     /// Not waited for: a write back, which is one of the writes, and a change
+     /// of length, for which the kernel sends none of the file's.
+     pub(in crate::mount) fn writes_before(&self, state: &State, call: &Call) -> Result<(), Step> {
+-        if self.note(call.id.0).holds_writes {
++        if self.note(call.id.0).holds_writes || !call.names.is_empty() {
+             return Ok(());
+         }
+         let grants = &state.owned.holder().grants;

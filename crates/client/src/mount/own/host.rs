@@ -1,19 +1,20 @@
 //! What the link asks of the mount: the session, where a lent folder is, and
 //! the opens and locks only its grant protects.
 use super::Mount;
-use crate::mount::Served;
+use crate::mount::{Served, Step};
 use crate::platform::{Platform, Word};
 use crate::{
     link::{self, Adoption, Ended, File, Identity, Link, LocalOpen},
     log,
-    nfs::{self, OpenId, Route},
+    nfs::{self, Access, OpenId, Route},
+    owner::State,
     ring,
     sync::lock,
     tree::Handle,
 };
 use glidenfs_kernels::ownership::{
     self, GrantId, Node, NodeId, Position,
-    holder::{Clock, log_end},
+    holder::{Call, Clock, Held, Kind, log_end},
     is_covered,
 };
 use glidenfs_wire::owner::{AdoptLock, Adopted, Change, Made, Object, OwnerId, SessionId};
@@ -78,6 +79,11 @@ impl link::Host for Lent {
 
     fn lent(&self, asked: Handle, fileids: &[u64]) -> Option<Node> {
         self.0.upgrade()?.owner.state().tree.lent(asked, fileids)
+    }
+
+    fn recall(&self, grant: GrantId) -> bool {
+        let mount = self.0.upgrade();
+        mount.is_some_and(|m| m.writes_first(grant, false))
     }
 
     fn adoption(&self, grant: GrantId) -> Adoption {
@@ -351,6 +357,88 @@ impl Mount {
         );
     }
 
+    /// Whether the holder has to wait to hear that the grant `number` goes,
+    /// after which no write is answered here: a file under it is open for
+    /// writing, and may hold in mapped pages, or on the way from them, what is
+    /// not in the log. A file a program closed but still has mapped is still
+    /// open to the kernel, and here. True: it will hear it when that is in, or
+    /// asked again.
+    pub(super) fn writes_first(&self, number: GrantId, own: bool) -> bool {
+        self.writes_first_in(&self.owner.state(), number, own)
+    }
+
+    fn writes_first_in(&self, state: &State, number: GrantId, own: bool) -> bool {
+        let writable = {
+            let grants = &state.owned.holder().grants;
+            let found = grants.iter().find(|g| g.number == number);
+            let Some(grant) = found.filter(|g| g.recalled.is_none()) else {
+                return false;
+            };
+            let under = self.under(state, number, &grant.node);
+            under.iter().any(|open| open.access != Access::Read)
+        };
+        let Some(pages) = self.pages.get().filter(|_| writable) else {
+            return false;
+        };
+        if let Err(e) = pages.give_after_writes(&self.owner, &self.client, number, own) {
+            // The server asks again, and so does a parked call.
+            log(format_args!("lent: no thread waits for writes: {e}"));
+        }
+        true
+    }
+
+    /// The kernel marks a grant recalled inside the call that goes past it,
+    /// and a write back of a lent file then waits for that grant to be gone.
+    /// So what this mount has to write is written before `call` is put to the
+    /// kernel: the grant stands and the call waits.
+    ///
+    /// Not waited for: a write back, which is one of the writes, and a change
+    /// of length, for which the kernel sends none of the file's.
+    pub(in crate::mount) fn writes_before(&self, state: &State, call: &Call) -> Result<(), Step> {
+        if self.note(call.id.0).holds_writes {
+            return Ok(());
+        }
+        let grants = &state.owned.holder().grants;
+        let named = || call.names.iter();
+        if !matches!(call.kind, Kind::Outside) {
+            let whole = |grant: &Held| named().all(|name| is_covered(&grant.node, name));
+            let answered = call.names.len() as u64 >= call.links && grants.iter().any(whole);
+            if answered || (matches!(call.kind, Kind::Read) && call.links <= 1) {
+                return Ok(());
+            }
+        }
+        let past = |grant: &&Held| {
+            named().any(|name| is_covered(&grant.node, name) || is_covered(name, &grant.node))
+        };
+        let mut waits = false;
+        for grant in grants.iter().filter(past) {
+            waits |= self.writes_first_in(state, grant.number, true);
+        }
+        if waits {
+            return Err(Step::Park { seen: state.ends() });
+        }
+        Ok(())
+    }
+
+    /// The opens answered here that only `grant`, of `node`, protects.
+    fn under(&self, state: &State, number: GrantId, node: &Node) -> Vec<nfs::Local> {
+        let locals = self.client.locals().into_iter();
+        let covered = locals.filter(|open| {
+            if self.client.lost(open.id) {
+                return false;
+            }
+            let names = state.tree.named_chains(NodeId(open.node));
+            // Locks on a file of several names go with the first grant given
+            // back, and their opens with them.
+            match names.as_slice() {
+                [] => open.grant == number.0,
+                [one] => is_covered(node, one),
+                many => many.iter().any(|chain| is_covered(node, chain)) || !open.locks.is_empty(),
+            }
+        });
+        covered.collect()
+    }
+
     fn adoption(&self, number: GrantId) -> Adoption {
         let state = self.owner.state();
         let grants = &state.owned.holder().grants;
@@ -358,22 +446,8 @@ impl Mount {
             return Adoption::default();
         };
         let mut adoption = Adoption::default();
-        for open in self.client.locals() {
-            if self.client.lost(open.id) {
-                continue;
-            }
+        for open in self.under(&state, number, node) {
             let of = NodeId(open.node);
-            let names = state.tree.named_chains(of);
-            // Locks on a file of several names go with the first grant given
-            // back, and their opens with them.
-            let under = match names.as_slice() {
-                [] => open.grant == number.0,
-                [one] => is_covered(node, one),
-                many => many.iter().any(|chain| is_covered(node, chain)) || !open.locks.is_empty(),
-            };
-            if !under {
-                continue;
-            }
             let file = state
                 .named(of)
                 .map_or(File::Made(Made(open.node)), File::Held);

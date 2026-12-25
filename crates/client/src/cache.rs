@@ -10,8 +10,11 @@
 //!   waiting program holds; no new name or attribute is lent, and it is given
 //!   up only once all that was lent has run out;
 //! - a lock held at the server: forget the file before the program is told it
-//!   has the lock, and again before the server is told it is gone or weaker,
-//!   which writes dirty mapped pages back while the lock is still held;
+//!   has the lock, and again before the server is told it is gone or weaker;
+//! - a lock that is let go or made weaker: every write is answered first, one
+//!   in flight and one still only in a mapped page. Forgetting does not wait
+//!   for a page the kernel is already writing back, so `syncer.rs` does. A
+//!   lock of a lent file needs it only if it was a write lock;
 //! - a lock on a file not owned that has grown: then also store its last byte
 //!   ([`grown`]), so that an `O_APPEND` under the lock starts from the true end;
 //! - a new VMClock generation: forget every file when the link first sees it

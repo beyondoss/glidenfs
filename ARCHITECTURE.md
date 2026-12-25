@@ -2442,9 +2442,36 @@ kept listings. Four drop a file's pages around a lock held at the server, with
 the lock call parked meanwhile: after the lock is had and before the program
 hears of it, and before the server is told a lock is gone or weaker
 ([`pages.rs`](crates/client/src/mount/pages.rs)). From then on only a kill ends
-the call's wait, so no lock is left behind that the program does not know of. A
-page the kernel was already writing back by itself when the unlock came is not
-waited for.
+the call's wait, so no lock is left behind that the program does not know of.
+
+**A lock is let go, and a lent folder given back, only once the writes are
+answered.** Telling the kernel to forget does not wait for a page it is already
+writing back: FUSE ends a page's writeback when it has copied it for the
+request. `fsync` waits for the requests but takes the file's inode lock, which
+the very call that needs the give-back may hold. So the wait takes no lock
+([`syncer.rs`](crates/client/src/syncer.rs)): `syncfs` of the mount starts the
+writeback of every dirty page, then `WritebackTmp` in `/proc/meminfo`, which
+counts the pages of every unanswered FUSE write, is waited for to be 0. The
+supervisor makes the `syncfs`, asked over a socket, because opening the mount's
+folder is a request and a worker waiting on its own cannot be killed. The
+requests of that open are answered by the worker and reach no server.
+
+It is waited for before a lock is let go or made weaker (a lock of a lent file
+only if it was a write lock), and before the holder hears that a grant with a
+file open for writing is to go, whether the server asked or a call of this
+mount needs it: until then the grant stands, writes under it are answered here,
+and the call is parked. A file closed but still mapped is still open. The kernel
+of the holder marks a grant recalled inside the call that goes past it, so for a
+call of this mount the wait is before that (`writes_before`).
+
+| Failure | What happens |
+|---|---|
+| A write failed | it is answered: the program's `fsync` or `close` says it |
+| The writeback cannot be started (no supervisor, the mount gone from its target) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits`) and logged |
+| Writes stay out | the wait goes on, said and counted every 10 s; the grant is not given back. Another FUSE file system that answers no write holds it up too |
+| A write from a mapped page itself needs the grant given back | it goes back at once and the page is written after: counted (`given_back_behind`) and logged |
+| A grant has no room left for a call it covers, or the disk for the log is full, or a call changes a file's length (which holds that file's writes back) | the grant goes without the wait; a mapped page not yet written then goes to the server after it |
+| The worker dies meanwhile | its successor waits again |
 
 **Who holds which lock.** Taken in this order, never the other way.
 

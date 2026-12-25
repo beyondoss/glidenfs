@@ -3,7 +3,10 @@
 //! locked changes only when the holder's kernel says so, under the state's
 //! lock, which the take back reads them under too.
 use super::{Asked, Mount, Owned, Reply, Step, route::Subject};
-use crate::mount::files::{answered, range};
+use crate::mount::{
+    files::{answered, range},
+    rule::Forgotten,
+};
 use crate::{
     fuse::{Lock, LockKind, reply},
     nfs::{self, ALL, LockOwner, OpenId, Range},
@@ -49,6 +52,16 @@ impl Mount {
             .filter(|locks| locks.owner != owner)
             .flat_map(|l| l.held);
         theirs.find(|held| conflicts(*held, asked))
+    }
+
+    /// Whether `owner` holds a write lock of `node` somewhere in `cut`.
+    fn writes_under(&self, node: NodeId, owner: LockOwner, cut: Range) -> bool {
+        let opens = self.client.locals_of(|of| of == node.0);
+        let mut locks = opens.iter().flat_map(|open| open.locks.iter());
+        locks.any(|locks| {
+            let overlaps = |held: &Range| held.write && held.lo <= cut.hi && cut.lo <= held.hi;
+            locks.owner == owner && locks.held.iter().any(overlaps)
+        })
     }
 
     /// Let `owner` go of `cut` under `open`.
@@ -130,6 +143,20 @@ impl Mount {
         // and every other lock with it.
         if self.client.local(id).is_none() {
             return self.to_server_after_all(asked, Subject::Object(node));
+        }
+        // Whoever locks after may be another sandbox, which this file is given
+        // back to: what was written to a mapping under a write lock that is
+        // let go, or made weaker, goes into the log first.
+        if lock.kind != LockKind::Write
+            && self.note(asked.unique).forgotten.is_none()
+            && self.writes_under(node, owner, range(lock))
+        {
+            return Err(Step::Pages {
+                node,
+                grown: None,
+                then: Forgotten::Written,
+                drop_pages: false,
+            });
         }
         if lock.kind == LockKind::Unlock {
             self.release_of(node, owner, range(lock))?;

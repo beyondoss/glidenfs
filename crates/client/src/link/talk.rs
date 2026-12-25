@@ -846,7 +846,9 @@ impl Talk {
                 let recall = coded(wire::Recall::decode(&mut x))?;
                 let number = GrantId(recall.grant.0);
                 log(format_args!("lent: grant {} is asked back", number.0));
-                self.event(owner, host, Event::Recalled { number })?;
+                if !host.recall(number) {
+                    self.event(owner, host, Event::Recalled { number })?;
+                }
             }
             procedure::PROCEED => {
                 coded(wire::Proceed::decode(&mut x))?;
@@ -994,6 +996,11 @@ impl Talk {
                         let recalled = answer.recalled.iter().map(|g| GrantId(g.0)).collect();
                         let stale = answer.stale.iter().map(|g| GrantId(g.0)).collect();
                         for event in renewal(&recalled, &stale, sent, generation) {
+                            if let Event::Recalled { number } = &event
+                                && host.recall(*number)
+                            {
+                                continue;
+                            }
                             self.event(owner, host, event)?;
                         }
                         Ok(())

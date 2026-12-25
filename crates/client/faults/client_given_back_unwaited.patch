@@ -1,0 +1,17 @@
+A grant whose writes cannot be waited for is given back all the same: another reads old bytes.
+lent: locked
+--- a/crates/client/src/mount/pages.rs
++++ b/crates/client/src/mount/pages.rs
+@@ -173,7 +173,11 @@ impl Pages {
+                     log(format_args!("writes are not waited for: {e}"));
+                 }
+                 tried = tried.wrapping_add(1);
+-                thread::sleep(RETRY);
++                if let Err(e) = owner.event(Event::Recalled { number }, owner.clock()) {
++                    log(format_args!("{e}"));
++                }
++                owner.poke();
++                break;
+             }
+             lock(&held_back).remove(&number);
+         });

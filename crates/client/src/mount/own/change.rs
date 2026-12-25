@@ -110,6 +110,7 @@ impl Mount {
             change,
         };
         let seen = state.ends();
+        self.writes_before(state, &call)?;
         match self
             .owner
             .call(state, call, Some(draft), self.owner.clock())?

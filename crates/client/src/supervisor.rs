@@ -1,8 +1,12 @@
 //! The process that holds the mount: it starts the
-//! server, starts it again whenever it ends, and says so. It opens nothing on
-//! the mount.
+//! server, starts it again whenever it ends, and says so. The thread that does
+//! this opens nothing on the mount; others sync files for the server
+//! (`syncer.rs`).
 use crate::fuse::{self, Config, Device};
-use crate::log;
+use crate::{
+    log,
+    syncer::{self, Syncer},
+};
 use std::{
     collections::VecDeque,
     io,
@@ -48,12 +52,20 @@ pub fn supervise(
     mut worker: impl FnMut() -> io::Result<Command>,
     mut report: impl FnMut(Event),
 ) -> io::Result<()> {
+    let syncer = device.mounted.clone().map(Syncer::start).transpose()?;
+    let mut command = || {
+        let mut command = worker()?;
+        if let Some(syncer) = &syncer {
+            command.env(syncer::ADDRESS, syncer.name());
+        }
+        Ok::<_, io::Error>(command)
+    };
     let mut starts = Starts::default();
     let mut restarts = 0;
     let mut broken = false;
     loop {
         let served = device.served()?;
-        let lived = start(&device, worker()).and_then(|mut server| {
+        let lived = start(&device, command()).and_then(|mut server| {
             follow(&device, served, &mut server, || {
                 if std::mem::take(&mut broken) {
                     report(Event::Working);
