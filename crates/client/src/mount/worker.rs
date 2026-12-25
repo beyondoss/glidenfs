@@ -102,7 +102,7 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     let name = kept.mount()?;
     let owner = ring::identity(&settings.ring, first_owner(name))?;
     let mut ring = Ring::open(&settings.ring, owner)?;
-    let booted = ring::Booted::of(&settings.ring, &settings.boot_id, ring.latest_boot())?;
+    let booted = ring::Booted::of(&settings.ring, &settings.boot_id, name, ring.latest_boot())?;
     ring.booted(booted);
     let fresh = Holder::new(LEASE, LEND, CAP_ENTRIES, CAP_BYTES, booted.number);
     let tree = Tree::open(&kept)?;
