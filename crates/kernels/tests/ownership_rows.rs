@@ -4,7 +4,8 @@ use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, Millis, NodeId, OwnerId, Position, Principal,
     room::{Disk, LEAST, SHARE, Takes, promised, takes},
     server::{
-        Event, Grant, MAX_COOLED, MAX_GRANTS, MAX_WAITERS, Reason, Reply, Server, moves_below, step,
+        CLIENT_GRANTS, Cooled, Event, Grant, MAX_COOLED, MAX_GRANTS, MAX_WAITERS, Reason, Reply,
+        Server, moves_below, step,
     },
 };
 use std::time::{Duration, Instant};
@@ -108,6 +109,7 @@ fn grants_are_bounded_and_the_walk_over_them_is_timed() {
         server.grants.push(Grant {
             number: GrantId(n + 1),
             owner: owner(n),
+            principal: Principal(n),
             node: chain(&folder(n)),
         });
     }
@@ -125,6 +127,57 @@ fn grants_are_bounded_and_the_walk_over_them_is_timed() {
     // It runs under the export's one lock. Measured 6.5 us in release; the
     // bound allows a slow machine and an unoptimised build.
     assert!(each < Duration::from_micros(500), "{each:?}");
+}
+
+/// Under however many owner ids, one client is lent its share and no more;
+/// another is lent beside it, and the first again once it gives one back.
+#[test]
+fn a_client_is_lent_its_share_and_no_more() {
+    let ask = |server, owner_id: u64, client: u64, folder: u64| {
+        let event = Event::Grant {
+            owner: owner(owner_id),
+            principal: Principal(client),
+            boot: Boot(1),
+            chain: chain(&[1, folder]),
+            busy: Vec::new(),
+            held: Vec::new(),
+            moving: Vec::new(),
+            taking: Vec::new(),
+            revoked: false,
+            stale: false,
+            free: PLENTY,
+        };
+        run(server, event, Millis(0))
+    };
+    let mut server = new();
+    // The root is contended, so that each folder is lent by itself.
+    server.cooled.push(Cooled {
+        node: chain(&[1]),
+        whole: false,
+        until: Millis(u64::MAX),
+    });
+    let share = CLIENT_GRANTS as u64;
+    let mut first = None;
+    for n in 0..share {
+        let (next, reply) = ask(server, n, 1, n);
+        let Reply::Granted { number, .. } = reply else {
+            panic!("grant {n}: {reply:?}");
+        };
+        first.get_or_insert(number);
+        server = next;
+    }
+    let (server, reply) = ask(server, share, 1, share);
+    assert_eq!(reply, Reply::Refused(Reason::Share));
+    let (server, reply) = ask(server, share + 1, 2, share + 1);
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
+    let number = first.expect("lent");
+    let release = Event::Release {
+        owner: owner(0),
+        number,
+    };
+    let (server, _) = run(server, release, Millis(0));
+    let (_, reply) = ask(server, share, 1, share);
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
 }
 
 /// F18: one client touching file after file under a grant adds rows only up to

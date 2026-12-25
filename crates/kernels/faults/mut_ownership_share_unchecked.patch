@@ -1,0 +1,14 @@
+One client is lent every grant the export has.
+verus: refused
+tests: a_client_is_lent_its_share_and_no_more
+--- a/crates/kernels/src/ownership/server/grant.rs
++++ b/crates/kernels/src/ownership/server/grant.rs
+@@ -267,7 +267,7 @@
+         Some(Reason::Moving)
+     } else if s.grace {
+         Some(Reason::Grace)
+-    } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS {
++    } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS && s.grace {
+         Some(Reason::Share)
+     } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS {
+         Some(Reason::MaxGrants)

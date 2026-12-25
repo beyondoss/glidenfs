@@ -1455,6 +1455,12 @@ everything below, held at once, fits the limit.
 | Running requests (lookups, reopens, directory handles, staged files) | set aside | 12,672: six for each of 1,088 readers and 1,024 workers |
 | Resident objects, one pinned descriptor each | | 131,073 |
 | OPEN data descriptors (the data slots) | as many as resident objects | 131,073 |
+| Owners' files, with `--owners` (**not set aside**) | 128 an owner: 64 written and not yet synced (`touched::HELD`), 64 kept (`KEPT`) | 8,192 one client, 131,072 an export |
+
+The last row is not in the kernel's plan, so its proof does not cover it. Only
+an owner with a grant holds such files, one client has at most 64 grants and so
+owners with one, and an export 1,024. A limit that does not have them on top of
+the rest can run out: the change that opens the file is then not run.
 
 Each export's process has the limit to itself. Above the minimum, connections,
 writeback and running requests grow with it until they reach their maximum;
@@ -2009,7 +2015,13 @@ saved      Sync -> Flush -> (write-out and mark, no lock held) -> SyncDone -> Sy
 The server lends the highest folder of the asked chain that nobody else uses,
 waits for or contended in the last 30 s. It looks at each open and request in
 progress once, whatever the depth of the chain (`server::used_to`). A refusal names its reason, counted
-as `owner_grant_refused{reason}`. A grant says how many opens it may hold at
+as `owner_grant_refused{reason}`. One client (the attested peer, all its owner
+ids together) holds at most 64 of the export's 1,024 grants
+(`server::CLIENT_GRANTS`, Verus), so that no sandbox takes them all from the
+others; past that it is refused as `client_share` and carries on with plain NFS.
+A client under its share is never refused for it: once others give back or end
+their grants it is lent again. The share counts grants, not the volume's room
+kept for them. A grant says how many opens it may hold at
 once, a place coming back at each close, and how many locks, blocks and inodes
 it is good for; a call that needs more goes through the server. A holder does
 not ask for a folder that overlaps one it holds, nor for one under which a call

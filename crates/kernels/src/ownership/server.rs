@@ -58,6 +58,9 @@
 //!   served, gone or has stopped asking), and there are at most
 //!   [`MAX_GRANTS`] grants, [`MAX_WAITERS`] waiters and [`MAX_COOLED`] places
 //!   contended lately;
+//! * one client holds at most [`CLIENT_GRANTS`] of them, under however many
+//!   owner ids it asks, and a client under that is never refused for its share
+//!   ([`refused_for`]);
 //! * `durable <= applied <= started`: a change counts as applied only once it
 //!   has run, and as saved only once the volume says so;
 //! * a sync asked up to a position is not answered with less;
@@ -107,6 +110,8 @@ pub use lend::free;
 use access::{access, platform};
 use end::{grace_over, hello, lapsed, owner_ended, sync_done, sync_failed};
 use grant::{Ask, grant};
+#[cfg(verus_keep_ghost)]
+use list::holding_kept;
 use log::{adopt, change, finished, postponed, release, renew, restart, sync};
 
 verus! {
@@ -114,6 +119,11 @@ verus! {
 /// The most grants one export has. Every access walks them all
 /// (`tests/ownership_rows.rs` asserts what that costs at this many).
 pub const MAX_GRANTS: usize = 1024;
+
+/// The most grants one client (the principal of its session) holds, all its
+/// owners together, so that no one client takes the export's grants from the
+/// others. A sixteenth of [`MAX_GRANTS`].
+pub const CLIENT_GRANTS: usize = 64;
 
 /// The most requests remembered as waiting. Past it they wait all the same.
 pub const MAX_WAITERS: usize = 4096;
@@ -125,6 +135,8 @@ pub const MAX_COOLED: usize = 64;
 pub struct Grant {
     pub number: GrantId,
     pub owner: OwnerId,
+    /// Who the owner belongs to, as its log says.
+    pub principal: Principal,
     pub node: Node,
 }
 
@@ -359,6 +371,26 @@ pub open spec fn kept(new: Seq<Grant>, old: Seq<Grant>) -> bool {
     forall|i: int| 0 <= i < new.len() ==> old.contains(#[trigger] new[i])
 }
 
+/// How many of `grants` are `client`'s.
+pub open spec fn holding(grants: Seq<Grant>, client: Principal) -> int
+    decreases grants.len(),
+{
+    if grants.len() == 0 {
+        0
+    } else {
+        holding(grants.drop_last(), client) + if grants.last().principal == client {
+            1int
+        } else {
+            0int
+        }
+    }
+}
+
+/// No client holds more than its share.
+pub open spec fn shared(grants: Seq<Grant>) -> bool {
+    forall|client: Principal| #[trigger] holding(grants, client) <= CLIENT_GRANTS
+}
+
 pub open spec fn has_owner(grants: Seq<Grant>, owner: OwnerId) -> bool {
     exists|i: int| 0 <= i < grants.len() && (#[trigger] grants[i]).owner == owner
 }
@@ -582,6 +614,13 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
     ensures
         inv(result.0),
         result.0.last.0 >= s.last.0,
+        // No client comes to hold more than its share, and a grant is made
+        // only to one under it.
+        shared(s.grants@) ==> shared(result.0.grants@),
+        result.1.reply is Granted ==> (event matches Event::Grant { principal, .. } && holding(
+            s.grants@,
+            principal,
+        ) < CLIENT_GRANTS),
         // A grant in the new table was there before, or has a number never
         // given: a dropped number never comes back.
         forall|i: int|
@@ -674,7 +713,14 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
             #[trigger] s.grants@[i],
         ) by {}
     }
-    match event {
+    let ghost before = s.grants@;
+    let ghost happened = event;
+    assert(kept(before, before)) by {
+        assert forall|i: int| 0 <= i < before.len() implies before.contains(
+            #[trigger] before[i],
+        ) by {}
+    }
+    let result = match event {
         Event::Hello { owner, principal, boot } => hello(s, owner, principal, boot),
         Event::Grant { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free } => {
             let ask = Ask { owner, principal, boot, chain, busy, held, moving, taking, revoked, stale, free };
@@ -715,7 +761,19 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
         Event::Restarted => out((restart(s), Reply::Done)),
         Event::GraceOver => grace_over(s),
         other => out(platform(s, other, now)),
+    };
+    proof {
+        if !(happened is Grant) {
+            assert(kept(result.0.grants@, before));
+            assert forall|client: Principal| #[trigger] holding(result.0.grants@, client) <= holding(
+                before,
+                client,
+            ) by {
+                holding_kept(result.0.grants@, before, client);
+            }
+        }
     }
+    result
 }
 
 }

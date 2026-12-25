@@ -15,9 +15,9 @@ use super::lend::{lend, prefix, why};
 use super::list::pushed;
 use super::list::{find_log, listed};
 use super::log::put;
-use super::{Grant, Log, MAX_GRANTS, Reply, Server};
+use super::{CLIENT_GRANTS, Grant, Log, MAX_GRANTS, Reply, Server};
 #[cfg(verus_keep_ghost)]
-use super::{disjoint, has_owner, inv, live};
+use super::{disjoint, has_owner, holding, inv, live};
 use crate::ownership::room::{Disk, Promise, offer, promised, spent};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::room::{LEAST, capped, kept_for, less};
@@ -37,6 +37,11 @@ pub enum Reason {
     Moved,
     /// The server has just restarted.
     Grace,
+    /// The client holds its share of the export's grants
+    /// ([`CLIENT_GRANTS`](super::CLIENT_GRANTS)). One under it is never
+    /// refused for this, so once the grants others hold are given back or
+    /// ended (the fair run of the model) it is granted.
+    Share,
     /// The export has its most grants, or has no number left.
     MaxGrants,
     /// State of the owner's was revoked and it has not heard.
@@ -83,6 +88,7 @@ pub open spec fn refused_for(s: Server, ask: Ask, reason: Reason, now: Millis) -
                 || !s.logs@[i].heard || s.logs@[i].boot != ask.boot),
         Reason::Moved => ask.stale,
         Reason::Grace => s.grace,
+        Reason::Share => holding(s.grants@, ask.principal) >= CLIENT_GRANTS,
         Reason::MaxGrants => s.grants@.len() >= MAX_GRANTS || s.last.0 == u64::MAX,
         Reason::Revoked => ask.revoked,
         Reason::Sleeping => s.sleeping@.contains(ask.owner),
@@ -155,6 +161,30 @@ fn passed(folders: &Vec<Node>, chain: &Node) -> (result: bool)
     false
 }
 
+/// How many of the grants are `client`'s.
+fn held_by(grants: &Vec<Grant>, client: Principal) -> (count: usize)
+    ensures
+        count == holding(grants@, client),
+{
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < grants.len()
+        invariant
+            i <= grants@.len(),
+            count <= i,
+            count == holding(grants@.take(i as int), client),
+        decreases grants@.len() - i,
+    {
+        assert(grants@.take(i + 1).drop_last() =~= grants@.take(i as int));
+        if grants[i].principal.0 == client.0 {
+            count += 1;
+        }
+        i += 1;
+    }
+    assert(grants@.take(i as int) =~= grants@);
+    count
+}
+
 pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply))
     requires
         inv(s),
@@ -165,6 +195,15 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         // A refusal names what holds.
         result.1 matches Reply::Refused(reason) ==> refused_for(s, ask, reason, now),
         !(result.1 is Granted) ==> result.0 == s,
+        // One more of the asker's, which was under its share, and no other's.
+        result.1 is Granted ==> holding(s.grants@, ask.principal) < CLIENT_GRANTS && forall|
+            client: Principal,
+        | #[trigger] holding(result.0.grants@, client) == holding(s.grants@, client) + if client
+            == ask.principal {
+            1int
+        } else {
+            0int
+        },
         result.1 is Granted ==> !super::fenced(s.logs@, ask.owner),
         // Never more than is free and not promised.
         result.1 matches Reply::Granted { room, .. } ==> room.blocks + capped(
@@ -228,6 +267,8 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         Some(Reason::Moving)
     } else if s.grace {
         Some(Reason::Grace)
+    } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS {
+        Some(Reason::Share)
     } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS {
         Some(Reason::MaxGrants)
     } else if ask.revoked {
@@ -274,7 +315,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
     s.rooms = spent(&s.grants, &s.rooms, GrantId(0), Disk { blocks: 0, inodes: 0 });
     s.rooms.push(Promise { number, left: room });
     let ghost before = s.grants@;
-    let made = Grant { number, owner: ask.owner, node };
+    let made = Grant { number, owner: ask.owner, principal: ask.principal, node };
     s.grants.push(made);
     assert(disjoint(s.grants@)) by {
         assert forall|a: int, b: int| 0 <= a < b < s.grants@.len() implies !crate::ownership::overlapping(
@@ -303,6 +344,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
     proof {
         pushed(before, made);
     }
+    assert(s.grants@.drop_last() =~= before);
     assert(has_owner(s.grants@, ask.owner));
     let upto = match row {
         Some(i) => s.logs[i].applied,
