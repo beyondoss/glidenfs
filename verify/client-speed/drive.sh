@@ -6,7 +6,7 @@
 # client machine cannot be reached.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd); R=$here/rig.sh
-from=$1 to=$2 out=$3 sides=${4:-"A B C D"} loads=${5:-git,npm,untar,cargo,sqlite,meta,seq,hand}
+from=$1 to=$2 out=$3 sides=${4:-"A B C D"} loads=${5:-git,npm,untar,cargo,sqlite,meta,seq,lost,hand}
 mkdir -p "$out"
 for t in $(seq "$from" "$to"); do
   order=$(echo $sides | awk -v t="$t" '{for(i=0;i<NF;i++) printf "%s ", $(((i+t-1)%NF)+1)}')

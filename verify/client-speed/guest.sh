@@ -10,13 +10,15 @@ mkdir -p /dev/shm /dev/pts; mount -t tmpfs shm /dev/shm; mount -t devpts pts /de
 mount -t tmpfs tmp /tmp; mount -t tmpfs run /run
 ip link set lo up; ip addr add 172.16.0.2/30 dev eth0; ip link set eth0 up; ip route add default via 172.16.0.1
 for arg in $(cat /proc/cmdline); do case $arg in SIDE=*|SERVER=*|CLIENT=*|TRIAL=*|LOADS=*|EFS_IP=*) export "$arg" ;; esac; done
-LOADS=${LOADS:-git,npm,untar,cargo,sqlite,meta,seq,hand}
+LOADS=${LOADS:-git,npm,untar,cargo,sqlite,meta,seq,lost,hand}
 S=/srv/speed
 # F is a mount that does nothing.
 LABEL=$SIDE BIN=/srv/br_mount STRACE=
 case $SIDE in
 M*) SIDE=B BIN=/srv/m3/br_mount ;;
 S) SIDE=B STRACE=1 ;;
+# Another build of the client, put at /srv/x for one comparison.
+X) SIDE=B BIN=/srv/x/br_mount ;;
 esac
 rec() { printf 'R\t%s\t%s\t%s\t%s\t%s\n' "$LABEL" "$TRIAL" "$1" "$2" "$3"; }
 die() { echo "GUEST-FAIL $*"; sync; reboot -f; }
@@ -235,6 +237,22 @@ if has seq; then
   else rec small-during-read FAIL -; echo "GUEST-LOADFAIL during $(tail -3 /tmp/load.out)"; fi
   same seq
 fi
+if has lost; then
+  # Audit H2: many names in a lent folder, the cache dropped, every one looked up.
+  lent() { echo "grants=$(grep -c 'lent: grant' /tmp/client.log) givebacks=$(grep -c giveback_total /tmp/client.log)"; }
+  mkdir $W/lost
+  wire_start; python3 -I $S/lost.py $W/lost/d0 4000 make || die "lost make"; wire_stop lost-make
+  for step in stat again ls; do
+    [ "$SIDE" != B ] || echo "GUEST-LOST $TRIAL before-$step $(lent)"
+    wire_start
+    said=$(python3 -I $S/lost.py $W/lost/d0 4000 $step | tr '\n' ' ')
+    echo "GUEST-LOST $TRIAL $said"
+    [ $step != stat ] || rec lost-enoent "$(echo "$said" | sed -n 's/^stat enoent=\([0-9]*\).*/\1/p')" names
+    [ "$SIDE" != B ] || echo "GUEST-LOST $TRIAL after-$step $(lent)"
+    wire_stop lost-$step
+  done
+  same lost
+fi
 if has hand; then
   case $SIDE in
   A) OTHER=$W ;;
@@ -251,7 +269,7 @@ if has hand; then
   durable; wire_start
   if python3 -I $S/hand.py $W/hand $OTHER/hand 20 >/tmp/hand.v 2>/tmp/load.out; then
     while read -r what value; do
-      case $what in held-*) rec hand-$what $value tries ;; *) rec hand-$what $value ms ;; esac
+      rec hand-$what $value ms
     done </tmp/hand.v
   else
     grep -q DIFFER /tmp/load.out && { echo "DIFFER $LABEL $TRIAL hand $(tail -1 /tmp/load.out)"; die "hand"; }

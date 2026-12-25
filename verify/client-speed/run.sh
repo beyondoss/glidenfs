@@ -6,7 +6,7 @@
 # is the client built with m3.py's counters, in a guest of that size.
 set -uo pipefail
 . /root/br.env
-from=$1 to=$2 sides=${3:-"A B C D"} loads=${4:-git,npm,untar,cargo,sqlite,meta,seq,hand}
+from=$1 to=$2 sides=${3:-"A B C D"} loads=${4:-git,npm,untar,cargo,sqlite,meta,seq,lost,hand}
 out=/root/br; mkdir -p $out
 remote() { ssh -i /root/.ssh/br -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@$SERVER "$@"; }
 dev=$(ip -4 -o route get 1.1.1.1 | sed 's/.* dev \([^ ]*\).*/\1/')
@@ -20,7 +20,7 @@ for t in $(seq $from $to); do
   order=$(echo $sides | awk -v t=$t '{for(i=0;i<NF;i++) printf "%s ", $(((i+t-1)%NF)+1)}')
   for side in $order; do
     case $side in
-      B|C|S|M*) remote bash /root/cs/server.sh start owners /opt/br $CLIENT $SERVER >>$out/server.log 2>&1 || { echo "server start failed $side"; continue; } ;;
+      B|C|S|X|M*) remote bash /root/cs/server.sh start owners /opt/br $CLIENT $SERVER >>$out/server.log 2>&1 || { echo "server start failed $side"; continue; } ;;
       D) remote bash /root/cs/server.sh start nfsd /opt/br $CLIENT $SERVER >>$out/server.log 2>&1 || { echo "server start failed $side"; continue; } ;;
       E) remote "bash /root/cs/server.sh stop; bash /root/cs/efs-mount.sh $EFS_IP" >>$out/server.log 2>&1 || { echo "server start failed $side"; continue; } ;;
     esac
@@ -39,7 +39,7 @@ J
     grep -a -E '^(R|OPS|WIRE|SAME|DIFFER|CLIENTLOG|GUEST|STRACE)' $out/console-$t-$side.log | tr -d '\r' >$out/result-$t-$side.tsv
     grep -a -E '^(GUEST-FAIL|DIFFER)' $out/result-$t-$side.tsv | head -5
     grep -aq GUEST-DONE $out/result-$t-$side.tsv || echo "NOT DONE $t $side"
-    case $side in B|C|S|M*) remote 'grep -a -E "ERROR|WARN|panic" /var/tmp/glide.err | head -20' >$out/server-$t-$side.err ;; esac
+    case $side in B|C|S|X|M*) remote 'grep -a -E "ERROR|WARN|panic" /var/tmp/glide.err | head -20' >$out/server-$t-$side.err ;; esac
     grep -aq '^DIFFER' $out/result-$t-$side.tsv && { echo STOP-DIFFER; exit 1; }
   done
 done

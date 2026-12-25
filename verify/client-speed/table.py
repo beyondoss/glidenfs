@@ -20,7 +20,9 @@ for path in sorted(glob.glob(f"{logs}/result-*.tsv")):
                 fails.setdefault((name, side_), []).append(trial)
             else:
                 values.setdefault((name, side_), []).append(float(value))
-        elif line.startswith(("GUEST-", "DIFFER", "CLIENTLOG-COUNT")) and line != "GUEST-DONE":
+        elif line.startswith(("GUEST-", "DIFFER", "CLIENTLOG-COUNT")) and not line.startswith(
+            ("GUEST-DONE", "GUEST-LOST ", "CLIENTLOG-COUNT lost=0 eio=0 never-lent=0")
+        ):
             notes.append(f"- trial {trial} {side}: {line[:200]}")
     if "GUEST-DONE" not in text:
         notes.append(f"- trial {trial} {side}: did not finish")
@@ -41,8 +43,7 @@ ROWS = [
     ("handover: read a file just written, ms", "hand-read"),
     ("handover: create in the folder, ms", "hand-make"),
     ("handover: read, worst, ms", "hand-read-max"), ("handover: create, worst, ms", "hand-make-max"),
-    ("handover: tries the folder was held (read), of 20", "hand-held-read"),
-    ("handover: tries the folder was held (create), of 20", "hand-held-make"),
+    ("names said absent after a cache drop, of 4000", "lost-enoent"),
     ("ping guest to server, ms", "ping"),
 ]
 SIDES = [s for s in "ABCDE" if any(side == s for _, side in [*values, *fails])]
@@ -66,7 +67,9 @@ def verdict(name, label):
     b = values.get((name, "B"), [])
     if fails.get((name, "B")):
         return "B FAILS"
-    if name == "ping" or "held" in name or not b:
+    if name == "lost-enoent":
+        return "B WRONG" if any(b) else ""
+    if name == "ping" or not b:
         return ""
     higher = "/s" in label
     worse = []

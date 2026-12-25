@@ -226,13 +226,41 @@ fn kept_open(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
     borrow(folder)
 }
 
+/// Many names in a lent folder and the guest's caches dropped: every name,
+/// looked up again, is found.
+fn all_found(folder: &Path, unlent: &Path) -> io::Result<()> {
+    match fs::remove_file(unlent) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    borrow(folder)?;
+    let names: Vec<PathBuf> = (0..4000).map(|i| folder.join(format!("f{i}"))).collect();
+    for name in &names {
+        File::create(name)?;
+    }
+    rustix::fs::sync();
+    fs::write("/proc/sys/vm/drop_caches", "3")?;
+    let mut absent = 0;
+    for name in &names {
+        match fs::metadata(name) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => absent += 1,
+            Err(e) => return Err(e),
+        }
+    }
+    check(
+        || format!("{absent} of {} names were said to be absent", names.len()),
+        absent == 0,
+    )
+}
+
 /// `a` and `b` are one folder through two mounts; `unlent` keeps the first
 /// from being lent anything while it is there.
 pub(crate) fn run(a: &Path, b: &Path, unlent: &Path) -> io::Result<()> {
     let mut failed = Vec::new();
     fs::write(unlent, b"")?;
     fs::create_dir(a)?;
-    let cases: [(&str, &dyn Fn() -> io::Result<()>); 7] = [
+    let cases: [(&str, &dyn Fn() -> io::Result<()>); 8] = [
         ("asked", &|| {
             asked_about(&made(a, "asked")?, &b.join("asked"), unlent)
         }),
@@ -258,6 +286,7 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path) -> io::Result<()> {
             let folder = made(a, "reopened")?;
             database((&folder, &b.join("reopened"), unlent), "25", true)
         }),
+        ("forgotten-names", &|| all_found(&made(a, "many")?, unlent)),
     ];
     let only = std::env::var("GNFS_LOCKED_ONLY").ok();
     for (name, case) in cases {
