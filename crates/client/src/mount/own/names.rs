@@ -404,7 +404,9 @@ impl Mount {
 
     /// Whether the server has an open of `node` for this mount.
     fn open_at_server(&self, node: NodeId) -> bool {
-        crate::sync::lock(&self.opens).values().any(|n| *n == node)
+        crate::sync::lock(&self.opens)
+            .values()
+            .any(|open| open.node == node)
     }
 
     fn is_folder(&self, node: NodeId) -> bool {

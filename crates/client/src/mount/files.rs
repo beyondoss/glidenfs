@@ -1,7 +1,7 @@
 //! Opens, data, listings and locks of files that are not owned. Data is
 //! written stable, so nothing is kept here that a restarted server could lose
 //! and fsync has only the log to wait for.
-use super::{Asked, Handled, Mount, Reply, Step, attr, held};
+use super::{Asked, Handled, Mount, Reply, Served, Step, attr, held};
 use crate::{
     cache,
     fuse::{Lock, LockKind, reply},
@@ -78,7 +78,7 @@ impl Mount {
         let (id, _) = asked
             .once
             .open_handle(asked.caller.cred(), &handle.0, access(flags))?;
-        crate::sync::lock(&self.opens).insert(id.0, asked.node);
+        crate::sync::lock(&self.opens).insert(id.0, Served::of(asked.node));
         Ok(Reply::Data(reply::opened(id.0, cache::OPEN_FLAGS).to_vec()))
     }
 
@@ -109,7 +109,7 @@ impl Mount {
             .tree
             .of_handle(super::handle(&object.handle)?);
         if let Some(made) = made {
-            crate::sync::lock(&self.opens).insert(id.0, made);
+            crate::sync::lock(&self.opens).insert(id.0, Served::of(made));
         }
         let mut data = entry.to_vec();
         data.extend_from_slice(&reply::opened(id.0, cache::OPEN_FLAGS));
@@ -195,7 +195,7 @@ impl Mount {
         let node = asked.node;
         let opens: Vec<u64> = {
             let known = crate::sync::lock(&self.opens);
-            let same = known.iter().filter(|(_, n)| **n == node);
+            let same = known.iter().filter(|(_, open)| open.node == node);
             same.map(|(id, _)| *id).chain([file]).collect()
         };
         for open in opens {

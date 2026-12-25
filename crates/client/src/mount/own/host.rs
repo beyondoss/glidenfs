@@ -1,6 +1,7 @@
 //! What the link asks of the mount: the session, where a lent folder is, and
 //! the opens and locks only its grant protects.
 use super::Mount;
+use crate::mount::Served;
 use crate::{
     link::{self, Adoption, Ended, File, Identity, Link, LocalOpen},
     log,
@@ -352,7 +353,7 @@ impl Mount {
             self.client
                 .adopted_open(id, open.stateid, &handle.0)
                 .map_err(io::Error::other)?;
-            lock(&self.opens).insert(open.id, NodeId(local.node));
+            lock(&self.opens).insert(open.id, Served::of(NodeId(local.node)));
         }
         for locks in page.locks.iter() {
             self.client

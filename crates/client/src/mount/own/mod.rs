@@ -26,7 +26,7 @@ use rustix::io::Errno;
 pub(super) type Owned = Result<Option<Reply>, Step>;
 
 /// The open a request is made through, if it names one.
-fn through(call: &Call<'_>) -> Option<u64> {
+pub(super) fn through(call: &Call<'_>) -> Option<u64> {
     match *call {
         Call::Read { handle, .. }
         | Call::Write { handle, .. }

@@ -194,7 +194,23 @@ impl Mount {
     /// the grants or the log has no word for it.
     pub(super) fn elsewhere(&self, asked: &Asked<'_, '_>, about: &About<'_>) -> super::Owned {
         let subject = about.subject;
+        self.note_give_back(asked);
         self.rule_outside(asked.unique, |s| self.subject_named(s, subject))?;
         Ok(None)
+    }
+
+    /// Before a call goes past the grants: one through an open the server has,
+    /// of a file that is held, gives the grant back, and would again after the
+    /// next lending.
+    fn note_give_back(&self, asked: &Asked<'_, '_>) {
+        let Some(open) = asked.request.call().as_ref().and_then(super::through) else {
+            return;
+        };
+        if self.holding(asked.node).is_none() {
+            return;
+        }
+        if let Some(served) = crate::sync::lock(&self.opens).get_mut(&open) {
+            served.gave_back = true;
+        }
     }
 }
