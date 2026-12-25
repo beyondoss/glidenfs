@@ -1,15 +1,16 @@
 server: nfs::tests::owners::limits::a_sync_waiting_for_one_owners_log_holds_up_no_other
+diff --git a/crates/glidenfs/src/owner/calls.rs b/crates/glidenfs/src/owner/calls.rs
+index 9afa0750..b21fa0f0 100644
 --- a/crates/glidenfs/src/owner/calls.rs
 +++ b/crates/glidenfs/src/owner/calls.rs
-@@ -373,9 +373,8 @@ impl Ownership {
+@@ -419,7 +419,9 @@ impl Ownership {
+         let caller = self.caller(export, args.session, principal, from)?;
          let owner = caller.owner;
-         // Taken out first: the map is every owner's, and a change holds this
-         // log for as long as it runs.
--        let log = lock(&self.applying)?.get(&owner).map(Arc::clone);
--        if let Some(log) = log {
--            lock(&log)?.known(args.known.0);
+         // Not locked under the map: whoever has the log may want the map.
+-        self.log_of(owner)?.lock()?.known(args.known.0);
 +        if let Some(log) = lock(&self.applying)?.get(&owner) {
 +            lock(log)?.known(args.known.0);
-         }
++        }
          let upto = Position(args.upto.seq.0);
          let (reply, effects) = self.step(Event::Sync { owner, upto })?;
+         let answers = self.apply(&export.core, effects)?;
