@@ -2,7 +2,7 @@
 Each variant runs against a volume that sleeps and against a control served throughout, paused as long: sleeping
 must change nothing."""
 import os, signal, time
-from bench import CG, HOST, Mount, attempt, check, cgroup_pids, cmdline, serving, wait_for
+from bench import CG, HOST, Fail, Mount, attempt, check, cgroup_pids, cmdline, serving, wait_for
 
 HOLDER = """
 import subprocess
@@ -36,10 +36,10 @@ def stopped(v, on):
         os.kill(pid, signal.SIGSTOP if on else signal.SIGCONT)
 
 
-def alone(g, v):
+def alone(g, v, name):
     """Whether the folder is lent: a file is made while the server cannot answer."""
     stopped(v, True)
-    g.send("t = threading.Thread(target=lambda: put('probe', b'p'), daemon=True); t.start(); t.join(2); out = not t.is_alive()")
+    g.send(f"t = threading.Thread(target=lambda: put({name!r}, b'p'), daemon=True); t.start(); t.join(2); out = not t.is_alive()")
     held = g.receive(20)
     stopped(v, False)
     if not held:
@@ -47,11 +47,11 @@ def alone(g, v):
     return held
 
 
-def borrow(g, v):
+def borrow(g, v, limit=200, name="probe"):
     def lent():
         g.run("put('warm', b'w', True)")
-        return alone(g, v)
-    wait_for(lent, 200, "the folder was never lent", every=1)
+        return alone(g, v, name)
+    wait_for(lent, limit, "the folder was never lent", every=1)
 
 
 def lent(b, plant, cycles):
@@ -121,8 +121,20 @@ def lent(b, plant, cycles):
                 # Never synced, so it may be lost, but only with the holder told.
                 lost = g.run("out = open('/run/br.log').read()[-3000:]")
                 check("LOST" in lost or "lost" in lost or fsync != "ok", f"lost without a word: {missing}; fsync {fsync}; log {lost[-500:]!r}")
-            outcomes[(unsent, first, key_sleeps)] = (len(missing), fsync)
-            return f"rival sees {len(rival)}/20, holder fsync {fsync}"
+            # The grant: lent again, or refused and the folder is plain NFS, where a synced write is at the server.
+            try:
+                borrow(g, v, 90, "again")
+                grant = "lent again"
+            except Fail:
+                said = g.run("put('plain', b'p', True); out = synced('plain')")
+                check(said == "ok", f"not lent and no plain write either: {said}")
+                grant = "plain NFS"
+            m = Mount(b, v, "last", "soft,timeo=1200,retrans=3")
+            made = os.listdir(f"{m.path}/d")
+            m.umount()
+            check(("again" if grant == "lent again" else "plain") in made, f"{grant}, but the rival does not see the file made after")
+            outcomes[(unsent, first, key_sleeps)] = (len(missing), fsync, grant)
+            return f"rival sees {len(rival)}/20, holder fsync {fsync}, then {grant}"
         key_sleeps = sleeps
         attempt(b, "lent", name, "nothing that was sent is lost; unsent changes are applied, or lost with the holder told", back)
 

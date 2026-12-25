@@ -29,13 +29,9 @@ sudo debootstrap --variant=minbase --include=python3-minimal,libpython3-stdlib,n
 sudo install -m755 "$here/guest/init.sh" /var/tmp/root/init.sh
 sudo install -m644 "$here/guest/guest.py" /var/tmp/root/guest.py
 sudo mkdir -p /var/tmp/root/mnt/s /var/tmp/root/mnt/o /srv/sl
-# The lent-folder case's holder: this repository's client, not yet on main, built from the archive beside this script.
-if [ -f "$here/client-owned.tar" ]; then
-  mkdir -p /tmp/co && tar -xf "$here/client-owned.tar" -C /tmp/co
-  (cd /tmp/co && RUSTFLAGS="-C target-feature=+crt-static" CARGO_TARGET_DIR=/work/target-co cargo build -q --release -p glidenfs-client --example br_mount --target x86_64-unknown-linux-gnu) 2>&1 | tail -5
-  sudo install -m755 /work/target-co/x86_64-unknown-linux-gnu/release/examples/br_mount /var/tmp/root/br_mount
-  sudo cp /var/tmp/root/br_mount /usr/local/bin/br_mount
-fi
+# The lent-folder case's holder: this tree's own client, static so the guest's root runs it.
+(cd "$here/../.." && RUSTFLAGS="-C target-feature=+crt-static" CARGO_TARGET_DIR=/work/target-co cargo build -q --release -p glidenfs-client --example br_mount --target x86_64-unknown-linux-gnu) 2>&1 | tail -5
+sudo install -m755 /work/target-co/x86_64-unknown-linux-gnu/release/examples/br_mount /var/tmp/root/br_mount
 sudo truncate -s 1G /srv/sl/base.img
 sudo mkfs.ext4 -q -F -d /var/tmp/root /srv/sl/base.img
 rc=0
