@@ -3,7 +3,7 @@
 //! that have been silent too long (`ownership::expiry`). What the server had
 //! stays; what a holder had not sent is lost, and every end is reported.
 use super::Ownership;
-use crate::{core::Core, status::SERVERFAULT, sync::lock, xdr::Result};
+use crate::{core::Core, sync::lock, xdr::Result};
 use crate::{core::ObjectId, export::Export};
 #[cfg(test)]
 use glidenfs_kernels::ownership::server::Cooled;

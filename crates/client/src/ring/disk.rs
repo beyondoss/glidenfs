@@ -137,7 +137,7 @@ pub fn client_name(folder: &Path) -> io::Result<Option<[u8; 16]>> {
 pub fn new_client_name(folder: &Path) -> io::Result<[u8; 16]> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    keep_if_room(folder, CLIENT, bytes)?;
+    keep_if_room(folder, CLIENT, &bytes)?;
     Ok(bytes)
 }
 
