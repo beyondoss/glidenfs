@@ -141,11 +141,7 @@ impl Booted {
     /// latest entry is of the boot `logged`.
     pub fn of(folder: &Path, id: &Path, logged: Option<Boot>) -> io::Result<Self> {
         let name = std::fs::read_to_string(id)?;
-        let hash = blake3::hash(name.trim().as_bytes());
-        let name = hash
-            .as_bytes()
-            .first_chunk()
-            .map_or(0, |b| u64::from_le_bytes(*b));
+        let name = crate::hash64(name.trim().as_bytes());
         let before = kept(&folder.join(BOOT))?.and_then(|found| {
             let (last, number) = found.first_chunk::<16>()?.split_at(8);
             Some(Self {

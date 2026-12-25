@@ -3,10 +3,10 @@
 //! locked changes only when the holder's kernel says so, under the state's
 //! lock, which the take back reads them under too.
 use super::{Asked, Mount, Owned, Reply, Step, route::Subject};
-use crate::mount::files::answered;
+use crate::mount::files::{answered, range};
 use crate::{
     fuse::{Lock, LockKind, reply},
-    nfs::{self, LockOwner, OpenId, Range},
+    nfs::{self, ALL, LockOwner, OpenId, Range},
     owner::State,
 };
 use glidenfs_kernels::{
@@ -17,21 +17,6 @@ use glidenfs_kernels::{
     range::{conflicts, subtract},
 };
 use rustix::io::Errno;
-
-/// Every byte.
-const ALL: Range = Range {
-    lo: 0,
-    hi: u64::MAX,
-    write: false,
-};
-
-fn range(lock: Lock) -> Range {
-    Range {
-        lo: lock.start,
-        hi: lock.end,
-        write: lock.kind == LockKind::Write,
-    }
-}
 
 /// The holder's call that unlists lock `id`, or with `keeps` lets part of it
 /// go.

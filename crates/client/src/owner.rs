@@ -17,7 +17,9 @@ use crate::{
 use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, NodeId, OwnerId, Position,
-    holder::{Answer, Call, Clock, Due, Event, Holder, Tell, heard, log_end, named_by_handle},
+    holder::{
+        Answer, Call, Clock, Due, Event, Holder, Saved, Tell, gone, heard, log_end, named_by_handle,
+    },
 };
 use glidenfs_wire::{
     attr::Time,
@@ -515,6 +517,23 @@ impl State {
     fn awaits(&self, boot: Boot) -> bool {
         let mut stamps = self.owned.ring().stamps();
         stamps.any(|s| self.serving.awaits(boot, s))
+    }
+
+    /// Whether what the log held up to `upto`, when there had been `losses`
+    /// losses, is durable at the server: a loss since took it.
+    pub(crate) fn saved_since(&self, upto: Position, losses: u64) -> Saved {
+        match gone(losses, self.owned.holder().losses) {
+            true => Saved::Lost,
+            false => self.owned.saved(upto),
+        }
+    }
+
+    /// [`State::saved_since`] of what a call waits for: what it `noted` when it
+    /// first asked, else all that is logged now.
+    pub(crate) fn saving(&self, noted: Option<(Position, u64)>) -> (Position, u64, Saved) {
+        let holder = self.owned.holder();
+        let (upto, losses) = noted.unwrap_or_else(|| (log_end(holder), holder.losses));
+        (upto, losses, self.saved_since(upto, losses))
     }
 
     /// How many objects made here the server has given no handle for.

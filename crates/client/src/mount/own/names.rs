@@ -10,9 +10,9 @@ use super::{
 use crate::{
     cache,
     fuse::{Changes, reply},
-    mount::{attr::stat, rule},
+    mount::{attr::stat, names::UNSUPPORTED_RENAME, rule},
     owner::State,
-    privileges::{self, SetId},
+    privileges::{self, SET_ID, SetId},
     tree,
 };
 use glidenfs_kernels::ownership::{GrantId, Millis, NodeId};
@@ -32,11 +32,7 @@ const LINKS_MOST: u32 = 65_000;
 pub(super) const FILE_MOST: u64 = (1 << 44) - 4096;
 /// The longest the kernel is lent a name or an attribute.
 const LENT: Duration = Duration::from_millis(250);
-/// The set-user-id and set-group-id bits.
-const SET_ID: u32 = 0o6000;
 const SET_GROUP: u32 = 0o2000;
-/// RENAME_NOREPLACE, RENAME_EXCHANGE and RENAME_WHITEOUT.
-const UNSUPPORTED_RENAME: u32 = 0b111;
 
 fn fail(error: Errno) -> Owned {
     Ok(Some(Reply::Fail(error)))

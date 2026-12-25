@@ -9,7 +9,7 @@ use crate::{
     cache,
     fuse::{Changes, reply},
     nfs::{self, How, OpenId, Special},
-    privileges::{self, SetId},
+    privileges::{self, SET_ID, SetId},
     tree::{self, Handle, Mark},
 };
 use glidenfs_kernels::ownership::NodeId;
@@ -18,9 +18,7 @@ use rustix::io::Errno;
 use std::time::Duration;
 
 /// RENAME_NOREPLACE and RENAME_EXCHANGE, which NFS has no word for.
-const UNSUPPORTED_RENAME: u32 = 0b111;
-/// The set-user-id and set-group-id bits.
-const SET_ID: u32 = 0o6000;
+pub(super) const UNSUPPORTED_RENAME: u32 = 0b111;
 
 /// How long the kernel may trust a file that is not owned: not at all.
 fn valid() -> Duration {

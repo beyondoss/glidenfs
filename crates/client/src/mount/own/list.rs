@@ -39,12 +39,7 @@ impl Handle {
 /// Where a listing goes on after `name`: the same whatever else the folder
 /// gains or loses. After `.` and `..`, and below the server's largest.
 fn cookie(name: &[u8]) -> u64 {
-    let hash = blake3::hash(name);
-    let low = hash
-        .as_bytes()
-        .first_chunk()
-        .map_or(0, |b| u64::from_le_bytes(*b));
-    (low >> 2) + 3
+    (crate::hash64(name) >> 2) + 3
 }
 
 /// A page from after `offset`, with `.` and `..` where they belong. Every
