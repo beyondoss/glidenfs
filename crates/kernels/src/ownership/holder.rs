@@ -46,7 +46,7 @@
 //! * a call is answered alone only within two thirds of the lease, in the
 //!   generation the holder was told about, with every name of the file under a
 //!   grant, and not on a name a request at the server is about;
-//! * under a grant that is being taken back only a write the guest kernel
+//! * under a grant that is recalled and drained only a write the guest kernel
 //!   still holds is answered ([`WriteBack`]), and it is not refused for the take
 //!   back: it is logged, so it is sent before the RETURN;
 //! * nothing that changes state goes to the server ahead of the log, or
@@ -500,10 +500,17 @@ pub(super) fn remap(crossings: Vec<Crossing>, at_most: u64, kept: Option<u64>, o
     crossings
 }
 
+/// Recalled, and nothing the holder's programs were told is waited for any
+/// more: it goes next. Until then it serves as before, so that the writes can
+/// finish: a `close` or a truncate that waited here would hold one back.
+pub open spec fn leaving(grant: Held) -> bool {
+    grant.recalled is Some && grant.drained
+}
+
 /// A grant under which `node` may be answered alone.
 pub open spec fn covered(grants: Seq<Held>, node: Seq<super::NodeId>) -> bool {
     exists|i: int|
-        0 <= i < grants.len() && covers((#[trigger] grants[i]).node@, node) && grants[i].recalled is None
+        0 <= i < grants.len() && covers((#[trigger] grants[i]).node@, node) && !leaving(grants[i])
 }
 
 /// Whether a request at the server about `theirs` holds back a call on `mine`:

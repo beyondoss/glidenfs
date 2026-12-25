@@ -16,7 +16,7 @@ use super::locks::{lock_at, unlocked};
 use super::log;
 use super::{Cause, Clock, Crossing, Entry, Held, Holder, Lock, Node, Room, is_covered, log_end};
 #[cfg(verus_keep_ghost)]
-use super::{covered, crossed_by, end, enough, holds_back, inv, same_held};
+use super::{covered, crossed_by, end, enough, holds_back, inv, leaving, same_held};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::NodeId;
 #[cfg(verus_keep_ghost)]
@@ -188,7 +188,7 @@ fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<Grant
         // One name under the only grant is this holder's, whether it is being
         // taken back or not.
         fresh && names@.len() == 1 && links == 1 && grants@.len() == 1
-            && crate::ownership::covers(grants@[0].node@, names@[0]@) ==> result == (if grants@[0].recalled is None {
+            && crate::ownership::covers(grants@[0].node@, names@[0]@) ==> result == (if !leaving(grants@[0]) {
             Claim::Alone { number: grants@[0].number }
         } else {
             Claim::Back { number: grants@[0].number }
@@ -208,7 +208,7 @@ fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<Grant
         };
         return if !fresh {
             Claim::Busy
-        } else if grants[i].recalled.is_some() {
+        } else if grants[i].recalled.is_some() && grants[i].drained {
             proof {
                 assert(names@.len() == 0);
             }
@@ -229,7 +229,7 @@ fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<Grant
             !back ==> forall|j: int| 0 <= j < k ==> covered(grants@, (#[trigger] names@[j])@),
             forall|j: int| 0 <= j < k ==> held_over(grants@, (#[trigger] names@[j])@),
             names@.len() == 1 && grants@.len() == 1 && k == 1 ==> number == grants@[0].number
-                && back == grants@[0].recalled is Some,
+                && back == leaving(grants@[0]),
             k == 0 ==> !back,
             forall|j: int| 0 <= j < k ==> under_grant(grants@, number, (#[trigger] names@[j])@),
         decreases names.len() - k,
@@ -240,7 +240,7 @@ fn claim(grants: &Vec<Held>, names: &Vec<Node>, links: u64, opened: Option<Grant
         if k > 0 && grants[i].number.0 != number.0 {
             return Claim::Elsewhere;
         }
-        if grants[i].recalled.is_some() {
+        if grants[i].recalled.is_some() && grants[i].drained {
             back = true;
         } else {
             assert(covered(grants@, names@[k as int]@));
@@ -452,7 +452,7 @@ fn spend(h: Holder, at: usize, cost: Room) -> (result: (Holder, bool))
         node,
     ) by {
         let i = choose|i: int|
-            0 <= i < before.len() && covers((#[trigger] before[i]).node@, node) && before[i].recalled is None;
+            0 <= i < before.len() && covers((#[trigger] before[i]).node@, node) && !leaving(before[i]);
         assert(h.grants@[i].node == before[i].node);
     }
     (h, true)
@@ -665,8 +665,8 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         // A request asked again gets what it had.
         !(asked.kind is Unlock) && has_crossing(h.crossings@, asked.id) ==> result.0 == h
             && result.1 is After,
-        // Under a grant that is being taken back, only what the guest kernel
-        // still holds of what its programs wrote.
+        // Under a grant on its way back ([`leaving`]), only what the guest
+        // kernel still holds of what its programs wrote.
         result.1 is Local && !(asked.kind is Unlock) ==> !h.lost && !h.rejoining && !(
         asked.kind is Outside) && clock.generation == h.generation && clock.now.0 < h.until.0
             && asked.names@.len() >= asked.links && (forall|k: int|

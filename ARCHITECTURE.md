@@ -2440,10 +2440,13 @@ server, a call of this mount that goes past it, a grant with no room left, a
 full disk), is marked recalled by the holder's kernel at once, and stays held
 until the kernel is told it is drained: the link asks for that (`Due::Drain`),
 and the mount waits as above if a file under it is open for writing. A file
-closed but still mapped is still open. Meanwhile every other call under it waits,
-and what the guest kernel still holds is answered and logged under it, so it is
-sent before the RETURN: a page written back, and a change of length of a file
-something has open, for which the kernel holds that file's write backs.
+closed but still mapped is still open. Until it is drained it serves every call
+as before: a call that waited could hold back the very writes waited for (a
+`close` of the file by a process that has one of them, a truncate, for which the
+kernel holds that file's write backs). Once drained, only what the guest kernel
+still holds is answered and logged under it, so it is sent before the RETURN: a
+page written back, and a change of length of a file something has open. Every
+other call waits.
 
 That wait is given up, and the write follows its grant to the server, only when
 it cannot be answered here: the grant or the disk has no room for it, or a change

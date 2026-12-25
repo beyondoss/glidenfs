@@ -935,9 +935,11 @@ fn a_recalled_grant_takes_write_backs_and_waits_for_them() {
             keeps: false,
         },
     };
+    // Until it is drained it serves as before.
     let apart = change(1, holder::WriteBack::Apart);
-    let (holder, answer) = holder::call(holder, apart, at(1));
-    assert_eq!(answer, holder::Answer::Wait);
+    let (held, answer) = holder::call(holder.clone(), apart, at(1));
+    assert_eq!(answer, holder::Answer::Local);
+    drop(held);
     assert_eq!(holder::due(&holder, over), [Due::Drain { number }]);
     let (holder, tell) = step(holder, Event::Adopted { number }, over);
     assert_eq!(tell, holder::Tell::Done);
@@ -948,6 +950,9 @@ fn a_recalled_grant_takes_write_backs_and_waits_for_them() {
     assert_eq!(answer, holder::Answer::Local);
     let (holder, _) = step(holder, Event::Written { upto: Position(1) }, over);
     let (holder, _) = step(holder, Event::Drained { number }, over);
+    let apart = change(3, holder::WriteBack::Apart);
+    let (holder, answer) = holder::call(holder, apart, at(1));
+    assert_eq!(answer, holder::Answer::Wait);
     let (holder, tell) = step(holder, Event::GiveBack { number }, over);
     assert_eq!(tell, holder::Tell::Done, "the write is unsent");
     let (holder, _) = step(holder, Event::Position { upto: Position(1) }, over);
