@@ -12,7 +12,7 @@
 use crate::{
     kept::{Held, Kept, Records, Slot},
     probe::{self, Point},
-    ring::{self, Entry, Located, Plan, Ring, Stamp},
+    ring::{self, Entry, Leaving, Located, Plan, Ring, Stamp},
 };
 use glidenfs_kernels::ownership::{
     NodeId, OwnerId, Position,
@@ -353,13 +353,13 @@ impl Owned {
 
     /// Let go of the entries the kernel lets leave, oldest first: `awaited`
     /// says whether an entry's request still has no answer, `unhandled` is the
-    /// first create the server has given no handle for. `lay` sees each entry
-    /// before it is unlinked.
+    /// first create the server has given no handle for. `lay` is told what each
+    /// entry leaves behind before it is unlinked.
     pub fn release(
         &mut self,
         unhandled: Option<Position>,
         awaited: impl Fn(&Stamp) -> bool,
-        mut lay: impl FnMut(&Entry) -> io::Result<()>,
+        mut lay: impl FnMut(Leaving) -> io::Result<()>,
     ) -> io::Result<()> {
         let durable = self.holder.base;
         let leaving: Vec<Position> = self
@@ -369,8 +369,8 @@ impl Owned {
             .map(|s| s.position)
             .collect();
         for position in &leaving {
-            if let Some(entry) = self.ring.entry(*position)? {
-                lay(&entry)?;
+            if let Some(leaving) = self.ring.leaving(*position)? {
+                lay(leaving)?;
             }
         }
         leaving

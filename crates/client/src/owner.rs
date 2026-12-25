@@ -10,7 +10,7 @@ use crate::{
     holder::{Draft, Owned},
     notices::Notices,
     probe::{self, Point},
-    ring::{Entry, Mount, Stamp},
+    ring::{Entry, Leaving, Mount, Stamp},
     sync::lock,
     tree::{Handle, Tree},
 };
@@ -579,9 +579,14 @@ impl State {
         let boot = self.owned.holder().boot;
         let tree = &mut self.tree;
         let awaited = |stamp: &Stamp| serving.awaits(boot, stamp);
-        self.owned.release(unhandled, awaited, |entry| {
-            let (time, change) = entry.change()?;
-            tree.lay(entry.stamp.position, entry.stamp.node, time, &change)
+        self.owned.release(unhandled, awaited, |leaving| match leaving {
+            Leaving::Write { stamp, time, end } => {
+                tree.lay_write(stamp.position, stamp.node, time, end)
+            }
+            Leaving::Read(entry) => {
+                let (time, change) = entry.change()?;
+                tree.lay(entry.stamp.position, entry.stamp.node, time, &change)
+            }
         })
     }
 }

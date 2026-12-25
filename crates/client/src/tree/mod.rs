@@ -883,21 +883,41 @@ impl Tree {
         change: &Change<'_>,
     ) -> io::Result<()> {
         for (node, role) in self.roles(object, change) {
-            let Some(known) = self.nodes.get(&node) else {
-                continue;
-            };
-            if known.record.laid >= position {
-                continue;
-            }
             let creation = matches!(change, Change::Create { .. }) && node == object;
-            self.record(node, |record| {
-                if !creation {
-                    record.base = effect::after(record.base, role, change, time);
-                }
-                record.laid = position;
+            self.lay_on(node, position, |base| match creation {
+                true => base,
+                false => effect::after(base, role, change, time),
             })?;
         }
         Ok(())
+    }
+
+    /// [`Tree::lay`] of a write that ends before byte `end`, which is all of
+    /// it that the record takes.
+    pub fn lay_write(
+        &mut self,
+        position: Position,
+        object: NodeId,
+        time: Time,
+        end: u64,
+    ) -> io::Result<()> {
+        self.lay_on(object, position, |base| effect::written(base, end, time))
+    }
+
+    fn lay_on(
+        &mut self,
+        node: NodeId,
+        position: Position,
+        after: impl FnOnce(Attr) -> Attr,
+    ) -> io::Result<()> {
+        let known = self.nodes.get(&node);
+        if known.is_none_or(|known| known.record.laid >= position) {
+            return Ok(());
+        }
+        self.record(node, |record| {
+            record.base = after(record.base);
+            record.laid = position;
+        })
     }
 }
 
