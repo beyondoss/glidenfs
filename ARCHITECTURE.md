@@ -730,7 +730,9 @@ All three Kerberos services are implemented (RFC 2203 §5.3.2): krb5 passes
 arguments and results unprotected under a signed header, krb5i signs them
 and krb5p wraps them with confidentiality (the reply token must carry the
 Sealed flag, RFC 4121 §4.2.2, and adds the request token's overhead, which
-is reserved like the MIC). Each export accepts a set of services
+is reserved like the MIC). krb5 is supported, as RFC 8881 §2.2.1.1.1.2 requires
+("NFSv4.1 clients and servers MUST support the Kerberos V5 security mechanism",
+audit row SN07), and the default export is AUTH_SYS, like EFS. Each export accepts a set of services
 (`glidenfs_kernels::admission::Services`, part of the `--krb5i` grant, launcher flag
 `--krb5-services krb5,krb5i,krb5p`, default `krb5i,krb5p`). A call under a
 refused service is not an RPC error: SEQUENCE and session operations run,
@@ -2216,9 +2218,12 @@ answered `Unplaced` by the server, not refused.
 **A lost change of a closed file is told later, once** (Linux's rule for a
 failed write back). Each file with a change the server does not hold when it is
 lost, whichever way, is marked in its node record. The next `fsync` of the
-file, through any open, answers `EIO` once, also one opened after the loss; a
-`close` or `fsync` that fails on an open the loss took counts as that. A `close`
-of a later open does not report it. The mark goes with the node, when the guest
+file, through any open, or the next `close` of one that may write, answers `EIO`
+once, also one opened after the loss; a `close` or `fsync` that fails on an open
+the loss took counts as that. A reader's `close` does not take it. Where the
+loss took the making of a file, or the server never named it, there may be
+nothing to open again: the folder that names it is marked too, and its `fsync`
+answers `EIO` once. The mark goes with the node, when the guest
 kernel forgets the file: a file never looked up again is told to nobody, and the
 loss is logged.
 

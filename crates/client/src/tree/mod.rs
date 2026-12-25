@@ -711,6 +711,27 @@ impl Tree {
         }
     }
 
+    /// The loss took the making of `node`, or the word of what was made: the
+    /// server may have no file a program could open to hear of it, so each
+    /// folder that names it has the error too, and up past folders the server
+    /// never named.
+    pub fn lose_in_folders(&mut self, node: NodeId) -> Result<()> {
+        let mut at = node;
+        for _ in 0..DEPTH {
+            let Some(known) = self.nodes.get(&at) else {
+                break;
+            };
+            for folder in known.record.parents.into_iter().filter(|p| p.0 != 0) {
+                self.lose(folder)?;
+            }
+            match self.parent(at) {
+                Some(folder) if self.handle(folder).is_none() => at = folder,
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the request `unique` is told that a change of `node` was lost:
     /// the first to ask is, and no other but its own rerun (`again`).
     pub fn told(&mut self, node: NodeId, unique: u64, again: bool) -> Result<bool> {

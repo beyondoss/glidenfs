@@ -568,7 +568,8 @@ impl State {
     }
 
     /// The log is lost: each file with a change the server does not hold
-    /// durably has an error nobody has seen.
+    /// durably has an error nobody has seen, and so has the folder of one that
+    /// may not be there to open again.
     fn lose_unsent(&mut self) -> io::Result<()> {
         let durable = self.owned.holder().base;
         let stamps = self.owned.ring().stamps();
@@ -576,6 +577,9 @@ impl State {
         let nodes: Vec<NodeId> = unsent.map(|stamp| stamp.node).collect();
         for node in nodes {
             self.tree.lose(node)?;
+            if self.unsynced.contains_key(&node) || self.tree.handle(node).is_none() {
+                self.tree.lose_in_folders(node)?;
+            }
         }
         Ok(())
     }

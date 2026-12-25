@@ -506,6 +506,22 @@ fn close_fails(file: File) -> io::Result<bool> {
     Ok(status.success())
 }
 
+/// Whether a program that opens `path` to write, and only closes it, is told
+/// EIO. The one descriptor is its own: a child closes what it inherits, and
+/// each such close is one the mount hears.
+fn writer_close_fails(path: &Path) -> io::Result<bool> {
+    let close = "import errno, os, sys\nfd = os.open(sys.argv[1], os.O_WRONLY)\ntry: os.close(fd)\nexcept OSError as e: raise SystemExit(0 if e.errno == errno.EIO else 1)\nraise SystemExit(2)";
+    let status = Command::new("python3")
+        .args(["-c", close])
+        .arg(path)
+        .status()?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(2) => Ok(false),
+        _ => Err(io::Error::other(format!("closing {path:?}: {status}"))),
+    }
+}
+
 fn eio(result: io::Result<()>) -> bool {
     result.is_err_and(|e| e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()))
 }
@@ -953,10 +969,16 @@ fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
     let (dirty, idle) = lost_files(holder)?;
     dirty.lock()?;
     let closed = File::create(holder.join("closed"))?;
+    let reopened = File::create(holder.join("reopened"))?;
     File::open(holder)?.sync_all()?;
+    let (_held, within_holder) = within(holder)?;
     let cut = dir.join("cut");
     fs::write(&cut, b"")?;
     dirty.write_all_at(b"unsent", 0)?;
+    reopened.write_all_at(b"unsent", 0)?;
+    drop(reopened);
+    // The server never hears of this one, so there is no file to open again.
+    fs::write(within_holder.join("unmade"), b"unsent")?;
     // Closed before anything is lost.
     closed.write_all_at(b"unsent", 0)?;
     drop(closed);
@@ -983,6 +1005,26 @@ fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
     closed.sync_all()?;
     File::open(holder.join("closed"))?.sync_all()?;
     println!("LENT a loss of a closed file is told once, to the next fsync");
+    let reopened = holder.join("reopened");
+    // A reader's close leaves it to be heard.
+    drop(File::open(&reopened)?);
+    check(
+        || "a later open: close".into(),
+        writer_close_fails(&reopened)?,
+    )?;
+    check(
+        || "a later open: close again".into(),
+        !writer_close_fails(&reopened)?,
+    )?;
+    File::open(&reopened)?.sync_all()?;
+    println!("LENT a loss is told once, to the close of a later writer");
+    let folder = File::open(holder)?;
+    check(
+        || "a file the server never named: its folder's fsync".into(),
+        eio(folder.sync_all()),
+    )?;
+    folder.sync_all()?;
+    println!("LENT the loss of a file never named is told once, to its folder");
     after_the_loss(holder, dirty, idle)?;
     check(
         || "the rival's file".into(),

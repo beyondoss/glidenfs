@@ -211,6 +211,11 @@ impl Mount {
                 }
             }
         }
+        // A writer's close says a loss nobody has heard of, as Linux's NFS
+        // client does. A reader's would take it unheard.
+        if self.client.writes(OpenId(file)) && self.told(asked)? {
+            return Ok(Reply::Fail(Errno::IO));
+        }
         Ok(Reply::Data(Vec::new()))
     }
 
@@ -224,7 +229,8 @@ impl Mount {
 
     /// Everything logged before the call is durable at the server: what is not
     /// owned was written stable. A loss since then, or one that took `file`,
-    /// fails it, and so does a loss of the file's changes nobody has heard of.
+    /// fails it, and so does a loss nobody has heard of: of the file's changes,
+    /// or, of a folder, of something made in it.
     pub(super) fn fsync(&self, asked: &mut Asked<'_, '_>, file: Option<u64>) -> Handled {
         if let Some(file) = file {
             // Read first: a loss after this is found below.
@@ -237,6 +243,8 @@ impl Mount {
             if lost {
                 return Ok(Reply::Data(Vec::new()));
             }
+        } else if self.told(asked)? {
+            return Ok(Reply::Fail(Errno::IO));
         }
         let noted = self.note(asked.unique).fsync;
         let (upto, losses, saved, seen) = {

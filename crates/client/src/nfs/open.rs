@@ -237,6 +237,14 @@ impl Client {
         }
     }
 
+    /// Whether the open `id` may write.
+    pub fn writes(&self, id: OpenId) -> bool {
+        let mut writes = false;
+        self.store
+            .with_open(id, &mut |open| writes = open.access != Access::Read);
+        writes
+    }
+
     /// Whether a loss took the open `id`: calls through it fail from then on.
     pub fn lost(&self, id: OpenId) -> bool {
         let losses = self.losses();
