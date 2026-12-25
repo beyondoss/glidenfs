@@ -1030,6 +1030,32 @@ fn what_an_earlier_boot_logged_is_sent_after_a_restart() -> io::Result<()> {
     until("all three", || far.ran(1) == [1, 2, 3])
 }
 
+/// An unmount right after a boot, with nothing unsent: the server still holds
+/// what the earlier boot was lent, which only the answer to HELLO tells.
+#[test]
+fn a_leave_before_hello_is_answered_gives_back_the_earlier_boots_grants() -> io::Result<()> {
+    let far = Far::new(Faults {
+        slow: Some((procedure::HELLO, Duration::from_millis(500))),
+        ..Faults::default()
+    });
+    let held = || !lock(&far.table).server.grants.is_empty();
+    let mut a = Sandbox::new(&far, "hellobye", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    assert!(held(), "the first boot was lent nothing");
+    let disk = std::mem::take(&mut a.folder);
+    drop(a);
+    let mut b = Sandbox::over(&far, 1, 1, memfd()?, disk, 0, Boot(2))?;
+    b.start();
+    assert!(b.link.leave());
+    assert!(!held(), "the earlier boot's grant is left to the lease");
+    Ok(())
+}
+
 /// The names of the log cannot be kept, as on a full disk: no HELLO is said,
 /// or a later mount could say the same boot number. Once they are, all goes on.
 #[test]
