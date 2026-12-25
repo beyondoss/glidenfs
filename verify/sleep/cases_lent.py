@@ -60,7 +60,7 @@ def lent(b, plant, cycles):
     L = b.launcher(list(vols.values()), plant=plant, flags=("--recovery", "--attested", "--owners"))
     serving(b, L, vols.values())
     b.boot(list(vols.values()), L)
-    outcomes = {}
+    outcomes, held = {}, set()  # a variant whose setup failed is red once, not awaited
     for (unsent, first, sleeps), v in vols.items():
         v.guest.run(HOLDER % v.port)
         if not sleeps:
@@ -68,7 +68,7 @@ def lent(b, plant, cycles):
     for key, v in vols.items():
         unsent, first, sleeps = key
 
-        def hold(v=v, unsent=unsent):
+        def hold(key=key, v=v, unsent=unsent):
             g = v.guest
             borrow(g, v)
             if unsent:
@@ -80,14 +80,17 @@ def lent(b, plant, cycles):
             else:
                 g.run(f"for n in {NAMES!r}: put(n, n.encode(), True)")
                 g.pause()
+            held.add(key)
         attempt(b, "lent", "borrowed-%s-%s-%s" % ("unsent" if unsent else "sent", first, "sleep" if sleeps else "awake"),
                 "the holder was lent the folder and %s" % ("wrote without the server" if unsent else "sent everything"), hold)
     mark = L.mark()
     for key, v in vols.items():
-        if key[2]:
+        if key in held and key[2]:
             L.wait_phase(v, "Asleep", 600)
     time.sleep(100)  # past the lease, on every volume, slept or not
     for key, v in vols.items():
+        if key not in held:
+            continue
         unsent, first, sleeps = key
         name = "%s-%s-%s" % ("unsent" if unsent else "sent", first, "sleep" if sleeps else "awake")
 
