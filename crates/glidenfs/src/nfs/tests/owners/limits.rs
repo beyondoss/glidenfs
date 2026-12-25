@@ -85,7 +85,6 @@ fn a_sync_waiting_for_one_owners_log_holds_up_no_other() -> Result<()> {
     let change = crate::sync::lock(&log)?;
     let (done, answered) = mpsc::channel();
     let answered = thread::scope(|scope| -> Result<bool> {
-        let change = change;
         scope.spawn(|| {
             let args = wire::SyncArgs {
                 session: wire::SessionId(holder.session),
@@ -147,7 +146,6 @@ fn the_sweep_leaves_a_busy_owner_for_later() -> Result<()> {
     let change = crate::sync::lock(&log)?;
     let (done, swept) = mpsc::channel();
     let swept = thread::scope(|scope| {
-        let change = change;
         scope.spawn(|| {
             owners.tick(&fixture.export);
             let _ = done.send(());
@@ -177,10 +175,8 @@ fn a_grant_with_no_mark_file_is_refused() -> Result<()> {
         let granted = fixture.grant(&mut holder).map(|granted| granted.is_some());
         let _ = done.send(granted);
     });
-    let granted = answered
-        .recv_timeout(SOON)
-        .map_err(|_| SERVERFAULT)
-        .expect("GRANT never answered");
+    // An error here: GRANT never answered.
+    let granted = answered.recv_timeout(SOON).map_err(|_| SERVERFAULT)?;
     assert!(!granted?, "granted with no mark file");
     Ok(())
 }
@@ -201,7 +197,7 @@ impl Pusher for Lending {
 
 /// An owner call answered into a buffer of the export's pool, as the server
 /// answers one.
-fn pooled<'a>(
+fn pooled(
     fixture: &Fixture,
     client: &mut Client,
     buffers: &Arc<Buffers>,
@@ -268,10 +264,11 @@ fn a_listing_stays_in_the_buffer_it_is_counted_as() -> Result<()> {
     let mut holder = owner(&fixture, &calls)?;
     let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
     let (nodes, pages) = walked(&fixture, &mut holder, grant)?;
-    assert_eq!(nodes, 1501);
+    // The export's root is what was lent: it, `lent` and the files.
+    assert_eq!(nodes, 1502);
     assert!(pages > 1, "small pages: {pages}");
     holder.bindings.pusher = Some(Arc::new(Lending::default()));
-    assert_eq!(walked(&fixture, &mut holder, grant)?, (1501, 1));
+    assert_eq!(walked(&fixture, &mut holder, grant)?, (1502, 1));
     Ok(())
 }
 
@@ -317,7 +314,7 @@ fn names_waits_for_a_buffer_its_handles_fit() -> Result<()> {
         })
     };
     let buffers = Arc::<Buffers>::default();
-    let mut send = |holder: &mut Client, args: &Output| -> Result<Option<Status>> {
+    let send = |holder: &mut Client, args: &Output| -> Result<Option<Status>> {
         let reply = pooled(&fixture, holder, &buffers, procedure::NAMES, args)?;
         let answer = Answer::<wire::NamesMade<'_>>::decode(&mut Input(&reply.0))
             .map_err(|_| crate::xdr::BAD_XDR)?;
