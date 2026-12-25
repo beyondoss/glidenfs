@@ -1,0 +1,47 @@
+#!/bin/bash
+# mount -t fuse.glidenfs gnfstest|gnfsscr DIR: the client under test, as a mount
+# helper for xfstests and the real programs. /sbin/mount.fuse.glidenfs, root.
+# gnfstest is the export on $SERVER, gnfsscr the one on $SERVER2 (/root/real.env).
+# The two names need two builds: the mount table's source is a constant of the
+# client, and xfstests finds and unmounts a mount by it.
+. /root/real.env
+dev=$1 dir=$2; shift 2
+opts=
+while [ $# -gt 0 ]; do case $1 in -o) opts=$2; shift 2 ;; *) shift ;; esac; done
+case $dev in
+gnfstest) srv=${EH_SERVER:-$SERVER} bin=/opt/eh/eh_mount name=test ;;
+gnfsscr) srv=$SERVER2 bin=/opt/eh/eh_mount_scr name=scr ;;
+*) echo "mount.fuse.glidenfs: unknown source $dev" >&2; exit 32 ;;
+esac
+# A second mount of one export on one machine has its own ring and log. The
+# mount point says so: mount(8) need not pass the environment on.
+case $dir in *mountpoint*) name=$name-${dir##*/} ;; *2) name=${name}2 ;; *rep) name=${name}rep ;; esac
+log=/var/tmp/eh/client-$name.log
+mkdir -p /var/tmp/eh/ring
+[ -z "$opts" ] || [ "$opts" = rw ] || echo "$(cut -d' ' -f1 /proc/uptime) EH-OPTS $opts $dir" >>$log
+# A remount (ro, rw) is the guest kernel's own, for any FUSE mount.
+case ,$opts, in *,remount,*)
+  mode=rw; case ,$opts, in *,ro,*) mode=ro ;; esac
+  # FUSE takes no option in a remount: none of the mounted ones either.
+  exec mount -i --options-mode ignore -o remount,$mode "$dir" ;; esac
+mountpoint -q "$dir" && { echo "mount.fuse.glidenfs: $dir is mounted" >&2; exit 32; }
+from=$(($(stat -c %s $log 2>/dev/null || echo 0) + 1))
+# One supervisor a ring: the one before may still be saying goodbye.
+setsid bash -c 'flock -w 60 "/run/eh-$0.lock" "$1" "$2" "/var/tmp/eh/ring/$0" "$3:2049" v000 2>&1 |
+  while IFS= read -r l; do read -r up _ </proc/uptime; printf "%s %s\n" "$up" "$l"; done >>"$4"' \
+  $name $bin "$dir" $srv $log </dev/null >/dev/null 2>&1 &
+for _ in $(seq 600); do mountpoint -q "$dir" && break; sleep 0.1; done
+mountpoint -q "$dir" || { echo "mount.fuse.glidenfs: not mounted: $(tail -3 $log)" >&2; exit 32; }
+timeout 120 stat "$dir/." >/dev/null || { echo "mount.fuse.glidenfs: no answer" >&2; exit 32; }
+# A folder is lent once something is made in it: ask for the root now, so that
+# what a test makes right in it is lent too.
+if [ "${EH_WARM:-1}" = 1 ]; then
+  mkdir "$dir/.eh-warm" 2>/dev/null && rmdir "$dir/.eh-warm"
+  for _ in $(seq 20); do
+    tail -c +$from $log | grep -q 'lent: grant' && exit 0
+    ls "$dir" >/dev/null 2>&1; sleep 0.1
+  done
+  echo "$(cut -d' ' -f1 /proc/uptime) EH-NOT-LENT-AT-MOUNT $dir" >>$log
+fi
+case ,$opts, in *,ro,*) exec mount -i --options-mode ignore -o remount,ro "$dir" ;; esac
+exit 0
