@@ -85,9 +85,10 @@ pub(super) fn program(dir: &Path) -> io::Result<()> {
         done.status.success(),
     )?;
     let alarms = String::from_utf8_lossy(&done.stdout).trim().to_owned();
+    // Those that come while a call waits are one to the program.
     check(
-        || format!("only {alarms} alarms"),
-        alarms.parse::<u32>().is_ok_and(|n| n > 10),
+        || format!("no alarm: {alarms:?}"),
+        alarms.parse::<u32>().is_ok_and(|n| n > 0),
     )?;
     println!("LENT {alarms} alarms failed no call; a kill took {killed:?}");
     Ok(())
