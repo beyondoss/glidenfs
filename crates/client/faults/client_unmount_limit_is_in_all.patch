@@ -1,15 +1,18 @@
 An unmount gives up after ten seconds in all, also while the server takes the log.
 lent: left
 diff --git a/crates/client/src/mount/own/host.rs b/crates/client/src/mount/own/host.rs
-index ab35923c..56c7f312 100644
+index ab35923c..8a1b13f0 100644
 --- a/crates/client/src/mount/own/host.rs
 +++ b/crates/client/src/mount/own/host.rs
-@@ -196,7 +196,7 @@ impl Mount {
+@@ -196,8 +196,9 @@ impl Mount {
              }
              let now = left();
              if now != last {
 -                (last, since) = (now, Instant::now());
+-            } else if since.elapsed() >= LEAVE {
 +                last = now;
-             } else if since.elapsed() >= LEAVE {
++            }
++            if since.elapsed() >= LEAVE {
                  return Some(format!("the server took nothing more for {LEAVE:?}"));
              }
+         }
