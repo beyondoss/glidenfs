@@ -101,10 +101,8 @@ impl Mount {
     /// a process's locks on a file are one set (POSIX).
     fn release_of(&self, node: NodeId, owner: LockOwner, cut: Range) -> Result<(), Step> {
         let mut state = self.owner.state();
-        for open in self.client.locals() {
-            if open.node == node.0 {
-                self.release_locks(&mut state, &open, owner, cut)?;
-            }
+        for open in self.client.locals_of(|of| of == node.0) {
+            self.release_locks(&mut state, &open, owner, cut)?;
         }
         Ok(())
     }

@@ -160,7 +160,12 @@ pub trait Store: Send + Sync {
     /// The slots that keep a request.
     fn kept(&self) -> Vec<(u32, Kept)>;
     /// Every open.
-    fn opens(&self) -> Vec<Opened>;
+    fn opens(&self) -> Vec<Opened> {
+        self.opens_if(&mut |_, _| true)
+    }
+    /// The opens `wanted` says of, told where each stands and the handle of its
+    /// file: no other is copied. It must not call the store.
+    fn opens_if(&self, wanted: &mut dyn FnMut(OpenState, &[u8]) -> bool) -> Vec<Opened>;
     /// Lend one open to `look`, which must not call the store. False if there
     /// is none.
     fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool;
@@ -219,8 +224,12 @@ impl Store for Memory {
             s.slots.iter().filter_map(kept).collect()
         })
     }
-    fn opens(&self) -> Vec<Opened> {
-        self.with(|s| s.opens.values().cloned().collect())
+    fn opens_if(&self, wanted: &mut dyn FnMut(OpenState, &[u8]) -> bool) -> Vec<Opened> {
+        self.with(|s| {
+            let opens = s.opens.values();
+            let wanted = opens.filter(|open| wanted(open.state, &open.handle));
+            wanted.cloned().collect()
+        })
     }
     fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool {
         self.with(|s| s.opens.get(&id).map(look).is_some())

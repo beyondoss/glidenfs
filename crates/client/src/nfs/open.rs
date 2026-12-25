@@ -228,7 +228,12 @@ impl Client {
 
     /// How many opens are kept.
     pub(crate) fn open_count(&self) -> usize {
-        self.store.opens().len()
+        let mut count = 0;
+        self.store.opens_if(&mut |_, _| {
+            count += 1;
+            false
+        });
+        count
     }
 
     /// Every open the server has, with the handle of its file.

@@ -165,10 +165,9 @@ impl Mount {
     /// with its grant, or forgotten if this closes it.
     fn at_server(&self, asked: &mut Asked<'_, '_>, call: &Call<'_>) -> Owned {
         let moved = self.taken(asked.node, call);
-        for open in self.client.locals() {
-            if moved.contains(&Some(NodeId(open.node))) {
-                self.give_back(GrantId(open.grant))?;
-            }
+        let of_moved = |node| moved.contains(&Some(NodeId(node)));
+        for open in self.client.locals_of(of_moved) {
+            self.give_back(GrantId(open.grant))?;
         }
         let Some(id) = through(call).map(OpenId) else {
             return Ok(None);

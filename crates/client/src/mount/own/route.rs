@@ -112,11 +112,7 @@ impl Mount {
         }
         let links = attr.map_or(1, |a| u64::from(a.links));
         if links == 0 {
-            let open = self
-                .client
-                .locals()
-                .into_iter()
-                .find(|open| open.node == node.0);
+            let open = self.client.locals_of(|of| of == node.0).into_iter().next();
             return Named {
                 names: Vec::new(),
                 links,

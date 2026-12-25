@@ -527,13 +527,11 @@ impl Store for NfsStore {
         all
     }
 
-    fn opens(&self) -> Vec<Opened> {
+    fn opens_if(&self, wanted: &mut dyn FnMut(OpenState, &[u8]) -> bool) -> Vec<Opened> {
         let state = lock(&self.0);
-        state
-            .by_id
-            .keys()
-            .filter_map(|id| state.opened(*id))
-            .collect()
+        let opens = state.by_id.iter();
+        let wanted = opens.filter(|(_, (_, record))| wanted(record.state, &record.handle));
+        wanted.filter_map(|(id, _)| state.opened(*id)).collect()
     }
 
     fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool {
