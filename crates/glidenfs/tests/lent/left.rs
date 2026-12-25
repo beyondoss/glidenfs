@@ -6,7 +6,7 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -87,14 +87,18 @@ pub(super) fn run(dir: &Path, server: u32, address: SocketAddr) -> io::Result<()
     let began = Instant::now();
     unmounted(dir, "e", e)?;
     let took = began.elapsed();
+    // On the server's own disk, now: the relay goes on carrying what it was
+    // given, which a guest that is deleted here would not.
+    let export = PathBuf::from(fs::read_to_string(dir.join("export"))?).join("v000");
+    for i in 0..BACKLOG {
+        let kept = fs::read_to_string(export.join("backlog").join(format!("{i}")));
+        check(
+            || format!("after the unmount, file {i} at the server: {kept:?}"),
+            kept.as_ref().is_ok_and(|kept| *kept == format!("{i}")),
+        )?;
+    }
     fs::remove_file(dir.join("slow"))?;
     check(|| format!("the unmount took only {took:?}"), took > LIMIT)?;
-    let f = mounted(dir, "f", address)?;
-    for i in 0..BACKLOG {
-        let read = fs::read_to_string(dir.join("f").join("backlog").join(format!("{i}")))?;
-        check(|| format!("file {i} has {read:?}"), read == format!("{i}"))?;
-    }
-    unmounted(dir, "f", f)?;
     println!("LENT unmounted after the server had taken it all, {took:?}");
     Ok(())
 }
