@@ -1,0 +1,12 @@
+sweep: mknod makes the caller's own
+--- a/crates/glidenfs/src/volume/disk/caller.rs
++++ b/crates/glidenfs/src/volume/disk/caller.rs
+@@ -144,7 +144,7 @@ pub(in crate::volume) fn mknod(
+     kind: fs::FileType,
+     mode: Mode,
+ ) -> rustix::io::Result<()> {
+-    who.run(|| fs::mknodat(dir, name, kind, mode, 0))
++    super::identity::AsServer::server().run(|| fs::mknodat(dir, name, kind, mode, 0))
+ }
+ 
+ /// Change the mode of a pinned non-symlink. O_PATH cannot be passed to

@@ -1,0 +1,12 @@
+sweep: symlink makes the caller's own
+--- a/crates/glidenfs/src/volume/disk/caller.rs
++++ b/crates/glidenfs/src/volume/disk/caller.rs
+@@ -134,7 +134,7 @@ pub(in crate::volume) fn symlink(
+     name: &[u8],
+     target: &[u8],
+ ) -> rustix::io::Result<()> {
+-    who.run(|| fs::symlinkat(target, dir, name))
++    super::identity::AsServer::server().run(|| fs::symlinkat(target, dir, name))
+ }
+ 
+ pub(in crate::volume) fn mknod(

@@ -32,28 +32,34 @@ pub struct Given {
     pub policy_changed: bool,
     /// A file the host removed while no server ran.
     pub gone: Option<u8>,
+    /// A file the disk fails to open again, though it is there.
+    pub unreadable: Option<u8>,
     /// A client the export no longer admits.
     pub peer_gone: Option<u8>,
 }
 
 /// Judge a resume against the state that was saved: each holding is as it
-/// was, unless its file is gone (revoked) or its peer is (dropped).
+/// was, saved revoked included, unless its peer is gone (dropped). A lock
+/// under an open saved revoked is revoked with it.
 pub fn judge(w: &mut World, image: &Image<u8>, given: Given) {
     for stateid in &image.stateids {
         if given.peer_gone == Some(index_of(stateid.client)) {
             continue;
         }
-        let file_gone = given.gone == Some(stateid.file);
+        let lost = |open: u64| {
+            image
+                .stateids
+                .iter()
+                .any(|s| s.other == open && matches!(s.held, HeldImage::Revoked { .. }))
+        };
         let now = w.state.states.get(stateid.other).map(|h| h.held.clone());
         let same = match (&stateid.held, now) {
             (HeldImage::Open { modes, .. }, Some(Held::Open { modes: kept, .. })) => {
-                !file_gone && (kept.access, kept.deny) == *modes
+                (kept.access, kept.deny) == *modes
             }
-            (HeldImage::Lock { open }, Some(Held::Lock { open: kept })) => {
-                !file_gone && *open == kept
-            }
+            (HeldImage::Lock { open }, Some(Held::Lock { open: kept })) => *open == kept,
+            (HeldImage::Lock { open }, Some(Held::Revoked { .. })) => lost(*open),
             (HeldImage::Revoked { .. }, Some(Held::Revoked { .. })) => true,
-            (_, Some(Held::Revoked { .. })) => file_gone,
             _ => false,
         };
         if !same {
@@ -64,7 +70,10 @@ pub fn judge(w: &mut World, image: &Image<u8>, given: Given) {
         let kept = image.stateids.iter().any(|s| {
             s.other == *id
                 && given.peer_gone != Some(index_of(s.client))
-                && given.gone != Some(s.file)
+                && matches!(s.held, HeldImage::Lock { open } if image
+                    .stateids
+                    .iter()
+                    .any(|o| o.other == open && matches!(o.held, HeldImage::Open { .. })))
         });
         if kept && !w.state.ranges_of(*id).any(|r| r == *range) {
             w.broke |= RESUMED_OTHERWISE;
@@ -97,6 +106,7 @@ impl Scenario {
                 rolled: false,
                 policy_changed: false,
                 gone: None,
+                unreadable: None,
                 peer_gone: None,
             };
             actions.push(Action::Start(plain));
@@ -108,6 +118,10 @@ impl Scenario {
                 for object in w.saved[file].image.files().into_keys() {
                     actions.push(Action::Start(Given {
                         gone: Some(object),
+                        ..plain
+                    }));
+                    actions.push(Action::Start(Given {
+                        unreadable: Some(object),
                         ..plain
                     }));
                 }
@@ -127,7 +141,9 @@ impl Scenario {
     pub(super) fn stop(&self, w: &mut World) {
         w.stops -= 1;
         w.down = true;
-        let Some(image) = w.state.image(w.now) else {
+        let disk = &w.disk;
+        let gone = |fd: &u8| disk.links(disk.inode_of(*fd)) == 0;
+        let Some(image) = w.state.image(w.now, gone) else {
             return;
         };
         w.saved.push(Saved {
@@ -188,7 +204,8 @@ impl Scenario {
             saved.image.clone(),
             admitted,
             |object, wanted: [bool; 2]| {
-                (disk.links(object) > 0).then(|| Opened {
+                let there = disk.links(object) > 0 && given.unreadable != Some(object);
+                there.then(|| Opened {
                     entry: Entry {
                         object,
                         kind: disk.inodes[&object].kind,
@@ -198,6 +215,14 @@ impl Scenario {
                 })
             },
         );
+        let Some(resumed) = resumed else {
+            if given.gone.is_none() && given.unreadable.is_none() {
+                w.broke |= RESUMED_OTHERWISE;
+            }
+            w.witness(Witness::ResumeRefused);
+            // As `export.rs` then does: the start after a kill.
+            return self.restart(w, true);
+        };
         w.state = resumed.state;
         self.close(w, &resumed.outcome.retired);
         for record in &mut w.disk.records {
@@ -209,7 +234,8 @@ impl Scenario {
         w.loaded.clear();
         w.epoch += 1;
         self.admit_all(w);
-        if resumed.revoked > 0 {
+        let revoked = |s: &crate::StateImage<u8>| matches!(s.held, HeldImage::Revoked { .. });
+        if saved.image.stateids.iter().any(revoked) {
             w.witness(Witness::ResumeRevoked);
         }
         if resumed.dropped > 0 {

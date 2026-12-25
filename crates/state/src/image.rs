@@ -6,8 +6,12 @@
 //! stateids it has.
 //!
 //! State does no I/O. The server writes the [`Image`] down, opens the files
-//! [`Image::files`] lists and hands them to [`State::resume`], which decides
-//! who is loaded and what is revoked.
+//! [`Image::files`] lists and hands them to [`State::resume`].
+//!
+//! What is certain and what is not do not look the same. An open whose file
+//! has no name left at the stop is saved revoked: nobody else can ever open
+//! it. Every other open must be made again, or nothing is resumed: a file
+//! that cannot be opened may still be there for another client to lock.
 
 use crate::holding::Locked;
 use crate::holding::{Grants, Held, Holding, Stored};
@@ -145,8 +149,6 @@ pub struct Resumed<T: Types> {
     pub records: Vec<Recovered>,
     /// Clients not loaded.
     pub dropped: usize,
-    /// Stateids loaded as revoked that were not.
-    pub revoked: usize,
     /// Descriptors State did not keep.
     pub outcome: Outcome<T>,
 }
@@ -155,7 +157,13 @@ impl<T: Types> State<T> {
     /// What a stop keeps, when the export is at rest: nothing runs or waits,
     /// no record is being written, no grace period runs and nothing failed.
     /// `None` otherwise, and the next instance starts with a grace period.
-    pub fn image(&self, now: u64) -> Option<Image<T::Object>> {
+    /// `gone` is asked for each open whether its file, given by the pin, has
+    /// no name left; no is the answer when that cannot be told.
+    pub fn image(
+        &self,
+        now: u64,
+        mut gone: impl FnMut(&T::Fd) -> bool,
+    ) -> Option<Image<T::Object>> {
         let resting = !self.failed
             && self.requests.is_empty()
             && self.reserved.idle()
@@ -176,7 +184,16 @@ impl<T: Types> State<T> {
             .states
             .iter()
             .filter(|(_, h)| of_kept(h.client))
-            .map(|(other, h)| state_image(other, h))
+            .map(|(other, h)| {
+                let mut image = state_image(other, h);
+                if matches!(h.held, Held::Open { .. })
+                    && self.nodes.get(h.file).is_some_and(|n| gone(&n.pin))
+                {
+                    // Its lock states are loaded revoked with it.
+                    image.held = HeldImage::Revoked { under: None };
+                }
+                image
+            })
             .collect();
         let ranges = stateids
             .iter()
@@ -196,18 +213,19 @@ impl<T: Types> State<T> {
     /// `image.time`. `admitted` says whether the export still admits a
     /// principal: a client of one it does not is not loaded, and its record
     /// goes. `open` is asked once for each open, with its file and whether
-    /// it read and wrote it. One it cannot give with those descriptors is
-    /// loaded revoked, with its lock states: its client is told (§8.5), and
-    /// nobody holds what it held. A client with a saved open or lock that
-    /// finds no room within `limits` is not loaded at all: its file is still
-    /// there for another to lock, so it starts again, as after a conflict.
+    /// it read and wrote it. `None` when one it is asked for is not given
+    /// with those descriptors: the saved state is then not to be served, and
+    /// the server starts with a grace period, in which each client reclaims
+    /// what it held. A client with a saved open or lock that finds no room
+    /// within `limits` is not loaded at all: its file is still there for
+    /// another to lock, so it starts again, as after a conflict.
     pub fn resume(
         limits: Limits,
         seed: u64,
         image: Image<T::Object>,
         admitted: impl Fn(&Principal) -> bool,
         mut open: impl FnMut(T::Object, [bool; 2]) -> Option<Opened<T>>,
-    ) -> Resumed<T> {
+    ) -> Option<Resumed<T>> {
         let recovery = Recovery {
             records: Vec::new(),
             deadline: image.time,
@@ -223,10 +241,9 @@ impl<T: Types> State<T> {
         }
         // Clients something of which found no room.
         let mut full = BTreeSet::new();
-        let mut opened = state.reopen(&mut outcome, &image, &mut open, &mut full);
-        let mut revoked = 0;
+        let mut opened = state.reopen(&mut outcome, &image, &mut open, &mut full)?;
         for stateid in &image.stateids {
-            revoked += usize::from(state.load_stateid(stateid, &mut opened, &mut full));
+            state.load_stateid(stateid, &mut opened, &mut full);
         }
         for (other, range) in image.ranges {
             let locked = state.states.get(other).and_then(|h| {
@@ -259,13 +276,12 @@ impl<T: Types> State<T> {
             outcome.retired.extend(fds.into_iter().flatten());
         }
         let records = state.resumed_records();
-        Resumed {
+        Some(Resumed {
             state,
             records,
             dropped,
-            revoked,
             outcome,
-        }
+        })
     }
 
     fn load_client(&mut self, time: u64, image: &ClientImage) -> bool {
@@ -310,15 +326,15 @@ impl<T: Types> State<T> {
             .is_ok()
     }
 
-    /// Admit the files of the loaded clients' opens. The descriptors of each
-    /// open whose file is there as it held it, by its `other`.
+    /// Admit the files of the loaded clients' opens: the descriptors of each,
+    /// by its `other`. `None` when one is not there as it was held.
     fn reopen(
         &mut self,
         out: &mut Outcome<T>,
         image: &Image<T::Object>,
         open: &mut impl FnMut(T::Object, [bool; 2]) -> Option<Opened<T>>,
         full: &mut BTreeSet<ClientId>,
-    ) -> BTreeMap<u64, [Option<T::Fd>; 2]> {
+    ) -> Option<BTreeMap<u64, [Option<T::Fd>; 2]>> {
         let mut found = BTreeMap::new();
         for stateid in &image.stateids {
             let HeldImage::Open { fds: wanted, .. } = stateid.held else {
@@ -327,40 +343,39 @@ impl<T: Types> State<T> {
             let Some(who) = self.clients.owner(stateid.client).cloned() else {
                 continue;
             };
-            let Some(Opened { entry, mut fds }) = open(stateid.file, wanted) else {
-                continue;
-            };
+            let Opened { entry, mut fds } = open(stateid.file, wanted)?;
             let whole = entry.object == stateid.file
                 && wanted
                     .iter()
                     .zip(&fds)
                     .all(|(wanted, fd)| !wanted || fd.is_some());
+            if !whole {
+                return None;
+            }
             for (fd, wanted) in fds.iter_mut().zip(wanted) {
-                if !wanted || !whole {
+                if !wanted {
                     out.retired.extend(fd.take());
                 }
             }
-            if !whole {
-                out.retired.push(entry.fd);
-            } else if self.admit_entry(out, &who, entry).is_ok() {
+            if self.admit_entry(out, &who, entry).is_ok() {
                 found.insert(stateid.other, fds);
             } else {
                 out.retired.extend(fds.into_iter().flatten());
                 full.insert(stateid.client);
             }
         }
-        found
+        Some(found)
     }
 
-    /// Load one stateid. Returns whether it was revoked here.
+    /// Load one stateid.
     fn load_stateid(
         &mut self,
         image: &StateImage<T::Object>,
         opened: &mut BTreeMap<u64, [Option<T::Fd>; 2]>,
         full: &mut BTreeSet<ClientId>,
-    ) -> bool {
+    ) {
         let Some(who) = self.clients.owner(image.client).cloned() else {
-            return false;
+            return;
         };
         let held = match image.held {
             HeldImage::Open {
@@ -373,7 +388,8 @@ impl<T: Types> State<T> {
                     grants: Grants::of(granted_access, granted_deny),
                     fds,
                 },
-                None => Held::Revoked { under: None },
+                // Its client is in `full` and is not loaded.
+                None => return,
             },
             // Opens come first: a lock state's `other` is above its open's.
             HeldImage::Lock { open } => match self.states.get(open).map(|h| &h.held) {
@@ -382,8 +398,6 @@ impl<T: Types> State<T> {
             },
             HeldImage::Revoked { under } => Held::Revoked { under },
         };
-        let newly = matches!(held, Held::Revoked { .. })
-            && !matches!(image.held, HeldImage::Revoked { .. });
         let holding = Holding {
             client: image.client,
             file: image.file,
@@ -396,10 +410,9 @@ impl<T: Types> State<T> {
         } else if !matches!(held, Held::Revoked { .. }) {
             full.insert(image.client);
         }
-        newly
     }
 
-    /// The record of each loaded client that has one. A file gone at start
+    /// The record of each loaded client that has one. A file gone at the stop
     /// costs a client nothing of it: nobody can hold a file that no longer
     /// exists.
     fn resumed_records(&mut self) -> Vec<Recovered> {

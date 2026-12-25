@@ -214,7 +214,7 @@ fn resumes() -> Vec<Scenario> {
         &[
             Witness::Resumed,
             Witness::ImageRefused,
-            Witness::ResumeRevoked,
+            Witness::ResumeRefused,
             Witness::ResumeDropped,
         ],
     );
@@ -232,9 +232,10 @@ fn resumes() -> Vec<Scenario> {
     s.errors = 2;
     all.push(s);
 
-    // A file goes while no server runs. Its holder then does what the Linux
-    // client does: tests its opens, frees the revoked one alone, and locks
-    // another file. `mut_free_keeps_locks` and `mut_revoked_uncounted`.
+    // A file is removed while open, before the stop. Its holder then does
+    // what the Linux client does: tests its opens, frees the revoked one
+    // alone, and locks another file. `mut_free_keeps_locks`,
+    // `mut_revoked_uncounted` and `mut_resume_gone_not_saved`.
     let mut s = base(
         "resume-lost",
         1,
@@ -261,9 +262,91 @@ fn resumes() -> Vec<Scenario> {
         call(0, 0, 1, &[open(A, BOTH, 0)]),
         call(0, 0, 2, &[PF0, lock(held(1), 0, 4)]),
         call(0, 0, 3, &[open(B, BOTH, 0)]),
+        call(0, 0, 4, &[remove(A)]),
     ];
     s.stops = 1;
     s.errors = 1;
+    all.push(s);
+
+    // A file is removed while open, and after the restart its holder's next
+    // OPEN fails on the disk, then succeeds: what it is then given it may
+    // reclaim, the loss unacknowledged.
+    let mut s = base(
+        "resume-lost-failed-open",
+        1,
+        vec![
+            restarted(call(0, 0, 1, &[PF1, open_fh(READ, 0)])),
+            after(1, restarted(call(0, 0, 2, &[PF1, open_fh(READ, 0)]))),
+        ],
+        &[
+            Witness::Resumed,
+            Witness::ResumeRevoked,
+            Witness::OpenFailed,
+            Witness::Opened,
+        ],
+    );
+    s.setup = vec![
+        call(0, 0, 1, &[open(A, WRITE, 0)]),
+        call(0, 0, 2, &[remove(A)]),
+    ];
+    s.recovery = Some(&[]);
+    s.stops = 1;
+    s.errors = 1;
+    s.crashes = 0;
+    all.push(s);
+
+    // A client holds a write lock, and the disk may fail the reopen of its
+    // file at the resume. Another wants the same lock, and the server is
+    // killed after that: the holder reclaims, and never do two hold it.
+    // `mut_resume_unopened_revoked`.
+    let relock = Op::Lock {
+        locker: Locker::New {
+            open: StateId::CURRENT,
+            owner: owner(),
+        },
+        offset: 0,
+        length: 4,
+        write: true,
+        reclaim: true,
+    };
+    let reclaim = [PF0, reclaim_open(BOTH, 0), relock, Op::ReclaimComplete];
+    let mut s = base(
+        "resume-unreadable",
+        2,
+        vec![
+            restarted(call(
+                1,
+                0,
+                1,
+                &[
+                    Op::ReclaimComplete,
+                    PF0,
+                    open_fh(BOTH, 0),
+                    lock(StateId::CURRENT, 0, 4),
+                ],
+            )),
+            restarted(call(0, 0, 1, &reclaim)),
+            Spec {
+                epoch: 2,
+                ..call(0, 0, 1, &reclaim)
+            },
+        ],
+        &[Witness::Resumed, Witness::ResumeRefused, Crashed, Reclaimed],
+    );
+    s.setup = vec![call(
+        0,
+        0,
+        1,
+        &[
+            Op::ReclaimComplete,
+            open(A, BOTH, 0),
+            lock(StateId::CURRENT, 0, 4),
+        ],
+    )];
+    s.complete = false;
+    s.recovery = Some(&[]);
+    s.stops = 1;
+    s.errors = 0;
     all.push(s);
 
     // A sleeper stays one across the restart, and is ended by a conflict
