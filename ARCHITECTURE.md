@@ -2145,7 +2145,8 @@ given back at once, as one recalled that is not held.
 
 **The small kernels.** [`redo`](crates/kernels/src/ownership/redo.rs): where a
 batch of name entries ends and what a repeat does with each after a restart;
-the mark, which only moves forward; what is left of keeping an open file whose
+the mark, which only moves forward, but for the one cut after a restart (below);
+what is left of keeping an open file whose
 last name goes; what to do with an id that has no place.
 [`valid`](crates/kernels/src/ownership/valid.rs): how much of the server's copy
 of a file with unsent changes still counts, computed from the log.
@@ -2182,6 +2183,20 @@ first alone, since the data before it may not be written out. A sync therefore
 writes no ownership table, and after a restart a log is saved as far as the
 larger of the table and the mark say, except after a failed flush, where the
 table's word stands.
+
+**After a crash.** A guest that crashed may have lost the end of its log, which
+is never flushed, so the mark of a restarted server can speak of changes nobody
+has, at positions new work will take. HELLO says where the holder's log ends,
+and before anything is repeated the stored mark is taken back to that, never
+past what is saved, and synced (`redo::cut`). A new boot is greeted only once
+all the server applied is durable, so the holder takes that position as it is
+and waits for no handle of a create at or before it (`holder::waits`). Nor does
+it wait for one the server answers as taken without giving
+(`holder::never_named`): the object has gone, and no later answer would have it.
+A HELLO or GRANT that answers short of what the holder already had as durable
+means the server's disk or table went back, and is a loss
+(`holder::rolled_back`). Of the logs set aside after losses only the latest is
+kept.
 
 **Who may be lent a folder.** Under a grant no permission is asked, so the
 server lends only where plain NFS already takes the client's ids as claimed:

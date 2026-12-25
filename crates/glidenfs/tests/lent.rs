@@ -6,6 +6,8 @@
 #![allow(clippy::disallowed_methods, reason = "a test makes its own trees")]
 #[path = "client/counts.rs"]
 mod counts;
+#[path = "lent/crashed.rs"]
+mod crashed;
 #[path = "lent/crossed.rs"]
 mod crossed;
 #[path = "lent/full.rs"]
@@ -585,8 +587,13 @@ fn answered(mut from: TcpStream, mut to: TcpStream, cut: &Path, kept: &AtomicBoo
         while cut.exists() {
             thread::sleep(Duration::from_millis(50));
         }
+        let was_kept = kept.load(Ordering::Acquire);
         while kept.load(Ordering::Acquire) && held.exists() {
             thread::sleep(Duration::from_millis(5));
+        }
+        // `drop` there as it is let go: what was kept back never arrives.
+        if was_kept && cut.with_file_name("drop").exists() {
+            break;
         }
         kept.store(false, Ordering::Release);
         if to
@@ -670,7 +677,12 @@ const SHARDS: [&[&str]; 4] = [
         "signalled",
         "left",
         "reboot",
+        "cutshort",
         "forgotten",
+        // These restart the server, after the phases that borrow through the
+        // first two mounts.
+        "unread",
+        "bothcrashed",
         "named",
         "guestfull",
     ],
@@ -842,9 +854,18 @@ fn parent() -> io::Result<()> {
         unmounted(&dir, "g", g)?;
         signal_server(&server.id().to_string(), Signal::CONT)?;
         fs::write(dir.join("boot-g"), "the second boot")?;
-        let g = mounted(&dir, "g", server.address())?;
+        let said = dir.join("said-g");
+        let g = mounted_saying(&dir, "g", server.address(), Some(File::create(&said)?))?;
         rare::run(&dir, "after-reboot", server.id())?;
         unmounted(&dir, "g", g)?;
+        let said = fs::read_to_string(said)?;
+        check(
+            || format!("the unmount after a boot: {said}"),
+            !said.contains("without a goodbye"),
+        )?;
+    }
+    if wanted("cutshort") {
+        crashed::cut_short(&dir, server.address(), server.id())?;
     }
     if wanted("forgotten") {
         rare::run(&dir, "before-forgotten", server.id())?;
@@ -877,6 +898,15 @@ fn parent() -> io::Result<()> {
             status.success(),
         )?;
         rare::run(&dir, "after-forgotten", server.id())?;
+    }
+    if wanted("unread") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let u = mounted(&dir, "u", way)?;
+        crashed::unread(&dir, &mut server)?;
+        unmounted(&dir, "u", u)?;
+    }
+    if wanted("bothcrashed") {
+        crashed::both(&dir, &mut server)?;
     }
     // Last: a mount that has gone leaves what it holds to its lease.
     if wanted("named") {

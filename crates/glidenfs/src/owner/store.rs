@@ -115,7 +115,27 @@ impl Store {
     /// the data up to `reached`, it is on disk on return and says that `reached`
     /// is saved.
     pub(super) fn mark(&self, owner: OwnerId, reached: Position, sync: bool) -> io::Result<()> {
-        let new = redo::marked(self.mark_of(owner)?, reached, sync);
+        self.set_mark(
+            owner,
+            redo::marked(self.mark_of(owner)?, reached, sync),
+            sync,
+        )
+    }
+
+    /// The mark of `owner`, whose log a restarted server is told ends at `end`:
+    /// taken back to that where it says more ([`redo::cut`]), on disk on
+    /// return.
+    pub(super) fn mark_within(&self, owner: OwnerId, end: Position) -> io::Result<Mark> {
+        let old = self.mark_of(owner)?;
+        let new = redo::cut(old, end);
+        if new.position == old.position {
+            return Ok(old);
+        }
+        self.set_mark(owner, new, true)?;
+        Ok(new)
+    }
+
+    fn set_mark(&self, owner: OwnerId, new: Mark, sync: bool) -> io::Result<()> {
         let mut bytes = [0; 24];
         bytes[..8].copy_from_slice(&new.position.0.to_be_bytes());
         bytes[8..16].copy_from_slice(&new.saved.0.to_be_bytes());

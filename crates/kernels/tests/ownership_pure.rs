@@ -387,6 +387,18 @@ fn a_holder_takes_no_create_as_applied_without_its_handle() {
     assert_eq!(heard(9, 5, Some(5)), 9);
 }
 
+/// A create is waited for only past what is durable; no handle comes for one
+/// the server says it took and names none for; and a server that answers short
+/// of what it had saved has lost it.
+#[test]
+fn what_is_past_waiting_for_and_what_is_rolled_back() {
+    assert!(holder::waits(Position(5), Position(4)) && !holder::waits(Position(5), Position(5)));
+    let never = |taken, named| holder::never_named(Position(5), Position(taken), named);
+    assert!(never(5, false) && never(9, false) && !never(4, false) && !never(9, true));
+    let back = |said, known| holder::rolled_back(Position(said), Position(known));
+    assert!(back(3, 4) && !back(4, 4) && !back(5, 4));
+}
+
 /// A client that keeps working in a folder asks for it while its own request is
 /// there.
 #[test]

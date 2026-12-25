@@ -40,6 +40,8 @@ impl Talk {
     /// Nothing is held, unsent, or still on its way to or from the server.
     pub(in crate::link) fn gone(&self, owner: &Owner) -> bool {
         self.releasing.is_empty()
+            // Also what an earlier boot was lent and the server still counts.
+            && self.given.grants.is_empty()
             && !self
                 .asked
                 .values()
@@ -55,7 +57,20 @@ impl Talk {
             let kept = h.grants.iter().filter(|g| g.recalled.is_none());
             kept.map(|g| g.number).collect()
         });
-        for number in kept {
+        // A grant of an earlier boot is held by the server and not here: the
+        // kernel gives it back once nothing of it is unsent.
+        let earlier: Vec<GrantId> = owner.holder(|h| {
+            let here = |n: &GrantId| h.grants.iter().any(|g| g.number == *n);
+            // Asked about only once it can go: each asking wakes the sender.
+            let unsent = |n: &GrantId| h.entries.iter().any(|e| e.number == *n || e.linked);
+            let elsewhere = self.given.grants.iter();
+            elsewhere
+                .filter(|n| !here(n) && !unsent(n))
+                .filter(|n| !self.releasing.contains(n))
+                .copied()
+                .collect()
+        });
+        for number in kept.into_iter().chain(earlier) {
             self.event(owner, host, Event::Recalled { number })?;
         }
         Ok(())

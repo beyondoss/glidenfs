@@ -1,0 +1,40 @@
+A new boot's greeting is held short of a create with no handle, and that one is waited for: after a guest crash the log sticks.
+lent: reboot
+diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
+index a7f63061..b9b638c8 100644
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -1090,7 +1090,7 @@ impl Talk {
+         if let Some(create) = create
+             && never_named(create, upto, !applied.made.is_empty())
+         {
+-            owner.unnamed(create);
++            let _ = create;
+         }
+         probe::at(probe::Point::Applied, 0);
+         self.event(owner, host, Event::Position { upto })
+diff --git a/crates/client/src/owner.rs b/crates/client/src/owner.rs
+index db040c8d..88211e3f 100644
+--- a/crates/client/src/owner.rs
++++ b/crates/client/src/owner.rs
+@@ -479,7 +479,10 @@ impl State {
+             // sent again, so no handle of it is waited for.
+             Event::Greeted { boot, upto } => {
+                 self.said = upto;
+-                Event::Greeted { boot, upto }
++                Event::Greeted {
++                    boot,
++                    upto: self.bounded(upto),
++                }
+             }
+             other => other,
+         }
+@@ -581,7 +584,7 @@ impl State {
+         if self.swept != durable {
+             self.swept = durable;
+             self.unsynced.retain(|_, create| *create > durable);
+-            self.unhandled.retain(|create, _| waits(*create, durable));
++            let _ = waits(durable, durable);
+         }
+         let unhandled = self.unhandled.keys().next().copied();
+         let serving = &self.serving;

@@ -415,7 +415,7 @@ def record(a, seed, w):
     assert not differences(last, got), f"the run without a cut is already wrong: {differences(last, got)[:6]}"
     made = [[i, script.made_at[i], n.handle.hex()] for i, n in script.made.items() if n.handle is not None]
     had = {str(k): sorted(v) for k, v in script.had.items()}
-    json.dump(dict(seed=seed, entries=entries, groups=groups, made=made, had=had), open(w / "record.json", "w"))
+    json.dump(dict(seed=seed, grant=grant, entries=entries, groups=groups, made=made, had=had), open(w / "record.json", "w"))
     print(f"seed {seed}: recorded {len(entries)} changes in {len(groups)} groups, {counts['syncs']} syncs, "
           f"{counts['unplaced']} unplaced, {counts['neighbour']} journal commits by a neighbour", flush=True)
 
@@ -486,7 +486,8 @@ def check_cut(a, w, rec, log, sectorsize, c, variant, n, port):
             res["not_run"] = str(e)[:600]
             return res
         client = holder.Holder(port, OWNER, NAME)
-        kind, applied = retry(client.hello)
+        # The holder's log ends with the last group it had made.
+        kind, applied = retry(lambda: client.hello(last))
         if "granted" in marks and kind != "restarted":
             res["problems"].append(f"HELLO answered {kind} though a grant had been answered")
         if applied < synced:
@@ -507,10 +508,9 @@ def check_cut(a, w, rec, log, sectorsize, c, variant, n, port):
             send = [e for e in ring if e["seq"] > applied]
             res["resent"] = len(send)
             if send:
-                # The grant of the recording: the server's numbering starts at 1.
-                grant = 1
+                # The grant of the recording: the server's table has it.
                 for e in send:
-                    apply(client, grant, e["seq"], e["change"], e["refs"], rec["had"], res)
+                    apply(client, rec["grant"], e["seq"], e["change"], e["refs"], rec["had"], res)
             if last:
                 retry(lambda: client.sync(max(last, applied), 0))
         got, private = observe(mnt)
