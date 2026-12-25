@@ -2,12 +2,12 @@ A folder another is using is lent.
 verus: refused
 --- a/crates/kernels/src/ownership/server/lend.rs
 +++ b/crates/kernels/src/ownership/server/lend.rs
-@@ -132,7 +132,7 @@
-                 0 <= k < i ==> (#[trigger] nodes@[k])@.len() > 0 && !covers(node@, nodes@[k]@),
-         decreases nodes.len() - i,
-     {
--        if nodes[i].len() == 0 || is_covered(node, &nodes[i]) {
-+        if nodes[i].len() == 0 || is_covered(node, &nodes[i]) && i > i {
-             return false;
+@@ -237,7 +237,7 @@ pub fn used_to(nodes: &Vec<Node>, chain: &Node) -> (result: (Option<usize>, u64)
+                 assert(chain@.subrange(0, d)[same as int] == node@[same as int]);
+             }
          }
-         i += 1;
+-        if same > far {
++        if same > far && i > i {
+             far = same;
+             assert(covers(chain@.subrange(0, far as int), nodes@[i as int]@));
+         }
