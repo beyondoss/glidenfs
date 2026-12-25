@@ -2392,7 +2392,13 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   the mount. It is the log's owner id as the first worker found it, kept in the
   memory that survives a worker: after a loss the log gets a new id, and a
   client under a new name would be given none of its opens back after a server
-  restart.
+  restart. Its verifier is the mount's too: the next mount of the same log ends
+  whatever an earlier one left at the server. With one verifier for a whole
+  boot, one mount that died without its goodbye kept its session for good, and
+  every later unmount was refused NFS4ERR_CLIENTID_BUSY.
+* **A lent folder's times** are the ones the volume keeps: each grant says the
+  oldest and newest second its file system holds, and a time set outside them
+  is the nearer of the two there, as it will be once given back.
 * **A server restart** gets a new session, and the opens and locks are
   reclaimed in grace. A request that may have run on the old server and is not
   harmless to repeat answers `Indeterminate`. An open that cannot be reclaimed

@@ -149,8 +149,8 @@ pub struct Config {
     pub route: Route,
     /// co_ownerid: names this client at the server.
     pub owner: Vec<u8>,
-    /// co_verifier: the same for every process of one boot of the sandbox, new
-    /// after a reboot, which ends the old boot's opens and locks.
+    /// co_verifier: the same for every process of one mount, new at the next,
+    /// which ends the earlier mount's sessions, opens and locks.
     pub verifier: u64,
     /// Slots asked for, and so the most requests out at once.
     pub slots: u32,

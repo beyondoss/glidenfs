@@ -328,6 +328,8 @@ fn handle(
                     node: List::new(chain.iter().take(depth).map(|n| n.0).collect())
                         .unwrap_or_default(),
                     ids: u32::MAX,
+                    oldest: i64::MIN.cast_unsigned(),
+                    newest: i64::MAX.cast_unsigned(),
                     keeps: 1 << 20,
                     room: Room {
                         opens: 1 << 20,

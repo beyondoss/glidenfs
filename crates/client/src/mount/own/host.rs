@@ -174,9 +174,17 @@ impl Mount {
             .counts
             .left_unfinished
             .fetch_add(1, Ordering::Relaxed);
+        let given_back = self
+            .owner
+            .holder(|h| h.grants.is_empty() && h.entries.is_empty());
+        let left = if given_back {
+            "every change was taken and every grant given back"
+        } else {
+            "the lease ends what is held, and what was not sent stays in the log"
+        };
         log(format_args!(
-            "unmounted without a goodbye ({why}); the lease ends what is held, \
-             and what was not fsynced stays in the log"
+            "unmounted without a goodbye ({why}); the server keeps this client \
+             until its lease ends; {left}"
         ));
     }
 

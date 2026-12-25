@@ -3,7 +3,7 @@
 use super::Record;
 use glidenfs_kernels::ownership::{
     Boot, CrossId, GrantId, LockId, Millis, Node, NodeId, Position,
-    holder::{self, Crossing, Given, Holder, Lock, Room},
+    holder::{self, Crossing, Given, Holder, Lock, Room, Times},
 };
 use glidenfs_wire::{
     codec::Xdr,
@@ -107,6 +107,7 @@ impl<'a> Xdr<'a> for Held {
             cap_bytes,
             given,
             ids,
+            times,
             keeps,
         } = &self.0;
         for number in [
@@ -132,6 +133,8 @@ impl<'a> Xdr<'a> for Held {
             given.own_call,
             given.server,
             *keeps,
+            times.oldest.cast_unsigned(),
+            times.newest.cast_unsigned(),
         ] {
             out.quad(number);
         }
@@ -155,7 +158,7 @@ impl<'a> Xdr<'a> for Held {
     }
 
     fn decode(x: &mut Input<'a>) -> Coded<Self> {
-        let mut numbers = [0; 21];
+        let mut numbers = [0; 23];
         for number in &mut numbers {
             *number = x.quad()?;
         }
@@ -181,6 +184,8 @@ impl<'a> Xdr<'a> for Held {
             own_call,
             server,
             keeps,
+            oldest,
+            newest,
         ] = numbers;
         let (lost, rejoining, ids) = (x.boolean()?, x.boolean()?, x.word()?);
         Ok(Self(Holder {
@@ -219,6 +224,10 @@ impl<'a> Xdr<'a> for Held {
             cap_entries,
             cap_bytes,
             ids,
+            times: Times {
+                oldest: oldest.cast_signed(),
+                newest: newest.cast_signed(),
+            },
             keeps,
             given: Given {
                 opens_room,

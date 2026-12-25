@@ -169,6 +169,8 @@ fn instance_epoch(recovery: Option<&recovery::Index>) -> io::Result<([u8; 8], u6
 pub(crate) struct Volume {
     root: Root,
     max_file_size: u64,
+    /// [`Self::time_range`], once asked.
+    times: OnceLock<(i64, i64)>,
     /// The `maxread` and `maxwrite` this export advertises.
     max_transfer: u32,
     recovery: Option<recovery::Index>,
@@ -346,6 +348,7 @@ impl Volume {
         Ok(Self {
             root,
             max_file_size,
+            times: OnceLock::new(),
             max_transfer: crate::limits::TRANSFER,
             identity_key,
             identity: match disk::identity::owned() {
@@ -381,6 +384,15 @@ impl Volume {
         })
     }
     /// The helper a confined process was handed.
+    /// The oldest and newest whole seconds since 1970 the volume keeps of a
+    /// file's times ([`disk::entry::time_range`]).
+    pub(crate) fn time_range(&self) -> Result<(i64, i64)> {
+        if let Some(range) = self.times.get() {
+            return Ok(*range);
+        }
+        let range = disk::entry::time_range(&AsServer::server(), &self.root.file)?;
+        Ok(*self.times.get_or_init(|| range))
+    }
     pub(crate) fn use_opener(&mut self, opener: Opener) {
         self.opener = OnceLock::from(opener);
     }

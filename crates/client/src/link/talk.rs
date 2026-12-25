@@ -10,7 +10,7 @@ use super::{Adoption, Ended, File, Host, Identity, restart::Restart, rpc};
 use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
-    holder::{Due, Event, Holder, Room, Tell, log_end, next_due},
+    holder::{Due, Event, Holder, Room, Tell, Times, log_end, next_due},
 };
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
@@ -1131,6 +1131,10 @@ impl Talk {
             generation,
             room,
             ids: granted.ids,
+            times: Times {
+                oldest: granted.oldest.cast_signed(),
+                newest: granted.newest.cast_signed(),
+            },
             keeps: granted.keeps,
         };
         self.event(owner, host, event)

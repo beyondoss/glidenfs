@@ -1430,6 +1430,10 @@ impl World {
             } => holder::Event::Granted {
                 // Of the rest, more than any scenario uses.
                 ids: u32::MAX,
+                times: holder::Times {
+                    oldest: i64::MIN,
+                    newest: i64::MAX,
+                },
                 // No change of the model keeps a deleted file.
                 keeps: 0,
                 room: holder::Room {

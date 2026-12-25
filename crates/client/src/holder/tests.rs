@@ -150,6 +150,10 @@ impl Sandbox {
             sent: Millis(now),
             generation: 0,
             ids: u32::MAX,
+            times: holder::Times {
+                oldest: i64::MIN,
+                newest: i64::MAX,
+            },
             keeps: 1 << 20,
             room,
         };
