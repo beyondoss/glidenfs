@@ -1,0 +1,12 @@
+sweep: mkdir makes the caller's own
+--- a/crates/glidenfs/src/volume/disk/caller.rs
++++ b/crates/glidenfs/src/volume/disk/caller.rs
+@@ -125,7 +125,7 @@ pub(in crate::volume) fn mkdir(
+     name: &[u8],
+     mode: Mode,
+ ) -> rustix::io::Result<()> {
+-    who.run(|| fs::mkdirat(dir, name, mode))
++    super::identity::AsServer::server().run(|| fs::mkdirat(dir, name, mode))
+ }
+ 
+ pub(in crate::volume) fn symlink(

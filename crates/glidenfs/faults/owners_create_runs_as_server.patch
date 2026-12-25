@@ -1,30 +1,12 @@
-sweep: reclaim of a read-only file
+sweep: create open makes the caller's own
 --- a/crates/glidenfs/src/volume/disk/caller.rs
 +++ b/crates/glidenfs/src/volume/disk/caller.rs
-@@ -79,7 +79,7 @@
- 
- /// Whether the user may make a name in `dir`, asked before anything is staged.
- pub(in crate::volume) fn may_create_in(who: &AsCaller<'_>, dir: &File) -> Result<()> {
--    who.run(|| {
-+    super::identity::AsServer::server().run(|| {
-         Ok(fs::accessat(
-             dir,
-             c".",
-@@ -91,7 +91,7 @@
- 
- /// A file with no name yet, in `dir`.
- pub(in crate::volume) fn tmpfile(who: &AsCaller<'_>, dir: &File) -> Result<File> {
--    who.run(|| {
-+    super::identity::AsServer::server().run(|| {
-         Ok(File::from(fs::openat2(
-             dir,
-             c".",
-@@ -108,7 +108,7 @@
-     name: &[u8],
-     mode: Mode,
- ) -> rustix::io::Result<()> {
--    who.run(|| fs::mkdirat(dir, name, mode))
-+    super::identity::AsServer::server().run(|| fs::mkdirat(dir, name, mode))
+@@ -116,7 +116,7 @@ pub(in crate::volume) fn create_new(
+         _ => OFlags::RDWR,
+     };
+     let flags = access | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+-    who.run(|| Ok(File::from(fs::openat2(dir, name, flags, mode, RESOLVE)?)))
++    super::identity::AsServer::server().run(|| Ok(File::from(fs::openat2(dir, name, flags, mode, RESOLVE)?)))
  }
  
- pub(in crate::volume) fn symlink(
+ pub(in crate::volume) fn mkdir(

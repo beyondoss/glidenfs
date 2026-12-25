@@ -1,0 +1,12 @@
+sweep: link a file the stranger may not use
+--- a/crates/glidenfs/src/volume/disk/caller.rs
++++ b/crates/glidenfs/src/volume/disk/caller.rs
+@@ -208,7 +208,7 @@ pub(in crate::volume) fn link(
+     dir: &File,
+     name: &[u8],
+ ) -> rustix::io::Result<()> {
+-    who.run(|| {
++    super::identity::AsServer::server().run(|| {
+         fs::linkat(
+             fs::CWD,
+             proc_path(object),

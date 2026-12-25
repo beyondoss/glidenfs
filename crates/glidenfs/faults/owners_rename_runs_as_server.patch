@@ -1,0 +1,12 @@
+sweep: rename in another user's directory
+--- a/crates/glidenfs/src/volume/disk/caller.rs
++++ b/crates/glidenfs/src/volume/disk/caller.rs
+@@ -234,7 +234,7 @@ pub(in crate::volume) fn rename(
+     (from, name): (&File, &[u8]),
+     (to, newname): (&File, &[u8]),
+ ) -> std::result::Result<(), Errno> {
+-    who.run(|| fs::renameat(from, name, to, newname))
++    super::identity::AsServer::server().run(|| fs::renameat(from, name, to, newname))
+ }
+ 
+ pub(in crate::volume) fn unlink(
