@@ -25,7 +25,6 @@ use rustix::io::Errno;
 use std::time::Duration;
 
 /// The longest name, and the longest text of a symbolic link, ext4 takes.
-const NAME_MOST: usize = 255;
 const TARGET_MOST: usize = 4095;
 /// The most names an ext4 file or folder has.
 const LINKS_MOST: u32 = 65_000;
@@ -49,7 +48,7 @@ fn done() -> Owned {
 
 /// `name` is longer than a folder may hold.
 pub(super) fn too_long(name: &[u8]) -> bool {
-    name.len() > NAME_MOST
+    name.len() > glidenfs_wire::owner::NAME_MOST as usize
 }
 
 impl Mount {

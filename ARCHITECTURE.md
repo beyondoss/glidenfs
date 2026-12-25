@@ -1816,6 +1816,13 @@ of an owner's log outlives its grants, so a late message still meets the boot
 and position it belongs to; it goes when the owner is over. A server that has
 no row says so, and the holder gives up what it had.
 
+**A server whose table is destroyed** keeps every synced file. What a holder
+answered alone and had not synced is lost: no holder can know of it before the
+server answers again, and the program hears it at its next fsync. HELLO goes
+before any change, so nothing of it lands on what others did since. A holder
+refuses a grant number up to the last it saw, so a table that is not there
+starts its numbers from the clock, past any a lost one gave.
+
 **An owner that does not give back.** Once somebody is told to wait for a
 recalled grant, its owner has one lease to make progress: a change of its log
 that ran, or a page of ADOPT that handed over something new. Progress starts the
@@ -1993,6 +2000,32 @@ counts the time stopped. Sibling copies read the same counter, and a copy runs
 before its address is changed, so a changed counter stops every local answer
 and every send until the platform says which this is. The one that slept keeps
 what it has and renews before it answers alone; a copy takes a new id.
+
+### What a holder answers that the server could refuse
+
+A change a holder has answered and the server then refuses ends its log, so
+every refusal must be stopped before the holder answers. What depends only on
+the change and fixed facts of the volume is one function,
+[`Change::refused`](crates/wire/src/owner/refused.rs), asked by the holder
+before it logs (`mount/own/change.rs`, the one place) and by the server before
+it runs (`volume/entry.rs`). It matches every kind of change by name: a new
+kind does not compile until it has a row here.
+
+| The server would refuse | Who stops it |
+|---|---|
+| a user or group id outside the volume's (chown, create) | `Change::refused`; the grant says how many ids there are |
+| a new name that is `.`, `..`, has `/` or NUL, is empty or too long, or starts with the server's private prefix | `Change::refused`, the check plain NFS names go through |
+| a symlink target too long; a size past the largest file; a size change of what is no file; too many links | the holder (`mount/own/names.rs`, `data.rs`) |
+| EEXIST, ENOENT, ENOTDIR, EISDIR, ENOTEMPTY | the holder, from its copy of the folder |
+| permission, supplementary groups, who may chown, a chmod of a symlink, a rename into its own subtree | the guest kernel (`default_permissions`); the server applies as itself |
+| ids rewritten by root squash or `identity=` | such an export lends nothing (`identity::lends`) |
+| no space or quota | the room a grant reserves; a quota shared with other writers can still beat it |
+
+**Known open row.** More than 40,000 files deleted while open under lent
+folders make the server refuse (`Made::room`, `owner/applied.rs`) and end the
+log. A count in the holder is not enough, because several holders share the
+volume's limit: it has to be reserved with the grant, as room is. It is needed
+before lending is on by default.
 
 ## Client FUSE transport (not wired)
 

@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The ids a lending server's volume has, as a confined one has its window.
+pub(crate) const IDS: u32 = 1 << 16;
+
 pub(crate) struct Server {
     root: PathBuf,
     port: u16,
@@ -26,6 +29,7 @@ fn start(root: &std::path::Path, port: u16, lends: bool) -> Result<Child> {
     // A folder is lent only where ids are taken as claimed.
     if lends {
         command.env("GLIDENFS_FIXTURE_AS_CLAIMED", "1");
+        command.env("GLIDENFS_FIXTURE_IDS", IDS.to_string());
     }
     let mut child = command
         .args(flags)

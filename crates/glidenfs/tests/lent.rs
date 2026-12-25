@@ -32,7 +32,7 @@ mod waiting;
 use glidenfs_client::{fuse, mount, nfs::Route, supervisor};
 use glidenfs_wire::owner::{PROGRAM, procedure};
 use rustix::process::{Pid, Signal, kill_process};
-use server::Server;
+use server::{IDS, Server};
 use std::{
     collections::BTreeSet,
     fs,
@@ -570,7 +570,15 @@ fn parent() -> io::Result<()> {
             .status()?;
         check(|| format!("the program ended: {status}"), status.success())?;
     }
-    for phase in ["paged", "points", "listed", "mapped", "refused", "loaded"] {
+    for phase in [
+        "paged",
+        "points",
+        "listed",
+        "mapped",
+        "answerable",
+        "refused",
+        "loaded",
+    ] {
         if wanted(phase) {
             rare::run(&dir, phase, server.id())?;
         }
@@ -636,7 +644,22 @@ fn parent() -> io::Result<()> {
         server.kill()?;
         let forgotten = forget_owners(server.root())?;
         check(|| "the server kept no owners".into(), forgotten > 0)?;
+        let mut lost = rare::command(&dir, "lost-forgotten", server.id())?.spawn()?;
+        let began = Instant::now();
+        while !dir.join("written").exists() {
+            check(
+                || "nothing was written with no server".into(),
+                began.elapsed() < PATIENCE && lost.try_wait()?.is_none(),
+            )?;
+            thread::sleep(Duration::from_millis(10));
+        }
         server.restart()?;
+        fs::write(dir.join("restarted"), "")?;
+        let status = lost.wait()?;
+        check(
+            || format!("the lost program ended: {status}"),
+            status.success(),
+        )?;
         rare::run(&dir, "after-forgotten", server.id())?;
     }
     // Last: a mount that has gone leaves what it holds to its lease.

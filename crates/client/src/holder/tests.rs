@@ -149,6 +149,7 @@ impl Sandbox {
             upto,
             sent: Millis(now),
             generation: 0,
+            ids: u32::MAX,
             room,
         };
         self.owned.event(event, clock(now))?;

@@ -321,6 +321,7 @@ fn handle(
                     applied: position(boot, upto),
                     node: List::new(chain.iter().take(depth).map(|n| n.0).collect())
                         .unwrap_or_default(),
+                    ids: u32::MAX,
                     room: Room {
                         opens: 1 << 20,
                         locks: 1 << 20,

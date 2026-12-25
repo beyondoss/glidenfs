@@ -107,6 +107,7 @@ impl<'a> Xdr<'a> for Held {
             cap_entries,
             cap_bytes,
             given,
+            ids,
         } = &self.0;
         for number in [
             seen.0,
@@ -132,7 +133,7 @@ impl<'a> Xdr<'a> for Held {
         ] {
             out.quad(number);
         }
-        out.words(&[u32::from(*lost), u32::from(*rejoining)]);
+        out.words(&[u32::from(*lost), u32::from(*rejoining), *ids]);
         count(grants.len(), out)?;
         grants.iter().try_for_each(|g| put_grant(g, out))?;
         count(locks.len(), out)?;
@@ -178,7 +179,7 @@ impl<'a> Xdr<'a> for Held {
             own_call,
             server,
         ] = numbers;
-        let (lost, rejoining) = (x.boolean()?, x.boolean()?);
+        let (lost, rejoining, ids) = (x.boolean()?, x.boolean()?, x.word()?);
         Ok(Self(Holder {
             seen: GrantId(seen),
             boot: Boot(boot),
@@ -215,6 +216,7 @@ impl<'a> Xdr<'a> for Held {
             rejoining,
             cap_entries,
             cap_bytes,
+            ids,
             given: Given {
                 opens_room,
                 other_room,

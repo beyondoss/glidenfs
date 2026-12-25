@@ -3,7 +3,7 @@
 //! or forgets, a mapping written while its folder is taken back.
 use super::{PATIENCE, again, borrow, check, contents, counts, joined, signal_server, variable};
 use glidenfs_client::probe::{self, Point};
-use rustix::process::Signal;
+use rustix::{io::Errno, process::Signal};
 use std::{
     cell::Cell,
     fs::{self, File, OpenOptions},
@@ -446,6 +446,45 @@ fn lost_files(holder: &Path) -> io::Result<(File, File)> {
     Ok((dirty, idle))
 }
 
+/// What the server would refuse fails its own call in a lent folder, as it
+/// does on plain NFS: nothing of it is logged, and what follows reaches the
+/// server.
+fn only_what_runs(holder: &Path, export: &Path) -> io::Result<()> {
+    fs::create_dir(holder)?;
+    borrow(holder)?;
+    let file = holder.join("file");
+    fs::write(&file, b"first")?;
+    let outside = Some(super::IDS);
+    // The server's own names start so.
+    let private = holder.join(".glidenfs-new-by-a-program");
+    let calls = [
+        ("chown", std::os::unix::fs::chown(&file, outside, None)),
+        ("chgrp", std::os::unix::fs::chown(&file, None, outside)),
+        ("create", File::create_new(&private).map(drop)),
+        ("mkdir", fs::create_dir(&private)),
+        ("link", fs::hard_link(&file, &private)),
+        ("rename", fs::rename(&file, &private)),
+    ];
+    for (name, ended) in calls {
+        let error = ended.err().and_then(|e| e.raw_os_error());
+        check(
+            || format!("{name} ended {error:?}"),
+            error == Some(Errno::INVAL.raw_os_error()),
+        )?;
+    }
+    std::os::unix::fs::chown(&file, Some(super::IDS - 1), None)?;
+    fs::write(holder.join("later"), b"later")?;
+    File::open(holder)?.sync_all()?;
+    File::open(&file)?.sync_all()?;
+    File::open(holder.join("later"))?.sync_all()?;
+    check(
+        || "what followed did not reach the server".into(),
+        fs::read(export.join("file"))? == b"first"
+            && fs::read(export.join("later"))? == b"later"
+            && fs::metadata(export.join("file"))?.uid() == super::IDS - 1,
+    )
+}
+
 /// The server cannot run a change: the owner ends.
 fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
     let (dirty, idle) = lost_files(holder)?;
@@ -674,6 +713,50 @@ fn after_reboot(holder: &Path, export: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A server whose table of owners is destroyed keeps every synced file. What
+/// a holder answered alone and had not synced is lost, since no holder can know
+/// of it before the server answers again, and the program hears it at fsync.
+/// Work begun after that is lent again, under a new owner.
+fn before_forgotten(holder: &Path) -> io::Result<()> {
+    fs::create_dir(holder)?;
+    borrow(holder)?;
+    let kept = File::create(holder.join("kept"))?;
+    kept.write_all_at(b"kept", 0)?;
+    kept.sync_all()?;
+    File::open(holder)?.sync_all()
+}
+
+/// With no server: write, say so, and sync once it is back.
+fn lost_forgotten(dir: &Path, holder: &Path) -> io::Result<()> {
+    let unsent = File::create(holder.join("unsent"))?;
+    unsent.write_all_at(b"unsent", 0)?;
+    fs::write(dir.join("written"), "")?;
+    let began = Instant::now();
+    while !dir.join("restarted").exists() {
+        check(|| "no restart was said".into(), began.elapsed() < LONG)?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    let synced = unsent.sync_all();
+    check(
+        || format!("the fsync of a lost file said {synced:?}"),
+        matches!(&synced, Err(e) if e.raw_os_error() == Some(Errno::IO.raw_os_error())),
+    )
+}
+
+fn after_forgotten(holder: &Path, export: &Path) -> io::Result<()> {
+    check(
+        || "a synced file changed".into(),
+        fs::read(export.join("kept"))? == b"kept" && fs::read(holder.join("kept"))? == b"kept",
+    )?;
+    check(
+        || "a change of a forgotten owner reached the server".into(),
+        !export.join("unsent").try_exists()?,
+    )?;
+    borrow(holder)?;
+    println!("LENT lent again under a new owner");
+    Ok(())
+}
+
 pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?).join("v000");
     let in_a = |name: &str| dir.join("a").join(name);
@@ -688,6 +771,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "paged" => taken_back_while_listing(&in_a("paged"), &in_b("paged")),
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
+        "answerable" => only_what_runs(&in_a("answerable"), &export.join("answerable")),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
         "loaded" => {
             fs::create_dir(in_a("loaded"))?;
@@ -706,16 +790,9 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "signalled" => super::signalled::program(dir),
         "backlog" => super::left::backlog(dir),
         "cut-off" => super::left::cut_off(&dir.join("e").join("cut-off")),
-        "before-forgotten" => {
-            fs::create_dir(in_a("forgotten"))?;
-            borrow(&in_a("forgotten"))?;
-            File::open(in_a("forgotten"))?.sync_all()
-        }
-        "after-forgotten" => {
-            borrow(&in_a("forgotten"))?;
-            println!("LENT lent again under a new owner");
-            Ok(())
-        }
+        "before-forgotten" => before_forgotten(&in_a("forgotten")),
+        "lost-forgotten" => lost_forgotten(dir, &in_a("forgotten")),
+        "after-forgotten" => after_forgotten(&in_a("forgotten"), &export.join("forgotten")),
         _ => Err(io::Error::other(format!("no phase {phase}"))),
     }
 }
@@ -723,10 +800,15 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
 /// Run one phase as its own process: a parent that held a file of a mount
 /// open would hang the worker it starts.
 pub(crate) fn run(dir: &Path, phase: &str, server: u32) -> io::Result<()> {
-    let status = again("program")?
+    let status = command(dir, phase, server)?.status()?;
+    check(|| format!("{phase} ended: {status}"), status.success())
+}
+
+pub(crate) fn command(dir: &Path, phase: &str, server: u32) -> io::Result<Command> {
+    let mut command = again("program")?;
+    command
         .env(super::DIR, dir)
         .env(super::PID, server.to_string())
-        .env(PHASE, phase)
-        .status()?;
-    check(|| format!("{phase} ended: {status}"), status.success())
+        .env(PHASE, phase);
+    Ok(command)
 }

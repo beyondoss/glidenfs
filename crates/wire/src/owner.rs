@@ -34,6 +34,7 @@
 mod entry;
 mod list;
 mod messages;
+mod refused;
 pub use entry::{Change, Made, New, Object, SetAttr, SetTime};
 pub use list::List;
 pub use messages::{
@@ -41,6 +42,7 @@ pub use messages::{
     Changed, GrantArgs, Granted, Hello, HelloArgs, Known, MetaArgs, Named, NamesArgs, NamesMade,
     Node, Page, Proceed, Recall, ReleaseArgs, Released, RenewArgs, Renewed, Room, SyncArgs,
 };
+pub use refused::{NAME_MOST, name_refused};
 
 use crate::{
     codec::{Xdr, id, record},

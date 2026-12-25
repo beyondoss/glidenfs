@@ -160,6 +160,10 @@ impl Volume {
         change: &wire::Change<'_>,
         placed: Placed,
     ) -> Result<Option<ObjectId>> {
+        // A holder asked the same before it answered; its word is not taken.
+        if let Some(status) = change.refused(disk::identity::ids()) {
+            return Err(status);
+        }
         // Noted before anything is done: a change that fails half way moved it.
         Self::touches(lent, change, &placed);
         if lent.redo == Redo::Check && self.did(lent, change, &placed)? == Did::Done {

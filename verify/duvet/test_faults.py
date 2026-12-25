@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CRATES = [ROOT / "crates/kernels", ROOT / "crates/state", ROOT / "crates/glidenfs", ROOT / "crates/prepare",
           ROOT / "crates/client"]
 RED = ("verus: refused", "tests: ", "surface: ", "server: ", "krb5: ", "model: ", "sweep: ", "gate: ", "powercut: ",
-       "ownercut: ", "prepare: ", "client: ")
+       "ownercut: ", "prepare: ", "client: ", "lent: ")
 
 
 def patches():

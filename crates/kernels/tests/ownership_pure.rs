@@ -127,6 +127,21 @@ fn a_file_open_at_a_loss_stays_gone() {
     assert!(!gone(h.losses, h.losses), "a file opened since is served");
 }
 
+/// Holders remember the numbers of a table that was lost.
+#[test]
+fn a_table_started_after_a_lost_one_gives_later_numbers() {
+    let (_, reply) = ask(
+        Server::after(LEASE, GrantId(100)),
+        &[1],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(
+        matches!(reply, Reply::Granted { number, .. } if number.0 > 100),
+        "{reply:?}"
+    );
+}
+
 fn chain(nodes: &[u64]) -> Node {
     nodes.iter().map(|&n| NodeId(n)).collect()
 }
@@ -201,6 +216,7 @@ fn due_lists_the_same_until_the_time_it_says() {
         upto: Position(0),
         sent: Millis(0),
         generation: 0,
+        ids: u32::MAX,
         room: Room {
             opens: 0,
             locks: 0,
@@ -254,6 +270,8 @@ fn only_another_clients_request_bars_a_grant() {
 /// A request sent to the server before the grant was given may not have run:
 /// until it has, the folder is not read as ours, what depends on it waits, and
 /// the grant is not given back.
+/// Not shown here or by any run: that the mount asks [`holder::changing`] where
+/// it lists a folder and keeps attributes (`mount/own/fill.rs`).
 #[test]
 fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
     let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
@@ -281,6 +299,7 @@ fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
         upto: Position(0),
         sent: Millis(0),
         generation: 0,
+        ids: u32::MAX,
         room: Room {
             opens: 8,
             locks: 8,
@@ -328,6 +347,7 @@ fn a_crossing_is_not_sent_while_its_own_grant_is_held() {
         upto: Position(0),
         sent: Millis(0),
         generation: 0,
+        ids: u32::MAX,
         room: Room {
             opens: 0,
             locks: 0,

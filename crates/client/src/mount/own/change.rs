@@ -8,6 +8,7 @@ use glidenfs_kernels::ownership::{
 use glidenfs_wire::{
     attr::Time,
     codec::Bytes,
+    errno::errno,
     owner::{Change, Made, Object},
 };
 use rustix::{
@@ -75,6 +76,12 @@ impl Mount {
         said: Said,
         change: Change<'_>,
     ) -> Result<Appended, Step> {
+        // What the server would refuse is refused here, to this call: a change
+        // answered and then refused would end the log. Every change a holder
+        // answers is logged through here.
+        if let Some(status) = change.refused(state.owned.holder().ids) {
+            return Err(Step::fail(errno(status)));
+        }
         let bytes = match change {
             Change::Write { data, .. } => u64::try_from(data.0.len()).unwrap_or(u64::MAX),
             _ => 0,

@@ -1104,6 +1104,7 @@ impl Talk {
             sent,
             generation,
             room,
+            ids: granted.ids,
         };
         self.event(owner, host, event)
     }

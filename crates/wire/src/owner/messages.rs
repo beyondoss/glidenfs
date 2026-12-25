@@ -127,6 +127,9 @@ record! {
         node: List<u64, DEPTH>,
         /// What the server set aside for it.
         room: Room,
+        /// The volume's user and group ids are `0..ids`
+        /// ([`super::Change::refused`]).
+        ids: u32,
     }
 }
 
