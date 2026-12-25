@@ -11,6 +11,8 @@ mod full;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
+#[path = "lent/kept.rs"]
+mod kept;
 #[path = "lent/left.rs"]
 mod left;
 #[path = "lent/locked.rs"]
@@ -636,7 +638,7 @@ fn unmounted(dir: &Path, name: &str, serving: JoinHandle<io::Result<()>>) -> io:
 /// each has its own server, and in one shard the phases run in one order.
 const SHARDS: [&[&str]; 4] = [
     // `waiting` lists what `shared` made.
-    &["shared", "waiting"],
+    &["shared", "waiting", "kept"],
     &[
         "putoff",
         "unanswered",
@@ -730,6 +732,27 @@ fn parent() -> io::Result<()> {
         if wanted(phase) {
             rare::run(&dir, phase, server.id())?;
         }
+    }
+    if wanted("kept") {
+        // A server of its own: it keeps fewer deleted files than any other.
+        let few = Server::lending_keeping("few", kept::MOST)?;
+        let dir = few.root().with_extension("mount");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("export"),
+            few.root().as_os_str().as_encoded_bytes(),
+        )?;
+        kept::made(few.root())?;
+        let k = mounted(&dir, "k", few.address())?;
+        let mut phase = again("kept")?;
+        phase.env(DIR, &dir).env(PID, few.id().to_string());
+        let status = phase.status()?;
+        check(
+            || format!("the kept files ended: {status}"),
+            status.success(),
+        )?;
+        unmounted(&dir, "k", k)?;
+        fs::remove_dir_all(&dir)?;
     }
     if wanted("waiting") {
         let way = through(server.address(), dir.join("cut"))?;
@@ -863,6 +886,7 @@ fn main() -> io::Result<()> {
         Ok("parent") => parent(),
         Ok("writer") => waiting::program(&dir()?),
         Ok("waiting") => waiting::run(&dir()?),
+        Ok("kept") => kept::run(&dir()?),
         _ if guest::is_init() => guest::init(|| {
             Command::new("ip")
                 .args(["link", "set", "lo", "up"])

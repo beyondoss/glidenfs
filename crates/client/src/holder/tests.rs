@@ -150,6 +150,7 @@ impl Sandbox {
             sent: Millis(now),
             generation: 0,
             ids: u32::MAX,
+            keeps: 1 << 20,
             room,
         };
         self.owned.event(event, clock(now))?;
@@ -167,6 +168,7 @@ impl Sandbox {
             kind: Kind::Change {
                 bytes: 1,
                 takes: Takes::Write { offset: 0, len: 1 },
+                keeps: false,
             },
         };
         let draft = Draft {

@@ -2279,11 +2279,12 @@ kind does not compile until it has a row here.
 | ids rewritten by root squash or `identity=` | such an export lends nothing (`identity::lends`) |
 | no space or quota | the room a grant reserves; a quota shared with other writers can still beat it |
 
-**Known open row.** More than 40,000 files deleted while open under lent
-folders make the server refuse (`Made::room`, `owner/applied.rs`) and end the
-log. A count in the holder is not enough, because several holders share the
-volume's limit: it has to be reserved with the grant, as room is. It is needed
-before lending is on by default.
+**Deleted files still open** have a hidden name the server keeps, at most
+40,000 for one owner (`KEPT_MOST`). A GRANT says how many are free, counted
+after the position it gives, and the holder takes off those its log keeps past
+that position (`ownership::holder`). Each change that would keep one uses one;
+with none left it goes to the server, its grants given back first, as with a
+full grant. The server still refuses one past its count.
 
 ## The client's mount
 

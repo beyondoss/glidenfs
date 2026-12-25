@@ -121,6 +121,8 @@ struct Meta {
     /// When the program made it.
     time: Time,
     effect: files::Effect,
+    /// The server keeps a file for it ([`Change::keeps`]).
+    keeps: bool,
 }
 
 /// Where one entry is. It can be read without the log: a segment is never
@@ -283,7 +285,7 @@ impl Ring {
         segment: u64,
         at: u64,
         length: usize,
-        (time, effect): (Time, files::Effect),
+        (time, effect, keeps): (Time, files::Effect, bool),
     ) {
         if effect.is_data() {
             let positions = self.data.entry(stamp.node).or_default();
@@ -296,6 +298,7 @@ impl Ring {
             length,
             time,
             effect,
+            keeps,
         });
     }
 
@@ -326,10 +329,12 @@ impl Ring {
         self.entries.iter().map(|m| &m.stamp)
     }
 
-    /// Of each entry held, oldest first, its stamp and how many bytes of data
-    /// it writes.
-    pub fn sizes(&self) -> impl Iterator<Item = (&Stamp, u64)> {
-        self.entries.iter().map(|m| (&m.stamp, m.effect.counted()))
+    /// Of each entry held, oldest first, its stamp, how many bytes of data it
+    /// writes, and whether the server keeps a file for it.
+    pub fn sizes(&self) -> impl Iterator<Item = (&Stamp, u64, bool)> {
+        self.entries
+            .iter()
+            .map(|m| (&m.stamp, m.effect.counted(), m.keeps))
     }
 
     /// Commit one change. When this returns it has happened.
@@ -363,6 +368,7 @@ impl Ring {
             })?;
         let length = out.0.len();
         let effect = files::Effect::written_as(change, length - format::HEADER);
+        let keeps = change.keeps();
         format::seal(&stamp, &mut out.0)?;
         let pages = out.0.len() as u64;
         if self.segments.is_empty() || self.end + pages > SEGMENT {
@@ -374,7 +380,7 @@ impl Ring {
         file.write_all_at(&out.0, self.end)?;
         let (segment, at) = (*segment, self.end);
         self.end += pages;
-        self.index(stamp, segment, at, length, (time, effect));
+        self.index(stamp, segment, at, length, (time, effect, keeps));
         Ok(())
     }
 

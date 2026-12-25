@@ -17,9 +17,11 @@ pub(crate) struct Server {
     port: u16,
     child: Child,
     lends: bool,
+    /// Fewer deleted files kept for an owner, when a test says so.
+    keeps: Option<usize>,
 }
 
-fn start(root: &std::path::Path, port: u16, lends: bool) -> Result<Child> {
+fn start(root: &std::path::Path, port: u16, lends: bool, keeps: Option<usize>) -> Result<Child> {
     let flags: &[&str] = if lends {
         &["--recovery", "--attested", "--owners"]
     } else {
@@ -30,6 +32,9 @@ fn start(root: &std::path::Path, port: u16, lends: bool) -> Result<Child> {
     if lends {
         command.env("GLIDENFS_FIXTURE_AS_CLAIMED", "1");
         command.env("GLIDENFS_FIXTURE_IDS", IDS.to_string());
+    }
+    if let Some(keeps) = keeps {
+        command.env("GLIDENFS_FIXTURE_KEPT", keeps.to_string());
     }
     let mut child = command
         .args(flags)
@@ -61,16 +66,22 @@ pub(crate) fn fresh_root(name: &str) -> Result<PathBuf> {
 impl Server {
     #[allow(dead_code, reason = "the mount test lends")]
     pub(crate) fn new(name: &str) -> Result<Self> {
-        Self::serving(name, false)
+        Self::serving(name, false, None)
     }
 
     /// A server that lends folders.
     #[allow(dead_code, reason = "the tests of the plain protocol lend none")]
     pub(crate) fn lending(name: &str) -> Result<Self> {
-        Self::serving(name, true)
+        Self::serving(name, true, None)
     }
 
-    fn serving(name: &str, lends: bool) -> Result<Self> {
+    /// A lending server that keeps at most `keeps` deleted files for an owner.
+    #[allow(dead_code, reason = "only the lent test fills it")]
+    pub(crate) fn lending_keeping(name: &str, keeps: usize) -> Result<Self> {
+        Self::serving(name, true, Some(keeps))
+    }
+
+    fn serving(name: &str, lends: bool, keeps: Option<usize>) -> Result<Self> {
         let root = fresh_root(name)?;
         // The identity key and epoch a new volume starts from.
         let mut key = [0_u8; 32];
@@ -88,12 +99,13 @@ impl Server {
                 .write_all(contents)?;
         }
         let port = free_port()?;
-        let child = start(&root, port, lends)?;
+        let child = start(&root, port, lends, keeps)?;
         Ok(Self {
             root,
             port,
             child,
             lends,
+            keeps,
         })
     }
 
@@ -155,7 +167,7 @@ impl Server {
 
     /// Serve the same volume on the same port again.
     pub(crate) fn restart(&mut self) -> Result<()> {
-        self.child = start(&self.root, self.port, self.lends)?;
+        self.child = start(&self.root, self.port, self.lends, self.keeps)?;
         Ok(())
     }
 }

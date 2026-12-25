@@ -2,7 +2,7 @@
 use glidenfs_kernels::ownership::holder::{self, Clock, Due, Event, Holder, Room, gone, step};
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked, reloaded};
-use glidenfs_kernels::ownership::room::SHARE;
+use glidenfs_kernels::ownership::room::{SHARE, Takes};
 use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
 use glidenfs_kernels::ownership::valid::{Data, From, is_source, plan};
 use glidenfs_kernels::ownership::{
@@ -108,6 +108,70 @@ fn only_a_file_with_one_name_is_remembered() {
     for (links, known) in [(2, Some(chain.clone())), (0, Some(chain)), (1, None)] {
         assert!(touched(links, known).is_empty(), "{links}");
     }
+}
+
+/// The server says how many more deleted files it can keep: a holder keeps no
+/// more than that by itself, however many grants it has, and the next one goes
+/// to the server. A count heard again takes off what the log has kept since.
+#[test]
+fn no_more_is_kept_alone_than_the_server_has_room_for() {
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let granted = |number, upto, keeps| holder::Event::Granted {
+        number: GrantId(number),
+        node: chain(&[number]),
+        upto: Position(upto),
+        sent: Millis(0),
+        generation: 0,
+        ids: u32::MAX,
+        keeps,
+        room: Room {
+            opens: 8,
+            locks: 8,
+            blocks: 100,
+            inodes: 8,
+        },
+    };
+    let remove = |h, folder| {
+        let kind = holder::Kind::Change {
+            bytes: 0,
+            takes: Takes::Name,
+            keeps: true,
+        };
+        let call = holder::Call {
+            names: vec![chain(&[folder, 9])],
+            links: 1,
+            opened: None,
+            kind,
+        };
+        holder::call(h, call, clock)
+    };
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let (holder, _) = step(holder, granted(1, 0, 2), clock);
+    let (holder, first) = remove(holder, 1);
+    let (holder, second) = remove(holder, 1);
+    assert_eq!(
+        (first, second),
+        (holder::Answer::Local, holder::Answer::Local)
+    );
+    // The server had applied neither when it counted 5.
+    let (holder, _) = step(holder, granted(2, 0, 5), clock);
+    assert_eq!(holder.keeps, 3);
+    // It had applied the first: only the second is still to be taken off.
+    let (holder, _) = step(holder, granted(3, 1, 5), clock);
+    assert_eq!(holder.keeps, 4);
+    // Counted before the log let go of what it now holds no longer.
+    let (holder, _) = step(holder, Event::Written { upto: Position(2) }, clock);
+    let (holder, _) = step(holder, Event::Synced { upto: Position(2) }, clock);
+    let (holder, _) = step(holder, granted(4, 1, 50), clock);
+    assert_eq!(holder.keeps, 4);
+    let (holder, _) = step(holder, granted(5, 2, 0), clock);
+    let (holder, third) = remove(holder, 1);
+    // Its grant goes back first, as when it has no room left.
+    assert_eq!(third, holder::Answer::Wait);
+    assert_eq!(holder::log_end(&holder), Position(2));
 }
 
 #[test]
@@ -232,6 +296,7 @@ fn a_give_back_held_back_by_a_request_is_not_due() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        keeps: 0,
         room: Room {
             opens: 0,
             locks: 0,
@@ -266,6 +331,7 @@ fn due_lists_the_same_until_the_time_it_says() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        keeps: 0,
         room: Room {
             opens: 0,
             locks: 0,
@@ -364,6 +430,7 @@ fn a_request_still_at_the_server_is_waited_for_under_a_new_grant() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        keeps: 0,
         room: Room {
             opens: 8,
             locks: 8,
@@ -412,6 +479,7 @@ fn a_crossing_is_not_sent_while_its_own_grant_is_held() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        keeps: 0,
         room: Room {
             opens: 0,
             locks: 0,

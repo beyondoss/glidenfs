@@ -49,6 +49,9 @@
 //!   holding no grant, until [`Event::Cleared`];
 //! * an entry leaves the log only once it is durable and its request has its
 //!   answer ([`leaves`], [`sets_aside`]);
+//! * a change that keeps a deleted file is answered alone only while the files
+//!   the server last said it has room to keep, less every one logged since, are
+//!   not used up;
 //! * a grant is given back only with none of its changes unsent, its opens and
 //!   locks adopted, none of its locks still local, and every name lent under
 //!   it run out;
@@ -68,6 +71,9 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use grants::less_kept;
 
 use super::{Boot, CrossId, GrantId, LockId, Millis, Node, Position, is_covered};
 
@@ -90,7 +96,7 @@ pub use room::may_ask;
 #[cfg(verus_keep_ghost)]
 pub use room::{askable, held_under};
 
-use grants::{adopted, give_back, granted, recall, refused, renewed};
+use grants::{adopted, counted, give_back, granted, recall, refused, renewed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
 use locks::crossed;
 use log::synced;
@@ -191,6 +197,8 @@ pub struct Entry {
     pub bytes: u64,
     /// The file has several names, maybe under several grants.
     pub linked: bool,
+    /// The server keeps a file for it: one deleted while open.
+    pub keeps: bool,
 }
 
 /// A byte-range or whole-file lock taken without the server. Nobody else can
@@ -267,6 +275,9 @@ pub struct Holder {
     pub given: Given,
     /// The volume's user and group ids are `0..ids`, as the last grant said.
     pub ids: u32,
+    /// How many more deleted files the server has room to keep for this
+    /// owner, whichever of its grants they are deleted under.
+    pub keeps: u64,
 }
 
 /// What the holder reads of time, with every call and event.
@@ -300,6 +311,9 @@ pub enum Event {
         generation: u64,
         room: Room,
         ids: u32,
+        /// The deleted files the server can still keep, counted after `upto`
+        /// was.
+        keeps: u64,
     },
     /// The lease was renewed by a request sent at `sent` in `generation`.
     Renewed { sent: Millis, generation: u64 },
@@ -426,6 +440,7 @@ impl Holder {
             cap_bytes,
             given: Given { opens_room: 0, other_room: 0, own_call: 0, server: 0 },
             ids: 0,
+            keeps: 0,
         }
     }
 }
@@ -528,6 +543,11 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         // What a request at the server names is held until it is done, or the
         // programs are gone.
         !(event is Crossed || event is GuestRestarted) ==> result.0.crossings == h.crossings,
+        // Only the server's word makes room to keep a deleted file, and that
+        // is its count less the changes logged past what it had applied.
+        event matches Event::Granted { upto, keeps, .. } ==> result.0.keeps == h.keeps || (
+        h.base.0 <= upto.0 && result.0.keeps as int == less_kept(keeps, h, upto)),
+        result.0.keeps > h.keeps ==> event is Granted,
         // A grant is given back only once it is adopted and every name lent
         // under it has run out.
         event matches Event::GiveBack { number } ==> (result.1 is Release ==> exists|i: int|
@@ -546,10 +566,11 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         return (h, Tell::Done);
     }
     match event {
-        Event::Granted { number, node, upto, sent, generation, room, ids } => {
+        Event::Granted { number, node, upto, sent, generation, room, ids, keeps } => {
             if generation != h.generation || sent.0 < h.since.0 {
                 (h, Tell::Done)
             } else {
+                let h = counted(h, number, upto, keeps);
                 (Holder { ids, ..granted(h, number, node, upto, sent, room) }, Tell::Done)
             }
         },

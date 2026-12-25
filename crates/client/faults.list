@@ -16,3 +16,4 @@ link_unplaced_grant_held
 own_call_wakes_nobody
 link_proceed_unheard
 own_proceed_wakes_no_call
+client_keeps_go_uncounted

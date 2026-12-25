@@ -91,6 +91,7 @@ impl Mount {
             kind: Kind::Change {
                 bytes,
                 takes: change.takes(),
+                keeps: change.keeps(),
             },
         };
         let draft = Draft {
