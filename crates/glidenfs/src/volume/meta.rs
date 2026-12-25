@@ -122,7 +122,11 @@ impl Volume {
                 folder: None,
                 name: Vec::new(),
                 id: walk.root,
-                attr: attributes(&metadata, core.change_of(walk.root)),
+                attr: Attr {
+                    links: u32::try_from(self.links_shown(walk.root, metadata.nlink())?)
+                        .unwrap_or(u32::MAX),
+                    ..attributes(&metadata, core.change_of(walk.root))
+                },
                 target: Vec::new(),
             });
             walk.marks.first().copied()

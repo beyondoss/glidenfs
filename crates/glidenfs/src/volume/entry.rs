@@ -474,6 +474,20 @@ impl Volume {
         Ok(())
     }
 
+    /// The link count of `id` as a client is told it: the root's leaves out
+    /// the kept folder, which no client is shown.
+    pub(super) fn links_shown(&self, id: ObjectId, links: u64) -> Result<u64> {
+        // Two links are a folder with none under it, the kept one included.
+        if id != self.root.id || links <= 2 {
+            return Ok(links);
+        }
+        let name = kept_folder_name();
+        match disk::server::lookup(&AsServer::server(), &self.root.file, &name, None) {
+            Err(NOENT) => Ok(links),
+            found => found.map(|_| links - 1),
+        }
+    }
+
     /// Every hidden name an open file is kept under, with its owner.
     pub(crate) fn kept_names(&self) -> Result<Vec<(u128, Vec<u8>, ObjectId)>> {
         let server = AsServer::server();

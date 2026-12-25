@@ -6,7 +6,7 @@ use super::{PATIENCE, at, borrow, check};
 use std::{
     fs::{self, File, OpenOptions},
     io,
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -30,6 +30,19 @@ fn was(n: usize) -> String {
 /// Every second name is taken by a rename over it, the others by a remove.
 fn replaced(n: usize) -> bool {
     n % 2 == 1
+}
+
+/// A folder's link count is 2 and one for each folder a listing shows.
+fn counted(folder: &Path) -> io::Result<()> {
+    let mut shown = 0;
+    for entry in fs::read_dir(folder).map_err(at(folder))? {
+        shown += u64::from(entry?.file_type()?.is_dir());
+    }
+    let links = fs::metadata(folder).map_err(at(folder))?.nlink();
+    check(
+        || format!("{links} links with {shown} folders in {}", folder.display()),
+        links == 2 + shown,
+    )
 }
 
 pub(super) fn run(dir: &Path) -> io::Result<()> {
@@ -103,6 +116,13 @@ pub(super) fn run(dir: &Path) -> io::Result<()> {
         }
     }
     drop(open);
+    // The server has made its hidden folder: the root does not count it.
+    let root = dir.join("k");
+    counted(&root)?;
+    borrow(&root)?;
+    let more = root.join("more");
+    fs::create_dir(&more).map_err(at(&more))?;
+    counted(&root)?;
     // The log goes on: nothing was ended.
     let after = folder.join("after");
     fs::write(&after, b"after").map_err(at(&after))?;
