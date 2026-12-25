@@ -116,7 +116,7 @@ impl Mount {
         if attr.kind != FileType::Regular || attr.mode & SET_ID == 0 {
             return Ok(None);
         }
-        let member = asked.caller.member(attr.gid);
+        let member = asked.caller.keeps_group_id(attr.gid);
         let mode = privileges::after_change(attr.mode, SetId::Clear { member });
         Ok((mode != attr.mode).then_some(mode))
     }
