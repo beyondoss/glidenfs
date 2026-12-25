@@ -79,6 +79,12 @@ pub trait Host: Send + Sync {
     /// `asked`, which the server names by the fileids from the export root to
     /// it. None: it is no folder the holder knows.
     fn lent(&self, asked: Handle, fileids: &[u64]) -> Option<Node>;
+    /// `grant` is asked back. True: what its files still have only in the
+    /// guest's kernel is waited for first, and the holder hears of the recall
+    /// from the host once that is answered.
+    fn recall(&self, _grant: GrantId) -> bool {
+        false
+    }
     /// What `grant` alone protects.
     fn adoption(&self, grant: GrantId) -> Adoption;
     /// The server cannot tell which folder a file of the change at `at` is

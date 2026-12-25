@@ -1,7 +1,7 @@
 //! What the link asks of the mount: the session, where a lent folder is, and
 //! the opens and locks only its grant protects.
 use super::Mount;
-use crate::mount::Served;
+use crate::mount::{Served, Step};
 use crate::{
     link::{self, Adoption, Ended, File, Identity, Link, LocalOpen},
     log,
@@ -12,7 +12,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     self, GrantId, Node, NodeId, Position,
-    holder::{Clock, log_end},
+    holder::{Call, Clock, Held, Kind, log_end},
     is_covered,
 };
 use glidenfs_wire::owner::{AdoptLock, Adopted, Change, Made, Object, OwnerId, SessionId};
@@ -20,7 +20,7 @@ use std::{
     io,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::Ordering,
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
@@ -70,8 +70,9 @@ impl link::Host for Lent {
         self.0.upgrade()?.owner.state().tree.lent(asked, fileids)
     }
 
-    fn flush(&self, grant: GrantId) -> Option<Arc<AtomicBool>> {
-        self.0.upgrade()?.flush_under(grant)
+    fn recall(&self, grant: GrantId) -> bool {
+        let mount = self.0.upgrade();
+        mount.is_some_and(|m| m.writes_first(grant, false))
     }
 
     fn adoption(&self, grant: GrantId) -> Adoption {
@@ -295,34 +296,67 @@ impl Mount {
         );
     }
 
-    /// Before the holder hears that `number` is asked back, after which no
-    /// write is answered here: what its files hold in mapped pages, or on the
-    /// way from them, goes into the log. A file a program closed but still has
-    /// mapped is still open to the kernel, and here.
-    fn flush_under(self: &Arc<Self>, number: GrantId) -> Option<Arc<AtomicBool>> {
-        let mut nodes: Vec<NodeId> = {
-            let state = self.owner.state();
+    /// Whether the holder has to wait to hear that the grant `number` goes,
+    /// after which no write is answered here: a file under it is open for
+    /// writing, and may hold in mapped pages, or on the way from them, what is
+    /// not in the log. A file a program closed but still has mapped is still
+    /// open to the kernel, and here. True: it will hear it when that is in, or
+    /// asked again.
+    pub(super) fn writes_first(&self, number: GrantId, own: bool) -> bool {
+        self.writes_first_in(&self.owner.state(), number, own)
+    }
+
+    fn writes_first_in(&self, state: &State, number: GrantId, own: bool) -> bool {
+        let writable = {
             let grants = &state.owned.holder().grants;
-            let grant = grants.iter().find(|g| g.number == number)?;
-            if grant.recalled.is_some() {
-                return None;
-            }
-            let under = self.under(&state, number, &grant.node);
-            let written = under.into_iter().filter(|o| o.access != Access::Read);
-            written.map(|open| NodeId(open.node)).collect()
+            let found = grants.iter().find(|g| g.number == number);
+            let Some(grant) = found.filter(|g| g.recalled.is_none()) else {
+                return false;
+            };
+            let under = self.under(state, number, &grant.node);
+            under.iter().any(|open| open.access != Access::Read)
         };
-        nodes.sort_unstable_by_key(|node| node.0);
-        nodes.dedup_by_key(|node| node.0);
-        if nodes.is_empty() {
-            return None;
+        let Some(pages) = self.pages.get().filter(|_| writable) else {
+            return false;
+        };
+        if let Err(e) = pages.give_after_writes(&self.owner, &self.client, number, own) {
+            // The server asks again, and so does a parked call.
+            log(format_args!("lent: no thread waits for writes: {e}"));
         }
-        let done = Arc::new(AtomicBool::new(false));
-        let (written, owner) = (Arc::clone(&done), Arc::clone(&self.owner));
-        self.pages.get()?.flush(nodes, move || {
-            written.store(true, Ordering::Release);
-            owner.poke();
-        });
-        Some(done)
+        true
+    }
+
+    /// The kernel marks a grant recalled inside the call that goes past it,
+    /// and a write back of a lent file then waits for that grant to be gone.
+    /// So what this mount has to write is written before `call` is put to the
+    /// kernel: the grant stands and the call waits.
+    ///
+    /// Not waited for: a write back, which is one of the writes, and a change
+    /// of length, for which the kernel sends none of the file's.
+    pub(in crate::mount) fn writes_before(&self, state: &State, call: &Call) -> Result<(), Step> {
+        if self.note(call.id.0).holds_writes {
+            return Ok(());
+        }
+        let grants = &state.owned.holder().grants;
+        let named = || call.names.iter();
+        if !matches!(call.kind, Kind::Outside) {
+            let whole = |grant: &Held| named().all(|name| is_covered(&grant.node, name));
+            let answered = call.names.len() as u64 >= call.links && grants.iter().any(whole);
+            if answered || (matches!(call.kind, Kind::Read) && call.links <= 1) {
+                return Ok(());
+            }
+        }
+        let past = |grant: &&Held| {
+            named().any(|name| is_covered(&grant.node, name) || is_covered(name, &grant.node))
+        };
+        let mut waits = false;
+        for grant in grants.iter().filter(past) {
+            waits |= self.writes_first_in(state, grant.number, true);
+        }
+        if waits {
+            return Err(Step::Park { seen: state.ends() });
+        }
+        Ok(())
     }
 
     /// The opens answered here that only `grant`, of `node`, protects.

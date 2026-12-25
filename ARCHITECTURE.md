@@ -2422,36 +2422,34 @@ hears of it, and before the server is told a lock is gone or weaker
 ([`pages.rs`](crates/client/src/mount/pages.rs)). From then on only a kill ends
 the call's wait, so no lock is left behind that the program does not know of.
 
-**A lock is let go only once every write of its file is answered.** Telling the
-kernel to forget does not wait for a page it is already writing back: FUSE ends
-a page's writeback when it has copied it for the request. So the same four
-threads first have an `fdatasync` made of the file, which waits for every WRITE,
-begun or not. A lock of a lent file needs it only if it was a write lock, and
-drops no page. A thread waiting on its own mount cannot be killed, so the
-worker does not make the call: a thread of the supervisor does, asked over a
-socket ([`syncer.rs`](crates/client/src/syncer.rs)). It opens the file by its
-node, so one with no name left is found too. The requests this makes (OPENDIR,
-OPEN, FSYNC, FLUSH, RELEASE) are answered by the worker and reach no server.
+**A lock is let go, and a lent folder given back, only once the writes are
+answered.** Telling the kernel to forget does not wait for a page it is already
+writing back: FUSE ends a page's writeback when it has copied it for the
+request. `fsync` waits for the requests but takes the file's inode lock, which
+the very call that needs the give-back may hold. So the wait takes no lock
+([`syncer.rs`](crates/client/src/syncer.rs)): `syncfs` of the mount starts the
+writeback of every dirty page, then `WritebackTmp` in `/proc/meminfo`, which
+counts the pages of every unanswered FUSE write, is waited for to be 0. The
+supervisor makes the `syncfs`, asked over a socket, because opening the mount's
+folder is a request and a worker waiting on its own cannot be killed. The
+requests of that open are answered by the worker and reach no server.
 
-**A recall waits the same way.** Dirty mapped pages of a lent file, and pages
-on their way from them, are not in the log, and after the holder hears of the
-recall nothing more is answered here. So when the server asks for a grant, the
-link first has each file under it that is open for writing synced, on a thread
-of its own, and only then tells the holder
-([`talk.rs`](crates/client/src/link/talk.rs)). A file closed but still mapped is
-still open. The wait is at most 10 s a file, then the grant goes back and it is
-logged: a program's call can hold the file's lock in the kernel while it waits
-for the grant. A grant this mount gives back for a call of its own does not
-wait, for the same reason: what it wrote with no lock, `msync` or `close` may
-reach the server after another sandbox reads.
+It is waited for before a lock is let go or made weaker (a lock of a lent file
+only if it was a write lock), and before the holder hears that a grant with a
+file open for writing is to go, whether the server asked or a call of this
+mount needs it: until then the grant stands, writes under it are answered here,
+and the call is parked. A file closed but still mapped is still open. The kernel
+of the holder marks a grant recalled inside the call that goes past it, so for a
+call of this mount the wait is before that (`writes_before`).
 
-| Failure | What the program gets |
+| Failure | What happens |
 |---|---|
-| A write under the lock failed | the lock is let go; its `fsync` or `close` says it; logged |
-| The sync could not be made (no supervisor, the mount gone from its target) | the unlock fails with EIO, the lock is still held; logged |
-| The worker dies meanwhile | the successor answers the writes, so the supervisor's call ends; the unlock is made again |
-| A recall's sync not done in 10 s, or not possible | the grant goes back; logged |
-| The supervisor and the worker both die while it waits | the waiting thread stays until the FUSE connection is aborted |
+| A write failed | it is answered: the program's `fsync` or `close` says it |
+| The writeback cannot be started (no supervisor, the mount gone from its target) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits`) and logged |
+| Writes stay out | the wait goes on, said and counted every 10 s; the grant is not given back. Another FUSE file system that answers no write holds it up too |
+| A write from a mapped page itself needs the grant given back | it goes back at once and the page is written after: counted (`given_back_behind`) and logged |
+| A grant has no room left for a call it covers, or the disk for the log is full, or a call changes a file's length (which holds that file's writes back) | the grant goes without the wait; a mapped page not yet written then goes to the server after it |
+| The worker dies meanwhile | its successor waits again |
 
 **Who holds which lock.** Taken in this order, never the other way.
 

@@ -187,6 +187,10 @@ pub struct Counts {
     pub put_off_long: AtomicU64,
     /// Unmounts that ended before the server had heard everything.
     pub left_unfinished: AtomicU64,
+    /// Said waits of a lent folder to be given back for writes still out.
+    pub recall_waits: AtomicU64,
+    /// Lent folders given back with a mapped page still to be written.
+    pub given_back_behind: AtomicU64,
 }
 
 /// A client of one export.

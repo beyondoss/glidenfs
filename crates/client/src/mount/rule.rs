@@ -28,6 +28,8 @@ pub(super) struct Note {
     pub(super) told: bool,
     /// The last time the kernel forgot the file's pages for this call.
     pub(super) forgotten: Option<Forgotten>,
+    /// The writes of a file wait for this call: it may not wait for them.
+    pub(super) holds_writes: bool,
 }
 
 /// Why a lock call had the kernel forget a file's pages.
@@ -128,12 +130,14 @@ impl Mount {
             opened: named.opened,
             kind,
         };
-        let mut answer = self.owner.call(&mut state, asked(kind), None, clock);
+        let call = asked(kind);
+        self.writes_before(&state, &call)?;
+        let mut answer = self.owner.call(&mut state, call, None, clock);
         // A change to what is not held is held until it is done.
         if changes && matches!(answer, Ok(Answer::Server)) {
-            answer = self
-                .owner
-                .call(&mut state, asked(Kind::Outside), None, clock);
+            let call = asked(Kind::Outside);
+            self.writes_before(&state, &call)?;
+            answer = self.owner.call(&mut state, call, None, clock);
         }
         let answer = match answer {
             Ok(answer) => answer,
@@ -155,6 +159,7 @@ impl Mount {
     /// log it is to go after.
     pub(super) fn answered_here(&self, state: &mut State, call: Call) -> Result<bool, Step> {
         let seen = state.ends();
+        self.writes_before(state, &call)?;
         match self.owner.call(state, call, None, self.owner.clock())? {
             Answer::Local => Ok(true),
             Answer::Server => Ok(false),

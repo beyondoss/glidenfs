@@ -1,27 +1,31 @@
-//! The wait for every write of a file, before a lock of it is let go.
+//! The wait for every write of the mount, before a lock is let go or a lent
+//! folder given back.
 //!
-//! A page the kernel is writing back looks written to `invalidate_inode_pages2`:
-//! FUSE ends a page's writeback as soon as it has copied it for the request.
-//! Only a system call on the file waits for the requests themselves, and the
-//! one that does nothing else is `fdatasync`. A server must not make it: a
-//! thread waiting on its own mount cannot be killed, so a worker that died
-//! would never be reaped and its successor never started. So the supervisor
-//! makes it, for a worker that asks over a socket. It is never waited for by
-//! whoever starts workers.
+//! A page the kernel is writing back looks written to whoever waits for the
+//! page: FUSE ends its writeback as soon as it has copied it for the request.
+//! `fsync` waits for the requests, but takes the file's inode lock, which a
+//! call parked for a give-back may hold. So it is done in two halves that take
+//! none:
 //!
-//! The requests that come of it (the mount's folder and the file opened by
-//! handle, FSYNC, FLUSH, RELEASE) are answered by the worker itself
-//! ([`Line::is_asking`], [`HANDLE`]) and go nowhere.
+//! - `syncfs` of the mount starts the writeback of every dirty page. It waits
+//!   for no request. The supervisor makes it, for a worker that asks over a
+//!   socket: opening the mount's folder is a request, and a worker waiting on
+//!   one of its own cannot be killed, so it would never be reaped.
+//! - `WritebackTmp` in `/proc/meminfo` counts the pages of every FUSE write
+//!   that is not answered, queued ones too. Read as 0, after the per-CPU
+//!   counts are folded, none that was begun before is out. Another FUSE file
+//!   system's writes are counted with ours, which only makes the wait longer.
+//!
+//! The requests the supervisor's open makes (OPENDIR, RELEASEDIR) are answered
+//! by the worker itself ([`Asking`], [`HANDLE`]) and go nowhere.
 use crate::log;
 use rustix::{
     fs::{Mode, OFlags},
     io::Errno,
 };
 use std::{
-    fs::File,
     io::{self, Read, Write},
     os::{
-        fd::AsFd,
         linux::net::SocketAddrExt,
         unix::net::{SocketAddr, UnixListener, UnixStream},
     },
@@ -31,14 +35,16 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Where a supervisor says it listens.
 pub(crate) const ADDRESS: &str = "GLIDENFS_SYNCER";
-/// The file handle of everything opened to be synced: no open of a program has
-/// it, so its later requests are known even by a successor.
+/// The file handle of the folder opened to be synced: no open of a program has
+/// it, so its release is known even by a successor.
 pub(crate) const HANDLE: u64 = u64::MAX;
+/// How often a wait that goes on is said.
+const SAID: Duration = Duration::from_secs(10);
 
 /// The mount the supervisor holds.
 #[derive(Clone, Debug)]
@@ -98,8 +104,7 @@ impl Drop for Syncer {
     }
 }
 
-/// The thread's id, then for each node asked about two errnos, 0 for none:
-/// why it could not be synced at all, and what the sync said.
+/// The thread's id, then an errno for each byte asked with, 0 for none.
 fn serve(mut stream: &UnixStream, mounted: &Mounted) -> io::Result<()> {
     let peer = rustix::net::sockopt::socket_peercred(stream)?;
     if peer.uid != rustix::process::getuid() {
@@ -107,81 +112,31 @@ fn serve(mut stream: &UnixStream, mounted: &Mounted) -> io::Result<()> {
     }
     let tid = rustix::thread::gettid().as_raw_nonzero().get();
     stream.write_all(&tid.to_ne_bytes())?;
-    let mut node = [0; 8];
+    let mut asked = [0];
     loop {
-        match stream.read_exact(&mut node) {
+        match stream.read_exact(&mut asked) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
         }
-        let (opened, synced) = match open(mounted, u64::from_ne_bytes(node)) {
-            Ok(file) => (0, errno(&file.sync_data())),
-            Err(e) => (errno(&Err(e)), 0),
+        let errno = match start_writeback(mounted) {
+            Ok(()) => 0,
+            Err(e) => e.raw_os_error().unwrap_or(Errno::IO.raw_os_error()),
         };
-        let mut reply = [0; 8];
-        let both = opened.to_ne_bytes().into_iter().chain(synced.to_ne_bytes());
-        reply.iter_mut().zip(both).for_each(|(to, from)| *to = from);
-        stream.write_all(&reply)?;
+        stream.write_all(&errno.to_ne_bytes())?;
     }
 }
 
-fn errno(result: &io::Result<()>) -> i32 {
-    match result {
-        Ok(()) => 0,
-        Err(e) => e.raw_os_error().unwrap_or(Errno::IO.raw_os_error()),
-    }
-}
-
-/// Open `node` of the mount, whether it still has a name or not.
-fn open(mounted: &Mounted, node: u64) -> io::Result<File> {
+fn start_writeback(mounted: &Mounted) -> io::Result<()> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let root = rustix::fs::open(&mounted.target, flags, Mode::empty())?;
     let on = rustix::fs::fstat(&root)?.st_dev;
     let on = format!("{}:{}", rustix::fs::major(on), rustix::fs::minor(on));
     if on != mounted.device {
-        return Err(io::Error::other("the mount is no longer at its target"));
+        // Another's, over ours.
+        return Err(Errno::XDEV.into());
     }
-    by_handle::open(root.as_fd(), node).map(File::from)
-}
-
-/// The one call with no safe way: `open_by_handle_at`.
-mod by_handle {
-    #![allow(unsafe_code)]
-    use std::{
-        io,
-        os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-    };
-
-    /// `FILEID_INO64_GEN`, how FUSE writes a handle (`fs/fuse/inode.c`).
-    const NODE_AND_GENERATION: i32 = 0x81;
-
-    /// `struct file_handle` with FUSE's three words.
-    #[repr(C)]
-    struct Handle {
-        bytes: u32,
-        kind: i32,
-        /// The node's high and low half, and its generation, always 0 here.
-        words: [u32; 3],
-    }
-
-    pub(super) fn open(mount: BorrowedFd<'_>, node: u64) -> io::Result<OwnedFd> {
-        let half = |of: u64| u32::try_from(of & u64::from(u32::MAX)).unwrap_or_default();
-        let mut handle = Handle {
-            bytes: 12,
-            kind: NODE_AND_GENERATION,
-            words: [half(node >> 32), half(node), 0],
-        };
-        let flags = libc::O_RDONLY | libc::O_CLOEXEC;
-        // SAFETY: `handle` is a `struct file_handle` whose `handle_bytes` is
-        // the length of the bytes after its header, alive for the call.
-        let fd =
-            unsafe { libc::open_by_handle_at(mount.as_raw_fd(), (&raw mut handle).cast(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: a fresh descriptor that nothing else owns.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
+    Ok(rustix::fs::syncfs(&root)?)
 }
 
 /// A worker's connection to its supervisor, made when first used.
@@ -200,36 +155,51 @@ impl Asking {
 }
 
 impl Line {
-    /// Return once every write of `node` made or begun before is answered, or
-    /// after `limit`. `Err`: that is not known. A write that failed is answered: the program
-    /// is told by its own `fsync` or `close`.
-    pub(crate) fn sync(
-        &mut self,
-        asking: &Asking,
-        node: u64,
-        limit: Option<Duration>,
-    ) -> io::Result<()> {
+    /// Have the writeback of every dirty page of the mount begun. [`written`]
+    /// then says when it is answered.
+    pub(crate) fn write_back(&mut self, asking: &Asking) -> io::Result<()> {
         let mut stream = match self.0.take() {
             Some(stream) => stream,
             None => connect(asking)?,
         };
-        stream.set_read_timeout(limit)?;
-        stream.write_all(&node.to_ne_bytes())?;
-        let mut reply = [0; 8];
-        stream.read_exact(&mut reply)?;
+        stream.write_all(&[0])?;
+        let mut errno = [0; 4];
+        stream.read_exact(&mut errno)?;
         self.0 = Some(stream);
-        let word = |half: Option<&[u8; 4]>| half.map_or(0, |h| i32::from_ne_bytes(*h));
-        let opened = word(reply.first_chunk());
-        if opened != 0 {
-            return Err(io::Error::from_raw_os_error(opened));
+        match i32::from_ne_bytes(errno) {
+            0 => Ok(()),
+            errno => Err(io::Error::from_raw_os_error(errno)),
         }
-        let synced = word(reply.last_chunk());
-        if synced != 0 {
-            let e = io::Error::from_raw_os_error(synced);
-            log(format_args!("a write of {node} under a lock failed: {e}"));
-        }
-        Ok(())
     }
+}
+
+/// Wait until every write begun before is answered, calling `long` each time
+/// another [`SAID`] has gone by. A write that failed is answered: the program
+/// is told by its own `fsync` or `close`.
+pub(crate) fn written(mut long: impl FnMut()) -> io::Result<()> {
+    let mut pause = Duration::from_micros(100);
+    let mut said = Instant::now();
+    loop {
+        // A count still in a CPU's own bucket would read as not there.
+        std::fs::read("/proc/sys/vm/stat_refresh")?;
+        let info = std::fs::read_to_string("/proc/meminfo")?;
+        let out = writeback_tmp(&info).ok_or_else(|| io::Error::other("no WritebackTmp"))?;
+        if out == 0 {
+            return Ok(());
+        }
+        if said.elapsed() >= SAID {
+            said = Instant::now();
+            long();
+        }
+        thread::sleep(pause);
+        pause = pause.saturating_mul(2).min(Duration::from_millis(10));
+    }
+}
+
+/// The KiB of FUSE writes not answered, in the text of `/proc/meminfo`.
+fn writeback_tmp(info: &str) -> Option<u64> {
+    let line = info.lines().find_map(|l| l.strip_prefix("WritebackTmp:"))?;
+    line.split_whitespace().next()?.parse().ok()
 }
 
 fn connect(asking: &Asking) -> io::Result<UnixStream> {

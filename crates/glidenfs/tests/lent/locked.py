@@ -9,6 +9,7 @@ import mmap
 import os
 import random
 import struct
+import subprocess
 import sys
 import time
 
@@ -311,6 +312,43 @@ def recalled(mine, theirs):
     told(wrong)
 
 
+def moved(mine, to, theirs):
+    """A rename that takes a lent file out of its folder gives the folder back
+    only once what is only in a mapping is written, though the kernel holds the
+    file's inode lock all along."""
+    a = os.open(mine, os.O_RDWR)
+    pages = mmap.mmap(a, 0)
+    pages[10:16] = b"mapped"
+    os.rename(mine, to)
+    b = os.open(theirs, os.O_RDONLY)
+    wrong = []
+    same(wrong, "the other sandbox", os.pread(b, 6, 10), b"mapped")
+    told(wrong)
+
+
+def withheld(mine, theirs, root):
+    """While the writes cannot be waited for, a lent file is not given back:
+    the other sandbox waits, and never reads old bytes."""
+    a = os.open(mine, os.O_RDWR)
+    pages = mmap.mmap(a, 0)
+    pages[10:16] = b"mapped"
+    # Over the mount: its folder is not to be had, so no writeback starts.
+    subprocess.run(["mount", "-t", "tmpfs", "none", root], check=True)
+    read = "import os,sys; os.write(1, os.pread(os.open(sys.argv[1], 0), 6, 10))"
+    reader = subprocess.Popen(["python3", "-I", "-c", read, theirs], stdout=subprocess.PIPE)
+    wrong = []
+    try:
+        early = reader.communicate(timeout=20)[0]
+        wrong.append(f"read with writes still out: {early!r}")
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        subprocess.run(["umount", root], check=True)
+    if not wrong:
+        same(wrong, "the other sandbox", reader.communicate(timeout=60)[0], b"mapped")
+    told(wrong)
+
+
 def appended(mine, theirs, server):
     """O_APPEND under a lock, after another sandbox made the file longer: the
     position and the end are right, not only the bytes."""
@@ -340,6 +378,8 @@ commands = {
     "flight": flight,
     "unflushed": unflushed,
     "recalled": recalled,
+    "moved": moved,
+    "withheld": withheld,
     "appended": appended,
 }
 commands[sys.argv[1]](*sys.argv[2:])

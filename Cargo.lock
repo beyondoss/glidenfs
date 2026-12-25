@@ -308,7 +308,6 @@ dependencies = [
  "blake3",
  "glidenfs-kernels",
  "glidenfs-wire",
- "libc",
  "rustix",
 ]
 

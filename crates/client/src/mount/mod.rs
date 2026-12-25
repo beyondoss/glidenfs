@@ -332,6 +332,16 @@ impl Mount {
                 .request(Unique(unique), &ran)
                 .for_program(waiter(&request)),
         };
+        if matches!(
+            call,
+            Call::Write {
+                writeback: true,
+                ..
+            }
+        ) || matches!(&call, Call::Setattr { changes, .. } if changes.set.size.is_some())
+        {
+            self.remember(unique, |note| note.holds_writes = true);
+        }
         // Before anything is sent: a PROCEED from here on is for this call too.
         let told = self.later.get().map(later::Later::told).unwrap_or_default();
         let handled = match self.replayed(&asked, &call) {
@@ -419,7 +429,7 @@ impl Mount {
         }
     }
 
-    /// The answer to a request that our own `fdatasync` of a file made
+    /// The answer to a request that opening the folder for `syncfs` made
     /// (`syncer.rs`): it asks nothing of anybody.
     fn of_a_sync(&self, pid: u32, call: &Call<'_>) -> Option<Vec<u8>> {
         let asked_by_us = || {
@@ -430,13 +440,7 @@ impl Mount {
             Call::Open { .. } if asked_by_us() => {
                 Some(reply::opened(syncer::HANDLE, cache::OPEN_FLAGS).to_vec())
             }
-            Call::Fsync { handle, .. }
-            | Call::Flush { handle, .. }
-            | Call::Release { handle, .. }
-                if handle == syncer::HANDLE =>
-            {
-                Some(Vec::new())
-            }
+            Call::Release { handle, .. } if handle == syncer::HANDLE => Some(Vec::new()),
             _ => None,
         }
     }

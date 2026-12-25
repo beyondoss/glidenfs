@@ -9,15 +9,18 @@ use super::{later::Later, rule::Forgotten};
 use crate::{
     fuse::{self, Notifier},
     log,
+    nfs::Client,
+    owner::Owner,
     sync::lock,
-    syncer::{Asking, Line},
+    syncer::{self, Asking, Line},
 };
-use glidenfs_kernels::ownership::NodeId;
+use glidenfs_kernels::ownership::{GrantId, NodeId, holder::Event};
 use std::{
     collections::HashSet,
     io,
     sync::{
         Arc, Mutex,
+        atomic::Ordering,
         mpsc::{self, Sender},
     },
     thread,
@@ -28,8 +31,8 @@ use std::{
 /// every other.
 const THREADS: usize = 4;
 
-/// The longest a recall waits for one file's writes.
-const RECALLED: Duration = Duration::from_secs(10);
+/// Between tries at a writeback that could not be started.
+const RETRY: Duration = Duration::from_secs(1);
 
 /// The one byte that moves the kernel's length of a file up, and where.
 #[derive(Clone, Copy, Debug)]
@@ -50,6 +53,17 @@ pub(super) struct Forget {
     pub(super) waiting: fuse::Waiting,
 }
 
+/// Every write of the mount answered, those of `node` among them.
+fn write_out(line: &mut Line, asking: &Asking, node: NodeId) -> io::Result<()> {
+    line.write_back(asking)?;
+    syncer::written(|| {
+        log(format_args!(
+            "a lock of {} waits: writes are still out",
+            node.0
+        ));
+    })
+}
+
 /// The way to have it done.
 pub(super) struct Pages {
     send: Sender<Forget>,
@@ -57,6 +71,9 @@ pub(super) struct Pages {
     pub(super) asking: Arc<Asking>,
     /// The calls whose file's writes could not be waited for.
     pub(super) unsynced: Arc<Mutex<HashSet<u64>>>,
+    /// The grants whose writes are being waited for before they are given
+    /// back.
+    held_back: Arc<Mutex<HashSet<GrantId>>>,
 }
 
 impl Pages {
@@ -83,7 +100,7 @@ impl Pages {
                         break;
                     };
                     if then == Forgotten::Written
-                        && let Err(e) = line.sync(&asking, node.0, None)
+                        && let Err(e) = write_out(&mut line, &asking, node)
                     {
                         log(format_args!("writes of {} are not waited for: {e}", node.0));
                         lock(&unsynced).insert(waiting.unique());
@@ -104,30 +121,68 @@ impl Pages {
             send,
             asking,
             unsynced,
+            held_back: Arc::default(),
         })
     }
 
-    /// Have every write of `nodes` answered on a thread of its own, which then
-    /// calls `done`: also when that is not known after [`RECALLED`].
-    pub(super) fn flush(&self, nodes: Vec<NodeId>, done: impl FnOnce() + Send + 'static) {
-        let asking = Arc::clone(&self.asking);
+    /// Wait for every write of the mount on a thread of its own, then give
+    /// the holder that the grant `number` is to go: recalled, or with `own`
+    /// yielded for a call of this mount. It is not told until they are
+    /// answered, however long: meanwhile the grant stands, and writes under it
+    /// are answered here. One wait for a grant at a time.
+    pub(super) fn give_after_writes(
+        &self,
+        owner: &Arc<Owner>,
+        client: &Arc<Client>,
+        number: GrantId,
+        own: bool,
+    ) -> io::Result<()> {
+        if !lock(&self.held_back).insert(number) {
+            return Ok(());
+        }
+        let (asking, held_back) = (Arc::clone(&self.asking), Arc::clone(&self.held_back));
+        let (owner, client) = (Arc::clone(owner), Arc::clone(client));
         let started = thread::Builder::new().spawn(move || {
+            let waits = || {
+                client.counts.recall_waits.fetch_add(1, Ordering::Relaxed);
+                log(format_args!(
+                    "lent: grant {} is not given back: writes are still out",
+                    number.0
+                ));
+            };
+            let held = || owner.holder(|h| h.grants.iter().any(|g| g.number == number));
             let mut line = Line::default();
-            for node in nodes {
-                if let Err(e) = line.sync(&asking, node.0, Some(RECALLED)) {
-                    // A program's call may hold the file's lock in the kernel
-                    // while it waits for the grant: it cannot wait for us too.
-                    log(format_args!(
-                        "lent: {} is given back with writes not waited for: {e}",
-                        node.0
-                    ));
+            let mut tried = 0_u32;
+            // Gone: lost or revoked, which is counted where it happens.
+            while held() {
+                let done = line.write_back(&asking);
+                let Err(e) = done.and_then(|()| syncer::written(waits)) else {
+                    let then = if own {
+                        Event::Yield { number }
+                    } else {
+                        Event::Recalled { number }
+                    };
+                    if let Err(e) = owner.event(then, owner.clock()) {
+                        log(format_args!("lent: grant {} stays: {e}", number.0));
+                    }
+                    owner.poke();
+                    break;
+                };
+                if tried.is_multiple_of(10) {
+                    waits();
+                    log(format_args!("writes are not waited for: {e}"));
                 }
+                tried = tried.wrapping_add(1);
+                thread::sleep(RETRY);
             }
-            done();
+            lock(&held_back).remove(&number);
         });
-        // `done` went with the closure: the link sees the thread is gone.
-        if let Err(e) = started {
-            log(format_args!("lent: no thread writes mapped pages out: {e}"));
+        match started {
+            Ok(_thread) => Ok(()),
+            Err(e) => {
+                lock(&self.held_back).remove(&number);
+                Err(e)
+            }
         }
     }
 

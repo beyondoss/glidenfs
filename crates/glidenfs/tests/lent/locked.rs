@@ -169,6 +169,20 @@ fn unflushed(case: &str, folder: &Path, other: &Path, unlent: &Path) -> io::Resu
     Script::start(&[case, path(&file)?, path(&theirs)?])?.ended(case)
 }
 
+/// A file written in a lent folder, for `case` of the script on it and on two
+/// more paths.
+fn lent_file(case: &str, (folder, unlent): (&Path, &Path), more: [&Path; 2]) -> io::Result<()> {
+    match fs::remove_file(unlent) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    borrow(folder)?;
+    let file = folder.join(case);
+    fs::write(&file, [b'1'; 8192])?;
+    let [second, third] = more;
+    Script::start(&[case, path(&file)?, path(second)?, path(third)?])?.ended(case)
+}
+
 /// Processes of both kinds take and let go of locks while the folder is lent,
 /// taken back and lent again.
 fn stormed(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
@@ -289,7 +303,7 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
     let mut failed = Vec::new();
     fs::write(unlent, b"")?;
     fs::create_dir(a)?;
-    let cases: [(&str, &dyn Fn() -> io::Result<()>); 13] = [
+    let cases: [(&str, &dyn Fn() -> io::Result<()>); 15] = [
         ("mapped", &|| {
             let folder = made(a, "mapped")?;
             let at = (&*folder, &*b.join("mapped"), unlent);
@@ -307,6 +321,17 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
         ("recalled", &|| {
             let folder = made(a, "recalled")?;
             unflushed("recalled", &folder, &b.join("recalled"), unlent)
+        }),
+        ("moved", &|| {
+            let folder = made(a, "moved")?;
+            let more = [&*a.join("moved-away"), &*b.join("moved-away")];
+            lent_file("moved", (&folder, unlent), more)
+        }),
+        ("withheld", &|| {
+            let folder = made(a, "withheld")?;
+            let root = a.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            let more = [&*b.join("withheld").join("withheld"), root];
+            lent_file("withheld", (&folder, unlent), more)
         }),
         ("appended", &|| {
             let folder = made(a, "appended")?;
