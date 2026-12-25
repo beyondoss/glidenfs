@@ -8,7 +8,7 @@ use crate::reserve::{Claim, Resource};
 use crate::state::{Ctx, State};
 use crate::types::{ClientId, Key, Types};
 use alloc::vec::Vec;
-use glidenfs_kernels::grace::{Kind, forfeit};
+use glidenfs_kernels::grace::Kind;
 
 /// A disk change to the record that is running. Anything else that needs the
 /// record is told to wait.
@@ -60,22 +60,15 @@ impl<T: Types> State<T> {
         self.await_record(key, client)
     }
 
-    /// §8.4.3 edge condition 1: put the loss on disk before the state is given
-    /// to another.
-    pub(crate) fn record_first(&mut self, ctx: &mut Ctx<T>, key: Key, loser: ClientId) -> Next<T> {
-        self.release(ctx, key);
-        let lost = self.clients.get(loser).and_then(|c| forfeit(c.record));
-        self.write_record(ctx, loser, lost);
-        self.await_record(key, loser)
-    }
-
-    /// Delete a dead client's record, and its state with it.
+    /// Delete a dead client's record, and its state with it. The request
+    /// gives back what it holds and runs again afterwards.
     pub(crate) fn record_first_forget(
         &mut self,
         ctx: &mut Ctx<T>,
         key: Key,
         client: ClientId,
     ) -> Next<T> {
+        self.release(ctx, key);
         self.write_record(ctx, client, None);
         self.await_record(key, client)
     }

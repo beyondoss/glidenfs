@@ -179,50 +179,6 @@ pub fn completion(previous: Option<Kind>, has_state: bool) -> (record: Kind)
     }
 }
 
-/// The record a client keeps after a conflicting grant took state from it.
-pub open spec fn forfeited(previous: Option<Kind>) -> Option<Kind> {
-    match previous {
-        Some(_) => Some(Kind::Participant),
-        None => None,
-    }
-}
-
-/// RFC 8881 8.4.3 edge condition 1: once the server grants a conflicting
-/// lock for B, A's lapsed state is gone, and "the server must reject a
-/// reclaim from client A with NFS4ERR_NO_GRACE". The record loses its
-/// authority to reclaim but stays, so grace still waits for the client.
-#[allow(clippy::manual_map)] // Verus proves the match, not `Option::map`.
-pub fn forfeit(previous: Option<Kind>) -> (record: Option<Kind>)
-    ensures
-        record == forfeited(previous),
-        previous is None ==> record is None,
-        previous is Some ==> record == Some(Kind::Participant),
-{
-    match previous {
-        Some(_) => Some(Kind::Participant),
-        None => None,
-    }
-}
-
-/// A forfeited record cannot reclaim: `admit` grants a reclaim only to an
-/// `Eligible` record, so no standing built on this record is admitted.
-pub proof fn forfeit_ends_reclaim(previous: Option<Kind>)
-    ensures
-        forfeited(previous) != Some(Kind::Eligible),
-{
-}
-
-/// Liveness (ranking: the clients grace waits for): a forfeit never removes
-/// a record, so the set grace waits for is unchanged, and it is final, so
-/// the record never drops below `Participant` and `completion_ranks` still
-/// ends grace.
-pub proof fn forfeit_keeps_the_wait(previous: Option<Kind>)
-    ensures
-        forfeited(previous) is Some <==> previous is Some,
-        forfeited(forfeited(previous)) == forfeited(previous),
-{
-}
-
 /// The outcome of a client's RECLAIM_COMPLETE (RFC 8881 18.51.3).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Completion {

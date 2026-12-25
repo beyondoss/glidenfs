@@ -2,8 +2,8 @@
 
 use super::*;
 use Witness::{
-    Closed, Downgraded, Expired, Fenced, Freed, IoDenied, LockDenied, Locked, Opened, Revoked,
-    ShareDenied, TableFull, Tested, Unlocked,
+    Closed, Downgraded, Fenced, Freed, IoDenied, LockDenied, Locked, Opened, Revoked, ShareDenied,
+    TableFull, Tested, Unlocked,
 };
 
 pub fn scenarios() -> Vec<Scenario> {
@@ -119,7 +119,7 @@ pub fn scenarios() -> Vec<Scenario> {
             call(1, 1, 1, &[PF0, lock(held(3), 0, 4)]),
             call(0, 1, 1, &[PF0, unlock(held(2), 0, 4)]),
         ],
-        &[Revoked, Expired, Witness::Courtesy, Locked],
+        &[Revoked, Witness::Courtesy, Locked],
     );
     s.setup = vec![
         call(0, 0, 1, &[open(A, BOTH, 0)]),
@@ -128,41 +128,6 @@ pub fn scenarios() -> Vec<Scenario> {
     ];
     s.ticks = &[10];
     s.recovery = Some(&[]);
-    s.errors = 1;
-    all.push(s);
-
-    // A lapsed client loses a lock. It then does what the Linux client does:
-    // tests its opens, frees the revoked one alone, and locks another file.
-    // `mut_revoke_lock_alone` and `mut_free_keeps_locks`.
-    let mut s = base(
-        "lock-lost",
-        2,
-        vec![
-            call(1, 1, 1, &[PF0, lock(held(3), 0, 4)]),
-            after(
-                1,
-                call(
-                    0,
-                    1,
-                    1,
-                    &[
-                        test_stateids(&[held(1)]),
-                        free(held(1)),
-                        PF1,
-                        lock(held(4), 0, 4),
-                    ],
-                ),
-            ),
-        ],
-        &[Revoked, Freed, Tested, Locked],
-    );
-    s.setup = vec![
-        call(0, 0, 1, &[open(A, BOTH, 0)]),
-        call(0, 0, 2, &[PF0, lock(held(1), 0, 4)]),
-        call(1, 0, 1, &[open(A, BOTH, 0)]),
-        call(0, 0, 3, &[open(B, BOTH, 0)]),
-    ];
-    s.ticks = &[10];
     s.errors = 1;
     all.push(s);
 

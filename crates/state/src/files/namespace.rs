@@ -511,12 +511,9 @@ impl<T: Types> State<T> {
             return Some(next);
         }
         match claimants {
+            Claimants::Clear => None,
             Claimants::Refuse(_) => Some(Next::fail(refusal)),
-            Claimants::Record(loser) => Some(self.record_first(ctx, key, loser)),
-            Claimants::Revoke(ids) => {
-                self.revoke(ctx, &ids);
-                None
-            }
+            Claimants::End(loser) => Some(self.end_first(ctx, key, loser)),
         }
     }
 

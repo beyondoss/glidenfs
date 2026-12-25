@@ -269,9 +269,9 @@ impl<T: Types> State<T> {
             return next;
         }
         match claimants {
+            Claimants::Clear => {}
             Claimants::Refuse(_) => return Next::fail(Status::ServerFault),
-            Claimants::Record(loser) => return self.record_first(ctx, key, loser),
-            Claimants::Revoke(ids) => self.revoke(ctx, &ids),
+            Claimants::End(loser) => return self.end_first(ctx, key, loser),
         }
         let next = self.grant_lock(ctx, key, (client, file), target, want);
         if wanted.reclaim && matches!(next, Next::Done(Res::Stateid(_))) {
