@@ -248,10 +248,10 @@ impl Names {
                 return Err(INVAL);
             }
             if let NameChange::Create { parent, id, .. } = &change {
-                if let Obj::Made(folder) = parent {
-                    if !self.made.contains(folder) {
-                        self.early.insert(*folder);
-                    }
+                if let Obj::Made(folder) = parent
+                    && !self.made.contains(folder)
+                {
+                    self.early.insert(*folder);
                 }
                 if self.early.contains(id) {
                     return Err(INVAL);
