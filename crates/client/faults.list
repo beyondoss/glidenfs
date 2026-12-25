@@ -18,3 +18,6 @@ link_proceed_unheard
 own_proceed_wakes_no_call
 own_greeted_waits_for_handles
 own_create_waited_for_ever
+link_rolled_back_grant_taken
+link_rolled_back_hello_taken
+link_earlier_boot_grant_left

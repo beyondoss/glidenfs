@@ -665,6 +665,7 @@ const SHARDS: [&[&str]; 4] = [
         // first two mounts.
         "unread",
         "bothcrashed",
+        "restored",
         "guestfull",
     ],
 ];
@@ -846,6 +847,9 @@ fn parent() -> io::Result<()> {
     }
     if wanted("bothcrashed") {
         crashed::both(&dir, &mut server)?;
+    }
+    if wanted("restored") {
+        crashed::restored(&dir, &mut server)?;
     }
     // Last: a mount that has gone leaves what it holds to its lease.
     if wanted("guestfull") {

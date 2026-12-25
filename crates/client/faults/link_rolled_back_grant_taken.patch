@@ -1,0 +1,15 @@
+A grant short of what was saved is taken: the log is sent for ever and fsync hangs.
+lent: restored
+diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
+index a7f63061..c893d9f3 100644
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -924,7 +924,7 @@ impl Talk {
+             } => {
+                 match answer::<Option<Granted>>(results)? {
+                     Answer::Done(Some(granted)) => {
+-                        if rolled_back(Position(granted.applied.seq.0), base) {
++                        if base.0 == u64::MAX && rolled_back(Position(granted.applied.seq.0), base) {
+                             self.given.grants.insert(GrantId(granted.grant.0));
+                             return self.forgot(owner, host, granted.applied.seq.0, base);
+                         }
