@@ -123,6 +123,24 @@ fn waiter(request: &Request) -> nfs::Waiter {
     }
 }
 
+/// An open the server has for this mount.
+#[derive(Clone, Copy, Debug)]
+struct Served {
+    node: NodeId,
+    /// A call through it made a grant be given back: no folder above its file
+    /// is asked for while it is open. Memory only: a successor finds out again.
+    gave_back: bool,
+}
+
+impl Served {
+    fn of(node: NodeId) -> Self {
+        Self {
+            node,
+            gave_back: false,
+        }
+    }
+}
+
 /// One mounted export.
 pub struct Mount {
     client: Arc<Client>,
@@ -130,8 +148,8 @@ pub struct Mount {
     /// This mount's name, which its entries in the ring carry.
     mount: ring::Mount,
     notes: Mutex<HashMap<u64, rule::Note>>,
-    /// The node of each open the server has, by its file handle.
-    opens: Mutex<HashMap<u64, NodeId>>,
+    /// Each open the server has, by its file handle.
+    opens: Mutex<HashMap<u64, Served>>,
     /// The verifier of each folder that is being listed.
     listings: Mutex<HashMap<NodeId, [u8; 8]>>,
     later: OnceLock<later::Later>,
@@ -193,7 +211,7 @@ impl Mount {
             for (id, held) in opens {
                 let handle = Handle(held.try_into().unwrap_or_default());
                 if let Some(node) = state.tree.of_handle(handle) {
-                    known.insert(id.0, node);
+                    known.insert(id.0, Served::of(node));
                 }
             }
         }

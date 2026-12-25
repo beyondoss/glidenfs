@@ -2081,7 +2081,10 @@ owner file is read back from the log.
 
 A lock on an owned file is the holder's alone: nobody else can hold one that
 conflicts, because their open recalls the grant first. Adoption hands the
-opens and locks to the server before the grant goes.
+opens and locks to the server before the grant goes. A lock through an open the
+server has is the server's, so it gives the grant back; after that no folder
+above that file is asked for while the open lives, so that a program that keeps
+such an open (a log daemon) has plain NFS speed there and no hand-over per call.
 
 **The small kernels.** [`redo`](crates/kernels/src/ownership/redo.rs): where a
 batch of name entries ends and what a repeat does with each after a restart;

@@ -3,22 +3,40 @@
 //! everything this holder logged before it asked.
 use super::{Asked, Mount, Step, held, route::Subject};
 use crate::{
-    mount::rule,
+    mount::{Served, rule},
     nfs,
     owner::State,
     sync::lock,
     tree::{Find, Mark, Refreshed},
 };
 use glidenfs_kernels::ownership::{
-    GrantId, NodeId,
+    GrantId, Node, NodeId,
     holder::{Event, Saved, changing, gone, log_end, may_ask},
 };
 use glidenfs_wire::{attr::FileType, status::ACCESS};
 use rustix::io::Errno;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 /// A folder is asked for at most once in this long.
 const ASKED: Duration = Duration::from_secs(5);
+
+/// Whether the folder of chain `folder` is not to be asked for: below it is a
+/// file, by the names `names` says it has now, that is open at the server by an
+/// open which had a grant given back. Lent, it would be given back at that
+/// open's next call, and every other call in it would wait each time. This
+/// only ever has less lent, so it is not the kernel's to prove.
+fn left_plain(
+    folder: &[NodeId],
+    opens: &HashMap<u64, Served>,
+    names: impl Fn(NodeId) -> Vec<Node>,
+) -> bool {
+    let below = |file: &Node| file.len() > folder.len() && file.starts_with(folder);
+    let mut forced = opens.values().filter(|open| open.gave_back);
+    forced.any(|open| names(open.node).iter().any(below))
+}
 
 impl Mount {
     /// What to keep before the server is asked about anything it has attributes
@@ -220,8 +238,9 @@ impl Mount {
         }
     }
 
-    /// Ask for `folder` if the kernel says it may be and it was not asked for
-    /// just now with nothing given back since. False: it may not be.
+    /// Ask for `folder` if the kernel says it may be, no open leaves it plain,
+    /// and it was not asked for just now with nothing given back since. False:
+    /// it may not be.
     pub(in crate::mount) fn ask_for(&self, folder: NodeId) -> bool {
         let Some(link) = lock(&self.link).clone() else {
             return true;
@@ -229,7 +248,11 @@ impl Mount {
         let (handle, given) = {
             let state = self.owner.state();
             let holder = state.owned.holder();
-            if !may_ask(holder, &rule::chain(&state, folder)) {
+            let chain = rule::chain(&state, folder);
+            let names = |file| state.tree.named_chains(file);
+            if !may_ask(holder, &chain)
+                || left_plain(&chain, &crate::sync::lock(&self.opens), names)
+            {
                 return false;
             }
             (state.named(folder), holder.given.total())
@@ -259,5 +282,61 @@ impl Mount {
             Find::Node(node) => Some(node),
             Find::Absent | Find::Unknown => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: NodeId = NodeId(1);
+    const FOLDER: NodeId = NodeId(2);
+    const SIBLING: NodeId = NodeId(3);
+    const FILE: NodeId = NodeId(4);
+
+    fn open(gave_back: bool) -> HashMap<u64, Served> {
+        let served = Served {
+            node: FILE,
+            gave_back,
+        };
+        HashMap::from([(7, served)])
+    }
+
+    fn under(folder: NodeId) -> impl Fn(NodeId) -> Vec<Node> {
+        move |file| vec![vec![ROOT, folder, file]]
+    }
+
+    #[test]
+    fn a_folder_and_those_above_are_left_plain_while_the_open_lives() {
+        let mut opens = open(true);
+        assert!(left_plain(&[ROOT, FOLDER], &opens, under(FOLDER)));
+        assert!(left_plain(&[ROOT], &opens, under(FOLDER)));
+        opens.remove(&7);
+        assert!(!left_plain(&[ROOT, FOLDER], &opens, under(FOLDER)));
+        assert!(!left_plain(&[ROOT], &opens, under(FOLDER)));
+    }
+
+    #[test]
+    fn a_sibling_of_the_folder_may_be_asked_for() {
+        assert!(!left_plain(&[ROOT, SIBLING], &open(true), under(FOLDER)));
+    }
+
+    #[test]
+    fn an_open_that_made_nothing_be_given_back_leaves_nothing_plain() {
+        assert!(!left_plain(&[ROOT, FOLDER], &open(false), under(FOLDER)));
+    }
+
+    #[test]
+    fn a_file_renamed_out_frees_the_folder_and_takes_the_new_one() {
+        let opens = open(true);
+        assert!(!left_plain(&[ROOT, FOLDER], &opens, under(SIBLING)));
+        assert!(left_plain(&[ROOT, SIBLING], &opens, under(SIBLING)));
+    }
+
+    #[test]
+    fn any_name_of_the_file_counts() {
+        let both = |file| vec![vec![ROOT, FOLDER, file], vec![ROOT, SIBLING, file]];
+        assert!(left_plain(&[ROOT, FOLDER], &open(true), both));
+        assert!(left_plain(&[ROOT, SIBLING], &open(true), both));
     }
 }

@@ -1,0 +1,15 @@
+A folder an open pulls back is asked for again: every call through it waits for a hand-over.
+client: mount::own::fill::tests::a_folder_and_those_above_are_left_plain_while_the_open_lives mount::own::fill::tests::any_name_of_the_file_counts
+diff --git a/crates/client/src/mount/own/fill.rs b/crates/client/src/mount/own/fill.rs
+index 2d2a07cd..1a035097 100644
+--- a/crates/client/src/mount/own/fill.rs
++++ b/crates/client/src/mount/own/fill.rs
+@@ -34,7 +34,7 @@ fn left_plain(
+     names: impl Fn(NodeId) -> Vec<Node>,
+ ) -> bool {
+     let below = |file: &Node| file.len() > folder.len() && file.starts_with(folder);
+-    let mut forced = opens.values().filter(|open| open.gave_back);
++    let mut forced = opens.values().filter(|_| false);
+     forced.any(|open| names(open.node).iter().any(below))
+ }
+ 

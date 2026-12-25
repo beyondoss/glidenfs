@@ -1,10 +1,11 @@
 //! Locks in a lent folder exclude every process that asks, whichever side of
 //! the lending it opened its file on, and while the folder is taken back.
-use super::{borrow, check};
+use super::{DIR, borrow, check, counts, mount_of, variable};
+use rustix::fs::{FlockOperation, fcntl_lock};
 use std::{
-    fs,
+    fs::{self, File},
     io::{self, BufRead, BufReader, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -186,13 +187,52 @@ fn database(
     load.ended("sqlite")
 }
 
+/// How many changes `folder`'s mount logged, over `rounds` of a lock and
+/// unlock through `open` and a file made and synced.
+fn logged(folder: &Path, open: &File, rounds: u32) -> io::Result<u64> {
+    let dir = PathBuf::from(variable(DIR)?);
+    let mount = mount_of(&dir, folder)?;
+    let before = counts::read(&dir, &mount)?.0;
+    for round in 0..rounds {
+        fcntl_lock(open, FlockOperation::LockExclusive)?;
+        fcntl_lock(open, FlockOperation::Unlock)?;
+        // Longer than a folder just given back cools.
+        thread::sleep(Duration::from_millis(700));
+        let probe = folder.join(format!("probe-pinned{round}"));
+        File::create(&probe)?.sync_all()?;
+        fs::remove_file(&probe)?;
+    }
+    Ok(counts::read(&dir, &mount)?.0 - before)
+}
+
+/// An open made before the lending gives the grant back once when it is
+/// locked through, the folder is not lent again while it lives, and is after.
+fn kept_open(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
+    taken_and_kept(other, unlent)?;
+    let file = folder.join("held");
+    fs::write(&file, [0; 4096])?;
+    let open = File::options().read(true).write(true).open(&file)?;
+    fs::remove_file(unlent)?;
+    borrow(folder)?;
+    // The first lock gives it back; 14 s is well past when it is asked again.
+    fcntl_lock(&open, FlockOperation::LockExclusive)?;
+    fcntl_lock(&open, FlockOperation::Unlock)?;
+    let while_open = logged(folder, &open, 20)?;
+    check(
+        || format!("lent again with the open there: {while_open} logged"),
+        while_open == 0,
+    )?;
+    drop(open);
+    borrow(folder)
+}
+
 /// `a` and `b` are one folder through two mounts; `unlent` keeps the first
 /// from being lent anything while it is there.
 pub(crate) fn run(a: &Path, b: &Path, unlent: &Path) -> io::Result<()> {
     let mut failed = Vec::new();
     fs::write(unlent, b"")?;
     fs::create_dir(a)?;
-    let cases: [(&str, &dyn Fn() -> io::Result<()>); 6] = [
+    let cases: [(&str, &dyn Fn() -> io::Result<()>); 7] = [
         ("asked", &|| {
             asked_about(&made(a, "asked")?, &b.join("asked"), unlent)
         }),
@@ -203,6 +243,9 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path) -> io::Result<()> {
         // from being lent.
         ("storm", &|| {
             stormed(&made(a, "storm")?, &b.join("storm"), unlent)
+        }),
+        ("kept-open", &|| {
+            kept_open(&made(a, "kept")?, &b.join("kept"), unlent)
         }),
         ("sqlite", &|| {
             database((&made(a, "plain")?, b, unlent), "0", false)

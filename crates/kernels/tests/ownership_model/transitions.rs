@@ -727,6 +727,7 @@ impl World {
     }
 
     fn open_at_server(&mut self, h: usize) {
+        // Without a session the server never sees the request.
         if self.holders[h].no_session {
             return;
         }
