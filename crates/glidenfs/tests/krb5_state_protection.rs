@@ -67,7 +67,8 @@ fn create_args(client: [u32; 2], sequence: u32) -> Vec<u32> {
     let mut args = client.to_vec();
     args.extend([sequence, 0]);
     for _ in 0..2 {
-        args.extend([0, 8192, 8192, 1024, 2, 4, 0]);
+        // ca_maxoperations 3: SEQUENCE and two more.
+        args.extend([0, 8192, 8192, 1024, 3, 4, 0]);
     }
     args.extend([0, 1, 0]); // no callback program, one AUTH_NONE parameter
     args
@@ -329,7 +330,8 @@ fn a_service_the_listener_does_not_accept_gets_wrongsec_on_the_filehandle() -> R
         let (_, session) = establish(&mut client, 3, b"wrongsec-owner", SP4_NONE, &[])?;
         let mut ops = vec![SEQUENCE];
         ops.extend(session);
-        // 10 is GETFH: a put with nothing after it is never refused.
+        // 10 is GETFH. A put with nothing after it is never refused (RFC 8881
+        // §2.6.3.1.1.6); before any other operation it is (§2.6.3.1.1.7).
         ops.extend([1, 0, 0, 0, PUTROOTFH, 10]);
         let (status, rest) = client.compound_ops(5, 3, &ops)?;
         // Results: count, then SEQUENCE (op, status, nine result words), then
