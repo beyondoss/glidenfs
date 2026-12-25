@@ -163,3 +163,5 @@ mut_keeps_removed
 mut_keeps_other_terms
 mut_opens_without_writing
 mut_ownership_give_back_due_blocked
+own_remount_keeps_number
+own_renewed_before_gone
