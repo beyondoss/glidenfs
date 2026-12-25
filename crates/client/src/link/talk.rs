@@ -10,7 +10,7 @@ use super::{Adoption, Ended, File, Host, Identity, restart::Restart, rpc};
 use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
-    holder::{Due, Event, Holder, Room, Tell, log_end, next_due},
+    holder::{Due, Event, Holder, Room, Tell, log_end, next_due, renewal},
 };
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
@@ -883,15 +883,11 @@ impl Talk {
             Asked::Renew { sent, generation } => {
                 self.renewing = false;
                 match answer::<Renewed>(results)? {
-                    Answer::Done(renewed) => {
-                        self.event(owner, host, Event::Renewed { sent, generation })?;
-                        for grant in renewed.recalled {
-                            let number = GrantId(grant.0);
-                            self.event(owner, host, Event::Recalled { number })?;
-                        }
-                        for grant in renewed.stale {
-                            let number = GrantId(grant.0);
-                            self.event(owner, host, Event::Stale { number })?;
+                    Answer::Done(answer) => {
+                        let recalled = answer.recalled.iter().map(|g| GrantId(g.0)).collect();
+                        let stale = answer.stale.iter().map(|g| GrantId(g.0)).collect();
+                        for event in renewal(&recalled, &stale, sent, generation) {
+                            self.event(owner, host, event)?;
                         }
                         Ok(())
                     }
