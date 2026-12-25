@@ -64,8 +64,19 @@ impl Launched {
     }
 
     pub(crate) fn with_flags(slots: usize, flags: &[&str], folders: &[&Folder]) -> Res<Self> {
+        Self::with_env(slots, flags, folders, &[])
+    }
+
+    /// The same with `env` added to the server's environment.
+    pub(crate) fn with_env(
+        slots: usize,
+        flags: &[&str],
+        folders: &[&Folder],
+        env: &[(&str, &str)],
+    ) -> Res<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
         command.args(["--launcher", &slots.to_string()]).args(flags);
+        command.envs(env.iter().copied());
         for folder in folders {
             command.arg(LO).arg(folder.port.to_string());
             command.arg(&folder.root).arg(LO);

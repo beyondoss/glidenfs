@@ -122,6 +122,7 @@ witnesses! {
     Resumed = "reaches: a start with the saved state",
     ImageRefused = "reaches: a saved state not loaded",
     ResumeRevoked = "reaches: an open revoked for a file that is gone",
+    ResumeRefused = "reaches: nothing resumed, an open not made again",
     ResumeDropped = "reaches: a peer no longer admitted",
     Regranted = "reaches: a start under another grant",
 }
@@ -664,7 +665,7 @@ impl Scenario {
         if w.stops > 0
             && w.pending.is_empty()
             && w.conts.is_empty()
-            && w.state.image(w.now).is_some()
+            && w.state.image(w.now, |_| false).is_some()
         {
             actions.push(Action::Stop);
         }

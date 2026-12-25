@@ -17,7 +17,8 @@
 //! mode is set: the window of a crash that leaves a marker with the creation
 //! mode only), and `access-exec` and `access-append` (before the execute
 //! probe and the append-only attribute read of ACCESS), and `created` (CREATE
-//! made its object: the steps that follow can still fail). In-process
+//! made its object: the steps that follow can still fail), and `resume-open`
+//! (before a saved open's file is opened again). In-process
 //! tests arm a plan for their own thread with `arm`.
 use std::io;
 
@@ -40,6 +41,8 @@ pub(crate) enum Point {
     AccessAppend,
     /// CREATE made its object; no step after the syscall has run.
     Created,
+    /// A saved open's file is about to be opened again.
+    ResumeOpen,
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -82,6 +85,7 @@ mod armed {
                 "access-exec" => Point::AccessExec,
                 "access-append" => Point::AccessAppend,
                 "created" => Point::Created,
+                "resume-open" => Point::ResumeOpen,
                 _ => return None,
             };
             let action = match action.split_once(':') {

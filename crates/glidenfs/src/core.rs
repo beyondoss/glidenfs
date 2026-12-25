@@ -319,7 +319,7 @@ impl Core {
     /// What a clean stop keeps; `None` when the export is not at rest.
     pub(crate) fn image(&self) -> Option<state::Image<ObjectId>> {
         let now = self.now();
-        self.lock().image(now)
+        self.lock().image(now, |pin| pin.unlinked())
     }
 
     /// State is half updated if a holder panicked, and every request depends

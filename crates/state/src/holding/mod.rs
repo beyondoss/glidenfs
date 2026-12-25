@@ -106,7 +106,7 @@ pub(crate) enum Held<T: Types> {
         /// The `other` of the open it is under.
         open: u64,
     },
-    /// Lost at a start: its file was not there to be held again (§8.5). A
+    /// Its file had no name left when the state was saved (§8.5). A
     /// lock state is only ever revoked with its open, and `under` names it
     /// (`None` for the open itself): freeing the open frees them too.
     Revoked { under: Option<u64> },

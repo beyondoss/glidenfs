@@ -43,6 +43,12 @@ pub(crate) struct Descriptor {
 }
 
 impl Descriptor {
+    /// Whether the file has no name left, so that nobody can open it again.
+    /// One call and no I/O, the inode being held. No when it cannot be told.
+    pub(crate) fn unlinked(&self) -> bool {
+        self.file.metadata().is_ok_and(|m| m.nlink() == 0)
+    }
+
     pub(super) fn pin(file: File) -> Arc<Self> {
         Arc::new(Self {
             file,

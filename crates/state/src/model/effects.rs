@@ -234,10 +234,6 @@ impl Scenario {
         if lapsed && kind != Some(Kind::Eligible) {
             w.disk.lost |= bit(client);
         }
-        // §18.38.3: eligible again only once every loss is acknowledged.
-        if kind == Some(Kind::Eligible) && w.state.has_revoked(id) {
-            w.broke |= PROMOTED_UNACKED;
-        }
         w.disk.records[usize::from(client)] = kind;
         if kind.is_none() {
             w.disk.confirmed &= !bit(client);

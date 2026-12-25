@@ -88,6 +88,7 @@ mut_book_keeps_dead
 mut_reopen_unchecked
 mut_resume_forgets_issued
 mut_resume_forgets_courtesy
-mut_resume_grants_missing
+mut_resume_unopened_revoked
+mut_resume_gone_not_saved
 mut_serves_before_rewrite
 mut_any_principal_takes
