@@ -1,0 +1,12 @@
+server: nfs::tests::dispatch::one_turn_takes_every_request_that_has_arrived
+--- a/crates/glidenfs/src/rpc/follow.rs
++++ b/crates/glidenfs/src/rpc/follow.rs
+@@ -495,7 +495,7 @@ fn turn(role: &mut Role, serving: &Serving<'_, Arc<Socket>>) -> io::Result<Next>
+         let calm = backlog == 0 && !running && role.placement.calm();
+         let job = serving.job(taken.admitted, &mut taken.request, &mut taken.out)?;
+         // Offered only while this thread has more to take: the last is its own.
+-        let more = backlog != 0 && taken_records < CONNECTION_REPLIES;
++        let more = false && backlog != 0 && taken_records < CONNECTION_REPLIES;
+         let kept = match serving.workers {
+             Some(workers) if more => workers.offer(job),
+             _ => Err(job),

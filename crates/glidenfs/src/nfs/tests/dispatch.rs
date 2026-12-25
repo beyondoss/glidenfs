@@ -1581,6 +1581,16 @@ fn answered(client: &mut TcpStream, xid: u32) -> Result<()> {
 fn lent(
     body: impl FnOnce(&Fixture, &Lent, &mut TcpStream, &Staff<'_, '_>) -> Result<()>,
 ) -> Result<()> {
+    lent_with(4, &[0], body)
+}
+
+/// [`lent`] with at most `threads` workers, holding what arrives on the slots
+/// in `held` inside its operations until the gate opens.
+fn lent_with(
+    threads: usize,
+    held: &'static [u32],
+    body: impl FnOnce(&Fixture, &Lent, &mut TcpStream, &Staff<'_, '_>) -> Result<()>,
+) -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join("big"), vec![7; 4096])?;
     let session = session_with(&f, 16, 8192)?;
@@ -1588,16 +1598,16 @@ fn lent(
     let _hold = {
         let gate = Arc::clone(&gate);
         seam::arm_before_operations(crate::testing::AsSession::id(session), move |slot, _| {
-            if slot == 0 {
+            if held.contains(&slot) {
                 gate.wait(WAIT);
             }
             Box::new(())
         })
     };
-    let held = Arc::clone(&gate);
-    let _release = held.opens_on_drop();
+    let opens = Arc::clone(&gate);
+    let _release = opens.opens_on_drop();
     let lent = Lent { session, gate };
-    serve(&f, 4, |client, _, staff| {
+    serve(&f, threads, |client, _, staff| {
         let mut wire = walk(&f, session, (1, 0, 1))?;
         wire.extend(walk(&f, session, (2, 1, 1))?);
         client.write_all(&wire)?;
@@ -1650,15 +1660,115 @@ fn requests_that_arrive_together_are_all_answered_by_followers() -> Result<()> {
     })
 }
 
+/// Counts the turns that give the role back and arm the socket again.
+fn count_rearms(staff: &Staff<'_, '_>) -> Arc<AtomicUsize> {
+    let turns = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&turns);
+    staff.before_rearm(Box::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    }));
+    turns
+}
+
+/// ARCHITECTURE, "Who reads a connection": a turn takes every request that has
+/// arrived, so requests sent together cost one re-arm, not one each.
+#[test]
+fn one_turn_takes_every_request_that_has_arrived() -> Result<()> {
+    lent_with(16, &[0], |f, lent, client, staff| {
+        let turns = count_rearms(staff);
+        let mut wire = Vec::new();
+        for n in 3..11 {
+            wire.extend(walk(f, lent.session, (n, n - 1, 1))?);
+        }
+        client.write_all(&wire)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 3..11 {
+            seen.insert(read_reply(client)?.0);
+        }
+        assert_eq!(seen, (3..11).collect());
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+        lent.gate.open();
+        answered(client, 1)
+    })
+}
+
+/// No admitted request waits behind one that runs: with no worker free for the
+/// first of two, the socket is armed again before that one runs, and the
+/// second answers while it is held.
+#[test]
+fn with_no_free_worker_a_turn_arms_the_socket_before_it_runs() -> Result<()> {
+    // Three threads: the held request and two followers.
+    lent_with(3, &[0, 2], |f, lent, client, _| {
+        let mut wire = walk(f, lent.session, (3, 2, 1))?;
+        wire.extend(walk(f, lent.session, (4, 3, 1))?);
+        client.write_all(&wire)?;
+        answered(client, 4)?;
+        lent.gate.open();
+        let mut held = [read_reply(client)?.0, read_reply(client)?.0];
+        held.sort_unstable();
+        assert_eq!(held, [1, 3]);
+        Ok(())
+    })
+}
+
+/// A client that keeps sending does not keep a follower: a turn ends after
+/// `CONNECTION_REPLIES` records. All are on one slot, so they are admitted in
+/// the order sent or refused as misordered.
+#[test]
+fn a_turn_ends_though_more_has_arrived() -> Result<()> {
+    const SENT: u32 = 80;
+    lent(|f, lent, client, staff| {
+        let turns = count_rearms(staff);
+        let mut wire = Vec::new();
+        for n in 1..=SENT {
+            wire.extend(call(f, lent.session, (n + 2, 2, n), &[])?);
+        }
+        client.write_all(&wire)?;
+        for n in 1..=SENT {
+            answered(client, n + 2)?;
+        }
+        let turns = turns.load(Ordering::SeqCst);
+        assert!(turns >= (SENT as usize).div_ceil(CONNECTION_REPLIES), "{turns}");
+        lent.gate.open();
+        answered(client, 1)
+    })
+}
+
+/// What a turn admitted before it met the end of its connection still runs
+/// once and is answered once.
+#[test]
+fn what_a_turn_admitted_is_answered_though_the_turn_then_fails() -> Result<()> {
+    lent_with(16, &[0], |f, lent, client, _| {
+        let mut wire = walk(f, lent.session, (3, 2, 1))?;
+        wire.extend(walk(f, lent.session, (4, 3, 1))?);
+        // A message that is neither a call nor a reply.
+        for word in [0x8000_0008_u32, 5, 7] {
+            wire.extend(word.to_be_bytes());
+        }
+        client.write_all(&wire)?;
+        let mut seen = [read_reply(client)?.0, read_reply(client)?.0];
+        seen.sort_unstable();
+        assert_eq!(seen, [3, 4]);
+        lent.gate.open();
+        answered(client, 1)?;
+        assert_eq!(client.read(&mut [0; 1])?, 0, "still open");
+        Ok(())
+    })
+}
+
 /// Half a record goes back to the home, which waits for the rest: no follower
-/// waits for the peer, so only the held request has a worker.
+/// waits for the peer, so only the held request has a worker. A whole record
+/// ahead of the half one is answered first.
 #[test]
 fn a_record_that_arrives_in_two_parts_is_read_whole() -> Result<()> {
     lent(|f, lent, client, staff| {
         // Inside the record mark, then inside the body.
-        for (n, cut) in [(3, 2), (4, 60)] {
-            let wire = walk(f, lent.session, (n, n - 1, 1))?;
-            client.write_all(&wire[..cut])?;
+        for (n, cut) in [(3, 2), (5, 60)] {
+            let mut first = walk(f, lent.session, (n, n - 1, 1))?;
+            let wire = walk(f, lent.session, (n + 1, n, 1))?;
+            first.extend_from_slice(&wire[..cut]);
+            client.write_all(&first)?;
+            answered(client, n)?;
             std::thread::sleep(Duration::from_millis(50));
             let deadline = Instant::now() + Duration::from_secs(2);
             while staff.busy() != 1 && Instant::now() < deadline {
@@ -1666,7 +1776,7 @@ fn a_record_that_arrives_in_two_parts_is_read_whole() -> Result<()> {
             }
             assert_eq!(staff.busy(), 1, "a follower waits for the rest");
             client.write_all(&wire[cut..])?;
-            answered(client, n)?;
+            answered(client, n + 1)?;
         }
         lent.gate.open();
         answered(client, 1)

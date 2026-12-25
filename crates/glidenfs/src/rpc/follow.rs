@@ -12,8 +12,10 @@
 //! waits behind a request.
 //!
 //! The export's *followers* wait in that set. The socket is registered
-//! one-shot, so bytes wake one of them; it takes the role, admits one request,
-//! puts the role back, re-arms the socket and then runs that request. Re-arming
+//! one-shot, so bytes wake one of them; it takes the role and admits every
+//! request that has wholly arrived, in order, giving each one that may block to
+//! a free worker while more waits behind it. Then it puts the role back,
+//! re-arms the socket and runs the last one itself. Re-arming
 //! is `EPOLL_CTL_MOD`, which looks at readiness itself: bytes that arrived
 //! between the last read and the re-arm wake another follower at once and are
 //! not lost. The role is put back **before** the re-arm, so whoever is woken
@@ -28,7 +30,11 @@ use super::{
     Conn, Hand, Hands, Job, Records, Role, Serving, Staff, Work, inline, stream, stream::Inbound,
     stream::socket::Socket, take,
 };
-use crate::{limits::WORKER_QUIET, sync::lock_io, wake::Wake};
+use crate::{
+    limits::{CONNECTION_REPLIES, WORKER_QUIET},
+    sync::lock_io,
+    wake::Wake,
+};
 use rustix::event::{PollFd, PollFlags, Timespec, epoll, poll};
 use rustix::io::Errno;
 use std::{
@@ -231,8 +237,8 @@ impl Followers {
         self.waiting.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Hold the role of `conn` until there is a request to run or nothing more
-    /// has arrived, hand the role on, then run.
+    /// Hold the role of `conn` for one turn, hand the role on, then run what
+    /// the turn kept.
     fn lead(&self, staff: Hand<'_, '_>, token: u64, conn: &Conn) {
         let role = lock_io(&conn.slot)
             .ok()
@@ -245,7 +251,7 @@ impl Followers {
             stop: staff.stop,
             replies: &conn.replies,
             buffers: &staff.capacity.buffers,
-            workers: None,
+            workers: Some(&staff),
             lends: false,
         };
         let step = turn(&mut role, &serving);
@@ -412,10 +418,10 @@ pub(super) fn home(
         // follower sends what it may not do itself. So the request goes to a
         // worker, and without one nothing is lent.
         let Some(token) = lent.filter(|_| followers.staffed(hand)) else {
-            serving.hand_over(staff, job);
+            serving.hand_over(&hand, job);
             continue;
         };
-        if let Err(job) = Hands::offer(staff, job) {
+        if let Err(job) = Hands::offer(&hand, job) {
             job.run(hand.export);
             continue;
         }
@@ -431,11 +437,17 @@ pub(super) fn home(
     Ok(())
 }
 
-/// A follower's turn with the role: requests that cost nothing are run here;
-/// the first that may block is returned, to run once the role has moved on.
-/// Nothing in it waits for the peer.
+/// A follower's turn with the role: every record that has already arrived is
+/// admitted, in order. What costs nothing is run here. What may block goes to
+/// a free worker while bytes wait behind it; the last one, or the first that no
+/// worker is free for, is returned, to run once the role has moved on. Nothing
+/// in it waits for the peer.
+///
+/// A turn takes at most [`CONNECTION_REPLIES`] records, however fast they are
+/// answered: re-arming then puts this connection behind the others that have
+/// bytes.
 fn turn(role: &mut Role, serving: &Serving<'_, Arc<Socket>>) -> io::Result<Next> {
-    let mut first = true;
+    let mut taken_records = 0;
     loop {
         // A holder's connection is read by one thread, its home.
         let home = role.bindings.owner_calls || serving.replies.stalled();
@@ -449,13 +461,16 @@ fn turn(role: &mut Role, serving: &Serving<'_, Arc<Socket>>) -> io::Result<Next>
         if !serving.replies.has_room(serving.buffers)? {
             return Ok(Next::Home);
         }
+        if taken_records == CONNECTION_REPLIES {
+            return Ok(Next::Release);
+        }
         match stream::arrived(&mut role.input)? {
             stream::Arrived::Record => {}
             // Woken and nothing there: end of stream, or an error to meet.
-            stream::Arrived::Nothing if !first => return Ok(Next::Release),
+            stream::Arrived::Nothing if taken_records != 0 => return Ok(Next::Release),
             stream::Arrived::Nothing | stream::Arrived::Part => return Ok(Next::Home),
         }
-        first = false;
+        taken_records += 1;
         role.heard = Instant::now();
         let Some(mut taken) = take(role, serving, &mut || Ok(()))? else {
             continue;
@@ -479,7 +494,15 @@ fn turn(role: &mut Role, serving: &Serving<'_, Arc<Socket>>) -> io::Result<Next>
         }
         let calm = backlog == 0 && !running && role.placement.calm();
         let job = serving.job(taken.admitted, &mut taken.request, &mut taken.out)?;
-        return Ok(Next::Run { job, calm });
+        // Offered only while this thread has more to take: the last is its own.
+        let more = backlog != 0 && taken_records < CONNECTION_REPLIES;
+        let kept = match serving.workers {
+            Some(workers) if more => workers.offer(job),
+            _ => Err(job),
+        };
+        if let Err(job) = kept {
+            return Ok(Next::Run { job, calm });
+        }
     }
 }
 

@@ -264,9 +264,9 @@ impl<'scope, 'env> Hand<'scope, 'env> {
     }
 }
 
-impl Hands<Arc<Socket>> for Staff<'_, '_> {
+impl Hands<Arc<Socket>> for Hand<'_, '_> {
     fn offer(&self, job: Box<Job<Arc<Socket>>>) -> std::result::Result<(), Box<Job<Arc<Socket>>>> {
-        match self.0.offer(Work::Request(job)) {
+        match Hand::offer(*self, Work::Request(job)) {
             Ok(()) => Ok(()),
             Err(Work::Request(job)) => Err(job),
             // Only what was offered comes back.
@@ -532,7 +532,7 @@ pub(crate) fn tcp_connection(
         stop: hand.stop,
         replies: &replies,
         buffers: &hand.capacity.buffers,
-        workers: Some(staff),
+        workers: Some(&hand),
         // A Kerberos export keeps one reader per connection, unchanged.
         lends: !hand.export.protected(),
     };

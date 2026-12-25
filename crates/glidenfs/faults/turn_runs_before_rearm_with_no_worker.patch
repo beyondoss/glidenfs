@@ -1,0 +1,14 @@
+server: nfs::tests::dispatch::with_no_free_worker_a_turn_arms_the_socket_before_it_runs
+--- a/crates/glidenfs/src/rpc/follow.rs
++++ b/crates/glidenfs/src/rpc/follow.rs
+@@ -501,6 +501,10 @@ fn turn(role: &mut Role, serving: &Serving<'_, Arc<Socket>>) -> io::Result<Next>
+             _ => Err(job),
+         };
+         if let Err(job) = kept {
++            if more {
++                job.run(serving.export);
++                continue;
++            }
+             return Ok(Next::Run { job, calm });
+         }
+     }

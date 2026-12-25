@@ -1,0 +1,12 @@
+server: nfs::tests::dispatch::a_turn_ends_though_more_has_arrived
+--- a/crates/glidenfs/src/rpc/follow.rs
++++ b/crates/glidenfs/src/rpc/follow.rs
+@@ -461,7 +461,7 @@ fn turn(role: &mut Role, serving: &Serving<'_, Arc<Socket>>) -> io::Result<Next>
+         if !serving.replies.has_room(serving.buffers)? {
+             return Ok(Next::Home);
+         }
+-        if taken_records == CONNECTION_REPLIES {
++        if taken_records == usize::MAX {
+             return Ok(Next::Release);
+         }
+         match stream::arrived(&mut role.input)? {

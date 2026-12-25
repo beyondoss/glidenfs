@@ -56,3 +56,6 @@ ownercut_resent_change_lost
 powercut_publish_nosync
 mark_saved_is_position
 mut_resume_admits_every_name
+turn_stops_at_the_first_request_that_blocks
+turn_runs_before_rearm_with_no_worker
+turn_takes_without_bound

@@ -850,10 +850,17 @@ authenticated and admitted in the order they arrived.
   walk or a READ), the home hands the request to a worker, leaves the role in the
   connection's slot, arms the socket one-shot in the export's `epoll` set and sleeps. It
   runs nothing while the role is lent.
-* A **follower** (a worker waiting in that set) is woken by bytes, takes the role, admits
-  one record, puts the role back, re-arms the socket (`EPOLL_CTL_MOD`, which sees bytes
-  already there) and only then runs the request. Bytes the role has buffered are invisible
-  to the socket, so it arms for room to write too and is woken at once.
+* A **follower** (a worker waiting in that set) is woken by bytes, takes the role and
+  admits every record that has wholly arrived, in order. A request that may block goes to a
+  free worker while bytes wait behind it. The last one, or the first no worker is free for,
+  the follower keeps: it puts the role back, re-arms the socket (`EPOLL_CTL_MOD`, which sees
+  bytes already there) and only then runs it, so no admitted request waits behind one that
+  runs. Bytes the role has buffered are invisible to the socket, so it arms for room to write
+  too and is woken at once. One wake per request took about half of a 63 us turn, and one
+  connection's requests were already waiting at 98 % of turns (measured, 16 jobs).
+* A turn is bounded: the connection's budget is checked before each record, and after
+  `CONNECTION_REPLIES` records (32) the role goes back, which puts the connection behind the
+  others that have bytes.
 * A follower never waits for the peer. Half a record, a large one, end of stream, a full
   socket, a callback to send, no room in the connection's budget, a stop, or a connection
   that is calm again gives the role back to the home, which keeps every deadline and runs
