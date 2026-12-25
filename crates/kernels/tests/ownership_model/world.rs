@@ -84,6 +84,10 @@ pub struct Scenario {
     pub crashes: u8,
     /// The guest crashes and boots again, keeping all of its log or none.
     pub reboots: u8,
+    /// The file system is mounted again in the same boot, on the same log.
+    pub remounts: u8,
+    /// The mount has a new NFS client and its link's connection is kept.
+    pub forgets: u8,
     /// Holder 0 never answers a recall: it lives, sends its changes and
     /// keeps what it was lent.
     pub mute: bool,
@@ -180,6 +184,8 @@ pub const NOTHING: Scenario = Scenario {
     borders: false,
     eager: false,
     reboots: 0,
+    remounts: 0,
+    forgets: 0,
     mute: false,
     fails: 0,
     postpones: 0,
@@ -252,6 +258,7 @@ pub enum Msg {
         owner: u64,
         sent: u64,
         generation: u64,
+        grants: Vec<u64>,
     },
     /// The opens and locks under a grant.
     Adopt {
@@ -297,8 +304,11 @@ pub enum Msg {
         h: usize,
         sent: u64,
         generation: u64,
+        recalled: Vec<u64>,
+        stale: Vec<u64>,
     },
-    Expired {
+    /// A call refused because the server does not know who sent it.
+    Unheard {
         h: usize,
     },
     Stale {
@@ -423,6 +433,11 @@ pub struct Side {
     /// A copy that has not been told so.
     pub is_copy: bool,
     pub generation: u64,
+    /// Which boot of its guest this is, and which mount.
+    pub guest: u64,
+    pub mount: u64,
+    /// Its mount has a new NFS client that HELLO has not been said with.
+    pub anew: bool,
     /// Time its clock missed while stopped.
     pub lag: u64,
     pub asked: u8,
@@ -470,6 +485,8 @@ pub struct Left {
     pub dups: u8,
     pub crashes: u8,
     pub reboots: u8,
+    pub remounts: u8,
+    pub forgets: u8,
     pub fails: u8,
     pub postpones: u8,
     pub drifts: u8,
@@ -624,6 +641,12 @@ pub enum Action {
     Answer(usize),
     /// The guest crashes and boots again, keeping all its log or none.
     Reboot(usize, bool),
+    /// The file system is mounted again, the guest not booting.
+    Remount(usize),
+    /// The mount has a new NFS client; the link's connection is kept.
+    Forget(usize),
+    /// The link sees that the session is not the one it said HELLO with.
+    Notice(usize),
     Drift,
     /// The data of every entry is in place.
     Written(usize),
@@ -680,6 +703,9 @@ impl World {
             clean: false,
             is_copy: false,
             generation: 0,
+            guest: 1,
+            mount: 1,
+            anew: false,
             lag: 0,
             asked: s.asked,
             locked: false,
@@ -730,6 +756,8 @@ impl World {
                 dups: s.dups,
                 crashes: s.crashes,
                 reboots: s.reboots,
+                remounts: s.remounts,
+                forgets: s.forgets,
                 fails: s.fails,
                 postpones: s.postpones,
                 drifts: s.drifts,

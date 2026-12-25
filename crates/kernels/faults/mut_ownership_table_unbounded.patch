@@ -3,7 +3,7 @@ verus: refused
 tests: a_grant_past_the_tables_limits_is_refused
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -185,7 +185,8 @@
+@@ -219,7 +219,8 @@
          i += 1;
      }
      assert(s.grants@.take(i as int) =~= s.grants@);

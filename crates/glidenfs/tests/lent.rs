@@ -692,8 +692,10 @@ const SHARDS: [&[&str]; 4] = [
         // first two mounts.
         "unread",
         "bothcrashed",
+        "restored",
         "named",
         "roomy",
+        "restarted",
         "guestfull",
     ],
 ];
@@ -925,8 +927,22 @@ fn parent() -> io::Result<()> {
     if wanted("bothcrashed") {
         crashed::both(&dir, &mut server)?;
     }
+    if wanted("restored") {
+        crashed::restored(&dir, &mut server)?;
+    }
     if wanted("roomy") {
         roomy::run()?;
+    }
+    // A mount with nothing to do while the server restarts twice: its link's
+    // connection and session are gone when a program next works there, and it
+    // is lent folders again.
+    if wanted("restarted") {
+        rare::run(&dir, "before-restarts", server.id())?;
+        for _ in 0..2 {
+            server.kill()?;
+            server.restart()?;
+        }
+        rare::run(&dir, "after-restarts", server.id())?;
     }
     // Last: a mount that has gone leaves what it holds to its lease.
     if wanted("named") {

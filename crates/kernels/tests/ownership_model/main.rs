@@ -153,6 +153,9 @@ impl Owned {
         if side.again {
             out.push(Action::Replay(h));
         }
+        if side.anew && !side.greet && !side.no_session {
+            out.push(Action::Notice(h));
+        }
     }
 
     fn platform_actions(&self, w: &World, h: usize, out: &mut Vec<Action>) {
@@ -167,6 +170,13 @@ impl Owned {
         if w.left.reboots > 0 && present && side.paused == Paused::No && !side.announced {
             out.push(Action::Reboot(h, true));
             out.push(Action::Reboot(h, false));
+        }
+        if w.left.remounts > 0 && present && side.paused == Paused::No && !side.announced {
+            out.push(Action::Remount(h));
+        }
+        let can = !side.anew && !side.no_session && side.paused == Paused::No;
+        if w.left.forgets > 0 && present && can {
+            out.push(Action::Forget(h));
         }
 
         if w.left.pauses > 0 && present && side.paused == Paused::No && !side.announced {
@@ -215,6 +225,9 @@ impl Owned {
             }
             if w.holders[h].no_session {
                 go(w, Action::Heard(h));
+            }
+            if w.holders[h].anew {
+                go(w, Action::Notice(h));
             }
             go(w, Action::Written(h));
             go(w, Action::Answer(h));
@@ -583,7 +596,17 @@ fn served(m: &Owned, w: &World) -> bool {
             || w.holders[h].blocked.is_none()
             || m.eventually(w, |w| w.holders[h].blocked.is_none())
     });
-    plain && fsyncs && renames
+    // One that has a new NFS client and still wants or holds a folder is
+    // known to the server again.
+    let known = (0..2).all(|h| {
+        let side = &w.holders[h];
+        let wants = !side.h.grants.is_empty() || side.asked > 0;
+        side.paused != Paused::No
+            || !side.anew
+            || !wants
+            || m.eventually(w, |w| !w.holders[h].anew || w.holders[h].h.lost)
+    });
+    plain && fsyncs && renames && known
 }
 
 /// An announced pause completes without the bound while nothing fails.
@@ -780,6 +803,14 @@ impl Model for Owned {
                         .is_some_and(|at| w.server.grants.iter().any(|g| g.node == at.node()))
             }),
             Property::sometimes(RACED, |_, w: &World| w.again),
+            Property::sometimes(REMOUNTED, |_, w: &World| {
+                let side = &w.holders[0];
+                side.mount > 1 && side.h.base.0 > 0 && !side.h.rejoining
+            }),
+            Property::sometimes(LENT_ANEW, |_, w: &World| {
+                let side = &w.holders[0];
+                w.left.forgets == 0 && !side.anew && !side.h.grants.is_empty()
+            }),
             Property::sometimes(RUNS_SWAPPED, |_, w: &World| w.swapped && w.moving.is_some()),
             Property::sometimes(ACROSS, |_, w: &World| {
                 (0..2).any(|h| {
@@ -827,6 +858,8 @@ const RESTARTED: &str = "a kept file outlives a server restart";
 const HANDED_KEPT: &str = "a file deleted while open is handed to the server";
 const FORGOTTEN: &str = "the server removes a kept file nobody will ask for";
 const LATE: &str = "a late adopt of a forgotten file is refused";
+const REMOUNTED: &str = "a second mount holds durable changes";
+const LENT_ANEW: &str = "a new NFS client is lent a folder";
 const REOPENED: &str = "a place given back is taken again";
 const LENT_AGAIN: &str = "a folder given up for its owner's own call is lent to it again";
 const LOCAL: &str = "a change is answered alone";

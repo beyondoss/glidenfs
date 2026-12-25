@@ -112,6 +112,7 @@ fn word(reason: Reason) -> &'static str {
         Reason::Log => "log",
         Reason::Moved => "moved_since_chain_read",
         Reason::Grace => "grace",
+        Reason::Share => "client_share",
         Reason::MaxGrants => "max_grants",
         Reason::Revoked => "revoked",
         Reason::Sleeping => "sleeping",

@@ -2,7 +2,7 @@ verus: refused
 tests: a_refusal_says_why
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -267,7 +267,7 @@
+@@ -319,7 +319,7 @@
          ask.chain.len(),
      ) {
          Some(Reason::MaxGrants)

@@ -527,6 +527,10 @@ pub(super) fn hello(
         explained(s, Event::Hello { owner, principal, boot }, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
+        // A boot above the last is told `upto` only once that much is durable.
+        result.1.reply matches Reply::Greeted { upto, .. } ==> forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner && boot.0
+                > s.logs@[k].boot.0 ==> upto.0 <= s.logs@[k].durable.0,
 {
     let ghost event = Event::Hello { owner, principal, boot };
     assert(kept(s.grants@, s.grants@));

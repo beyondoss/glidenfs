@@ -80,6 +80,7 @@ use vstd::prelude::*;
 use grants::less_kept;
 
 use super::{Boot, CrossId, GrantId, LockId, Millis, Node, Position, is_covered};
+use crate::status::{BADSESSION, DEADSESSION, STALE_CLIENTID};
 
 mod call;
 mod due;
@@ -350,7 +351,9 @@ pub enum Event {
     Stale { number: GrantId },
     /// A change could not run at the server, and none after it will.
     Failed,
-    /// HELLO of this boot was taken, and the server holds `upto` durably.
+    /// HELLO of this boot was taken. The server takes a boot above its last
+    /// only once it holds `upto` durably, and every new mount says one
+    /// ([`boot_number`]).
     Greeted { boot: Boot, upto: Position },
     /// The server holds nothing for this owner.
     Unknown,
@@ -559,6 +562,120 @@ pub fn log_end(h: &Holder) -> (result: Position)
         result.0 == end(*h),
 {
     Position(h.base.0 + h.entries.len() as u64)
+}
+
+/// One mount of the file system, in one boot of the guest.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Mounted {
+    /// A name no other boot of the guest has.
+    pub boot: u64,
+    /// A name no other mount has.
+    pub mount: u64,
+}
+
+/// The number a worker says HELLO with. `kept` is the mount that last took a
+/// number here and that number, `logged` the number of the log's latest entry.
+/// The workers of one mount share a number. A new mount, of this boot or of a
+/// later one, takes a higher one: it holds nothing of what the one before it
+/// held, and the server makes what it applied durable before it takes it.
+pub fn boot_number(kept: Option<(Mounted, Boot)>, now: Mounted, logged: Option<Boot>) -> (result:
+    Boot)
+    ensures
+        kept matches Some((at, number)) ==> {
+            &&& at == now ==> result == number
+            &&& at != now && number.0 < u64::MAX ==> result.0 > number.0
+        },
+        logged matches Some(last) ==> (last.0 < u64::MAX && !(kept matches Some(k) && k.0 == now)
+            ==> result.0 > last.0),
+{
+    let mut last: u64 = 0;
+    if let Some((at, number)) = kept {
+        if at.boot == now.boot && at.mount == now.mount {
+            return number;
+        }
+        last = number.0;
+    }
+    let logged = match logged {
+        Some(number) => number.0,
+        None => 0,
+    };
+    if logged > last {
+        last = logged;
+    }
+    Boot(last.saturating_add(1))
+}
+
+/// What the holder is told of a RENEW's answer, in this order: each step is
+/// seen by the programs, which are answered between them. What is gone goes
+/// first, and the lease runs longer only if nothing was.
+pub fn renewal(recalled: &Vec<GrantId>, stale: &Vec<GrantId>, sent: Millis, generation: u64) -> (result:
+    Vec<Event>)
+    ensures
+        forall|k: int| 0 <= k < stale@.len() ==> #[trigger] result@[k] == (Event::Stale {
+            number: stale@[k],
+        }),
+        forall|k: int|
+            0 <= k < recalled@.len() ==> result@[stale@.len() + k] == (Event::Recalled {
+                number: #[trigger] recalled@[k],
+            }),
+        forall|k: int|
+            0 <= k < result@.len() && (#[trigger] result@[k]) is Renewed ==> stale@.len() == 0 && k
+                == result@.len() - 1,
+        stale@.len() == 0 ==> result@.len() == recalled@.len() + 1 && result@[result@.len() - 1]
+            == (Event::Renewed { sent, generation }),
+        stale@.len() > 0 ==> result@.len() == stale@.len() + recalled@.len(),
+{
+    let mut out: Vec<Event> = Vec::new();
+    let mut i: usize = 0;
+    while i < stale.len()
+        invariant
+            i <= stale.len(),
+            out@.len() == i,
+            forall|k: int| 0 <= k < i ==> #[trigger] out@[k] == (Event::Stale { number: stale@[k] }),
+        decreases stale.len() - i,
+    {
+        out.push(Event::Stale { number: stale[i] });
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < recalled.len()
+        invariant
+            j <= recalled.len(),
+            out@.len() == stale@.len() + j,
+            forall|k: int|
+                0 <= k < stale@.len() ==> #[trigger] out@[k] == (Event::Stale { number: stale@[k] }),
+            forall|k: int|
+                0 <= k < j ==> out@[stale@.len() + k] == (Event::Recalled {
+                    number: #[trigger] recalled@[k],
+                }),
+            forall|k: int| 0 <= k < out@.len() ==> !((#[trigger] out@[k]) is Renewed),
+        decreases recalled.len() - j,
+    {
+        out.push(Event::Recalled { number: recalled[j] });
+        j += 1;
+    }
+    if stale.len() == 0 {
+        out.push(Event::Renewed { sent, generation });
+    }
+    out
+}
+
+/// Whether the link must say HELLO again, on a new connection: the mount's NFS
+/// session is not the one it said it with, or a call was refused because the
+/// server does not know who sent it. A grant that is gone is refused STALE,
+/// which is another thing.
+pub fn hello_again(said: u128, now: u128, refused: Option<u32>) -> (result: bool)
+    ensures
+        result <==> said != now || (refused matches Some(status) && (status == STALE_CLIENTID
+            || status == BADSESSION || status == DEADSESSION)),
+{
+    if said != now {
+        return true;
+    }
+    match refused {
+        Some(status) => status == STALE_CLIENTID || status == BADSESSION || status == DEADSESSION,
+        None => false,
+    }
 }
 
 /// Whether a file opened when [`Holder::losses`] said `since` is one a loss

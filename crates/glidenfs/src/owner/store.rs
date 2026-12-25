@@ -272,6 +272,8 @@ fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
         server.grants.push(Grant {
             number,
             owner,
+            // Its owner's log says, below.
+            principal: Principal(0),
             node,
         });
         let left = Disk {
@@ -311,6 +313,10 @@ fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
             flushing: false,
         });
     }
+    for grant in &mut server.grants {
+        let of = server.logs.iter().find(|log| log.owner == grant.owner);
+        grant.principal = of.ok_or(Malformed)?.principal;
+    }
     x.end()?;
     Ok(server)
 }
@@ -330,6 +336,7 @@ mod tests {
             server.grants.push(Grant {
                 number: GrantId(n + 1),
                 owner: OwnerId(u128::from(n + 1)),
+                principal: Principal(n + 1),
                 node: (0..each).map(|_| NodeId(n + 1)).collect(),
             });
         }

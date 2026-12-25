@@ -8,7 +8,7 @@ use crate::{
     owner::{Pusher, push::Call},
     rpc::{ReplyFrame, owner_results},
 };
-use glidenfs_kernels::ownership::OwnerId;
+use glidenfs_kernels::ownership::{OwnerId, server::CLIENT_GRANTS};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -415,5 +415,66 @@ fn the_same_bad_change_is_not_logged_each_time() -> Result<()> {
         .filter(|line| line.contains("no place and no removal"));
     // At most the powers of two up to 64.
     assert!(unplaced.count() <= 7, "{} lines: {said:?}", said.len());
+    Ok(())
+}
+
+/// One client asking under as many owner ids as it likes stops at its share,
+/// and another sandbox is still lent a folder.
+#[test]
+fn one_client_under_many_owners_leaves_grants_for_the_others() -> Result<()> {
+    // Room is kept for every grant, or that is what refuses first.
+    let disk = crate::volume::ext4::Ext4::sized(96 << 30)?;
+    let mut fixture = Fixture::within(&disk.export(), None)?;
+    fixture._disk = Some(disk);
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    for n in 0..=CLIENT_GRANTS {
+        fs::create_dir(fixture.root.join(format!("d{n}")))?;
+    }
+    // The export root stays unlent, so each folder is a grant of its own.
+    let lent = fixture
+        .export
+        .volume
+        .folder_chain(&fixture.export.core, &fixture.lent_handle()?)?;
+    owners.contend_for_test(lent);
+
+    let ask = |client: &mut Client, n: usize| -> Result<Option<wire::Granted>> {
+        let handle = fixture.handle_of(&format!("d{n}"))?;
+        let args = wire::GrantArgs {
+            session: wire::SessionId(client.session),
+            handle: Bytes(&handle),
+        };
+        let mut results = Output::default();
+        let answer: Answer<Option<wire::Granted>> =
+            fixture.call(client, procedure::GRANT, &encoded(&args)?, &mut results)?;
+        match answer {
+            Answer::Done(granted) => Ok(granted),
+            Answer::Refused(status) | Answer::Failed { status, .. } => Err(status),
+        }
+    };
+    let mut first = fixture.client(1, b"holder")?;
+    first.bindings.pusher = Some(Arc::new(Calls::default()));
+    let id = |n: usize| (9 << 64) | n as u128;
+    let mut held = Vec::new();
+    for n in 0..CLIENT_GRANTS {
+        fixture.hello(&mut first, id(n), 1)?;
+        held.push(ask(&mut first, n)?.ok_or(ACCESS)?.grant);
+    }
+    fixture.hello(&mut first, id(CLIENT_GRANTS), 1)?;
+    assert!(
+        ask(&mut first, CLIENT_GRANTS)?.is_none(),
+        "one client was lent more than its share"
+    );
+
+    let mut second = another(&fixture, Arc::new(Calls::default()))?;
+    assert!(
+        ask(&mut second, CLIENT_GRANTS)?.is_some(),
+        "refused another"
+    );
+
+    // What it gives back it may have again.
+    fixture.hello(&mut first, id(0), 1)?;
+    fixture.release(&mut first, *held.first().ok_or(ACCESS)?)?;
+    fixture.hello(&mut first, id(CLIENT_GRANTS), 1)?;
+    assert!(ask(&mut first, 0)?.is_some(), "under its share and refused");
     Ok(())
 }

@@ -1009,10 +1009,26 @@ fn after_forgotten(holder: &Path, export: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A folder lent after two restarts of a server the mount said nothing to.
+fn after_restarts(holder: &Path) -> io::Result<()> {
+    borrow(holder)?;
+    println!("LENT lent again after two restarts");
+    Ok(())
+}
+
 pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?).join("v000");
     let in_a = |name: &str| dir.join("a").join(name);
     let in_b = |name: &str| dir.join("b").join(name);
+    // The `restored` phase's holders and readers: each holder has its folder.
+    let in_i = |mount: &str| {
+        let folder = if mount.starts_with('i') {
+            "restored-i"
+        } else {
+            "restored-o"
+        };
+        dir.join(mount).join(folder)
+    };
     match phase {
         "points" => {
             fs::create_dir(in_a("points"))?;
@@ -1056,6 +1072,12 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "before-cut" => super::crashed::before_cut(&dir.join("k").join("cut"), &export.join("cut")),
         "after-cut" => super::crashed::after_cut(&dir.join("k"), &export),
         "unread" => super::crashed::answers_unread(dir, &export),
+        "saved-i" => super::crashed::saved(&in_i("i")),
+        "saved-o" => super::crashed::saved(&in_i("o")),
+        "given-back-i" => super::crashed::given_back(&in_i("i"), &in_i("ir")),
+        "given-back-o" => super::crashed::given_back(&in_i("o"), &in_i("or")),
+        "restored-i" => super::crashed::after_restore(&in_i("i"), &export.join("restored-i")),
+        "restored-o" => super::crashed::after_restore(&in_i("o"), &export.join("restored-o")),
         "before-both" => {
             super::crashed::before_both(&dir.join("m").join("both"), &export.join("both"))
         }
@@ -1066,6 +1088,10 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "signalled" => super::signalled::program(dir),
         "backlog" => super::left::backlog(dir),
         "cut-off" => super::left::cut_off(&dir.join("e").join("cut-off")),
+        "before-restarts" => {
+            fs::create_dir(in_a("restarted")).and_then(|()| borrow(&in_a("restarted")))
+        }
+        "after-restarts" => after_restarts(&in_a("restarted")),
         "before-forgotten" => before_forgotten(&in_a("forgotten")),
         "lost-forgotten" => lost_forgotten(dir, &in_a("forgotten")),
         "after-forgotten" => after_forgotten(&in_a("forgotten"), &export.join("forgotten")),

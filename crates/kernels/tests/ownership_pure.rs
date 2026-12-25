@@ -687,13 +687,14 @@ fn a_loss_ends_a_request_that_waited_for_the_log() {
 #[test]
 fn clear_is_false_where_a_step_would_settle_something() {
     use glidenfs_kernels::ownership::{
-        GrantId, Millis, NodeId, OwnerId,
+        GrantId, Millis, NodeId, OwnerId, Principal,
         server::{Grant, Waiter, clear},
     };
     let node = |ids: &[u64]| ids.iter().copied().map(NodeId).collect::<Vec<_>>();
     let grants = vec![Grant {
         number: GrantId(1),
         owner: OwnerId(1),
+        principal: Principal(1),
         node: node(&[1, 2]),
     }];
     let waiters = vec![Waiter {
