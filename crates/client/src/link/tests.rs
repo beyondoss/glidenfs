@@ -9,7 +9,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::room::{Disk as Free, Takes};
 use glidenfs_kernels::ownership::{
-    Boot, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
+    Boot, CrossId, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
     holder::{Answer as Said, Call, Holder, Kind},
     server::{self, Reply, Server},
 };
@@ -662,6 +662,7 @@ impl Sandbox {
     /// Write one byte to the file `name` of `folder`.
     fn write(&self, folder: u64, name: u64) -> io::Result<Said> {
         let asked = Call {
+            id: CrossId(name),
             names: vec![vec![ROOT, NodeId(folder), NodeId(name)]],
             links: 1,
             opened: None,
@@ -862,6 +863,7 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
                 continue;
             }
             let rename = Call {
+                id: CrossId(u64::from(from)),
                 names: vec![vec![ROOT, NodeId(from)], vec![ROOT, NodeId(to)]],
                 links: 1,
                 opened: None,
@@ -960,6 +962,7 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
     a.ask(2)?;
     let made = tree::made(0, Position(1));
     let asked = Call {
+        id: CrossId(1),
         names: vec![vec![ROOT, NodeId(2), made]],
         links: 1,
         opened: None,

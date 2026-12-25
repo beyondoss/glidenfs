@@ -11,7 +11,7 @@ use crate::{
 };
 use glidenfs_kernels::{
     ownership::{
-        LockId, NodeId,
+        CrossId, LockId, NodeId,
         holder::{Answer, Call, Kind},
     },
     range::{conflicts, subtract},
@@ -37,6 +37,8 @@ fn range(lock: Lock) -> Range {
 /// go.
 fn unlock(id: LockId, keeps: bool) -> Call {
     Call {
+        // Letting go is never held at the server, so no number names it.
+        id: CrossId(0),
         names: Vec::new(),
         links: 0,
         opened: None,
@@ -169,12 +171,13 @@ impl Mount {
         let listed = had.map_or(asked.unique, nfs::Local::held_as);
         let named = self.object_named(&state, node);
         let call = Call {
+            id: CrossId(asked.unique),
             names: named.names,
             links: named.links,
             opened: named.opened,
             kind: Kind::Lock { id: LockId(listed) },
         };
-        if !self.answered_here(&mut state, asked.unique, call)? {
+        if !self.answered_here(&mut state, call)? {
             drop(state);
             return self.to_server_after_all(asked, Subject::Object(node));
         }

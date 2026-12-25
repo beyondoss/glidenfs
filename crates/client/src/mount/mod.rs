@@ -171,13 +171,6 @@ impl Mount {
         notifier: Notifier,
     ) -> io::Result<Arc<Self>> {
         client.follow_losses(owner.losses());
-        // Every request at the server of a worker that died is over or made
-        // again under a new name.
-        let crossed: Vec<_> = owner.holder(|h| h.crossings.iter().map(|c| c.id).collect());
-        for id in crossed {
-            let event = glidenfs_kernels::ownership::holder::Event::Crossed { id };
-            owner.event(event, owner.clock())?;
-        }
         let opens = client.opens();
         let locals = client.locals();
         // Which places its grants have taken is counted again from the opens
@@ -233,7 +226,7 @@ impl Mount {
             match waiting.resume() {
                 Some(request) => mount.run(request),
                 // Its program gave up, and it has been answered.
-                None => mount.over(unique),
+                None => mount.answered(unique),
             }
         })?;
         mount
@@ -313,7 +306,6 @@ impl Mount {
         let pause = |tries: u32| PAUSE.saturating_mul(1 << tries.min(7)).min(LONGEST_PAUSE);
         match step {
             Step::Done(reply) => {
-                self.ruled(unique);
                 let once = asked.once;
                 probe::at(Point::Replying, unique);
                 match reply {
@@ -350,7 +342,7 @@ impl Mount {
                     (kept.put_off, kept.told) = (note.put_off, note.told);
                 });
                 let Some(waiting) = request.wait() else {
-                    return self.over(unique);
+                    return self.answered(unique);
                 };
                 if let Some(later) = self.later.get() {
                     later.after(pause(tries), waiting, free);
@@ -363,10 +355,10 @@ impl Mount {
         let unique = request.unique();
         let Some(later) = self.later.get().cloned() else {
             request.fail(Errno::IO);
-            return self.over(unique);
+            return self.answered(unique);
         };
         let Some(waiting) = request.wait() else {
-            return self.over(unique);
+            return self.answered(unique);
         };
         let again = later.clone();
         let wake = Box::new(move || again.wake(waiting));
@@ -376,18 +368,19 @@ impl Mount {
         }
     }
 
-    /// The call `unique` was answered while it waited: free what it held.
-    fn over(&self, unique: u64) {
-        self.ruled(unique);
-        self.answered(unique);
-    }
-
-    /// The program has its answer to `unique`: its entry may leave the ring.
+    /// The program has its answer to `unique`: its request at the server is
+    /// over, its entry may leave the ring, and what it wanted is asked for.
     fn answered(&self, unique: u64) {
+        self.cross_done(unique);
         if let Err(e) = self.owner.answered(unique) {
             log(format_args!(
                 "what the server holds could not be let go: {e}"
             ));
+        }
+        let note = lock(&self.notes).remove(&unique);
+        if let Some(folder) = note.and_then(|note| note.wants) {
+            // Still not to be asked for: the request in the way wants it too.
+            let _asked = self.ask_for(folder);
         }
     }
 

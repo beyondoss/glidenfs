@@ -328,11 +328,14 @@ pub enum Paused {
     Cut,
 }
 
+/// The numbers of a program's requests: the rename sent beside the log, and
+/// any other call, which is over at once.
+pub const BORDER: CrossId = CrossId(1);
+pub const OTHER: CrossId = CrossId(2);
+
 /// A rename sent beside the log.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Cross {
-    pub upto: u64,
-    pub id: CrossId,
     /// How long its program's history was when the kernel let it go.
     pub since: usize,
 }
@@ -760,20 +763,23 @@ impl World {
 
     pub fn drop_crossing(&mut self, h: usize) {
         (self.holders[h].flight, self.holders[h].again) = (Flight::Unsent, false);
-        if let Some((_, Some(cross))) = self.holders[h].blocked.take() {
-            self.tell(h, holder::Event::Crossed { id: cross.id });
+        if let Some((_, Some(_))) = self.holders[h].blocked.take() {
+            self.tell(h, holder::Event::Crossed { id: BORDER });
         }
-        // Ids only tell crossings apart: start again once there are none, or
-        // the states never close.
-        if self.holders[h].h.crossings.is_empty() {
-            self.holders[h].h.next = CrossId(0);
-        }
+    }
+
+    /// What the log must hold at the server before holder `h`'s request there
+    /// goes; `None` when the holder has no record of it.
+    pub fn border_upto(&self, h: usize) -> Option<Position> {
+        let crossings = &self.holders[h].h.crossings;
+        crossings.iter().find(|c| c.id == BORDER).map(|c| c.upto)
     }
 
     /// What holder `h` answers to a call, without doing it.
     pub fn answer(&self, s: &Scenario, h: usize, at: At, kind: Kind) -> (Holder, Answer) {
         let (names, links) = World::told(s, at);
         let call = Call {
+            id: OTHER,
             names,
             links,
             opened: None,

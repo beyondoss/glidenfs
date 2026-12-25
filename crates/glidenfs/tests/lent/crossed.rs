@@ -56,13 +56,14 @@ pub(crate) fn run(dir: &Path, export: &Path) -> io::Result<()> {
     fs::remove_file(&held)?;
     let answer = joined("the delete", thread::spawn(move || Ok(deleting.join())))?
         .map_err(|_| io::Error::other("the delete panicked"))?;
-    // A file made with the server stopped: the folder was lent, so the above
-    // was about that.
+    // The name made anew with the server stopped: the folder was lent, so the
+    // above was about that, and nothing of the delete still holds the name.
     let (_descriptor, inside) = within(&inside)?;
-    let alone = without_server(move || fs::write(inside.join("beside"), b""))?.is_some();
+    let alone = without_server(move || fs::write(inside.join(NAME), b""))?.is_some();
     println!("LENT a delete over a kill: told {answer:?}, the folder lent: {alone}");
     check(
         || format!("the delete ran, and its program was told: {answer:?}"),
         answer.is_ok(),
-    )
+    )?;
+    check(|| "the name is still held after its delete".into(), alone)
 }

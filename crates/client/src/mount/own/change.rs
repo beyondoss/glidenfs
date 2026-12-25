@@ -2,7 +2,7 @@
 use super::{Asked, Mount, Named, Step};
 use crate::{holder::Draft, owner::State, ring::Stamp, tree::Handle};
 use glidenfs_kernels::ownership::{
-    NodeId,
+    CrossId, NodeId,
     holder::{Answer, Call, Kind, Saved},
 };
 use glidenfs_wire::{
@@ -88,6 +88,7 @@ impl Mount {
         };
         let linked = named.links > 1;
         let call = Call {
+            id: CrossId(asked.unique),
             names: named.names,
             links: named.links,
             opened: named.opened,
@@ -119,12 +120,8 @@ impl Mount {
                 self.owner.stir(state);
                 Err(Step::Park { seen })
             }
-            Answer::After { upto, id } => {
+            Answer::After { upto, .. } => {
                 self.owner.stir(state);
-                let losses = state.owned.holder().losses;
-                self.remember(asked.unique, |note| {
-                    note.crossing = Some((upto, id, losses))
-                });
                 match state.owned.saved(upto) {
                     Saved::Yes => Ok(Appended::Elsewhere),
                     _ => Err(Step::Park { seen }),

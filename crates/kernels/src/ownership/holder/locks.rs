@@ -9,6 +9,8 @@ use vstd::prelude::*;
 
 use super::{Answer, Holder, Lock};
 use crate::ownership::{CrossId, GrantId, LockId};
+#[cfg(verus_keep_ghost)]
+use super::has_crossing;
 
 verus! {
 
@@ -98,17 +100,111 @@ pub(super) fn crossed(h: Holder, id: CrossId) -> (result: Holder)
     ensures
         super::inv(result),
         result == (Holder { crossings: result.crossings, ..h }),
+        !has_crossing(result.crossings@, id),
 {
     let mut i: usize = 0;
     while i < h.crossings.len()
+        invariant
+            i <= h.crossings@.len(),
+            forall|k: int| 0 <= k < i ==> (#[trigger] h.crossings@[k]).id != id,
         decreases h.crossings@.len() - i,
     {
         if h.crossings[i].id.0 == id.0 {
+            let ghost before = h.crossings@;
             let mut h = h;
             let _done = h.crossings.remove(i);
+            assert forall|k: int| 0 <= k < h.crossings@.len() implies (#[trigger] h.crossings@[k]).id
+                != id by {
+                assert(h.crossings@[k] == before[if k < i { k } else { k + 1 }]);
+                assert(before[i as int].id == id);
+            }
+            assert forall|a: int, b: int| 0 <= a < b < h.crossings@.len() implies (
+            #[trigger] h.crossings@[a]).id != (#[trigger] h.crossings@[b]).id by {
+                assert(h.crossings@[a] == before[if a < i { a } else { a + 1 }]);
+                assert(h.crossings@[b] == before[if b < i { b } else { b + 1 }]);
+            }
             return h;
         }
         i += 1;
+    }
+    h
+}
+
+fn has(held: &Vec<CrossId>, id: CrossId) -> (result: bool)
+    ensures
+        result == held@.contains(id),
+{
+    let mut i: usize = 0;
+    while i < held.len()
+        invariant
+            i <= held@.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] held@[k] != id,
+        decreases held@.len() - i,
+    {
+        if held[i].0 == id.0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A new worker has the requests in `held` and no other: the rest are over.
+#[verifier::loop_isolation(false)]
+pub(super) fn unanswered(h: Holder, held: Vec<CrossId>) -> (result: Holder)
+    requires
+        super::inv(h),
+    ensures
+        super::inv(result),
+        result == (Holder { crossings: result.crossings, ..h }),
+        forall|i: int|
+            0 <= i < h.crossings@.len() && held@.contains((#[trigger] h.crossings@[i]).id)
+                ==> result.crossings@.contains(h.crossings@[i]),
+        forall|j: int|
+            0 <= j < result.crossings@.len() ==> held@.contains(
+                (#[trigger] result.crossings@[j]).id,
+            ) && h.crossings@.contains(result.crossings@[j]),
+{
+    let ghost all = h.crossings@;
+    let ghost start = h;
+    let mut h = h;
+    let mut i: usize = 0;
+    while i < h.crossings.len()
+        invariant
+            super::inv(h),
+            h == (Holder { crossings: h.crossings, ..start }),
+            i <= h.crossings@.len(),
+            forall|k: int| 0 <= k < i ==> held@.contains((#[trigger] h.crossings@[k]).id),
+            forall|j: int|
+                0 <= j < h.crossings@.len() ==> all.contains(#[trigger] h.crossings@[j]),
+            forall|k: int|
+                0 <= k < all.len() && held@.contains((#[trigger] all[k]).id)
+                    ==> h.crossings@.contains(all[k]),
+        decreases h.crossings@.len() - i,
+    {
+        if has(&held, h.crossings[i].id) {
+            i += 1;
+        } else {
+            let ghost before = h.crossings@;
+            let _done = h.crossings.remove(i);
+            assert forall|j: int| 0 <= j < h.crossings@.len() implies all.contains(
+                #[trigger] h.crossings@[j],
+            ) by {
+                assert(h.crossings@[j] == before[if j < i { j } else { j + 1 }]);
+            }
+            assert forall|k: int|
+                0 <= k < all.len() && held@.contains((#[trigger] all[k]).id) implies h.crossings@.contains(
+            all[k]) by {
+                let p = choose|p: int| 0 <= p < before.len() && before[p] == all[k];
+                assert(p != i);
+                assert(h.crossings@[if p < i { p } else { p - 1 }] == all[k]);
+            }
+            assert forall|a: int, b: int| 0 <= a < b < h.crossings@.len() implies (
+            #[trigger] h.crossings@[a]).id != (#[trigger] h.crossings@[b]).id by {
+                assert(h.crossings@[a] == before[if a < i { a } else { a + 1 }]);
+                assert(h.crossings@[b] == before[if b < i { b } else { b + 1 }]);
+            }
+        }
     }
     h
 }

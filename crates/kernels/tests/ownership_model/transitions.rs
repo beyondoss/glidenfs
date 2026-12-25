@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
 use glidenfs_kernels::ownership::{
-    Boot, CrossId, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
+    Boot, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
     expiry::{SILENT_MS, Silent, expired},
     holder::{self, Answer, Due, Kind, Saved, Tell},
     server::{self, Reply},
@@ -12,7 +12,7 @@ use glidenfs_kernels::ownership::{
 
 use crate::silent;
 use crate::world::{
-    Action, At, Change, Cross, Flight, Msg, PLAIN, Paused, Scenario, TICK, Use, World, oid,
+    Action, At, BORDER, Change, Cross, Flight, Msg, OTHER, PLAIN, Paused, Scenario, TICK, Use, World, oid,
 };
 
 impl World {
@@ -112,11 +112,9 @@ impl World {
                 w.deliver_replies(&sent);
             }
         }
-        // A crossing's name matters only while it is at the server; counting
-        // on for ever would make every state new.
-        for side in &mut w.holders {
-            if side.h.crossings.is_empty() {
-                side.h.next = CrossId(0);
+        for h in 0..w.holders.len() {
+            if matches!(w.holders[h].blocked, Some((_, Some(_)))) && w.border_upto(h).is_none() {
+                w.broken = Some("a request at the server lost its record");
             }
         }
         // Spent room decides nothing here: a grant is given a whole share or
@@ -169,11 +167,7 @@ impl World {
             }
             match self.holders[h].blocked {
                 Some((at, None)) => self.border(s, h, at),
-                Some((_, Some(cross)))
-                    if holder::saved(&self.holders[h].h, Position(cross.upto)) == Saved::Lost =>
-                {
-                    self.drop_crossing(h);
-                }
+                Some((_, Some(_))) if self.saved(h) == Some(Saved::Lost) => self.drop_crossing(h),
                 _ => {}
             }
         }
@@ -181,8 +175,13 @@ impl World {
 
     /// Whether the rename sent beside the log may run now.
     pub fn ready(&self, h: usize) -> bool {
-        matches!(self.holders[h].blocked, Some((_, Some(cross)))
-            if holder::saved(&self.holders[h].h, Position(cross.upto)) == Saved::Yes)
+        matches!(self.holders[h].blocked, Some((_, Some(_))))
+            && self.saved(h) == Some(Saved::Yes)
+    }
+
+    fn saved(&self, h: usize) -> Option<Saved> {
+        let upto = self.border_upto(h)?;
+        Some(holder::saved(&self.holders[h].h, upto))
     }
 
     fn execute(&mut self, s: &Scenario, h: usize) {
@@ -246,34 +245,29 @@ impl World {
         self.drop_crossing(h);
     }
 
-    /// The request a dead worker sent, put to the kernel as the successor
-    /// does: no log entry answers it, so it is decided as any call
-    /// (`mount/rule.rs` `decided`, asked as a read). Told to the server again,
-    /// it is the same request on the same slot, and runs once.
+    /// The request a dead worker had at the server, put to the kernel as the
+    /// successor does: it finds its record, whatever it names now
+    /// (`mount/rule.rs` `decided`). Told to the server again, it is the same
+    /// request on the same slot, and runs once.
     fn replay(&mut self, s: &Scenario, h: usize) {
-        let Some((at, _)) = self.holders[h].blocked else {
+        let Some((at, Some(_))) = self.holders[h].blocked else {
             return;
         };
-        let (_, answer) = self.answer(s, h, at, Kind::Read);
-        if answer == Answer::Wait {
-            return;
+        let (names, links) = World::told(s, at);
+        let call = holder::Call {
+            id: BORDER,
+            names,
+            links,
+            opened: None,
+            kind: Kind::Read,
+        };
+        let had = self.border_upto(h);
+        let (next, answer) = holder::call(self.holders[h].h.clone(), call, self.clock(h));
+        let found = matches!(answer, Answer::After { upto, id: BORDER } if Some(upto) == had);
+        if !found || next != self.holders[h].h {
+            self.broken = Some("a request asked again did not find its record");
         }
         self.holders[h].again = false;
-        let flight = self.holders[h].flight;
-        if answer == Answer::Local {
-            // One the server refused changed nothing and may be answered here.
-            if flight == Flight::Unsent {
-                self.holders[h].blocked = None;
-            } else {
-                self.broken = Some("a request sent to the server was answered here");
-            }
-            return;
-        }
-        self.border(s, h, at);
-        // Held again: the server has it as far as it did.
-        if matches!(self.holders[h].blocked, Some((_, Some(_)))) {
-            self.holders[h].flight = flight;
-        }
     }
 
     /// What holder `h`'s rename of `at` is about.
@@ -298,25 +292,12 @@ impl World {
             Action::Crash(h) => {
                 self.left.crashes -= 1;
                 self.tell(h, holder::Event::WorkerRestarted);
-                // As `Mount::new` does: every request at the server of the dead
-                // worker is said to be over.
-                let crossed: Vec<_> = self.holders[h].h.crossings.iter().map(|c| c.id).collect();
-                for id in crossed {
-                    self.tell(h, holder::Event::Crossed { id });
-                }
-                if self.holders[h].h.crossings.is_empty() {
-                    self.holders[h].h.next = CrossId(0);
-                }
-                // The successor has that request again. One the server never
-                // got is asked about as a new call; one it did get may have
-                // run, or may yet.
-                if let Some((at, Some(_))) = self.holders[h].blocked {
-                    if self.holders[h].flight == Flight::Unsent {
-                        self.holders[h].blocked = Some((at, None));
-                    } else {
-                        self.holders[h].again = true;
-                    }
-                }
+                // As a new worker does: the records of requests with no answer
+                // stay, and it has those requests again.
+                let waiting = matches!(self.holders[h].blocked, Some((_, Some(_))));
+                let held = waiting.then_some(BORDER).into_iter().collect();
+                self.tell(h, holder::Event::Unanswered { held });
+                self.holders[h].again = waiting;
                 // The successor counts the places again from the opens kept.
                 let held = self.holders[h].under.into_iter().collect();
                 self.tell(h, holder::Event::Opens { held });
@@ -669,10 +650,7 @@ impl World {
     fn ask(&mut self, h: usize, at: At) {
         // Said from what the program still has at the server, not by the kernel
         // that decides whether to ask.
-        // Not while a successor has yet to ask about the request: that the
-        // crossing is gone by then is judged by what `replay` is told.
         if let Some((moving, Some(_))) = self.holders[h].blocked
-            && !self.holders[h].again
             && moving.node().starts_with(&at.node())
         {
             self.broken = Some("a folder was asked for under a call of its asker's own");
@@ -839,6 +817,7 @@ impl World {
         let (mut names, links) = World::told(s, at);
         names.extend(s.into[h].map(At::node));
         let call = holder::Call {
+            id: BORDER,
             names,
             links,
             opened: None,
@@ -853,10 +832,8 @@ impl World {
                 self.broken = Some("a change across the grant's edge was not held");
                 None
             }
-            Answer::After { upto, id } => {
+            Answer::After { .. } => {
                 let cross = Cross {
-                    upto: upto.0,
-                    id,
                     since: self.holders[h].history.len(),
                 };
                 Some((at, Some(cross)))
@@ -933,6 +910,7 @@ impl World {
     fn unlock(&mut self, h: usize) {
         let id = LockId(u64::from(self.holders[h].taken));
         let call = holder::Call {
+            id: OTHER,
             names: Vec::new(),
             links: 1,
             opened: None,

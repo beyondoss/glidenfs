@@ -11,3 +11,5 @@ own_refused_slot_counted
 own_crossing_held_through_delay
 own_follow_up_starts_over
 own_forced_open_relends
+own_record_never_ended
+own_record_ended_at_start
