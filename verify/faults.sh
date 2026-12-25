@@ -178,10 +178,26 @@ compiles() {
             why+=" $package does not compile;"
     done
 }
+lent_phase() {
+    # A phase run alone must not spend its first call building the open helper.
+    cargo build -q --locked -p glidenfs-prepare
+    GNFS_LENT_ONLY=$1 timeout 900 cargo test --locked -p glidenfs --test lent 2>&1
+}
+# Each lent phase as it is without any bug, run once: a phase that fails by
+# itself turns a fault red that nothing catches.
+declare -A clean
 bad=0 checked=0
 for name in $names; do
     checked=$((checked + 1))
     patch=$(ls "$root"/crates/*/faults/"$name".patch 2>/dev/null)
+    phase=$([ -z "$patch" ] || sed -n 's/^lent: //p' "$patch")
+    if [ -n "$phase" ] && [ -z "$check" ] && [ -z "${clean[$phase]-}" ]; then
+        if out=$(lent_phase "$phase"); then clean[$phase]=green; else
+            clean[$phase]=red
+            echo "the lent phase $phase is not green without a bug:"
+            tail -20 <<<"$out"
+        fi
+    fi
     # No fuzz: a fault applies at its own context, or not at all.
     applied=
     # Tried first: a patch that fails halfway would leave the tree changed.
@@ -228,11 +244,13 @@ for name in $names; do
         done
     fi
     if want lent && [ -z "$check" ]; then
-        # A phase run alone must not spend its first call building the open helper.
-        cargo build -q --locked -p glidenfs-prepare
-        out=$(GNFS_LENT_ONLY=$said timeout 900 cargo test --locked -p glidenfs --test lent 2>&1)
-        { [ $? -ne 0 ] && grep -q 'the mount test ended' <<<"$out"; } ||
-            why+=" the lent phase $said did not fail;"
+        if [ "${clean[$said]-}" != green ]; then
+            why+=" the lent phase $said is not green without the bug;"
+        else
+            out=$(lent_phase "$said")
+            { [ $? -ne 0 ] && grep -q 'the mount test ended' <<<"$out"; } ||
+                why+=" the lent phase $said did not fail;"
+        fi
     fi
     if want server && [ -z "$check" ]; then
         out=$(bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \

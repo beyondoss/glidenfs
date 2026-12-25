@@ -639,6 +639,7 @@ const SHARDS: [&[&str]; 4] = [
     &["shared", "waiting"],
     &[
         "putoff",
+        "unanswered",
         "paged",
         "points",
         "listed",
@@ -678,7 +679,14 @@ fn asked_phases() -> io::Result<Vec<String>> {
 fn parent() -> io::Result<()> {
     let asked = asked_phases()?;
     let mut unrun: BTreeSet<&str> = asked.iter().map(String::as_str).collect();
-    let mut wanted = |phase: &str| unrun.remove(phase);
+    // A phase run by name here and in no shard would never run.
+    let mut unlisted = Vec::new();
+    let mut wanted = |phase: &'static str| {
+        if !SHARDS.iter().any(|shard| shard.contains(&phase)) {
+            unlisted.push(phase);
+        }
+        unrun.remove(phase)
+    };
     let mut server = Server::lending("lent")?;
     let dir = server.root().with_extension("mount");
     fs::create_dir_all(&dir)?;
@@ -823,6 +831,7 @@ fn parent() -> io::Result<()> {
     fs::remove_dir_all(&dir)?;
     // A phase listed and run by nothing above would pass without having run.
     check(|| format!("never run: {unrun:?}"), unrun.is_empty())?;
+    check(|| format!("in no shard: {unlisted:?}"), unlisted.is_empty())?;
     println!("LENT ran {asked:?}");
     Ok(())
 }
