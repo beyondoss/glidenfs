@@ -2071,8 +2071,8 @@ lent folder waits the 500 ms and one round trip more.
 **What a mount says of a lent folder.** A name that is not among a folder's
 names is absent only while all of them are known. A file the guest kernel's
 FORGET drops keeps its node and name while its folder is lent and listed: they go
-when the grant ends, or when the node table (2^20 nodes) is full, and the folder
-is then not listed. A call that looks for a name lost so is made again, after
+when the grant ends, when more than 65,536 are kept so, or when the node table
+(2^20 nodes) is full, and the folder is then not listed. A call that looks for a name lost so is made again, after
 the folder is listed again. A listing is READDIR with each entry's filehandle and
 attributes, with LOOKUP only for an entry that comes without them; one caller
 lists a folder at a time, other folders beside it. A folder removed or renamed

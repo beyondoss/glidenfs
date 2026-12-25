@@ -40,6 +40,9 @@ const INO: u64 = 1 << 52;
 /// The most folders above a node: a path of `PATH_MAX`.
 const DEPTH: usize = 2048;
 
+/// The most names kept after FORGET: far below the node table, for the memory
+/// is the guest's.
+pub const KEPT_MOST: usize = 1 << 16;
 /// Positions of one log fit below this; the count of losses before it goes
 /// above, because a log begun after a loss numbers its entries anew.
 const LOG: u32 = 41;
@@ -130,6 +133,8 @@ pub struct Tree {
     next: u64,
     /// How many logs there have been.
     log: u64,
+    /// The nodes the kernel forgot and that are kept, [`KEPT_MOST`] at most.
+    kept: HashSet<NodeId>,
 }
 
 /// Why the tree could not.
@@ -185,6 +190,7 @@ impl Tree {
             by_handle: HashMap::new(),
             next: ROOT.0 + 1,
             log: 0,
+            kept: HashSet::new(),
         };
         for (slot, record) in live {
             if record.id.0 < MADE {
@@ -674,6 +680,7 @@ impl Tree {
 
     /// Record that the kernel is being told of `node`, before the reply.
     pub fn looked_up(&mut self, node: NodeId) -> Result<()> {
+        self.kept.remove(&node);
         self.record(node, |record| record.lookups += 1)
     }
 
@@ -682,6 +689,19 @@ impl Tree {
         self.record(node, |record| {
             record.lookups = record.lookups.saturating_sub(count);
         })
+    }
+
+    /// FORGET left `node` here: count it. Past [`KEPT_MOST`] they are swept,
+    /// and a folder that loses a name so is listed again when next looked in.
+    pub fn keep_forgotten(&mut self, node: NodeId) -> Result<()> {
+        let known = self.nodes.get(&node);
+        if known.is_some_and(|known| self.unused(node, known)) {
+            self.kept.insert(node);
+            if self.kept.len() > KEPT_MOST {
+                self.sweep(None)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether `node` may be forgotten: not one the kernel knows, a program
@@ -768,6 +788,7 @@ impl Tree {
             ..
         } = *known;
         self.records.remove(slot)?;
+        self.kept.remove(&node);
         let at = self.nodes.remove(&node).map(|known| known.at);
         let at = at.unwrap_or_default();
         if let Some(handle) = record.handle {

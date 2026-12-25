@@ -415,3 +415,49 @@ fn a_folder_renamed_over_one_leaves_it_with_no_link() -> io::Result<()> {
     assert_eq!(links(&tree, other), Some(3));
     Ok(())
 }
+
+/// Names kept after FORGET have their own limit, far below the table's. A unit
+/// test: a mount would need more than that many files.
+#[test]
+fn names_kept_after_forget_stop_at_their_limit() -> io::Result<()> {
+    const ROOMY: Geometry = Geometry {
+        nodes: 1 << 17,
+        ..GEOMETRY
+    };
+    let fd = rustix::fs::memfd_create("tree", rustix::fs::MemfdFlags::CLOEXEC)?;
+    rustix::fs::ftruncate(&fd, Kept::length(ROOMY))?;
+    let file = Kept::create(Arc::new(File::from(fd)), ROOMY)?;
+    let mut tree = Tree::open(&file)?;
+    let folder = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([0; 16]), folder)?;
+    tree.filled(ROOT, GrantId(1))?;
+    let learnt = |tree: &mut Tree, n: usize| {
+        let handle = Handle((n as u128 + 1).to_le_bytes());
+        tree.learn(ROOT, &n.to_le_bytes(), handle, Attr::default())
+    };
+    // One the kernel asked for again is not counted while it knows it.
+    let back = learnt(&mut tree, 0)?;
+    tree.keep_forgotten(back)?;
+    tree.looked_up(back)?;
+    let mut first = back;
+    for n in 1..=KEPT_MOST {
+        let node = learnt(&mut tree, n)?;
+        tree.keep_forgotten(node)?;
+        if n == 1 {
+            first = node;
+        }
+    }
+    assert!(tree.attr(first).is_some(), "as many as the limit stay");
+    assert_eq!(tree.find(ROOT, b"never"), Find::Absent);
+    let over = learnt(&mut tree, KEPT_MOST + 1)?;
+    tree.keep_forgotten(over)?;
+    assert!(tree.attr(first).is_none() && tree.attr(over).is_none());
+    assert!(tree.attr(back).is_some(), "the kernel knows it");
+    // The folder is listed again before a name is said to be absent.
+    assert_eq!(tree.find(ROOT, &1_usize.to_le_bytes()), Find::Unknown);
+    Ok(())
+}
