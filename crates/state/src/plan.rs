@@ -92,9 +92,11 @@ pub enum Work<T: Types> {
     Build {
         /// The pin of the directory it will appear in.
         dir: T::Fd,
-        /// The name an OPEN may make its file under at once
-        /// ([`Done::Named`]), where the arguments State does not see allow it.
-        /// Never for CREATE, nor for an exclusive create.
+        /// That directory.
+        parent: T::Object,
+        /// The name the object may be made under at once ([`Done::Named`]),
+        /// where the arguments State does not see allow it. Never for an
+        /// exclusive create.
         name: Option<T::Name>,
     },
     /// Give a built object its name and flush the directory. Never replaces.
@@ -274,13 +276,13 @@ pub enum Done<T: Types> {
         /// Its data descriptor, when it is a file.
         data: Option<T::Fd>,
     },
-    /// [`Work::Build`] made the file under its name, in one call, and flushed
-    /// the directory.
+    /// [`Work::Build`] made the object under its name, in one call, and
+    /// flushed the directory.
     Named {
-        /// The file.
+        /// The object.
         entry: Entry<T>,
-        /// Its data descriptor.
-        data: T::Fd,
+        /// Its data descriptor, when it is a file.
+        data: Option<T::Fd>,
     },
     /// The name [`Work::Build`] was to make is there: nothing changed, look
     /// again.

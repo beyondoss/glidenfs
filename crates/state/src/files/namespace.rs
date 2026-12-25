@@ -32,11 +32,13 @@ pub(crate) struct Built<T: Types> {
     pub staged: Option<T::Name>,
 }
 
-/// The name an OPEN may make its file under, if `op` is one that may. A retried
-/// exclusive create must find a whole file, verifier and all.
+/// The name a create may make its object under, if `op` is one that may: a
+/// CREATE, or an OPEN that is not exclusive. A retried exclusive create must
+/// find a whole file, verifier and all.
 pub(crate) fn makes_in_place<T: Types>(op: &Op<T>) -> Option<&T::Name> {
     match op {
-        Op::Open {
+        Op::Create { name, .. }
+        | Op::Open {
             name,
             how: How::Unchecked | How::Guarded,
             ..
@@ -591,7 +593,7 @@ impl<T: Types> State<T> {
         )
     }
 
-    /// Charge the new object's handle, then build it privately.
+    /// Charge the new object's handle, then make it.
     fn build(&mut self, ctx: &mut Ctx<T>, key: Key) -> Next<T> {
         let op = self.op(key);
         let name = op.as_ref().and_then(makes_in_place).cloned();
@@ -612,7 +614,12 @@ impl<T: Types> State<T> {
         if let Some(req) = self.requests.get_mut(key) {
             req.node_charged = true;
         }
-        Next::Run(Stage::Building, Work::Build { dir: at.pin, name })
+        let work = Work::Build {
+            dir: at.pin,
+            parent: at.dir,
+            name,
+        };
+        Next::Run(Stage::Building, work)
     }
 
     pub(crate) fn built(&mut self, ctx: &mut Ctx<T>, key: Key, done: Done<T>) -> Next<T> {
@@ -629,7 +636,7 @@ impl<T: Types> State<T> {
             Done::Named { entry, data } => {
                 let built = Built {
                     entry,
-                    data: Some(data),
+                    data,
                     staged: None,
                 };
                 return self.published(ctx, key, built, Done::Ok);

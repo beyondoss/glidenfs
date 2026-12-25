@@ -371,3 +371,30 @@ thread_local! {
     static ON_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
+
+/// The test `name` of this binary alone, in a process of its own, with `env`:
+/// what a test starts when its server is to be killed.
+pub(crate) fn child(name: &str, env: &[(&str, &str)]) -> std::io::Result<std::process::Child> {
+    std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .envs(env.iter().copied())
+        .spawn()
+}
+
+/// Every name in the tree under `dir` that starts with the server's private
+/// prefix, the folder of kept files aside.
+pub(crate) fn staged_names(dir: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".glidenfs-new-") && name != ".glidenfs-new-kept" {
+            found.push(entry.path());
+        }
+        if entry.file_type()?.is_dir() {
+            found.extend(staged_names(&entry.path())?);
+        }
+    }
+    Ok(found)
+}

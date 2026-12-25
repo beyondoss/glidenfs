@@ -1,0 +1,13 @@
+A plain mkdir or symlink replies before its name is durable (policy).
+powercut: --no-server
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -289,8 +289,6 @@ impl Volume {
+                 if remoded {
+                     self.writeback
+                         .sync(&disk::server::flushable(&server, &pinned.file)?)?;
+-                } else {
+-                    self.writeback.sync(&flushable)?;
+                 }
+                 Ok(Done::Named {
+                     entry: pinned.entry(),

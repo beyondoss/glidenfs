@@ -71,6 +71,7 @@ mod epoch;
 #[cfg(test)]
 pub(crate) mod ext4;
 mod snapshot;
+mod staged;
 mod stat;
 use attribute_table::Attribute;
 use creation::Creation;

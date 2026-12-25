@@ -1575,7 +1575,8 @@ moved out of the export is STALE. The kernel prints no path past `PATH_MAX`: a
 deeper directory is instead climbed `..` by `..` to the export root (one
 `openat2` a level). A directory left non-empty only by names an unfinished
 create made under private names, which no client was told of, is emptied of
-them when it is removed or renamed over.
+them when it is removed or renamed over ([what a start
+removes](#no-private-name-outlives-its-run)).
 
 VERIFY followed by SETATTR is two operations with no lock between them. RFC
 8881 §18.30.4 only advises that a server avoid delays between the two, so the
@@ -1728,9 +1729,34 @@ the two leaves the narrower mode.
 
 Any other new file (exclusive creation, or times, an owner, a group or a size
 above zero asked) is built under no name (`O_TMPFILE`), then linked, then its
-directory is synced ([exclusive creation](#exclusive-creation)). A directory,
-symlink or special file is built under a private name and renamed into place
-without replacing.
+directory is synced ([exclusive creation](#exclusive-creation)). A CREATE of a
+directory or symlink with a mode or nothing is one `mkdirat` or `symlinkat`
+under its name, as the caller, like a plain file. A server killed before the
+reply leaves the object, and the resend is NFS4ERR_EXIST, as after a restart of
+nfsd, whose reply cache is gone too.
+
+### No private name outlives its run
+
+What one call cannot make whole is built under a private name
+(`.glidenfs-new-<random>`) and renamed into place without replacing: a
+directory or symlink whose owner or times are asked for, every special file (a
+default ACL can narrow its mode, and it cannot be opened to be flushed), and the
+directories, symlinks and special files an owner's log creates, which need
+their mark and owner before they show.
+
+Before such a name is made, the server records it
+([`staging.rs`](crates/glidenfs/src/volume/disk/staging.rs)): one `fsetxattr`,
+naming the folder's handle and the name, on a slot file it holds open in
+`private/.glidenfs-staged`. The rename or removal frees the slot with no call,
+so there are only as many slot files as names staged at once (at most 4,096).
+No flush: ext4 commits metadata changes in the order they were made, so a
+staged name that survives a kill or a power cut has its record; a record whose
+name is gone names nothing, because no private name is drawn twice. A start
+reads the slots after it has locked the tree and before it serves, and removes
+what they name, so it never takes a running server's name. A name it cannot
+remove keeps its record for the next start. A volume with no room for a slot
+refuses that create (NFS4ERR_NOSPC) and still starts. Names left by a volume
+served before this record existed stay: there is no scan.
 
 ## Writeback and COMMIT
 
