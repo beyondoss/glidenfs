@@ -1,14 +1,14 @@
 The counter is not looked at before a local answer: a restored guest answers from what it held.
 tests/restored.sh (a Firecracker guest; not in faults.list, which runs cargo tests)
 diff --git a/crates/client/src/owner.rs b/crates/client/src/owner.rs
-index 140d8f71..2915c955 100644
+index a969167d..3cff8542 100644
 --- a/crates/client/src/owner.rs
 +++ b/crates/client/src/owner.rs
-@@ -291,7 +291,7 @@ impl Owner {
+@@ -300,7 +300,7 @@ impl Owner {
          // Looked at again here, the last step before a local answer: a call
          // that waited for the lock may have slept through a restore.
          let clock = Clock {
--            generation: self.counter.generation(),
+-            generation: self.counter.again(clock.generation),
 +            generation: state.owned.holder().generation,
              ..clock
          };
