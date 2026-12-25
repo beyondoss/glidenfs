@@ -293,6 +293,13 @@ impl<'a> OpenRequest<'a> {
     pub(crate) fn refused(&self) -> bool {
         self.create.is_err()
     }
+    /// Whether the claim names a component of the current directory.
+    pub(crate) fn by_name(&self) -> bool {
+        matches!(
+            self.claim,
+            Some(Claim::Null(_) | Claim::DelegateCur(_) | Claim::DelegatePrev(_))
+        )
+    }
 }
 
 /// Who a LOCK or LOCKT names (RFC 8881 §§18.10.1, 18.11.1).
