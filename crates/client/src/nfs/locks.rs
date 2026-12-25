@@ -200,16 +200,25 @@ impl Request<'_> {
 
     /// Release `range` of what `owner` holds under `open`.
     pub fn unlock(&mut self, open: OpenId, owner: LockOwner, range: Range) -> Result<()> {
+        // A loss fails the program's call; CLOSE still lets the lock go.
+        if self.client.lost(open) {
+            return Err(Error::Lost);
+        }
+        self.unlock_any(open, owner, range)
+    }
+
+    /// [`Request::unlock`], also under an open a loss took.
+    fn unlock_any(&mut self, open: OpenId, owner: LockOwner, range: Range) -> Result<()> {
         let client = self.client;
         if client
-            .view(open, |now, _| now.lock_stateid(owner))?
+            .view_any(open, |now, _| now.lock_stateid(owner))?
             .is_none()
         {
             return Ok(());
         }
-        let held = client.target(open)?;
+        let held = client.target_any(open)?;
         let answer = self.once(&held.cred, || {
-            let lock = client.view(open, |now, _| now.lock_stateid(owner))?;
+            let lock = client.view_any(open, |now, _| now.lock_stateid(owner))?;
             let lock = lock.ok_or(Error::NotOpen)?;
             locku_ops(&held.handle, lock, range)
         })?;
@@ -227,12 +236,12 @@ impl Request<'_> {
             hi: u64::MAX,
             write: false,
         };
-        let owners: Vec<LockOwner> = self.client.view(open, |now, _| {
+        let owners: Vec<LockOwner> = self.client.view_any(open, |now, _| {
             let holding = now.locks.iter().filter(|locks| !locks.held.is_empty());
             holding.map(|locks| locks.owner).collect()
         })?;
         for owner in owners {
-            self.unlock(open, owner, all)?;
+            self.unlock_any(open, owner, all)?;
         }
         Ok(())
     }

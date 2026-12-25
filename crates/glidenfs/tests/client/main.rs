@@ -17,7 +17,15 @@ use glidenfs_wire::{
     xdr::Status,
 };
 use rig::{Ask, Server, client, me, relay, settled, volume};
-use std::{error::Error as Failure, path::PathBuf, process::Command, sync::atomic::Ordering};
+use std::{
+    error::Error as Failure,
+    path::PathBuf,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 type Outcome = Result<(), Box<dyn Failure>>;
 
@@ -150,6 +158,37 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
     assert!(refused(&one.lookup(&me, &root, b"d").err(), NOENT));
     one.ask().close(open)?;
     one.renew()?;
+    Ok(())
+}
+
+// A loss of the owner's log takes the opens made before it: calls through
+// them fail. They are still closed, locks and all: one that stayed would keep
+// the log from ever being set aside.
+#[test]
+fn an_open_a_loss_took_is_still_closed() -> Outcome {
+    let server = Server::new("lost-close")?;
+    let (one, two) = (
+        client(server.address(), "one")?,
+        client(server.address(), "two")?,
+    );
+    let losses = Arc::new(AtomicU64::new(0));
+    one.follow_losses(Arc::clone(&losses));
+    let me = me();
+    let root = volume(&one)?;
+    let (open, file) = one
+        .ask()
+        .open(&me, &root, b"f", Access::Both, How::Create(0o600))?;
+    one.ask().lock(open, LockOwner(7), FIRST_BYTES)?;
+
+    losses.store(1, Ordering::Release);
+    assert!(one.lost(open) && one.any_lost());
+    one.ask().close(open)?;
+    assert!(!one.any_lost(), "the record of the open is kept");
+
+    // The server let its lock go.
+    let (other, _) = two.ask().open_handle(&me, &file.handle, Access::Both)?;
+    two.ask().lock(other, LockOwner(9), FIRST_BYTES)?;
+    two.ask().close(other)?;
     Ok(())
 }
 

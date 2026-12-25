@@ -182,7 +182,11 @@ impl Client {
     }
 
     /// [`Client::view`], also of an open a loss took: it is still closed.
-    fn view_any<T>(&self, id: OpenId, look: impl FnOnce(&Opened, Stateid) -> T) -> Result<T> {
+    pub(super) fn view_any<T>(
+        &self,
+        id: OpenId,
+        look: impl FnOnce(&Opened, Stateid) -> T,
+    ) -> Result<T> {
         let mut look = Some(look);
         let mut seen = Err(Error::NotOpen);
         self.store.with_open(id, &mut |open| {
@@ -240,7 +244,15 @@ impl Client {
 
     /// What a call on the open `id` names it by.
     pub(super) fn target(&self, id: OpenId) -> Result<Target> {
-        self.view(id, |open, stateid| Target {
+        if self.lost(id) {
+            return Err(Error::Lost);
+        }
+        self.target_any(id)
+    }
+
+    /// [`Client::target`], also of an open a loss took.
+    pub(super) fn target_any(&self, id: OpenId) -> Result<Target> {
+        self.view_any(id, |open, stateid| Target {
             handle: open.handle.clone(),
             stateid,
             cred: open.cred.clone(),
@@ -378,15 +390,11 @@ impl Request<'_> {
     }
 
     /// Close an open, after unlocking what it holds. One that is gone already
-    /// is closed.
+    /// is closed. One a loss took is closed too: the server has it, and a
+    /// record that stayed would keep the log from being set aside.
     pub fn close(&mut self, id: OpenId) -> Result<()> {
         let client = self.client;
-        // One the holder lost is closed like any other: the server has it.
-        let open = match client.view_any(id, |open, stateid| Target {
-            handle: open.handle.clone(),
-            stateid,
-            cred: open.cred.clone(),
-        }) {
+        let open = match client.target_any(id) {
             Err(Error::Lost) => {
                 client.store.drop_open(id);
                 return Ok(());
@@ -396,7 +404,7 @@ impl Request<'_> {
         };
         self.unlock_all(id)?;
         let answer = self.once(&open.cred, || {
-            close_ops(&open.handle, client.stateid(Some(id))?)
+            close_ops(&open.handle, client.view_any(id, |_, stateid| stateid)?)
         })?;
         answer.results().on(OpCode::Close)?;
         client.store.drop_open(id);
