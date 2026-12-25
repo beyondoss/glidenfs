@@ -507,6 +507,111 @@ fn only_what_runs(holder: &Path, export: &Path) -> io::Result<()> {
     )
 }
 
+/// The longest a rename that must have a folder given back may take.
+const GIVEN_BACK: Duration = Duration::from_secs(15);
+
+/// A folder is lent while a rename of a folder above it, by the same program,
+/// is on its way: the server asks the folder back and says wait, and the call
+/// that waits must not hold the folder it waits for.
+fn renamed_above(dir: &Path, other: &Path, export: &Path) -> io::Result<()> {
+    let holder = dir.join("v").join("above");
+    let deep = export.join("s-above").join("t");
+    fs::create_dir_all(&deep)?;
+    // Another holds a file open beside: no folder above `t` is lent here.
+    fs::write(export.join("s-above").join("pin"), b"pin")?;
+    let pinned = File::open(other.join("s-above").join("pin"))?;
+    let (unlent, stall) = (dir.join("unlent"), dir.join("stall"));
+    fs::write(&unlent, b"")?;
+    // Served plainly, and `t` is asked for: the request is kept back.
+    fs::write(holder.join("s-above").join("t").join("file"), b"held")?;
+    let granted = || -> io::Result<usize> {
+        let said = fs::read_to_string(dir.join("said-v"))?;
+        Ok(said.matches("lent: grant").count())
+    };
+    let before = granted()?;
+    fs::write(&stall, b"s-above\nmoved-above")?;
+    let (from, to) = (holder.join("s-above"), holder.join("moved-above"));
+    let renaming = thread::spawn(move || fs::rename(from, to));
+    until("the rename on its way", PATIENCE, || {
+        dir.join("stalled").exists()
+    })?;
+    // The server lends the folder first, then hears of the rename.
+    fs::remove_file(&unlent)?;
+    until("the folder lent", PATIENCE, || {
+        granted().is_ok_and(|now| now > before)
+    })?;
+    let began = Instant::now();
+    fs::remove_file(dir.join("stalled"))?;
+    joined("the rename", renaming)?;
+    check(
+        || format!("the rename took {:?}", began.elapsed()),
+        began.elapsed() < GIVEN_BACK,
+    )?;
+    drop(pinned);
+    File::open(&holder)?.sync_all()?;
+    check(
+        || "the server has not the file where it was moved".into(),
+        fs::read(export.join("moved-above").join("t").join("file"))? == b"held",
+    )?;
+    println!("LENT renamed above a folder lent to itself");
+    Ok(())
+}
+
+/// A LINK has run and its answer is on the way when another is lent the
+/// folder: the LOOKUP after it is told to wait. The LINK is not made again.
+fn linked_once(dir: &Path, other: &Path, export: &Path) -> io::Result<()> {
+    let holder = dir.join("v").join("linking");
+    fs::create_dir(export)?;
+    fs::write(export.join("source"), b"source")?;
+    let (unlent, hold, held) = (dir.join("unlent"), dir.join("hold"), dir.join("held"));
+    fs::write(&unlent, b"")?;
+    // OP_LINK and the name it makes: no LOOKUP of the name says this.
+    fs::write(&hold, b"\0\0\0\x0b\0\0\0\x06linked")?;
+    let (from, to) = (holder.join("source"), holder.join("linked"));
+    let linking = thread::spawn(move || fs::hard_link(from, to));
+    until("the LINK on its way", PATIENCE, || held.exists())?;
+    until("the LINK made", PATIENCE, || export.join("linked").exists())?;
+    borrow(other)?;
+    fs::remove_file(&held)?;
+    joined("the link", linking)?;
+    fs::remove_file(&unlent)?;
+    check(
+        || "linked, and not there".into(),
+        fs::metadata(export.join("linked"))?.nlink() == 2,
+    )?;
+    println!("LENT linked once though told to wait after it");
+    Ok(())
+}
+
+/// Two holders, each with its own folder lent, rename into each other's.
+fn renamed_across(one: &Path, other: &Path, export: &Path) -> io::Result<()> {
+    for round in 0..3 {
+        let (x, y) = (format!("x{round}"), format!("y{round}"));
+        borrow(&one.join("one"))?;
+        borrow(&other.join("two"))?;
+        fs::write(one.join("one").join(&x), b"x")?;
+        fs::write(other.join("two").join(&y), b"y")?;
+        let began = Instant::now();
+        let (from, to) = (one.join("one").join(&x), one.join("two").join(&x));
+        let a = thread::spawn(move || fs::rename(from, to));
+        let (from, to) = (other.join("two").join(&y), other.join("one").join(&y));
+        let b = thread::spawn(move || fs::rename(from, to));
+        joined("one rename", a)?;
+        joined("the other rename", b)?;
+        check(
+            || format!("the renames took {:?}", began.elapsed()),
+            began.elapsed() < GIVEN_BACK,
+        )?;
+        check(
+            || "a rename across is not at the server".into(),
+            fs::read(export.join("two").join(&x))? == b"x"
+                && fs::read(export.join("one").join(&y))? == b"y",
+        )?;
+    }
+    println!("LENT renamed into each other's folder");
+    Ok(())
+}
+
 /// The server cannot run a change: the owner ends.
 fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
     let (dirty, idle) = lost_files(holder)?;
@@ -787,6 +892,14 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "paged" => taken_back_while_listing(&in_a("paged"), &in_b("paged")),
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
+        "putoff" => {
+            linked_once(dir, &in_b("linking"), &export.join("linking"))?;
+            renamed_above(dir, &in_b("above"), &export.join("above"))?;
+            let across = export.join("across");
+            fs::create_dir_all(across.join("one"))?;
+            fs::create_dir_all(across.join("two"))?;
+            renamed_across(&dir.join("v").join("across"), &in_b("across"), &across)
+        }
         "answerable" => only_what_runs(&in_a("answerable"), &export.join("answerable")),
         "refused" => lost_to_a_failure(&in_a("refused"), &export.join("refused")),
         "loaded" => {

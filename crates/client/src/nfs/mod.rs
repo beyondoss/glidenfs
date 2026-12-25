@@ -77,6 +77,10 @@ pub enum Error {
     /// The server says not now: make the call again after a pause. Nothing
     /// waited, and no thread is held.
     Later,
+    /// The server put off a call that must not run twice: it did not run. Make
+    /// the whole request again, after a pause and holding nothing: what the
+    /// server waits for may be a folder lent to this very program.
+    NotRun,
     /// The open or its lock could not be reclaimed after a restart.
     Lost,
     /// No open the server has goes by this id.
@@ -108,7 +112,7 @@ impl std::fmt::Display for Error {
             Self::Indeterminate => f.write_str("the server restarted: the outcome is unknown"),
             Self::Unreachable(None) => f.write_str("the server did not answer"),
             Self::Unreachable(Some(e)) => write!(f, "the server did not answer: {e}"),
-            Self::Later => f.write_str("the server says not now"),
+            Self::Later | Self::NotRun => f.write_str("the server says not now"),
             Self::Lost => f.write_str("the file was open when its state was lost"),
             Self::NotOpen => f.write_str("not an open file"),
             Self::Unkept(Unkept::Opens) => f.write_str("too many open files"),
@@ -198,6 +202,11 @@ pub struct Client {
 }
 
 impl Client {
+    /// How long a call waits for the server.
+    pub(crate) fn patience(&self) -> Duration {
+        self.patience
+    }
+
     /// Connect, resuming the session `store` holds or establishing one.
     pub fn connect(config: Config, store: Arc<dyn Store>) -> Result<Self> {
         let held = store.session();

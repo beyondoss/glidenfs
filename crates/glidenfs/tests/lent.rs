@@ -31,7 +31,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use server::{IDS, Server};
 use std::{
     collections::BTreeSet,
-    fs,
+    fs::{self, File},
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
@@ -355,6 +355,16 @@ fn mounted(
     name: &'static str,
     server: SocketAddr,
 ) -> io::Result<JoinHandle<io::Result<()>>> {
+    mounted_saying(dir, name, server, None)
+}
+
+/// [`mounted`], with what its workers say kept in `said` when a test reads it.
+fn mounted_saying(
+    dir: &Path,
+    name: &'static str,
+    server: SocketAddr,
+    said: Option<File>,
+) -> io::Result<JoinHandle<io::Result<()>>> {
     let target = dir.join(name);
     fs::create_dir_all(&target)?;
     let dir = dir.to_path_buf();
@@ -366,6 +376,9 @@ fn mounted(
                 let mut command = again("worker")?;
                 command.env(DIR, &dir).env(SERVER, server.to_string());
                 command.env("GNFS_LENT_MOUNT", name);
+                if let Some(said) = &said {
+                    command.stderr(said.try_clone()?);
+                }
                 Ok(command)
             };
             supervisor::supervise(device, mount::FUSE, next, |_| {})?;
@@ -423,30 +436,41 @@ fn asks_to_borrow(record: &[u8]) -> bool {
         .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
 }
 
+/// Send `record` once the file `there` is gone.
+fn kept_while(to: Arc<Mutex<TcpStream>>, there: PathBuf, record: Vec<u8>) {
+    thread::spawn(move || {
+        while there.exists() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        // The connection it was asked on may be gone by now.
+        let _ = to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_all(&record);
+    });
+}
+
 /// Requests, to the server. A request to borrow is kept back while `unlent`
 /// is there, and only that one: what is already lent is worked in, given back
 /// and renewed over the same connection.
 fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     let (hold, held) = (cut.with_file_name("hold"), cut.with_file_name("held"));
     let unlent = cut.with_file_name("unlent");
+    let (stall, stalled) = (cut.with_file_name("stall"), cut.with_file_name("stalled"));
     let to = Arc::new(Mutex::new(to));
-    let send = |to: &Mutex<TcpStream>, record: &[u8]| {
-        let mut to = to.lock().unwrap_or_else(PoisonError::into_inner);
-        to.write_all(record)
-    };
     while let Ok(chunk) = record(&mut from) {
         while cut.exists() {
             thread::sleep(Duration::from_millis(50));
         }
         if asks_to_borrow(&chunk) && unlent.exists() {
-            let (to, unlent) = (Arc::clone(&to), unlent.clone());
-            thread::spawn(move || {
-                while unlent.exists() {
-                    thread::sleep(Duration::from_millis(50));
-                }
-                // The connection it was asked on may be gone by now.
-                let _ = send(&to, &chunk);
-            });
+            kept_while(Arc::clone(&to), unlent.clone(), chunk);
+            continue;
+        }
+        // The rename `stall` names: the client has sent it, the server has not
+        // it while `stalled` is there.
+        let named = |names: Vec<u8>| names.split(|b| *b == b'\n').all(|n| asked_for(&chunk, n));
+        if fs::read(&stall).is_ok_and(named) && fs::rename(&stall, &stalled).is_ok() {
+            kept_while(Arc::clone(&to), stalled.clone(), chunk);
             continue;
         }
         if fs::read(&hold).is_ok_and(|naming| asked_for(&chunk, &naming)) {
@@ -456,7 +480,8 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
                 kept.store(false, Ordering::Release);
             }
         }
-        if send(&to, &chunk).is_err() {
+        let mut server = to.lock().unwrap_or_else(PoisonError::into_inner);
+        if server.write_all(&chunk).is_err() {
             break;
         }
     }
@@ -552,6 +577,15 @@ fn parent() -> io::Result<()> {
     )?;
     let a = mounted(&dir, "a", server.address())?;
     let b = mounted(&dir, "b", server.address())?;
+    // First: it makes its folders behind the server's back, which is sound only
+    // while neither mount has been lent anything.
+    if wanted("putoff") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let said = File::create(dir.join("said-v"))?;
+        let v = mounted_saying(&dir, "v", way, Some(said))?;
+        rare::run(&dir, "putoff", server.id())?;
+        unmounted(&dir, "v", v)?;
+    }
     if wanted("shared") {
         let status = again("program")?
             .env(DIR, &dir)

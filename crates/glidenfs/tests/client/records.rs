@@ -113,7 +113,7 @@ fn a_successor_gets_the_reply_its_predecessor_lost() -> Outcome {
     let asked = Unique(7);
     lose_the_server(&faults);
     let made = first
-        .request(asked)
+        .request(asked, &|| ())
         .make(&me, &root, b"d", Special::Directory, 0o755);
     let made = made.err();
     assert!(
@@ -129,7 +129,7 @@ fn a_successor_gets_the_reply_its_predecessor_lost() -> Outcome {
     // Another request first: it must not take the kept one's slot.
     second.getattr(&me, &root)?;
     let made = second
-        .request(asked)
+        .request(asked, &|| ())
         .make(&me, &root, b"d", Special::Directory, 0o755)?;
     assert_eq!(made.handle, there.handle);
     Ok(())

@@ -109,7 +109,7 @@ pub(crate) fn settled<T>(
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         match call() {
-            Err(Error::Later) if Instant::now() < deadline => {
+            Err(Error::Later | Error::NotRun) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(100));
             }
             done => return done,
@@ -125,7 +125,7 @@ pub(crate) trait Ask {
 impl Ask for Client {
     fn ask(&self) -> Request<'_> {
         static LAST: AtomicU64 = AtomicU64::new(1000);
-        self.request(Unique(LAST.fetch_add(1, Ordering::Relaxed)))
+        self.request(Unique(LAST.fetch_add(1, Ordering::Relaxed)), &|| ())
     }
 }
 

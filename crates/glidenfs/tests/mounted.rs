@@ -26,13 +26,13 @@ mod server;
 
 use glidenfs_client::{fuse, mount, nfs::Route, probe, supervisor};
 use server::Server;
-use std::sync::OnceLock;
+use std::sync::{Mutex, Once, OnceLock, PoisonError};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     net::SocketAddr,
-    os::unix::fs::FileExt,
+    os::{fd::AsRawFd, unix::fs::FileExt},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::atomic::{AtomicBool, Ordering},
@@ -44,7 +44,8 @@ const ROLE: &str = "GNFS_MOUNTED_ROLE";
 const DIR: &str = "GNFS_MOUNTED_DIR";
 const SERVER: &str = "GNFS_MOUNTED_SERVER";
 const SECONDS: &str = "GNFS_MOUNTED_SECONDS";
-/// Longer than a worker must live to count as one that worked.
+/// Longer than a worker must have served to count as one that worked: from
+/// its first reply, not from its start.
 const BETWEEN_KILLS: Duration = Duration::from_millis(1300);
 /// The real programs' script, there only in the guest.
 const WORK: &str = "/srv/work.sh";
@@ -135,6 +136,8 @@ struct Program {
     held: Option<Held>,
     dice: Dice,
     made: u32,
+    /// What it did, one line a step, off the mount: read when a run fails.
+    steps: File,
 }
 
 impl Program {
@@ -205,6 +208,7 @@ impl Program {
         if to.starts_with(&from) {
             return Ok(());
         }
+        self.say(format_args!("rename {from:?} {to:?}"))?;
         fs::rename(self.at(&from), self.at(&to))?;
         self.gone(&to);
         let moved: Vec<PathBuf> = self
@@ -238,6 +242,7 @@ impl Program {
         let Some(path) = self.pick(|_| true) else {
             return Ok(());
         };
+        self.say(format_args!("remove {path:?}"))?;
         if self.model.get(&path) == Some(&Node::Folder) {
             if self
                 .model
@@ -259,6 +264,7 @@ impl Program {
             let Some(path) = self.pick(|n| matches!(n, Node::File(_))) else {
                 return Ok(());
             };
+            self.say(format_args!("hold {path:?}"))?;
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -276,6 +282,11 @@ impl Program {
         }
         let more = self.dice.bytes();
         let at = self.dice.below(held.bytes.len() + 1);
+        self.say(format_args!(
+            "write held {:?} at {at} {}",
+            held.path,
+            more.len()
+        ))?;
         held.file.write_all_at(&more, at as u64)?;
         let end = at + more.len();
         held.bytes.resize(held.bytes.len().max(end), 0);
@@ -296,15 +307,21 @@ impl Program {
         Ok(())
     }
 
+    fn say(&mut self, what: std::fmt::Arguments<'_>) -> io::Result<()> {
+        writeln!(self.steps, "{what}")
+    }
+
     fn step(&mut self) -> io::Result<()> {
         match self.dice.below(12) {
             0 => {
                 let path = self.fresh();
+                self.say(format_args!("mkdir {path:?}"))?;
                 fs::create_dir(self.at(&path))?;
                 self.model.insert(path, Node::Folder);
             }
             1 => {
                 let (path, bytes) = (self.fresh(), self.dice.bytes());
+                self.say(format_args!("create {path:?} {}", bytes.len()))?;
                 let mut file = File::create_new(self.at(&path))?;
                 file.write_all(&bytes)?;
                 if self.dice.below(4) == 0 {
@@ -315,6 +332,7 @@ impl Program {
             2 => {
                 if let Some(path) = self.pick(|n| matches!(n, Node::File(_))) {
                     let more = self.dice.bytes();
+                    self.say(format_args!("append {path:?} {}", more.len()))?;
                     let file = OpenOptions::new().append(true).open(self.at(&path));
                     file?.write_all(&more)?;
                     let mut bytes = self.bytes_of(&path);
@@ -326,6 +344,7 @@ impl Program {
                 if let Some(path) = self.pick(|n| matches!(n, Node::File(_))) {
                     let mut bytes = self.bytes_of(&path);
                     let length = self.dice.below(bytes.len() + 100);
+                    self.say(format_args!("truncate {path:?} {length}"))?;
                     let file = OpenOptions::new().write(true).open(self.at(&path))?;
                     file.set_len(length as u64)?;
                     bytes.resize(length, 0);
@@ -336,6 +355,7 @@ impl Program {
             5 => self.remove()?,
             6 => {
                 let (path, to) = (self.fresh(), PathBuf::from(format!("t{}", self.made)));
+                self.say(format_args!("symlink {path:?}"))?;
                 std::os::unix::fs::symlink(&to, self.at(&path))?;
                 self.model.insert(path, Node::Link(to));
             }
@@ -343,6 +363,7 @@ impl Program {
             9 => {
                 if let Some(path) = self.pick(|n| matches!(n, Node::File(_))) {
                     let mut read = Vec::new();
+                    self.say(format_args!("read {path:?}"))?;
                     File::open(self.at(&path))?.read_to_end(&mut read)?;
                     check(
                         || format!("{} reads otherwise", path.display()),
@@ -352,6 +373,7 @@ impl Program {
             }
             10 => {
                 if let Some(path) = self.pick(|_| true) {
+                    self.say(format_args!("stat {path:?}"))?;
                     let found = fs::symlink_metadata(self.at(&path))?;
                     let right = match self.model.get(&path) {
                         Some(Node::File(bytes)) => found.len() == bytes.len() as u64,
@@ -389,6 +411,10 @@ fn program(dir: &Path, seconds: u64) -> io::Result<()> {
         held: None,
         dice: Dice(seed),
         made: 0,
+        steps: OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("steps"))?,
     };
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut steps = 0_u32;
@@ -424,12 +450,41 @@ fn again(role: &str) -> io::Result<Command> {
 /// Where this worker counts what it asked of the server.
 static COUNTED: OnceLock<PathBuf> = OnceLock::new();
 
+/// Once this worker has replied to anything.
+static SERVED: Once = Once::new();
+
+/// Write down that this worker serves; since when, the file's time says.
+fn say_served(dir: &Path) {
+    let staged = dir.join("served.new");
+    let written = fs::write(&staged, std::process::id().to_string())
+        .and_then(|()| fs::rename(&staged, dir.join("served")));
+    if let Err(e) = written {
+        eprintln!("the worker could not say that it serves: {e}");
+    }
+}
+
+/// The running worker's id, once it has served for [`BETWEEN_KILLS`].
+fn served_long(dir: &Path) -> io::Result<Option<String>> {
+    let served = dir.join("served");
+    let pid = match fs::read_to_string(&served) {
+        Ok(pid) => pid,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let since = fs::metadata(&served)?.modified()?.elapsed();
+    let long = since.is_ok_and(|since| since >= BETWEEN_KILLS);
+    Ok((long && fs::read_to_string(dir.join("pid"))? == pid).then_some(pid))
+}
+
 fn worker(dir: &Path) -> io::Result<()> {
     let device = fuse::Device::inherited()?;
     let _first = COUNTED.set(dir.to_path_buf());
     probe::watch(|point, _| {
         if let Some(dir) = COUNTED.get() {
             counts::note(dir, "mnt", point);
+            if point == probe::Point::Replied {
+                SERVED.call_once(|| say_served(dir));
+            }
         }
     });
     fs::write(dir.join("pid.new"), std::process::id().to_string())?;
@@ -460,32 +515,82 @@ fn run(dir: &Path, mut command: Command, limit: Duration, kill: bool) -> io::Res
     let mut child: Child = command.spawn()?;
     let began = Instant::now();
     let (mut kills, mut last, mut at) = (0, String::new(), Instant::now());
+    // The longest from one kill to the next: the successor's start, its first
+    // reply and the wait after it.
+    let mut slowest = Duration::ZERO;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if began.elapsed() > limit {
+            stacks(dir, child.id())?;
             child.kill()?;
             return Err(io::Error::other("the program hangs"));
         }
         thread::sleep(Duration::from_millis(10));
-        if !kill || at.elapsed() < BETWEEN_KILLS {
+        if !kill {
             continue;
         }
-        let pid = fs::read_to_string(dir.join("pid"))?;
-        if pid == last {
+        let Some(pid) = served_long(dir)?.filter(|pid| *pid != last) else {
             continue;
-        }
+        };
         let found = pid.parse().ok().and_then(rustix::process::Pid::from_raw);
         rustix::process::kill_process(
             found.ok_or(io::ErrorKind::InvalidData)?,
             rustix::process::Signal::KILL,
         )?;
+        if kills > 0 {
+            slowest = slowest.max(at.elapsed());
+        }
         (kills, last, at) = (kills + 1, pid, Instant::now());
     };
+    println!("MOUNTED slowest from a kill to the next {slowest:?}");
     println!("MOUNTED kills={kills}");
     check(|| format!("the program ended: {status}"), status.success())?;
     Ok(kills)
+}
+
+/// Where each thread of the program and of the worker is.
+fn stacks(dir: &Path, program: u32) -> io::Result<()> {
+    let mut all = String::new();
+    for pid in [program.to_string(), fs::read_to_string(dir.join("pid"))?] {
+        for task in fs::read_dir(format!("/proc/{pid}/task"))? {
+            let task = task?.path();
+            all.push_str(&format!("== {pid} {}\n", task.display()));
+            for part in ["comm", "syscall", "stack"] {
+                // A thread may end while it is looked at.
+                all.push_str(&fs::read_to_string(task.join(part)).unwrap_or_default());
+            }
+        }
+    }
+    fs::write(dir.join("stuck"), all)
+}
+
+/// The memory each mount keeps across its workers: the requests, the holder's
+/// state and the client's slots. The ring is a folder beside it.
+static MEMORY: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
+
+/// Keep what a failed run leaves, before its mounts are gone.
+fn evidence(server: &Path) -> io::Result<()> {
+    for (dir, memory) in &*MEMORY.lock().unwrap_or_else(PoisonError::into_inner) {
+        let from = format!("/proc/{}/fd/{}", std::process::id(), memory.as_raw_fd());
+        let to = dir.join("memory.img");
+        Command::new("cp")
+            .arg("--sparse=always")
+            .arg(from)
+            .arg(to)
+            .status()?;
+    }
+    let kept = server.with_extension("mount").join("server");
+    fs::create_dir_all(&kept)?;
+    Command::new("find")
+        .arg(server)
+        .args(["(", "-name", "ownership", "-o", "-name", "mark-*", ")"])
+        .args(["-exec", "cp", "--parents", "{}"])
+        .arg(&kept)
+        .arg(";")
+        .status()?;
+    Ok(())
 }
 
 /// What a sandbox user with one group may and may not do in a folder, one line
@@ -612,6 +717,11 @@ fn mounted(dir: &Path, target: &Path, address: SocketAddr) -> io::Result<Supervi
         let (dir, target) = (dir.to_owned(), target.to_owned());
         thread::spawn(move || {
             let device = mount::attach(&target)?;
+            let (memory, _) = device.reserved(mount::FUSE)?;
+            MEMORY
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((dir.clone(), memory));
             let said = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -709,6 +819,9 @@ fn parent() -> io::Result<()> {
     let address = server.address();
     let supervisor = mounted(&dir, &target, address)?;
     let result = programs(&dir, &mut server);
+    if result.is_err() {
+        evidence(server.root())?;
+    }
     let ended = unmounted(&target, supervisor);
     result?;
     ended?;

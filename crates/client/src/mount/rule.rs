@@ -7,6 +7,7 @@ use glidenfs_kernels::ownership::{
     holder::{Answer, Call, Event, Kind, Saved, gone},
 };
 use rustix::io::Errno;
+use std::time::Instant;
 
 /// What is remembered of a call while it is made, by its `unique`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -22,6 +23,8 @@ pub(super) struct Note {
     pub(super) settle: Option<(Position, u64)>,
     /// How often it was refused for now.
     pub(super) tries: u32,
+    /// Since when the server has put off a call of it that did not run.
+    pub(super) put_off: Option<Instant>,
     /// The folder to ask for once the call is over: not while a request of
     /// ours under it is at the server.
     pub(super) wants: Option<NodeId>,
@@ -52,6 +55,11 @@ pub(super) fn key(state: &State, folder: NodeId, name: &[u8]) -> Node {
     key.push(NodeId(NAME | (low & (NAME - 1))));
     key
 }
+
+/// Says that a call holds nothing at the server. A pause before it is made
+/// again takes one, and only [`Mount::let_go`] makes it, so no call waits out
+/// the server while it holds a lent folder.
+pub(super) struct LetGo(());
 
 /// Where the kernel sends a call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -172,6 +180,16 @@ impl Mount {
                 }
             }
         }
+    }
+
+    /// End the request at the server of the call `unique`, if it has one: a
+    /// folder it names may then be given back. For a call that waits for the
+    /// server with nothing of it running there.
+    pub(super) fn let_go(&self, unique: u64) -> LetGo {
+        if let Some((_, id, _)) = self.note(unique).crossing {
+            self.cross_done(unique, id);
+        }
+        LetGo(())
     }
 
     pub(super) fn cross_done(&self, unique: u64, id: CrossId) {

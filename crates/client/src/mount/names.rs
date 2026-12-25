@@ -199,7 +199,7 @@ impl Mount {
             nfs::Access::Write,
             how,
         )?;
-        self.client.request(nfs::Unique(asked.unique)).close(id)?;
+        asked.once.following().close(id)?;
         let entry = self.found(asked.node, name, &object, mark)?;
         Ok(Reply::Data(entry.to_vec()))
     }
@@ -244,7 +244,7 @@ impl Mount {
             .once
             .link(asked.caller.cred(), &object.0, &into.0, name)?;
         let mark = self.mark();
-        let linked = self.client.lookup(asked.caller.cred(), &into.0, name)?;
+        let linked = asked.once.lookup_made(asked.caller.cred(), &into.0, name)?;
         let entry = self.found(folder, name, &linked, mark)?;
         Ok(Reply::Data(entry.to_vec()))
     }

@@ -1,0 +1,13 @@
+The LOOKUP after a LINK is put off like any call, so the whole request runs again and LINKs twice.
+lent: putoff
+--- a/crates/client/src/mount/names.rs
++++ b/crates/client/src/mount/names.rs
+@@ -244,7 +244,7 @@
+             .once
+             .link(asked.caller.cred(), &object.0, &into.0, name)?;
+         let mark = self.mark();
+-        let linked = asked.once.lookup_made(asked.caller.cred(), &into.0, name)?;
++        let linked = self.client.lookup(asked.caller.cred(), &into.0, name)?;
+         let entry = self.found(folder, name, &linked, mark)?;
+         Ok(Reply::Data(entry.to_vec()))
+     }

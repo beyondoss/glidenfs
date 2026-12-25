@@ -6,8 +6,13 @@
 //! is not used again until the `Request` is dropped, so that until the program
 //! has its answer a successor can send the same bytes on the same slot and get
 //! the server's cached reply.
+//!
+//! Nothing holds a lent folder while it waits for the server to be ready. A
+//! call the server put off returns, so that its request is let go and made
+//! again. Where the request cannot be made again, a call of it having run, the
+//! wait is here, and the folders held for it are let go first.
 use super::{
-    Class, Client, Cred, Error, OpenState, Opened, Result, Unique,
+    Class, Client, Cred, Error, Node, OpenState, Opened, Result, Unique,
     compound::Ops,
     open::{close_ops, opened},
     session::{Answer, Backoff, Finished, Later, Patience, Pending},
@@ -26,17 +31,54 @@ pub(super) struct Resumed {
 }
 
 /// One request of the program.
-///
-/// A call the server puts off is waited for here: the slot it may still be
-/// running on, and the calls already made for this request, must not be let go.
 pub struct Request<'a> {
     pub(super) client: &'a Client,
     pub(super) unique: Unique,
     /// The last call that was answered, held for its slot.
     answered: Option<Pending>,
+    /// A call of this request has run, so it cannot be made again.
+    ran: bool,
+    /// Lets go of every lent folder held for this request.
+    let_go: &'a dyn Fn(),
 }
 
-impl Request<'_> {
+impl<'a> Request<'a> {
+    /// The one wait made here: for a request partly answered, which cannot be
+    /// made again. It holds no lent folder while it waits.
+    fn sit_out(&self, backoff: &mut Backoff) -> bool {
+        (self.let_go)();
+        backoff.wait()
+    }
+
+    /// The same request of the program, after a call of it that ran: what it
+    /// calls is waited for, never begun again. The slot of the earlier call
+    /// stays held by the earlier `Request`.
+    pub fn following(&self) -> Request<'a> {
+        Request {
+            client: self.client,
+            unique: self.unique,
+            answered: None,
+            ran: true,
+            let_go: self.let_go,
+        }
+    }
+
+    /// LOOKUP of what a call of this request made, waited for here: going back
+    /// would make it again.
+    pub fn lookup_made(&mut self, cred: &Cred, folder: &[u8], name: &[u8]) -> Result<Node> {
+        let mut backoff = Backoff::new(self.client.patience);
+        loop {
+            match self.client.lookup(cred, folder, name) {
+                Err(Error::Later) => {
+                    if !self.sit_out(&mut backoff) {
+                        return Err(Error::Unreachable(None));
+                    }
+                }
+                done => return done,
+            }
+        }
+    }
+
     /// Make one call that must not run twice, or finish the one already made
     /// for this request, by this process or an earlier one.
     pub(super) fn once(&mut self, cred: &Cred, build: impl Fn() -> Result<Ops>) -> Result<Answer> {
@@ -68,10 +110,25 @@ impl Request<'_> {
             match client.finish(&mut pending)? {
                 Finished::Reply(answer) => {
                     self.answered = Some(pending);
+                    self.ran = true;
                     return Ok(answer);
                 }
+                // It did not run and nothing before it did: the request
+                // starts again, and nothing is left for a successor to send.
+                Finished::Later(Later::Rebuild) if !self.ran => {
+                    let (slot, sequence) = pending.used();
+                    client.store.set_slot(slot, sequence, None)?;
+                    return Err(Error::NotRun);
+                }
                 Finished::Later(later) => {
-                    if !backoff.wait() {
+                    let go_on = match later {
+                        // It did not run, and an earlier call did.
+                        Later::Rebuild => self.sit_out(&mut backoff),
+                        // The server still runs it, so it may have run: it
+                        // keeps what it holds until its answer is known.
+                        Later::Resend => backoff.wait(),
+                    };
+                    if !go_on {
                         return Err(Error::Unreachable(None));
                     }
                     // Rebuilt: it did not run, and its slot is free again.
@@ -95,11 +152,15 @@ impl Request<'_> {
 
 impl Client {
     /// The calls that must not run twice, for the program's request `unique`.
-    pub fn request(&self, unique: Unique) -> Request<'_> {
+    /// `let_go` gives up every lent folder held for it, before any wait for
+    /// the server that is made here.
+    pub fn request<'a>(&'a self, unique: Unique, let_go: &'a dyn Fn()) -> Request<'a> {
         Request {
             client: self,
             unique,
             answered: None,
+            ran: false,
+            let_go,
         }
     }
 

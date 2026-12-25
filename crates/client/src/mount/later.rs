@@ -1,6 +1,7 @@
 //! Calls that wait hold no reader, no slot and no worker: they are parked in
 //! the transport, and this takes them up again, when an event of the server
 //! says so or after a pause.
+use super::rule::LetGo;
 use crate::{fuse, log, sync::lock};
 use std::{
     cmp::Reverse,
@@ -74,8 +75,17 @@ impl Later {
         Ok(Self(parked))
     }
 
-    /// Make `waiting` again after `pause`.
-    pub(super) fn after(&self, pause: Duration, waiting: fuse::Waiting) {
+    /// Make `waiting` again now: what it waited for has come.
+    pub(super) fn wake(&self, waiting: fuse::Waiting) {
+        self.send(Duration::ZERO, waiting);
+    }
+
+    /// Make `waiting`, put off by the server, again after `pause`.
+    pub(super) fn after(&self, pause: Duration, waiting: fuse::Waiting, _: LetGo) {
+        self.send(pause, waiting);
+    }
+
+    fn send(&self, pause: Duration, waiting: fuse::Waiting) {
         // A dropped `Waiting` answers its program EIO.
         if self.0.send((Instant::now() + pause, waiting)).is_err() {
             log(format_args!("a parked call could not be kept"));

@@ -61,6 +61,9 @@ enum Step {
     Park { seen: u64 },
     /// The server says not now: make it again after a pause.
     Again,
+    /// [`Step::Again`] for a call that must not run twice and did not run: the
+    /// program waits no longer than the client's patience.
+    PutOff,
 }
 
 impl Step {
@@ -85,6 +88,7 @@ impl From<nfs::Error> for Step {
     fn from(error: nfs::Error) -> Self {
         match error {
             nfs::Error::Later => Self::Again,
+            nfs::Error::NotRun => Self::PutOff,
             error => {
                 if !matches!(error, nfs::Error::Status { .. }) {
                     log(format_args!("the server: {error}"));
@@ -206,7 +210,7 @@ impl Mount {
             match waiting.resume() {
                 Some(request) => mount.run(request),
                 // Its program gave up, and it has been answered.
-                None => mount.answered(unique),
+                None => mount.over(unique),
             }
         })?;
         mount
@@ -250,12 +254,15 @@ impl Mount {
             request.fail(Errno::NOSYS);
             return self.answered(unique);
         };
+        let let_go = || {
+            self.let_go(unique);
+        };
         let mut asked = Asked {
             node: NodeId(header.nodeid),
             unique,
             caller: Caller::new(header.pid, header.uid, header.gid),
             request: &request,
-            once: self.client.request(Unique(unique)),
+            once: self.client.request(Unique(unique), &let_go),
         };
         let handled = match self.replayed(&asked, &call) {
             Some(handled) => handled,
@@ -263,6 +270,7 @@ impl Mount {
         };
         let step = match handled {
             Ok(reply) => Step::Done(reply),
+            Err(Step::PutOff) if self.out_of_patience(unique) => Step::fail(Errno::IO),
             Err(step) => step,
         };
         let pause = |tries: u32| PAUSE.saturating_mul(1 << tries.min(7)).min(LONGEST_PAUSE);
@@ -289,17 +297,23 @@ impl Mount {
                 drop(asked);
                 self.park(request, seen);
             }
-            Step::Again => {
-                // A call the server still runs is made again on the slot it
-                // is running on, which this request holds.
+            Step::Again | Step::PutOff => {
                 drop(asked);
+                // The server may be waiting for a folder lent to this program:
+                // the call that waits holds none. Made again, it is decided
+                // again.
+                let free = self.let_go(unique);
+                // The server said something else: what it put off, it ran.
+                if matches!(step, Step::Again) {
+                    self.remember(unique, |note| note.put_off = None);
+                }
                 let tries = self.note(unique).tries;
                 self.remember(unique, |note| note.tries = tries.saturating_add(1));
                 let Some(waiting) = request.wait() else {
-                    return self.answered(unique);
+                    return self.over(unique);
                 };
                 if let Some(later) = self.later.get() {
-                    later.after(pause(tries), waiting);
+                    later.after(pause(tries), waiting, free);
                 }
             }
         }
@@ -309,17 +323,35 @@ impl Mount {
         let unique = request.unique();
         let Some(later) = self.later.get().cloned() else {
             request.fail(Errno::IO);
-            return self.answered(unique);
+            return self.over(unique);
         };
         let Some(waiting) = request.wait() else {
-            return self.answered(unique);
+            return self.over(unique);
         };
         let again = later.clone();
-        let wake = Box::new(move || again.after(Duration::ZERO, waiting));
+        let wake = Box::new(move || again.wake(waiting));
         let due = self.owner.state().park(seen, wake);
         if let Some(wake) = due {
             wake();
         }
+    }
+
+    /// The call `unique` was answered while it waited: free what it held.
+    fn over(&self, unique: u64) {
+        self.ruled(unique);
+        self.answered(unique);
+    }
+
+    /// Whether `unique` has been put off for as long as a program waits.
+    fn out_of_patience(&self, unique: u64) -> bool {
+        let now = Instant::now();
+        let mut since = now;
+        self.remember(unique, |note| since = *note.put_off.get_or_insert(now));
+        let out = now.duration_since(since) >= self.client.patience();
+        if out {
+            log(format_args!("the server: a call it put off for too long"));
+        }
+        out
     }
 
     /// The program has its answer to `unique`: its entry may leave the ring.

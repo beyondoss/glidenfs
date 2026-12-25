@@ -182,6 +182,13 @@ pub(super) struct Sent {
     unanswered: bool,
 }
 
+impl Pending {
+    /// The slot and the sequence number the request took.
+    pub(super) fn used(&self) -> (u32, u32) {
+        (self.sent.ticket.slot, self.sent.ticket.sequence)
+    }
+}
+
 /// How a finished call came out.
 pub(super) enum Finished {
     /// The operations' results.

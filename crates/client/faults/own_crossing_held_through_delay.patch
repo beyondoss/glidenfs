@@ -1,0 +1,15 @@
+A call the server put off keeps its crossing while it waits, so a folder lent after the crossing is never given back.
+lent: putoff
+--- a/crates/client/src/mount/rule.rs
++++ b/crates/client/src/mount/rule.rs
+@@ -186,9 +186,7 @@
+     /// folder it names may then be given back. For a call that waits for the
+     /// server with nothing of it running there.
+     pub(super) fn let_go(&self, unique: u64) -> LetGo {
+-        if let Some((_, id, _)) = self.note(unique).crossing {
+-            self.cross_done(unique, id);
+-        }
++        let _held = unique;
+         LetGo(())
+     }
+ 

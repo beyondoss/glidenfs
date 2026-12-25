@@ -199,11 +199,15 @@ impl Mount {
             same.map(|(id, _)| *id).chain([file]).collect()
         };
         for open in opens {
-            match self.client.request(nfs::Unique(asked.unique)).unlock(
-                OpenId(open),
-                LockOwner(owner),
-                ALL,
-            ) {
+            let once = nfs::Unique(asked.unique);
+            let let_go = || {
+                self.let_go(asked.unique);
+            };
+            match self
+                .client
+                .request(once, &let_go)
+                .unlock(OpenId(open), LockOwner(owner), ALL)
+            {
                 Ok(()) | Err(nfs::Error::NotOpen) => {}
                 // Another open of the file is what was lost, not this one.
                 Err(nfs::Error::Lost) if open != file => {}
@@ -295,11 +299,6 @@ impl Mount {
             Ok(()) => Ok(Reply::Data(Vec::new())),
             Err(nfs::Error::Status { status, .. }) if status == glidenfs_wire::status::DENIED => {
                 if wait {
-                    // Whoever holds it may have to be asked what this lock is
-                    // about to let go of it.
-                    if let Some((_, id, _)) = self.note(asked.unique).crossing {
-                        self.cross_done(asked.unique, id);
-                    }
                     Err(Step::Again)
                 } else {
                     Ok(Reply::Fail(Errno::AGAIN))

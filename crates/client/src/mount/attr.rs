@@ -61,6 +61,7 @@ pub(super) fn error(error: &nfs::Error) -> Errno {
         nfs::Error::Indeterminate
         | nfs::Error::Unreachable(_)
         | nfs::Error::Later
+        | nfs::Error::NotRun
         | nfs::Error::Lost
         | nfs::Error::Malformed(_)
         | nfs::Error::Protocol(_) => Errno::IO,

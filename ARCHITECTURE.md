@@ -1888,11 +1888,18 @@ a grant with unsent changes under it is not given back until they are sent.
 
 **Changes that are not entries.** A rename or link that reaches outside a grant
 is a crossing: the holder first gives back its own grants over both ends, holds
-local calls on those names, and sends it after its log. One the server tells to
-wait is said done at once and asked again, so it never keeps a grant from
-going back. A grant is given back once its opens and locks are adopted, nothing
+local calls on those names, and sends it after its log. A grant is given back once its opens and locks are adopted, nothing
 under it is unsaved, no running crossing is under it, and 500 ms have passed
 since it was recalled.
+
+**Nothing holds a lent folder while it waits for the server to be ready.** A
+request the server puts off ends its crossing and is made again as a new one,
+decided again: what it waits for may be a folder lent to the holder itself,
+asked for before the crossing and given after it. A request of which a call has
+already run cannot be made again (LINK's LOOKUP, the CLOSE of a file made by
+name): it ends its crossing and waits where it is. A request the server may
+still be running keeps its crossing until its answer is known. Either way a
+program waits no longer than the client's patience.
 
 **The guest's disk is full** (blocks, inodes or quota). Each change is one
 entry of the holder's log, and one place writes it: when there is no room the
