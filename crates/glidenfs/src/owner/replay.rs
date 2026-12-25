@@ -479,7 +479,7 @@ mod tests {
         // 4 KiB of names each.
         let most = NAME_BYTES / 4096;
         let page: Vec<_> = (1..=most + 1).map(|at| made(at, 0, at, symlink)).collect();
-        let under = &page[..page.len() - 1];
+        let under = page.get(..page.len().saturating_sub(1)).unwrap_or_default();
         assert!(Names::default().page(0, under).is_ok());
         assert!(Names::default().page(0, &page).is_err());
     }
