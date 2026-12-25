@@ -66,6 +66,12 @@ impl Mount {
     }
 
     fn local(&self, asked: &mut Asked<'_, '_>, call: &Call<'_>, about: &About<'_>) -> Owned {
+        // A caller the volume has no id for is not answered here: the server
+        // refuses it, as it does on plain NFS.
+        let ids = self.owner.state().owned.holder().ids;
+        if asked.caller.uid() >= ids || asked.caller.gid() >= ids {
+            return self.elsewhere(asked, about);
+        }
         match *call {
             Call::Lookup { name } => self.own_lookup(asked, name),
             Call::Getattr { .. } => self.own_getattr(asked),

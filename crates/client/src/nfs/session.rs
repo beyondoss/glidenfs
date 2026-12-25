@@ -15,7 +15,7 @@ use super::{
 use crate::sync::lock;
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
-    status::OK,
+    status::{MISORDERED, OK},
     xdr::{Input, Status},
 };
 use std::{
@@ -383,6 +383,17 @@ impl Client {
         }
     }
 
+    /// A request SEQUENCE refused leaves the slot's sequence where it was
+    /// (RFC 8881 §2.10.6.1): the next one takes this one's. Counted as used,
+    /// a second refusal would leave the slot misordered for good.
+    fn not_consumed(&self, sent: &Sent, status: Status) -> Result<()> {
+        if status != MISORDERED {
+            let before = sent.ticket.sequence.wrapping_sub(1);
+            self.store.set_slot(sent.ticket.slot, before, None)?;
+        }
+        Ok(())
+    }
+
     /// Write down what is about to be sent.
     fn record(&self, sent: &Sent) -> Result<()> {
         let kept = sent.keep.map(|unique| KeptRef {
@@ -425,7 +436,10 @@ impl Client {
             match decide::next(seen, sent.class, sent.step) {
                 Next::Finish => {
                     return match (seen, reply) {
-                        (Seen::Refused(status), _) => Err(refused_by_sequence(status)),
+                        (Seen::Refused(status), _) => {
+                            self.not_consumed(sent, status)?;
+                            Err(refused_by_sequence(status))
+                        }
                         (_, Some(answer)) => Ok(Finished::Reply(answer)),
                         (_, None) => Err(Error::Protocol("no reply to finish with")),
                     };

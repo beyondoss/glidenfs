@@ -8,7 +8,10 @@ use std::{
     cell::Cell,
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink},
+    os::unix::{
+        fs::{FileExt, MetadataExt, PermissionsExt, symlink},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -470,6 +473,25 @@ fn only_what_runs(holder: &Path, export: &Path) -> io::Result<()> {
         check(
             || format!("{name} ended {error:?}"),
             error == Some(Errno::INVAL.raw_os_error()),
+        )?;
+    }
+    // A caller the volume has no id for is refused as on plain NFS; one it
+    // has an id for is not.
+    fs::set_permissions(holder, fs::Permissions::from_mode(0o777))?;
+    for (uid, name, refused) in [
+        (super::IDS - 1, "by-one-inside", false),
+        (super::IDS + 5, "by-one-outside", true),
+    ] {
+        let touched = Command::new("touch")
+            .arg(holder.join(name))
+            .env("LC_ALL", "C")
+            .uid(uid)
+            .gid(0)
+            .output()?;
+        let said = String::from_utf8_lossy(&touched.stderr).into_owned();
+        check(
+            || format!("touch as {uid}: {} {said}", touched.status),
+            touched.status.success() != refused && said.contains("Permission denied") == refused,
         )?;
     }
     std::os::unix::fs::chown(&file, Some(super::IDS - 1), None)?;

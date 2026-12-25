@@ -1,0 +1,13 @@
+A holder answers a caller the volume has no id for, which plain NFS refuses.
+lent: answerable
+--- a/crates/client/src/mount/own/mod.rs
++++ b/crates/client/src/mount/own/mod.rs
+@@ -69,7 +69,7 @@
+         // A caller the volume has no id for is not answered here: the server
+         // refuses it, as it does on plain NFS.
+         let ids = self.owner.state().owned.holder().ids;
+-        if asked.caller.uid() >= ids || asked.caller.gid() >= ids {
++        if asked.caller.gid() >= ids {
+             return self.elsewhere(asked, about);
+         }
+         match *call {

@@ -28,8 +28,8 @@ const AS_CLAIMED: &str = "GLIDENFS_FIXTURE_AS_CLAIMED";
 pub(super) fn own_identity() -> io::Result<Policy> {
     let groups = rustix::process::getgroups()?;
     Ok(Policy {
-        // Every id but the two the kernel reserves.
-        window: u32::MAX,
+        // Every id but the two the kernel reserves, or as few as a test says.
+        window: crate::identity::ids(),
         root_squash: false,
         forced: std::env::var_os(AS_CLAIMED).is_none().then(|| Credentials {
             uid: rustix::process::geteuid().as_raw(),

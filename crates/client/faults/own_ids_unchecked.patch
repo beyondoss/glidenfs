@@ -10,4 +10,4 @@ lent: answerable
 +        let id = |id: u32| (id > ids).then_some(INVAL);
          match *self {
              Self::Setattr { set, .. } => set.uid.and_then(id).or_else(|| set.gid.and_then(id)),
-             Self::Create {
+             Self::Create { name, uid, gid, .. } => {
