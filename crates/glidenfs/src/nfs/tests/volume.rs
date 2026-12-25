@@ -25,6 +25,7 @@ mod publication;
 mod reclaim;
 mod refusals;
 mod rfc_li;
+mod rfc_fx;
 mod rows;
 mod staged;
 mod state;
