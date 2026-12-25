@@ -226,6 +226,11 @@ impl Client {
         opens.iter().any(|open| gone(open.since, losses))
     }
 
+    /// How many opens are kept.
+    pub(crate) fn open_count(&self) -> usize {
+        self.store.opens().len()
+    }
+
     /// Every open the server has, with the handle of its file.
     pub fn opens(&self) -> Vec<(OpenId, Vec<u8>)> {
         let opens = self.store.opens().into_iter();

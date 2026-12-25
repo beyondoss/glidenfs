@@ -211,18 +211,17 @@ impl Link {
         }
     }
 
-    /// The mount is gone: send and SYNC what is unsent, then give every grant
-    /// back. False: `patience` ran out first, and the lease does the rest.
-    pub fn leave(&self, patience: Duration) -> bool {
+    /// Send what is unsent and give every grant back. True: nothing is left.
+    /// False: the link was stopped first, by whoever waited long enough.
+    pub fn leave(&self) -> bool {
         lock(&self.talk).leave();
         self.owner.poke();
-        let deadline = Instant::now() + patience;
         let mut seen = 0;
         loop {
             if lock(&self.talk).gone(&self.owner) {
                 return true;
             }
-            if Instant::now() >= deadline || self.stop.load(Ordering::Acquire) {
+            if self.stop.load(Ordering::Acquire) {
                 return false;
             }
             seen = self.owner.wait(seen, TICK);

@@ -1,6 +1,6 @@
 //! The program's side of a call the server goes on putting off. The call is
 //! never given up for the time it takes; it is said once that it takes long,
-//! and a signal to the program ends it.
+//! and only a kill ends it.
 use super::Client;
 use crate::log;
 use std::{
@@ -20,15 +20,18 @@ pub struct Waiter {
     pub opcode: u32,
     /// The node's id on this mount.
     pub node: u64,
+    /// The thread that asked.
+    pub pid: u32,
     /// Set by the transport when the program is signalled.
     pub interrupted: Option<&'static AtomicU8>,
 }
 
 impl Waiter {
-    /// The program was signalled: it is not to be kept waiting.
+    /// The program was signalled in a way that ends its wait.
     pub(super) fn gave_up(&self) -> bool {
         self.interrupted
             .is_some_and(|flag| flag.load(Ordering::Relaxed) != 0)
+            && crate::fuse::ends_wait(self.opcode, self.pid)
     }
 }
 

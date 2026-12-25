@@ -703,6 +703,8 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "before-reboot" => before_reboot(&dir.join("g").join("reboot")),
         "after-reboot" => after_reboot(&dir.join("g").join("reboot"), &export.join("reboot")),
         "left" => super::left::written(&dir.join("e").join("left")),
+        "signalled" => super::signalled::program(dir),
+        "backlog" => super::left::backlog(dir),
         "cut-off" => super::left::cut_off(&dir.join("e").join("cut-off")),
         "before-forgotten" => {
             fs::create_dir(in_a("forgotten"))?;

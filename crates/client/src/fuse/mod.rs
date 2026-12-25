@@ -28,8 +28,10 @@ mod refuse;
 pub mod reply;
 mod request;
 mod server;
+mod signals;
 mod slots;
 
+pub(crate) use signals::ends_wait;
 pub use abi::{Header, flag, fopen, opcode};
 pub use call::{Call, Changes, Lock, LockKind};
 pub use mount::{Device, attach, detach};

@@ -13,6 +13,8 @@ mod full;
 mod guest;
 #[path = "lent/left.rs"]
 mod left;
+#[path = "lent/signalled.rs"]
+mod signalled;
 #[path = "lent/locked.rs"]
 mod locked;
 #[path = "wirefx/port.rs"]
@@ -425,11 +427,15 @@ fn asks_to_borrow(record: &[u8]) -> bool {
         .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
 }
 
+/// What the relay holds each request for while the file `slow` is there.
+const SLOWED: Duration = Duration::from_millis(100);
+
 /// Requests, to the server. A request to borrow is kept back while `unlent`
 /// is there, and only that one: what is already lent is worked in, given back
 /// and renewed over the same connection.
 fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     let (hold, held) = (cut.with_file_name("hold"), cut.with_file_name("held"));
+    let slow = cut.with_file_name("slow");
     let unlent = cut.with_file_name("unlent");
     let to = Arc::new(Mutex::new(to));
     let send = |to: &Mutex<TcpStream>, record: &[u8]| {
@@ -439,6 +445,9 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     while let Ok(chunk) = record(&mut from) {
         while cut.exists() {
             thread::sleep(Duration::from_millis(50));
+        }
+        if slow.exists() {
+            thread::sleep(SLOWED);
         }
         if asks_to_borrow(&chunk) && unlent.exists() {
             let (to, unlent) = (Arc::clone(&to), unlent.clone());
@@ -601,6 +610,12 @@ fn parent() -> io::Result<()> {
         let l = mounted(&dir, "l", way)?;
         rare::run(&dir, "locked", server.id())?;
         unmounted(&dir, "l", l)?;
+    }
+    if wanted("signalled") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let h = mounted(&dir, "h", way)?;
+        rare::run(&dir, "signalled", server.id())?;
+        unmounted(&dir, "h", h)?;
     }
     if wanted("left") {
         left::run(&dir, server.id(), server.address())?;

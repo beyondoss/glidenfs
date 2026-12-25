@@ -118,6 +118,7 @@ fn waiter(request: &Request) -> nfs::Waiter {
         unique: header.unique,
         opcode: header.opcode,
         node: header.nodeid,
+        pid: header.pid,
         interrupted: request.interruption(),
     }
 }
@@ -245,6 +246,7 @@ impl Mount {
             unique: 0,
             opcode: fuse::opcode::LOOKUP,
             node: ROOT.0,
+            pid: 0,
             interrupted: None,
         };
         let (began, mut told) = (Instant::now(), false);
