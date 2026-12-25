@@ -1,4 +1,4 @@
-model: lock-lost
+model: resume-lost
 red: freeing its revoked opens clears a client
 --- a/crates/state/src/holding/free.rs
 +++ b/crates/state/src/holding/free.rs

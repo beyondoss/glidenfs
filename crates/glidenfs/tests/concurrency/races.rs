@@ -1631,9 +1631,6 @@ fn remove_racing_opens_and_reads_of_the_same_file() {
     assert_eq!(run(), Ok(()));
 }
 
-const EXPIRED: u32 = 10011;
-const STALE_STATEID: u32 = 10023;
-
 /// Puts the process lease back when the test ends, however it ends.
 pub(crate) struct Lease;
 impl Lease {
@@ -1654,10 +1651,9 @@ impl Drop for Lease {
 /// while three others hammer OPENs that conflict with its deny-all open for
 /// several lease periods, racing the server's expiry scan against the
 /// renewals: not one OPEN may be granted. Then the holder goes silent: the
-/// lease lapses and the next conflicting OPEN revokes its state (§8.4.3,
-/// "revoked as necessary so as to avoid interfering with such conflicting
-/// requests"); exactly one of the racing OPENs wins, and the returning
-/// holder's stateid is refused as EXPIRED, never served.
+/// lease lapses and the next conflicting OPEN ends the client (§8.4.3, "may
+/// free all locks held for the client"); exactly one of the racing OPENs wins,
+/// and the returning holder finds its session gone, never served.
 #[test]
 fn a_renewing_client_is_never_revoked_and_a_lapsed_one_is() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1769,13 +1765,11 @@ fn a_renewing_client_is_never_revoked_and_a_lapsed_one_is() {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
         }
-        // The holder returns. Its SEQUENCE renews the lease, but the state it
-        // names is gone: READ with the old stateid is not served.
-        let (status, _) = crate::read(&mut holder, &fh, held, 0, 1)?;
-        if ![EXPIRED, STALE_STATEID, nfs::BAD_STATEID].contains(&status) {
-            return fail(format!("READ with a revoked stateid answered {status}"));
+        // The holder returns: READ with the old stateid is not served.
+        match crate::read(&mut holder, &fh, held, 0, 1) {
+            Err(e) if e.contains(&nfs::BADSESSION.to_string()) => Ok(()),
+            got => fail(format!("READ by an ended client answered {got:?}")),
         }
-        Ok(())
     };
     assert_eq!(run(), Ok(()));
 }

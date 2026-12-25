@@ -2,7 +2,7 @@
 //! 18.16.3, independent of the Verus proof. Run with `mut_complete_twice` or
 //! `mut_reclaim_after_complete` to see each rule go red.
 use glidenfs_kernels::grace::{
-    Admission, Completion, Io, Kind, Place, Request, Standing, Under, admit, complete, forfeit, io,
+    Admission, Completion, Io, Kind, Place, Request, Standing, Under, admit, complete, io,
     place, reclaim_needed,
 };
 
@@ -73,35 +73,6 @@ fn restart_reclaim_needed_is_exactly_an_eligible_pending_client_before_completin
                 }
             }
         }
-    }
-}
-
-// RFC 8881 8.4.3 edge condition 1: after the server grants a conflicting lock
-// for B, "the server must reject a reclaim from client A with NFS4ERR_NO_GRACE".
-// A's record, however it stood, must then admit no reclaim and must still be
-// there for grace to wait on. Run with `mut_forfeit_keeps_authority` to see it
-// red.
-#[test]
-fn a_forfeited_record_admits_no_reclaim_and_stays() {
-    for before in [None, Some(Kind::Participant), Some(Kind::Eligible)] {
-        let after = forfeit(before);
-        assert_eq!(after.is_some(), before.is_some(), "{before:?}");
-        for pending in [false, true] {
-            for waiting in [false, true] {
-                let who = Standing {
-                    record: after,
-                    complete: false,
-                    pending,
-                    waiting,
-                };
-                assert_eq!(
-                    admit(who, Request::Reclaim),
-                    Admission::NoGrace,
-                    "{before:?} pending {pending} waiting {waiting}"
-                );
-            }
-        }
-        assert_eq!(forfeit(after), after, "forfeit is final");
     }
 }
 

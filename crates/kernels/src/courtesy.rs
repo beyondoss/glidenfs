@@ -1,7 +1,9 @@
 //! RFC 8881 §8.3 and §8.4.3, courtesy clients. A client whose lease lapsed
 //! while it held state stays a courtesy client: it keeps its state until
 //! another client's request conflicts with it, the hold time runs out, or
-//! the pool of courtesy clients needs room.
+//! the pool of courtesy clients needs room. Each of the three ends the whole
+//! client, as Linux nfsd does, never one open of it: a client that kept its
+//! ID could write under a new stateid what it wrote under the lost lock.
 //!
 //! §8.3: "If the client ID's lease has expired when the server receives a
 //! SEQUENCE operation, the server MAY renew the lease; this depends on
@@ -61,8 +63,6 @@ pub enum Action {
     Keep,
     /// Return to service with exactly the state held, nothing dropped.
     Resume,
-    /// Revoke the state in conflict and let the request go ahead.
-    Revoke,
     /// The state stays and the conflicting request is refused.
     Deny,
     /// Drop the client and all its state.
@@ -100,9 +100,10 @@ pub proof fn hold_ends(since: u64, earlier: u64, later: u64)
 pub fn step(standing: Standing, event: Event, now: u64) -> (out: Outcome)
     ensures
         // §8.4.3: a courtesy client's state never blocks a conflicting
-        // request. It is revoked as necessary and the request proceeds.
+        // request. The server "may free all locks held for the client": the
+        // whole client is discarded and the request proceeds.
         (standing is Courtesy && event is Conflict)
-            ==> (out.action is Revoke && out.standing == standing),
+            ==> (out.action is Discard && out.standing is Expired),
         standing is Courtesy ==> !(out.action is Deny),
         // An active client's state blocks, as before.
         (standing is Active && event is Conflict)
@@ -145,7 +146,7 @@ pub fn step(standing: Standing, event: Event, now: u64) -> (out: Outcome)
         Standing::Courtesy { since } => match event {
             Event::Lapse { .. } => Outcome { standing, action: Action::Keep },
             Event::Renewed => Outcome { standing: Standing::Active, action: Action::Resume },
-            Event::Conflict => Outcome { standing, action: Action::Revoke },
+            Event::Conflict => Outcome { standing: Standing::Expired, action: Action::Discard },
             Event::Tick => {
                 if now >= since && now - since >= MAX_HOLD {
                     Outcome { standing: Standing::Expired, action: Action::Discard }

@@ -1162,34 +1162,31 @@ field of the client record.
   service with the state it held.
 * **Conflict.** An OPEN share check (§9.7), a LOCK range, a REMOVE or RENAME over
   a denied file, and an anonymous I/O check against a deny mode never wait on a
-  courtesy holder ([`holding/conflict.rs`](crates/state/src/holding/conflict.rs)).
-  The holder's conflicting state is revoked and the request proceeds: §8.4.3 says
-  expired locks "do not prevent such a conflicting lock from being granted".
-  LOCKT ignores a courtesy holder, as the LOCK it predicts would succeed.
-* **Revocation takes the open.** A conflict revokes the open that the
-  conflicting state is, or stands under, with every lock state under it; the
-  client's other opens stay. §8.4.3 lets the server take more than the
-  conflicting lock. The table entries say they are revoked, so revoking needs
-  no room and no request can find the state gone without finding why:
-  operations on them fail with EXPIRED, SEQUENCE replies carry
+  courtesy holder ([`holding/conflict.rs`](crates/state/src/holding/conflict.rs)):
+  §8.4.3 says expired locks "do not prevent such a conflicting lock from being
+  granted". LOCKT ignores a courtesy holder, as the LOCK it predicts would
+  succeed, and takes nothing.
+* **A conflict ends the whole client**, as Linux nfsd does: every open, lock and
+  session and the client ID. Its record is deleted first and the request waits
+  for that write; the client's own requests are told DELAY meanwhile, and after
+  it BADSESSION, then STALE_CLIENTID at CREATE_SESSION, so it starts again with
+  EXCHANGE_ID. It has no request running then: a client with one is not a
+  courtesy client. The cost is all its other opens and locks, and the data of
+  files it held open after their last name was removed.
+
+  Taking less is not safe with the Linux client. When only the open behind the
+  lock was revoked, the client kept its ID, opened the file again and resent
+  under the new open stateid a WRITE it had made under the lost lock, and the
+  program never learned of the loss. A client that lost its ID writes nothing
+  until it has recovered, and a lock it lost is EIO.
+* **One way out.** A conflict, the 24 hour hold and a full pool all discard the
+  client through the same record deletion. A start with no room for something a
+  saved client held does not load that client. A stateid is *revoked*, and kept
+  for its client to find, only when a start cannot give an open its file (§8.5):
+  operations on it fail with EXPIRED, SEQUENCE replies carry
   SEQ4_STATUS_EXPIRED_SOME_STATE_REVOKED (§18.46.3), and FREE_STATEID of the
   open frees its lock states too, which clears the bit once none is left.
   ALL_STATE_REVOKED is never sent.
-  The open goes because of the Linux client: on that bit it forgets every
-  lock stateid without TEST_STATEID or FREE_STATEID, but it does test and
-  free a revoked open. A lock state revoked alone was never freed, so the bit
-  stayed and each later lock on the mount was lost. Such a client also reports
-  every lock it held as lost (EIO to their holders) whatever the server took;
-  its opens, unlocked I/O and later locks go on.
-* **Reclaim authority is forfeited first.** A conflicting grant that takes a
-  courtesy client's state ends that client's right to reclaim it
-  (§8.4.3 edge condition 1: "the server must reject a reclaim from client A
-  with NFS4ERR_NO_GRACE"). The record write that demotes the client from
-  `Eligible` to `Participant` (`glidenfs_kernels::grace::forfeit`, Verus) is a
-  plan the request waits for; the state is taken only in a later step, after the
-  write. The client is made eligible again by a new grant only once it has freed
-  every revoked stateid (§18.38.3: "once all such revoked state is
-  acknowledged").
 * **Bounds.** An export keeps at most 128 courtesy clients. When another lease
   lapses, the one whose lease lapsed first is discarded, and a hold lasts at most
   24 hours from the lapse. Discarding is expiry: the sessions go and the client
@@ -1197,7 +1194,7 @@ field of the client record.
   ([`room.rs`](crates/state/src/room.rs)).
 * **Restart.** Courtesy standing is in memory. A restart goes through grace and
   reclaim as for any client, and the recovery records of courtesy clients are
-  kept while they hold state, except those forfeited above.
+  kept while they hold state.
 
 ### Callback probes
 

@@ -28,8 +28,6 @@ mut_grace_size_and_access
 mut_names_in_grace
 mut_callback_revives
 mut_refused_lookup_lost
-mut_revoke_forgets
-mut_revoke_lock_alone
 mut_free_keeps_locks
 mut_answer_before_release
 mut_dead_stay
@@ -67,7 +65,6 @@ mut_no_range_bound
 mut_unlock_past_bound
 mut_full_lock_delays
 mut_record_for_refused
-mut_record_for_refused_lock
 mut_take_before_record
 mut_progress_one_unit
 mut_grace_unbounded

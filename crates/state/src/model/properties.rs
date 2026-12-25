@@ -77,6 +77,8 @@ broken! {
 pub struct Before {
     sessions: Vec<SessionId>,
     clients: Vec<(ClientId, Principal, Standing, bool, bool, Vec<u8>)>,
+    /// The clients that held an open or a lock.
+    holding: Vec<ClientId>,
     revoked: usize,
     failed: bool,
     exchange: Option<(Principal, Vec<u8>)>,
@@ -152,6 +154,13 @@ impl Before {
                     )
                 })
                 .collect(),
+            holding: w
+                .state
+                .clients
+                .iter()
+                .map(|(id, _)| id)
+                .filter(|id| w.state.has_state(*id))
+                .collect(),
             revoked: revoked(w).len(),
             failed: w.state.failed,
             exchange,
@@ -184,8 +193,27 @@ fn check_records(w: &mut World, before: &Before, out: &Out) {
         if !before.records_first.contains(&client) {
             w.broke |= RECORDS_FIRST;
         }
-        if revoked(w).len() > before.revoked {
+        if revoked(w).len() > before.revoked
+            || before.holding.iter().any(|c| w.state.clients.get(*c).is_none())
+        {
             w.broke |= TOOK_UNRECORDED;
+        }
+    }
+}
+
+/// A record leaves the disk with state behind it only for a lapsed client.
+fn check_ended(w: &mut World, before: &Before, out: &Out) {
+    let ended = out.plans.iter().filter_map(|p| match p.work {
+        Work::Record {
+            client, kind: None, ..
+        } => Some(client),
+        _ => None,
+    });
+    for client in ended.filter(|c| before.holding.contains(c)) {
+        w.witness(Witness::Revoked);
+        // `.3`: lapsed before the step.
+        if before.clients.iter().any(|c| c.0 == client && !c.3) {
+            w.broke |= REVOKED_LIVE;
         }
     }
 }
@@ -270,19 +298,7 @@ impl Scenario {
             }
         }
         check_bindings(w, out);
-        let now_revoked = revoked(w);
-        if now_revoked.len() > before.revoked {
-            w.witness(Witness::Revoked);
-            let live = now_revoked.iter().any(|(_, client)| {
-                before
-                    .clients
-                    .iter()
-                    .any(|c| c.0 == *client && !matches!(c.2, Standing::Courtesy { .. }))
-            });
-            if live {
-                w.broke |= REVOKED_LIVE;
-            }
-        }
+        check_ended(w, before, out);
         self.check_values(w, before);
         // An open's file stays; what has no name and no open does not.
         let open = open_files(w);
@@ -662,15 +678,8 @@ fn cap_properties() -> [Property<Scenario>; 4] {
 }
 
 /// What recovery promises, read from the whole world.
-fn recovery_properties() -> [Property<Scenario>; 8] {
+fn recovery_properties() -> [Property<Scenario>; 7] {
     [
-        always("a refusal after a loss writes no record", |m, w| {
-            !quiet(w)
-                || (0..m.clients).all(|c| {
-                    m.refused_after_loss & w.disk.lost & bit(c) == 0
-                        || w.disk.records[usize::from(c)] != Some(Kind::Eligible)
-                })
-        }),
         always("a refused client is never put on record", |m, w| {
             (0..m.clients).all(|c| {
                 m.unrecorded & bit(c) == 0 || w.disk.records[usize::from(c)] != Some(Kind::Eligible)

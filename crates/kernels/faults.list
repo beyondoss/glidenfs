@@ -11,7 +11,6 @@ mut_complete_twice
 mut_reclaim_after_complete
 mut_grace_no_state_runs
 mut_grace_held_waits
-mut_forfeit_keeps_authority
 mut_reclaim_flag_never
 mut_reclaim_flag_after_complete
 mut_admit_any_name
