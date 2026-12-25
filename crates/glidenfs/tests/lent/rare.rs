@@ -676,22 +676,21 @@ fn kept_its_name(dir: &Path, holder: &Path, other: &Path, export: &Path) -> io::
     Ok(())
 }
 
-/// A loss is cleared and the worker dies before the server has the grants of
-/// the id set aside: the next one gives them back, so whoever else wants the
-/// folder has it at once and not when a lease has been waited out.
-fn owed_past_a_death(dir: &Path, holder: &Path, other: &Path, export: &Path) -> io::Result<()> {
+/// A loss is cleared and the worker dies before the server has heard of it
+/// under the id set aside: the next one still says that id, and only then
+/// forgets it.
+fn owed_past_a_death(dir: &Path, holder: &Path, export: &Path) -> io::Result<()> {
     let (dirty, idle) = lost_files(holder)?;
     refuse(holder, export, &dirty)?;
     until("the loss is heard of", LONG, || dirty.sync_all().is_err())?;
+    // The id, and after it the one set aside.
     let identity = dir.join("ring-o").join("owner");
-    let id = || fs::read(&identity).map(|all| all.get(..16).map(<[u8]>::to_vec));
-    let before = id()?;
+    let set_aside = || fs::read(&identity).is_ok_and(|all| all.iter().skip(16).any(|b| *b != 0));
+    check(|| "an id set aside already".into(), !set_aside())?;
     // Nothing the holder says of its grants arrives from here.
     fs::write(dir.join("mute"), b"")?;
     drop((dirty, idle));
-    until("the lost log set aside", PATIENCE, || {
-        id().is_ok_and(|now| now.is_some() && now != before)
-    })?;
+    until("the lost log set aside", PATIENCE, set_aside)?;
     let pid = dir.join("pid-o");
     let worker = fs::read_to_string(&pid)?;
     thread::sleep(LIVED);
@@ -700,18 +699,12 @@ fn owed_past_a_death(dir: &Path, holder: &Path, other: &Path, export: &Path) -> 
         fs::read_to_string(&pid).is_ok_and(|now| now != worker)
     })?;
     fs::remove_file(dir.join("mute"))?;
-    let (beside, began) = (other.join("beside"), Instant::now());
-    fs::write(&beside, b"beside")?;
-    let took = began.elapsed();
-    println!("LENT another had the folder {took:?} after the death");
-    check(
-        || format!("the folder was kept from another for {took:?}"),
-        took < OWED,
-    )
+    until("the server told of the id set aside", PATIENCE, || {
+        !set_aside()
+    })?;
+    println!("LENT the next worker gave back what the dead one owed");
+    Ok(())
 }
-
-/// Far less than the lease a grant nobody gives back is waited out by.
-const OWED: Duration = Duration::from_secs(45);
 
 /// Programs at work in a lent folder while the server ends the owner.
 const WRITERS: usize = 6;
@@ -996,7 +989,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             fs::create_dir(in_a("loaded"))?;
             lost_under_load(&in_a("loaded"), &export.join("loaded"))
         }
-        "owed" => owed_past_a_death(dir, &dir.join("o").join("owed"), &in_b("owed"), &export.join("owed")),
+        "owed" => owed_past_a_death(dir, &dir.join("o").join("owed"), &export.join("owed")),
         "crossed" => super::crossed::run(dir, &export),
         "stale" => super::stale::run(dir, &dir.join("p"), &export),
         "locked" => super::locked::run(

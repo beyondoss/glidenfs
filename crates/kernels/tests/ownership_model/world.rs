@@ -368,6 +368,9 @@ pub struct Side {
     pub blocked: Option<(At, Option<Cross>)>,
     /// Where the request `blocked` let go has got to.
     pub flight: Flight,
+    /// A call of that request has run and the next one is waited for: nothing
+    /// of it runs at the server.
+    pub put_off: bool,
     /// A successor has that request again and has not put it to the kernel.
     pub again: bool,
     /// Names lent to the guest kernel, and until when.
@@ -424,6 +427,7 @@ impl Side {
         self.kept = None;
         self.blocked = None;
         self.flight = Flight::Unsent;
+        self.put_off = false;
         self.again = false;
         self.awaited = None;
         self.kept_from = 1;
@@ -612,6 +616,7 @@ impl World {
             kept: None,
             blocked: None,
             flight: Flight::Unsent,
+            put_off: false,
             again: false,
             lent: BTreeMap::new(),
             open: false,
@@ -766,6 +771,7 @@ impl World {
 
     pub fn drop_crossing(&mut self, h: usize) {
         (self.holders[h].flight, self.holders[h].again) = (Flight::Unsent, false);
+        self.holders[h].put_off = false;
         if let Some((_, Some(_))) = self.holders[h].blocked.take() {
             self.tell(h, holder::Event::Crossed { id: BORDER });
         }
@@ -774,11 +780,14 @@ impl World {
     /// Whether holder `h`'s request at the server still holds its names back.
     pub fn holds_back(&self, h: usize) -> bool {
         let crossings = &self.holders[h].h.crossings;
-        crossings.iter().any(|c| c.id == BORDER && !c.names.is_empty())
+        crossings
+            .iter()
+            .any(|c| c.id == BORDER && !c.names.is_empty())
     }
 
     /// As the mount does it between two calls of one request.
     pub fn tell_ran(&mut self, h: usize) {
+        self.holders[h].put_off = true;
         self.tell(h, holder::Event::Ran { id: BORDER });
     }
 

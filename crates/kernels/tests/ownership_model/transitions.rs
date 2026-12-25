@@ -348,6 +348,7 @@ impl World {
                 (side.dead, side.paused) = (true, Paused::Cut);
                 side.blocked = None;
                 (side.flight, side.again) = (Flight::Unsent, false);
+                side.put_off = false;
                 side.awaited = None;
                 side.open = false;
                 side.under = None;
@@ -469,6 +470,7 @@ impl World {
         side.awaited = None;
         side.blocked = None;
         (side.flight, side.again) = (Flight::Unsent, false);
+        side.put_off = false;
         side.open = false;
         side.under = None;
         side.greet = false;
@@ -653,6 +655,7 @@ impl World {
         // that decides whether to ask.
         if let Some((moving, Some(_))) = self.holders[h].blocked
             && moving.node().starts_with(&at.node())
+            && !self.holders[h].put_off
         {
             self.broken = Some("a folder was asked for under a call of its asker's own");
         }
