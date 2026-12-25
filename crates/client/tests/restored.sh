@@ -23,6 +23,7 @@ address=10.200.0.1 port=20490
 
 finish() {
   local status=$?
+  set +e
   if [ "$status" != 0 ]; then
     tail -n 30 "$work/server.log" "$work/other.log" 2>/dev/null || true
     for c in "$work"/*/console; do echo "== $c"; tail -n 30 "$c"; done
@@ -65,7 +66,7 @@ sudo chown -R 0:0 "$export_dir"
 mkfifo "$work/server.in"
 exec {held}<>"$work/server.in"
 sudo setsid env GLIDENFS_FIXTURE_AS_CLAIMED=1 GLIDENFS_FIXTURE_IDS=65536 sh -c 'echo $$ >"$0"; exec "$@"' "$work/server.pid" \
-  "$target/debug/glidenfs" --recovery --attested --owners "$address" "$port" "$export_dir" "$address" 10.1.0.2 10.2.0.2 \
+  "$target/debug/glidenfs" --recovery --attested --owners "$address" "$port" "$export_dir" "$address,10.1.0.2,10.2.0.2" \
   <&"$held" >"$work/server.log" 2>&1 &
 up=""
 for _ in $(seq 300); do (exec 9<>"/dev/tcp/$address/$port") 2>/dev/null && up=1 && break; sleep 0.1; done
