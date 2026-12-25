@@ -46,7 +46,9 @@ pub(crate) fn run(dir: &Path, export: &Path) -> io::Result<()> {
     });
     let done = deleted(dir, export);
     drop(ended);
-    let stuck = rescue.join().map_err(|_| io::Error::other("the rescue panicked"))?;
+    let stuck = rescue
+        .join()
+        .map_err(|_| io::Error::other("the rescue panicked"))?;
     check(|| "a name was still held after its request".into(), !stuck)?;
     done
 }
