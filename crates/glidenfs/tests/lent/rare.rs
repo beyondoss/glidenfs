@@ -1076,6 +1076,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         "saved-o" => super::crashed::saved(&in_i("o")),
         "given-back-i" => super::crashed::given_back(&in_i("i"), &in_i("ir")),
         "given-back-o" => super::crashed::given_back(&in_i("o"), &in_i("or")),
+        "unsent-o" => super::crashed::unsent(&in_i("o")),
         "restored-i" => super::crashed::after_restore(
             &in_i("i"),
             &export.join("restored-i"),

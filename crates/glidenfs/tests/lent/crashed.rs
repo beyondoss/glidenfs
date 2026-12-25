@@ -1,8 +1,8 @@
 //! A guest, a server or both crash with changes unsaved. Saving goes on, and
 //! nothing is told it is saved that is not.
 use super::{
-    LENDS, PATIENCE, borrow, check, forget_owners, joined, mounted, mounted_saying, rare,
-    server::Server, signal_server, unmounted, variable,
+    LENDS, PATIENCE, PID, borrow, check, forget_owners, joined, mounted, mounted_saying, rare,
+    server::Server, signal_server, unmounted, variable, within,
 };
 use rustix::process::Signal;
 use std::{
@@ -269,13 +269,24 @@ pub(super) fn restored(dir: &Path, server: &mut Server) -> io::Result<()> {
             copy(&kept, &copied)?;
         }
         rare::run(dir, &format!("given-back-{name}"), server.id())?;
-        // Open at the server when it dies, and closed while it is down: the
-        // CLOSE fails, and must not leave the holder waiting for it for good.
-        let open = File::open(dir.join(name).join(format!("restored-{name}/second")))?;
+        let closing = if older {
+            // Unsent when the server dies: the holder has something to say to
+            // the next one, which begins with HELLO.
+            rare::run(dir, &format!("unsent-{name}"), server.id())?;
+            None
+        } else {
+            // Open at the server when it dies, and closed while it is down:
+            // the CLOSE fails, and must not leave the holder waiting for it
+            // for good.
+            let second = format!("{name}/restored-{name}/second");
+            Some(File::open(dir.join(second))?)
+        };
         server.kill()?;
-        let closing = thread::spawn(move || {
-            drop(open);
-            io::Result::Ok(())
+        let closing = closing.map(|open| {
+            thread::spawn(move || {
+                drop(open);
+                io::Result::Ok(())
+            })
         });
         if older {
             copy(&copied, &kept)?;
@@ -284,14 +295,17 @@ pub(super) fn restored(dir: &Path, server: &mut Server) -> io::Result<()> {
             check(|| "the server kept no owners".into(), forgotten > 0)?;
         }
         server.restart()?;
-        joined("closing", closing)?;
-        let heard =
-            || fs::read_to_string(&said).is_ok_and(|s| s.contains("that it had saved: lost"));
-        // The older table still has the holder, short of what it saved, and the
-        // server says so to its HELLO: with nothing asking for a folder yet. A
-        // destroyed one has no holder, and the loss is heard at the next grant.
+        if let Some(closing) = closing {
+            joined("closing", closing)?;
+        }
+        // The older table still has the holder, short of what it saved, and
+        // the server says so to its HELLO: waited for with no program there,
+        // whose calls could have the holder's grant ended first. A destroyed
+        // table has no holder, and the loss is heard at the next grant.
         if older {
-            until("the loss to be said to a HELLO", heard)?;
+            until("the loss to be said to a HELLO", || {
+                fs::read_to_string(&said).is_ok_and(|said| said.contains("that it had saved: lost"))
+            })?;
         }
         if let Err(e) = rare::run(dir, &format!("restored-{name}"), server.id()) {
             println!("LENT {name} said: {}", fs::read_to_string(&said)?);
@@ -334,6 +348,15 @@ pub(super) fn given_back(holder: &Path, elsewhere: &Path) -> io::Result<()> {
         || "the other mount reads another second file".into(),
         fs::read(elsewhere.join("second"))? == b"second",
     )
+}
+
+/// Lent the folder, with the server silent: a change that stays in the log.
+/// The server is left stopped.
+pub(super) fn unsent(holder: &Path) -> io::Result<()> {
+    borrow(holder)?;
+    let (_held, path) = within(holder)?;
+    signal_server(&variable(PID)?, Signal::STOP)?;
+    fs::write(path.join("unsent"), b"unsent")
 }
 
 /// The holder is lent the folder again, and what it saves then reaches the
