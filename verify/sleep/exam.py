@@ -628,8 +628,10 @@ def many(b, plant, cycles, count=256):
         b.rec("glidefs_anon_by_sleeps", cache_gb=CACHE_GB, points=points)
         slept = growth.slept
         check(slept >= SLEEPS, f"only {slept} sleeps")
-        same = ("glidefs_fds", "server_processes", "server_fds", "mounts", "cgroups")
-        check(all(end[k] == start[k] for k in same) and end["mounts"] == 0, f"start {start}, end {end}")
+        same = ("server_processes", "server_fds", "mounts", "cgroups")
+        # GlideFS's may fall below the first reading: it closes the idle connections of a start in its own time.
+        check(all(end[k] == start[k] for k in same) and end["mounts"] == 0 and end["glidefs_fds"] <= start["glidefs_fds"],
+              f"start {start}, end {end}")
         grown = {k: end[k] - start[k] for k in ("glidefs_anon", "server_anon", "slab", "pagetables", "kernelstack")}
         b.rec("growth_kib", **grown)
         # Peak against peak: it rises while volumes are attached and falls back.
@@ -638,8 +640,8 @@ def many(b, plant, cycles, count=256):
               f"memory grew: {grown} KiB; GlideFS's peak rose {later} KiB in the second half of {slept} sleeps")
         return (f"{slept} sleeps; all woken in {times} s; grown KiB {grown}; GlideFS's peak anonymous memory rose {later} KiB "
                 f"in the second half (limit {LATER_KIB})")
-    attempt(b, "many", "256", f"{count} volumes asleep, woken at once and one by one; over {SLEEPS} sleeps: descriptors, processes, mounts and "
-            f"cgroups equal to the first all-asleep; the server's anonymous memory +<2 MiB, slab +<64 MiB; GlideFS's (cache {CACHE_GB} GiB) "
+    attempt(b, "many", "256", f"{count} volumes asleep, woken at once and one by one; over {SLEEPS} sleeps: processes, mounts, cgroups and the "
+            f"server's descriptors equal to the first all-asleep, GlideFS's descriptors not above it; the server's anonymous memory +<2 MiB, slab +<64 MiB; GlideFS's (cache {CACHE_GB} GiB) "
             f"peak rises <{LATER_KIB // 1024} MiB from the first half of the sleeps to the second", run)
 
 
