@@ -705,8 +705,8 @@ impl World {
         }
     }
 
-    /// A conflicting lock: a lease that lapsed is revoked (the courtesy
-    /// kernel decides), a current one holds.
+    /// A conflicting lock: a lease that lapsed loses its client and the lock
+    /// with it (the courtesy kernel decides), a current one holds.
     fn revoke_lapsed(&mut self, h: usize) -> bool {
         let owner = self.owner(h);
         let deadline = if self.owns(owner) {
@@ -726,7 +726,7 @@ impl World {
             deadline,
         );
         let conflict = courtesy::step(lapsed.standing, courtesy::Event::Conflict, self.now);
-        let revoke = conflict.action == courtesy::Action::Revoke;
+        let revoke = conflict.action == courtesy::Action::Discard;
         if revoke {
             self.holders[h].revoked = true;
             self.lock = None;
@@ -1143,6 +1143,8 @@ impl World {
             held,
             moving,
             taking,
+            // A holder whose client a conflict ended is refused at the
+            // session until it has recovered and heard; the same flag.
             revoked: self.holders[h].revoked || self.ended.contains(&owner),
             stale: false,
             room: s.room,

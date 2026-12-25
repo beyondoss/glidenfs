@@ -33,7 +33,6 @@ mut_answer_before_release
 mut_dead_stay
 mut_full_table_delays
 mut_skip_promote
-mut_promote_unacked
 mut_complete_while_expiring
 mut_change_not_bumped
 mut_evict_loses_change

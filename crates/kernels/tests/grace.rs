@@ -2,8 +2,8 @@
 //! 18.16.3, independent of the Verus proof. Run with `mut_complete_twice` or
 //! `mut_reclaim_after_complete` to see each rule go red.
 use glidenfs_kernels::grace::{
-    Admission, Completion, Io, Kind, Place, Request, Standing, Under, admit, complete, io,
-    place, reclaim_needed,
+    Admission, Completion, Io, Kind, Place, Request, Standing, Under, admit, complete, io, place,
+    reclaim_needed,
 };
 
 #[test]

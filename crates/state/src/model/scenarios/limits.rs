@@ -4,9 +4,8 @@
 use super::*;
 use crate::model::world::bit;
 use Witness::{
-    BadStateid, ClientGone, Created, FileOpen, LockRange, Locked, OpenFailed,
-    Opened, RangeBound, RecallWaits, Recalled, Reclaimed, Replaced, Revoked, ShareDenied,
-    TableFull, Unlocked, Written,
+    BadStateid, ClientGone, Created, FileOpen, LockRange, Locked, OpenFailed, Opened, RangeBound,
+    RecallWaits, Recalled, Reclaimed, Replaced, Revoked, ShareDenied, TableFull, Unlocked, Written,
 };
 use glidenfs_kernels::grace::Kind;
 

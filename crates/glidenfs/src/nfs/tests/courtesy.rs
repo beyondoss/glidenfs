@@ -345,7 +345,11 @@ fn a_write_under_a_taken_lock_cannot_come_back_under_a_new_open() -> Result<()> 
         (BAD_SESSION.0, BAD_SESSION.0, BAD_SESSION.0),
         "OPEN, WRITE under the lock, WRITE under the new open"
     );
-    assert_eq!(fs::read(f.root.join("item"))?, before, "nothing was written");
+    assert_eq!(
+        fs::read(f.root.join("item"))?,
+        before,
+        "nothing was written"
+    );
     // The client ID went too: A starts again with EXCHANGE_ID.
     assert_eq!(
         f.create_session(a.client, 2, 256).map(drop),
@@ -878,25 +882,27 @@ fn a_size_setattr_and_an_open_of_one_file_both_finish_with_a_courtesy_client() -
     Ok(())
 }
 
-/// A holder that comes back while the server is deleting its record is told to
-/// wait (NFS4ERR_DELAY, §15.1.1.3): it must not resume with state that is
-/// going. One that comes back after finds its session gone. Neither is told
-/// the stateid never existed (BAD_STATEID).
+/// A holder that comes back before its end is under way, here while the rival's
+/// own record is written, keeps what it has. One that comes back while the
+/// server deletes its record is told to wait (NFS4ERR_DELAY, §15.1.1.3): it
+/// must not resume with state that is going. One that comes back after finds
+/// its session gone. None is told the stateid never existed (BAD_STATEID).
 #[test]
 fn a_close_that_meets_the_end_of_its_client_is_never_told_the_open_is_unknown() -> Result<()> {
-    for (during_the_record, expected) in [(true, DELAY.0), (false, BAD_SESSION.0)] {
+    // The rival's open writes two records: its own, then the loser's deletion.
+    for (during_write, expected) in [(Some(0), 0), (Some(1), DELAY.0), (None, BAD_SESSION.0)] {
         assert_eq!(
-            close_against_end(during_the_record)?,
+            close_against_end(during_write)?,
             [expected],
-            "during the record: {during_the_record}"
+            "during record write {during_write:?}"
         );
     }
     Ok(())
 }
 
-/// What a lapsed holder's CLOSE is answered, sent while a rival's conflicting
-/// OPEN writes the recovery record, or after it.
-fn close_against_end(during_the_record: bool) -> Result<Vec<u32>> {
+/// What a lapsed holder's CLOSE is answered, sent during that record write of a
+/// rival's conflicting OPEN, or with `None` after the OPEN.
+fn close_against_end(during_write: Option<usize>) -> Result<Vec<u32>> {
     let mut fixture = Fixture::frozen()?;
     let root = fixture.root.clone();
     // The lapsed client's record leaves the recovery book before its state
@@ -930,12 +936,15 @@ fn close_against_end(during_the_record: bool) -> Result<Vec<u32>> {
             Ok(())
         }
     };
-    let _armed = during_the_record.then(|| {
+    let _armed = during_write.map(|mut ahead| {
         let mut during = Some(send.clone());
         crate::seam::arm_site(move |at| {
-            if matches!(at, crate::seam::Site::StageBefore)
-                && let Some(send) = during.take()
-            {
+            if !matches!(at, crate::seam::Site::StageBefore) {
+                return;
+            }
+            if ahead > 0 {
+                ahead -= 1;
+            } else if let Some(send) = during.take() {
                 // It is answered while the record is still being written.
                 let _ = std::thread::spawn(send).join();
             }
@@ -943,7 +952,7 @@ fn close_against_end(during_the_record: bool) -> Result<Vec<u32>> {
     });
     let granted = open_item(&f, &mut rival, b"rival", WRITE_ACCESS, DENY_NONE, false)?;
     assert_eq!(granted.status, 0, "the lapsed holder must not block");
-    if !during_the_record {
+    if during_write.is_none() {
         send()?;
     }
     let seen = crate::sync::lock(&answers)?.clone();

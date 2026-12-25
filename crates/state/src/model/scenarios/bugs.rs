@@ -3,8 +3,7 @@
 
 use super::*;
 use Witness::{
-    ClientGone, Courtesy, Destroyed, IoDenied, NewClient, Opened, Revoked, Shed,
-    Tested,
+    ClientGone, Courtesy, Destroyed, IoDenied, NewClient, Opened, Revoked, Shed, Tested,
 };
 
 pub fn scenarios() -> Vec<Scenario> {

@@ -1,7 +1,7 @@
 //! Who stands in the way of a request, and whether they must give way.
 
-use crate::session::{Busy, Next};
 use crate::reply::Status;
+use crate::session::{Busy, Next};
 use crate::state::{Ctx, State};
 use crate::types::{ClientId, Key, Types};
 use glidenfs_kernels::courtesy::{self, Action};
@@ -30,7 +30,8 @@ impl<T: Types> State<T> {
             else {
                 return Claimants::Refuse(id);
             };
-            if courtesy::step(c.standing, courtesy::Event::Conflict, now).action != Action::Discard {
+            if courtesy::step(c.standing, courtesy::Event::Conflict, now).action != Action::Discard
+            {
                 return Claimants::Refuse(id);
             }
             lapsed = Claimants::End(client);

@@ -194,7 +194,10 @@ fn check_records(w: &mut World, before: &Before, out: &Out) {
             w.broke |= RECORDS_FIRST;
         }
         if revoked(w).len() > before.revoked
-            || before.holding.iter().any(|c| w.state.clients.get(*c).is_none())
+            || before
+                .holding
+                .iter()
+                .any(|c| w.state.clients.get(*c).is_none())
         {
             w.broke |= TOOK_UNRECORDED;
         }

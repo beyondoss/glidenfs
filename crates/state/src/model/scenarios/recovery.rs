@@ -149,17 +149,16 @@ pub fn scenarios() -> Vec<Scenario> {
     s.crashes = 0;
     all.push(s);
 
-    // A conflicting OPEN takes a lapsed client's state, then the server
-    // restarts at any point: the loser may not reclaim.
+    // A conflicting OPEN ends a lapsed client, then the server restarts at
+    // any point: the loser may not reclaim.
     let mut s = base(
-        "forfeit-restart",
+        "ended-restart",
         2,
         vec![
             call(1, 0, 1, &[open(A, WRITE, 0)]),
             call(0, 1, 1, &[PF0, write_as(held(1))]),
             restarted(call(0, 0, 1, &[PF0, reclaim_open(WRITE, WRITE)])),
-            // Back before it has freed what it lost: new state does not make
-            // it eligible again.
+            // What the ended client still sends is refused.
             call(0, 2, 2, &[open(B, READ, 0)]),
         ],
         &[Revoked, Crashed],

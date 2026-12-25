@@ -2,8 +2,8 @@
 
 use super::*;
 use Witness::{
-    Closed, Downgraded, Fenced, Freed, IoDenied, LockDenied, Locked, Opened, Revoked,
-    ShareDenied, TableFull, Tested, Unlocked,
+    Closed, Downgraded, Fenced, Freed, IoDenied, LockDenied, Locked, Opened, Revoked, ShareDenied,
+    TableFull, Tested, Unlocked,
 };
 
 pub fn scenarios() -> Vec<Scenario> {

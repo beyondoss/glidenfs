@@ -458,9 +458,12 @@ impl Actor {
     fn start_again(&mut self, w: &World) -> Res<()> {
         let mut client = Client::new(2)?;
         client.replay_every = self.client.replay_every;
-        let owner = format!("t{}-{}", self.idx, self.fresh());
+        let serial = self.fresh();
+        let owner = format!("t{}-{serial}", self.idx);
         let (status, id) = open_modes(&mut client, &w.tfile, 3, 0, owner.as_bytes())?;
         self.topen = id.ok_or_else(|| format!("OPEN of the shared file: {status}"))?;
+        // The ended one cannot leave, and its directory holds the shared files.
+        self.client.abandon = true;
         self.client = client;
         Ok(())
     }
