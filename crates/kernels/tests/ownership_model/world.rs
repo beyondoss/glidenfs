@@ -120,7 +120,7 @@ pub struct Scenario {
     pub into: [Option<At>; 2],
     /// Flushes that fail.
     pub flush_fails: u8,
-    /// Nothing gives anyone a cause to lose work.
+    /// Nothing gives anyone a cause to lose work, or to be ended as overdue.
     pub calm: bool,
     /// The server does not know which folder the plain client's file is in.
     pub unplaced: bool,

@@ -431,6 +431,7 @@ fn two_crossings() {
         looks: true,
         into: [Some(At::X), Some(At::E)],
         eager: true,
+        calm: true,
         ..NOTHING
     };
     check(scenario, &[LOCAL, TWO]);

@@ -1,5 +1,5 @@
 M10: a grant the holder forgot is never given back.
-tests: scenarios::holder_crash
+tests: scenarios::pauses
 --- a/crates/kernels/src/ownership/holder/grants.rs
 +++ b/crates/kernels/src/ownership/holder/grants.rs
 @@ -167,7 +167,7 @@

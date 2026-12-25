@@ -1334,7 +1334,6 @@ impl Msg {
         )
     }
 
-    /// The holder this message is for, if it is for one.
     /// The owner a request to the server is from.
     pub fn sender(&self) -> Option<u64> {
         match self {
@@ -1349,6 +1348,7 @@ impl Msg {
         }
     }
 
+    /// The holder this message is for, if it is for one.
     pub fn for_holder(&self) -> Option<usize> {
         match *self {
             Msg::Granted { h, .. }

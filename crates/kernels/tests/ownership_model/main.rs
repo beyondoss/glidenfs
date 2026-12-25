@@ -135,7 +135,7 @@ impl Owned {
     }
 
     /// One round of a fair run.
-    fn round(&self, w: &mut World) {
+    fn round(&self, w: &mut World, tick: bool) {
         let s = &self.0;
         let go = |w: &mut World, action: Action| {
             if let Some(next) = w.apply(s, action) {
@@ -233,17 +233,32 @@ impl Owned {
         for owner in lapsed(w) {
             go(w, Action::Lapse(owner));
         }
-        go(w, Action::Tick);
+        if tick {
+            go(w, Action::Tick);
+        }
     }
 
-    /// Whether the fair run gets `done` to hold.
+    /// Whether the fair run gets `done` to hold. In a calm scenario every
+    /// holder answers, so it must get there without the server fencing one as
+    /// overdue: that end would hide holders that wait on each other. Time
+    /// passes there every third round, so an answer is well inside a lease,
+    /// and there are three times the rounds: what a holder left under an
+    /// owner it gave up still has to lapse.
     fn eventually(&self, from: &World, done: impl Fn(&World) -> bool) -> bool {
         let mut w = from.clone();
-        for _ in 0..ROUNDS {
+        let slow = if self.0.calm { 3 } else { 1 };
+        for round in 0..ROUNDS * slow {
             if done(&w) {
                 return true;
             }
-            self.round(&mut w);
+            // Whose they are before it: a fenced holder gives its owner up as
+            // soon as it hears.
+            let owners = [oid(w.owner(0)), oid(w.owner(1))];
+            self.round(&mut w, round % slow == slow - 1);
+            let mut logs = w.server.logs.iter();
+            if self.0.calm && logs.any(|l| l.fenced.is_some() && owners.contains(&l.owner)) {
+                return false;
+            }
         }
         done(&w)
     }
