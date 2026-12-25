@@ -19,6 +19,8 @@ folder = sys.argv[1]
 os.mkdir(folder + "/new")
 os.rename(folder + "/old", folder + "/moved")
 os.unlink(folder + "/gone")
+# Python gives the signal its default back as it ends.
+signal.setitimer(signal.ITIMER_REAL, 0)
 print(alarms[0])
 "#;
 /// How long the holder is kept from giving back.
