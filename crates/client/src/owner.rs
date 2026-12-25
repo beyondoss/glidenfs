@@ -191,6 +191,17 @@ impl Owner {
         self.state().owned.ring().owner()
     }
 
+    /// The owner id a loss set aside, by this worker or an earlier one, whose
+    /// grants the server has not all got back.
+    pub fn spent(&self) -> io::Result<Option<OwnerId>> {
+        self.state().owned.ring().spent()
+    }
+
+    /// The server has back every grant it gave `owner`.
+    pub fn returned(&self, owner: OwnerId) -> io::Result<()> {
+        self.state().owned.ring().returned(owner)
+    }
+
     /// No file a loss took is open: set the lost log aside and begin again
     /// under a new owner id. False: nothing was lost, or a request is still to
     /// be answered from the log.

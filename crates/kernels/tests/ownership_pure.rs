@@ -401,6 +401,47 @@ fn at_server(holder: Holder, id: u64, names: &[u64]) -> (Holder, holder::Answer)
     )
 }
 
+/// A call of a request ran and the next one waits: its record holds nothing
+/// back, and asked again, by this worker or a successor, after the folder was
+/// lent, the request still goes to the server and is not made here again.
+#[test]
+fn a_request_that_ran_goes_to_the_server_though_lent_since() {
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let (holder, sent) = at_server(holder, 1, &[1, 2]);
+    let (holder, _) = step(holder, Event::Ran { id: CrossId(1) }, clock);
+    let grant = Event::Granted {
+        number: GrantId(1),
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        ids: u32::MAX,
+        room: Room {
+            opens: 0,
+            locks: 0,
+            blocks: 0,
+            inodes: 0,
+        },
+    };
+    let (holder, _) = step(holder, grant, clock);
+    let ask = |holder: &Holder, id| {
+        let call = holder::Call {
+            id: CrossId(id),
+            names: vec![chain(&[1, 2])],
+            links: 1,
+            opened: None,
+            kind: holder::Kind::Read,
+        };
+        holder::call(holder.clone(), call, clock).1
+    };
+    assert_eq!(ask(&holder, 1), sent);
+    assert_eq!(ask(&holder, 2), holder::Answer::Local);
+}
+
 /// What a new worker finds: a request with no answer keeps its record and gets
 /// the same answer whatever it names now; the record of any other is ended.
 #[test]

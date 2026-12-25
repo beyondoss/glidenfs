@@ -783,7 +783,7 @@ impl Talk {
     ) -> io::Result<()> {
         let now = host.clock().now;
         if self.given.up {
-            return self.left(asked, results, now);
+            return self.left(host, asked, results, now);
         }
         match asked {
             Asked::Names => self.named(owner, host, results, now),

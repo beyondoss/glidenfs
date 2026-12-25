@@ -41,6 +41,7 @@ impl World {
             Action::Execute(h) => w.execute(s, h),
             Action::Send(h) => w.holders[h].flight = Flight::Sent,
             Action::Returned(h) => w.returned(h),
+            Action::PutOff(h) => w.tell_ran(h),
             Action::Replay(h) => w.replay(s, h),
             Action::Heard(h) => {
                 w.recover(h);

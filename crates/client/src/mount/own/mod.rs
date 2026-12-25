@@ -188,13 +188,11 @@ impl Mount {
         }
         self.give_back(GrantId(open.grant))?;
         let handle = held(&self.owner.state(), asked.node)?;
-        let let_go = || {
-            self.let_go(asked.unique);
-        };
+        let ran = || self.ran(asked.unique);
         let once = nfs::Unique(asked.unique);
         let (given, _) = self
             .client
-            .request(once, &let_go)
+            .request(once, &ran)
             .for_program(super::waiter(asked.request))
             .open_handle(&open.cred, &handle.0, open.access)?;
         self.client.adopt_as(id, given)?;

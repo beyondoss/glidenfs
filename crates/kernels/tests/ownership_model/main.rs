@@ -128,6 +128,9 @@ impl Owned {
         }
         if side.flight == Flight::Ran && !side.again {
             out.push(Action::Returned(h));
+            if w.holds_back(h) {
+                out.push(Action::PutOff(h));
+            }
         }
         if side.again {
             out.push(Action::Replay(h));

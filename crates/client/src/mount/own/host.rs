@@ -100,9 +100,15 @@ impl Mount {
     /// connection.
     pub fn lend(self: &Arc<Self>, route: Route, owner: ownership::OwnerId) -> io::Result<()> {
         self.reconcile()?;
-        let mut link = self.line(owner);
+        // An id set aside is said first, until the server has its grants back:
+        // the client that carries it lives on, so nothing else ends them.
+        let unreturned = self.owner.spent()?;
+        let mut spent = unreturned.unwrap_or(owner);
+        let mut link = self.line(spent);
+        if unreturned.is_some() {
+            link.renew();
+        }
         let mount = Arc::downgrade(self);
-        let mut spent = owner;
         thread::Builder::new().spawn(move || {
             loop {
                 let ended = link.run(&route);
@@ -134,6 +140,8 @@ impl Mount {
     /// once no file it took is open, or with nothing lost a new one at once.
     /// `None`: not yet.
     fn next_owner(&self, spent: ownership::OwnerId) -> io::Result<Option<ownership::OwnerId>> {
+        // Its link ended: the server has nothing of it left.
+        self.owner.returned(spent)?;
         self.clear_if_done();
         if self.owner.id() == spent && !self.owner.renew()? {
             return Ok(None);

@@ -200,12 +200,10 @@ impl Mount {
         };
         for open in opens {
             let once = nfs::Unique(asked.unique);
-            let let_go = || {
-                self.let_go(asked.unique);
-            };
+            let ran = || self.ran(asked.unique);
             match self
                 .client
-                .request(once, &let_go)
+                .request(once, &ran)
                 .for_program(super::waiter(asked.request))
                 .unlock(OpenId(open), LockOwner(owner), ALL)
             {

@@ -10,8 +10,11 @@ use std::{
     path::Path,
 };
 
-/// The file of the owner id, in the ring's folder.
+/// The file of the owner id, in the ring's folder: the id, and after it the
+/// one given up whose grants the server may still have, zero for none.
 const IDENTITY: &str = "owner";
+/// Where the id given up is in it.
+const SPENT: u64 = 16;
 /// The file that numbers the guest's boots.
 const BOOT: &str = "boot";
 /// The file [`Ring::room`] tries a segment's room with.
@@ -32,26 +35,31 @@ fn sync_folder(folder: &Path) -> io::Result<()> {
     File::open(folder)?.sync_all()
 }
 
-/// Write a record of 16 bytes over itself and put it on disk: a file that has
-/// its block needs no more, and one sector is written whole or not at all.
+/// Write a record over the start of its file, or at `at`, and put it on disk: a
+/// file that has its block needs no more, and one sector is written whole or
+/// not at all.
 ///
 /// Unlike the log, what names it must outlive a power cut before the log is
 /// used: under another owner, or an older boot number, the server refuses what
 /// the log still holds. So once when a worker takes the log up, never per call.
-fn keep(folder: &Path, file: &str, record: [u8; 16]) -> io::Result<()> {
+fn keep(folder: &Path, file: &str, record: &[u8]) -> io::Result<()> {
+    keep_at(folder, file, 0, record)
+}
+
+fn keep_at(folder: &Path, file: &str, at: u64, record: &[u8]) -> io::Result<()> {
     let kept = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .open(folder.join(file))?;
-    kept.write_all_at(&record, 0)?;
+    kept.write_all_at(record, at)?;
     kept.sync_data()?;
     sync_folder(folder)
 }
 
 /// [`keep`], or carry on without: [`Ring::room`] keeps it before the log is
 /// used. A folder that found no inode is not there.
-fn keep_if_room(folder: &Path, file: &str, record: [u8; 16]) -> io::Result<()> {
+fn keep_if_room(folder: &Path, file: &str, record: &[u8]) -> io::Result<()> {
     match keep(folder, file, record) {
         Err(e) if no_room(&e) || e.kind() == io::ErrorKind::NotFound => {
             let path = folder.join(file);
@@ -97,24 +105,66 @@ fn logged_owner(folder: &Path) -> io::Result<Option<OwnerId>> {
 /// The owner id kept in `folder`. With none kept it is the log's, so that what
 /// is logged is never another's; `first` if there is no log either.
 pub fn identity(folder: &Path, first: OwnerId) -> io::Result<OwnerId> {
-    let owner = match kept(&folder.join(IDENTITY))? {
-        Some(found) => OwnerId(u128::from_le_bytes(found.try_into().map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "an owner id of another length")
-        })?)),
+    let owner = match owners(folder)? {
+        Some((owner, _)) => owner,
         None => logged_owner(folder)?.unwrap_or(first),
     };
     // Kept again: the worker that wrote it may have died before its sync.
-    keep_if_room(folder, IDENTITY, owner.0.to_le_bytes())?;
+    keep_if_room(folder, IDENTITY, &owner.0.to_le_bytes())?;
     Ok(owner)
 }
 
-/// Replace the owner id of `folder` with a fresh one.
-pub(super) fn new_identity(folder: &Path) -> io::Result<OwnerId> {
+/// The owner id kept in `folder`, and the one given up there.
+fn owners(folder: &Path) -> io::Result<Option<(OwnerId, Option<OwnerId>)>> {
+    let Some(found) = kept(&folder.join(IDENTITY))? else {
+        return Ok(None);
+    };
+    let (ids, rest) = found.as_chunks::<16>();
+    let id = |bytes: &[u8; 16]| OwnerId(u128::from_le_bytes(*bytes));
+    match ids {
+        [owner] if rest.is_empty() => Ok(Some((id(owner), None))),
+        [owner, spent] if rest.is_empty() => {
+            let spent = Some(id(spent)).filter(|spent| spent.0 != 0);
+            Ok(Some((id(owner), spent)))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "an owner id of another length",
+        )),
+    }
+}
+
+/// The owner id of `folder` that was given up and whose grants the server has
+/// not yet all got back. It outlives the worker that gave it up.
+pub(super) fn spent(folder: &Path) -> io::Result<Option<OwnerId>> {
+    Ok(owners(folder)?.and_then(|(_, spent)| spent))
+}
+
+/// The server has back every grant it gave `owner`.
+pub(super) fn returned(folder: &Path, owner: OwnerId) -> io::Result<()> {
+    if spent(folder)? != Some(owner) {
+        return Ok(());
+    }
+    keep_at(folder, IDENTITY, SPENT, &[0; 16])
+}
+
+/// Replace the owner id of `folder` with a fresh one. `held`: the old id, if
+/// the server may still have grants of it. It is written with the new one, in
+/// one write. One already noted there stays: no id made after it was ever
+/// said to the server.
+pub(super) fn new_identity(folder: &Path, held: Option<OwnerId>) -> io::Result<OwnerId> {
     let mut bytes = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     // The segments that left are gone on disk before the new name is.
     sync_folder(folder)?;
-    keep(folder, IDENTITY, bytes)?;
+    match held {
+        Some(held) => {
+            let held = spent(folder)?.unwrap_or(held);
+            let record = [bytes, held.0.to_le_bytes()].concat();
+            keep(folder, IDENTITY, &record)?;
+        }
+        None => keep(folder, IDENTITY, &bytes)?,
+    }
     Ok(OwnerId(u128::from_le_bytes(bytes)))
 }
 
@@ -162,7 +212,7 @@ impl Booted {
                 Self { name, number }
             }
         };
-        keep_if_room(folder, BOOT, now.record())?;
+        keep_if_room(folder, BOOT, &now.record())?;
         Ok(now)
     }
 }
@@ -186,9 +236,9 @@ impl Ring {
     fn make_room(&mut self) -> io::Result<()> {
         if !self.named {
             std::fs::create_dir_all(&self.folder)?;
-            keep(&self.folder, IDENTITY, self.owner.0.to_le_bytes())?;
+            keep(&self.folder, IDENTITY, &self.owner.0.to_le_bytes())?;
             if let Some(boot) = self.boot {
-                keep(&self.folder, BOOT, boot.record())?;
+                keep(&self.folder, BOOT, &boot.record())?;
             }
             self.named = true;
         }

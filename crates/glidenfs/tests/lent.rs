@@ -495,6 +495,7 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     let slow = cut.with_file_name("slow");
     let unlent = cut.with_file_name("unlent");
     let deaf = cut.with_file_name("deaf");
+    let mute = cut.with_file_name("mute");
     let (stall, stalled) = (cut.with_file_name("stall"), cut.with_file_name("stalled"));
     let lose = cut.with_file_name("lose");
     let to = Arc::new(Mutex::new(to));
@@ -509,6 +510,11 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
         // nothing behind it on its connection.
         while of_ownership(&chunk) && deaf.exists() {
             thread::sleep(Duration::from_millis(50));
+        }
+        // Dropped, not held: what a worker that dies meanwhile had said must
+        // never arrive.
+        if mute.exists() && of_ownership(&chunk) {
+            continue;
         }
         if asks_to_borrow(&chunk) && unlent.exists() {
             kept_while(Arc::clone(&to), unlent.clone(), chunk);
@@ -571,7 +577,7 @@ fn answered(mut from: TcpStream, mut to: TcpStream, cut: &Path, kept: &AtomicBoo
 
 /// A way to the server that carries nothing while the file `cut` is there, asks
 /// it to lend nothing while `unlent` beside it is, carries no call of the
-/// ownership program while `deaf` is, holds the answers from the APPLY that
+/// ownership program while `deaf` is and drops those made while `mute` is, holds the answers from the APPLY that
 /// `lose` names as `hold` does, and
 /// keeps back the answers of the connection whose request the file `hold` beside
 /// it asks for, while the file `held` is there.
@@ -731,6 +737,13 @@ fn parent() -> io::Result<()> {
         let g = mounted(&dir, "g", server.address())?;
         rare::run(&dir, "after-reboot", server.id())?;
         unmounted(&dir, "g", g)?;
+    }
+    if wanted("owed") {
+        let way = through(server.address(), dir.join("cut"))?;
+        let o = mounted(&dir, "o", way)?;
+        let done = rare::run(&dir, "owed", server.id());
+        unmounted(&dir, "o", o)?;
+        done?;
     }
     if wanted("forgotten") {
         rare::run(&dir, "before-forgotten", server.id())?;
