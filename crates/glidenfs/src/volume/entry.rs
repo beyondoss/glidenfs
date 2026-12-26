@@ -8,6 +8,7 @@ use super::*;
 use crate::owner::{
     Ownership,
     applied::{Made, Recovery},
+    parents::Changed,
 };
 use crate::status::{EXIST, INVAL, NOENT, NOTDIR, SERVERFAULT, STALE};
 use disk::entry::Staged;
@@ -223,7 +224,7 @@ impl Volume {
                 let (into, dir) = Self::folder(second()?)?;
                 disk::entry::link(&server, &pin, &dir, name)?;
                 Self::indexed(lent, &pin)?;
-                Self::linked(lent, object, into);
+                Self::linked(lent, object, Self::changed(&pin)?, into);
                 Self::dated(lent, &dir)?;
             }
             wire::Change::Rename { old, new, keep, .. } => {
@@ -307,8 +308,9 @@ impl Volume {
         let over = self.shown(to, new)?;
         let id = self.identify(moved.try_clone()?)?.id;
         disk::entry::rename(&server, (from, old), (to, new), RenameFlags::empty())?;
-        if let Some((over, links, _)) = over.filter(|(over, ..)| *over != id) {
-            Self::unnamed(lent, over, *into);
+        if let Some((over, links, inode)) = over.filter(|(over, ..)| *over != id) {
+            // Replaced, so removed: nothing moved with it.
+            Self::unnamed(lent, over, Changed::Name(inode), *into);
             lent.moved.push(Moved::Name {
                 dir: *into,
                 object: over,
@@ -347,8 +349,8 @@ impl Volume {
         out: ObjectId,
         into: ObjectId,
     ) -> Result<()> {
-        Self::unnamed(lent, id, out);
         let metadata = Self::metadata(pin)?;
+        Self::unnamed(lent, id, Self::changed(pin)?, out);
         // A folder that moves while its grant is being walked takes what is
         // below it past the walk.
         if metadata.is_dir() {
@@ -365,6 +367,17 @@ impl Volume {
         Ok(())
     }
 
+    /// What changing a name of what `pin` shows may make wrong, where it is
+    /// moved and not removed.
+    fn changed(pin: &File) -> Result<Changed> {
+        let metadata = Self::metadata(pin)?;
+        Ok(if metadata.is_dir() {
+            Changed::Folder
+        } else {
+            Changed::Name(metadata.ino())
+        })
+    }
+
     /// What `pin` shows has a name under the grant.
     fn indexed(lent: &Lent<'_>, pin: &File) -> Result<()> {
         let inode = Self::metadata(pin)?.ino();
@@ -372,16 +385,16 @@ impl Volume {
     }
 
     /// `file` has another name in `into`: it is in no one folder.
-    fn linked(lent: &mut Lent<'_>, file: ObjectId, into: ObjectId) {
-        lent.owners.parents.forget(file);
+    fn linked(lent: &mut Lent<'_>, file: ObjectId, changed: Changed, into: ObjectId) {
+        lent.owners.parents.forget(file, changed);
         lent.owners
             .reached
             .found(OwnerId(lent.owner), file, (lent.grant, into));
     }
 
     /// `file` lost a name in `folder`: where any other is, is not known.
-    fn unnamed(lent: &mut Lent<'_>, file: ObjectId, folder: ObjectId) {
-        lent.owners.parents.forget(file);
+    fn unnamed(lent: &mut Lent<'_>, file: ObjectId, changed: Changed, folder: ObjectId) {
+        lent.owners.parents.forget(file, changed);
         lent.owners
             .reached
             .unnamed(OwnerId(lent.owner), file, folder);
@@ -407,7 +420,7 @@ impl Volume {
             None => disk::server::unlink(&server, dir, name, AtFlags::empty())?,
         }
         if let Some((object, links, inode)) = taken {
-            Self::unnamed(lent, object, *folder);
+            Self::unnamed(lent, object, Changed::Name(inode), *folder);
             // A kept file still has its hidden name.
             let last = keep.is_none() && (directory || links == 1);
             if last {
@@ -475,7 +488,7 @@ impl Volume {
                 let (object, pin) = placed.first.ok_or(SERVERFAULT)?;
                 let (into, dir) = Self::folder(placed.second.ok_or(SERVERFAULT)?)?;
                 Self::indexed(lent, &pin)?;
-                Self::linked(lent, object, into);
+                Self::linked(lent, object, Self::changed(&pin)?, into);
                 Self::dated(lent, &dir)?;
             }
             C::Remove { .. } => {
@@ -743,7 +756,7 @@ impl Volume {
                 Err(e) => return Err(e),
             }
         }
-        lent.owners.parents.forget(object);
+        lent.owners.parents.forget(object, Self::changed(&pin)?);
         lent.made.kept(id, object);
         Self::indexed(lent, &pin)?;
         Ok(())

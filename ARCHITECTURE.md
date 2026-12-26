@@ -2229,7 +2229,8 @@ last name goes; what to do with an id that has no place.
 of a file with unsent changes still counts, computed from the log.
 [`parents`](crates/kernels/src/ownership/parents.rs): a file's folder is
 remembered only while it has one name; otherwise every grant that may hold it
-is taken back.
+is taken back. It also says where a request still running counts as being after
+a change of names.
 Where an owner may change a file is a second memory, per owner and grant: the
 folders its log made, moved or linked it in, or its own LOOKUP found it in. A
 file with two names is written there and nowhere else. The newest two are kept.
@@ -2369,7 +2370,16 @@ they had not sent.
 **What lending costs the others.** While any owner is connected, a plain
 request is placed: its object's chain of folders is kept
 ([`parents.rs`](crates/glidenfs/src/owner/parents.rs)) and all of it is dropped
-when anything is renamed, linked or removed. Only a folder has
+when anything is renamed, linked or removed. A request that is still running is
+another matter: a chain it read before the change may now be wrong
+([`parents::running_at`](crates/kernels/src/ownership/parents.rs), Verus). Only
+a change that may move a folder makes every such chain count as anywhere, so
+that nothing is lent: a RENAME of a folder, by a plain request or a holder's
+log. Any other change of a name unplaces only the chains that end in that file,
+and not those of the RENAME or REMOVE that changes it: what it has its hands on
+stays in the folders it claims. Whether a RENAME moved a folder is told again
+once it has run, while State reserves both names, since another request may have
+changed what a name shows after it was looked at. Only a folder has
 anything below it, so removing or renaming another object takes no lent folder
 with it: it is claimed as touched, not moved. A name may show something else
 between being read and being claimed, so a remove or rename that finds one was

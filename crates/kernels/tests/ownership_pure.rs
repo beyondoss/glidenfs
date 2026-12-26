@@ -1,6 +1,6 @@
 //! The small kernels, case by case.
 use glidenfs_kernels::ownership::holder::{self, Clock, Due, Event, Holder, Room, gone, step};
-use glidenfs_kernels::ownership::parents::{index_room, touched};
+use glidenfs_kernels::ownership::parents::{Since, index_room, running_at, touched};
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked, reloaded};
 use glidenfs_kernels::ownership::room::{Disk, Promise, SHARE, Takes, topped};
 use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
@@ -108,6 +108,39 @@ fn one_principal_has_at_most_half_of_the_index_room() {
     assert_eq!(index_room(8, 0, 16), 8);
     assert_eq!(index_room(14, 0, 16), 2);
     assert_eq!(index_room(16, 0, 16), 0);
+}
+
+/// A chain read at 3, at 9: what was changed after it was read, and by whom.
+#[test]
+fn a_folder_move_unplaces_every_running_chain_and_a_file_rename_only_its_own_file() {
+    let chain = vec![NodeId(1), NodeId(2)];
+    for (folders, object, own, placed) in [
+        (3, 3, false, true),
+        // A file elsewhere was renamed: no chain is wrong.
+        (3, 0, false, true),
+        // Another request renamed this one.
+        (3, 4, false, false),
+        // This request did: what it holds is within what it claims.
+        (3, 4, true, true),
+        // A folder moved, whoever moved it and whatever the chain ends in.
+        (4, 0, false, false),
+        (4, 4, true, false),
+    ] {
+        let since = Since { folders, object };
+        let found = running_at(chain.clone(), 3, 9, since, own);
+        assert_eq!(!found.is_empty(), placed, "{since:?} own {own}");
+    }
+    let unsaid = running_at(
+        chain,
+        u64::MAX,
+        9,
+        Since {
+            folders: 0,
+            object: 0,
+        },
+        true,
+    );
+    assert!(unsaid.is_empty(), "a chain not yet said to be read");
 }
 
 #[test]

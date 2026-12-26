@@ -415,6 +415,7 @@ impl Volume {
             state: None,
             saved: None,
             must_not_wait: None,
+            moved_folder: false,
             most_read: usize::MAX,
         }
     }
@@ -462,6 +463,8 @@ pub(crate) struct Files<'a> {
     /// The most data one READ returns: less than asked when the reply's buffer
     /// is smaller than the request wanted.
     pub(crate) most_read: usize,
+    /// The RENAME just performed moved a folder, whatever the gate saw there.
+    moved_folder: bool,
 }
 
 impl Files<'_> {

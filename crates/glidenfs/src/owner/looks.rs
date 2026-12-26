@@ -8,10 +8,9 @@
 //! noted by then, and the grant waits for it, or looks only once the grant is
 //! in the copy. Whatever takes a grant or a waiter away may reach the copy
 //! late: it then only sends more requests to the table.
-use super::{Running, Table};
+use super::{Running, Table, parents::Parents};
 use glidenfs_kernels::ownership::{
     Node, OwnerId,
-    parents::running_at,
     server::{Grant, Look, Waiter, clear},
 };
 use glidenfs_state::ClientId;
@@ -149,14 +148,15 @@ impl Looks {
         })
     }
 
-    /// Where what is noted as running counts as being, `now` being the
-    /// parents' stamp. Only whole while [`Self::exclude`] is held.
-    pub(super) fn running(&self, now: u64) -> Result<Vec<Look>> {
+    /// Where what is noted as running counts as being, by `parents`. Only
+    /// whole while [`Self::exclude`] is held.
+    pub(super) fn running(&self, parents: &Parents) -> Result<Vec<Look>> {
         let mut nodes = Vec::new();
         for shard in &self.noted {
             let placed = |n: &Noted| Look {
                 client: n.client,
-                node: running_at(n.node.clone(), n.read_at, now),
+                // A request noted here moves nothing.
+                node: parents.running(&n.node, n.read_at, false),
             };
             nodes.extend(lock(shard)?.iter().map(placed));
         }

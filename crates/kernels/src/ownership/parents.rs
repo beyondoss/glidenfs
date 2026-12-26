@@ -224,16 +224,35 @@ pub fn touched(links: u64, remembered: Option<Node>) -> (result: Node)
     }
 }
 
+/// The stamps of the latest changes of names that may have made a chain wrong.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Since {
+    /// The latest change after which a folder may sit elsewhere.
+    pub folders: u64,
+    /// The latest change of a name of the object the chain ends in.
+    pub object: u64,
+}
+
+/// Whether a chain read at `read_at` still says where its object is, at `now`.
+/// A request's own change of a name (`own`) leaves its object within what the
+/// request claims: its chain and the folders it takes a name in.
+pub open spec fn still_placed(read_at: u64, now: u64, since: Since, own: bool) -> bool {
+    read_at <= now && since.folders <= read_at && (own || since.object <= read_at)
+}
+
 /// Where a request that is still running counts as being, for a grant: where
-/// its chain said, if nothing was forgotten from `read_at`, when the chain was
-/// about to be read, to `now`. Otherwise a rename may have taken what it has its
-/// hands on anywhere: the empty chain, over which nothing is lent.
-pub fn running_at(chain: Node, read_at: u64, now: u64) -> (result: Node)
+/// its chain said, unless a folder may have moved since `read_at`, when the
+/// chain was about to be read, or another request changed a name of the object
+/// itself. Then what it has its hands on may be anywhere: the empty chain, over
+/// which nothing is lent. A change of a file's name moves no folder.
+pub fn running_at(chain: Node, read_at: u64, now: u64, since: Since, own: bool) -> (result: Node)
     ensures
-        read_at == now ==> result@ == chain@,
-        read_at != now ==> result@.len() == 0,
+        still_placed(read_at, now, since, own) ==> result@ == chain@,
+        !still_placed(read_at, now, since, own) ==> result@.len() == 0,
+        // No folder that may have moved is vouched for, whoever moved it.
+        since.folders > read_at ==> result@.len() == 0,
 {
-    if read_at == now {
+    if read_at <= now && since.folders <= read_at && (own || since.object <= read_at) {
         chain
     } else {
         Vec::new()
