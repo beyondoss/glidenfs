@@ -3,12 +3,12 @@ client: nfs::locks::tests::an_unlock_of_a_closed_opens_stateid_fails_only_with_s
 diff --git a/crates/client/src/nfs/locks.rs b/crates/client/src/nfs/locks.rs
 --- a/crates/client/src/nfs/locks.rs
 +++ b/crates/client/src/nfs/locks.rs
-@@ -37,7 +37,7 @@ pub(super) enum Locker {
- /// went with an open closed meanwhile, and nothing of the range is recorded
- /// under it (`holds`).
- fn released_already(status: Status, holds: bool) -> bool {
--    status == BAD_STATE && !holds
-+    status == BAD_STATE && holds
- }
- 
- /// The wire's offset and length of an inclusive range.
+@@ -44,7 +44,7 @@ fn released_already(status: Status, holds: impl FnOnce() -> Result<bool>) -> Res
+         return Ok(false);
+     }
+     match holds() {
+-        Ok(holds) => Ok(!holds),
++        Ok(holds) => Ok(holds),
+         Err(Error::NotOpen) => Ok(true),
+         Err(e) => Err(e),
+     }
