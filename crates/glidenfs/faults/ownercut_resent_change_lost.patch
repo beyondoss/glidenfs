@@ -1,11 +1,11 @@
 A change resent after a restart that may not have run is answered and not run.
 ownercut: --seeds 1 --cuts 200 --groups 40 --jobs 8
 diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
-index f3d6b20e..14c1812b 100644
+index 6fbd17e3..6f1e1f45 100644
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
-@@ -360,7 +360,7 @@ fn planned(
- ) -> Result<Where> {
+@@ -360,7 +360,7 @@ enum Where {
+ fn planned(export: &Export, lent: Option<&Lent<'_>>, change: &wire::Change<'_>) -> Result<Where> {
      let planned = match lent {
          None => None,
 -        Some(lent) if matches!(lent.redo, wire::Redo::Skip {}) => Some(Ok(Planned::Skip)),

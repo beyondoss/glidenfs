@@ -1,11 +1,11 @@
 A HELLO short of what was saved is taken: the log is sent for ever and fsync hangs.
 lent: restored
 diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
-index 197c91dd..b36a9ef4 100644
+index 044016c0..5421a644 100644
 --- a/crates/client/src/link/talk.rs
 +++ b/crates/client/src/link/talk.rs
-@@ -1192,7 +1192,7 @@ impl Talk {
-                 self.on.greeting.greet(None);
+@@ -1216,7 +1216,7 @@ impl Talk {
+                 self.on.greeting.greet(recovering);
                  self.given = held.iter().map(|g| GrantId(g.0)).collect();
                  self.hold_ms = HOLD_MS;
 -                let upto = Position(applied.seq.0);
