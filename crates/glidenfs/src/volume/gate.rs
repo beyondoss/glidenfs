@@ -252,9 +252,41 @@ impl<'a> Files<'a> {
             op,
             FileOp::Link(_) | FileOp::Rename { .. } | FileOp::Create(_)
         ) || matches!(op, FileOp::Open(_)) && takes(op) != Takes::Nothing;
-        // What a name shows may change before the claim on it is made: it is
-        // then read again, a few times, and then the client is told to wait.
-        let mut read = None;
+        let (stamp, renamed) = self.place_and_claim(owners, running, client, touched_by)?;
+        let current = self.current_object();
+        // Before the operation runs, so that no index lacking the new name is
+        // asked once the name is there.
+        if names && let Some((owner, _)) = owners.lent_to(client) {
+            let folder = match current {
+                Some(id) => self.volume.chain_of(core, owners, id)?,
+                None => Node::new(),
+            };
+            owners.index_spoil(owner, &folder)?;
+        }
+        match takes(op) {
+            Takes::Nothing => {}
+            change => owners.room_for(core, client, change)?,
+        }
+        Ok(Some(Watch {
+            owners,
+            _pass: pass,
+            stamp,
+            folder: current,
+            renamed,
+        }))
+    }
+
+    /// Place what `touched_by` reaches and claim it for `client`: the stamp
+    /// its chains were read under, and what is renamed. What a name shows may
+    /// change before the claim on it is made: it is then read again, a few
+    /// times, and then the client is told to wait.
+    fn place_and_claim(
+        &self,
+        owners: &Ownership,
+        running: &mut Running<'_>,
+        client: ClientId,
+        touched_by: Touch<'_>,
+    ) -> Result<(u64, Vec<ObjectId>)> {
         for _ in 0..PLACINGS {
             running.read_at = owners.parents.stamp();
             let seen = owners.moves_ended()?;
@@ -277,35 +309,11 @@ impl<'a> Files<'a> {
                 seen,
                 lost,
             };
-            if owners.access(core, running, client, reach)? {
-                read = Some((stamp, renamed));
-                break;
+            if owners.access(self.core, running, client, reach)? {
+                return Ok((stamp, renamed));
             }
         }
-        let Some((stamp, renamed)) = read else {
-            return Err(DELAY);
-        };
-        let current = self.current_object();
-        // Before the operation runs, so that no index lacking the new name is
-        // asked once the name is there.
-        if names && let Some((owner, _)) = owners.lent_to(client) {
-            let folder = match current {
-                Some(id) => self.volume.chain_of(core, owners, id)?,
-                None => Node::new(),
-            };
-            owners.index_spoil(owner, &folder)?;
-        }
-        match takes(op) {
-            Takes::Nothing => {}
-            change => owners.room_for(core, client, change)?,
-        }
-        Ok(Some(Watch {
-            owners,
-            _pass: pass,
-            stamp,
-            folder: current,
-            renamed,
-        }))
+        Err(DELAY)
     }
 
     /// Admit an operation on the current object from what is kept alone: its

@@ -123,8 +123,9 @@ impl Store {
             saved: Position(word()),
             count: word(),
         };
-        // The owner: nothing reads it.
-        let _ = (word(), word());
+        // The owner, two words: nothing reads it.
+        word();
+        word();
         let rooms = std::iter::repeat_with(|| Promise {
             number: GrantId(word()),
             left: Disk {

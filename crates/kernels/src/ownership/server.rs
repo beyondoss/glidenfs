@@ -110,7 +110,7 @@ pub use overdue::{OVERDUE_LEASES, Stall};
 pub use overdue::{grant_overdue, late, overdue};
 
 #[cfg(verus_keep_ghost)]
-pub use lend::free;
+pub use lend::{free, none_free};
 
 use access::{access, platform};
 use end::{grace_over, hello, lapsed, owner_ended, sync_done, sync_failed};

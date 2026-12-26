@@ -2,9 +2,9 @@ SYNC's answer is told as durable first and the room after: a call that waited
 for room finds the log durable and its grant short, and gives the folder back.
 verus: refused
 tests: a_sync_answer_tells_room_before_durability scenarios::short_room
-diff --git a/crates/kernels/src/ownership/holder.rs b/crates/kernels/src/ownership/holder.rs
---- a/crates/kernels/src/ownership/holder.rs
-+++ b/crates/kernels/src/ownership/holder.rs
+diff --git a/crates/kernels/src/ownership/holder/answers.rs b/crates/kernels/src/ownership/holder/answers.rs
+--- a/crates/kernels/src/ownership/holder/answers.rs
++++ b/crates/kernels/src/ownership/holder/answers.rs
 @@ -673,6 +673,7 @@
          result@[kept@.len() as int] == (Event::Synced { upto }),
  {

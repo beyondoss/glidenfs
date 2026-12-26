@@ -1,7 +1,7 @@
 //! The calls that carry out one change of a holder's log, under the server's
 //! own authority: the holder has decided that the program may.
 use super::*;
-use crate::status::{INVAL, IO};
+use crate::status::INVAL;
 use rustix::fs::{Gid, RenameFlags, Timestamps, Uid};
 use std::{
     io,
@@ -144,7 +144,7 @@ pub(in crate::volume) fn time_range(who: &AsServer, dir: &File) -> Result<(i64, 
         last_modification: at(i64::MAX),
     };
     times(who, &file, &ends)?;
-    let had = file.metadata().map_err(|_| IO)?;
+    let had = file.metadata()?;
     Ok((had.atime(), had.mtime()))
 }
 
