@@ -311,7 +311,7 @@ impl Owned {
         }
         // A greedy holder asks again as soon as it has given back, ahead of
         // the waiter's retry.
-        for h in 0..2 {
+        for (h, ask) in asks.iter_mut().enumerate() {
             let side = &w.holders[h];
             if side.paused != Paused::No || self.unborn(w, h) || side.announced || side.greet {
                 continue;
@@ -327,7 +327,7 @@ impl Owned {
                     let due = holder::may_ask(held, &node)
                         && node
                             .last()
-                            .is_some_and(|&folder| asks[h].due(folder, given, own, now));
+                            .is_some_and(|&folder| ask.due(folder, given, own, now));
                     if !due {
                         continue;
                     }
