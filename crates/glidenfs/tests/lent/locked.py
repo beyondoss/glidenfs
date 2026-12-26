@@ -410,7 +410,45 @@ def appended(mine, theirs, server):
     told(wrong)
 
 
+def closed(path):
+    """A lock that ends with its file description is gone once `close` returns:
+    OFD and `flock`, asked about and taken at once through another."""
+    other = os.open(path, os.O_RDWR)
+
+    def flock(kind):
+        return struct.pack("hhqqi4x", kind, os.SEEK_SET, 0, 10, 0)
+
+    wrong = []
+    for round in range(200):
+        kind = (fcntl.F_RDLCK, fcntl.F_WRLCK)[round % 2]
+        fd = os.open(path, os.O_RDWR)
+        fcntl.fcntl(fd, fcntl.F_OFD_SETLK, flock(kind))
+        os.close(fd)
+        said = fcntl.fcntl(other, fcntl.F_OFD_GETLK, flock(fcntl.F_WRLCK))
+        same(wrong, f"asked, round {round}", struct.unpack("hhqqi4x", said)[0], fcntl.F_UNLCK)
+        fd = os.open(path, os.O_RDWR)
+        fcntl.fcntl(fd, fcntl.F_OFD_SETLK, flock(kind))
+        os.close(fd)
+        try:
+            fcntl.fcntl(other, fcntl.F_OFD_SETLK, flock(fcntl.F_WRLCK))
+            fcntl.fcntl(other, fcntl.F_OFD_SETLK, flock(fcntl.F_UNLCK))
+        except BlockingIOError:
+            wrong.append(f"OFD refused, round {round}")
+        fd = os.open(path, os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        os.close(fd)
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(other, fcntl.LOCK_UN)
+        except BlockingIOError:
+            wrong.append(f"flock refused, round {round}")
+        if wrong:
+            break
+    told(wrong)
+
+
 commands = {
+    "closed": closed,
     "held": held,
     "ask": ask,
     "try": tried,

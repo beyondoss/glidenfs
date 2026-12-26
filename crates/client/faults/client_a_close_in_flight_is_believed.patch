@@ -1,0 +1,14 @@
+A lock whose file description is being closed is said to be in the way.
+lent: locked
+diff --git a/crates/client/src/mount/mod.rs b/crates/client/src/mount/mod.rs
+--- a/crates/client/src/mount/mod.rs
++++ b/crates/client/src/mount/mod.rs
+@@ -479,7 +479,7 @@
+     fn closing(&self, asked: &Asked<'_, '_>) -> bool {
+         let releases = lock(&self.releases);
+         let mut earlier = releases.range(..asked.unique);
+-        earlier.any(|(_, node)| *node == asked.node)
++        earlier.any(|(_, node)| *node == asked.node) && asked.unique == 0
+     }
+ 
+     /// Whether the writes `unique` waited for are not known to be answered.

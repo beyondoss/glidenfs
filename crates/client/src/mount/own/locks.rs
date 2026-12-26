@@ -128,6 +128,9 @@ impl Mount {
         let state = self.owner.state();
         let held = self.in_the_way(&state, asked.node, LockOwner(owner), range(lock));
         drop(state);
+        if held.is_some() && self.closing(asked) {
+            return Err(Step::Again);
+        }
         let answer = answered(lock, held);
         Ok(Some(Reply::Data(reply::lock(answer).to_vec())))
     }
@@ -172,7 +175,7 @@ impl Mount {
             return self.to_server_after_all(asked, Subject::Object(node));
         };
         if self.in_the_way(&state, node, owner, range(lock)).is_some() {
-            return if wait {
+            return if wait || self.closing(asked) {
                 Err(Step::Again)
             } else {
                 Ok(Some(Reply::Fail(Errno::AGAIN)))

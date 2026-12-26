@@ -32,7 +32,7 @@ use glidenfs_kernels::ownership::{GrantId, NodeId, holder::WriteBack};
 use glidenfs_wire::attr::Attr;
 use rustix::io::Errno;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, Weak},
@@ -170,6 +170,8 @@ pub struct Mount {
     /// This mount's name, which its entries in the ring carry.
     mount: ring::Mount,
     notes: Mutex<HashMap<u64, rule::Note>>,
+    /// Each RELEASE not yet answered: its number and its file.
+    releases: Mutex<BTreeMap<u64, NodeId>>,
     /// Each open the server has, by its file handle.
     opens: Mutex<HashMap<u64, Served>>,
     /// The verifier of each folder that is being listed.
@@ -208,6 +210,7 @@ impl Mount {
             owner,
             mount,
             notes: Mutex::default(),
+            releases: Mutex::default(),
             opens: Mutex::default(),
             listings: Mutex::default(),
             later: OnceLock::new(),
@@ -467,6 +470,18 @@ impl Mount {
         }
     }
 
+    /// Whether a RELEASE of `asked`'s file that the kernel sent before it is
+    /// not yet answered. The kernel does not wait for one, so a program's
+    /// `close` has returned while the `flock` and OFD locks it ended are still
+    /// held: a lock found in the way then is not believed, and is asked about
+    /// again. Only an earlier one counts, so closes that follow cannot put a
+    /// call off for ever.
+    fn closing(&self, asked: &Asked<'_, '_>) -> bool {
+        let releases = lock(&self.releases);
+        let mut earlier = releases.range(..asked.unique);
+        earlier.any(|(_, node)| *node == asked.node)
+    }
+
     /// Whether the writes `unique` waited for are not known to be answered.
     fn unsynced(&self, unique: u64) -> bool {
         let pages = self.pages.get();
@@ -493,6 +508,7 @@ impl Mount {
     /// The program has its answer to `unique`: its request at the server is
     /// over, its entry may leave the ring, and what it wanted is asked for.
     fn answered(&self, unique: u64) {
+        lock(&self.releases).remove(&unique);
         self.cross_done(unique);
         if let Err(e) = self.owner.answered(unique) {
             log(format_args!(
@@ -623,7 +639,7 @@ impl Mount {
                 handle,
                 owner,
                 lock,
-            } => self.getlk(handle, owner, lock)?,
+            } => self.getlk(asked, handle, owner, lock)?,
             Call::Setlk {
                 handle,
                 owner,
@@ -680,6 +696,11 @@ fn held(state: &crate::owner::State, node: NodeId) -> Result<Handle, Step> {
 
 impl fuse::Filesystem for Mount {
     fn handle(&self, request: Request) {
+        // Noted by the reader that took it, before it is run: see `closing`.
+        let header = request.header();
+        if header.opcode == fuse::opcode::RELEASE {
+            lock(&self.releases).insert(header.unique, NodeId(header.nodeid));
+        }
         self.run(request);
     }
 

@@ -2576,6 +2576,16 @@ Listing a lent folder does not move its atime there.
   either sends a lock to its server or holds it locally, never both
   (`fs/fuse/file.c`, `fuse_file_lock` and `fuse_file_flock`, Linux 6.12).
   Listing them needs a guest kernel change.
+- **`close` does not wait for the lock it ends.** An OFD or `flock` lock
+  ends with its file description, and only the RELEASE the kernel then sends
+  says so; FUSE sends it in the background. So the client does not believe a
+  lock is in the way while a RELEASE of that file sent before the question is
+  unanswered (`Mount::closing`): F_GETLK and a lock that does not wait are
+  asked again. Two cases remain. The kernel holds a RELEASE back, unnumbered,
+  while `max_background` (64) background requests are out, and one reader may
+  take the question in the instant before another has noted the RELEASE. Either
+  says a lock is held that is about to end, never the reverse. Another sandbox
+  can see it too, until the CLOSE reaches the server.
 - **No swap file.** `swapon` of a file on the mount fails with `EINVAL`
   ("swapfile has holes"): FUSE has no `swap_activate`, and its `bmap` answers 0
   for a mount with no block device (`mm/page_io.c`,
