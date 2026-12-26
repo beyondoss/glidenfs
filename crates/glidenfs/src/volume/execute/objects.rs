@@ -157,9 +157,11 @@ fn settle(who: &AsCaller<'_>, pinned: &File, new: New<'_>, mode: Mode) -> Result
     let actual = Mode::from_raw_mode(fs::fstat(pinned)?.st_mode);
     let intended = match new {
         New::Link(_) => return Ok(false),
-        // mkdir inherits SGID. Even a redundant chmod can clear it when the
-        // caller is outside that group.
-        New::Directory => mode | (actual & Mode::SGID),
+        // mkdir(2) takes no set-ID bit from the mode asked (`vfs_mkdir`), only
+        // SGID from a setgid parent (`inode_init_owner`), and Linux nfsd sets
+        // no mode after it. Even a redundant chmod can clear that SGID when
+        // the caller is outside its group.
+        New::Directory => (mode - (Mode::SUID | Mode::SGID)) | (actual & Mode::SGID),
         New::Special(_) => mode,
     };
     if actual != intended {
