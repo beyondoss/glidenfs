@@ -2559,6 +2559,15 @@ data is written stable, and the kernel may trust no name or attribute. **In a
 lent folder** the answer comes from the tree and a change is an entry of the
 log, sent later by the link.
 
+**Inode numbers are the server's**, so one file has one number in every
+sandbox and `stat` of a file changed elsewhere converges. The holder of a
+lent folder makes an object before the server has it, so it shows a number of
+its own (2^52 and up, never an ext4 one) until the server's answer is laid over
+it. While a program holds the file open its number does not move: programs
+take a number for the file it names (SQLite shares its locks by it). A folder
+takes the server's number at once, since a grant is found by folder numbers
+(`tree::Tree::refresh`).
+
 A call that has to wait (for the server, for the log to be durable, for a lock)
 is parked: it holds no reader, slot or worker, and is made again, and decided
 again, when what it waits for may have come.
@@ -2660,6 +2669,12 @@ Listing a lent folder does not move its atime there.
   the hash tables double) and a 408-byte record of the memory file: 13 MB at
   the limit. Counted by allocating the tree's own field types (Rust, x86-64),
   not in a running mount.
+- **A lent file's ctime is not the one others see.** The holder stamps a change
+  with its own clock; the server gives its file the change's mtime, but no
+  process can set a ctime, so the file's ctime there is when the change ran.
+  The holder shows that too once the folder is given back: the ctime then moves
+  once, without a new change. Size and mtime are the closer's. A file made in
+  a lent folder and still open also keeps its own inode number here (above).
 - **Locks are not listed in `/proc/locks`.** The client takes `flock` and
   `fcntl` locks itself, so that they hold against other sandboxes, and the
   guest's kernel keeps no record of its own. `/proc/locks` lists only locks

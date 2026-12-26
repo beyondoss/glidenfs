@@ -34,7 +34,8 @@ pub const ROOT: NodeId = NodeId(1);
 /// Ids of objects made here start here; the rest is the position of the entry
 /// that made it, which is never used again, across mounts and boots too.
 const MADE: u64 = 1 << 51;
-/// What `stat` shows of a node is this and its id: never an ext4 number, and
+/// What `stat` shows of an object made here, until the server's number is laid
+/// over it ([`Tree::refresh`]), is this and its id: never an ext4 number, and
 /// exact in a double.
 const INO: u64 = 1 << 52;
 /// The most folders above a node: a path of `PATH_MAX`.
@@ -53,8 +54,8 @@ pub fn made(losses: u64, position: Position) -> NodeId {
     NodeId(MADE | (losses % (1 << (51 - LOG))) << LOG | position.0)
 }
 
-/// The number `stat` shows.
-pub fn ino(node: NodeId) -> u64 {
+/// The number an object made here is first shown under.
+fn ino(node: NodeId) -> u64 {
     INO | node.0
 }
 
@@ -548,6 +549,13 @@ impl Tree {
         self.nodes.get(&node).map(|known| known.now)
     }
 
+    /// The number `stat` shows of `node`.
+    pub fn number(&self, node: NodeId) -> u64 {
+        self.nodes
+            .get(&node)
+            .map_or_else(|| ino(node), |known| known.now.fileid)
+    }
+
     /// The server's handle of `node`, if it has one.
     pub fn handle(&self, node: NodeId) -> Option<Handle> {
         self.nodes.get(&node)?.record.handle
@@ -639,12 +647,18 @@ impl Tree {
     /// made here, or the node is already up to date under `held`, the grant it
     /// is held under now. Shown to the guest kernel so that it notices a
     /// change, which it does only by size or mtime.
+    ///
+    /// The inode number laid is the server's, the one every other sandbox
+    /// shows. An object made here keeps its own only while a program holds it
+    /// (`open` asks the mount): programs take a number for the file it names
+    /// (`SQLite` shares its locks by it), so it does not move under an open.
     pub fn refresh(
         &mut self,
         node: NodeId,
         server: Attr,
         mark: Mark,
         held: Option<GrantId>,
+        open: impl FnOnce() -> bool,
     ) -> Result<Refreshed> {
         let stale = self.changed_since(node, mark);
         let known = self.nodes.get(&node).ok_or(Error::Unknown)?;
@@ -657,7 +671,13 @@ impl Tree {
             mtime: a.modified,
         };
         let before = (known.record.lookups > 0).then(|| told(&known.record.base));
+        let ours = known.record.base.fileid;
+        // A folder's number is the server's at once: a grant is found by it.
+        let held_open = server.fileid != ours
+            && server.kind != FileType::Directory
+            && (!known.opens.is_empty() || open());
         let shown = Attr {
+            fileid: if held_open { ours } else { server.fileid },
             modified: cache::shown(before, told(&server)).mtime,
             ..server
         };

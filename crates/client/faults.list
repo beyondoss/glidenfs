@@ -45,3 +45,5 @@ tree_a_hole_counted_as_written
 own_sync_thread_stays_known
 client_a_close_in_flight_is_believed
 client_append_offset_chosen_here
+client_a_made_files_number_kept_for_good
+client_a_held_files_number_moved

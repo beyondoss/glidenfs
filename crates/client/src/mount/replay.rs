@@ -51,16 +51,15 @@ impl Mount {
                 stamp.node.0,
                 self.generation(&state, stamp.node),
                 valid,
-                &stat(stamp.node, &shown),
+                &stat(&shown),
             ))
         };
         let answer = match *call {
             Call::Write { .. } => u32::try_from(stamp.result)
                 .map(|written| reply::size(written).to_vec())
                 .map_err(|_| Errno::IO),
-            Call::Setattr { .. } => held_node(&self.owner.state(), stamp.node).map(|shown| {
-                reply::attributes(cache::valid(None), &stat(stamp.node, &shown)).to_vec()
-            }),
+            Call::Setattr { .. } => held_node(&self.owner.state(), stamp.node)
+                .map(|shown| reply::attributes(cache::valid(None), &stat(&shown)).to_vec()),
             Call::Mkdir { .. } | Call::Symlink { .. } | Call::Mknod { .. } | Call::Link { .. } => {
                 entry().map(|entry| entry.to_vec())
             }

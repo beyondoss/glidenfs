@@ -77,14 +77,14 @@ impl Mount {
         state.tree.looked_up(node)?;
         let valid = self.lent(state, node);
         let generation = self.generation(state, node);
-        Ok(reply::entry(node.0, generation, valid, &stat(node, &attr)))
+        Ok(reply::entry(node.0, generation, valid, &stat(&attr)))
     }
 
     fn attributes_of(&self, node: NodeId) -> Owned {
         let state = self.owner.state();
         let attr = state.tree.attr(node);
         let attr = attr.ok_or_else(|| Step::fail(Errno::STALE))?;
-        let reply = reply::attributes(self.lent(&state, node), &stat(node, &attr));
+        let reply = reply::attributes(self.lent(&state, node), &stat(&attr));
         Ok(Some(Reply::Data(reply.to_vec())))
     }
 
@@ -162,7 +162,7 @@ impl Mount {
         let state = self.owner.state();
         let attr = state.tree.attr(node)?;
         (attr.kind == FileType::Directory && attr.links == 0).then(|| {
-            let reply = reply::attributes(cache::valid(None), &stat(node, &attr));
+            let reply = reply::attributes(cache::valid(None), &stat(&attr));
             Reply::Data(reply.to_vec())
         })
     }

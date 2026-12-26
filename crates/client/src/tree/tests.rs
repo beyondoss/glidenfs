@@ -571,3 +571,52 @@ fn a_loss_nobody_heard_outlives_the_kernels_forget() -> io::Result<()> {
     assert!(tree.evict(child)?, "a told loss keeps its record");
     Ok(())
 }
+
+/// Every sandbox shows the server's number. One made here keeps its own only
+/// while it is open here.
+#[test]
+fn an_object_made_here_takes_the_servers_number_once_closed() -> io::Result<()> {
+    let file = Kept::create(memory()?, GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let root = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), root)?;
+    let node = made(0, Position(1));
+    let folder = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let change = Change::Create {
+        parent: folder,
+        name: Bytes(b"f"),
+        id: Made(node.0),
+        new: New::File {},
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    };
+    tree.apply(Position(1), node, at(1), &change)?;
+    let mine = tree.number(node);
+    tree.opened(node, 1)?;
+    let server = Attr {
+        links: 1,
+        fileid: 7,
+        change: 2,
+        ..Attr::default()
+    };
+    let shown = |tree: &mut Tree, served: bool| -> io::Result<u64> {
+        let mark = tree.mark(Position(1));
+        Ok(tree
+            .refresh(node, server, mark, None, || served)?
+            .shown()
+            .fileid)
+    };
+    assert_eq!(shown(&mut tree, false)?, mine, "held open in a lent folder");
+    tree.closed(node, 1)?;
+    assert_eq!(shown(&mut tree, true)?, mine, "held open at the server");
+    assert_eq!(shown(&mut tree, false)?, 7);
+    assert_eq!(tree.number(node), 7);
+    Ok(())
+}

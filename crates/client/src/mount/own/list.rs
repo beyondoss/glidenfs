@@ -7,7 +7,7 @@
 //! handle open are forgotten ([`crate::notices`]).
 use crate::{
     fuse::{fopen, reply},
-    mount::{Asked, Handled, Mount, Reply, Step, attr, files::listed, held, own::Owned},
+    mount::{Asked, Handled, Mount, Reply, Step, attr, held, own::Owned},
     tree,
 };
 use glidenfs_kernels::ownership::{GrantId, NodeId};
@@ -44,12 +44,12 @@ fn cookie(name: &[u8]) -> u64 {
 
 /// A page from after `offset`, with `.` and `..` where they belong. Every
 /// listing holds these: an empty kept one is never dropped.
-fn after_dots(node: NodeId, offset: u64, size: u32) -> reply::Dirents {
+fn after_dots(ino: u64, offset: u64, size: u32) -> reply::Dirents {
     let mut out = reply::Dirents::new(size);
     let folder = attr::entry_type(FileType::Directory);
     let dots: [(u64, &[u8]); 2] = [(1, b"."), (2, b"..")];
     for (next, name) in dots {
-        if offset < next && !out.push(tree::ino(node), next, folder, name) {
+        if offset < next && !out.push(ino, next, folder, name) {
             break;
         }
     }
@@ -171,7 +171,7 @@ impl Mount {
                     tree::Find::Node(known) => Some(known),
                     tree::Find::Absent | tree::Find::Unknown => None,
                 };
-                let (ino, kind) = listed(known, &entry);
+                let (ino, kind) = self.listed(&state, known, &entry);
                 after.push((at, entry.name, ino, kind));
             }
             match last {
@@ -180,7 +180,8 @@ impl Mount {
             }
         }
         after.sort_unstable_by(|(a, x, ..), (b, y, ..)| (a, x).cmp(&(b, y)));
-        let mut out = after_dots(node, offset, size);
+        let ino = self.owner.state().tree.number(node);
+        let mut out = after_dots(ino, offset, size);
         for (next, name, ino, kind) in &after {
             if !out.push(*ino, *next, *kind, name) {
                 break;
@@ -200,11 +201,11 @@ impl Mount {
             .filter(|(at, ..)| *at > offset)
             .collect();
         after.sort_unstable_by_key(|(at, name, _)| (*at, *name));
-        let mut out = after_dots(node, offset, size);
+        let mut out = after_dots(state.tree.number(node), offset, size);
         for (next, name, child) in after {
             let shown = state.tree.attr(child).ok_or(Errno::STALE)?;
             let kind = attr::entry_type(shown.kind);
-            if !out.push(tree::ino(child), next, kind, name) {
+            if !out.push(shown.fileid, next, kind, name) {
                 break;
             }
         }

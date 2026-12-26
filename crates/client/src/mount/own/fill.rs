@@ -147,7 +147,10 @@ impl Mount {
                 .learn_listed(folder, &name, handle, object.attr)?;
             // One that is not laid keeps what it has, and whether that is
             // up to date is said already or asked when it is next looked at.
-            let refreshed = state.tree.refresh(node, object.attr, mark, Some(grant))?;
+            let open = || self.is_open(node);
+            let refreshed = state
+                .tree
+                .refresh(node, object.attr, mark, Some(grant), open)?;
             if matches!(refreshed, Refreshed::Laid(_)) {
                 state.tree.fresh(node, grant)?;
             }
@@ -219,7 +222,8 @@ impl Mount {
         let mark = self.mark();
         let attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
         let mut state = self.owner.state();
-        match state.tree.refresh(node, attr, mark, Some(grant))? {
+        let open = || self.is_open(node);
+        match state.tree.refresh(node, attr, mark, Some(grant), open)? {
             // Ask again next time: the request may not have run yet.
             Refreshed::Laid(_) if changing => {}
             Refreshed::Laid(_) => state.tree.fresh(node, grant)?,
