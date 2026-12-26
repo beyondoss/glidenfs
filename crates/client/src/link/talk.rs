@@ -10,11 +10,11 @@ use super::{Adoption, Ended, File, Host, Identity, Placed, restart::Restart, rpc
 use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
-    room::Disk,
     holder::{
         Clock, Due, Event, Holder, Room, Tell, Times, hello_again, log_end, never_named, next_due,
         renewal, rolled_back,
     },
+    room::Disk,
 };
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
@@ -1008,22 +1008,7 @@ impl Talk {
                 self.syncing = false;
                 match answer::<Synced>(results)? {
                     Answer::Done(synced) => {
-                        // Room first: a call that waited for it is not to find
-                        // the log durable and its grant still short.
-                        let applied = Position(synced.applied.0);
-                        for kept in synced.kept.iter() {
-                            let event = Event::Roomed {
-                                number: GrantId(kept.grant.0),
-                                upto: applied,
-                                left: Disk {
-                                    blocks: kept.blocks,
-                                    inodes: kept.inodes,
-                                },
-                            };
-                            self.event(owner, host, event)?;
-                        }
-                        let upto = Position(synced.at.seq.0);
-                        self.event(owner, host, Event::Synced { upto })?;
+                        self.synced(owner, host, &synced)?;
                         self.durable_creates(owner);
                         Ok(())
                     }
@@ -1287,6 +1272,27 @@ impl Talk {
                 Ok(())
             }
         }
+    }
+
+    /// What SYNC answered: what is kept for each grant, and how far the log
+    /// is durable.
+    fn synced(&mut self, owner: &Owner, host: &dyn Host, synced: &Synced) -> io::Result<()> {
+        // Room first: a call that waited for it is not to find the log durable
+        // and its grant still short.
+        let applied = Position(synced.applied.0);
+        for kept in synced.kept.iter() {
+            let event = Event::Roomed {
+                number: GrantId(kept.grant.0),
+                upto: applied,
+                left: Disk {
+                    blocks: kept.blocks,
+                    inodes: kept.inodes,
+                },
+            };
+            self.event(owner, host, event)?;
+        }
+        let upto = Position(synced.at.seq.0);
+        self.event(owner, host, Event::Synced { upto })
     }
 
     fn granted(

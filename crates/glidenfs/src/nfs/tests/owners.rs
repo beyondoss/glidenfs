@@ -1208,6 +1208,9 @@ fn a_sync_covers_more_files_than_are_held() -> Result<()> {
     let mut results = Output::default();
     let synced: Answer<wire::Synced> =
         fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
-    assert!(matches!(&synced, Answer::Done(done) if done.at == at(seq)), "{synced:?}");
+    assert!(
+        matches!(&synced, Answer::Done(done) if done.at == at(seq)),
+        "{synced:?}"
+    );
     Ok(())
 }

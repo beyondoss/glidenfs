@@ -286,7 +286,13 @@ fn position(boot: Boot, seq: Position) -> wire::Position {
 
 /// SYNC's answer, as the server makes it: what was spent is set aside again,
 /// and the holder is told what is kept.
-fn synced(table: &mut Table, owner: KernelOwner, boot: Boot, upto: Position, at: u64) -> wire::Synced {
+fn synced(
+    table: &mut Table,
+    owner: KernelOwner,
+    boot: Boot,
+    upto: Position,
+    at: u64,
+) -> wire::Synced {
     let numbers: Vec<_> = table
         .server
         .grants
@@ -459,7 +465,9 @@ fn handle(
                 return refused(DELAY);
             };
             match step(&mut table, server::Event::SyncDone { owner, upto }, at) {
-                Reply::Synced { upto } => put(Answer::Done(synced(&mut table, owner, boot, upto, at))),
+                Reply::Synced { upto } => {
+                    put(Answer::Done(synced(&mut table, owner, boot, upto, at)))
+                }
                 _ => refused(DELAY),
             }
         }
@@ -1033,7 +1041,10 @@ fn a_writer_past_one_grants_room_stays_lent() -> io::Result<()> {
     a.ask(2)?;
     a.writes(2, 12)?;
     a.durable(12)?;
-    assert_eq!(a.owner.holder(|h| (h.given.other_room, h.grants.len())), (0, 1));
+    assert_eq!(
+        a.owner.holder(|h| (h.given.other_room, h.grants.len())),
+        (0, 1)
+    );
     assert_eq!(far.ran(1), (1..=12).collect::<Vec<_>>());
     Ok(())
 }

@@ -21,19 +21,19 @@ use super::locks::binds;
 use super::locks::locked;
 #[cfg(verus_keep_ghost)]
 use super::log::keeping;
-use super::log::{kept_from, numbered_in, unsent};
-use super::log::owed_from;
 #[cfg(verus_keep_ghost)]
 use super::log::owed;
+use super::log::owed_from;
+use super::log::{kept_from, numbered_in, unsent};
+use super::lose;
 #[cfg(verus_keep_ghost)]
 use super::past;
-use crate::ownership::room::Disk;
-#[cfg(verus_keep_ghost)]
-use crate::ownership::room::{capped, less};
-use super::lose;
 use super::{Cause, Held, Holder, Node, Tell};
 #[cfg(verus_keep_ghost)]
 use super::{moved, same_crossings, unwaited};
+use crate::ownership::room::Disk;
+#[cfg(verus_keep_ghost)]
+use crate::ownership::room::{capped, less};
 use crate::ownership::{GrantId, Millis, Position};
 
 verus! {

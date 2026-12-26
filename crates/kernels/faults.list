@@ -174,3 +174,7 @@ mut_ownership_forgets_open
 mut_ownership_adopt_ungranted
 own_remount_keeps_number
 own_renewed_before_gone
+mut_ownership_room_not_returned
+mut_ownership_room_overtold
+mut_ownership_topup_unbounded
+mut_ownership_short_gives_back

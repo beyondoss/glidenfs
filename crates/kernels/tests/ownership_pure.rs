@@ -1133,8 +1133,8 @@ fn a_top_up_is_bounded_by_what_is_free_and_skips_a_grant_wanted_back() {
         let rooms = topped(&grants, &rooms, recalled, GrantId(1), free);
         rooms.first().map(|r| r.left.blocks)
     };
-    // Half of what is free and not kept: (1000 - 10) / 2.
-    assert_eq!(left(&Vec::new(), free), Some(505));
+    // Up to half of what is free for this client: 10 kept and 490 more.
+    assert_eq!(left(&Vec::new(), free), Some(500));
     let plenty = Disk {
         blocks: u64::MAX,
         inodes: u64::MAX,

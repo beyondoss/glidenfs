@@ -438,7 +438,7 @@ impl<'a> Holder<'a> {
             known: wire::Seq(0),
         })?;
         let mut results = Output::default();
-        let answer: Answer<wire::Position> =
+        let answer: Answer<wire::Synced> =
             self.fixture
                 .call(&mut self.client, procedure::SYNC, &args, &mut results)?;
         assert!(matches!(answer, Answer::Done(_)), "sync {seq}: {answer:?}");

@@ -41,8 +41,9 @@ pub use entry::{Change, Made, New, Object, SetAttr, SetTime};
 pub use list::List;
 pub use messages::{
     AdoptArgs, AdoptLock, AdoptOpen, Adopted, AdoptedLock, AdoptedOpen, Applied, Apply, ApplyArgs,
-    Changed, GrantArgs, Granted, Hello, HelloArgs, Kept, Known, MetaArgs, Named, NamesArgs, NamesMade,
-    Node, Page, Proceed, Recall, ReleaseArgs, Released, RenewArgs, Renewed, Room, SyncArgs, Synced,
+    Changed, GrantArgs, Granted, Hello, HelloArgs, Kept, Known, MetaArgs, Named, NamesArgs,
+    NamesMade, Node, Page, Proceed, Recall, ReleaseArgs, Released, RenewArgs, Renewed, Room,
+    SyncArgs, Synced,
 };
 pub use refused::{NAME_MOST, name_refused};
 

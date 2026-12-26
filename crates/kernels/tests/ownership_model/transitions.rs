@@ -683,7 +683,15 @@ impl World {
         }) {
             let (applied, kept) = self.set_aside(owner);
             let upto = upto.0;
-            self.reply(owner, Msg::Synced { h, upto, applied, kept });
+            self.reply(
+                owner,
+                Msg::Synced {
+                    h,
+                    upto,
+                    applied,
+                    kept,
+                },
+            );
         }
     }
 
@@ -1748,7 +1756,10 @@ impl World {
             },
             // Room first, as the link does.
             Msg::Synced {
-                upto, applied, kept, ..
+                upto,
+                applied,
+                kept,
+                ..
             } => {
                 for (number, blocks, inodes) in kept {
                     let event = holder::Event::Roomed {
