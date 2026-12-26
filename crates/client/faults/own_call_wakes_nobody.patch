@@ -1,11 +1,13 @@
 A grant taken back inside a call starts to go only when the sender next looks.
 client: link::tests::a_call_that_takes_a_grant_back_wakes_the_sender
+diff --git a/crates/client/src/owner.rs b/crates/client/src/owner.rs
+index 7448bb01..df87fe35 100644
 --- a/crates/client/src/owner.rs
 +++ b/crates/client/src/owner.rs
-@@ -284,7 +284,6 @@
-         let now = owes(state.owned.holder());
-         // A lock listed owes nothing; one unlisted may let a grant go.
-         if (now.0, now.1, now.2) != (given, wanted, end) || now.3 < locks {
+@@ -340,7 +340,6 @@ impl Owner {
+             || now.3 < locks
+             || drained(state.owned.holder()) != waited
+         {
 -            self.stir(state);
          }
          Ok(answer)

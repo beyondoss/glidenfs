@@ -1,5 +1,7 @@
 D1: a grant goes while a request under it is running.
 verus: refused
+diff --git a/crates/kernels/src/ownership/holder/grants.rs b/crates/kernels/src/ownership/holder/grants.rs
+index a4480a97..88476b5d 100644
 --- a/crates/kernels/src/ownership/holder/grants.rs
 +++ b/crates/kernels/src/ownership/holder/grants.rs
 @@ -361,7 +361,7 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
@@ -10,4 +12,4 @@ verus: refused
 +    if under(&h.crossings, &h.grants[i].node) && number.0 == 0 {
          return (h, Tell::Done);
      }
-     if !h.grants[i].drained || !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0
+     if (!h.grants[i].drained && h.grants[i].opens > 0) || !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0

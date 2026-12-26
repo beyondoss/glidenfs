@@ -1,11 +1,13 @@
 D1, F7: a crossing is sent with its own grant still held.
 tests: a_crossing_is_not_sent_while_its_own_grant_is_held
+diff --git a/crates/kernels/src/ownership/holder/call.rs b/crates/kernels/src/ownership/holder/call.rs
+index c5e597c3..f1e8e0f2 100644
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -486,9 +486,6 @@
+@@ -579,9 +579,6 @@ fn cross(h: Holder, id: CrossId, names: Vec<Node>, behind: bool, cause: Cause, n
          forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == h.grants@[i].opens,
  {
-     let (h, gave) = give_up(h, &names, cause, now);
+     let (h, gave) = give_up(h, &names, behind, cause, now);
 -    if gave {
 -        return (h, Answer::Wait);
 -    }

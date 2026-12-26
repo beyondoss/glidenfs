@@ -1,9 +1,11 @@
 A give-back the kernel would refuse is owed: the link asks for it without a pause.
 verus: refused
 tests: a_give_back_held_back_by_a_request_is_not_due
+diff --git a/crates/kernels/src/ownership/holder/due.rs b/crates/kernels/src/ownership/holder/due.rs
+index b761def1..f810fb8a 100644
 --- a/crates/kernels/src/ownership/holder/due.rs
 +++ b/crates/kernels/src/ownership/holder/due.rs
-@@ -118,10 +118,7 @@
+@@ -124,10 +124,7 @@ pub open spec fn grant_due(h: Holder, g: Held, now: int) -> Seq<Due> {
              seq![]
          } else if !g.adopted {
              seq![Due::Adopt { number: g.number }]
@@ -15,8 +17,8 @@ tests: a_give_back_held_back_by_a_request_is_not_due
              seq![Due::GiveBack { number: g.number }]
          } else {
              seq![]
-@@ -313,10 +310,7 @@
-             if !unsent(&h.entries, grant.number) {
+@@ -321,10 +318,7 @@ pub fn due(h: &Holder, clock: Clock) -> (result: Vec<Due>)
+             } else if !unsent(&h.entries, grant.number) {
                  if !grant.adopted {
                      due.push(Due::Adopt { number: grant.number });
 -                } else if h.lend.0 <= clock.now.0 && at.0 <= clock.now.0 - h.lend.0 && !under(
