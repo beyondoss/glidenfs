@@ -1,0 +1,15 @@
+The server is not told that an owner was put in the line for a slot.
+server: nfs::tests::owners::names::waiting_in_line_is_not_held_against_an_owner
+diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
+index e8ae7413..92bc286b 100644
+--- a/crates/glidenfs/src/owner/apply.rs
++++ b/crates/glidenfs/src/owner/apply.rs
+@@ -662,7 +662,7 @@ impl super::Table {
+         let claimed = self.held.claim(owner, sandbox, now, self.server.lease);
+         if claimed {
+             self.step(Event::Claimed { owner }, now);
+-        } else if self.held.in_line(sandbox) {
++        } else if self.held.in_line(sandbox) && now.0 == u64::MAX {
+             self.step(Event::Queued { owner }, now);
+         }
+         claimed

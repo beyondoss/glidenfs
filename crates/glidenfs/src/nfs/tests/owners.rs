@@ -142,6 +142,11 @@ impl Fixture {
 
     /// LOOKUP `v000`, `lent`: a plain client looking into the lent folder.
     pub(super) fn look_into_lent(&self, client: &mut Client) -> Result<Status> {
+        self.look_into(client, "lent")
+    }
+
+    /// The same, of the root's folder `name`.
+    pub(super) fn look_into(&self, client: &mut Client, name: &str) -> Result<Status> {
         client.slot_serial += 1;
         let mut call = Output::default();
         call.words(&[0, 1, 5, 53]);
@@ -149,7 +154,7 @@ impl Fixture {
         call.words(&[client.slot_serial, 0, 0, 0, 24, 15]);
         call.opaque(b"v000")?;
         call.word(15);
-        call.opaque(b"lent")?;
+        call.opaque(name.as_bytes())?;
         // GETATTR of the type, inside the folder.
         call.words(&[9, 1, 2]);
         let mut reply = Output::default();

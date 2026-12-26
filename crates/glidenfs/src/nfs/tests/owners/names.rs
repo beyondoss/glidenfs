@@ -360,6 +360,51 @@ fn a_repeat_that_goes_on_still_loses_its_slot() -> Result<()> {
     Ok(())
 }
 
+/// Audit 12 C1: an owner in line for a slot is not overdue while it waits,
+/// though its folder is wanted for longer than a lease. With the slot, what it
+/// repeats is its for two leases and no more, however it goes on.
+#[test]
+fn waiting_in_line_is_not_held_against_an_owner() -> Result<()> {
+    let ninth = NAMES_HELD;
+    let (fixture, mut holders) = restarted(NAMES_HELD + 1)?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    let mut plain = fixture.client(2, b"plain")?;
+    let mut ask = || fixture.look_into(&mut plain, &format!("d{ninth}"));
+    let fenced = || -> Result<bool> {
+        let table = crate::sync::lock(&owners.table)?;
+        let of = OwnerId(owner(ninth));
+        let log = table.server.logs.iter().find(|log| log.owner == of);
+        Ok(log.ok_or(SERVERFAULT)?.fenced.is_some())
+    };
+    let held = grant(&fixture, &mut holders, ninth)?;
+    for n in 0..NAMES_HELD {
+        assert_eq!(page(&fixture, &mut holders, n, 0, false, 1)?, OK, "{n}");
+    }
+    assert_eq!(ask()?, DELAY);
+    // A lease in line, at the end of which the slots are still taken.
+    for _ in 0..2 {
+        owners.pass_for_test(Millis(45_000));
+        assert_eq!(grant(&fixture, &mut holders, ninth)?, held);
+        assert_eq!(page(&fixture, &mut holders, ninth, 0, true, 8)?, DELAY);
+        assert_eq!(ask()?, DELAY);
+        assert!(!fenced()?, "waiting in line");
+    }
+    owners.tick(&fixture.export);
+    assert_eq!(page(&fixture, &mut holders, ninth, 0, true, 8)?, OK);
+    for seq in 1..=4 {
+        assert_eq!(
+            apply(&fixture, &mut holders, ninth, held, seq)?,
+            OK,
+            "{seq}"
+        );
+        owners.pass_for_test(Millis(45_000));
+        owners.tick(&fixture.export);
+        assert_eq!(ask()?, DELAY);
+    }
+    assert_eq!(apply(&fixture, &mut holders, ninth, held, 5)?, GRACE);
+    Ok(())
+}
+
 /// Audit 12 C1: names at a position no holder's log reaches are refused.
 #[test]
 fn names_far_past_the_mark_are_refused() -> Result<()> {
