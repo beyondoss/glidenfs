@@ -1,12 +1,12 @@
 tests: scenarios::limits
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -559,7 +559,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
-     };
-     match asked.kind {
-         Kind::Change { bytes, takes: _, keeps } => {
--            if h.entries.len() > 0 && (full(&h, bytes) || log_end(&h).0 == u64::MAX) {
-+            if h.entries.len() > 0 && ((full(&h, bytes) && bytes == 0) || log_end(&h).0 == u64::MAX) {
-                 if h.base.0 == u64::MAX {
-                     return (h, Answer::Wait);
-                 }
+@@ -805,7 +805,7 @@
+     // What waits is asked again, so it must take nothing from the grant: every
+     // reason to wait comes before the spend.
+     if let Kind::Change { bytes, .. } = asked.kind {
+-        if h.entries.len() > 0 && (full(&h, bytes) || log_end(&h).0 == u64::MAX) {
++        if h.entries.len() > 0 && ((full(&h, bytes) && bytes == 0) || log_end(&h).0 == u64::MAX) {
+             if h.base.0 == u64::MAX {
+                 return (h, Answer::Wait);
+             }

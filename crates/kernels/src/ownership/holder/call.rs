@@ -476,6 +476,7 @@ fn give_up(h: Holder, names: &Vec<Node>, behind: bool, cause: Cause, now: Millis
         same_held(result.0.grants@, h.grants@),
         !result.1 ==> result.0.grants@ == h.grants@,
         forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == h.grants@[i].opens,
+        forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).room == h.grants@[i].room,
         // Every grant in its way goes back, and then no write back is waited
         // for if `behind`.
         forall|i: int|
@@ -495,6 +496,7 @@ fn give_up(h: Holder, names: &Vec<Node>, behind: bool, cause: Cause, now: Millis
             h == (Holder { grants: h.grants, given: h.given, ..start }),
             same_held(h.grants@, before),
             forall|k: int| 0 <= k < before.len() ==> (#[trigger] h.grants@[k]).opens == before[k].opens,
+            forall|k: int| 0 <= k < before.len() ==> (#[trigger] h.grants@[k]).room == before[k].room,
             !any ==> h.grants@ == before,
             forall|k: int| i <= k < before.len() ==> #[trigger] h.grants@[k] == before[k],
             forall|k: int|
@@ -580,6 +582,7 @@ fn cross(h: Holder, id: CrossId, names: Vec<Node>, behind: bool, cause: Cause, n
         same_held(result.0.grants@, h.grants@),
         result.0.lost == h.lost,
         forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).opens == h.grants@[i].opens,
+        forall|i: int| 0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).room == h.grants@[i].room,
 {
     let (h, gave) = give_up(h, &names, behind, cause, now);
     if gave {
@@ -718,6 +721,10 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
             &&& result.0.entries@.last().keeps == keeps
         }),
         !(asked.kind is Change && result.1 is Local) ==> result.0.keeps == h.keeps,
+        // A write that waits or goes to the server takes no room: asked again
+        // and again, it leaves the grant as it was.
+        asked.kind is Change && !(result.1 is Local) ==> forall|i: int|
+            0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).room == h.grants@[i].room,
         // Nothing that changes state goes to the server except held, after
         // the log.
         !h.lost && !(asked.kind is Read || asked.kind is Unlock) ==> !(result.1 is Server),
@@ -799,6 +806,24 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         });
         return (h, answer);
     }
+    // What waits is asked again, so it must take nothing from the grant: every
+    // reason to wait comes before the spend.
+    if let Kind::Change { bytes, .. } = asked.kind {
+        if h.entries.len() > 0 && (full(&h, bytes) || log_end(&h).0 == u64::MAX) {
+            if h.base.0 == u64::MAX {
+                return (h, Answer::Wait);
+            }
+            let upto = Position(h.base.0 + 1);
+            return (wants(h, upto), Answer::Wait);
+        }
+        if log_end(&h).0 == u64::MAX || bytes > u64::MAX - h.bytes {
+            return (h, Answer::Wait);
+        }
+    }
+    // What is being adopted takes every lock on a linked file.
+    if matches!(asked.kind, Kind::Lock { .. }) && linked && going_back(&h.grants) {
+        return (h, Answer::Wait);
+    }
     let cost = cost(asked.kind);
     // More than the grant has left: through the server, like the rest.
     let at = held(&h.grants, number);
@@ -838,16 +863,6 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
     };
     match asked.kind {
         Kind::Change { bytes, takes: _, keeps } => {
-            if h.entries.len() > 0 && (full(&h, bytes) || log_end(&h).0 == u64::MAX) {
-                if h.base.0 == u64::MAX {
-                    return (h, Answer::Wait);
-                }
-                let upto = Position(h.base.0 + 1);
-                return (wants(h, upto), Answer::Wait);
-            }
-            if log_end(&h).0 == u64::MAX || bytes > u64::MAX - h.bytes {
-                return (h, Answer::Wait);
-            }
             let ghost before = h.entries@;
             let taken = Disk { blocks: cost.blocks, inodes: cost.inodes };
             let mut h = append(h, Entry { number, bytes, linked, keeps, takes: taken });
@@ -860,10 +875,6 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
             (h, Answer::Local)
         },
         Kind::Lock { id } => {
-            // What is being adopted takes every lock on a linked file.
-            if linked && going_back(&h.grants) {
-                return (h, Answer::Wait);
-            }
             let mut h = h;
             h.locks.push(Lock { id, number, linked });
             (h, Answer::Local)
