@@ -87,7 +87,14 @@ pub(crate) fn program(dir: &Path) -> io::Result<()> {
     forgotten()?;
     expect("given back", &first, &made, Some("rewritten"))?;
     expect("renamed elsewhere", &first, &moved, Some("moved"))?;
-    fs::remove_file(second.join("handles/sub/elsewhere"))?;
+    // Into another folder: the same file, found where it went.
+    fs::rename(
+        second.join("handles/sub/elsewhere"),
+        second.join("handles/moved-out"),
+    )?;
+    forgotten()?;
+    expect("moved to another folder", &first, &moved, Some("moved"))?;
+    fs::remove_file(second.join("handles/moved-out"))?;
     forgotten()?;
     expect("removed elsewhere", &first, &moved, None)?;
     println!("LENT handles, given back and changed elsewhere");

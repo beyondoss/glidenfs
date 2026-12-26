@@ -123,6 +123,9 @@ struct Known {
     fresh: Option<GrantId>,
     /// The text of a symbolic link, once known.
     target: Option<Vec<u8>>,
+    /// The kernel was told of it, so there may be a file handle of it: once
+    /// unused it is kept, not dropped. An earlier worker's nodes all count.
+    told: bool,
 }
 
 /// The nodes of one mount.
@@ -197,10 +200,11 @@ impl Tree {
                 tree.next = tree.next.max(record.id.0 + 1);
             }
             // Forgotten under an earlier worker: kept, as it kept them.
-            if record.lookups == 0 && record.id != ROOT {
+            if record.lookups == 0 && record.handle.is_some() && record.id != ROOT {
                 tree.kept.insert(record.id);
             }
             tree.hold(slot, record);
+            tree.known(record.id)?.told = true;
         }
         Ok(tree)
     }
@@ -220,6 +224,7 @@ impl Tree {
             filled: None,
             fresh: None,
             target: None,
+            told: false,
         };
         self.nodes.insert(record.id, known);
     }
@@ -731,6 +736,7 @@ impl Tree {
     /// Record that the kernel is being told of `node`, before the reply.
     pub fn looked_up(&mut self, node: NodeId) -> Result<()> {
         self.kept.remove(&node);
+        self.known(node)?.told = true;
         self.record(node, |record| record.lookups += 1)
     }
 
@@ -758,6 +764,11 @@ impl Tree {
             }
         }
         Ok(())
+    }
+
+    /// Whether the kernel was ever told of `node`.
+    pub fn was_told(&self, node: NodeId) -> bool {
+        self.nodes.get(&node).is_some_and(|known| known.told)
     }
 
     /// Whether `node` is kept after FORGET.

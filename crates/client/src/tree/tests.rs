@@ -442,7 +442,11 @@ fn a_forgotten_node_is_kept_for_its_handles() -> io::Result<()> {
     }
     assert!(tree.is_kept(kept) && tree.attr(kept).is_some());
     assert_eq!(tree.attr(gone), None);
-    assert!(Tree::open(&file)?.is_kept(kept));
+    let successor = Tree::open(&file)?;
+    assert!(successor.is_kept(kept) && successor.was_told(kept));
+    // Learnt and never told: it may be dropped when its grant goes.
+    let listed = tree.learn(ROOT, b"listed", Handle([4; 16]), named)?;
+    assert!(!tree.was_told(listed) && tree.was_told(kept));
     Ok(())
 }
 

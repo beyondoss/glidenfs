@@ -103,11 +103,17 @@ pub(super) fn grant_over(state: &State, chain: &Node) -> Option<GrantId> {
 impl State {
     /// Drop each of `nodes` that the kernel was never told of and nothing here
     /// wants: one named in a folder that is lent and listed stays, and so does
-    /// the listing. One kept after FORGET stays for its file handles. A folder left with no name of it is looked at again.
+    /// the listing. A folder left with no name of it is looked at again. One
+    /// the kernel was told of is kept for its file handles instead: it may
+    /// have been forgotten while it could not yet be, a change of it unsent.
     pub(crate) fn drop_unwanted(&mut self, mut nodes: Vec<NodeId>) -> tree::Result<()> {
         while let Some(node) = nodes.pop() {
+            if self.tree.was_told(node) {
+                self.tree.keep_forgotten(node)?;
+                continue;
+            }
             let lent = |folder| grant_over(self, &rule::chain(self, folder));
-            if self.tree.is_kept(node) || self.tree.wanted(node, lent) {
+            if self.tree.wanted(node, lent) {
                 continue;
             }
             let folders = self.tree.folders(node);
