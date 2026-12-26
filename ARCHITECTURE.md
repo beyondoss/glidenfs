@@ -2767,6 +2767,15 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   on. The time for trying again runs from the failure, not from the send.
 * **Large reads and writes** are split over slots, so several parts are at the
   server at once. Nothing is read ahead: the guest's kernel does that.
+* **An `O_APPEND` write** of a file the server has is a WRITE at offset
+  `u64::MAX` (`wire::APPEND`), which the server runs as `pwritev2(RWF_APPEND)`:
+  the kernel finds the end under the inode's lock, so no sandbox's append lands
+  over another's. NFS has no word for it, and a client that asked the length
+  first and wrote there lost appends to whoever wrote between. It is not
+  repeatable: a lost session with no reply, or a worker that died with one on
+  the way, fails it with `Indeterminate` rather than add the bytes twice. In a
+  lent folder the holder is the only writer and picks the offset itself. One
+  append over the server's `maxwrite` goes in parts.
 
 ## What would qualify a release?
 

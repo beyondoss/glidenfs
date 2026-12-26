@@ -44,3 +44,4 @@ client_a_loss_told_twice
 tree_a_hole_counted_as_written
 own_sync_thread_stays_known
 client_a_close_in_flight_is_believed
+client_append_offset_chosen_here
