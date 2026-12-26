@@ -208,11 +208,12 @@ impl Mount {
         crate::sync::lock(&self.programs).locked(id.0, owner, lock.pid);
         // A process's locks on a file are one set: what another of its opens
         // held of these bytes is this lock now.
-        for other in self.client.locals_of(|of| of == node.0) {
-            if other.id != id {
-                self.release_locks(&mut state, &other, owner, range(lock))?;
-            }
-        }
+        let others = self.client.locals_of(|of| of == node.0);
+        let cut = others
+            .iter()
+            .filter(|other| other.id != id)
+            .try_for_each(|other| self.release_locks(&mut state, other, owner, range(lock)));
+        self.client.lock_had(id, cut);
         Ok(Some(Reply::Data(Vec::new())))
     }
 

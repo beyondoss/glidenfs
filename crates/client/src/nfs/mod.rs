@@ -173,7 +173,8 @@ pub struct Limits {
     pub write: u32,
 }
 
-/// What went wrong and was recovered from.
+/// What went wrong and was recovered from. Each is read in the log: the line
+/// that tells of one carries its total, `<name>_total=N`.
 #[derive(Debug, Default)]
 pub struct Counts {
     /// Connections that failed.
@@ -200,6 +201,11 @@ pub struct Counts {
     pub recall_waits: AtomicU64,
     /// Locks given whose record at another open of the file could not be cut.
     pub uncut: AtomicU64,
+}
+
+/// One more of `count`: its new total, for the line that says so.
+pub(crate) fn counted(count: &AtomicU64) -> u64 {
+    count.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
 }
 
 /// A client of one export.
@@ -286,10 +292,11 @@ impl Client {
         if !lost.first {
             return;
         }
-        self.counts
-            .connection_errors
-            .fetch_add(1, Ordering::Relaxed);
+        let total = counted(&self.counts.connection_errors);
         let server = self.channel.server();
-        log(format_args!("connection to {server}: {}", lost.error));
+        log(format_args!(
+            "connection_errors_total={total}: connection to {server}: {}",
+            lost.error
+        ));
     }
 }

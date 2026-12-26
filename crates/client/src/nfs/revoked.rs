@@ -1,7 +1,7 @@
 //! State the server revoked (RFC 8881 §§8.5, 18.38, 18.48): SEQUENCE says
 //! some was, TEST_STATEID finds which, FREE_STATEID acknowledges the loss.
 use super::{
-    Client, Cred, Error, LockState, OpenId, OpenState, Result, Stateid, compound::Ops,
+    Client, Cred, Error, LockState, OpenId, OpenState, Result, Stateid, compound::Ops, counted,
     decide::Class,
 };
 use crate::log;
@@ -82,8 +82,11 @@ impl Client {
             ));
         }
         if newly {
-            self.counts.lost.fetch_add(1, Ordering::Relaxed);
-            log(format_args!("lost open {} or its lock: {why}", open.0));
+            log(format_args!(
+                "lost_total={}: lost open {} or its lock: {why}",
+                counted(&self.counts.lost),
+                open.0
+            ));
         }
     }
 

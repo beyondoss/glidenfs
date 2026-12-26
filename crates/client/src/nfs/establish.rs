@@ -4,6 +4,7 @@ use super::{
     Client, ClientId, Cred, Error, Limits, OpenState, Opened, Result, Session, SessionId, Unique,
     compound::{Ops, Results},
     conn::Call,
+    counted,
     decide::Class,
     session::{Answer, Backoff, Finished, Later, Patience},
 };
@@ -17,10 +18,7 @@ use glidenfs_wire::{
     status::{BAD_SESSION, COMPLETE_ALREADY, DELAY, OK, STALE_CLIENT},
     xdr::{Input, Output, Status},
 };
-use std::{
-    sync::atomic::Ordering,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// EXCHGID4_FLAG_CONFIRMED_R (§18.35.3): the server still knows the client.
 const CONFIRMED: u32 = 0x8000_0000;
@@ -122,9 +120,9 @@ impl Client {
     pub fn copied(&self, owner: Vec<u8>) -> Result<()> {
         let mut session = lock(&self.session);
         *lock(&self.owner) = owner;
-        self.counts.copies.fetch_add(1, Ordering::Relaxed);
         log(format_args!(
-            "this machine is a copy: it goes on under a name of its own"
+            "copies_total={}: this machine is a copy: it goes on under a name of its own",
+            counted(&self.counts.copies)
         ));
         if let Some(held) = session.as_mut() {
             lock(&self.disowned).push(held.id);
@@ -142,7 +140,10 @@ impl Client {
         if session.is_some_and(|s| s.id != old) {
             return Ok(());
         }
-        self.counts.recoveries.fetch_add(1, Ordering::Relaxed);
+        log(format_args!(
+            "recoveries_total={}: the server no longer has the session: establishing another",
+            counted(&self.counts.recoveries)
+        ));
         self.establish(&mut session)
     }
 

@@ -14,12 +14,13 @@
 use super::{
     Class, Client, Cred, Error, Node, OpenState, Opened, Result, Unique, Waiter,
     compound::Ops,
+    counted,
     open::{close_ops, opened},
     session::{Answer, Backoff, Finished, Later, Patience, Pending},
 };
 use crate::{log, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
-use std::{collections::HashSet, sync::atomic::Ordering, time::Instant};
+use std::{collections::HashSet, time::Instant};
 
 /// What an earlier process left.
 #[derive(Default)]
@@ -233,9 +234,11 @@ impl Client {
             |open: &Opened| open.state == OpenState::Pending && !unanswered.contains(&open.unique);
         for open in self.store.opens().into_iter().filter(orphan) {
             match self.close_orphan(&open) {
-                Ok(true) => {
-                    self.counts.orphans.fetch_add(1, Ordering::Relaxed);
-                }
+                Ok(true) => log(format_args!(
+                    "orphans_total={}: open {}: never answered, closed",
+                    counted(&self.counts.orphans),
+                    open.id.0
+                )),
                 Ok(false) => {
                     log(format_args!("open {}: never answered, dropped", open.id.0));
                 }

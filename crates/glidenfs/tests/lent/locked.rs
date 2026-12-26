@@ -329,7 +329,7 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
     let mut failed = Vec::new();
     fs::write(unlent, b"")?;
     fs::create_dir(a)?;
-    let cases: [(&str, &dyn Fn() -> io::Result<()>); 19] = [
+    let cases: [(&str, &dyn Fn() -> io::Result<()>); 20] = [
         ("mapped", &|| {
             let folder = made(a, "mapped")?;
             let at = (&*folder, &*b.join("mapped"), unlent);
@@ -387,6 +387,12 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
         }),
         ("records", &|| {
             records(&made(a, "records")?, &b.join("records"), unlent)
+        }),
+        // The lock is recorded, so it is had, whatever becomes of the cut of
+        // another open's record (ARCHITECTURE.md, "Record locks").
+        ("uncut", &|| {
+            let folder = made(a, "uncut")?;
+            unflushed("uncut", &folder, &b.join("uncut"), unlent)
         }),
         ("across", &|| {
             across_the_lending(&made(a, "across")?, &b.join("across"), unlent)

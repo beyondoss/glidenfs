@@ -10,7 +10,7 @@ use super::{later::Later, rule::Forgotten};
 use crate::{
     fuse::{self, Notifier},
     log,
-    nfs::Client,
+    nfs::{self, Client},
     owner::Owner,
     sync::lock,
     syncer::{self, Asking, Line},
@@ -21,7 +21,6 @@ use std::{
     io,
     sync::{
         Arc, Mutex,
-        atomic::Ordering,
         mpsc::{self, Sender},
     },
     thread,
@@ -143,9 +142,9 @@ impl Pages {
         let (owner, client) = (Arc::clone(owner), Arc::clone(client));
         let started = thread::Builder::new().spawn(move || {
             let waits = || {
-                client.counts.recall_waits.fetch_add(1, Ordering::Relaxed);
                 log(format_args!(
-                    "lent: grant {} is not given back: writes are still out",
+                    "lent: recall_waits_total={}: grant {} is not given back: writes are still out",
+                    nfs::counted(&client.counts.recall_waits),
                     number.0
                 ));
             };

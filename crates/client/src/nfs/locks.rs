@@ -5,6 +5,7 @@ use super::{
     Client, ClientId, Error, LockOwner, LockState, Locks, OpenId, OpenState, Opened, Request,
     Result, Stateid,
     compound::Ops,
+    counted,
     open::{Target, stateid},
 };
 use crate::log;
@@ -16,7 +17,7 @@ use glidenfs_wire::{
     status::{BAD_STATE, DENIED, OK},
     xdr::Status,
 };
-use std::sync::atomic::Ordering;
+use std::fmt;
 
 /// Every byte.
 pub const ALL: Range = Range {
@@ -202,6 +203,21 @@ fn locku_ops(handle: &[u8], lock: Stateid, range: Range) -> Result<Ops> {
 }
 
 impl Client {
+    /// What became of cutting `open`'s newly recorded lock from the other
+    /// opens' records of its owner. Once recorded, the program has the lock,
+    /// whoever keeps it: what another open still says of it is a record too
+    /// many, the safe side, and the next unlock cuts it again. So a cut that
+    /// failed, or has to wait, is counted and said, not the lock's failure.
+    pub(crate) fn lock_had(&self, open: OpenId, cut: std::result::Result<(), impl fmt::Debug>) {
+        if let Err(e) = cut {
+            log(format_args!(
+                "uncut_total={}: open {}: locked, another open's record of it not cut: {e:?}",
+                counted(&self.counts.uncut),
+                open.0
+            ));
+        }
+    }
+
     /// An owner's locks of a file are one set, under whichever open each was
     /// taken: what it locked or released through `open` is no longer what its
     /// other opens of the file say they hold.
@@ -257,16 +273,8 @@ impl Request<'_> {
         match recorded {
             // Closed while the lock was on its way.
             Ok(true) => {
-                // Granted and recorded, so the program has the lock. What
-                // another open still says of it is a record too many, the
-                // safe side, and the next unlock cuts it again.
-                if let Err(e) = client.elsewhere_cut(open, &held.handle, owner, range) {
-                    client.counts.uncut.fetch_add(1, Ordering::Relaxed);
-                    log(format_args!(
-                        "open {}: locked, another open's record of it not cut: {e}",
-                        open.0
-                    ));
-                }
+                let cut = client.elsewhere_cut(open, &held.handle, owner, range);
+                client.lock_had(open, cut);
                 Ok(())
             }
             Ok(false) => Err(Error::NotOpen),
