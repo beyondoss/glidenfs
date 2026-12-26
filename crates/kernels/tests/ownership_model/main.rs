@@ -30,6 +30,7 @@ use glidenfs_kernels::ownership::{
     asks::Asks,
     holder::{self, Answer, Clock, Due, Holder, Kind, Saved},
     room::Takes,
+    server,
 };
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
@@ -821,6 +822,15 @@ impl Model for Owned {
         if w.left.restarts > 0 {
             out.push(Action::Restart);
         }
+        if w.left.dropped_names > 0 {
+            out.extend(w.repeating.keys().copied().map(Action::DropNames));
+        }
+        if w.left.queued_names > 0 {
+            let waits =
+                |log: &&server::Log| matches!(log.names, server::Names::Wanted) && !log.seated;
+            let owners = w.server.logs.iter().filter(waits);
+            out.extend(owners.map(|log| Action::QueueNames(id_of(log.owner))));
+        }
         if w.left.drifts > 0 {
             out.push(Action::Drift);
         }
@@ -997,6 +1007,9 @@ impl Model for Owned {
             Property::sometimes(RESTARTED_OPEN, |_, w: &World| {
                 w.together & RESTART_OPEN != 0
             }),
+            Property::sometimes(DROPPED, |_, w: &World| {
+                w.together & DROPPED_PART_WAY != 0 && w.holders[0].h.base.0 == 2
+            }),
             Property::sometimes(RENEWED_GONE, |_, w: &World| w.together & RENEW_GONE != 0),
             Property::sometimes(REPLY_LOST, |_, w: &World| {
                 w.together & WELCOME_RECALLED != 0
@@ -1020,6 +1033,8 @@ const RENEW_GONE: u8 = 8;
 const WELCOME_RECALLED: u8 = 16;
 const WELCOME_DROP: u8 = 32;
 const WELCOME_DUP: u8 = 64;
+const DROPPED_PART_WAY: u8 = 128;
+const DROPPED: &str = "a repeat dropped part way still runs every change";
 const LAPSED_AFTER_CRASH: &str = "a lease runs out after the worker's death";
 const RESTARTED_ACROSS: &str = "the server restarts with a rename not yet made";
 const RESTARTED_OPEN: &str = "the server restarts with a file open";

@@ -164,10 +164,9 @@ pub(crate) struct Table {
     /// with the owner's log, so that dropping one waits for nobody.
     pub(crate) partial: HashMap<OwnerId, replay::Names>,
     /// The repeats under way since a restart, each of an owner whose names
-    /// were looked up: what they say, or `None` where that was dropped and the
-    /// holder is to send its names again. One with any keeps its slot of
-    /// `held` until the repeat is over.
-    pub(crate) replays: HashMap<OwnerId, Option<Arc<applied::Recovery>>>,
+    /// were looked up: what they say. Dropped with [`Table::drop_replay`]. One
+    /// with any keeps its slot of `held` until the repeat is over.
+    pub(crate) replays: HashMap<OwnerId, Arc<applied::Recovery>>,
     /// The owners each sandbox announced a sleep of, the latest last.
     sleepers: HashMap<Principal, Vec<OwnerId>>,
 }

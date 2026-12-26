@@ -1,0 +1,17 @@
+Names dropped are not wanted again: changes run with nothing of what they
+said (audit 12 A12-1).
+verus: refused
+tests: a_restarted_server_says_so_until_a_change_runs
+diff --git a/crates/kernels/src/ownership/server/names.rs b/crates/kernels/src/ownership/server/names.rs
+index 91f014de..dd73364c 100644
+--- a/crates/kernels/src/ownership/server/names.rs
++++ b/crates/kernels/src/ownership/server/names.rs
+@@ -101,7 +101,7 @@ pub(super) fn dropped(s: Server, owner: OwnerId) -> (result: Server)
+                 ==> result.logs@[k].names is Wanted,
+         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.logs@, o),
+ {
+-    mark(s, owner, Some(Names::Wanted), false)
++    mark(s, owner, None, false)
+ }
+ 
+ /// The owner has a slot: it has had its turn.

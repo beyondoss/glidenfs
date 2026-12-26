@@ -19,7 +19,7 @@ use super::{
     Event, disjoint, ending, explained, folders, has_owner, inv, kept, numbered, positions,
     replaying, rival, running, sound, told, unique,
 };
-use super::{Grant, Log, Out, Reply, Server};
+use super::{Grant, Log, Names, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::overlapping;
 use crate::ownership::room::saved;
@@ -631,7 +631,8 @@ fn greet(
     if newer && log.durable.0 < log.applied.0 {
         return (s, Out { reply: Reply::Flush { owner, upto: log.applied }, proceed: none });
     }
-    assert(log.replaying == replaying(s.logs@, owner)) by {
+    let restarted = !matches!(log.names, Names::Done);
+    assert(restarted == replaying(s.logs@, owner)) by {
         assert forall|k: int|
             0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner implies k == i by {
             if k < i {
@@ -656,7 +657,7 @@ fn greet(
     if newer {
         s.recalled = recall_all(&s.grants, s.recalled, owner);
     }
-    (s, Out { reply: Reply::Greeted { boot, upto, restarted: log.replaying }, proceed: none })
+    (s, Out { reply: Reply::Greeted { boot, upto, restarted }, proceed: none })
 }
 
 /// Replacing a row without touching how far it got leaves what runs running.

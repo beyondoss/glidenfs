@@ -12,7 +12,7 @@ use glidenfs_kernels::ownership::redo::{
     Cause, Class, Did, Looked, Mark, Name, Reached, Redo, Replay, Shows, Touch, batch_end, cut,
     done, postpone, step,
 };
-use glidenfs_kernels::ownership::{NodeId, Position};
+use glidenfs_kernels::ownership::{CAP_ENTRIES, NodeId, Position, redo::names_within};
 
 /// One entry against objects and their names.
 #[derive(Clone, Copy)]
@@ -294,4 +294,13 @@ fn only_what_runs_again_the_same_is_postponed() {
             }
         }
     }
+}
+
+/// Audit 12 C1: NAMES name no position past what a holder can have unsaved.
+#[test]
+fn names_past_a_holders_cap_are_refused() {
+    let within =
+        |last, mark, applied| names_within(Position(last), Position(mark), Position(applied));
+    assert!(within(CAP_ENTRIES + 7, 7, 3) && within(CAP_ENTRIES + 7, 3, 7));
+    assert!(!within(CAP_ENTRIES + 8, 7, 3) && !within(CAP_ENTRIES + 8, 3, 7));
 }

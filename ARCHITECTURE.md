@@ -2097,7 +2097,11 @@ starts its numbers from the clock, past any a lost one gave.
 recalled grant, its owner has one lease to make progress: a change of its log
 that ran, or a page of ADOPT that handed over something new. Progress starts the
 lease again, for at most five leases in all. RENEW, SEQUENCE, a change sent
-again and a repeated page are not progress.
+again and a repeated page are not progress. The clock does not run while the
+owner waits in line for its first slot for NAMES since the restart: each first
+page put behind other sandboxes starts every wait for its grants anew
+(`Event::Queued`). Once it has had a slot, or where only its own sandbox is in
+its way, nothing is forgiven, so nobody keeps a folder by queueing.
 
 An overdue owner lives and may still answer alone, so it is not ended at once:
 the answers that move its own clock, GRANT and RENEW, are refused (no other
@@ -2494,10 +2498,17 @@ until a name in the folder moves or goes or the grant ends.
   whatever its owner's log is doing: what it holds is kept beside the slots, not
   with the log, so dropping it waits for nobody. A holder of partial pages,
   told its count is wrong, starts again. Each change of a repeat that runs gives
-  the slot a lease more (`Turns::renew`); a repeat that runs nothing for one, or
-  whose changes are all postponed, loses what it kept. Its holder's next APPLY
-  is answered GRACE, it says HELLO again, is told the server restarted and sends
-  its names again; nothing it logged is lost. A repeat is over, and its data
+  the slot a lease more (`Turns::renew`), and two leases after the names are
+  looked up it is taken back however much ran (`turns::HOLD_LEASES`): how long a
+  repeat is is its holder's to say. A repeat that runs nothing for a lease,
+  whose changes are all postponed, or that is out of time, loses what it kept:
+  the kernel's log is told the names are wanted again (`Event::Dropped`). Its
+  holder's next APPLY is answered GRACE, it says HELLO again, is told the server
+  restarted and sends its names again; nothing it logged is lost, and what ran
+  stays run. Both answers come from one field of the log (`server::Names`), so
+  GRACE is only given where HELLO says restarted. NAMES that name a position
+  more than 20,000 past the mark or what has run is refused INVAL
+  (`owner_names_too_far`): no holder's log reaches it. A repeat is over, and its data
   dropped, once a change past the mark and its batch has run or none is left to
   (`redo::ran`). While the server is looking names up the slot stays with them,
   however long the disk takes (`Turns::work`): that is the server's work, which
@@ -2510,10 +2521,10 @@ until a name in the folder moves or goes or the grant ends.
   whoever has waited longest ([`turns.rs`](crates/kernels/src/turns.rs)); one
   dropped joins at the back. Its place is kept while it asks again within a
   lease, so every one that does is served once the slots ahead of it are free.
-  A sandbox keeps its one slot for as long as its repeat goes on, at worst a
-  change a lease, so eight sandboxes doing that together delay the others'
-  recovery for as long as their logs last. The line holds at most one entry for
-  each sandbox.
+  A sandbox keeps its one slot for at most a lease before its names are looked
+  up and two after, plus the lookup going on at either end, so whoever waits is
+  delayed by at most that for each sandbox ahead. The line holds at most one
+  entry for each sandbox.
 * A call from a client that has said no HELLO on the connection is refused
   STALE_CLIENTID.
 * META lists a lent folder in pages, a folder before what is in it.

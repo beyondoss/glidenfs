@@ -13,15 +13,15 @@
 //! ends, so the slot stays with them: a second axiom ends the work within
 //! [`WORK`] units, longer than a lease. A holder that gets further is renewed
 //! (`renew`: the server after its lookup, and after each change of the repeat),
-//! which gives it a lease more: a third axiom renews one holding [`RENEWS`]
-//! times at most, since a log is finite.
+//! which gives it a lease more, as often as it likes: how long a log is is its
+//! holder's to say. What bounds it is the kernel's [`HOLD_LEASES`].
 //!
 //! Bounds: two slots, one honest sandbox with one owner and three others, a
-//! lease of two units, work of three, one renewal. Time stops once the honest one is served or has waited
-//! past [`BOUND`].
+//! lease of two units, work of three. Time stops once the honest one is served
+//! or has waited past [`BOUND`].
 use glidenfs_kernels::{
     ownership::{Millis, OwnerId, Principal},
-    turns::Turns,
+    turns::{HOLD_LEASES, Turns},
 };
 use stateright::{Checker, Model, Property};
 use std::collections::BTreeMap;
@@ -31,10 +31,10 @@ const OTHERS: u8 = 3;
 const LEASE: Millis = Millis(2);
 /// Units of time the server's work may take: past a lease.
 const WORK: u64 = 3;
-const RENEWS: u8 = 1;
-/// Units of time the honest one may wait: a lease and the work for each time a
-/// slot is got or renewed, for each of the others and for itself.
-const BOUND: u64 = (OTHERS as u64 + 1) * (RENEWS as u64 + 1) * (LEASE.0 + WORK);
+/// Units of time the honest one may wait. A slot is held for at most a lease
+/// before its first renewal, [`HOLD_LEASES`] after it, and the work going on at
+/// either end; that, for each of the others and for itself.
+const BOUND: u64 = (OTHERS as u64 + 1) * ((1 + HOLD_LEASES) * LEASE.0 + 2 * WORK);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct World {
@@ -43,8 +43,6 @@ struct World {
     /// Whose names the server is working on, and since when: they are in its
     /// memory.
     working: BTreeMap<u8, u64>,
-    /// How often each holder has been renewed since it got its slot.
-    renewed: BTreeMap<u8, u8>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -87,7 +85,6 @@ impl Model for Line {
             turns: Turns::new(SLOTS),
             now: 0,
             working: BTreeMap::new(),
-            renewed: BTreeMap::new(),
         }]
     }
 
@@ -102,7 +99,7 @@ impl Model for Line {
             if !w.working.contains_key(&n) {
                 actions.extend([Action::Finish(n), Action::Work(n)]);
             }
-            if holds(w, n) && w.renewed.get(&n).copied().unwrap_or(0) < RENEWS {
+            if holds(w, n) {
                 actions.push(Action::Renew(n));
             }
         }
@@ -115,14 +112,13 @@ impl Model for Line {
             Action::Ask(n) => claim(&mut next.turns, n, next.now),
             Action::Finish(n) => next.turns.release(owner(n)),
             Action::Work(n) => {
-                if next.turns.work(owner(n)) {
+                if next.turns.work(owner(n), Millis(next.now), LEASE) {
                     next.working.insert(n, next.now);
                 }
             }
             Action::Renew(n) => {
                 if next.turns.renew(owner(n), Millis(next.now)) {
                     next.working.remove(&n);
-                    *next.renewed.entry(n).or_default() += 1;
                 }
             }
             Action::End(n) => {
@@ -148,16 +144,6 @@ impl Model for Line {
                 }
             }
         }
-        // A slot got anew is renewed anew.
-        let gone: Vec<u8> = next
-            .renewed
-            .keys()
-            .copied()
-            .filter(|&n| !holds(&next, n))
-            .collect();
-        for n in gone {
-            next.renewed.remove(&n);
-        }
         (next != *w).then_some(next)
     }
 
@@ -182,7 +168,10 @@ impl Model for Line {
                     .all(|&n| w.turns.held().iter().any(|turn| turn.owner == owner(n)))
             }),
             Property::sometimes("a renewed holder is past a lease", |_, w: &World| {
-                w.now > LEASE.0 && w.renewed.values().any(|&n| n > 0)
+                w.turns
+                    .held()
+                    .iter()
+                    .any(|turn| turn.since.is_some_and(|since| w.now > since.0 + LEASE.0))
             }),
             Property::sometimes("work outlasts a lease", |_, w: &World| {
                 w.working.values().any(|&since| w.now >= since + LEASE.0)
@@ -198,4 +187,21 @@ impl Model for Line {
 fn a_waiting_owner_is_served_within_a_bound() {
     let checker = Line.checker().spawn_bfs().join();
     checker.assert_properties();
+}
+
+/// Audit 12 C1: a holder renewed every lease without end loses its slot all the
+/// same, [`HOLD_LEASES`] after the first.
+#[test]
+fn a_renewed_holder_is_taken_back() {
+    let mut turns = Turns::new(1);
+    assert!(turns.claim(owner(1), Principal(1), Millis(0), LEASE));
+    let end = HOLD_LEASES * LEASE.0;
+    for now in 0..end {
+        assert!(turns.renew(owner(1), Millis(now)));
+        assert!(turns.stale(Millis(now), LEASE).is_empty(), "{now}");
+    }
+    assert!(turns.renew(owner(1), Millis(end)));
+    assert_eq!(turns.stale(Millis(end), LEASE), [owner(1)]);
+    assert!(!turns.claim(owner(1), Principal(1), Millis(end), LEASE));
+    assert!(!turns.work(owner(1), Millis(end), LEASE));
 }

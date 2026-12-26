@@ -22,6 +22,8 @@ pub const SERVERFAULT: u32 = 10006;
 pub const DELAY: u32 = 10008;
 /// NFS4ERR_DENIED.
 pub const DENIED: u32 = 10010;
+/// NFS4ERR_GRACE.
+pub const GRACE: u32 = 10013;
 /// NFS4ERR_STALE_CLIENTID.
 pub const STALE_CLIENTID: u32 = 10022;
 /// NFS4ERR_NO_GRACE.

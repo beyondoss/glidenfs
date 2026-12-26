@@ -1,0 +1,17 @@
+The clock of a recalled grant runs against an owner that waits in line for a
+slot, and it is ended with its unsynced changes (audit 12 L12-2).
+verus: refused
+tests: waiting_in_line_is_not_held_against_an_owner
+diff --git a/crates/kernels/src/ownership/server/names.rs b/crates/kernels/src/ownership/server/names.rs
+index 91f014de..3a006089 100644
+--- a/crates/kernels/src/ownership/server/names.rs
++++ b/crates/kernels/src/ownership/server/names.rs
+@@ -165,7 +165,7 @@ pub(super) fn queued(s: Server, owner: OwnerId, now: Millis) -> (result: Server)
+             }
+         }
+     }
+-    if s.logs[i].seated {
++    if s.logs[i].seated || !s.logs[i].seated {
+         return s;
+     }
+     restarted_waits(s, owner, now)

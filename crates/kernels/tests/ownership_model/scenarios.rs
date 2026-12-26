@@ -1,11 +1,12 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ACROSS, ALONE, ASIDE, BACK, CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DURABLE,
-    ENDED, FORGOTTEN, FULL, GIVEN_BACK, HANDED, HANDED_KEPT, KEPT, LAPSED, LAPSED_AFTER_CRASH,
-    LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST, OPEN, PAST, RACED, REBOOTED, RECOVERED,
-    REMOUNTED, RENEWED_GONE, REOPENED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS,
-    RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO, check,
+    ACROSS, ALONE, ASIDE, BACK, CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DROPPED,
+    DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HANDED, HANDED_KEPT, KEPT, LAPSED,
+    LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST, OPEN, PAST, RACED,
+    REBOOTED, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPLAYED, REPLY_LOST, RESTARTED,
+    RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO,
+    check,
 };
 use glidenfs_kernels::ownership::room::{Takes, takes};
 
@@ -219,6 +220,29 @@ fn restart_and_reconnect_with_room() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, DURABLE]);
+}
+
+/// The server restarts, and drops what it made of the names with the repeat
+/// under way and once more in the line for a slot: the holder is refused GRACE,
+/// says HELLO, sends them again, and every change runs once (audit 12 A12-1,
+/// N-2). The NAMES round itself is one step; its pages and lookup are not
+/// modelled.
+#[test]
+fn a_repeat_dropped_part_way() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        restarts: 1,
+        dropped_names: 1,
+        queued_names: 1,
+        slow: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, DROPPED]);
 }
 
 /// Pauses with and without the announcement; the holder's clock misses the

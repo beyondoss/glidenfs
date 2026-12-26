@@ -17,7 +17,7 @@ use super::list::{find_log, listed_asleep};
 #[cfg(verus_keep_ghost)]
 use super::list::{no_more, pushed};
 use super::log::put;
-use super::{CLIENT_GRANTS, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Reply, Server};
+use super::{CLIENT_GRANTS, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Names, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use super::{disjoint, folders, has_owner, holding, inv, live};
 use crate::ownership::room::{Disk, Promise, client_spent, offer, promised, promised_to, spent};
@@ -411,7 +411,8 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
                     durable: floor,
                     failed: None,
                     flushing: false,
-                    replaying: false,
+                    names: Names::Done,
+                    seated: false,
                     unsaved: false,
                     ending: false,
                     lapsed: false,

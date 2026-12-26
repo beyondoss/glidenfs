@@ -2,14 +2,15 @@ An APPLY refused GRACE is only sent again, and a server that wants the names
 says so at HELLO alone (audit 11 L11-2).
 client: link::tests::an_apply_told_grace_says_hello_again
 diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
+index 1f5079bd..270a7c28 100644
 --- a/crates/client/src/link/talk.rs
 +++ b/crates/client/src/link/talk.rs
 @@ -1054,7 +1054,7 @@ impl Talk {
                              self.refused("APPLY", status, now);
                              // The server wants the names, as after a restart:
                              // HELLO says so.
--                            if status == GRACE {
-+                            if status == GRACE && status != GRACE {
+-                            if greets_for_names(status.0) {
++                            if greets_for_names(status.0) && status != status {
                                  self.on.greeting.again();
                              }
                          }

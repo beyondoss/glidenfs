@@ -101,6 +101,9 @@ mod grant;
 mod lend;
 mod list;
 mod log;
+mod names;
+#[cfg(verus_keep_ghost)]
+pub use names::queued_as;
 mod overdue;
 mod tidy;
 
@@ -110,7 +113,7 @@ pub use grant::refused_for;
 pub use lend::{Look, bars, lend, prefix, used_to};
 pub use overdue::{OVERDUE_LEASES, Stall};
 #[cfg(verus_keep_ghost)]
-pub use overdue::{grant_overdue, late, overdue};
+pub use overdue::{grant_overdue, holds, late, overdue};
 
 #[cfg(verus_keep_ghost)]
 pub use lend::{free, none_free};
@@ -121,6 +124,7 @@ use grant::{Ask, grant};
 #[cfg(verus_keep_ghost)]
 use list::holding_kept;
 use log::{adopt, change, finished, postponed, release, renew, restart, sync};
+use names::{claimed, dropped, named, queued};
 
 verus! {
 
@@ -193,8 +197,26 @@ pub struct Log {
     pub asked: Position,
     /// A flush its SYNC asked for is out: one at a time.
     pub flushing: bool,
-    /// The server restarted and has told no change of it to run since.
-    pub replaying: bool,
+    /// What a restarted server still needs of its holder before the log runs.
+    pub names: Names,
+    /// It has had a slot for its NAMES since the server started: from then on
+    /// a wait for one counts against it like any other ([`Event::Queued`]).
+    pub seated: bool,
+}
+
+/// Where a log stands with the names a restarted server asks for. A change is
+/// refused while they are wanted ([`Reply::NamesWanted`]), and HELLO says
+/// restarted until a change has been told to run, so a holder refused is
+/// always one that HELLO tells to send them.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Names {
+    /// Nothing is wanted: there was no restart, or the log runs again.
+    Done,
+    /// The holder is to send them: after a restart, or once what was made of
+    /// them was dropped.
+    Wanted,
+    /// They are looked up, and no change has been told to run yet.
+    Given,
 }
 
 /// An owner that announced a sleep, and the boot it did so in.
@@ -349,6 +371,15 @@ pub enum Event {
     /// A client that was waiting has gone.
     Gone { who: OwnerId },
     Restarted,
+    /// The names `owner` sent are looked up.
+    Named { owner: OwnerId },
+    /// What was made of `owner`'s names is dropped: it sends them again.
+    Dropped { owner: OwnerId },
+    /// `owner` has a slot for its names.
+    Claimed { owner: OwnerId },
+    /// `owner` asked for a slot for its names and was put in the line, behind
+    /// other sandboxes.
+    Queued { owner: OwnerId },
     GraceOver,
     /// Time passed.
     Tick,
@@ -382,6 +413,9 @@ pub enum Reply {
     /// server restarted and none of its changes has run since: it wants the
     /// names of the holder's log first.
     Greeted { boot: Boot, upto: Position, restarted: bool },
+    /// The change is not run: the server wants the names of the holder's log
+    /// first, and HELLO says restarted.
+    NamesWanted,
     /// HELLO of an owner nothing is held for: a new log would start at `upto`.
     Unknown { boot: Boot, upto: Position },
     /// The owner is somebody else's.
@@ -525,9 +559,16 @@ pub open spec fn in_the_way(grant: Grant, who: OwnerId, node: Seq<super::NodeId>
         && super::covers(node, grant.node@))
 }
 
-/// `owner`'s log is one a restarted server has told nothing of to run.
+/// HELLO of `owner` says restarted.
 pub open spec fn replaying(logs: Seq<Log>, owner: OwnerId) -> bool {
-    exists|i: int| 0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && logs[i].replaying
+    exists|i: int|
+        0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && !(logs[i].names is Done)
+}
+
+/// A change of `owner`'s is refused until it has sent its names.
+pub open spec fn wants(logs: Seq<Log>, owner: OwnerId) -> bool {
+    exists|i: int|
+        0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && logs[i].names is Wanted
 }
 
 /// The owner's row says it lapsed, or is already ending.
@@ -631,8 +672,33 @@ pub open spec fn explained_at(s: Server, event: Event, now: Millis, new: Seq<Gra
 }
 
 impl Server {
-    /// Whether `owner`'s log waits for the names its holder's log made: see
-    /// [`Reply::Greeted`].
+    /// Whether a change of `owner`'s is refused for want of its names. Only
+    /// where HELLO says restarted, so that whoever is refused and says HELLO
+    /// is told to send them.
+    pub fn wants_names(&self, owner: OwnerId) -> (result: bool)
+        ensures
+            result == wants(self.logs@, owner),
+            result ==> replaying(self.logs@, owner),
+    {
+        let mut i: usize = 0;
+        while i < self.logs.len()
+            invariant
+                i <= self.logs@.len(),
+                forall|k: int|
+                    0 <= k < i ==> (#[trigger] self.logs@[k]).owner != owner
+                        || !(self.logs@[k].names is Wanted),
+            decreases self.logs@.len() - i,
+        {
+            if self.logs[i].owner.0 == owner.0 && matches!(self.logs[i].names, Names::Wanted) {
+                assert(self.logs@[i as int].owner == owner);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Whether `owner` is in a restart's NAMES round: see [`Reply::Greeted`].
     pub fn replaying(&self, owner: OwnerId) -> (result: bool)
         ensures
             result == replaying(self.logs@, owner),
@@ -643,10 +709,10 @@ impl Server {
                 i <= self.logs@.len(),
                 forall|k: int|
                     0 <= k < i ==> (#[trigger] self.logs@[k]).owner != owner
-                        || !self.logs@[k].replaying,
+                        || self.logs@[k].names is Done,
             decreases self.logs@.len() - i,
         {
-            if self.logs[i].owner.0 == owner.0 && self.logs[i].replaying {
+            if self.logs[i].owner.0 == owner.0 && !matches!(self.logs[i].names, Names::Done) {
                 assert(self.logs@[i as int].owner == owner);
                 return true;
             }
@@ -742,6 +808,20 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
             && result.1.reply == (Reply::Stale { number })),
         // Saying it lives gets an owner no more time.
         event is Renew ==> result.0.stalls == s.stalls,
+        // A change is refused for its names only where HELLO says restarted.
+        event matches Event::Change { owner, .. } ==> (result.1.reply is NamesWanted ==> wants(
+            s.logs@,
+            owner,
+        ) && replaying(s.logs@, owner)),
+        result.1.reply is Apply ==> (event matches Event::Change { owner, .. } && !wants(
+            s.logs@,
+            owner,
+        )),
+        // Names dropped are wanted again.
+        event matches Event::Dropped { owner } ==> forall|k: int|
+            0 <= k < result.0.logs@.len() && (#[trigger] result.0.logs@[k]).owner == owner
+                ==> result.0.logs@[k].names is Wanted,
+        event matches Event::Queued { owner } ==> queued_as(s, result.0, owner, now),
         // GRANT and RENEW are the only answers that let a holder answer alone
         // for longer, and neither is given to an overdue one.
         result.1.reply is Renewed ==> (event matches Event::Renew { owner, .. } && !fenced(
@@ -859,6 +939,10 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
         Event::Lapsed { owner } => lapsed(s, owner),
         Event::OwnerEnded { owner } => owner_ended(s, owner),
         Event::Restarted => out((restart(s), Reply::Done)),
+        Event::Named { owner } => out((named(s, owner), Reply::Done)),
+        Event::Dropped { owner } => out((dropped(s, owner), Reply::Done)),
+        Event::Claimed { owner } => out((claimed(s, owner), Reply::Done)),
+        Event::Queued { owner } => out((queued(s, owner, now), Reply::Done)),
         Event::GraceOver => grace_over(s),
         other => out(platform(s, other, now)),
     };
