@@ -188,3 +188,4 @@ mut_ownership_index_partial_whole
 mut_turns_first_come
 mut_ownership_restart_keeps_room
 mut_ownership_reload_keeps_table_room
+mut_ownership_wait_spends_room
