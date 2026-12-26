@@ -131,6 +131,19 @@ fn closed(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
     Script::start(&["closed", file])?.ended("closed here")
 }
 
+/// Record locks among this mount's own processes, of an open the server has
+/// and of one answered here (`records` of the script).
+fn records(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
+    taken_and_kept(other, unlent)?;
+    let file = folder.join("records");
+    fs::write(&file, [0; 4096])?;
+    let file = path(&file)?;
+    Script::start(&["records", file])?.ended("records at the server")?;
+    fs::remove_file(unlent)?;
+    borrow(folder)?;
+    Script::start(&["records", file])?.ended("records here")
+}
+
 /// A lock taken through the server's open holds against one taken after the
 /// folder was lent.
 fn across_the_lending(folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
@@ -316,7 +329,7 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
     let mut failed = Vec::new();
     fs::write(unlent, b"")?;
     fs::create_dir(a)?;
-    let cases: [(&str, &dyn Fn() -> io::Result<()>); 18] = [
+    let cases: [(&str, &dyn Fn() -> io::Result<()>); 19] = [
         ("mapped", &|| {
             let folder = made(a, "mapped")?;
             let at = (&*folder, &*b.join("mapped"), unlent);
@@ -371,6 +384,9 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
         }),
         ("closed", &|| {
             closed(&made(a, "closed")?, &b.join("closed"), unlent)
+        }),
+        ("records", &|| {
+            records(&made(a, "records")?, &b.join("records"), unlent)
         }),
         ("across", &|| {
             across_the_lending(&made(a, "across")?, &b.join("across"), unlent)

@@ -134,9 +134,9 @@ impl Mount {
                 handle,
                 owner,
                 lock,
+                flock,
                 wait,
-                ..
-            } => self.own_setlk(asked, handle, (owner, lock), wait),
+            } => self.own_setlk(asked, handle, (owner, lock), flock, wait),
             Call::Open {
                 directory: true, ..
             } => self.opendir(asked).map(Some),

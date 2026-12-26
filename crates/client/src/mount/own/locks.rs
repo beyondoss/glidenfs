@@ -6,6 +6,7 @@ use super::{Asked, Mount, Owned, Reply, Step, route::Subject};
 use crate::mount::{
     files::{answered, range},
     rule::Forgotten,
+    waits::Want,
 };
 use crate::{
     fuse::{Lock, LockKind, reply},
@@ -17,7 +18,7 @@ use glidenfs_kernels::{
         CrossId, LockId, NodeId,
         holder::{Answer, Call, Kind, WriteBack},
     },
-    range::{conflicts, subtract},
+    range::subtract,
 };
 use rustix::io::Errno;
 
@@ -36,25 +37,6 @@ fn unlock(id: LockId, keeps: bool) -> Call {
 }
 
 impl Mount {
-    /// A lock another owner holds of `node` that cannot be had beside `asked`:
-    /// under an open answered here, or under one the server has, which
-    /// this mount may also have locked through while the file is lent.
-    fn in_the_way(
-        &self,
-        state: &State,
-        node: NodeId,
-        owner: LockOwner,
-        asked: Range,
-    ) -> Option<Range> {
-        let handle = state.named(node);
-        let handle = handle.as_ref().map_or(&[][..], |h| &h.0[..]);
-        let all = self.client.locks_of(node.0, handle).into_iter();
-        let mut theirs = all
-            .filter(|locks| locks.owner != owner)
-            .flat_map(|l| l.held);
-        theirs.find(|held| conflicts(*held, asked))
-    }
-
     /// Whether `owner` holds a write lock of `node` somewhere in `cut`.
     fn writes_under(&self, node: NodeId, owner: LockOwner, cut: Range) -> bool {
         let opens = self.client.locals_of(|of| of == node.0);
@@ -76,6 +58,10 @@ impl Mount {
         let Some(locks) = open.locks.iter().find(|locks| locks.owner == owner) else {
             return Ok(());
         };
+        let touched = |held: &Range| held.lo <= cut.hi && cut.lo <= held.hi;
+        if !locks.held.iter().any(touched) {
+            return Ok(());
+        }
         let keeps = locks
             .held
             .iter()
@@ -126,7 +112,7 @@ impl Mount {
             return self.to_server_after_all(asked, Subject::Object(asked.node));
         }
         let state = self.owner.state();
-        let held = self.in_the_way(&state, asked.node, LockOwner(owner), range(lock));
+        let held = self.held_here(&state, asked.node, LockOwner(owner), range(lock));
         drop(state);
         if held.is_some() && self.closing(asked) {
             return Err(Step::Again);
@@ -140,6 +126,7 @@ impl Mount {
         asked: &mut Asked<'_, '_>,
         file: u64,
         (owner, lock): (u64, Lock),
+        flock: bool,
         wait: bool,
     ) -> Owned {
         let (node, id, owner) = (asked.node, OpenId(file), LockOwner(owner));
@@ -174,11 +161,23 @@ impl Mount {
             drop(state);
             return self.to_server_after_all(asked, Subject::Object(node));
         };
-        if self.in_the_way(&state, node, owner, range(lock)).is_some() {
-            return if wait || self.closing(asked) {
+        if !self.in_the_way(&state, node, owner, range(lock)).is_empty() {
+            if self.closing(asked) {
+                return Err(Step::Again);
+            }
+            if !wait {
+                return Ok(Some(Reply::Fail(Errno::AGAIN)));
+            }
+            let want = Want {
+                owner,
+                node,
+                range: range(lock),
+            };
+            // `flock` waits are not looked into, as on Linux.
+            return if flock || self.may_wait(&state, asked.unique, want) {
                 Err(Step::Again)
             } else {
-                Ok(Some(Reply::Fail(Errno::AGAIN)))
+                Ok(Some(Reply::Fail(Errno::DEADLK)))
             };
         }
         let had = open.locks.iter().find(|locks| locks.owner == owner);
@@ -203,6 +202,14 @@ impl Mount {
                     .call(&mut state, call, None, self.owner.clock())?;
             }
             return Err(e.into());
+        }
+        crate::sync::lock(&self.programs).locked(id.0, owner, lock.pid);
+        // A process's locks on a file are one set: what another of its opens
+        // held of these bytes is this lock now.
+        for other in self.client.locals_of(|of| of == node.0) {
+            if other.id != id {
+                self.release_locks(&mut state, &other, owner, range(lock))?;
+            }
         }
         Ok(Some(Reply::Data(Vec::new())))
     }

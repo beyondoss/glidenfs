@@ -2,7 +2,8 @@
 //! lock held elsewhere is refused, and the caller asks again when it will.
 //! What is held is kept by range, so that a restarted server can be told.
 use super::{
-    Client, ClientId, Error, LockOwner, LockState, Locks, OpenId, Opened, Request, Result, Stateid,
+    Client, ClientId, Error, LockOwner, LockState, Locks, OpenId, OpenState, Opened, Request,
+    Result, Stateid,
     compound::Ops,
     open::{Target, stateid},
 };
@@ -10,7 +11,7 @@ use glidenfs_kernels::{
     opcode::OpCode,
     range::{Range, subtract},
 };
-use glidenfs_wire::status::{DENIED, OK};
+use glidenfs_wire::status::{BAD_STATE, DENIED, OK};
 
 /// Every byte.
 pub const ALL: Range = Range {
@@ -119,6 +120,13 @@ impl Opened {
             locks.held = without(&locks.held, range);
         }
     }
+
+    /// Whether `owner` is recorded to hold a byte of `range`.
+    fn holds(&self, owner: LockOwner, range: Range) -> bool {
+        let mine = self.locks.iter().filter(|locks| locks.owner == owner);
+        let mut held = mine.flat_map(|locks| locks.held.iter());
+        held.any(|held| held.lo <= range.hi && range.lo <= held.hi)
+    }
 }
 
 impl Client {
@@ -174,6 +182,32 @@ fn locku_ops(handle: &[u8], lock: Stateid, range: Range) -> Result<Ops> {
 }
 
 impl Client {
+    /// An owner's locks of a file are one set, under whichever open each was
+    /// taken: what it locked or released through `open` is no longer what its
+    /// other opens of the file say they hold.
+    fn elsewhere_cut(
+        &self,
+        open: OpenId,
+        handle: &[u8],
+        owner: LockOwner,
+        range: Range,
+    ) -> Result<()> {
+        let others = self.store.opens_if(&mut |state, theirs| {
+            matches!(state, OpenState::Open(_) | OpenState::Reopen) && theirs == handle
+        });
+        let stale = others
+            .into_iter()
+            .filter(|other| other.id != open && other.holds(owner, range));
+        for other in stale {
+            self.store.change_open(other.id, &mut |now| {
+                for locks in now.locks.iter_mut().filter(|l| l.owner == owner) {
+                    locks.held = without(&locks.held, range);
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     /// LOCKU of a range that was given and could not be written down.
     fn return_lock(&self, held: &Target, lock: Stateid, range: Range) -> Result<()> {
         let answer = self.call(&held.cred, || locku_ops(&held.handle, lock, range))?;
@@ -202,7 +236,8 @@ impl Request<'_> {
         });
         match recorded {
             // Closed while the lock was on its way.
-            Ok(recorded) => recorded.then_some(()).ok_or(Error::NotOpen),
+            Ok(true) => client.elsewhere_cut(open, &held.handle, owner, range),
+            Ok(false) => Err(Error::NotOpen),
             // A lock that cannot be written down could not be reclaimed: it
             // is given back before the program hears.
             Err(full) => {
@@ -241,11 +276,28 @@ impl Request<'_> {
             let lock = lock.ok_or(Error::NotOpen)?;
             locku_ops(&held.handle, lock, range)
         })?;
-        let id = stateid(answer.results().on(OpCode::Locku)?)?;
+        let answered = answer.results().on(OpCode::Locku).and_then(stateid);
+        let id = match answered {
+            Ok(id) => id,
+            // The open was closed while this was on its way, by a thread of
+            // the same owner, and its stateid went with it. What this was to
+            // release was released first: nothing of the range is recorded
+            // under it. Linux's `close` does not fail here either.
+            Err(Error::Status { status, .. })
+                if status == BAD_STATE
+                    && !matches!(
+                        client.view_any(open, |now, _| now.holds(owner, range)),
+                        Ok(true)
+                    ) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         client
             .store
             .change_open(open, &mut |now| now.unlocked(owner, id, range))?;
-        Ok(())
+        client.elsewhere_cut(open, &held.handle, owner, range)
     }
 
     /// Release every lock of every owner under `open`, as CLOSE needs.
