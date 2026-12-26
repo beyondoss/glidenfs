@@ -220,7 +220,7 @@ impl Owned {
     }
 
     /// One round of a fair run.
-    fn round(&self, w: &mut World, tick: bool) {
+    fn round(&self, w: &mut World, tick: bool, quiet: Option<usize>) {
         let s = &self.0;
         let go = |w: &mut World, action: Action| {
             if let Some(next) = w.apply(s, action) {
@@ -315,6 +315,9 @@ impl Owned {
             if side.paused != Paused::No || self.unborn(w, h) || side.announced || side.greet {
                 continue;
             }
+            if quiet == Some(h) {
+                continue;
+            }
             if side.h.grants.is_empty() {
                 for &at in s.asks[h] {
                     w.holders[h].asked = w.holders[h].asked.max(1);
@@ -347,36 +350,54 @@ impl Owned {
     /// and there are three times the rounds: what a holder left under an
     /// owner it gave up still has to come back.
     fn eventually(&self, from: &World, done: impl Fn(&World) -> bool) -> bool {
-        self.run(from, if self.0.calm { 3 } else { 1 }, done)
+        let slow = if self.0.calm { 3 } else { 1 };
+        self.run(from, slow, None, |w| done(w))
     }
 
-    /// [`Self::eventually`] for what only a holder with a live lease gets. It
-    /// trusts its lease for two thirds of one after the request that
-    /// extended it was sent ([`holder::step`]), and the reply comes a round
-    /// after the request: with time passing every round each look would find
-    /// it just run out, whatever the holder does. Production renews with a
-    /// third of the lease left and hears back well inside it.
-    fn leased_eventually(&self, from: &World, done: impl Fn(&World) -> bool) -> bool {
-        self.run(from, 3, done)
+    /// Whether holder `h`, told to wait, is answered when its program asks
+    /// again until it is. Each try is the kernel's own call and keeps what it
+    /// leaves in the holder, as production does: a call that gives the
+    /// holder's own grant back is what starts that. Meanwhile `h` asks for no
+    /// folder, as its link does just after a give back for its own call
+    /// (`Asks::due` in the client).
+    ///
+    /// Time passes every third round in every scenario. A holder trusts its
+    /// lease for two thirds of one after the request that extended it was
+    /// sent, and the reply comes a round after the request: with time passing
+    /// every round each try would find it just run out, whatever the holder
+    /// does. Production renews with a third of the lease left and hears back
+    /// well inside it.
+    fn retried(&self, from: &World, h: usize, at: At, kind: Kind) -> bool {
+        self.run(from, 3, Some(h), |w| {
+            let (next, answer) = w.answer(&self.0, h, at, kind);
+            w.holders[h].h = next;
+            answer != Answer::Wait || w.holders[h].no_session
+        })
     }
 
     /// The fair run, time passing every `slow`th round.
-    fn run(&self, from: &World, slow: usize, done: impl Fn(&World) -> bool) -> bool {
+    fn run(
+        &self,
+        from: &World,
+        slow: usize,
+        quiet: Option<usize>,
+        mut done: impl FnMut(&mut World) -> bool,
+    ) -> bool {
         let mut w = from.clone();
         for round in 0..ROUNDS * slow {
-            if done(&w) {
+            if done(&mut w) {
                 return true;
             }
             // Whose they are before it: a fenced holder gives its owner up as
             // soon as it hears.
             let owners = [oid(w.owner(0)), oid(w.owner(1))];
-            self.round(&mut w, round % slow == slow - 1);
+            self.round(&mut w, round % slow == slow - 1, quiet);
             let mut logs = w.server.logs.iter();
             if self.0.calm && logs.any(|l| l.fenced.is_some() && owners.contains(&l.owner)) {
                 return false;
             }
         }
-        done(&w)
+        done(&mut w)
     }
 }
 
@@ -664,7 +685,7 @@ fn served(m: &Owned, w: &World) -> bool {
             || m.eventually(w, |w| !w.holders[h].anew || w.holders[h].h.lost)
     });
     // A holder's own read, write or lock that was told to wait is answered.
-    let waits = |w: &World, h: usize| {
+    let calls = (0..2).all(|h| {
         let kinds = [
             Kind::Read,
             Kind::Change {
@@ -677,16 +698,15 @@ fn served(m: &Owned, w: &World) -> bool {
             },
         ];
         let side = &w.holders[h];
-        side.paused == Paused::No
-            && !side.dead
-            && !side.no_session
-            && m.0.files[h].iter().any(|&at| {
-                kinds
-                    .iter()
-                    .any(|&kind| w.answer(&m.0, h, at, kind).1 == Answer::Wait)
+        side.paused != Paused::No
+            || side.dead
+            || side.no_session
+            || m.0.files[h].iter().all(|&at| {
+                kinds.iter().all(|&kind| {
+                    w.answer(&m.0, h, at, kind).1 != Answer::Wait || m.retried(w, h, at, kind)
+                })
             })
-    };
-    let calls = (0..2).all(|h| !waits(w, h) || m.leased_eventually(w, |w| !waits(w, h)));
+    });
     // A folder taken back and still wanted is lent again once nobody else has
     // a use for anything.
     let wanted = |w: &World, h: usize| {
