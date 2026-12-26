@@ -152,8 +152,8 @@ fn open_dir(dir: &File) -> Result<File> {
     )?))
 }
 
-#[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "a test makes its own files")]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
