@@ -16,7 +16,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
-    room::{Disk, Promise, left_of, raised, rooms_reloaded},
+    room::{Disk, Promise, SHARE, left_of, raised, rooms_reloaded},
     server::{
         self, CLIENT_GRANTS, Event, Failure, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Server,
     },
@@ -40,7 +40,17 @@ const MARK: &str = "user.glidenfs.mark";
 /// Its length, always: the mark, the owner, so that no two files hold the same
 /// block (ext4 would share it, and a later write would need one of its own),
 /// and a row for each grant one client may have; number 0 is an empty row.
-const RECORD: usize = 24 + 16 + CLIENT_GRANTS * 24;
+const RECORD: usize = 24 + 16 + CLIENT_GRANTS * ROW;
+/// A row of it: the grant's number, then the blocks and inodes left to it, in
+/// the widths a [`SHARE`] fits.
+const ROW: usize = 8 + 4 + 2;
+/// The longest a mark may be. An attribute must fit one block of the file
+/// system with ext4's header and its name, and a volume under 512 MiB is made
+/// with blocks of 1 KiB (`mke2fs.conf`, "small").
+const MOST_IN_A_SMALL_BLOCK: usize = 936;
+const _: () = assert!(RECORD <= MOST_IN_A_SMALL_BLOCK);
+#[allow(clippy::cast_lossless, reason = "`From` is not const")]
+const _: () = assert!(SHARE.blocks <= u32::MAX as u64 && SHARE.inodes <= u16::MAX as u64);
 /// What the largest table a server makes takes: its head, then every grant,
 /// every folder of their chains and every log there may be ([`encode`]).
 pub(super) const LARGEST: u64 =
@@ -112,25 +122,24 @@ impl Store {
     pub(super) fn record(&self, owner: OwnerId) -> io::Result<(Mark, Vec<Promise>)> {
         let value: Option<[u8; RECORD]> = self.directory.attribute(&mark_name(owner), MARK)?;
         let value = value.unwrap_or([0; RECORD]);
-        let mut words = value.chunks_exact(8).map(|bytes| {
-            bytes
-                .iter()
-                .fold(0, |word, byte| word << 8 | u64::from(*byte))
-        });
-        let mut word = || words.next().unwrap_or(0);
+        let mut bytes = value.iter().copied();
+        let mut read = |width: usize| {
+            let number = bytes.by_ref().take(width);
+            number.fold(0_u64, |number, byte| number << 8 | u64::from(byte))
+        };
         let mark = Mark {
-            position: Position(word()),
-            saved: Position(word()),
-            count: word(),
+            position: Position(read(8)),
+            saved: Position(read(8)),
+            count: read(8),
         };
         // The owner, two words: nothing reads it.
-        word();
-        word();
+        read(8);
+        read(8);
         let rooms = std::iter::repeat_with(|| Promise {
-            number: GrantId(word()),
+            number: GrantId(read(8)),
             left: Disk {
-                blocks: word(),
-                inodes: word(),
+                blocks: read(4),
+                inodes: read(2),
             },
         })
         .take(CLIENT_GRANTS)
@@ -193,9 +202,15 @@ impl Store {
         }
         bytes.extend_from_slice(&owner.0.to_be_bytes());
         for room in rooms {
-            for word in [room.number.0, room.left.blocks, room.left.inodes] {
-                bytes.extend_from_slice(&word.to_be_bytes());
-            }
+            let (Ok(blocks), Ok(inodes)) = (
+                u32::try_from(room.left.blocks),
+                u16::try_from(room.left.inodes),
+            ) else {
+                return Err(invalid("more room than a share"));
+            };
+            bytes.extend_from_slice(&room.number.0.to_be_bytes());
+            bytes.extend_from_slice(&blocks.to_be_bytes());
+            bytes.extend_from_slice(&inodes.to_be_bytes());
         }
         bytes.resize(RECORD, 0);
         self.directory

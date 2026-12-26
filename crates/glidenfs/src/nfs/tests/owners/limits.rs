@@ -418,6 +418,33 @@ fn the_same_bad_change_is_not_logged_each_time() -> Result<()> {
     Ok(())
 }
 
+/// A volume under 512 MiB has blocks of 1 KiB, and an owner's mark is one
+/// attribute, which must fit one: a folder is lent there, and the mark written
+/// again with the grant's room in it.
+#[test]
+fn a_small_volume_lends_a_folder() -> Result<()> {
+    let disk = crate::volume::ext4::Ext4::sized(400 << 20)?;
+    let mut fixture = Fixture::within(&disk.export(), None)?;
+    fixture._disk = Some(disk);
+    assert_eq!(rustix::fs::statvfs(&fixture.root)?.f_frsize, 1024);
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    let args = wire::SyncArgs {
+        session: wire::SessionId(holder.session),
+        upto: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(0),
+        },
+        known: wire::Seq(0),
+    };
+    let mut results = Output::default();
+    let answer: Answer<wire::Synced> =
+        fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
+    assert!(matches!(answer, Answer::Done(_)), "{answer:?}");
+    Ok(())
+}
+
 /// One client asking under as many owner ids as it likes stops at its share,
 /// and another sandbox is still lent a folder.
 #[test]
