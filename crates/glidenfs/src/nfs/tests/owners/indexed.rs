@@ -183,6 +183,7 @@ fn a_file_the_log_made_recalls_its_grant() -> Result<()> {
             uid: rustix::process::geteuid().as_raw(),
             gid: rustix::process::getegid().as_raw(),
         },
+        redo: wire::Redo::Run {},
     };
     let mut results = Output::default();
     let answer: Answer<wire::Apply> = lent.fixture.call(
@@ -327,6 +328,7 @@ fn apply(lent: &mut Lent, grant: wire::GrantId, seq: u64, change: wire::Change<'
         },
         time: glidenfs_wire::attr::Time::default(),
         change,
+        redo: wire::Redo::Run {},
     };
     let mut results = Output::default();
     let answer: Answer<wire::Apply> = lent.fixture.call(

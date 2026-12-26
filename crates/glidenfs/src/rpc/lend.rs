@@ -46,9 +46,9 @@ pub(super) fn owner_call(
     }
 }
 
-/// The results of one owner call into `out`. META and NAMES list more than a
-/// small buffer holds: they are lent a large one if the connection can have
-/// it. Without it META answers a shorter page and NAMES says to wait.
+/// The results of one owner call into `out`. META lists more than a small
+/// buffer holds: it is lent a large one if the connection can have it, and
+/// without it answers a shorter page.
 pub(crate) fn owner_results(
     export: &Export,
     bindings: &mut crate::session::Bindings,
@@ -57,8 +57,8 @@ pub(crate) fn owner_results(
     args: &mut Input<'_>,
     out: &mut ReplyFrame,
 ) -> Coded<()> {
-    let lists = matches!(number, procedure::META | procedure::NAMES);
-    if lists && let Some(share) = bindings.pusher.as_ref().and_then(|p| p.share()) {
+    if number == procedure::META
+        && let Some(share) = bindings.pusher.as_ref().and_then(|p| p.share()) {
         // `false` is served by the small buffer.
         out.enlarge(share);
     }

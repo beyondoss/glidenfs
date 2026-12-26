@@ -1,17 +1,29 @@
-//! A server crash after every entry of a log: the scripted owner sends its
-//! names and then the log again, and the folder ends as a plain directory
-//! where each entry ran once. The disk keeps what the server did before the
-//! crash and the server keeps nothing else of its own.
+//! A server crash after every entry of a log: the scripted owner asks for the
+//! handles it lacks (FIND), decides from its own log and the server's mark what
+//! each entry needs, and sends the log again, and the folder ends as a plain
+//! directory where each entry ran once. The disk keeps what the server did
+//! before the crash and the server keeps nothing else of its own.
 #![allow(
     clippy::indexing_slicing,
     reason = "the test's own log and tables; a bad index fails the test"
 )]
 use super::*;
-use crate::owner::parents::Parents;
-use crate::status::{EXIST, GRACE, INVAL};
-use std::{collections::HashMap, io::Write as _, os::unix::fs::FileExt as _, path::Path};
+use crate::core::ObjectId;
+use crate::owner::{parents::Parents, replay::touch};
+use crate::status::{EXIST, INVAL};
+use glidenfs_kernels::ownership::{
+    Position,
+    redo::{self, Class, Redo},
+    window::forgets_handle,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Write as _,
+    os::unix::fs::FileExt as _,
+    path::Path,
+};
 
-/// Names per page of NAMES: small, so that pages matter.
+/// Items per page of FIND: small, so that pages matter.
 const PAGE: usize = 7;
 
 /// An object of the log: the lent folder, one a CREATE made, or a file that
@@ -250,6 +262,11 @@ struct Holder<'a> {
     ops: &'a [Op],
     /// The handles the server told of, by id.
     known: HashMap<u64, Vec<u8>>,
+    /// Since a crash the server has forgotten the ids: what has a handle is
+    /// named by it.
+    restarted: bool,
+    /// What each entry past what the server holds needs, by place.
+    redo: HashMap<usize, Decided>,
     /// Whether each entry names its folder by handle, decided when logged.
     by_handle: Vec<Option<bool>>,
     old: HashMap<u64, Vec<u8>>,
@@ -286,6 +303,8 @@ impl<'a> Holder<'a> {
             grant,
             ops,
             known: HashMap::new(),
+            restarted: false,
+            redo: HashMap::new(),
             by_handle: vec![None; ops.len()],
             old: old_handles,
             lent,
@@ -304,9 +323,14 @@ impl<'a> Holder<'a> {
             Ref::Lent => wire::Object::Held {
                 handle: Bytes(&self.lent),
             },
-            Ref::Learned(id) if by_handle => wire::Object::Held {
-                handle: Bytes(&self.known[&id]),
-            },
+            Ref::Made(id) | Ref::Learned(id)
+                if self.known.contains_key(&id)
+                    && (self.restarted || by_handle && matches!(r, Ref::Learned(_))) =>
+            {
+                wire::Object::Held {
+                    handle: Bytes(&self.known[&id]),
+                }
+            }
             Ref::Made(id) | Ref::Learned(id) => wire::Object::Created { id: wire::Made(id) },
             Ref::Old(id) => wire::Object::Held {
                 handle: Bytes(&self.old[&id]),
@@ -367,8 +391,25 @@ impl<'a> Holder<'a> {
     /// APPLY of entry `seq`, looking a file up when the server cannot place it.
     fn apply(&mut self, seq: usize) -> Result<Answer<()>> {
         let mut looked = false;
+        let decided = self.redo.get(&seq).copied();
         loop {
             let (session, grant) = (wire::SessionId(self.client.session), self.grant);
+            let ops = self.ops;
+            let expected = |id: Option<u64>| {
+                id.map(|id| wire::Expected {
+                    id: wire::Made(id),
+                    new: made_as(ops, id),
+                })
+            };
+            let redo = match decided {
+                None | Some(Decided::Run) => wire::Redo::Run {},
+                Some(Decided::Skip) => wire::Redo::Skip {},
+                Some(Decided::Check(from, to)) => wire::Redo::Check {
+                    from: expected(from),
+                    to: expected(to),
+                },
+                Some(Decided::IfThere(gone)) => wire::Redo::IfThere { gone },
+            };
             let args = encoded(&wire::ApplyArgs {
                 session,
                 grant,
@@ -378,6 +419,7 @@ impl<'a> Holder<'a> {
                     nanos: 0,
                 },
                 change: self.change(seq),
+                redo,
             })?;
             let mut results = Output::default();
             let answer: Answer<wire::Apply> =
@@ -435,7 +477,6 @@ impl<'a> Holder<'a> {
         let args = encoded(&wire::SyncArgs {
             session: wire::SessionId(self.client.session),
             upto: at(seq),
-            known: wire::Seq(0),
         })?;
         let mut results = Output::default();
         let answer: Answer<wire::Synced> =
@@ -457,52 +498,281 @@ impl<'a> Holder<'a> {
         self.client = self.fixture.client(1, b"holder")?;
         self.client.bindings.pusher = Some(Arc::new(Calls::default()));
         let answer = self.fixture.hello(&mut self.client, OWNER, 1)?;
-        let Answer::Done(wire::Hello::Restarted { applied, .. }) = answer else {
+        let Answer::Done(wire::Hello::Welcome {
+            applied,
+            mark: Some(mark),
+            ..
+        }) = answer
+        else {
             return Err(SERVERFAULT);
         };
-        self.send_names()?;
-        Ok(usize::try_from(applied.seq.0).map_err(|_| INVAL)? + 1)
+        let durable = usize::try_from(applied.seq.0).map_err(|_| INVAL)?;
+        // A create that is not durable may not have survived: its handle is
+        // asked for again.
+        let ops = self.ops;
+        self.known.retain(|id, _| {
+            let at = created_at(ops, *id);
+            at.is_some_and(|at| !forgets_handle(Position(at), Position(applied.seq.0), true))
+        });
+        self.restarted = true;
+        let history = history(ops);
+        self.find(&history)?;
+        self.decide(&history, mark.0, durable)?;
+        Ok(durable + 1)
     }
 
-    fn send_names(&mut self) -> Result<()> {
-        let named: Vec<usize> = (1..=self.ops.len())
-            .filter(|seq| self.ops[seq - 1].names())
+    /// FIND what the log made, in rounds until no more is found: a place under
+    /// a folder not found yet waits for it.
+    fn find(&mut self, history: &History<'a>) -> Result<()> {
+        let ops = self.ops;
+        let creates: Vec<u64> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Create(_, _, id, _) => Some(*id),
+                _ => None,
+            })
             .collect();
-        // With no names to send, one empty page says so.
-        let mut pages: Vec<&[usize]> = named.chunks(PAGE).collect();
-        if pages.is_empty() {
-            pages.push(&[]);
-        }
-        for (page, seqs) in pages.into_iter().enumerate() {
-            let mut names = Output::default();
-            names.word(u32::try_from(seqs.len()).map_err(|_| INVAL)?);
-            for seq in seqs {
-                let entry = wire::Named {
-                    at: wire::Seq(*seq as u64),
-                    change: self.change(*seq),
+        let mut found: HashSet<u64> = HashSet::new();
+        loop {
+            let asked: Vec<u64> = creates
+                .iter()
+                .copied()
+                .filter(|id| !found.contains(id))
+                .collect();
+            let before = found.len();
+            for page in asked.chunks(PAGE) {
+                let mut items = Vec::new();
+                for (index, &id) in page.iter().enumerate() {
+                    let places = history.places.get(&id).map_or(&[][..], Vec::as_slice);
+                    let places = places
+                        .iter()
+                        .rev()
+                        .filter_map(|place| match *place {
+                            Place::Kept(keep) => Some(wire::Place::Kept {
+                                keep: wire::Made(keep),
+                            }),
+                            Place::Name(Ref::Lent, name) => Some(wire::Place::In {
+                                folder: Bytes(&self.lent),
+                                name: Bytes(name.as_bytes()),
+                            }),
+                            Place::Name(Ref::Made(folder), name) => {
+                                let name = Bytes(name.as_bytes());
+                                match self.known.get(&folder) {
+                                    Some(handle) if found.contains(&folder) => {
+                                        Some(wire::Place::In {
+                                            folder: Bytes(handle),
+                                            name,
+                                        })
+                                    }
+                                    _ => {
+                                        let item =
+                                            page[..index].iter().position(|i| *i == folder)?;
+                                        let item = u32::try_from(item).ok()?;
+                                        Some(wire::Place::Under { item, name })
+                                    }
+                                }
+                            }
+                            Place::Name(..) => None,
+                        })
+                        .collect();
+                    let handles = self.known.get(&id).map(|handle| Bytes(handle));
+                    items.push(wire::Sought {
+                        id: wire::Made(id),
+                        new: made_as(ops, id),
+                        places: wire::List::new(places).ok_or(INVAL)?,
+                        handles: wire::List::new(handles.into_iter().collect()).ok_or(INVAL)?,
+                    });
+                }
+                let args = encoded(&wire::FindArgs {
+                    session: wire::SessionId(self.client.session),
+                    items: wire::List::new(items).ok_or(INVAL)?,
+                })?;
+                let mut results = Output::default();
+                let answer: Answer<wire::Found> =
+                    self.fixture
+                        .call(&mut self.client, procedure::FIND, &args, &mut results)?;
+                let Answer::Done(answered) = answer else {
+                    eprintln!("find: {answer:?}");
+                    return Err(SERVERFAULT);
                 };
-                entry.encode(&mut names).map_err(|_| INVAL)?;
+                let handles: Vec<Option<Vec<u8>>> = answered
+                    .handles
+                    .iter()
+                    .map(|handle| handle.map(|handle| handle.0.to_vec()))
+                    .collect();
+                assert_eq!(handles.len(), page.len());
+                for (&id, handle) in page.iter().zip(handles) {
+                    if let Some(handle) = handle {
+                        self.known.insert(id, handle);
+                        found.insert(id);
+                    }
+                }
             }
-            let mut args = Output::default();
-            wire::SessionId(self.client.session)
-                .encode(&mut args)
-                .map_err(|_| INVAL)?;
-            args.word(u32::try_from(page * PAGE).map_err(|_| INVAL)?);
-            args.word(u32::from((page + 1) * PAGE >= named.len()));
-            args.0.extend_from_slice(&names.0);
-            let mut results = Output::default();
-            let answer: Answer<wire::NamesMade> =
-                self.fixture
-                    .call(&mut self.client, procedure::NAMES, &args, &mut results)?;
-            let Answer::Done(made) = answer else {
-                eprintln!("names page {page}: {answer:?}");
-                return Err(SERVERFAULT);
+            if found.len() == before {
+                return Ok(());
+            }
+        }
+    }
+
+    /// `redo::repeat` from the mark over the name entries past it, then
+    /// `redo::step` for each entry past what the server holds.
+    fn decide(&mut self, history: &History<'a>, mark: u64, durable: usize) -> Result<()> {
+        let ops = self.ops;
+        let after: Vec<usize> = (1..=ops.len())
+            .filter(|seq| *seq as u64 > mark && ops[seq - 1].names())
+            .collect();
+        let places: Vec<Position> = after.iter().map(|seq| Position(*seq as u64)).collect();
+        let mut touches = Vec::new();
+        for &seq in &after {
+            let known: HashMap<u64, ObjectId> = self
+                .known
+                .iter()
+                .filter_map(|(id, handle)| Some((*id, ObjectId::new(handle)?)))
+                .collect();
+            let change = self.change(seq);
+            touches.push(touch(&change, |id| known.get(&id).copied()).ok_or(INVAL)?);
+        }
+        let mut replay = redo::repeat(Position(mark), &places, &touches);
+        self.redo.clear();
+        for seq in durable + 1..=ops.len() {
+            let op = &ops[seq - 1];
+            let class = if op.names() { Class::Names } else { Class::Data };
+            let (next, step) = redo::step(replay, class, Position(seq as u64));
+            replay = next;
+            // Removed later, and made by an entry that is not sent again to
+            // be made: what names it is behind us too.
+            let removed = |id: &u64| {
+                history.gone.contains(id)
+                    && !self.known.contains_key(id)
+                    && created_at(ops, *id).is_some_and(|at| at <= mark)
             };
-            for made in made.made.iter() {
-                self.known.insert(made.id.0, made.handle.0.to_vec());
-            }
+            let made: Vec<u64> = op
+                .refs()
+                .filter_map(|r| match r {
+                    Ref::Made(id) | Ref::Learned(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            let (from, to) = history.expects.get(&seq).copied().unwrap_or_default();
+            let decided = match step {
+                Redo::Run => Decided::Run,
+                Redo::Skip => Decided::Skip,
+                Redo::Check if made.iter().any(removed) => Decided::Skip,
+                Redo::Check => Decided::Check(from, to),
+                Redo::RunIfThere => {
+                    Decided::IfThere(made.iter().any(|id| history.gone.contains(id)))
+                }
+            };
+            self.redo.insert(seq, decided);
         }
         Ok(())
+    }
+}
+
+/// What the holder decided for one entry.
+#[derive(Clone, Copy)]
+enum Decided {
+    Run,
+    Skip,
+    Check(Option<u64>, Option<u64>),
+    IfThere(bool),
+}
+
+/// Where an object of the log may be.
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    Name(Ref, &'a str),
+    Kept(u64),
+}
+
+/// What the name entries of the log say of the ids it made.
+#[derive(Default)]
+struct History<'a> {
+    /// Every place each id had, oldest first.
+    places: HashMap<u64, Vec<Place<'a>>>,
+    /// By place in the log: the ids the names it takes away had.
+    expects: HashMap<usize, (Option<u64>, Option<u64>)>,
+    /// Ids with no name left and none kept.
+    gone: HashSet<u64>,
+}
+
+fn history(ops: &[Op]) -> History<'_> {
+    let canon = |r: Ref| match r {
+        Ref::Learned(id) => Ref::Made(id),
+        other => other,
+    };
+    let mut names: HashMap<(Ref, &str), u64> = HashMap::new();
+    let mut kept: HashMap<u64, u64> = HashMap::new();
+    let mut history = History::default();
+    for (seq, op) in (1..).zip(ops) {
+        match op {
+            Op::Create(dir, name, id, _) => {
+                names.insert((canon(*dir), name), *id);
+                let place = Place::Name(canon(*dir), name);
+                history.places.entry(*id).or_default().push(place);
+            }
+            Op::Rename(from, old, to, new, keep) => {
+                let moved = names.remove(&(canon(*from), old.as_str()));
+                let over = names.remove(&(canon(*to), new.as_str()));
+                history.expects.insert(seq, (moved, over));
+                if let (Some(over), Some(keep)) = (over, keep) {
+                    kept.insert(*keep, over);
+                    history.places.entry(over).or_default().push(Place::Kept(*keep));
+                }
+                if let Some(moved) = moved {
+                    names.insert((canon(*to), new), moved);
+                    let place = Place::Name(canon(*to), new);
+                    history.places.entry(moved).or_default().push(place);
+                }
+            }
+            Op::Link(Ref::Made(id) | Ref::Learned(id), dir, name) => {
+                names.insert((canon(*dir), name), *id);
+                let place = Place::Name(canon(*dir), name);
+                history.places.entry(*id).or_default().push(place);
+            }
+            Op::Remove(dir, name, _, keep) => {
+                let removed = names.remove(&(canon(*dir), name.as_str()));
+                history.expects.insert(seq, (removed, None));
+                if let (Some(id), Some(keep)) = (removed, keep) {
+                    kept.insert(*keep, id);
+                    history.places.entry(id).or_default().push(Place::Kept(*keep));
+                }
+            }
+            Op::Drop(keep) => {
+                kept.remove(keep);
+            }
+            Op::Link(..) | Op::Write(..) | Op::Truncate(..) => {}
+        }
+    }
+    let alive: HashSet<u64> = names.values().chain(kept.values()).copied().collect();
+    history.gone = history
+        .places
+        .keys()
+        .filter(|id| !alive.contains(id))
+        .copied()
+        .collect();
+    history
+}
+
+fn created_at(ops: &[Op], id: u64) -> Option<u64> {
+    let at = ops
+        .iter()
+        .position(|op| matches!(op, Op::Create(_, _, made, _) if *made == id))?;
+    Some(at as u64 + 1)
+}
+
+/// What the create of `id` made.
+fn made_as(ops: &[Op], id: u64) -> wire::New<'_> {
+    let what = ops.iter().find_map(|op| match op {
+        Op::Create(_, _, made, what) if *made == id => Some(what),
+        _ => None,
+    });
+    match what {
+        Some(What::Folder) => wire::New::Folder {},
+        Some(What::Symlink(to)) => wire::New::Symlink {
+            target: Bytes(to.as_bytes()),
+        },
+        Some(What::File) | None => wire::New::File {},
     }
 }
 
@@ -705,87 +975,27 @@ fn a_strangers_file_is_not_taken_for_ours() -> Result<()> {
 /// What a hostile or broken holder sends is refused before anything is looked
 /// at or changed.
 #[test]
-fn hostile_pages_of_names_are_refused() -> Result<()> {
+fn a_hostile_holder_is_refused() -> Result<()> {
     let disk = crate::volume::ext4::Ext4::roomy()?;
     let ops = vec![Op::Create(Ref::Lent, "f".into(), 1, What::File)];
     let mut holder = Holder::new(&disk.export(), &ops, 0, EVERY)?;
-    let page =
-        |holder: &mut Holder<'_>, before: u32, last: bool, changes: &[(u64, wire::Change<'_>)]| {
-            let names = changes
-                .iter()
-                .map(|(at, change)| wire::Named {
-                    at: wire::Seq(*at),
-                    change: *change,
-                })
-                .collect();
-            let args = encoded(&wire::NamesArgs {
-                session: wire::SessionId(holder.client.session),
-                before,
-                last,
-                names: wire::List::new(names).ok_or(INVAL)?,
-            })?;
-            let mut results = Output::default();
-            let answer: Answer<wire::NamesMade> =
-                holder
-                    .fixture
-                    .call(&mut holder.client, procedure::NAMES, &args, &mut results)?;
-            Ok::<_, Status>(match answer {
-                Answer::Done(_) => OK,
-                Answer::Refused(status) | Answer::Failed { status, .. } => status,
-            })
-        };
-    let drop = |id| wire::Change::Drop { id: wire::Made(id) };
-    // Not restarted: nothing to say.
-    assert_eq!(page(&mut holder, 0, true, &[])?, INVAL);
-    let private = holder.fixture.root.with_extension("private");
-    holder.fixture.export.owners = Some(Box::new(owners(&private, &holder.fixture.root)?));
-    holder.client = holder.fixture.client(1, b"holder")?;
-    holder.client.bindings.pusher = Some(Arc::new(Calls::default()));
-    holder.fixture.hello(&mut holder.client, OWNER, 1)?;
-    // Nothing is applied before the names are in.
-    assert_eq!(holder.apply(1)?, Answer::Refused(GRACE));
-    // A gap, places that do not rise, data, and more than a holder's cap.
-    assert_eq!(page(&mut holder, 1, false, &[(2, drop(1))])?, INVAL);
-    assert_eq!(
-        page(&mut holder, 0, false, &[(2, drop(1)), (2, drop(2))])?,
-        INVAL
-    );
-    let data = wire::Change::Write {
-        file: wire::Object::Created { id: wire::Made(1) },
-        offset: 0,
-        data: Bytes(b"x"),
-    };
-    assert_eq!(page(&mut holder, 0, false, &[(1, data)])?, INVAL);
-    let full: Vec<(u64, wire::Change<'_>)> =
-        (0..wire::NAMES as u64).map(|n| (n, drop(n))).collect();
-    let pages = wire::NAME_ENTRIES / wire::NAMES;
-    for p in 0..=pages {
-        let start = (p * wire::NAMES) as u64;
-        let changes: Vec<_> = full.iter().map(|(n, c)| (start + n, *c)).collect();
-        let before = u32::try_from(p * wire::NAMES).map_err(|_| INVAL)?;
-        let expected = if p < pages { OK } else { INVAL };
-        assert_eq!(
-            page(&mut holder, before, false, &changes)?,
-            expected,
-            "page {p}"
-        );
-    }
+    holder.crash()?;
     // A page that says it holds more than a page may is not read at all.
     let mut args = Output::default();
     wire::SessionId(holder.client.session)
         .encode(&mut args)
         .map_err(|_| INVAL)?;
-    args.words(&[0, 1, u32::MAX]);
+    args.word(u32::MAX);
     let mut results = Output::default();
-    let answer = holder.fixture.call::<wire::NamesMade>(
+    let answer = holder.fixture.call::<wire::Found>(
         &mut holder.client,
-        procedure::NAMES,
+        procedure::FIND,
         &args,
         &mut results,
     );
     assert!(answer.is_err());
 
-    // A name outside what was lent is neither looked up nor changed.
+    // A name outside what was lent is not changed.
     let handle = holder.fixture.lent_handle()?;
     let owners = holder.fixture.export.owners.as_deref().ok_or(ACCESS)?;
     let chain = holder
@@ -809,13 +1019,13 @@ fn hostile_pages_of_names_are_refused() -> Result<()> {
         directory: false,
         keep: None,
     };
-    assert_eq!(page(&mut holder, 0, true, &[(1, outside)])?, OK);
     let args = encoded(&wire::ApplyArgs {
         session: wire::SessionId(holder.client.session),
         grant: holder.grant,
         at: at(1),
         time: glidenfs_wire::attr::Time::default(),
         change: outside,
+        redo: wire::Redo::Run {},
     })?;
     let mut results = Output::default();
     let answer: Answer<wire::Apply> =
@@ -871,6 +1081,7 @@ fn a_name_left_elsewhere_does_not_place_the_file_where_it_was() -> Result<()> {
         at: at(6),
         time: glidenfs_wire::attr::Time::default(),
         change: holder.change(6),
+        redo: wire::Redo::Run {},
     })?;
     let mut results = Output::default();
     let answer: Answer<wire::Apply> =
