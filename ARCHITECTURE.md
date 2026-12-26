@@ -846,9 +846,9 @@ descriptors per export and two pipes per running process.
 the server does not start: each connection has a reader thread. `memory.max`
 (`MEMORY_BYTES`) of at least 1 GiB. Measured with one export: 400 KiB idle (and
 some 220 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
-lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. After a
-restart, up to 256 MiB of the names holders send, and of
-what is made of them, can be held besides (see *The server's side of giving back*). Writes
+lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. The ids
+owners' logs keep for what they made add at most 96 MiB (see *The server's side
+of giving back*), and a restart holds nothing more. Writes
 fill the rest with cached pages, up to the limit. The host's
 worst case is `MEMORY_BYTES` times the exports.
 
