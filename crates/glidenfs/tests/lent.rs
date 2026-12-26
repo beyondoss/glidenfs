@@ -25,6 +25,8 @@ mod kept;
 mod left;
 #[path = "lent/locked.rs"]
 mod locked;
+#[path = "lent/long.rs"]
+mod long;
 #[path = "lent/names.rs"]
 mod names_kept;
 #[path = "wirefx/port.rs"]
@@ -716,6 +718,7 @@ const SHARDS: [&[&str]; 4] = [
         "restored",
         "named",
         "roomy",
+        "longwrite",
         "restarted",
         "guestfull",
     ],
@@ -988,6 +991,9 @@ fn parent() -> io::Result<()> {
     }
     if wanted("roomy") {
         roomy::run()?;
+    }
+    if wanted("longwrite") {
+        long::run()?;
     }
     // A mount with nothing to do while the server restarts twice: its link's
     // connection and session are gone when a program next works there, and it

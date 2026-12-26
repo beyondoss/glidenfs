@@ -1,0 +1,15 @@
+SYNC sets nothing aside: what a holder spends of a grant never comes back.
+lent: longwrite
+diff --git a/crates/glidenfs/src/owner/calls.rs b/crates/glidenfs/src/owner/calls.rs
+index 74e5703c..41335344 100644
+--- a/crates/glidenfs/src/owner/calls.rs
++++ b/crates/glidenfs/src/owner/calls.rs
+@@ -473,7 +473,7 @@ impl Ownership {
+             let before = promised(&server.grants, &server.rooms, None);
+             let mut proceed = Vec::new();
+             for &number in &numbers {
+-                if low(left_of(&table.server.rooms, number)) {
++                if low(left_of(&table.server.rooms, number)) && number.0 == 0 {
+                     proceed.extend(table.step(Event::Topped { number, free }, now).proceed);
+                 }
+             }
