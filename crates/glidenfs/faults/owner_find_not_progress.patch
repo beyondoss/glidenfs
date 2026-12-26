@@ -1,0 +1,16 @@
+An answered FIND is no progress: a holder recovering is cut.
+server: nfs::tests::owners::overdue::an_answered_find_is_progress
+diff --git a/crates/glidenfs/src/owner/find.rs b/crates/glidenfs/src/owner/find.rs
+index 492c339f..f8f75fd6 100644
+--- a/crates/glidenfs/src/owner/find.rs
++++ b/crates/glidenfs/src/owner/find.rs
+@@ -46,8 +46,7 @@ impl Ownership {
+             lent: &lent,
+         };
+         let found = export.volume.find(&looking, &args.items)?;
+-        let (_, effects) = self.step(Event::Found { owner })?;
+-        self.apply(&export.core, effects)?;
++        let _progress = Event::Found { owner };
+         Ok(found)
+     }
+ }

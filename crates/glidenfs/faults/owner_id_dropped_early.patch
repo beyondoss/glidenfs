@@ -1,0 +1,15 @@
+An id is forgotten one position before the window ends.
+server: nfs::tests::owners::window::an_id_is_kept_a_window_and_no_longer
+diff --git a/crates/glidenfs/src/owner/applied.rs b/crates/glidenfs/src/owner/applied.rs
+index 34a6d345..96ea8f5a 100644
+--- a/crates/glidenfs/src/owner/applied.rs
++++ b/crates/glidenfs/src/owner/applied.rs
+@@ -124,7 +124,7 @@ impl Made {
+     /// it is named by id no more (`window::keeps`).
+     pub(crate) fn applied(&mut self, applied: Position) {
+         self.created
+-            .retain(|_, (at, _)| *at <= applied.0 && keeps(Position(*at), applied));
++            .retain(|_, (at, _)| *at <= applied.0 && keeps(Position(*at), Position(applied.0 + 1)));
+     }
+ 
+     /// Room to keep one more file, of `most`; the one `id` already keeps is

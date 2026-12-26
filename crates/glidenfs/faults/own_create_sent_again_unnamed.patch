@@ -1,8 +1,10 @@
 A create sent again is answered without the handle of what it made.
 lent: unanswered
+diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
+index f3d6b20e..efd895df 100644
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
-@@ -349,7 +349,9 @@
+@@ -196,7 +196,9 @@ impl Ownership {
                  self.count_over_room(owner, number, seq, took)?;
                  (seq, Err(NO_SPACE))
              }
@@ -11,5 +13,5 @@ lent: unanswered
 +                return not_next(reply, caller.boot, again(&made, &args.change, seq).filter(|_| false));
 +            }
          };
-         made.repeat = made.repeat.map(|_| redo::ran(turn.after, seq));
+         made.applied(seq);
          if let Err(status) = &ran {
