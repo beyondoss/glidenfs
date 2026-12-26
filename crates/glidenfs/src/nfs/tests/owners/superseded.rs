@@ -17,14 +17,12 @@ fn second_link(old: &Client) -> Client {
     }
 }
 
-/// Send `number` on `old` and hold it, its connection checked, before it takes
+/// Make `call` on `old` and hold it, its connection checked, before it takes
 /// its log; run `meanwhile`, which says HELLO on a newer connection; then let
 /// it go. What `old` is answered.
-fn overtaken<T: for<'a> Xdr<'a>>(
-    fixture: &Fixture,
+fn overtaken(
     old: &mut Client,
-    number: u32,
-    args: &Output,
+    call: impl FnOnce(&mut Client) -> Result<Status> + Send,
     meanwhile: impl FnOnce() -> Result<()>,
 ) -> Result<Status> {
     let entered = Arc::new(seam::Gate::default());
@@ -38,18 +36,20 @@ fn overtaken<T: for<'a> Xdr<'a>>(
                 entered.open();
                 release.wait(Duration::from_secs(60));
             });
-            let mut results = Output::default();
-            let answer: Answer<T> = fixture.call(old, number, args, &mut results)?;
-            Ok(match answer {
-                Answer::Done(_) => OK,
-                Answer::Refused(status) | Answer::Failed { status, .. } => status,
-            })
+            call(old)
         });
         assert!(entered.wait(Duration::from_secs(30)), "never at its log");
         meanwhile()?;
         release.open();
         held.join().map_err(|_| SERVERFAULT)?
     })
+}
+
+fn status<T>(answer: Answer<T>) -> Status {
+    match answer {
+        Answer::Done(_) => OK,
+        Answer::Refused(status) | Answer::Failed { status, .. } => status,
+    }
 }
 
 /// APPLY of `change` as the entry `seq`.
@@ -76,7 +76,7 @@ fn taken(fixture: &Fixture, client: &mut Client, args: &Output, seq: u64) -> Res
     let mut results = Output::default();
     let answer: Answer<wire::Apply> = fixture.call(client, procedure::APPLY, args, &mut results)?;
     assert!(
-        matches!(answer, Answer::Done(wire::Apply::Taken(a)) if a.upto.seq.0 == seq),
+        matches!(answer, Answer::Done(wire::Apply::Taken(ref a)) if a.upto.seq.0 == seq),
         "{seq}: {answer:?}"
     );
     Ok(())
@@ -125,9 +125,13 @@ fn a_write_of_a_replaced_connection_does_not_run_after_the_new_ones_hello() -> R
     let mut new = second_link(&old);
     let by_id = write(wire::Object::Created { id: wire::Made(1) });
     let by_id = entry(&old, grant, 2, by_id)?;
-    let said = overtaken::<wire::Apply>(&fixture, &mut old, procedure::APPLY, &by_id, || {
-        welcomed(&fixture, &mut new)
-    })?;
+    let send = |old: &mut Client| {
+        let mut results = Output::default();
+        let answer: Answer<wire::Apply> =
+            fixture.call(old, procedure::APPLY, &by_id, &mut results)?;
+        Ok(status(answer))
+    };
+    let said = overtaken(&mut old, send, || welcomed(&fixture, &mut new))?;
     assert_eq!(said, STALE_CLIENT);
 
     let path = fixture.root.join("lent/f");
@@ -157,9 +161,13 @@ fn an_adopt_or_find_of_a_replaced_connection_is_refused() -> Result<()> {
         opens: wire::List::default(),
         locks: wire::List::default(),
     })?;
-    let said = overtaken::<wire::Adopted>(&fixture, &mut old, procedure::ADOPT, &adopt, || {
-        welcomed(&fixture, &mut new)
-    })?;
+    let send = |old: &mut Client| {
+        let mut results = Output::default();
+        let answer: Answer<wire::Adopted> =
+            fixture.call(old, procedure::ADOPT, &adopt, &mut results)?;
+        Ok(status(answer))
+    };
+    let said = overtaken(&mut old, send, || welcomed(&fixture, &mut new))?;
     assert_eq!(said, STALE_CLIENT, "ADOPT");
 
     let mut newer = second_link(&new);
@@ -167,9 +175,13 @@ fn an_adopt_or_find_of_a_replaced_connection_is_refused() -> Result<()> {
         session,
         items: wire::List::default(),
     })?;
-    let said = overtaken::<wire::Found>(&fixture, &mut new, procedure::FIND, &find, || {
-        welcomed(&fixture, &mut newer)
-    })?;
+    let send = |new: &mut Client| {
+        let mut results = Output::default();
+        let answer: Answer<wire::Found> =
+            fixture.call(new, procedure::FIND, &find, &mut results)?;
+        Ok(status(answer))
+    };
+    let said = overtaken(&mut new, send, || welcomed(&fixture, &mut newer))?;
     assert_eq!(said, STALE_CLIENT, "FIND");
     Ok(())
 }
