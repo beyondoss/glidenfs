@@ -196,6 +196,7 @@ impl Mount {
         notifier: Notifier,
     ) -> io::Result<Arc<Self>> {
         client.follow_losses(owner.losses());
+        owner.follow(Arc::clone(&client));
         let opens = client.opens();
         let locals = client.locals();
         // Which places its grants have taken is counted again from the opens

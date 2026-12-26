@@ -2237,6 +2237,17 @@ that file is lost: its open files answer `EIO` at the next write, `fsync` or
 `close`, as after a lapsed lease. A write or `setattr` of a file that is gone is
 answered `Unplaced` by the server, not refused.
 
+**A loss takes only what it touched**, as Linux's NFS client reports a failed
+write on its own file. Of the opens made before it, those fail whose file, or
+folder, had a change the server does not hold, and those holding a lock the
+server does not have (answered here, or not yet adopted). Every other goes on;
+one answered here is given to the server at its next use, as after any grant
+that went. A `fsync` waiting when the loss came fails only for such a file or
+folder. Where it cannot be known, everything open is taken: the server is short
+of what it had made durable, or a change in the log cannot be read. Also lost:
+a file made here whose handle was never heard, and every earlier open when the
+worker died between the loss and sparing them.
+
 **A lost change of a closed file is told later, once** (Linux's rule for a
 failed write back). Each file with a change the server does not hold when it is
 lost, whichever way, is marked in its node record. The next `fsync` of the
@@ -2246,7 +2257,7 @@ the loss took counts as that. A reader's `close` does not take it. A folder
 whose names a lost change made, moved or removed is marked too, and its `fsync`
 answers `EIO` once; so is the folder of a file the server never named, which
 there may be nothing to open again. After a loss, an `fsync` asked from then on
-fails only by these marks: one that was waiting when the loss came fails.
+fails only by these marks.
 The record of a marked file or folder is kept though the
 guest kernel forgets it, until the error is told, so a later lookup of the same
 object hears it. Marks nobody asks for stay, and a full table of records fails
@@ -2722,7 +2733,7 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   server may first ask back a folder lent to this mount
   (`Counts::reopened`). A file that is gone or may no longer be opened is
   lost then. This is what Linux does after an expired lease. An open the
-  holder's own loss took stays lost either way, locked or not.
+  holder's own loss took (above) stays lost either way, locked or not.
 * **Revoked state** is announced by SEQUENCE's status flags: the client tests
   its stateids, marks the lost opens and frees what was revoked.
 * **One connection** carries every slot's calls, matched by xid (the owner

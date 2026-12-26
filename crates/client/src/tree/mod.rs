@@ -744,7 +744,13 @@ impl Tree {
     /// folder whose names it changes. One the server never named may have
     /// nothing to open again, so its folders are told in its place, as are
     /// those of a change that cannot be read (`None`).
-    pub fn lose_change(&mut self, node: NodeId, change: Option<Change<'_>>) -> Result<()> {
+    /// `touched` gets every node told of.
+    pub fn lose_change(
+        &mut self,
+        node: NodeId,
+        change: Option<Change<'_>>,
+        touched: &mut HashSet<NodeId>,
+    ) -> Result<()> {
         let unread = change.is_none();
         let of = match change {
             Some(change) => self.roles(node, &change),
@@ -752,8 +758,9 @@ impl Tree {
         };
         for (node, _) in of {
             self.lose(node)?;
+            touched.insert(node);
             if unread || self.handle(node).is_none() {
-                self.lose_in_folders(node)?;
+                self.lose_in_folders(node, touched)?;
             }
         }
         Ok(())
@@ -761,7 +768,7 @@ impl Tree {
 
     /// Tell each folder that names `node`, and up past folders the server never
     /// named.
-    fn lose_in_folders(&mut self, node: NodeId) -> Result<()> {
+    fn lose_in_folders(&mut self, node: NodeId, touched: &mut HashSet<NodeId>) -> Result<()> {
         let mut at = node;
         for _ in 0..DEPTH {
             let Some(known) = self.nodes.get(&at) else {
@@ -769,6 +776,7 @@ impl Tree {
             };
             for folder in known.record.parents.into_iter().filter(|p| p.0 != 0) {
                 self.lose(folder)?;
+                touched.insert(folder);
             }
             match self.parent(at) {
                 Some(folder) if self.handle(folder).is_none() => at = folder,

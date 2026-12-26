@@ -3,15 +3,16 @@ lent: silence
 diff --git a/crates/client/src/tree/mod.rs b/crates/client/src/tree/mod.rs
 --- a/crates/client/src/tree/mod.rs
 +++ b/crates/client/src/tree/mod.rs
-@@ -721,9 +721,9 @@
+@@ -756,10 +756,10 @@ impl Tree {
              Some(change) => self.roles(node, &change),
              None => vec![(node, Role::Object)],
          };
 -        for (node, _) in of {
 +        for (node, _) in of.into_iter().take(1) {
              self.lose(node)?;
+             touched.insert(node);
 -            if unread || self.handle(node).is_none() {
 +            if unread {
-                 self.lose_in_folders(node)?;
+                 self.lose_in_folders(node, touched)?;
              }
          }

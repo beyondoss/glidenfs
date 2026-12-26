@@ -2,7 +2,7 @@
 //! opening again of one that could not be. Each open is an open-owner of its
 //! own, so closing one leaves the others.
 use super::{
-    Client, ClientId, Cred, Error, Node, OpenId, OpenState, Opened, Request, Result, Session,
+    Client, ClientId, Cred, Error, Node, Of, OpenId, OpenState, Opened, Request, Result, Session,
     SetAttr, Stateid, Unique, attr,
     compound::{Ops, Results},
     decide::Class,
@@ -296,6 +296,46 @@ impl Client {
         }
         if newly {
             self.counts.lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The loss that made the count `losses` takes, of the opens made before
+    /// it, those that hold a lock the server does not have and those `takes`
+    /// says of. Every other is kept as made after it.
+    pub(crate) fn spare(&self, losses: u64, mut takes: impl FnMut(Of<'_>) -> bool) {
+        for open in self.store.opens() {
+            if open.since == TAKEN || !gone(open.since, losses) || open.holds_own_lock() {
+                continue;
+            }
+            let taken = match open.state {
+                OpenState::Local { node, .. } => takes(Of::Node(node)),
+                OpenState::Open(_) | OpenState::Reopen => takes(Of::Handle(&open.handle)),
+                // Its file is not known yet: the server has not answered.
+                OpenState::Pending => false,
+                OpenState::Lost => true,
+            };
+            if taken {
+                continue;
+            }
+            let kept = self.store.change_open(open.id, &mut |now| {
+                if now.since != TAKEN {
+                    now.since = losses;
+                }
+            });
+            if let Err(e) = kept {
+                // It stays lost, which fails closed.
+                log(format_args!(
+                    "open {} goes on, and that was not kept: {e:?}",
+                    open.id.0
+                ));
+            }
+        }
+    }
+
+    /// Take every open.
+    pub(crate) fn lose_all(&self) {
+        for open in self.store.opens() {
+            self.lose_open(open.id);
         }
     }
 
