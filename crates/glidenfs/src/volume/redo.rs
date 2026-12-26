@@ -99,9 +99,7 @@ impl Volume {
                 wire::Place::Under { item, name } => {
                     let earlier = usize::try_from(item).ok().and_then(|item| found.get(item));
                     match *earlier.ok_or(INVAL)? {
-                        Some(folder) => {
-                            self.ours_in(at, folder, name.0, (id, &kind), under)?
-                        }
+                        Some(folder) => self.ours_in(at, folder, name.0, (id, &kind), under)?,
                         None => None,
                     }
                 }
@@ -291,9 +289,7 @@ impl Volume {
                 return Ok(Shows::Nothing);
             };
             let ours = match made {
-                Some(made) => {
-                    self.is_ours(pin, lent.owner, made.id.0, &Kind::of(made.new))?
-                }
+                Some(made) => self.is_ours(pin, lent.owner, made.id.0, &Kind::of(made.new))?,
                 None => true,
             };
             Ok(if ours { Shows::Ours } else { Shows::Other })

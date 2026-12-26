@@ -133,7 +133,12 @@ fn what_a_log_made_is_found_where_it_is_or_by_a_handle_it_had() -> Result<()> {
     // Nowhere it has been: the handle it had says where it is. A handle of
     // something else does not.
     let found = holder.find(vec![
-        sought(2, wire::New::File {}, vec![within(&lent, b"gone")], vec![&file])?,
+        sought(
+            2,
+            wire::New::File {},
+            vec![within(&lent, b"gone")],
+            vec![&file],
+        )?,
         sought(2, wire::New::File {}, vec![], vec![&folder])?,
         sought(7, wire::New::File {}, vec![], vec![&file])?,
     ])?;

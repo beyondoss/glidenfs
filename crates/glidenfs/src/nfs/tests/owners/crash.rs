@@ -636,7 +636,11 @@ impl<'a> Holder<'a> {
         self.redo.clear();
         for seq in durable + 1..=ops.len() {
             let op = &ops[seq - 1];
-            let class = if op.names() { Class::Names } else { Class::Data };
+            let class = if op.names() {
+                Class::Names
+            } else {
+                Class::Data
+            };
             let (next, step) = redo::step(replay, class, Position(seq as u64));
             replay = next;
             // Removed later, and made by an entry that is not sent again to
@@ -717,7 +721,11 @@ fn history(ops: &[Op]) -> History<'_> {
                 history.expects.insert(seq, (moved, over));
                 if let (Some(over), Some(keep)) = (over, keep) {
                     kept.insert(*keep, over);
-                    history.places.entry(over).or_default().push(Place::Kept(*keep));
+                    history
+                        .places
+                        .entry(over)
+                        .or_default()
+                        .push(Place::Kept(*keep));
                 }
                 if let Some(moved) = moved {
                     names.insert((canon(*to), new), moved);
@@ -735,7 +743,11 @@ fn history(ops: &[Op]) -> History<'_> {
                 history.expects.insert(seq, (removed, None));
                 if let (Some(id), Some(keep)) = (removed, keep) {
                     kept.insert(*keep, id);
-                    history.places.entry(id).or_default().push(Place::Kept(*keep));
+                    history
+                        .places
+                        .entry(id)
+                        .or_default()
+                        .push(Place::Kept(*keep));
                 }
             }
             Op::Drop(keep) => {

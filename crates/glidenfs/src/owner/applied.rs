@@ -194,7 +194,6 @@ impl Made {
     pub(crate) fn keeps(&self, object: ObjectId) -> bool {
         self.held.contains(&object)
     }
-
 }
 
 fn count(entries: usize) -> u64 {

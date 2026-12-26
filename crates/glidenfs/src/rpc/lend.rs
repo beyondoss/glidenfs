@@ -58,7 +58,8 @@ pub(crate) fn owner_results(
     out: &mut ReplyFrame,
 ) -> Coded<()> {
     if number == procedure::META
-        && let Some(share) = bindings.pusher.as_ref().and_then(|p| p.share()) {
+        && let Some(share) = bindings.pusher.as_ref().and_then(|p| p.share())
+    {
         // `false` is served by the small buffer.
         out.enlarge(share);
     }

@@ -71,7 +71,10 @@ fn an_id_is_kept_a_window_and_no_longer() -> Result<()> {
     let last = create(by_id, b"in", 2, wire::New::File {});
     assert_eq!(apply(&fixture, &mut holder, grant, WINDOW + 1, last)?, OK);
     let past = create(by_id, b"out", 3, wire::New::File {});
-    assert_eq!(apply(&fixture, &mut holder, grant, WINDOW + 2, past)?, STALE);
+    assert_eq!(
+        apply(&fixture, &mut holder, grant, WINDOW + 2, past)?,
+        STALE
+    );
     assert!(fixture.root.join("lent/d/in").exists());
     assert!(!fixture.root.join("lent/d/out").exists());
     Ok(())

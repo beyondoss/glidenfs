@@ -1,16 +1,7 @@
 //! FIND: where what a holder's log made is now, for a holder that lacks the
 //! handles: after a restart, after a lost reply, or a successor worker.
-use super::{
-    Ownership,
-    calls::From,
-};
-use crate::{
-    core::ObjectId,
-    export::Export,
-    sync::lock,
-    volume::redo::Recovering,
-    xdr::Result,
-};
+use super::{Ownership, calls::From};
+use crate::{core::ObjectId, export::Export, sync::lock, volume::redo::Recovering, xdr::Result};
 use glidenfs_kernels::{
     admission::Principal,
     ownership::{GrantId, Node, server::Event},

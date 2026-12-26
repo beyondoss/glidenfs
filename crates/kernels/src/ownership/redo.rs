@@ -25,7 +25,9 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::{CAP_ENTRIES, NodeId, Position};
+#[cfg(verus_keep_ghost)]
+use super::CAP_ENTRIES;
+use super::{NodeId, Position};
 
 verus! {
 

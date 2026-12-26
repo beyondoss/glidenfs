@@ -5,11 +5,7 @@ use super::execute::Pinned;
 use super::redo::{MADE, made_value};
 use super::staged::staged_name;
 use super::*;
-use crate::owner::{
-    Ownership,
-    applied::Made,
-    parents::Changed,
-};
+use crate::owner::{Ownership, applied::Made, parents::Changed};
 use crate::status::{EXIST, INVAL, NOENT, NOTDIR, SERVERFAULT, STALE};
 use disk::entry::Staged;
 use glidenfs_kernels::ownership::{

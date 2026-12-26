@@ -357,11 +357,7 @@ enum Where {
     Known(Option<Result<Planned>>),
 }
 
-fn planned(
-    export: &Export,
-    lent: Option<&Lent<'_>>,
-    change: &wire::Change<'_>,
-) -> Result<Where> {
+fn planned(export: &Export, lent: Option<&Lent<'_>>, change: &wire::Change<'_>) -> Result<Where> {
     let planned = match lent {
         None => None,
         Some(lent) if matches!(lent.redo, wire::Redo::Skip {}) => Some(Ok(Planned::Skip)),
