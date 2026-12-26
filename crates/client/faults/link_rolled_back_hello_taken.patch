@@ -1,15 +1,15 @@
 A HELLO short of what was saved is taken: the log is sent for ever and fsync hangs.
 lent: restored
 diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
-index a7f63061..56100a75 100644
+index ece82a79..f76d8f5a 100644
 --- a/crates/client/src/link/talk.rs
 +++ b/crates/client/src/link/talk.rs
-@@ -1000,7 +1000,7 @@ impl Talk {
-                         let ours = h.grants.iter().map(|g| g.number).collect();
-                         (h.rejoining, h.boot, h.base, ours)
-                     });
--                if rolled_back(upto, base) {
-+                if base.0 == u64::MAX && rolled_back(upto, base) {
-                     return self.forgot(owner, host, upto.0, base);
-                 }
-                 if rejoining {
+@@ -1132,7 +1132,7 @@ impl Talk {
+                 self.greeted = true;
+                 self.given.grants = held.iter().map(|g| GrantId(g.0)).collect();
+                 self.hold_ms = HOLD_MS;
+-                let upto = Position(applied.seq.0);
++                let upto = Position(applied.seq.0.max(owner.holder(|h| h.base.0)));
+                 let listed: Vec<GrantId> = held.iter().map(|g| GrantId(g.0)).collect();
+                 let (events, base) = owner.holder(|h| (welcome(h, &listed, upto), h.base));
+                 if matches!(events.first(), Some(Event::Failed)) {

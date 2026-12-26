@@ -1,0 +1,17 @@
+A successor takes the position from the answer to HELLO and never compares
+its grants with the list: one gone at the server is still answered from.
+verus: refused
+client: link::tests::a_grant_the_answer_to_hello_does_not_list_is_dropped
+tests: a_welcome_says_what_was_lost_and_what_is_gone scenarios::crash_and_a_lost_message
+diff --git a/crates/kernels/src/ownership/holder.rs b/crates/kernels/src/ownership/holder.rs
+index ac5abae0..23a57f2b 100644
+--- a/crates/kernels/src/ownership/holder.rs
++++ b/crates/kernels/src/ownership/holder.rs
+@@ -780,6 +780,7 @@ pub fn welcome(h: &Holder, listed: &Vec<GrantId>, upto: Position) -> (result: Ve
+     } else {
+         out.push(Event::Position { upto });
+     }
++    return out;
+     let ghost first = out@[0];
+     let mut i: usize = 0;
+     while i < listed.len()

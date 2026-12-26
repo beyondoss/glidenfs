@@ -87,6 +87,8 @@ struct Far {
     name_gone_on_renew: AtomicBool,
     /// RENEWs served.
     renews: AtomicUsize,
+    /// The answer to HELLO lists no grant, whatever the table has.
+    unlisted: AtomicBool,
 }
 
 impl Far {
@@ -106,6 +108,7 @@ impl Far {
             no_sync: AtomicBool::new(false),
             name_gone_on_renew: AtomicBool::new(false),
             renews: AtomicUsize::new(0),
+            unlisted: AtomicBool::new(false),
         })
     }
 
@@ -297,7 +300,8 @@ fn handle(
             return Vec::new();
         };
         table.hellos += 1;
-        return greet(&mut table, peer, principal, &hello, at);
+        let unlisted = far.unlisted.load(Ordering::Acquire);
+        return greet(&mut table, peer, principal, &hello, at, unlisted);
     }
     let Some(Peer {
         owner,
@@ -509,6 +513,7 @@ fn greet(
     principal: u64,
     hello: &HelloArgs,
     at: Millis,
+    unlisted: bool,
 ) -> Vec<u8> {
     let owner = KernelOwner(u128::from_be_bytes(hello.owner.0));
     let boot = Boot(hello.at.boot.0);
@@ -518,7 +523,11 @@ fn greet(
         boot,
     };
     let reply = step(table, event, at);
-    let held = held_of(table, owner);
+    let held = if unlisted {
+        List::default()
+    } else {
+        held_of(table, owner)
+    };
     let session = hello.session;
     let hello = match reply {
         Reply::Greeted { upto, .. } => Hello::Welcome {
@@ -1383,5 +1392,24 @@ fn a_new_nfs_client_is_lent_folders_again() -> io::Result<()> {
     until("a second grant", || {
         a.link.ask(Handle(handle));
         a.owner.holder(|h| h.grants.len() == 2)
+    })
+}
+
+/// The answer to HELLO lists one grant fewer than the holder has: that one is
+/// gone, and the holder drops it at once.
+#[test]
+fn a_grant_the_answer_to_hello_does_not_list_is_dropped() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "unlisted", 1)?;
+    a.start();
+    a.ask(2)?;
+    let had: Vec<GrantId> = a
+        .owner
+        .holder(|h| h.grants.iter().map(|g| g.number).collect());
+    far.unlisted.store(true, Ordering::Release);
+    a.worker.session.store(2, Ordering::Release);
+    until("the grant is dropped", || {
+        a.owner
+            .holder(|h| h.grants.iter().all(|g| !had.contains(&g.number)))
     })
 }

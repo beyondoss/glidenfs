@@ -16,7 +16,10 @@ use crate::world::{
     Action, At, BORDER, Change, Cross, Flight, Keep, Msg, OTHER, PLAIN, Paused, Scenario, TICK,
     Use, World, oid,
 };
-use crate::{Owned, exclusive, silent};
+use crate::{
+    LAPSED_AFTER, Owned, RENEW_GONE, RESTART_ACROSS, RESTART_OPEN, WELCOME_DROP, WELCOME_DUP,
+    WELCOME_RECALLED, exclusive, silent,
+};
 
 impl World {
     /// Apply one action; `None` if it changes nothing.
@@ -89,7 +92,15 @@ impl World {
             Action::Finish(owner, ran) => w.finish(owner, ran, s.keeps_most),
             Action::Postpone(owner) => w.postpone(owner),
             Action::Flushed(owner, upto, disk, ok) => w.flushed(owner, upto, disk, ok),
-            Action::Lapse(owner) => w.lapse(owner),
+            Action::Lapse(owner) => {
+                if w.left.crashes < s.crashes {
+                    w.together |= LAPSED_AFTER;
+                }
+                w.lapse(owner);
+            }
+            Action::Spent(owner, number) => {
+                w.net.insert(Msg::Release { owner, number });
+            }
             Action::ADay => w.a_day(),
             Action::Deliver(msg) => {
                 w.net.remove(&msg);
@@ -326,6 +337,10 @@ impl World {
             }
             Action::Crash(h) => {
                 self.left.crashes -= 1;
+                // The link is the worker's: it dies with it, with what was on
+                // it either way. The successor's first call on its own is
+                // HELLO.
+                self.drop_link(h);
                 self.tell(h, holder::Event::WorkerRestarted);
                 // As a new worker does: the records of requests with no answer
                 // stay, and it has those requests again.
@@ -455,6 +470,19 @@ impl World {
         }
     }
 
+    /// Holder `h`'s connection is gone: nothing on it arrives, and what the
+    /// server has yet to answer on it reaches nobody.
+    fn drop_link(&mut self, h: usize) {
+        let theirs = |o: u64| World::holder_of(o) == h;
+        self.net
+            .retain(|m| m.for_holder() != Some(h) && !m.sender().is_some_and(theirs));
+        let running = self.running.iter().filter(|(o, ..)| theirs(*o));
+        self.deaf_runs.extend(running.map(|r| r.2));
+        let flushes = self.flushes.iter().filter(|f| theirs(f.0));
+        self.deaf_flushes.extend(flushes.copied());
+        self.holders[h].greet = true;
+    }
+
     /// It has a new client and session. What the old one still carries is
     /// refused, HELLO comes first, and its program hears of the loss.
     fn recover(&mut self, h: usize) {
@@ -473,7 +501,11 @@ impl World {
             return;
         }
         self.net.retain(|m| {
-            matches!(m, Msg::Release { .. }) || m.sender().is_none_or(|o| World::holder_of(o) != h)
+            matches!(m, Msg::Release { .. })
+                || m.sender().is_none_or(|o| World::holder_of(o) != h)
+                    // An answer to the last HELLO is its connection's.
+                    && !(m.for_holder() == Some(h)
+                        && matches!(m, Msg::Greeted { .. } | Msg::Unknown { .. }))
         });
         self.holders[h].greet = true;
     }
@@ -553,7 +585,7 @@ impl World {
         side.put_off = false;
         side.open = false;
         side.under = None;
-        side.greet = false;
+        side.greet = true;
         side.lent.clear();
         side.locked = false;
         side.no_session = false;
@@ -597,7 +629,7 @@ impl World {
             return;
         }
         // Nothing told to run after it runs either.
-        self.running.retain(|(o, ..)| *o != owner);
+        self.drop_running(owner);
         let seq = self
             .server
             .logs
@@ -616,6 +648,7 @@ impl World {
             return;
         };
         let (_, number, change) = self.running.remove(index);
+        let deaf = self.deaf_runs.remove(&change);
         if ran && change.keep == Keep::One && !may_keep(most, self.kept_by(owner), false) {
             self.broken = Some("a delete answered alone found no place at the server");
         }
@@ -630,7 +663,7 @@ impl World {
         } else {
             self.left.fails -= 1;
             // Nothing after it runs.
-            self.running.retain(|(o, ..)| *o != owner);
+            self.drop_running(owner);
             self.cut.insert(change.id);
         }
         let errno = (!ran).then_some(5);
@@ -651,6 +684,7 @@ impl World {
             });
         }
         match reply {
+            _ if deaf => {}
             Reply::Failed { .. } => self.reply(owner, Msg::Failed { h }),
             _ => {
                 if let Some(log) = self.server.logs.iter().find(|l| l.owner == oid(owner)) {
@@ -661,8 +695,18 @@ impl World {
         }
     }
 
+    fn drop_running(&mut self, owner: u64) {
+        for (o, _, change) in &self.running {
+            if *o == owner {
+                self.deaf_runs.remove(change);
+            }
+        }
+        self.running.retain(|(o, ..)| *o != owner);
+    }
+
     fn flushed(&mut self, owner: u64, upto: u64, disk: usize, ok: bool) {
         self.flushes.remove(&(owner, upto, disk));
+        let deaf = self.deaf_flushes.remove(&(owner, upto, disk));
         let h = World::holder_of(owner);
         if !ok {
             self.left.flush_fails -= 1;
@@ -671,6 +715,7 @@ impl World {
             self.cut.extend(lost.collect::<Vec<_>>());
             if let Reply::Failed { .. } =
                 self.serve(server::Event::SyncFailed { owner: oid(owner) })
+                && !deaf
             {
                 self.reply(owner, Msg::Failed { h });
             }
@@ -680,7 +725,8 @@ impl World {
         if let Reply::Synced { upto } = self.serve(server::Event::SyncDone {
             owner: oid(owner),
             upto: Position(upto),
-        }) {
+        }) && !deaf
+        {
             self.reply(owner, Msg::Synced { h, upto: upto.0 });
         }
     }
@@ -711,7 +757,7 @@ impl World {
             .into_iter()
             .map(|owner| Silent {
                 owner: oid(owner),
-                since: Millis(self.lease.get(&owner).map_or(0, |end| end - LEASE.0)),
+                since: Millis(self.leased(owner).map_or(0, |end| end - LEASE.0)),
             })
             .collect();
         let now = silent.iter().map(|one| one.since.0).max().unwrap_or(0) + SILENT_MS;
@@ -730,6 +776,18 @@ impl World {
         self.disk.truncate(self.synced);
         self.running.clear();
         self.flushes.clear();
+        self.deaf_runs.clear();
+        self.deaf_flushes.clear();
+        if self
+            .holders
+            .iter()
+            .any(|side| matches!(side.blocked, Some((_, Some(_)))))
+        {
+            self.together |= RESTART_ACROSS;
+        }
+        if self.holders.iter().any(|side| side.open) {
+            self.together |= RESTART_OPEN;
+        }
         for until in self.lease.values_mut() {
             *until = self.now + LEASE.0;
         }
@@ -1403,6 +1461,8 @@ impl World {
             }
             Msg::Sync { owner, upto } => {
                 self.heard(owner);
+                // Somebody waits for what is being flushed again.
+                self.deaf_flushes.retain(|f| f.0 != owner);
                 let reply = self.serve(server::Event::Sync {
                     owner: oid(owner),
                     upto: Position(upto),
@@ -1476,6 +1536,9 @@ impl World {
                 }
                 _ => stale.push(number),
             }
+        }
+        if !stale.is_empty() {
+            self.together |= RENEW_GONE;
         }
         self.reply(
             owner,
@@ -1555,14 +1618,24 @@ impl World {
             principal: Principal(h as u64),
             boot: Boot(boot),
         }) {
-            Reply::Greeted { boot, upto } => self.reply(
-                owner,
-                Msg::Greeted {
-                    h,
-                    boot: boot.0,
-                    upto: upto.0,
-                },
-            ),
+            Reply::Greeted { boot, upto } => {
+                let held = self
+                    .server
+                    .grants
+                    .iter()
+                    .filter(|g| g.owner == oid(owner))
+                    .map(|g| g.number.0)
+                    .collect();
+                self.reply(
+                    owner,
+                    Msg::Greeted {
+                        h,
+                        boot: boot.0,
+                        upto: upto.0,
+                        held,
+                    },
+                );
+            }
             Reply::Unknown { .. } => self.reply(owner, Msg::Unknown { h }),
             Reply::NotYours => self.broken = Some("an owner was refused its own id"),
             reply => self.refuse(owner, reply),
@@ -1732,14 +1805,7 @@ impl World {
             } => {
                 let ids = |of: Vec<u64>| -> Vec<GrantId> { of.into_iter().map(GrantId).collect() };
                 let events = holder::renewal(&ids(recalled), &ids(stale), Millis(sent), generation);
-                let last = events.len();
-                for (i, event) in events.into_iter().enumerate() {
-                    self.hear(h, event);
-                    // Programs are answered between one event and the next.
-                    if i + 1 < last && !exclusive(&Owned(*s), self) {
-                        self.broken = Some("answered alone between the events of one renewal");
-                    }
-                }
+                self.hear_all(s, h, events);
                 return;
             }
             Msg::Unheard { .. } => {
@@ -1754,22 +1820,17 @@ impl World {
             },
             Msg::Failed { .. } => holder::Event::Failed,
             // After a server restart the shell only learns how far it got.
-            Msg::Greeted { boot, upto, .. } => {
-                self.holders[h].greet = false;
-                if self.holders[h].h.rejoining {
-                    holder::Event::Greeted {
-                        boot: Boot(boot),
-                        upto: Position(upto),
-                    }
-                } else {
-                    holder::Event::Position {
-                        upto: Position(upto),
-                    }
+            Msg::Greeted {
+                boot, upto, held, ..
+            } => {
+                // A connection says one HELLO and takes one answer to it.
+                let side = &self.holders[h];
+                if boot == side.h.boot.0 && (side.greet || side.h.rejoining) {
+                    self.welcome(s, h, held, upto);
                 }
+                return;
             }
-            // A late Unknown, after this connection's HELLO was answered. A
-            // second Greeted is taken above as a position, which the kernel
-            // must bear.
+            // A late Unknown, after this connection's HELLO was answered.
             Msg::Unknown { .. } if !self.holders[h].greet && !self.holders[h].h.rejoining => {
                 return;
             }
@@ -1787,6 +1848,39 @@ impl World {
             _ => return,
         };
         self.hear(h, event);
+    }
+
+    /// The answer to HELLO, as the link takes it.
+    fn welcome(&mut self, s: &Scenario, h: usize, held: Vec<u64>, upto: u64) {
+        self.holders[h].greet = false;
+        let held = held.into_iter().map(GrantId).collect();
+        let events = holder::welcome(&self.holders[h].h, &held, Position(upto));
+        if events
+            .iter()
+            .any(|e| matches!(e, holder::Event::Recalled { .. }))
+        {
+            self.together |= WELCOME_RECALLED;
+        }
+        if self.left.crashes < s.crashes {
+            if self.left.drops < s.drops {
+                self.together |= WELCOME_DROP;
+            }
+            if self.left.dups < s.dups {
+                self.together |= WELCOME_DUP;
+            }
+        }
+        self.hear_all(s, h, events);
+    }
+
+    /// Several events of one answer: programs are answered between them.
+    fn hear_all(&mut self, s: &Scenario, h: usize, events: Vec<holder::Event>) {
+        let last = events.len();
+        for (i, event) in events.into_iter().enumerate() {
+            self.hear(h, event);
+            if i + 1 < last && !exclusive(&Owned(*s), self) {
+                self.broken = Some("answered alone between the events of one answer");
+            }
+        }
     }
 
     /// Give holder `h` what it was told, and do what follows.

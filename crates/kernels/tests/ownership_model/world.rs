@@ -325,10 +325,12 @@ pub enum Msg {
     Failed {
         h: usize,
     },
+    /// The answer to HELLO, with every grant the server has of the owner.
     Greeted {
         h: usize,
         boot: u64,
         upto: u64,
+        held: Vec<u64>,
     },
     Unknown {
         h: usize,
@@ -546,6 +548,12 @@ pub struct World {
     pub running: Vec<(u64, u64, Change)>,
     /// Syncs started: the position and how much of the disk each covers.
     pub flushes: BTreeSet<(u64, u64, usize)>,
+    /// Changes running, and syncs started, whose caller's connection is gone:
+    /// their answer reaches nobody.
+    pub deaf_runs: BTreeSet<Change>,
+    pub deaf_flushes: BTreeSet<(u64, u64, usize)>,
+    /// Which events have met, a bit each, for the witnesses that need two.
+    pub together: u8,
     /// When the server's lease of each owner ends.
     pub lease: BTreeMap<u64, u64>,
     /// Owners whose lease ran out.
@@ -649,6 +657,8 @@ pub enum Action {
     Dup(Msg),
     Drop(Msg),
     Recall(usize, u64),
+    /// The link of an owner id its holder gave up releases a grant of it.
+    Spent(u64, u64),
     Want(Use),
     Try,
     Done,
@@ -759,6 +769,9 @@ impl World {
             now: 0,
             running: Vec::new(),
             flushes: BTreeSet::new(),
+            deaf_runs: BTreeSet::new(),
+            deaf_flushes: BTreeSet::new(),
+            together: 0,
             lease: BTreeMap::new(),
             ended: BTreeSet::new(),
             failed: BTreeSet::new(),
@@ -835,6 +848,15 @@ impl World {
     /// The owner id of holder `h` now.
     pub fn owner(&self, h: usize) -> u64 {
         h as u64 + IDS * u64::from(self.holders[h].epoch)
+    }
+
+    /// When the server's lease of `owner` ends. The lease is the NFS
+    /// client's: an id given up lives as long as anything of its holder is
+    /// heard.
+    pub fn leased(&self, owner: u64) -> Option<u64> {
+        let now = self.owner(World::holder_of(owner));
+        let heard = self.lease.get(&owner);
+        heard.max(self.lease.get(&now)).copied()
     }
 
     /// Which holder an owner id was taken by.

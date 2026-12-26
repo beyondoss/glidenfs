@@ -1,10 +1,11 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ACROSS, ALONE, ASIDE, BACK, CLOSED, CROSSED, CUT, DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK,
-    HANDED, HANDED_KEPT, KEPT, LAPSED, LATE, LENT_AGAIN, LENT_ANEW, LOCAL, LOST, OPEN, PAST, RACED,
-    REBOOTED, RECOVERED, REMOUNTED, REOPENED, REPLAYED, RESTARTED, RETURNED, REVOKED, RUNS_SWAPPED,
-    SERVED, STREAMED, TWO, check,
+    ACROSS, ALONE, ASIDE, BACK, CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DURABLE,
+    ENDED, FORGOTTEN, FULL, GIVEN_BACK, HANDED, HANDED_KEPT, KEPT, LAPSED, LAPSED_AFTER_CRASH,
+    LATE, LENT_AGAIN, LENT_ANEW, LOCAL, LOST, OPEN, PAST, RACED, REBOOTED, RECOVERED, REMOUNTED,
+    RENEWED_GONE, REOPENED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN,
+    RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO, check,
 };
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
@@ -126,6 +127,41 @@ fn holder_crash() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, DURABLE, RETURNED, SERVED]);
+}
+
+/// The worker dies and a message is lost, the answer to a GRANT among them:
+/// the successor learns what the server holds from the answer to its HELLO.
+#[test]
+fn crash_and_a_lost_message() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        crashes: 1,
+        drops: 1,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, REPLY_LOST, CRASH_AND_DROP]);
+}
+
+/// The worker dies and a message arrives twice.
+#[test]
+fn crash_and_a_doubled_message() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        crashes: 1,
+        dups: 1,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, CRASH_AND_DUP]);
 }
 
 /// The server restarts with changes unsynced and a delegation unreclaimed.
@@ -836,7 +872,7 @@ fn crash_and_lease() {
         eager: true,
         ..NOTHING
     };
-    check(scenario, &[LOCAL, SERVED]);
+    check(scenario, &[LOCAL, SERVED, LAPSED_AFTER_CRASH]);
 }
 
 /// The server restarts with a rename across the grant's edge not yet made.
@@ -853,7 +889,7 @@ fn restart_across_a_border() {
         eager: true,
         ..NOTHING
     };
-    check(scenario, &[LOCAL, DURABLE]);
+    check(scenario, &[LOCAL, DURABLE, RESTARTED_ACROSS]);
 }
 
 /// A file held open when the server restarts.
@@ -870,7 +906,7 @@ fn open_and_server() {
         eager: true,
         ..NOTHING
     };
-    check(scenario, &[SERVED, OPEN]);
+    check(scenario, &[SERVED, OPEN, RESTARTED_OPEN]);
 }
 
 /// The server has given a folder away while its holder's lease ran out: the
@@ -889,7 +925,7 @@ fn renewal_of_a_grant_gone() {
         eager: true,
         ..NOTHING
     };
-    check(scenario, &[LOCAL, SERVED]);
+    check(scenario, &[LOCAL, SERVED, RENEWED_GONE]);
 }
 
 /// A holder writes in the folder it holds while its rename of a file outside

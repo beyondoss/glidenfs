@@ -1004,3 +1004,52 @@ fn a_recalled_grant_takes_write_backs_and_waits_for_them() {
     let (_, tell) = step(holder, Event::GiveBack { number }, over);
     assert_eq!(tell, holder::Tell::Release { number });
 }
+
+#[test]
+fn a_welcome_says_what_was_lost_and_what_is_gone() {
+    let holder = Holder::new(LEASE, LEND, 8, 8, Boot(1));
+    let clock = Clock {
+        now: Millis(0),
+        generation: 0,
+    };
+    let granted = holder::Event::Granted {
+        number: GrantId(7),
+        node: chain(&[1, 2]),
+        upto: Position(3),
+        sent: Millis(0),
+        generation: 0,
+        room: Room {
+            opens: 1,
+            locks: 1,
+            blocks: 1,
+            inodes: 1,
+        },
+        ids: 1,
+        times: holder::Times {
+            oldest: 0,
+            newest: 0,
+        },
+        keeps: 0,
+    };
+    let (h, _) = step(holder, granted, clock);
+    let told = |listed: &[u64], upto| {
+        let listed = listed.iter().map(|&n| GrantId(n)).collect();
+        format!("{:?}", holder::welcome(&h, &listed, Position(upto)))
+    };
+    let said = |events: &[Event]| format!("{events:?}");
+    let position = |upto| Event::Position {
+        upto: Position(upto),
+    };
+    assert_eq!(told(&[7], 3), said(&[position(3)]));
+    let (lost, gone) = (GrantId(9), GrantId(7));
+    assert_eq!(
+        told(&[9], 4),
+        said(&[
+            position(4),
+            Event::Recalled { number: lost },
+            Event::Stale { number: gone },
+        ])
+    );
+    // A server short of what it had made durable.
+    assert_eq!(told(&[7], 2), said(&[Event::Failed]));
+}
