@@ -55,6 +55,8 @@ pub fn owes_known(known: Position, said: Position, base: Position, applied: Posi
 }
 
 /// Where one create the server has run stands on its way to being forgotten.
+// Used only by spec and proof code, which a build without Verus erases.
+#[allow(dead_code)]
 pub ghost struct Freeing {
     /// Where the create is in the log.
     pub create: u64,
