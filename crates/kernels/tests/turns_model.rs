@@ -258,7 +258,9 @@ impl Model for Twins {
                 if !next.turns.claim(owner(n), Principal(1), now, TWIN_LEASE) {
                     let sibling = next.turns.held().iter().any(|t| t.owner != owner(n));
                     let forgiven = next.turns.forgive(owner(n), now, TWIN_LEASE);
-                    let first = *next.first[usize::from(n)].get_or_insert(w.now);
+                    // n is 0 or 1 (see actions), so the slot is always there.
+                    let slot = next.first.get_mut(usize::from(n))?;
+                    let first = *slot.get_or_insert(w.now);
                     next.broken |= forgiven != (w.now < first + FORGIVEN_LEASES * TWIN_LEASE.0);
                     next.behind_sibling = sibling.then_some(forgiven);
                 }
