@@ -4,7 +4,8 @@
 //! touching.
 //!
 //! Lock order: `gate`, then an owner's log (a value of `applying`), then the
-//! map `applying`, then `store`, then `table`. `gate`, `store` and `table` are
+//! map `applying`, then `store`, then `table`; the tally of creates told apart
+//! (`told`) last, under any of them. `gate`, `store` and `table` are
 //! not held across a call into `core`, the disk or a connection; an owner's
 //! log is held for a whole change. So the map is held only to take a log out
 //! or to remove one, never while a log is waited for, and no thread holds two
@@ -51,6 +52,7 @@ mod room;
 pub(crate) mod rpc;
 mod store;
 mod table;
+mod told;
 pub(crate) mod touched;
 
 use index::Indexes;
@@ -197,6 +199,8 @@ pub(crate) struct Ownership {
     /// A file with no known folder has been asked about.
     index_wanted: AtomicBool,
     pub(crate) reached: Reached,
+    /// The creates every log tells apart.
+    pub(crate) told: Arc<told::Tally>,
     /// One lock per owner, taken through [`Self::log_of`].
     pub(crate) applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
     /// The export's file system.
@@ -299,6 +303,7 @@ impl Ownership {
             parents: Parents::default(),
             index_wanted: AtomicBool::new(false),
             reached: Reached::default(),
+            told: Arc::default(),
             applying: Mutex::default(),
             filesystem,
             origin: Instant::now(),

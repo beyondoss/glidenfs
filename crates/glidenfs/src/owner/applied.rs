@@ -5,6 +5,7 @@
 use super::{
     Ownership,
     replay::{Expect, Kind},
+    told::{Charge, Tally},
 };
 use crate::{
     core::ObjectId,
@@ -13,7 +14,7 @@ use crate::{
     xdr::Result,
 };
 use glidenfs_kernels::ownership::{
-    CAP_ENTRIES, GrantId, OwnerId, keeps_left, may_keep,
+    GrantId, OwnerId, Principal, TOLD_LOG, keeps_left, may_keep,
     redo::{Batch, Replay, Touch},
 };
 use std::{
@@ -105,6 +106,9 @@ pub(crate) struct Handed {
 pub(crate) struct Made {
     /// id -> (the position that made it, the object).
     created: HashMap<u64, (u64, ObjectId)>,
+    /// What `created` is counted as beside every other log's: set before the
+    /// first is put in.
+    charge: Option<Charge>,
     /// Files whose last name went while open, by the id that keeps each.
     kept: HashMap<u64, ObjectId>,
     held: HashSet<ObjectId>,
@@ -128,10 +132,29 @@ impl Made {
         self.handed.len() > before
     }
 
-    /// Room for one more create still told apart: at most what a holder can
-    /// have unsent, twice over.
+    /// The log is of `sandbox`: what it tells apart is counted there.
+    pub(super) fn charged_to(&mut self, tally: &Arc<Tally>, sandbox: Principal) {
+        self.charge
+            .get_or_insert_with(|| Charge::new(Arc::clone(tally), sandbox));
+        self.recharge();
+    }
+
+    fn recharge(&mut self) {
+        let told = self.told();
+        if let Some(charge) = &mut self.charge {
+            charge.set(told);
+        }
+    }
+
+    /// How many creates are still told apart.
+    pub(super) fn told(&self) -> u64 {
+        count(self.created.len())
+    }
+
+    /// Room for one more of them in this log ([`TOLD_LOG`]); whether its
+    /// sandbox and the export have room is asked before the change starts.
     pub(crate) fn room(&self) -> Result<()> {
-        if count(self.created.len()) >= 2 * CAP_ENTRIES {
+        if self.told() >= TOLD_LOG {
             return Err(DQUOT);
         }
         Ok(())
@@ -153,6 +176,7 @@ impl Made {
 
     pub(crate) fn created(&mut self, id: u64, at: u64, object: ObjectId) {
         self.created.insert(id, (at, object));
+        self.recharge();
     }
 
     pub(crate) fn kept(&mut self, id: u64, object: ObjectId) {
@@ -208,6 +232,9 @@ impl Made {
     /// The holder has written down the handles of everything up to `known`.
     pub(crate) fn known(&mut self, known: u64) {
         self.created.retain(|_, (at, _)| *at > known);
+        // Or a log that once held many would keep their table, uncounted.
+        self.created.shrink_to_fit();
+        self.recharge();
     }
 }
 

@@ -1,0 +1,13 @@
+A CREATE past its sandbox's or the export's budget runs: a holder that never says known grows the server without end.
+server: nfs::tests::owners::told::creates_never_named_known_are_bounded_over_all_logs
+--- a/crates/glidenfs/src/owner/apply.rs
++++ b/crates/glidenfs/src/owner/apply.rs
+@@ -460,7 +460,7 @@
+         if turn.folder.is_none() || turn.redo == Redo::Skip || made.get(id.0).is_some() {
+             return Ok(());
+         }
+-        if self.told.may_tell(made.told(), sandbox)? {
++        if self.told.may_tell(made.told(), sandbox)? || made.told() < u64::MAX {
+             return Ok(());
+         }
+         Err(put_off(owner))

@@ -9,7 +9,7 @@ use crate::{
     seam,
     status::{GRACE, INVAL},
 };
-use glidenfs_kernels::ownership::OwnerId;
+use glidenfs_kernels::ownership::{Most, OwnerId, TOLD};
 use std::{collections::HashMap, sync::Arc, thread, time::Duration};
 
 /// The owner id of holder `n`.
@@ -115,6 +115,19 @@ fn page(
         Answer::Done(_) => OK,
         Answer::Refused(status) | Answer::Failed { status, .. } => status,
     })
+}
+
+/// Audit 12 L12-1: what NAMES make is told apart too, so a first page is told
+/// to wait while its sandbox holds all the creates it may.
+#[test]
+fn names_past_the_told_budget_wait() -> Result<()> {
+    let (fixture, mut holders) = restarted(1)?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    owners.told.most_for_test(Most { sandbox: 0, ..TOLD })?;
+    assert_eq!(page(&fixture, &mut holders, 0, 0, false, 1)?, DELAY);
+    owners.told.most_for_test(TOLD)?;
+    assert_eq!(page(&fixture, &mut holders, 0, 0, false, 1)?, OK);
+    Ok(())
 }
 
 /// A first page past what is held waits, a later page does not, and whoever
