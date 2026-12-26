@@ -700,14 +700,14 @@ fn read_moves_atime(holder: &Path, other: &Path, export: &Path) -> io::Result<()
 /// A sparse file in a lent folder shows the blocks written and no others, and
 /// the same once the server's figure is shown (audit row: parity B1).
 fn sparse_keeps_its_blocks(holder: &Path, other: &Path, export: &Path) -> io::Result<()> {
-    const BLOCK: u64 = 4096;
-    const WRITTEN: u64 = 3 * BLOCK;
+    const BLOCK: usize = 4096;
+    const WRITTEN: u64 = 3 * 4096;
     fs::create_dir(other)?;
     borrow(holder)?;
     let file = File::create(holder.join("sparse"))?;
     // Past the end, then into the hole that left; then a longer length.
-    file.write_all_at(&[1; BLOCK as usize], 1 << 20)?;
-    file.write_all_at(&[2; 2 * BLOCK as usize], 0)?;
+    file.write_all_at(&[1; BLOCK], 1 << 20)?;
+    file.write_all_at(&[2; 2 * BLOCK], 0)?;
     file.set_len(8 << 20)?;
     file.sync_all()?;
     let taken = |folder: &Path| -> io::Result<u64> {
