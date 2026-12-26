@@ -4,7 +4,7 @@ client: link::tests::an_entry_past_the_window_waits_for_the_reply
 +++ b/crates/client/src/link/talk/named.rs
 @@ -37,7 +37,7 @@ pub(in crate::link) fn handles(
              match state.naming(node, at) {
-                 Naming::Handle => *handle = state.tree.handle(node),
+                 Naming::Handle => *handle = state.handle(node),
                  Naming::Id => {}
 -                Naming::Wait => return None,
 +                Naming::Wait => {}

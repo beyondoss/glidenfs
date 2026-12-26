@@ -153,7 +153,7 @@ impl Ownership {
         reply: Reply,
         owner: OwnerId,
         held: Vec<wire::GrantId>,
-        at: wire::Position,
+        stands: wire::Position,
     ) -> Result<Greeting> {
         match reply {
             Reply::Greeted {
@@ -165,7 +165,7 @@ impl Ownership {
                 applied: position(boot.0, upto.0),
                 held: wire::List::new(held).ok_or(SERVERFAULT)?,
                 mark: if restarted {
-                    Some(self.welcome_mark(owner, Position(at.seq.0))?)
+                    Some(self.welcome_mark(owner, Position(stands.seq.0))?)
                 } else {
                     None
                 },
@@ -175,7 +175,7 @@ impl Ownership {
                 position: at,
                 errno,
             } => Ok(Greeting::Failed {
-                at: position(at.boot.0, at.0),
+                at: position(stands.boot.0, at.0),
                 status: Status(errno),
             }),
             Reply::NotYours => Err(ACCESS),
