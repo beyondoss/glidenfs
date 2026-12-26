@@ -2294,10 +2294,28 @@ The mark holds how far changes have run and, apart from it, how far they are
 saved. Only the flush moves the second, with the write of the mark on disk
 before the owner is answered; the mark written before a batch of names moves the
 first alone, since the data before it may not be written out. A sync therefore
-writes the ownership table only when it tops a grant's room up ("The room of a
-grant"), and after a restart a log is saved as far as the
+writes no ownership table, and after a restart a log is saved as far as the
 larger of the table and the mark say, except after a failed flush, where the
 table's word stands.
+
+The mark also lists the room left to each of the owner's grants ("The room of a
+grant"), written by the flush with `saved` and, where SYNC then tops a grant up,
+once more in place of a table write; the other writes of the mark keep the list
+as it is. It has one fixed length, set when the mark file is made, so no later
+write needs a block.
+
+| what | on disk when | a restart takes |
+|---|---|---|
+| grants, logs, grant numbers | the step that changes them, in the table | the table |
+| how far a log ran (`position`) | before each batch of name entries, in the mark | the mark |
+| how far it is saved (`saved`) | before SYNC is answered, in the mark | the larger of mark and table |
+| room left to a grant | before SYNC is answered, in the mark | the mark; the table for a grant the mark does not list |
+
+So the room a restarted server keeps, and tells the holder at its next SYNC, is
+what it kept when the log was last saved, and what is sent again is taken off
+again. A change that ran but was not saved when the room was last listed is
+counted twice: the server then keeps less by what it takes, until a SYNC finds
+the grant low and tops it up.
 
 **After a crash.** A guest that crashed may have lost the end of its log, which
 is never flushed, so the mark of a restarted server can speak of changes nobody
@@ -2436,8 +2454,8 @@ of hidden names and an owner's mark file.
 room once it ran, on both sides. Before SYNC is answered, the server sets aside
 room again for each grant with less than half a share left
 (`room::topped`, Verus: up to the share, within the same halves as a GRANT,
-nothing for a grant wanted back), writes the table, and only then says what it
-keeps for every grant of the owner and how far the log had run when it counted.
+nothing for a grant wanted back), writes the owner's mark, and only then says
+what it keeps for every grant of the owner and how far the log had run when it counted.
 The holder takes that, less what it logged past that point
 (`Event::Roomed`, Verus), and never invents room. A change the grant has no
 room for while changes are unsent waits for them; only when the server has all

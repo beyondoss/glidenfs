@@ -805,6 +805,77 @@ fn what_a_sync_saved_is_in_the_mark() -> Result<()> {
     Ok(())
 }
 
+/// The room a change took before a crash stays taken: a restarted server says
+/// it keeps what it said before, not what the table had at the grant.
+#[test]
+fn a_restart_keeps_the_room_a_sync_saved() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let granted = fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    let at = wire::Position {
+        boot: wire::Boot(1),
+        seq: wire::Seq(1),
+    };
+    let kept = |holder: &mut Client, fixture: &Fixture| {
+        let args = wire::SyncArgs {
+            session: wire::SessionId(holder.session),
+            upto: at,
+            known: wire::Seq(0),
+        };
+        let mut results = Output::default();
+        let answer: Answer<wire::Synced> =
+            fixture.call(holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
+        let Answer::Done(synced) = answer else {
+            return Err(SERVERFAULT);
+        };
+        let kept = synced.kept.iter();
+        Ok(kept.map(|k| (k.blocks, k.inodes)).collect::<Vec<_>>())
+    };
+    let lent = fixture.lent_handle()?;
+    let args = wire::ApplyArgs {
+        session: wire::SessionId(holder.session),
+        grant: granted.grant,
+        at,
+        time: glidenfs_wire::attr::Time::default(),
+        change: wire::Change::Create {
+            parent: wire::Object::Held {
+                handle: Bytes(&lent),
+            },
+            name: Bytes(b"a"),
+            id: wire::Made(1),
+            new: wire::New::File {},
+            mode: 0o644,
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        },
+    };
+    let mut results = Output::default();
+    let answer: Answer<wire::Apply> = fixture.call(
+        &mut holder,
+        procedure::APPLY,
+        &encoded(&args)?,
+        &mut results,
+    )?;
+    assert!(matches!(answer, Answer::Done(_)), "{answer:?}");
+    let before = kept(&mut holder, &fixture)?;
+    let private = fixture.root.with_extension("private");
+    fixture.export.owners = None;
+    fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
+    let mut again = fixture.client(1, b"holder")?;
+    again.bindings.pusher = Some(Arc::new(Calls::default()));
+    fixture.hello(&mut again, OWNER, 1)?;
+    fixture.no_names(&mut again)?;
+    let after = kept(&mut again, &fixture)?;
+    assert_eq!(after, before);
+    assert!(
+        after
+            .iter()
+            .all(|&(_, inodes)| inodes < granted.room.inodes)
+    );
+    Ok(())
+}
+
 /// A restart forgets where every file is. Unsent writes to files known by
 /// their handle only still arrive: the holder is told to look each one up, and
 /// its owner is not ended. So too when few files can be remembered.

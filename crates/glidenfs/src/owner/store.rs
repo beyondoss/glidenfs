@@ -1,13 +1,15 @@
 //! What of the table must survive a restart: the grants, the numbers never to
 //! be given again, and who each owner is and whether its log can still be
 //! saved. And each owner's mark, an attribute of a file of its own: how far its
-//! changes have run, how far they are saved, and a count that never stands
-//! still. A sync moves only the mark, so the table's `durable` may be behind.
+//! changes have run, how far they are saved, a count that never stands still,
+//! and the room left to each of its grants. A sync moves only the mark, so the
+//! table's `durable` and room may be behind: for a grant the mark lists, the
+//! mark's room is the one a restart takes.
 //!
 //! The clients may leave the volume no room: the table's two files are made
-//! at start and saved by exchange, and an owner's mark file is made before its
-//! first grant is answered, so that no later save needs an inode or a
-//! directory entry.
+//! at start and saved by exchange, and an owner's mark file is made, its
+//! attribute at its full length, before its first grant is answered, so that no
+//! later save needs an inode, a directory entry or a block.
 use crate::{
     invalid, report::report, volume::DurableDirectory, volume::NO_RECORD, xdr::Input, xdr::Output,
 };
@@ -15,7 +17,9 @@ use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
     room::{Disk, Promise, left_of},
-    server::{self, Event, Failure, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Server},
+    server::{
+        self, CLIENT_GRANTS, Event, Failure, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Server,
+    },
 };
 use glidenfs_wire::xdr::{Coded, Malformed};
 use rustix::fs::OFlags;
@@ -31,6 +35,10 @@ const VERSION: u32 = 2;
 const MARK_PREFIX: &str = "mark-";
 /// The attribute of an owner's mark file that holds its mark.
 const MARK: &str = "user.glidenfs.mark";
+/// Its length, always: the mark, the owner, so that no two files hold the same
+/// block (ext4 would share it, and a later write would need one of its own),
+/// and a row for each grant one client may have; number 0 is an empty row.
+const RECORD: usize = 24 + 16 + CLIENT_GRANTS * 24;
 /// What the largest table a server makes takes: its head, then every grant,
 /// every folder of their chains and every log there may be ([`encode`]).
 pub(super) const LARGEST: u64 =
@@ -54,9 +62,20 @@ impl Store {
         self.directory.provision(NAME, TEMPORARY)
     }
 
-    /// The file the owner's mark is set on.
+    /// The file the owner's mark is set on, holding a mark: every later one
+    /// replaces it where it is.
     pub(super) fn ensure_mark(&self, owner: OwnerId) -> io::Result<()> {
-        self.directory.create(&mark_name(owner))
+        let name = mark_name(owner);
+        self.directory.create(&name)?;
+        if self.directory.attribute::<RECORD>(&name, MARK)?.is_some() {
+            return Ok(());
+        }
+        let none = Mark {
+            position: Position(0),
+            saved: Position(0),
+            count: 0,
+        };
+        self.set_mark(owner, none, &[], true)
     }
 
     /// The owner's log has gone.
@@ -86,62 +105,104 @@ impl Store {
         Ok(())
     }
 
-    /// The mark of `owner`; at zero when it has none.
-    pub(super) fn mark_of(&self, owner: OwnerId) -> io::Result<Mark> {
-        let value: Option<[u8; 24]> = self.directory.attribute(&mark_name(owner), MARK)?;
-        Ok(value.map_or(
-            Mark {
-                position: Position(0),
-                saved: Position(0),
-                count: 0,
+    /// The mark of `owner` and the room it lists; at zero, and none, when it
+    /// has no mark.
+    pub(super) fn record(&self, owner: OwnerId) -> io::Result<(Mark, Vec<Promise>)> {
+        let value: Option<[u8; RECORD]> = self.directory.attribute(&mark_name(owner), MARK)?;
+        let value = value.unwrap_or([0; RECORD]);
+        let mut words = value.chunks_exact(8).map(|bytes| {
+            bytes
+                .iter()
+                .fold(0, |word, byte| word << 8 | u64::from(*byte))
+        });
+        let mut word = || words.next().unwrap_or(0);
+        let mark = Mark {
+            position: Position(word()),
+            saved: Position(word()),
+            count: word(),
+        };
+        // The owner: nothing reads it.
+        let _ = (word(), word());
+        let rooms = std::iter::repeat_with(|| Promise {
+            number: GrantId(word()),
+            left: Disk {
+                blocks: word(),
+                inodes: word(),
             },
-            |value| {
-                let (position, rest) = value.split_at(8);
-                let (saved, count) = rest.split_at(8);
-                let word = |bytes: &[u8]| {
-                    bytes
-                        .iter()
-                        .fold(0, |word, byte| word << 8 | u64::from(*byte))
-                };
-                Mark {
-                    position: Position(word(position)),
-                    saved: Position(word(saved)),
-                    count: word(count),
-                }
-            },
-        ))
+        })
+        .take(CLIENT_GRANTS)
+        .filter(|room| room.number.0 != 0)
+        .collect();
+        Ok((mark, rooms))
     }
 
     /// Move the mark of `owner` to `reached`, never back. It is on disk before
-    /// any change made after it. With `sync`, for a caller that has written out
-    /// the data up to `reached`, it is on disk on return and says that `reached`
-    /// is saved.
-    pub(super) fn mark(&self, owner: OwnerId, reached: Position, sync: bool) -> io::Result<()> {
+    /// any change made after it. With `saved`, for a caller that has written
+    /// out the data up to `reached`, it is on disk on return, says that
+    /// `reached` is saved, and lists `saved` as the room left to the owner's
+    /// grants. Without, the room listed stays.
+    pub(super) fn mark(
+        &self,
+        owner: OwnerId,
+        reached: Position,
+        saved: Option<&[Promise]>,
+    ) -> io::Result<()> {
+        let (old, listed) = self.record(owner)?;
         self.set_mark(
             owner,
-            redo::marked(self.mark_of(owner)?, reached, sync),
-            sync,
+            redo::marked(old, reached, saved.is_some()),
+            saved.unwrap_or(&listed),
+            saved.is_some(),
         )
+    }
+
+    /// List `now` as the room left to the grants of `owner`, on disk on return,
+    /// where some grant has more than a restart would give it: before its
+    /// holder is told of room set aside again. Nothing is written otherwise.
+    pub(super) fn keep_rooms(&self, owner: OwnerId, now: &[Promise]) -> io::Result<()> {
+        let (old, listed) = self.record(owner)?;
+        let raised = now.iter().any(|room| {
+            listed
+                .iter()
+                .find(|was| was.number == room.number)
+                .is_none_or(|was| {
+                    room.left.blocks > was.left.blocks || room.left.inodes > was.left.inodes
+                })
+        });
+        if !raised {
+            return Ok(());
+        }
+        self.set_mark(owner, redo::marked(old, Position(0), false), now, true)
     }
 
     /// The mark of `owner`, whose log a restarted server is told ends at `end`:
     /// taken back to that where it says more ([`redo::cut`]), on disk on
     /// return.
     pub(super) fn mark_within(&self, owner: OwnerId, end: Position) -> io::Result<Mark> {
-        let old = self.mark_of(owner)?;
+        let (old, listed) = self.record(owner)?;
         let new = redo::cut(old, end);
         if new.position == old.position {
             return Ok(old);
         }
-        self.set_mark(owner, new, true)?;
+        self.set_mark(owner, new, &listed, true)?;
         Ok(new)
     }
 
-    fn set_mark(&self, owner: OwnerId, new: Mark, sync: bool) -> io::Result<()> {
-        let mut bytes = [0; 24];
-        bytes[..8].copy_from_slice(&new.position.0.to_be_bytes());
-        bytes[8..16].copy_from_slice(&new.saved.0.to_be_bytes());
-        bytes[16..].copy_from_slice(&new.count.to_be_bytes());
+    fn set_mark(&self, owner: OwnerId, new: Mark, rooms: &[Promise], sync: bool) -> io::Result<()> {
+        if rooms.len() > CLIENT_GRANTS {
+            return Err(invalid("more grants than one client may have"));
+        }
+        let mut bytes = Vec::with_capacity(RECORD);
+        for word in [new.position.0, new.saved.0, new.count] {
+            bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        bytes.extend_from_slice(&owner.0.to_be_bytes());
+        for room in rooms {
+            for word in [room.number.0, room.left.blocks, room.left.inodes] {
+                bytes.extend_from_slice(&word.to_be_bytes());
+            }
+        }
+        bytes.resize(RECORD, 0);
         self.directory
             .set_attribute(&mark_name(owner), MARK, &bytes, sync)
     }
@@ -166,8 +227,17 @@ impl Store {
         // The table may be an older copy put back: its holders remember numbers
         // it has not counted, and take no grant numbered at or below them.
         server.last = GrantId(server.last.0.max(unused_numbers()?.0));
+        // The room a sync or a top-up listed since the table was written.
+        for log in &server.logs {
+            for listed in self.record(log.owner)?.1 {
+                let room = server.rooms.iter_mut().find(|r| r.number == listed.number);
+                if let Some(room) = room {
+                    room.left = listed.left;
+                }
+            }
+        }
         for log in &mut server.logs {
-            let saved = redo::reloaded(log.durable, self.mark_of(log.owner)?, log.unsaved);
+            let saved = redo::reloaded(log.durable, self.record(log.owner)?.0, log.unsaved);
             // Nothing that was running counts until its holder sends it again.
             (log.started, log.applied, log.durable) = (saved, saved, saved);
         }
@@ -233,7 +303,7 @@ pub(super) fn encode(server: &Server) -> Coded<Vec<u8>> {
         wide(&mut out, grant.owner.0);
         out.word(count(grant.node.len())?);
         grant.node.iter().for_each(|node| out.quad(node.0));
-        // As last saved, so never less than is left of it now.
+        // As it is now; a later sync lists it in the owner's mark.
         let left = left_of(&server.rooms, grant.number);
         out.quad(left.blocks);
         out.quad(left.inodes);
@@ -367,6 +437,45 @@ mod tests {
             });
         }
         server
+    }
+
+    /// The room lowered before a crash is what a restart gives, not the
+    /// table's older figure; a batch mark keeps it; a top-up listed after it is
+    /// given too.
+    #[test]
+    fn a_restart_takes_the_room_the_mark_lists() -> Result<(), Box<dyn Error>> {
+        let path = std::env::temp_dir().join(format!("gnfs-room-{}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        let directory = DurableDirectory::of(&fs::File::open(&path)?)?;
+        let mut store = Store::new(directory);
+        store.provision()?;
+        let mut server = largest();
+        server.grants.truncate(1);
+        server.logs.truncate(1);
+        (server.logs[0].failed, server.logs[0].unsaved) = (None, false);
+        let (number, owner) = (server.grants[0].number, server.grants[0].owner);
+        let room = |blocks| Promise {
+            number,
+            left: Disk { blocks, inodes: 7 },
+        };
+        server.rooms = vec![room(1000)];
+        store.ensure_mark(owner)?;
+        let bytes = encode(&server).map_err(|Malformed| "too large to encode")?;
+        store.write(1, &bytes)?;
+        let restored = |store: &mut Store| -> io::Result<u64> {
+            let (loaded, _) = store.load(LEASE, true)?;
+            Ok(left_of(&loaded.rooms, number).blocks)
+        };
+        assert_eq!(restored(&mut store)?, 1000);
+        store.mark(owner, Position(3), Some(&[room(400)]))?;
+        store.mark(owner, Position(5), None)?;
+        assert_eq!(restored(&mut store)?, 400);
+        store.keep_rooms(owner, &[room(900)])?;
+        assert_eq!(restored(&mut store)?, 900);
+        store.keep_rooms(owner, &[room(100)])?;
+        assert_eq!(restored(&mut store)?, 900, "only a raise is written");
+        fs::remove_dir_all(&path)?;
+        Ok(())
     }
 
     /// A table put back from an older copy gives no number again that a holder

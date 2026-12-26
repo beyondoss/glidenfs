@@ -5,7 +5,7 @@ import struct
 import nfs
 from nfs import R, opq, u32, u64
 
-PROGRAM, VERSION = 0x20474E46, 1
+PROGRAM, VERSION = 0x20474E46, 2
 HELLO, GRANT, APPLY, SYNC, NAMES = 1, 2, 4, 5, 13
 DELAY, GRACE = 10008, 10013
 FAILED = 0xFFFFFFFF
@@ -144,9 +144,16 @@ class Holder(nfs.Client):
         return "taken", made
 
     def sync(self, seq, known):
+        """What the server keeps for each grant: {number: (blocks, inodes)}."""
         r = self.answer(SYNC, self.session + self.position(seq) + u64(known))
         _, durable = r.u64(), r.u64()
         assert durable >= seq, f"SYNC {seq} answered {durable}"
+        r.u64()
+        kept = {}
+        for _ in range(r.u32()):
+            grant = r.u64()
+            kept[grant] = (r.u64(), r.u64())
+        return kept
 
     def names(self, entries):
         """NAMES pages for [(seq, change)]; the handles the last page answers."""

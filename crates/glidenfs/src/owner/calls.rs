@@ -10,7 +10,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, Node, OwnerId, Position, Principal,
     parents::running_at,
-    room::{Disk, left_of, low, promised},
+    room::{Disk, left_of, low},
     server::{Event, Reply, bars},
 };
 use glidenfs_state::{ClientId, SessionId};
@@ -477,8 +477,6 @@ impl Ownership {
                 .filter(|grant| grant.owner == owner)
                 .map(|grant| grant.number)
                 .collect();
-            let server = &table.server;
-            let before = promised(&server.grants, &server.rooms, None);
             let mut proceed = Vec::new();
             for &number in &numbers {
                 if low(left_of(&table.server.rooms, number)) {
@@ -497,13 +495,13 @@ impl Ownership {
                 }
             });
             let kept = wire::List::new(kept.collect()).ok_or(SERVERFAULT)?;
-            // Room that grew is durable state.
-            if promised(&server.grants, &server.rooms, None) != before {
-                table.generation += 1;
-            }
             (Self::effects(&mut table, &proceed, true), applied, kept)
         };
-        // Also what an earlier call raised and could not write.
+        {
+            // Also what an earlier call raised and could not write.
+            let store = lock(&self.store)?;
+            store.keep_rooms(owner, &self.rooms_of(owner)?)?;
+        }
         self.apply(&export.core, effects)?;
         Ok((applied, kept))
     }

@@ -70,7 +70,7 @@ use glidenfs_kernels::{
     ownership::{
         GrantId, KEPT_MOST, Millis, Node, OwnerId, Position, Principal,
         expiry::holder_over,
-        room::{Disk, promised},
+        room::{Disk, Promise, left_of, promised},
         server::{self, Event, Out, Reply, Server},
     },
 };
@@ -776,9 +776,15 @@ impl Ownership {
     /// once the mark that covers it is on disk.
     fn make_durable(&self, owner: OwnerId, upto: Position) -> io::Result<()> {
         touched::write_out(&self.touched_by(owner)?)?;
-        lock(&self.store)
-            .map_err(|_status| io::Error::other("ownership store lock"))?
-            .mark(owner, upto, true)?;
+        {
+            let store =
+                lock(&self.store).map_err(|_status| io::Error::other("ownership store lock"))?;
+            // Read under the store's lock, so no older figure is written last.
+            let rooms = self
+                .rooms_of(owner)
+                .map_err(|_status| io::Error::other("ownership table lock"))?;
+            store.mark(owner, upto, Some(&rooms))?;
+        }
         if let Some(touched) = lock(&self.table)
             .map_err(|_status| io::Error::other("ownership table lock"))?
             .touched
@@ -787,6 +793,19 @@ impl Ownership {
             touched.written(upto.0);
         }
         Ok(())
+    }
+
+    /// What is left of the room of each grant of `owner`.
+    fn rooms_of(&self, owner: OwnerId) -> Result<Vec<Promise>> {
+        let table = lock(&self.table)?;
+        let server = &table.server;
+        let grants = server.grants.iter().filter(|grant| grant.owner == owner);
+        Ok(grants
+            .map(|grant| Promise {
+                number: grant.number,
+                left: left_of(&server.rooms, grant.number),
+            })
+            .collect())
     }
 
     fn touched_by(&self, owner: OwnerId) -> io::Result<Vec<Arc<File>>> {
