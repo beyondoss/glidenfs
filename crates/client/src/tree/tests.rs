@@ -126,20 +126,19 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
     Ok(())
 }
 
-/// `relatime`, case by case: a unit test, because a run cannot make a day pass.
+/// The atime shown after a server read is never past what the server's
+/// `relatime` is sure to have reached: a unit test, case by case.
 #[test]
-fn a_server_read_moves_the_atime_as_relatime_does() {
+fn a_server_read_shows_no_later_atime_than_the_last_change() {
     let attr = |accessed, modified, changed| Attr {
         accessed: at(accessed),
         modified: at(modified),
         changed: at(changed),
         ..Attr::default()
     };
-    let day = 24 * 60 * 60;
-    assert!(effect::atime_moves(&attr(5, 5, 1), at(6)));
-    assert!(effect::atime_moves(&attr(5, 1, 7), at(8)));
-    assert!(!effect::atime_moves(&attr(5, 1, 1), at(4 + day)));
-    assert!(effect::atime_moves(&attr(5, 1, 1), at(5 + day)));
+    assert_eq!(effect::atime_after_read(&attr(1, 5, 3)), at(5));
+    assert_eq!(effect::atime_after_read(&attr(1, 3, 7)), at(7));
+    assert_eq!(effect::atime_after_read(&attr(9, 5, 7)), at(9));
 }
 
 /// A node the program has open, or that unsent changes are about, is never the

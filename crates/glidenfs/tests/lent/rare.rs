@@ -550,7 +550,8 @@ fn lost_files(holder: &Path) -> io::Result<(File, File)> {
     Ok((dirty, idle))
 }
 
-/// A file read in a lent folder shows the atime `relatime` gives it.
+/// A file read in a lent folder shows its atime moved, and keeps it when the
+/// folder is given back.
 fn read_moves_atime(holder: &Path, other: &Path, export: &Path) -> io::Result<()> {
     // Old: before the last change. Ahead: after every change, so it stays.
     let old = UNIX_EPOCH + Duration::from_secs(1000);
@@ -580,11 +581,29 @@ fn read_moves_atime(holder: &Path, other: &Path, export: &Path) -> io::Result<()
     until("the atime of a file read", Duration::from_secs(2), || {
         accessed("old").is_ok_and(|now| now > old)
     })?;
+    let shown = accessed("old")?;
+    let changed = fs::metadata(holder.join("old"))?.modified()?;
+    check(
+        || format!("read, yet before the change: {shown:?}"),
+        shown >= changed,
+    )?;
     let stayed = accessed("ahead")?;
     check(|| format!("relatime moved {stayed:?}"), stayed == ahead)?;
-    // And the server has its own.
-    let kept = fs::metadata(export.join("old"))?.accessed()?;
-    check(|| format!("the server has {kept:?}"), kept > old)
+    // Another's change takes the folder back. The atime does not go back.
+    fs::write(other.join("poke"), b"x")?;
+    for (by, folder) in [("the server", export), ("the other", other)] {
+        let kept = fs::metadata(folder.join("old"))?.accessed()?;
+        check(
+            || format!("{by} has {kept:?}, shown {shown:?}"),
+            kept >= shown,
+        )?;
+    }
+    thread::sleep(Duration::from_millis(500));
+    let after = accessed("old")?;
+    check(
+        || format!("after the give-back {after:?}, was {shown:?}"),
+        after >= shown,
+    )
 }
 
 /// What the server would refuse fails its own call in a lent folder, as it

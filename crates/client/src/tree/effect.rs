@@ -61,14 +61,21 @@ pub(super) fn after(attr: Attr, role: Role, change: &Change<'_>, time: Time) -> 
     attr
 }
 
-/// Whether a read at `time` moves the atime, by Linux's `relatime`: it is not
-/// after the last change of the data or the attributes, or a day old.
-pub(super) fn atime_moves(attr: &Attr, time: Time) -> bool {
-    let at = |t: Time| (t.seconds, t.nanos);
-    let atime = at(attr.accessed);
-    at(attr.modified) >= atime
-        || at(attr.changed) >= atime
-        || time.seconds.saturating_sub(attr.accessed.seconds) >= 24 * 60 * 60
+/// What is shown of the atime after the server, holding what `attr` says, has
+/// read the file. Its `relatime` leaves it after the last change of the data
+/// and the attributes; no later time is certain, and one later than the
+/// server's would go backwards when the grant goes. Never written there: that
+/// would move the change time, which a read does not.
+pub(super) fn atime_after_read(attr: &Attr) -> Time {
+    [attr.modified, attr.changed]
+        .into_iter()
+        .fold(attr.accessed, |latest, t| {
+            if (t.seconds, t.nanos) > (latest.seconds, latest.nanos) {
+                t
+            } else {
+                latest
+            }
+        })
 }
 
 /// The attributes after a write made at `time` that ends before byte `end`.

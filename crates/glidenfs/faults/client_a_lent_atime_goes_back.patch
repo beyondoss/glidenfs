@@ -1,0 +1,17 @@
+A lent file shows an atime the server has not reached: it goes backwards when the folder is given back.
+lent: atime
+diff --git a/crates/client/src/tree/effect.rs b/crates/client/src/tree/effect.rs
+--- a/crates/client/src/tree/effect.rs
++++ b/crates/client/src/tree/effect.rs
+@@ -71,7 +71,10 @@ pub(super) fn atime_after_read(attr: &Attr) -> Time {
+         .into_iter()
+         .fold(attr.accessed, |latest, t| {
+             if (t.seconds, t.nanos) > (latest.seconds, latest.nanos) {
+-                t
++                Time {
++                    seconds: t.seconds + 60,
++                    ..t
++                }
+             } else {
+                 latest
+             }
