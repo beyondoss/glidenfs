@@ -23,7 +23,7 @@ use super::locks::locked;
 use super::log::keeping;
 use super::log::{kept_from, numbered_in, unsent};
 use super::lose;
-use super::{Cause, Held, Holder, Node, Tell};
+use super::{Cause, Held, Holder, Node, Tell, unwaited};
 #[cfg(verus_keep_ghost)]
 use super::{moved, same_crossings};
 use crate::ownership::{GrantId, Millis, Position};
@@ -144,7 +144,7 @@ pub(super) fn granted(
         h.applied = upto;
         h.written = upto;
     }
-    h.grants.push(Held { number, node, recalled: None, adopted: false, room, opens: 0 });
+    h.grants.push(Held { number, node, recalled: None, adopted: false, drained: false, room, opens: 0 });
     extend(h, sent)
 }
 
@@ -241,6 +241,38 @@ pub(super) fn recall(h: Holder, number: GrantId, cause: Cause, now: Millis) -> (
     }
 }
 
+/// The guest kernel has no write back of a recalled grant's files that is
+/// still to be answered here.
+pub(super) fn drained(h: Holder, number: GrantId) -> (result: Holder)
+    requires
+        inv(h),
+    ensures
+        result.keeps == h.keeps,
+        result.losses == h.losses,
+        inv(result),
+        result.base == h.base,
+        result.entries == h.entries,
+        result.locks == h.locks,
+        result.crossings == h.crossings,
+        result.lost == h.lost,
+        forall|i: int|
+            0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number && (forall|k: int|
+                0 <= k < i ==> (#[trigger] h.grants@[k]).number != number) && h.grants@[i].recalled
+                is Some ==> result.grants@[i].drained,
+{
+    let Some(i) = held(&h.grants, number) else {
+        return h;
+    };
+    if h.grants[i].recalled.is_none() {
+        return h;
+    }
+    let mut h = h;
+    let mut grant = h.grants.remove(i);
+    grant.drained = true;
+    h.grants.insert(i, grant);
+    h
+}
+
 /// The server has the opens and locks: the listed ones are its own now.
 pub(super) fn adopted(h: Holder, number: GrantId) -> (result: Holder)
     requires
@@ -300,12 +332,17 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
                 h.crossings@,
                 h.grants@[i].node@,
             ),
+        // No write back is left behind it.
+        result.1 is Release ==> forall|i: int|
+            0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number && (forall|k: int|
+                0 <= k < i ==> (#[trigger] h.grants@[k]).number != number) ==> unwaited(h.grants@[i]),
         result.1 is Release ==> !binds(h.locks@, number) && (forall|i: int|
             0 <= i < h.entries@.len() ==> (#[trigger] h.entries@[i]).number != number
                 && !h.entries@[i].linked) && exists|i: int|
             0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number
-                && h.grants@[i].adopted && (h.grants@[i].recalled matches Some(at) && at.0 + h.lend.0
-                <= now.0),
+                && h.grants@[i].adopted && unwaited(h.grants@[i]) && (h.grants@[i].recalled matches Some(
+                at,
+            ) && at.0 + h.lend.0 <= now.0),
         // What `due` lists is taken: the link never asks in vain, again and again.
         forall|i: int|
             0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number && (forall|k: int|
@@ -327,7 +364,7 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
     if under(&h.crossings, &h.grants[i].node) {
         return (h, Tell::Done);
     }
-    if !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0
+    if (!h.grants[i].drained && h.grants[i].opens > 0) || !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0
         > now.0 || at.0 > now.0 - h.lend.0 {
         return (h, Tell::Done);
     }

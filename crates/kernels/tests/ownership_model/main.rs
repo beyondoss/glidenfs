@@ -91,6 +91,23 @@ impl Owned {
             out.push(Action::ShutHanded(h));
         }
         for &at in s.files[h] {
+            // A store is through a mapping, which holds its file open, under
+            // a grant that is not yet asked back. Only `f` is opened.
+            let mapped = at == At::F
+                && side.open
+                && side
+                    .h
+                    .grants
+                    .iter()
+                    .any(|g| g.recalled.is_none() && Some(g.number) == side.under);
+            if w.left.stores > 0 && side.mapped.is_none() && mapped {
+                out.push(Action::Store(h, at));
+            }
+        }
+        if side.mapped.is_some() {
+            out.push(Action::Back(h));
+        }
+        for &at in s.files[h] {
             if s.looks {
                 out.push(Action::Look(h, at));
             }
@@ -98,7 +115,7 @@ impl Owned {
         if s.opens && !side.open && !side.announced {
             out.push(Action::Open(h));
         }
-        if s.reopens && side.open && !side.announced {
+        if s.reopens && side.open && side.mapped.is_none() && !side.announced {
             out.push(Action::Close(h));
         }
         if w.left.fsyncs > 0 && side.want < holder::log_end(&side.h).0 {
@@ -232,6 +249,7 @@ impl Owned {
             if w.holders[h].anew {
                 go(w, Action::Notice(h));
             }
+            go(w, Action::Back(h));
             go(w, Action::Written(h));
             go(w, Action::Answer(h));
             for due in owed(&w.holders[h].h, w.holders[h].greet, w.clock(h)) {
@@ -747,6 +765,7 @@ impl Model for Owned {
             }),
             Property::always("an announced pause completes", gives_back),
             Property::sometimes(LOCAL, |_, w: &World| !w.holders[0].history.is_empty()),
+            Property::sometimes(BACK, |_, w: &World| w.backed),
             Property::sometimes(DURABLE, |_, w: &World| w.holders[0].h.base.0 > 0),
             Property::sometimes(STREAMED, |_, w: &World| {
                 let changes = w
@@ -866,6 +885,7 @@ const LENT_ANEW: &str = "a new NFS client is lent a folder";
 const REOPENED: &str = "a place given back is taken again";
 const LENT_AGAIN: &str = "a folder given up for its owner's own call is lent to it again";
 const LOCAL: &str = "a change is answered alone";
+const BACK: &str = "a write back is logged under a grant going back";
 const DURABLE: &str = "a change becomes durable";
 const STREAMED: &str = "two changes are on the wire at once";
 const RETURNED: &str = "a grant is given back with its changes";

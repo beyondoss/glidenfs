@@ -492,6 +492,11 @@ impl Talk {
                     self.entries(&mut out, owner, session, clock.now, (from, upto))?;
                 }
                 Due::Sync { upto, .. } => self.sync(&mut out, owner, session, boot.0, upto)?,
+                Due::Drain { number } => {
+                    if !host.drain(number) {
+                        self.event(owner, host, Event::Drained { number })?;
+                    }
+                }
                 Due::Adopt { number } => self.adopt(&mut out, owner, host, session, number)?,
                 Due::GiveBack { number } => {
                     self.event(owner, host, Event::GiveBack { number })?;
@@ -871,9 +876,7 @@ impl Talk {
                 let recall = coded(wire::Recall::decode(&mut x))?;
                 let number = GrantId(recall.grant.0);
                 log(format_args!("lent: grant {} is asked back", number.0));
-                if !host.recall(number) {
-                    self.event(owner, host, Event::Recalled { number })?;
-                }
+                self.event(owner, host, Event::Recalled { number })?;
             }
             procedure::PROCEED => {
                 coded(wire::Proceed::decode(&mut x))?;
@@ -1040,11 +1043,6 @@ impl Talk {
                         let recalled = answer.recalled.iter().map(|g| GrantId(g.0)).collect();
                         let stale = answer.stale.iter().map(|g| GrantId(g.0)).collect();
                         for event in renewal(&recalled, &stale, sent, generation) {
-                            if let Event::Recalled { number } = &event
-                                && host.recall(*number)
-                            {
-                                continue;
-                            }
                             self.event(owner, host, event)?;
                         }
                         Ok(())

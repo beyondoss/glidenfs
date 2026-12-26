@@ -324,7 +324,9 @@ impl Owner {
         clock: Clock,
     ) -> io::Result<Answer> {
         let owes = |h: &Holder| (h.given.total(), h.wanted, log_end(h), h.locks.len());
-        let (given, wanted, end, locks) = owes(state.owned.holder());
+        let drained = |h: &Holder| h.grants.iter().filter(|g| g.drained).count();
+        let ((given, wanted, end, locks), waited) =
+            (owes(state.owned.holder()), drained(state.owned.holder()));
         // Looked at again here, the last step before a local answer: a call
         // that waited for the lock may have slept through a restore.
         let clock = Clock {
@@ -334,10 +336,22 @@ impl Owner {
         let answer = state.decide(asked, draft, clock)?;
         let now = owes(state.owned.holder());
         // A lock listed owes nothing; one unlisted may let a grant go.
-        if (now.0, now.1, now.2) != (given, wanted, end) || now.3 < locks {
+        if (now.0, now.1, now.2) != (given, wanted, end)
+            || now.3 < locks
+            || drained(state.owned.holder()) != waited
+        {
             self.stir(state);
         }
         Ok(answer)
+    }
+
+    /// [`Owned::behind`](crate::holder::Owned::behind).
+    pub(crate) fn behind(&self, grants: &[GrantId]) -> io::Result<()> {
+        let clock = self.clock();
+        let mut state = self.state();
+        state.owned.behind(grants, clock)?;
+        self.stir(&mut state);
+        Ok(())
     }
 
     /// What is owed to the server now.

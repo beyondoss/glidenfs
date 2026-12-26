@@ -2,7 +2,7 @@
 //! file system of its own, filled while a folder is lent. No program hangs or
 //! is told of it, the server answers meanwhile, and with room again the folder
 //! is lent as before. What is filled is never the machine's disk.
-use super::{borrow, check, counts, mounted, rare, unmounted};
+use super::{borrow, check, counts, locked::Script, mounted, rare, unmounted};
 use rustix::fs::{FallocateFlags, fallocate};
 use std::{
     fs::{self, File},
@@ -199,6 +199,10 @@ pub(super) fn program(dir: &Path) -> io::Result<()> {
         borrow(&folder)?;
         println!("GUESTFULL lent again after {tag}");
     }
+    filled_with_a_page_mapped(dir, &disk, &folder, &other)?;
+    println!("GUESTFULL a mapped page written ahead of the give-back");
+    free(&disk)?;
+    borrow(&folder)?;
     filled_while_writing(dir, &disk, &folder, &other)?;
     println!("GUESTFULL filled in the middle of a write");
     let pid = dir.join("pid-f");
@@ -209,6 +213,46 @@ pub(super) fn program(dir: &Path) -> io::Result<()> {
     borrow(&folder)?;
     println!("GUESTFULL lent at the end");
     Ok(())
+}
+
+/// The disk fills with a page of a lent file only in a mapping: the folder
+/// goes back, and the page, which the log still has room for, is at the server
+/// first.
+fn filled_with_a_page_mapped(
+    dir: &Path,
+    disk: &Path,
+    folder: &Path,
+    other: &Path,
+) -> io::Result<()> {
+    drained(disk)?;
+    let mapped = folder.join("mapped");
+    fs::write(&mapped, [b'1'; 8192])?;
+    let path = mapped.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut script = Script::start(&["stored", path])?;
+    let said = script.line()?;
+    check(|| format!("the mapper said {said:?}"), said == "mapped")?;
+    let mut file = File::create(folder.join("filling"))?;
+    file.write_all(&pattern(0))?;
+    fill_blocks(disk)?;
+    script.tell()?;
+    let said = script.line()?;
+    check(|| format!("the mapper said {said:?}"), said == "stored")?;
+    // Until one needs a segment there is no room for: the server answers it.
+    let before = counts::read(dir, "f")?;
+    for n in 1..16 {
+        file = within(&format!("filling: write {n}"), move || {
+            file.write_all(&pattern(n))?;
+            Ok(file)
+        })?;
+    }
+    went_plain(dir, "f", before)?;
+    let read = fs::read(other.join("mapped"))?;
+    check(
+        || "the mapped page is not at the other mount".into(),
+        read.get(10..16) == Some(b"mapped"),
+    )?;
+    script.tell()?;
+    script.ended("the mapper")
 }
 
 fn filled_while_writing(dir: &Path, disk: &Path, folder: &Path, other: &Path) -> io::Result<()> {

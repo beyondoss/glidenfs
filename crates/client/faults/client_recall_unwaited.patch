@@ -1,4 +1,4 @@
-The holder hears of a recall before the mapped pages of its files are written.
+The holder is told a grant is drained while mapped pages of its files are out.
 lent: locked
 diff --git a/crates/client/src/mount/own/host.rs b/crates/client/src/mount/own/host.rs
 index 09dccea5..63094be4 100644
@@ -6,9 +6,9 @@ index 09dccea5..63094be4 100644
 +++ b/crates/client/src/mount/own/host.rs
 @@ -100,7 +100,7 @@ impl link::Host for Lent {
  
-     fn recall(&self, grant: GrantId) -> bool {
+     fn drain(&self, grant: GrantId) -> bool {
          let mount = self.0.upgrade();
--        mount.is_some_and(|m| m.writes_first(grant, false))
+-        mount.is_some_and(|m| m.drains(grant))
 +        mount.is_some_and(|_| grant.0 != grant.0)
      }
  

@@ -14,7 +14,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     self, GrantId, Node, NodeId, Position,
-    holder::{Call, Clock, Held, Kind, log_end},
+    holder::{Clock, log_end},
     is_covered,
 };
 use glidenfs_wire::{
@@ -98,9 +98,9 @@ impl link::Host for Lent {
         self.0.upgrade()?.owner.state().tree.lent(asked, fileids)
     }
 
-    fn recall(&self, grant: GrantId) -> bool {
+    fn drain(&self, grant: GrantId) -> bool {
         let mount = self.0.upgrade();
-        mount.is_some_and(|m| m.writes_first(grant, false))
+        mount.is_some_and(|m| m.drains(grant))
     }
 
     fn askable(&self, folder: Handle) -> bool {
@@ -459,67 +459,37 @@ impl Mount {
         );
     }
 
-    /// Whether the holder has to wait to hear that the grant `number` goes,
-    /// after which no write is answered here: a file under it is open for
-    /// writing, and may hold in mapped pages, or on the way from them, what is
-    /// not in the log. A file a program closed but still has mapped is still
-    /// open to the kernel, and here. True: it will hear it when that is in, or
-    /// asked again.
-    pub(super) fn writes_first(&self, number: GrantId, own: bool) -> bool {
-        self.writes_first_in(&self.owner.state(), number, own)
-    }
-
-    fn writes_first_in(&self, state: &State, number: GrantId, own: bool) -> bool {
+    /// Whether the guest kernel may hold writes of a file under the grant
+    /// `number`, which is going back: a file under it is open for writing, and
+    /// may hold in mapped pages, or on the way from them, what is not in the
+    /// log. A file a program closed but still has mapped is still open to the
+    /// kernel, and here. True: they are being written back, and the holder
+    /// hears when they are answered, or asks again.
+    pub(super) fn drains(&self, number: GrantId) -> bool {
         let writable = {
+            let state = self.owner.state();
             let grants = &state.owned.holder().grants;
-            let found = grants.iter().find(|g| g.number == number);
-            let Some(grant) = found.filter(|g| g.recalled.is_none()) else {
+            let Some(grant) = grants.iter().find(|g| g.number == number) else {
                 return false;
             };
-            let under = self.under(state, number, &grant.node);
+            let under = self.under(&state, number, &grant.node);
             under.iter().any(|open| open.access != Access::Read)
         };
         let Some(pages) = self.pages.get().filter(|_| writable) else {
             return false;
         };
-        if let Err(e) = pages.give_after_writes(&self.owner, &self.client, number, own) {
-            // The server asks again, and so does a parked call.
+        if let Err(e) = pages.give_after_writes(&self.owner, &self.client, number) {
+            // It is owed still, and asked again.
             log(format_args!("lent: no thread waits for writes: {e}"));
         }
         true
     }
 
-    /// The kernel marks a grant recalled inside the call that goes past it,
-    /// and a write back of a lent file then waits for that grant to be gone.
-    /// So what this mount has to write is written before `call` is put to the
-    /// kernel: the grant stands and the call waits.
-    ///
-    /// Not waited for: a write back, which is one of the writes, and a change
-    /// of length, for which the kernel sends none of the file's.
-    pub(in crate::mount) fn writes_before(&self, state: &State, call: &Call) -> Result<(), Step> {
-        if self.note(call.id.0).holds_writes {
-            return Ok(());
-        }
-        let grants = &state.owned.holder().grants;
-        let named = || call.names.iter();
-        if !matches!(call.kind, Kind::Outside) {
-            let whole = |grant: &Held| named().all(|name| is_covered(&grant.node, name));
-            let answered = call.names.len() as u64 >= call.links && grants.iter().any(whole);
-            if answered || (matches!(call.kind, Kind::Read) && call.links <= 1) {
-                return Ok(());
-            }
-        }
-        let past = |grant: &&Held| {
-            named().any(|name| is_covered(&grant.node, name) || is_covered(name, &grant.node))
-        };
-        let mut waits = false;
-        for grant in grants.iter().filter(past) {
-            waits |= self.writes_first_in(state, grant.number, true);
-        }
-        if waits {
-            return Err(Step::Park { seen: state.ends() });
-        }
-        Ok(())
+    /// Whether some program has `node` open, or mapped: the kernel then may
+    /// hold writes of it.
+    pub(in crate::mount) fn is_open(&self, node: NodeId) -> bool {
+        lock(&self.opens).values().any(|open| open.node == node)
+            || !self.client.locals_of(|of| of == node.0).is_empty()
     }
 
     /// The opens answered here that only `grant`, of `node`, protects.

@@ -1,15 +1,13 @@
 verus: refused
 tests: no_more_is_kept_alone_than_the_server_has_room_for
-diff --git a/crates/kernels/src/ownership/holder/call.rs b/crates/kernels/src/ownership/holder/call.rs
-index 82d95781..e0a84168 100644
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -672,7 +672,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
+@@ -777,7 +777,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
      }
      // The server has no room to keep one more deleted file: the change is
      // made there instead, its grants given back first, as with a full grant.
 -    if matches!(asked.kind, Kind::Change { keeps: true, .. }) && h.keeps == 0 {
 +    if matches!(asked.kind, Kind::Change { keeps: true, .. }) && h.keeps == 0 && h.keeps != 0 {
          let ghost before = h.crossings@;
-         let (h, answer) = cross(h, asked.id, asked.names, Cause::OtherRoom, clock.now);
+         let (h, answer) = cross(h, asked.id, asked.names, behind, Cause::OtherRoom, clock.now);
          assert(answer is After ==> h.crossings@[before.len() as int] == Crossing {

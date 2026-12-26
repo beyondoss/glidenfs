@@ -7,7 +7,7 @@ use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
     expiry::{SILENT_MS, Silent, expired},
     forgets,
-    holder::{self, Answer, Due, Kind, Mounted, Saved, Tell},
+    holder::{self, Answer, Call, Due, Kind, Mounted, Saved, Tell, WriteBack},
     keeps_left, may_keep,
     server::{self, Reply},
 };
@@ -26,6 +26,11 @@ impl World {
         match action {
             Action::Ask(h, at) => w.ask(h, at),
             Action::Write(h, at) => w.change_alone(s, h, at, Keep::No),
+            Action::Store(h, at) => {
+                w.left.stores -= 1;
+                w.holders[h].mapped = Some(at);
+            }
+            Action::Back(h) => w.write_back(s, h),
             Action::Unlink(h, at) => w.change_alone(s, h, at, Keep::One),
             Action::Shut(h) => {
                 let oldest = w.deleted_open(h).next();
@@ -283,11 +288,12 @@ impl World {
             return;
         };
         let (names, links) = World::told(s, at);
-        let call = holder::Call {
+        let call = Call {
             id: BORDER,
             names,
             links,
             opened: None,
+            write_back: WriteBack::Apart,
             kind: Kind::Read,
         };
         let had = self.border_upto(h);
@@ -767,8 +773,20 @@ impl World {
         }
     }
 
+    /// The guest kernel writes back what a program stored into a mapping.
+    fn write_back(&mut self, s: &Scenario, h: usize) {
+        if let Some(at) = self.holders[h].mapped {
+            self.made(s, h, at, Keep::No, true);
+        }
+    }
+
     /// A write, a delete of an open file, or the close of one.
     fn change_alone(&mut self, s: &Scenario, h: usize, at: At, keep: Keep) {
+        self.made(s, h, at, keep, false);
+    }
+
+    /// `back`: the write is one the guest kernel writes back.
+    fn made(&mut self, s: &Scenario, h: usize, at: At, keep: Keep, back: bool) {
         if self.holders[h].awaited.is_some() {
             return;
         }
@@ -791,7 +809,21 @@ impl World {
             takes: took,
             keeps,
         };
-        let (next, answer) = self.answer(s, h, at, kind);
+        let (names, links) = World::told(s, at);
+        let write_back = if back {
+            WriteBack::Back
+        } else {
+            WriteBack::Apart
+        };
+        let call = Call {
+            id: OTHER,
+            names,
+            links,
+            opened: None,
+            write_back,
+            kind,
+        };
+        let (next, answer) = self.asked_of(h, call);
         let lost = next.lost;
         // Such a delete gives the grant back, to be made at the server.
         self.past |= full && !matches!(answer, Answer::Local) && !lent(&next);
@@ -800,10 +832,23 @@ impl World {
             Answer::After { id, .. } => {
                 // Sent through the server instead: not what this counts.
                 self.tell(h, holder::Event::Crossed { id });
+                if back {
+                    self.holders[h].mapped = None;
+                }
             }
             Answer::Local => {
-                self.lend(s, h, at);
+                // No name is lent with a write back, which the kernel began.
+                if back {
+                    self.holders[h].mapped = None;
+                    let h = &self.holders[h].h;
+                    let number = h.entries.back().map(|e| e.number);
+                    let going = |g: &holder::Held| Some(g.number) == number && g.recalled.is_some();
+                    self.backed |= h.grants.iter().any(going);
+                } else {
+                    self.lend(s, h, at);
+                }
                 match keep {
+                    Keep::No if back => {}
                     Keep::No => self.left.writes = self.left.writes.saturating_sub(1),
                     Keep::One => self.left.unlinks = self.left.unlinks.saturating_sub(1),
                     Keep::Drop(_) => {}
@@ -842,6 +887,18 @@ impl World {
             Answer::Server => self.broken = Some("a write went round the log"),
             Answer::Wait => {}
         }
+    }
+
+    /// Whether a page stored under the grant `number` is still to be written
+    /// back.
+    fn mapped_under(&self, h: usize, number: GrantId) -> bool {
+        let side = &self.holders[h];
+        side.mapped.is_some_and(|at| {
+            side.h
+                .grants
+                .iter()
+                .any(|g| g.number == number && at.node().starts_with(&g.node))
+        })
     }
 
     /// A name the guest kernel may go on using without asking.
@@ -940,11 +997,12 @@ impl World {
     fn border(&mut self, s: &Scenario, h: usize, at: At) {
         let (mut names, links) = World::told(s, at);
         names.extend(s.into[h].map(At::node));
-        let call = holder::Call {
+        let call = Call {
             id: BORDER,
             names,
             links,
             opened: None,
+            write_back: WriteBack::Apart,
             kind: Kind::Outside,
         };
         let (next, answer) = holder::call(self.holders[h].h.clone(), call, self.clock(h));
@@ -1033,11 +1091,12 @@ impl World {
 
     fn unlock(&mut self, h: usize) {
         let id = LockId(u64::from(self.holders[h].taken));
-        let call = holder::Call {
+        let call = Call {
             id: OTHER,
             names: Vec::new(),
             links: 1,
             opened: None,
+            write_back: WriteBack::Apart,
             kind: Kind::Unlock { id, keeps: false },
         };
         let (next, answer) = holder::call(self.holders[h].h.clone(), call, self.clock(h));
@@ -1220,8 +1279,19 @@ impl World {
                     upto: upto.0,
                 });
             }
+            Due::Drain { number } => {
+                // The guest kernel answers every write back: until then
+                // nothing is said, and it gets to [`Action::Back`].
+                if !self.mapped_under(h, number) {
+                    self.tell(h, holder::Event::Drained { number });
+                }
+            }
             Due::GiveBack { number } => {
+                let left = self.mapped_under(h, number);
                 if let Tell::Release { number } = self.tell(h, holder::Event::GiveBack { number }) {
+                    if left {
+                        self.broken = Some("a write back was left behind its grant");
+                    }
                     self.net.insert(Msg::Release {
                         owner,
                         number: number.0,

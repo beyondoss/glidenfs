@@ -12,6 +12,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     GrantId, Node, NodeId,
     holder::{Event, Saved, changing, may_ask},
+    is_covered,
 };
 use glidenfs_wire::{attr::FileType, status::ACCESS};
 use rustix::io::Errno;
@@ -86,6 +87,15 @@ impl Mount {
     /// The grant `node` is held under now.
     pub(super) fn holding(&self, node: NodeId) -> Option<GrantId> {
         self.holding_in(&self.owner.state(), node)
+    }
+
+    /// The grant over `node`, going back or not.
+    pub(super) fn going(&self, node: NodeId) -> Option<GrantId> {
+        let state = self.owner.state();
+        let chain = self.object_named(&state, node).names.into_iter().next()?;
+        let grants = &state.owned.holder().grants;
+        let covering = grants.iter().find(|g| is_covered(&g.node, &chain));
+        covering.map(|g| g.number)
     }
 
     pub(in crate::mount) fn holding_in(&self, state: &State, node: NodeId) -> Option<GrantId> {

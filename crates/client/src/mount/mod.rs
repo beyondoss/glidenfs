@@ -28,7 +28,7 @@ use crate::{
     syncer,
     tree::{self, Handle, ROOT},
 };
-use glidenfs_kernels::ownership::{GrantId, NodeId};
+use glidenfs_kernels::ownership::{GrantId, NodeId, holder::WriteBack};
 use glidenfs_wire::attr::Attr;
 use rustix::io::Errno;
 use std::{
@@ -337,15 +337,25 @@ impl Mount {
                 .request(Unique(unique), &ran)
                 .for_program(waiter(&request)),
         };
-        if matches!(
-            call,
+        let write_back = match &call {
             Call::Write {
-                writeback: true,
-                ..
+                writeback: true, ..
+            } => Some(WriteBack::Back),
+            // A `close`: the writes of the file were answered before it was
+            // sent, and what is waited for may need it (a program started
+            // with the file inherited closes it first).
+            Call::Flush { .. } => Some(WriteBack::Back),
+            // The kernel holds the file's write backs until this is answered:
+            // one of a file nothing has open holds none, and waits like any.
+            Call::Setattr { changes, .. }
+                if changes.set.size.is_some() && self.is_open(NodeId(header.nodeid)) =>
+            {
+                Some(WriteBack::Held)
             }
-        ) || matches!(&call, Call::Setattr { changes, .. } if changes.set.size.is_some())
-        {
-            self.remember(unique, |note| note.holds_writes = true);
+            _ => None,
+        };
+        if write_back.is_some() {
+            self.remember(unique, |note| note.write_back = write_back);
         }
         // Before anything is sent: a PROCEED from here on is for this call too.
         let told = self.later.get().map(later::Later::told).unwrap_or_default();

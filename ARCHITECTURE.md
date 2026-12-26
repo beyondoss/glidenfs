@@ -2500,21 +2500,31 @@ folder is a request and a worker waiting on its own cannot be killed. The
 requests of that open are answered by the worker and reach no server.
 
 It is waited for before a lock is let go or made weaker (a lock of a lent file
-only if it was a write lock), and before the holder hears that a grant with a
-file open for writing is to go, whether the server asked or a call of this
-mount needs it: until then the grant stands, writes under it are answered here,
-and the call is parked. A file closed but still mapped is still open. The kernel
-of the holder marks a grant recalled inside the call that goes past it, so for a
-call of this mount the wait is before that (`writes_before`).
+only if it was a write lock). A grant that is going back, whoever asked (the
+server, a call of this mount that goes past it, a grant with no room left, a
+full disk), is marked recalled by the holder's kernel at once, and stays held
+until the kernel is told it is drained: the link asks for that (`Due::Drain`),
+and the mount waits as above if a file under it is open for writing. A file
+closed but still mapped is still open. A grant with no file open under it waits
+for nothing and is not asked: every page was written before its last close or
+unmapping. Meanwhile every other call under it waits,
+and what the guest kernel still holds is answered and logged under it, so it is
+sent before the RETURN: a page written back, and a change of length of a file
+something has open, for which the kernel holds that file's write backs. A
+`close` (FLUSH) is answered too: what is waited for may need it to finish.
+
+That wait is given up, and the write follows its grant to the server, only when
+it cannot be answered here: the grant or the disk has no room for it, or a change
+of length of an open file reaches past the grant. It is counted and logged
+(`given_back_behind_total`).
 
 | Failure | What happens |
 |---|---|
 | A write failed | it is answered: the program's `fsync` or `close` says it |
 | The writeback cannot be started (no supervisor, the mount gone from its target) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits`) and logged |
 | Writes stay out | the wait goes on, said and counted every 10 s; the grant is not given back. Another FUSE file system that answers no write holds it up too |
-| A write from a mapped page itself needs the grant given back | it goes back at once and the page is written after: counted (`given_back_behind`) and logged |
-| A grant has no room left for a call it covers, or the disk for the log is full, or a call changes a file's length (which holds that file's writes back) | the grant goes without the wait; a mapped page not yet written then goes to the server after it |
-| The worker dies meanwhile | its successor waits again |
+| A write back cannot be answered here | the grant goes back without the wait and the page reaches the server after it: counted and logged |
+| The worker dies meanwhile | its successor is asked to drain again |
 
 **Who holds which lock.** Taken in this order, never the other way.
 

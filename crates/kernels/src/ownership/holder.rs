@@ -45,8 +45,10 @@
 //! * an entry is sent only after it is written and only past `applied`;
 //! * a call is answered alone only within two thirds of the lease, in the
 //!   generation the holder was told about, with every name of the file under a
-//!   grant that is not being taken back, and not on a name a request at the
-//!   server is about;
+//!   grant, and not on a name a request at the server is about;
+//! * under a grant that is being taken back only a write the guest kernel
+//!   still holds is answered ([`WriteBack`]), and it is not refused for the take
+//!   back: it is logged, so it is sent before the RETURN;
 //! * nothing that changes state goes to the server ahead of the log, or
 //!   without being held until it is done;
 //! * lost changes are never reported as saved, and a lost holder stays lost,
@@ -56,7 +58,9 @@
 //! * a change that keeps a deleted file is answered alone only while the files
 //!   the server last said it has room to keep, less every one logged since, are
 //!   not used up;
-//! * a grant is given back only with none of its changes unsent, its opens and
+//! * a grant with a file open under it is given back only once no write back
+//!   is waited for ([`Event::Drained`]); every grant with none of its changes
+//!   unsent, its opens and
 //!   locks adopted, none of its locks still local, and every name lent under
 //!   it run out;
 //! * a grant refused while a lock is listed makes the holder lost;
@@ -94,14 +98,14 @@ mod room;
 #[cfg(verus_keep_ghost)]
 use super::covers;
 
-pub use call::{Answer, CROSSINGS, Call, Kind, call, changing};
+pub use call::{Answer, CROSSINGS, Call, Kind, WriteBack, call, changing};
 pub use due::{Due, Why, due, next_due};
 pub use keep::{heard, leaves, named_by_handle, never_named, rolled_back, sets_aside, waits};
 pub use room::may_ask;
 #[cfg(verus_keep_ghost)]
 pub use room::{askable, held_under};
 
-use grants::{adopted, counted, give_back, granted, recall, refused, renewed};
+use grants::{adopted, counted, drained, give_back, granted, recall, refused, renewed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
 use locks::{crossed, ran, unanswered};
 use log::synced;
@@ -118,6 +122,9 @@ pub struct Held {
     pub recalled: Option<Millis>,
     /// Its opens and locks are at the server.
     pub adopted: bool,
+    /// No write back of the guest kernel is waited for before it goes back:
+    /// all have been answered, or one cannot be answered here.
+    pub drained: bool,
     /// What the server set aside for it: the most opens held at once, and of
     /// the rest what is left.
     pub room: Room,
@@ -199,6 +206,7 @@ pub open spec fn same_held(new: Seq<Held>, old: Seq<Held>) -> bool {
             &&& new[i].node == old[i].node
             &&& new[i].adopted == old[i].adopted
             &&& old[i].recalled is Some ==> new[i].recalled == old[i].recalled
+            &&& old[i].drained ==> new[i].drained
         }
 }
 
@@ -344,6 +352,9 @@ pub enum Event {
     /// The grants of every open kept, one entry an open: what a successor
     /// counts by.
     Opens { held: Vec<GrantId> },
+    /// Every write back of the guest kernel begun by now is answered, or none
+    /// more can be answered here.
+    Drained { number: GrantId },
     /// Give back a recalled grant that has nothing left to do.
     GiveBack { number: GrantId },
     /// The server has the opens and locks under the grant.
@@ -499,6 +510,13 @@ pub(super) fn remap(crossings: Vec<Crossing>, at_most: u64, kept: Option<u64>, o
         i += 1;
     }
     crossings
+}
+
+/// No write back of the guest kernel is waited for before the grant goes: it
+/// is drained, or nothing under it is open, and every page of a file was
+/// written before its last close or unmapping.
+pub open spec fn unwaited(grant: Held) -> bool {
+    grant.drained || grant.opens == 0
 }
 
 /// A grant under which `node` may be answered alone.
@@ -827,8 +845,16 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         // under it has run out.
         event matches Event::GiveBack { number } ==> (result.1 is Release ==> exists|i: int|
             0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number
-                && h.grants@[i].adopted && (h.grants@[i].recalled matches Some(at) && at.0 + h.lend.0
-                <= clock.now.0)),
+                && h.grants@[i].adopted && unwaited(h.grants@[i]) && (h.grants@[i].recalled matches Some(
+                at,
+            ) && at.0 + h.lend.0 <= clock.now.0)),
+        // Once said, a recalled grant waits for no write back.
+        event matches Event::Drained { number } ==> (clock.generation == h.generation ==> forall|
+            i: int,
+        |
+            0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number && (forall|k: int|
+                0 <= k < i ==> (#[trigger] h.grants@[k]).number != number) && h.grants@[i].recalled
+                is Some ==> result.0.grants@[i].drained),
 {
     // Unannounced: nothing is heard until the platform says which this is.
     let heard = clock.generation == h.generation || matches!(
@@ -861,6 +887,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         Event::Closed { number } => (closed(h, number), Tell::Done),
         Event::Opens { held } => (recounted(h, held), Tell::Done),
         Event::GiveBack { number } => give_back(h, number, clock.now),
+        Event::Drained { number } => (drained(h, number), Tell::Done),
         Event::Adopted { number } => (adopted(h, number), Tell::Done),
         Event::Crossed { id } => (crossed(h, id), Tell::Done),
         Event::Ran { id } => (ran(h, id), Tell::Done),

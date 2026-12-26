@@ -95,6 +95,7 @@ impl Mount {
                 takes: change.takes(),
                 keeps: change.keeps(),
             },
+            write_back: self.write_back_of(asked.unique),
         };
         let draft = Draft {
             stamp: Stamp {
@@ -110,7 +111,6 @@ impl Mount {
             change,
         };
         let seen = state.ends();
-        self.writes_before(state, &call)?;
         match self
             .owner
             .call(state, call, Some(draft), self.owner.clock())?

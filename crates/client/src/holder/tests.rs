@@ -170,6 +170,7 @@ impl Sandbox {
             names: vec![file],
             links: 1,
             opened: None,
+            write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
             kind: Kind::Change {
                 bytes: 1,
                 takes: Takes::Write { offset: 0, len: 1 },
@@ -245,6 +246,7 @@ impl Sandbox {
                     Event::Synced { upto }
                 }
             }
+            Due::Drain { number } => Event::Drained { number },
             Due::Adopt { number } => {
                 server.step(server::Event::Adopt { owner, number }, now);
                 Event::Adopted { number }
@@ -471,6 +473,7 @@ fn two_holders_cross_into_each_other() -> io::Result<()> {
                 names: vec![from.clone(), to.clone()],
                 links: 1,
                 opened: None,
+                write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
                 kind: Kind::Outside,
             };
             match sandbox.owned.call(rename, None, clock(now))? {

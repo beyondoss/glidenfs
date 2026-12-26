@@ -15,7 +15,7 @@ use crate::{
 use glidenfs_kernels::{
     ownership::{
         CrossId, LockId, NodeId,
-        holder::{Answer, Call, Kind},
+        holder::{Answer, Call, Kind, WriteBack},
     },
     range::{conflicts, subtract},
 };
@@ -31,6 +31,7 @@ fn unlock(id: LockId, keeps: bool) -> Call {
         links: 0,
         opened: None,
         kind: Kind::Unlock { id, keeps },
+        write_back: WriteBack::Apart,
     }
 }
 
@@ -186,6 +187,7 @@ impl Mount {
             links: named.links,
             opened: named.opened,
             kind: Kind::Lock { id: LockId(listed) },
+            write_back: WriteBack::Apart,
         };
         if !self.answered_here(&mut state, call)? {
             drop(state);

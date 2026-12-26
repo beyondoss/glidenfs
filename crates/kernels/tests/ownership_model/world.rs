@@ -76,6 +76,8 @@ pub struct Scenario {
     pub cap: u64,
     pub asked: u8,
     pub writes: u8,
+    /// Stores into a mapping.
+    pub stores: u8,
     pub fsyncs: u8,
     pub ticks: u8,
     pub drops: u8,
@@ -174,6 +176,7 @@ pub const NOTHING: Scenario = Scenario {
     cap: 3,
     asked: 0,
     writes: 0,
+    stores: 0,
     fsyncs: 0,
     ticks: 0,
     drops: 0,
@@ -415,6 +418,9 @@ pub struct Side {
     pub again: bool,
     /// Names lent to the guest kernel, and until when.
     pub lent: BTreeMap<At, u64>,
+    /// A file its program stored into through a mapping, not yet written
+    /// back.
+    pub mapped: Option<At>,
     /// Its program holds `f` open.
     pub open: bool,
     /// The grant the holder counts that open under; `None` for one at the
@@ -475,6 +481,7 @@ impl Side {
         self.put_off = false;
         self.again = false;
         self.awaited = None;
+        self.mapped = None;
         self.kept_from = 1;
     }
 }
@@ -483,6 +490,8 @@ impl Side {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Left {
     pub writes: u8,
+    /// Stores into a mapping.
+    pub stores: u8,
     pub fsyncs: u8,
     pub ticks: u8,
     pub drops: u8,
@@ -567,6 +576,8 @@ pub struct World {
     pub left: Left,
     /// A delete went to the server because the holder had no room for it.
     pub past: bool,
+    /// A write back was logged under a grant going back.
+    pub backed: bool,
     /// Deleted files the server has open for their holder: ADOPT handed
     /// them over, and no program has closed them since.
     pub handed: BTreeSet<u8>,
@@ -584,6 +595,10 @@ pub struct World {
 pub enum Action {
     Ask(usize, At),
     Write(usize, At),
+    /// A program stores into a mapping of a file.
+    Store(usize, At),
+    /// The guest kernel writes the page back.
+    Back(usize),
     Border(usize, At),
     /// A program deletes a file it has open.
     Unlink(usize, At),
@@ -680,7 +695,8 @@ impl World {
         // least a grant is made with.
         let one = takes(Takes::Write { offset: 0, len: 1 });
         let name = takes(Takes::Name);
-        let writes = u64::from(s.writes) * one.blocks + u64::from(s.unlinks) * name.blocks;
+        let writes =
+            u64::from(s.writes + s.stores) * one.blocks + u64::from(s.unlinks) * name.blocks;
         assert!(
             writes * (1 + u64::from(s.restarts)) < LEAST.blocks
                 && one.inodes == 0
@@ -697,6 +713,7 @@ impl World {
             put_off: false,
             again: false,
             lent: BTreeMap::new(),
+            mapped: None,
             open: false,
             under: None,
             since: 0,
@@ -756,6 +773,7 @@ impl World {
             next_id: 0,
             left: Left {
                 writes: s.writes,
+                stores: s.stores,
                 fsyncs: s.fsyncs,
                 ticks: s.ticks,
                 drops: s.drops,
@@ -776,6 +794,7 @@ impl World {
                 unlinks: s.unlinks,
             },
             past: false,
+            backed: false,
             handed: BTreeSet::new(),
             shut: BTreeSet::new(),
             forgotten: BTreeSet::new(),
@@ -895,8 +914,14 @@ impl World {
             names,
             links,
             opened: None,
+            write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
             kind,
         };
+        self.asked_of(h, call)
+    }
+
+    /// The holder's answer to `call`.
+    pub fn asked_of(&self, h: usize, call: Call) -> (Holder, Answer) {
         holder::call(self.holders[h].h.clone(), call, self.clock(h))
     }
 

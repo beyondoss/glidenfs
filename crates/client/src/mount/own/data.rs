@@ -17,7 +17,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     CrossId, GrantId, NodeId,
-    holder::{Call, Event, Kind},
+    holder::{Call, Event, Kind, WriteBack},
 };
 use glidenfs_wire::{
     attr::FileType,
@@ -53,6 +53,7 @@ impl Mount {
             links: named.links,
             opened: named.opened,
             kind: Kind::Open,
+            write_back: WriteBack::Apart,
         };
         if !self.answered_here(&mut state, call)? {
             return Ok(None);
@@ -130,6 +131,7 @@ impl Mount {
             links: named.links,
             opened: named.opened,
             kind: Kind::Open,
+            write_back: WriteBack::Apart,
         };
         if !self.answered_here(&mut state, room)? {
             drop(state);
