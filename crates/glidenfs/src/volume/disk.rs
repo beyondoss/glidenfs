@@ -40,14 +40,19 @@ pub(super) fn owned_ids(pin: &File, m: &Metadata) -> io::Result<()> {
         return Ok(());
     };
     let inside = |id: u32| id < owned.policy.window;
+    // Asked as the server, whoever the thread last was: a user who may not
+    // write a file of the real 65534 is refused by its mode, not by its ids.
     let unmapped = (m.uid() == NOBODY || m.gid() == NOBODY)
-        && fs::accessat(
-            fs::CWD,
-            proc_path(pin).as_str(),
-            fs::Access::WRITE_OK,
-            AtFlags::EACCESS,
-        )
-        .is_err();
+        && AsServer::server()
+            .run(|| {
+                fs::accessat(
+                    fs::CWD,
+                    proc_path(pin).as_str(),
+                    fs::Access::WRITE_OK,
+                    AtFlags::EACCESS,
+                )
+            })
+            .is_err();
     if inside(m.uid()) && inside(m.gid()) && !unmapped {
         return Ok(());
     }
@@ -145,4 +150,72 @@ fn open_dir(dir: &File) -> Result<File> {
         Mode::empty(),
         RESOLVE,
     )?))
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "a test makes its own files")]
+mod tests {
+    use super::*;
+    use crate::identity::{Owned, act_as_owners};
+    use glidenfs_kernels::{
+        claim::PortPolicy,
+        identity::{Credentials, Policy},
+    };
+    use std::{io, os::unix::fs::PermissionsExt, process::Command};
+
+    /// Marks the child process: root, and confined as a server is.
+    const CHILD: &str = "GLIDENFS_NOBODY_CHILD";
+    const NAME: &str =
+        "volume::disk::tests::a_file_of_nobody_is_known_to_a_user_who_may_not_write_it";
+
+    /// 65534 is a user like any other: what it owns is found by callers its
+    /// mode refuses, itself among them (chmod of a mode 0 file, stat by
+    /// another user).
+    #[test]
+    fn a_file_of_nobody_is_known_to_a_user_who_may_not_write_it() -> io::Result<()> {
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new("sudo")
+                .args(["-n", "env", &format!("{CHILD}=1")])
+                .arg(std::env::current_exe()?)
+                .args(["--exact", NAME, "--nocapture"])
+                .status()?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("child: {status}")))
+            };
+        }
+        let at = std::env::temp_dir().join(format!("glidenfs-nobody-{}", std::process::id()));
+        std::fs::write(&at, b"")?;
+        std::os::unix::fs::chown(&at, Some(NOBODY), Some(NOBODY))?;
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o444))?;
+        act_as_owners(Owned {
+            policy: Policy {
+                window: u32::MAX,
+                root_squash: false,
+                forced: None,
+            },
+            ports: PortPolicy::Privileged,
+        })?;
+        let path = at.clone();
+        // Not this thread: the main one may not switch.
+        let found = std::thread::spawn(move || -> io::Result<()> {
+            let pin = File::open(&path)?;
+            let metadata = pin.metadata()?;
+            for uid in [NOBODY, NOBODY - 1] {
+                let who = Credentials {
+                    uid,
+                    gid: uid,
+                    groups: Vec::new(),
+                };
+                AsCaller::caller(&who).run(|| ());
+                owned_ids(&pin, &metadata)?;
+            }
+            Ok(())
+        })
+        .join()
+        .map_err(|_| io::Error::other("panicked"))?;
+        std::fs::remove_file(&at)?;
+        found
+    }
 }

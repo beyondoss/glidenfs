@@ -115,7 +115,9 @@ impl Volume {
             .flatten();
         let synced = sync || witness && opened.is_none() && !bytes.is_empty();
         if !bytes.is_empty() {
-            *count = file.write_at(bytes, offset)?;
+            // As the caller, not whoever the thread last was: the kernel takes
+            // the set-id bits by the writer's capabilities and groups.
+            *count = who.run(|| file.write_at(bytes, offset))?;
             if *count == 0 {
                 return Err(crate::status::IO.into());
             }

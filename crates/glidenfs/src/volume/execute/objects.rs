@@ -482,7 +482,7 @@ impl Volume {
                 .sync(&disk::server::flushable(&AsServer::server(), parent)?)?;
         }
         if truncate {
-            fd.set_len(0)?;
+            who.run(|| fd.set_len(0))?;
             self.writeback.sync(&fd)?;
         }
         Ok(Done::Opened(fd))
@@ -622,7 +622,7 @@ fn apply(
     applied: &mut u128,
 ) -> Result<()> {
     if let (Some(len), Some(fd)) = (attrs.size, data) {
-        fd.set_len(len)?;
+        who.run(|| fd.set_len(len))?;
         *applied |= Attribute::Size.bit();
     }
     // Size, owner, mode, times: a chown clears set-ID bits the mode then sets.

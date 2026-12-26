@@ -183,7 +183,15 @@ impl Mount {
             mode: changes.set.mode.map(|mode| mode & 0o7777),
             ..changes.set
         };
-        if changes.kill && set.mode.is_none() {
+        // A truncation or a change of owner takes the bits at the server, by
+        // its own file system. A chown that changes neither asks nothing of
+        // it, so the mode is sent.
+        if changes.kill
+            && set.mode.is_none()
+            && set.size.is_none()
+            && set.uid.is_none()
+            && set.gid.is_none()
+        {
             set.mode = self.kill(asked, handle)?;
         }
         let mark = self.mark();

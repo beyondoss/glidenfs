@@ -2,7 +2,7 @@ A FILE_SYNC4/DATA_SYNC4 write syncs, then writes: the reply leaves with the data
 powercut: --no-server
 --- a/crates/glidenfs/src/volume/execute/transfer.rs
 +++ b/crates/glidenfs/src/volume/execute/transfer.rs
-@@ -114,6 +114,9 @@
+@@ -114,6 +114,9 @@ impl Volume {
              })
              .flatten();
          let synced = sync || witness && opened.is_none() && !bytes.is_empty();
@@ -10,9 +10,9 @@ powercut: --no-server
 +            self.writeback.sync(file)?;
 +        }
          if !bytes.is_empty() {
-             *count = file.write_at(bytes, offset)?;
-             if *count == 0 {
-@@ -124,7 +127,6 @@
+             // As the caller, not whoever the thread last was: the kernel takes
+             // the set-id bits by the writer's capabilities and groups.
+@@ -126,7 +129,6 @@ impl Volume {
              start_writeback(file, offset, *count)?;
          }
          if synced {
