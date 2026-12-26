@@ -1,5 +1,7 @@
 //! What each action does to the world.
-use glidenfs_kernels::ownership::room::{Disk, SHARE, Takes, left_of, takes};
+use glidenfs_kernels::ownership::room::{
+    Disk, Promise, SHARE, Takes, left_of, low, raised, rooms_reloaded, takes,
+};
 use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
@@ -92,7 +94,7 @@ impl World {
             Action::Pump(h, due) => w.pump(h, due),
             Action::Finish(owner, ran) => w.finish(owner, ran, s.keeps_most),
             Action::Postpone(owner) => w.postpone(owner),
-            Action::Flushed(owner, upto, disk, ok) => w.flushed(owner, upto, disk, ok),
+            Action::Flushed(owner, upto, disk, ok) => w.flushed(s, owner, upto, disk, ok),
             Action::Lapse(owner) => {
                 if w.left.crashes < s.crashes {
                     w.together |= LAPSED_AFTER;
@@ -154,7 +156,7 @@ impl World {
             w.broken = Some("a folder was moved from under its grant");
         }
         if !s.slow {
-            w.settle(s.keeps_most);
+            w.settle(s);
             if s.eager {
                 w.deliver_replies(s, &sent);
             }
@@ -164,21 +166,82 @@ impl World {
                 w.broken = Some("a request at the server lost its record");
             }
         }
-        // Spent room decides nothing here: a grant is given a whole share or
-        // none, and what a scenario spends of one ([`World::new`] bounds it) is
-        // too little to give another on. Kept, it would only tell apart worlds
-        // that behave alike. A grant with no row has a whole share.
-        w.server.rooms.clear();
+        if s.rooms {
+            let grants = &w.server.grants;
+            let live = |p: &Promise| grants.iter().any(|g| g.number == p.number);
+            w.table_rooms.retain(live);
+            w.listed.retain(live);
+            if !w.holders_within_rooms() {
+                w.broken = Some("a holder believes more room than the server keeps");
+            }
+        } else {
+            // What a scenario spends of a grant's room ([`World::new`] bounds
+            // it) is too little to change what another is given, and kept it
+            // would only tell apart worlds that behave alike. A grant with no
+            // row has a whole share, so a later SYNC may say more than was
+            // set aside: the scenarios with `rooms` are the ones that look.
+            w.server.rooms.clear();
+            w.table_rooms.clear();
+            w.listed.clear();
+        }
         (w != *self).then_some(w)
     }
 
+    /// No holder that has heard of the server's last restart may take more of
+    /// the disk, with what it has logged and the server has not applied, than
+    /// the server keeps for its grant.
+    fn holders_within_rooms(&self) -> bool {
+        self.holders.iter().enumerate().all(|(h, side)| {
+            let owner = oid(self.owner(h));
+            let log = self.server.logs.iter().find(|l| l.owner == owner);
+            let applied = log.map_or(0, |l| l.applied.0);
+            side.restarted
+                || side.h.grants.iter().all(|held| {
+                    let lent = self
+                        .server
+                        .grants
+                        .iter()
+                        .any(|g| g.number == held.number && g.owner == owner);
+                    let unapplied = side.h.entries.iter().zip(side.h.base.0 + 1..);
+                    let (blocks, inodes) = unapplied
+                        .filter(|(e, at)| e.number == held.number && *at > applied)
+                        .fold((0, 0), |(blocks, inodes), (e, _)| {
+                            (blocks + e.takes.blocks, inodes + e.takes.inodes)
+                        });
+                    let left = left_of(&self.server.rooms, held.number);
+                    !lent
+                        || (held.room.blocks.saturating_add(blocks) <= left.blocks
+                            && held.room.inodes.saturating_add(inodes) <= left.inodes)
+                })
+        })
+    }
+
+    /// The room of each grant of `owner`, as the server keeps it now.
+    fn rooms_of(&self, owner: u64) -> Vec<Promise> {
+        let grants = self.server.grants.iter().filter(|g| g.owner == oid(owner));
+        grants
+            .map(|g| Promise {
+                number: g.number,
+                left: left_of(&self.server.rooms, g.number),
+            })
+            .collect()
+    }
+
+    /// The owner's mark lists `now`.
+    fn list(&mut self, now: Vec<Promise>) {
+        self.listed
+            .retain(|was| now.iter().all(|p| p.number != was.number));
+        self.listed.extend(now);
+        self.listed.sort_by_key(|p| p.number.0);
+    }
+
     /// A server that does not take its time finishes what it started.
-    fn settle(&mut self, most: u64) {
+    fn settle(&mut self, s: &Scenario) {
         loop {
             if let Some(&(owner, ..)) = self.running.first() {
-                self.finish(owner, true, most);
+                self.finish(owner, true, s.keeps_most);
             } else if let Some(&(owner, upto, disk)) = self.flushes.first() {
-                self.flushed(owner, upto, disk, true);
+                self.flushed(s, owner, upto, disk, true);
             } else {
                 return;
             }
@@ -710,7 +773,7 @@ impl World {
         self.running.retain(|(o, ..)| *o != owner);
     }
 
-    fn flushed(&mut self, owner: u64, upto: u64, disk: usize, ok: bool) {
+    fn flushed(&mut self, s: &Scenario, owner: u64, upto: u64, disk: usize, ok: bool) {
         self.flushes.remove(&(owner, upto, disk));
         let deaf = self.deaf_flushes.remove(&(owner, upto, disk));
         let h = World::holder_of(owner);
@@ -728,12 +791,14 @@ impl World {
             return;
         }
         self.synced = self.synced.max(disk.min(self.disk.len()));
+        // The mark lists the room as it is when the data is on disk.
+        self.list(self.rooms_of(owner));
         if let Reply::Synced { upto } = self.serve(server::Event::SyncDone {
             owner: oid(owner),
             upto: Position(upto),
         }) && !deaf
         {
-            let (applied, kept) = self.set_aside(owner);
+            let (applied, kept) = self.set_aside(s, owner);
             let upto = upto.0;
             self.reply(
                 owner,
@@ -748,27 +813,28 @@ impl World {
     }
 
     /// What the server's SYNC does before it answers: each grant of `owner`
-    /// that is low is topped up, and the holder is told what is kept. Rooms
-    /// are whole here (see [`World::apply`]), so none is low: the top-up is
-    /// asked of every grant.
-    fn set_aside(&mut self, owner: u64) -> (u64, Vec<(u64, u64, u64)>) {
-        let grants = self.server.grants.iter().filter(|g| g.owner == oid(owner));
-        let numbers: Vec<GrantId> = grants.map(|g| g.number).collect();
+    /// that is low is topped up, the mark lists what that raised, and the
+    /// holder is told what is kept.
+    fn set_aside(&mut self, s: &Scenario, owner: u64) -> (u64, Vec<(u64, u64, u64)>) {
         let free = Disk {
-            blocks: u64::MAX,
-            inodes: u64::MAX,
+            blocks: s.room * SHARE.blocks,
+            inodes: s.room * SHARE.inodes,
         };
-        for &number in &numbers {
-            self.serve(server::Event::Topped { number, free });
+        for Promise { number, left } in self.rooms_of(owner) {
+            if low(left) {
+                self.serve(server::Event::Topped { number, free });
+            }
+        }
+        let now = self.rooms_of(owner);
+        if raised(&self.listed, &now) {
+            self.list(now.clone());
         }
         let log = self.server.logs.iter().find(|l| l.owner == oid(owner));
         let applied = log.map_or(0, |l| l.applied.0);
-        let kept = numbers.iter().map(|&number| {
-            let left = left_of(&self.server.rooms, number);
-            (number.0, left.blocks, left.inodes)
-        });
-        let kept = kept.collect();
-        (applied, kept)
+        let kept = now
+            .iter()
+            .map(|p| (p.number.0, p.left.blocks, p.left.inodes));
+        (applied, kept.collect())
     }
 
     fn lapse(&mut self, owner: u64) {
@@ -846,6 +912,27 @@ impl World {
         });
         for side in &mut self.holders {
             side.greet = true;
+            side.restarted = true;
+        }
+        // A reply to a SYNC on an old connection does not come after the new
+        // one's HELLO, so the room it told is not heard.
+        self.net = std::mem::take(&mut self.net)
+            .into_iter()
+            .map(|mut msg| {
+                if let Msg::Synced { kept, .. } = &mut msg {
+                    kept.clear();
+                }
+                msg
+            })
+            .collect();
+        self.server.rooms = rooms_reloaded(&self.table_rooms, &self.listed);
+        // A restarted server keeps for no grant more than its mark listed.
+        for grant in &self.server.grants {
+            let listed = left_of(&self.listed, grant.number);
+            let kept = left_of(&self.server.rooms, grant.number);
+            if kept.blocks > listed.blocks || kept.inodes > listed.inodes {
+                self.broken = Some("a restarted server keeps more than its mark listed");
+            }
         }
         self.serve(server::Event::Restarted);
     }
@@ -1794,9 +1881,10 @@ impl World {
             number,
             depth,
             upto,
-            ..
+            room,
         } = reply
         {
+            self.table_rooms.push(Promise { number, left: room });
             if self.issued.insert(number.0, h as u64).is_some() {
                 self.broken = Some("a grant number was given twice");
             }
@@ -1811,6 +1899,7 @@ impl World {
                     sent,
                     generation,
                     room: s.opens_room,
+                    disk: (room.blocks, room.inodes),
                     keeps: keeps_left(s.keeps_most, self.kept_by(owner)),
                 },
             );
@@ -1829,6 +1918,7 @@ impl World {
                 sent,
                 generation,
                 room,
+                disk,
                 keeps,
                 ..
             } => holder::Event::Granted {
@@ -1842,8 +1932,8 @@ impl World {
                 room: holder::Room {
                     opens: room,
                     locks: 100,
-                    blocks: s.blocks_room,
-                    inodes: 100,
+                    blocks: disk.0.min(s.blocks_room),
+                    inodes: disk.1,
                 },
                 number: GrantId(number),
                 node: server::prefix(&at.node(), depth),
@@ -1898,6 +1988,10 @@ impl World {
                 // A connection says one HELLO and takes one answer to it.
                 let side = &self.holders[h];
                 if boot == side.h.boot.0 && (side.greet || side.h.rejoining) {
+                    // The server says it restarted until it has the names.
+                    if std::mem::take(&mut self.holders[h].restarted) {
+                        self.hear(h, holder::Event::Restarted);
+                    }
                     self.welcome(s, h, held, upto);
                 }
                 return;
@@ -1908,6 +2002,7 @@ impl World {
             }
             Msg::Unknown { .. } => {
                 self.holders[h].greet = false;
+                self.holders[h].restarted = false;
                 holder::Event::Unknown
             }
             Msg::Gone { .. } => holder::Event::Unknown,

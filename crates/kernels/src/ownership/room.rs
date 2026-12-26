@@ -163,6 +163,112 @@ pub fn left_of(rooms: &Vec<Promise>, number: GrantId) -> (result: Disk)
     SHARE
 }
 
+/// Some row of `rooms` is of grant `number`.
+pub open spec fn lists(rooms: Seq<Promise>, number: GrantId) -> bool {
+    exists|i: int| 0 <= i < rooms.len() && (#[trigger] rooms[i]).number == number
+}
+
+/// What `rooms` lists for grant `number`, if it has a row for it.
+fn listed_for(rooms: &Vec<Promise>, number: GrantId) -> (result: Option<Disk>)
+    ensures
+        result is Some <==> lists(rooms@, number),
+        result matches Some(room) ==> room == left(rooms@, number),
+{
+    let mut i: usize = 0;
+    assert(rooms@.skip(0) =~= rooms@);
+    while i < rooms.len()
+        invariant
+            i <= rooms@.len(),
+            left(rooms@, number) == left(rooms@.skip(i as int), number),
+            forall|k: int| 0 <= k < i ==> (#[trigger] rooms@[k]).number != number,
+        decreases rooms@.len() - i,
+    {
+        assert(rooms@.skip(i as int).drop_first() =~= rooms@.skip(i + 1));
+        if rooms[i].number.0 == number.0 {
+            assert(rooms@[i as int].number == number);
+            return Some(rooms[i].left);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The server's rule at a restart: the room an owner's mark lists for a grant
+/// is the one taken, however old the table's figure; a grant the mark does not
+/// list keeps the table's.
+pub fn rooms_reloaded(table: &Vec<Promise>, listed: &Vec<Promise>) -> (result: Vec<Promise>)
+    ensures
+        result@.len() == table@.len(),
+        forall|i: int|
+            0 <= i < table@.len() ==> {
+                let number = (#[trigger] table@[i]).number;
+                result@[i].number == number && result@[i].left == (if lists(listed@, number) {
+                    left(listed@, number)
+                } else {
+                    table@[i].left
+                })
+            },
+{
+    let mut result: Vec<Promise> = Vec::new();
+    let mut i: usize = 0;
+    while i < table.len()
+        invariant
+            i <= table@.len(),
+            result@.len() == i,
+            forall|k: int|
+                0 <= k < i ==> {
+                    let number = (#[trigger] table@[k]).number;
+                    result@[k].number == number && result@[k].left == (if lists(listed@, number) {
+                        left(listed@, number)
+                    } else {
+                        table@[k].left
+                    })
+                },
+        decreases table@.len() - i,
+    {
+        let number = table[i].number;
+        let room = match listed_for(listed, number) {
+            Some(room) => room,
+            None => table[i].left,
+        };
+        result.push(Promise { number, left: room });
+        i += 1;
+    }
+    result
+}
+
+/// A restart would give the grant of `now` less than it has.
+pub open spec fn short_of(listed: Seq<Promise>, now: Promise) -> bool {
+    !lists(listed, now.number) || now.left.blocks > left(listed, now.number).blocks
+        || now.left.inodes > left(listed, now.number).inodes
+}
+
+/// Whether a mark listing `listed` must be written again before a holder is
+/// told of `now`: some grant has more than a restart would give it.
+pub fn raised(listed: &Vec<Promise>, now: &Vec<Promise>) -> (result: bool)
+    ensures
+        result <==> exists|i: int| 0 <= i < now@.len() && short_of(listed@, #[trigger] now@[i]),
+{
+    let mut i: usize = 0;
+    while i < now.len()
+        invariant
+            i <= now@.len(),
+            forall|k: int| 0 <= k < i ==> !short_of(listed@, #[trigger] now@[k]),
+        decreases now@.len() - i,
+    {
+        let short = match listed_for(listed, now[i].number) {
+            Some(was) => now[i].left.blocks > was.blocks || now[i].left.inodes > was.inodes,
+            None => true,
+        };
+        if short {
+            assert(short_of(listed@, now@[i as int]));
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// All that is kept for `grants`, those of `but` left out.
 pub open spec fn kept_for(grants: Seq<Grant>, rooms: Seq<Promise>, but: Option<OwnerId>) -> (int, int)
     decreases grants.len(),

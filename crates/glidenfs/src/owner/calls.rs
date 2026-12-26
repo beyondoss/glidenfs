@@ -497,13 +497,37 @@ impl Ownership {
             let kept = wire::List::new(kept.collect()).ok_or(SERVERFAULT)?;
             (Self::effects(&mut table, &proceed, true), applied, kept)
         };
-        {
-            // Also what an earlier call raised and could not write.
-            let store = lock(&self.store)?;
-            store.keep_rooms(owner, &self.rooms_of(owner)?)?;
-        }
-        self.apply(&export.core, effects)?;
+        let written = self.keep_rooms_of(owner);
+        // Also when that failed: the effects were taken from the table, and a
+        // log whose flush is among them waits for it.
+        let done = self.apply(&export.core, effects);
+        written?;
+        done?;
         Ok((applied, kept))
+    }
+
+    /// List the room `owner`'s grants have now in its mark, where a restart
+    /// would give less: also what an earlier call raised and could not write.
+    fn keep_rooms_of(&self, owner: OwnerId) -> Result<()> {
+        let store = lock(&self.store)?;
+        store.keep_rooms(owner, &self.rooms_of(owner)?)?;
+        Ok(())
+    }
+
+    /// Leave a flush of `owner`'s in the table, as a step of another thread
+    /// does before that thread takes it.
+    #[cfg(test)]
+    pub(crate) fn leave_flush_for_test(&self, owner: OwnerId) -> Result<()> {
+        let now = self.now();
+        let upto = Position(0);
+        lock(&self.table)?.step(Event::Sync { owner, upto }, now);
+        Ok(())
+    }
+
+    /// What SYNC does before it answers, alone.
+    #[cfg(test)]
+    pub(crate) fn set_aside_for_test(&self, export: &Export, owner: OwnerId) -> Result<()> {
+        self.set_aside(export, owner).map(|_told| ())
     }
 
     /// One step of the table and what it leaves to do.
