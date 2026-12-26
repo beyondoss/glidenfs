@@ -198,6 +198,8 @@ pub(crate) struct Volume {
     boot: [u8; 4],
     /// Objects refused because their owners are not the export's.
     outside: crate::report::Counter,
+    /// 8-byte handles refused: a file gone, or a guess.
+    pub(crate) bare_stale: crate::report::Counter,
     /// Opens the helper did not answer in time.
     slow_opens: crate::report::Counter,
     /// The unexpected storage errnos of this export's operations.
@@ -369,6 +371,7 @@ impl Volume {
             boot: random()?,
             epoch: 0,
             outside: crate::report::Counter::new(),
+            bare_stale: crate::report::Counter::new(),
             slow_opens: crate::report::Counter::new(),
             errors: errors::Unexpected::default(),
             //= rfc8881.txt#section-18.32.3

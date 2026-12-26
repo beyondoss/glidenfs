@@ -3,8 +3,9 @@
 //! reserved: take State's token or stamp, ask the file system, then tell State
 //! what was there, which refuses when a name went away in between.
 use super::*;
-use crate::status::{DELAY, NOENT, NOTDIR, STALE, SYMLINK};
+use crate::status::{ACCESS, DELAY, NOENT, NOTDIR, STALE, SYMLINK};
 use execute::Pinned;
+use glidenfs_kernels::handle::bare_openable;
 use glidenfs_state::{ObjectKind, View};
 use opener::NotOpened;
 use rustix::io::Errno;
@@ -32,10 +33,43 @@ impl Files<'_> {
         }
     }
 
-    /// The object a wire handle names (PUTFH). A directory is proved to lie in
-    /// the export; no path test says anything of a file the helper opened.
+    /// The object a wire handle names (PUTFH).
     pub(super) fn open_handle(&self, bytes: &[u8]) -> Result<ObjectId> {
-        let id = object::parse(bytes)?;
+        match <[u8; object::NATIVE]>::try_from(bytes) {
+            Ok(native) => self.open_bare(native),
+            Err(_) => self.open_sealed(object::parse(bytes)?),
+        }
+    }
+
+    /// The object an 8-byte handle names. It carries no check, so what it
+    /// names is all that is judged: [`bare_openable`], then as any handle,
+    /// where an object owned outside the export's ids (the server's private
+    /// files) is refused. Every refusal is STALE: whether a guessed number is
+    /// in use is not said.
+    fn open_bare(&self, native: [u8; object::NATIVE]) -> Result<ObjectId> {
+        let [i0, i1, i2, i3, g0, g1, g2, g3] = native;
+        let inode = u32::from_le_bytes([i0, i1, i2, i3]);
+        let generation = u32::from_le_bytes([g0, g1, g2, g3]);
+        let opened = if bare_openable(inode, generation) {
+            self.open_sealed(object::seal(&self.volume.identity_key, native)?)
+        } else {
+            Err(STALE)
+        };
+        opened.map_err(|status| match status {
+            STALE | ACCESS => {
+                self.volume.bare_stale.bump(
+                    "bare_handle_stale",
+                    &format_args!("inode {inode} generation {generation}"),
+                );
+                STALE
+            }
+            other => other,
+        })
+    }
+
+    /// The object `id` names. A directory is proved to lie in the export; no
+    /// path test says anything of a file the helper opened.
+    fn open_sealed(&self, id: ObjectId) -> Result<ObjectId> {
         // A resolved handle is proved too: the host may have moved it out.
         let view = self.view(id)?;
         if id != self.volume.root.id && view.kind == ObjectKind::Directory {

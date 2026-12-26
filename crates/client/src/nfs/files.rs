@@ -136,6 +136,32 @@ impl Client {
         described(&mut results)
     }
 
+    /// The object an inode and generation name, as an 8-byte handle, which the
+    /// server judges (ARCHITECTURE.md, Filehandles).
+    pub fn object(&self, cred: &Cred, native: &[u8; 8]) -> Result<Node> {
+        let answer = self.call(cred, || {
+            let mut ops = Ops::default();
+            ops.put_handle(native)?;
+            describe(&mut ops);
+            Ok(ops)
+        })?;
+        let mut results = answer.results();
+        results.ok(OpCode::Putfh)?;
+        described(&mut results)
+    }
+
+    /// The folder `folder` is in.
+    pub fn parent(&self, cred: &Cred, folder: &[u8]) -> Result<Node> {
+        let answer = self.call(cred, || {
+            let mut ops = Ops::on(folder, OpCode::Lookupp)?;
+            describe(&mut ops);
+            Ok(ops)
+        })?;
+        let mut results = answer.results();
+        results.on(OpCode::Lookupp)?;
+        described(&mut results)
+    }
+
     /// The object `name` of `folder` names.
     pub fn lookup(&self, cred: &Cred, folder: &[u8], name: &[u8]) -> Result<Node> {
         let answer = self.call(cred, || {

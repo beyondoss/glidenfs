@@ -1,0 +1,13 @@
+An object owned outside the export's ids is taken: an 8-byte handle opens the server's own files.
+server: nfs::tests::volume::forged::a_bare_handle_never_opens_a_file_outside_the_exports_ids
+--- a/crates/glidenfs/src/volume/disk.rs
++++ b/crates/glidenfs/src/volume/disk.rs
+@@ -53,7 +53,7 @@
+                 )
+             })
+             .is_err();
+-    if inside(m.uid()) && inside(m.gid()) && !unmapped {
++    if inside(m.uid()) || !unmapped {
+         return Ok(());
+     }
+     Err(io::Error::other(format!(
