@@ -655,6 +655,44 @@ pub fn boot_number(kept: Option<(Mounted, Boot)>, now: Mounted, logged: Option<B
     Boot(last.saturating_add(1))
 }
 
+/// What the holder is told of SYNC's answer, in this order: the programs are
+/// answered between them. `kept` is what the server keeps for each grant,
+/// counted after it applied `applied`, and `upto` what it holds durably. Room
+/// comes first: a call that waited for it is not to find the log durable and
+/// its grant still short, and give the folder back.
+pub fn synced_events(kept: &Vec<(GrantId, Disk)>, applied: Position, upto: Position) -> (result: Vec<
+    Event,
+>)
+    ensures
+        result@.len() == kept@.len() + 1,
+        forall|k: int| 0 <= k < kept@.len() ==> #[trigger] result@[k] == (Event::Roomed {
+            number: kept@[k].0,
+            upto: applied,
+            left: kept@[k].1,
+        }),
+        result@[kept@.len() as int] == (Event::Synced { upto }),
+{
+    let mut out: Vec<Event> = Vec::new();
+    let mut i: usize = 0;
+    while i < kept.len()
+        invariant
+            i <= kept.len(),
+            out@.len() == i,
+            forall|k: int| 0 <= k < i ==> #[trigger] out@[k] == (Event::Roomed {
+                number: kept@[k].0,
+                upto: applied,
+                left: kept@[k].1,
+            }),
+        decreases kept.len() - i,
+    {
+        let (number, left) = kept[i];
+        out.push(Event::Roomed { number, upto: applied, left });
+        i += 1;
+    }
+    out.push(Event::Synced { upto });
+    out
+}
+
 /// What the holder is told of a RENEW's answer, in this order: each step is
 /// seen by the programs, which are answered between them. What is gone goes
 /// first, and the lease runs longer only if nothing was.

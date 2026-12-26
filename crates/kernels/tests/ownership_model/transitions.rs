@@ -1842,7 +1842,7 @@ impl World {
                 room: holder::Room {
                     opens: room,
                     locks: 100,
-                    blocks: 100,
+                    blocks: s.blocks_room,
                     inodes: 100,
                 },
                 number: GrantId(number),
@@ -1854,24 +1854,19 @@ impl World {
             Msg::Position { upto, .. } => holder::Event::Position {
                 upto: Position(upto),
             },
-            // Room first, as the link does.
             Msg::Synced {
                 upto,
                 applied,
                 kept,
                 ..
             } => {
-                for (number, blocks, inodes) in kept {
-                    let event = holder::Event::Roomed {
-                        number: GrantId(number),
-                        upto: Position(applied),
-                        left: Disk { blocks, inodes },
-                    };
-                    self.hear(h, event);
-                }
-                holder::Event::Synced {
-                    upto: Position(upto),
-                }
+                let kept = kept
+                    .into_iter()
+                    .map(|(number, blocks, inodes)| (GrantId(number), Disk { blocks, inodes }));
+                let kept: Vec<_> = kept.collect();
+                let events = holder::synced_events(&kept, Position(applied), Position(upto));
+                self.hear_synced(s, h, events);
+                return;
             }
             Msg::Renewed {
                 sent,
@@ -1957,6 +1952,39 @@ impl World {
             if i + 1 < last && !exclusive(&Owned(*s), self) {
                 self.broken = Some("answered alone between the events of one answer");
             }
+        }
+    }
+
+    /// The events of SYNC's answer. A program that writes between two of them
+    /// does not give the folder back unless it still would after them all.
+    fn hear_synced(&mut self, s: &Scenario, h: usize, events: Vec<holder::Event>) {
+        let write = Kind::Change {
+            bytes: 1,
+            takes: Takes::Write { offset: 0, len: 1 },
+            keeps: false,
+        };
+        let last = events.len();
+        let mut given_up = Vec::new();
+        for (i, event) in events.into_iter().enumerate() {
+            self.hear(h, event);
+            if i + 1 == last {
+                break;
+            }
+            if !exclusive(&Owned(*s), self) {
+                self.broken = Some("answered alone between the events of one answer");
+            }
+            given_up.extend(
+                s.files[h]
+                    .iter()
+                    .copied()
+                    .filter(|&at| matches!(self.answer(s, h, at, write).1, Answer::After { .. })),
+            );
+        }
+        if given_up
+            .into_iter()
+            .any(|at| self.answer(s, h, at, write).1 == Answer::Local)
+        {
+            self.broken = Some("a folder was given back between the events of a sync");
         }
     }
 

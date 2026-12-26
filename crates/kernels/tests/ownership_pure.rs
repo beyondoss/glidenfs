@@ -1064,6 +1064,24 @@ fn a_welcome_says_what_was_lost_and_what_is_gone() {
 }
 
 #[test]
+fn a_sync_answer_tells_room_before_durability() {
+    let left = Disk {
+        blocks: 3,
+        inodes: 4,
+    };
+    let told = holder::synced_events(&vec![(GrantId(7), left)], Position(2), Position(1));
+    let said = [
+        Event::Roomed {
+            number: GrantId(7),
+            upto: Position(2),
+            left,
+        },
+        Event::Synced { upto: Position(1) },
+    ];
+    assert_eq!(format!("{told:?}"), format!("{said:?}"));
+}
+
+#[test]
 fn an_unknown_file_is_asked_only_where_an_index_may_hold_it() {
     use glidenfs_kernels::ownership::{
         GrantId, OwnerId, Principal,
