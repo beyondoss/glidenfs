@@ -11,7 +11,7 @@ const OP_GETATTR: u32 = 9;
 const OP_GETFH: u32 = 10;
 const OP_SECINFO_NO_NAME: u32 = 52;
 
-//= https://www.rfc-editor.org/rfc/rfc8881#section-18.45.3
+//= rfc8881.txt#section-18.45.3
 //= type=test
 //# If SECINFO_STYLE4_PARENT is specified and there is no parent
 //# directory, SECINFO_NO_NAME MUST return NFS4ERR_NOENT.
@@ -46,7 +46,7 @@ fn secinfo_no_name_parent_stops_at_the_pseudo_root() -> Result<()> {
     Ok(())
 }
 
-//= https://www.rfc-editor.org/rfc/rfc8881#section-12.6
+//= rfc8881.txt#section-12.6
 //= type=test
 //# If the server's
 //# response does not have EXCHGID4_FLAG_USE_PNFS_MDS, then contrary to
@@ -128,7 +128,7 @@ fn no_layout_type_is_ever_reported() -> Result<()> {
     Ok(())
 }
 
-//= https://www.rfc-editor.org/rfc/rfc8881#section-18.5.3
+//= rfc8881.txt#section-18.5.3
 //= type=test
 //# The server MAY support DELEGPURGE, but if it does not, it MUST NOT
 //# support CLAIM_DELEGATE_PREV and MUST NOT support CLAIM_DELEG_PREV_FH.
