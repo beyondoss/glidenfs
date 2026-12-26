@@ -75,7 +75,7 @@ use glidenfs_kernels::{
     ownership::{
         GrantId, KEPT_MOST, Millis, Node, OwnerId, Position, Principal,
         expiry::holder_over,
-        room::{Disk, Promise, left_of, promised},
+        room::{Disk, Promise, promised},
         server::{self, Event, Out, Reply, Server},
     },
     turns::Turns,
@@ -154,9 +154,6 @@ pub(crate) struct Table {
     pub(crate) indexes: Indexes,
     /// What the kernel asked to have made durable and nobody has taken yet.
     flushes: Vec<(OwnerId, Position)>,
-    /// Owners whose log an earlier instance left and of which nothing has
-    /// been applied since: they send their names first.
-    unreplayed: HashSet<OwnerId>,
     /// Who may hold a partial NAMES.
     held: Turns,
     /// The partial NAMES, each of an owner `held` gave a slot. Here and not
@@ -251,7 +248,6 @@ impl Ownership {
             }
         }
         let kept_room = promised(&server.grants, &server.rooms, None);
-        let unreplayed = server.logs.iter().map(|log| log.owner).collect();
         let table = Table {
             server,
             generation: 0,
@@ -277,7 +273,6 @@ impl Ownership {
             kept: Kept::default(),
             indexes: Indexes::default(),
             flushes: Vec::new(),
-            unreplayed,
             held: Turns::new(held::NAMES_HELD),
             partial: HashMap::new(),
             sleepers: HashMap::new(),

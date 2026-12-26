@@ -257,6 +257,8 @@ pub(super) fn settle(s: Server) -> (result: Server)
         result.sleeping == s.sleeping,
         result.cooled == s.cooled,
         result.lease == s.lease,
+        result.rooms == s.rooms,
+        result.taken == s.taken,
         result.floor.0 >= s.floor.0,
         result.logs@.len() <= s.logs@.len(),
         forall|i: int| 0 <= i < result.logs@.len() ==> s.logs@.contains(#[trigger] result.logs@[i]),

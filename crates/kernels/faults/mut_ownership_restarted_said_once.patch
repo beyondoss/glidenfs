@@ -1,0 +1,15 @@
+A restarted server says so only to a holder it has not heard: one that says
+HELLO again before its first change is welcomed as if nothing had happened.
+verus: refused
+tests: a_restarted_server_says_so_until_a_change_runs
+--- a/crates/kernels/src/ownership/server/end.rs
++++ b/crates/kernels/src/ownership/server/end.rs
+@@ -656,7 +656,7 @@
+     if newer {
+         s.recalled = recall_all(&s.grants, s.recalled, owner);
+     }
+-    (s, Out { reply: Reply::Greeted { boot, upto, restarted: log.replaying }, proceed: none })
++    (s, Out { reply: Reply::Greeted { boot, upto, restarted: log.replaying && !log.heard }, proceed: none })
+ }
+ 
+ /// Replacing a row without touching how far it got leaves what runs running.

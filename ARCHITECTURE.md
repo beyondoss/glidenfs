@@ -2299,35 +2299,45 @@ writes no ownership table, and after a restart a log is saved as far as the
 larger of the table and the mark say, except after a failed flush, where the
 table's word stands.
 
-The mark also lists the room left to each of the owner's grants ("The room of a
-grant"), written by the flush with `saved` and, where SYNC then tops a grant up,
-once more in place of a table write; the other writes of the mark keep the list
-as it is. It has one fixed length, set when the mark file is made, so no later
-write needs a block: 936 bytes, which fits one block of 1 KiB, as a volume
-under 512 MiB is made with.
+The mark also lists the room of each of the owner's grants ("The room of a
+grant") as a restarted server is to keep it: what is left of it, and what every
+change past `saved` took of it, since the holder sends each of those again and
+each is then taken from it. The kernel remembers what each change took until it
+is saved (`Server::taken`; a change leaves its grant's room in the same step
+that counts it as run, `room::charged`, and a finished flush forgets what it
+covers, `room::unsaved`). The flush writes the list with `saved`
+(`room::listing`) and, where SYNC then tops a grant up, once more in place of a
+table write; the other writes of the mark keep the list as it is. The table
+says the same of each grant, against how far the table says its log is saved.
+The mark has one fixed length, set when its file is made, so no later write
+needs a block: 936 bytes, which fits one block of 1 KiB, as a volume under
+512 MiB is made with.
 
 | what | on disk when | a restart takes |
 |---|---|---|
 | grants, logs, grant numbers | the step that changes them, in the table | the table |
 | how far a log ran (`position`) | before each batch of name entries, in the mark | the mark |
 | how far it is saved (`saved`) | before SYNC is answered, in the mark | the larger of mark and table |
-| room left to a grant | before SYNC is answered, in the mark | the mark; the table for a grant the mark does not list |
+| room of a grant at `saved` | before SYNC is answered, in the mark | the mark; the table for a grant the mark does not list |
 
-So the room a restarted server keeps, and tells the holder at its next SYNC, is
-what the mark listed (`room::rooms_reloaded`, Verus), and what is sent again is
-taken off again. A change that ran but was not saved when the room was last
-listed is counted twice: the server then keeps less by what it takes, until a
-SYNC finds the grant low and tops it up. The holder counted it once, so what it
-was told is now more than is kept. When HELLO says the server restarted, the
-holder's grants are left with no blocks and no inodes (`Event::Restarted`,
-Verus) until a SYNC says what is kept: a change waits for that SYNC while there
-are unsent changes, and with none its grant goes back and it goes to the
-server like any plain request. Writes answered alone while the server was down,
-before the holder hears, are not covered: on a volume with no free room they
-are tried again like any logged change with none.
+So a restarted server keeps what the mark listed (`room::rooms_reloaded`,
+Verus), which is never less than what it kept before plus what it will take
+again (Verus: a change that runs never lowers what a restart is given until it
+is saved, and a save loses nothing of it). A holder that wrote alone while the
+server was down, or before it heard of the restart, is therefore covered, on a
+full volume too, and after a power cut, where what is sent again takes disk
+again. Until those changes have run, the server keeps more than is needed by
+what they took, where their blocks were already written out; plain writers of a
+full volume wait that long. When HELLO says the server restarted, the holder's
+grants are also left with no blocks and no inodes (`Event::Restarted`, Verus)
+until a SYNC says what is kept: a change waits for that SYNC while there are
+unsent changes, and with none its grant goes back and it goes to the server
+like any plain request. A server says it restarted to every HELLO until it is
+told to run a change of that log (`Reply::Greeted`, Verus).
 
-A SYNC whose write of the room into the mark fails is answered with the error,
-and what it took from the table (other owners' flushes among it) is still run.
+A SYNC whose write of the room into the mark fails is reported, answered with
+the error, and what it took from the table (other owners' flushes among it) is
+still run.
 The table and the marks have one version number; a volume with another is
 refused at start.
 

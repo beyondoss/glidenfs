@@ -40,7 +40,8 @@
 //!   [`Event::SyncFailed`]; a call answered so is then handled again;
 //! * it keeps sending a recall for every number in [`Server::recalled`];
 //! * it tells each owner in [`Out::proceed`] to ask again;
-//! * it says [`Event::Gone`] for a client that disconnects;
+//! * it need not say [`Event::Gone`] (the server's shell does not): a waiter
+//!   that stops asking is forgotten after a lease;
 //! * the platform says [`Event::Woke`] for every sleep it announced, whether or
 //!   not that holder ran again.
 //!
@@ -80,7 +81,7 @@
     clippy::ptr_arg,
     reason = "Verus proves every index in bounds and reads `len` and `Vec` directly"
 )]
-use super::room::{Disk, Promise, spent, topped};
+use super::room::{Disk, Promise, Taken, topped};
 #[cfg(verus_keep_ghost)]
 use super::room::{capped, kept_by};
 use alloc::vec::Vec;
@@ -190,6 +191,8 @@ pub struct Log {
     pub asked: Position,
     /// A flush its SYNC asked for is out: one at a time.
     pub flushing: bool,
+    /// The server restarted and has told no change of it to run since.
+    pub replaying: bool,
 }
 
 /// An owner that announced a sleep, and the boot it did so in.
@@ -242,6 +245,9 @@ pub struct Server {
     pub stalls: Vec<Stall>,
     /// What is left of the room of each grant. A table keeps it.
     pub rooms: Vec<Promise>,
+    /// What the changes not yet saved took of it: a restart runs them again.
+    /// Not durable, the saved figures count it.
+    pub taken: Vec<Taken>,
     /// Owners that announced a sleep, and have not been heard of since from a
     /// later boot.
     pub sleeping: Vec<Sleeper>,
@@ -296,11 +302,10 @@ pub enum Event {
     },
     /// Change number `seq` of `owner`'s log, made under grant `number`.
     Change { owner: OwnerId, boot: Boot, number: GrantId, seq: Position },
-    /// Change `seq` ran, or could not.
-    Finished { owner: OwnerId, seq: Position, errno: Option<u32> },
-    /// A change under grant `number` ran and took `took` of the volume: that
-    /// much less is kept for the grant.
-    Spent { number: GrantId, took: Disk },
+    /// Change `seq` ran, or could not. One that ran under grant `took.0` took
+    /// `took.1` of the volume: that much less is kept for the grant, in the
+    /// same step that counts the change as run.
+    Finished { owner: OwnerId, seq: Position, errno: Option<u32>, took: Option<(GrantId, Disk)> },
     /// The holder of grant `number` is about to be told what is kept for it,
     /// with `free` on the volume: what it spent is set aside again as far as
     /// there is room ([`super::room::topped`]). It is on disk before the
@@ -361,8 +366,10 @@ pub enum Reply {
     /// Make the volume durable for `owner` and say how it went.
     Flush { owner: OwnerId, upto: Position },
     Synced { upto: Position },
-    /// HELLO taken: this much of the owner's log is here.
-    Greeted { boot: Boot, upto: Position },
+    /// HELLO taken: this much of the owner's log is here. With `restarted` the
+    /// server restarted and none of its changes has run since: it wants the
+    /// names of the holder's log first.
+    Greeted { boot: Boot, upto: Position, restarted: bool },
     /// HELLO of an owner nothing is held for: a new log would start at `upto`.
     Unknown { boot: Boot, upto: Position },
     /// The owner is somebody else's.
@@ -506,6 +513,11 @@ pub open spec fn in_the_way(grant: Grant, who: OwnerId, node: Seq<super::NodeId>
         && super::covers(node, grant.node@))
 }
 
+/// `owner`'s log is one a restarted server has told nothing of to run.
+pub open spec fn replaying(logs: Seq<Log>, owner: OwnerId) -> bool {
+    exists|i: int| 0 <= i < logs.len() && (#[trigger] logs[i]).owner == owner && logs[i].replaying
+}
+
 /// The owner's row says it lapsed, or is already ending.
 pub open spec fn gone_quiet(logs: Seq<Log>, owner: OwnerId) -> bool {
     exists|i: int|
@@ -607,6 +619,30 @@ pub open spec fn explained_at(s: Server, event: Event, now: Millis, new: Seq<Gra
 }
 
 impl Server {
+    /// Whether `owner`'s log waits for the names its holder's log made: see
+    /// [`Reply::Greeted`].
+    pub fn replaying(&self, owner: OwnerId) -> (result: bool)
+        ensures
+            result == replaying(self.logs@, owner),
+    {
+        let mut i: usize = 0;
+        while i < self.logs.len()
+            invariant
+                i <= self.logs@.len(),
+                forall|k: int|
+                    0 <= k < i ==> (#[trigger] self.logs@[k]).owner != owner
+                        || !self.logs@[k].replaying,
+            decreases self.logs@.len() - i,
+        {
+            if self.logs[i].owner.0 == owner.0 && self.logs[i].replaying {
+                assert(self.logs@[i as int].owner == owner);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// The table of an export nobody has owned anything on.
     pub fn new(lease: Millis) -> (result: Server)
         ensures
@@ -633,6 +669,7 @@ impl Server {
             cooled: Vec::new(),
             stalls: Vec::new(),
             rooms: Vec::new(),
+            taken: Vec::new(),
             sleeping: Vec::new(),
             grace: false,
             lease,
@@ -791,13 +828,8 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
         },
         Event::Access { who, touched, moves, stale } => access(s, who, touched, moves, stale, now),
         Event::Change { owner, boot, number, seq } => out(change(s, owner, boot, number, seq)),
-        Event::Finished { owner, seq, errno } => finished(s, owner, seq, errno, now),
+        Event::Finished { owner, seq, errno, took } => finished(s, owner, seq, errno, took, now),
         Event::Postponed { owner, seq } => out((postponed(s, owner, seq), Reply::Wait)),
-        Event::Spent { number, took } => {
-            let mut s = s;
-            s.rooms = spent(&s.grants, &s.rooms, number, took);
-            out((s, Reply::Done))
-        },
         Event::Topped { number, free } => {
             let mut s = s;
             s.rooms = topped(&s.grants, &s.rooms, &s.recalled, number, free);

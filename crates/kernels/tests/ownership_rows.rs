@@ -2,7 +2,7 @@
 #![allow(clippy::panic, reason = "a wrong reply fails the test")]
 use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, Millis, NodeId, OwnerId, Position, Principal,
-    room::{Disk, LEAST, SHARE, Takes, promised, takes},
+    room::{Disk, LEAST, SHARE, Takes, listing, promised, takes},
     server::{
         CLIENT_GRANTS, Cooled, Event, Grant, MAX_CHAINS, MAX_COOLED, MAX_GRANTS, MAX_LOGS,
         MAX_WAITERS, Reason, Reply, Server, moves_below, step,
@@ -284,8 +284,106 @@ fn room_is_promised_once() {
         len: 4096,
     });
     assert_eq!(took.blocks, 3, "two blocks and one of the extent tree");
-    let (server, _) = run(server, Event::Spent { number, took }, Millis(0));
+    let server = ran(server, number, 1, Some((number, took)));
     assert_eq!(kept(&server), SHARE.blocks - took.blocks);
+}
+
+/// Change `seq` of owner 1, under grant `number`, is told to run and does.
+fn ran(server: Server, number: GrantId, seq: u64, took: Option<(GrantId, Disk)>) -> Server {
+    let change = Event::Change {
+        owner: owner(1),
+        boot: Boot(1),
+        number,
+        seq: Position(seq),
+    };
+    let (server, reply) = run(server, change, Millis(0));
+    assert_eq!(reply, Reply::Apply { seq: Position(seq) });
+    let finished = Event::Finished {
+        owner: owner(1),
+        seq: Position(seq),
+        errno: None,
+        took,
+    };
+    run(server, finished, Millis(0)).0
+}
+
+/// Audit 10 M1: a server that restarts runs every change past the saved
+/// position again, so its mark lists their room as not yet taken; a save takes
+/// it, and no earlier.
+#[test]
+fn a_restart_is_given_the_room_of_every_change_not_saved() {
+    let (server, reply) = ask(Server::new(LEASE), 1, &[1], Millis(0));
+    let Reply::Granted { number, room, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    let took = Disk {
+        blocks: 3,
+        inodes: 1,
+    };
+    let server = ran(server, number, 1, Some((number, took)));
+    let server = ran(server, number, 2, Some((number, took)));
+    let at = |server: &Server, upto| {
+        let rows = listing(
+            &server.grants,
+            &server.rooms,
+            &server.taken,
+            owner(1),
+            Position(upto),
+        );
+        rows.first().map(|row| row.left.blocks)
+    };
+    assert_eq!(at(&server, 0), Some(room.blocks));
+    assert_eq!(at(&server, 1), Some(room.blocks - 3));
+    let sync = Event::Sync {
+        owner: owner(1),
+        upto: Position(1),
+    };
+    let (server, _) = run(server, sync, Millis(0));
+    let (server, _) = run(
+        server,
+        Event::SyncDone {
+            owner: owner(1),
+            upto: Position(1),
+        },
+        Millis(0),
+    );
+    assert_eq!(
+        server.taken.len(),
+        1,
+        "only what is not saved is remembered"
+    );
+    assert_eq!(at(&server, 1), Some(room.blocks - 3));
+}
+
+/// Audit 10 M-1: a restarted server says so to every HELLO until a change of
+/// the log is told to run.
+#[test]
+fn a_restarted_server_says_so_until_a_change_runs() {
+    let (server, reply) = ask(Server::new(LEASE), 1, &[1], Millis(0));
+    let Reply::Granted { number, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    let restarted = |server: Server| {
+        let hello = Event::Hello {
+            owner: owner(1),
+            principal: Principal(1),
+            boot: Boot(1),
+        };
+        let (server, reply) = run(server, hello, Millis(0));
+        let Reply::Greeted { restarted, .. } = reply else {
+            panic!("{reply:?}");
+        };
+        (server, restarted)
+    };
+    let (server, said) = restarted(server);
+    assert!(!said);
+    let (server, _) = run(server, Event::Restarted, Millis(0));
+    let (server, said) = restarted(server);
+    assert!(said);
+    let (server, said) = restarted(server);
+    assert!(said, "and again");
+    let server = ran(server, number, 1, None);
+    assert!(!restarted(server).1);
 }
 
 /// On a short volume one client's grants keep at most half of what is free,
@@ -378,6 +476,7 @@ fn a_failed_owner_is_not_waited_for() {
         owner: owner(1),
         seq: Position(1),
         errno: Some(5),
+        took: None,
     };
     let (server, _) = run(server, failed, Millis(0));
     let (_, reply) = access(server, 2, &[1], Millis(0));
