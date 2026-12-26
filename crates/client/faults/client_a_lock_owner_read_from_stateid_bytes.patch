@@ -1,0 +1,21 @@
+Whose a lock is is read from its stateid: a server's lock ending in zeros is taken for the holder's.
+client: a_server_stateid_ending_in_zeros_is_the_servers
+diff --git a/crates/client/src/nfs/local.rs b/crates/client/src/nfs/local.rs
+--- a/crates/client/src/nfs/local.rs
++++ b/crates/client/src/nfs/local.rs
+@@ -49,7 +49,14 @@ impl Opened {
+     pub(super) fn holds_own_lock(&self) -> bool {
+         self.locks
+             .iter()
+-            .any(|locks| !locks.held.is_empty() && matches!(locks.state, LockState::Holder(_)))
++            .any(|locks| {
++                !locks.held.is_empty()
++                    && matches!(
++                        locks.state,
++                        LockState::Holder(_)
++                            | LockState::Server(Stateid([.., 0, 0, 0, 0, 0, 0, 0, 0]))
++                    )
++            })
+     }
+ }
+ 
