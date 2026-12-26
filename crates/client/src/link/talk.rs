@@ -1178,6 +1178,7 @@ impl Talk {
             "owner link: the server is at position {said}, short of {} that it had saved: lost",
             base.0
         ));
+        owner.rolled_back();
         self.event(owner, host, Event::Failed)
     }
 

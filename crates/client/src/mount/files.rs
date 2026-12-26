@@ -259,7 +259,9 @@ impl Mount {
         };
         match saved {
             Saved::Yes => Ok(Reply::Data(Vec::new())),
-            Saved::Lost => Ok(Reply::Fail(Errno::IO)),
+            // What another file's loss took says nothing of this one.
+            Saved::Lost if self.owner.state().took(asked.node) => Ok(Reply::Fail(Errno::IO)),
+            Saved::Lost => Ok(Reply::Data(Vec::new())),
             Saved::NotYet => {
                 if noted.is_none() {
                     self.remember(asked.unique, |note| note.fsync = Some((upto, losses)));

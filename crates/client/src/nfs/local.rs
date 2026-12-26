@@ -33,6 +33,27 @@ fn named(lock: u64) -> Stateid {
     Stateid(bytes)
 }
 
+/// The file an open is of, as far as its record says.
+pub(crate) enum Of<'a> {
+    /// The node, of an open the server does not have.
+    Node(u64),
+    /// The server's handle.
+    Handle(&'a [u8]),
+}
+
+impl Opened {
+    /// Whether it holds a lock the server does not have: any of an open
+    /// answered here, and one not yet adopted of the server's. Such a lock is
+    /// under the holder's name, whose last eight bytes are zero; a stateid of
+    /// the server's ends in a serial that never is.
+    pub(super) fn holds_own_lock(&self) -> bool {
+        let local = matches!(self.state, OpenState::Local { .. });
+        self.locks.iter().any(|locks| {
+            !locks.held.is_empty() && (local || locks.stateid.0.ends_with(&[0; 8]))
+        })
+    }
+}
+
 impl Local {
     /// The holder's name for `locks`, of an open the server does not have.
     pub fn held_as(locks: &Locks) -> u64 {

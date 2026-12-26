@@ -112,6 +112,11 @@ impl Mount {
         let noted = self.note(unique).settle;
         let (upto, losses, saved, seen) = {
             let state = self.owner.state();
+            // Asked since the loss: what it took never goes, and the server's
+            // word is what there is.
+            if noted.is_none() && state.owned.holder().lost {
+                return Ok(());
+            }
             let (upto, losses, saved) = state.saving(noted);
             (upto, losses, saved, state.ends())
         };

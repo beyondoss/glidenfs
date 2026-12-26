@@ -39,6 +39,7 @@ pub use glidenfs_wire::{
     owner::{SetAttr, SetTime},
 };
 pub use local::Local;
+pub(crate) use local::Of;
 pub(crate) use locks::ALL;
 pub use open::{Access, How};
 pub use request::Request;

@@ -7,6 +7,7 @@
 //! [`Owner::handles`]; both let go of what the ring no longer needs and wake
 //! the calls that may now be answered.
 use crate::{
+    nfs::{Client, Of},
     holder::{Draft, Owned},
     notices::Notices,
     platform::Counter,
@@ -94,6 +95,24 @@ pub(crate) struct State {
     serving: Serving,
     /// What the holder says it has lost, for those outside the lock.
     losses: Arc<AtomicU64>,
+    /// What the latest loss took.
+    taken: Taken,
+    /// The mount's opens, once it has them.
+    client: Option<Arc<Client>>,
+}
+
+/// What a loss took: what had a change the server does not hold, or everything
+/// where that cannot be known.
+#[derive(Default)]
+struct Taken {
+    all: bool,
+    nodes: HashSet<NodeId>,
+}
+
+impl Taken {
+    fn has(&self, node: NodeId) -> bool {
+        self.all || self.nodes.contains(&node)
+    }
 }
 
 /// The requests taken from the guest kernel and not yet answered. The ring
@@ -128,6 +147,8 @@ impl Owner {
             ends: 0,
             serving: Serving::default(),
             losses: Arc::new(AtomicU64::new(state_losses)),
+            taken: Taken::default(),
+            client: None,
         };
         // A new memory file names no node, and lost changes are not so: then
         // only the handles the ring's creates wait for are kept up with.
@@ -199,6 +220,21 @@ impl Owner {
         Arc::clone(&self.state().losses)
     }
 
+    /// Say which opens are `client`'s: a loss takes only some of them.
+    pub(crate) fn follow(&self, client: Arc<Client>) {
+        self.state().client = Some(client);
+    }
+
+    /// The server is short of what it had made durable: which files went with
+    /// that cannot be known, so every open is taken.
+    pub(crate) fn rolled_back(&self) {
+        let mut state = self.state();
+        state.taken.all = true;
+        if let Some(client) = &state.client {
+            client.lose_all();
+        }
+    }
+
     /// The requests of `mount` an earlier worker did not answer, before any
     /// message of the server is taken.
     pub fn resume(&self, mount: Mount, unanswered: impl IntoIterator<Item = u64>) {
@@ -247,6 +283,7 @@ impl Owner {
             let cleared = state.owned.clear(awaited, clock)?.is_some();
             let woken = if cleared {
                 state.tree.new_log()?;
+                state.taken = Taken::default();
                 state.unhandled.clear();
                 state.unsynced.clear();
                 state.said = Position(0);
@@ -442,10 +479,15 @@ impl Owner {
             let tell = state.owned.event(event, clock)?;
             let after = state.owned.holder().losses;
             if after != before {
-                // Said under the lock: a file opened from here on is not one
-                // of the lost.
-                state.losses.store(after, Ordering::Release);
+                state.taken.nodes.clear();
                 state.lose_unsent()?;
+                // Before the count is said, so that no open that goes on is
+                // ever seen as lost; and after, for one made in between. Said
+                // under the lock: a file opened from here on is not one of the
+                // lost.
+                state.spare(after);
+                state.losses.store(after, Ordering::Release);
+                state.spare(after);
                 state.tree.forget_unsent();
                 state.unhandled.clear();
                 state.said = Position(0);
@@ -600,9 +642,38 @@ impl State {
             let entry = self.owned.entry(position).map_err(unread).ok().flatten();
             let change = entry.as_ref().map(|entry| entry.change().map_err(unread));
             let change = change.and_then(Result::ok).map(|(_, change)| change);
-            self.tree.lose_change(node, change)?;
+            // What else an unreadable change touched is not known.
+            self.taken.all |= change.is_none();
+            self.tree
+                .lose_change(node, change, &mut self.taken.nodes)?;
         }
         Ok(())
+    }
+
+    /// The loss that made the count `losses` took only the opens of what it
+    /// touched and the holders of lost locks: every other goes on. One the
+    /// server does not have is given to it at its next use, as after any grant
+    /// that went. A successor that finds a loss spares nothing.
+    fn spare(&self, losses: u64) {
+        let Some(client) = &self.client else { return };
+        client.spare(losses, |of| match of {
+            // Made here and not yet named: there is nothing to open again.
+            Of::Node(node) => {
+                let node = NodeId(node);
+                self.taken.has(node) || self.tree.handle(node).is_none()
+            }
+            Of::Handle(handle) => {
+                let node = <[u8; 16]>::try_from(handle)
+                    .ok()
+                    .and_then(|handle| self.tree.of_handle(Handle(handle)));
+                self.taken.all || node.is_some_and(|node| self.taken.has(node))
+            }
+        });
+    }
+
+    /// Whether the latest loss took a change of `node`.
+    pub(crate) fn took(&self, node: NodeId) -> bool {
+        self.taken.has(node)
     }
 
     /// [`Owner::call`] without the wake, which only it gives.

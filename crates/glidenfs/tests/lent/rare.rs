@@ -526,9 +526,26 @@ fn eio(result: io::Result<()>) -> bool {
     result.is_err_and(|e| e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()))
 }
 
-/// After a loss: what was open answers EIO, everything else goes on, and a
-/// new grant works.
-fn after_the_loss(holder: &Path, dirty: File, idle: File) -> io::Result<()> {
+/// Files open across a loss.
+struct Open {
+    /// With a change the server does not have.
+    dirty: File,
+    /// Read and written, in the lent folder, with everything synced.
+    idle: File,
+    writer: File,
+    /// Outside the lent folder.
+    beside: File,
+}
+
+/// After a loss: the file a change of was lost answers EIO, every other open
+/// goes on, and a new grant works. `theirs` is `holder` as another sees it.
+fn after_the_loss(holder: &Path, theirs: &Path, open: Open) -> io::Result<()> {
+    let Open {
+        dirty,
+        idle,
+        writer,
+        beside,
+    } = open;
     until("the loss is heard of", LONG, || dirty.sync_all().is_err())?;
     check(|| "dirty: fsync".into(), eio(dirty.sync_all()))?;
     check(
@@ -537,11 +554,29 @@ fn after_the_loss(holder: &Path, dirty: File, idle: File) -> io::Result<()> {
     )?;
     check(|| "dirty: fsync again".into(), eio(dirty.sync_all()))?;
     // Never read before, so the kernel has to ask.
-    let mut byte = [0; 1];
-    check(
-        || "a file with no unsent change: read".into(),
-        eio(idle.read_exact_at(&mut byte, 0)),
-    )?;
+    let mut read = [0; 6];
+    let on = |what: &str, e: io::Error| io::Error::other(format!("{what} after the loss: {e}"));
+    idle.read_exact_at(&mut read, 0)
+        .map_err(|e| on("an unrelated read", e))?;
+    check(|| format!("an unrelated file reads {read:?}"), &read == b"synced")?;
+    idle.sync_all()
+        .map_err(|e| on("an unrelated fsync", e))?;
+    for (file, name) in [
+        (writer, theirs.join("writer")),
+        (beside, theirs.with_extension("beside")),
+    ] {
+        file.write_all_at(b"after!", 0)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| on(&format!("a write of {name:?}"), e))?;
+        check(
+            || format!("{name:?} has something else"),
+            fs::read(&name)? == b"after!",
+        )?;
+        check(
+            || format!("{name:?}: close"),
+            !close_fails(file)?,
+        )?;
+    }
     let fresh = holder.join("after-the-loss");
     fs::write(&fresh, b"plain")?;
     check(|| "a new open".into(), fs::read(&fresh)? == b"plain")?;
@@ -554,16 +589,27 @@ fn after_the_loss(holder: &Path, dirty: File, idle: File) -> io::Result<()> {
     borrow(holder)
 }
 
-fn lost_files(holder: &Path) -> io::Result<(File, File)> {
+fn lost_files(holder: &Path) -> io::Result<Open> {
+    let beside = File::create(holder.with_extension("beside"))?;
+    beside.write_all_at(b"before", 0)?;
+    beside.sync_all()?;
     fs::create_dir(holder)?;
     borrow(holder)?;
-    let synced = File::create(holder.join("synced"))?;
-    synced.write_all_at(b"synced", 0)?;
-    synced.sync_all()?;
+    for name in ["synced", "writer"] {
+        let file = File::create(holder.join(name))?;
+        file.write_all_at(b"synced", 0)?;
+        file.sync_all()?;
+    }
     let dirty = File::create(holder.join("dirty"))?;
     let idle = File::open(holder.join("synced"))?;
+    let writer = OpenOptions::new().write(true).open(holder.join("writer"))?;
     File::open(holder)?.sync_all()?;
-    Ok((dirty, idle))
+    Ok(Open {
+        dirty,
+        idle,
+        writer,
+        beside,
+    })
 }
 
 /// A file read in a lent folder shows its atime moved, and keeps it when the
@@ -803,9 +849,9 @@ fn refuse(holder: &Path, export: &Path, dirty: &File) -> io::Result<()> {
 
 /// The server cannot run a change: the owner ends.
 fn lost_to_a_failure(holder: &Path, export: &Path) -> io::Result<()> {
-    let (dirty, idle) = lost_files(holder)?;
-    refuse(holder, export, &dirty)?;
-    after_the_loss(holder, dirty, idle)?;
+    let open = lost_files(holder)?;
+    refuse(holder, export, &open.dirty)?;
+    after_the_loss(holder, export, open)?;
     println!("LENT lost to a change the server refused");
     Ok(())
 }
@@ -851,7 +897,7 @@ fn kept_its_name(dir: &Path, holder: &Path, other: &Path, export: &Path) -> io::
 /// under the id set aside: the next one still says that id, and only then
 /// forgets it.
 fn owed_past_a_death(dir: &Path, holder: &Path, export: &Path) -> io::Result<()> {
-    let (dirty, idle) = lost_files(holder)?;
+    let Open { dirty, idle, .. } = lost_files(holder)?;
     refuse(holder, export, &dirty)?;
     until("the loss is heard of", LONG, || dirty.sync_all().is_err())?;
     // The id, and after it the one set aside.
@@ -1022,8 +1068,12 @@ fn chattr(flag: &str, path: &Path) -> io::Result<()> {
 
 /// The owner is silent past the lease and another wants its folder.
 fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
-    let (dirty, idle) = lost_files(holder)?;
+    let open = lost_files(holder)?;
+    let dirty = &open.dirty;
     dirty.lock()?;
+    // A lock and no change: its holder is told, and no other open of the file.
+    let locked = File::open(holder.join("synced"))?;
+    locked.lock_shared()?;
     let closed = File::create(holder.join("closed"))?;
     let reopened = File::create(holder.join("reopened"))?;
     File::open(holder)?.sync_all()?;
@@ -1038,6 +1088,7 @@ fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
     // Closed before anything is lost.
     closed.write_all_at(b"unsent", 0)?;
     drop(closed);
+    let other_folder = other;
     let other = other.to_path_buf();
     let rival = thread::spawn(move || fs::write(other.join("rival"), b"rival"));
     let began = Instant::now();
@@ -1081,7 +1132,14 @@ fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
     )?;
     folder.sync_all()?;
     println!("LENT the loss of a file never named is told once, to its folder");
-    after_the_loss(holder, dirty, idle)?;
+    check(|| "a lost lock: fsync".into(), eio(locked.sync_all()))?;
+    check(
+        || "a lost lock: fsync again".into(),
+        eio(locked.sync_all()),
+    )?;
+    drop(locked);
+    println!("LENT the holder of a lost lock is told");
+    after_the_loss(holder, other_folder, open)?;
     check(
         || "the rival's file".into(),
         fs::read(holder.join("rival"))? == b"rival",
