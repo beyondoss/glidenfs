@@ -759,12 +759,19 @@ fn waiting_in_line_is_not_held_against_an_owner() {
     let overdue_after = |seated: bool| {
         let (server, _) = ask(new(), 1, &[1], Millis(0));
         let (server, _) = run(server, Event::Restarted, Millis(0));
+        // It is back: one the grace passed over is ended, not fenced.
+        let hello = Event::Hello {
+            owner: owner(1),
+            principal: Principal(1),
+            boot: Boot(1),
+        };
+        let (server, _) = run(server, hello, Millis(0));
         let (mut server, _) = run(server, Event::GraceOver, Millis(0));
         if seated {
             server = run(server, Event::Claimed { owner: owner(1) }, Millis(0)).0;
         }
         // Somebody asks for its folder twice a lease, for ten leases.
-        (0..=20).find(|half| {
+        let fenced = (0..=20).find(|half| {
             let now = Millis(half * LEASE.0 / 2);
             let queued = Event::Queued { owner: owner(1) };
             let waiting = std::mem::replace(&mut server, new());
@@ -777,7 +784,10 @@ fn waiting_in_line_is_not_held_against_an_owner() {
             };
             server = run(waiting, access, now).0;
             server.logs.iter().any(|log| log.fenced.is_some())
-        })
+        });
+        // Never fenced means still holding, not gone without a word.
+        assert!(fenced.is_some() || !server.grants.is_empty());
+        fenced
     };
     assert_eq!(overdue_after(false), None);
     assert_eq!(overdue_after(true), Some(2));
