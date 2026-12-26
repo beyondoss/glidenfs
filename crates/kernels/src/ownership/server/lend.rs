@@ -486,6 +486,7 @@ fn in_use_to(busy: &Vec<Node>, held: &Vec<Node>, chain: &Node) -> (result: Optio
 }
 
 /// Whether `node`, at and below which nothing runs or is open, is free.
+#[allow(unused_variables, reason = "busy and held are read only by the proof")]
 fn free_below(
     s: &Server,
     busy: &Vec<Node>,
