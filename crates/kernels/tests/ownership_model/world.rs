@@ -669,7 +669,8 @@ pub enum Action {
     /// The link of an owner id its holder gave up releases a grant of it.
     Spent(u64, u64),
     Want(Use),
-    Try,
+    /// The plain request is made, the indexes answering as the number says.
+    Try(u8),
     Done,
     /// The running plain move lands.
     Moved,

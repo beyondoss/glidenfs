@@ -246,14 +246,12 @@ impl<'a> Files<'a> {
         let client = self.running.client().unwrap_or(ClientId(0));
         let core = self.core;
         // A holder that gives a name under its own grant by a plain request
-        // does it past its log: its indexes may then lack a file.
+        // does it past its log: that grant's index may then lack a file. The
+        // name goes in the current folder.
         let names = matches!(
             op,
             FileOp::Link(_) | FileOp::Rename { .. } | FileOp::Create(_)
         ) || matches!(op, FileOp::Open(_)) && takes(op) != Takes::Nothing;
-        if names && let Some((owner, _)) = owners.lent_to(client) {
-            owners.index_spoil(owner)?;
-        }
         // What a name shows may change before the claim on it is made: it is
         // then read again, a few times, and then the client is told to wait.
         let mut read = None;
@@ -288,6 +286,15 @@ impl<'a> Files<'a> {
             return Err(DELAY);
         };
         let current = self.current_object();
+        // Before the operation runs, so that no index lacking the new name is
+        // asked once the name is there.
+        if names && let Some((owner, _)) = owners.lent_to(client) {
+            let folder = match current {
+                Some(id) => self.volume.chain_of(core, owners, id)?,
+                None => Node::new(),
+            };
+            owners.index_spoil(owner, &folder)?;
+        }
         match takes(op) {
             Takes::Nothing => {}
             change => owners.room_for(core, client, change)?,

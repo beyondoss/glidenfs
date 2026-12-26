@@ -1,6 +1,6 @@
 //! The small kernels, case by case.
 use glidenfs_kernels::ownership::holder::{self, Clock, Due, Event, Holder, Room, gone, step};
-use glidenfs_kernels::ownership::parents::touched;
+use glidenfs_kernels::ownership::parents::{index_room, touched};
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked, reloaded};
 use glidenfs_kernels::ownership::room::{Disk, Promise, SHARE, Takes, topped};
 use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
@@ -99,6 +99,15 @@ fn an_id_with_no_place_is_skipped_only_if_removed() {
     assert_eq!(found(true, true), Found::Use);
     assert_eq!(found(false, true), Found::Skip);
     assert_eq!(found(false, false), Found::Fail);
+}
+
+#[test]
+fn one_principal_has_at_most_half_of_the_index_room() {
+    assert_eq!(index_room(0, 0, 16), 8);
+    assert_eq!(index_room(8, 8, 16), 0);
+    assert_eq!(index_room(8, 0, 16), 8);
+    assert_eq!(index_room(14, 0, 16), 2);
+    assert_eq!(index_room(16, 0, 16), 0);
 }
 
 #[test]
@@ -1058,7 +1067,7 @@ fn a_welcome_says_what_was_lost_and_what_is_gone() {
 fn an_unknown_file_is_asked_only_where_an_index_may_hold_it() {
     use glidenfs_kernels::ownership::{
         GrantId, OwnerId, Principal,
-        parents::{Indexed, places},
+        parents::{Indexed, answer, places},
         server::Grant,
     };
     let grant = |n: u64| Grant {
@@ -1069,6 +1078,11 @@ fn an_unknown_file_is_asked_only_where_an_index_may_hold_it() {
     };
     let grants = vec![grant(2), grant(3), grant(4)];
     let index = |complete, holds| Indexed { complete, holds };
+    // A walk not ended rules nothing out and lists nothing.
+    assert_eq!(answer(false, true), index(false, false));
+    assert_eq!(answer(false, false), index(false, false));
+    assert_eq!(answer(true, true), index(true, true));
+    assert_eq!(answer(true, false), index(true, false));
     let some = vec![index(true, false), index(true, true), index(false, false)];
     assert_eq!(
         places(Vec::new(), &grants, &some),

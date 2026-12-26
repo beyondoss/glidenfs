@@ -39,6 +39,16 @@ pub struct Indexed {
     pub holds: bool,
 }
 
+/// What one grant's index answers of a file: `whole`, its walk has ended;
+/// `listed`, the file is in it. A walk not ended rules nothing out.
+pub fn answer(whole: bool, listed: bool) -> (result: Indexed)
+    ensures
+        result.complete == whole,
+        result.holds == (whole && listed),
+{
+    Indexed { complete: whole, holds: whole && listed }
+}
+
 /// Whether the file must be taken to lie under the grant.
 pub open spec fn needs(index: Indexed) -> bool {
     !index.complete || index.holds
@@ -174,6 +184,26 @@ pub proof fn no_owner_left(
         let t = choose|t: int| 0 <= t < asked.len() && (#[trigger] asked[t])@ == grants[i].node@;
         assert(!in_the_way(after[g], who, asked[t]@, false));
         assert(covers(grants[i].node@, grants[i].node@));
+    }
+}
+
+/// How many more inodes may go into one principal's indexes: `total` are held
+/// by all indexes, `own` by this principal's, and `budget` is the most of all.
+/// One principal has at most half, so it cannot switch the narrowing off for
+/// the others. An index refused room is not complete: its grant is needed for
+/// every file ([`places`]).
+pub fn index_room(total: usize, own: usize, budget: usize) -> (result: usize)
+    ensures
+        total <= budget && own <= budget / 2 ==> total + result <= budget && own + result <= budget
+            / 2,
+        result > 0 <==> total < budget && own < budget / 2,
+{
+    let all = budget.saturating_sub(total);
+    let mine = (budget / 2).saturating_sub(own);
+    if all < mine {
+        all
+    } else {
+        mine
     }
 }
 

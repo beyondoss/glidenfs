@@ -472,8 +472,9 @@ impl Volume {
                 Self::dated(lent, &to)?;
             }
             C::Link { .. } => {
-                let (object, _) = placed.first.ok_or(SERVERFAULT)?;
+                let (object, pin) = placed.first.ok_or(SERVERFAULT)?;
                 let (into, dir) = Self::folder(placed.second.ok_or(SERVERFAULT)?)?;
+                Self::indexed(lent, &pin)?;
                 Self::linked(lent, object, into);
                 Self::dated(lent, &dir)?;
             }

@@ -1,0 +1,14 @@
+What the log makes while a step of the walk is read is not listed.
+server: nfs::tests::owners::indexed::the_index_keeps_up_with_the_log
+diff --git a/crates/glidenfs/src/owner/index.rs b/crates/glidenfs/src/owner/index.rs
+--- a/crates/glidenfs/src/owner/index.rs
++++ b/crates/glidenfs/src/owner/index.rs
+@@ -113,7 +113,7 @@
+         let Some(index) = self.grants.get_mut(&grant) else {
+             return;
+         };
+-        if matches!(index.state, State::Over) {
++        if matches!(index.state, State::Over | State::Reading) {
+             return;
+         }
+         for &inode in inodes {

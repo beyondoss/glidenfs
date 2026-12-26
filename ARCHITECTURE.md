@@ -2365,15 +2365,25 @@ index is taken back as if the file were in it.
   traffic on such files may never be indexed.
 * **Cost.** A walk reads each folder's names (`getdents`); only a folder is
   looked up and opened, no other file.
-* **Memory.** At most 229,376 inodes a grant (2,359,312 bytes) and 8 grants an
-  export (18,874,496 bytes), whatever the number of grants. Past either, the
-  grant has no index.
+* **Memory.** At most 229,376 inodes a grant (2,359,312 bytes) and 1,835,008
+  over all grants of an export (8 full indexes, 18,874,496 bytes of full
+  tables), of which one sandbox has at most half
+  ([`parents::index_room`](crates/kernels/src/ownership/parents.rs), Verus),
+  whatever the number of grants. Past any of them the grant has no index for as
+  long as it is lent, is taken back as if the file were in it, and
+  `index_refused` counts it. Small folders cost little, so a sandbox holding
+  many does not use up the others' share; two sandboxes can use up all of it.
 * **Upkeep.** The holder's log adds what it makes, links, moves and keeps, and
-  removes a last name taken. A plain request of the holder's that gives a name,
-  or a folder its log moves during the walk, gives the index up for good.
+  removes a last name taken. A plain request of the holder's that gives a name
+  in a folder under a grant (in any folder, if the folder cannot be placed), or
+  a folder its log moves during the walk, gives that index up for good.
 * **Order.** An index rules a grant out only once its walk has ended, so the
   holder's first reach of a file cannot overlap a plain request admitted
   without recall: a file the index lacks is not under the folder.
+* **Checked.** What an index answers is [`parents::answer`](crates/kernels/src/ownership/parents.rs)
+  (Verus), and the model takes every answer it can give with the folder's files
+  listed. That a complete index does list them is tested, not proven:
+  walk steps with the log applied between a step's read and its end.
 * **What stays.** While such a request runs, no new folder is lent. Each asks
   the table, not the copy of the grants, while another owner holds one.
 
