@@ -65,7 +65,11 @@ impl Mount {
     }
 
     /// The reply that names `node` to the kernel, its lookup count raised.
-    pub(in crate::mount) fn entry(&self, state: &mut State, node: NodeId) -> Result<[u8; 128], Step> {
+    pub(in crate::mount) fn entry(
+        &self,
+        state: &mut State,
+        node: NodeId,
+    ) -> Result<[u8; 128], Step> {
         let attr = state
             .tree
             .attr(node)
