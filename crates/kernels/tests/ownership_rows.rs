@@ -69,7 +69,14 @@ fn nothing_is_kept_about_an_ended_owner() {
     // Owner 1 waits for owner 2, and is asked to give its own back.
     let (server, _) = access(server, 1, &[2], Millis(0));
     let (server, _) = access(server, 2, &[1], Millis(0));
-    let (server, _) = run(server, Event::WillSleep { owner: owner(1) }, Millis(0));
+    let (server, _) = run(
+        server,
+        Event::WillSleep {
+            owner: owner(1),
+            boot: Boot(1),
+        },
+        Millis(0),
+    );
     let (server, _) = run(server, Event::OwnerEnded { owner: owner(1) }, Millis(0));
     // The platform's word ends the sleep.
     let (server, _) = run(server, Event::Woke { owner: owner(1) }, Millis(0));
@@ -83,6 +90,31 @@ fn nothing_is_kept_about_an_ended_owner() {
             .iter()
             .all(|r| server.grants.iter().any(|g| g.number == *r))
     );
+}
+
+/// A sleep ends with the boot that announced it: nobody says WOKE for a mount
+/// that booted again. The same boot heard again is still asleep.
+#[test]
+fn a_hello_from_a_later_boot_ends_the_sleep() {
+    let sleeper = owner(1);
+    let slept = Event::WillSleep {
+        owner: sleeper,
+        boot: Boot(1),
+    };
+    let hello = |boot| Event::Hello {
+        owner: sleeper,
+        principal: Principal(1),
+        boot: Boot(boot),
+    };
+    // It holds nothing, so the server has no log to tell a newer boot by.
+    let (server, _) = run(new(), slept, Millis(0));
+    let (server, _) = run(server, hello(1), Millis(0));
+    let (server, reply) = ask(server, 1, &[1], Millis(0));
+    assert_eq!(reply, Reply::Refused(Reason::Sleeping));
+    let (server, _) = run(server, hello(2), Millis(0));
+    assert!(server.sleeping.is_empty());
+    let (_, reply) = ask(server, 1, &[1], Millis(0));
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
 }
 
 /// A client told to wait that never asks again does not keep a node from

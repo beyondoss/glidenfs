@@ -418,7 +418,7 @@ fn a_sandbox_has_only_so_many_sleeps_remembered() -> Result<()> {
         .sleeping
         .clone();
     assert_eq!(sleeping.len(), 8);
-    assert!(sleeping.contains(&OwnerId(OWNER + 100)));
+    assert!(sleeping.iter().any(|s| s.owner == OwnerId(OWNER + 100)));
     Ok(())
 }
 

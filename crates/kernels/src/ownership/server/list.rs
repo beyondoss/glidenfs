@@ -9,14 +9,16 @@ use vstd::prelude::*;
 use super::lend::prefix;
 #[cfg(verus_keep_ghost)]
 use super::overdue::holds;
-use super::{Grant, Log, MAX_WAITERS, Waiter};
+#[cfg(verus_keep_ghost)]
+use super::asleep;
+use super::{Grant, Log, MAX_WAITERS, Sleeper, Waiter};
 #[cfg(verus_keep_ghost)]
 use super::{disjoint, folders, has_owner, holding, kept, numbered, numbers};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::Principal;
 #[cfg(verus_keep_ghost)]
 use crate::ownership::overlapping;
-use crate::ownership::{GrantId, Millis, Node, OwnerId, is_covered, overlaps};
+use crate::ownership::{Boot, GrantId, Millis, Node, OwnerId, is_covered, overlaps};
 
 verus! {
 
@@ -218,21 +220,58 @@ pub(super) fn with(list: Vec<OwnerId>, value: OwnerId) -> (result: Vec<OwnerId>)
     list
 }
 
-pub(super) fn without(list: Vec<OwnerId>, value: OwnerId) -> Vec<OwnerId> {
-    let mut list = list;
+/// Whether `owner` is among `sleeping`.
+pub(super) fn listed_asleep(sleeping: &Vec<Sleeper>, owner: OwnerId) -> (result: bool)
+    ensures
+        result == asleep(sleeping@, owner),
+{
     let mut i: usize = 0;
-    while i < list.len()
+    while i < sleeping.len()
         invariant
-            i <= list.len(),
-        decreases list.len() - i,
+            i <= sleeping.len(),
+            forall|k: int| 0 <= k < i ==> (#[trigger] sleeping@[k]).owner != owner,
+        decreases sleeping.len() - i,
     {
-        if list[i].0 == value.0 {
-            let _dropped = list.remove(i);
+        if sleeping[i].owner.0 == owner.0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `sleeping` without what `owner` announced; with `before`, only what it
+/// announced in an earlier boot than that.
+pub(super) fn woken(sleeping: Vec<Sleeper>, owner: OwnerId, before: Option<Boot>) -> (result: Vec<
+    Sleeper,
+>)
+    ensures
+        forall|k: int|
+            0 <= k < result@.len() && (#[trigger] result@[k]).owner == owner ==> (before matches Some(
+                boot,
+            ) && result@[k].boot.0 >= boot.0),
+{
+    let mut sleeping = sleeping;
+    let mut i: usize = 0;
+    while i < sleeping.len()
+        invariant
+            i <= sleeping.len(),
+            forall|k: int|
+                0 <= k < i && (#[trigger] sleeping@[k]).owner == owner ==> (before matches Some(boot)
+                    && sleeping@[k].boot.0 >= boot.0),
+        decreases sleeping.len() - i,
+    {
+        let gone = sleeping[i].owner.0 == owner.0 && match before {
+            Some(boot) => sleeping[i].boot.0 < boot.0,
+            None => true,
+        };
+        if gone {
+            let _dropped = sleeping.remove(i);
         } else {
             i += 1;
         }
     }
-    list
+    sleeping
 }
 
 /// `recalled` with a live grant's `number` in it.

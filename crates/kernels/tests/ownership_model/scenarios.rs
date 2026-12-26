@@ -2,7 +2,7 @@
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
     ACROSS, ALONE, ASIDE, BACK, CLOSED, CROSSED, CUT, DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK,
-    HANDED, HANDED_KEPT, KEPT, LAPSED, LATE, LENT_AGAIN, LENT_ANEW, LOCAL, LOST, OPEN, PAST, RACED,
+    HANDED, HANDED_KEPT, KEPT, LAPSED, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST, OPEN, PAST, RACED,
     REBOOTED, RECOVERED, REMOUNTED, REOPENED, REPLAYED, RESTARTED, RETURNED, REVOKED, RUNS_SWAPPED,
     SERVED, STREAMED, TWO, check,
 };
@@ -820,6 +820,40 @@ fn new_client() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, SERVED, LENT_ANEW]);
+}
+
+/// Put to sleep and booted again in place of waking: nobody says WOKE.
+#[test]
+fn slept_then_booted() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 2,
+        writes: 1,
+        pauses: 1,
+        reboots: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, LENT_AWAKE]);
+}
+
+/// The same with the folder mounted again in the same boot.
+#[test]
+fn slept_then_mounted_again() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 2,
+        writes: 1,
+        pauses: 1,
+        remounts: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED, LENT_AWAKE]);
 }
 
 /// The worker dies and the lease runs out under its successor.

@@ -396,7 +396,10 @@ impl Ownership {
         // the way. So the bound is by sandbox, not by log.
         let forgotten = lock(&self.table)?.slept(caller.principal, owner, sleeping);
         let announced = if sleeping {
-            Event::WillSleep { owner }
+            Event::WillSleep {
+                owner,
+                boot: Boot(caller.boot),
+            }
         } else {
             Event::Woke { owner }
         };
