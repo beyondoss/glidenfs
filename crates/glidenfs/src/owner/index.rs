@@ -122,7 +122,8 @@ impl Indexes {
             }
             if room == 0 || index.inodes.len() >= self.most {
                 index.give_up();
-                self.refused.bump("index_refused", &"a lent folder not indexed");
+                self.refused
+                    .bump("index_refused", &"a lent folder not indexed");
                 return;
             }
             index.inodes.insert(inode);
@@ -206,7 +207,12 @@ impl Ownership {
             server, indexes, ..
         } = &mut *table;
         let under = |g: &&Grant| folder.is_empty() || is_covered(&g.node, folder);
-        for grant in server.grants.iter().filter(|g| g.owner == owner).filter(under) {
+        for grant in server
+            .grants
+            .iter()
+            .filter(|g| g.owner == owner)
+            .filter(under)
+        {
             let over = Index {
                 principal: grant.principal,
                 state: State::Over,

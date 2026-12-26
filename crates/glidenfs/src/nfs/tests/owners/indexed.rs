@@ -322,7 +322,10 @@ fn apply(lent: &mut Lent, grant: wire::GrantId, seq: u64, change: wire::Change<'
         &encoded(&args)?,
         &mut results,
     )?;
-    assert!(matches!(answer, Answer::Done(wire::Apply::Taken(_))), "{answer:?}");
+    assert!(
+        matches!(answer, Answer::Done(wire::Apply::Taken(_))),
+        "{answer:?}"
+    );
     Ok(())
 }
 
@@ -352,7 +355,7 @@ fn under(folder: &std::path::Path, found: &mut Vec<u64>) -> Result<()> {
 fn listed(lent: &Lent, grant: wire::GrantId) -> Result<(bool, std::collections::HashSet<u64>)> {
     let owners = lent.fixture.export.owners.as_deref().ok_or(SERVERFAULT)?;
     let table = crate::sync::lock(&owners.table)?;
-    Ok(table.indexes.listed(grant.0).ok_or(SERVERFAULT)?)
+    table.indexes.listed(grant.0).ok_or(SERVERFAULT)
 }
 
 /// A grant of `lent`, walked one folder a step, of which the first is done: it
@@ -460,13 +463,27 @@ fn the_index_keeps_up_with_the_log() -> Result<()> {
         keep,
     };
     apply(&mut lent, grant, 6, remove(b"gone", None))?;
-    assert!(!listed(&lent, grant)?.1.contains(&gone), "a removed file listed");
+    assert!(
+        !listed(&lent, grant)?.1.contains(&gone),
+        "a removed file listed"
+    );
     // A file kept for an open stays, until it is dropped.
     let kept = inode(&lent, "lent/made")?;
     apply(&mut lent, grant, 7, remove(b"made", Some(wire::Made(7))))?;
-    assert!(listed(&lent, grant)?.1.contains(&kept), "a kept file unlisted");
-    apply(&mut lent, grant, 8, wire::Change::Drop { id: wire::Made(7) })?;
-    assert!(!listed(&lent, grant)?.1.contains(&kept), "a dropped file listed");
+    assert!(
+        listed(&lent, grant)?.1.contains(&kept),
+        "a kept file unlisted"
+    );
+    apply(
+        &mut lent,
+        grant,
+        8,
+        wire::Change::Drop { id: wire::Made(7) },
+    )?;
+    assert!(
+        !listed(&lent, grant)?.1.contains(&kept),
+        "a dropped file listed"
+    );
     // A rename over a file, and a folder moved after the walk.
     let rename = wire::Change::Rename {
         from: held(&folder),
