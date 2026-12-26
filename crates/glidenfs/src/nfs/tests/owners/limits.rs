@@ -542,8 +542,10 @@ fn a_holder_past_its_room_takes_nothing_kept_for_another() -> Result<()> {
     const CHUNK: usize = 128 << 10;
     // Its blocks, and one of the extent tree.
     const CHUNK_TAKES: u64 = (CHUNK as u64 / 4096) + 1;
-    let disk = crate::volume::ext4::Ext4::sized(96 << 20)?;
-    let fixture = Fixture::within(&disk.export(), None)?;
+    // A small volume has too few shares for two grants.
+    let disk = crate::volume::ext4::Ext4::sized(96 << 30)?;
+    let mut fixture = Fixture::within(&disk.export(), None)?;
+    fixture._disk = Some(disk);
     fs::create_dir(fixture.root.join("other"))?;
     let calls = Arc::new(Calls::default());
     let mut holder = owner(&fixture, &calls)?;
@@ -565,9 +567,10 @@ fn a_holder_past_its_room_takes_nothing_kept_for_another() -> Result<()> {
         gid: rustix::process::getegid().as_raw(),
     };
     let data = vec![1; CHUNK];
-    let write = |chunk: u64| wire::Change::Write {
+    // Over itself each time: it takes room again, and the image stays small.
+    let write = || wire::Change::Write {
         file: wire::Object::Created { id: wire::Made(1) },
-        offset: chunk * CHUNK as u64,
+        offset: 0,
         data: Bytes(&data),
     };
     let made = answered(&fixture, &mut holder, granted.grant, 1, create(held(&lent)))?;
@@ -575,18 +578,12 @@ fn a_holder_past_its_room_takes_nothing_kept_for_another() -> Result<()> {
     // All that fits what the file's name, two blocks, left of the room.
     let fit = (granted.room.blocks - 2) / CHUNK_TAKES;
     for chunk in 0..fit {
-        let ran = answered(
-            &fixture,
-            &mut holder,
-            granted.grant,
-            chunk + 2,
-            write(chunk),
-        )?;
+        let ran = answered(&fixture, &mut holder, granted.grant, chunk + 2, write())?;
         assert_eq!(ran, None, "chunk {chunk} of {fit}");
     }
-    let past = answered(&fixture, &mut holder, granted.grant, fit + 2, write(fit))?;
+    let past = answered(&fixture, &mut holder, granted.grant, fit + 2, write())?;
     assert_eq!(past, Some(crate::status::NO_SPACE));
-    for (seq, change) in [(1, create(held(&other))), (2, write(0))] {
+    for (seq, change) in [(1, create(held(&other))), (2, write())] {
         let ran = answered(&fixture, &mut neighbour, beside.grant, seq, change)?;
         assert_eq!(ran, None, "the neighbour's change {seq}");
     }
