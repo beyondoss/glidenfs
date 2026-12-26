@@ -101,6 +101,8 @@ pub enum Leaving {
         stamp: Stamp,
         /// When the program made it.
         time: Time,
+        /// The byte its data starts at.
+        offset: u64,
         /// The byte its data ends before.
         end: u64,
     },
@@ -443,6 +445,7 @@ impl Ring {
             return Ok(Some(Leaving::Write {
                 stamp: meta.stamp,
                 time: meta.time,
+                offset,
                 end: offset.saturating_add(length as u64),
             }));
         }

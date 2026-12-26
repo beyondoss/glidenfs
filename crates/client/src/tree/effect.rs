@@ -28,7 +28,8 @@ pub(super) fn after(attr: Attr, role: Role, change: &Change<'_>, time: Time) -> 
     };
     match *change {
         Change::Write { offset, data, .. } => {
-            grow(&mut attr, offset.saturating_add(data.0.len() as u64), time);
+            let end = offset.saturating_add(data.0.len() as u64);
+            wrote(&mut attr, offset, end, time);
         }
         Change::Setattr { set, .. } => {
             attr.mode = set.mode.unwrap_or(attr.mode);
@@ -61,10 +62,10 @@ pub(super) fn after(attr: Attr, role: Role, change: &Change<'_>, time: Time) -> 
     attr
 }
 
-/// The attributes after a write made at `time` that ends before byte `end`.
-pub(super) fn written(attr: Attr, end: u64, time: Time) -> Attr {
+/// The attributes after a write of the bytes `offset..end` made at `time`.
+pub(super) fn written(attr: Attr, offset: u64, end: u64, time: Time) -> Attr {
     let mut attr = touched(attr, time);
-    grow(&mut attr, end, time);
+    wrote(&mut attr, offset, end, time);
     attr
 }
 
@@ -75,22 +76,33 @@ fn touched(mut attr: Attr, time: Time) -> Attr {
     attr
 }
 
-fn grow(attr: &mut Attr, end: u64, time: Time) {
-    let size = attr.size.max(end);
-    resize(attr, size);
+/// Storage is counted by block of this size, the server disk's.
+const BLOCK: u64 = 4096;
+
+/// A write, and the storage it takes as far as it is known before the server
+/// says: a hole takes none. Each block it touches past the old end is new.
+/// Before that end only a file with holes can gain one, and which blocks are
+/// holes is not known here: the write is counted as filling them, never past
+/// what the length can hold. Too high for a second write of one block of a
+/// sparse file, never zero for a file that has data.
+fn wrote(attr: &mut Attr, offset: u64, end: u64, time: Time) {
+    let first = offset / BLOCK * BLOCK;
+    let last = end.next_multiple_of(BLOCK);
+    let old = attr.size.next_multiple_of(BLOCK);
+    let beyond = last.saturating_sub(first.max(old));
+    let within = last.min(old).saturating_sub(first);
+    let holes = old.saturating_sub(attr.used);
+    attr.used = attr.used.saturating_add(beyond + within.min(holes));
+    attr.size = attr.size.max(end);
     attr.modified = time;
 }
 
-/// A file's length set, and the storage that goes with it as far as it is
-/// known before the server says.
+/// A file's length set: what is cut off takes no storage, and what is added is
+/// a hole.
 fn resize(attr: &mut Attr, size: u64) {
-    let blocks = |bytes: u64| bytes.next_multiple_of(4096);
-    attr.used = if size < attr.size {
-        attr.used.min(blocks(size))
-    } else {
-        attr.used
-            .saturating_add(blocks(size).saturating_sub(blocks(attr.size)))
-    };
+    if size < attr.size {
+        attr.used = attr.used.min(size.next_multiple_of(BLOCK));
+    }
     attr.size = size;
 }
 

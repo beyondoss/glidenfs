@@ -1260,7 +1260,8 @@ unprotected callback, which keeps the AUTH_SYS-only-on-attested rule of
 `verify/isolation-design.md` D1. It takes the first RPCSEC_GSS offer for
 the integrity service whose `gcbp_handle_from_server` names a live
 context of that export. A handle that names no context fails the whole
-request with NOENT. If nothing offered is usable, CREATE_SESSION clears
+request with NOENT (RFC 8881 §18.36.3; nfsd accepts an unknown handle, pynfs
+CSESS16 and CSESS16a). If nothing offered is usable, CREATE_SESSION clears
 `CONN_BACK_CHAN` and the session has no callback path. RPCSEC_GSS privacy
 and plain-authentication offers are not honored.
 
@@ -1283,6 +1284,10 @@ counter saturates at its last value instead of refusing: reaching it takes
 2^64 OPENs and LOCKs in one server instance.
 
 ### Returning slots under pressure
+
+A failed CREATE_SESSION uses up its sequence ID: sent again, it gets the cached
+error (RFC 8881 §18.36.4), even with arguments that would now succeed (pynfs
+CSESS29).
 
 A CREATE_SESSION State refuses for room is counted
 (`session_space_refused`), its cached result stays NOSPC, and the server asks
@@ -1962,6 +1967,12 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 
 ## Limits of this implementation
 
+- NFSv4.1 only: no NFSv3, 4.0 or 4.2. No pNFS, an optional feature (RFC 8881
+  §12): its operations answer NOTSUPP. No NFSv4 ACLs, whose attribute is
+  RECOMMENDED, not REQUIRED (RFC 8881 §5.7).
+- LINK runs as the caller, so the server host's `fs.protected_hardlinks`
+  applies: a hard link to another user's file that the caller could not make
+  there is refused. Linux nfsd does not apply it (xfstests `generic/597`).
 - An export can hold 65,536 lock states (one per lock owner and file) and
   65,536 locked ranges in all, 4,096 per lock state. States are found by file
   and owner, and ranges by file, length class and first byte, so a LOCK does
@@ -2518,7 +2529,21 @@ do not read them twice; it is the one lock held over the network.
   a file again by number (`FUSE_EXPORT_SUPPORT`), so it cannot be re-exported.
 - **Locks are not listed in `/proc/locks`.** The client takes `flock` and
   `fcntl` locks itself, so that they hold against other sandboxes, and the
-  guest's kernel keeps no record of its own.
+  guest's kernel keeps no record of its own. `/proc/locks` lists only locks
+  the kernel holds (`fs/locks.c`, `locks_insert_global_locks`), and FUSE
+  either sends a lock to its server or holds it locally, never both
+  (`fs/fuse/file.c`, `fuse_file_lock` and `fuse_file_flock`, Linux 6.12).
+  Listing them needs a guest kernel change.
+- **No swap file.** `swapon` of a file on the mount fails with `EINVAL`
+  ("swapfile has holes"): FUSE has no `swap_activate`, and its `bmap` answers 0
+  for a mount with no block device (`mm/page_io.c`,
+  `generic_swapfile_activate`; `fs/fuse/file.c`, `fuse_bmap`, Linux 6.12).
+
+**Holes of a lent file** take no blocks in `du`. The client counts a write's
+blocks until the server says (`tree/effect.rs`): exact for a file with no hole
+and for what is written past the end; a block of a sparse file written twice
+counts twice, never past the length. `SEEK_HOLE` and `SEEK_DATA` see one run of
+data, lent or not, as with the Linux client on NFSv4.1.
 
 ## Client FUSE transport
 
