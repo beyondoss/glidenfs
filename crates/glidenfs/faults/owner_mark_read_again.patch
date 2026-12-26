@@ -1,0 +1,16 @@
+HELLO reads the mark each time, so that a second one answers where the
+repeat itself has moved it.
+server: nfs::tests::owners::window::hello_answers_one_mark_and_the_instance
+diff --git a/crates/glidenfs/src/owner/calls.rs b/crates/glidenfs/src/owner/calls.rs
+index 591d600a..d62c72cb 100644
+--- a/crates/glidenfs/src/owner/calls.rs
++++ b/crates/glidenfs/src/owner/calls.rs
+@@ -182,7 +182,7 @@ impl Ownership {
+     fn welcome_mark(&self, owner: OwnerId, end: Position) -> Result<wire::Seq> {
+         // Under the store's lock, so that two first HELLOs read one mark.
+         let store = lock(&self.store)?;
+-        if let Some(mark) = lock(&self.table)?.marks.get(&owner) {
++        if let Some(mark) = lock(&self.table)?.marks.get(&owner).filter(|_| false) {
+             return Ok(wire::Seq(mark.0));
+         }
+         let mark = store.mark_within(owner, end).map_err(|e| {

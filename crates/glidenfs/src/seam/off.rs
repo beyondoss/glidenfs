@@ -66,9 +66,6 @@ pub(crate) fn before_settle() {}
 pub(crate) fn during_rename() {}
 
 #[inline]
-pub(crate) fn during_recovery() {}
-
-#[inline]
 pub(crate) fn before_log() {}
 
 #[inline]

@@ -46,6 +46,7 @@ fn a_change_whose_save_failed_runs_when_sent_again() -> Result<()> {
             uid: rustix::process::geteuid().as_raw(),
             gid: rustix::process::getegid().as_raw(),
         },
+        redo: wire::Redo::Run {},
     };
     let apply = |holder: &mut Client| {
         let mut results = Output::default();

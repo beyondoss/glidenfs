@@ -81,6 +81,7 @@ impl Held {
             },
             time: glidenfs_wire::attr::Time::default(),
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let answer: Answer<wire::Apply> = self.fixture.call(
@@ -231,6 +232,31 @@ fn a_new_page_of_adopt_is_progress_and_a_repeated_one_is_not() -> Result<()> {
     let page = [(*open, file.as_slice())];
     held.fixture
         .adopt(&mut held.holder, held.grant, &page, &[])?;
+    assert_eq!(held.ask()?, DELAY);
+    held.pass(STEP)?;
+    held.cut()
+}
+
+/// An answered FIND is progress: a holder looking up what its log made after a
+/// restart is not cut while it does, and is once it stops.
+#[test]
+fn an_answered_find_is_progress() -> Result<()> {
+    let mut held = Held::new()?;
+    let find = encoded(&wire::FindArgs {
+        session: wire::SessionId(held.holder.session),
+        items: wire::List::default(),
+    })?;
+    for _ in 0..3 {
+        held.pass(STEP)?;
+        let mut results = Output::default();
+        let answer: Answer<wire::Found> =
+            held.fixture
+                .call(&mut held.holder, procedure::FIND, &find, &mut results)?;
+        assert!(matches!(answer, Answer::Done(_)), "{answer:?}");
+        assert_eq!(held.ask()?, DELAY);
+        assert!(!held.renew()?, "it moved");
+    }
+    held.pass(STEP)?;
     assert_eq!(held.ask()?, DELAY);
     held.pass(STEP)?;
     held.cut()

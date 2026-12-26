@@ -1,0 +1,15 @@
+A change that may have run before the crash is run again without a look.
+server: nfs::tests::owners::crash::a_crash_after_any_entry_loses_and_repeats_nothing
+diff --git a/crates/glidenfs/src/volume/entry.rs b/crates/glidenfs/src/volume/entry.rs
+index ae0d29dc..c28babae 100644
+--- a/crates/glidenfs/src/volume/entry.rs
++++ b/crates/glidenfs/src/volume/entry.rs
+@@ -178,7 +178,7 @@ impl Volume {
+         }
+         // Noted before anything is done: a change that fails half way moved it.
+         Self::touches(lent, change, &placed);
+-        if matches!(lent.redo, wire::Redo::Check { .. })
++        if matches!(lent.redo, wire::Redo::Run {})
+             && self.did(lent, change, &placed)? == Did::Done
+         {
+             return self.settled(lent, change, placed);

@@ -1,0 +1,15 @@
+FIND does not try the handles an object had.
+server: nfs::tests::owners::find::what_a_log_made_is_found_where_it_is_or_by_a_handle_it_had
+diff --git a/crates/glidenfs/src/volume/redo.rs b/crates/glidenfs/src/volume/redo.rs
+index 00f4fb85..61a5ad30 100644
+--- a/crates/glidenfs/src/volume/redo.rs
++++ b/crates/glidenfs/src/volume/redo.rs
+@@ -113,7 +113,7 @@ impl Volume {
+         }
+         for handle in item.handles.iter() {
+             let object = object::parse(handle.0)?;
+-            if self.held_made(at, object, (id, &kind))? {
++            if self.held_made(at, object, (id, &kind))? && id == 0 {
+                 return Ok(Some(object));
+             }
+         }

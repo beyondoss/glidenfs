@@ -295,7 +295,6 @@ fn a_failed_sync_ends_the_owner() -> Result<()> {
             boot: wire::Boot(1),
             seq: wire::Seq(0),
         },
-        known: wire::Seq(0),
     };
     let mut results = Output::default();
     let from = crate::report::reported();
@@ -539,6 +538,7 @@ fn a_kept_file_is_adopted_and_goes_with_its_last_open() -> Result<()> {
             directory: false,
             keep: Some(wire::Made(7)),
         },
+        redo: wire::Redo::Run {},
     };
     let mut results = Output::default();
     let applied: Answer<wire::Apply> =
@@ -659,6 +659,7 @@ fn keep_open(fixture: &Fixture, holder: &mut Client, name: &[u8]) -> Result<wire
             directory: false,
             keep: Some(wire::Made(7)),
         },
+        redo: wire::Redo::Run {},
     };
     let mut results = Output::default();
     let applied: Answer<wire::Apply> =

@@ -4,8 +4,7 @@
 //! touching.
 //!
 //! Lock order: `gate`, then an owner's log (a value of `applying`), then the
-//! map `applying`, then `store`, then `table`; the tally of creates told apart
-//! (`told`) last, under any of them. `gate`, `store` and `table` are
+//! map `applying`, then `store`, then `table`. `gate`, `store` and `table` are
 //! not held across a call into `core`, the disk or a connection; an owner's
 //! log is held for a whole change. So the map is held only to take a log out
 //! or to remove one, never while a log is waited for, and no thread holds two
@@ -25,8 +24,10 @@
 //!
 //! The server moves an owner's mark once per batch of name changes
 //! (`redo::batch_end`), before the first change that does not fit. After a
-//! restart the owner sends its name changes first (NAMES), and each change is
-//! then decided by `redo::step` against the mark. **This rests on ext4 keeping
+//! restart HELLO answers the mark as it was found, the holder decides from its
+//! own log what each change needs (`redo::repeat` and `redo::step`), and sends
+//! it with that decision. The server keeps nothing of the holder's while it
+//! does: what the log made is looked up as asked (FIND). **This rests on ext4 keeping
 //! the order of metadata operations**: what survives a crash is every change up
 //! to the mark and some first ones of the batch after it, the mark's attribute
 //! included, since it is on the same file system as the export.
@@ -38,7 +39,7 @@ mod apply;
 mod calls;
 mod durable;
 mod ends;
-pub(crate) mod held;
+mod find;
 pub(crate) mod index;
 mod kept;
 mod listing;
@@ -52,7 +53,6 @@ mod room;
 pub(crate) mod rpc;
 mod store;
 mod table;
-mod told;
 pub(crate) mod touched;
 
 use index::Indexes;
@@ -80,7 +80,6 @@ use glidenfs_kernels::{
         room::{Disk, Promise, promised},
         server::{self, Event, Out, Reply, Server},
     },
-    turns::Turns,
 };
 use glidenfs_state::ClientId;
 use std::{
@@ -158,15 +157,9 @@ pub(crate) struct Table {
     pub(crate) indexes: Indexes,
     /// What the kernel asked to have made durable and nobody has taken yet.
     flushes: Vec<(OwnerId, Position)>,
-    /// Who may hold a partial NAMES.
-    held: Turns,
-    /// The partial NAMES, each of an owner `held` gave a slot. Here and not
-    /// with the owner's log, so that dropping one waits for nobody.
-    pub(crate) partial: HashMap<OwnerId, replay::Names>,
-    /// The repeats under way since a restart, each of an owner whose names
-    /// were looked up: what they say. Dropped with [`Table::drop_replay`]. One
-    /// with any keeps its slot of `held` until the repeat is over.
-    pub(crate) replays: HashMap<OwnerId, Arc<applied::Recovery>>,
+    /// The mark HELLO answers each owner whose log was read from disk: read
+    /// and cut at its first HELLO, and the same ever after.
+    marks: HashMap<OwnerId, Position>,
     /// The owners each sandbox announced a sleep of, the latest last.
     sleepers: HashMap<Principal, Vec<OwnerId>>,
 }
@@ -198,8 +191,8 @@ pub(crate) struct Ownership {
     /// A file with no known folder has been asked about.
     index_wanted: AtomicBool,
     pub(crate) reached: Reached,
-    /// The creates every log tells apart.
-    pub(crate) told: Arc<told::Tally>,
+    /// What HELLO answers, another at every start.
+    instance: u64,
     /// One lock per owner, taken through [`Self::log_of`].
     pub(crate) applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
     /// The export's file system.
@@ -284,9 +277,7 @@ impl Ownership {
             kept: Kept::default(),
             indexes: Indexes::default(),
             flushes: Vec::new(),
-            held: Turns::new(held::NAMES_HELD),
-            partial: HashMap::new(),
-            replays: HashMap::new(),
+            marks: HashMap::new(),
             sleepers: HashMap::new(),
         };
         Ok(Self {
@@ -302,7 +293,7 @@ impl Ownership {
             parents: Parents::default(),
             index_wanted: AtomicBool::new(false),
             reached: Reached::default(),
-            told: Arc::default(),
+            instance: u64::from_be_bytes(crate::random::random()?),
             applying: Mutex::default(),
             filesystem,
             origin: Instant::now(),

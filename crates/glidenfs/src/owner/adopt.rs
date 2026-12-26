@@ -226,7 +226,8 @@ impl Ownership {
     ) -> Result<wire::AdoptedOpen> {
         let file = match &open.file {
             wire::Object::Held { handle } => export.volume.object_of(handle.0)?,
-            wire::Object::Created { id } => made.named(id.0).ok_or(BAD_STATE)?,
+            // A create is named by its handle here; an id is a kept file's.
+            wire::Object::Created { id } => made.kept_file(id.0).ok_or(BAD_STATE)?,
         };
         // A file with no name left is kept for the owner that removed it.
         let chain = export.volume.chain_of(&export.core, self, file)?;

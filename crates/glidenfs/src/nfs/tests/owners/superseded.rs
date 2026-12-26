@@ -1,12 +1,7 @@
 //! A call that was checked on a connection its holder has since replaced, and
-//! only then gets the log: nothing of it runs (audit 14 C14-1, N14-1). The
-//! holder forgets what it had out on the old connection, so what it says
-//! `known` on the new one frees ids such a call still names.
-use super::{
-    names::{owner as restarted_owner, restarted},
-    told::sync_known,
-    *,
-};
+//! only then gets the log: nothing of it runs (audit 14 C14-1, N14-1). What the
+//! holder sends on the new one moves the window past ids such a call names.
+use super::*;
 use crate::{seam, status::STALE_CLIENT};
 use std::{thread, time::Duration};
 
@@ -73,6 +68,7 @@ fn entry(
         },
         time: glidenfs_wire::attr::Time::default(),
         change,
+        redo: wire::Redo::Run {},
     })
 }
 
@@ -104,12 +100,11 @@ fn write(file: wire::Object<'_>) -> wire::Change<'_> {
     }
 }
 
-/// A write that names a file by id is overtaken by the SYNC that says the id
-/// is no longer needed. It must not run: run, it fails as STALE, uses up its
-/// position, and the holder's resend of it by handle is answered that it
-/// failed.
+/// A write that names a file by id is overtaken by a HELLO. It must not run:
+/// run late, it may find its id gone, use up its position and end the log, and
+/// the holder's resend of it by handle is answered that it failed.
 #[test]
-fn a_write_of_a_replaced_connection_does_not_run_after_the_new_ones_sync() -> Result<()> {
+fn a_write_of_a_replaced_connection_does_not_run_after_the_new_ones_hello() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut old = owner(&fixture, &Arc::new(Calls::default()))?;
     let lent = fixture.lent_handle()?;
@@ -131,8 +126,7 @@ fn a_write_of_a_replaced_connection_does_not_run_after_the_new_ones_sync() -> Re
     let by_id = write(wire::Object::Created { id: wire::Made(1) });
     let by_id = entry(&old, grant, 2, by_id)?;
     let said = overtaken::<wire::Apply>(&fixture, &mut old, procedure::APPLY, &by_id, || {
-        welcomed(&fixture, &mut new)?;
-        sync_known(&fixture, &mut new, 1)
+        welcomed(&fixture, &mut new)
     })?;
     assert_eq!(said, STALE_CLIENT);
 
@@ -147,10 +141,9 @@ fn a_write_of_a_replaced_connection_does_not_run_after_the_new_ones_sync() -> Re
     Ok(())
 }
 
-/// SYNC, which frees ids itself, and ADOPT, which looks opens up by them, are
-/// fenced under the log too.
+/// ADOPT, which looks opens up by ids, and FIND are fenced under the log too.
 #[test]
-fn a_sync_or_adopt_of_a_replaced_connection_is_refused() -> Result<()> {
+fn an_adopt_or_find_of_a_replaced_connection_is_refused() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut old = owner(&fixture, &Arc::new(Calls::default()))?;
     let lent = fixture.lent_handle()?;
@@ -158,54 +151,25 @@ fn a_sync_or_adopt_of_a_replaced_connection_is_refused() -> Result<()> {
     let session = wire::SessionId(old.session);
 
     let mut new = second_link(&old);
-    let sync = encoded(&wire::SyncArgs {
-        session,
-        upto: wire::Position {
-            boot: wire::Boot(1),
-            seq: wire::Seq(0),
-        },
-        known: wire::Seq(0),
-    })?;
-    let said = overtaken::<wire::Synced>(&fixture, &mut old, procedure::SYNC, &sync, || {
-        welcomed(&fixture, &mut new)
-    })?;
-    assert_eq!(said, STALE_CLIENT, "SYNC");
-
-    let mut newer = second_link(&new);
     let adopt = encoded(&wire::AdoptArgs {
         session,
         grant,
         opens: wire::List::default(),
         locks: wire::List::default(),
     })?;
-    let said = overtaken::<wire::Adopted>(&fixture, &mut new, procedure::ADOPT, &adopt, || {
-        welcomed(&fixture, &mut newer)
+    let said = overtaken::<wire::Adopted>(&fixture, &mut old, procedure::ADOPT, &adopt, || {
+        welcomed(&fixture, &mut new)
     })?;
     assert_eq!(said, STALE_CLIENT, "ADOPT");
-    Ok(())
-}
 
-/// NAMES too: a page left over from the replaced connection would start the
-/// new one's pages again.
-#[test]
-fn names_of_a_replaced_connection_are_refused() -> Result<()> {
-    let (fixture, mut holders) = restarted(1)?;
-    let old = holders.first_mut().ok_or(SERVERFAULT)?;
-    let mut new = second_link(old);
-    let page = encoded(&wire::NamesArgs {
-        session: wire::SessionId(old.session),
-        before: 0,
-        last: false,
-        names: wire::List::default(),
+    let mut newer = second_link(&new);
+    let find = encoded(&wire::FindArgs {
+        session,
+        items: wire::List::default(),
     })?;
-    let said = overtaken::<wire::NamesMade>(&fixture, old, procedure::NAMES, &page, || {
-        let answer = fixture.hello(&mut new, restarted_owner(0), 1)?;
-        assert!(
-            matches!(answer, Answer::Done(wire::Hello::Restarted { .. })),
-            "{answer:?}"
-        );
-        Ok(())
+    let said = overtaken::<wire::Found>(&fixture, &mut new, procedure::FIND, &find, || {
+        welcomed(&fixture, &mut newer)
     })?;
-    assert_eq!(said, STALE_CLIENT);
+    assert_eq!(said, STALE_CLIENT, "FIND");
     Ok(())
 }

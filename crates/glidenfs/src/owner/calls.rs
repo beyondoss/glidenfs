@@ -1,5 +1,5 @@
 //! What the owner procedures do: HELLO, GRANT, SYNC, RELEASE, SLEEP and WOKE
-//! (`apply` has NAMES and APPLY). A call is checked (connection, session, principal) before anything is looked at.
+//! (`apply` has APPLY, `find` has FIND). A call is checked (connection, session, principal) before anything is looked at.
 use super::{
     Effects, Ownership, Peer, Pusher, SLEEPERS,
     applied::{LogOf, Made},
@@ -8,7 +8,7 @@ use super::{
 use crate::{
     export::Export,
     report::report,
-    status::{ACCESS, BAD_SESSION, DELAY, INVAL, SERVERFAULT, STALE, STALE_CLIENT},
+    status::{ACCESS, BAD_SESSION, DELAY, INVAL, IO, SERVERFAULT, STALE, STALE_CLIENT},
     sync::lock,
     xdr::{Result, Status},
 };
@@ -55,8 +55,8 @@ pub(super) enum Greeting {
         owner: OwnerId,
         applied: wire::Position,
         held: wire::List<wire::GrantId, { wire::GRANTS }>,
-        /// The owner sends its names before it applies.
-        restarted: bool,
+        /// Where the mark stands, for a log read from disk.
+        mark: Option<wire::Seq>,
     },
     /// Nothing is held for it, as for any owner never granted anything.
     Unknown {
@@ -155,7 +155,11 @@ impl Ownership {
                 owner,
                 applied: position(boot.0, upto.0),
                 held: wire::List::new(held).ok_or(SERVERFAULT)?,
-                restarted,
+                mark: if restarted {
+                    Some(self.welcome_mark(owner, Position(args.at.seq.0))?)
+                } else {
+                    None
+                },
             }),
             Reply::Unknown { .. } => Ok(Greeting::Unknown { owner }),
             Reply::Failed {
@@ -170,6 +174,23 @@ impl Ownership {
             // An old boot, or an owner that is ending.
             _ => Err(STALE),
         }
+    }
+
+    /// The mark HELLO answers `owner`, whose log ends at `end`: cut there
+    /// before anything is repeated, and the same at every later HELLO, as no
+    /// APPLY runs before the first.
+    fn welcome_mark(&self, owner: OwnerId, end: Position) -> Result<wire::Seq> {
+        // Under the store's lock, so that two first HELLOs read one mark.
+        let store = lock(&self.store)?;
+        if let Some(mark) = lock(&self.table)?.marks.get(&owner) {
+            return Ok(wire::Seq(mark.0));
+        }
+        let mark = store.mark_within(owner, end).map_err(|e| {
+            report(format_args!("an owner's mark not read: {e}"));
+            IO
+        })?;
+        lock(&self.table)?.marks.insert(owner, mark.position);
+        Ok(wire::Seq(mark.position.0))
     }
 
     /// The owner of this connection, if `session` is its client's.
@@ -197,12 +218,12 @@ impl Ownership {
         })
     }
 
-    /// The caller's log, locked for a call that names objects by their ids or
-    /// says which ids are no longer needed. The connection is asked about
-    /// again under the lock: a HELLO on a new one may have come during the
-    /// wait, after which a SYNC there frees the ids of calls the holder gave
-    /// up on. HELLO comes first on a connection, so no call of a replaced one
-    /// gets the log after a call of the new one (audit 14 C14-1, N14-1).
+    /// The caller's log, locked for a call that names objects by their ids.
+    /// The connection is asked about again under the lock: a HELLO on a new
+    /// one may have come during the wait, and the changes sent there move the
+    /// window past calls the holder gave up on. HELLO comes first on a
+    /// connection, so no call of a replaced one gets the log after a call of
+    /// the new one (audit 14 C14-1, N14-1).
     pub(super) fn current_log<'a>(
         &self,
         log: &'a LogOf<'_>,
@@ -446,9 +467,6 @@ impl Ownership {
     ) -> Result<wire::Answer<wire::Synced>> {
         let caller = self.caller(export, args.session, principal, from)?;
         let owner = caller.owner;
-        // Not locked under the map: whoever has the log may want the map.
-        let log = self.log_of(owner)?;
-        self.current_log(&log, &caller, from)?.known(args.known.0);
         let upto = Position(args.upto.seq.0);
         let (reply, effects) = self.step(Event::Sync { owner, upto })?;
         let answers = self.apply(&export.core, effects)?;

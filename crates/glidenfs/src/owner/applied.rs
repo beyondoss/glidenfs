@@ -1,12 +1,7 @@
-//! What one owner's log has made that it may still name by its own ids, the
-//! batch of name changes since its mark, and what a repeat after a restart
-//! knows. Held in memory: a restart is answered by the holder sending its
-//! names again (`replay`).
-use super::{
-    Ownership,
-    replay::{Expect, Kind},
-    told::{Charge, Tally},
-};
+//! What one owner's log has made that it may still name by its own ids, and
+//! the batch of name changes since its mark. Held in memory: after a restart
+//! the holder asks for the handles (`find`).
+use super::Ownership;
 use crate::{
     core::ObjectId,
     status::{DQUOT, SERVERFAULT},
@@ -14,9 +9,10 @@ use crate::{
     xdr::Result,
 };
 use glidenfs_kernels::ownership::{
-    GrantId, OwnerId, Principal, TOLD_LOG, keeps_left, may_keep,
-    redo::{Batch, Replay, Touch},
-    told_no_more,
+    GrantId, OwnerId, Position, keeps_left, may_keep,
+    redo::{Batch, Touch},
+    server::MAX_LOGS,
+    window::{WINDOW, keeps},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -82,17 +78,12 @@ impl Ownership {
     }
 }
 
-/// What the names a holder sent say of its log.
-pub(crate) struct Recovery {
-    /// Where the repeat starts.
-    pub from: Replay,
-    /// By place in the log: the ids a name had before an entry takes it.
-    pub expects: HashMap<u64, Expect>,
-    /// Ids with no name left and none kept: what is said of them is skipped.
-    pub gone: HashSet<u64>,
-    /// What each id of the log was made as.
-    pub kinds: HashMap<u64, Kind>,
-}
+/// What one id kept takes at most: a bucket of 40 bytes and its control byte,
+/// in a table no emptier than 7 in 16.
+const ID_BYTES: u64 = 96;
+
+/// The ids of every log together: at most a window of creates each.
+const _: () = assert!(MAX_LOGS as u64 * WINDOW * ID_BYTES <= 96 << 20);
 
 /// An open, or the locks of a lock-owner under one, as ADOPT named them under
 /// a grant.
@@ -105,11 +96,9 @@ pub(crate) struct Handed {
 
 #[derive(Default)]
 pub(crate) struct Made {
-    /// id -> (the position that made it, the object).
+    /// id -> (the position that made it, the object), of the creates inside
+    /// the window ([`Self::applied`]).
     created: HashMap<u64, (u64, ObjectId)>,
-    /// What `created` is counted as beside every other log's: set before the
-    /// first is put in.
-    charge: Option<Charge>,
     /// Files whose last name went while open, by the id that keeps each.
     kept: HashMap<u64, ObjectId>,
     held: HashSet<ObjectId>,
@@ -119,8 +108,6 @@ pub(crate) struct Made {
     pub(crate) restored: bool,
     /// The name changes run since the mark.
     batch: Batch,
-    /// Where the repeat stands, while there is one.
-    pub(crate) repeat: Option<Replay>,
 }
 
 impl Made {
@@ -133,32 +120,11 @@ impl Made {
         self.handed.len() > before
     }
 
-    /// The log is of `sandbox`: what it tells apart is counted there.
-    pub(super) fn charged_to(&mut self, tally: &Arc<Tally>, sandbox: Principal) {
-        self.charge
-            .get_or_insert_with(|| Charge::new(Arc::clone(tally), sandbox));
-        self.recharge();
-    }
-
-    fn recharge(&mut self) {
-        let told = self.told();
-        if let Some(charge) = &mut self.charge {
-            charge.set(told);
-        }
-    }
-
-    /// How many creates are still told apart.
-    pub(super) fn told(&self) -> u64 {
-        count(self.created.len())
-    }
-
-    /// Room for one more of them in this log ([`TOLD_LOG`]); whether its
-    /// sandbox and the export have room is asked before the change starts.
-    pub(crate) fn room(&self) -> Result<()> {
-        if self.told() >= TOLD_LOG {
-            return Err(DQUOT);
-        }
-        Ok(())
+    /// The change at `applied` has its position: a create a whole window before
+    /// it is named by id no more (`window::keeps`).
+    pub(crate) fn applied(&mut self, applied: Position) {
+        self.created
+            .retain(|_, (at, _)| *at <= applied.0 && keeps(Position(*at), applied));
     }
 
     /// Room to keep one more file, of `most`; the one `id` already keeps is
@@ -177,7 +143,6 @@ impl Made {
 
     pub(crate) fn created(&mut self, id: u64, at: u64, object: ObjectId) {
         self.created.insert(id, (at, object));
-        self.recharge();
     }
 
     pub(crate) fn kept(&mut self, id: u64, object: ObjectId) {
@@ -195,15 +160,15 @@ impl Made {
         self.created.get(&id).map(|(_, object)| *object)
     }
 
-    /// What the create at `at` made under `id`, if it is still told apart.
+    /// What the create at `at` made under `id`, inside the window.
     pub(crate) fn made_at(&self, id: u64, at: u64) -> Option<ObjectId> {
         let made = self.created.get(&id).filter(|(seq, _)| *seq == at);
         made.map(|(_, object)| *object)
     }
 
-    /// What the holder's own id `id` names: something it made, or keeps.
-    pub(crate) fn named(&self, id: u64) -> Option<ObjectId> {
-        self.get(id).or_else(|| self.kept.get(&id).copied())
+    /// The deleted file kept under the holder's own id `id`.
+    pub(crate) fn kept_file(&self, id: u64) -> Option<ObjectId> {
+        self.kept.get(&id).copied()
     }
 
     /// The hidden name of `object` is gone.
@@ -230,13 +195,6 @@ impl Made {
         self.held.contains(&object)
     }
 
-    /// The holder has written down the handles of everything up to `known`.
-    pub(crate) fn known(&mut self, known: u64) {
-        self.created.retain(|_, (at, _)| !told_no_more(*at, known));
-        // Or a log that once held many would keep their table, uncounted.
-        self.created.shrink_to_fit();
-        self.recharge();
-    }
 }
 
 fn count(entries: usize) -> u64 {

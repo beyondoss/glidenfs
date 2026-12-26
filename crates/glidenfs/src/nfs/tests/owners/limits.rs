@@ -46,6 +46,7 @@ fn apply(
         },
         time: glidenfs_wire::attr::Time::default(),
         change,
+        redo: wire::Redo::Run {},
     };
     let mut results = Output::default();
     let answer: Answer<wire::Apply> =
@@ -92,7 +93,6 @@ fn a_sync_waiting_for_one_owners_log_holds_up_no_other() -> Result<()> {
                     boot: wire::Boot(1),
                     seq: wire::Seq(0),
                 },
-                known: wire::Seq(0),
             };
             let mut results = Output::default();
             let _: Result<Answer<wire::Synced>> =
@@ -251,8 +251,8 @@ fn walked(fixture: &Fixture, client: &mut Client, grant: wire::GrantId) -> Resul
     Ok((nodes, pages))
 }
 
-/// META and the last page of NAMES list far more than a small buffer holds,
-/// and a buffer is counted at its first size.
+/// META lists far more than a small buffer holds, and a buffer is counted at
+/// its first size.
 #[test]
 fn a_listing_stays_in_the_buffer_it_is_counted_as() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -269,66 +269,6 @@ fn a_listing_stays_in_the_buffer_it_is_counted_as() -> Result<()> {
     assert!(pages > 1, "small pages: {pages}");
     holder.bindings.pusher = Some(Arc::new(Lending::default()));
     assert_eq!(walked(&fixture, &mut holder, grant)?, (1502, 1));
-    Ok(())
-}
-
-/// A last page of NAMES whose results no buffer at hand holds is put off with
-/// nothing taken, and taken once a large one is lent.
-#[test]
-fn names_waits_for_a_buffer_its_handles_fit() -> Result<()> {
-    let mut fixture = Fixture::new()?;
-    let calls = Arc::new(Calls::default());
-    let mut holder = owner(&fixture, &calls)?;
-    fixture.grant(&mut holder)?.ok_or(ACCESS)?;
-    let lent = fixture.lent_handle()?;
-    let private = fixture.root.with_extension("private");
-    fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
-    let mut holder = fixture.client(1, b"holder")?;
-    holder.bindings.pusher = Some(Arc::new(Calls::default()));
-    fixture.hello(&mut holder, OWNER, 1)?;
-    let names: Vec<String> = (0..2000).map(|n| format!("f{n}")).collect();
-    let page = |holder: &Client, from: usize, to: usize| -> Result<Output> {
-        let named = names
-            .iter()
-            .enumerate()
-            .take(to)
-            .skip(from)
-            .map(|(n, name)| wire::Named {
-                at: wire::Seq(n as u64 + 1),
-                change: wire::Change::Create {
-                    parent: held(&lent),
-                    name: Bytes(name.as_bytes()),
-                    id: wire::Made(n as u64 + 1),
-                    new: wire::New::File {},
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                },
-            })
-            .collect();
-        encoded(&wire::NamesArgs {
-            session: wire::SessionId(holder.session),
-            before: u32::try_from(from).map_err(|_| SERVERFAULT)?,
-            last: to == names.len(),
-            names: wire::List::new(named).ok_or(SERVERFAULT)?,
-        })
-    };
-    let buffers = Arc::<Buffers>::default();
-    let send = |holder: &mut Client, args: &Output| -> Result<Option<Status>> {
-        let reply = pooled(&fixture, holder, &buffers, procedure::NAMES, args)?;
-        let answer = Answer::<wire::NamesMade<'_>>::decode(&mut Input(&reply.0))
-            .map_err(|_| crate::xdr::BAD_XDR)?;
-        Ok(match answer {
-            Answer::Done(_) => None,
-            Answer::Refused(status) | Answer::Failed { status, .. } => Some(status),
-        })
-    };
-    let first = page(&holder, 0, 1000)?;
-    let last = page(&holder, 1000, 2000)?;
-    assert_eq!(send(&mut holder, &first)?, None);
-    assert_eq!(send(&mut holder, &last)?, Some(DELAY));
-    holder.bindings.pusher = Some(Arc::new(Lending::default()));
-    assert_eq!(send(&mut holder, &last)?, None, "the same page again");
     Ok(())
 }
 
@@ -436,7 +376,6 @@ fn a_small_volume_lends_a_folder() -> Result<()> {
             boot: wire::Boot(1),
             seq: wire::Seq(0),
         },
-        known: wire::Seq(0),
     };
     let mut results = Output::default();
     let answer: Answer<wire::Synced> =
@@ -523,6 +462,7 @@ fn answered(
         },
         time: glidenfs_wire::attr::Time::default(),
         change,
+        redo: wire::Redo::Run {},
     };
     let mut results = Output::default();
     let answer: Answer<wire::Apply> =

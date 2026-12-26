@@ -30,15 +30,15 @@ use std::{
 mod adopt;
 mod changes;
 mod crash;
+mod find;
 mod gone;
 mod indexed;
 mod limits;
 mod moved;
-mod names;
 mod overdue;
 mod superseded;
-mod told;
 mod unsaved;
+mod window;
 
 /// What the server called the owner with.
 #[derive(Default)]
@@ -248,22 +248,6 @@ impl Fixture {
         Ok(crate::volume::handle_for_test(&self.export.volume, &file)?)
     }
 
-    /// NAMES with nothing in it, as an owner with nothing unsent says after a
-    /// restart.
-    fn no_names(&self, client: &mut Client) -> Result<()> {
-        let args = wire::NamesArgs {
-            session: wire::SessionId(client.session),
-            before: 0,
-            last: true,
-            names: wire::List::default(),
-        };
-        let mut results = Output::default();
-        let answer: Answer<wire::NamesMade> =
-            self.call(client, procedure::NAMES, &encoded(&args)?, &mut results)?;
-        assert!(matches!(answer, Answer::Done(_)), "{answer:?}");
-        Ok(())
-    }
-
     pub(super) fn grant(&self, client: &mut Client) -> Result<Option<wire::Granted>> {
         self.grant_handle(client, &self.lent_handle()?)
     }
@@ -454,7 +438,6 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
                 boot: wire::Boot(1),
                 seq: wire::Seq(seq),
             },
-            known: wire::Seq(0),
         };
         let mut results = Output::default();
         fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)
@@ -494,7 +477,6 @@ fn a_failed_room_write_drops_no_flush() -> Result<()> {
             boot: wire::Boot(1),
             seq: wire::Seq(0),
         },
-        known: wire::Seq(0),
     };
     let mut results = Output::default();
     let answer: Answer<wire::Synced> =
@@ -561,6 +543,7 @@ fn a_grant_says_how_many_deleted_files_can_still_be_kept() -> Result<()> {
                 nanos: 0,
             },
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let answer: Answer<wire::Apply> = fixture.call(
@@ -633,6 +616,7 @@ fn a_log_is_applied_inside_the_lent_folder_only() -> Result<()> {
                 nanos: 0,
             },
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let answer: Answer<wire::Apply> = fixture.call(
@@ -740,6 +724,7 @@ fn a_planned_restart_forgets_no_change() -> Result<()> {
             uid: rustix::process::geteuid().as_raw(),
             gid: rustix::process::getegid().as_raw(),
         },
+        redo: wire::Redo::Run {},
     };
     let mut results = Output::default();
     let answer: Answer<wire::Apply> = fixture.call(
@@ -757,7 +742,8 @@ fn a_planned_restart_forgets_no_change() -> Result<()> {
     let answer = fixture.hello(&mut again, OWNER, 1)?;
     assert!(matches!(
         answer,
-        Answer::Done(wire::Hello::Restarted { applied, .. }) if applied.seq == wire::Seq(1)
+        Answer::Done(wire::Hello::Welcome { applied, mark: Some(_), .. })
+            if applied.seq == wire::Seq(1)
     ));
     Ok(())
 }
@@ -786,6 +772,7 @@ fn what_a_sync_saved_is_in_the_mark() -> Result<()> {
             at: at(seq),
             time: glidenfs_wire::attr::Time::default(),
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let answer: Answer<wire::Apply> =
@@ -806,7 +793,6 @@ fn what_a_sync_saved_is_in_the_mark() -> Result<()> {
         let args = wire::SyncArgs {
             session,
             upto: at(seq),
-            known: wire::Seq(0),
         };
         let mut results = Output::default();
         let answer: Answer<wire::Synced> =
@@ -850,7 +836,12 @@ fn what_a_sync_saved_is_in_the_mark() -> Result<()> {
     let mut again = fixture.client(1, b"holder")?;
     again.bindings.pusher = Some(Arc::new(Calls::default()));
     let answer = fixture.hello(&mut again, OWNER, 1)?;
-    let Answer::Done(wire::Hello::Restarted { applied, .. }) = answer else {
+    let Answer::Done(wire::Hello::Welcome {
+        applied,
+        mark: Some(_),
+        ..
+    }) = answer
+    else {
         return Err(SERVERFAULT);
     };
     assert_eq!(applied.seq, wire::Seq(101));
@@ -875,7 +866,6 @@ fn a_restart_keeps_the_room_a_sync_saved() -> Result<()> {
         let args = wire::SyncArgs {
             session: wire::SessionId(holder.session),
             upto: at,
-            known: wire::Seq(0),
         };
         let mut results = Output::default();
         let answer: Answer<wire::Synced> =
@@ -903,6 +893,7 @@ fn a_restart_keeps_the_room_a_sync_saved() -> Result<()> {
             uid: rustix::process::geteuid().as_raw(),
             gid: rustix::process::getegid().as_raw(),
         },
+        redo: wire::Redo::Run {},
     };
     let mut results = Output::default();
     let answer: Answer<wire::Apply> = fixture.call(
@@ -921,7 +912,6 @@ fn a_restart_keeps_the_room_a_sync_saved() -> Result<()> {
     let mut again = fixture.client(1, b"holder")?;
     again.bindings.pusher = Some(Arc::new(Calls::default()));
     fixture.hello(&mut again, OWNER, 1)?;
-    fixture.no_names(&mut again)?;
     let after = kept(&mut again, &fixture)?;
     // A new file takes one inode, and nothing is half spent to be topped up.
     let inodes: Vec<u64> = after.iter().map(|&(_, inodes)| inodes).collect();
@@ -958,7 +948,6 @@ fn a_file_of_unknown_place_is_looked_up_not_refused() -> Result<()> {
     let mut holder = fixture.client(1, b"holder")?;
     holder.bindings.pusher = Some(Arc::new(Calls::default()));
     fixture.hello(&mut holder, OWNER, 1)?;
-    fixture.no_names(&mut holder)?;
     let mut unplaced = 0;
     for (n, handle) in (0..FILES).zip(&handles) {
         let name = n.to_string();
@@ -977,6 +966,7 @@ fn a_file_of_unknown_place_is_looked_up_not_refused() -> Result<()> {
                 offset: 0,
                 data: Bytes(name.as_bytes()),
             },
+            redo: wire::Redo::Run {},
         };
         loop {
             let mut results = Output::default();
@@ -1031,6 +1021,7 @@ fn a_kept_file_is_known_after_a_restart() -> Result<()> {
             },
             time: glidenfs_wire::attr::Time::default(),
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let answer: Answer<wire::Apply> =
@@ -1052,7 +1043,6 @@ fn a_kept_file_is_known_after_a_restart() -> Result<()> {
     let mut holder = fixture.client(1, b"holder")?;
     holder.bindings.pusher = Some(Arc::new(Calls::default()));
     fixture.hello(&mut holder, OWNER, 1)?;
-    fixture.no_names(&mut holder)?;
     let write = wire::Change::Write {
         file: wire::Object::Held {
             handle: Bytes(&file),
@@ -1090,6 +1080,7 @@ fn a_write_to_a_gone_file_ends_nothing() -> Result<()> {
             },
             time: glidenfs_wire::attr::Time::default(),
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let args = encoded(&args)?;
@@ -1149,6 +1140,7 @@ fn what_is_kept_goes_with_the_name_and_the_grant() -> Result<()> {
             },
             time: glidenfs_wire::attr::Time::default(),
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let answer: Answer<wire::Apply> =
@@ -1315,6 +1307,7 @@ fn a_sync_covers_more_files_than_are_held() -> Result<()> {
                 at: at(seq),
                 time: glidenfs_wire::attr::Time::default(),
                 change,
+                redo: wire::Redo::Run {},
             };
             let mut results = Output::default();
             let answer: Answer<wire::Apply> = fixture.call(
@@ -1329,7 +1322,6 @@ fn a_sync_covers_more_files_than_are_held() -> Result<()> {
     let args = wire::SyncArgs {
         session,
         upto: at(seq),
-        known: wire::Seq(0),
     };
     let mut results = Output::default();
     let synced: Answer<wire::Synced> =

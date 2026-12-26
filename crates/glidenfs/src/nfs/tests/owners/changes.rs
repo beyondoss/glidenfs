@@ -41,6 +41,7 @@ fn what_an_owner_changes_has_another_change_value() -> Result<()> {
                 nanos: 0,
             },
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let answer: Answer<wire::Apply> = fixture.call(
