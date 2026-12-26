@@ -1,0 +1,14 @@
+The holder of a lost lock is spared and goes on as if it held it.
+lent: silence
+diff --git a/crates/client/src/nfs/open.rs b/crates/client/src/nfs/open.rs
+--- a/crates/client/src/nfs/open.rs
++++ b/crates/client/src/nfs/open.rs
+@@ -304,7 +304,7 @@ impl Client {
+     /// says of. Every other is kept as made after it.
+     pub(crate) fn spare(&self, losses: u64, mut takes: impl FnMut(Of<'_>) -> bool) {
+         for open in self.store.opens() {
+-            if open.since == TAKEN || !gone(open.since, losses) || open.holds_own_lock() {
++            if open.since == TAKEN || !gone(open.since, losses)  {
+                 continue;
+             }
+             let taken = match open.state {

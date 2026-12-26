@@ -1,0 +1,14 @@
+An open of a file a change of which was lost goes on writing.
+lent: silence
+diff --git a/crates/client/src/owner.rs b/crates/client/src/owner.rs
+--- a/crates/client/src/owner.rs
++++ b/crates/client/src/owner.rs
+@@ -659,7 +659,7 @@ impl State {
+             // Made here and not yet named: there is nothing to open again.
+             Of::Node(node) => {
+                 let node = NodeId(node);
+-                self.taken.has(node) || self.tree.handle(node).is_none()
++                self.tree.handle(node).is_none()
+             }
+             Of::Handle(handle) => {
+                 let node = <[u8; 16]>::try_from(handle)
