@@ -42,7 +42,7 @@ const DEPTH: usize = 2048;
 
 /// The most names kept after FORGET: far below the node table, for the memory
 /// is the guest's.
-pub const KEPT_MOST: usize = 1 << 16;
+pub const KEPT_MOST: usize = 1 << 13;
 /// Positions of one log fit below this; the count of losses before it goes
 /// above, because a log begun after a loss numbers its entries anew.
 const LOG: u32 = 41;

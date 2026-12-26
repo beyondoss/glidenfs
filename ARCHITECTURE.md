@@ -2129,7 +2129,7 @@ changes the server does not hold when they are lost never goes: EIO.
 **What a mount says of a lent folder.** A name that is not among a folder's
 names is absent only while all of them are known. A file the guest kernel's
 FORGET drops keeps its node and name while its folder is lent and listed: they go
-when the grant ends, when more than 65,536 are kept so, or when the node table
+when more than 8,192 forgotten nodes are kept, or when the node table
 (2^20 nodes) is full, and the folder is then not listed. A call that looks for a name lost so is made again, after
 the folder is listed again. A listing is READDIR with each entry's filehandle and
 attributes, with LOOKUP only for an entry that comes without them; one caller
@@ -2517,14 +2517,19 @@ do not read them twice; it is the one lock held over the network.
   file the guest kernel has forgotten (`FUSE_EXPORT_SUPPORT`: a LOOKUP of `.`
   by node id, answered as GETATTR is, lent folder or not), and after a lent
   folder went back. It answers `ESTALE` after an unmount and mount, where the
-  Linux client opens the file, and once the node is no longer known: a FUSE
+  Linux client opens the file (a limit that stands, xfstests generic/477), and
+  once the node is no longer known: a FUSE
   handle holds 96 bits, too few for the server's 128-bit filehandle, so it
   names the client's node. The handle's generation is the mount's name, with
   bits of the server's filehandle for a node the server named, so a handle of
-  another mount, export or earlier mount never opens another file. A forgotten
-  node is kept until 65,536 are
-  ([`KEPT_MOST`](crates/client/src/tree/mod.rs)), each a record in the memory
-  file and its names in the guest's memory; then all unused ones are dropped.
+  another mount, export or earlier mount never opens another file. At most
+  8,192 forgotten nodes are kept
+  ([`KEPT_MOST`](crates/client/src/tree/mod.rs)); past that all unused ones are
+  dropped and their handles are `ESTALE`. A kept node with a ten-byte name
+  holds 1,190 bytes of the guest's heap with 8,192 kept (756 with 7,168, before
+  the hash tables double) and a 408-byte record of the memory file: 13 MB at
+  the limit. Counted by allocating the tree's own field types (Rust, x86-64),
+  not in a running mount.
 - **Locks are not listed in `/proc/locks`.** The client takes `flock` and
   `fcntl` locks itself, so that they hold against other sandboxes, and the
   guest's kernel keeps no record of its own.
