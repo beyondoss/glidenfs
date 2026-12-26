@@ -110,6 +110,8 @@ struct Placed {
     /// yet.
     taking: Vec<Node>,
     renamed: Vec<ObjectId>,
+    /// The inodes of those whose chain is not known.
+    lost: Vec<u64>,
 }
 
 impl<'a> Files<'a> {
@@ -135,12 +137,22 @@ impl<'a> Files<'a> {
         };
         let volume = self.volume;
         let core = self.core;
+        let mut lost = Vec::new();
+        let mut note = |id: ObjectId, chain: &Node| {
+            if chain.is_empty()
+                && let Some(inode) = volume.inode_of(core, id)
+            {
+                lost.push(inode);
+            }
+        };
         let place = |id| volume.chain_of(core, owners, id);
         match touched_by {
             Touch::Nothing => {}
             Touch::Current => {
                 if let Some(id) = current {
-                    touched.push(place(id)?);
+                    let chain = place(id)?;
+                    note(id, &chain);
+                    touched.push(chain);
                 }
             }
             Touch::Unlinks(name) => {
@@ -149,6 +161,7 @@ impl<'a> Files<'a> {
                     taking.push(chain.clone());
                     touched.push(chain);
                     if let Some((id, chain, folder)) = volume.named(core, dir, name)? {
+                        note(id, &chain);
                         if folder { &mut moved } else { &mut unnamed }.push(chain);
                         renamed.push(id);
                     }
@@ -161,6 +174,7 @@ impl<'a> Files<'a> {
                     taking.push(chain.clone());
                     touched.push(chain);
                     if let Some((id, chain, folder)) = volume.named(core, dir, name)? {
+                        note(id, &chain);
                         if folder { &mut moved } else { &mut unnamed }.push(chain);
                         renamed.push(id);
                     }
@@ -171,7 +185,9 @@ impl<'a> Files<'a> {
                     touched.push(place(dir)?);
                 }
                 if let Some(id) = saved {
-                    touched.push(place(id)?);
+                    let chain = place(id)?;
+                    note(id, &chain);
+                    touched.push(chain);
                     renamed.push(id);
                 }
             }
@@ -182,6 +198,7 @@ impl<'a> Files<'a> {
             unnamed,
             taking,
             renamed,
+            lost,
         })
     }
 
@@ -222,6 +239,15 @@ impl<'a> Files<'a> {
         }
         let client = self.running.client().unwrap_or(ClientId(0));
         let core = self.core;
+        // A holder that gives a name under its own grant by a plain request
+        // does it past its log: its indexes may then lack a file.
+        let names = matches!(
+            op,
+            FileOp::Link(_) | FileOp::Rename { .. } | FileOp::Create(_)
+        ) || matches!(op, FileOp::Open(_)) && takes(op) != Takes::Nothing;
+        if names && let Some((owner, _)) = owners.lent_to(client) {
+            owners.index_spoil(owner)?;
+        }
         // What a name shows may change before the claim on it is made: it is
         // then read again, a few times, and then the client is told to wait.
         let mut read = None;
@@ -235,6 +261,7 @@ impl<'a> Files<'a> {
                 unnamed,
                 taking,
                 renamed,
+                lost,
             } = self.placed(owners, touched_by)?;
             // Before it runs: a chain read meanwhile is not kept past `seen`.
             renamed.iter().for_each(|id| owners.parents.forget(*id));
@@ -244,6 +271,7 @@ impl<'a> Files<'a> {
                 unnamed,
                 taking,
                 seen,
+                lost,
             };
             if owners.access(core, running, client, reach)? {
                 read = Some((stamp, renamed));
@@ -491,6 +519,51 @@ impl Volume {
             .iter()
             .map(|id| self.chain_of(core, owners, *id).unwrap_or_default())
             .collect()
+    }
+
+    /// `None` when `id` cannot be looked at.
+    pub(crate) fn inode_of(&self, core: &Core, id: ObjectId) -> Option<u64> {
+        let pin = self.pin_of(core, id).ok()?;
+        Some(Self::metadata(&pin).ok()?.ino())
+    }
+
+    /// Every inode in the folders of `todo` and below, into `found`, stopping
+    /// between folders once `slice` are found: the rest stays in `todo`. No
+    /// file is looked at but to tell a folder. False: more than `most` were
+    /// found, and a folder was left half read.
+    pub(crate) fn inodes_in(
+        &self,
+        core: &Core,
+        todo: &mut Vec<ObjectId>,
+        (slice, most): (usize, usize),
+        found: &mut Vec<u64>,
+    ) -> Result<bool> {
+        let server = AsServer::server();
+        while found.len() < slice {
+            let Some(folder) = todo.pop() else { break };
+            let pin = self.pin_of(core, folder)?;
+            for entry in fs::Dir::new(disk::server::flushable(&server, &pin)?)? {
+                let entry = entry?;
+                let name = entry.file_name().to_bytes();
+                if matches!(name, b"." | b"..") || crate::volume::private(name) {
+                    continue;
+                }
+                found.push(entry.ino());
+                if found.len() > most {
+                    return Ok(false);
+                }
+                if matches!(
+                    entry.file_type(),
+                    fs::FileType::Directory | fs::FileType::Unknown
+                ) {
+                    let file = disk::server::lookup(&server, &pin, name, None)?;
+                    if Self::metadata(&file)?.is_dir() {
+                        todo.push(object::of(&self.identity_key, &file)?);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// What a GRANT may promise: what the file system has free for anyone,

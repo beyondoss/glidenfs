@@ -8,7 +8,8 @@ use glidenfs_kernels::ownership::{
     expiry::{SILENT_MS, Silent, expired},
     forgets,
     holder::{self, Answer, Call, Due, Kind, Mounted, Saved, Tell, WriteBack},
-    keeps_left, may_keep,
+    is_covered, keeps_left, may_keep,
+    parents::{Indexed, places},
     server::{self, Reply},
 };
 
@@ -1284,7 +1285,21 @@ impl World {
         };
         // The server is only taken to know the name the request came by, if
         // it knows its folder at all.
-        let touched = vec![World::chain(s, at)];
+        let mut touched = vec![World::chain(s, at)];
+        // A folder is always placed; a file not known is asked where the
+        // indexes say, by the kernel the server calls.
+        if s.unplaced && s.indexed && !at.folder() {
+            let index: Vec<Indexed> = self
+                .server
+                .grants
+                .iter()
+                .map(|g| Indexed {
+                    complete: true,
+                    holds: is_covered(&g.node, &at.node()),
+                })
+                .collect();
+            touched = places(Vec::new(), &self.server.grants, &index);
+        }
         let recalled = self.server.recalled.len();
         let reply = self.serve(server::Event::Access {
             who: oid(PLAIN),

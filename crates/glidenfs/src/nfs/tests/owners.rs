@@ -31,6 +31,7 @@ mod adopt;
 mod changes;
 mod crash;
 mod gone;
+mod indexed;
 mod limits;
 mod moved;
 mod names;

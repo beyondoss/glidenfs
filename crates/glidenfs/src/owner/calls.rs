@@ -266,6 +266,11 @@ impl Ownership {
             (out.reply, Self::effects(&mut table, &out.proceed, false))
         };
         self.apply(&export.core, effects)?;
+        // Before the holder hears of it, so that a small folder is indexed
+        // before anything is asked of it.
+        if let Reply::Granted { number, .. } = reply {
+            self.build_index(export, Some(number));
+        }
         self.told_of(export, &caller, &chain, reply)
     }
 
