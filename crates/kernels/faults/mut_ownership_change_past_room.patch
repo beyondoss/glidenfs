@@ -1,0 +1,14 @@
+A change past its grant's room is told to run.
+verus: refused
+tests: a_change_past_its_grants_room_is_refused
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -146,7 +146,7 @@
+         assert(s.logs@[k].owner == o && s.logs@[k].started.0 > s.logs@[k].applied.0);
+     }
+     // One over its room is next in order all the same: it is told to fail.
+-    if !fits_room(&s.rooms, number, took) {
++    if false {
+         return (s, Reply::NoRoom { seq });
+     }
+     (s, Reply::Apply { seq })

@@ -294,6 +294,7 @@ impl Far {
             boot: BOOT,
             number,
             seq,
+            took: Free::default(),
         };
         if self.step(change, now) != (Reply::Apply { seq }) {
             return false;

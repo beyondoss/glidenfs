@@ -2302,10 +2302,15 @@ table's word stands.
 The mark also lists the room of each of the owner's grants ("The room of a
 grant") as a restarted server is to keep it: what is left of it, and what every
 change past `saved` took of it, since the holder sends each of those again and
-each is then taken from it. The kernel remembers what each change took until it
-is saved (`Server::taken`; a change leaves its grant's room in the same step
-that counts it as run, `room::charged`, and a finished flush forgets what it
-covers, `room::unsaved`). The flush writes the list with `saved`
+each is then taken from it. The kernel keeps two figures for each grant that a
+change took from (`Server::taken`): what was taken up to the position of the
+last flush asked for, and past it. A change leaves its grant's room and joins
+the second in the same step that counts it as run (`room::charged`); asking for
+a flush moves the second into the first (`room::cut_flush`); and a finished
+flush forgets the first (`room::saved`). A holder that never asks for a SYNC
+therefore grows nothing: there is a row a grant at most. A log saved short of
+the last flush asked for is given both figures, which may keep more than is
+needed and never less. The flush writes the list with `saved`
 (`room::listing`) and, where SYNC then tops a grant up, once more in place of a
 table write; the other writes of the mark keep the list as it is. The table
 says the same of each grant, against how far the table says its log is saved.
@@ -2496,6 +2501,16 @@ a write touches and its extent tree, a new name's growth of its folder, a new
 folder's block. A GRANT and every plain request leave two blocks and two
 inodes over (`room::OWN`) for what the server makes beside a grant: the folder
 of hidden names and an owner's mark file.
+
+**A change past the room is not run.** A holder is not trusted to keep to what
+it was told: one that does not would fill disk kept for other grants. APPLY
+tells the kernel what the change takes, and one that takes more than its grant
+has left is answered NOSPC, ends the owner like any change that cannot run, and
+is counted (`owner_apply_over_room`; `Reply::NoRoom`, `room::fits_room`). A
+holder that keeps to its room is never refused: what it may still spend and
+what its changes not yet run take are together no more than the server has
+left (`room::a_covered_change_fits`, Verus; the model runs the same check and
+fails if a holder is refused).
 
 **Room comes back with each SYNC.** What a change took is gone from the grant's
 room once it ran, on both sides. Before SYNC is answered, the server sets aside
@@ -2791,6 +2806,14 @@ them for the programs of one machine; here the mount does
   take the question in the instant before another has noted the RELEASE. Either
   says a lock is held that is about to end, never the reverse. Another sandbox
   can see it too, until the CLOSE reaches the server.
+- **A mount put over this one.** With another file system mounted over the
+  target, the client cannot start the writeback of its own mount (`syncfs`
+  needs a file that is open for it). Then a lent file's unlock fails with `EIO`,
+  the lock still held, and a give-back waits until the lease is over (`syncfs`
+  would answer for the other file system: `EXDEV`). It is loud
+  (`recall_waits_total`, the log) and bounded by the lease, after which what was
+  not sent is lost and said; no `fsync` answer is broken by it. It takes a
+  mount the sandbox made itself.
 - **No swap file.** `swapon` of a file on the mount fails with `EINVAL`
   ("swapfile has holes"): FUSE has no `swap_activate`, and its `bmap` answers 0
   for a mount with no block device (`mm/page_io.c`,

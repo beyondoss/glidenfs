@@ -22,8 +22,10 @@ use vstd::prelude::*;
 use super::server::Grant;
 use super::{CAP_BYTES, CAP_ENTRIES, GrantId, OwnerId, Principal};
 
+mod fits;
 mod taken;
 
+pub use fits::*;
 pub use taken::*;
 
 verus! {

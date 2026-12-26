@@ -311,7 +311,9 @@ pub(super) fn encode(server: &Server) -> Coded<Vec<u8>> {
         // As a restart is to keep it, with the log saved as far as this table
         // says: what the changes past that took is not taken. A later sync
         // lists it in the owner's mark.
-        let left = room_at_saved(&server.rooms, &server.taken, grant.number, Position(0));
+        let log = server.logs.iter().find(|log| log.owner == grant.owner);
+        let upto = log.map_or(Position(0), |log| log.durable);
+        let left = room_at_saved(&server.rooms, &server.taken, grant.number, upto);
         out.quad(left.blocks);
         out.quad(left.inodes);
     }
@@ -477,8 +479,9 @@ mod tests {
         server.taken = vec![Taken {
             owner,
             number,
-            at: Position(1),
-            took: Disk {
+            cut: Position(0),
+            before: Disk::default(),
+            after: Disk {
                 blocks: 30,
                 inodes: 0,
             },

@@ -788,6 +788,7 @@ fn runs(s: Server, seq: u64, at: u64) -> Server {
         boot: Boot(1),
         number,
         seq: Position(seq),
+        took: Disk::default(),
     };
     let (s, _) = server::step(s, change, Millis(at));
     let finished = server::Event::Finished {
@@ -852,6 +853,7 @@ fn an_owner_that_gets_nowhere_is_over_two_leases_later() {
         boot: Boot(1),
         number: s.grants.first().map(|g| g.number).unwrap_or_default(),
         seq: s.logs.first().map(|l| l.applied).unwrap_or_default(),
+        took: Disk::default(),
     };
     let (s, _) = server::step(s, again, Millis(NOW + STEP));
     cut(s, NOW + LEASE.0);

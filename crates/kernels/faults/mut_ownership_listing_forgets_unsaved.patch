@@ -4,14 +4,12 @@ verus: refused
 tests: a_restart_is_given_the_room_of_every_change_not_saved scenarios::restart_with_room
 --- a/crates/kernels/src/ownership/room/taken.rs
 +++ b/crates/kernels/src/ownership/room/taken.rs
-@@ -98,8 +98,8 @@
-     let now = left_of(rooms, number);
-     let more = taken_since(taken, number, upto);
-     Disk {
--        blocks: now.blocks.saturating_add(more.blocks),
--        inodes: now.inodes.saturating_add(more.inodes),
-+        blocks: now.blocks,
-+        inodes: now.inodes,
+@@ -130,7 +130,7 @@
+             } else {
+                 sum(row.before, row.after)
+             };
+-            sum(now, more)
++            now
+         },
      }
  }
- 

@@ -133,6 +133,8 @@ pub(crate) struct Table {
     grant_refused: [Counter; refusal::REASONS],
     /// Changes the machine could not run yet: told to run again.
     postponed: Counter,
+    /// Changes past their grant's room, ended with NOSPC.
+    over_room: Counter,
     /// The change of each owner that the machine could not run yet, and why.
     stuck: HashMap<OwnerId, (Position, u32)>,
     /// Owners found keeping what somebody waited for.
@@ -260,6 +262,7 @@ impl Ownership {
             refused: Counter::new(),
             grant_refused: std::array::from_fn(|_| Counter::new()),
             postponed: Counter::new(),
+            over_room: Counter::new(),
             stuck: HashMap::new(),
             overdue: Counter::new(),
             // An earlier instance may have left kept files.

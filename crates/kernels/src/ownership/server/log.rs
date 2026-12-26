@@ -16,7 +16,9 @@ use super::overdue::moved_on;
 #[cfg(verus_keep_ghost)]
 use super::{Event, ending, explained, has_owner, inv, kept, live, running, sound, told};
 use super::{Failure, Log, Out, Reply, Server};
-use crate::ownership::room::{Disk, charged};
+#[cfg(verus_keep_ghost)]
+use crate::ownership::room::fits;
+use crate::ownership::room::{Disk, charged, fits_room};
 use crate::ownership::{Boot, GrantId, Millis, OwnerId, Position};
 
 verus! {
@@ -78,10 +80,14 @@ fn row(s: &Server, owner: OwnerId, number: GrantId) -> (found: Option<usize>)
     find_log(&s.logs, owner)
 }
 
-pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq: Position) -> (result: (
-    Server,
-    Reply,
-))
+pub(super) fn change(
+    s: Server,
+    owner: OwnerId,
+    boot: Boot,
+    number: GrantId,
+    seq: Position,
+    took: Disk,
+) -> (result: (Server, Reply))
     requires
         inv(s),
     ensures
@@ -89,16 +95,22 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
         result.0.last == s.last,
         result.0.grants == s.grants,
         !live(s, owner, number) ==> result.0 == s && result.1 == (Reply::Stale { number }),
-        result.1 matches Reply::Apply { seq: run } ==> run == seq && live(s, owner, number)
+        // Only a change within its grant's room runs.
+        result.1 is Apply ==> fits(s.rooms@, number, took),
+        result.1 is NoRoom ==> !fits(s.rooms@, number, took),
+        (result.1 matches Reply::Apply { seq: run } ==> run == seq) && (result.1 matches Reply::NoRoom {
+            seq: run,
+        } ==> run == seq),
+        result.1 is Apply || result.1 is NoRoom ==> live(s, owner, number)
             && (exists|i: int|
             0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner && seq.0
                 == s.logs@[i].started.0 + 1) && exists|i: int|
             0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner
                 && result.0.logs@[i].boot == boot && result.0.logs@[i].started == seq
                 && result.0.logs@[i].applied.0 < seq.0,
-        !(result.1 is Apply) ==> result.0 == s,
+        !(result.1 is Apply || result.1 is NoRoom) ==> result.0 == s,
         // A change told to run is past the names a restart asks for.
-        result.1 is Apply ==> exists|i: int|
+        result.1 is Apply || result.1 is NoRoom ==> exists|i: int|
             0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner
                 && !result.0.logs@[i].replaying,
         !(result.1 is Synced || result.1 is Admit || result.1 is Flush || result.1 is Granted
@@ -132,6 +144,10 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
             0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
                 && before.logs@[k].started.0 > before.logs@[k].applied.0;
         assert(s.logs@[k].owner == o && s.logs@[k].started.0 > s.logs@[k].applied.0);
+    }
+    // One over its room is next in order all the same: it is told to fail.
+    if !fits_room(&s.rooms, number, took) {
+        return (s, Reply::NoRoom { seq });
     }
     (s, Reply::Apply { seq })
 }
@@ -201,7 +217,7 @@ pub(super) fn finished(
     let mut s = put(s, i, next);
     // What it took leaves its grant's room as it counts as run.
     if let (None, Some((number, took))) = (errno, took) {
-        s.rooms = charged(&s.grants, &s.rooms, &mut s.taken, owner, number, seq, took);
+        s.rooms = charged(&s.grants, &s.rooms, &mut s.taken, owner, number, took);
     }
     // The change ran: its owner is getting on with giving back.
     let s = if errno.is_none() { moved_on(s, owner, now) } else { s };

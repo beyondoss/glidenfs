@@ -1,0 +1,13 @@
+A change past its grant's room is run: it takes what is kept for another.
+server: nfs::tests::owners::limits::a_holder_past_its_room_takes_nothing_kept_for_another
+--- a/crates/glidenfs/src/owner/apply.rs
++++ b/crates/glidenfs/src/owner/apply.rs
+@@ -378,7 +378,7 @@
+             boot,
+             number,
+             seq,
+-            took,
++            took: Disk::default(),
+         })?;
+         let saved = self.apply(&export.core, effects);
+         // Noted as started and not run: the kernel must hear that it was not,

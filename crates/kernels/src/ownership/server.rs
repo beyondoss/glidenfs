@@ -81,7 +81,9 @@
     clippy::ptr_arg,
     reason = "Verus proves every index in bounds and reads `len` and `Vec` directly"
 )]
-use super::room::{Disk, Promise, Taken, topped};
+#[cfg(verus_keep_ghost)]
+use super::room::fits;
+use super::room::{Disk, Promise, Taken, cut_flush, topped};
 #[cfg(verus_keep_ghost)]
 use super::room::{capped, kept_by};
 use alloc::vec::Vec;
@@ -245,8 +247,8 @@ pub struct Server {
     pub stalls: Vec<Stall>,
     /// What is left of the room of each grant. A table keeps it.
     pub rooms: Vec<Promise>,
-    /// What the changes not yet saved took of it: a restart runs them again.
-    /// Not durable, the saved figures count it.
+    /// What the changes not yet saved took of it, a row a grant at most: a
+    /// restart runs them again. Not durable, the saved figures count it.
     pub taken: Vec<Taken>,
     /// Owners that announced a sleep, and have not been heard of since from a
     /// later boot.
@@ -301,7 +303,14 @@ pub enum Event {
         stale: bool,
     },
     /// Change number `seq` of `owner`'s log, made under grant `number`.
-    Change { owner: OwnerId, boot: Boot, number: GrantId, seq: Position },
+    Change {
+        owner: OwnerId,
+        boot: Boot,
+        number: GrantId,
+        seq: Position,
+        /// The most it takes of the volume ([`super::room::takes`]).
+        took: Disk,
+    },
     /// Change `seq` ran, or could not. One that ran under grant `took.0` took
     /// `took.1` of the volume: that much less is kept for the grant, in the
     /// same step that counts the change as run.
@@ -361,6 +370,9 @@ pub enum Reply {
     Again,
     /// Run change `seq`.
     Apply { seq: Position },
+    /// Change `seq` is next and takes more than its grant has left: it is not
+    /// run, and is to be finished as failed for want of room.
+    NoRoom { seq: Position },
     /// The change is not told to run now; this many have run.
     Position { upto: Position },
     /// Make the volume durable for `owner` and say how it went.
@@ -747,7 +759,8 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
             number,
             boot,
             seq: asked,
-        } && asked == seq && live(s, owner, number) && (exists|i: int|
+            took,
+        } && asked == seq && fits(s.rooms@, number, took) && live(s, owner, number) && (exists|i: int|
             0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner && seq.0
                 == s.logs@[i].started.0 + 1) && exists|i: int|
             0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner
@@ -827,7 +840,9 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
             out(made)
         },
         Event::Access { who, touched, moves, stale } => access(s, who, touched, moves, stale, now),
-        Event::Change { owner, boot, number, seq } => out(change(s, owner, boot, number, seq)),
+        Event::Change { owner, boot, number, seq, took } => out(
+            change(s, owner, boot, number, seq, took),
+        ),
         Event::Finished { owner, seq, errno, took } => finished(s, owner, seq, errno, took, now),
         Event::Postponed { owner, seq } => out((postponed(s, owner, seq), Reply::Wait)),
         Event::Topped { number, free } => {
@@ -858,7 +873,13 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
             }
         }
     }
-    result
+    // Every flush, whatever asked for it, saves what had run by now.
+    let (server, out) = result;
+    let mut server = server;
+    if let Reply::Flush { owner, upto } = out.reply {
+        server.taken = cut_flush(&server.taken, owner, upto);
+    }
+    (server, out)
 }
 
 }

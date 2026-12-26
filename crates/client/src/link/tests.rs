@@ -429,6 +429,7 @@ fn handle(
                 boot,
                 number: glidenfs_kernels::ownership::GrantId(apply.grant.0),
                 seq,
+                took: glidenfs_kernels::ownership::room::takes(apply.change.takes()),
             };
             let upto = match step(&mut table, event, at) {
                 Reply::Apply { seq } => {

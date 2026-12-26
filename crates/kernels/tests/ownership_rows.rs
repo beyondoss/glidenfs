@@ -295,6 +295,7 @@ fn ran(server: Server, number: GrantId, seq: u64, took: Option<(GrantId, Disk)>)
         boot: Boot(1),
         number,
         seq: Position(seq),
+        took: took.map_or_else(Disk::default, |(_, took)| took),
     };
     let (server, reply) = run(server, change, Millis(0));
     assert_eq!(reply, Reply::Apply { seq: Position(seq) });
@@ -333,26 +334,94 @@ fn a_restart_is_given_the_room_of_every_change_not_saved() {
         rows.first().map(|row| row.left.blocks)
     };
     assert_eq!(at(&server, 0), Some(room.blocks));
-    assert_eq!(at(&server, 1), Some(room.blocks - 3));
-    let sync = Event::Sync {
-        owner: owner(1),
-        upto: Position(1),
-    };
-    let (server, _) = run(server, sync, Millis(0));
-    let (server, _) = run(
-        server,
-        Event::SyncDone {
+    let sync = |server, upto| {
+        let asked = Event::Sync {
             owner: owner(1),
-            upto: Position(1),
+            upto: Position(upto),
+        };
+        run(server, asked, Millis(0))
+    };
+    let done = |server, upto| {
+        let done = Event::SyncDone {
+            owner: owner(1),
+            upto: Position(upto),
+        };
+        run(server, done, Millis(0)).0
+    };
+    let (server, reply) = sync(server, 1);
+    assert!(
+        matches!(reply, Reply::Flush { upto, .. } if upto == Position(2)),
+        "{reply:?}"
+    );
+    // Asked for and not done: neither change is saved.
+    assert_eq!(at(&server, 0), Some(room.blocks));
+    // What runs beside the flush is not what it saves.
+    let server = ran(server, number, 3, Some((number, took)));
+    assert_eq!(at(&server, 0), Some(room.blocks));
+    assert_eq!(at(&server, 2), Some(room.blocks - 6));
+    let server = done(server, 2);
+    assert_eq!(at(&server, 2), Some(room.blocks - 6));
+    let (server, _) = sync(server, 3);
+    let server = done(server, 3);
+    assert_eq!(at(&server, 3), Some(room.blocks - 9), "all is saved");
+}
+
+/// Audit 11 N1: a holder is not trusted to SYNC. What the server keeps to
+/// restart its changes is a row for the grant, however many they are.
+#[test]
+fn a_holder_that_never_syncs_is_remembered_in_one_row_a_grant() {
+    let (server, reply) = ask(Server::new(LEASE), 1, &[1], Millis(0));
+    let Reply::Granted { number, room, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    let took = Disk {
+        blocks: 0,
+        inodes: 1,
+    };
+    let server = (1..=1_000).fold(server, |server, seq| {
+        ran(server, number, seq, Some((number, took)))
+    });
+    assert_eq!(server.taken.len(), 1);
+    let rows = listing(
+        &server.grants,
+        &server.rooms,
+        &server.taken,
+        owner(1),
+        Position(0),
+    );
+    assert_eq!(rows.first().map(|row| row.left.inodes), Some(room.inodes));
+}
+
+/// Audit 11 L11-1: a change past what is left to its grant is not to run, so
+/// that it takes nothing kept for another.
+#[test]
+fn a_change_past_its_grants_room_is_refused() {
+    let (server, reply) = ask(Server::new(LEASE), 1, &[1], Millis(0));
+    let Reply::Granted { number, room, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    let change = |took| Event::Change {
+        owner: owner(1),
+        boot: Boot(1),
+        number,
+        seq: Position(1),
+        took,
+    };
+    let (_, reply) = run(server.clone(), change(room), Millis(0));
+    assert_eq!(reply, Reply::Apply { seq: Position(1) }, "all of it");
+    for past in [
+        Disk {
+            blocks: room.blocks + 1,
+            ..room
         },
-        Millis(0),
-    );
-    assert_eq!(
-        server.taken.len(),
-        1,
-        "only what is not saved is remembered"
-    );
-    assert_eq!(at(&server, 1), Some(room.blocks - 3));
+        Disk {
+            inodes: room.inodes + 1,
+            ..room
+        },
+    ] {
+        let (_, reply) = run(server.clone(), change(past), Millis(0));
+        assert_eq!(reply, Reply::NoRoom { seq: Position(1) });
+    }
 }
 
 /// Audit 10 M-1: a restarted server says so to every HELLO until a change of
@@ -470,6 +539,7 @@ fn a_failed_owner_is_not_waited_for() {
         boot: Boot(1),
         number,
         seq: Position(1),
+        took: Disk::default(),
     };
     let (server, _) = run(server, change, Millis(0));
     let failed = Event::Finished {

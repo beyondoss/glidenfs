@@ -739,14 +739,7 @@ impl World {
         }
         let errno = (!ran).then_some(5);
         // The server takes what a change took from what it kept for it.
-        let took = ran.then(|| {
-            let took = takes(match change.keep {
-                Keep::No => Takes::Write { offset: 0, len: 1 },
-                Keep::One => Takes::Name,
-                Keep::Drop(_) => Takes::Nothing,
-            });
-            (GrantId(number), took)
-        });
+        let took = ran.then(|| (GrantId(number), taken_by(change.keep)));
         let reply = self.serve(server::Event::Finished {
             owner: oid(owner),
             seq: Position(seq),
@@ -1817,6 +1810,7 @@ impl World {
             boot: Boot(boot),
             number: GrantId(number),
             seq: Position(seq),
+            took: taken_by(change.keep),
         };
         match self.serve(event) {
             Reply::Apply { .. } => {
@@ -1825,6 +1819,8 @@ impl World {
                 }
                 self.running.push((owner, number, change));
             }
+            // No holder here spends more than it was told it has.
+            Reply::NoRoom { .. } => self.broken = Some("a holder's change was refused for room"),
             Reply::Position { upto } => self.reply(owner, Msg::Position { h, upto: upto.0 }),
             reply => self.refuse(owner, reply),
         }
@@ -2177,4 +2173,13 @@ impl Msg {
             _ => None,
         }
     }
+}
+
+/// What the server counts a change of this kind as taking, as the holder does.
+fn taken_by(keep: Keep) -> Disk {
+    takes(match keep {
+        Keep::No => Takes::Write { offset: 0, len: 1 },
+        Keep::One => Takes::Name,
+        Keep::Drop(_) => Takes::Nothing,
+    })
 }

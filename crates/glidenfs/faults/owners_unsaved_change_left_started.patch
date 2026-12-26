@@ -2,11 +2,11 @@ A change whose save failed stays noted as started: nothing later runs.
 server: nfs::tests::owners::unsaved::a_change_whose_save_failed_runs_when_sent_again
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
-@@ -295,9 +295,6 @@
+@@ -383,9 +383,6 @@
          let saved = self.apply(&export.core, effects);
          // Noted as started and not run: the kernel must hear that it was not,
          // or every later change and the next boot wait for it for ever.
--        if let (Reply::Apply { seq }, Err(status)) = (&reply, &saved) {
+-        if let (Reply::Apply { seq } | Reply::NoRoom { seq }, Err(status)) = (&reply, &saved) {
 -            self.postponed(export, owner, *seq, *status)?;
 -        }
          saved?;

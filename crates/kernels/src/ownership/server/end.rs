@@ -22,7 +22,7 @@ use super::{
 use super::{Grant, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::overlapping;
-use crate::ownership::room::unsaved;
+use crate::ownership::room::saved;
 use crate::ownership::{Boot, GrantId, OwnerId, Position, Principal, overlaps};
 
 verus! {
@@ -714,7 +714,7 @@ pub(super) fn sync_done(s: Server, owner: OwnerId, upto: Position) -> (result: (
     let ghost before = s;
     let mut s = put(s, i, Log { durable, flushing: false, ..log });
     // What is saved is not run again.
-    s.taken = unsaved(&s.grants, &s.taken, owner, durable);
+    s.taken = saved(&s.taken, owner, durable);
     let ghost mid = s;
     proof {
         same_running(before.logs@, mid.logs@, i as int);

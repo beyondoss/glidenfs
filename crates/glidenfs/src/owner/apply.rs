@@ -263,6 +263,25 @@ impl Ownership {
         Err(DELAY)
     }
 
+    /// A holder sent a change that takes more than its grant has left: one
+    /// that keeps to what it was told never does.
+    fn count_over_room(
+        &self,
+        owner: OwnerId,
+        number: GrantId,
+        seq: Position,
+        took: Disk,
+    ) -> Result<()> {
+        lock(&self.table)?.over_room.bump(
+            "owner_apply_over_room",
+            &format_args!(
+                "owner {:032x} position {}, grant {}: {} blocks, {} inodes",
+                owner.0, seq.0, number.0, took.blocks, took.inodes
+            ),
+        );
+        Ok(())
+    }
+
     /// Run one change of the caller's log, if it is the next one.
     pub(super) fn change(
         &self,
@@ -305,29 +324,38 @@ impl Ownership {
             Where::Unplaced => return Ok(Ran::Unplaced { at: args.at }),
             Where::Known(planned) => planned,
         };
-        let reply = self.start(export, owner, Boot(caller.boot), number, seq)?;
-        let Reply::Apply { seq } = reply else {
-            return not_next(reply, caller.boot, again(&made, &args.change, seq));
+        let took = takes(args.change.takes());
+        let reply = self.start(export, owner, Boot(caller.boot), number, seq, took)?;
+        let (seq, ran) = match reply {
+            Reply::Apply { seq } => {
+                let ran = match (lent.as_mut(), planned) {
+                    (Some(lent), Some(planned)) => planned
+                        .map_err(Stopped::from)
+                        .and_then(|planned| self.run(export, lent, args, planned, names.as_ref())),
+                    _ => Err(Stopped::from(STALE)),
+                };
+                if let Err(stopped) = &ran
+                    && redo::postpone(class, stopped.cause(), stopped.reached)
+                {
+                    return self.postponed(export, owner, seq, stopped.status);
+                }
+                (seq, ran.map_err(|stopped| stopped.status))
+            }
+            // Past its grant's room: it would write into another's. Not run,
+            // and not tried again.
+            Reply::NoRoom { seq } => {
+                self.count_over_room(owner, number, seq, took)?;
+                (seq, Err(NO_SPACE))
+            }
+            reply => return not_next(reply, caller.boot, again(&made, &args.change, seq)),
         };
-        let ran = match (lent.as_mut(), planned) {
-            (Some(lent), Some(planned)) => planned
-                .map_err(Stopped::from)
-                .and_then(|planned| self.run(export, lent, args, planned, names.as_ref())),
-            _ => Err(Stopped::from(STALE)),
-        };
-        if let Err(stopped) = &ran
-            && redo::postpone(class, stopped.cause(), stopped.reached)
-        {
-            return self.postponed(export, owner, seq, stopped.status);
-        }
-        let ran = ran.map_err(|stopped| stopped.status);
         made.repeat = made.repeat.and(Some(turn.after));
         if let Err(status) = &ran {
             let folder = turn.folder.as_ref();
             super::refusal::report_failed(owner, folder, seq.0, &args.change, *status);
         }
         lock(&self.table)?.stuck.remove(&owner);
-        let took = ran.is_ok().then_some((number, takes(args.change.takes())));
+        let took = ran.is_ok().then_some((number, took));
         // What it took leaves its grant's room in the step that counts it run.
         let outcome = self.finished(export, owner, seq, &args.change, took, ran)?;
         Ok(outcome.booted(caller.boot))
@@ -341,17 +369,19 @@ impl Ownership {
         boot: Boot,
         number: GrantId,
         seq: Position,
+        took: Disk,
     ) -> Result<Reply> {
         let (reply, effects) = self.step(Event::Change {
             owner,
             boot,
             number,
             seq,
+            took,
         })?;
         let saved = self.apply(&export.core, effects);
         // Noted as started and not run: the kernel must hear that it was not,
         // or every later change and the next boot wait for it for ever.
-        if let (Reply::Apply { seq }, Err(status)) = (&reply, &saved) {
+        if let (Reply::Apply { seq } | Reply::NoRoom { seq }, Err(status)) = (&reply, &saved) {
             self.postponed(export, owner, *seq, *status)?;
         }
         saved?;

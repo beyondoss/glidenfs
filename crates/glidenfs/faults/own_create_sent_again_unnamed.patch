@@ -2,12 +2,14 @@ A create sent again is answered without the handle of what it made.
 lent: unanswered
 --- a/crates/glidenfs/src/owner/apply.rs
 +++ b/crates/glidenfs/src/owner/apply.rs
-@@ -300,7 +300,7 @@
+@@ -349,7 +349,9 @@
+                 self.count_over_room(owner, number, seq, took)?;
+                 (seq, Err(NO_SPACE))
+             }
+-            reply => return not_next(reply, caller.boot, again(&made, &args.change, seq)),
++            reply => {
++                return not_next(reply, caller.boot, again(&made, &args.change, seq).filter(|_| false));
++            }
          };
-         let reply = self.start(export, owner, Boot(caller.boot), number, seq)?;
-         let Reply::Apply { seq } = reply else {
--            return not_next(reply, caller.boot, again(&made, &args.change, seq));
-+            return not_next(reply, caller.boot, again(&made, &args.change, seq).filter(|_| false));
-         };
-         let ran = match (lent.as_mut(), planned) {
-             (Some(lent), Some(planned)) => planned
+         made.repeat = made.repeat.and(Some(turn.after));
+         if let Err(status) = &ran {

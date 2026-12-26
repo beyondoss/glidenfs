@@ -505,3 +505,91 @@ fn one_client_under_many_owners_leaves_grants_for_the_others() -> Result<()> {
     assert!(ask(&mut first, 0)?.is_some(), "under its share and refused");
     Ok(())
 }
+
+/// What APPLY answers `client` for change `seq` under `grant`.
+fn answered(
+    fixture: &Fixture,
+    client: &mut Client,
+    grant: wire::GrantId,
+    seq: u64,
+    change: wire::Change<'_>,
+) -> Result<Option<Status>> {
+    let args = wire::ApplyArgs {
+        session: wire::SessionId(client.session),
+        grant,
+        at: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(seq),
+        },
+        time: glidenfs_wire::attr::Time::default(),
+        change,
+    };
+    let mut results = Output::default();
+    let answer: Answer<wire::Apply> =
+        fixture.call(client, procedure::APPLY, &encoded(&args)?, &mut results)?;
+    match answer {
+        Answer::Done(wire::Apply::Taken(a)) if a.upto.seq.0 == seq => Ok(None),
+        Answer::Failed { status, .. } => Ok(Some(status)),
+        _ => Err(SERVERFAULT),
+    }
+}
+
+/// Audit 11 L11-1: a holder is not trusted to keep to its room. A change past
+/// what is left to its grant fails it with NOSPC, so what is kept for another
+/// sandbox is still there for the change that one has answered its program.
+#[test]
+fn a_holder_past_its_room_takes_nothing_kept_for_another() -> Result<()> {
+    const CHUNK: usize = 128 << 10;
+    // Its blocks, and one of the extent tree.
+    const CHUNK_TAKES: u64 = (CHUNK as u64 / 4096) + 1;
+    let disk = crate::volume::ext4::Ext4::sized(96 << 20)?;
+    let fixture = Fixture::within(&disk.export(), None)?;
+    fs::create_dir(fixture.root.join("other"))?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let mut neighbour = another(&fixture, Arc::new(Calls::default()))?;
+    let lent = fixture.lent_handle()?;
+    let other = fs::File::open(fixture.root.join("other"))?;
+    let other = crate::volume::handle_for_test(&fixture.export.volume, &other)?;
+    let granted = fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    let beside = fixture
+        .grant_handle(&mut neighbour, &other)?
+        .ok_or(ACCESS)?;
+    let create = |parent| wire::Change::Create {
+        parent,
+        name: Bytes(b"f"),
+        id: wire::Made(1),
+        new: wire::New::File {},
+        mode: 0o644,
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+    };
+    let data = vec![1; CHUNK];
+    let write = |chunk: u64| wire::Change::Write {
+        file: wire::Object::Created { id: wire::Made(1) },
+        offset: chunk * CHUNK as u64,
+        data: Bytes(&data),
+    };
+    let made = answered(&fixture, &mut holder, granted.grant, 1, create(held(&lent)))?;
+    assert_eq!(made, None);
+    // All that fits what the file's name, two blocks, left of the room.
+    let fit = (granted.room.blocks - 2) / CHUNK_TAKES;
+    for chunk in 0..fit {
+        let ran = answered(
+            &fixture,
+            &mut holder,
+            granted.grant,
+            chunk + 2,
+            write(chunk),
+        )?;
+        assert_eq!(ran, None, "chunk {chunk} of {fit}");
+    }
+    let past = answered(&fixture, &mut holder, granted.grant, fit + 2, write(fit))?;
+    assert_eq!(past, Some(crate::status::NO_SPACE));
+    for (seq, change) in [(1, create(held(&other))), (2, write(0))] {
+        let ran = answered(&fixture, &mut neighbour, beside.grant, seq, change)?;
+        assert_eq!(ran, None, "the neighbour's change {seq}");
+    }
+    assert_eq!(fs::read(fixture.root.join("other/f"))?, data);
+    Ok(())
+}
