@@ -1,0 +1,16 @@
+`known` goes only with a SYNC sent for something else: an idle log keeps its
+creates told apart for as long as it lives (audit 13 N13-1).
+client: link::tests::an_idle_log_frees_what_it_made link::tests::two_busy_mounts_past_the_budget_both_finish
+diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
+index 882b45d5..4f8cb58c 100644
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -598,7 +598,7 @@ impl Talk {
+             let owes = !h.lost && !h.rejoining && owes_known(known, heard, h.base, h.applied);
+             owes.then_some(h.base)
+         });
+-        if let Some(upto) = owed {
++        if let Some(upto) = owed.filter(|_| false) {
+             self.sync(&mut out, owner, session, boot.0, upto)?;
+         }
+         Ok(Turn::Send(out))

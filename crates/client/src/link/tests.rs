@@ -9,9 +9,11 @@ use crate::{
 };
 use glidenfs_kernels::ownership::room::{Disk as Free, Takes, left_of};
 use glidenfs_kernels::ownership::{
-    Boot, CrossId, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
+    Boot, CrossId, Millis, Most, NodeId, OwnerId as KernelOwner, Position, Principal, Told,
     holder::{Answer as Said, Call, Event, Holder, Kind},
+    may_tell,
     server::{self, Reply, Server},
+    told_no_more,
 };
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
@@ -41,7 +43,7 @@ const GEOMETRY: Geometry = Geometry {
     slots: 1,
     opens: 1,
     locks: 1,
-    nodes: 4,
+    nodes: 64,
 };
 
 fn now(origin: Instant) -> Millis {
@@ -70,8 +72,11 @@ struct Table {
     adopted: Vec<u64>,
     /// HELLOs answered: one a connection.
     hellos: usize,
-    /// Creates whose handle the holder has not said it knows.
-    made: Vec<(u64, Made)>,
+    /// Creates whose handle the holder has not said it knows: whose, where,
+    /// and by which id.
+    made: Vec<(KernelOwner, u64, Made)>,
+    /// Creates refused for the budget.
+    put_off: usize,
 }
 
 struct Far {
@@ -97,6 +102,9 @@ struct Far {
     forgets_names: AtomicBool,
     /// Every APPLY answers GRACE until a HELLO comes.
     names_wanted: AtomicBool,
+    /// The most creates the logs of all sandboxes are told apart by, each log
+    /// sure of one; 0: no budget.
+    told_most: AtomicU64,
 }
 
 impl Far {
@@ -108,6 +116,7 @@ impl Far {
                 adopted: Vec::new(),
                 hellos: 0,
                 made: Vec::new(),
+                put_off: 0,
             }),
             faults,
             origin: Instant::now(),
@@ -121,6 +130,7 @@ impl Far {
             restarted: AtomicBool::new(false),
             forgets_names: AtomicBool::new(false),
             names_wanted: AtomicBool::new(false),
+            told_most: AtomicU64::new(0),
         })
     }
 
@@ -132,6 +142,48 @@ impl Far {
         let table = lock(&self.table);
         let theirs = table.ran.iter().filter(|(o, _)| o.0 == owner);
         theirs.map(|(_, seq)| *seq).collect()
+    }
+}
+
+impl Far {
+    /// As the server with its creates told apart: the next create past the
+    /// budget waits, and a change that names an object by an id it has
+    /// forgotten, or never had, is refused.
+    fn over_budget(
+        &self,
+        table: &mut Table,
+        owner: KernelOwner,
+        apply: &ApplyArgs<'_>,
+    ) -> Option<Status> {
+        let most = self.told_most.load(Ordering::Acquire);
+        let log = table.server.logs.iter().find(|log| log.owner == owner);
+        if most == 0 || log.map_or(0, |log| log.applied.0) + 1 != apply.at.seq.0 {
+            return None;
+        }
+        let theirs = || table.made.iter().filter(|(of, ..)| *of == owner);
+        let wire::Change::Create { parent, .. } = apply.change else {
+            return None;
+        };
+        if let Object::Created { id } = parent
+            && !theirs().any(|(.., made)| *made == id)
+        {
+            return Some(STALE);
+        }
+        let told = Told {
+            log: u64::try_from(theirs().count()).unwrap_or(u64::MAX),
+            sandbox: u64::try_from(table.made.len()).unwrap_or(u64::MAX),
+            export: 0,
+        };
+        let budget = Most {
+            sure: 1,
+            sandbox: most,
+            export: u64::MAX,
+        };
+        if may_tell(budget, told) {
+            return None;
+        }
+        table.put_off += 1;
+        Some(DELAY)
     }
 }
 
@@ -436,6 +488,9 @@ fn handle(
             if apply.at.boot.0 != boot.0 {
                 return refused(STALE);
             }
+            if let Some(refusal) = far.over_budget(&mut table, owner, &apply) {
+                return refused(refusal);
+            }
             let event = server::Event::Change {
                 owner,
                 boot,
@@ -447,7 +502,7 @@ fn handle(
                 Reply::Apply { seq } => {
                     table.ran.push((owner, seq.0));
                     if let wire::Change::Create { id, .. } = apply.change {
-                        table.made.push((seq.0, id));
+                        table.made.push((owner, seq.0, id));
                     }
                     let finished = server::Event::Finished {
                         owner,
@@ -462,11 +517,8 @@ fn handle(
                 Reply::Stale { .. } => return refused(STALE),
                 _ => return refused(DELAY),
             };
-            let handles: Vec<_> = table
-                .made
-                .iter()
-                .map(|(_, id)| (*id, handle_of(*id)))
-                .collect();
+            let theirs = table.made.iter().filter(|(of, ..)| *of == owner);
+            let handles: Vec<_> = theirs.map(|(.., id)| (*id, handle_of(*id))).collect();
             let made = handles.iter().map(|(id, handle)| Known {
                 id: *id,
                 handle: Bytes(&handle.0),
@@ -480,7 +532,9 @@ fn handle(
             let Ok(sync) = SyncArgs::decode(&mut x) else {
                 return Vec::new();
             };
-            table.made.retain(|(seq, _)| *seq > sync.known.0);
+            table
+                .made
+                .retain(|(of, seq, _)| *of != owner || !told_no_more(*seq, sync.known.0));
             let upto = Position(sync.upto.seq.0);
             let asked = step(&mut table, server::Event::Sync { owner, upto }, at);
             let Reply::Flush { upto, .. } = asked else {
@@ -1318,6 +1372,120 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
     // The next sync says it is known.
     a.writes(2, 1)?;
     a.durable(2)?;
+    until("forgotten", || lock(&far.table).made.is_empty())
+}
+
+/// Log the create of `name` in the folder `parent` names, under the grant of
+/// `lent`, as made here.
+fn create(
+    a: &Sandbox,
+    (lent, parent): (u64, Object<'_>),
+    name: u64,
+    new: wire::New<'_>,
+) -> io::Result<NodeId> {
+    let mut made = ROOT;
+    let unique = CrossId(name);
+    until("a create", || {
+        let mut state = a.owner.state();
+        made = state.next_made();
+        let text = name.to_string();
+        let change = wire::Change::Create {
+            parent,
+            name: Bytes(text.as_bytes()),
+            id: Made(made.0),
+            new,
+            mode: 0o700,
+            uid: 0,
+            gid: 0,
+        };
+        let asked = Call {
+            id: unique,
+            names: vec![vec![ROOT, NodeId(lent), made]],
+            links: 1,
+            opened: None,
+            write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
+            kind: Kind::Change {
+                bytes: 0,
+                takes: change.takes(),
+                keeps: false,
+            },
+        };
+        let draft = Draft {
+            stamp: Stamp {
+                mount: Mount(1),
+                unique: name,
+                node: made,
+                ..Stamp::default()
+            },
+            time: Default::default(),
+            change,
+        };
+        let clock = a.worker.clock();
+        matches!(
+            a.owner.call(&mut state, asked, Some(draft), clock),
+            Ok(Said::Local)
+        )
+    })?;
+    Ok(made)
+}
+
+/// A mount lent a folder of its own, ready to create.
+fn creating(far: &Arc<Far>, name: &str, number: u128, folder: u8) -> io::Result<Sandbox> {
+    let mut a = Sandbox::new(far, name, number)?;
+    a.owner
+        .state()
+        .tree
+        .root(Handle([1; 16]), Default::default())?;
+    a.start();
+    a.ask(folder)?;
+    Ok(a)
+}
+
+/// Audit 13 L13-1, C13-1: two busy mounts of one sandbox create past its
+/// budget, each a folder and then files in it named by its id. A log told to
+/// wait frees its own creates, whatever it has logged since and whatever the
+/// other holds, so both finish. The link's own SYNCs say what is known.
+#[test]
+fn two_busy_mounts_past_the_budget_both_finish() -> io::Result<()> {
+    const FILES: u64 = 20;
+    let far = Far::new(Faults::default());
+    far.told_most.store(6, Ordering::Release);
+    let a = creating(&far, "budget", 1, 2)?;
+    let b = creating(&far, "budget", 2, 3)?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let mounts = [(&a, 2), (&b, 3)];
+    let mut folders = Vec::new();
+    for (mount, lent) in mounts {
+        folders.push(create(mount, (lent, root), 1, wire::New::Folder {})?);
+    }
+    for name in 2..2 + FILES {
+        for ((mount, lent), folder) in mounts.into_iter().zip(&folders) {
+            let parent = Object::Created { id: Made(folder.0) };
+            create(mount, (lent, parent), name, wire::New::File {})?;
+        }
+    }
+    for mount in [&a, &b] {
+        mount.durable(1 + FILES)?;
+    }
+    assert!(lock(&far.table).put_off > 0, "the budget was never reached");
+    until("forgotten", || lock(&far.table).made.is_empty())
+}
+
+/// Audit 13 L13-1, N13-1: a log that creates and falls idle says what it has
+/// written down, though nothing more runs.
+#[test]
+fn an_idle_log_frees_what_it_made() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let a = creating(&far, "idle", 1, 2)?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    for name in 1..=5 {
+        create(&a, (2, root), name, wire::New::File {})?;
+    }
+    a.durable(5)?;
     until("forgotten", || lock(&far.table).made.is_empty())
 }
 

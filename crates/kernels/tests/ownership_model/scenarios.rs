@@ -183,6 +183,24 @@ fn server_restart() {
     check(scenario, &[LOCAL, DURABLE, SERVED]);
 }
 
+/// The server tells one change apart and no more: the next waits until the
+/// log has said it has the first written down, with no fsync asking for
+/// anything (audit 13 L13-1, C13-1).
+#[test]
+fn a_log_past_the_budget() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        budget: 1,
+        asked: 1,
+        writes: 2,
+        ticks: 2,
+        slow: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE]);
+}
+
 /// The server restarts after it listed the room of a change it had run and not
 /// saved: it keeps that change's room again until it has run it, so that no
 /// holder ever has more than it (audit 10 M1).

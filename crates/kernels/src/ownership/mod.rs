@@ -166,6 +166,20 @@ pub fn may_name(most: Most, now: Told) -> (result: bool)
     now.sandbox < most.sandbox && now.export < most.export
 }
 
+/// What [`told_no_more`] decides.
+pub open spec fn told_no_more_of(at: u64, known: u64) -> bool {
+    at <= known
+}
+
+/// Whether the server tells the create at `at` apart no more: a SYNC named it
+/// as known.
+pub fn told_no_more(at: u64, known: u64) -> (result: bool)
+    ensures
+        result == told_no_more_of(at, known),
+{
+    at <= known
+}
+
 /// The most files deleted while open the server keeps for one owner. A GRANT
 /// says how many of these are free, and a holder sends the server a change
 /// that would keep one more than that.

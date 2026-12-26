@@ -5,6 +5,7 @@
 //! What is out is forgotten with its connection, and asked again from the
 //! kernel's due list. What must not be forgotten (a grant to give back) stays.
 mod leaving;
+mod named;
 
 use super::{Adoption, Ended, File, Host, Identity, Placed, restart::Restart, rpc};
 use crate::{log, owner::Owner, probe, tree::Handle};
@@ -12,7 +13,7 @@ use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{
         Clock, Due, Event, Room, Tell, Times, greets_for_names, hello_again, log_end, never_named,
-        next_due, renewal, rolled_back, synced_events, welcome,
+        next_due, owes_known, renewal, rolled_back, synced_events, welcome,
     },
     room::Disk,
 };
@@ -73,7 +74,10 @@ enum Asked {
         /// Where the change is, if it makes an object.
         create: Option<Position>,
     },
-    Sync,
+    Sync {
+        /// What it said may be forgotten.
+        known: Position,
+    },
     Adopt {
         number: GrantId,
     },
@@ -99,6 +103,8 @@ enum Asked {
 struct Call {
     asked: Asked,
     sent: Instant,
+    /// Counts the calls composed, over every connection.
+    number: u64,
 }
 
 fn number(session: SessionId) -> u128 {
@@ -199,6 +205,8 @@ struct Connection {
     sent: u64,
     applies_out: usize,
     syncing: bool,
+    /// The highest `known` a SYNC was answered for.
+    known_heard: Position,
     renewing: bool,
     adopting: Option<Adopting>,
     released_out: BTreeSet<GrantId>,
@@ -256,9 +264,11 @@ pub(super) struct Talk {
     hold_ms: u64,
     /// Since the oldest call out, or the last reply.
     heard: Instant,
-    /// Creates whose handles came: up to which position, and where the log
-    /// ended then.
-    handled: VecDeque<(Position, Option<Position>)>,
+    /// Creates whose handles came: up to which position, and how many calls
+    /// had been composed when that was first seen durable.
+    handled: VecDeque<(Position, Option<u64>)>,
+    /// Calls composed, never wrapping.
+    composed: u64,
     /// What the server may forget the handles of.
     known: Position,
     /// Events given so far: each moves the owner's count once.
@@ -348,6 +358,7 @@ impl Talk {
             hold_ms: HOLD_MS,
             heard: Instant::now(),
             handled: VecDeque::new(),
+            composed: 0,
             known: Position(0),
             events: 0,
         }
@@ -430,9 +441,19 @@ impl Talk {
             procedure,
             args,
         ))?);
-        let sent = Instant::now();
-        self.asked.insert(self.xid, Call { asked, sent });
+        self.put_out(asked);
         Ok(())
+    }
+
+    /// The call just composed is out.
+    fn put_out(&mut self, asked: Asked) {
+        self.composed = self.composed.saturating_add(1);
+        let call = Call {
+            asked,
+            sent: Instant::now(),
+            number: self.composed,
+        };
+        self.asked.insert(self.xid, call);
     }
 
     /// Whether the server has stopped answering: altogether, or one call that
@@ -538,6 +559,7 @@ impl Talk {
         if self.purpose == Purpose::Leaving {
             self.hand_back(owner, host)?;
         }
+        self.advance_known(base);
         for due in owner.due(clock) {
             match due {
                 // Said when the connection is made.
@@ -570,6 +592,15 @@ impl Talk {
             }
         }
         self.asks(&mut out, host, session, clock, base)?;
+        // No other SYNC is coming to say it: an idle log frees what it holds.
+        let (known, heard) = (self.known, self.on.known_heard);
+        let owed = owner.holder(|h| {
+            let owes = !h.lost && !h.rejoining && owes_known(known, heard, h.base, h.applied);
+            owes.then_some(h.base)
+        });
+        if let Some(upto) = owed {
+            self.sync(&mut out, owner, session, boot.0, upto)?;
+        }
         Ok(Turn::Send(out))
     }
 
@@ -629,7 +660,16 @@ impl Talk {
         let Some(page) = restart.page(owner)? else {
             return Ok(());
         };
-        let names = List::new(page.names()?).ok_or_else(|| bad("a page too long"))?;
+        let logged = page.names()?;
+        let handles: Vec<_> = logged
+            .iter()
+            .map(|n| named::handles(owner, &n.change))
+            .collect();
+        let sent = logged.iter().zip(&handles).map(|(n, handles)| wire::Named {
+            at: n.at,
+            change: named::by_handle(n.change, handles),
+        });
+        let names = List::new(sent.collect()).ok_or_else(|| bad("a page too long"))?;
         let args = NamesArgs {
             session,
             before: page.before,
@@ -765,6 +805,8 @@ impl Talk {
             if self.skipped.contains(&Position(seq)) {
                 change = wire::Change::Skipped {};
             }
+            let handles = named::handles(owner, &change);
+            let change = named::by_handle(change, &handles);
             let number = entry.stamp.grant;
             let args = ApplyArgs {
                 session,
@@ -797,19 +839,14 @@ impl Talk {
         if self.on.syncing {
             return Ok(());
         }
-        let base = owner.progress().base;
-        while let Some((created, Some(until))) = self.handled.front().copied()
-            && until <= base
-        {
-            self.known = self.known.max(created);
-            self.handled.pop_front();
-        }
+        self.advance_known(owner.progress().base);
         let args = SyncArgs {
             session,
             upto: wire_position(boot, upto),
             known: Seq(self.known.0),
         };
-        self.call(out, procedure::SYNC, &args, Asked::Sync)?;
+        let asked = Asked::Sync { known: self.known };
+        self.call(out, procedure::SYNC, &args, asked)?;
         self.on.syncing = true;
         Ok(())
     }
@@ -848,6 +885,9 @@ impl Talk {
             self.on.adopting = None;
             return self.event(owner, host, Event::Adopted { number });
         }
+        for open in adopting.opens.iter_mut().take(ADOPTS) {
+            named::open_by_handle(owner, open);
+        }
         // Every open before a lock under it: locks start once no open is left.
         let opens: Vec<AdoptOpen<'_>> =
             adopting.opens.iter().take(ADOPTS).map(adopt_open).collect();
@@ -874,9 +914,7 @@ impl Talk {
         if self.asked.is_empty() {
             self.heard = Instant::now();
         }
-        let asked = Asked::Adopt { number };
-        let sent = Instant::now();
-        self.asked.insert(self.xid, Call { asked, sent });
+        self.put_out(Asked::Adopt { number });
         Ok(())
     }
 
@@ -904,7 +942,7 @@ impl Talk {
                 }
                 let results = results.ok_or_else(|| bad("a call was not accepted"))?;
                 // The two a busy disk can make slow.
-                let slow = matches!(asked, Asked::Apply { .. } | Asked::Sync);
+                let slow = matches!(asked, Asked::Apply { .. } | Asked::Sync { .. });
                 self.replied(owner, host, asked, results)?;
                 if slow && self.on.applies_out == 0 && !self.on.syncing {
                     self.patience = self.first;
@@ -1065,13 +1103,12 @@ impl Talk {
                     }
                 }
             }
-            Asked::Sync => {
+            Asked::Sync { known } => {
                 self.on.syncing = false;
                 match answer::<Synced>(results)? {
                     Answer::Done(synced) => {
-                        self.synced(owner, host, &synced)?;
-                        self.durable_creates(owner);
-                        Ok(())
+                        self.on.known_heard = self.on.known_heard.max(known);
+                        self.synced(owner, host, &synced)
                     }
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                     Answer::Refused(status) => {
@@ -1184,6 +1221,8 @@ impl Talk {
                 self.event(owner, host, Event::Unknown)
             }
             Hello::Restarted { applied, held } => {
+                // Its table is new: what it looks up again is said again.
+                self.on.known_heard = Position(0);
                 self.given = held.iter().map(|g| GrantId(g.0)).collect();
                 let restart = Restart::new(owner, applied, held);
                 self.on.greeting.greet(Some(restart));
@@ -1227,18 +1266,6 @@ impl Talk {
         self.event(owner, host, Event::Failed)
     }
 
-    /// A create is named by its id until it is durable, so entries up to where
-    /// the log ends when it is may name it so: the server keeps the id until
-    /// those are durable too.
-    fn durable_creates(&mut self, owner: &Owner) {
-        let (base, end) = owner.holder(|h| (h.base, log_end(h)));
-        for (created, until) in &mut self.handled {
-            if *created <= base {
-                until.get_or_insert(end);
-            }
-        }
-    }
-
     /// Keep the handles the server gave of what was made here.
     fn made<const MAX: usize>(
         &mut self,
@@ -1258,7 +1285,6 @@ impl Talk {
         }
         let handled = owner.handles(&made, |old, new| host.rehandled(old, new))?;
         self.handled.push_back((handled.upto, None));
-        self.durable_creates(owner);
         Ok(())
     }
 

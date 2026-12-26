@@ -1,0 +1,18 @@
+An entry logged before its folder was durable is sent naming it by id, which
+the server may have forgotten.
+client: link::tests::two_busy_mounts_past_the_budget_both_finish
+diff --git a/crates/client/src/link/talk/named.rs b/crates/client/src/link/talk/named.rs
+index b8b5e49e..6a9dacb7 100644
+--- a/crates/client/src/link/talk/named.rs
++++ b/crates/client/src/link/talk/named.rs
+@@ -58,9 +58,7 @@ pub(super) fn by_handle<'a>(
+ ) -> Change<'a> {
+     for (object, handle) in objects(&mut change).into_iter().zip(handles) {
+         if let (Some(object), Some(handle)) = (object, handle) {
+-            *object = Object::Held {
+-                handle: Bytes(&handle.0),
+-            };
++            let _ = (object, handle);
+         }
+     }
+     change

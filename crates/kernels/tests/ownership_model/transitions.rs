@@ -6,13 +6,14 @@ use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
+    Boot, GrantId, LEASE, LockId, Millis, Most, Node, Position, Principal, Told,
     expiry::{SILENT_MS, Silent, expired},
     forgets,
-    holder::{self, Answer, Call, Due, Kind, Mounted, Saved, Tell, WriteBack},
-    is_covered, keeps_left, may_keep,
+    holder::{self, Answer, Call, Due, Kind, Mounted, Saved, Tell, Why, WriteBack},
+    is_covered, keeps_left, may_keep, may_tell,
     parents::{Indexed, Since, answer, places, running_at},
     server::{self, Reply},
+    told_no_more,
 };
 
 use crate::world::{
@@ -1529,9 +1530,14 @@ impl World {
                 }
             }
             Due::Sync { upto, .. } => {
+                // The changes name no object by id, so no call composed
+                // before is waited for.
+                let base = self.holders[h].h.base;
+                let taken = self.budget > 0 && holder::may_forget(base, base, Some(0), None);
                 self.net.insert(Msg::Sync {
                     owner,
                     upto: upto.0,
+                    known: if taken { base.0 } else { 0 },
                 });
             }
             Due::Drain { number } => {
@@ -1637,8 +1643,10 @@ impl World {
                 };
                 self.change(owner, boot, number, seq, change);
             }
-            Msg::Sync { owner, upto } => {
+            Msg::Sync { owner, upto, known } => {
                 self.heard(owner);
+                let told = &mut self.told_known[World::holder_of(owner)];
+                *told = (*told).max(known);
                 // Somebody waits for what is being flushed again.
                 self.deaf_flushes.retain(|f| f.0 != owner);
                 let reply = self.serve(server::Event::Sync {
@@ -1837,6 +1845,10 @@ impl World {
             .grants
             .iter()
             .any(|g| g.owner == oid(owner) && g.number.0 == number);
+        if self.put_off(owner, seq) {
+            // DELAY: the sender goes back and sends it again.
+            return;
+        }
         let event = server::Event::Change {
             owner: oid(owner),
             boot: Boot(boot),
@@ -1862,6 +1874,54 @@ impl World {
             Reply::Position { upto } => self.reply(owner, Msg::Position { h, upto: upto.0 }),
             reply => self.refuse(owner, reply),
         }
+    }
+
+    /// How many of holder `h`'s changes the server tells apart.
+    pub fn told_apart(&self, h: usize) -> u64 {
+        let owner = oid(self.owner(h));
+        let log = self.server.logs.iter().find(|l| l.owner == owner);
+        let applied = log.map_or(0, |l| l.applied.0);
+        let told = (1..=applied).filter(|&at| !told_no_more(at, self.told_known[h]));
+        u64::try_from(told.count()).unwrap_or(u64::MAX)
+    }
+
+    /// Whether the change at `seq`, the next to run, waits for the budget.
+    fn put_off(&self, owner: u64, seq: u64) -> bool {
+        let log = self.server.logs.iter().find(|l| l.owner == oid(owner));
+        if self.budget == 0 || log.map_or(0, |l| l.applied.0) + 1 != seq {
+            return false;
+        }
+        let most = Most {
+            sure: 1,
+            sandbox: self.budget,
+            export: u64::MAX,
+        };
+        let now = Told {
+            log: self.told_apart(World::holder_of(owner)),
+            sandbox: self.told_apart(0) + self.told_apart(1),
+            export: 0,
+        };
+        !may_tell(most, now)
+    }
+
+    /// The SYNC sent for `known` alone, where the holder owes one.
+    pub fn known_alone(&self, h: usize) -> Option<Due> {
+        let side = &self.holders[h];
+        let owes = self.budget > 0
+            && !side.greet
+            && !side.h.lost
+            && !side.h.rejoining
+            && self.clock(h).generation == side.h.generation
+            && holder::owes_known(
+                side.h.base,
+                Position(self.told_known[h]),
+                side.h.base,
+                side.h.applied,
+            );
+        owes.then_some(Due::Sync {
+            upto: side.h.base,
+            why: Why::Wanted,
+        })
     }
 
     fn refuse(&mut self, owner: u64, reply: Reply) {
