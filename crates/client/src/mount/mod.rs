@@ -338,6 +338,10 @@ impl Mount {
                 .for_program(waiter(&request)),
         };
         let write_back = match &call {
+            // What the wait for writes itself asks: opening the mount's folder
+            // to sync it looks its attributes up. A grant over that folder is
+            // waiting for the answer.
+            _ if self.by_a_sync(header.pid) => Some(WriteBack::Back),
             Call::Write {
                 writeback: true, ..
             } => Some(WriteBack::Back),
@@ -444,13 +448,16 @@ impl Mount {
         }
     }
 
+    /// Whether the caller `pid` is a thread that syncs the mount for us.
+    fn by_a_sync(&self, pid: u32) -> bool {
+        let pages = self.pages.get();
+        pages.is_some_and(|p| p.asking.is_asking(pid))
+    }
+
     /// The answer to a request that opening the folder for `syncfs` made
     /// (`syncer.rs`): it asks nothing of anybody.
     fn of_a_sync(&self, pid: u32, call: &Call<'_>) -> Option<Vec<u8>> {
-        let asked_by_us = || {
-            let pages = self.pages.get();
-            pages.is_some_and(|p| p.asking.is_asking(pid))
-        };
+        let asked_by_us = || self.by_a_sync(pid);
         match *call {
             Call::Open { .. } if asked_by_us() => {
                 Some(reply::opened(syncer::HANDLE, cache::OPEN_FLAGS).to_vec())
