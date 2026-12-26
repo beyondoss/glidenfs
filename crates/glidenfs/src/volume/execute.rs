@@ -28,7 +28,10 @@ pub(super) use transfer::Reading;
 pub(super) enum Args<'r, 'a> {
     /// REMOVE, RENAME, LINK and the operations that plan no work: whether the
     /// last lookup found a name at the second place.
-    Names { second: bool },
+    /// RENAME also says whether what it moved was a folder, told while State
+    /// reserves both names: what was seen under them before may have been
+    /// another object.
+    Names { second: bool, folder_moved: bool },
     /// CREATE.
     Create(Make<'r, 'a>),
     /// OPEN, by name or by handle.
@@ -201,7 +204,7 @@ impl Volume {
         };
         let found = [find(first)?, second.map(find).transpose()?.flatten()];
         match args {
-            Args::Names { second } => *second = found[1].is_some(),
+            Args::Names { second, .. } => *second = found[1].is_some(),
             Args::Open(opening) => {
                 if let Some(refused) = opening.look(who, &first.pin, found[0].as_ref(), self)? {
                     return Ok(Done::Refused(refused));

@@ -10,7 +10,6 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, Node, OwnerId, Position, Principal,
-    parents::running_at,
     room::{Disk, left_of, low},
     server::{Event, Reply, bars},
 };
@@ -200,20 +199,19 @@ impl Ownership {
     /// Every node a request has its hands on that bars `asker`: one noted
     /// where its file no longer is may have it in the folder asked for.
     fn busy(&self, table: &super::Table, asker: ClientId) -> Result<Vec<Node>> {
-        let stamp = self.parents.stamp();
-        let placed = |c: &super::Claim| running_at(c.node.clone(), c.read_at, stamp);
+        // What a claim renames is its own change: see `running_at`.
+        let placed = |c: &super::Claim| self.parents.running(&c.node, c.read_at, c.renames);
         let mut busy: Vec<Node> = table.running.values().map(placed).collect();
-        busy.extend(bars(self.looks.running(stamp)?, asker.0));
+        busy.extend(bars(self.looks.running(&self.parents)?, asker.0));
         Ok(busy)
     }
 
     /// Every folder in which a running request takes a name, placed as
     /// [`Self::busy`] places what runs.
     fn taking(&self, table: &super::Table) -> Vec<Node> {
-        let stamp = self.parents.stamp();
         let takes = table.running.values().filter(|claim| claim.takes);
         takes
-            .map(|c| running_at(c.node.clone(), c.read_at, stamp))
+            .map(|c| self.parents.running(&c.node, c.read_at, false))
             .collect()
     }
 

@@ -6,7 +6,7 @@
 //! came, is not known, and asking for it takes back everything lent.
 use super::args::WriteAt;
 use super::*;
-use crate::owner::{Ownership, Pass, Reach, Running};
+use crate::owner::{Ownership, Pass, Reach, Running, parents::Changed};
 use crate::status::{DELAY, NOENT, NOTDIR, STALE};
 use glidenfs_kernels::ownership::{
     Node, NodeId, is_covered, parents,
@@ -100,8 +100,9 @@ pub(super) struct Watch<'a> {
     stamp: u64,
     /// The folder a name may be found in by this operation.
     folder: Option<ObjectId>,
-    /// Objects whose remembered folder the operation makes wrong.
-    renamed: Vec<ObjectId>,
+    /// Objects whose remembered folder the operation makes wrong, and what
+    /// else it may make wrong.
+    renamed: Vec<(ObjectId, Changed)>,
 }
 
 /// What an operation reaches: what it touches, what it moves and whose
@@ -115,7 +116,7 @@ struct Placed {
     /// The folders in which a name is taken, whether or not it names anything
     /// yet.
     taking: Vec<Node>,
-    renamed: Vec<ObjectId>,
+    renamed: Vec<(ObjectId, Changed)>,
     /// The inodes of those whose chain is not known.
     lost: Vec<u64>,
 }
@@ -127,6 +128,20 @@ impl<'a> Files<'a> {
             Some(Handle::Real(id)) => Some(id),
             Some(Handle::Pseudo) | None => None,
         }
+    }
+
+    /// What a change of a name of `id`, at `chain`, may make wrong. `carries`:
+    /// a folder goes with the name. One whose inode is not told is taken for
+    /// a folder too.
+    fn name_changed(&self, id: ObjectId, chain: &Node, carries: bool) -> Changed {
+        if carries {
+            return Changed::Folder;
+        }
+        chain
+            .last()
+            .map(|node| node.0)
+            .or_else(|| self.volume.inode_of(self.core, id))
+            .map_or(Changed::Folder, Changed::Name)
     }
 
     /// Where what `touched_by` reaches lies, as grants are placed.
@@ -168,8 +183,9 @@ impl<'a> Files<'a> {
                     touched.push(chain);
                     if let Some((id, chain, folder)) = volume.named(core, dir, name)? {
                         note(id, &chain);
+                        // A folder REMOVE takes is empty: none moves.
+                        renamed.push((id, self.name_changed(id, &chain, false)));
                         if folder { &mut moved } else { &mut unnamed }.push(chain);
-                        renamed.push(id);
                     }
                 }
             }
@@ -181,8 +197,8 @@ impl<'a> Files<'a> {
                     touched.push(chain);
                     if let Some((id, chain, folder)) = volume.named(core, dir, name)? {
                         note(id, &chain);
+                        renamed.push((id, self.name_changed(id, &chain, folder)));
                         if folder { &mut moved } else { &mut unnamed }.push(chain);
-                        renamed.push(id);
                     }
                 }
             }
@@ -193,8 +209,8 @@ impl<'a> Files<'a> {
                 if let Some(id) = saved {
                     let chain = place(id)?;
                     note(id, &chain);
+                    renamed.push((id, self.name_changed(id, &chain, false)));
                     touched.push(chain);
-                    renamed.push(id);
                 }
             }
         }
@@ -286,7 +302,7 @@ impl<'a> Files<'a> {
         running: &mut Running<'_>,
         client: ClientId,
         touched_by: Touch<'_>,
-    ) -> Result<(u64, Vec<ObjectId>)> {
+    ) -> Result<(u64, Vec<(ObjectId, Changed)>)> {
         for _ in 0..PLACINGS {
             running.read_at = owners.parents.stamp();
             let seen = owners.moves_ended()?;
@@ -300,7 +316,9 @@ impl<'a> Files<'a> {
                 lost,
             } = self.placed(owners, touched_by)?;
             // Before it runs: a chain read meanwhile is not kept past `seen`.
-            renamed.iter().for_each(|id| owners.parents.forget(*id));
+            for (id, changed) in &renamed {
+                owners.parents.forget(*id, *changed);
+            }
             let reach = Reach {
                 touched,
                 moved,
@@ -342,9 +360,14 @@ impl<'a> Files<'a> {
 
     /// After the operation: remember where an object was found, and forget
     /// where renamed ones were.
-    pub(super) fn seen(&self, op: &FileOp<'_>, watch: Watch<'_>, ran: bool) {
-        for id in &watch.renamed {
-            watch.owners.parents.forget(*id);
+    pub(super) fn seen(&mut self, op: &FileOp<'_>, watch: Watch<'_>, ran: bool) {
+        let moved_folder = std::mem::take(&mut self.moved_folder);
+        for (id, changed) in &watch.renamed {
+            watch.owners.parents.forget(*id, *changed);
+        }
+        // Whatever the gate saw under the names, none at all included.
+        if moved_folder {
+            watch.owners.parents.folder_moved();
         }
         let found = matches!(op, FileOp::Lookup(_) | FileOp::Open(_) | FileOp::Create(_));
         if let (true, true, Some(folder), Some(Handle::Real(id))) =

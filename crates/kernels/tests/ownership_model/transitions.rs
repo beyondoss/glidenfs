@@ -11,7 +11,7 @@ use glidenfs_kernels::ownership::{
     forgets,
     holder::{self, Answer, Call, Due, Kind, Mounted, Saved, Tell, WriteBack},
     is_covered, keeps_left, may_keep,
-    parents::{Indexed, answer, places},
+    parents::{Indexed, Since, answer, places, running_at},
     server::{self, Reply},
 };
 
@@ -1850,12 +1850,22 @@ impl World {
             .map(|at| World::chain(s, at))
             .into_iter()
             .collect();
-        busy.extend(moving.iter().cloned());
+        // Placed as the server places what runs: the move changed a name after
+        // it read its chains, of a folder or of its own file.
+        let placed = |node: Node, own: bool| {
+            let folder = self.moving.is_some_and(At::folder);
+            let since = Since {
+                folders: u64::from(folder),
+                object: u64::from(own),
+            };
+            running_at(node, 0, 1, since, own)
+        };
+        busy.extend(moving.iter().map(|node| placed(node.clone(), true)));
         // And the folder whose name it takes.
         let taking = moving
             .iter()
             .filter(|_| s.raced)
-            .map(|node| node[..node.len().saturating_sub(1)].to_vec())
+            .map(|node| placed(node[..node.len().saturating_sub(1)].to_vec(), false))
             .collect();
         // A lock at the server, another's, is a use of the file.
         if self.plain_locked || self.lock.is_some_and(|by| by != h) {
