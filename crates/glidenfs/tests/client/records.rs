@@ -261,7 +261,9 @@ fn a_conflict_costs_a_client_its_locks_and_not_its_other_opens() -> Outcome {
     settled(|| removing.remove(&me, &root, b"h"))?;
 
     one.renew()?;
-    assert_eq!(one.counts.lost.load(Ordering::Relaxed), 1);
+    // The locked one and the removed one, both at the reclaim: the server
+    // answers PUTFH of a file that is gone with STALE, so it does not wait.
+    assert_eq!(one.counts.lost.load(Ordering::Relaxed), 2);
     let mut back = [0; 4];
     assert_eq!(one.read(plain, 0, &mut back)?, 4);
     assert_eq!(&back, b"kept");
