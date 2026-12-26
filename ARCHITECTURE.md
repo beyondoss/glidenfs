@@ -2494,9 +2494,16 @@ until a name in the folder moves or goes or the grant ends.
   64 for each of the 4,096 logs, and 20,000 for each of the 8 NAMES let in under
   it: 1,470,720, at 96 bytes each (a 40-byte bucket in a table no emptier than 7
   in 16; SYNC gives back what `known` frees) 135 MiB. With the names' 330 MiB
-  that is under half of the least `memory.max`, 1 GiB. An honest holder names
-  what it has written down on every SYNC. One whose sandbox's other logs hold
-  the budget and then fall idle waits until they sync or end.
+  that is under half of the least `memory.max`, 1 GiB.
+* An honest holder never waits for ever for that budget. It may say `known` of
+  a create once it is durable and every APPLY, ADOPT and NAMES composed before
+  it saw that is answered (`may_forget`): calls composed since name the object
+  by its handle, also for entries logged while it had only its id. So what a log
+  holds is freed by that log alone, whatever the server has put off after it and
+  whatever other logs hold. A log with nothing left to make durable sends a SYNC
+  for `known` alone (`owes_known`), so an idle one frees what it holds too
+  (`holder/known.rs`; the liveness is `a_log_frees_what_it_made`, under the
+  sender taking its turns and the server answering every call).
 * A slot is held for a lease in which nothing is done (`owner_names_dropped`),
   whatever its owner's log is doing: what it holds is kept beside the slots, not
   with the log, so dropping it waits for nobody. A holder of partial pages,

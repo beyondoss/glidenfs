@@ -79,6 +79,9 @@ pub struct Scenario {
     /// step.
     pub rooms: bool,
     pub cap: u64,
+    /// The most changes the logs together are told apart by, each log sure of
+    /// one, every change taken for a create; 0: none is.
+    pub budget: u64,
     pub asked: u8,
     pub writes: u8,
     /// Stores into a mapping.
@@ -182,6 +185,7 @@ pub struct Scenario {
 }
 
 pub const NOTHING: Scenario = Scenario {
+    budget: 0,
     asks: [&[], &[]],
     files: [&[], &[]],
     plain: &[],
@@ -275,6 +279,9 @@ pub enum Msg {
     Sync {
         owner: u64,
         upto: u64,
+        /// What the holder has written down the handles of; 0 where nothing
+        /// is told apart.
+        known: u64,
     },
     Release {
         owner: u64,
@@ -642,6 +649,10 @@ pub struct World {
     /// when its names were looked up. Kept only where names are dropped.
     pub repeating: BTreeMap<u64, u64>,
     /// Set when something happened that nothing should allow.
+    /// The scenario's [`Scenario::budget`].
+    pub budget: u64,
+    /// The highest `known` the server has taken from each holder.
+    pub told_known: [u64; 2],
     pub broken: Option<&'static str>,
 }
 
@@ -802,6 +813,8 @@ impl World {
             kept_from: 1,
         };
         World {
+            budget: s.budget,
+            told_known: [0; 2],
             server: Server::new(LEASE),
             turns: Turns::new(1),
             table_rooms: Vec::new(),

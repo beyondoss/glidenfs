@@ -16,6 +16,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     GrantId, OwnerId, Principal, TOLD_LOG, keeps_left, may_keep,
     redo::{Batch, Replay, Touch},
+    told_no_more,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -231,7 +232,7 @@ impl Made {
 
     /// The holder has written down the handles of everything up to `known`.
     pub(crate) fn known(&mut self, known: u64) {
-        self.created.retain(|_, (at, _)| *at > known);
+        self.created.retain(|_, (at, _)| !told_no_more(*at, known));
         // Or a log that once held many would keep their table, uncounted.
         self.created.shrink_to_fit();
         self.recharge();

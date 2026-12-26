@@ -160,6 +160,7 @@ impl Owned {
         }
         let due = owed(&side.h, side.greet, w.clock(h));
         out.extend(due.into_iter().map(|d| Action::Pump(h, d)));
+        out.extend(w.known_alone(h).map(|d| Action::Pump(h, d)));
         if side.paused == Paused::No && !side.no_session && w.ready(h) {
             if !s.unanswered {
                 out.push(Action::Execute(h));
@@ -263,6 +264,9 @@ impl Owned {
             go(w, Action::Written(h));
             go(w, Action::Answer(h));
             for due in owed(&w.holders[h].h, w.holders[h].greet, w.clock(h)) {
+                go(w, Action::Pump(h, due));
+            }
+            if let Some(due) = w.known_alone(h) {
                 go(w, Action::Pump(h, due));
             }
         }
@@ -746,7 +750,17 @@ fn served(m: &Owned, w: &World) -> bool {
     let again = (0..2).all(|h| {
         !wanted(w, h) || m.eventually(w, |w| !w.holders[h].h.grants.is_empty() || !wanted(w, h))
     });
-    plain && fsyncs && renames && known && calls && again
+    // Under a budget every change is saved and forgotten, with no fsync to
+    // ask for it (audit 13 L13-1).
+    let freed = w.budget == 0
+        || (0..2).all(|h| {
+            let done = |w: &World| {
+                let side = &w.holders[h];
+                side.h.lost || side.h.base.0 >= side.h.written.0 && w.told_apart(h) == 0
+            };
+            w.holders[h].paused != Paused::No || m.eventually(w, done)
+        });
+    plain && fsyncs && renames && known && calls && again && freed
 }
 
 /// An announced pause completes without the bound while nothing fails.

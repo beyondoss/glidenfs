@@ -1,0 +1,17 @@
+No SYNC is sent for `known` alone: an idle log never says what it has
+written down, and one past a budget waits for ever (audit 13 L13-1, C13-1).
+verus: refused
+tests: scenarios::a_log_past_the_budget
+diff --git a/crates/kernels/src/ownership/holder/known.rs b/crates/kernels/src/ownership/holder/known.rs
+index e8329341..88d8737a 100644
+--- a/crates/kernels/src/ownership/holder/known.rs
++++ b/crates/kernels/src/ownership/holder/known.rs
+@@ -51,7 +51,7 @@ pub fn owes_known(known: Position, said: Position, base: Position, applied: Posi
+     ensures
+         result == owed_known(known, said, base, applied),
+ {
+-    known.0 > said.0 && applied.0 <= base.0
++    known.0 > said.0 && applied.0 < base.0
+ }
+ 
+ /// Where one create the server has run stands on its way to being forgotten.
