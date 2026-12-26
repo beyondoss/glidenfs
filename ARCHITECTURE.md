@@ -2692,11 +2692,17 @@ them for the programs of one machine; here the mount does
 ([`waits.rs`](crates/client/src/mount/waits.rs)).
 
 - An owner's locks of a file are one set under every open: a lock or unlock
-  through one open cuts the same bytes from what the others record.
+  through one open cuts the same bytes from what the others record. An unlock
+  cuts the others first and its own open last, so a successor that makes a
+  request again finds the cut unfinished. A lock is recorded under its own open
+  first: if another open's record then cannot be cut, the program has the lock
+  and the failure is logged and counted (`uncut`). The extra record stays until
+  an unlock cuts it.
 - F_GETLK asks the mount's own holders first, then the server. It names the
   lowest lock in the way, touching runs of one kind joined, with the process
   that took it. Another sandbox's lock has pid 0, as on Linux, and so does one
-  taken before a restart of the client's worker.
+  taken before a restart of the client's worker. For a file that is not lent,
+  neither it nor a waiting F_SETLKW takes the owner's lock.
 - F_SETLKW fails with EDEADLK where the wait would close a circle of this
   mount's owners. A circle through another sandbox is not seen, as on Linux.
   `flock` waits are not looked into. A circle of OFD locks alone is refused

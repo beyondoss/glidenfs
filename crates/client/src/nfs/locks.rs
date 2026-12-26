@@ -7,14 +7,16 @@ use super::{
     compound::Ops,
     open::{Target, stateid},
 };
+use crate::log;
 use glidenfs_kernels::{
     opcode::OpCode,
-    range::{Range, subtract},
+    range::{Range, overlaps, subtract},
 };
 use glidenfs_wire::{
     status::{BAD_STATE, DENIED, OK},
     xdr::Status,
 };
+use std::sync::atomic::Ordering;
 
 /// Every byte.
 pub const ALL: Range = Range {
@@ -35,9 +37,17 @@ pub(super) enum Locker {
 
 /// Whether a LOCKU refused with `status` had nothing left to do: its stateid
 /// went with an open closed meanwhile, and nothing of the range is recorded
-/// under it (`holds`).
-fn released_already(status: Status, holds: bool) -> bool {
-    status == BAD_STATE && !holds
+/// under it (`holds`), the open itself gone included. Any other failure to
+/// look is that failure's: it does not say that nothing is held.
+fn released_already(status: Status, holds: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    if status != BAD_STATE {
+        return Ok(false);
+    }
+    match holds() {
+        Ok(holds) => Ok(!holds),
+        Err(Error::NotOpen) => Ok(true),
+        Err(e) => Err(e),
+    }
 }
 
 /// The wire's offset and length of an inclusive range.
@@ -135,7 +145,7 @@ impl Opened {
     fn holds(&self, owner: LockOwner, range: Range) -> bool {
         let mine = self.locks.iter().filter(|locks| locks.owner == owner);
         let mut held = mine.flat_map(|locks| locks.held.iter());
-        held.any(|held| held.lo <= range.hi && range.lo <= held.hi)
+        held.any(|held| overlaps(*held, range))
     }
 }
 
@@ -246,7 +256,19 @@ impl Request<'_> {
         });
         match recorded {
             // Closed while the lock was on its way.
-            Ok(true) => client.elsewhere_cut(open, &held.handle, owner, range),
+            Ok(true) => {
+                // Granted and recorded, so the program has the lock. What
+                // another open still says of it is a record too many, the
+                // safe side, and the next unlock cuts it again.
+                if let Err(e) = client.elsewhere_cut(open, &held.handle, owner, range) {
+                    client.counts.uncut.fetch_add(1, Ordering::Relaxed);
+                    log(format_args!(
+                        "open {}: locked, another open's record of it not cut: {e}",
+                        open.0
+                    ));
+                }
+                Ok(())
+            }
             Ok(false) => Err(Error::NotOpen),
             // A lock that cannot be written down could not be reclaimed: it
             // is given back before the program hears.
@@ -293,23 +315,24 @@ impl Request<'_> {
             // the same owner, and its stateid went with it. What this was to
             // release was released first: nothing of the range is recorded
             // under it. Linux's `close` does not fail here either.
-            Err(Error::Status { status, .. })
-                if released_already(
-                    status,
-                    matches!(
-                        client.view_any(open, |now, _| now.holds(owner, range)),
-                        Ok(true)
-                    ),
-                ) =>
-            {
-                return Ok(());
+            Err(Error::Status { op, status }) => {
+                let holds = || client.view_any(open, |now, _| now.holds(owner, range));
+                if released_already(status, holds)? {
+                    return Ok(());
+                }
+                return Err(Error::Status { op, status });
             }
             Err(e) => return Err(e),
         };
+        // The others first, this open's record last: until it is written this
+        // open still says it holds the range, so a successor that makes the
+        // request again cuts them all, also for a CLOSE, which unlocks only
+        // what its open says is held.
+        let others = client.elsewhere_cut(open, &held.handle, owner, range);
         client
             .store
             .change_open(open, &mut |now| now.unlocked(owner, id, range))?;
-        client.elsewhere_cut(open, &held.handle, owner, range)
+        others
     }
 
     /// Release every lock of every owner under `open`, as CLOSE needs.
@@ -329,10 +352,16 @@ impl Request<'_> {
 mod tests {
     use super::*;
 
+    /// Unit: no run makes the store lose an open between a LOCKU's refusal
+    /// and the look at what it held.
     #[test]
     fn an_unlock_of_a_closed_opens_stateid_fails_only_with_something_held() {
-        assert!(released_already(BAD_STATE, false));
-        assert!(!released_already(BAD_STATE, true));
-        assert!(!released_already(DENIED, false));
+        let released = |status, holds| released_already(status, || holds);
+        assert!(matches!(released(BAD_STATE, Ok(false)), Ok(true)));
+        assert!(matches!(released(BAD_STATE, Err(Error::NotOpen)), Ok(true)));
+        assert!(matches!(released(BAD_STATE, Ok(true)), Ok(false)));
+        assert!(matches!(released(DENIED, Ok(false)), Ok(false)));
+        let lost = released(BAD_STATE, Err(Error::Lost));
+        assert!(matches!(lost, Err(Error::Lost)), "{lost:?}");
     }
 }

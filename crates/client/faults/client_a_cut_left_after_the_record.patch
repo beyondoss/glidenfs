@@ -1,0 +1,19 @@
+An unlock writes its own open's record first, so that a CLOSE made again
+finds nothing held and the other opens are never cut.
+krb5: client records::a_successor_finishes_a_cut_its_predecessor_died_in
+diff --git a/crates/client/src/nfs/locks.rs b/crates/client/src/nfs/locks.rs
+--- a/crates/client/src/nfs/locks.rs
++++ b/crates/client/src/nfs/locks.rs
+@@ -328,11 +328,10 @@ impl Request<'_> {
+         // open still says it holds the range, so a successor that makes the
+         // request again cuts them all, also for a CLOSE, which unlocks only
+         // what its open says is held.
+-        let others = client.elsewhere_cut(open, &held.handle, owner, range);
+         client
+             .store
+             .change_open(open, &mut |now| now.unlocked(owner, id, range))?;
+-        others
++        client.elsewhere_cut(open, &held.handle, owner, range)
+     }
+ 
+     /// Release every lock of every owner under `open`, as CLOSE needs.

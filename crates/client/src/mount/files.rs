@@ -298,40 +298,60 @@ impl Mount {
 
     /// What this mount's own programs hold in the way of `owner` having
     /// `asked` of `node`: under an open answered here, or under one the server
-    /// has. Lowest first.
+    /// has of the file `handle` names. Lowest first.
     pub(super) fn in_the_way(
         &self,
-        state: &State,
         node: NodeId,
+        handle: &[u8],
         owner: LockOwner,
         asked: Range,
     ) -> Vec<(LockOwner, Range)> {
-        let handle = state.named(node);
-        let handle = handle.as_ref().map_or(&[][..], |h| &h.0[..]);
         waits::in_the_way(self.client.locks_of(node.0, handle), owner, asked)
     }
 
     /// The first of [`Mount::in_the_way`], with its process.
     pub(super) fn held_here(
         &self,
-        state: &State,
         node: NodeId,
+        handle: &[u8],
         owner: LockOwner,
         asked: Range,
     ) -> Option<(Range, u32)> {
-        let found = self.in_the_way(state, node, owner, asked);
+        let found = self.in_the_way(node, handle, owner, asked);
         let (holder, held) = *found.first()?;
         Some((held, crate::sync::lock(&self.programs).pid(holder)))
     }
 
     /// Whether request `unique` may wait for `want`: not if this mount's
     /// programs would then wait for each other for ever.
-    pub(super) fn may_wait(&self, state: &State, unique: u64, want: Want) -> bool {
+    pub(super) fn may_wait(&self, unique: u64, want: Want) -> bool {
         let holders = |want: &Want| -> Vec<LockOwner> {
-            let found = self.in_the_way(state, want.node, want.owner, want.range);
+            let found = self.in_the_way(want.node, &want.handle, want.owner, want.range);
             found.into_iter().map(|(owner, _)| owner).collect()
         };
         crate::sync::lock(&self.programs).wait(unique, want, holders)
+    }
+
+    /// What a `setlk` answers while the lock it `want`s is held.
+    pub(super) fn refused(
+        &self,
+        asked: &Asked<'_, '_>,
+        want: Want,
+        flock: bool,
+        wait: bool,
+    ) -> Handled {
+        if self.closing(asked) {
+            return Err(Step::Again);
+        }
+        if !wait {
+            return Ok(Reply::Fail(Errno::AGAIN));
+        }
+        // `flock` waits are not looked into, as on Linux.
+        if flock || self.may_wait(asked.unique, want) {
+            Err(Step::Again)
+        } else {
+            Ok(Reply::Fail(Errno::DEADLK))
+        }
     }
 
     pub(super) fn getlk(
@@ -344,11 +364,12 @@ impl Mount {
         let (id, owner) = (OpenId(file), LockOwner(owner));
         // This mount's own first, as the Linux NFS client asks its kernel
         // before the server: only those have a process to name.
+        // Without the owner's lock, which every call of a lent folder takes.
         let mut held = if self.client.lost(id) {
             None
         } else {
-            let state = self.owner.state();
-            self.held_here(&state, asked.node, owner, range(lock))
+            let handle = self.client.handle_of(id);
+            self.held_here(asked.node, &handle, owner, range(lock))
         };
         if held.is_none() {
             let theirs = self.client.test_lock(id, owner, range(lock))?;
@@ -399,23 +420,13 @@ impl Mount {
                 })
             }
             Err(nfs::Error::Status { status, .. }) if status == glidenfs_wire::status::DENIED => {
-                if self.closing(asked) {
-                    return Err(Step::Again);
-                }
-                if !wait {
-                    return Ok(Reply::Fail(Errno::AGAIN));
-                }
-                // `flock` waits are not looked into, as on Linux.
                 let want = Want {
                     owner,
                     node: asked.node,
+                    handle: self.client.handle_of(id),
                     range: range(lock),
                 };
-                if flock || self.may_wait(&self.owner.state(), asked.unique, want) {
-                    Err(Step::Again)
-                } else {
-                    Ok(Reply::Fail(Errno::DEADLK))
-                }
+                self.refused(asked, want, flock, wait)
             }
             Err(e) => Err(e.into()),
         }
