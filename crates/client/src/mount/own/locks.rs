@@ -20,7 +20,6 @@ use glidenfs_kernels::{
     },
     range::{overlaps, subtract},
 };
-use rustix::io::Errno;
 
 /// The server's handle of `node`'s file, empty if it has none.
 fn handle_in(state: &State, node: NodeId) -> Vec<u8> {
