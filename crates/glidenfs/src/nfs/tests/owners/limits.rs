@@ -546,14 +546,22 @@ fn a_holder_past_its_room_takes_nothing_kept_for_another() -> Result<()> {
     let disk = crate::volume::ext4::Ext4::sized(96 << 30)?;
     let mut fixture = Fixture::within(&disk.export(), None)?;
     fixture._disk = Some(disk);
-    fs::create_dir(fixture.root.join("other"))?;
     let calls = Arc::new(Calls::default());
     let mut holder = owner(&fixture, &calls)?;
     let mut neighbour = another(&fixture, Arc::new(Calls::default()))?;
-    let lent = fixture.lent_handle()?;
-    let other = fs::File::open(fixture.root.join("other"))?;
-    let other = crate::volume::handle_for_test(&fixture.export.volume, &other)?;
-    let granted = fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    // The export root stays unlent, so each folder is a grant of its own.
+    let volume = &fixture.export.volume;
+    let root = volume.folder_chain(&fixture.export.core, &fixture.lent_handle()?)?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    owners.contend_for_test(root);
+    let folder = |name: &str| -> Result<Vec<u8>> {
+        let path = fixture.root.join(name);
+        fs::create_dir(&path)?;
+        let file = fs::File::open(&path)?;
+        Ok(crate::volume::handle_for_test(volume, &file)?)
+    };
+    let (mine, other) = (folder("mine")?, folder("other")?);
+    let granted = fixture.grant_handle(&mut holder, &mine)?.ok_or(ACCESS)?;
     let beside = fixture
         .grant_handle(&mut neighbour, &other)?
         .ok_or(ACCESS)?;
@@ -573,7 +581,7 @@ fn a_holder_past_its_room_takes_nothing_kept_for_another() -> Result<()> {
         offset: 0,
         data: Bytes(&data),
     };
-    let made = answered(&fixture, &mut holder, granted.grant, 1, create(held(&lent)))?;
+    let made = answered(&fixture, &mut holder, granted.grant, 1, create(held(&mine)))?;
     assert_eq!(made, None);
     // All that fits what the file's name, two blocks, left of the room.
     let fit = (granted.room.blocks - 2) / CHUNK_TAKES;
