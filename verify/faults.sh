@@ -91,6 +91,10 @@ owners() {
         return
     fi
     out=$(timeout 900 sudo -n bash "verify/owners/$script.sh" "$CARGO_TARGET_DIR/debug" 2>&1)
+    if grep -qF 'install krb5-kdc' <<<"$out"; then
+        why+=" the $script did not run: no KDC on this machine;"
+        return
+    fi
     grep -qF "FAIL $want" <<<"$out" || why+=" '$want' did not fail;"
 }
 # The power-cut harness must be red on a server built with the fault: exit 1,
