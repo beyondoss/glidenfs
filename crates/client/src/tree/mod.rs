@@ -1145,16 +1145,19 @@ impl Tree {
         Ok(())
     }
 
-    /// [`Tree::lay`] of a write that ends before byte `end`, which is all of
-    /// it that the record takes.
+    /// [`Tree::lay`] of a write of the bytes `offset..end`, which is all of it
+    /// that the record takes.
     pub fn lay_write(
         &mut self,
         position: Position,
         object: NodeId,
         time: Time,
+        offset: u64,
         end: u64,
     ) -> Result<()> {
-        self.lay_on(object, position, |base| effect::written(base, end, time))
+        self.lay_on(object, position, |base| {
+            effect::written(base, offset, end, time)
+        })
     }
 
     fn lay_on(

@@ -261,7 +261,7 @@ fn a_write_leaves_from_the_index() -> io::Result<()> {
     for ring in [ring, Ring::open(&folder.0, OWNER)?] {
         let left = ring.leaving(Position(1))?;
         assert!(
-            matches!(left, Some(Leaving::Write { time: t, end: 103, .. }) if t == time),
+            matches!(left, Some(Leaving::Write { time: t, offset: 100, end: 103, .. }) if t == time),
             "the write"
         );
         assert!(matches!(ring.leaving(Position(2))?, Some(Leaving::Read(_))));

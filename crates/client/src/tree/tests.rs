@@ -104,12 +104,12 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
     // and the unlink.
     for (i, change) in changes.iter().enumerate().take(2) {
         let position = Position(i as u64 + 1);
-        // The write as the ring's index gives it: where it ends.
+        // The write as the ring's index gives it: where it is.
         for _ in 0..2 {
             match change {
                 Change::Write { offset, data, .. } => {
                     let end = offset + data.0.len() as u64;
-                    tree.lay_write(position, new, at(position.0), end)?;
+                    tree.lay_write(position, new, at(position.0), *offset, end)?;
                 }
                 other => tree.lay(position, new, at(position.0), other)?,
             }
@@ -139,6 +139,34 @@ fn a_server_read_shows_no_later_atime_than_the_last_change() {
     assert_eq!(effect::atime_after_read(&attr(1, 5, 3)), at(5));
     assert_eq!(effect::atime_after_read(&attr(1, 3, 7)), at(7));
     assert_eq!(effect::atime_after_read(&attr(9, 5, 7)), at(9));
+}
+
+/// A hole takes no storage: not the one a write past the end leaves, nor the
+/// one a longer length makes. A unit test: between a write and the server's
+/// answer no mount can tell the two apart from written blocks but by `du`.
+#[test]
+fn a_hole_takes_no_blocks() {
+    let file = effect::made(2, New::File {}, 0o644, 0, 0, at(1));
+    let write = |attr, offset, end| effect::written(attr, offset, end, at(2));
+    let far = write(file, 1 << 30, (1 << 30) + 1);
+    assert_eq!((far.size, far.used), ((1 << 30) + 1, 4096));
+    // Into the hole, and across the old end.
+    assert_eq!(write(far, 0, 8192).used, 3 * 4096);
+    let past = (1 << 30) + 4096;
+    assert_eq!(write(far, past, past + 1).used, 2 * 4096);
+    // Sequential writes of a dense file, then over it again: exact.
+    let dense = write(write(file, 0, 100), 100, 10_000);
+    assert_eq!(dense.used, 3 * 4096);
+    assert_eq!(write(dense, 0, 10_000).used, 3 * 4096);
+    let longer = Change::Setattr {
+        object: Object::Created { id: Made(2) },
+        set: SetAttr {
+            size: Some(1 << 30),
+            ..SetAttr::default()
+        },
+    };
+    let longer = effect::after(dense, Role::Object, &longer, at(3));
+    assert_eq!((longer.size, longer.used), (1 << 30, 3 * 4096));
 }
 
 /// A node the program has open, or that unsent changes are about, is never the

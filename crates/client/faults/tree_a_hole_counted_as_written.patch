@@ -1,0 +1,14 @@
+The hole a write past the end leaves is counted as written: du of a sparse lent file is its length.
+client: tree::tests::a_hole_takes_no_blocks
+diff --git a/crates/client/src/tree/effect.rs b/crates/client/src/tree/effect.rs
+--- a/crates/client/src/tree/effect.rs
++++ b/crates/client/src/tree/effect.rs
+@@ -89,7 +89,7 @@ fn wrote(attr: &mut Attr, offset: u64, end: u64, time: Time) {
+     let first = offset / BLOCK * BLOCK;
+     let last = end.next_multiple_of(BLOCK);
+     let old = attr.size.next_multiple_of(BLOCK);
+-    let beyond = last.saturating_sub(first.max(old));
++    let beyond = last.saturating_sub(old);
+     let within = last.min(old).saturating_sub(first);
+     let holes = old.saturating_sub(attr.used);
+     attr.used = attr.used.saturating_add(beyond + within.min(holes));
