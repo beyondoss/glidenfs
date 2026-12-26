@@ -430,6 +430,7 @@ impl World {
                 self.holders[h].announced = true;
                 self.serve(server::Event::WillSleep {
                     owner: oid(self.owner(h)),
+                    boot: self.holders[h].h.boot,
                 });
             }
             Action::Slept(h) => self.holders[h].paused = Paused::Clean,
@@ -547,6 +548,10 @@ impl World {
         self.cut.extend(unkept.map(|c| c.id));
         let side = &mut self.holders[h];
         side.kept = Some(kept);
+        // The new mount never said SLEEP and hears no WOKE for it.
+        side.slept_over |= side.announced;
+        side.announced = false;
+        side.paused = Paused::No;
         side.awaited = None;
         side.blocked = None;
         (side.flight, side.again) = (Flight::Unsent, false);

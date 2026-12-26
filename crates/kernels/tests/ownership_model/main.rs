@@ -187,11 +187,13 @@ impl Owned {
         if w.left.crashes > 0 && present && side.paused == Paused::No {
             out.push(Action::Crash(h));
         }
-        if w.left.reboots > 0 && present && side.paused == Paused::No && !side.announced {
+        // A sandbox put to sleep may be stopped, and booted again.
+        let up = side.paused == Paused::No || side.announced;
+        if w.left.reboots > 0 && present && !side.dead && up {
             out.push(Action::Reboot(h, true));
             out.push(Action::Reboot(h, false));
         }
-        if w.left.remounts > 0 && present && side.paused == Paused::No && !side.announced {
+        if w.left.remounts > 0 && present && side.paused == Paused::No {
             out.push(Action::Remount(h));
         }
         let can = !side.anew && !side.no_session && side.paused == Paused::No;
@@ -833,6 +835,10 @@ impl Model for Owned {
                 let side = &w.holders[0];
                 w.left.forgets == 0 && !side.anew && !side.h.grants.is_empty()
             }),
+            Property::sometimes(LENT_AWAKE, |_, w: &World| {
+                let side = &w.holders[0];
+                side.slept_over && !side.h.grants.is_empty()
+            }),
             Property::sometimes(RUNS_SWAPPED, |_, w: &World| w.swapped && w.moving.is_some()),
             Property::sometimes(ACROSS, |_, w: &World| {
                 (0..2).any(|h| {
@@ -882,6 +888,7 @@ const FORGOTTEN: &str = "the server removes a kept file nobody will ask for";
 const LATE: &str = "a late adopt of a forgotten file is refused";
 const REMOUNTED: &str = "a second mount holds durable changes";
 const LENT_ANEW: &str = "a new NFS client is lent a folder";
+const LENT_AWAKE: &str = "a mount booted over its sleep is lent a folder";
 const REOPENED: &str = "a place given back is taken again";
 const LENT_AGAIN: &str = "a folder given up for its owner's own call is lent to it again";
 const LOCAL: &str = "a change is answered alone";

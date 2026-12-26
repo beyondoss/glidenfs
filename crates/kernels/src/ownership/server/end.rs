@@ -506,10 +506,45 @@ proof fn forgot_nothing(
     }
 }
 
-/// HELLO. A higher boot is taken once the old one's last change has run and is
-/// durable, so the two never share a position, and what older boots held is
-/// recalled.
+/// HELLO. Who says it in a later boot than the one that announced a sleep is
+/// not asleep: that boot is gone, and nothing else would end its sleep.
 pub(super) fn hello(
+    s: Server,
+    owner: OwnerId,
+    principal: Principal,
+    boot: Boot,
+) -> (result: (Server, Out))
+    requires
+        inv(s),
+    ensures
+        inv(result.0),
+        result.0.last == s.last,
+        kept(result.0.grants@, s.grants@),
+        result.1.reply is Greeted || result.1.reply is Unknown || result.1.reply is NotYours || result.1.reply is Wait
+            || result.1.reply is Flush || result.1.reply is Done || result.1.reply is Stale
+            || result.1.reply is Failed,
+        explained(s, Event::Hello { owner, principal, boot }, result.0.grants@),
+        told(s, result.0.grants@, result.1.proceed@),
+        forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
+        // A boot above the last is told `upto` only once that much is durable.
+        result.1.reply matches Reply::Greeted { upto, .. } ==> forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner && boot.0
+                > s.logs@[k].boot.0 ==> upto.0 <= s.logs@[k].durable.0,
+        !(result.1.reply is NotYours) ==> forall|k: int|
+            0 <= k < result.0.sleeping@.len() && (#[trigger] result.0.sleeping@[k]).owner == owner
+                ==> result.0.sleeping@[k].boot.0 >= boot.0,
+{
+    let (mut after, out) = greet(s, owner, principal, boot);
+    if !matches!(out.reply, Reply::NotYours) {
+        after.sleeping = woken(after.sleeping, owner, Some(boot));
+    }
+    (after, out)
+}
+
+/// HELLO, but for sleeps. A higher boot is taken once the old one's last change
+/// has run and is durable, so the two never share a position, and what older
+/// boots held is recalled.
+fn greet(
     s: Server,
     owner: OwnerId,
     principal: Principal,

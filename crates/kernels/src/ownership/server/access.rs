@@ -15,10 +15,10 @@ use super::end::chain;
 use super::end::ended;
 #[cfg(verus_keep_ghost)]
 use super::lend::waited_on;
-use super::list::{find_log, forget, gave_up, recall_one, served, waiting, with, without};
+use super::list::{find_log, forget, gave_up, recall_one, served, waiting, woken};
 use super::log::put;
 use super::overdue::{is_over, is_overdue, moved_on, waited};
-use super::{Event, Grant, Log, Out, Reply, Server, Waiter};
+use super::{Event, Grant, Log, Out, Reply, Server, Sleeper, Waiter};
 #[cfg(verus_keep_ghost)]
 use super::{
     MAX_COOLED, MAX_WAITERS, explained_at, fenced_out, gone_quiet, has_owner, in_the_way, inv,
@@ -597,12 +597,14 @@ pub(super) fn platform(s: Server, event: Event, now: Millis) -> (result: (Server
 {
     let mut s = s;
     match event {
-        Event::WillSleep { owner } => {
-            s.sleeping = with(s.sleeping, owner);
+        Event::WillSleep { owner, boot } => {
+            let mut sleeping = woken(s.sleeping, owner, None);
+            sleeping.push(Sleeper { owner, boot });
+            s.sleeping = sleeping;
             s.recalled = recall_all(&s.grants, s.recalled, owner);
         },
         Event::Woke { owner } => {
-            s.sleeping = without(s.sleeping, owner);
+            s.sleeping = woken(s.sleeping, owner, None);
         },
         Event::HandedOver { owner } => {
             s = moved_on(s, owner, now);

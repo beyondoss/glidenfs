@@ -192,6 +192,18 @@ pub struct Log {
     pub flushing: bool,
 }
 
+/// An owner that announced a sleep, and the boot it did so in.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Sleeper {
+    pub owner: OwnerId,
+    pub boot: Boot,
+}
+
+/// `owner` is among `sleeping`.
+pub open spec fn asleep(sleeping: Seq<Sleeper>, owner: OwnerId) -> bool {
+    exists|i: int| 0 <= i < sleeping.len() && (#[trigger] sleeping[i]).owner == owner
+}
+
 /// Someone told to wait. No grant is made over it until it is served.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Waiter {
@@ -230,8 +242,9 @@ pub struct Server {
     pub stalls: Vec<Stall>,
     /// What is left of the room of each grant. A table keeps it.
     pub rooms: Vec<Promise>,
-    /// Owners that announced a sleep.
-    pub sleeping: Vec<OwnerId>,
+    /// Owners that announced a sleep, and have not been heard of since from a
+    /// later boot.
+    pub sleeping: Vec<Sleeper>,
     /// After a restart, until clients have reclaimed their state.
     pub grace: bool,
     /// State's lease: how long a waiter is remembered without asking again.
@@ -312,7 +325,7 @@ pub enum Event {
     /// The platform: the sandbox is gone and will not run again.
     OwnerEnded { owner: OwnerId },
     /// The platform: the holder is about to sleep, be copied or snapshotted.
-    WillSleep { owner: OwnerId },
+    WillSleep { owner: OwnerId, boot: Boot },
     Woke { owner: OwnerId },
     /// A client that was waiting has gone.
     Gone { who: OwnerId },

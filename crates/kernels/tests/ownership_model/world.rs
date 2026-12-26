@@ -438,6 +438,8 @@ pub struct Side {
     pub want: u64,
     pub paused: Paused,
     pub announced: bool,
+    /// It booted or mounted again with a sleep announced.
+    pub slept_over: bool,
     /// The last pause was an announced one that gave everything back.
     pub clean: bool,
     /// A copy that has not been told so.
@@ -723,6 +725,7 @@ impl World {
             want: 0,
             paused: Paused::No,
             announced: false,
+            slept_over: false,
             clean: false,
             is_copy: false,
             generation: 0,

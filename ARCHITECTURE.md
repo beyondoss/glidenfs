@@ -2420,7 +2420,9 @@ through [`Platform`](crates/client/src/platform.rs), which the process holding
 the mount takes before it supervises: `prepare_sleep(patience)` and
 `woke(copy)` write a word into a page of the memory file, on which a worker's
 thread sleeps (a futex). A word a dead worker had not finished is its
-successor's, and a sleep stands, in every worker and link, until `woke`. A
+successor's, and a sleep stands, in every worker and link, until `woke`. The
+server lends a sleeper nothing until WOKE, or a HELLO from a later boot number
+than the one it slept in: a sandbox booted or mounted again says no WOKE. A
 changed counter with no word for 5 s is a copy. The guest kernel is told to
 forget every node when the link first sees the counter moved, and again when
 the holder is told, so what it cached before the stop goes. The one who mounts says which machine this is
@@ -2507,7 +2509,9 @@ writeback of every dirty page, then `WritebackTmp` in `/proc/meminfo`, which
 counts the pages of every unanswered FUSE write, is waited for to be 0. The
 supervisor makes the `syncfs`, asked over a socket, because opening the mount's
 folder is a request and a worker waiting on its own cannot be killed. The
-requests of that open are answered by the worker and reach no server.
+requests of that open are answered by the worker and reach no server. They are
+known by the id of the supervisor's thread, only while that sync is out: Linux
+gives the id of an ended thread to another, which may be a program's.
 
 For a file that is not lent it is waited for before every lock call but one for
 a write lock: an unlock, and a read lock, also a first one with nothing held, as

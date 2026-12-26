@@ -7,11 +7,13 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use super::asleep;
+#[cfg(verus_keep_ghost)]
 use super::cooling::contended;
 #[cfg(verus_keep_ghost)]
 use super::lend::waited_on;
 use super::lend::{lend, prefix, why};
-use super::list::{find_log, listed};
+use super::list::{find_log, listed_asleep};
 #[cfg(verus_keep_ghost)]
 use super::list::{no_more, pushed};
 use super::log::put;
@@ -99,7 +101,7 @@ pub open spec fn refused_for(s: Server, ask: Ask, reason: Reason, now: Millis) -
         ) + chain.len() > MAX_CHAINS || (s.logs@.len() >= MAX_LOGS && forall|i: int|
             0 <= i < s.logs@.len() ==> (#[trigger] s.logs@[i]).owner != ask.owner),
         Reason::Revoked => ask.revoked,
-        Reason::Sleeping => s.sleeping@.contains(ask.owner),
+        Reason::Sleeping => asleep(s.sleeping@, ask.owner),
         Reason::NoRoom => {
             let kept = kept_for(s.grants@, s.rooms@, None);
             less(ask.free.blocks as int, capped(kept.0) as int) / 2 < LEAST.blocks || less(
@@ -255,7 +257,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
             <= ask.free.inodes,
         result.1 matches Reply::Granted { number, depth, .. } ==> number.0 > s.last.0
             && result.0.last == number && live(result.0, ask.owner, number) && !s.grace
-            && !ask.revoked && !s.sleeping@.contains(ask.owner) && s.grants@.len() < MAX_GRANTS
+            && !ask.revoked && !asleep(s.sleeping@, ask.owner) && s.grants@.len() < MAX_GRANTS
             && !ask.stale && !passes(ask.taking@, ask.chain@) && 1 <= depth <= ask.chain@.len() && (forall|i: int|
             0 <= i < s.grants@.len() ==> !crate::ownership::overlapping(
                 (#[trigger] s.grants@[i]).node@,
@@ -321,7 +323,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         Some(Reason::MaxGrants)
     } else if ask.revoked {
         Some(Reason::Revoked)
-    } else if listed(&s.sleeping, ask.owner) {
+    } else if listed_asleep(&s.sleeping, ask.owner) {
         Some(Reason::Sleeping)
     } else if offered.is_none() {
         // Every grant has room of its own kept, an owner's second one too: it
