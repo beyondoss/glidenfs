@@ -95,6 +95,15 @@ fn welcomed(fixture: &Fixture, client: &mut Client) -> Result<()> {
     Ok(())
 }
 
+/// One byte written to `file`.
+fn write(file: wire::Object<'_>) -> wire::Change<'_> {
+    wire::Change::Write {
+        file,
+        offset: 0,
+        data: Bytes(b"x"),
+    }
+}
+
 /// A write that names a file by id is overtaken by the SYNC that says the id
 /// is no longer needed. It must not run: run, it fails as STALE, uses up its
 /// position, and the holder's resend of it by handle is answered that it
@@ -118,12 +127,6 @@ fn a_write_of_a_replaced_connection_does_not_run_after_the_new_ones_sync() -> Re
     };
     let create = entry(&old, grant, 1, create)?;
     taken(&fixture, &mut old, &create, 1)?;
-    let write = |file| wire::Change::Write {
-        file,
-        offset: 0,
-        data: Bytes(b"x"),
-    };
-
     let mut new = second_link(&old);
     let by_id = write(wire::Object::Created { id: wire::Made(1) });
     let by_id = entry(&old, grant, 2, by_id)?;
