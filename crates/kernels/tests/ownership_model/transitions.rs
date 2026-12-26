@@ -885,6 +885,25 @@ impl World {
         }
     }
 
+    /// Whether the call the wait for writes makes is answered: it opens the
+    /// mount's folder, which looks its attributes up, and the grant going back
+    /// may be over that folder. The grant's own stands for the mount's.
+    fn sync_answered(&self, h: usize, number: GrantId) -> bool {
+        let grants = &self.holders[h].h.grants;
+        let Some(grant) = grants.iter().find(|g| g.number == number) else {
+            return true;
+        };
+        let call = Call {
+            id: OTHER,
+            names: vec![grant.node.clone()],
+            links: 1,
+            opened: None,
+            write_back: WriteBack::Back,
+            kind: Kind::Read,
+        };
+        self.asked_of(h, call).1 == Answer::Local
+    }
+
     /// Whether a page stored under the grant `number` is still to be written
     /// back.
     fn mapped_under(&self, h: usize, number: GrantId) -> bool {
@@ -1278,7 +1297,7 @@ impl World {
             Due::Drain { number } => {
                 // The guest kernel answers every write back: until then
                 // nothing is said, and it gets to [`Action::Back`].
-                if !self.mapped_under(h, number) {
+                if !self.mapped_under(h, number) && self.sync_answered(h, number) {
                     self.tell(h, holder::Event::Drained { number });
                 }
             }

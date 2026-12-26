@@ -2446,7 +2446,9 @@ unmapping. Meanwhile every other call under it waits,
 and what the guest kernel still holds is answered and logged under it, so it is
 sent before the RETURN: a page written back, and a change of length of a file
 something has open, for which the kernel holds that file's write backs. A
-`close` (FLUSH) is answered too: what is waited for may need it to finish.
+`close` (FLUSH) is answered too, and every call of the thread that makes the
+`syncfs` (the `getattr` of the mount's folder, which a grant may be over): what
+is waited for needs them.
 
 That wait is given up, and the write follows its grant to the server, only when
 it cannot be answered here: the grant or the disk has no room for it, or a change
