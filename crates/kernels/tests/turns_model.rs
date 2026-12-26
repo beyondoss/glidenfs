@@ -5,7 +5,8 @@
 //! at any point ask, finish, or do neither, so they can take a slot and never
 //! finish, ask again the moment they are dropped, or wait in line without
 //! taking their turn. Time passing drops what has been held for a lease, as
-//! the server's tick does.
+//! the server's tick does: every stale one, whatever else its owner is doing
+//! (`drop_stale_names` in the server releases under its table lock alone).
 //!
 //! Bounds: two slots, one honest sandbox with one owner and three others, a
 //! lease of two units. Time stops once the honest one is served or has waited

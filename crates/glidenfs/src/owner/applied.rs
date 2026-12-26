@@ -4,7 +4,7 @@
 //! names again (`replay`).
 use super::{
     Ownership,
-    replay::{Expect, Kind, Names},
+    replay::{Expect, Kind},
 };
 use crate::{
     core::ObjectId,
@@ -114,8 +114,6 @@ pub(crate) struct Made {
     pub(crate) restored: bool,
     /// The name changes run since the mark.
     batch: Batch,
-    /// The pages of names as they come.
-    pub(crate) names: Names,
     /// Set by the last page.
     pub(crate) recovery: Option<Arc<Recovery>>,
     /// Where the repeat stands, while there is one.

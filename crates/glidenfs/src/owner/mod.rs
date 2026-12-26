@@ -152,8 +152,11 @@ pub(crate) struct Table {
     /// Owners whose log an earlier instance left and of which nothing has
     /// been applied since: they send their names first.
     unreplayed: HashSet<OwnerId>,
-    /// The partial NAMES held.
+    /// Who may hold a partial NAMES.
     held: Turns,
+    /// The partial NAMES, each of an owner `held` gave a slot. Here and not
+    /// with the owner's log, so that dropping one waits for nobody.
+    pub(crate) partial: HashMap<OwnerId, replay::Names>,
     /// The owners each sandbox announced a sleep of, the latest last.
     sleepers: HashMap<Principal, Vec<OwnerId>>,
 }
@@ -517,6 +520,7 @@ impl Ownership {
             flushes: Vec::new(),
             unreplayed,
             held: Turns::new(held::NAMES_HELD),
+            partial: HashMap::new(),
             sleepers: HashMap::new(),
         };
         Ok(Self {
@@ -758,11 +762,11 @@ impl Ownership {
         self.reached.drop_owner(owner);
         let store = lock(&self.store)?;
         // Checked under the store's lock: a new grant makes its file after.
-        let back = lock(&self.table)?
-            .server
-            .logs
-            .iter()
-            .any(|log| log.owner == owner);
+        let back = {
+            let mut table = lock(&self.table)?;
+            table.partial.remove(&owner);
+            table.server.logs.iter().any(|log| log.owner == owner)
+        };
         if !back {
             store.remove_mark(owner).map_err(|e| {
                 report(format_args!("an owner's mark not removed: {e}"));

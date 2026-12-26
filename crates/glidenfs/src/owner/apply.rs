@@ -4,7 +4,7 @@ use super::{
     Ownership,
     applied::Made,
     calls::{From, attested, position},
-    replay::NameChange,
+    replay::{NameChange, Names},
 };
 use crate::{
     core::ObjectId,
@@ -136,15 +136,32 @@ impl Ownership {
             made.recovery = None;
             made.repeat = None;
         }
-        made.names.page(args.before, &args.names)?;
-        if !args.last {
-            return Ok(Vec::new());
+        // Out of the table while the page is read, so that none of that is done
+        // under its lock. One whose slot was taken back finds nothing here, and
+        // is told its count is wrong.
+        let mut names = lock(&self.table)?
+            .partial
+            .remove(&owner)
+            .unwrap_or_default();
+        let taken = names.page(args.before, &args.names);
+        if !args.last || taken.is_err() {
+            self.keep_names(owner, names)?;
+            return taken.map(|()| Vec::new());
         }
-        let entries = std::mem::take(&mut made.names).into_entries();
+        let entries = names.into_entries();
         let handles = self.recover_names(export, owner, caller.end, &lent, &entries, &mut made);
         // Held until here: the entries are in memory as long.
         lock(&self.table)?.held.release(owner);
         handles
+    }
+
+    /// Put back the partial NAMES of `owner`, unless its slot is gone.
+    fn keep_names(&self, owner: OwnerId, names: Names) -> Result<()> {
+        let mut table = lock(&self.table)?;
+        if table.held.held().iter().any(|turn| turn.owner == owner) {
+            table.partial.insert(owner, names);
+        }
+        Ok(())
     }
 
     /// Look up what the log of `owner`, which ends at `end`, names and made.
