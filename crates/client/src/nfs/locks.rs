@@ -11,7 +11,10 @@ use glidenfs_kernels::{
     opcode::OpCode,
     range::{Range, subtract},
 };
-use glidenfs_wire::status::{BAD_STATE, DENIED, OK};
+use glidenfs_wire::{
+    status::{BAD_STATE, DENIED, OK},
+    xdr::Status,
+};
 
 /// Every byte.
 pub const ALL: Range = Range {
@@ -28,6 +31,13 @@ pub(super) enum Locker {
     New(Stateid, ClientId, LockOwner),
     /// Its lock stateid.
     Existing(Stateid),
+}
+
+/// Whether a LOCKU refused with `status` had nothing left to do: its stateid
+/// went with an open closed meanwhile, and nothing of the range is recorded
+/// under it (`holds`).
+fn released_already(status: Status, holds: bool) -> bool {
+    status == BAD_STATE && !holds
 }
 
 /// The wire's offset and length of an inclusive range.
@@ -284,11 +294,13 @@ impl Request<'_> {
             // release was released first: nothing of the range is recorded
             // under it. Linux's `close` does not fail here either.
             Err(Error::Status { status, .. })
-                if status == BAD_STATE
-                    && !matches!(
+                if released_already(
+                    status,
+                    matches!(
                         client.view_any(open, |now, _| now.holds(owner, range)),
                         Ok(true)
-                    ) =>
+                    ),
+                ) =>
             {
                 return Ok(());
             }
@@ -310,5 +322,17 @@ impl Request<'_> {
             self.unlock_any(open, owner, ALL)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unlock_of_a_closed_opens_stateid_fails_only_with_something_held() {
+        assert!(released_already(BAD_STATE, false));
+        assert!(!released_already(BAD_STATE, true));
+        assert!(!released_already(DENIED, false));
     }
 }

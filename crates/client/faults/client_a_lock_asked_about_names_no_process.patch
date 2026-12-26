@@ -1,0 +1,14 @@
+F_GETLK names no process for a lock of this mount.
+lent: locked
+diff --git a/crates/client/src/mount/waits.rs b/crates/client/src/mount/waits.rs
+--- a/crates/client/src/mount/waits.rs
++++ b/crates/client/src/mount/waits.rs
+@@ -76,7 +76,7 @@ impl Programs {
+         let mut known = self.pids.iter();
+         known
+             .find(|((_, of), _)| *of == owner)
+-            .map_or(0, |(_, pid)| *pid)
++            .map_or(0, |_| 0)
+     }
+ 
+     /// Request `unique` is over.
