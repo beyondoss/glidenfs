@@ -20,12 +20,12 @@ index aaec6ce8..50db6d03 100644
          holders.sort_unstable_by_key(|(client, owner)| (client.0, owner.0));
          Self {
              grants: table.server.grants.clone(),
-diff --git a/crates/glidenfs/src/owner/mod.rs b/crates/glidenfs/src/owner/mod.rs
+diff --git a/crates/glidenfs/src/owner/table.rs b/crates/glidenfs/src/owner/table.rs
 index 0e7b31b8..dc3be043 100644
---- a/crates/glidenfs/src/owner/mod.rs
-+++ b/crates/glidenfs/src/owner/mod.rs
-@@ -392,12 +392,7 @@ impl Table {
-     fn owner_of(&self, client: ClientId) -> Option<OwnerId> {
+--- a/crates/glidenfs/src/owner/table.rs
++++ b/crates/glidenfs/src/owner/table.rs
+@@ -145,11 +145,6 @@ impl Table {
+     pub(super) fn owner_of(&self, client: ClientId) -> Option<OwnerId> {
          let mut peers = self.peers.iter();
          let connected = peers.find(|(_, peer)| peer.client == client);
 -        connected.map(|(owner, _)| *owner).or_else(|| {
@@ -37,4 +37,3 @@ index 0e7b31b8..dc3be043 100644
 +        connected.map(|(owner, _)| *owner)
      }
  }
- 

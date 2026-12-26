@@ -174,20 +174,8 @@ pub(crate) fn call(
         ),
         procedure::APPLY => apply(export, owners, &read(args)?, &principal, from, out),
         procedure::NAMES => {
-            let names: wire::NamesArgs<'_> = read(args)?;
-            // Before anything is taken: the last page answers with a handle
-            // for each CREATE of all the pages, and is sent again.
-            let listed = usize::try_from(names.before)
-                .unwrap_or(usize::MAX)
-                .saturating_add(names.names.len());
-            if names.last && listed.saturating_mul(KNOWN) > room(out) {
-                NO_ROOM_FOR_NAMES.bump("owner_names_put_off", &"no large buffer for the handles");
-                return answer::<()>(out, Err(DELAY));
-            }
-            match owners.names(export, &names, &principal, from) {
-                Ok(made) => names_made(out, &made),
-                Err(status) => answer::<()>(out, Err(status)),
-            }
+            let page: wire::NamesArgs<'_> = read(args)?;
+            names(export, owners, &page, &principal, from, out)
         }
         procedure::SYNC => {
             let sync = read(args)?;
@@ -230,5 +218,29 @@ pub(crate) fn call(
             answer(out, owners.renew(export, &renew, &principal, from))
         }
         _ => answer::<()>(out, Err(NOTSUPP)),
+    }
+}
+
+/// One page of NAMES.
+fn names(
+    export: &Export,
+    owners: &Ownership,
+    page: &wire::NamesArgs<'_>,
+    principal: &Principal,
+    from: From,
+    out: &mut Output,
+) -> Coded<()> {
+    // Before anything is taken: the last page answers with a handle for each
+    // CREATE of all the pages, and is sent again.
+    let listed = usize::try_from(page.before)
+        .unwrap_or(usize::MAX)
+        .saturating_add(page.names.len());
+    if page.last && listed.saturating_mul(KNOWN) > room(out) {
+        NO_ROOM_FOR_NAMES.bump("owner_names_put_off", &"no large buffer for the handles");
+        return answer::<()>(out, Err(DELAY));
+    }
+    match owners.names(export, page, principal, from) {
+        Ok(made) => names_made(out, &made),
+        Err(status) => answer::<()>(out, Err(status)),
     }
 }

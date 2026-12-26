@@ -1,7 +1,7 @@
 SYNC answers before what the owner wrote is on disk.
 ownercut: --seeds 1 --cuts 200 --groups 40 --jobs 8
---- a/crates/glidenfs/src/owner/mod.rs
-+++ b/crates/glidenfs/src/owner/mod.rs
+--- a/crates/glidenfs/src/owner/durable.rs
++++ b/crates/glidenfs/src/owner/durable.rs
 @@ -775,7 +775,6 @@
      /// write out what it wrote, then move its mark. A file is forgotten only
      /// once the mark that covers it is on disk.

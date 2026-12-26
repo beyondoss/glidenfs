@@ -2,10 +2,10 @@ A renewal that names a grant gone still renews the lease first.
 verus: refused
 client: link::tests::a_renewal_that_names_a_grant_gone_renews_nothing
 tests: scenarios::renewal_of_a_grant_gone
-diff --git a/crates/kernels/src/ownership/holder.rs b/crates/kernels/src/ownership/holder.rs
+diff --git a/crates/kernels/src/ownership/holder/answers.rs b/crates/kernels/src/ownership/holder/answers.rs
 index 83773875..1e556548 100644
---- a/crates/kernels/src/ownership/holder.rs
-+++ b/crates/kernels/src/ownership/holder.rs
+--- a/crates/kernels/src/ownership/holder/answers.rs
++++ b/crates/kernels/src/ownership/holder/answers.rs
 @@ -502,6 +502,9 @@ pub fn renewed(recalled: &Vec<GrantId>, stale: &Vec<GrantId>, sent: Millis, gene
          stale@.len() > 0 ==> result@.len() == stale@.len() + recalled@.len(),
  {
