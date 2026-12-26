@@ -68,10 +68,7 @@ impl Ownership {
             .touched
             .retain(|owner, _| server.logs.iter().any(|l| l.owner == *owner));
         table
-            .held
-            .retain(|owner| server.logs.iter().any(|l| l.owner == *owner));
-        table
-            .replays
+            .marks
             .retain(|owner, _| server.logs.iter().any(|l| l.owner == *owner));
         table
             .stuck
@@ -136,18 +133,18 @@ impl Ownership {
     }
 
     /// An owner whose log has gone leaves nothing of it behind: no ids it
-    /// made, no repeat under way, no mark. One that comes again starts as any
+    /// made, no mark. One that comes again starts as any
     /// new owner.
     fn forget(&self, owner: OwnerId) -> Result<()> {
         lock(&self.applying)?.remove(&owner);
         self.reached.drop_owner(owner);
         let store = lock(&self.store)?;
         // Checked under the store's lock: a new grant makes its file after.
-        let back = {
-            let mut table = lock(&self.table)?;
-            table.partial.remove(&owner);
-            table.server.logs.iter().any(|log| log.owner == owner)
-        };
+        let back = lock(&self.table)?
+            .server
+            .logs
+            .iter()
+            .any(|log| log.owner == owner);
         if !back {
             store.remove_mark(owner).map_err(|e| {
                 report(format_args!("an owner's mark not removed: {e}"));

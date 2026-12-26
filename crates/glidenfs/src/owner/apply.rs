@@ -1,36 +1,26 @@
-//! NAMES and APPLY: an owner's log, one change at a time, and after a restart
-//! its names first.
+//! APPLY: an owner's log, one change at a time, each with what the holder
+//! decided the server does with it ([`wire::Redo`]).
 use super::{
     Ownership,
-    applied::{Made, Recovery},
-    calls::{From, attested, position},
-    replay::{NameChange, Names},
+    applied::Made,
+    calls::{From, position},
+    replay::touch,
 };
 use crate::{
     core::ObjectId,
     export::Export,
-    report::Counter,
-    status::{DELAY, DQUOT, GRACE, INVAL, IO, NO_SPACE, SERVERFAULT, STALE},
+    status::{DELAY, DQUOT, NO_SPACE, SERVERFAULT, STALE},
     sync::lock,
-    volume::{Lent, Placed, Placing, redo::Handles, redo::Recovering},
+    volume::{Lent, Placed, Placing},
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, Millis, Node, OwnerId, Position, Principal,
-    redo::{self, Cause, Class, Reached, Redo, Replay},
+    Boot, GrantId, Node, OwnerId, Position,
+    redo::{self, Cause, Class, Reached},
     room::{Disk, takes},
     server::{Event, Reply},
 };
 use glidenfs_wire::owner as wire;
-use std::{collections::BTreeMap, sync::Arc};
-
-/// First pages of NAMES told to wait for others to finish.
-static NAMES_PUT_OFF: Counter = Counter::new();
-/// CREATEs and first pages of NAMES told to wait: their sandbox or the export
-/// holds all the creates it may that no SYNC has named as known.
-static TOLD_PUT_OFF: Counter = Counter::new();
-/// NAMES that name a position no holder's log reaches.
-static NAMES_TOO_FAR: Counter = Counter::new();
 
 /// What a change the kernel tells to run does.
 enum Planned {
@@ -84,228 +74,21 @@ impl std::convert::From<Status> for Stopped {
     }
 }
 
-/// Where one change of a log falls.
-struct Turn {
-    /// The folder lent to it: only the next change of the log has one.
-    folder: Option<Node>,
-    /// What the names said, while the repeat lasts.
-    recovery: Option<Arc<Recovery>>,
-    redo: Redo,
-    /// Where the repeat stands after it.
-    after: Replay,
-}
-
 impl Ownership {
-    /// Take a page of the names a holder sends after a restart. The last page
-    /// looks up what they made and says where the repeat stands.
-    pub(super) fn names(
-        &self,
-        export: &Export,
-        args: &wire::NamesArgs<'_>,
-        principal: &glidenfs_kernels::admission::Principal,
-        from: From,
-    ) -> Result<Handles> {
-        let caller = self.caller(export, args.session, principal, from)?;
-        let owner = caller.owner;
-        let lent: Vec<(GrantId, Node)> = {
-            let table = lock(&self.table)?;
-            if !table.server.replaying(owner) {
-                return Err(INVAL);
-            }
-            table
-                .server
-                .grants
-                .iter()
-                .filter(|grant| grant.owner == owner)
-                .map(|grant| (grant.number, grant.node.clone()))
-                .collect()
-        };
-        let log = self.log_of(owner)?;
-        let mut made = self.current_log(&log, &caller, from)?;
-        made.charged_to(&self.told, attested(principal)?);
-        // Held for as long as the names, or what is made of them, are in
-        // memory: all but a first page that is also the last and names
-        // nothing. Asked before anything is changed.
-        if !args.last || (args.before == 0 && !args.names.is_empty()) {
-            let sandbox = attested(principal)?;
-            if args.before == 0 && !self.told.may_name(sandbox)? {
-                return Err(put_off(owner));
-            }
-            let now = self.now();
-            if !lock(&self.table)?.claim_names(owner, sandbox, now) {
-                NAMES_PUT_OFF.bump(
-                    "owner_names_over_budget",
-                    &format_args!("owner {:032x}", owner.0),
-                );
-                return Err(DELAY);
-            }
-        }
-        // Sent from the start: what was made of them before counts no more.
-        if args.before == 0 {
-            let now = self.now();
-            lock(&self.table)?.drop_replay(owner, now);
-        }
-        // Out of the table while the page is read, so that none of that is done
-        // under its lock. One whose slot was taken back finds nothing here, and
-        // is told its count is wrong.
-        let mut names = lock(&self.table)?
-            .partial
-            .remove(&owner)
-            .unwrap_or_default();
-        let taken = names.page(args.before, &args.names);
-        if !args.last || taken.is_err() {
-            self.keep_names(owner, names)?;
-            return taken.map(|()| Vec::new());
-        }
-        // The entries are in memory until the lookups return, however long the
-        // disk takes, and the slot is theirs as long. A later page whose slot
-        // was taken back while it was read is dropped, as `keep_names` does.
-        if args.before != 0 || !args.names.is_empty() {
-            let now = self.now();
-            let mut table = lock(&self.table)?;
-            let lease = table.server.lease;
-            if !table.held.work(owner, now, lease) {
-                return Err(if args.before == 0 { DELAY } else { INVAL });
-            }
-        }
-        let entries = names.into_entries();
-        crate::seam::during_recovery();
-        let looked = self.recover_names(export, owner, caller.end, &lent, &entries, &mut made);
-        drop(entries);
-        self.looked(owner, &mut made, looked)
-    }
-
-    /// The names are looked up: the repeat is under way, and its owner keeps
-    /// its slot for it, unless there is nothing to repeat or the lookup failed.
-    fn looked(
-        &self,
-        owner: OwnerId,
-        made: &mut Made,
-        looked: Result<(Recovery, Handles)>,
-    ) -> Result<Handles> {
-        let now = self.now();
-        let mut table = lock(&self.table)?;
-        let (recovery, handles) = match looked {
-            Ok(looked) => looked,
-            Err(e) => {
-                table.held.release(owner);
-                return Err(e);
-            }
-        };
-        let repeat = redo::ran(recovery.from, table.applied(owner));
-        table.step(Event::Named { owner }, now);
-        made.repeat = Some(repeat);
-        if repeat == Replay::Over {
-            table.replays.remove(&owner);
-            table.held.release(owner);
-        } else {
-            table.replays.insert(owner, Arc::new(recovery));
-            table.held.renew(owner, now);
-        }
-        Ok(handles)
-    }
-
-    /// A change of a repeat ran, or ended the owner's log: the slot goes on for
-    /// another lease, or what the repeat keeps is dropped.
-    fn repeated(&self, owner: OwnerId, repeat: Replay, failed: bool) -> Result<()> {
-        let now = self.now();
-        let mut table = lock(&self.table)?;
-        if failed || repeat == Replay::Over {
-            if table.replays.remove(&owner).is_some() {
-                table.held.release(owner);
-            }
-        } else if table.replays.contains_key(&owner) {
-            table.held.renew(owner, now);
-        }
-        Ok(())
-    }
-
-    /// Put back the partial NAMES of `owner`, unless its slot is gone.
-    fn keep_names(&self, owner: OwnerId, names: Names) -> Result<()> {
-        let mut table = lock(&self.table)?;
-        if table.held.held().iter().any(|turn| turn.owner == owner) {
-            table.partial.insert(owner, names);
-        }
-        Ok(())
-    }
-
-    /// Look up what the log of `owner`, which ends at `end`, names and made.
-    fn recover_names(
-        &self,
-        export: &Export,
-        owner: OwnerId,
-        end: u64,
-        lent: &[(GrantId, Node)],
-        entries: &BTreeMap<u64, NameChange>,
-        made: &mut Made,
-    ) -> Result<(Recovery, Handles)> {
-        if !made.restored {
-            export.volume.restore_kept(owner.0, made)?;
-        }
-        // Before anything is repeated: what the mark says past the holder's log
-        // is of changes that are gone.
-        let mark = lock(&self.store)?
-            .mark_within(owner, Position(end))
-            .map_err(|e| {
-                crate::report::report(format_args!("an owner's mark not read: {e}"));
-                IO
-            })?;
-        if let Some(last) = entries.keys().next_back() {
-            let applied = lock(&self.table)?.applied(owner);
-            if !redo::names_within(Position(*last), mark.position, applied) {
-                NAMES_TOO_FAR.bump(
-                    "owner_names_too_far",
-                    &format_args!("owner {:032x}: position {last}", owner.0),
-                );
-                return Err(INVAL);
-            }
-        }
-        let recovering = Recovering {
-            core: &export.core,
-            owners: self,
-            owner: owner.0,
-            lent,
-        };
-        export
-            .volume
-            .recover(&recovering, entries, made, mark.position)
-    }
-
-    fn turn(
-        &self,
-        owner: OwnerId,
-        number: GrantId,
-        seq: Position,
-        class: Class,
-        made: &Made,
-    ) -> Result<Turn> {
+    /// The folder lent to the change at `seq` of `owner`'s log: only the next
+    /// change of the log has one.
+    fn lent_to_next(&self, owner: OwnerId, number: GrantId, seq: Position) -> Result<Option<Node>> {
         let table = lock(&self.table)?;
-        // Asked before anything is placed; the kernel refuses the change too,
-        // for one whose names are dropped from here on.
-        if table.server.wants_names(owner) {
-            return Err(GRACE);
-        }
-        let recovery = table.replays.get(&owner).map(Arc::clone);
         let server = &table.server;
         let next = server
             .logs
             .iter()
             .any(|log| log.owner == owner && log.applied.0.checked_add(1) == Some(seq.0));
-        let folder = server
+        Ok(server
             .grants
             .iter()
             .find(|grant| next && grant.number == number && grant.owner == owner)
-            .map(|grant| grant.node.clone());
-        let (after, redo) = match made.repeat {
-            Some(repeat) => redo::step(repeat, class, seq),
-            None => (Replay::Over, Redo::Run),
-        };
-        Ok(Turn {
-            folder,
-            recovery,
-            redo,
-            after,
-        })
+            .map(|grant| grant.node.clone()))
     }
 
     /// A change the machine could not run yet is not taken: the holder sends
@@ -365,14 +148,14 @@ impl Ownership {
         let owner = caller.owner;
         let log = self.log_of(owner)?;
         let mut made = self.current_log(&log, &caller, from)?;
-        let sandbox = attested(principal)?;
-        self.open_log(export, owner, sandbox, &mut made)?;
+        if !made.restored {
+            export.volume.restore_kept(owner.0, &mut made)?;
+        }
         let number = GrantId(args.grant.0);
         let seq = Position(args.at.seq.0);
-        let (names, class) = kind_of(&args.change);
-        let turn = self.turn(owner, number, seq, class, &made)?;
-        self.admit_create(owner, sandbox, &turn, &args.change, &made)?;
-        let mut lent = turn.folder.as_ref().map(|folder| Lent {
+        let class = class_of(&args.change);
+        let folder = self.lent_to_next(owner, number, seq)?;
+        let mut lent = folder.as_ref().map(|folder| Lent {
             core: &export.core,
             owners: self,
             folder,
@@ -381,13 +164,12 @@ impl Ownership {
             made: &mut made,
             at: seq.0,
             time: args.time,
-            recovery: turn.recovery.as_deref(),
-            redo: turn.redo,
+            redo: args.redo,
             moved: Vec::new(),
         });
         // Placed before the kernel is told: not knowing where a file is must
         // end nothing.
-        let planned = match planned(export, turn.redo, lent.as_ref(), &args.change)? {
+        let planned = match planned(export, lent.as_ref(), &args.change)? {
             Where::Unplaced => return Ok(Ran::Unplaced { at: args.at }),
             Where::Known(planned) => planned,
         };
@@ -398,7 +180,7 @@ impl Ownership {
                 let ran = match (lent.as_mut(), planned) {
                     (Some(lent), Some(planned)) => planned
                         .map_err(Stopped::from)
-                        .and_then(|planned| self.run(export, lent, args, planned, names.as_ref())),
+                        .and_then(|planned| self.run(export, lent, args, planned)),
                     _ => Err(Stopped::from(STALE)),
                 };
                 if let Err(stopped) = &ran
@@ -416,59 +198,15 @@ impl Ownership {
             }
             reply => return not_next(reply, caller.boot, again(&made, &args.change, seq)),
         };
-        made.repeat = made.repeat.map(|_| redo::ran(turn.after, seq));
+        made.applied(seq);
         if let Err(status) = &ran {
-            let folder = turn.folder.as_ref();
-            super::refusal::report_failed(owner, folder, seq.0, &args.change, *status);
+            super::refusal::report_failed(owner, folder.as_ref(), seq.0, &args.change, *status);
         }
         lock(&self.table)?.stuck.remove(&owner);
         let took = ran.is_ok().then_some((number, took));
         // What it took leaves its grant's room in the step that counts it run.
-        let failed = ran.is_err();
         let outcome = self.finished(export, owner, seq, &args.change, took, ran)?;
-        if let Some(repeat) = made.repeat {
-            self.repeated(owner, repeat, failed)?;
-        }
         Ok(outcome.booted(caller.boot))
-    }
-
-    /// What a log needs before a change: where its creates are counted, and
-    /// the files an earlier instance kept for it.
-    fn open_log(
-        &self,
-        export: &Export,
-        owner: OwnerId,
-        sandbox: Principal,
-        made: &mut Made,
-    ) -> Result<()> {
-        made.charged_to(&self.told, sandbox);
-        if !made.restored {
-            export.volume.restore_kept(owner.0, made)?;
-        }
-        Ok(())
-    }
-
-    /// A CREATE that would run and be told apart past a budget is not taken:
-    /// the holder sends it again, once a SYNC has named some as known.
-    fn admit_create(
-        &self,
-        owner: OwnerId,
-        sandbox: Principal,
-        turn: &Turn,
-        change: &wire::Change<'_>,
-        made: &Made,
-    ) -> Result<()> {
-        let wire::Change::Create { id, .. } = *change else {
-            return Ok(());
-        };
-        // Not the next, or nothing new would be put in.
-        if turn.folder.is_none() || turn.redo == Redo::Skip || made.get(id.0).is_some() {
-            return Ok(());
-        }
-        if self.told.may_tell(made.told(), sandbox)? {
-            return Ok(());
-        }
-        Err(put_off(owner))
     }
 
     /// Tell the kernel a change came: whether it is to run.
@@ -542,7 +280,6 @@ impl Ownership {
         lent: &mut Lent<'_>,
         args: &wire::ApplyArgs<'_>,
         planned: Planned,
-        names: Option<&NameChange>,
     ) -> std::result::Result<Option<ObjectId>, Stopped> {
         let placed = match planned {
             Planned::Run(placed) => placed,
@@ -554,8 +291,7 @@ impl Ownership {
                 });
             }
         };
-        if let Some(names) = names {
-            let touch = names.touch(|id| lent.made.get(id));
+        if let Some(touch) = touch(&args.change, |id| lent.made.get(id)) {
             if lent.made.must_mark(&touch) {
                 let before = Position(lent.at - 1);
                 // Before the change: nothing of it is done if this fails, and
@@ -609,14 +345,6 @@ impl Ownership {
     }
 }
 
-fn put_off(owner: OwnerId) -> Status {
-    TOLD_PUT_OFF.bump(
-        "owner_creates_over_budget",
-        &format_args!("owner {:032x}", owner.0),
-    );
-    DELAY
-}
-
 /// Where a change's objects are.
 enum Where {
     /// One of them is not known.
@@ -627,13 +355,12 @@ enum Where {
 
 fn planned(
     export: &Export,
-    redo: Redo,
     lent: Option<&Lent<'_>>,
     change: &wire::Change<'_>,
 ) -> Result<Where> {
     let planned = match lent {
         None => None,
-        Some(_) if redo == Redo::Skip => Some(Ok(Planned::Skip)),
+        Some(lent) if matches!(lent.redo, wire::Redo::Skip {}) => Some(Ok(Planned::Skip)),
         Some(lent) => match export.volume.place(lent, change) {
             Ok(Placing::Unplaced) => return Ok(Where::Unplaced),
             Ok(Placing::At(placed)) => Some(Ok(Planned::Run(placed))),
@@ -645,16 +372,14 @@ fn planned(
     Ok(Where::Known(planned))
 }
 
-/// What a change takes and leaves by name, and how it is run again. One that
-/// cannot be read fails where it is placed.
-fn kind_of(change: &wire::Change<'_>) -> (Option<NameChange>, Class) {
-    let class = match change {
+/// Whether running a change again ends as running it once.
+fn class_of(change: &wire::Change<'_>) -> Class {
+    match change {
         wire::Change::Write { .. } | wire::Change::Setattr { .. } | wire::Change::Skipped {} => {
             Class::Data
         }
         _ => Class::Names,
-    };
-    (NameChange::of(change).ok().flatten(), class)
+    }
 }
 
 /// A change that ran, before it is given its boot.
@@ -698,32 +423,6 @@ fn not_next(reply: Reply, boot: u64, made: Option<(wire::Made, ObjectId)>) -> Re
             status: Status(errno),
         }),
         Reply::Wait => Err(DELAY),
-        Reply::NamesWanted => Err(GRACE),
         _ => Err(STALE),
-    }
-}
-
-impl super::Table {
-    /// How much of `owner`'s log has run.
-    fn applied(&self, owner: OwnerId) -> Position {
-        let log = self.server.logs.iter().find(|log| log.owner == owner);
-        log.map_or(Position(0), |log| log.applied)
-    }
-
-    /// Whether `owner`, of `sandbox`, has a slot for its names. One that has
-    /// to wait, whatever for, is forgiven for a bounded time, and the kernel
-    /// hears of it.
-    fn claim_names(&mut self, owner: OwnerId, sandbox: Principal, now: Millis) -> bool {
-        let claimed = self.held.claim(owner, sandbox, now, self.server.lease);
-        if !claimed && self.held.forgive(owner, now, self.server.lease) {
-            self.step(Event::Queued { owner }, now);
-        }
-        claimed
-    }
-
-    /// What was made of `owner`'s names is dropped, and they are wanted again.
-    pub(super) fn drop_replay(&mut self, owner: OwnerId, now: Millis) {
-        self.replays.remove(&owner);
-        self.step(Event::Dropped { owner }, now);
     }
 }

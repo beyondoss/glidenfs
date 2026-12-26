@@ -125,7 +125,6 @@ thread_local! {
     static AFTER_OPEN_GRANT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static UNDER_SETATTR_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static BEFORE_RECORD: RefCell<Option<Hook>> = const { RefCell::new(None) };
-    static DURING_RECOVERY: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static BEFORE_LOG: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static SITE: RefCell<Option<SiteHook>> = const { RefCell::new(None) };
 }
@@ -156,7 +155,6 @@ enum Slot {
     AfterOpenGrant,
     UnderSetattrLock,
     BeforeRecord,
-    DuringRecovery,
     BeforeLog,
     Site,
 }
@@ -180,7 +178,6 @@ impl Drop for Armed {
             Slot::AfterOpenGrant => AFTER_OPEN_GRANT.with(|armed| *armed.borrow_mut() = None),
             Slot::UnderSetattrLock => UNDER_SETATTR_LOCK.with(|armed| *armed.borrow_mut() = None),
             Slot::BeforeRecord => BEFORE_RECORD.with(|armed| *armed.borrow_mut() = None),
-            Slot::DuringRecovery => DURING_RECOVERY.with(|armed| *armed.borrow_mut() = None),
             Slot::BeforeLog => BEFORE_LOG.with(|armed| *armed.borrow_mut() = None),
             Slot::Site => SITE.with(|armed| *armed.borrow_mut() = None),
         }
@@ -197,20 +194,6 @@ pub(crate) fn arm_before_record(hook: impl FnOnce() + 'static) -> Armed {
 /// Called before the recovery records are written.
 pub(crate) fn before_record() {
     if let Some(hook) = BEFORE_RECORD.with(|armed| armed.borrow_mut().take()) {
-        hook();
-    }
-}
-
-/// Run `hook` once, in the next last page of NAMES on this thread, while the
-/// server holds its entries and looks them up.
-pub(crate) fn arm_during_recovery(hook: impl FnOnce() + 'static) -> Armed {
-    DURING_RECOVERY.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
-    Armed(Slot::DuringRecovery)
-}
-
-/// Called by NAMES before it looks up what the log names.
-pub(crate) fn during_recovery() {
-    if let Some(hook) = DURING_RECOVERY.with(|armed| armed.borrow_mut().take()) {
         hook();
     }
 }

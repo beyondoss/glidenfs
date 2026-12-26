@@ -7,7 +7,7 @@ use super::staged::staged_name;
 use super::*;
 use crate::owner::{
     Ownership,
-    applied::{Made, Recovery},
+    applied::Made,
     parents::Changed,
 };
 use crate::status::{EXIST, INVAL, NOENT, NOTDIR, SERVERFAULT, STALE};
@@ -15,7 +15,7 @@ use disk::entry::Staged;
 use glidenfs_kernels::ownership::{
     GrantId, Node, OwnerId, is_covered,
     parents::{Reach, reach},
-    redo::{Did, Found, Redo, found},
+    redo::{Did, Found, found},
 };
 use glidenfs_state::Moved;
 use glidenfs_wire::owner as wire;
@@ -81,10 +81,8 @@ pub(crate) struct Lent<'a> {
     /// When the program made it: what it changed is given this time, so that
     /// a file looks the same before and after it is given back.
     pub time: glidenfs_wire::attr::Time,
-    /// What the names sent after a restart said.
-    pub recovery: Option<&'a Recovery>,
-    /// What this change does, of a repeat.
-    pub redo: Redo,
+    /// What the holder decided the server does with this change.
+    pub redo: wire::Redo<'a>,
     /// What it moved on the disk, for State to hear of.
     pub moved: Vec<Moved<ObjectId>>,
 }
@@ -180,7 +178,9 @@ impl Volume {
         }
         // Noted before anything is done: a change that fails half way moved it.
         Self::touches(lent, change, &placed);
-        if lent.redo == Redo::Check && self.did(lent, change, &placed)? == Did::Done {
+        if matches!(lent.redo, wire::Redo::Check { .. })
+            && self.did(lent, change, &placed)? == Did::Done
+        {
             return self.settled(lent, change, placed);
         }
         let server = AsServer::server();
@@ -210,7 +210,6 @@ impl Volume {
             } => {
                 let name = component(name.0)?;
                 let (folder, dir) = Self::folder(first()?)?;
-                lent.made.room()?;
                 let mark = made_value(lent.owner, id.0);
                 let at: (ObjectId, &File) = (folder, &dir);
                 let pin = self.create_whole(at, name, new, (mode, uid, gid), &mark)?;
@@ -629,8 +628,11 @@ impl Volume {
     fn missing(lent: &Lent<'_>, id: Option<u64>) -> Result<Located> {
         // What a handle names is gone only if a later change removed it: nothing
         // else reaches a lent folder.
-        let removed = lent.redo != Redo::Run
-            && id.is_none_or(|id| lent.recovery.is_some_and(|r| r.gone.contains(&id)));
+        let removed = match lent.redo {
+            wire::Redo::Run {} => false,
+            wire::Redo::IfThere { gone } => id.is_none() || gone,
+            wire::Redo::Skip {} | wire::Redo::Check { .. } => id.is_none(),
+        };
         match found(false, removed) {
             Found::Skip => Ok(Located::Gone),
             Found::Use | Found::Fail => {

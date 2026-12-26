@@ -3,7 +3,7 @@
 //! that have been silent too long (`ownership::expiry`). What the server had
 //! stays; what a holder had not sent is lost, and every end is reported.
 use super::Ownership;
-use crate::{core::Core, report::Counter, sync::lock, xdr::Result};
+use crate::{core::Core, sync::lock, xdr::Result};
 use crate::{core::ObjectId, export::Export};
 #[cfg(test)]
 use glidenfs_kernels::ownership::server::Cooled;
@@ -15,9 +15,6 @@ use glidenfs_kernels::ownership::{
 };
 use glidenfs_state::ClientId;
 use std::collections::{BTreeSet, HashMap, HashSet};
-
-/// Partial NAMES and repeats dropped for not going on.
-static NAMES_DROPPED: Counter = Counter::new();
 
 /// One owner's hidden names, each with its file.
 type Hidden = (OwnerId, Vec<(Vec<u8>, ObjectId)>);
@@ -155,7 +152,6 @@ impl Ownership {
 
     fn look_over(&self, core: &Core) -> Result<()> {
         self.end_grace(core)?;
-        self.drop_stale_names()?;
         // Who has something here, and the client it speaks through: asked of
         // State once the table is unlocked.
         let owners: Vec<(OwnerId, Option<ClientId>, Millis)> = {
@@ -188,37 +184,6 @@ impl Ownership {
             Self::effects(&mut table, &proceed, true)
         };
         self.apply(core, effects)?;
-        Ok(())
-    }
-
-    /// Drop what has been held for a lease: partial NAMES, whose holder is
-    /// told its count is wrong and starts again from the first page, and a
-    /// repeat that has run nothing in a lease, or has had its slot as long as
-    /// it may (`Turns`' `HOLD_LEASES`), whose holder is told GRACE and sends
-    /// its names again. The log is not asked for, so an owner that keeps
-    /// it busy keeps no slot. One whose last page the server is working on
-    /// keeps it (`Turns::work`).
-    fn drop_stale_names(&self) -> Result<()> {
-        let now = self.now();
-        let stale = {
-            let mut table = lock(&self.table)?;
-            let lease = table.server.lease;
-            let stale = table.held.stale(now, lease);
-            for &owner in &stale {
-                table.held.release(owner);
-                table.partial.remove(&owner);
-                if table.replays.contains_key(&owner) {
-                    table.drop_replay(owner, now);
-                }
-            }
-            stale
-        };
-        for owner in stale {
-            NAMES_DROPPED.bump(
-                "owner_names_dropped",
-                &format_args!("owner {:032x}: idle for a lease, or out of time", owner.0),
-            );
-        }
         Ok(())
     }
 }

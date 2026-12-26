@@ -5,11 +5,11 @@ use super::{
     calls::{From, Greeting},
 };
 use crate::{
+    core::ObjectId,
     export::Export,
     limits::BUFFER,
     session::{Bindings, SysCred},
-    status::{DELAY, NOTSUPP},
-    volume::redo::Handles,
+    status::NOTSUPP,
     xdr::Input,
     xdr::Output,
 };
@@ -24,25 +24,18 @@ use glidenfs_wire::{
 /// the one entry that may pass the line: a name and a link's text at their
 /// longest.
 const AROUND: usize = 8192;
-/// The bytes of one handle in NAMES' results.
-const KNOWN: usize = 8 + 4 + 32;
-
 /// The bytes a list in a reply may take without growing the buffer under it,
 /// which is counted at its first size.
 pub(super) fn room(out: &Output) -> usize {
     out.0.capacity().max(BUFFER) - AROUND
 }
 
-/// NAMES pages refused because no buffer could be lent for the last one's
-/// results.
-static NO_ROOM_FOR_NAMES: crate::report::Counter = crate::report::Counter::new();
-
 /// Whether `number` is a procedure an owner may call.
 pub(crate) fn has(number: u32) -> bool {
     number <= procedure::WOKE
         || matches!(
             number,
-            procedure::ADOPT | procedure::RENEW | procedure::NAMES
+            procedure::ADOPT | procedure::RENEW | procedure::FIND
         )
 }
 
@@ -84,13 +77,14 @@ fn hello(
             owner,
             applied,
             held,
-            restarted,
+            mark,
         }) => {
             bindings.owner = Some(owner);
-            Answer::Done(if restarted {
-                wire::Hello::Restarted { applied, held }
-            } else {
-                wire::Hello::Welcome { applied, held }
+            Answer::Done(wire::Hello::Welcome {
+                applied,
+                held,
+                instance: owners.instance,
+                mark,
             })
             .encode(out)
         }
@@ -101,18 +95,6 @@ fn hello(
         Ok(Greeting::Failed { at, status }) => Answer::<()>::Failed { at, status }.encode(out),
         Err(status) => answer::<()>(out, Err(status)),
     }
-}
-
-fn names_made(out: &mut Output, made: &Handles) -> Coded<()> {
-    let known = made
-        .iter()
-        .map(|(id, object)| wire::Known {
-            id: *id,
-            handle: Bytes(&object[..]),
-        })
-        .collect();
-    let made = wire::List::new(known).ok_or(Malformed)?;
-    Answer::Done(wire::NamesMade { made }).encode(out)
 }
 
 fn apply(
@@ -173,9 +155,12 @@ pub(crate) fn call(
             out,
         ),
         procedure::APPLY => apply(export, owners, &read(args)?, &principal, from, out),
-        procedure::NAMES => {
-            let page: wire::NamesArgs<'_> = read(args)?;
-            names(export, owners, &page, &principal, from, out)
+        procedure::FIND => {
+            let page: wire::FindArgs<'_> = read(args)?;
+            match owners.find(export, &page, &principal, from) {
+                Ok(found) => found_reply(out, &found),
+                Err(status) => answer::<()>(out, Err(status)),
+            }
         }
         procedure::SYNC => {
             let sync = read(args)?;
@@ -221,26 +206,15 @@ pub(crate) fn call(
     }
 }
 
-/// One page of NAMES.
-fn names(
-    export: &Export,
-    owners: &Ownership,
-    page: &wire::NamesArgs<'_>,
-    principal: &Principal,
-    from: From,
-    out: &mut Output,
-) -> Coded<()> {
-    // Before anything is taken: the last page answers with a handle for each
-    // CREATE of all the pages, and is sent again.
-    let listed = usize::try_from(page.before)
-        .unwrap_or(usize::MAX)
-        .saturating_add(page.names.len());
-    if page.last && listed.saturating_mul(KNOWN) > room(out) {
-        NO_ROOM_FOR_NAMES.bump("owner_names_put_off", &"no large buffer for the handles");
-        return answer::<()>(out, Err(DELAY));
-    }
-    match owners.names(export, page, principal, from) {
-        Ok(made) => names_made(out, &made),
-        Err(status) => answer::<()>(out, Err(status)),
-    }
+/// A page of handles is at most 40 bytes an item, so that it fits a small
+/// buffer and is never asked again for want of one.
+const _: () = assert!(wire::FINDS * 40 <= BUFFER - AROUND);
+
+fn found_reply(out: &mut Output, found: &[Option<ObjectId>]) -> Coded<()> {
+    let handles = found
+        .iter()
+        .map(|object| object.as_ref().map(|object| Bytes(&object[..])))
+        .collect();
+    let handles = wire::List::new(handles).ok_or(Malformed)?;
+    Answer::Done(wire::Found { handles }).encode(out)
 }
