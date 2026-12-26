@@ -340,10 +340,10 @@ impl Owned {
                 go(w, Action::Deliver(msg));
             }
         }
-        go(w, Action::Try);
+        go(w, Action::Try(0));
         // A move that reads its name in a step of its own asks in the next.
         if s.raced {
-            go(w, Action::Try);
+            go(w, Action::Try(0));
         }
         for owner in lapsed(w) {
             go(w, Action::Lapse(owner));
@@ -791,7 +791,12 @@ impl Model for Owned {
         let owners: BTreeSet<u64> = w.hidden().map(|(owner, _)| owner).collect();
         out.extend(owners.into_iter().map(Action::Sweep));
         if w.waiting.is_some() {
-            out.push(Action::Try);
+            let ways = if self.0.unplaced && self.0.indexed {
+                3u8.pow(w.server.grants.len() as u32)
+            } else {
+                1
+            };
+            out.extend((0..ways).map(Action::Try));
         } else {
             let todo = self
                 .0

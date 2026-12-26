@@ -39,6 +39,16 @@ pub struct Indexed {
     pub holds: bool,
 }
 
+/// What one grant's index answers of a file: `whole`, its walk has ended;
+/// `listed`, the file is in it. A walk not ended rules nothing out.
+pub fn answer(whole: bool, listed: bool) -> (result: Indexed)
+    ensures
+        result.complete == whole,
+        result.holds == (whole && listed),
+{
+    Indexed { complete: whole, holds: whole && listed }
+}
+
 /// Whether the file must be taken to lie under the grant.
 pub open spec fn needs(index: Indexed) -> bool {
     !index.complete || index.holds

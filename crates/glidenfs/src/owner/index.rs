@@ -15,7 +15,7 @@ use super::{Ownership, Table};
 use crate::{core::ObjectId, export::Export, report::Counter, sync::lock, xdr::Result};
 use glidenfs_kernels::ownership::{
     GrantId, Node, OwnerId, Principal, is_covered,
-    parents::{Indexed, index_room, places},
+    parents::{Indexed, answer, index_room, places},
     server::Grant,
 };
 use std::{
@@ -44,6 +44,18 @@ enum State {
     Over,
 }
 
+/// One step of a walk, taken out to be read without the lock.
+pub(crate) struct Step {
+    grant: Grant,
+    todo: Option<Vec<ObjectId>>,
+    most: usize,
+    slice: usize,
+}
+
+/// What a step read: the folders still to read and the inodes found. `None`
+/// for a folder of more names than an index holds.
+pub(crate) type Walked = Result<Option<(Vec<ObjectId>, Vec<u64>)>>;
+
 struct Index {
     principal: Principal,
     state: State,
@@ -61,6 +73,8 @@ pub(crate) struct Indexes {
     grants: HashMap<u64, Index>,
     /// The most inodes of one index; the budget of all is `FULL` of these.
     pub(crate) most: usize,
+    /// About how many names one step of a walk reads.
+    pub(crate) slice: usize,
     /// Indexes given up for want of room.
     pub(crate) refused: Counter,
 }
@@ -70,6 +84,7 @@ impl Default for Indexes {
         Self {
             grants: HashMap::new(),
             most: MOST,
+            slice: SLICE,
             refused: Counter::new(),
         }
     }
@@ -117,15 +132,19 @@ impl Indexes {
 
     fn of(&self, grant: GrantId, inodes: &[u64]) -> Indexed {
         match self.grants.get(&grant.0) {
-            Some(index) if matches!(index.state, State::Complete) => Indexed {
-                complete: true,
-                holds: inodes.iter().any(|i| index.inodes.contains(i)),
-            },
-            _ => Indexed {
-                complete: false,
-                holds: false,
-            },
+            Some(index) => answer(
+                matches!(index.state, State::Complete),
+                inodes.iter().any(|i| index.inodes.contains(i)),
+            ),
+            None => answer(false, false),
         }
+    }
+
+    /// Whether the grant's walk has ended, and what its index holds.
+    #[cfg(test)]
+    pub(crate) fn listed(&self, grant: u64) -> Option<(bool, HashSet<u64>)> {
+        let index = self.grants.get(&grant)?;
+        Some((matches!(index.state, State::Complete), index.inodes.clone()))
     }
 }
 
@@ -207,7 +226,16 @@ impl Ownership {
     }
 
     fn walk_step(&self, export: &Export, only: Option<GrantId>) -> Result<()> {
-        let (grant, todo, most) = {
+        let Some(mut step) = self.walk_begin(only)? else {
+            return Ok(());
+        };
+        let walked = self.walk_read(export, &mut step);
+        self.walk_end(&step, walked)
+    }
+
+    /// Take out the next step of the walk of `only`, or of any grant.
+    pub(crate) fn walk_begin(&self, only: Option<GrantId>) -> Result<Option<Step>> {
+        let step = {
             let mut table = lock(&self.table)?;
             let Table {
                 server, indexes, ..
@@ -215,7 +243,7 @@ impl Ownership {
             // Only once a file with no known folder was asked about is a walk
             // worth its cost.
             if !self.index_wanted.load(Ordering::Relaxed) {
-                return Ok(());
+                return Ok(None);
             }
             let mut picked = None;
             for grant in server
@@ -238,14 +266,21 @@ impl Ownership {
                 picked = Some((grant.clone(), todo));
                 break;
             }
-            let Some((grant, todo)) = picked else {
-                return Ok(());
-            };
-            (grant, todo, indexes.most)
+            picked.map(|(grant, todo)| Step {
+                grant,
+                todo,
+                most: indexes.most,
+                slice: indexes.slice,
+            })
         };
-        let walked = self.walk(export, &grant, todo, most);
+        Ok(step)
+    }
+
+    /// Put what a step read in the index, and keep what is still to read.
+    pub(crate) fn walk_end(&self, step: &Step, walked: Walked) -> Result<()> {
+        let number = step.grant.number.0;
         let mut table = lock(&self.table)?;
-        let Some(index) = table.indexes.grants.get_mut(&grant.number.0) else {
+        let Some(index) = table.indexes.grants.get_mut(&number) else {
             return Ok(());
         };
         // Given up meanwhile: what was read is nothing.
@@ -272,35 +307,29 @@ impl Ownership {
         } else {
             State::Waiting(todo)
         };
-        table.indexes.add(grant.number.0, &found);
+        table.indexes.add(number, &found);
         Ok(())
     }
 
-    /// The next names under `grant`: what is still to read, and what was found.
-    /// `None` for a folder of more names than an index holds.
-    fn walk(
-        &self,
-        export: &Export,
-        grant: &Grant,
-        todo: Option<Vec<ObjectId>>,
-        most: usize,
-    ) -> Result<Option<(Vec<ObjectId>, Vec<u64>)>> {
+    /// Read the next names of a step's folder, without the lock.
+    pub(crate) fn walk_read(&self, export: &Export, step: &mut Step) -> Walked {
         let (volume, core) = (&export.volume, &export.core);
         let mut found = Vec::new();
-        let mut todo = match todo {
+        let mut todo = match step.todo.take() {
             Some(todo) => todo,
             None => {
                 // A file the holder deleted and still has open has no name
                 // under the folder, and is the holder's still.
                 for (owner, _, object) in volume.kept_names()? {
-                    if OwnerId(owner) == grant.owner {
+                    if OwnerId(owner) == step.grant.owner {
                         found.extend(volume.inode_of(core, object));
                     }
                 }
-                vec![volume.folder_at(core, &grant.node)?]
+                vec![volume.folder_at(core, &step.grant.node)?]
             }
         };
-        let whole = volume.inodes_in(core, &mut todo, (SLICE, most), &mut found)?;
+        let limits = (step.slice, step.most);
+        let whole = volume.inodes_in(core, &mut todo, limits, &mut found)?;
         Ok(whole.then_some((todo, found)))
     }
 }

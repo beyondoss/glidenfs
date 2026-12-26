@@ -1067,7 +1067,7 @@ fn a_welcome_says_what_was_lost_and_what_is_gone() {
 fn an_unknown_file_is_asked_only_where_an_index_may_hold_it() {
     use glidenfs_kernels::ownership::{
         GrantId, OwnerId, Principal,
-        parents::{Indexed, places},
+        parents::{Indexed, answer, places},
         server::Grant,
     };
     let grant = |n: u64| Grant {
@@ -1078,6 +1078,11 @@ fn an_unknown_file_is_asked_only_where_an_index_may_hold_it() {
     };
     let grants = vec![grant(2), grant(3), grant(4)];
     let index = |complete, holds| Indexed { complete, holds };
+    // A walk not ended rules nothing out and lists nothing.
+    assert_eq!(answer(false, true), index(false, false));
+    assert_eq!(answer(false, false), index(false, false));
+    assert_eq!(answer(true, true), index(true, true));
+    assert_eq!(answer(true, false), index(true, false));
     let some = vec![index(true, false), index(true, true), index(false, false)];
     assert_eq!(
         places(Vec::new(), &grants, &some),

@@ -617,8 +617,9 @@ fn unplaced() {
     check(scenario, &[LOCAL, SERVED]);
 }
 
-/// The same with every grant indexed: only the grant that may hold the file is
-/// taken back, and nobody is shown less than a holder had done.
+/// The same with indexes, each grant's answering anything the server's can
+/// (not complete; complete and right; complete and listing a file that is not
+/// there): nobody is shown less than a holder had done.
 #[test]
 fn unplaced_indexed() {
     let scenario = Scenario {

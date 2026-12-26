@@ -9,7 +9,7 @@ use glidenfs_kernels::ownership::{
     forgets,
     holder::{self, Answer, Call, Due, Kind, Mounted, Saved, Tell, WriteBack},
     is_covered, keeps_left, may_keep,
-    parents::{Indexed, index_room, places},
+    parents::{Indexed, answer, places},
     server::{self, Reply},
 };
 
@@ -125,7 +125,7 @@ impl World {
                 }
                 w.waiting = Some(wanted);
             }
-            Action::Try => w.plain(s),
+            Action::Try(indexes) => w.plain(s, indexes),
             Action::Swap => w.swap(),
             Action::Moved => {
                 let at = w.moving.take()?;
@@ -1296,7 +1296,7 @@ impl World {
     }
 
     /// The plain client makes one request at a time.
-    fn plain(&mut self, s: &Scenario) {
+    fn plain(&mut self, s: &Scenario, indexes: u8) {
         let (Some(wanted), None) = (self.waiting, self.moving) else {
             return;
         };
@@ -1323,23 +1323,20 @@ impl World {
         // A folder is always placed; a file not known is asked where the
         // indexes say, by the kernel the server calls.
         if s.unplaced && s.indexed && !at.folder() {
-            // Room for one grant's file a principal and two in all, by the
-            // kernel the server calls: a grant refused it is not complete.
-            let mut kept = Vec::new();
+            // Each grant's index answers whatever the server's can, by the
+            // kernel it calls: not yet complete, or complete and listing
+            // what is under the folder and maybe the file that is not. One
+            // base 3 digit of `indexes` a grant.
+            let mut left = indexes;
             let index: Vec<Indexed> = self
                 .server
                 .grants
                 .iter()
                 .map(|g| {
-                    let own = kept.iter().filter(|&&p| p == g.principal).count();
-                    let complete = index_room(kept.len(), own, 2) > 0;
-                    if complete {
-                        kept.push(g.principal);
-                    }
-                    Indexed {
-                        complete,
-                        holds: complete && is_covered(&g.node, &at.node()),
-                    }
+                    let choice = left % 3;
+                    left /= 3;
+                    let listed = choice == 2 || is_covered(&g.node, &at.node());
+                    answer(choice != 0, listed)
                 })
                 .collect();
             touched = places(Vec::new(), &self.server.grants, &index);

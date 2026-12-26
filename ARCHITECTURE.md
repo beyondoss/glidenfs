@@ -2380,6 +2380,10 @@ index is taken back as if the file were in it.
 * **Order.** An index rules a grant out only once its walk has ended, so the
   holder's first reach of a file cannot overlap a plain request admitted
   without recall: a file the index lacks is not under the folder.
+* **Checked.** What an index answers is [`parents::answer`](crates/kernels/src/ownership/parents.rs)
+  (Verus), and the model takes every answer it can give with the folder's files
+  listed. That a complete index does list them is tested, not proven:
+  walk steps with the log applied between a step's read and its end.
 * **What stays.** While such a request runs, no new folder is lent. Each asks
   the table, not the copy of the grants, while another owner holds one.
 
