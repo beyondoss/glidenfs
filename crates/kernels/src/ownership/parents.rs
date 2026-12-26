@@ -33,7 +33,9 @@ verus! {
 /// object under the grant's folder; that is the shell's to keep.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Indexed {
+    /// The index names every object under the grant's folder.
     pub complete: bool,
+    /// The file is one of them.
     pub holds: bool,
 }
 
