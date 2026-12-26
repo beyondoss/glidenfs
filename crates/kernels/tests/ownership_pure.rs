@@ -940,6 +940,10 @@ fn a_recalled_grant_takes_write_backs_and_waits_for_them() {
         sent: Millis(0),
         generation: 0,
         ids: u32::MAX,
+        times: holder::Times {
+            oldest: i64::MIN,
+            newest: i64::MAX,
+        },
         keeps: 0,
         room: Room {
             opens: 8,
