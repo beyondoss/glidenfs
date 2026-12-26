@@ -10,7 +10,7 @@
 //! that carries the id living on, and everyone who wants those folders would
 //! wait for good. The holder is already the next owner's, so nothing heard here
 //! is for it.
-use super::{Answer, Asked, Talk, answer, coded, wire};
+use super::{Answer, Asked, Greeting, Purpose, Talk, answer, coded, wire};
 use crate::{
     link::{Ended, Host},
     owner::Owner,
@@ -22,22 +22,14 @@ use glidenfs_wire::{
     status::{ACCESS, BAD_SESSION, DEAD_SESSION, STALE},
     xdr::Input,
 };
-use std::{collections::BTreeSet, io};
-
-/// The grants the server says this owner has, and whether the id is given up.
-#[derive(Default)]
-pub(super) struct Given {
-    pub(super) grants: BTreeSet<GrantId>,
-    pub(super) up: bool,
-    /// HELLO of this connection was answered with a failure: a failed
-    /// owner's grants are dropped with it.
-    pub(super) dropped: bool,
-}
+use std::io;
 
 impl Talk {
     /// The mount is gone.
     pub(in crate::link) fn leave(&mut self) {
-        self.leaving = true;
+        if self.purpose == Purpose::Serving {
+            self.purpose = Purpose::Leaving;
+        }
     }
 
     /// Nothing is held, unsent, or still on its way to or from the server.
@@ -45,10 +37,12 @@ impl Talk {
         // Only the answer to HELLO says what the server holds: an earlier
         // boot's grants are not known here before it. A link that has ended
         // hears nothing more.
-        (self.greeted || self.given.dropped || self.ended.is_some())
+        (self.on.greeting.greeted()
+            || matches!(self.on.greeting, Greeting::Dropped)
+            || self.ended.is_some())
             && self.releasing.is_empty()
             // Also what an earlier boot was lent and the server still counts.
-            && self.given.grants.is_empty()
+            && self.given.is_empty()
             && !self
                 .asked
                 .values()
@@ -70,7 +64,7 @@ impl Talk {
             let here = |n: &GrantId| h.grants.iter().any(|g| g.number == *n);
             // Asked about only once it can go: each asking wakes the sender.
             let unsent = |n: &GrantId| h.entries.iter().any(|e| e.number == *n || e.linked);
-            let elsewhere = self.given.grants.iter();
+            let elsewhere = self.given.iter();
             elsewhere
                 .filter(|n| !here(n) && !unsent(n))
                 .filter(|n| !self.releasing.contains(n))
@@ -87,11 +81,11 @@ impl Talk {
     pub(in crate::link) fn renew(&mut self) {
         // A copy's link has ended already, and the grants are the original's.
         if self.ended.is_none() {
-            self.given.up = true;
-            self.releasing.extend(self.given.grants.iter().copied());
+            self.purpose = Purpose::GivenUp;
+            self.releasing.extend(self.given.iter().copied());
             // A failed owner's last grant is not released by itself: its
             // HELLO drops them all.
-            (self.greeted, self.hello_said) = (false, false);
+            self.on.greeting.again();
         }
     }
 
@@ -99,7 +93,9 @@ impl Talk {
         // Heard from the server first: a successor of the worker that borrowed
         // learns the grants from the answer to its HELLO, as does one whose
         // GRANT was answered to nobody.
-        let left = self.given.up && self.greeted && self.releasing.is_empty();
+        let left = self.purpose == Purpose::GivenUp
+            && self.on.greeting.greeted()
+            && self.releasing.is_empty();
         self.ended.or(left.then_some(Ended::NewOwner))
     }
 
@@ -114,13 +110,13 @@ impl Talk {
         match asked {
             Asked::Hello(session) => match answer::<Hello>(results)? {
                 Answer::Done(Hello::Welcome { held, .. } | Hello::Restarted { held, .. }) => {
-                    self.greeted = true;
+                    self.on.greeting.greet(None);
                     self.releasing.extend(held.iter().map(|g| GrantId(g.0)));
                 }
                 // It has no log of this id, drops a failed one's grants with
                 // this HELLO, or the id is another's: nothing of it is left.
                 Answer::Done(Hello::Unknown) | Answer::Failed { .. } | Answer::Refused(ACCESS) => {
-                    self.greeted = true;
+                    self.on.greeting.greet(None);
                     self.releasing.clear();
                 }
                 Answer::Done(Hello::Version(version)) => {
@@ -130,12 +126,12 @@ impl Talk {
                     if status == BAD_SESSION || status == DEAD_SESSION {
                         host.session_gone(session);
                     }
-                    self.hello_said = false;
+                    self.on.greeting.refused();
                     self.refused("HELLO", status, now);
                 }
             },
             Asked::Release { number } => {
-                self.released_out.remove(&number);
+                self.on.released_out.remove(&number);
                 match answer::<Released>(results)? {
                     // A failed owner keeps nothing, and a stale grant is gone.
                     Answer::Done(_) | Answer::Failed { .. } | Answer::Refused(STALE) => {

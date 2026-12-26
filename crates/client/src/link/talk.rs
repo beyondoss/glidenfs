@@ -120,6 +120,91 @@ struct Adopting {
     out: bool,
 }
 
+/// Where this connection stands with HELLO.
+#[derive(Default)]
+enum Greeting {
+    /// HELLO is to be said.
+    #[default]
+    Unsaid,
+    /// HELLO waits for the boot number to be on disk.
+    Unrecorded,
+    /// HELLO is out.
+    Said,
+    /// HELLO was answered with a failure: a failed owner's grants are dropped
+    /// with it.
+    Dropped,
+    /// HELLO was answered: what the server holds is known. A server that
+    /// restarted is sent the names first, and nothing of the log before.
+    Greeted(Option<Restart>),
+    /// The server said it does not know who calls: a new connection is made.
+    /// `greeted`: HELLO had been answered.
+    Unheard { greeted: bool },
+}
+
+impl Greeting {
+    /// The server has said what it holds of this owner.
+    fn greeted(&self) -> bool {
+        matches!(self, Self::Greeted(_) | Self::Unheard { greeted: true })
+    }
+
+    /// HELLO went out, so another session means it is to be said again.
+    fn said(&self) -> bool {
+        matches!(self, Self::Said | Self::Dropped | Self::Greeted(_))
+    }
+
+    /// HELLO was answered. A connection that is unheard stays so.
+    fn greet(&mut self, restart: Option<Restart>) {
+        match self {
+            Self::Unheard { greeted } => *greeted = true,
+            _ => *self = Self::Greeted(restart),
+        }
+    }
+
+    /// HELLO was refused for now: said again, unless another was answered.
+    fn refused(&mut self) {
+        if matches!(self, Self::Said) {
+            *self = Self::Unsaid;
+        }
+    }
+
+    fn unheard(&mut self) {
+        let greeted = self.greeted();
+        *self = Self::Unheard { greeted };
+    }
+
+    /// HELLO is to be said once more.
+    fn again(&mut self) {
+        match self {
+            Self::Unheard { greeted } => *greeted = false,
+            _ => *self = Self::Unsaid,
+        }
+    }
+}
+
+/// What the link is for. It only ever moves down this list.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Purpose {
+    Serving,
+    /// The mount is gone: every grant goes back.
+    Leaving,
+    /// The owner id is given up ([`leaving`]).
+    GivenUp,
+}
+
+/// What is out, and what was learnt, on one connection: a new one starts with
+/// none of it.
+#[derive(Default)]
+struct Connection {
+    greeting: Greeting,
+    /// The log is on the wire up to here.
+    sent: u64,
+    applies_out: usize,
+    syncing: bool,
+    renewing: bool,
+    adopting: Option<Adopting>,
+    released_out: BTreeSet<GrantId>,
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Sleep {
     #[default]
@@ -146,18 +231,10 @@ pub(super) struct Talk {
     first: Duration,
     /// Records ready: answers to the server's calls.
     ready: Vec<Vec<u8>>,
-    hello_said: bool,
-    /// HELLO waits for the boot number to be on disk.
-    unrecorded: bool,
+    /// Starts anew with every connection.
+    on: Connection,
     /// The session HELLO was last said with.
     said: Option<SessionId>,
-    /// The server said on this connection that it does not know who calls.
-    unheard: bool,
-    greeted: bool,
-    /// The server restarted: nothing of the log is sent until it has the names.
-    restart: Option<Restart>,
-    /// The log is on the wire up to here, on this connection.
-    sent: u64,
     /// Rises when the log is sent again from further back: the replies of the
     /// pass before are not acted on a second time.
     pass: u32,
@@ -166,17 +243,12 @@ pub(super) struct Talk {
     /// The entries whose file the server no longer has: each is sent as a
     /// change of nothing, so that the log goes on past it.
     skipped: BTreeSet<Position>,
-    applies_out: usize,
     applied_heard: Millis,
-    syncing: bool,
-    renewing: bool,
-    adopting: Option<Adopting>,
     /// Grants to tell the server are given back, until it says it heard.
     releasing: BTreeSet<GrantId>,
-    given: leaving::Given,
-    /// The mount is gone: every grant goes back.
-    leaving: bool,
-    released_out: BTreeSet<GrantId>,
+    /// The grants the server says this owner has.
+    given: BTreeSet<GrantId>,
+    purpose: Purpose,
     wanted: VecDeque<Handle>,
     sleep: Sleep,
     /// A generation the holder was not told about, and since when.
@@ -261,25 +333,15 @@ impl Talk {
             #[cfg(test)]
             turns: 0,
             ready: Vec::new(),
-            hello_said: false,
-            unrecorded: false,
+            on: Connection::default(),
             said: None,
-            unheard: false,
-            greeted: false,
-            restart: None,
-            sent: 0,
             pass: 0,
             looked: None,
             skipped: BTreeSet::new(),
-            applies_out: 0,
             applied_heard: Millis(0),
-            syncing: false,
-            renewing: false,
-            adopting: None,
             releasing: BTreeSet::new(),
-            given: leaving::Given::default(),
-            leaving: false,
-            released_out: BTreeSet::new(),
+            given: BTreeSet::new(),
+            purpose: Purpose::Serving,
             wanted: VecDeque::new(),
             sleep: Sleep::Awake,
             unworded: None,
@@ -325,19 +387,8 @@ impl Talk {
         self.asked.clear();
         self.answered = self.xid;
         self.ready.clear();
-        self.hello_said = false;
-        self.unrecorded = false;
-        self.greeted = false;
-        self.given.dropped = false;
-        self.unheard = false;
-        self.restart = None;
-        self.sent = 0;
+        self.on = Connection::default();
         self.pass = self.pass.wrapping_add(1);
-        self.applies_out = 0;
-        self.syncing = false;
-        self.renewing = false;
-        self.adopting = None;
-        self.released_out.clear();
         self.hold_until = Millis(0);
         self.hold_ms = HOLD_MS;
         self.heard = Instant::now();
@@ -351,7 +402,7 @@ impl Talk {
     pub(super) fn event(&mut self, owner: &Owner, host: &dyn Host, event: Event) -> io::Result<()> {
         self.events += 1;
         if let Event::Stale { number } = &event {
-            self.given.grants.remove(number);
+            self.given.remove(number);
         }
         match owner.event(event, host.clock())? {
             Tell::Done => {}
@@ -415,7 +466,7 @@ impl Talk {
 
     /// Send the log again from where the server is.
     fn rewind(&mut self) {
-        self.sent = 0;
+        self.on.sent = 0;
         self.pass = self.pass.wrapping_add(1);
     }
 
@@ -423,7 +474,7 @@ impl Talk {
     /// due list or one of the link's own deadlines moves with time.
     pub(super) fn sleeps(&self, owner: &Owner, host: &dyn Host) -> Duration {
         // HELLO is due all along: tried again, not spun on.
-        if self.unrecorded {
+        if matches!(self.on.greeting, Greeting::Unrecorded) {
             return IDLE;
         }
         let clock = host.clock();
@@ -458,30 +509,34 @@ impl Talk {
             return Ok(Turn::Send(out));
         };
         let moved = |said| hello_again(number(said), number(session), None);
-        if self.unheard || self.hello_said && self.said.is_some_and(moved) {
+        if self.on.greeting.said() && self.said.is_some_and(moved) {
             return Ok(Turn::Anew);
         }
-        if !self.greeted {
-            if !self.hello_said {
+        let names_owed = match self.on.greeting {
+            Greeting::Unheard { .. } => return Ok(Turn::Anew),
+            Greeting::Unsaid | Greeting::Unrecorded => {
                 // Never a number that another mount could take again.
-                self.unrecorded = !owner.named();
-                if !self.unrecorded {
+                if owner.named() {
                     self.hello(&mut out, owner, session)?;
+                } else {
+                    self.on.greeting = Greeting::Unrecorded;
                 }
+                return Ok(Turn::Send(out));
             }
-            return Ok(Turn::Send(out));
-        }
-        if self.given.up {
+            Greeting::Said | Greeting::Dropped => return Ok(Turn::Send(out)),
+            Greeting::Greeted(ref restart) => restart.is_some(),
+        };
+        if self.purpose == Purpose::GivenUp {
             // Nothing is borrowed for an id that is going.
             self.wanted.clear();
             self.asks(&mut out, host, session, clock, base)?;
             return Ok(Turn::Send(out));
         }
-        if self.restart.is_some() {
+        if names_owed {
             self.names(&mut out, owner, session)?;
             return Ok(Turn::Send(out));
         }
-        if self.leaving {
+        if self.purpose == Purpose::Leaving {
             self.hand_back(owner, host)?;
         }
         for due in owner.due(clock) {
@@ -501,7 +556,7 @@ impl Talk {
                 Due::GiveBack { number } => {
                     self.event(owner, host, Event::GiveBack { number })?;
                 }
-                Due::Renew if !self.renewing => {
+                Due::Renew if !self.on.renewing => {
                     let grants =
                         owner.holder(|h| wire_grants(h.grants.iter().map(|g| g.number)))?;
                     let args = RenewArgs { session, grants };
@@ -510,7 +565,7 @@ impl Talk {
                         generation: clock.generation,
                     };
                     self.call(&mut out, procedure::RENEW, &args, asked)?;
-                    self.renewing = true;
+                    self.on.renewing = true;
                 }
                 Due::Renew => {}
             }
@@ -557,7 +612,7 @@ impl Talk {
             at,
         };
         self.call(out, procedure::HELLO, &args, Asked::Hello(session))?;
-        self.hello_said = true;
+        self.on.greeting = Greeting::Said;
         self.said = Some(session);
         Ok(())
     }
@@ -569,7 +624,7 @@ impl Talk {
         owner: &Owner,
         session: SessionId,
     ) -> io::Result<()> {
-        let Some(restart) = self.restart.as_mut() else {
+        let Greeting::Greeted(Some(restart)) = &mut self.on.greeting else {
             return Ok(());
         };
         let Some(page) = restart.page(owner)? else {
@@ -592,7 +647,7 @@ impl Talk {
         results: &[u8],
         now: Millis,
     ) -> io::Result<()> {
-        let Some(restart) = self.restart.as_mut() else {
+        let Greeting::Greeted(Some(restart)) = &mut self.on.greeting else {
             return Ok(());
         };
         match answer::<NamesMade<'_>>(results)? {
@@ -604,7 +659,7 @@ impl Talk {
                     applied: restart.applied,
                     held: restart.held.clone(),
                 };
-                self.restart = None;
+                self.on.greeting = Greeting::Greeted(None);
                 self.made(owner, host, &names.made)?;
                 self.welcomed(owner, host, hello)
             }
@@ -633,7 +688,7 @@ impl Talk {
         let (now, generation) = (clock.now, clock.generation);
         let back: Vec<GrantId> = self
             .releasing
-            .difference(&self.released_out)
+            .difference(&self.on.released_out)
             .copied()
             .collect();
         for number in back {
@@ -642,7 +697,7 @@ impl Talk {
                 grant: wire::GrantId(number.0),
             };
             self.call(out, procedure::RELEASE, &args, Asked::Release { number })?;
-            self.released_out.insert(number);
+            self.on.released_out.insert(number);
         }
         match self.sleep {
             Sleep::Due => {
@@ -692,13 +747,13 @@ impl Talk {
     ) -> io::Result<()> {
         // All answered, yet the server is short of what was sent: a change
         // was lost on the way. Send from where it is.
-        if self.applies_out == 0
-            && from.0 <= self.sent
+        if self.on.applies_out == 0
+            && from.0 <= self.on.sent
             && now.0 >= self.applied_heard.0.saturating_add(RESEND_MS)
         {
             self.rewind();
         }
-        let start = from.0.max(self.sent.saturating_add(1));
+        let start = from.0.max(self.on.sent.saturating_add(1));
         let end = upto.0.min(start.saturating_add(BATCH - 1));
         // A position is in the log of the boot that sends it: the server takes
         // no other, and an entry logged before a restart is sent by this one.
@@ -728,8 +783,8 @@ impl Talk {
                 create,
             };
             self.call(out, procedure::APPLY, &args, asked)?;
-            self.applies_out += 1;
-            self.sent = seq;
+            self.on.applies_out += 1;
+            self.on.sent = seq;
         }
         Ok(())
     }
@@ -742,7 +797,7 @@ impl Talk {
         boot: u64,
         upto: Position,
     ) -> io::Result<()> {
-        if self.syncing {
+        if self.on.syncing {
             return Ok(());
         }
         let base = owner.progress().base;
@@ -758,7 +813,7 @@ impl Talk {
             known: Seq(self.known.0),
         };
         self.call(out, procedure::SYNC, &args, Asked::Sync)?;
-        self.syncing = true;
+        self.on.syncing = true;
         Ok(())
     }
 
@@ -771,11 +826,16 @@ impl Talk {
         session: SessionId,
         number: GrantId,
     ) -> io::Result<()> {
-        if self.adopting.as_ref().is_some_and(|a| a.number != number) {
+        if self
+            .on
+            .adopting
+            .as_ref()
+            .is_some_and(|a| a.number != number)
+        {
             // One at a time: its turn comes.
             return Ok(());
         }
-        let adopting = self.adopting.get_or_insert_with(|| {
+        let adopting = self.on.adopting.get_or_insert_with(|| {
             let Adoption { opens, locks } = host.adoption(number);
             Adopting {
                 number,
@@ -788,7 +848,7 @@ impl Talk {
             return Ok(());
         }
         if adopting.opens.is_empty() && adopting.locks.is_empty() {
-            self.adopting = None;
+            self.on.adopting = None;
             return self.event(owner, host, Event::Adopted { number });
         }
         // Every open before a lock under it: locks start once no open is left.
@@ -849,7 +909,7 @@ impl Talk {
                 // The two a busy disk can make slow.
                 let slow = matches!(asked, Asked::Apply { .. } | Asked::Sync);
                 self.replied(owner, host, asked, results)?;
-                if slow && self.applies_out == 0 && !self.syncing {
+                if slow && self.on.applies_out == 0 && !self.on.syncing {
                     self.patience = self.first;
                 }
                 Ok(())
@@ -868,7 +928,7 @@ impl Talk {
         let mut x = Input(args);
         match procedure {
             procedure::RECALL => {
-                if self.given.up {
+                if self.purpose == Purpose::GivenUp {
                     self.left_recalled(args)?;
                     self.ready.push(coded(rpc::answer(xid))?);
                     return Ok(());
@@ -913,10 +973,10 @@ impl Talk {
             if matches!(asked, Asked::Woke) {
                 self.sleep = Sleep::Waking;
             }
-            self.unheard = true;
+            self.on.greeting.unheard();
             return Ok(());
         }
-        if self.given.up {
+        if self.purpose == Purpose::GivenUp {
             return self.left(host, asked, results, now);
         }
         match asked {
@@ -924,8 +984,8 @@ impl Talk {
             Asked::Hello(session) => match answer::<Hello>(results)? {
                 Answer::Done(hello) => self.welcomed(owner, host, hello),
                 Answer::Failed { .. } => {
-                    self.given.dropped = true;
-                    self.given.grants.clear();
+                    self.on.greeting = Greeting::Dropped;
+                    self.given.clear();
                     self.releasing.clear();
                     self.event(owner, host, Event::Failed)
                 }
@@ -934,7 +994,7 @@ impl Talk {
                     // Nothing held under this id is ours to send: the kernel
                     // says what is lost, and the next link has another id.
                     self.releasing.clear();
-                    self.given.grants.clear();
+                    self.given.clear();
                     self.event(owner, host, Event::Unknown)?;
                     self.ended = Some(Ended::NewOwner);
                     Ok(())
@@ -943,7 +1003,7 @@ impl Talk {
                     if status == BAD_SESSION || status == DEAD_SESSION {
                         host.session_gone(session);
                     }
-                    self.hello_said = false;
+                    self.on.greeting.refused();
                     self.refused("HELLO", status, now);
                     Ok(())
                 }
@@ -954,7 +1014,7 @@ impl Talk {
                 create,
             } => {
                 if pass == self.pass {
-                    self.applies_out = self.applies_out.saturating_sub(1);
+                    self.on.applies_out = self.on.applies_out.saturating_sub(1);
                     self.applied_heard = now;
                 }
                 match answer::<Apply<'_>>(results)? {
@@ -985,14 +1045,14 @@ impl Talk {
                                 self.hold(now);
                             }
                         }
-                        self.applies_out = 0;
+                        self.on.applies_out = 0;
                         self.rewind();
                         Ok(())
                     }
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                     Answer::Refused(status) => {
                         if pass == self.pass {
-                            self.applies_out = 0;
+                            self.on.applies_out = 0;
                             self.rewind();
                             self.refused("APPLY", status, now);
                         }
@@ -1004,7 +1064,7 @@ impl Talk {
                 }
             }
             Asked::Sync => {
-                self.syncing = false;
+                self.on.syncing = false;
                 match answer::<wire::Position>(results)? {
                     Answer::Done(durable) => {
                         let upto = Position(durable.seq.0);
@@ -1021,12 +1081,12 @@ impl Talk {
             }
             Asked::Adopt { number } => self.page_adopted(owner, host, number, results, now),
             Asked::Release { number } => {
-                self.released_out.remove(&number);
+                self.on.released_out.remove(&number);
                 match answer::<Released>(results)? {
                     // Stale: the server no longer has it, which is the same.
                     Answer::Done(_) | Answer::Refused(STALE) => {
                         self.releasing.remove(&number);
-                        self.given.grants.remove(&number);
+                        self.given.remove(&number);
                         Ok(())
                     }
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
@@ -1037,7 +1097,7 @@ impl Talk {
                 }
             }
             Asked::Renew { sent, generation } => {
-                self.renewing = false;
+                self.on.renewing = false;
                 match answer::<Renewed>(results)? {
                     Answer::Done(answer) => {
                         let recalled = answer.recalled.iter().map(|g| GrantId(g.0)).collect();
@@ -1063,7 +1123,7 @@ impl Talk {
                 match answer::<Option<Granted>>(results)? {
                     Answer::Done(Some(granted)) => {
                         if rolled_back(Position(granted.applied.seq.0), base) {
-                            self.given.grants.insert(GrantId(granted.grant.0));
+                            self.given.insert(GrantId(granted.grant.0));
                             return self.forgot(owner, host, granted.applied.seq.0, base);
                         }
                         self.granted(owner, host, folder, granted, sent, generation)
@@ -1118,19 +1178,19 @@ impl Talk {
                 Ok(())
             }
             Hello::Unknown => {
-                self.greeted = true;
+                self.on.greeting.greet(None);
                 self.releasing.clear();
                 self.event(owner, host, Event::Unknown)
             }
             Hello::Restarted { applied, held } => {
-                self.greeted = true;
-                self.given.grants = held.iter().map(|g| GrantId(g.0)).collect();
-                self.restart = Some(Restart::new(owner, applied, held));
+                self.given = held.iter().map(|g| GrantId(g.0)).collect();
+                let restart = Restart::new(owner, applied, held);
+                self.on.greeting.greet(Some(restart));
                 Ok(())
             }
             Hello::Welcome { applied, held } => {
-                self.greeted = true;
-                self.given.grants = held.iter().map(|g| GrantId(g.0)).collect();
+                self.on.greeting.greet(None);
+                self.given = held.iter().map(|g| GrantId(g.0)).collect();
                 self.hold_ms = HOLD_MS;
                 let upto = Position(applied.seq.0);
                 let (rejoining, boot, base, ours): (bool, _, _, Vec<GrantId>) =
@@ -1242,7 +1302,7 @@ impl Talk {
         results: &[u8],
         now: Millis,
     ) -> io::Result<()> {
-        let Some(adopting) = self.adopting.as_mut().filter(|a| a.number == number) else {
+        let Some(adopting) = self.on.adopting.as_mut().filter(|a| a.number == number) else {
             return Ok(());
         };
         match answer::<Adopted>(results)? {
@@ -1257,14 +1317,14 @@ impl Talk {
                 adopting.opens.drain(..opens);
                 adopting.out = false;
                 if adopting.opens.is_empty() && adopting.locks.is_empty() {
-                    self.adopting = None;
+                    self.on.adopting = None;
                     self.event(owner, host, Event::Adopted { number })?;
                 }
                 Ok(())
             }
             Answer::Failed { .. } => self.event(owner, host, Event::Failed),
             Answer::Refused(status) => {
-                self.adopting = None;
+                self.on.adopting = None;
                 if status == STALE {
                     self.event(owner, host, Event::Stale { number })?;
                 }
@@ -1289,8 +1349,6 @@ impl Talk {
             blocks: granted.room.blocks,
             inodes: granted.room.inodes,
         };
-        // Said, so that a run shows whether it worked from a lent folder.
-        log(format_args!("lent: grant {}", granted.grant.0));
         let number = GrantId(granted.grant.0);
         // One that covers nothing here would be held for nothing, and the
         // folder asked for refused as this holder's own: it is as one recalled
@@ -1302,7 +1360,7 @@ impl Talk {
             ));
             return self.event(owner, host, Event::Recalled { number });
         };
-        self.given.grants.insert(number);
+        self.given.insert(number);
         let event = Event::Granted {
             number,
             node,
@@ -1317,6 +1375,10 @@ impl Talk {
             },
             keeps: granted.keeps,
         };
-        self.event(owner, host, event)
+        self.event(owner, host, event)?;
+        // Said once it is held: a run shows by it that it worked from a lent
+        // folder, and may count on the grant from then on.
+        log(format_args!("lent: grant {}", number.0));
+        Ok(())
     }
 }

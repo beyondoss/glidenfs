@@ -74,10 +74,18 @@ fn deleted(dir: &Path, export: &Path) -> io::Result<()> {
     let deleting = thread::spawn(move || fs::remove_file(deleted));
     until("the delete on its way", || held.exists())?;
     until("the delete run", || !there.join(NAME).exists())?;
-    // The borrow goes on, on the link's own connection. Nothing tells when the
-    // grant is here; whether it was is seen below.
+    // The borrow goes on, on the link's own connection, and the worker says
+    // when it holds the grant. A call in the folder cannot tell: the delete
+    // holds the folder until it is answered.
+    let granted = || -> io::Result<usize> {
+        let said = fs::read_to_string(dir.join("said-k"))?;
+        Ok(said.matches("lent: grant").count())
+    };
+    let before = granted()?;
     fs::remove_file(&unlent)?;
-    thread::sleep(Duration::from_secs(3));
+    until("the folder lent", || {
+        granted().is_ok_and(|now| now > before)
+    })?;
     signal(&fs::read_to_string(dir.join("pid-k"))?, Signal::KILL)?;
     fs::remove_file(&held)?;
     let answer = joined("the delete", thread::spawn(move || Ok(deleting.join())))?
