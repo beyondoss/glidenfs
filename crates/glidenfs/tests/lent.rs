@@ -93,7 +93,7 @@ fn signal(pid: &str, signal: Signal) -> io::Result<()> {
 }
 
 /// Have the guest kernel drop what it knows of every name and file not held.
-fn forgotten() -> io::Result<()> {
+fn caches_dropped() -> io::Result<()> {
     rustix::fs::sync();
     fs::write("/proc/sys/vm/drop_caches", "3")?;
     // FORGET has no answer to wait for.

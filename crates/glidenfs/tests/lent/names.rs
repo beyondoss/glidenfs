@@ -1,6 +1,6 @@
 //! The names of a lent folder that the guest kernel dropped are still known,
 //! and a folder is listed with no request for each name. Counted on the wire.
-use super::{PATIENCE, borrow, check, forgotten, within};
+use super::{PATIENCE, borrow, caches_dropped, check, within};
 use std::{
     fs::{self, File},
     io,
@@ -52,12 +52,12 @@ pub(crate) fn run(dir: &Path, export: &Path) -> io::Result<()> {
         || format!("a request for each name: {first} for {FILES}"),
         first < FILES as u64 / 10,
     )?;
-    forgotten()?;
+    caches_dropped()?;
     let again = requests(dir, || stat_all(&listed, files()))?;
     println!("LENT names, read again after the guest forgot them: {again} requests");
     check(|| format!("forgotten names asked for: {again}"), again == 0)?;
 
-    forgotten()?;
+    caches_dropped()?;
     let changed = requests(dir, || {
         fs::rename(listed.join("f0"), listed.join("g0"))?;
         fs::rename(listed.join("f1"), listed.join("f2"))?;
@@ -110,7 +110,7 @@ pub(crate) fn run(dir: &Path, export: &Path) -> io::Result<()> {
 
     // Another mount's change takes the folder back: the names are the server's.
     fs::rename(other.join("listed/f5"), other.join("listed/moved"))?;
-    forgotten()?;
+    caches_dropped()?;
     let after = requests(dir, || {
         check(
             || "a name moved elsewhere is still found".into(),

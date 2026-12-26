@@ -1,7 +1,7 @@
 //! A file handle (`open_by_handle_at`) opens its file after the guest kernel
 //! forgot it, lent or not, and never another one: not after the file is gone,
 //! not through another mount and not after a new one.
-use super::{DIR, PID, again, borrow, check, forgotten, mounted, server::Server, unmounted};
+use super::{DIR, PID, again, borrow, caches_dropped, check, mounted, server::Server, unmounted};
 use name_to_handle_at::{FileHandle, name_to_handle_at, open_by_handle_at};
 use std::{
     fs::{self, File},
@@ -53,17 +53,17 @@ pub(crate) fn program(dir: &Path) -> io::Result<()> {
     let made = handle(&there.join("sub"), "made")?;
     let moved = handle(&there.join("sub"), "moved")?;
     let removed = handle(&there.join("sub"), "removed")?;
-    forgotten()?;
+    caches_dropped()?;
     let folder = File::from(open_by_handle_at(
         &File::open(&first)?,
         &sub,
         libc::O_RDONLY | libc::O_DIRECTORY,
     )?);
     drop(folder);
-    forgotten()?;
+    caches_dropped()?;
     expect("forgotten, lent", &first, &made, Some("made"))?;
     fs::remove_file(there.join("sub/removed"))?;
-    forgotten()?;
+    caches_dropped()?;
     expect("removed here", &first, &removed, None)?;
     println!("LENT handles, a lent folder");
 
@@ -73,7 +73,7 @@ pub(crate) fn program(dir: &Path) -> io::Result<()> {
         second.join("handles/sub/moved"),
         second.join("handles/sub/elsewhere"),
     )?;
-    forgotten()?;
+    caches_dropped()?;
     expect("given back", &first, &made, Some("rewritten"))?;
     expect("renamed elsewhere", &first, &moved, Some("moved"))?;
     // Into another folder: the same file, found where it went.
@@ -81,10 +81,10 @@ pub(crate) fn program(dir: &Path) -> io::Result<()> {
         second.join("handles/sub/elsewhere"),
         second.join("handles/moved-out"),
     )?;
-    forgotten()?;
+    caches_dropped()?;
     expect("moved to another folder", &first, &moved, Some("moved"))?;
     fs::remove_file(second.join("handles/moved-out"))?;
-    forgotten()?;
+    caches_dropped()?;
     expect("removed elsewhere", &first, &moved, None)?;
     println!("LENT handles, given back and changed elsewhere");
 
