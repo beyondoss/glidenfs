@@ -34,7 +34,6 @@ use glidenfs_kernels::ownership::{
     asks::Asks,
     holder::{self, Answer, Clock, Due, Holder, Kind, Saved},
     room::Takes,
-    server,
 };
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 

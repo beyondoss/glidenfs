@@ -46,7 +46,6 @@ pub(super) struct Caller {
     pub(super) client: ClientId,
     principal: Principal,
     pub(super) boot: u64,
-    pub(super) end: u64,
 }
 
 /// What became of a HELLO.
@@ -133,7 +132,6 @@ impl Ownership {
                     principal,
                     conn,
                     boot: args.at.boot.0,
-                    end: args.at.seq.0,
                     pusher,
                 };
                 old = table.connected(owner, peer, now);
@@ -214,7 +212,6 @@ impl Ownership {
             client,
             principal,
             boot: peer.boot,
-            end: peer.end,
         })
     }
 

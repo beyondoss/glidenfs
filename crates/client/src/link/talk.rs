@@ -568,7 +568,7 @@ impl Talk {
                 Due::Entries { from, upto } => {
                     self.entries(&mut out, owner, session, clock.now, (from, upto))?;
                 }
-                Due::Sync { upto, .. } => self.sync(&mut out, owner, session, boot.0, upto)?,
+                Due::Sync { upto, .. } => self.sync(&mut out, session, boot.0, upto)?,
                 Due::Drain { number } => {
                     if !host.drain(number) {
                         self.event(owner, host, Event::Drained { number })?;
@@ -826,7 +826,6 @@ impl Talk {
     fn sync(
         &mut self,
         out: &mut Vec<Vec<u8>>,
-        owner: &Owner,
         session: SessionId,
         boot: u64,
         upto: Position,

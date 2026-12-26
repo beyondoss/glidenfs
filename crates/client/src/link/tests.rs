@@ -9,7 +9,7 @@ use crate::{
     holder::{Draft, Owned},
     kept::{Geometry, Kept},
     ring::{Booted, Mount, Ring, Stamp},
-    tree::{self, Tree},
+    tree::Tree,
 };
 use glidenfs_kernels::ownership::room::{Disk as Free, Takes, left_of};
 use glidenfs_kernels::ownership::{
@@ -1513,7 +1513,6 @@ fn create(
     new: wire::New<'_>,
 ) -> io::Result<NodeId> {
     let mut made = ROOT;
-    let unique = CrossId(name);
     until("a create", || {
         made = a.owner.state().next_made();
         let text = name.to_string();
