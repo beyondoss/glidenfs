@@ -448,7 +448,8 @@ fn a_successor_finishes_a_cut_its_predecessor_died_in() -> Outcome {
         patience,
     )?;
     second.request(asked, &|| ()).close(one)?;
-    assert_eq!(store.held(two), [], "a released range is still recorded");
+    let left = store.held(two);
+    assert!(left.is_empty(), "released and still recorded: {left:?}");
     second.ask().close(two)?;
     Ok(())
 }
