@@ -495,7 +495,13 @@ impl<'a> Holder<'a> {
         let mut restarted = owners(&private, &self.fixture.root)?;
         restarted.parents = Parents::holding(self.parents);
         self.fixture.export.owners = Some(Box::new(restarted));
-        self.client = self.fixture.client(1, b"holder")?;
+        let mut client = self.fixture.client(1, b"holder")?;
+        // Until the server restarts it answers the session it had, whose slot
+        // has moved on.
+        if client.session == self.client.session {
+            client.slot_serial = self.client.slot_serial;
+        }
+        self.client = client;
         self.client.bindings.pusher = Some(Arc::new(Calls::default()));
         let answer = self.fixture.hello(&mut self.client, OWNER, 1)?;
         let Answer::Done(wire::Hello::Welcome {

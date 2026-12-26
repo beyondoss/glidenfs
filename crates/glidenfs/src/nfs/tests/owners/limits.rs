@@ -81,6 +81,8 @@ fn a_sync_waiting_for_one_owners_log_holds_up_no_other() -> Result<()> {
     let mut holder = owner(&fixture, &calls)?;
     let mut other = another(&fixture, Arc::new(Calls::default()))?;
     let lent = fixture.lent_handle()?;
+    // A SYNC of an owner that holds nothing is refused before its log.
+    fixture.grant(&mut holder)?.ok_or(ACCESS)?;
     let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
     let log = owners.log_for_test(OwnerId(OWNER))?;
     let change = crate::sync::lock(&log)?;
@@ -516,22 +518,40 @@ fn a_holder_past_its_room_takes_nothing_kept_for_another() -> Result<()> {
     };
     let data = vec![1; CHUNK];
     // Over itself each time: it takes room again, and the image stays small.
-    let write = || wire::Change::Write {
-        file: wire::Object::Created { id: wire::Made(1) },
+    // By handle: far past the window of the create's id.
+    let write = |file| wire::Change::Write {
+        file,
         offset: 0,
         data: Bytes(&data),
     };
     let made = answered(&fixture, &mut holder, granted.grant, 1, create(held(&mine)))?;
     assert_eq!(made, None);
+    let file = fs::File::open(fixture.root.join("mine/f"))?;
+    let file = crate::volume::handle_for_test(volume, &file)?;
     // All that fits what the file's name, two blocks, left of the room.
     let fit = (granted.room.blocks - 2) / CHUNK_TAKES;
     for chunk in 0..fit {
-        let ran = answered(&fixture, &mut holder, granted.grant, chunk + 2, write())?;
+        let ran = answered(
+            &fixture,
+            &mut holder,
+            granted.grant,
+            chunk + 2,
+            write(held(&file)),
+        )?;
         assert_eq!(ran, None, "chunk {chunk} of {fit}");
     }
-    let past = answered(&fixture, &mut holder, granted.grant, fit + 2, write())?;
+    let past = answered(
+        &fixture,
+        &mut holder,
+        granted.grant,
+        fit + 2,
+        write(held(&file)),
+    )?;
     assert_eq!(past, Some(crate::status::NO_SPACE));
-    for (seq, change) in [(1, create(held(&other))), (2, write())] {
+    for (seq, change) in [
+        (1, create(held(&other))),
+        (2, write(wire::Object::Created { id: wire::Made(1) })),
+    ] {
         let ran = answered(&fixture, &mut neighbour, beside.grant, seq, change)?;
         assert_eq!(ran, None, "the neighbour's change {seq}");
     }

@@ -604,7 +604,17 @@ const SLOWED: Duration = Duration::from_millis(100);
 
 /// Whether `record` applies a change that says `naming`.
 fn applies(record: &[u8], naming: &[u8]) -> bool {
-    let words = [(16, PROGRAM), (24, procedure::APPLY)];
+    says(record, procedure::APPLY, naming)
+}
+
+/// Whether `record` asks where what says `naming` is: what a successor does for
+/// a create the server ran and whose answer was lost.
+fn finds(record: &[u8], naming: &[u8]) -> bool {
+    says(record, procedure::FIND, naming)
+}
+
+fn says(record: &[u8], procedure: u32, naming: &[u8]) -> bool {
+    let words = [(16, PROGRAM), (24, procedure)];
     words
         .iter()
         .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
@@ -697,7 +707,7 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
                 kept.store(false, Ordering::Release);
             }
         }
-        if fs::read(&lose).is_ok_and(|naming| applies(&chunk, &naming)) {
+        if fs::read(&lose).is_ok_and(|naming| applies(&chunk, &naming) || finds(&chunk, &naming)) {
             kept.store(true, Ordering::Release);
             if fs::rename(&lose, &held).is_err() {
                 kept.store(false, Ordering::Release);
