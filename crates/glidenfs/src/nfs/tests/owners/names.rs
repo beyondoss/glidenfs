@@ -1,8 +1,21 @@
 //! How many partial NAMES the server holds after a restart.
 use super::*;
-use crate::{owner::held::NAMES_HELD, seam, status::INVAL};
+use crate::{
+    core::ObjectId,
+    owner::{
+        held::NAMES_HELD,
+        replay::{Obj, Place, find},
+    },
+    seam,
+    status::{GRACE, INVAL},
+};
 use glidenfs_kernels::ownership::OwnerId;
-use std::{sync::Arc, thread, time::Duration};
+use std::{collections::HashMap, sync::Arc, thread, time::Duration};
+
+/// The owner id of holder `n`.
+fn owner(n: usize) -> u128 {
+    (9 << 64) | n as u128
+}
 
 /// `sandboxes` sandboxes, each holding a folder of its own, and after them one
 /// more holder in the first's sandbox; then the server restarts and all of them
@@ -19,7 +32,6 @@ fn restarted(sandboxes: usize) -> Result<(Fixture, Vec<Client>)> {
             u32::try_from(n).unwrap_or(0)
         }
     };
-    let owner = |n: usize| (9 << 64) | n as u128;
     let met = |fixture: &Fixture, n: usize| -> Result<(Client, Answer<wire::Hello>)> {
         let mut client = fixture.client(peer(n), format!("holder{n}").as_bytes())?;
         client.bindings.pusher = Some(Arc::new(Calls::default()));
@@ -216,7 +228,148 @@ fn a_slot_is_kept_while_its_names_are_looked_up() -> Result<()> {
         assert_eq!(page(&fixture, others, ninth, 0, false, 0)?, DELAY);
         release.open();
         assert_eq!(last.join().map_err(|_| SERVERFAULT)??, OK);
+        assert_eq!(
+            page(&fixture, others, ninth, 0, false, 0)?,
+            DELAY,
+            "kept for the repeat"
+        );
+        owners.pass_for_test(Millis(90_000));
+        owners.tick(&fixture.export);
         assert_eq!(page(&fixture, others, ninth, 0, false, 0)?, OK);
         Ok(())
     })
+}
+
+/// The grant holder `n`, not heard to run anything yet, is told it holds.
+fn grant(fixture: &Fixture, holders: &mut [Client], n: usize) -> Result<wire::GrantId> {
+    let client = holders.get_mut(n).ok_or(SERVERFAULT)?;
+    let Answer::Done(wire::Hello::Restarted { held, .. }) = fixture.hello(client, owner(n), 1)?
+    else {
+        return Err(SERVERFAULT);
+    };
+    held.first().copied().ok_or(SERVERFAULT)
+}
+
+/// APPLY of holder `n`'s entry `seq`, a Drop: the status, OK if it ran.
+fn apply(
+    fixture: &Fixture,
+    holders: &mut [Client],
+    n: usize,
+    grant: wire::GrantId,
+    seq: u64,
+) -> Result<Status> {
+    let client = holders.get_mut(n).ok_or(SERVERFAULT)?;
+    let args = encoded(&wire::ApplyArgs {
+        session: wire::SessionId(client.session),
+        grant,
+        at: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(seq),
+        },
+        time: glidenfs_wire::attr::Time {
+            seconds: 1,
+            nanos: 0,
+        },
+        change: wire::Change::Drop {
+            id: wire::Made(seq),
+        },
+    })?;
+    let mut results = Output::default();
+    let answer: Answer<wire::Apply> =
+        fixture.call(client, procedure::APPLY, &args, &mut results)?;
+    Ok(match answer {
+        Answer::Done(_) => OK,
+        Answer::Refused(status) | Answer::Failed { status, .. } => status,
+    })
+}
+
+/// Audit 11 L11-2: what a repeat keeps of the names is in memory, so its owner
+/// keeps its slot until the repeat is over, also with names of one page. One
+/// that runs nothing for a lease loses both: it is told GRACE, hears at HELLO
+/// that the server wants its names, also after changes of it have run, and
+/// sends them again.
+#[test]
+fn a_repeat_holds_its_slot_until_it_is_over() -> Result<()> {
+    let ninth = NAMES_HELD;
+    let (fixture, mut holders) = restarted(NAMES_HELD + 1)?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    let (two, one) = (
+        grant(&fixture, &mut holders, 0)?,
+        grant(&fixture, &mut holders, 1)?,
+    );
+    assert_eq!(page(&fixture, &mut holders, 0, 0, true, 2)?, OK);
+    for n in 1..NAMES_HELD {
+        assert_eq!(page(&fixture, &mut holders, n, 0, true, 1)?, OK, "{n}");
+    }
+    assert_eq!(page(&fixture, &mut holders, ninth, 0, true, 1)?, DELAY);
+    // Its one change run, the repeat of holder 1 is over.
+    assert_eq!(apply(&fixture, &mut holders, 1, one, 1)?, OK);
+    let kept = |n| -> Result<bool> {
+        let table = crate::sync::lock(&owners.table)?;
+        Ok(table
+            .replays
+            .get(&OwnerId(owner(n)))
+            .is_some_and(Option::is_some))
+    };
+    assert!(!kept(1)?);
+    assert_eq!(page(&fixture, &mut holders, ninth, 0, true, 1)?, OK);
+
+    // Holder 0 runs one of its two, and then nothing for a lease.
+    assert_eq!(apply(&fixture, &mut holders, 0, two, 1)?, OK);
+    assert!(kept(0)?);
+    owners.pass_for_test(Millis(90_000));
+    owners.tick(&fixture.export);
+    for n in 0..=ninth {
+        assert!(!kept(n)?, "{n}: what was kept is dropped");
+    }
+    assert_eq!(apply(&fixture, &mut holders, 0, two, 2)?, GRACE);
+    assert_eq!(
+        grant(&fixture, &mut holders, 0)?,
+        two,
+        "the names are wanted"
+    );
+    assert_eq!(page(&fixture, &mut holders, 0, 0, true, 2)?, OK);
+    assert_eq!(apply(&fixture, &mut holders, 0, two, 2)?, OK);
+    assert!(!kept(0)?);
+    Ok(())
+}
+
+/// Audit 11 L11-3, on the lookup alone, so that looks can be counted: a chain of
+/// folders each made in the one before, and creates under names that are
+/// not there in the last of them, take one look each.
+#[test]
+fn a_large_send_is_looked_up_once_a_place() -> Result<()> {
+    const CHAIN: u64 = 2_000;
+    const DECOYS: u64 = 2_000;
+    let lent = Obj::Held(ObjectId::new(&[1; 8]).ok_or(INVAL)?);
+    let folder = |id: u64| {
+        let parent = match id {
+            1 => lent,
+            _ => Obj::Made(id - 1),
+        };
+        vec![Place::Name {
+            folder: parent,
+            name: b"n",
+        }]
+    };
+    let mut places: HashMap<u64, Vec<Place<'_>>> = (1..=CHAIN).map(|id| (id, folder(id))).collect();
+    for id in CHAIN + 1..=CHAIN + DECOYS {
+        places.insert(
+            id,
+            vec![Place::Name {
+                folder: Obj::Made(CHAIN),
+                name: b"decoy",
+            }],
+        );
+    }
+    let found = ObjectId::new(&[2; 8]).ok_or(INVAL)?;
+    let mut resolved = HashMap::new();
+    let mut looks = 0;
+    find(&places, &mut resolved, |id, _, _| {
+        looks += 1;
+        Ok((id <= CHAIN).then_some(found))
+    })?;
+    assert_eq!(u64::try_from(resolved.len()).ok(), Some(CHAIN));
+    assert_eq!(looks, CHAIN + DECOYS);
+    Ok(())
 }

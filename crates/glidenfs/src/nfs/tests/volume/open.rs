@@ -395,6 +395,8 @@ fn create_every_kind(mode: u32) -> Result<[(&'static str, Output); 7]> {
 // who is not a member of the new object's group, here the set-group-id folder's,
 // and the kernel's rules are the export's, as with Linux nfsd (audit 10 L10-3).
 // The folder's group is made root's, of which the test process is no member.
+// A folder keeps the bit it inherited: inode(7), "directories created there
+// will also get the S_ISGID bit set", whoever makes them.
 #[test]
 fn every_create_kind_drops_a_setgid_asked_by_a_caller_outside_the_group() -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -416,7 +418,8 @@ fn every_create_kind_drops_a_setgid_asked_by_a_caller_outside_the_group() -> Res
         let made = fs::symlink_metadata(f.root.join(name))?;
         assert_eq!(made.gid(), 0, "{name}: group");
         if !made.is_symlink() {
-            assert_eq!(made.mode() & 0o7777, 0o750, "{name}: mode");
+            let mode = if name == "dir" { 0o2750 } else { 0o750 };
+            assert_eq!(made.mode() & 0o7777, mode, "{name}: mode");
         }
     }
     Ok(())

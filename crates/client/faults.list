@@ -60,3 +60,4 @@ client_a_failed_cut_told_as_no_lock
 client_a_lost_open_read_as_released
 restart_keeps_room
 client_a_failed_cut_refuses_a_lent_lock
+client_a_grace_is_only_sent_again

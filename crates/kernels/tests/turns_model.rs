@@ -11,10 +11,13 @@
 //! The server may begin to work on a holder's names (its last page: `work`),
 //! and a log may end (`retain`). The names are then in memory until the work
 //! ends, so the slot stays with them: a second axiom ends the work within
-//! [`WORK`] units, longer than a lease.
+//! [`WORK`] units, longer than a lease. A holder that gets further is renewed
+//! (`renew`: the server after its lookup, and after each change of the repeat),
+//! which gives it a lease more: a third axiom renews one holding [`RENEWS`]
+//! times at most, since a log is finite.
 //!
 //! Bounds: two slots, one honest sandbox with one owner and three others, a
-//! lease of two units, work of three. Time stops once the honest one is served or has waited
+//! lease of two units, work of three, one renewal. Time stops once the honest one is served or has waited
 //! past [`BOUND`].
 use glidenfs_kernels::{
     ownership::{Millis, OwnerId, Principal},
@@ -28,9 +31,10 @@ const OTHERS: u8 = 3;
 const LEASE: Millis = Millis(2);
 /// Units of time the server's work may take: past a lease.
 const WORK: u64 = 3;
-/// Units of time the honest one may wait: two leases and the work for each of
-/// the others and for itself.
-const BOUND: u64 = (OTHERS as u64 + 1) * (2 * LEASE.0 + WORK);
+const RENEWS: u8 = 1;
+/// Units of time the honest one may wait: a lease and the work for each time a
+/// slot is got or renewed, for each of the others and for itself.
+const BOUND: u64 = (OTHERS as u64 + 1) * (RENEWS as u64 + 1) * (LEASE.0 + WORK);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct World {
@@ -39,6 +43,8 @@ struct World {
     /// Whose names the server is working on, and since when: they are in its
     /// memory.
     working: BTreeMap<u8, u64>,
+    /// How often each holder has been renewed since it got its slot.
+    renewed: BTreeMap<u8, u8>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -47,6 +53,8 @@ enum Action {
     Finish(u8),
     /// The server begins on the names of a holder.
     Work(u8),
+    /// One gets further: its lookup is done, or a change of its repeat ran.
+    Renew(u8),
     /// The log of one ends.
     End(u8),
     Tick,
@@ -58,6 +66,10 @@ fn owner(n: u8) -> OwnerId {
 
 fn claim(turns: &mut Turns, n: u8, now: u64) {
     turns.claim(owner(n), Principal(u64::from(n)), Millis(now), LEASE);
+}
+
+fn holds(w: &World, n: u8) -> bool {
+    w.turns.held().iter().any(|turn| turn.owner == owner(n))
 }
 
 fn served(w: &World) -> bool {
@@ -75,6 +87,7 @@ impl Model for Line {
             turns: Turns::new(SLOTS),
             now: 0,
             working: BTreeMap::new(),
+            renewed: BTreeMap::new(),
         }]
     }
 
@@ -89,6 +102,9 @@ impl Model for Line {
             if !w.working.contains_key(&n) {
                 actions.extend([Action::Finish(n), Action::Work(n)]);
             }
+            if holds(w, n) && w.renewed.get(&n).copied().unwrap_or(0) < RENEWS {
+                actions.push(Action::Renew(n));
+            }
         }
         actions.push(Action::Tick);
     }
@@ -101,6 +117,12 @@ impl Model for Line {
             Action::Work(n) => {
                 if next.turns.work(owner(n)) {
                     next.working.insert(n, next.now);
+                }
+            }
+            Action::Renew(n) => {
+                if next.turns.renew(owner(n), Millis(next.now)) {
+                    next.working.remove(&n);
+                    *next.renewed.entry(n).or_default() += 1;
                 }
             }
             Action::End(n) => {
@@ -126,6 +148,16 @@ impl Model for Line {
                 }
             }
         }
+        // A slot got anew is renewed anew.
+        let gone: Vec<u8> = next
+            .renewed
+            .keys()
+            .copied()
+            .filter(|&n| !holds(&next, n))
+            .collect();
+        for n in gone {
+            next.renewed.remove(&n);
+        }
         (next != *w).then_some(next)
     }
 
@@ -148,6 +180,9 @@ impl Model for Line {
                 w.working
                     .keys()
                     .all(|&n| w.turns.held().iter().any(|turn| turn.owner == owner(n)))
+            }),
+            Property::sometimes("a renewed holder is past a lease", |_, w: &World| {
+                w.now > LEASE.0 && w.renewed.values().any(|&n| n > 0)
             }),
             Property::sometimes("work outlasts a lease", |_, w: &World| {
                 w.working.values().any(|&since| w.now >= since + LEASE.0)

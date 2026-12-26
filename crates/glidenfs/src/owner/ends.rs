@@ -16,7 +16,7 @@ use glidenfs_kernels::ownership::{
 use glidenfs_state::ClientId;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// Partial NAMES dropped for not being finished.
+/// Partial NAMES and repeats dropped for not going on.
 static NAMES_DROPPED: Counter = Counter::new();
 
 /// One owner's hidden names, each with its file.
@@ -191,10 +191,12 @@ impl Ownership {
         Ok(())
     }
 
-    /// Drop the partial NAMES held for a lease: whoever still sends it is told
-    /// its count is wrong, and starts again from the first page. Its log is not
-    /// asked for, so an owner that keeps it busy keeps no slot. One whose last
-    /// page the server is working on keeps it (`Turns::work`).
+    /// Drop what has been held for a lease: partial NAMES, whose holder is
+    /// told its count is wrong and starts again from the first page, and a
+    /// repeat that has run nothing in a lease, whose holder is told GRACE and
+    /// sends its names again. The log is not asked for, so an owner that keeps
+    /// it busy keeps no slot. One whose last page the server is working on
+    /// keeps it (`Turns::work`).
     fn drop_stale_names(&self) -> Result<()> {
         let now = self.now();
         let stale = {
@@ -204,13 +206,16 @@ impl Ownership {
             for &owner in &stale {
                 table.held.release(owner);
                 table.partial.remove(&owner);
+                if let Some(replay) = table.replays.get_mut(&owner) {
+                    *replay = None;
+                }
             }
             stale
         };
         for owner in stale {
             NAMES_DROPPED.bump(
                 "owner_names_dropped",
-                &format_args!("owner {:032x}: not finished in a lease", owner.0),
+                &format_args!("owner {:032x}: nothing of it done in a lease", owner.0),
             );
         }
         Ok(())

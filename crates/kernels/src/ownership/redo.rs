@@ -352,6 +352,9 @@ impl Batch {
 pub fn step(replay: Replay, class: Class, seq: Position) -> (result: (Replay, Redo))
     ensures
         replay is Over ==> result == (Replay::Over, Redo::Run),
+        // Past the mark and the batch, a change of data is as any.
+        replay matches Replay::From { mark, end } ==> (class is Data && seq.0 > end.0 && seq.0
+            > mark.0 ==> result == (Replay::Over, Redo::Run)),
         // A name change the mark covers is never made twice; one in the batch
         // after it is looked at; past that batch nothing was done.
         replay matches Replay::From { mark, end } ==> (class is Names ==> {
@@ -381,6 +384,28 @@ pub fn step(replay: Replay, class: Class, seq: Position) -> (result: (Replay, Re
             } else {
                 (Replay::Over, Redo::Run)
             },
+        },
+    }
+}
+
+/// Where the repeat stands once the change at `seq` has run: over where no
+/// later one is treated as a repeat ([`step`]), so that what the repeat keeps
+/// can be dropped.
+pub fn ran(replay: Replay, seq: Position) -> (after: Replay)
+    ensures
+        replay is Over ==> after is Over,
+        replay matches Replay::From { mark, end } ==> (if seq.0 >= mark.0 && seq.0 >= end.0 {
+            after is Over
+        } else {
+            after == replay
+        }),
+{
+    match replay {
+        Replay::Over => Replay::Over,
+        Replay::From { mark, end } => if seq.0 >= mark.0 && seq.0 >= end.0 {
+            Replay::Over
+        } else {
+            replay
         },
     }
 }

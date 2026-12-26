@@ -846,8 +846,8 @@ the server does not start: each connection has a reader thread. `memory.max`
 (`MEMORY_BYTES`) of at least 1 GiB. Measured with one export: 400 KiB idle (and
 some 220 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
 lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. After a
-restart, up to 256 MiB of the names holders send can be
-held besides (see *The server's side of giving back*). Writes
+restart, up to 256 MiB of the names holders send, and of
+what is made of them, can be held besides (see *The server's side of giving back*). Writes
 fill the rest with cached pages, up to the limit. The host's
 worst case is `MEMORY_BYTES` times the exports.
 
@@ -2452,27 +2452,42 @@ until a name in the folder moves or goes or the grant ends.
   from one owner, symlink targets included. A holder cannot have more: a byte of
   a name counts eight against its cap of 200 MiB. A log in which something is
   made in a folder before the folder is, is refused.
-* A log of more than one page of names is held until its last page, at most 8
-  such logs at once on an export and one for each sandbox
-  ([`held.rs`](crates/glidenfs/src/owner/held.rs)): under 256 MiB in all, since
-  a slot is held as long as its names are in memory. A first
-  page past that is answered DELAY with nothing taken (`owner_names_over_budget`);
-  a later page is never refused, so whoever is let in can finish. One not
-  finished a lease after its first page is dropped (`owner_names_dropped`),
-  whatever its owner is doing: the pages are kept beside the slots, not with the
-  owner's log, so dropping them waits for nobody. Its holder, told its count is
-  wrong, starts again. Once the server has the last page and is looking the
-  names up, the slot stays with them until that returns, however long the disk
-  takes and whether or not the log lives (`Turns::work`): that is the server's
-  work, which no holder paces. A holder that keeps its log busy instead has not
-  got there, and loses its slot. What is kept of the names afterwards, for the
-  replay, holds a digest of each symlink's target and no names.
+* What a restart holds of the names is bounded: at most 8 owners at once on an
+  export, one for each sandbox
+  ([`held.rs`](crates/glidenfs/src/owner/held.rs)). An owner takes its slot
+  with its first page (a log of no names takes none) and keeps it until the
+  repeat of its log is over, since what was made of its names is in memory until
+  then. The worst case is 8 slots of 20,000 entries each: 25 MiB of names, 256
+  bytes beside each entry (4.9 MiB) while the pages are held, and 96 bytes an
+  entry (1.9 MiB) for what the repeat keeps (the kind of each create, what each
+  rename and remove expects, the ids gone), both at once while the names are
+  looked up: 8 × 31.7 MiB = 254 MiB, under the 256 MiB above. A first page past
+  that is answered DELAY with nothing taken (`owner_names_over_budget`); a later
+  page is never refused, so whoever is let in can finish.
+* A slot is held for a lease in which nothing is done (`owner_names_dropped`),
+  whatever its owner's log is doing: what it holds is kept beside the slots, not
+  with the log, so dropping it waits for nobody. A holder of partial pages,
+  told its count is wrong, starts again. Each change of a repeat that runs gives
+  the slot a lease more (`Turns::renew`); a repeat that runs nothing for one, or
+  whose changes are all postponed, loses what it kept. Its holder's next APPLY
+  is answered GRACE, it says HELLO again, is told the server restarted and sends
+  its names again; nothing it logged is lost. A repeat is over, and its data
+  dropped, once a change past the mark and its batch has run or none is left to
+  (`redo::ran`). While the server is looking names up the slot stays with them,
+  however long the disk takes (`Turns::work`): that is the server's work, which
+  no holder paces.
+* The names are looked up in work linear in what was sent: each place a name
+  had is looked at once, one in a folder not yet found waiting for it
+  (`replay::find`), folders also named by handle are found by it first, and a
+  folder's chain is climbed once.
   A sandbox told to wait is in line, once, and a slot that comes free goes to
   whoever has waited longest ([`turns.rs`](crates/kernels/src/turns.rs)); one
   dropped joins at the back. Its place is kept while it asks again within a
-  lease, so every one that does is served, after at most two leases for each
-  sandbox ahead of it. The line holds at most one entry for each owner with a
-  log, and goes with the log.
+  lease, so every one that does is served once the slots ahead of it are free.
+  A sandbox keeps its one slot for as long as its repeat goes on, at worst a
+  change a lease, so eight sandboxes doing that together delay the others'
+  recovery for as long as their logs last. The line holds at most one entry for
+  each sandbox.
 * A call from a client that has said no HELLO on the connection is refused
   STALE_CLIENTID.
 * META lists a lent folder in pages, a folder before what is in it.

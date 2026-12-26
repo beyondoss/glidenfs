@@ -71,6 +71,9 @@ impl Ownership {
             .held
             .retain(|owner| server.logs.iter().any(|l| l.owner == *owner));
         table
+            .replays
+            .retain(|owner, _| server.logs.iter().any(|l| l.owner == *owner));
+        table
             .stuck
             .retain(|owner, _| server.logs.iter().any(|l| l.owner == *owner));
         table

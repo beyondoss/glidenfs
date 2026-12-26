@@ -114,8 +114,6 @@ pub(crate) struct Made {
     pub(crate) restored: bool,
     /// The name changes run since the mark.
     batch: Batch,
-    /// Set by the last page.
-    pub(crate) recovery: Option<Arc<Recovery>>,
     /// Where the repeat stands, while there is one.
     pub(crate) repeat: Option<Replay>,
 }

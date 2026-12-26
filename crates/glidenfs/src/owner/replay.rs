@@ -12,7 +12,7 @@ use glidenfs_kernels::ownership::{
 };
 use glidenfs_wire::owner as wire;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
 };
 
@@ -145,6 +145,16 @@ impl NameChange {
         }))
     }
 
+    /// The objects it names: the folders its names are in, and what it links.
+    pub(crate) fn objects(&self) -> [Option<Obj>; 2] {
+        match self {
+            Self::Create { parent, .. } | Self::Remove { parent, .. } => [Some(*parent), None],
+            Self::Rename { from, to, .. } => [Some(*from), Some(*to)],
+            Self::Link { object, parent, .. } => [Some(*object), Some(*parent)],
+            Self::Drop { .. } => [None, None],
+        }
+    }
+
     /// What `batch_end` sees of it. `resolve` answers the object an id of this
     /// owner is, where that is known.
     pub(crate) fn touch(&self, resolve: impl Fn(u64) -> Option<ObjectId>) -> Touch {
@@ -272,11 +282,9 @@ impl Names {
 
 /// Where an object may be found.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) enum Place {
-    Name {
-        folder: Obj,
-        name: Box<[u8]>,
-    },
+pub(crate) enum Place<'a> {
+    /// Under a name of the entries.
+    Name { folder: Obj, name: &'a [u8] },
     /// The hidden name of this id.
     Kept(u64),
 }
@@ -291,9 +299,9 @@ pub(crate) struct Expect {
 
 /// What the names say of the ids the log made.
 #[derive(Default)]
-pub(crate) struct History {
+pub(crate) struct History<'a> {
     /// Every place each id had, oldest first.
-    pub places: HashMap<u64, Vec<Place>>,
+    pub places: HashMap<u64, Vec<Place<'a>>>,
     /// By place in the log.
     pub expects: HashMap<u64, Expect>,
     /// Ids with no name left and none kept.
@@ -302,10 +310,10 @@ pub(crate) struct History {
 
 /// Go through the entries with the handles of `resolved` standing for their
 /// ids, so that a folder named both ways is one folder.
-pub(crate) fn history(
-    entries: &BTreeMap<u64, NameChange>,
+pub(crate) fn history<'a>(
+    entries: &'a BTreeMap<u64, NameChange>,
     resolved: &HashMap<u64, ObjectId>,
-) -> History {
+) -> History<'a> {
     let mut walk = Walk {
         resolved,
         by_object: resolved.iter().map(|(id, o)| (*o, *id)).collect(),
@@ -320,15 +328,15 @@ pub(crate) fn history(
 }
 
 /// The names and hidden names the log's ids have, as far as it has been read.
-struct Walk<'a> {
-    resolved: &'a HashMap<u64, ObjectId>,
+struct Walk<'a, 'r> {
+    resolved: &'r HashMap<u64, ObjectId>,
     by_object: HashMap<ObjectId, u64>,
     names: HashMap<(Obj, &'a [u8]), u64>,
     kept: HashMap<u64, u64>,
-    history: History,
+    history: History<'a>,
 }
 
-impl<'a> Walk<'a> {
+impl<'a> Walk<'a, '_> {
     fn normal(&self, object: Obj) -> Obj {
         match object {
             Obj::Made(id) => self
@@ -345,10 +353,7 @@ impl<'a> Walk<'a> {
             .places
             .entry(id)
             .or_default()
-            .push(Place::Name {
-                folder,
-                name: name.into(),
-            });
+            .push(Place::Name { folder, name });
     }
 
     fn keep(&mut self, keep: u64, id: u64) {
@@ -417,7 +422,7 @@ impl<'a> Walk<'a> {
         }
     }
 
-    fn end(self) -> History {
+    fn end(self) -> History<'a> {
         let alive: HashSet<u64> = self
             .names
             .values()
@@ -433,6 +438,41 @@ impl<'a> Walk<'a> {
             .collect();
         history
     }
+}
+
+/// Find what the log made, at the places its ids had, newest first. A place in
+/// a folder not found yet waits for that folder, so that each place is looked at
+/// once at most, however the folders depend on one another: the work is linear
+/// in the places.
+pub(crate) fn find(
+    places: &HashMap<u64, Vec<Place<'_>>>,
+    resolved: &mut HashMap<u64, ObjectId>,
+    mut look: impl FnMut(u64, &Place<'_>, &HashMap<u64, ObjectId>) -> Result<Option<ObjectId>>,
+) -> Result<()> {
+    let mut queue: VecDeque<(u64, &Place<'_>)> = places
+        .iter()
+        .flat_map(|(id, places)| places.iter().rev().map(move |place| (*id, place)))
+        .collect();
+    let mut waiting: HashMap<u64, Vec<(u64, &Place<'_>)>> = HashMap::new();
+    while let Some((id, place)) = queue.pop_front() {
+        if resolved.contains_key(&id) {
+            continue;
+        }
+        if let Place::Name {
+            folder: Obj::Made(folder),
+            ..
+        } = place
+            && !resolved.contains_key(folder)
+        {
+            waiting.entry(*folder).or_default().push((id, place));
+            continue;
+        }
+        if let Some(object) = look(id, place, resolved)? {
+            resolved.insert(id, object);
+            queue.extend(waiting.remove(&id).unwrap_or_default());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! its names first.
 use super::{
     Ownership,
-    applied::Made,
+    applied::{Made, Recovery},
     calls::{From, attested, position},
     replay::{NameChange, Names},
 };
@@ -83,6 +83,8 @@ impl std::convert::From<Status> for Stopped {
 struct Turn {
     /// The folder lent to it: only the next change of the log has one.
     folder: Option<Node>,
+    /// What the names said, while the repeat lasts.
+    recovery: Option<Arc<Recovery>>,
     redo: Redo,
     /// Where the repeat stands after it.
     after: Replay,
@@ -102,7 +104,7 @@ impl Ownership {
         let owner = caller.owner;
         let lent: Vec<(GrantId, Node)> = {
             let table = lock(&self.table)?;
-            if !table.server.replaying(owner) {
+            if !table.server.replaying(owner) && !table.replays.contains_key(&owner) {
                 return Err(INVAL);
             }
             table
@@ -115,8 +117,10 @@ impl Ownership {
         };
         let log = self.log_of(owner)?;
         let mut made = log.lock()?;
-        // A log of one page is not held. Asked before anything is changed.
-        if !args.last {
+        // Held for as long as the names, or what is made of them, are in
+        // memory: all but a first page that is also the last and names
+        // nothing. Asked before anything is changed.
+        if !args.last || (args.before == 0 && !args.names.is_empty()) {
             let sandbox = attested(principal)?;
             let now = self.now();
             let claimed = {
@@ -133,8 +137,10 @@ impl Ownership {
             }
         }
         if args.before == 0 {
-            made.recovery = None;
             made.repeat = None;
+            if let Some(replay) = lock(&self.table)?.replays.get_mut(&owner) {
+                *replay = None;
+            }
         }
         // Out of the table while the page is read, so that none of that is done
         // under its lock. One whose slot was taken back finds nothing here, and
@@ -156,10 +162,59 @@ impl Ownership {
         }
         let entries = names.into_entries();
         crate::seam::during_recovery();
-        let handles = self.recover_names(export, owner, caller.end, &lent, &entries, &mut made);
+        let looked = self.recover_names(export, owner, caller.end, &lent, &entries, &mut made);
         drop(entries);
-        lock(&self.table)?.held.release(owner);
-        handles
+        self.looked(owner, &mut made, looked)
+    }
+
+    /// The names are looked up: the repeat is under way, and its owner keeps
+    /// its slot for it, unless there is nothing to repeat or the lookup failed.
+    fn looked(
+        &self,
+        owner: OwnerId,
+        made: &mut Made,
+        looked: Result<(Recovery, Handles)>,
+    ) -> Result<Handles> {
+        let now = self.now();
+        let mut table = lock(&self.table)?;
+        let (recovery, handles) = match looked {
+            Ok(looked) => looked,
+            Err(e) => {
+                table.held.release(owner);
+                return Err(e);
+            }
+        };
+        let applied = table
+            .server
+            .logs
+            .iter()
+            .find(|log| log.owner == owner)
+            .map_or(Position(0), |log| log.applied);
+        let repeat = redo::ran(recovery.from, applied);
+        made.repeat = Some(repeat);
+        if repeat == Replay::Over {
+            table.replays.remove(&owner);
+            table.held.release(owner);
+        } else {
+            table.replays.insert(owner, Some(Arc::new(recovery)));
+            table.held.renew(owner, now);
+        }
+        Ok(handles)
+    }
+
+    /// A change of a repeat ran, or ended the owner's log: the slot goes on for
+    /// another lease, or what the repeat keeps is dropped.
+    fn repeated(&self, owner: OwnerId, repeat: Replay, failed: bool) -> Result<()> {
+        let now = self.now();
+        let mut table = lock(&self.table)?;
+        if failed || repeat == Replay::Over {
+            if table.replays.remove(&owner).is_some() {
+                table.held.release(owner);
+            }
+        } else {
+            table.held.renew(owner, now);
+        }
+        Ok(())
     }
 
     /// Put back the partial NAMES of `owner`, unless its slot is gone.
@@ -180,7 +235,7 @@ impl Ownership {
         lent: &[(GrantId, Node)],
         entries: &BTreeMap<u64, NameChange>,
         made: &mut Made,
-    ) -> Result<Handles> {
+    ) -> Result<(Recovery, Handles)> {
         if !made.restored {
             export.volume.restore_kept(owner.0, made)?;
         }
@@ -198,13 +253,9 @@ impl Ownership {
             owner: owner.0,
             lent,
         };
-        let (recovery, handles) =
-            export
-                .volume
-                .recover(&recovering, entries, made, mark.position)?;
-        made.repeat = Some(recovery.from);
-        made.recovery = Some(Arc::new(recovery));
-        Ok(handles)
+        export
+            .volume
+            .recover(&recovering, entries, made, mark.position)
     }
 
     fn turn(
@@ -216,9 +267,13 @@ impl Ownership {
         made: &Made,
     ) -> Result<Turn> {
         let table = lock(&self.table)?;
-        if made.recovery.is_none() && table.server.replaying(owner) {
-            return Err(GRACE);
-        }
+        let recovery = match table.replays.get(&owner) {
+            // Dropped: its holder sends the names again.
+            Some(None) => return Err(GRACE),
+            Some(Some(recovery)) => Some(Arc::clone(recovery)),
+            None if made.repeat.is_none() && table.server.replaying(owner) => return Err(GRACE),
+            None => None,
+        };
         let server = &table.server;
         let next = server
             .logs
@@ -235,6 +290,7 @@ impl Ownership {
         };
         Ok(Turn {
             folder,
+            recovery,
             redo,
             after,
         })
@@ -304,7 +360,6 @@ impl Ownership {
         let seq = Position(args.at.seq.0);
         let (names, class) = kind_of(&args.change);
         let turn = self.turn(owner, number, seq, class, &made)?;
-        let recovery = made.recovery.clone();
         let mut lent = turn.folder.as_ref().map(|folder| Lent {
             core: &export.core,
             owners: self,
@@ -314,7 +369,7 @@ impl Ownership {
             made: &mut made,
             at: seq.0,
             time: args.time,
-            recovery: recovery.as_deref(),
+            recovery: turn.recovery.as_deref(),
             redo: turn.redo,
             moved: Vec::new(),
         });
@@ -349,7 +404,8 @@ impl Ownership {
             }
             reply => return not_next(reply, caller.boot, again(&made, &args.change, seq)),
         };
-        made.repeat = made.repeat.and(Some(turn.after));
+        let repeat = made.repeat.map(|_| redo::ran(turn.after, seq));
+        made.repeat = repeat;
         if let Err(status) = &ran {
             let folder = turn.folder.as_ref();
             super::refusal::report_failed(owner, folder, seq.0, &args.change, *status);
@@ -357,7 +413,11 @@ impl Ownership {
         lock(&self.table)?.stuck.remove(&owner);
         let took = ran.is_ok().then_some((number, took));
         // What it took leaves its grant's room in the step that counts it run.
+        let failed = ran.is_err();
         let outcome = self.finished(export, owner, seq, &args.change, took, ran)?;
+        if let Some(repeat) = repeat {
+            self.repeated(owner, repeat, failed)?;
+        }
         Ok(outcome.booted(caller.boot))
     }
 

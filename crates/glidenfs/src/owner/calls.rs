@@ -108,7 +108,7 @@ impl Ownership {
         }
         self.end_grace(&export.core)?;
         let now = self.now();
-        let (reply, held, effects, old) = {
+        let (reply, held, wanted, effects, old) = {
             let mut table = lock(&self.table)?;
             if table
                 .peers
@@ -135,9 +135,9 @@ impl Ownership {
                 };
                 old = table.connected(owner, peer, now);
             }
-            let held = table.held(owner);
+            let (held, wanted) = (table.held(owner), table.names_wanted(owner));
             let effects = Self::effects(&mut table, &out.proceed, true);
-            (out.reply, held, effects, old)
+            (out.reply, held, wanted, effects, old)
         };
         self.apply(&export.core, effects)?;
         if let Some(old) = old {
@@ -152,7 +152,7 @@ impl Ownership {
                 owner,
                 applied: position(boot.0, upto.0),
                 held: wire::List::new(held).ok_or(SERVERFAULT)?,
-                restarted,
+                restarted: restarted || wanted,
             }),
             Reply::Unknown { .. } => Ok(Greeting::Unknown { owner }),
             Reply::Failed {
@@ -555,6 +555,11 @@ pub(super) fn position(boot: u64, seq: u64) -> wire::Position {
 }
 
 impl super::Table {
+    /// Its names were dropped: it is to send them as after the restart.
+    fn names_wanted(&self, owner: OwnerId) -> bool {
+        matches!(self.replays.get(&owner), Some(None))
+    }
+
     /// `owner` said HELLO as `peer`; the connection it had before, if any, is
     /// returned to be closed. A connection is one owner's: an earlier one of
     /// this connection is no longer connected, and is among the silent.

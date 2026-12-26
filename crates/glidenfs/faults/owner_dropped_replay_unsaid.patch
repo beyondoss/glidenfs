@@ -1,0 +1,15 @@
+A holder whose names were dropped after a change of its repeat ran is not
+told at HELLO, and is refused GRACE for ever (audit 11 L11-2).
+server: nfs::tests::owners::names::a_repeat_holds_its_slot_until_it_is_over
+diff --git a/crates/glidenfs/src/owner/calls.rs b/crates/glidenfs/src/owner/calls.rs
+--- a/crates/glidenfs/src/owner/calls.rs
++++ b/crates/glidenfs/src/owner/calls.rs
+@@ -154,7 +154,7 @@ impl Ownership {
+                 owner,
+                 applied: position(boot.0, upto.0),
+                 held: wire::List::new(held).ok_or(SERVERFAULT)?,
+-                restarted: restarted || wanted,
++                restarted: restarted || (wanted && false),
+             }),
+             Reply::Unknown { .. } => Ok(Greeting::Unknown { owner }),
+             Reply::Failed {

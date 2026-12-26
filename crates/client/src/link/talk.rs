@@ -23,7 +23,7 @@ use glidenfs_wire::{
         ApplyArgs, Boot, GrantArgs, Granted, Hello, HelloArgs, List, NamesArgs, NamesMade, Object,
         ReleaseArgs, Released, RenewArgs, Renewed, Seq, SessionId, SyncArgs, Synced, procedure,
     },
-    status::{ACCESS, BAD_SESSION, DEAD_SESSION, DELAY, INVAL, STALE},
+    status::{ACCESS, BAD_SESSION, DEAD_SESSION, DELAY, GRACE, INVAL, STALE},
     xdr::{Input, Status},
 };
 use std::{
@@ -1052,6 +1052,11 @@ impl Talk {
                             self.on.applies_out = 0;
                             self.rewind();
                             self.refused("APPLY", status, now);
+                            // The server wants the names, as after a restart:
+                            // HELLO says so.
+                            if status == GRACE {
+                                self.on.greeting.again();
+                            }
                         }
                         if status == STALE {
                             self.event(owner, host, Event::Stale { number })?;
