@@ -73,6 +73,7 @@ use glidenfs_kernels::{
         room::{Disk, promised},
         server::{self, Event, Out, Reply, Server},
     },
+    turns::Turns,
 };
 use glidenfs_state::ClientId;
 use std::{
@@ -152,7 +153,7 @@ pub(crate) struct Table {
     /// been applied since: they send their names first.
     unreplayed: HashSet<OwnerId>,
     /// The partial NAMES held.
-    held: held::Held,
+    held: Turns,
     /// The owners each sandbox announced a sleep of, the latest last.
     sleepers: HashMap<Principal, Vec<OwnerId>>,
 }
@@ -515,7 +516,7 @@ impl Ownership {
             indexes: Indexes::default(),
             flushes: Vec::new(),
             unreplayed,
-            held: held::Held::default(),
+            held: Turns::new(held::NAMES_HELD),
             sleepers: HashMap::new(),
         };
         Ok(Self {

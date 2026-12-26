@@ -2401,8 +2401,13 @@ until a name in the folder moves or goes or the grant ends.
   page past that is answered DELAY with nothing taken (`owner_names_over_budget`);
   a later page is never refused, so whoever is let in can finish. One not
   finished a lease after its first page is dropped (`owner_names_dropped`), and
-  its holder, told its count is wrong, starts again. Eight sandboxes together
-  that never finish can make the others wait, for as long as they keep at it.
+  its holder, told its count is wrong, starts again.
+  A sandbox told to wait is in line, once, and a slot that comes free goes to
+  whoever has waited longest ([`turns.rs`](crates/kernels/src/turns.rs)); one
+  dropped joins at the back. Its place is kept while it asks again within a
+  lease, so every one that does is served, after at most two leases for each
+  sandbox ahead of it. The line holds at most one entry for each owner with a
+  log, and goes with the log.
 * A call from a client that has said no HELLO on the connection is refused
   STALE_CLIENTID.
 * META lists a lent folder in pages, a folder before what is in it.
@@ -2567,6 +2572,8 @@ it. While a program holds the file open its number does not move: programs
 take a number for the file it names (SQLite shares its locks by it). A folder
 takes the server's number at once, since a grant is found by folder numbers
 (`tree::Tree::refresh`).
+A file made in a lent folder therefore changes number once after it is closed:
+`tail -F` of one sees it replaced, and prints it again from the start.
 
 A call that has to wait (for the server, for the log to be durable, for a lock)
 is parked: it holds no reader, slot or worker, and is made again, and decided

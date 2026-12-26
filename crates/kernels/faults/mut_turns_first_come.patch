@@ -1,0 +1,12 @@
+tests: a_waiting_owner_is_served_within_a_bound
+--- a/crates/kernels/src/turns.rs
++++ b/crates/kernels/src/turns.rs
+@@ -90,7 +90,7 @@
+             None => self.waiting.push(turn),
+         }
+         // Every free slot is spoken for by those ahead.
+-        if ahead >= self.slots.saturating_sub(self.held.len()) {
++        if self.held.len() >= self.slots {
+             return false;
+         }
+         self.waiting.remove(ahead);

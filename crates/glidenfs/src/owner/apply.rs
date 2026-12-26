@@ -3,7 +3,7 @@
 use super::{
     Ownership,
     applied::Made,
-    calls::{From, position},
+    calls::{From, attested, position},
     replay::NameChange,
 };
 use crate::{
@@ -117,8 +117,14 @@ impl Ownership {
         let mut made = log.lock()?;
         // A log of one page is not held. Asked before anything is changed.
         if !args.last {
+            let sandbox = attested(principal)?;
             let now = self.now();
-            if !lock(&self.table)?.held.claim(owner, principal, now) {
+            let claimed = {
+                let mut table = lock(&self.table)?;
+                let lease = table.server.lease;
+                table.held.claim(owner, sandbox, now, lease)
+            };
+            if !claimed {
                 NAMES_PUT_OFF.bump(
                     "owner_names_over_budget",
                     &format_args!("owner {:032x}", owner.0),
