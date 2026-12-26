@@ -16,7 +16,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
-    room::{Disk, Promise, SHARE, left_of, raised, rooms_reloaded},
+    room::{Disk, Promise, SHARE, raised, room_at_saved, rooms_reloaded},
     server::{
         self, CLIENT_GRANTS, Event, Failure, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Server,
     },
@@ -308,8 +308,10 @@ pub(super) fn encode(server: &Server) -> Coded<Vec<u8>> {
         wide(&mut out, grant.owner.0);
         out.word(count(grant.node.len())?);
         grant.node.iter().for_each(|node| out.quad(node.0));
-        // As it is now; a later sync lists it in the owner's mark.
-        let left = left_of(&server.rooms, grant.number);
+        // As a restart is to keep it, with the log saved as far as this table
+        // says: what the changes past that took is not taken. A later sync
+        // lists it in the owner's mark.
+        let left = room_at_saved(&server.rooms, &server.taken, grant.number, Position(0));
         out.quad(left.blocks);
         out.quad(left.inodes);
     }
@@ -390,6 +392,7 @@ fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
             heard: false,
             asked: Position(0),
             flushing: false,
+            replaying: false,
         });
     }
     for grant in &mut server.grants {
@@ -404,7 +407,10 @@ fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
 mod tests {
     use super::*;
     use crate::testing::Scratch;
-    use glidenfs_kernels::ownership::LEASE;
+    use glidenfs_kernels::ownership::{
+        LEASE,
+        room::{Taken, left_of},
+    };
     use std::{error::Error, fs};
 
     /// Every grant, every folder of chains and every log a server may hold,
@@ -440,13 +446,15 @@ mod tests {
                 heard: true,
                 asked: Position(0),
                 flushing: false,
+                replaying: false,
             });
         }
         server
     }
 
-    /// The room lowered before a crash is what a restart gives, not the
-    /// table's older figure; a batch mark keeps it; a top-up listed after it is
+    /// The table says of a grant what a restart is to keep for it: what a
+    /// change not yet saved took is not taken (audit 10 M1). The room lowered
+    /// before a crash is what a restart gives, not the table's older figure; a batch mark keeps it; a top-up listed after it is
     /// given too.
     #[test]
     fn a_restart_takes_the_room_the_mark_lists() -> Result<(), Box<dyn Error>> {
@@ -466,6 +474,15 @@ mod tests {
             left: Disk { blocks, inodes: 7 },
         };
         server.rooms = vec![room(1000)];
+        server.taken = vec![Taken {
+            owner,
+            number,
+            at: Position(1),
+            took: Disk {
+                blocks: 30,
+                inodes: 0,
+            },
+        }];
         store.ensure_mark(owner)?;
         let bytes = encode(&server).map_err(|Malformed| "too large to encode")?;
         store.write(1, &bytes)?;
@@ -473,7 +490,7 @@ mod tests {
             let (loaded, _) = store.load(LEASE, true)?;
             Ok(left_of(&loaded.rooms, number).blocks)
         };
-        assert_eq!(restored(&mut store)?, 1000);
+        assert_eq!(restored(&mut store)?, 1030);
         store.mark(owner, Position(3), Some(&[room(400)]))?;
         store.mark(owner, Position(5), None)?;
         assert_eq!(restored(&mut store)?, 400);

@@ -22,6 +22,10 @@ use vstd::prelude::*;
 use super::server::Grant;
 use super::{CAP_BYTES, CAP_ENTRIES, GrantId, OwnerId, Principal};
 
+mod taken;
+
+pub use taken::*;
+
 verus! {
 
 /// The block of the file system, which room is counted in.

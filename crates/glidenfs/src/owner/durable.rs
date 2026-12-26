@@ -1,5 +1,6 @@
 //! Making what a step decided true: on disk before anyone is told.
 use super::*;
+use glidenfs_kernels::ownership::room::listing;
 
 impl Ownership {
     /// What is left to do after steps that may have changed the grants and
@@ -56,9 +57,6 @@ impl Ownership {
         effects.granted = server.grants.iter().map(|g| g.owner).collect();
         effects.kept = promised(&server.grants, &server.rooms, None);
         effects.gone = std::mem::take(&mut table.gone);
-        table
-            .unreplayed
-            .retain(|owner| server.logs.iter().any(|log| log.owner == *owner));
         let peers = &table.peers;
         table
             .clients
@@ -166,7 +164,7 @@ impl Ownership {
                 lock(&self.store).map_err(|_status| io::Error::other("ownership store lock"))?;
             // Read under the store's lock, so no older figure is written last.
             let rooms = self
-                .rooms_of(owner)
+                .rooms_of(owner, Some(upto))
                 .map_err(|_status| io::Error::other("ownership table lock"))?;
             store.mark(owner, upto, Some(&rooms))?;
         }
@@ -180,17 +178,22 @@ impl Ownership {
         Ok(())
     }
 
-    /// What is left of the room of each grant of `owner`.
-    pub(super) fn rooms_of(&self, owner: OwnerId) -> Result<Vec<Promise>> {
+    /// The room a restart is to keep for each grant of `owner` whose log it
+    /// reads as saved up to `upto`: what is left, and what the later changes
+    /// took, which it runs again. With no `upto`, as far as the table says it
+    /// is saved.
+    pub(super) fn rooms_of(&self, owner: OwnerId, upto: Option<Position>) -> Result<Vec<Promise>> {
         let table = lock(&self.table)?;
         let server = &table.server;
-        let grants = server.grants.iter().filter(|grant| grant.owner == owner);
-        Ok(grants
-            .map(|grant| Promise {
-                number: grant.number,
-                left: left_of(&server.rooms, grant.number),
-            })
-            .collect())
+        let log = server.logs.iter().find(|log| log.owner == owner);
+        let upto = upto.unwrap_or_else(|| log.map_or(Position(0), |log| log.durable));
+        Ok(listing(
+            &server.grants,
+            &server.rooms,
+            &server.taken,
+            owner,
+            upto,
+        ))
     }
 
     fn touched_by(&self, owner: OwnerId) -> io::Result<Vec<Arc<File>>> {

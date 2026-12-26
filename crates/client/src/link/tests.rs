@@ -440,6 +440,7 @@ fn handle(
                         owner,
                         seq,
                         errno: None,
+                        took: None,
                     };
                     step(&mut table, finished, at);
                     seq

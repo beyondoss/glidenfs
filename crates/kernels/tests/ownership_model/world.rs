@@ -349,6 +349,7 @@ pub enum Msg {
         boot: u64,
         upto: u64,
         held: Vec<u64>,
+        restarted: bool,
     },
     Unknown {
         h: usize,
@@ -452,8 +453,6 @@ pub struct Side {
     pub broke: bool,
     /// The server restarted: HELLO comes before anything else.
     pub greet: bool,
-    /// The server restarted: the next answer to HELLO says so.
-    pub restarted: bool,
     /// Positions a new log at the server started past, none of them ours.
     pub skipped: u64,
     /// The largest position an fsync asked for.
@@ -757,7 +756,6 @@ impl World {
             since: 0,
             broke: false,
             greet: false,
-            restarted: false,
             skipped: 0,
             want: 0,
             paused: Paused::No,
@@ -902,7 +900,6 @@ impl World {
         self.holders[h].epoch += 1;
         self.holders[h].greet = false;
         // Nothing lent to the old id is the new one's.
-        self.holders[h].restarted = false;
         self.net.retain(|m| m.for_holder() != Some(h));
         if holder::log_end(&self.holders[h].h).0 == 0 {
             // The shell finishes what it had at the server.

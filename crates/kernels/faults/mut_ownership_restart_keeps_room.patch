@@ -1,7 +1,7 @@
-A holder that hears of a server restart keeps its blocks and inodes, though the
-server takes what is sent again off its listed room once more.
+A holder that hears of a server restart keeps its blocks and inodes. A restarted
+server keeps no less than it was told (audit 10 M1), so no scenario goes wrong:
+only the proof of the kernel's rule does.
 verus: refused
-tests: scenarios::restart_with_room
 diff --git a/crates/kernels/src/ownership/holder/grants.rs b/crates/kernels/src/ownership/holder/grants.rs
 index 427f8151..04e59adc 100644
 --- a/crates/kernels/src/ownership/holder/grants.rs

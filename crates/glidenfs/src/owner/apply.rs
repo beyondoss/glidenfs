@@ -18,7 +18,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, OwnerId, Position,
     redo::{self, Cause, Class, Reached, Redo, Replay},
-    room::takes,
+    room::{Disk, takes},
     server::{Event, Reply},
 };
 use glidenfs_wire::owner as wire;
@@ -102,7 +102,7 @@ impl Ownership {
         let owner = caller.owner;
         let lent: Vec<(GrantId, Node)> = {
             let table = lock(&self.table)?;
-            if !table.unreplayed.contains(&owner) {
+            if !table.server.replaying(owner) {
                 return Err(INVAL);
             }
             table
@@ -216,7 +216,7 @@ impl Ownership {
         made: &Made,
     ) -> Result<Turn> {
         let table = lock(&self.table)?;
-        if made.recovery.is_none() && table.unreplayed.contains(&owner) {
+        if made.recovery.is_none() && table.server.replaying(owner) {
             return Err(GRACE);
         }
         let server = &table.server;
@@ -309,7 +309,6 @@ impl Ownership {
         let Reply::Apply { seq } = reply else {
             return not_next(reply, caller.boot, again(&made, &args.change, seq));
         };
-        lock(&self.table)?.unreplayed.remove(&owner);
         let ran = match (lent.as_mut(), planned) {
             (Some(lent), Some(planned)) => planned
                 .map_err(Stopped::from)
@@ -329,13 +328,8 @@ impl Ownership {
         }
         lock(&self.table)?.stuck.remove(&owner);
         let took = ran.is_ok().then_some((number, takes(args.change.takes())));
-        // After what it took is taken, and before the change counts as run: a
-        // mark that covers it lists the room without it.
-        if let Some((number, took)) = took {
-            let (_, effects) = self.step(Event::Spent { number, took })?;
-            self.apply(&export.core, effects)?;
-        }
-        let outcome = self.finished(export, owner, seq, &args.change, ran)?;
+        // What it took leaves its grant's room in the step that counts it run.
+        let outcome = self.finished(export, owner, seq, &args.change, took, ran)?;
         Ok(outcome.booted(caller.boot))
     }
 
@@ -371,6 +365,7 @@ impl Ownership {
         owner: OwnerId,
         seq: Position,
         change: &wire::Change<'_>,
+        took: Option<(GrantId, Disk)>,
         ran: Result<Option<ObjectId>>,
     ) -> Result<Outcome> {
         if matches!(
@@ -381,7 +376,12 @@ impl Ownership {
             lock(&self.table)?.moved += 1;
         }
         let errno = ran.as_ref().err().map(|status| status.0);
-        let (_, effects) = self.step(Event::Finished { owner, seq, errno })?;
+        let (_, effects) = self.step(Event::Finished {
+            owner,
+            seq,
+            errno,
+            took,
+        })?;
         self.apply(&export.core, effects)?;
         let made = match *change {
             wire::Change::Create { id, .. } => Some(id),

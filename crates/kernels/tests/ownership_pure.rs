@@ -794,6 +794,7 @@ fn runs(s: Server, seq: u64, at: u64) -> Server {
         owner: OwnerId(1),
         seq: Position(seq),
         errno: None,
+        took: None,
     };
     server::step(s, finished, Millis(at)).0
 }

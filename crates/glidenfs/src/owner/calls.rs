@@ -3,6 +3,7 @@
 use super::{Effects, Ownership, Peer, Pusher, SLEEPERS, looks::View};
 use crate::{
     export::Export,
+    report::report,
     status::{ACCESS, BAD_SESSION, DELAY, INVAL, SERVERFAULT, STALE, STALE_CLIENT},
     sync::lock,
     xdr::{Result, Status},
@@ -101,14 +102,13 @@ impl Ownership {
         if owner.0 >> 64 == 0 {
             return Err(INVAL);
         }
-        // Where nothing can be lent, plain requests need not say what they
-        // touch.
+        // Where nothing is lent, plain requests need not say what they touch.
         if self.lends {
             self.watch()?;
         }
         self.end_grace(&export.core)?;
         let now = self.now();
-        let (reply, held, effects, old, restarted) = {
+        let (reply, held, effects, old) = {
             let mut table = lock(&self.table)?;
             if table
                 .peers
@@ -137,15 +137,18 @@ impl Ownership {
             }
             let held = table.held(owner);
             let effects = Self::effects(&mut table, &out.proceed, true);
-            let restarted = table.unreplayed.contains(&owner);
-            (out.reply, held, effects, old, restarted)
+            (out.reply, held, effects, old)
         };
         self.apply(&export.core, effects)?;
         if let Some(old) = old {
             old.pusher.close();
         }
         match reply {
-            Reply::Greeted { boot, upto } => Ok(Greeting::Welcome {
+            Reply::Greeted {
+                boot,
+                upto,
+                restarted,
+            } => Ok(Greeting::Welcome {
                 owner,
                 applied: position(boot.0, upto.0),
                 held: wire::List::new(held).ok_or(SERVERFAULT)?,
@@ -298,7 +301,7 @@ impl Ownership {
             match ready {
                 Ok(times) => times,
                 Err(e) => {
-                    crate::report::report(format_args!("grant refused, {e}"));
+                    report(format_args!("grant refused, {e}"));
                     let (_, effects) = self.step(Event::Release {
                         owner: caller.owner,
                         number,
@@ -506,12 +509,16 @@ impl Ownership {
         Ok((applied, kept))
     }
 
-    /// List the room `owner`'s grants have now in its mark, where a restart
-    /// would give less: also what an earlier call raised and could not write.
+    /// List the room a restart is to keep for `owner`'s grants in its mark,
+    /// where it would give less: also what an earlier call raised and could
+    /// not write.
     fn keep_rooms_of(&self, owner: OwnerId) -> Result<()> {
         let store = lock(&self.store)?;
-        store.keep_rooms(owner, &self.rooms_of(owner)?)?;
-        Ok(())
+        let rooms = self.rooms_of(owner, None)?;
+        store.keep_rooms(owner, &rooms).map_err(|e| {
+            report(format_args!("an owner's room not listed: {e}"));
+            Status::from(e)
+        })
     }
 
     /// Leave a flush of `owner`'s in the table, as a step of another thread

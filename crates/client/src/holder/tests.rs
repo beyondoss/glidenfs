@@ -304,6 +304,7 @@ impl Far {
                 owner,
                 seq,
                 errno: None,
+                took: None,
             },
             now,
         );

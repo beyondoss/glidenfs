@@ -16,6 +16,7 @@ use super::overdue::moved_on;
 #[cfg(verus_keep_ghost)]
 use super::{Event, ending, explained, has_owner, inv, kept, live, running, sound, told};
 use super::{Failure, Log, Out, Reply, Server};
+use crate::ownership::room::{Disk, charged};
 use crate::ownership::{Boot, GrantId, Millis, OwnerId, Position};
 
 verus! {
@@ -42,6 +43,7 @@ pub(super) fn put(s: Server, i: usize, log: Log) -> (result: Server)
         result.sleeping == s.sleeping,
         result.stalls == s.stalls,
         result.rooms == s.rooms,
+        result.taken == s.taken,
         result.grace == s.grace,
         result.lease == s.lease,
 {
@@ -95,6 +97,10 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
                 && result.0.logs@[i].boot == boot && result.0.logs@[i].started == seq
                 && result.0.logs@[i].applied.0 < seq.0,
         !(result.1 is Apply) ==> result.0 == s,
+        // A change told to run is past the names a restart asks for.
+        result.1 is Apply ==> exists|i: int|
+            0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner
+                && !result.0.logs@[i].replaying,
         !(result.1 is Synced || result.1 is Admit || result.1 is Flush || result.1 is Granted
             || result.1 is Renewed),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
@@ -119,7 +125,7 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
         return (s, Reply::Position { upto: log.applied });
     }
     let ghost before = s;
-    let s = put(s, i, Log { started: seq, lapsed: false, ..log });
+    let s = put(s, i, Log { started: seq, lapsed: false, replaying: false, ..log });
     assert(s.logs@[i as int].owner == owner);
     assert forall|o: OwnerId| running(before.logs@, o) implies #[trigger] running(s.logs@, o) by {
         let k = choose|k: int|
@@ -135,6 +141,7 @@ pub(super) fn finished(
     owner: OwnerId,
     seq: Position,
     errno: Option<u32>,
+    took: Option<(GrantId, Disk)>,
     now: Millis,
 ) -> (result: (
     Server,
@@ -148,7 +155,7 @@ pub(super) fn finished(
         kept(result.0.grants@, s.grants@),
         !(result.1.reply is Apply || result.1.reply is Synced || result.1.reply is Stale
             || result.1.reply is Admit || result.1.reply is Granted || result.1.reply is Renewed),
-        explained(s, Event::Finished { owner, seq, errno }, result.0.grants@),
+        explained(s, Event::Finished { owner, seq, errno, took }, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) && o != owner ==> #[trigger] has_owner(result.0.grants@, o),
 {
@@ -191,7 +198,11 @@ pub(super) fn finished(
         proceed.push(owner);
     }
     let ghost before = s;
-    let s = put(s, i, next);
+    let mut s = put(s, i, next);
+    // What it took leaves its grant's room as it counts as run.
+    if let (None, Some((number, took))) = (errno, took) {
+        s.rooms = charged(&s.grants, &s.rooms, &mut s.taken, owner, number, seq, took);
+    }
     // The change ran: its owner is getting on with giving back.
     let s = if errno.is_none() { moved_on(s, owner, now) } else { s };
     let ghost mid = s;
@@ -541,7 +552,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
             0 <= i < s.logs@.len() ==> (#[trigger] result.logs@[i]).started == s.logs@[i].durable
                 && result.logs@[i].applied == s.logs@[i].durable && result.logs@[i].durable
                 == s.logs@[i].durable && result.logs@[i].owner == s.logs@[i].owner
-                && !result.logs@[i].heard,
+                && !result.logs@[i].heard && result.logs@[i].replaying,
 {
     let ghost before = s.logs@;
     let mut logs = s.logs;
@@ -552,7 +563,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
             forall|k: int|
                 0 <= k < i ==> (#[trigger] logs@[k]).started == before[k].durable && logs@[k].applied
                     == before[k].durable && logs@[k].durable == before[k].durable && logs@[k].owner
-                    == before[k].owner && !logs@[k].heard,
+                    == before[k].owner && !logs@[k].heard && logs@[k].replaying,
             forall|k: int| i <= k < logs@.len() ==> #[trigger] logs@[k] == before[k],
         decreases logs.len() - i,
     {
@@ -560,6 +571,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
         logs.set(
             i,
             Log {
+                replaying: true,
                 started: log.durable,
                 applied: log.durable,
                 ending: false,
@@ -583,6 +595,8 @@ pub(super) fn restart(s: Server) -> (result: Server)
         cooled: alloc::vec::Vec::new(),
         stalls: alloc::vec::Vec::new(),
         rooms: s.rooms,
+        // What a restart takes counts what was not saved.
+        taken: Vec::new(),
         sleeping: alloc::vec::Vec::new(),
         grace: true,
         lease: s.lease,

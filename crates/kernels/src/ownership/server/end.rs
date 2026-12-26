@@ -16,12 +16,13 @@ use super::log::put;
 use super::tidy::{owns, settle};
 #[cfg(verus_keep_ghost)]
 use super::{
-    Event, disjoint, ending, explained, folders, has_owner, inv, kept, numbered, positions, rival,
-    running, sound, told, unique,
+    Event, disjoint, ending, explained, folders, has_owner, inv, kept, numbered, positions,
+    replaying, rival, running, sound, told, unique,
 };
 use super::{Grant, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::overlapping;
+use crate::ownership::room::unsaved;
 use crate::ownership::{Boot, GrantId, OwnerId, Position, Principal, overlaps};
 
 verus! {
@@ -209,6 +210,8 @@ pub(super) fn drop_grants(s: Server, owner: OwnerId, which: Which, proceed: Vec<
         result.0.cooled == s.cooled,
         result.0.grace == s.grace,
         result.0.lease == s.lease,
+        result.0.rooms == s.rooms,
+        result.0.taken == s.taken,
         result.0.floor.0 >= s.floor.0,
         kept(result.0.grants@, s.grants@),
         result.0.grants@.len() <= s.grants@.len(),
@@ -530,6 +533,12 @@ pub(super) fn hello(
         result.1.reply matches Reply::Greeted { upto, .. } ==> forall|k: int|
             0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner && boot.0
                 > s.logs@[k].boot.0 ==> upto.0 <= s.logs@[k].durable.0,
+        // It is told of a restart exactly while nothing of its log has run
+        // since.
+        result.1.reply matches Reply::Greeted { restarted, .. } ==> restarted == replaying(
+            s.logs@,
+            owner,
+        ),
         !(result.1.reply is NotYours) ==> forall|k: int|
             0 <= k < result.0.sleeping@.len() && (#[trigger] result.0.sleeping@[k]).owner == owner
                 ==> result.0.sleeping@[k].boot.0 >= boot.0,
@@ -566,6 +575,10 @@ fn greet(
         result.1.reply matches Reply::Greeted { upto, .. } ==> forall|k: int|
             0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner && boot.0
                 > s.logs@[k].boot.0 ==> upto.0 <= s.logs@[k].durable.0,
+        result.1.reply matches Reply::Greeted { restarted, .. } ==> restarted == replaying(
+            s.logs@,
+            owner,
+        ),
 {
     let ghost event = Event::Hello { owner, principal, boot };
     assert(kept(s.grants@, s.grants@));
@@ -618,6 +631,16 @@ fn greet(
     if newer && log.durable.0 < log.applied.0 {
         return (s, Out { reply: Reply::Flush { owner, upto: log.applied }, proceed: none });
     }
+    assert(log.replaying == replaying(s.logs@, owner)) by {
+        assert forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner implies k == i by {
+            if k < i {
+                assert(s.logs@[k].owner != s.logs@[i as int].owner);
+            } else if k > i {
+                assert(s.logs@[i as int].owner != s.logs@[k].owner);
+            }
+        }
+    }
     let taken = if newer { Log { boot, ..log } } else { log };
     let ghost before = s;
     let mut s = put(s, i, Log { heard: true, lapsed: false, ..taken });
@@ -633,7 +656,7 @@ fn greet(
     if newer {
         s.recalled = recall_all(&s.grants, s.recalled, owner);
     }
-    (s, Out { reply: Reply::Greeted { boot, upto }, proceed: none })
+    (s, Out { reply: Reply::Greeted { boot, upto, restarted: log.replaying }, proceed: none })
 }
 
 /// Replacing a row without touching how far it got leaves what runs running.
@@ -689,7 +712,9 @@ pub(super) fn sync_done(s: Server, owner: OwnerId, upto: Position) -> (result: (
     let durable = if log.durable.0 < upto.0 { upto } else { log.durable };
     // A silent owner has nothing that is not durable.
     let ghost before = s;
-    let s = put(s, i, Log { durable, flushing: false, ..log });
+    let mut s = put(s, i, Log { durable, flushing: false, ..log });
+    // What is saved is not run again.
+    s.taken = unsaved(&s.grants, &s.taken, owner, durable);
     let ghost mid = s;
     proof {
         same_running(before.logs@, mid.logs@, i as int);
