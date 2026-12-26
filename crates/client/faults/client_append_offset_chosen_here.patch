@@ -1,0 +1,17 @@
+An O_APPEND write asks the length first and writes there, over another sandbox's.
+lent: shared
+diff --git a/crates/client/src/mount/files.rs b/crates/client/src/mount/files.rs
+index bd71f616..17ff37df 100644
+--- a/crates/client/src/mount/files.rs
++++ b/crates/client/src/mount/files.rs
+@@ -124,7 +124,9 @@ impl Mount {
+             return Err(nfs::Error::Indeterminate.into());
+         }
+         asked.request.note(SENT);
+-        let done = self.client.append(OpenId(file), data);
++        let handle = held(&self.owner.state(), asked.node)?;
++        let end = self.client.getattr(asked.caller.cred(), &handle.0)?.size;
++        let done = self.client.write(OpenId(file), end, data);
+         if matches!(done, Err(nfs::Error::Later | nfs::Error::NotRun)) {
+             asked.request.note(0);
+         }

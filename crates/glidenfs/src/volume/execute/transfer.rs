@@ -6,9 +6,10 @@ use crate::status::DELAY;
 use crate::status::FBIG;
 use crate::xdr::BAD_XDR;
 use glidenfs_kernels::io_check::Access;
+use glidenfs_wire::APPEND;
 use rustix::fs::{Advice, fadvise};
-use rustix::io::{ReadWriteFlags, preadv2};
-use std::io::IoSliceMut;
+use rustix::io::{ReadWriteFlags, preadv2, pwritev2};
+use std::io::{IoSlice, IoSliceMut};
 use std::num::NonZeroU64;
 
 /// READ's arguments and the reply it fills.
@@ -94,7 +95,10 @@ impl Volume {
         let bytes = bytes.get(..MAX_TRANSFER).unwrap_or(bytes);
         // FBIG is decided here, not by pwrite: an offset above i64::MAX would
         // reach the kernel as a negative offset and come back as EINVAL.
-        if !extent_fits(offset, bytes.len(), self.max_file_size) {
+        // An append has no offset to judge: the file system refuses one that
+        // would pass its limit.
+        let append = offset == APPEND;
+        if !append && !extent_fits(offset, bytes.len(), self.max_file_size) {
             return Err(FBIG.into());
         }
         self.writeback.ready()?;
@@ -115,13 +119,25 @@ impl Volume {
             .flatten();
         let synced = sync || witness && opened.is_none() && !bytes.is_empty();
         if !bytes.is_empty() {
-            *count = file.write_at(bytes, offset)?;
+            *count = if append {
+                // The kernel finds the end and writes under the inode's lock,
+                // so no other write comes between.
+                pwritev2(file, &[IoSlice::new(bytes)], 0, ReadWriteFlags::APPEND)
+                    .map_err(std::io::Error::from)?
+            } else {
+                file.write_at(bytes, offset)?
+            };
             if *count == 0 {
                 return Err(crate::status::IO.into());
             }
         }
         if !synced {
-            start_writeback(file, offset, *count)?;
+            let from = if append {
+                file.metadata()?.len().saturating_sub(*count as u64)
+            } else {
+                offset
+            };
+            start_writeback(file, from, *count)?;
         }
         if synced {
             self.writeback.sync(file)?;

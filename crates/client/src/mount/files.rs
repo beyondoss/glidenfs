@@ -12,7 +12,7 @@ use glidenfs_kernels::ownership::{
     NodeId,
     holder::{Event, Saved},
 };
-use glidenfs_wire::attr::{Attr, FileType};
+use glidenfs_wire::attr::FileType;
 use rustix::io::Errno;
 
 /// `O_ACCMODE` and `O_EXCL`.
@@ -116,16 +116,19 @@ impl Mount {
         Ok(Reply::Data(data))
     }
 
-    /// Where the bytes of an `O_APPEND` write go: the end as the server has
-    /// it, chosen once for this request.
-    fn append_at(&self, asked: &mut Asked<'_, '_>) -> Result<u64, Step> {
-        if let Some(chosen) = asked.request.noted() {
-            return Ok(chosen);
+    /// An `O_APPEND` write: the server puts it at the end, once. A worker that
+    /// died with one on the way cannot tell whether it ran, and says so.
+    fn append_at_end(&self, asked: &Asked<'_, '_>, file: u64, data: &[u8]) -> Result<(), Step> {
+        const SENT: u64 = 1;
+        if asked.request.recovered() && asked.request.noted() == Some(SENT) {
+            return Err(nfs::Error::Indeterminate.into());
         }
-        let handle = held(&self.owner.state(), asked.node)?;
-        let attr: Attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
-        asked.request.note(attr.size);
-        Ok(attr.size)
+        asked.request.note(SENT);
+        let done = self.client.append(OpenId(file), data);
+        if matches!(done, Err(nfs::Error::Later | nfs::Error::NotRun)) {
+            asked.request.note(0);
+        }
+        Ok(done?)
     }
 
     pub(super) fn write(
@@ -149,12 +152,11 @@ impl Mount {
                     .setattr(asked.caller.cred(), &handle.0, Some(OpenId(file)), &set)?;
             }
         }
-        let at = if append {
-            cache::write_at(offset, true, false, self.append_at(asked)?)
+        if append {
+            self.append_at_end(asked, file, data)?;
         } else {
-            offset
-        };
-        self.client.write(OpenId(file), at, data)?;
+            self.client.write(OpenId(file), offset, data)?;
+        }
         let written = u32::try_from(data.len()).unwrap_or(u32::MAX);
         Ok(Reply::Data(reply::size(written).to_vec()))
     }

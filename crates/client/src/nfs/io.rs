@@ -7,9 +7,10 @@ use super::{
     Class, Client, Cred, Error, OpenId, Result, Session, SessionId, Stateid,
     compound::Ops,
     open::Target,
-    session::{Answer, Finished, Patience, Pending},
+    session::{Answer, Backoff, Finished, Patience, Pending},
 };
 use glidenfs_kernels::opcode::OpCode;
+use glidenfs_wire::APPEND;
 use std::collections::VecDeque;
 
 fn read_ops(open: &Target, offset: u64, count: u32) -> Result<Ops> {
@@ -118,6 +119,58 @@ impl Client {
                 }
             }
             if patience.out() {
+                return Err(Error::Unreachable(None));
+            }
+        }
+    }
+
+    /// Write `data` at the end of the file, wherever that is when the server
+    /// runs it: another sandbox's append is never written over. A second run
+    /// would add the bytes twice, so it goes as a call that must not run
+    /// twice; with the session lost and no reply it is
+    /// [`Error::Indeterminate`]. A payload over the server's `maxwrite` goes
+    /// in parts, between which another's append may land.
+    /// [`Error::Later`]: nothing of it ran; append it again after a pause.
+    pub fn append(&self, open: OpenId, data: &[u8]) -> Result<()> {
+        let most = self.limits()?.write as usize;
+        let mut backoff = Backoff::new(self.patience);
+        let mut rest = data;
+        loop {
+            let held = self.target(open)?;
+            let part = Part {
+                offset: APPEND,
+                data: rest.get(..most).unwrap_or(rest),
+            };
+            let ops = write_ops(&held, &part)?;
+            let session = self.session()?;
+            let slot = self.slots.wait();
+            let mut pending = self.start(slot, session, ops, &held.cred, Class::Once, None)?;
+            let finished = self.finish_waiting(&mut pending)?;
+            drop(pending);
+            match finished {
+                Finished::Reply(answer) => {
+                    let count = write_result(&answer)?;
+                    if count == 0 && !rest.is_empty() {
+                        return Err(Error::Protocol("a WRITE that took nothing"));
+                    }
+                    rest = rest.get(count..).unwrap_or_default();
+                    if rest.is_empty() {
+                        self.check_revoked();
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Finished::Gone { old, repeatable } => {
+                    self.recover(old)?;
+                    if !repeatable {
+                        return Err(Error::Indeterminate);
+                    }
+                }
+                Finished::Later(_) if rest.len() == data.len() => return Err(Error::Later),
+                // Part of it is written: the rest is waited for here.
+                Finished::Later(_) | Finished::Again => {}
+            }
+            if !backoff.wait() {
                 return Err(Error::Unreachable(None));
             }
         }

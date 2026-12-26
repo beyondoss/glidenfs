@@ -338,6 +338,43 @@ fn listed_while_changed(one: &Path, other: &Path) -> io::Result<()> {
     )
 }
 
+/// Both mounts hold one file open with `O_APPEND` and write lines at once:
+/// every line is there, whole.
+fn appended_at_once(a: &Path, b: &Path) -> io::Result<()> {
+    const LINES: usize = 1000;
+    let path = a.join("log");
+    fs::write(&path, b"")?;
+    let line = |tag: char, n: usize| format!("{:.<63}", format!("{tag}{n:06}"));
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let writers = [('a', path.clone()), ('b', b.join("log"))].map(|(tag, path)| {
+        let start = start.clone();
+        thread::spawn(move || -> io::Result<()> {
+            let mut file = fs::OpenOptions::new().append(true).open(path)?;
+            start.wait();
+            for n in 0..LINES {
+                file.write_all(format!("{}\n", line(tag, n)).as_bytes())?;
+            }
+            Ok(())
+        })
+    });
+    for writer in writers {
+        joined("an append", writer)?;
+    }
+    let text = fs::read_to_string(&path)?;
+    let found: BTreeSet<&str> = text.lines().collect();
+    let lost = ['a', 'b']
+        .into_iter()
+        .flat_map(|tag| (0..LINES).map(move |n| line(tag, n)))
+        .filter(|want| !found.contains(want.as_str()))
+        .count();
+    let length = text.len();
+    check(
+        || format!("{lost} appends lost, {length} bytes"),
+        lost == 0 && length == 2 * LINES * 64,
+    )?;
+    fs::remove_file(&path)
+}
+
 fn program(dir: &Path) -> io::Result<()> {
     let export = PathBuf::from(fs::read_to_string(dir.join("export"))?);
     let (a, b) = (dir.join("a").join("d"), dir.join("b").join("d"));
@@ -351,6 +388,8 @@ fn program(dir: &Path) -> io::Result<()> {
         taken_back(&b, &a, round * 2 + 1)?;
         println!("LENT taken back from b, round {round}");
     }
+    appended_at_once(&a, &b)?;
+    println!("LENT appended by both at once");
     listed_while_changed(&a, &b)?;
     println!("LENT listed while changed");
     killed(dir, &a, &export.join("v000").join("d"))?;
