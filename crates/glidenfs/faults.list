@@ -54,6 +54,7 @@ powercut_mkdir_in_place_nosync
 staged_names_not_cleared
 staged_cleared_beside_a_running_server
 owners_staged_name_not_recorded
+create_drops_set_id
 mode_set_after_create_unflushed
 powercut_create_parent_nosync
 powercut_staged_recorded_late

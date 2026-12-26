@@ -24,7 +24,7 @@ powercut: --staged
 +++ b/crates/glidenfs/src/volume/execute/objects.rs
 @@ -205,10 +205,10 @@ impl Volume {
          let Make { new, attrs, .. } = *request;
-         let mode = create_mode(attrs.mode);
+         let mode = create_mode(attrs.mode, DEFAULT_MODE);
          let name = staged_name()?;
 -        self.staging(who, parent, &name)?;
 -        make(who, dir, new, &name, mode).inspect_err(|_| self.unstaged(&name))?;

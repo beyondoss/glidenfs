@@ -336,6 +336,76 @@ fn create_with_mode(how: u32, access: u32, mode: u32, name: &[u8]) -> Result<Out
     open_named(access, 0, b"o", &[1, how, 2, 0, 2, 4, mode, 0], name)
 }
 
+// RFC 8881 §6.2.4 defines MODE4_SUID (0x800) and MODE4_SGID (0x400), and
+// §18.4.3: "The createattrs field ... " gives the attributes of the new object,
+// whatever its type. In a set-group-id folder the host gives the folder's group
+// to every object made there; a member of that group keeps the bits it asks
+// (LTP mknod05, parity with nfsd).
+#[test]
+fn every_create_kind_keeps_the_mode_asked_and_takes_the_setgid_folders_group() -> std::io::Result<()>
+{
+    const MEMBER_OF: u32 = 4242;
+    const MODE: u32 = 0o6750;
+    crate::volume::unprivileged::run_in_groups(
+        "nfs::tests::volume::open::every_create_kind_keeps_the_mode_asked_and_takes_the_setgid_folders_group",
+        &[MEMBER_OF],
+        || {
+            creates_in_a_setgid_folder(MEMBER_OF, MODE)
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))
+        },
+    )
+}
+
+/// CREATE of `name` of type `kind` (and a symlink's `target`) with the mode,
+/// or with no attribute for a symlink.
+fn create_object(kind: u32, name: &[u8], mode: u32) -> Result<Output> {
+    let mut create = Output::default();
+    create.words(&[6, kind]); // CREATE
+    if kind == 5 {
+        create.opaque(b"target")?;
+    }
+    create.opaque(name)?;
+    if kind == 5 {
+        create.words(&[0, 0]);
+    } else {
+        create.words(&[2, 0, 1 << 1, 4, mode]);
+    }
+    Ok(create)
+}
+
+fn creates_in_a_setgid_folder(group: u32, mode: u32) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    let f = Fixture::new()?;
+    assert_ne!(rustix::process::getegid().as_raw(), group);
+    chown(&f.root, None, Some(group))?;
+    fs::set_permissions(&f.root, fs::Permissions::from_mode(0o2775))?;
+    let mut p = f.caller(true)?;
+    // NF4DIR, NF4LNK, NF4SOCK, NF4FIFO; then OPEN's creates: one call
+    // (UNCHECKED4, GUARDED4) and staged (EXCLUSIVE4_1).
+    let creates = [
+        ("dir", create_object(2, b"dir", mode)?),
+        ("link", create_object(5, b"link", mode)?),
+        ("sock", create_object(6, b"sock", mode)?),
+        ("fifo", create_object(7, b"fifo", mode)?),
+        ("unchecked", create_with_mode(0, 2, mode, b"unchecked")?),
+        ("guarded", create_with_mode(1, 2, mode, b"guarded")?),
+        (
+            "exclusive",
+            open_named(2, 0, b"o", &[1, 3, 0, 7, 2, 0, 2, 4, mode, 0], b"exclusive")?,
+        ),
+    ];
+    for (name, create) in creates {
+        f.expect(&mut p, b"", &create, 0, name)?;
+        let made = fs::symlink_metadata(f.root.join(name))?;
+        assert_eq!(made.gid(), group, "{name}: group");
+        // A symbolic link has no mode of its own.
+        if !made.is_symlink() {
+            assert_eq!(made.mode() & 0o7777, mode, "{name}: mode");
+        }
+    }
+    Ok(())
+}
+
 // RFC 8881 §18.16.3: the createattrs are those of the new file. A file made by
 // one create call has the mode asked, set-ID bits included, whatever the mode
 // says of the access being opened: the OPEN that made it writes through it.

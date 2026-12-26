@@ -10,7 +10,6 @@ use glidenfs_state::Entry;
 use rustix::io::Errno;
 
 /// CREATE never grants set-ID bits; SETATTR does (`apply_mode`).
-const CREATE_MODE_BITS: u32 = 0o1777;
 /// The owner's write permission bit.
 const OWNER_WRITE: u32 = 0o200;
 /// The mode of an object whose creator named none.
@@ -134,13 +133,11 @@ pub(crate) struct Setting<'r> {
     pub(crate) failed: Option<Status>,
 }
 
-/// The mode an OPEN's create ends with: what was asked, set-ID bits and all.
-fn create_bits(asked: Option<u32>) -> Mode {
-    Mode::from_bits_truncate(asked.unwrap_or(OWNER_ONLY))
-}
-
-fn create_mode(asked: Option<u32>) -> Mode {
-    Mode::from_bits_truncate(asked.unwrap_or(DEFAULT_MODE) & CREATE_MODE_BITS)
+/// The mode a create of any kind ends with: what was asked, set-ID bits and
+/// all (RFC 8881 §6.2.4), or `unasked`. The host kernel's rules for them hold:
+/// which the caller may set, and what a set-group-id folder passes on.
+fn create_mode(asked: Option<u32>, unasked: u32) -> Mode {
+    Mode::from_bits_truncate(asked.unwrap_or(unasked))
 }
 
 /// Make the object under `name`.
@@ -203,7 +200,7 @@ impl Volume {
         request: &mut Make<'_, '_>,
     ) -> Outcome {
         let Make { new, attrs, .. } = *request;
-        let mode = create_mode(attrs.mode);
+        let mode = create_mode(attrs.mode, DEFAULT_MODE);
         let name = staged_name()?;
         self.staging(who, parent, &name)?;
         make(who, dir, new, &name, mode).inspect_err(|_| self.unstaged(&name))?;
@@ -270,7 +267,7 @@ impl Volume {
         request: &Make<'_, '_>,
     ) -> Outcome {
         let Make { new, attrs, .. } = *request;
-        let mode = create_mode(attrs.mode);
+        let mode = create_mode(attrs.mode, DEFAULT_MODE);
         let server = AsServer::server();
         let flushable = disk::server::flushable(&server, dir)?;
         match make(who, dir, new, name, mode) {
@@ -370,7 +367,7 @@ impl Volume {
         request: &mut Opening<'_>,
     ) -> Outcome {
         let flushable = disk::server::flushable(&AsServer::server(), dir)?;
-        let mode = create_bits(request.asked.mode);
+        let mode = create_mode(request.asked.mode, OWNER_ONLY);
         crate::seam::before_settle();
         let file = match disk::caller::create_new(who, dir, name, mode, request.access) {
             Ok(file) => file,
