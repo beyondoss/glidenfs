@@ -2,15 +2,14 @@
 use super::*;
 use crate::{owner::held::NAMES_HELD, status::INVAL};
 
-/// A first page past what is held waits, a later page does not, and whoever
-/// is let in finishes. What is not finished within a lease is dropped.
-#[test]
-fn partial_names_are_bounded_and_do_not_last() -> Result<()> {
+/// `sandboxes` sandboxes, each holding a folder of its own, and after them one
+/// more holder in the first's sandbox; then the server restarts and all of them
+/// say HELLO.
+fn restarted(sandboxes: usize) -> Result<(Fixture, Vec<Client>)> {
     let disk = crate::volume::ext4::Ext4::sized(96 << 30)?;
     let mut fixture = Fixture::within(&disk.export(), None)?;
     fixture._disk = Some(disk);
-    // One sandbox each, and one more of the first's.
-    let last = NAMES_HELD + 1;
+    let last = sandboxes;
     let peer = |n: usize| {
         100 + if n == last {
             0
@@ -67,31 +66,50 @@ fn partial_names_are_bounded_and_do_not_last() -> Result<()> {
         );
         holders.push(client);
     }
-    // A page of `count` entries after `before`: the status, OK if taken.
-    let mut page = |n: usize, before: u32, end: bool, count: u32| -> Result<Status> {
-        let client = holders.get_mut(n).ok_or(SERVERFAULT)?;
-        let names = (before..before + count)
-            .map(|at| wire::Named {
-                at: wire::Seq(u64::from(at) + 1),
-                change: wire::Change::Drop {
-                    id: wire::Made(u64::from(at) + 1),
-                },
-            })
-            .collect();
-        let args = encoded(&wire::NamesArgs {
-            session: wire::SessionId(client.session),
-            before,
-            last: end,
-            names: wire::List::new(names).ok_or(SERVERFAULT)?,
-        })?;
-        let mut results = Output::default();
-        let answer: Answer<wire::NamesMade> =
-            fixture.call(client, procedure::NAMES, &args, &mut results)?;
-        Ok(match answer {
-            Answer::Done(_) => OK,
-            Answer::Refused(status) | Answer::Failed { status, .. } => status,
+    Ok((fixture, holders))
+}
+
+/// Send holder `n`'s page of `count` entries after `before`: the status, OK if
+/// taken.
+fn page(
+    fixture: &Fixture,
+    holders: &mut [Client],
+    n: usize,
+    before: u32,
+    end: bool,
+    count: u32,
+) -> Result<Status> {
+    let client = holders.get_mut(n).ok_or(SERVERFAULT)?;
+    let names = (before..before + count)
+        .map(|at| wire::Named {
+            at: wire::Seq(u64::from(at) + 1),
+            change: wire::Change::Drop {
+                id: wire::Made(u64::from(at) + 1),
+            },
         })
-    };
+        .collect();
+    let args = encoded(&wire::NamesArgs {
+        session: wire::SessionId(client.session),
+        before,
+        last: end,
+        names: wire::List::new(names).ok_or(SERVERFAULT)?,
+    })?;
+    let mut results = Output::default();
+    let answer: Answer<wire::NamesMade> =
+        fixture.call(client, procedure::NAMES, &args, &mut results)?;
+    Ok(match answer {
+        Answer::Done(_) => OK,
+        Answer::Refused(status) | Answer::Failed { status, .. } => status,
+    })
+}
+
+/// A first page past what is held waits, a later page does not, and whoever
+/// is let in finishes. What is not finished within a lease is dropped.
+#[test]
+fn partial_names_are_bounded_and_do_not_last() -> Result<()> {
+    let (fixture, mut holders) = restarted(NAMES_HELD + 1)?;
+    let last = NAMES_HELD + 1;
+    let mut page = |n, before, end, count| page(&fixture, &mut holders, n, before, end, count);
 
     assert_eq!(page(0, 0, false, 1)?, OK);
     assert_eq!(page(last, 0, false, 0)?, DELAY, "one sandbox holds one");
@@ -113,5 +131,29 @@ fn partial_names_are_bounded_and_do_not_last() -> Result<()> {
     assert_eq!(page(0, 2, false, 1)?, INVAL, "what was held is gone");
     assert_eq!(page(0, 0, false, 1)?, OK);
     assert_eq!(page(0, 0, true, 0)?, OK);
+    Ok(())
+}
+
+/// Sandboxes that never finish are dropped after a lease and ask again before
+/// the one that waited does: its slot is kept for it.
+#[test]
+fn a_freed_slot_goes_to_who_waited() -> Result<()> {
+    let ninth = NAMES_HELD;
+    let (fixture, mut holders) = restarted(NAMES_HELD + 1)?;
+    let mut ask = |n| page(&fixture, &mut holders, n, 0, false, 0);
+    let owners = || fixture.export.owners.as_deref().ok_or(ACCESS);
+    for n in 0..NAMES_HELD {
+        assert_eq!(ask(n)?, OK, "{n}");
+    }
+    assert_eq!(ask(ninth)?, DELAY);
+    owners()?.pass_for_test(Millis(45_000));
+    assert_eq!(ask(ninth)?, DELAY, "asked within a lease");
+    owners()?.pass_for_test(Millis(45_000));
+    owners()?.tick(&fixture.export);
+    for n in 0..NAMES_HELD - 1 {
+        assert_eq!(ask(n)?, OK, "{n}: the other slots are free");
+    }
+    assert_eq!(ask(NAMES_HELD - 1)?, DELAY, "the last is spoken for");
+    assert_eq!(ask(ninth)?, OK);
     Ok(())
 }

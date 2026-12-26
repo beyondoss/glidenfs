@@ -65,7 +65,7 @@ pub(super) enum Greeting {
 }
 
 /// An attested peer is the only kind of client that can be an owner.
-fn attested(principal: &glidenfs_kernels::admission::Principal) -> Result<Principal> {
+pub(super) fn attested(principal: &glidenfs_kernels::admission::Principal) -> Result<Principal> {
     match principal {
         glidenfs_kernels::admission::Principal::Peer(peer) => Ok(Principal(u64::from(*peer))),
         glidenfs_kernels::admission::Principal::Gss(_) => Err(ACCESS),
