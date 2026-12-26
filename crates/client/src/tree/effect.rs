@@ -57,7 +57,7 @@ pub(super) fn after(attr: Attr, role: Role, change: &Change<'_>, time: Time) -> 
             gid,
             ..
         } => attr = made(attr.fileid, new, mode, uid, gid, time),
-        Change::Rename { .. } | Change::Drop { .. } => {}
+        Change::Rename { .. } | Change::Drop { .. } | Change::Skipped {} => {}
     }
     attr
 }

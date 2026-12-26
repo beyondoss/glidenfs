@@ -91,7 +91,7 @@ impl NameChange {
     pub(crate) fn of(change: &wire::Change<'_>) -> Result<Option<Self>> {
         use wire::Change as C;
         Ok(Some(match *change {
-            C::Write { .. } | C::Setattr { .. } => return Ok(None),
+            C::Write { .. } | C::Setattr { .. } | C::Skipped {} => return Ok(None),
             C::Create {
                 parent,
                 name,

@@ -366,7 +366,10 @@ impl Owned {
                 | Change::Link { name, .. }
                 | Change::Remove { name, .. }
                 | Change::Rename { new: name, .. } => name,
-                Change::Write { .. } | Change::Setattr { .. } | Change::Drop { .. } => continue,
+                Change::Write { .. }
+                | Change::Setattr { .. }
+                | Change::Drop { .. }
+                | Change::Skipped {} => continue,
             };
             let name = String::from_utf8_lossy(name.0).escape_debug().to_string();
             if !names.contains(&name) {

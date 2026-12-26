@@ -387,6 +387,7 @@ fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Scratch;
     use glidenfs_kernels::ownership::LEASE;
     use std::{error::Error, fs};
 
@@ -433,9 +434,8 @@ mod tests {
     /// given too.
     #[test]
     fn a_restart_takes_the_room_the_mark_lists() -> Result<(), Box<dyn Error>> {
-        let path = std::env::temp_dir().join(format!("gnfs-room-{}", std::process::id()));
-        fs::create_dir_all(&path)?;
-        let directory = DurableDirectory::of(&fs::File::open(&path)?)?;
+        let scratch = Scratch::new()?;
+        let directory = DurableDirectory::of(&fs::File::open(&scratch.0)?)?;
         let mut store = Store::new(directory);
         store.provision()?;
         let mut server = largest();
@@ -465,7 +465,6 @@ mod tests {
         assert_eq!(restored(&mut store)?, 900);
         store.keep_rooms(owner, &vec![room(100)])?;
         assert_eq!(restored(&mut store)?, 900, "only a raise is written");
-        fs::remove_dir_all(&path)?;
         Ok(())
     }
 
@@ -473,9 +472,8 @@ mod tests {
     /// may have been given since: it would take no grant of that number.
     #[test]
     fn a_table_read_back_counts_past_what_was_given_since() -> Result<(), Box<dyn Error>> {
-        let path = std::env::temp_dir().join(format!("gnfs-older-{}", std::process::id()));
-        fs::create_dir_all(&path)?;
-        let directory = DurableDirectory::of(&fs::File::open(&path)?)?;
+        let scratch = Scratch::new()?;
+        let directory = DurableDirectory::of(&fs::File::open(&scratch.0)?)?;
         let mut store = Store::new(directory);
         store.provision()?;
         let older = Server::after(LEASE, GrantId(5));
@@ -484,16 +482,14 @@ mod tests {
         let given_since = unused_numbers()?;
         let (loaded, _) = store.load(LEASE, true)?;
         assert!(loaded.last.0 >= given_since.0);
-        fs::remove_dir_all(&path)?;
         Ok(())
     }
 
     /// What the server may write, it reads again.
     #[test]
     fn the_largest_table_is_saved_and_loaded() -> Result<(), Box<dyn Error>> {
-        let path = std::env::temp_dir().join(format!("gnfs-largest-{}", std::process::id()));
-        fs::create_dir_all(&path)?;
-        let directory = DurableDirectory::of(&fs::File::open(&path)?)?;
+        let scratch = Scratch::new()?;
+        let directory = DurableDirectory::of(&fs::File::open(&scratch.0)?)?;
         let mut store = Store::new(directory);
         store.provision()?;
         let bytes = encode(&largest()).map_err(|Malformed| "too large to encode")?;
@@ -503,7 +499,6 @@ mod tests {
         assert!(held);
         assert_eq!(loaded.grants.len(), MAX_GRANTS);
         assert_eq!(loaded.logs.len(), MAX_LOGS);
-        fs::remove_dir_all(&path)?;
         Ok(())
     }
 }

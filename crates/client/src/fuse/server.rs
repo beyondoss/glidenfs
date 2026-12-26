@@ -93,9 +93,8 @@ impl<F: Filesystem> Server<F> {
                     header.unique, header.opcode
                 ));
                 let failed = abi::error_of(Errno::IO);
-                let unique = header.unique;
                 self.shared.answer(slot, failed, &[]);
-                self.filesystem.refused(unique);
+                self.filesystem.refused(header);
                 continue;
             }
             self.dispatch(slot, true);

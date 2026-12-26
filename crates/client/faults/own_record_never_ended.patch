@@ -1,11 +1,13 @@
 An answered request keeps its record at the server, so its name is never free again.
 lent: crossed
+diff --git a/crates/client/src/mount/mod.rs b/crates/client/src/mount/mod.rs
+index b0788696..b8ec2557 100644
 --- a/crates/client/src/mount/mod.rs
 +++ b/crates/client/src/mount/mod.rs
-@@ -515,7 +515,6 @@ impl Mount {
-     fn answered(&self, unique: u64) {
-         lock(&self.releases).remove(&unique);
-         lock(&self.programs).done(unique);
+@@ -522,7 +522,6 @@ impl Mount {
+             fuse::opcode::SETLKW => lock(&self.programs).done(unique),
+             _ => {}
+         }
 -        self.cross_done(unique);
          if let Err(e) = self.owner.answered(unique) {
              log(format_args!(

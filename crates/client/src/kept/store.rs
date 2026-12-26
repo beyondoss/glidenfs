@@ -9,6 +9,7 @@ use crate::{
     },
     sync::lock,
 };
+use glidenfs_kernels::ownership::{GrantId, NodeId};
 use glidenfs_wire::{
     codec::Xdr,
     xdr::{Coded, Input, Malformed, Output},
@@ -200,8 +201,8 @@ impl<'a> Xdr<'a> for OpenRecord {
             OpenState::Reopen => out.word(4),
             OpenState::Local { node, grant } => {
                 out.word(3);
-                out.quad(node);
-                out.quad(grant);
+                out.quad(node.0);
+                out.quad(grant.0);
             }
         }
         out.quad(self.since);
@@ -226,8 +227,8 @@ impl<'a> Xdr<'a> for OpenRecord {
                 2 => OpenState::Lost,
                 4 => OpenState::Reopen,
                 3 => OpenState::Local {
-                    node: x.quad()?,
-                    grant: x.quad()?,
+                    node: NodeId(x.quad()?),
+                    grant: GrantId(x.quad()?),
                 },
                 _ => return Err(Malformed),
             },

@@ -182,8 +182,10 @@ impl Mount {
         let of_moved = |node| moved.contains(&Some(NodeId(node)));
         // A write back, or a call that holds them, cannot wait for them.
         let behind = self.write_back_of(asked.unique) != WriteBack::Apart;
-        for open in self.client.locals_of(of_moved) {
-            self.give_back(GrantId(open.grant), behind)?;
+        if moved.iter().any(Option::is_some) {
+            for open in self.client.locals_of(of_moved) {
+                self.give_back(open.grant, behind)?;
+            }
         }
         let Some(id) = through(call).map(OpenId) else {
             return Ok(None);
@@ -200,7 +202,7 @@ impl Mount {
             Call::Flush { .. } => return Ok(None),
             _ => {}
         }
-        self.give_back(GrantId(open.grant), behind)?;
+        self.give_back(open.grant, behind)?;
         let handle = held(&self.owner.state(), asked.node)?;
         let ran = || self.ran(asked.unique);
         let once = nfs::Unique(asked.unique);

@@ -42,7 +42,7 @@ impl Change<'_> {
             }
             Self::Link { name, .. } | Self::Remove { name, .. } => name_refused(name.0),
             Self::Rename { old, new, .. } => name_refused(old.0).or_else(|| name_refused(new.0)),
-            Self::Write { .. } | Self::Drop { .. } => None,
+            Self::Write { .. } | Self::Drop { .. } | Self::Skipped {} => None,
         }
     }
 }

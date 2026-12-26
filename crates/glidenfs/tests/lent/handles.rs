@@ -1,24 +1,13 @@
 //! A file handle (`open_by_handle_at`) opens its file after the guest kernel
 //! forgot it, lent or not, and never another one: not after the file is gone,
 //! not through another mount and not after a new one.
-use super::{DIR, PID, again, borrow, check, mounted, server::Server, unmounted};
+use super::{DIR, PID, again, borrow, check, forgotten, mounted, server::Server, unmounted};
 use name_to_handle_at::{FileHandle, name_to_handle_at, open_by_handle_at};
 use std::{
     fs::{self, File},
     io::{self, Read},
     path::Path,
-    thread,
-    time::Duration,
 };
-
-/// Have the guest kernel drop what it knows of every name and file not held.
-fn forgotten() -> io::Result<()> {
-    rustix::fs::sync();
-    fs::write("/proc/sys/vm/drop_caches", "3")?;
-    // FORGET has no answer to wait for.
-    thread::sleep(Duration::from_secs(1));
-    Ok(())
-}
 
 fn handle(folder: &Path, name: &str) -> io::Result<FileHandle> {
     let folder = File::open(folder)?;

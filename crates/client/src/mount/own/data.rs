@@ -63,7 +63,7 @@ impl Mount {
             nfs::Unique(asked.unique),
             asked.caller.cred(),
             access(flags),
-            (node.0, grant.0),
+            (node, grant),
             handle.as_ref().map_or(&[], |h| &h.0),
         );
         let id = match opened {
@@ -141,7 +141,7 @@ impl Mount {
             nfs::Unique(asked.unique),
             asked.caller.cred(),
             access(flags),
-            (node.0, grant.0),
+            (node, grant),
             &[],
         );
         let id = match opened {
@@ -344,7 +344,7 @@ impl Mount {
             let named = Named {
                 names: Vec::new(),
                 links: 0,
-                opened: Some(GrantId(open.grant)),
+                opened: Some(open.grant),
             };
             let change = Change::Drop { id: Made(node.0) };
             // Not what answers this request.
@@ -363,7 +363,7 @@ impl Mount {
     pub(in crate::mount) fn close_local(&self, id: OpenId) -> Result<(), Step> {
         let open = self.client.local(id);
         self.client.local_close(id);
-        open.map_or(Ok(()), |open| self.place_back(GrantId(open.grant)))
+        open.map_or(Ok(()), |open| self.place_back(open.grant))
     }
 
     fn place_back(&self, number: GrantId) -> Result<(), Step> {
@@ -378,5 +378,5 @@ fn held_still(state: &State, open: &nfs::Local) -> bool {
     let grants = &state.owned.holder().grants;
     grants
         .iter()
-        .any(|g| g.number.0 == open.grant && g.recalled.is_none())
+        .any(|g| g.number == open.grant && g.recalled.is_none())
 }

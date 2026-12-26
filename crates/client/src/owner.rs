@@ -657,10 +657,7 @@ impl State {
         let Some(client) = &self.client else { return };
         client.spare(losses, |of| match of {
             // Made here and not yet named: there is nothing to open again.
-            Of::Node(node) => {
-                let node = NodeId(node);
-                self.taken.has(node) || self.tree.handle(node).is_none()
-            }
+            Of::Node(node) => self.taken.has(node) || self.tree.handle(node).is_none(),
             Of::Handle(handle) => {
                 let node = <[u8; 16]>::try_from(handle)
                     .ok()

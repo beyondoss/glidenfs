@@ -34,8 +34,6 @@ use std::{
 
 /// Changes put on the wire before the sender looks again for a recall.
 const BATCH: u64 = 64;
-/// The holder's name for no file: dropping it changes nothing at the server.
-const NOTHING: u64 = u64::MAX;
 /// The first and the longest wait after the server said "not now".
 const HOLD_MS: u64 = 10;
 const LONGEST_HOLD_MS: u64 = 1_000;
@@ -765,9 +763,7 @@ impl Talk {
             };
             let (time, mut change) = entry.change()?;
             if self.skipped.contains(&Position(seq)) {
-                change = wire::Change::Drop {
-                    id: wire::Made(NOTHING),
-                };
+                change = wire::Change::Skipped {};
             }
             let number = entry.stamp.grant;
             let args = ApplyArgs {

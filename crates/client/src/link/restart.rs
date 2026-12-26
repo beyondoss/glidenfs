@@ -45,7 +45,7 @@ fn names(change: &Change<'_>) -> bool {
         | C::Link { .. }
         | C::Remove { .. }
         | C::Drop { .. } => true,
-        C::Write { .. } | C::Setattr { .. } => false,
+        C::Write { .. } | C::Setattr { .. } | C::Skipped {} => false,
     }
 }
 

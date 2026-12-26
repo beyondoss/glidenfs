@@ -124,15 +124,14 @@ impl Mount {
 
     /// An `O_APPEND` write: the server puts it at the end, once. A worker that
     /// died with one on the way cannot tell whether it ran, and says so.
-    fn append_at_end(&self, asked: &Asked<'_, '_>, file: u64, data: &[u8]) -> Result<(), Step> {
-        const SENT: u64 = 1;
-        if asked.request.recovered() && asked.request.noted() == Some(SENT) {
+    fn append_at_end(&self, asked: &Asked<'_, '_>, file: u64, data: &[u8]) -> Result<usize, Step> {
+        if asked.request.recovered() && asked.request.was_in_flight() {
             return Err(nfs::Error::Indeterminate.into());
         }
-        asked.request.note(SENT);
+        asked.request.set_in_flight(true);
         let done = self.client.append(OpenId(file), data);
         if matches!(done, Err(nfs::Error::Later | nfs::Error::NotRun)) {
-            asked.request.note(0);
+            asked.request.set_in_flight(false);
         }
         Ok(done?)
     }
@@ -148,12 +147,13 @@ impl Mount {
         data: &[u8],
         append: bool,
     ) -> Handled {
-        if append {
-            self.append_at_end(asked, file, data)?;
+        let written = if append {
+            self.append_at_end(asked, file, data)?
         } else {
             self.client.write(OpenId(file), offset, data)?;
-        }
-        let written = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            data.len()
+        };
+        let written = u32::try_from(written).unwrap_or(u32::MAX);
         Ok(Reply::Data(reply::size(written).to_vec()))
     }
 

@@ -1,6 +1,6 @@
 //! The names of a lent folder that the guest kernel dropped are still known,
 //! and a folder is listed with no request for each name. Counted on the wire.
-use super::{PATIENCE, borrow, check, within};
+use super::{PATIENCE, borrow, check, forgotten, within};
 use std::{
     fs::{self, File},
     io,
@@ -21,15 +21,6 @@ fn requests(dir: &Path, work: impl FnOnce() -> io::Result<()>) -> io::Result<u64
     fs::remove_file(&counting)?;
     done?;
     Ok(fs::metadata(&noted)?.len())
-}
-
-/// Have the guest kernel drop what it knows of every name and file not held.
-fn forgotten() -> io::Result<()> {
-    rustix::fs::sync();
-    fs::write("/proc/sys/vm/drop_caches", "3")?;
-    // FORGET has no answer to wait for.
-    thread::sleep(Duration::from_secs(1));
-    Ok(())
 }
 
 fn stat_all(folder: &Path, names: impl Iterator<Item = String>) -> io::Result<()> {

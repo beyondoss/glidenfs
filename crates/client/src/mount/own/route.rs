@@ -142,7 +142,7 @@ impl Mount {
             return Named {
                 names: Vec::new(),
                 links,
-                opened: open.map(|open| GrantId(open.grant)),
+                opened: open.map(|open| open.grant),
             };
         }
         let mut names = state.tree.named_chains(node);

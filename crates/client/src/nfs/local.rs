@@ -5,7 +5,10 @@ use super::{
     Result, Stateid, Unique,
 };
 use crate::sync::lock;
-use glidenfs_kernels::range::subtract;
+use glidenfs_kernels::{
+    ownership::{GrantId, NodeId},
+    range::subtract,
+};
 
 /// One open the server does not have.
 #[derive(Clone, Debug)]
@@ -13,9 +16,9 @@ pub struct Local {
     /// Its name here.
     pub id: OpenId,
     /// The node it is of.
-    pub node: u64,
+    pub node: NodeId,
     /// The grant it was opened under.
-    pub grant: u64,
+    pub grant: GrantId,
     /// Share access.
     pub access: Access,
     /// Who opened it.
@@ -38,7 +41,7 @@ pub struct HolderLocks {
 /// The file an open is of, as far as its record says.
 pub(crate) enum Of<'a> {
     /// The node, of an open the server does not have.
-    Node(u64),
+    Node(NodeId),
     /// The server's handle.
     Handle(&'a [u8]),
 }
@@ -89,7 +92,7 @@ impl Client {
         unique: Unique,
         cred: &Cred,
         access: Access,
-        (node, grant): (u64, u64),
+        (node, grant): (NodeId, GrantId),
         handle: &[u8],
     ) -> Result<OpenId> {
         let id = self.pending_open(unique, cred, access)?;
@@ -117,7 +120,7 @@ impl Client {
     /// Those of them on a node `wanted` says of: no other open is copied.
     pub fn locals_of(&self, wanted: impl Fn(u64) -> bool) -> Vec<Local> {
         let of = self.store.opens_if(
-            &mut |state, _| matches!(state, OpenState::Local { node, .. } if wanted(node)),
+            &mut |state, _| matches!(state, OpenState::Local { node, .. } if wanted(node.0)),
         );
         of.into_iter().filter_map(Local::of).collect()
     }
@@ -126,7 +129,7 @@ impl Client {
     /// answered here and `handle` to the server's.
     pub fn locks_of(&self, node: u64, handle: &[u8]) -> Vec<Locks> {
         let mut of = self.store.opens_if(&mut |state, theirs| match state {
-            OpenState::Local { node: of, .. } => of == node,
+            OpenState::Local { node: of, .. } => of.0 == node,
             OpenState::Open(_) | OpenState::Reopen => theirs == handle,
             OpenState::Pending | OpenState::Lost => false,
         });
