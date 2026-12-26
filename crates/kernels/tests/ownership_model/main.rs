@@ -792,7 +792,7 @@ impl Model for Owned {
         out.extend(owners.into_iter().map(Action::Sweep));
         if w.waiting.is_some() {
             let ways = if self.0.unplaced && self.0.indexed {
-                3u8.pow(w.server.grants.len() as u32)
+                3u8.pow(u32::try_from(w.server.grants.len()).expect("a model run holds few grants"))
             } else {
                 1
             };

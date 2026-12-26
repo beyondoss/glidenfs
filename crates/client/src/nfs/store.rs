@@ -14,7 +14,7 @@ pub struct ClientId(pub u64);
 pub struct SessionId(pub [u8; 16]);
 
 /// A stateid with a zero seqid, "the most current" (§8.2.2).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Stateid(pub [u8; 16]);
 
 /// The program's name for an owner of locks.
