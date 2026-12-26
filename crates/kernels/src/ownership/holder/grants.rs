@@ -22,6 +22,14 @@ use super::locks::locked;
 #[cfg(verus_keep_ghost)]
 use super::log::keeping;
 use super::log::{kept_from, numbered_in, unsent};
+use super::log::owed_from;
+#[cfg(verus_keep_ghost)]
+use super::log::owed;
+#[cfg(verus_keep_ghost)]
+use super::past;
+use crate::ownership::room::Disk;
+#[cfg(verus_keep_ghost)]
+use crate::ownership::room::{capped, less};
 use super::lose;
 use super::{Cause, Held, Holder, Node, Tell};
 #[cfg(verus_keep_ghost)]
@@ -101,6 +109,59 @@ pub(super) fn counted(h: Holder, number: GrantId, upto: Position, keeps: u64) ->
     let logged = kept_from(&h.entries, from);
     let mut h = h;
     h.keeps = keeps.saturating_sub(logged);
+    h
+}
+
+/// The server keeps `left` for grant `number`, counted after it applied
+/// `upto`: the holder may spend that, less what it logged past it. An answer
+/// older than the log's start says nothing: what it lacks is not here.
+pub(super) fn roomed(h: Holder, number: GrantId, upto: Position, left: Disk) -> (result: Holder)
+    requires
+        inv(h),
+    ensures
+        inv(result),
+        result == (Holder { grants: result.grants, ..h }),
+        super::same_held(result.grants@, h.grants@),
+        result.grants@.len() == h.grants@.len(),
+        forall|i: int|
+            0 <= i < h.grants@.len() ==> {
+                let new = #[trigger] result.grants@[i];
+                new.opens == h.grants@[i].opens && new.room.opens == h.grants@[i].room.opens
+                    && new.room.locks == h.grants@[i].room.locks && (new.room == h.grants@[i].room
+                    || (h.grants@[i].number == number && h.base.0 <= upto.0 && new.room.blocks == less(
+                    left.blocks as int,
+                    capped(owed(past(h, upto), number).0) as int,
+                ) && new.room.inodes == less(
+                    left.inodes as int,
+                    capped(owed(past(h, upto), number).1) as int,
+                )))
+            },
+{
+    if upto.0 < h.base.0 {
+        return h;
+    }
+    let Some(i) = held(&h.grants, number) else {
+        return h;
+    };
+    let past_base = upto.0 - h.base.0;
+    #[allow(clippy::cast_possible_truncation)] // Below the log's length.
+    let from = if past_base < h.entries.len() as u64 {
+        past_base as usize
+    } else {
+        h.entries.len()
+    };
+    let owes = owed_from(&h.entries, from, number);
+    let ghost before = h.grants@;
+    let mut h = h;
+    let mut grant = h.grants.remove(i);
+    grant.room = Room {
+        opens: grant.room.opens,
+        locks: grant.room.locks,
+        blocks: left.blocks.saturating_sub(owes.blocks),
+        inodes: left.inodes.saturating_sub(owes.inodes),
+    };
+    h.grants.insert(i, grant);
+    assert(h.grants@ =~= before.update(i as int, grant));
     h
 }
 

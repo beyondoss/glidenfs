@@ -116,6 +116,32 @@ record! {
 }
 
 record! {
+    /// What the server keeps for one grant of the caller's.
+    #[derive(Copy)]
+    Kept {
+        /// The grant.
+        grant: GrantId,
+        /// Blocks of 4 KiB.
+        blocks: u64,
+        /// New files and folders.
+        inodes: u64,
+    }
+}
+
+record! {
+    /// SYNC's result.
+    Synced {
+        /// The last change that is on disk and marked.
+        at: Position,
+        /// The last change the server had applied when it counted `kept`.
+        applied: Seq,
+        /// What it keeps for each grant of the caller's: what the changes up to
+        /// `applied` took has been set aside again, as far as there is room.
+        kept: List<Kept, GRANTS>,
+    }
+}
+
+record! {
     /// A grant made.
     Granted {
         /// The grant.

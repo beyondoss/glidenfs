@@ -21,7 +21,10 @@ mod format;
 pub use disk::{Booted, client_name, folder, identity, new_client_name, no_room};
 pub use files::Plan;
 
-use glidenfs_kernels::ownership::{Boot, GrantId, NodeId, OwnerId, Position};
+use glidenfs_kernels::ownership::{
+    Boot, GrantId, NodeId, OwnerId, Position,
+    room::{Disk, takes},
+};
 use glidenfs_wire::{
     attr::Time,
     codec::Xdr,
@@ -125,6 +128,8 @@ struct Meta {
     effect: files::Effect,
     /// The server keeps a file for it ([`Change::keeps`]).
     keeps: bool,
+    /// What it takes of its grant's room ([`Change::takes`]).
+    takes: Disk,
 }
 
 /// Where one entry is. It can be read without the log: a segment is never
@@ -256,7 +261,8 @@ impl Ring {
             if stamp.position.0 != expected {
                 break false;
             }
-            self.index(stamp, first, at, bytes.len(), files::Effect::of(change)?);
+            let taken = takes(change.takes());
+            self.index(stamp, first, at, bytes.len(), files::Effect::of(change)?, taken);
             expected += 1;
             at += (bytes.len() as u64).next_multiple_of(PAGE);
         };
@@ -288,6 +294,7 @@ impl Ring {
         at: u64,
         length: usize,
         (time, effect, keeps): (Time, files::Effect, bool),
+        takes: Disk,
     ) {
         if effect.is_data() {
             let positions = self.data.entry(stamp.node).or_default();
@@ -301,6 +308,7 @@ impl Ring {
             time,
             effect,
             keeps,
+            takes,
         });
     }
 
@@ -332,11 +340,12 @@ impl Ring {
     }
 
     /// Of each entry held, oldest first, its stamp, how many bytes of data it
-    /// writes, and whether the server keeps a file for it.
-    pub fn sizes(&self) -> impl Iterator<Item = (&Stamp, u64, bool)> {
+    /// writes, whether the server keeps a file for it, and what it takes of
+    /// its grant's room.
+    pub fn sizes(&self) -> impl Iterator<Item = (&Stamp, u64, bool, Disk)> {
         self.entries
             .iter()
-            .map(|m| (&m.stamp, m.effect.counted(), m.keeps))
+            .map(|m| (&m.stamp, m.effect.counted(), m.keeps, m.takes))
     }
 
     /// Commit one change. When this returns it has happened.
@@ -371,6 +380,7 @@ impl Ring {
         let length = out.0.len();
         let effect = files::Effect::written_as(change, length - format::HEADER);
         let keeps = change.keeps();
+        let taken = takes(change.takes());
         format::seal(&stamp, &mut out.0)?;
         let pages = out.0.len() as u64;
         if self.segments.is_empty() || self.end + pages > SEGMENT {
@@ -382,7 +392,7 @@ impl Ring {
         file.write_all_at(&out.0, self.end)?;
         let (segment, at) = (*segment, self.end);
         self.end += pages;
-        self.index(stamp, segment, at, length, (time, effect, keeps));
+        self.index(stamp, segment, at, length, (time, effect, keeps), taken);
         Ok(())
     }
 

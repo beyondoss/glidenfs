@@ -8,6 +8,9 @@ use alloc::collections::VecDeque;
 use vstd::prelude::*;
 
 use super::{Entry, Holder};
+use crate::ownership::room::Disk;
+#[cfg(verus_keep_ghost)]
+use crate::ownership::room::capped;
 use crate::ownership::{GrantId, Millis, Position};
 
 verus! {
@@ -107,6 +110,58 @@ pub(super) fn kept_from(entries: &VecDeque<Entry>, from: usize) -> (result: u64)
         i += 1;
     }
     n
+}
+
+/// The blocks and inodes the `entries` made under `number` take.
+pub open spec fn owed(entries: Seq<Entry>, number: GrantId) -> (int, int)
+    decreases entries.len(),
+{
+    if entries.len() == 0 {
+        (0, 0)
+    } else {
+        let before = owed(entries.drop_last(), number);
+        if entries.last().number == number {
+            (before.0 + entries.last().takes.blocks, before.1 + entries.last().takes.inodes)
+        } else {
+            before
+        }
+    }
+}
+
+/// [`owed`] by the entries from `from` on.
+pub(super) fn owed_from(entries: &VecDeque<Entry>, from: usize, number: GrantId) -> (result: Disk)
+    requires
+        from <= entries@.len(),
+    ensures
+        result.blocks == capped(owed(entries@.subrange(from as int, entries@.len() as int), number).0),
+        result.inodes == capped(owed(entries@.subrange(from as int, entries@.len() as int), number).1),
+{
+    let mut sum = Disk { blocks: 0, inodes: 0 };
+    let mut i = from;
+    assert(entries@.subrange(from as int, from as int).len() == 0);
+    while i < entries.len()
+        invariant
+            from <= i <= entries@.len(),
+            sum.blocks == capped(owed(entries@.subrange(from as int, i as int), number).0),
+            sum.inodes == capped(owed(entries@.subrange(from as int, i as int), number).1),
+            owed(entries@.subrange(from as int, i as int), number).0 >= 0,
+            owed(entries@.subrange(from as int, i as int), number).1 >= 0,
+        decreases entries@.len() - i,
+    {
+        assert(entries@.subrange(from as int, i + 1).drop_last() =~= entries@.subrange(
+            from as int,
+            i as int,
+        ));
+        let entry = entries[i];
+        if entry.number.0 == number.0 {
+            sum = Disk {
+                blocks: sum.blocks.saturating_add(entry.takes.blocks),
+                inodes: sum.inodes.saturating_add(entry.takes.inodes),
+            };
+        }
+        i += 1;
+    }
+    sum
 }
 
 /// Some change in the log was made under `number`, or to a file that may also

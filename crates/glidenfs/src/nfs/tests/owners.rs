@@ -430,7 +430,7 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
         let n = rustix::fs::fgetxattr(&file, "user.glidenfs.mark", &mut value)?;
         Ok(value.get(..n).unwrap_or_default().to_vec())
     };
-    let mut sync = |seq| -> Result<Answer<wire::Position>> {
+    let mut sync = |seq| -> Result<Answer<wire::Synced>> {
         let args = wire::SyncArgs {
             session: wire::SessionId(holder.session),
             upto: wire::Position {
@@ -442,7 +442,7 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
         let mut results = Output::default();
         fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)
     };
-    assert!(matches!(sync(0)?, Answer::Done(at) if at.seq == wire::Seq(0)));
+    assert!(matches!(sync(0)?, Answer::Done(done) if done.at.seq == wire::Seq(0)));
     let first = read_mark(&mark)?;
     assert_eq!(first.len(), 24);
     assert!(matches!(sync(0)?, Answer::Done(_)));
@@ -755,7 +755,7 @@ fn what_a_sync_saved_is_in_the_mark() -> Result<()> {
             known: wire::Seq(0),
         };
         let mut results = Output::default();
-        let answer: Answer<wire::Position> =
+        let answer: Answer<wire::Synced> =
             fixture.call(holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
         assert!(matches!(answer, Answer::Done(_)), "sync {seq}: {answer:?}");
         Ok::<_, Status>(())
@@ -1206,8 +1206,8 @@ fn a_sync_covers_more_files_than_are_held() -> Result<()> {
         known: wire::Seq(0),
     };
     let mut results = Output::default();
-    let synced: Answer<wire::Position> =
+    let synced: Answer<wire::Synced> =
         fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
-    assert_eq!(synced, Answer::Done(at(seq)));
+    assert!(matches!(&synced, Answer::Done(done) if done.at == at(seq)), "{synced:?}");
     Ok(())
 }

@@ -80,7 +80,7 @@
     clippy::ptr_arg,
     reason = "Verus proves every index in bounds and reads `len` and `Vec` directly"
 )]
-use super::room::{Disk, Promise, spent};
+use super::room::{Disk, Promise, spent, topped};
 #[cfg(verus_keep_ghost)]
 use super::room::{capped, kept_by};
 use alloc::vec::Vec;
@@ -288,6 +288,11 @@ pub enum Event {
     /// A change under grant `number` ran and took `took` of the volume: that
     /// much less is kept for the grant.
     Spent { number: GrantId, took: Disk },
+    /// The holder of grant `number` is about to be told what is kept for it,
+    /// with `free` on the volume: what it spent is set aside again as far as
+    /// there is room ([`super::room::topped`]). The table is kept before the
+    /// holder hears of it.
+    Topped { number: GrantId, free: Disk },
     /// Change `seq` was told to run and did not: the server's machine is in
     /// trouble (no room, no memory, no files) and nothing of the change is
     /// done, or running it again is the same as running it once. The position
@@ -778,6 +783,11 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
         Event::Spent { number, took } => {
             let mut s = s;
             s.rooms = spent(&s.grants, &s.rooms, number, took);
+            out((s, Reply::Done))
+        },
+        Event::Topped { number, free } => {
+            let mut s = s;
+            s.rooms = topped(&s.grants, &s.rooms, &s.recalled, number, free);
             out((s, Reply::Done))
         },
         Event::Sync { owner, upto } => out(sync(s, owner, upto)),

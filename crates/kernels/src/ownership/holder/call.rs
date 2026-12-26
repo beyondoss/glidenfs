@@ -5,7 +5,7 @@
     clippy::ptr_arg,
     reason = "Verus proves every index in bounds and reads `len` and `Vec` directly"
 )]
-use crate::ownership::room::{Takes, takes};
+use crate::ownership::room::{Disk, Takes, takes};
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
@@ -421,6 +421,9 @@ fn spend(h: Holder, at: usize, cost: Room) -> (result: (Holder, bool))
         result.1 == enough(h.grants@[at as int], cost),
         result.1 ==> result.0.grants@[at as int].opens == h.grants@[at as int].opens + cost.opens
             && result.0.grants@[at as int].room.opens == h.grants@[at as int].room.opens
+            && result.0.grants@[at as int].room.blocks + cost.blocks
+            == h.grants@[at as int].room.blocks && result.0.grants@[at as int].room.inodes
+            + cost.inodes == h.grants@[at as int].room.inodes
             && forall|i: int| 0 <= i < h.grants@.len() && i != at ==> #[trigger] result.0.grants@[i] == h.grants@[i],
         !result.1 ==> result.0 == h,
         same_held(result.0.grants@, h.grants@),
@@ -694,6 +697,14 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         !((asked.kind is Change) && result.1 is Local) ==> result.0.entries == h.entries,
         asked.kind is Change && result.1 is Local ==> result.0.entries@.len() == h.entries@.len() + 1
             && result.0.entries@.subrange(0, h.entries@.len() as int) == h.entries@,
+        // What is logged as taken is what its grant's room lost: the room a
+        // holder has left and what its log takes are what it was given.
+        asked.kind is Change && result.1 is Local ==> exists|i: int|
+            0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number
+                == result.0.entries@.last().number && result.0.grants@[i].room.blocks
+                + result.0.entries@.last().takes.blocks == h.grants@[i].room.blocks
+                && result.0.grants@[i].room.inodes + result.0.entries@.last().takes.inodes
+                == h.grants@[i].room.inodes,
         !(asked.kind is Lock || asked.kind is Unlock) ==> result.0.locks == h.locks,
         // A deleted file the server has to keep takes one of its places, and
         // none is answered here without one.
@@ -765,6 +776,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
         },
     };
     let linked = asked.links > 1;
+    let alone = matches!(claim, Claim::Alone { .. });
     if let Kind::Lock { id } = asked.kind {
         // Listed already: nothing more to list or to take from the grant,
         // but a linked file waits as for its first.
@@ -790,6 +802,8 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
     let cost = cost(asked.kind);
     // More than the grant has left: through the server, like the rest.
     let at = held(&h.grants, number);
+    let ghost was = h.grants@;
+    let ghost slot = at->0 as int;
     let h = match at {
         Some(at) => {
             let grant = &h.grants[at];
@@ -800,6 +814,12 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
             };
             let (h, spent) = spend(h, at, cost);
             if !spent {
+                // What the unsent changes took is set aside again when the
+                // server has them: wait for that, and keep the folder.
+                let end = log_end(&h);
+                if matches!(asked.kind, Kind::Change { .. }) && alone && h.base.0 < end.0 {
+                    return (wants(h, end), Answer::Wait);
+                }
                 if reads && asked.links <= 1 {
                     return (h, Answer::Server);
                 }
@@ -829,8 +849,11 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
                 return (h, Answer::Wait);
             }
             let ghost before = h.entries@;
-            let mut h = append(h, Entry { number, bytes, linked, keeps });
+            let taken = Disk { blocks: cost.blocks, inodes: cost.inodes };
+            let mut h = append(h, Entry { number, bytes, linked, keeps, takes: taken });
             assert(h.entries@.subrange(0, before.len() as int) =~= before);
+            assert(was[slot].number == number && h.grants@[slot].room.blocks + taken.blocks
+                == was[slot].room.blocks);
             if keeps {
                 h.keeps -= 1;
             }

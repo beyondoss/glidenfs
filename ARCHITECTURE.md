@@ -2264,7 +2264,8 @@ The mark holds how far changes have run and, apart from it, how far they are
 saved. Only the flush moves the second, with the write of the mark on disk
 before the owner is answered; the mark written before a batch of names moves the
 first alone, since the data before it may not be written out. A sync therefore
-writes no ownership table, and after a restart a log is saved as far as the
+writes the ownership table only when it tops a grant's room up ("The room of a
+grant"), and after a restart a log is saved as far as the
 larger of the table and the mark say, except after a failed flush, where the
 table's word stands.
 
@@ -2363,8 +2364,23 @@ Holder and server count a change with one function (`room::takes`): the blocks
 a write touches and its extent tree, a new name's growth of its folder, a new
 folder's block. A GRANT and every plain request leave two blocks and two
 inodes over (`room::OWN`) for what the server makes beside a grant: the folder
-of hidden names and an owner's mark file. A holder whose room is spent sends the change to the server
-like any plain request.
+of hidden names and an owner's mark file.
+
+**Room comes back with each SYNC.** What a change took is gone from the grant's
+room once it ran, on both sides. Before SYNC is answered, the server sets aside
+room again for each grant with less than half a share left
+(`room::topped`, Verus: up to the share, within the same halves as a GRANT,
+nothing for a grant wanted back), writes the table, and only then says what it
+keeps for every grant of the owner and how far the log had run when it counted.
+The holder takes that, less what it logged past that point
+(`Event::Roomed`, Verus), and never invents room. A change the grant has no
+room for while changes are unsent waits for them; only when the server has all
+and there is still no room, as on a short volume, does the grant go back and
+the change go to the server like any plain request. Overwriting a block takes
+room like writing it first: neither side tracks which blocks are allocated,
+and the next SYNC returns it. A grant that went back under a program that
+holds locks through an open the server then has is not borrowed again while
+that open lives.
 
 **A short volume.** A plain request that the volume holds, but not beside what
 is kept, waits (NFS4ERR_DELAY) while every grant is asked back, all at once;

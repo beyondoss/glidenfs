@@ -10,6 +10,7 @@ use super::{Adoption, Ended, File, Host, Identity, Placed, restart::Restart, rpc
 use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
+    room::Disk,
     holder::{
         Clock, Due, Event, Holder, Room, Tell, Times, hello_again, log_end, never_named, next_due,
         renewal, rolled_back,
@@ -20,7 +21,7 @@ use glidenfs_wire::{
     owner::{
         self as wire, ADOPTS, AdoptArgs, AdoptLock, AdoptOpen, Adopted, Answer, Applied, Apply,
         ApplyArgs, Boot, GrantArgs, Granted, Hello, HelloArgs, List, NamesArgs, NamesMade, Object,
-        ReleaseArgs, Released, RenewArgs, Renewed, Seq, SessionId, SyncArgs, procedure,
+        ReleaseArgs, Released, RenewArgs, Renewed, Seq, SessionId, SyncArgs, Synced, procedure,
     },
     status::{ACCESS, BAD_SESSION, DEAD_SESSION, DELAY, INVAL, STALE},
     xdr::{Input, Status},
@@ -1005,9 +1006,23 @@ impl Talk {
             }
             Asked::Sync => {
                 self.syncing = false;
-                match answer::<wire::Position>(results)? {
-                    Answer::Done(durable) => {
-                        let upto = Position(durable.seq.0);
+                match answer::<Synced>(results)? {
+                    Answer::Done(synced) => {
+                        // Room first: a call that waited for it is not to find
+                        // the log durable and its grant still short.
+                        let applied = Position(synced.applied.0);
+                        for kept in synced.kept.iter() {
+                            let event = Event::Roomed {
+                                number: GrantId(kept.grant.0),
+                                upto: applied,
+                                left: Disk {
+                                    blocks: kept.blocks,
+                                    inodes: kept.inodes,
+                                },
+                            };
+                            self.event(owner, host, event)?;
+                        }
+                        let upto = Position(synced.at.seq.0);
                         self.event(owner, host, Event::Synced { upto })?;
                         self.durable_creates(owner);
                         Ok(())

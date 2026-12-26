@@ -261,6 +261,15 @@ fn every_call_and_result_survives() -> Coded<()> {
         recalled: listed(vec![GrantId(1)])?,
         stale: listed(vec![GrantId(2)])?,
     });
+    survives!(Synced {
+        at: AT,
+        applied: AT.seq,
+        kept: listed(vec![Kept {
+            grant: GrantId(1),
+            blocks: 2,
+            inodes: 3,
+        }])?,
+    });
     survives!(ReleaseArgs {
         session: SESSION,
         grant: GrantId(9),

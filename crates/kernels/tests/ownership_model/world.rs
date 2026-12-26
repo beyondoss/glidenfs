@@ -306,6 +306,10 @@ pub enum Msg {
     Synced {
         h: usize,
         upto: u64,
+        /// The last change applied when `kept` was counted.
+        applied: u64,
+        /// Each grant, with the blocks and inodes kept for it.
+        kept: Vec<(u64, u64, u64)>,
     },
     Renewed {
         h: usize,
