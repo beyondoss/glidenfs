@@ -51,7 +51,8 @@ fn getattr_one(f: &Fixture, p: &mut Peer, n: u32) -> Result<(Vec<u32>, Vec<u8>)>
 }
 
 //= rfc8881.txt#section-13.1
-//# Non-metadata server (EXCHGID4_FLAG_USE_NON_PNFS).  This is an
+//= type=test
+//# *  Non-metadata server (EXCHGID4_FLAG_USE_NON_PNFS).  This is an
 //# NFSv4.1 server that does not support operations (e.g., LAYOUTGET)
 //# or attributes that pertain to pNFS.
 //
@@ -77,6 +78,8 @@ fn every_requested_role_is_answered_as_a_non_pnfs_server_only() -> Result<()> {
 }
 
 //= rfc8881.txt#section-13.1
+//= type=test
+//# *  Non-metadata server (EXCHGID4_FLAG_USE_NON_PNFS).  This is an
 //# NFSv4.1 server that does not support operations (e.g., LAYOUTGET)
 //# or attributes that pertain to pNFS.
 //
@@ -104,6 +107,8 @@ fn no_pnfs_attribute_is_supported_or_returned() -> Result<()> {
 }
 
 //= rfc8881.txt#section-13.1
+//= type=test
+//# *  Non-metadata server (EXCHGID4_FLAG_USE_NON_PNFS).  This is an
 //# NFSv4.1 server that does not support operations (e.g., LAYOUTGET)
 //# or attributes that pertain to pNFS.
 //

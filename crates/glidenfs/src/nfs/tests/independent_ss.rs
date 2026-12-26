@@ -27,13 +27,11 @@ fn item(f: &Fixture) -> Result<()> {
 // Rows SS12 and SP1.
 //= rfc8881.txt#section-18.34.3
 //= type=test
-//# If, when the client ID was created, the client opted for SP4_NONE
-//# state protection, the client is not required to use
-//# BIND_CONN_TO_SESSION to associate the connection with the session,
-//# unless the client wishes to associate the connection with the
-//# backchannel.
-// 18.34.3 goes on: with SP4_NONE "any principal, security flavor, or
-// RPCSEC_GSS context MAY be used" to associate a connection, and 2.10.8.3
+//# If SP4_NONE (Section 18.35) state protection is used, any
+//# principal, security flavor, or RPCSEC_GSS context MAY be used to
+//# invoke the operation.
+// 18.34.3 goes on: with SP4_NONE the client need not use
+// BIND_CONN_TO_SESSION to associate a connection, and 2.10.8.3
 // enforces nothing for SP4_NONE. So a second principal binds the fore channel
 // and then, on that associated connection (18.37.3), destroys the session.
 #[test]
@@ -60,7 +58,7 @@ fn ss12_sp1_under_sp4_none_another_principal_may_bind_and_destroy() -> Result<()
 // smallest request there is, a SEQUENCE alone.
 //= rfc8881.txt#section-18.36.3
 //= type=test
-//# if the client selects a value for ca_maxresponsesize such that
+//# However, if the client selects a value for ca_maxresponsesize such that
 //# a replier on a channel could never send a response, the server
 //# SHOULD return NFS4ERR_TOOSMALL in the CREATE_SESSION reply.
 #[test]
@@ -105,7 +103,7 @@ fn cs11_every_response_size_offer_is_toosmall_or_carries_a_reply() -> Result<()>
 // retry of one that ran before the destroy may get the error or its reply.
 //= rfc8881.txt#section-18.37.3
 //= type=test
-//# Because the session and its reply cache are destroyed, a client
+//# *  Because the session and its reply cache are destroyed, a client
 //# that retries the request may receive an error in reply to the
 //# retry, even though the original request was successful.
 #[test]
@@ -148,7 +146,8 @@ fn status_flags(f: &Fixture, session: [u8; 16], serial: u32) -> Result<u32> {
 //= type=test
 //# When set, indicates that all GSS contexts or RPCSEC_GSS handles
 //# assigned to the session's backchannel will expire within a period
-//# equal to the lease time.
+//# equal to the lease time.  This bit remains set on all SEQUENCE
+//# replies until at least one of the following are true:
 #[test]
 fn sq18_sq21_a_healthy_session_reports_no_condition_that_cannot_exist() -> Result<()> {
     const ABSENT: u32 = 0x1CFE;
@@ -169,7 +168,7 @@ fn sq18_sq21_a_healthy_session_reports_no_condition_that_cannot_exist() -> Resul
 // is allowed too. The refusals leave the open as it was.
 //= rfc8881.txt#section-8.2.4
 //= type=test
-//# If the selected table entry does not match the current
+//# *  If the selected table entry does not match the current
 //# filehandle, return NFS4ERR_BAD_STATEID.
 #[test]
 fn st_s03_c10_d09_a_stateid_with_a_directory_filehandle_is_refused() -> Result<()> {
@@ -206,12 +205,6 @@ fn st_s03_c10_d09_a_stateid_with_a_directory_filehandle_is_refused() -> Result<(
 // Rows ST-S14 and ST-H08. READ with the all-ones bypass stateid MAY be granted
 // despite a deny mode; WRITE and SETATTR with it are treated as anonymous, so
 // an open denying writes refuses them (LOCKED).
-//= rfc8881.txt#section-8.2.3
-//= type=test
-//# When this value is used in WRITE or
-//# SETATTR, it is treated like the anonymous value.  When used in
-//# READ, the server MAY grant access, even if access would normally
-//# be denied to READ operations.
 #[test]
 fn st_s14_h08_bypass_may_read_past_a_deny_but_never_write() -> Result<()> {
     let f = Fixture::new()?;
@@ -225,10 +218,22 @@ fn st_s14_h08_bypass_may_read_past_a_deny_but_never_write() -> Result<()> {
         &open_fh(ACCESS_BOTH, DENY_READ | DENY_WRITE, b"o")?,
     )?;
     assert_eq!(held.status, OK.0);
+    //= rfc8881.txt#section-8.2.3
+    //= type=test
+    //# When used in
+    //# READ, the server MAY grant access, even if access would normally
+    //# be denied to READ operations.
     let got = f.on(&mut other, b"item", &read(BYPASS, 0, 4))?.status;
     assert!(got == OK.0 || got == LOCKED.0, "bypass READ: {got}");
     let got = f.on(&mut other, b"item", &read(ANONYMOUS, 0, 4))?.status;
     assert_eq!(got, LOCKED.0, "anonymous READ");
+    //= rfc8881.txt#section-8.2.3
+    //= type=test
+    //# *  When "other" and "seqid" are both all ones, the stateid is a
+    //# special READ bypass stateid.  When this value is used in WRITE or
+    //# SETATTR, it is treated like the anonymous value.  When used in
+    //# READ, the server MAY grant access, even if access would normally
+    //# be denied to READ operations.  This stateid MUST NOT be used on
     for (name, op) in [
         ("WRITE", write(BYPASS, 0, 0, b"zz")?),
         ("SETATTR", truncate(BYPASS, 0)?),
@@ -246,7 +251,9 @@ fn st_s14_h08_bypass_may_read_past_a_deny_but_never_write() -> Result<()> {
 //= type=test
 //# The server however should not try to enforce these ordering rules and
 //# should use whatever information is available to properly process I/O
-//# requests.
+//# requests.  In particular, when a client has a delegation for a given
+//# file, it SHOULD take note of this fact in processing a request, even
+//# if it is sent with a special stateid.
 #[test]
 fn st_s28_io_is_accepted_with_the_open_stateid_while_a_lock_stateid_is_held() -> Result<()> {
     let f = Fixture::new()?;
@@ -276,7 +283,7 @@ fn st_s28_io_is_accepted_with_the_open_stateid_while_a_lock_stateid_is_held() ->
 // OPENs are not tried: the two bullets can be read separately or together.
 //= rfc8881.txt#section-18.18.3
 //= type=test
-//# The bits in share_deny SHOULD equal the union of the share_deny
+//# * The bits in share_deny SHOULD equal the union of the share_deny
 //# bits specified for some subset of the OPENs in effect for the
 //# current open-owner on the current file.
 #[test]

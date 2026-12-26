@@ -307,8 +307,7 @@ impl Execution<'_> {
 /// put, SECINFO, SECINFO_NO_NAME or nothing. `next` is the first operation
 /// after `op` that is not SAVEFH, which the rule pretends is absent.
 //= rfc8881.txt#section-2.6.3.1.1.7
-//# The security policy enforcement applies to the filehandle specified
-//# in the put filehandle operation.  Therefore, the put filehandle
+//# Therefore, the put filehandle
 //# operation MUST return NFS4ERR_WRONGSEC when there is a security tuple
 //# mismatch.
 fn answers_wrongsec(op: &Op<'_>, next: Option<&Op<'_>>) -> bool {
