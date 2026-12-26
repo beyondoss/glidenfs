@@ -109,7 +109,7 @@ impl Talk {
     ) -> io::Result<()> {
         match asked {
             Asked::Hello(session) => match answer::<Hello>(results)? {
-                Answer::Done(Hello::Welcome { held, .. } | Hello::Restarted { held, .. }) => {
+                Answer::Done(Hello::Welcome { held, .. }) => {
                     self.on.greeting.greet(None);
                     self.releasing.extend(held.iter().map(|g| GrantId(g.0)));
                 }

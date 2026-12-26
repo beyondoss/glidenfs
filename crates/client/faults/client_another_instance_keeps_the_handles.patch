@@ -1,0 +1,13 @@
+The handles another instance gave are taken for this one's.
+client: link::tests::a_create_is_named_by_handle_once_its_reply_is_read
+--- a/crates/client/src/owner.rs
++++ b/crates/client/src/owner.rs
+@@ -537,7 +537,7 @@ impl Owner {
+             .filter(|(_, create)| forgets_handle(**create, durable, changed))
+             .map(|(node, create)| (*create, *node))
+             .collect();
+-        state.unhandled.extend(forgotten);
++        drop(forgotten);
+         // What the last instance said of positions is void.
+         state.said = Position(0);
+     }

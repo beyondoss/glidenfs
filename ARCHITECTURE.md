@@ -2039,6 +2039,35 @@ have (its reply was lost) is given back, then each it has and the server does
 not list is gone. The model's crash drops the link and what was on it, and its
 successor is greeted through the same function.
 
+**What the holder keeps for itself.** The server keeps no name of a holder's
+log, so what it needs after a lost reply, a successor or a restart comes from
+the log ([`history.rs`](crates/client/src/link/history.rs),
+[`recover.rs`](crates/client/src/link/recover.rs)).
+
+* An entry names an object made in the log by its handle once the create's
+  reply has been read or the create is durable, by the id it was made under
+  only up to `window::WINDOW` (256) log positions past the create, and past
+  that it waits for the reply (`window::naming`). The sender stops there, so
+  nothing after it goes either. ADOPT names what a log made by handle only, and
+  a page that would not is sent once the replies are read.
+* A handle is trusted from the server instance that gave it. HELLO says the
+  instance; after another, the handles of creates not yet durable count as not
+  read (`window::forgets_handle`), as do all of them in a new worker, and the
+  ring is not let go past the first.
+* After HELLO and before any APPLY the holder asks FIND for each of those,
+  folders first: the places its log gave the object, newest first, and the
+  handle it had. A page is at most 1,024 items and 512 KiB. What is found in a
+  folder found late is asked in another pass. A create the server never ran is
+  not found, and gets its handle from its reply.
+* A server that read the log from its disk also says where its mark stands.
+  The holder runs `redo::repeat` and `redo::step` over its own name entries and
+  sends each APPLY with what they say (`Redo`): run, skip, look first and
+  expect this, or run unless a later entry removed the object.
+
+The holder holds the ring's name entries, at most the 20,000 of its cap, while
+it asks, and then what a rename or remove expects, what each create made and
+the ids gone, until the connection ends.
+
 ```
 holder     base <= applied <= written <= end
 server                durable <= applied <= started

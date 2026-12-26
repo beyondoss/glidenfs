@@ -19,10 +19,8 @@ use crate::{
 use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, NodeId, OwnerId, Position,
-    holder::{
-        Answer, Call, Clock, Due, Event, Holder, Saved, Tell, gone, heard, log_end,
-        named_by_handle, waits,
-    },
+    holder::{Answer, Call, Clock, Due, Event, Holder, Saved, Tell, gone, heard, log_end, waits},
+    window::{Naming, forgets_handle, naming},
 };
 use glidenfs_wire::{
     attr::Time,
@@ -52,13 +50,6 @@ pub struct Progress {
     pub written: Position,
 }
 
-/// How far the handles of creates have come.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Handled {
-    /// Every create at or before this has its handle.
-    pub upto: Position,
-}
-
 /// The state of one worker's owner.
 pub struct Owner {
     state: Mutex<State>,
@@ -76,9 +67,12 @@ pub(crate) struct State {
     pub(crate) owned: Owned,
     pub(crate) tree: Tree,
     parked: Vec<Wake>,
-    /// The creates still in the ring whose object the server has given no
-    /// handle for: the ring is not let go past the first.
+    /// The creates still in the ring whose object's handle has not been read
+    /// from the server instance that answers: the ring is not let go past the
+    /// first, and none is taken as applied or durable past it.
     unhandled: BTreeMap<Position, NodeId>,
+    /// The server's instance, as the latest HELLO said.
+    instance: Option<u64>,
     /// How far the server last said it has applied, which the holder takes
     /// only as far as [`heard`] lets it.
     said: Position,
@@ -139,6 +133,7 @@ impl Owner {
             tree,
             parked: Vec::new(),
             unhandled: BTreeMap::new(),
+            instance: None,
             said: Position(0),
             unsynced: BTreeMap::new(),
             swept: Position(0),
@@ -525,6 +520,29 @@ impl Owner {
         Ok(tell)
     }
 
+    /// The server's instance, as HELLO said it. After another, the handles of
+    /// creates not yet durable are asked again: they may not have survived.
+    pub(crate) fn met(&self, instance: u64) {
+        let mut state = self.state();
+        let changed = state
+            .instance
+            .replace(instance)
+            .is_some_and(|had| had != instance);
+        if !changed {
+            return;
+        }
+        let durable = state.owned.holder().base;
+        let forgotten: Vec<(Position, NodeId)> = state
+            .unsynced
+            .iter()
+            .filter(|(_, create)| forgets_handle(**create, durable, changed))
+            .map(|(node, create)| (*create, *node))
+            .collect();
+        state.unhandled.extend(forgotten);
+        // What the last instance said of positions is void.
+        state.said = Position(0);
+    }
+
     /// The server has taken the create at `position` and will never give a
     /// handle for it: it is not waited for.
     pub(crate) fn unnamed(&self, position: Position) {
@@ -539,7 +557,7 @@ impl Owner {
         &self,
         made: &[(Made, Handle)],
         mut replaced: impl FnMut(&Handle, &Handle) -> io::Result<()>,
-    ) -> io::Result<Handled> {
+    ) -> io::Result<()> {
         let mut state = self.state();
         for (id, handle) in made {
             let node = NodeId(id.0);
@@ -565,12 +583,9 @@ impl Owner {
             let upto = state.bounded(said);
             state.owned.event(Event::Position { upto }, self.clock())?;
         }
-        let end = log_end(state.owned.holder());
-        let waiting = state.unhandled.keys().next();
-        let upto = waiting.map_or(end, |p| Position(p.0.saturating_sub(1)));
         state.release()?;
         self.stir(&mut state);
-        Ok(Handled { upto })
+        Ok(())
     }
 }
 
@@ -616,9 +631,9 @@ impl State {
         self.tree.apply(position, node, time, change)?;
         if matches!(change, Change::Create { .. }) {
             self.unsynced.insert(node, position);
-            if self.tree.handle(node).is_none() {
-                self.unhandled.insert(position, node);
-            }
+            // A record may hold the handle an earlier instance gave: the one
+            // that answers says it again.
+            self.unhandled.insert(position, node);
         }
         Ok(())
     }
@@ -713,14 +728,34 @@ impl State {
 
     /// How many objects made here the server has given no handle for.
     pub(crate) fn unmade(&self) -> u64 {
-        self.unhandled.len() as u64
+        let nodes = self.unhandled.values();
+        nodes.filter(|n| self.tree.handle(**n).is_none()).count() as u64
+    }
+
+    /// How the entry at `at` names `node`.
+    pub(crate) fn naming(&self, node: NodeId, at: Position) -> Naming {
+        let create = self.unsynced.get(&node).copied();
+        let read = create.is_some_and(|c| !self.unhandled.contains_key(&c));
+        naming(create, self.owned.holder().base, read, at)
     }
 
     /// The handle that names `node` in anything sent, if one may yet.
     pub(crate) fn named(&self, node: NodeId) -> Option<Handle> {
-        let create = self.unsynced.get(&node).copied();
         let handle = self.tree.handle(node);
-        handle.filter(|_| named_by_handle(create, self.owned.holder().base))
+        handle.filter(|_| self.naming(node, Position(u64::MAX)) == Naming::Handle)
+    }
+
+    /// Whether `node` was made by a create not yet durable whose handle is
+    /// still to be read.
+    pub(crate) fn awaits_handle(&self, node: NodeId) -> bool {
+        let create = self.unsynced.get(&node);
+        let durable = self.owned.holder().base;
+        create.is_some_and(|c| *c > durable && self.unhandled.contains_key(c))
+    }
+
+    /// The nodes of the creates whose handle is to be read, in the log's order.
+    pub(crate) fn unfound(&self) -> Vec<NodeId> {
+        self.unhandled.values().copied().collect()
     }
 
     /// The id of the object the next entry of the log makes.

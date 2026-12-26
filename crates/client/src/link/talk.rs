@@ -5,15 +5,19 @@
 //! What is out is forgotten with its connection, and asked again from the
 //! kernel's due list. What must not be forgotten (a grant to give back) stays.
 mod leaving;
-mod named;
+pub(super) mod named;
 
-use super::{Adoption, Ended, File, Host, Identity, Placed, restart::Restart, rpc};
+use super::{
+    Adoption, Ended, File, Host, Identity, Placed,
+    recover::{Recovering, Redoing, Step},
+    rpc,
+};
 use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{
-        Clock, Due, Event, Room, Tell, Times, greets_for_names, hello_again, log_end, never_named,
-        next_due, owes_known, renewal, rolled_back, synced_events, welcome,
+        Clock, Due, Event, Room, Tell, Times, hello_again, log_end, never_named, next_due, renewal,
+        rolled_back, synced_events, welcome,
     },
     room::Disk,
 };
@@ -21,10 +25,10 @@ use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{
         self as wire, ADOPTS, AdoptArgs, AdoptLock, AdoptOpen, Adopted, Answer, Applied, Apply,
-        ApplyArgs, Boot, GrantArgs, Granted, Hello, HelloArgs, List, NamesArgs, NamesMade, Object,
+        ApplyArgs, Boot, FindArgs, Found, GrantArgs, Granted, Hello, HelloArgs, List, Object, Redo,
         ReleaseArgs, Released, RenewArgs, Renewed, Seq, SessionId, SyncArgs, Synced, procedure,
     },
-    status::{ACCESS, BAD_SESSION, DEAD_SESSION, DELAY, INVAL, STALE},
+    status::{ACCESS, BAD_SESSION, DEAD_SESSION, DELAY, STALE},
     xdr::{Input, Status},
 };
 use std::{
@@ -66,7 +70,7 @@ pub(super) enum Turn {
 /// A call that is out.
 enum Asked {
     Hello(SessionId),
-    Names,
+    Find,
     /// The change at this position, sent in this pass over the log.
     Apply {
         number: GrantId,
@@ -74,10 +78,7 @@ enum Asked {
         /// Where the change is, if it makes an object.
         create: Option<Position>,
     },
-    Sync {
-        /// What it said may be forgotten.
-        known: Position,
-    },
+    Sync,
     Adopt {
         number: GrantId,
     },
@@ -103,8 +104,6 @@ enum Asked {
 struct Call {
     asked: Asked,
     sent: Instant,
-    /// Counts the calls composed, over every connection.
-    number: u64,
 }
 
 fn number(session: SessionId) -> u128 {
@@ -138,9 +137,12 @@ enum Greeting {
     /// HELLO was answered with a failure: a failed owner's grants are dropped
     /// with it.
     Dropped,
-    /// HELLO was answered: what the server holds is known. A server that
-    /// restarted is sent the names first, and nothing of the log before.
-    Greeted(Option<Restart>),
+    /// HELLO was answered: what the server holds is known, and the handles the
+    /// log lacks are asked for before anything of the log is sent.
+    Finding(Box<Recovering>),
+    /// The log is sent; a server that read it from its disk is told with each
+    /// change what a repeat needs.
+    Greeted(Option<Box<Redoing>>),
     /// The server said it does not know who calls: a new connection is made.
     /// `greeted`: HELLO had been answered.
     Unheard { greeted: bool },
@@ -149,19 +151,25 @@ enum Greeting {
 impl Greeting {
     /// The server has said what it holds of this owner.
     fn greeted(&self) -> bool {
-        matches!(self, Self::Greeted(_) | Self::Unheard { greeted: true })
+        matches!(
+            self,
+            Self::Finding(_) | Self::Greeted(_) | Self::Unheard { greeted: true }
+        )
     }
 
     /// HELLO went out, so another session means it is to be said again.
     fn said(&self) -> bool {
-        matches!(self, Self::Said | Self::Dropped | Self::Greeted(_))
+        matches!(
+            self,
+            Self::Said | Self::Dropped | Self::Finding(_) | Self::Greeted(_)
+        )
     }
 
     /// HELLO was answered. A connection that is unheard stays so.
-    fn greet(&mut self, restart: Option<Restart>) {
+    fn greet(&mut self, recovering: Option<Box<Recovering>>) {
         match self {
             Self::Unheard { greeted } => *greeted = true,
-            _ => *self = Self::Greeted(restart),
+            _ => *self = recovering.map_or(Self::Greeted(None), Self::Finding),
         }
     }
 
@@ -205,8 +213,6 @@ struct Connection {
     sent: u64,
     applies_out: usize,
     syncing: bool,
-    /// The highest `known` a SYNC was answered for.
-    known_heard: Position,
     renewing: bool,
     adopting: Option<Adopting>,
     released_out: BTreeSet<GrantId>,
@@ -264,13 +270,6 @@ pub(super) struct Talk {
     hold_ms: u64,
     /// Since the oldest call out, or the last reply.
     heard: Instant,
-    /// Creates whose handles came: up to which position, and how many calls
-    /// had been composed when that was first seen durable.
-    handled: VecDeque<(Position, Option<u64>)>,
-    /// Calls composed, never wrapping.
-    composed: u64,
-    /// What the server may forget the handles of.
-    known: Position,
     /// Events given so far: each moves the owner's count once.
     events: u64,
     /// Turns the sender has taken and written out: what a test that expects
@@ -293,6 +292,13 @@ fn answer<'a, T: Xdr<'a>>(results: &'a [u8]) -> io::Result<Answer<T>> {
     let answer = coded(Answer::decode(&mut x))?;
     coded(x.end())?;
     Ok(answer)
+}
+
+fn handle_of(bytes: &[u8]) -> io::Result<Handle> {
+    let handle = <[u8; 16]>::try_from(bytes).ok();
+    handle
+        .map(Handle)
+        .ok_or_else(|| bad("a handle of another length"))
 }
 
 fn wire_position(boot: u64, seq: Position) -> wire::Position {
@@ -357,9 +363,6 @@ impl Talk {
             hold_until: Millis(0),
             hold_ms: HOLD_MS,
             heard: Instant::now(),
-            handled: VecDeque::new(),
-            composed: 0,
-            known: Position(0),
             events: 0,
         }
     }
@@ -431,27 +434,27 @@ impl Talk {
         args: &impl Xdr<'a>,
         asked: Asked,
     ) -> io::Result<()> {
+        let xid = self.xid.wrapping_add(1);
+        let record = coded(rpc::call(xid, &self.identity.cred, procedure, args))?;
+        self.send(out, xid, record, asked);
+        Ok(())
+    }
+
+    /// The record of `xid` is out.
+    fn send(&mut self, out: &mut Vec<Vec<u8>>, xid: u32, record: Vec<u8>, asked: Asked) {
         if self.asked.is_empty() {
             self.heard = Instant::now();
         }
-        self.xid = self.xid.wrapping_add(1);
-        out.push(coded(rpc::call(
-            self.xid,
-            &self.identity.cred,
-            procedure,
-            args,
-        ))?);
+        self.xid = xid;
+        out.push(record);
         self.put_out(asked);
-        Ok(())
     }
 
     /// The call just composed is out.
     fn put_out(&mut self, asked: Asked) {
-        self.composed = self.composed.saturating_add(1);
         let call = Call {
             asked,
             sent: Instant::now(),
-            number: self.composed,
         };
         self.asked.insert(self.xid, call);
     }
@@ -532,7 +535,7 @@ impl Talk {
         if self.on.greeting.said() && self.said.is_some_and(moved) {
             return Ok(Turn::Anew);
         }
-        let names_owed = match self.on.greeting {
+        match self.on.greeting {
             Greeting::Unheard { .. } => return Ok(Turn::Anew),
             Greeting::Unsaid | Greeting::Unrecorded => {
                 // Never a number that another mount could take again.
@@ -544,22 +547,20 @@ impl Talk {
                 return Ok(Turn::Send(out));
             }
             Greeting::Said | Greeting::Dropped => return Ok(Turn::Send(out)),
-            Greeting::Greeted(ref restart) => restart.is_some(),
-        };
+            Greeting::Finding(_) | Greeting::Greeted(_) => {}
+        }
         if self.purpose == Purpose::GivenUp {
             // Nothing is borrowed for an id that is going.
             self.wanted.clear();
             self.asks(&mut out, host, session, clock, base)?;
             return Ok(Turn::Send(out));
         }
-        if names_owed {
-            self.names(&mut out, owner, session)?;
+        if !self.recover(&mut out, owner, session)? {
             return Ok(Turn::Send(out));
         }
         if self.purpose == Purpose::Leaving {
             self.hand_back(owner, host)?;
         }
-        self.advance_known(base);
         for due in owner.due(clock) {
             match due {
                 // Said when the connection is made.
@@ -592,15 +593,6 @@ impl Talk {
             }
         }
         self.asks(&mut out, host, session, clock, base)?;
-        // No other SYNC is coming to say it: an idle log frees what it holds.
-        let (known, heard) = (self.known, self.on.known_heard);
-        let owed = owner.holder(|h| {
-            let owes = !h.lost && !h.rejoining && owes_known(known, heard, h.base, h.applied);
-            owes.then_some(h.base)
-        });
-        if let Some(upto) = owed {
-            self.sync(&mut out, owner, session, boot.0, upto)?;
-        }
         Ok(Turn::Send(out))
     }
 
@@ -647,69 +639,58 @@ impl Talk {
         Ok(())
     }
 
-    /// The next page of names a restarted server is owed.
-    fn names(
+    /// Send the next page of FIND where one is owed. True: the log may be
+    /// sent.
+    fn recover(
         &mut self,
         out: &mut Vec<Vec<u8>>,
         owner: &Owner,
         session: SessionId,
-    ) -> io::Result<()> {
-        let Greeting::Greeted(Some(restart)) = &mut self.on.greeting else {
-            return Ok(());
+    ) -> io::Result<bool> {
+        let Greeting::Finding(recovering) = &mut self.on.greeting else {
+            return Ok(true);
         };
-        let Some(page) = restart.page(owner)? else {
-            return Ok(());
-        };
-        let logged = page.names()?;
-        let handles: Vec<_> = logged
-            .iter()
-            .map(|n| named::handles(owner, &n.change))
-            .collect();
-        let sent = logged.iter().zip(&handles).map(|(n, handles)| wire::Named {
-            at: n.at,
-            change: named::by_handle(n.change, handles),
-        });
-        let names = List::new(sent.collect()).ok_or_else(|| bad("a page too long"))?;
-        let args = NamesArgs {
-            session,
-            before: page.before,
-            last: page.last,
-            names,
-        };
-        self.call(out, procedure::NAMES, &args, Asked::Names)
+        match recovering.step(owner)? {
+            Step::Wait => Ok(false),
+            Step::Ask(items) => {
+                let sought = items.iter().map(|item| item.sought());
+                let sought = sought.collect::<io::Result<Vec<_>>>()?;
+                let items = List::new(sought).ok_or_else(|| bad("a page too long"))?;
+                let args = FindArgs { session, items };
+                self.call(out, procedure::FIND, &args, Asked::Find)?;
+                Ok(false)
+            }
+            Step::Done(redoing) => {
+                self.on.greeting = Greeting::Greeted(redoing.map(Box::new));
+                Ok(true)
+            }
+        }
     }
 
-    fn named(
+    fn found(
         &mut self,
         owner: &Owner,
         host: &dyn Host,
         results: &[u8],
         now: Millis,
     ) -> io::Result<()> {
-        let Greeting::Greeted(Some(restart)) = &mut self.on.greeting else {
+        let Greeting::Finding(recovering) = &mut self.on.greeting else {
             return Ok(());
         };
-        match answer::<NamesMade<'_>>(results)? {
-            Answer::Done(names) => {
-                if !restart.taken() {
-                    return Ok(());
-                }
-                let hello = Hello::Welcome {
-                    applied: restart.applied,
-                    held: restart.held.clone(),
-                };
-                self.on.greeting = Greeting::Greeted(None);
-                self.made(owner, host, &names.made)?;
-                self.welcomed(owner, host, hello)
+        match answer::<Found<'_>>(results)? {
+            Answer::Done(found) => {
+                let handles = found
+                    .handles
+                    .iter()
+                    .map(|handle| handle.map(|h| handle_of(h.0)).transpose());
+                let made = recovering.found(&handles.collect::<io::Result<Vec<_>>>()?)?;
+                self.hold_ms = HOLD_MS;
+                owner.handles(&made, |old, new| host.rehandled(old, new))
             }
             Answer::Failed { .. } => self.event(owner, host, Event::Failed),
             Answer::Refused(status) => {
-                if status == INVAL {
-                    restart.again(owner);
-                } else {
-                    restart.not_taken();
-                }
-                self.refused("NAMES", status, now);
+                recovering.not_taken();
+                self.refused("FIND", status, now);
                 Ok(())
             }
         }
@@ -805,8 +786,15 @@ impl Talk {
             if self.skipped.contains(&Position(seq)) {
                 change = wire::Change::Skipped {};
             }
-            let handles = named::handles(owner, &change);
+            // Past the window of a create not yet answered: its reply first.
+            let Some(handles) = named::handles(owner, &change, Position(seq)) else {
+                break;
+            };
             let change = named::by_handle(change, &handles);
+            let redo = match &self.on.greeting {
+                Greeting::Greeted(Some(redoing)) => redoing.redo(Position(seq), &change),
+                _ => Redo::Run {},
+            };
             let number = entry.stamp.grant;
             let args = ApplyArgs {
                 session,
@@ -814,6 +802,7 @@ impl Talk {
                 at: wire_position(boot.0, Position(seq)),
                 time,
                 change,
+                redo,
             };
             let create = matches!(change, wire::Change::Create { .. }).then_some(Position(seq));
             let asked = Asked::Apply {
@@ -821,7 +810,10 @@ impl Talk {
                 pass: self.pass,
                 create,
             };
-            self.call(out, procedure::APPLY, &args, asked)?;
+            // Encoded before `self` is borrowed again: the decision borrows it.
+            let xid = self.xid.wrapping_add(1);
+            let record = coded(rpc::call(xid, &self.identity.cred, procedure::APPLY, &args))?;
+            self.send(out, xid, record, asked);
             self.on.applies_out += 1;
             self.on.sent = seq;
         }
@@ -839,14 +831,11 @@ impl Talk {
         if self.on.syncing {
             return Ok(());
         }
-        self.advance_known(owner.progress().base);
         let args = SyncArgs {
             session,
             upto: wire_position(boot, upto),
-            known: Seq(self.known.0),
         };
-        let asked = Asked::Sync { known: self.known };
-        self.call(out, procedure::SYNC, &args, asked)?;
+        self.call(out, procedure::SYNC, &args, Asked::Sync)?;
         self.on.syncing = true;
         Ok(())
     }
@@ -885,6 +874,11 @@ impl Talk {
             self.on.adopting = None;
             return self.event(owner, host, Event::Adopted { number });
         }
+        // Sent once the replies of what they are of are read.
+        let mut next = adopting.opens.iter().take(ADOPTS);
+        if next.any(|open| named::awaits_handle(owner, open)) {
+            return Ok(());
+        }
         for open in adopting.opens.iter_mut().take(ADOPTS) {
             named::open_by_handle(owner, open);
         }
@@ -903,18 +897,10 @@ impl Talk {
             locks: List::new(locks).ok_or_else(|| bad("a page too long"))?,
         };
         // Encoded before `self` is borrowed again.
-        self.xid = self.xid.wrapping_add(1);
-        out.push(coded(rpc::call(
-            self.xid,
-            &self.identity.cred,
-            procedure::ADOPT,
-            &args,
-        ))?);
+        let xid = self.xid.wrapping_add(1);
+        let record = coded(rpc::call(xid, &self.identity.cred, procedure::ADOPT, &args))?;
         adopting.out = true;
-        if self.asked.is_empty() {
-            self.heard = Instant::now();
-        }
-        self.put_out(Asked::Adopt { number });
+        self.send(out, xid, record, Asked::Adopt { number });
         Ok(())
     }
 
@@ -941,8 +927,8 @@ impl Talk {
                     self.answered = xid;
                 }
                 let results = results.ok_or_else(|| bad("a call was not accepted"))?;
-                // The two a busy disk can make slow.
-                let slow = matches!(asked, Asked::Apply { .. } | Asked::Sync { .. });
+                // What a busy disk can make slow.
+                let slow = matches!(asked, Asked::Apply { .. } | Asked::Sync | Asked::Find);
                 self.replied(owner, host, asked, results)?;
                 if slow && self.on.applies_out == 0 && !self.on.syncing {
                     self.patience = self.first;
@@ -1015,7 +1001,7 @@ impl Talk {
             return self.left(host, asked, results, now);
         }
         match asked {
-            Asked::Names => self.named(owner, host, results, now),
+            Asked::Find => self.found(owner, host, results, now),
             Asked::Hello(session) => match answer::<Hello>(results)? {
                 Answer::Done(hello) => self.welcomed(owner, host, hello),
                 Answer::Failed { .. } => {
@@ -1090,11 +1076,6 @@ impl Talk {
                             self.on.applies_out = 0;
                             self.rewind();
                             self.refused("APPLY", status, now);
-                            // The server wants the names, as after a restart:
-                            // HELLO says so.
-                            if greets_for_names(status.0) {
-                                self.on.greeting.again();
-                            }
                         }
                         if status == STALE {
                             self.event(owner, host, Event::Stale { number })?;
@@ -1103,13 +1084,10 @@ impl Talk {
                     }
                 }
             }
-            Asked::Sync { known } => {
+            Asked::Sync => {
                 self.on.syncing = false;
                 match answer::<Synced>(results)? {
-                    Answer::Done(synced) => {
-                        self.on.known_heard = self.on.known_heard.max(known);
-                        self.synced(owner, host, &synced)
-                    }
+                    Answer::Done(synced) => self.synced(owner, host, &synced),
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                     Answer::Refused(status) => {
                         self.refused("SYNC", status, now);
@@ -1220,16 +1198,20 @@ impl Talk {
                 self.releasing.clear();
                 self.event(owner, host, Event::Unknown)
             }
-            Hello::Restarted { applied, held } => {
-                // Its table is new: what it looks up again is said again.
-                self.on.known_heard = Position(0);
-                self.given = held.iter().map(|g| GrantId(g.0)).collect();
-                let restart = Restart::new(owner, applied, held);
-                self.on.greeting.greet(Some(restart));
-                Ok(())
-            }
-            Hello::Welcome { applied, held } => {
-                self.on.greeting.greet(None);
+            Hello::Welcome {
+                applied,
+                held,
+                instance,
+                mark,
+            } => {
+                // Before the position is taken: what another instance said of
+                // creates not yet durable is asked again.
+                owner.met(instance);
+                let lacks = mark.is_some() || !owner.state().unfound().is_empty();
+                let recovering = lacks
+                    .then(|| Recovering::new(owner, mark).map(Box::new))
+                    .transpose()?;
+                self.on.greeting.greet(recovering);
                 self.given = held.iter().map(|g| GrantId(g.0)).collect();
                 self.hold_ms = HOLD_MS;
                 let upto = Position(applied.seq.0);
@@ -1278,14 +1260,9 @@ impl Talk {
         }
         let mut made = Vec::with_capacity(known.len());
         for known in known.iter() {
-            let handle = <[u8; 16]>::try_from(known.handle.0)
-                .ok()
-                .ok_or_else(|| bad("a handle of another length"))?;
-            made.push((known.id, Handle(handle)));
+            made.push((known.id, handle_of(known.handle.0)?));
         }
-        let handled = owner.handles(&made, |old, new| host.rehandled(old, new))?;
-        self.handled.push_back((handled.upto, None));
-        Ok(())
+        owner.handles(&made, |old, new| host.rehandled(old, new))
     }
 
     fn applied(

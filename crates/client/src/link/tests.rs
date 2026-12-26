@@ -1,6 +1,10 @@
 //! Links over socket pairs against the server's own decisions
 //! (`server::step`), with the connection cut and messages doubled.
 use super::*;
+use super::{
+    recover::{Recovering, Step},
+    talk::named,
+};
 use crate::{
     holder::{Draft, Owned},
     kept::{Geometry, Kept},
@@ -9,20 +13,19 @@ use crate::{
 };
 use glidenfs_kernels::ownership::room::{Disk as Free, Takes, left_of};
 use glidenfs_kernels::ownership::{
-    Boot, CrossId, Millis, Most, NodeId, OwnerId as KernelOwner, Position, Principal, Told,
+    Boot, CrossId, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
     holder::{Answer as Said, Call, Event, Holder, Kind},
-    may_tell,
     server::{self, Reply, Server},
-    told_no_more,
+    window::{WINDOW, keeps},
 };
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{
-        self as wire, AdoptArgs, AdoptedOpen, Answer, Applied, Apply, ApplyArgs, GrantArgs,
-        Granted, Hello, HelloArgs, Known, List, Object, ReleaseArgs, Released, RenewArgs, Renewed,
-        Room, SyncArgs, procedure,
+        self as wire, AdoptArgs, AdoptedOpen, Answer, Applied, Apply, ApplyArgs, FindArgs, Found,
+        GrantArgs, Granted, Hello, HelloArgs, Known, List, Object, ReleaseArgs, Released,
+        RenewArgs, Renewed, Room, SyncArgs, procedure,
     },
-    status::{ACCESS, DELAY, GRACE, STALE, STALE_CLIENT},
+    status::{ACCESS, DELAY, STALE, STALE_CLIENT},
     xdr::{Input, Output, Status},
 };
 use std::{
@@ -72,11 +75,10 @@ struct Table {
     adopted: Vec<u64>,
     /// HELLOs answered: one a connection.
     hellos: usize,
-    /// Creates whose handle the holder has not said it knows: whose, where,
-    /// and by which id.
+    /// The creates run: whose, where, and by which id.
     made: Vec<(KernelOwner, u64, Made)>,
-    /// Creates refused for the budget.
-    put_off: usize,
+    /// FINDs served.
+    finds: usize,
 }
 
 struct Far {
@@ -98,13 +100,8 @@ struct Far {
     room: AtomicU64,
     /// HELLO answers that the server restarted.
     restarted: AtomicBool,
-    /// The next APPLY finds that the server has dropped the names of a repeat.
-    forgets_names: AtomicBool,
-    /// Every APPLY answers GRACE until a HELLO comes.
-    names_wanted: AtomicBool,
-    /// The most creates the logs of all sandboxes are told apart by, each log
-    /// sure of one; 0: no budget.
-    told_most: AtomicU64,
+    /// The server's instance.
+    instance: AtomicU64,
 }
 
 impl Far {
@@ -116,7 +113,7 @@ impl Far {
                 adopted: Vec::new(),
                 hellos: 0,
                 made: Vec::new(),
-                put_off: 0,
+                finds: 0,
             }),
             faults,
             origin: Instant::now(),
@@ -128,9 +125,7 @@ impl Far {
             unlisted: AtomicBool::new(false),
             room: AtomicU64::new(1 << 30),
             restarted: AtomicBool::new(false),
-            forgets_names: AtomicBool::new(false),
-            names_wanted: AtomicBool::new(false),
-            told_most: AtomicU64::new(0),
+            instance: AtomicU64::new(1),
         })
     }
 
@@ -142,48 +137,6 @@ impl Far {
         let table = lock(&self.table);
         let theirs = table.ran.iter().filter(|(o, _)| o.0 == owner);
         theirs.map(|(_, seq)| *seq).collect()
-    }
-}
-
-impl Far {
-    /// As the server with its creates told apart: the next create past the
-    /// budget waits, and a change that names an object by an id it has
-    /// forgotten, or never had, is refused.
-    fn over_budget(
-        &self,
-        table: &mut Table,
-        owner: KernelOwner,
-        apply: &ApplyArgs<'_>,
-    ) -> Option<Status> {
-        let most = self.told_most.load(Ordering::Acquire);
-        let log = table.server.logs.iter().find(|log| log.owner == owner);
-        if most == 0 || log.map_or(0, |log| log.applied.0) + 1 != apply.at.seq.0 {
-            return None;
-        }
-        let theirs = || table.made.iter().filter(|(of, ..)| *of == owner);
-        let wire::Change::Create { parent, .. } = apply.change else {
-            return None;
-        };
-        if let Object::Created { id } = parent
-            && !theirs().any(|(.., made)| *made == id)
-        {
-            return Some(STALE);
-        }
-        let told = Told {
-            log: u64::try_from(theirs().count()).unwrap_or(u64::MAX),
-            sandbox: u64::try_from(table.made.len()).unwrap_or(u64::MAX),
-            export: 0,
-        };
-        let budget = Most {
-            sure: 1,
-            sandbox: most,
-            export: u64::MAX,
-        };
-        if may_tell(budget, told) {
-            return None;
-        }
-        table.put_off += 1;
-        Some(DELAY)
     }
 }
 
@@ -420,8 +373,27 @@ fn handle(
     }
     match procedure {
         procedure::SYNC if far.no_sync.load(Ordering::Acquire) => refused(DELAY),
-        // Asked again: a server that restarted has not taken the names yet.
-        procedure::NAMES => refused(DELAY),
+        procedure::FIND => {
+            let Ok(find) = FindArgs::decode(&mut x) else {
+                return Vec::new();
+            };
+            table.finds += 1;
+            let handles: Vec<Option<Handle>> = find
+                .items
+                .iter()
+                .map(|item| {
+                    let made = table.made.iter();
+                    let mut theirs = made.filter(|(of, ..)| *of == owner);
+                    theirs
+                        .any(|(.., id)| *id == item.id)
+                        .then(|| handle_of(item.id))
+                })
+                .collect();
+            let handles = handles.iter().map(|h| h.as_ref().map(|h| Bytes(&h.0)));
+            put(Answer::Done(Found {
+                handles: List::new(handles.collect()).unwrap_or_default(),
+            }))
+        }
         procedure::GRANT => {
             let Ok(grant) = GrantArgs::decode(&mut x) else {
                 return Vec::new();
@@ -477,19 +449,10 @@ fn handle(
                 return Vec::new();
             };
             let seq = Position(apply.at.seq.0);
-            if far.forgets_names.swap(false, Ordering::AcqRel) {
-                far.names_wanted.store(true, Ordering::Release);
-            }
-            if far.names_wanted.load(Ordering::Acquire) {
-                return refused(GRACE);
-            }
             // As the server: a position of another boot than the session's is
             // refused.
             if apply.at.boot.0 != boot.0 {
                 return refused(STALE);
-            }
-            if let Some(refusal) = far.over_budget(&mut table, owner, &apply) {
-                return refused(refusal);
             }
             let event = server::Event::Change {
                 owner,
@@ -498,6 +461,22 @@ fn handle(
                 seq,
                 took: glidenfs_kernels::ownership::room::takes(apply.change.takes()),
             };
+            // As the server: the id of a create is kept for the window.
+            if let wire::Change::Create {
+                parent: Object::Created { id },
+                ..
+            } = apply.change
+            {
+                let log = table.server.logs.iter().find(|log| log.owner == owner);
+                let applied = log.map_or(Position(0), |log| log.applied);
+                let next = applied.0 + 1 == seq.0;
+                let kept = table.made.iter().any(|(of, create, made)| {
+                    *of == owner && *made == id && keeps(Position(*create), applied)
+                });
+                if next && !kept {
+                    return refused(STALE);
+                }
+            }
             let upto = match step(&mut table, event, at) {
                 Reply::Apply { seq } => {
                     table.ran.push((owner, seq.0));
@@ -517,7 +496,8 @@ fn handle(
                 Reply::Stale { .. } => return refused(STALE),
                 _ => return refused(DELAY),
             };
-            let theirs = table.made.iter().filter(|(of, ..)| *of == owner);
+            let theirs = table.made.iter();
+            let theirs = theirs.filter(|(of, create, _)| *of == owner && *create == apply.at.seq.0);
             let handles: Vec<_> = theirs.map(|(.., id)| (*id, handle_of(*id))).collect();
             let made = handles.iter().map(|(id, handle)| Known {
                 id: *id,
@@ -532,9 +512,6 @@ fn handle(
             let Ok(sync) = SyncArgs::decode(&mut x) else {
                 return Vec::new();
             };
-            table
-                .made
-                .retain(|(of, seq, _)| *of != owner || !told_no_more(*seq, sync.known.0));
             let upto = Position(sync.upto.seq.0);
             let asked = step(&mut table, server::Event::Sync { owner, upto }, at);
             let Reply::Flush { upto, .. } = asked else {
@@ -644,7 +621,6 @@ fn greet(
         boot,
     };
     let reply = step(table, event, at);
-    far.names_wanted.store(false, Ordering::Release);
     let held = if far.unlisted.load(Ordering::Acquire) {
         List::default()
     } else {
@@ -652,13 +628,14 @@ fn greet(
     };
     let session = hello.session;
     let hello = match reply {
-        Reply::Greeted { upto, .. } if far.restarted.load(Ordering::Acquire) => Hello::Restarted {
-            applied: position(boot, upto),
-            held,
-        },
         Reply::Greeted { upto, .. } => Hello::Welcome {
             applied: position(boot, upto),
             held,
+            instance: far.instance.load(Ordering::Acquire),
+            mark: far
+                .restarted
+                .load(Ordering::Acquire)
+                .then_some(wire::Seq(upto.0)),
         },
         Reply::Unknown { .. } => Hello::Unknown,
         Reply::NotYours => return refused(ACCESS),
@@ -994,22 +971,6 @@ fn lost_on_the_way(procedure: u32, name: &str) -> io::Result<()> {
     lived(faults, name, Some(FIRST_WAIT)).map(|_| ())
 }
 
-/// Audit 11 L11-2: an APPLY refused GRACE is from a server that has dropped
-/// what it kept of the names and says so at the next HELLO, which is said on
-/// the same connection; sent again alone it would be refused for ever.
-#[test]
-fn an_apply_told_grace_says_hello_again() -> io::Result<()> {
-    let far = Far::new(Faults::default());
-    far.forgets_names.store(true, Ordering::Release);
-    let mut a = Sandbox::new(&far, "grace", 1)?;
-    a.start();
-    a.ask(2)?;
-    a.writes(2, 12)?;
-    a.durable(12)?;
-    assert_eq!(far.ran(1), (1..=12).collect::<Vec<_>>());
-    Ok(())
-}
-
 #[test]
 fn an_apply_lost_on_the_way_is_sent_again() -> io::Result<()> {
     lost_on_the_way(procedure::APPLY, "lost-apply")
@@ -1302,64 +1263,26 @@ fn an_idle_grant_is_renewed() -> io::Result<()> {
     until("a later lease", || a.owner.holder(|h| h.until > first))
 }
 
-/// The handle of a create reaches the tree, the ring is let go past it, and
-/// only then is the server told it may forget it.
+/// The handle of a create names it from the moment its reply is read, until
+/// another instance of the server says it may not have survived.
 #[test]
-fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
+fn a_create_is_named_by_handle_once_its_reply_is_read() -> io::Result<()> {
     let far = Far::new(Faults::default());
-    let mut a = Sandbox::new(&far, "made", 1)?;
-    a.owner
-        .state()
-        .tree
-        .root(Handle([1; 16]), Default::default())?;
-    a.start();
-    a.ask(2)?;
-    let made = tree::made(0, Position(1));
-    let asked = Call {
-        id: CrossId(1),
-        names: vec![vec![ROOT, NodeId(2), made]],
-        links: 1,
-        opened: None,
-        write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
-        kind: Kind::Change {
-            bytes: 0,
-            takes: Takes::File,
-            keeps: false,
-        },
+    far.no_sync.store(true, Ordering::Release);
+    let a = creating(&far, "made", 1, 2)?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
     };
-    let draft = Draft {
-        stamp: Stamp {
-            mount: Mount(1),
-            unique: 1,
-            node: made,
-            ..Stamp::default()
-        },
-        time: Default::default(),
-        change: wire::Change::Create {
-            parent: Object::Held {
-                handle: Bytes(&[1; 16]),
-            },
-            name: Bytes(b"f"),
-            id: Made(made.0),
-            new: wire::New::File {},
-            mode: 0o600,
-            uid: 0,
-            gid: 0,
-        },
-    };
-    let clock = a.worker.clock();
-    assert_eq!(
-        a.owner
-            .call(&mut a.owner.state(), asked, Some(draft), clock)?,
-        Said::Local
-    );
-    until("a handle", || a.owner.state().tree.handle(made).is_some())?;
-    // A server that crashes now can undo the create: only the id names it.
-    assert_eq!(a.owner.progress().base, Position(0), "synced already");
-    assert_eq!(a.owner.state().named(made), None);
-    a.durable(1)?;
+    let made = create(&a, (2, root), 1, wire::New::File {})?;
     let had = handle_of(Made(made.0));
+    until("a handle", || a.owner.state().named(made) == Some(had))?;
+    assert_eq!(a.owner.progress().base, Position(0), "synced already");
+    // The same instance again changes nothing; another one asks again.
+    a.owner.met(1);
     assert_eq!(a.owner.state().named(made), Some(had));
+    a.owner.met(2);
+    assert_eq!(a.owner.state().named(made), None);
+    assert_eq!(a.owner.state().unfound(), [made]);
     // Repeated after a crash, it is another object with another handle.
     let again = Handle([3; 16]);
     let mut replaced = Vec::new();
@@ -1369,10 +1292,124 @@ fn a_handle_is_taken_in_before_the_server_forgets_it() -> io::Result<()> {
     })?;
     assert_eq!(replaced, [(had, again)]);
     assert_eq!(a.owner.state().named(made), Some(again));
-    // The next sync says it is known.
-    a.writes(2, 1)?;
-    a.durable(2)?;
-    until("forgotten", || lock(&far.table).made.is_empty())
+    Ok(())
+}
+
+/// An entry names a create whose reply was not read by its id only inside the
+/// window the server keeps it for; past that it waits.
+#[test]
+fn an_entry_past_the_window_waits_for_the_reply() -> io::Result<()> {
+    let far = Far::new(Faults {
+        swallow: Some(procedure::APPLY),
+        ..Faults::default()
+    });
+    let a = creating(&far, "window", 1, 2)?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let folder = create(&a, (2, root), 1, wire::New::Folder {})?;
+    let change = wire::Change::Remove {
+        parent: Object::Created { id: Made(folder.0) },
+        name: Bytes(b"f"),
+        directory: false,
+        keep: None,
+    };
+    let inside = Position(1 + WINDOW);
+    let past = Position(2 + WINDOW);
+    assert_eq!(
+        named::handles(&a.owner, &change, inside),
+        Some([None, None])
+    );
+    assert_eq!(named::handles(&a.owner, &change, past), None);
+    let had = handle_of(Made(folder.0));
+    a.owner.handles(&[(Made(folder.0), had)], |_, _| Ok(()))?;
+    assert_eq!(
+        named::handles(&a.owner, &change, past),
+        Some([Some(had), None])
+    );
+    Ok(())
+}
+
+/// A successor of the worker has read no reply: it asks where what its log
+/// made is, and then names it by handle.
+#[test]
+fn a_successor_asks_where_what_its_log_made_is() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    far.no_sync.store(true, Ordering::Release);
+    let mut a = creating(&far, "find", 1, 2)?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let made = create(&a, (2, root), 1, wire::New::File {})?;
+    let had = handle_of(Made(made.0));
+    until("a handle", || a.owner.state().named(made) == Some(had))?;
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    let disk = std::mem::take(&mut a.folder);
+    let memory = a.memory.try_clone()?;
+    drop(a);
+    let mut b = Sandbox::over(&far, 1, 1, memory, disk, 0, BOOT)?;
+    assert_eq!(b.owner.state().named(made), None, "taken on its record");
+    b.start();
+    until("asked", || lock(&far.table).finds > 0)?;
+    until("found", || b.owner.state().named(made) == Some(had))
+}
+
+/// What a server that read the log from its disk is sent: the holder's own
+/// history, asked for folder first, decides each change from the mark.
+#[test]
+fn a_repeat_is_decided_from_the_holders_own_log() -> io::Result<()> {
+    let far = Far::new(Faults {
+        swallow: Some(procedure::APPLY),
+        ..Faults::default()
+    });
+    let a = creating(&far, "redo", 1, 2)?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let folder = create(&a, (2, root), 1, wire::New::Folder {})?;
+    let parent = Object::Created { id: Made(folder.0) };
+    create(&a, (2, parent), 2, wire::New::File {})?;
+    let mut recovering = Recovering::new(&a.owner, Some(wire::Seq(1)))?;
+    let Step::Ask(items) = recovering.step(&a.owner)? else {
+        return Err(io::Error::other("nothing was asked"));
+    };
+    let places: Vec<_> = items
+        .iter()
+        .map(|item| item.sought().map(|s| s.places.to_vec()))
+        .collect::<io::Result<_>>()?;
+    assert_eq!(
+        places,
+        [
+            vec![wire::Place::In {
+                folder: Bytes(&[1; 16]),
+                name: Bytes(b"1"),
+            }],
+            vec![wire::Place::Under {
+                item: 0,
+                name: Bytes(b"2"),
+            }],
+        ]
+    );
+    assert!(recovering.found(&[None, None])?.is_empty());
+    let Step::Done(Some(redoing)) = recovering.step(&a.owner)? else {
+        return Err(io::Error::other("no repeat"));
+    };
+    let decided = |at: u64| -> io::Result<String> {
+        let entry = a.owner.entry(Position(at))?;
+        let entry = entry.ok_or_else(|| io::Error::other("no entry"))?;
+        let redo = redoing.redo(Position(at), &entry.change()?.1);
+        Ok(format!("{redo:?}"))
+    };
+    assert_eq!(decided(1)?, format!("{:?}", wire::Redo::Skip {}));
+    let check = wire::Redo::Check {
+        from: None,
+        to: None,
+    };
+    assert_eq!(decided(2)?, format!("{check:?}"));
+    Ok(())
 }
 
 /// Log the create of `name` in the folder `parent` names, under the grant of
@@ -1439,54 +1476,6 @@ fn creating(far: &Arc<Far>, name: &str, number: u128, folder: u8) -> io::Result<
     a.start();
     a.ask(folder)?;
     Ok(a)
-}
-
-/// Audit 13 L13-1, C13-1: two busy mounts of one sandbox create past its
-/// budget, each a folder and then files in it named by its id. A log told to
-/// wait frees its own creates, whatever it has logged since and whatever the
-/// other holds, so both finish. The link's own SYNCs say what is known.
-#[test]
-fn two_busy_mounts_past_the_budget_both_finish() -> io::Result<()> {
-    const FILES: u64 = 20;
-    let far = Far::new(Faults::default());
-    far.told_most.store(6, Ordering::Release);
-    let a = creating(&far, "budget", 1, 2)?;
-    let b = creating(&far, "budget", 2, 3)?;
-    let root = Object::Held {
-        handle: Bytes(&[1; 16]),
-    };
-    let mounts = [(&a, 2), (&b, 3)];
-    let mut folders = Vec::new();
-    for (mount, lent) in mounts {
-        folders.push(create(mount, (lent, root), 1, wire::New::Folder {})?);
-    }
-    for name in 2..2 + FILES {
-        for ((mount, lent), folder) in mounts.into_iter().zip(&folders) {
-            let parent = Object::Created { id: Made(folder.0) };
-            create(mount, (lent, parent), name, wire::New::File {})?;
-        }
-    }
-    for mount in [&a, &b] {
-        mount.durable(1 + FILES)?;
-    }
-    assert!(lock(&far.table).put_off > 0, "the budget was never reached");
-    until("forgotten", || lock(&far.table).made.is_empty())
-}
-
-/// Audit 13 L13-1, N13-1: a log that creates and falls idle says what it has
-/// written down, though nothing more runs.
-#[test]
-fn an_idle_log_frees_what_it_made() -> io::Result<()> {
-    let far = Far::new(Faults::default());
-    let a = creating(&far, "idle", 1, 2)?;
-    let root = Object::Held {
-        handle: Bytes(&[1; 16]),
-    };
-    for name in 1..=5 {
-        create(&a, (2, root), name, wire::New::File {})?;
-    }
-    a.durable(5)?;
-    until("forgotten", || lock(&far.table).made.is_empty())
 }
 
 /// A copy of the memory and the ring, restored elsewhere with changes unsent.

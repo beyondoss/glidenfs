@@ -1,0 +1,14 @@
+No FIND is sent: what the log made is never asked for.
+client: link::tests::a_successor_asks_where_what_its_log_made_is
+--- a/crates/client/src/link/recover.rs
++++ b/crates/client/src/link/recover.rs
+@@ -212,7 +212,8 @@ impl Recovering {
+             if self.next < self.wanted.len() {
+                 let items = self.next_page(owner)?;
+                 if !items.is_empty() {
+-                    return Ok(Step::Ask(items));
++                    drop(items);
++                    self.page.clear();
+                 }
+             }
+             // A pass that found folders may now reach into them.

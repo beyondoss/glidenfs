@@ -13,7 +13,8 @@
 //! copy, the kernel says [`Tell::NewOwner`] and the link ends.
 //!
 //! [`Tell::NewOwner`]: glidenfs_kernels::ownership::holder::Tell::NewOwner
-mod restart;
+mod history;
+mod recover;
 mod rpc;
 mod talk;
 
