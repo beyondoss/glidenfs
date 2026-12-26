@@ -8,32 +8,47 @@
 //! the server's tick does: every stale one, whatever else its owner is doing
 //! (`drop_stale_names` in the server releases under its table lock alone).
 //!
+//! The server may begin to work on a holder's names (its last page: `work`),
+//! and a log may end (`retain`). The names are then in memory until the work
+//! ends, so the slot stays with them: a second axiom ends the work within
+//! [`WORK`] units, longer than a lease.
+//!
 //! Bounds: two slots, one honest sandbox with one owner and three others, a
-//! lease of two units. Time stops once the honest one is served or has waited
+//! lease of two units, work of three. Time stops once the honest one is served or has waited
 //! past [`BOUND`].
 use glidenfs_kernels::{
     ownership::{Millis, OwnerId, Principal},
     turns::Turns,
 };
 use stateright::{Checker, Model, Property};
+use std::collections::BTreeMap;
 
 const SLOTS: usize = 2;
 const OTHERS: u8 = 3;
 const LEASE: Millis = Millis(2);
-/// Units of time the honest one may wait: two leases for each of the others
-/// and for itself.
-const BOUND: u64 = (OTHERS as u64 + 1) * 2 * LEASE.0;
+/// Units of time the server's work may take: past a lease.
+const WORK: u64 = 3;
+/// Units of time the honest one may wait: two leases and the work for each of
+/// the others and for itself.
+const BOUND: u64 = (OTHERS as u64 + 1) * (2 * LEASE.0 + WORK);
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct World {
     turns: Turns,
     now: u64,
+    /// Whose names the server is working on, and since when: they are in its
+    /// memory.
+    working: BTreeMap<u8, u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Action {
     Ask(u8),
     Finish(u8),
+    /// The server begins on the names of a holder.
+    Work(u8),
+    /// The log of one ends.
+    End(u8),
     Tick,
 }
 
@@ -59,6 +74,7 @@ impl Model for Line {
         vec![World {
             turns: Turns::new(SLOTS),
             now: 0,
+            working: BTreeMap::new(),
         }]
     }
 
@@ -67,7 +83,12 @@ impl Model for Line {
             return;
         }
         for n in 1..=OTHERS {
-            actions.extend([Action::Ask(n), Action::Finish(n)]);
+            actions.extend([Action::Ask(n), Action::End(n)]);
+            // One being worked on is in the server's call: it sends nothing
+            // that would finish it.
+            if !w.working.contains_key(&n) {
+                actions.extend([Action::Finish(n), Action::Work(n)]);
+            }
         }
         actions.push(Action::Tick);
     }
@@ -77,12 +98,29 @@ impl Model for Line {
         match action {
             Action::Ask(n) => claim(&mut next.turns, n, next.now),
             Action::Finish(n) => next.turns.release(owner(n)),
+            Action::Work(n) => {
+                if next.turns.work(owner(n)) {
+                    next.working.insert(n, next.now);
+                }
+            }
+            Action::End(n) => {
+                let gone = owner(n);
+                next.turns.retain(|o| *o != gone);
+            }
             Action::Tick => {
                 claim(&mut next.turns, 0, next.now);
                 // Served on asking: no time passes.
                 if !served(&next) {
                     next.now += 1;
-                    for stale in next.turns.stale(Millis(next.now), LEASE) {
+                    // Work that has taken its time ends, and frees its slot.
+                    let now = next.now;
+                    for (&n, &since) in &w.working {
+                        if now >= since + WORK {
+                            next.working.remove(&n);
+                            next.turns.release(owner(n));
+                        }
+                    }
+                    for stale in next.turns.stale(Millis(now), LEASE) {
                         next.turns.release(stale);
                     }
                 }
@@ -105,6 +143,14 @@ impl Model for Line {
                 all.iter()
                     .enumerate()
                     .all(|(i, a)| all.iter().skip(i + 1).all(|b| a.principal != b.principal))
+            }),
+            Property::always("names in memory have their slot", |_, w: &World| {
+                w.working
+                    .keys()
+                    .all(|&n| w.turns.held().iter().any(|turn| turn.owner == owner(n)))
+            }),
+            Property::sometimes("work outlasts a lease", |_, w: &World| {
+                w.working.values().any(|&since| w.now >= since + LEASE.0)
             }),
             Property::sometimes("the honest one waits and is served", |_, w: &World| {
                 served(w) && w.now > 0

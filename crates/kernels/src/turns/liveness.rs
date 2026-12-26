@@ -19,15 +19,17 @@ pub open spec fn freed(frees: Seq<bool>) -> int
     }
 }
 
-/// Liveness. Take any run of [`Turns::claim`], [`Turns::release`] and
-/// [`Turns::retain`] over which `principal`, `k`th in line at its start, asks
+/// Liveness. Take any run of [`Turns::claim`], [`Turns::work`],
+/// [`Turns::release`] and [`Turns::retain`] over which `principal`, `k`th in line at its start, asks
 /// within every lease and is neither released nor forgotten. Each step then
 /// keeps it in line no further off, and one nearer where a holder was released
 /// (`frees[i]`): those three say so in their `ensures`. After `k + 1` releases
 /// it is owed nothing, so its next ask is served ([`Turns::claim`]).
 ///
-/// Fairness axioms: the waiting owner asks at least once a lease, and holders
-/// are released (the server's tick releases every one [`Turns::stale`] names).
+/// [`Turns::work`] moves nobody and frees nothing: its `ensures` keeps the line
+/// and the number held. Fairness axioms: the waiting owner asks at least once a
+/// lease, and holders are released: the server's tick releases every one
+/// [`Turns::stale`] names, and the server's work on the others ends.
 pub proof fn line_moves(states: Seq<Turns>, frees: Seq<bool>, principal: Principal, k: int)
     requires
         states.len() == frees.len() + 1,

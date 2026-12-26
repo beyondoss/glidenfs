@@ -193,7 +193,8 @@ impl Ownership {
 
     /// Drop the partial NAMES held for a lease: whoever still sends it is told
     /// its count is wrong, and starts again from the first page. Its log is not
-    /// asked for, so an owner that keeps it busy keeps no slot.
+    /// asked for, so an owner that keeps it busy keeps no slot. One whose last
+    /// page the server is working on keeps it (`Turns::work`).
     fn drop_stale_names(&self) -> Result<()> {
         let now = self.now();
         let stale = {

@@ -50,7 +50,9 @@ impl Obj {
 pub(crate) enum Kind {
     File,
     Folder,
-    Symlink(Box<[u8]>),
+    /// By its target's digest: what is kept of a log once its names are
+    /// looked up is kept for as long as the log, and holds no text of them.
+    Symlink(blake3::Hash),
     Fifo,
     Socket,
 }
@@ -105,7 +107,7 @@ impl NameChange {
                 kind: match new {
                     wire::New::File {} => Kind::File,
                     wire::New::Folder {} => Kind::Folder,
-                    wire::New::Symlink { target } => Kind::Symlink(target.0.into()),
+                    wire::New::Symlink { target } => Kind::Symlink(blake3::hash(target.0)),
                     wire::New::Fifo {} => Kind::Fifo,
                     wire::New::Socket {} => Kind::Socket,
                 },

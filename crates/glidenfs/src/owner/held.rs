@@ -1,7 +1,8 @@
 //! The partial NAMES the export holds after a restart. A log's names are kept
 //! until its last page, and every owner of every sandbox sends its own, so how
 //! many are kept at once is bounded here: [`NAMES_HELD`] in all, one for each
-//! sandbox, each for a lease at most. A first page past that is told to wait,
+//! sandbox, each for a lease at most, or, from the last page on, until the
+//! server has looked the names up. A first page past that is told to wait,
 //! with nothing taken; a later page is never refused, so whoever is let in can
 //! finish.
 use super::replay::{NAME_BYTES, NameChange};

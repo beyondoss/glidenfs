@@ -9,7 +9,6 @@ use glidenfs_kernels::io_check::Access;
 use glidenfs_state::Entry;
 use rustix::io::Errno;
 
-/// CREATE never grants set-ID bits; SETATTR does (`apply_mode`).
 /// The owner's write permission bit.
 const OWNER_WRITE: u32 = 0o200;
 /// The mode of an object whose creator named none.

@@ -1,7 +1,8 @@
 //! How many partial NAMES the server holds after a restart.
 use super::*;
-use crate::{owner::held::NAMES_HELD, status::INVAL};
+use crate::{owner::held::NAMES_HELD, seam, status::INVAL};
 use glidenfs_kernels::ownership::OwnerId;
+use std::{sync::Arc, thread, time::Duration};
 
 /// `sandboxes` sandboxes, each holding a folder of its own, and after them one
 /// more holder in the first's sandbox; then the server restarts and all of them
@@ -181,4 +182,41 @@ fn a_busy_log_does_not_keep_its_slot() -> Result<()> {
     assert_eq!(page(0, 0, false, 1)?, OK);
     assert_eq!(page(0, 0, true, 0)?, OK);
     Ok(())
+}
+
+/// Audit 10 L10-1: a last page the server is still looking up keeps its slot,
+/// whatever the lease says, since its entries are in memory.
+#[test]
+fn a_slot_is_kept_while_its_names_are_looked_up() -> Result<()> {
+    let (fixture, mut holders) = restarted(NAMES_HELD + 1)?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    assert_eq!(page(&fixture, &mut holders, 0, 0, false, 1)?, OK);
+    let (first, others) = holders.split_at_mut(1);
+    let entered = Arc::new(seam::Gate::default());
+    let release = Arc::new(seam::Gate::default());
+    thread::scope(|scope| -> Result<()> {
+        // A failed assertion lets the held page go.
+        let _release = release.opens_on_drop();
+        let last = scope.spawn(|| {
+            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+            let _armed = seam::arm_during_recovery(move || {
+                entered.open();
+                release.wait(Duration::from_secs(60));
+            });
+            page(&fixture, first, 0, 1, true, 0)
+        });
+        assert!(entered.wait(Duration::from_secs(30)), "not looked up");
+        owners.pass_for_test(Millis(90_000));
+        owners.tick(&fixture.export);
+        // `others` starts at holder 1: the other slots, then the ninth sandbox.
+        for n in 0..NAMES_HELD - 1 {
+            assert_eq!(page(&fixture, others, n, 0, false, 0)?, OK, "{n}");
+        }
+        let ninth = NAMES_HELD - 1;
+        assert_eq!(page(&fixture, others, ninth, 0, false, 0)?, DELAY);
+        release.open();
+        assert_eq!(last.join().map_err(|_| SERVERFAULT)??, OK);
+        assert_eq!(page(&fixture, others, ninth, 0, false, 0)?, OK);
+        Ok(())
+    })
 }

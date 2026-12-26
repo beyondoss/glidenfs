@@ -198,8 +198,9 @@ impl Volume {
         Ok(match kind {
             Kind::File => kind_of == fs::FileType::RegularFile && marked()?,
             Kind::Folder => kind_of == fs::FileType::Directory && marked()?,
-            Kind::Symlink(text) => {
-                kind_of == fs::FileType::Symlink && disk::held::target(pin)?.as_bytes() == &**text
+            Kind::Symlink(digest) => {
+                kind_of == fs::FileType::Symlink
+                    && blake3::hash(disk::held::target(pin)?.as_bytes()) == *digest
             }
             Kind::Fifo => kind_of == fs::FileType::Fifo,
             Kind::Socket => kind_of == fs::FileType::Socket,

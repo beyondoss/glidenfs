@@ -373,16 +373,11 @@ fn create_object(kind: u32, name: &[u8], mode: u32) -> Result<Output> {
     Ok(create)
 }
 
-fn creates_in_a_setgid_folder(group: u32, mode: u32) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
-    let f = Fixture::new()?;
-    assert_ne!(rustix::process::getegid().as_raw(), group);
-    chown(&f.root, None, Some(group))?;
-    fs::set_permissions(&f.root, fs::Permissions::from_mode(0o2775))?;
-    let mut p = f.caller(true)?;
-    // NF4DIR, NF4LNK, NF4SOCK, NF4FIFO; then OPEN's creates: one call
-    // (UNCHECKED4, GUARDED4) and staged (EXCLUSIVE4_1).
-    let creates = [
+/// One create of every kind with the mode, by the name it makes: NF4DIR,
+/// NF4LNK, NF4SOCK, NF4FIFO; then OPEN's creates, one call (UNCHECKED4,
+/// GUARDED4) and staged (EXCLUSIVE4_1).
+fn create_every_kind(mode: u32) -> Result<[(&'static str, Output); 7]> {
+    Ok([
         ("dir", create_object(2, b"dir", mode)?),
         ("link", create_object(5, b"link", mode)?),
         ("sock", create_object(6, b"sock", mode)?),
@@ -393,8 +388,48 @@ fn creates_in_a_setgid_folder(group: u32, mode: u32) -> Result<()> {
             "exclusive",
             open_named(2, 0, b"o", &[1, 3, 0, 7, 2, 0, 2, 4, mode, 0], b"exclusive")?,
         ),
-    ];
-    for (name, create) in creates {
+    ])
+}
+
+// RFC 8881 §6.2.4 defines MODE4_SGID. The host kernel drops it for a caller
+// who is not a member of the new object's group, here the set-group-id folder's,
+// and the kernel's rules are the export's, as with Linux nfsd (audit 10 L10-3).
+// The folder's group is made root's, of which the test process is no member.
+#[test]
+fn every_create_kind_drops_a_setgid_asked_by_a_caller_outside_the_group() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    assert!(
+        !rustix::process::geteuid().is_root(),
+        "needs an unprivileged server uid"
+    );
+    let f = Fixture::new()?;
+    // Before the group changes: a chmod by one outside it would drop the bit.
+    fs::set_permissions(&f.root, fs::Permissions::from_mode(0o2777))?;
+    let chgrp = std::process::Command::new("sudo")
+        .args(["-n", "chgrp", "0"])
+        .arg(&f.root)
+        .status()?;
+    assert!(chgrp.success(), "sudo chgrp 0 failed");
+    let mut p = f.caller(true)?;
+    for (name, create) in create_every_kind(0o2750)? {
+        f.expect(&mut p, b"", &create, 0, name)?;
+        let made = fs::symlink_metadata(f.root.join(name))?;
+        assert_eq!(made.gid(), 0, "{name}: group");
+        if !made.is_symlink() {
+            assert_eq!(made.mode() & 0o7777, 0o750, "{name}: mode");
+        }
+    }
+    Ok(())
+}
+
+fn creates_in_a_setgid_folder(group: u32, mode: u32) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    let f = Fixture::new()?;
+    assert_ne!(rustix::process::getegid().as_raw(), group);
+    chown(&f.root, None, Some(group))?;
+    fs::set_permissions(&f.root, fs::Permissions::from_mode(0o2775))?;
+    let mut p = f.caller(true)?;
+    for (name, create) in create_every_kind(mode)? {
         f.expect(&mut p, b"", &create, 0, name)?;
         let made = fs::symlink_metadata(f.root.join(name))?;
         assert_eq!(made.gid(), group, "{name}: group");

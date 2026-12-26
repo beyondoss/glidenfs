@@ -148,9 +148,16 @@ impl Ownership {
             self.keep_names(owner, names)?;
             return taken.map(|()| Vec::new());
         }
+        // The entries are in memory until the lookups return, however long the
+        // disk takes, and the slot is theirs as long. A later page whose slot
+        // was taken back while it was read is dropped, as `keep_names` does.
+        if !lock(&self.table)?.held.work(owner) && args.before != 0 {
+            return Err(INVAL);
+        }
         let entries = names.into_entries();
+        crate::seam::during_recovery();
         let handles = self.recover_names(export, owner, caller.end, &lent, &entries, &mut made);
-        // Held until here: the entries are in memory as long.
+        drop(entries);
         lock(&self.table)?.held.release(owner);
         handles
     }

@@ -1,0 +1,14 @@
+A NAMES slot is freed after a lease while its last page is still being looked up: more name sets are in memory than the bound.
+server: nfs::tests::owners::names::a_slot_is_kept_while_its_names_are_looked_up
+--- a/crates/glidenfs/src/owner/apply.rs
++++ b/crates/glidenfs/src/owner/apply.rs
+@@ -151,9 +151,6 @@
+         // The entries are in memory until the lookups return, however long the
+         // disk takes, and the slot is theirs as long. A later page whose slot
+         // was taken back while it was read is dropped, as `keep_names` does.
+-        if !lock(&self.table)?.held.work(owner) && args.before != 0 {
+-            return Err(INVAL);
+-        }
+         let entries = names.into_entries();
+         crate::seam::during_recovery();
+         let handles = self.recover_names(export, owner, caller.end, &lent, &entries, &mut made);
