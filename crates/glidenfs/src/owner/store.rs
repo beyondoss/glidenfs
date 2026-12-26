@@ -452,8 +452,10 @@ mod tests {
         let mut server = largest();
         server.grants.truncate(1);
         server.logs.truncate(1);
-        (server.logs[0].failed, server.logs[0].unsaved) = (None, false);
-        let (number, owner) = (server.grants[0].number, server.grants[0].owner);
+        let log = server.logs.first_mut().ok_or("no log")?;
+        (log.failed, log.unsaved) = (None, false);
+        let grant = server.grants.first().ok_or("no grant")?;
+        let (number, owner) = (grant.number, grant.owner);
         let room = |blocks| Promise {
             number,
             left: Disk { blocks, inodes: 7 },
