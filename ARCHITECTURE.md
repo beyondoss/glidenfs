@@ -2483,7 +2483,7 @@ again, when what it waits for may have come.
 to this same mount, so the thread that answers never does it. One thread drops
 kept listings. Four drop a file's pages around a lock held at the server, with
 the lock call parked meanwhile: after the lock is had and before the program
-hears of it, and before the server is told a lock is gone or weaker
+hears of it, and before the server hears an unlock or a read lock
 ([`pages.rs`](crates/client/src/mount/pages.rs)). From then on only a kill ends
 the call's wait, so no lock is left behind that the program does not know of.
 
@@ -2499,8 +2499,10 @@ supervisor makes the `syncfs`, asked over a socket, because opening the mount's
 folder is a request and a worker waiting on its own cannot be killed. The
 requests of that open are answered by the worker and reach no server.
 
-It is waited for before a lock is let go or made weaker (a lock of a lent file
-only if it was a write lock). A grant that is going back, whoever asked (the
+For a file that is not lent it is waited for before every lock call but one for
+a write lock: an unlock, and a read lock, also a first one with nothing held, as
+the Linux NFS client writes out before it takes or lets go a lock. For a lent
+file, only before a write lock is let go or made weaker. A grant that is going back, whoever asked (the
 server, a call of this mount that goes past it, a grant with no room left, a
 full disk), is marked recalled by the holder's kernel at once, and stays held
 until the kernel is told it is drained: the link asks for that (`Due::Drain`),
@@ -2559,9 +2561,12 @@ Listing a lent folder does not move its atime there.
   Linux client opens the file (a limit that stands, xfstests generic/477), and
   once the node is no longer known: a FUSE
   handle holds 96 bits, too few for the server's 128-bit filehandle, so it
-  names the client's node. The handle's generation is the mount's name, with
-  bits of the server's filehandle for a node the server named, so a handle of
-  another mount, export or earlier mount never opens another file. At most
+  names the client's node. The handle's generation is 32 bits: of the mount's
+  name, with bits of the server's filehandle for a node the server named. A
+  handle of another mount, export or earlier mount that names a node id used
+  here opens that node's file with a chance of about 1 in 2^32. The ids of
+  nodes made in a lent folder repeat after 1,024 losses in one mount, and a
+  handle from that far back can open another file. At most
   8,192 forgotten nodes are kept
   ([`KEPT_MOST`](crates/client/src/tree/mod.rs)); past that all unused ones are
   dropped and their handles are `ESTALE`. A kept node with a ten-byte name

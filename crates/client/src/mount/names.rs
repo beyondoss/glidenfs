@@ -52,10 +52,11 @@ impl Mount {
     }
 
     /// What the kernel keeps beside a node's id in a file handle, and checks
-    /// when it opens one: this mount's name, so that no handle of another mount
-    /// or of an earlier one opens here, and for an id the server's object gave,
-    /// bits of that object's handle, as such an id is counted again by a
-    /// successor. The same for as long as the kernel may know the node.
+    /// when it opens one, 32 bits of it: of this mount's name, so that a handle
+    /// of another mount or of an earlier one opens here with a chance of about
+    /// 1 in 2^32, and for an id the server's object gave, bits of that object's
+    /// handle, as such an id is counted again by a successor. The same for as
+    /// long as the kernel may know the node.
     pub(super) fn generation(&self, state: &State, node: NodeId) -> u64 {
         if node == ROOT {
             return 0;

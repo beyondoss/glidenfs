@@ -1,6 +1,7 @@
 //! The kernel's pages of a file around a lock: forgotten before a program is
 //! told it has one held at the server, and every write of the file answered
-//! before a lock is told gone or weaker ([`cache`](crate::cache)).
+//! before an unlock or a read lock of a file that is not lent, and before a
+//! write lock of a lent one is let go or made weaker ([`cache`](crate::cache)).
 //!
 //! Writing pages out sends WRITE requests to this same mount, so the thread
 //! that answers never waits for it: the call is parked, a thread here tells the

@@ -316,8 +316,9 @@ impl Mount {
         if done == Some(Forgotten::Locked) {
             return Ok(Reply::Data(Vec::new()));
         }
-        // Another may read or write what is let go of, all of it or its
-        // being written: our mapped writes go first.
+        // Every call but one for a write lock may let others at what was
+        // written, so our mapped writes go first, as the Linux NFS client
+        // does before any lock call.
         if lock.kind != LockKind::Write && done.is_none() {
             return Err(Step::Pages {
                 node: asked.node,
