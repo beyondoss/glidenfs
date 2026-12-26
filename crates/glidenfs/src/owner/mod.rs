@@ -36,6 +36,7 @@ pub(crate) mod applied;
 mod apply;
 mod calls;
 mod ends;
+pub(crate) mod held;
 mod kept;
 mod listing;
 mod looks;
@@ -147,6 +148,8 @@ pub(crate) struct Table {
     /// Owners whose log an earlier instance left and of which nothing has
     /// been applied since: they send their names first.
     unreplayed: HashSet<OwnerId>,
+    /// The partial NAMES held.
+    held: held::Held,
     /// The owners each sandbox announced a sleep of, the latest last.
     sleepers: HashMap<Principal, Vec<OwnerId>>,
 }
@@ -504,6 +507,7 @@ impl Ownership {
             kept: Kept::default(),
             flushes: Vec::new(),
             unreplayed,
+            held: held::Held::default(),
             sleepers: HashMap::new(),
         };
         Ok(Self {
@@ -671,6 +675,9 @@ impl Ownership {
         table
             .touched
             .retain(|owner, _| server.logs.iter().any(|l| l.owner == *owner));
+        table
+            .held
+            .retain(|owner| server.logs.iter().any(|l| l.owner == *owner));
         table
             .stuck
             .retain(|owner, _| server.logs.iter().any(|l| l.owner == *owner));

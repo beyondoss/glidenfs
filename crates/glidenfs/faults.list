@@ -8,6 +8,7 @@ krb_permit_left_early
 krb_signed_read_on_reader
 owners_access_uses_real_ids
 owners_apply_silent
+owners_partial_names_unbounded
 owners_rebooted_holder_ended_at_once
 owners_mark_batch_dropped_early
 owners_anonymous_read_runs_as_server

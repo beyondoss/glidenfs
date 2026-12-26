@@ -1,0 +1,13 @@
+server: nfs::tests::owners::names::partial_names_are_bounded_and_do_not_last
+--- a/crates/glidenfs/src/owner/held.rs
++++ b/crates/glidenfs/src/owner/held.rs
+@@ -37,9 +37,6 @@ impl Held {
+         if self.0.contains_key(&owner) {
+             return true;
+         }
+-        if self.0.len() >= NAMES_HELD || self.0.values().any(|(held, _)| held == principal) {
+-            return false;
+-        }
+         self.0.insert(owner, (principal.clone(), now));
+         true
+     }

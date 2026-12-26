@@ -2,8 +2,8 @@
 //! restart, send again the recalls that were not answered, and end the owners
 //! that have been silent too long (`ownership::expiry`). What the server had
 //! stays; what a holder had not sent is lost, and every end is reported.
-use super::Ownership;
-use crate::{core::Core, sync::lock, xdr::Result};
+use super::{Ownership, replay::Names};
+use crate::{core::Core, report::Counter, sync::lock, xdr::Result};
 use crate::{core::ObjectId, export::Export};
 #[cfg(test)]
 use glidenfs_kernels::ownership::server::Cooled;
@@ -15,6 +15,9 @@ use glidenfs_kernels::ownership::{
 };
 use glidenfs_state::ClientId;
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// Partial NAMES dropped for not being finished.
+static NAMES_DROPPED: Counter = Counter::new();
 
 /// One owner's hidden names, each with its file.
 type Hidden = (OwnerId, Vec<(Vec<u8>, ObjectId)>);
@@ -138,6 +141,7 @@ impl Ownership {
 
     fn look_over(&self, core: &Core) -> Result<()> {
         self.end_grace(core)?;
+        self.drop_stale_names()?;
         // Who has something here, and the client it speaks through: asked of
         // State once the table is unlocked.
         let owners: Vec<(OwnerId, Option<ClientId>, Millis)> = {
@@ -170,6 +174,41 @@ impl Ownership {
             Self::effects(&mut table, &proceed, true)
         };
         self.apply(core, effects)?;
+        Ok(())
+    }
+
+    /// Drop the partial NAMES held for a lease: whoever still sends it is told
+    /// its count is wrong, and starts again from the first page.
+    fn drop_stale_names(&self) -> Result<()> {
+        let now = self.now();
+        let stale = {
+            let table = lock(&self.table)?;
+            table.held.stale(now, table.server.lease)
+        };
+        for owner in stale {
+            // The log before the table. One that is busy waits a second.
+            let log = self.log_of(owner)?;
+            let Some(mut made) = log.try_lock()? else {
+                continue;
+            };
+            // Asked again: it may have finished and begun anew meanwhile.
+            let still = {
+                let mut table = lock(&self.table)?;
+                let lease = table.server.lease;
+                let still = table.held.stale(now, lease).contains(&owner);
+                if still {
+                    table.held.release(owner);
+                }
+                still
+            };
+            if still {
+                made.names = Names::default();
+                NAMES_DROPPED.bump(
+                    "owner_names_dropped",
+                    &format_args!("owner {:032x}: not finished in a lease", owner.0),
+                );
+            }
+        }
         Ok(())
     }
 }
