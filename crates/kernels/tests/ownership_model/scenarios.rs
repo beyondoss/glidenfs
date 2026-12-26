@@ -7,6 +7,7 @@ use crate::{
     REMOUNTED, RENEWED_GONE, REOPENED, REPLAYED, REPLY_LOST, RESTARTED, RESTARTED_ACROSS,
     RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO, check,
 };
+use glidenfs_kernels::ownership::room::{Takes, takes};
 
 /// Two holders on nested folders and a plain client: reads, writes, a move,
 /// messages in any order.
@@ -338,6 +339,23 @@ fn limits() {
         ..NOTHING
     };
     check(scenario, &[LOCAL, DURABLE, SERVED, FULL]);
+}
+
+/// A grant with room for one write: the next waits for the server to have it,
+/// and the folder is kept.
+#[test]
+fn short_room() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        blocks_room: takes(Takes::Write { offset: 0, len: 1 }).blocks,
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE]);
 }
 
 /// F3: the server takes its time over changes and syncs while others wait and

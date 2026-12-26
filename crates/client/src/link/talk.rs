@@ -12,7 +12,7 @@ use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{
         Clock, Due, Event, Room, Tell, Times, hello_again, log_end, never_named, next_due, renewal,
-        rolled_back, welcome,
+        rolled_back, synced_events, welcome,
     },
     room::Disk,
 };
@@ -1322,22 +1322,19 @@ impl Talk {
     /// What SYNC answered: what is kept for each grant, and how far the log
     /// is durable.
     fn synced(&mut self, owner: &Owner, host: &dyn Host, synced: &Synced) -> io::Result<()> {
-        // Room first: a call that waited for it is not to find the log durable
-        // and its grant still short.
-        let applied = Position(synced.applied.0);
-        for kept in synced.kept.iter() {
-            let event = Event::Roomed {
-                number: GrantId(kept.grant.0),
-                upto: applied,
-                left: Disk {
-                    blocks: kept.blocks,
-                    inodes: kept.inodes,
-                },
+        let kept = synced.kept.iter().map(|kept| {
+            let left = Disk {
+                blocks: kept.blocks,
+                inodes: kept.inodes,
             };
+            (GrantId(kept.grant.0), left)
+        });
+        let kept: Vec<_> = kept.collect();
+        let applied = Position(synced.applied.0);
+        for event in synced_events(&kept, applied, Position(synced.at.seq.0)) {
             self.event(owner, host, event)?;
         }
-        let upto = Position(synced.at.seq.0);
-        self.event(owner, host, Event::Synced { upto })
+        Ok(())
     }
 
     fn granted(

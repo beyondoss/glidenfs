@@ -154,6 +154,8 @@ pub struct Scenario {
     pub pending: bool,
     /// The places for opens a grant comes with.
     pub opens_room: u64,
+    /// The blocks a holder is told a new grant has room for.
+    pub blocks_room: u64,
     /// A program closes `f` again, and may open it again.
     pub reopens: bool,
     /// A request at the server is sent, run and answered in steps of their
@@ -217,6 +219,7 @@ pub const NOTHING: Scenario = Scenario {
     aside: None,
     pending: false,
     opens_room: 100,
+    blocks_room: 100,
     reopens: false,
     unanswered: false,
     unlinks: 0,
