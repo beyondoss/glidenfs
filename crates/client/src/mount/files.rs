@@ -128,6 +128,9 @@ impl Mount {
         Ok(attr.size)
     }
 
+    /// The set-id bits are the server's to take: its file system does, on a
+    /// write by one without `CAP_FSETID`. A chmod of them from here would be
+    /// refused to a writer who does not own the file.
     pub(super) fn write(
         &self,
         asked: &mut Asked<'_, '_>,
@@ -135,20 +138,7 @@ impl Mount {
         offset: u64,
         data: &[u8],
         append: bool,
-        kill: bool,
     ) -> Handled {
-        if kill {
-            let handle = held(&self.owner.state(), asked.node)?;
-            if let Some(mode) = self.kill(asked, handle)? {
-                let set = glidenfs_wire::owner::SetAttr {
-                    mode: Some(mode),
-                    ..Default::default()
-                };
-                asked
-                    .once
-                    .setattr(asked.caller.cred(), &handle.0, Some(OpenId(file)), &set)?;
-            }
-        }
         let at = if append {
             cache::write_at(offset, true, false, self.append_at(asked)?)
         } else {

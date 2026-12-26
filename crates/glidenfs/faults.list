@@ -7,6 +7,7 @@ krb_mutual_authentication_required
 krb_permit_left_early
 krb_signed_read_on_reader
 owners_access_uses_real_ids
+owners_nobody_asked_as_caller
 owners_apply_silent
 owners_partial_names_unbounded
 owners_rebooted_holder_ended_at_once

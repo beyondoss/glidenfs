@@ -478,7 +478,10 @@ current values, as nfsd refuses it (RFC 8881 §18.30.4 allows either). SETATTR
 applies size, owner, mode, then times.
 `CAP_FSETID` is effective only around a uid-0 caller's chmod and chown: root
 keeps a setgid on a file whose group it is not in, as with nfsd; anyone else's
-chmod drops it; and a write clears set-ID bits, root's too.
+chmod drops it; and a write clears set-ID bits, root's too. A plain client's
+write or truncation runs at the server as the caller, so the file system there
+takes the bits; the client sends no chmod for them, which would be refused to a
+writer who does not own the file.
 It is also effective around the server's own chmod and chown of a change from a
 holder's log: the server is in no group of the volume's, and the holder has
 already decided, by its program's groups, who keeps the bit.
@@ -1447,7 +1450,8 @@ from its hash bucket since the stamp; otherwise the open is made again.
 
 An object is refused with ACCESS, and counted as `object_outside_ids`, when its
 owner is outside the export's ids; READDIR reports it for that entry and lists
-the rest. A directory is proved to lie in the export each time PUTFH resolves
+the rest. An unmapped id shows as 65534, a real user's id too; the two are told
+apart by whether the server, never the caller, may write the file. A directory is proved to lie in the export each time PUTFH resolves
 it. A file is not: the volume is a file system of its own, so a file can leave
 `v000` only by the host's own doing, and a client that already holds its handle
 keeps reaching it.

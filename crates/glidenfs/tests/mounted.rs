@@ -805,13 +805,42 @@ fn set_id(dir: &Path, export: &Path) -> io::Result<()> {
         mode == 0o6644,
     )?;
 
-    let server = Server::new("mounted-setid")?;
+    let server = Server::without_fsetid("mounted-setid")?;
     let other = server.root().with_extension("mount");
     let target = other.join("mnt");
     let supervisor = mounted(&other, &target, server.address())?;
-    let result = set_id_in(&target.join("setid"), "user", USER_WRITES);
+    let result = set_id_in(&target.join("setid"), "user", USER_WRITES)
+        .and_then(|()| cut_by_another(&target.join("cut")));
     unmounted(&target, supervisor)?;
     result
+}
+
+/// A truncation, then a write, by one who does not own the file takes its
+/// set-id bits and is not refused.
+fn cut_by_another(folder: &Path) -> io::Result<()> {
+    const CUT: &str = r#"
+exec 2>&1
+u="setpriv --reuid=1000 --regid=1000 --clear-groups --"
+for how in cut write; do
+  printf a >f; chmod 6777 f
+  case $how in
+    cut) $u truncate -s 0 f || echo "status $?" ;;
+    write) $u dd if=/dev/zero of=f bs=1 count=1 conv=notrunc status=none || echo "status $?" ;;
+  esac
+  stat -c %a f
+done
+"#;
+    fs::create_dir_all(folder)?;
+    fs::set_permissions(folder, Permissions::from_mode(0o755))?;
+    let out = Command::new("sh")
+        .args(["-c", CUT])
+        .current_dir(folder)
+        .output()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    check(
+        || format!("another's cut and write:\n{said}"),
+        said == "777\n777\n",
+    )
 }
 
 /// The model's program for `seconds`, then the real ones where they are.

@@ -1,10 +1,10 @@
 gate: outside-owner-refused
 --- a/crates/glidenfs/src/volume/disk.rs
 +++ b/crates/glidenfs/src/volume/disk.rs
-@@ -46,7 +46,7 @@
-             AtFlags::EACCESS,
-         )
-         .is_err();
+@@ -53,7 +53,7 @@ pub(super) fn owned_ids(pin: &File, m: &Metadata) -> io::Result<()> {
+                 )
+             })
+             .is_err();
 -    if inside(m.uid()) && inside(m.gid()) && !unmapped {
 +    if inside(m.uid()) || !unmapped {
          return Ok(());

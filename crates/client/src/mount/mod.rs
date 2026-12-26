@@ -600,8 +600,8 @@ impl Mount {
                 data,
                 append,
                 writeback,
-                kill,
-            } => self.write(asked, handle, offset, data, append && !writeback, kill)?,
+                ..
+            } => self.write(asked, handle, offset, data, append && !writeback)?,
             Call::Readdir {
                 handle,
                 offset,

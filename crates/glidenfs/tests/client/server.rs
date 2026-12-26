@@ -19,15 +19,40 @@ pub(crate) struct Server {
     lends: bool,
     /// Fewer deleted files kept for an owner, when a test says so.
     keeps: Option<usize>,
+    /// What the server is started through.
+    launcher: &'static [&'static str],
 }
 
-fn start(root: &std::path::Path, port: u16, lends: bool, keeps: Option<usize>) -> Result<Child> {
+/// Start the server as one of group 1000 with no `CAP_FSETID`, as a confined
+/// server is: its file system then takes set-id bits on a write.
+const NO_FSETID: &[&str] = &[
+    "setpriv",
+    "--groups=1000",
+    "--inh-caps=-fsetid",
+    "--bounding-set=-fsetid",
+];
+
+fn start(
+    root: &std::path::Path,
+    port: u16,
+    lends: bool,
+    keeps: Option<usize>,
+    launcher: &[&str],
+) -> Result<Child> {
     let flags: &[&str] = if lends {
         &["--recovery", "--attested", "--owners"]
     } else {
         &["--recovery"]
     };
-    let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
+    let server = env!("CARGO_BIN_EXE_glidenfs");
+    let mut command = match launcher {
+        [first, rest @ ..] => {
+            let mut command = Command::new(first);
+            command.args(rest).arg(server);
+            command
+        }
+        [] => Command::new(server),
+    };
     // A folder is lent only where ids are taken as claimed.
     if lends {
         command.env("GLIDENFS_FIXTURE_AS_CLAIMED", "1");
@@ -69,6 +94,12 @@ impl Server {
         Self::serving(name, false, None)
     }
 
+    /// [`Server::new`] without `CAP_FSETID`. Needs root.
+    #[allow(dead_code, reason = "only the mount test needs it")]
+    pub(crate) fn without_fsetid(name: &str) -> Result<Self> {
+        Self::launched(fresh_root(name)?, false, None, NO_FSETID)
+    }
+
     /// A server that lends folders.
     #[allow(dead_code, reason = "the tests of the plain protocol lend none")]
     pub(crate) fn lending(name: &str) -> Result<Self> {
@@ -92,6 +123,15 @@ impl Server {
     }
 
     fn at_keeping(root: PathBuf, lends: bool, keeps: Option<usize>) -> Result<Self> {
+        Self::launched(root, lends, keeps, &[])
+    }
+
+    fn launched(
+        root: PathBuf,
+        lends: bool,
+        keeps: Option<usize>,
+        launcher: &'static [&'static str],
+    ) -> Result<Self> {
         // The identity key and epoch a new volume starts from.
         let mut key = [0_u8; 32];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
@@ -108,13 +148,14 @@ impl Server {
                 .write_all(contents)?;
         }
         let port = free_port()?;
-        let child = start(&root, port, lends, keeps)?;
+        let child = start(&root, port, lends, keeps, launcher)?;
         Ok(Self {
             root,
             port,
             child,
             lends,
             keeps,
+            launcher,
         })
     }
 
@@ -176,7 +217,7 @@ impl Server {
 
     /// Serve the same volume on the same port again.
     pub(crate) fn restart(&mut self) -> Result<()> {
-        self.child = start(&self.root, self.port, self.lends, self.keeps)?;
+        self.child = start(&self.root, self.port, self.lends, self.keeps, self.launcher)?;
         Ok(())
     }
 }
