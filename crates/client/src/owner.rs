@@ -568,18 +568,25 @@ impl State {
     }
 
     /// The log is lost: each file with a change the server does not hold
-    /// durably has an error nobody has seen, and so has the folder of one that
-    /// may not be there to open again.
+    /// durably, and each folder with such a change of its names, has an error
+    /// nobody has seen.
     fn lose_unsent(&mut self) -> io::Result<()> {
         let durable = self.owned.holder().base;
         let stamps = self.owned.ring().stamps();
         let unsent = stamps.filter(|stamp| stamp.position > durable);
-        let nodes: Vec<NodeId> = unsent.map(|stamp| stamp.node).collect();
-        for node in nodes {
-            self.tree.lose(node)?;
-            if self.unsynced.contains_key(&node) || self.tree.handle(node).is_none() {
-                self.tree.lose_in_folders(node)?;
-            }
+        let unsent: Vec<(Position, NodeId)> = unsent.map(|s| (s.position, s.node)).collect();
+        for (position, node) in unsent {
+            // Where its names cannot be read, every folder of it is told.
+            let unread = |e: io::Error| {
+                crate::log(format_args!(
+                    "LOST: change {} cannot be read: {e}",
+                    position.0
+                ));
+            };
+            let entry = self.owned.entry(position).map_err(unread).ok().flatten();
+            let change = entry.as_ref().map(|entry| entry.change().map_err(unread));
+            let change = change.and_then(Result::ok).map(|(_, change)| change);
+            self.tree.lose_change(node, change)?;
         }
         Ok(())
     }

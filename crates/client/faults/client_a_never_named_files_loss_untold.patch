@@ -1,14 +1,17 @@
-A file the server never named is lost and its folder's fsync says OK.
+A lost create marks its file and not its folder: the folder's fsync says OK.
 lent: silence
-diff --git a/crates/client/src/owner.rs b/crates/client/src/owner.rs
---- a/crates/client/src/owner.rs
-+++ b/crates/client/src/owner.rs
-@@ -577,7 +577,7 @@
-         let nodes: Vec<NodeId> = unsent.map(|stamp| stamp.node).collect();
-         for node in nodes {
-             self.tree.lose(node)?;
--            if self.unsynced.contains_key(&node) || self.tree.handle(node).is_none() {
-+            if node.0 == 0 {
-                 self.tree.lose_in_folders(node)?;
+diff --git a/crates/client/src/tree/mod.rs b/crates/client/src/tree/mod.rs
+--- a/crates/client/src/tree/mod.rs
++++ b/crates/client/src/tree/mod.rs
+@@ -721,9 +721,9 @@
+             Some(change) => self.roles(node, &change),
+             None => vec![(node, Role::Object)],
+         };
+-        for (node, _) in of {
++        for (node, _) in of.into_iter().take(1) {
+             self.lose(node)?;
+-            if unread || self.handle(node).is_none() {
++            if unread {
+                 self.lose_in_folders(node)?;
              }
          }

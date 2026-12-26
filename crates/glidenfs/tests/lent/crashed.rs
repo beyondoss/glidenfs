@@ -361,7 +361,12 @@ pub(super) fn unsent(holder: &Path) -> io::Result<()> {
 
 /// The holder is lent the folder again, and what it saves then reaches the
 /// server.
-pub(super) fn after_restore(holder: &Path, export: &Path, said: &Path) -> io::Result<()> {
+pub(super) fn after_restore(
+    holder: &Path,
+    export: &Path,
+    said: &Path,
+    unsent: bool,
+) -> io::Result<()> {
     let (holder, export, said) = (
         holder.to_path_buf(),
         export.to_path_buf(),
@@ -384,7 +389,17 @@ pub(super) fn after_restore(holder: &Path, export: &Path, said: &Path) -> io::Re
         let file = File::create(holder.join("after"))?;
         file.write_all_at(b"after", 0)?;
         file.sync_all()?;
-        File::open(&holder)?.sync_all()?;
+        let folder = File::open(&holder)?;
+        // What was made there and never sent is lost, and the folder says so
+        // once.
+        if unsent {
+            let said = folder.sync_all().err().and_then(|e| e.raw_os_error());
+            check(
+                || format!("the folder of a lost file: fsync said {said:?}"),
+                said == Some(rustix::io::Errno::IO.raw_os_error()),
+            )?;
+        }
+        folder.sync_all()?;
         rare::same_at_the_server(&holder, &export)
     })
 }

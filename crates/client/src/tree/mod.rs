@@ -711,11 +711,28 @@ impl Tree {
         }
     }
 
-    /// The loss took the making of `node`, or the word of what was made: the
-    /// server may have no file a program could open to hear of it, so each
-    /// folder that names it has the error too, and up past folders the server
-    /// never named.
-    pub fn lose_in_folders(&mut self, node: NodeId) -> Result<()> {
+    /// `change` of `node` will not be made: it is told of, and so is each
+    /// folder whose names it changes. One the server never named may have
+    /// nothing to open again, so its folders are told in its place, as are
+    /// those of a change that cannot be read (`None`).
+    pub fn lose_change(&mut self, node: NodeId, change: Option<Change<'_>>) -> Result<()> {
+        let unread = change.is_none();
+        let of = match change {
+            Some(change) => self.roles(node, &change),
+            None => vec![(node, Role::Object)],
+        };
+        for (node, _) in of {
+            self.lose(node)?;
+            if unread || self.handle(node).is_none() {
+                self.lose_in_folders(node)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tell each folder that names `node`, and up past folders the server never
+    /// named.
+    fn lose_in_folders(&mut self, node: NodeId) -> Result<()> {
         let mut at = node;
         for _ in 0..DEPTH {
             let Some(known) = self.nodes.get(&at) else {

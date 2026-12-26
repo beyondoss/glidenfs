@@ -1,0 +1,14 @@
+A folder's lost names are told to its every fsync, not once.
+lent: silence
+diff --git a/crates/client/src/mount/files.rs b/crates/client/src/mount/files.rs
+--- a/crates/client/src/mount/files.rs
++++ b/crates/client/src/mount/files.rs
+@@ -249,7 +249,7 @@
+         let noted = self.note(asked.unique).fsync;
+         // Asked since the loss: what it took is said by the mark alone, and the
+         // lost log holds nothing more to wait for.
+-        if lost && noted.is_none() {
++        if lost && file.is_some() && noted.is_none() {
+             return Ok(Reply::Data(Vec::new()));
+         }
+         let (upto, losses, saved, seen) = {

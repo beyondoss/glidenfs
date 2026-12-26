@@ -236,25 +236,22 @@ impl Mount {
     }
 
     /// Everything logged before the call is durable at the server: what is not
-    /// owned was written stable. A loss since then, or one that took `file`,
-    /// fails it, and so does a loss nobody has heard of: of the file's changes,
-    /// or, of a folder, of something made in it.
+    /// owned was written stable. It fails for a loss that took `file` or came
+    /// while it waited, and once for a loss nobody has heard of: of the file's
+    /// changes, or of a folder's names.
     pub(super) fn fsync(&self, asked: &mut Asked<'_, '_>, file: Option<u64>) -> Handled {
-        if let Some(file) = file {
-            // Read first: a loss after this is found below.
-            let lost = self.owner.holder(|h| h.lost);
-            let taken = self.client.lost(OpenId(file));
-            if self.told(asked)? || taken {
-                return Ok(Reply::Fail(Errno::IO));
-            }
-            // Opened since the loss: the lost log holds nothing of this open.
-            if lost {
-                return Ok(Reply::Data(Vec::new()));
-            }
-        } else if self.told(asked)? {
+        // Read first: a loss after this is found below.
+        let lost = self.owner.holder(|h| h.lost);
+        let taken = file.is_some_and(|file| self.client.lost(OpenId(file)));
+        if self.told(asked)? || taken {
             return Ok(Reply::Fail(Errno::IO));
         }
         let noted = self.note(asked.unique).fsync;
+        // Asked since the loss: what it took is said by the mark alone, and the
+        // lost log holds nothing more to wait for.
+        if lost && noted.is_none() {
+            return Ok(Reply::Data(Vec::new()));
+        }
         let (upto, losses, saved, seen) = {
             let state = self.owner.state();
             let (upto, losses, saved) = state.saving(noted);

@@ -2220,10 +2220,12 @@ failed write back). Each file with a change the server does not hold when it is
 lost, whichever way, is marked in its node record. The next `fsync` of the
 file, through any open, or the next `close` of one that may write, answers `EIO`
 once, also one opened after the loss; a `close` or `fsync` that fails on an open
-the loss took counts as that. A reader's `close` does not take it. Where the
-loss took the making of a file, or the server never named it, there may be
-nothing to open again: the folder that names it is marked too, and its `fsync`
-answers `EIO` once. The record of a marked file or folder is kept though the
+the loss took counts as that. A reader's `close` does not take it. A folder
+whose names a lost change made, moved or removed is marked too, and its `fsync`
+answers `EIO` once; so is the folder of a file the server never named, which
+there may be nothing to open again. After a loss, an `fsync` asked from then on
+fails only by these marks: one that was waiting when the loss came fails.
+The record of a marked file or folder is kept though the
 guest kernel forgets it, until the error is told, so a later lookup of the same
 object hears it. Marks nobody asks for stay, and a full table of records fails
 a call with `ENFILE`.

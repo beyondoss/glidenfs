@@ -1241,11 +1241,13 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             &in_i("i"),
             &export.join("restored-i"),
             &dir.join("said-i"),
+            false,
         ),
         "restored-o" => super::crashed::after_restore(
             &in_i("o"),
             &export.join("restored-o"),
             &dir.join("said-o"),
+            true,
         ),
         "before-both" => {
             super::crashed::before_both(&dir.join("m").join("both"), &export.join("both"))
