@@ -2,10 +2,10 @@ An answered request keeps its record at the server, so its name is never free ag
 lent: crossed
 --- a/crates/client/src/mount/mod.rs
 +++ b/crates/client/src/mount/mod.rs
-@@ -510,7 +510,6 @@ impl Mount {
-     /// over, its entry may leave the ring, and what it wanted is asked for.
+@@ -515,7 +515,6 @@ impl Mount {
      fn answered(&self, unique: u64) {
          lock(&self.releases).remove(&unique);
+         lock(&self.programs).done(unique);
 -        self.cross_done(unique);
          if let Err(e) = self.owner.answered(unique) {
              log(format_args!(
