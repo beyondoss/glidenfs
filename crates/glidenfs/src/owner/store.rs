@@ -125,7 +125,7 @@ impl Store {
         let mut bytes = value.iter().copied();
         let mut read = |width: usize| {
             let number = bytes.by_ref().take(width);
-            number.fold(0, |number, byte| number << 8 | u64::from(byte))
+            number.fold(0_u64, |number, byte| number << 8 | u64::from(byte))
         };
         let mark = Mark {
             position: Position(read(8)),
