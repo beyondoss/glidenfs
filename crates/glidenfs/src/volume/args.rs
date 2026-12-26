@@ -39,9 +39,19 @@ impl ReadArgs {
     }
 }
 
+/// Where a write's bytes go.
+#[derive(Clone, Copy)]
+pub(crate) enum WriteAt {
+    /// WRITE: at the offset it names.
+    Offset(u64),
+    /// APPEND: at the end of the file as it is when they are written.
+    End,
+}
+
+/// WRITE4args (§18.32.1), or APPEND's, which names no offset.
 pub(crate) struct WriteArgs<'a> {
     pub(super) stateid: StateId,
-    pub(super) offset: u64,
+    pub(super) at: WriteAt,
     pub(super) stable: u32,
     pub(super) data: &'a [u8],
 }
@@ -49,7 +59,16 @@ pub(crate) struct WriteArgs<'a> {
 impl<'a> WriteArgs<'a> {
     pub(crate) fn decode(x: &mut Input<'a>) -> Result<Self> {
         let stateid = StateId::decode(x)?;
-        let offset = x.quad()?;
+        let at = WriteAt::Offset(x.quad()?);
+        Self::rest(stateid, at, x)
+    }
+
+    pub(crate) fn decode_append(x: &mut Input<'a>) -> Result<Self> {
+        let stateid = StateId::decode(x)?;
+        Self::rest(stateid, WriteAt::End, x)
+    }
+
+    fn rest(stateid: StateId, at: WriteAt, x: &mut Input<'a>) -> Result<Self> {
         let stable = x.word()?;
         // stable_how4 is an XDR enum (RFC 8881 §§15.1.1.1, 18.32.1).
         if stable > 2 {
@@ -57,7 +76,7 @@ impl<'a> WriteArgs<'a> {
         }
         Ok(Self {
             stateid,
-            offset,
+            at,
             stable,
             data: x.opaque(usize::MAX)?,
         })

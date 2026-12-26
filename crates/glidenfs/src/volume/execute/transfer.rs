@@ -4,9 +4,9 @@ use super::*;
 use crate::limits::MAX_TRANSFER;
 use crate::status::DELAY;
 use crate::status::FBIG;
+use crate::volume::args::WriteAt;
 use crate::xdr::BAD_XDR;
 use glidenfs_kernels::io_check::Access;
-use glidenfs_wire::APPEND;
 use rustix::fs::{Advice, fadvise};
 use rustix::io::{ReadWriteFlags, preadv2, pwritev2};
 use std::io::{IoSlice, IoSliceMut};
@@ -81,15 +81,10 @@ impl Volume {
         drain: Option<&data::Descriptor>,
         args: &mut Args<'_, '_>,
     ) -> Outcome {
-        let Args::Write {
-            bytes,
-            offset,
-            count,
-        } = args
-        else {
+        let Args::Write { bytes, at, count } = args else {
             return Err(SERVERFAULT.into());
         };
-        let (bytes, offset) = (*bytes, *offset);
+        let (bytes, at) = (*bytes, *at);
         // Writing fewer than sent is allowed (§18.32.3): a payload past the
         // advertised maxwrite is cut to it.
         let bytes = bytes.get(..MAX_TRANSFER).unwrap_or(bytes);
@@ -97,8 +92,9 @@ impl Volume {
         // reach the kernel as a negative offset and come back as EINVAL.
         // An append has no offset to judge: the file system refuses one that
         // would pass its limit.
-        let append = offset == APPEND;
-        if !append && !extent_fits(offset, bytes.len(), self.max_file_size) {
+        if let WriteAt::Offset(offset) = at
+            && !extent_fits(offset, bytes.len(), self.max_file_size)
+        {
             return Err(FBIG.into());
         }
         self.writeback.ready()?;
@@ -121,25 +117,23 @@ impl Volume {
         if !bytes.is_empty() {
             // As the caller, not whoever the thread last was: the kernel takes
             // the set-id bits by the writer's capabilities and groups.
-            *count = if append {
+            *count = match at {
+                WriteAt::Offset(offset) => who.run(|| file.write_at(bytes, offset))?,
                 // The kernel finds the end and writes under the inode's lock,
                 // so no other write comes between.
-                who.run(|| {
+                WriteAt::End => who.run(|| {
                     pwritev2(file, &[IoSlice::new(bytes)], 0, ReadWriteFlags::APPEND)
                         .map_err(std::io::Error::from)
-                })?
-            } else {
-                who.run(|| file.write_at(bytes, offset))?
+                })?,
             };
             if *count == 0 {
                 return Err(crate::status::IO.into());
             }
         }
         if !synced {
-            let from = if append {
-                file.metadata()?.len().saturating_sub(*count as u64)
-            } else {
-                offset
+            let from = match at {
+                WriteAt::Offset(offset) => offset,
+                WriteAt::End => file.metadata()?.len().saturating_sub(*count as u64),
             };
             start_writeback(file, from, *count)?;
         }

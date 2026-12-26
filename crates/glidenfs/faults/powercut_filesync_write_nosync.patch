@@ -3,7 +3,7 @@ powercut: --no-server
 --- a/crates/glidenfs/src/volume/execute/transfer.rs
 +++ b/crates/glidenfs/src/volume/execute/transfer.rs
 @@ -124,7 +124,7 @@
-             start_writeback(file, offset, *count)?;
+             start_writeback(file, from, *count)?;
          }
          if synced {
 -            self.writeback.sync(file)?;

@@ -3,7 +3,7 @@ use super::{
     Bitmap, StateId,
     args::{
         CreateArgs, DowngradeArgs, LockArgs, OpenRequest, ReadArgs, ReaddirArgs, Secinfo,
-        SetattrArgs, UnlockArgs, VerifyArgs, WriteArgs,
+        SetattrArgs, UnlockArgs, VerifyArgs, WriteArgs, WriteAt,
     },
 };
 use glidenfs_kernels::opcode::OpCode;
@@ -76,7 +76,10 @@ impl FileOp<'_> {
             Self::Setattr(_) => OpCode::Setattr,
             Self::TestStateid(_) => OpCode::TestStateid,
             Self::Verify(args) => args.code(),
-            Self::Write(_) => OpCode::Write,
+            Self::Write(args) => match args.at {
+                WriteAt::Offset(_) => OpCode::Write,
+                WriteAt::End => OpCode::Append,
+            },
         }
     }
 }

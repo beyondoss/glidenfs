@@ -6,6 +6,7 @@
 //! failure before anything changed is `Done::Err`, one after a change that
 //! was not a flush is `Done::Late`.
 
+use super::args::WriteAt;
 use super::*;
 use crate::core::Server;
 use crate::status::{ACCESS, DELAY, IO, NOENT, SERVERFAULT, STALE};
@@ -44,7 +45,7 @@ pub(super) enum Args<'r, 'a> {
     /// WRITE, and how many bytes it stored.
     Write {
         bytes: &'r [u8],
-        offset: u64,
+        at: WriteAt,
         count: usize,
     },
     /// COMMIT.

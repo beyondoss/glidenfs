@@ -245,6 +245,7 @@ pub(crate) fn rest<'a>(code: OpCode, x: &mut Input<'a>, slot: &mut Slot<'a>) -> 
         OpCode::Secinfo => *slot = file(FileOp::Secinfo(Secinfo::named(x)?)),
         OpCode::Setattr => *slot = file(FileOp::Setattr(SetattrArgs::decode(x)?)),
         OpCode::Write => *slot = file(FileOp::Write(WriteArgs::decode(x)?)),
+        OpCode::Append => *slot = file(FileOp::Write(WriteArgs::decode_append(x)?)),
         OpCode::FreeStateid => *slot = file(FileOp::FreeStateid(StateId::decode(x)?)),
         OpCode::SecinfoNoName => *slot = file(FileOp::Secinfo(Secinfo::nameless(x)?)),
         OpCode::TestStateid => *slot = file(test_stateid(x)?),

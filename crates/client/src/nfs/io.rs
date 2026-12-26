@@ -10,7 +10,6 @@ use super::{
     session::{Answer, Backoff, Finished, Patience, Pending},
 };
 use glidenfs_kernels::opcode::OpCode;
-use glidenfs_wire::APPEND;
 use std::collections::VecDeque;
 
 fn read_ops(open: &Target, offset: u64, count: u32) -> Result<Ops> {
@@ -46,6 +45,16 @@ fn write_ops(open: &Target, part: &Part<'_>) -> Result<Ops> {
     ops.bytes.quad(part.offset);
     ops.bytes.word(STABLE);
     ops.bytes.opaque(part.data)?;
+    Ok(ops)
+}
+
+/// APPEND: WRITE's arguments without the offset.
+fn append_ops(open: &Target, data: &[u8]) -> Result<Ops> {
+    let mut ops = Ops::on(&open.handle, OpCode::Append)?;
+    ops.bytes.0.reserve(data.len() + 64);
+    ops.bytes.0.extend_from_slice(&open.stateid.0);
+    ops.bytes.word(STABLE);
+    ops.bytes.opaque(data)?;
     Ok(ops)
 }
 
@@ -146,11 +155,7 @@ impl Client {
         let mut rest = data;
         loop {
             let held = self.target(open)?;
-            let part = Part {
-                offset: APPEND,
-                data: rest.get(..most).unwrap_or(rest),
-            };
-            let ops = write_ops(&held, &part)?;
+            let ops = append_ops(&held, rest.get(..most).unwrap_or(rest))?;
             let session = self.session()?;
             let slot = self.slots.wait();
             let mut pending = self.start(slot, session, ops, &held.cred, Class::Once, None)?;
@@ -158,7 +163,7 @@ impl Client {
             drop(pending);
             match finished {
                 Finished::Reply(answer) => {
-                    let count = write_result(&answer)?;
+                    let count = write_result(&answer, OpCode::Append)?;
                     if count == 0 && !rest.is_empty() {
                         return Err(Error::Protocol("a WRITE that took nothing"));
                     }
@@ -256,7 +261,7 @@ impl Client {
                 Finished::Later(_) => return Err(Error::Later),
                 Finished::Gone { old, .. } => return Ok(Round::Again(Some(old))),
             };
-            let count = write_result(&answer)?;
+            let count = write_result(&answer, OpCode::Write)?;
             if let Some(rest) = part.data.get(count..).filter(|rest| !rest.is_empty()) {
                 if count == 0 {
                     return Err(Error::Protocol("a WRITE that took nothing"));
@@ -272,9 +277,9 @@ impl Client {
 }
 
 /// The bytes taken.
-fn write_result(answer: &Answer) -> Result<usize> {
+fn write_result(answer: &Answer, op: OpCode) -> Result<usize> {
     let mut results = answer.results();
-    let x = results.on(OpCode::Write)?;
+    let x = results.on(op)?;
     let count = x.word()? as usize;
     if x.word()? != STABLE {
         return Err(Error::Protocol("a stable WRITE left unstable"));

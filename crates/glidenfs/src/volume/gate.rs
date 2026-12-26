@@ -4,6 +4,7 @@
 //! A folder is placed by climbing `..`. A file is placed by the folder it was
 //! last found in; a file with several names, or one found before any owner
 //! came, is not known, and asking for it takes back everything lent.
+use super::args::WriteAt;
 use super::*;
 use crate::owner::{Ownership, Pass, Reach, Running};
 use crate::status::{DELAY, NOENT, NOTDIR, STALE};
@@ -75,7 +76,12 @@ fn touch<'a>(op: &'a FileOp<'a>) -> Touch<'a> {
 fn takes(op: &FileOp<'_>) -> Takes {
     match op {
         FileOp::Write(args) => Takes::Write {
-            offset: args.offset,
+            offset: match args.at {
+                WriteAt::Offset(offset) => offset,
+                // Wherever the end is, no offset takes more blocks than one
+                // that ends a block.
+                WriteAt::End => BLOCK - 1,
+            },
             len: u64::try_from(args.data.len()).unwrap_or(u64::MAX),
         },
         // A folder is the dearest of what CREATE makes.
