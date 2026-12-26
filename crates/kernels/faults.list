@@ -175,3 +175,4 @@ mut_ownership_adopt_ungranted
 own_remount_keeps_number
 own_renewed_before_gone
 mut_ownership_sleep_outlives_boot
+own_welcome_compares_nothing

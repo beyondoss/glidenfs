@@ -11,8 +11,8 @@ use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{
-        Clock, Due, Event, Holder, Room, Tell, Times, hello_again, log_end, never_named, next_due,
-        renewal, rolled_back,
+        Clock, Due, Event, Room, Tell, Times, hello_again, log_end, never_named, next_due, renewal,
+        rolled_back, welcome,
     },
 };
 use glidenfs_wire::{
@@ -1193,32 +1193,16 @@ impl Talk {
                 self.given = held.iter().map(|g| GrantId(g.0)).collect();
                 self.hold_ms = HOLD_MS;
                 let upto = Position(applied.seq.0);
-                let (rejoining, boot, base, ours): (bool, _, _, Vec<GrantId>) =
-                    owner.holder(|h: &Holder| {
-                        let ours = h.grants.iter().map(|g| g.number).collect();
-                        (h.rejoining, h.boot, h.base, ours)
-                    });
-                if rolled_back(upto, base) {
+                let listed: Vec<GrantId> = held.iter().map(|g| GrantId(g.0)).collect();
+                let (events, base) = owner.holder(|h| (welcome(h, &listed, upto), h.base));
+                if matches!(events.first(), Some(Event::Failed)) {
                     return self.forgot(owner, host, upto.0, base);
                 }
-                if rejoining {
-                    self.event(owner, host, Event::Greeted { boot, upto })?;
-                } else {
-                    self.event(owner, host, Event::Position { upto })?;
-                }
-                // A grant we do not have came from a reply that was lost: the
-                // kernel gives it back. One it does not have is gone.
-                for number in held.iter().map(|g| GrantId(g.0)) {
-                    if !ours.contains(&number) {
-                        self.event(owner, host, Event::Recalled { number })?;
-                    }
-                }
+                // One the server no longer lists is not owed to it.
                 self.releasing
                     .retain(|n| held.contains(&wire::GrantId(n.0)));
-                for number in ours {
-                    if !held.contains(&wire::GrantId(number.0)) {
-                        self.event(owner, host, Event::Stale { number })?;
-                    }
+                for event in events {
+                    self.event(owner, host, event)?;
                 }
                 Ok(())
             }

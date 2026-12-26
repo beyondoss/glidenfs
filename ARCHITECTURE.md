@@ -2025,6 +2025,14 @@ change counts as applied only once it has run and as saved only once it is
 durable. The [model](crates/kernels/tests/ownership_model/main.rs) runs these
 functions; what it leaves out is listed in the module's header.
 
+A worker's link dies with it, so its successor learns what was lent from the
+answer to its HELLO. What that answer means is the kernel's
+(`holder::welcome`): a server short of what was saved there is a loss;
+otherwise the position is taken, then each listed grant the holder does not
+have (its reply was lost) is given back, then each it has and the server does
+not list is gone. The model's crash drops the link and what was on it, and its
+successor is greeted through the same function.
+
 ```
 holder     base <= applied <= written <= end
 server                durable <= applied <= started
