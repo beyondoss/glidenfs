@@ -101,6 +101,8 @@ pub(super) struct History<'e> {
     pub(super) gone: HashSet<u64>,
     /// What each id was made as.
     pub(super) kinds: HashMap<u64, Kind>,
+    /// Where the create of each id is.
+    pub(super) born: HashMap<u64, u64>,
     /// What [`batch_end`](glidenfs_kernels::ownership::redo::batch_end) sees of
     /// each name change, with its position.
     pub(super) touches: Vec<(u64, Touch)>,
@@ -205,6 +207,7 @@ impl<'e> Walk<'e, '_> {
                 names.push(self.name(folder, name.0));
                 objects.push(NodeId(number(("made", id.0))));
                 self.history.kinds.insert(id.0, Kind::of(*new));
+                self.history.born.insert(id.0, at);
                 self.named(folder, name.0, id.0);
             }
             Change::Rename {

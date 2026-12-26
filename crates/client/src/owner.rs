@@ -16,10 +16,12 @@ use crate::{
     sync::lock,
     tree::{Handle, Tree},
 };
-use glidenfs_kernels::ownership::Millis;
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, Node, NodeId, OwnerId, Position,
-    holder::{Answer, Call, Clock, Due, Event, Holder, Saved, Tell, gone, heard, log_end, waits},
+    Boot, GrantId, Millis, Node, NodeId, OwnerId, Position,
+    holder::{
+        Answer, Call, Clock, Due, Event, Holder, Saved, Tell, gone, heard, log_end, never_named,
+        waits,
+    },
     window::{Naming, forgets_handle, naming},
 };
 use glidenfs_wire::{
@@ -29,7 +31,7 @@ use glidenfs_wire::{
 use rustix::time::{ClockId, clock_gettime};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -71,6 +73,10 @@ pub(crate) struct State {
     /// from the server instance that answers: the ring is not let go past the
     /// first, and none is taken as applied or durable past it.
     unhandled: BTreeMap<Position, NodeId>,
+    /// The creates of the ring this worker's tree has no node of (a new boot
+    /// has a new memory), with the handle once said: later entries still name
+    /// them by id.
+    orphans: HashMap<NodeId, Option<Handle>>,
     /// The server's instance, as the latest HELLO said.
     instance: Option<u64>,
     /// How far the server last said it has applied, which the holder takes
@@ -133,6 +139,7 @@ impl Owner {
             tree,
             parked: Vec::new(),
             unhandled: BTreeMap::new(),
+            orphans: HashMap::new(),
             instance: None,
             said: Position(0),
             unsynced: BTreeMap::new(),
@@ -158,6 +165,7 @@ impl Owner {
                 } else if matches!(change, Change::Create { .. }) {
                     state.unhandled.insert(position, node);
                     state.unsynced.insert(node, position);
+                    state.orphans.insert(node, None);
                 }
             }
         }
@@ -280,6 +288,7 @@ impl Owner {
                 state.tree.new_log()?;
                 state.taken = Taken::default();
                 state.unhandled.clear();
+                state.orphans.clear();
                 state.unsynced.clear();
                 state.said = Position(0);
                 state.ends += 1;
@@ -313,6 +322,7 @@ impl Owner {
         state.owned.begin_again()?;
         state.tree.new_log()?;
         state.unhandled.clear();
+        state.orphans.clear();
         state.unsynced.clear();
         state.said = Position(0);
         self.stir(&mut state);
@@ -485,6 +495,7 @@ impl Owner {
                 state.spare(after);
                 state.tree.forget_unsent();
                 state.unhandled.clear();
+                state.orphans.clear();
                 state.said = Position(0);
             }
             // What was lent under a grant that is gone, however it went.
@@ -545,6 +556,14 @@ impl Owner {
 
     /// The server has taken the create at `position` and will never give a
     /// handle for it: it is not waited for.
+    /// FIND knows nothing of these creates and the server has taken them
+    /// (`upto`): none is sent again, so no reply will bring a handle.
+    pub(crate) fn not_found(&self, upto: Position) {
+        let mut state = self.state();
+        let waited = |create: &Position, _: &mut NodeId| !never_named(*create, upto, false);
+        state.unhandled.retain(waited);
+    }
+
     pub(crate) fn unnamed(&self, position: Position) {
         self.state().unhandled.remove(&position);
     }
@@ -561,6 +580,9 @@ impl Owner {
         let mut state = self.state();
         for (id, handle) in made {
             let node = NodeId(id.0);
+            if let Some(orphan) = state.orphans.get_mut(&node) {
+                *orphan = Some(*handle);
+            }
             let had = state.tree.handle(node);
             // Said of a node since evicted: nothing of it is left.
             if had != Some(*handle) && state.tree.attr(node).is_some() {
@@ -739,9 +761,15 @@ impl State {
         naming(create, self.owned.holder().base, read, at)
     }
 
+    /// The server's handle of `node`, as far as this worker has one.
+    pub(crate) fn handle(&self, node: NodeId) -> Option<Handle> {
+        let orphan = || self.orphans.get(&node).copied().flatten();
+        self.tree.handle(node).or_else(orphan)
+    }
+
     /// The handle that names `node` in anything sent, if one may yet.
     pub(crate) fn named(&self, node: NodeId) -> Option<Handle> {
-        let handle = self.tree.handle(node);
+        let handle = self.handle(node);
         handle.filter(|_| self.naming(node, Position(u64::MAX)) == Naming::Handle)
     }
 

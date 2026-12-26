@@ -75,6 +75,9 @@ pub(super) struct Redoing {
     expects: HashMap<u64, super::history::Expect>,
     gone: HashSet<u64>,
     kinds: HashMap<u64, Kind>,
+    /// Ids made at or before the mark, removed since, that FIND did not find:
+    /// the server holds no such id and nothing of them is left to do.
+    lost: HashSet<u64>,
 }
 
 impl Redoing {
@@ -87,6 +90,8 @@ impl Redoing {
         match redo::step(self.replay, class, seq).1 {
             redo::Redo::Run => wire::Redo::Run {},
             redo::Redo::Skip => wire::Redo::Skip {},
+            // It ran before the object went; a look would be refused STALE.
+            redo::Redo::Check if self.names_lost(change) => wire::Redo::Skip {},
             redo::Redo::Check => {
                 let expect = self.expects.get(&seq.0).copied().unwrap_or_default();
                 wire::Redo::Check {
@@ -101,6 +106,22 @@ impl Redoing {
                     _ => false,
                 },
             },
+        }
+    }
+
+    fn names_lost(&self, change: &Change<'_>) -> bool {
+        let lost = |object: &Object<'_>| match object {
+            Object::Created { id } => self.lost.contains(&id.0),
+            Object::Held { .. } => false,
+        };
+        match change {
+            Change::Rename { from, to, .. } => lost(from) || lost(to),
+            Change::Link { object, parent, .. } => lost(object) || lost(parent),
+            Change::Create { parent, .. } | Change::Remove { parent, .. } => lost(parent),
+            Change::Write { .. }
+            | Change::Setattr { .. }
+            | Change::Drop { .. }
+            | Change::Skipped {} => false,
         }
     }
 
@@ -325,7 +346,13 @@ impl Recovering {
         let after = history.touches.into_iter().filter(|(at, _)| *at > mark.0);
         let (places, touches): (Vec<_>, Vec<_>) =
             after.map(|(at, touch)| (Position(at), touch)).unzip();
+        let lost = history.gone.iter().copied().filter(|id| {
+            let born = history.born.get(id);
+            born.is_some_and(|at| *at <= mark.0) && !self.found.contains_key(id)
+        });
+        let lost = lost.collect();
         Ok(Some(Redoing {
+            lost,
             replay: redo::repeat(mark, &places, &touches),
             expects: history.expects,
             gone: history.gone,

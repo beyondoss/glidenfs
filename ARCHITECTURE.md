@@ -2058,10 +2058,18 @@ the log ([`history.rs`](crates/client/src/link/history.rs),
   handle it had. A page is at most 1,024 items and 512 KiB. What is found in a
   folder found late is asked in another pass. A create the server never ran is
   not found, and gets its handle from its reply.
+  A create FIND did not find that the server has taken is not sent again and
+  is no longer waited for: a skip after a restart carries no handle. A new
+  boot has no node of what the old one made and keeps what is said of it beside
+  the tree, for the entries that still name it by id. A second new worker after
+  the create left the ring has nothing to ask with.
 * A server that read the log from its disk also says where its mark stands.
   The holder runs `redo::repeat` and `redo::step` over its own name entries and
   sends each APPLY with what they say (`Redo`): run, skip, look first and
   expect this, or run unless a later entry removed the object.
+  A change that would be looked at, naming by id an object made at or before
+  the mark, removed since and not found, is sent as skip: it ran before the
+  object went, and the server holds no such id.
 
 The holder holds the ring's name entries, at most the 20,000 of its cap, while
 it asks, and then what a rename or remove expects, what each create made and

@@ -661,6 +661,9 @@ impl Talk {
                 Ok(false)
             }
             Step::Done(redoing) => {
+                // What FIND did not find and is not sent again gets no handle:
+                // a Skip after a restart says none either.
+                owner.not_found(owner.holder(|h| h.applied));
                 self.on.greeting = Greeting::Greeted(redoing.map(Box::new));
                 Ok(true)
             }

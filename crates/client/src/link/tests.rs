@@ -102,6 +102,8 @@ struct Far {
     restarted: AtomicBool,
     /// The server's instance.
     instance: AtomicU64,
+    /// FIND knows nothing that was made.
+    forgets: AtomicBool,
 }
 
 impl Far {
@@ -126,6 +128,7 @@ impl Far {
             room: AtomicU64::new(1 << 30),
             restarted: AtomicBool::new(false),
             instance: AtomicU64::new(1),
+            forgets: AtomicBool::new(false),
         })
     }
 
@@ -384,8 +387,9 @@ fn handle(
                 .map(|item| {
                     let made = table.made.iter();
                     let mut theirs = made.filter(|(of, ..)| *of == owner);
+                    let known = !far.forgets.load(Ordering::Acquire);
                     theirs
-                        .any(|(.., id)| *id == item.id)
+                        .any(|(.., id)| known && *id == item.id)
                         .then(|| handle_of(item.id))
                 })
                 .collect();
@@ -1357,6 +1361,94 @@ fn a_successor_asks_where_what_its_log_made_is() -> io::Result<()> {
     until("found", || b.owner.state().named(made) == Some(had))
 }
 
+/// A new boot has no node of what the old one made, and still sends entries
+/// that name it: what FIND says of it is kept for them.
+#[test]
+fn a_new_boot_names_what_it_has_no_node_of() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    far.no_sync.store(true, Ordering::Release);
+    let mut a = creating(&far, "orphan", 1, 2)?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let made = create(&a, (2, root), 1, wire::New::Folder {})?;
+    let had = handle_of(Made(made.0));
+    until("a handle", || a.owner.state().named(made) == Some(had))?;
+    let mut b = booted_again(&far, &mut a)?;
+    drop(a);
+    b.start();
+    until("found", || b.owner.state().named(made) == Some(had))
+}
+
+/// The server has taken the create and knows nothing it made: no reply is to
+/// come, so nothing waits for one.
+#[test]
+fn a_create_found_nowhere_and_not_sent_again_is_not_waited_for() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    far.no_sync.store(true, Ordering::Release);
+    let mut a = creating(&far, "forgot", 1, 2)?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let made = create(&a, (2, root), 1, wire::New::File {})?;
+    until("a handle", || a.owner.state().named(made).is_some())?;
+    let mut b = booted_again(&far, &mut a)?;
+    drop(a);
+    assert!(b.owner.state().awaits_handle(made));
+    far.forgets.store(true, Ordering::Release);
+    b.start();
+    until("released", || !b.owner.state().awaits_handle(made))
+}
+
+/// Stop the link of `a` and take its disk to a new boot, whose memory is new.
+fn booted_again(far: &Arc<Far>, a: &mut Sandbox) -> io::Result<Sandbox> {
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    let disk = std::mem::take(&mut a.folder);
+    Sandbox::over(far, 1, 1, memfd()?, disk, 0, Boot(2))
+}
+
+/// A change in a folder made before the mark, removed since and found nowhere,
+/// ran before it went: looked at, the server would refuse the folder's id.
+#[test]
+fn a_change_of_what_is_gone_is_skipped_not_looked_at() -> io::Result<()> {
+    let far = Far::new(Faults {
+        swallow: Some(procedure::APPLY),
+        ..Faults::default()
+    });
+    let a = creating(&far, "lost", 1, 2)?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let folder = create(&a, (2, root), 1, wire::New::Folder {})?;
+    let parent = Object::Created { id: Made(folder.0) };
+    create(&a, (2, parent), 2, wire::New::File {})?;
+    let gone = wire::Change::Remove {
+        parent: root,
+        name: Bytes(b"1"),
+        directory: true,
+        keep: None,
+    };
+    until("a remove", || logs(&a, 2, 3, folder, gone))?;
+    let mut recovering = Recovering::new(&a.owner, Some(wire::Seq(1)))?;
+    let redoing = loop {
+        match recovering.step(&a.owner)? {
+            Step::Ask(items) => {
+                recovering.found(&vec![None; items.len()])?;
+            }
+            Step::Done(Some(redoing)) => break redoing,
+            _ => return Err(io::Error::other("no repeat")),
+        }
+    };
+    let entry = a.owner.entry(Position(2))?;
+    let entry = entry.ok_or_else(|| io::Error::other("no entry"))?;
+    let redo = redoing.redo(Position(2), &entry.change()?.1);
+    assert_eq!(redo, wire::Redo::Skip {});
+    Ok(())
+}
+
 /// What a server that read the log from its disk is sent: the holder's own
 /// history, asked for folder first, decides each change from the mark.
 #[test]
@@ -1423,8 +1515,7 @@ fn create(
     let mut made = ROOT;
     let unique = CrossId(name);
     until("a create", || {
-        let mut state = a.owner.state();
-        made = state.next_made();
+        made = a.owner.state().next_made();
         let text = name.to_string();
         let change = wire::Change::Create {
             parent,
@@ -1435,35 +1526,42 @@ fn create(
             uid: 0,
             gid: 0,
         };
-        let asked = Call {
-            id: unique,
-            names: vec![vec![ROOT, NodeId(lent), made]],
-            links: 1,
-            opened: None,
-            write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
-            kind: Kind::Change {
-                bytes: 0,
-                takes: change.takes(),
-                keeps: false,
-            },
-        };
-        let draft = Draft {
-            stamp: Stamp {
-                mount: Mount(1),
-                unique: name,
-                node: made,
-                ..Stamp::default()
-            },
-            time: Default::default(),
-            change,
-        };
-        let clock = a.worker.clock();
-        matches!(
-            a.owner.call(&mut state, asked, Some(draft), clock),
-            Ok(Said::Local)
-        )
+        logs(a, lent, name, made, change)
     })?;
     Ok(made)
+}
+
+/// Log `change` of the object `node` under the grant of `lent`: whether it was
+/// answered here.
+fn logs(a: &Sandbox, lent: u64, name: u64, node: NodeId, change: wire::Change<'_>) -> bool {
+    let asked = Call {
+        id: CrossId(name),
+        names: vec![vec![ROOT, NodeId(lent), node]],
+        links: 1,
+        opened: None,
+        write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
+        kind: Kind::Change {
+            bytes: 0,
+            takes: change.takes(),
+            keeps: false,
+        },
+    };
+    let draft = Draft {
+        stamp: Stamp {
+            mount: Mount(1),
+            unique: name,
+            node,
+            ..Stamp::default()
+        },
+        time: Default::default(),
+        change,
+    };
+    let clock = a.worker.clock();
+    matches!(
+        a.owner
+            .call(&mut a.owner.state(), asked, Some(draft), clock),
+        Ok(Said::Local)
+    )
 }
 
 /// A mount lent a folder of its own, ready to create.

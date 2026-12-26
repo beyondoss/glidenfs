@@ -35,7 +35,7 @@ pub(in crate::link) fn handles(
         if let Some(Object::Created { id }) = object {
             let node = NodeId(id.0);
             match state.naming(node, at) {
-                Naming::Handle => *handle = state.tree.handle(node),
+                Naming::Handle => *handle = state.handle(node),
                 Naming::Id => {}
                 Naming::Wait => return None,
             }
