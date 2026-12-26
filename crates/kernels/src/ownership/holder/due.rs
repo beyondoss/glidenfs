@@ -15,9 +15,9 @@ use super::locks::locked;
 #[cfg(verus_keep_ghost)]
 use super::log::has_unsent;
 use super::log::unsent;
-use super::{Clock, Holder, log_end, unwaited};
+use super::{Clock, Holder, log_end};
 #[cfg(verus_keep_ghost)]
-use super::{Held, end, inv};
+use super::{Held, end, inv, unwaited};
 use crate::ownership::{Boot, GrantId, Millis, Position};
 
 verus! {

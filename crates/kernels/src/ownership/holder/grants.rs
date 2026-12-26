@@ -23,9 +23,9 @@ use super::locks::locked;
 use super::log::keeping;
 use super::log::{kept_from, numbered_in, unsent};
 use super::lose;
-use super::{Cause, Held, Holder, Node, Tell, unwaited};
+use super::{Cause, Held, Holder, Node, Tell};
 #[cfg(verus_keep_ghost)]
-use super::{moved, same_crossings};
+use super::{moved, same_crossings, unwaited};
 use crate::ownership::{GrantId, Millis, Position};
 
 verus! {
