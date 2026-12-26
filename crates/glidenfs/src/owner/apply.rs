@@ -16,7 +16,7 @@ use crate::{
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, Node, OwnerId, Position,
+    Boot, GrantId, Node, OwnerId, Position, Principal,
     redo::{self, Cause, Class, Reached, Redo, Replay},
     room::{Disk, takes},
     server::{Event, Reply},
@@ -26,6 +26,9 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// First pages of NAMES told to wait for others to finish.
 static NAMES_PUT_OFF: Counter = Counter::new();
+/// CREATEs and first pages of NAMES told to wait: their sandbox or the export
+/// holds all the creates it may that no SYNC has named as known.
+static TOLD_PUT_OFF: Counter = Counter::new();
 
 /// What a change the kernel tells to run does.
 enum Planned {
@@ -117,11 +120,15 @@ impl Ownership {
         };
         let log = self.log_of(owner)?;
         let mut made = log.lock()?;
+        made.charged_to(&self.told, attested(principal)?);
         // Held for as long as the names, or what is made of them, are in
         // memory: all but a first page that is also the last and names
         // nothing. Asked before anything is changed.
         if !args.last || (args.before == 0 && !args.names.is_empty()) {
             let sandbox = attested(principal)?;
+            if args.before == 0 && !self.told.may_name(sandbox)? {
+                return Err(put_off(owner));
+            }
             let now = self.now();
             let claimed = {
                 let mut table = lock(&self.table)?;
@@ -353,13 +360,13 @@ impl Ownership {
         let owner = caller.owner;
         let log = self.log_of(owner)?;
         let mut made = log.lock()?;
-        if !made.restored {
-            export.volume.restore_kept(owner.0, &mut made)?;
-        }
+        let sandbox = attested(principal)?;
+        self.open_log(export, owner, sandbox, &mut made)?;
         let number = GrantId(args.grant.0);
         let seq = Position(args.at.seq.0);
         let (names, class) = kind_of(&args.change);
         let turn = self.turn(owner, number, seq, class, &made)?;
+        self.admit_create(owner, sandbox, &turn, &args.change, &made)?;
         let mut lent = turn.folder.as_ref().map(|folder| Lent {
             core: &export.core,
             owners: self,
@@ -418,6 +425,45 @@ impl Ownership {
             self.repeated(owner, repeat, failed)?;
         }
         Ok(outcome.booted(caller.boot))
+    }
+
+    /// What a log needs before a change: where its creates are counted, and
+    /// the files an earlier instance kept for it.
+    fn open_log(
+        &self,
+        export: &Export,
+        owner: OwnerId,
+        sandbox: Principal,
+        made: &mut Made,
+    ) -> Result<()> {
+        made.charged_to(&self.told, sandbox);
+        if !made.restored {
+            export.volume.restore_kept(owner.0, made)?;
+        }
+        Ok(())
+    }
+
+    /// A CREATE that would run and be told apart past a budget is not taken:
+    /// the holder sends it again, once a SYNC has named some as known.
+    fn admit_create(
+        &self,
+        owner: OwnerId,
+        sandbox: Principal,
+        turn: &Turn,
+        change: &wire::Change<'_>,
+        made: &Made,
+    ) -> Result<()> {
+        let wire::Change::Create { id, .. } = *change else {
+            return Ok(());
+        };
+        // Not the next, or nothing new would be put in.
+        if turn.folder.is_none() || turn.redo == Redo::Skip || made.get(id.0).is_some() {
+            return Ok(());
+        }
+        if self.told.may_tell(made.told(), sandbox)? {
+            return Ok(());
+        }
+        Err(put_off(owner))
     }
 
     /// Tell the kernel a change came: whether it is to run.
@@ -556,6 +602,14 @@ impl Ownership {
         export.core.made_outside(&std::mem::take(&mut lent.moved));
         Ok(ran?)
     }
+}
+
+fn put_off(owner: OwnerId) -> Status {
+    TOLD_PUT_OFF.bump(
+        "owner_creates_over_budget",
+        &format_args!("owner {:032x}", owner.0),
+    );
+    DELAY
 }
 
 /// Where a change's objects are.

@@ -2471,7 +2471,25 @@ until a name in the folder moves or goes or the grant ends.
   rename and remove expects, the ids gone), both at once while the names are
   looked up: 8 × 31.7 MiB = 254 MiB, under the 256 MiB above. A first page past
   that is answered DELAY with nothing taken (`owner_names_over_budget`); a later
-  page is never refused, so whoever is let in can finish.
+  page is never refused, so whoever is let in can finish. The 254 MiB counts
+  what is kept, not the tables of the lookup itself while it runs (the history
+  of places, the folders climbed, the hash tables at their emptiest): with
+  those the worst case is estimated at 300 to 330 MiB, not measured.
+* What the creates leave is bounded too. Each one that ran is told apart by the
+  holder's id until a SYNC names it `known`, which a holder that misbehaves
+  never does, and every log has its own. So they are counted over all logs
+  ([`told.rs`](crates/glidenfs/src/owner/told.rs); `may_tell`, `may_name`,
+  Verus): 40,000 for one log (`TOLD_LOG`, DQUOT), 80,000 for one sandbox's logs
+  together and 1,048,576 for the export's. A CREATE past the last two is not
+  run and is answered DELAY, as is a first page of NAMES
+  (`owner_creates_over_budget`). Every log is sure of 64, so that other
+  sandboxes cannot shut one out. The most there can be is the export's budget,
+  64 for each of the 4,096 logs, and 20,000 for each of the 8 NAMES let in under
+  it: 1,470,720, at 96 bytes each (a 40-byte bucket in a table no emptier than 7
+  in 16; SYNC gives back what `known` frees) 135 MiB. With the names' 330 MiB
+  that is under half of the least `memory.max`, 1 GiB. An honest holder names
+  what it has written down on every SYNC. One whose sandbox's other logs hold
+  the budget and then fall idle waits until they sync or end.
 * A slot is held for a lease in which nothing is done (`owner_names_dropped`),
   whatever its owner's log is doing: what it holds is kept beside the slots, not
   with the log, so dropping it waits for nobody. A holder of partial pages,
