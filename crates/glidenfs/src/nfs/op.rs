@@ -37,6 +37,15 @@ pub(crate) enum Op<'a> {
 }
 
 impl Op<'_> {
+    /// LOOKUP, LOOKUPP, or OPEN by component name.
+    pub(super) fn looks_up_a_name(&self) -> bool {
+        match self {
+            Self::File(FileOp::Lookup(_) | FileOp::LookupP) => true,
+            Self::File(FileOp::Open(args)) => args.by_name(),
+            _ => false,
+        }
+    }
+
     /// The data a READ asks for; nothing for any other operation.
     pub(super) fn read_count(&self) -> usize {
         match self {

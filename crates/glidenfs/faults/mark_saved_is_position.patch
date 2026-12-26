@@ -1,10 +1,12 @@
 A restart takes how far a log is saved from how far it has run.
 server: nfs::tests::owners::what_a_sync_saved_is_in_the_mark
+diff --git a/crates/glidenfs/src/owner/store.rs b/crates/glidenfs/src/owner/store.rs
+index 3a0d24f9..2619f365 100644
 --- a/crates/glidenfs/src/owner/store.rs
 +++ b/crates/glidenfs/src/owner/store.rs
-@@ -137,7 +137,10 @@
-         let mut server =
-             decode(&bytes, lease).map_err(|Malformed| invalid("ownership table malformed"))?;
+@@ -167,7 +167,10 @@ impl Store {
+         // it has not counted, and take no grant numbered at or below them.
+         server.last = GrantId(server.last.0.max(unused_numbers()?.0));
          for log in &mut server.logs {
 -            let saved = redo::reloaded(log.durable, self.mark_of(log.owner)?, log.unsaved);
 +            let saved = {

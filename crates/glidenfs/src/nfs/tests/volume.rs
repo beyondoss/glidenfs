@@ -5,6 +5,7 @@
 //! test; the server's behaviour was not consulted.
 use super::*;
 
+mod absent;
 mod attrs;
 mod deep;
 mod escape;
@@ -22,6 +23,9 @@ mod open;
 mod persist;
 mod publication;
 mod reclaim;
+mod refusals;
+mod rfc_fx;
+mod rfc_li;
 mod rows;
 mod staged;
 mod state;

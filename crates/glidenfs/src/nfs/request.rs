@@ -217,20 +217,24 @@ impl Execution<'_> {
     }
 }
 
-// RFC 8881 §2.6.3.1.1.5: a put-filehandle operation made under a service the
-// export refuses fails WRONGSEC, except when SECINFO or SECINFO_NO_NAME follows
-// so the client can learn the accepted ones.
-fn refuse_wrongsec(
-    wrongsec: bool,
-    op: OpCode,
-    next: Option<OpCode>,
-    result: Result<()>,
-) -> Result<()> {
-    if wrongsec && op.puts_filehandle() && result.is_ok() && !next.is_some_and(OpCode::is_secinfo) {
-        Err(WRONGSEC)
-    } else {
-        result
+/// Which operations of a call under a service the export refuses answer
+/// NFS4ERR_WRONGSEC (RFC 8881 §2.6.3.1.1): a LOOKUP, LOOKUPP or OPEN by name,
+/// and a put-filehandle operation unless the next one is such a lookup, another
+/// put, SECINFO, SECINFO_NO_NAME or nothing. `next` is the first operation
+/// after `op` that is not SAVEFH, which the rule pretends is absent.
+//= rfc8881.txt#section-2.6.3.1.1.7
+//# The security policy enforcement applies to the filehandle specified
+//# in the put filehandle operation.  Therefore, the put filehandle
+//# operation MUST return NFS4ERR_WRONGSEC when there is a security tuple
+//# mismatch.
+fn answers_wrongsec(op: &Op<'_>, next: Option<&Op<'_>>) -> bool {
+    if !op.code().puts_filehandle() {
+        return op.looks_up_a_name();
     }
+    next.is_some_and(|next| {
+        let code = next.code();
+        !(next.looks_up_a_name() || code.puts_filehandle() || code.is_secinfo())
+    })
 }
 
 // The bytes left for results: under the channel's limit (the TCP record mark
@@ -317,11 +321,29 @@ fn execute(
         if code.grants_state() {
             export.core.tick_if_due();
         }
-        let result = run.run(op, out, budget, following);
+        let refused = wrongsec && {
+            let next = (index + 1..count)
+                .filter_map(|i| ops.get(i))
+                .find(|next| next.code() != OpCode::Savefh);
+            answers_wrongsec(op, next)
+        };
+        // A lookup is refused before it runs: an OPEN would create the file
+        // and grant a share. With no current filehandle (SECINFO took it) it
+        // runs and answers NFS4ERR_NOFILEHANDLE.
+        let result = if refused && !code.puts_filehandle() && run.files.has_filehandle() {
+            Err(WRONGSEC)
+        } else {
+            run.run(op, out, budget, following)
+        };
         if run.files.would_have_waited() {
             return Ok(None);
         }
-        let result = refuse_wrongsec(wrongsec, code, ops.code(index + 1), result);
+        // A put runs first: its own error stands.
+        let result = if refused {
+            result.and(Err(WRONGSEC))
+        } else {
+            result
+        };
         // Read-only responses can be sized after encoding. A failure may
         // itself carry data (LOCK_DENIED or a partially applied SETATTR).
         let result = match result {

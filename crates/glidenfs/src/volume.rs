@@ -495,6 +495,9 @@ impl<'a> Files<'a> {
     pub(crate) fn has_handle(&self) -> bool {
         self.current.is_some()
     }
+    pub(crate) fn has_filehandle(&self) -> bool {
+        self.current.is_some()
+    }
     fn handle(&self) -> Result<&Handle> {
         self.current.as_ref().ok_or(NO_FH)
     }

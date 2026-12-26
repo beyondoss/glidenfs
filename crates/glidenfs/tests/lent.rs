@@ -742,6 +742,58 @@ fn asked_phases() -> io::Result<Vec<String>> {
     Ok(asked)
 }
 
+/// Run a phase that destroys the server's table of owners, on a server and in
+/// a folder of its own: every mount of that server has lost what it saved, and
+/// hears of it only when it next asks, in whatever phase that is.
+fn alone(name: &str, phase: fn(&Path, &mut Server) -> io::Result<()>) -> io::Result<()> {
+    let mut server = Server::lending(name)?;
+    let dir = server.root().with_extension("mount");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("export"),
+        server.root().as_os_str().as_encoded_bytes(),
+    )?;
+    phase(&dir, &mut server)?;
+    fs::remove_dir_all(&dir)
+}
+
+/// A server that kept none of its owners: the holder's unsent file is lost, and
+/// said to be.
+fn forgotten(dir: &Path, server: &mut Server) -> io::Result<()> {
+    let a = mounted(dir, "a", server.address())?;
+    rare::run(dir, "before-forgotten", server.id())?;
+    let mut lost = rare::command(dir, "lost-forgotten", server.id())?.spawn()?;
+    let began = Instant::now();
+    while !dir.join("opened-forgotten").exists() {
+        check(
+            || "the folder was not opened".into(),
+            began.elapsed() < PATIENCE && lost.try_wait()?.is_none(),
+        )?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    server.kill()?;
+    let forgotten = forget_owners(server.root())?;
+    check(|| "the server kept no owners".into(), forgotten > 0)?;
+    fs::write(dir.join("down"), "")?;
+    let began = Instant::now();
+    while !dir.join("written").exists() {
+        check(
+            || "nothing was written with no server".into(),
+            began.elapsed() < PATIENCE && lost.try_wait()?.is_none(),
+        )?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    server.restart()?;
+    fs::write(dir.join("restarted"), "")?;
+    let status = lost.wait()?;
+    check(
+        || format!("the lost program ended: {status}"),
+        status.success(),
+    )?;
+    rare::run(dir, "after-forgotten", server.id())?;
+    unmounted(dir, "a", a)
+}
+
 fn parent() -> io::Result<()> {
     let asked = asked_phases()?;
     let mut unrun: BTreeSet<&str> = asked.iter().map(String::as_str).collect();
@@ -913,36 +965,7 @@ fn parent() -> io::Result<()> {
         done?;
     }
     if wanted("forgotten") {
-        rare::run(&dir, "before-forgotten", server.id())?;
-        let mut lost = rare::command(&dir, "lost-forgotten", server.id())?.spawn()?;
-        let began = Instant::now();
-        while !dir.join("opened").exists() {
-            check(
-                || "the folder was not opened".into(),
-                began.elapsed() < PATIENCE && lost.try_wait()?.is_none(),
-            )?;
-            thread::sleep(Duration::from_millis(10));
-        }
-        server.kill()?;
-        let forgotten = forget_owners(server.root())?;
-        check(|| "the server kept no owners".into(), forgotten > 0)?;
-        fs::write(dir.join("down"), "")?;
-        let began = Instant::now();
-        while !dir.join("written").exists() {
-            check(
-                || "nothing was written with no server".into(),
-                began.elapsed() < PATIENCE && lost.try_wait()?.is_none(),
-            )?;
-            thread::sleep(Duration::from_millis(10));
-        }
-        server.restart()?;
-        fs::write(dir.join("restarted"), "")?;
-        let status = lost.wait()?;
-        check(
-            || format!("the lost program ended: {status}"),
-            status.success(),
-        )?;
-        rare::run(&dir, "after-forgotten", server.id())?;
+        alone("forgotten", forgotten)?;
     }
     if wanted("unread") {
         let way = through(server.address(), dir.join("cut"))?;
@@ -954,7 +977,7 @@ fn parent() -> io::Result<()> {
         crashed::both(&dir, &mut server)?;
     }
     if wanted("restored") {
-        crashed::restored(&dir, &mut server)?;
+        alone("restored", crashed::restored)?;
     }
     if wanted("roomy") {
         roomy::run()?;
@@ -974,7 +997,7 @@ fn parent() -> io::Result<()> {
     if wanted("named") {
         let mut named = rare::command(&dir, "named", server.id())?.spawn()?;
         let began = Instant::now();
-        while !dir.join("opened").exists() {
+        while !dir.join("opened-named").exists() {
             check(
                 || "no file was opened".into(),
                 began.elapsed() < LENDS && named.try_wait()?.is_none(),

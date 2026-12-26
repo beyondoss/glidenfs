@@ -163,6 +163,9 @@ impl Store {
         }
         let mut server =
             decode(&bytes, lease).map_err(|Malformed| invalid("ownership table malformed"))?;
+        // The table may be an older copy put back: its holders remember numbers
+        // it has not counted, and take no grant numbered at or below them.
+        server.last = GrantId(server.last.0.max(unused_numbers()?.0));
         for log in &mut server.logs {
             let saved = redo::reloaded(log.durable, self.mark_of(log.owner)?, log.unsaved);
             // Nothing that was running counts until its holder sends it again.
@@ -191,9 +194,10 @@ impl Store {
     }
 }
 
-/// Where an export with no table starts its grant numbers: microseconds since
-/// 1970, which is past every number a lost table gave unless it gave more than
-/// one a microsecond. With a clock that stands before the lost table's start
+/// Where an export with no table, or one read back, starts its grant numbers:
+/// microseconds since 1970, which is past every number a lost or newer table
+/// gave unless it gave more than one a microsecond. With a clock that stands
+/// before the lost table's start
 /// the numbers come out lower: such a holder is then not lent the folder, which
 /// stays plain NFS.
 fn unused_numbers() -> io::Result<GrantId> {
@@ -363,6 +367,25 @@ mod tests {
             });
         }
         server
+    }
+
+    /// A table put back from an older copy gives no number again that a holder
+    /// may have been given since: it would take no grant of that number.
+    #[test]
+    fn a_table_read_back_counts_past_what_was_given_since() -> Result<(), Box<dyn Error>> {
+        let path = std::env::temp_dir().join(format!("gnfs-older-{}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        let directory = DurableDirectory::of(&fs::File::open(&path)?)?;
+        let mut store = Store::new(directory);
+        store.provision()?;
+        let older = Server::after(LEASE, GrantId(5));
+        let bytes = encode(&older).map_err(|Malformed| "too large to encode")?;
+        store.write(1, &bytes)?;
+        let given_since = unused_numbers()?;
+        let (loaded, _) = store.load(LEASE, true)?;
+        assert!(loaded.last.0 >= given_since.0);
+        fs::remove_dir_all(&path)?;
+        Ok(())
     }
 
     /// What the server may write, it reads again.

@@ -316,7 +316,7 @@ const WRONGSEC: u32 = 10016;
 // NFS4ERR_WRONGSEC; under an accepted one it does not. `--krb5-services` names
 // the accepted set (RFC 2203 section 5: krb5i is integrity). The context is
 // made either way: the service is judged per call. PUTROOTFH follows a
-// SEQUENCE that the established session admits.
+// SEQUENCE that the established session admits, and GETFH follows it.
 #[test]
 fn a_service_the_listener_does_not_accept_gets_wrongsec_on_the_filehandle() -> Result<()> {
     for (list, refused) in [("krb5p", true), ("krb5i", false)] {
@@ -329,8 +329,9 @@ fn a_service_the_listener_does_not_accept_gets_wrongsec_on_the_filehandle() -> R
         let (_, session) = establish(&mut client, 3, b"wrongsec-owner", SP4_NONE, &[])?;
         let mut ops = vec![SEQUENCE];
         ops.extend(session);
-        ops.extend([1, 0, 0, 0, PUTROOTFH]);
-        let (status, rest) = client.compound_ops(5, 2, &ops)?;
+        // 10 is GETFH: a put with nothing after it is never refused.
+        ops.extend([1, 0, 0, 0, PUTROOTFH, 10]);
+        let (status, rest) = client.compound_ops(5, 3, &ops)?;
         // Results: count, then SEQUENCE (op, status, nine result words), then
         // PUTROOTFH (op, status).
         let putrootfh = rest.get(12..14);
