@@ -1,0 +1,16 @@
+A folder is asked to be borrowed while another ask has no answer.
+lent: churn
+diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
+index edbdbf4d..689abf2e 100644
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -712,9 +712,7 @@ impl Talk {
+                 // none that what was lent meanwhile covers: the server lends
+                 // a folder above the one named, and would refuse each as our
+                 // own.
+-                let grant = |call: &Call| matches!(call.asked, Asked::Grant { .. });
+                 if self.releasing.is_empty()
+-                    && !self.asked.values().any(grant)
+                     && let Some(folder) = std::iter::from_fn(|| self.wanted.pop_front())
+                         .find(|folder| host.askable(*folder))
+                 {

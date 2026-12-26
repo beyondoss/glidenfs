@@ -569,15 +569,34 @@ fn asks_to_borrow(record: &[u8]) -> bool {
         .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
 }
 
-/// Count, in the file `asks` beside `cut`, a request to borrow.
-fn note_ask(cut: &Path) {
+/// Count one in the file `name` beside `cut`.
+fn note(cut: &Path, name: &str) {
     let file = fs::OpenOptions::new()
         .append(true)
         .create(true)
-        .open(cut.with_file_name("asks"));
+        .open(cut.with_file_name(name));
     if let Err(e) = file.and_then(|mut file| file.write_all(b".")) {
         eprintln!("not counted: {e}");
     }
+}
+
+/// What a request to borrow is late by while the file `late-asks` is there:
+/// long enough for a mount that would send another meanwhile to send it.
+const LATE: Duration = Duration::from_millis(100);
+
+/// Send the request to borrow `record` in [`LATE`], and nothing behind it any
+/// later for that. `out` says one is here and not sent: it has no answer yet.
+fn sent_late(to: Arc<Mutex<TcpStream>>, out: Arc<AtomicBool>, record: Vec<u8>) {
+    thread::spawn(move || {
+        thread::sleep(LATE);
+        // Before it is sent, so before any answer to it.
+        out.store(false, Ordering::Release);
+        // The connection it was asked on may be gone by now.
+        let _ = to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_all(&record);
+    });
 }
 
 /// What the relay holds each request for while the file `slow` is there.
@@ -617,6 +636,8 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     let mute = cut.with_file_name("mute");
     let (stall, stalled) = (cut.with_file_name("stall"), cut.with_file_name("stalled"));
     let lose = cut.with_file_name("lose");
+    let late = cut.with_file_name("late-asks");
+    let out = Arc::new(AtomicBool::new(false));
     let to = Arc::new(Mutex::new(to));
     while let Ok(chunk) = record(&mut from) {
         while cut.exists() {
@@ -631,7 +652,7 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
             thread::sleep(Duration::from_millis(50));
         }
         if asks_to_borrow(&chunk) {
-            note_ask(cut);
+            note(cut, "asks");
         }
         // Noted before the request leaves, so before any answer to it.
         if cut.with_file_name("counting").exists() && asked_for(&chunk, b"") {
@@ -651,6 +672,15 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
         }
         if asks_to_borrow(&chunk) && unlent.exists() {
             kept_while(Arc::clone(&to), unlent.clone(), chunk);
+            continue;
+        }
+        if asks_to_borrow(&chunk) && late.exists() {
+            // Another is here and not sent: the mount asked while one of its
+            // own had no answer.
+            if out.swap(true, Ordering::AcqRel) {
+                note(cut, "overlapped");
+            }
+            sent_late(Arc::clone(&to), Arc::clone(&out), chunk);
             continue;
         }
         // The rename `stall` names: the client has sent it, the server has not

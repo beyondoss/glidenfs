@@ -1,0 +1,16 @@
+A grant given back for our own call is asked for again at once.
+lent: churn
+diff --git a/crates/kernels/src/ownership/asks.rs b/crates/kernels/src/ownership/asks.rs
+index a3e7b0ba..dd6ea715 100644
+--- a/crates/kernels/src/ownership/asks.rs
++++ b/crates/kernels/src/ownership/asks.rs
+@@ -41,9 +41,6 @@ impl<T: Copy + Sub<Output = Duration>> Asks<T> {
+             self.own = (own, Some(now));
+         }
+         let recent = |at: T| now - at < ASKED;
+-        if self.own.1.is_some_and(recent) {
+-            return false;
+-        }
+         let before = self.folders.get(&folder);
+         if before.is_some_and(|&(at, before)| recent(at) && before == given) {
+             return false;

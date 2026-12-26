@@ -4,7 +4,8 @@
 use super::{DIR, borrow, check, variable};
 use rustix::fs::{CWD, FileType, Mode, makedev, mknodat};
 use std::{
-    fs, io,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -16,14 +17,19 @@ const LONG: Duration = Duration::from_secs(20);
 /// One give-back for each pause of five seconds, and room to spare.
 const FEW: u64 = 8;
 
+/// What the relay counted in the file `name` of `dir`.
+fn noted(dir: &Path, name: &str) -> io::Result<u64> {
+    match fs::metadata(dir.join(name)) {
+        Ok(meta) => Ok(meta.len()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
 /// What the mount has asked to borrow, was lent, and gave back for its own
 /// calls.
 fn counts(dir: &Path) -> io::Result<(u64, u64, u64)> {
-    let asks = match fs::metadata(dir.join("asks")) {
-        Ok(meta) => meta.len(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(e),
-    };
+    let asks = noted(dir, "asks")?;
     let said = fs::read_to_string(dir.join("said-q"))?;
     let lent = said
         .lines()
@@ -50,7 +56,7 @@ fn work(folders: &[PathBuf], own: usize) -> io::Result<()> {
         let name = format!("p{own}-{i}");
         let (made, moved) = (at(own + i).join(&name), at(own + i + 1).join(&name));
         let linked = at(own + i + 2).join(format!("{name}-link"));
-        let held = fs::File::create(&made)?;
+        let held = File::create(&made)?;
         fs::rename(&made, &moved)?;
         fs::hard_link(&moved, &linked)?;
         // A third folder's name for it is one the log has no word for.
@@ -77,6 +83,8 @@ pub(super) fn run() -> io::Result<()> {
     let folders: Vec<PathBuf> = (0..FOLDERS).map(|i| folder.join(format!("d{i}"))).collect();
     folders.iter().try_for_each(fs::create_dir)?;
     borrow(&folder)?;
+    let late = dir.join("late-asks");
+    File::create(&late)?;
     let before = counts(&dir)?;
     let programs: Vec<_> = (0..PROGRAMS)
         .map(|own| {
@@ -90,9 +98,17 @@ pub(super) fn run() -> io::Result<()> {
             .map_err(|_| io::Error::other("a program panicked"))??;
     }
     let after = counts(&dir)?;
+    fs::remove_file(&late)?;
+    let overlapped = noted(&dir, "overlapped")?;
     let (asks, lent, given) = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
     let refused = asks.saturating_sub(lent);
     println!("LENT churn: {asks} asks, {lent} lent, {refused} refused, {given} given back");
     check(|| format!("given back {given} times"), given <= FEW)?;
-    check(|| format!("refused {refused} times"), refused <= FEW)
+    // How many are refused is not bounded: the server refuses while another
+    // request has its hands on the folder, which the programs' own always may.
+    // A mount with one ask out at a time never has a second on the way.
+    check(
+        || format!("asked {overlapped} times with an ask unanswered"),
+        overlapped == 0,
+    )
 }
