@@ -349,7 +349,6 @@ pub enum Msg {
         boot: u64,
         upto: u64,
         held: Vec<u64>,
-        restarted: bool,
     },
     Unknown {
         h: usize,

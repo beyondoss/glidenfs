@@ -113,9 +113,7 @@ pub use room::may_ask;
 #[cfg(verus_keep_ghost)]
 pub use room::{askable, held_under};
 
-use grants::{
-    adopted, counted, drained, give_back, granted, recall, refused, renewed, restarted, roomed,
-};
+use grants::{adopted, counted, drained, give_back, granted, recall, refused, renewed, roomed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
 use locks::{crossed, ran, unanswered};
 use log::synced;
@@ -364,8 +362,6 @@ pub enum Event {
     /// The server keeps `left` for the grant, counted when it had applied
     /// `upto` changes: it has set aside again what it could of what they took.
     Roomed { number: GrantId, upto: Position, left: Disk },
-    /// The server restarted: HELLO said so. What it said is kept may not be.
-    Restarted,
     /// The grants of every open kept, one entry an open: what a successor
     /// counts by.
     Opens { held: Vec<GrantId> },
@@ -779,13 +775,6 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
                     capped(owed(past(h, upto), number).1) as int,
                 ))
             },
-        // After a server restart no grant has disk room until the server says.
-        event is Restarted ==> result.0.grants@.len()
-            == h.grants@.len() && forall|i: int|
-            0 <= i < h.grants@.len() ==> {
-                let room = (#[trigger] result.0.grants@[i]).room;
-                room.blocks == 0 && room.inodes == 0
-            },
         !(event is Crossed || event is Ran || event is Unanswered || event is GuestRestarted)
             ==> same_crossings(
             h.crossings@,
@@ -838,7 +827,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         Event::Woke { .. } | Event::Written { .. } | Event::Wanted { .. } | Event::WorkerRestarted
             | Event::Closed { .. } | Event::Opens { .. }
             | Event::GuestRestarted { .. } | Event::Cleared | Event::Crossed { .. }
-            | Event::Unanswered { .. } | Event::Ran { .. } | Event::Restarted
+            | Event::Unanswered { .. } | Event::Ran { .. }
     );
     if !heard {
         return (h, Tell::Done);
@@ -862,7 +851,6 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         Event::Yield { number } => recall(h, number, Cause::OwnCall, clock.now),
         Event::Closed { number } => (closed(h, number), Tell::Done),
         Event::Roomed { number, upto, left } => (roomed(h, number, upto, left), Tell::Done),
-        Event::Restarted => (restarted(h), Tell::Done),
         Event::Opens { held } => (recounted(h, held), Tell::Done),
         Event::GiveBack { number } => give_back(h, number, clock.now),
         Event::Drained { number } => (drained(h, number), Tell::Done),

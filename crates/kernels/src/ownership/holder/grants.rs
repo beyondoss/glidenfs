@@ -165,46 +165,6 @@ pub(super) fn roomed(h: Holder, number: GrantId, upto: Position, left: Disk) -> 
     h
 }
 
-/// `grant` with no disk room left.
-pub open spec fn emptied(grant: Held) -> Held {
-    Held { room: Room { blocks: 0, inodes: 0, ..grant.room }, ..grant }
-}
-
-/// The server restarted. It keeps what the owner's mark listed, and takes what
-/// is sent again off that once more, so it may keep less than it said before:
-/// nothing that takes disk is answered alone until it says again.
-pub(super) fn restarted(h: Holder) -> (result: Holder)
-    requires
-        inv(h),
-    ensures
-        inv(result),
-        result == (Holder { grants: result.grants, ..h }),
-        super::same_held(result.grants@, h.grants@),
-        result.grants@.len() == h.grants@.len(),
-        forall|i: int|
-            0 <= i < h.grants@.len() ==> #[trigger] result.grants@[i] == emptied(h.grants@[i]),
-{
-    let ghost given = h;
-    let mut h = h;
-    let mut i: usize = 0;
-    while i < h.grants.len()
-        invariant
-            i <= h.grants@.len() == given.grants@.len(),
-            h == (Holder { grants: h.grants, ..given }),
-            forall|k: int| 0 <= k < i ==> #[trigger] h.grants@[k] == emptied(given.grants@[k]),
-            forall|k: int| i <= k < h.grants@.len() ==> #[trigger] h.grants@[k] == given.grants@[k],
-        decreases h.grants@.len() - i,
-    {
-        let ghost before = h.grants@;
-        let mut grant = h.grants.remove(i);
-        grant.room = Room { blocks: 0, inodes: 0, ..grant.room };
-        h.grants.insert(i, grant);
-        assert(h.grants@ =~= before.update(i as int, grant));
-        i += 1;
-    }
-    h
-}
-
 /// The server says where it expects this holder's log: one with an empty log
 /// takes up there, because the server forgets an owner that holds nothing.
 pub(super) fn granted(

@@ -1071,31 +1071,6 @@ fn a_writer_past_one_grants_room_stays_lent() -> io::Result<()> {
     Ok(())
 }
 
-/// A server that restarted may keep less than it said: it takes what is sent
-/// again off the listed room once more (audit 9 crash N2). Until it says what
-/// it keeps, the holder has no room of its own. No SYNC is answered after the
-/// restart, so nothing says.
-#[test]
-fn a_restarted_server_leaves_the_holder_no_room_until_it_says() -> io::Result<()> {
-    let far = Far::new(Faults::default());
-    let mut a = Sandbox::new(&far, "kept-less", 1)?;
-    a.start();
-    a.ask(2)?;
-    a.writes(2, 1)?;
-    a.durable(1)?;
-    a.link.stop();
-    if let Some(running) = a.running.take() {
-        assert!(matches!(running.join(), Ok(Ended::Stopped)));
-    }
-    let room = |a: &Sandbox| a.owner.holder(|h| h.grants.first().map(|g| g.room.blocks));
-    assert!(room(&a).is_some_and(|blocks| blocks > 0));
-    far.no_sync.store(true, Ordering::Release);
-    far.restarted.store(true, Ordering::Release);
-    a.waits_first(Duration::from_secs(1));
-    a.start();
-    until("no room", || room(&a) == Some(0))
-}
-
 #[test]
 fn a_successor_gives_back_the_grants_of_an_id_set_aside() -> io::Result<()> {
     let far = Far::new(Faults::default());

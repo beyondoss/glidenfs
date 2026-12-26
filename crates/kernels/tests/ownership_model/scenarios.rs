@@ -184,8 +184,7 @@ fn server_restart() {
 
 /// The server restarts after it listed the room of a change it had run and not
 /// saved: it keeps that change's room again until it has run it, so that no
-/// holder ever has more than it (audit 10 M1). A worker that dies before the
-/// first change makes a second HELLO, which hears of the restart again (M-1).
+/// holder ever has more than it (audit 10 M1).
 #[test]
 fn restart_with_room() {
     let scenario = Scenario {
@@ -194,6 +193,25 @@ fn restart_with_room() {
         rooms: true,
         asked: 1,
         writes: 2,
+        fsyncs: 1,
+        restarts: 1,
+        slow: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE]);
+}
+
+/// The same with a worker's death anywhere around the restart, so HELLO is
+/// said twice too. One write: two with a death are 4.5 million states, and the
+/// scenarios beside them then fill a 32 GiB machine.
+#[test]
+fn restart_and_reconnect_with_room() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        rooms: true,
+        asked: 1,
+        writes: 1,
         fsyncs: 1,
         restarts: 1,
         crashes: 1,

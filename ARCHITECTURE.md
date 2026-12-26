@@ -2328,12 +2328,9 @@ server was down, or before it heard of the restart, is therefore covered, on a
 full volume too, and after a power cut, where what is sent again takes disk
 again. Until those changes have run, the server keeps more than is needed by
 what they took, where their blocks were already written out; plain writers of a
-full volume wait that long. When HELLO says the server restarted, the holder's
-grants are also left with no blocks and no inodes (`Event::Restarted`, Verus)
-until a SYNC says what is kept: a change waits for that SYNC while there are
-unsent changes, and with none its grant goes back and it goes to the server
-like any plain request. A server says it restarted to every HELLO until it is
-told to run a change of that log (`Reply::Greeted`, Verus).
+full volume wait that long. The holder keeps the room it was told through the
+restart. A server says it restarted to every HELLO until it is told to run a
+change of that log (`Reply::Greeted`, Verus).
 
 A SYNC whose write of the room into the mark fails is reported, answered with
 the error, and what it took from the table (other owners' flushes among it) is
