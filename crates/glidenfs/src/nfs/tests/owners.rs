@@ -185,7 +185,7 @@ impl Fixture {
     fn look_up(&self, client: &mut Client, name: &[u8]) -> Result<Status> {
         client.slot_serial += 1;
         let names: Vec<&[u8]> = name.split(|b| *b == b'/').collect();
-        let operations = 4 + u32::try_from(names.len()).map_err(|_| INVAL)?;
+        let operations = 4 + u32::try_from(names.len()).map_err(|_| crate::status::INVAL)?;
         let mut call = Output::default();
         call.words(&[0, 1, operations, 53]);
         call.0.extend_from_slice(&client.session);
