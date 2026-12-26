@@ -23,7 +23,9 @@
 # on a machine that is thrown away. Without it their faults fail, never pass.
 # A patch that names none of these checks is a failure: it would turn nothing red.
 # A patch that does not apply, a build that fails or a run that does not finish
-# is a failure, never a red.
+# is a failure, never a red. Each run is bounded (GNFS_FAULT_LIMIT seconds
+# replaces every bound): one over its bound is HUNG, and a run that leaves a
+# process behind fails too.
 # --check runs no fault: it asks only that each one still applies and that every
 # crate its run would build still compiles, tests included.
 # Usage: faults.sh [--check] [name ...]
@@ -46,21 +48,49 @@ tar -c --exclude=./target --exclude=./.git . | tar -x -C "$work/tree" || exit 1
 find "$work/tree" -name '*.rs' -exec touch {} +
 cd "$work/tree"
 export CARGO_TARGET_DIR=$work/target
+# One run of a fault's checks, in a session of its own: bounded, its output in a
+# file (never a pipe that a process left behind could hold open), and every
+# process of the session killed when it ends. Sets `out` and `status`; a run
+# over its bound adds to `hung`, and what it left running to `left`.
+sid=
+reap() {
+    [ -z "$sid" ] || sudo -n pkill -KILL -s "$sid" 2>/dev/null || pkill -KILL -s "$sid"
+}
+trap reap EXIT
+trap 'exit 1' INT TERM HUP
+bounded() {
+    local limit=${GNFS_FAULT_LIMIT:-$1}
+    shift
+    # A background job ignores INT and QUIT, which its tests must not inherit.
+    setsid env --default-signal=INT,QUIT timeout -k 10 "$limit" "$@" </dev/null >"$work/run.log" 2>&1 &
+    sid=$!
+    wait "$sid"
+    status=$?
+    out=$(<"$work/run.log")
+    { [ "$status" != 124 ] && [ "$status" != 137 ]; } || hung+=" over ${limit}s;"
+    # What died with its parent may still be on its way out.
+    for _ in $(seq 20); do
+        pgrep -s "$sid" >/dev/null || break
+        sleep 0.1
+    done
+    left+=$(ps -o pid=,args= -s "$sid" | cut -c1-200)
+    reap
+    sid=
+}
 # The state model's verdict on one scenario: the named properties broken and
 # the named witnesses unreached. A run without its SCENARIO line proved nothing.
 model() {
-    local scenario=$1 red unreached out line status want got
+    local scenario=$1 red unreached line want got
     red=$(sed -n 's/^red: //p' "$2")
     unreached=$(sed -n 's/^unreached: //p' "$2")
     if [ -n "$red" ]; then
         # Explore until every named property is broken.
-        out=$(RED=$(paste -sd';' <<<"$red") SCENARIO=$scenario timeout 1200 \
-            cargo test --locked --profile mutant -p glidenfs-state every -- --nocapture 2>&1)
+        bounded 1200 env RED="$(paste -sd';' <<<"$red")" SCENARIO="$scenario" \
+            cargo test --locked --profile mutant -p glidenfs-state every -- --nocapture
     else
-        out=$(SCENARIO=$scenario FIRST=1 timeout 1200 \
-            cargo test --locked --profile mutant -p glidenfs-state every -- --nocapture 2>&1)
+        bounded 1200 env SCENARIO="$scenario" FIRST=1 \
+            cargo test --locked --profile mutant -p glidenfs-state every -- --nocapture
     fi
-    status=$?
     line=$(grep -m1 "^SCENARIO $scenario:" <<<"$out")
     if [ "$status" = 0 ] || [ "$status" = 124 ] || [ -z "$line" ]; then
         why+=" the model did not fail in $scenario (exit $status);"
@@ -90,7 +120,7 @@ owners() {
         why+=" it does not build;"
         return
     fi
-    out=$(timeout 900 sudo -n bash "verify/owners/$script.sh" "$CARGO_TARGET_DIR/debug" 2>&1)
+    bounded 900 sudo -n bash "verify/owners/$script.sh" "$CARGO_TARGET_DIR/debug"
     if grep -qF 'install krb5-kdc' <<<"$out"; then
         why+=" the $script did not run: no KDC on this machine;"
         return
@@ -101,7 +131,7 @@ owners() {
 # at least one RED image and a finished run. Its output is kept.
 port=26000
 powercut() {
-    local name=$1 flags=$2 log=$work/powercut-$1.log status
+    local name=$1 flags=$2 log=$work/powercut-$1.log
     if [ "${GNFS_THROWAWAY:-}" != 1 ]; then
         why+=" needs root on a machine that is thrown away (GNFS_THROWAWAY=1);"
         return
@@ -119,10 +149,10 @@ powercut() {
     fi
     port=$((port + 400))
     # shellcheck disable=SC2086 # the flags are words
-    sudo -n -E env "PATH=$PATH" python3 -B verify/powercut/powercut.py all --work "/var/tmp/pc-$name" \
+    bounded 3600 sudo -n -E env "PATH=$PATH" python3 -B verify/powercut/powercut.py all --work "/var/tmp/pc-$name" \
         --server "$CARGO_TARGET_DIR/release/glidenfs" --variants 0 --jobs 8 --excl --max-red 4 --no-chain \
-        $flags --port "$port" >"$log" 2>&1
-    status=$?
+        $flags --port "$port"
+    cp "$work/run.log" "$log"
     sudo -n rm -rf "/var/tmp/pc-$name"
     { [ "$status" = 1 ] && grep -q '^RED ' "$log" && grep -q '^[0-9]* jobs: ' "$log"; } ||
         why+=" the power cut was not red (exit $status);"
@@ -130,7 +160,7 @@ powercut() {
 # The same under an owner, served as a release serves: red means a finished run
 # with a RED image and every server started.
 ownercut() {
-    local name=$1 flags=$2 log=$work/powercut-$1.log status
+    local name=$1 flags=$2 log=$work/powercut-$1.log
     if [ "${GNFS_THROWAWAY:-}" != 1 ]; then
         why+=" needs root on a machine that is thrown away (GNFS_THROWAWAY=1);"
         return
@@ -143,10 +173,10 @@ ownercut() {
     fi
     id glidenfs >/dev/null 2>&1 || sudo -n useradd -r -M glidenfs
     # shellcheck disable=SC2086 # the flags are words
-    sudo -n -E env "PATH=$PATH" python3 -B verify/powercut/ownercut.py --work "/var/lib/ownercut-$name" \
+    bounded 3600 sudo -n -E env "PATH=$PATH" python3 -B verify/powercut/ownercut.py --work "/var/lib/ownercut-$name" \
         --out "$work/ownercut-$name" --server /usr/local/bin/glidenfs \
-        --confined /usr/local/bin/glidenfs-prepare $flags >"$log" 2>&1
-    status=$?
+        --confined /usr/local/bin/glidenfs-prepare $flags
+    cp "$work/run.log" "$log"
     sudo -n rm -rf "/var/lib/ownercut-$name"
     { [ "$status" = 1 ] && grep -q '^RED ' "$log" && grep -qE '^owner power cut: .*, 0 NOT RUN$' "$log"; } ||
         why+=" the owner power cut was not red (exit $status);"
@@ -185,7 +215,7 @@ compiles() {
 lent_phase() {
     # A phase run alone must not spend its first call building the open helper.
     cargo build -q --locked -p glidenfs-prepare
-    GNFS_LENT_ONLY=$1 timeout 900 cargo test --locked -p glidenfs --test lent 2>&1
+    bounded 900 env GNFS_LENT_ONLY="$1" cargo test --locked -p glidenfs --test lent
 }
 # The realm can fail to start (no KDC on the machine): then no test ran, which
 # is neither red nor green.
@@ -200,10 +230,13 @@ declare -A clean
 bad=0 checked=0
 for name in $names; do
     checked=$((checked + 1))
+    hung=
+    left=
     patch=$(ls "$root"/crates/*/faults/"$name".patch 2>/dev/null)
     phase=$([ -z "$patch" ] || sed -n 's/^lent: //p' "$patch")
     if [ -n "$phase" ] && [ -z "$check" ] && [ -z "${clean[$phase]-}" ]; then
-        if out=$(lent_phase "$phase"); then clean[$phase]=green; else
+        lent_phase "$phase"
+        if [ "$status" = 0 ]; then clean[$phase]=green; else
             clean[$phase]=red
             echo "the lent phase $phase is not green without a bug:"
             tail -20 <<<"$out"
@@ -224,32 +257,32 @@ for name in $names; do
     out=
     named=
     if want verus && [ -z "$check" ]; then
-        out=$(CARGO_TARGET_DIR=$work/verus RUSTFLAGS= RUSTUP_TOOLCHAIN=1.99.1 \
-            cargo verus verify --locked -p glidenfs-kernels 2>&1)
-        { [ $? -ne 0 ] && [ "$said" = refused ] &&
+        bounded 1500 env CARGO_TARGET_DIR="$work/verus" RUSTFLAGS= RUSTUP_TOOLCHAIN=1.99.1 \
+            cargo verus verify --locked -p glidenfs-kernels
+        { [ "$status" != 0 ] && [ "$said" = refused ] &&
             grep -qE 'verification results::.* [1-9][0-9]* errors' <<<"$out"; } ||
             why+=" verus did not refuse it;"
     fi
     if want tests && [ -z "$check" ]; then
-        out=$(cargo test --locked -p glidenfs-kernels --tests --no-fail-fast -- $said 2>&1)
+        bounded 1500 cargo test --locked -p glidenfs-kernels --tests --no-fail-fast -- $said
         for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi
     if want prepare && [ -z "$check" ]; then
-        out=$(cargo test --locked -p glidenfs-prepare --no-fail-fast 2>&1)
+        bounded 1500 cargo test --locked -p glidenfs-prepare --no-fail-fast
         for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi
     if want client && [ -z "$check" ]; then
-        out=$(cargo test --locked -p glidenfs-client --lib --no-fail-fast -- $said 2>&1)
+        bounded 1500 cargo test --locked -p glidenfs-client --lib --no-fail-fast -- $said
         for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi
     if want surface && [ -z "$check" ]; then
-        out=$(cargo test --locked -p glidenfs --test surface --no-fail-fast 2>&1)
+        bounded 1500 cargo test --locked -p glidenfs --test surface --no-fail-fast
         for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
@@ -258,22 +291,22 @@ for name in $names; do
         if [ "${clean[$said]-}" != green ]; then
             why+=" the lent phase $said is not green without the bug;"
         else
-            out=$(lent_phase "$said")
-            { [ $? -ne 0 ] && grep -q 'the mount test ended' <<<"$out"; } ||
+            lent_phase "$said"
+            { [ "$status" != 0 ] && grep -q 'the mount test ended' <<<"$out"; } ||
                 why+=" the lent phase $said did not fail;"
         fi
     fi
     if want server && [ -z "$check" ]; then
-        out=$(bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
-            --lib --no-fail-fast -- --exact $said 2>&1)
+        bounded 1500 bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
+            --lib --no-fail-fast -- --exact $said
         ran && for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi
     if want krb5 && [ -z "$check" ]; then
         read -r target tests <<<"$said"
-        out=$(bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
-            --test "$target" --no-fail-fast 2>&1)
+        bounded 1500 bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
+            --test "$target" --no-fail-fast
         ran && for test in $tests; do
             grep -qE "test $test \.\.\. .*FAILED|^    $test$" <<<"$out" || why+=" $test did not fail;"
         done
@@ -296,11 +329,21 @@ for name in $names; do
     if [ -z "$named" ]; then
         echo "FAIL $name: says nothing that must go red"
         bad=1
+    elif [ -n "$hung" ]; then
+        # Neither red nor green: what did not end proved nothing.
+        echo "FAIL $name: HUNG$hung"
+        tail -20 <<<"$out"
+        bad=1
     elif [ -z "$why" ]; then
         if [ -n "$check" ]; then echo "ok   $name"; else echo "RED  $name"; fi
     else
         if [ -n "$check" ]; then echo "FAIL $name:$why"; else echo "GREEN $name:$why"; fi
         grep -m5 -A8 -E '^error' <<<"$out"
+        bad=1
+    fi
+    if [ -n "$left" ]; then
+        echo "FAIL $name: processes outlived the run (now killed):"
+        echo "$left"
         bad=1
     fi
     patch -p1 -F0 -R --no-backup-if-mismatch -s -i "$patch" || exit 1

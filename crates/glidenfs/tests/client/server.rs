@@ -180,8 +180,16 @@ impl Server {
         let mut all = vec![self.child.id()];
         let mut at = 0;
         while let Some(parent) = all.get(at) {
-            for task in std::fs::read_dir(format!("/proc/{parent}/task"))? {
-                let children = std::fs::read_to_string(task?.path().join("children"))?;
+            let tasks = match std::fs::read_dir(format!("/proc/{parent}/task")) {
+                Err(e) if ended(&e) => None,
+                tasks => Some(tasks?),
+            };
+            for task in tasks.into_iter().flatten() {
+                // A server's threads come and go while they are listed.
+                let children = match std::fs::read_to_string(task?.path().join("children")) {
+                    Err(e) if ended(&e) => continue,
+                    children => children?,
+                };
                 all.extend(
                     children
                         .split_whitespace()
@@ -196,9 +204,12 @@ impl Server {
     /// SIGKILL: nothing is flushed or said. No process of it is left to
     /// serve.
     pub(crate) fn kill(&mut self) -> Result<()> {
-        let all = self.processes()?;
+        // Listed while the tree still stands, and judged only after the kill:
+        // no failure here may leave the server running.
+        let all = self.processes();
         self.child.kill()?;
         self.child.wait()?;
+        let all = all?;
         let gone = |pid: &u32| {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .map_or(true, |stat| stat.contains(") Z "))
@@ -222,9 +233,21 @@ impl Server {
     }
 }
 
+/// The thread or process asked about is gone.
+fn ended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
+}
+
+// Runs when a test panics too: no server outlives its test.
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.kill();
+        let killed = self.kill();
         let _ = std::fs::remove_dir_all(&self.root);
+        // A second panic would abort the binary and drop no other server.
+        assert!(
+            thread::panicking() || killed.is_ok(),
+            "a server was left running: {killed:?}"
+        );
     }
 }
