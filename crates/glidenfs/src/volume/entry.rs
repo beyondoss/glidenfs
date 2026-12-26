@@ -214,13 +214,7 @@ impl Volume {
                 return Ok(Some(self.made_at(lent, pin, folder, id.0)?));
             }
             wire::Change::Link { name, .. } => {
-                let name = component(name.0)?;
-                let (object, pin) = first()?;
-                let (into, dir) = Self::folder(second()?)?;
-                disk::entry::link(&server, &pin, &dir, name)?;
-                Self::indexed(lent, &pin)?;
-                Self::linked(lent, object, Self::changed(&pin)?, into);
-                Self::dated(lent, &dir)?;
+                Self::link_name(lent, first()?, second()?, component(name.0)?)?;
             }
             wire::Change::Rename { old, new, keep, .. } => {
                 let (old, new) = (component(old.0)?, component(new.0)?);
@@ -242,6 +236,20 @@ impl Volume {
             wire::Change::Skipped {} => {}
         }
         Ok(None)
+    }
+
+    /// LINK: `object` shows under `name` in the folder `into` too.
+    fn link_name(
+        lent: &mut Lent<'_>,
+        (object, pin): Target,
+        into: Target,
+        name: &[u8],
+    ) -> Result<()> {
+        let (into, dir) = Self::folder(into)?;
+        disk::entry::link(&AsServer::server(), &pin, &dir, name)?;
+        Self::indexed(lent, &pin)?;
+        Self::linked(lent, object, Self::changed(&pin)?, into);
+        Self::dated(lent, &dir)
     }
 
     /// Remove the hidden name that kept the file the holder calls `id`.

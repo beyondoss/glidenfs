@@ -144,6 +144,17 @@ impl Ownership {
         if let Some(old) = old {
             old.pusher.close();
         }
+        self.greeting(reply, owner, held, args.at)
+    }
+
+    /// `reply` as HELLO answers the owner whose log stands `at`.
+    fn greeting(
+        &self,
+        reply: Reply,
+        owner: OwnerId,
+        held: Vec<wire::GrantId>,
+        at: wire::Position,
+    ) -> Result<Greeting> {
         match reply {
             Reply::Greeted {
                 boot,
@@ -154,7 +165,7 @@ impl Ownership {
                 applied: position(boot.0, upto.0),
                 held: wire::List::new(held).ok_or(SERVERFAULT)?,
                 mark: if restarted {
-                    Some(self.welcome_mark(owner, Position(args.at.seq.0))?)
+                    Some(self.welcome_mark(owner, Position(at.seq.0))?)
                 } else {
                     None
                 },
@@ -164,7 +175,7 @@ impl Ownership {
                 position: at,
                 errno,
             } => Ok(Greeting::Failed {
-                at: position(args.at.boot.0, at.0),
+                at: position(at.boot.0, at.0),
                 status: Status(errno),
             }),
             Reply::NotYours => Err(ACCESS),

@@ -62,6 +62,15 @@ impl Kind {
     }
 }
 
+/// What shows under `name` in the folder `dir` is of.
+fn shown(dir: Option<&Arc<data::Descriptor>>, name: &[u8]) -> Result<Option<File>> {
+    match disk::server::lookup(&AsServer::server(), dir.ok_or(IO)?, name, None) {
+        Ok(pin) => Ok(Some(pin)),
+        Err(NOENT) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl Volume {
     /// Where each item is now, or none. It is looked for at its places, then
     /// by the handles it may have; a file a looked-at name shows is remembered
@@ -267,7 +276,6 @@ impl Volume {
         placed: &Placed,
     ) -> Result<Did> {
         use wire::Change as C;
-        let server = AsServer::server();
         let first = placed.first.as_ref().map(|(_, pin)| pin);
         let second = placed.second.as_ref();
         // What the name a rename takes over should show is the holder's to
@@ -275,13 +283,6 @@ impl Volume {
         let from = match lent.redo {
             wire::Redo::Check { from, .. } => from,
             _ => return Err(IO),
-        };
-        let shown = |dir: Option<&Arc<data::Descriptor>>, name: &[u8]| -> Result<Option<File>> {
-            match disk::server::lookup(&server, dir.ok_or(IO)?, name, None) {
-                Ok(pin) => Ok(Some(pin)),
-                Err(NOENT) => Ok(None),
-                Err(e) => Err(e),
-            }
         };
         // Ours when the log made nothing that must be there.
         let whose = |pin: Option<&File>, made: Option<wire::Expected<'_>>| -> Result<Shows> {
