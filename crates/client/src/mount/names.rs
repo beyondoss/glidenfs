@@ -40,15 +40,12 @@ impl Mount {
         let mut state = self.owner.state();
         let node = state.tree.learn(folder, name, handle, object.attr)?;
         let held = self.holding_in(&state, node);
-        let shown = state.tree.refresh(node, object.attr, mark, held)?.shown();
+        let open = || self.is_open(node);
+        let shown = state.tree.refresh(node, object.attr, mark, held, open)?;
+        let shown = shown.shown();
         state.tree.looked_up(node)?;
         let generation = self.generation(&state, node);
-        Ok(reply::entry(
-            node.0,
-            generation,
-            valid(),
-            &stat(node, &shown),
-        ))
+        Ok(reply::entry(node.0, generation, valid(), &stat(&shown)))
     }
 
     /// What the kernel keeps beside a node's id in a file handle, and checks
@@ -143,9 +140,10 @@ impl Mount {
         let shown = {
             let mut state = self.owner.state();
             let held = self.holding_in(&state, node);
-            state.tree.refresh(node, attr, mark, held)?.shown()
+            let open = || self.is_open(node);
+            state.tree.refresh(node, attr, mark, held, open)?.shown()
         };
-        let reply = reply::attributes(valid(), &stat(node, &shown));
+        let reply = reply::attributes(valid(), &stat(&shown));
         Ok(Reply::Data(reply.to_vec()))
     }
 

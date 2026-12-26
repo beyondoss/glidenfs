@@ -6,6 +6,7 @@ use crate::{
     cache,
     fuse::{Lock, LockKind, reply},
     nfs::{self, ALL, Access, How, LockOwner, OpenId, Range},
+    owner::State,
     tree,
 };
 use glidenfs_kernels::ownership::{
@@ -381,10 +382,20 @@ impl Mount {
     }
 }
 
-/// The inode number and `d_type` of a listed name.
-pub(in crate::mount) fn listed(node: Option<NodeId>, entry: &nfs::Entry) -> (u64, u32) {
-    let ino = node.map_or(entry.object.fileid, tree::ino);
-    (ino, attr::entry_type(entry.object.kind))
+impl Mount {
+    /// The inode number and `d_type` of a name the server listed, as `stat` of
+    /// it answers: the server's number, or the one `node` keeps while open.
+    pub(in crate::mount) fn listed(
+        &self,
+        state: &State,
+        node: Option<NodeId>,
+        entry: &nfs::Entry,
+    ) -> (u64, u32) {
+        let kept =
+            node.filter(|node| entry.object.kind != FileType::Directory && self.is_open(*node));
+        let ino = kept.map_or(entry.object.fileid, |node| state.tree.number(node));
+        (ino, attr::entry_type(entry.object.kind))
+    }
 }
 
 /// A listing's reply being filled from the server's pages.
@@ -405,7 +416,8 @@ impl Mount {
         for (next, name) in dots {
             if offset < next && !filling.full {
                 let kind = attr::entry_type(FileType::Directory);
-                filling.full = !filling.out.push(tree::ino(node), next, kind, name);
+                let ino = self.owner.state().tree.number(node);
+                filling.full = !filling.out.push(ino, next, kind, name);
             }
         }
         let mut cookie = if offset > DOT_DOT { offset } else { 0 };
@@ -431,7 +443,7 @@ impl Mount {
                     tree::Find::Node(known) => Some(known),
                     tree::Find::Absent | tree::Find::Unknown => None,
                 };
-                let (ino, kind) = listed(known, entry);
+                let (ino, kind) = self.listed(&state, known, entry);
                 if !filling.out.push(ino, entry.cookie, kind, &entry.name) {
                     filling.full = true;
                     break;

@@ -1,6 +1,5 @@
 //! Attributes and errors in the guest kernel's words.
-use crate::{fuse::reply::Stat, nfs, tree};
-use glidenfs_kernels::ownership::NodeId;
+use crate::{fuse::reply::Stat, nfs};
 use glidenfs_wire::{
     attr::{Attr, FileType},
     errno::errno,
@@ -36,9 +35,9 @@ pub(super) fn split_device(rdev: u32) -> (u32, u32) {
 }
 
 /// `stat` of `node`.
-pub(super) fn stat(node: NodeId, attr: &Attr) -> Stat {
+pub(super) fn stat(attr: &Attr) -> Stat {
     Stat {
-        ino: tree::ino(node),
+        ino: attr.fileid,
         size: attr.size,
         blocks: attr.used.div_ceil(512),
         times: [attr.accessed, attr.modified, attr.changed],

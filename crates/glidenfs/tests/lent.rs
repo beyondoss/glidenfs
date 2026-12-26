@@ -54,7 +54,10 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::fd::AsRawFd,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirEntryExt, MetadataExt},
+    },
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -269,6 +272,30 @@ fn taken_back(holder: &Path, other: &Path, round: u32) -> io::Result<()> {
     )
 }
 
+/// A file made in a lent folder has one inode number in both mounts once the
+/// other has asked about it.
+fn numbered(holder: &Path, other: &Path) -> io::Result<()> {
+    borrow(holder)?;
+    let name = "numbered";
+    fs::write(holder.join(name), b"n")?;
+    let first = fs::metadata(holder.join(name))?.ino();
+    // Numbers of objects made here start at 2^52: any other was the server's.
+    check(
+        || format!("{name} was not made in a lent folder: {first:#x}"),
+        first >= 1 << 52,
+    )?;
+    let theirs = fs::metadata(other.join(name))?.ino();
+    let ours = fs::metadata(holder.join(name))?.ino();
+    let listed = fs::read_dir(holder)?
+        .filter_map(Result::ok)
+        .find(|e| e.file_name() == name)
+        .map(|e| e.ino());
+    check(
+        || format!("{name}: {ours:#x} here, listed {listed:x?}, {theirs:#x} there"),
+        ours == theirs && listed == Some(theirs),
+    )
+}
+
 /// The worker of `mount` dies with changes the server has not heard of.
 fn killed(dir: &Path, folder: &Path, export: &Path) -> io::Result<()> {
     borrow(folder)?;
@@ -351,6 +378,8 @@ fn program(dir: &Path) -> io::Result<()> {
         taken_back(&b, &a, round * 2 + 1)?;
         println!("LENT taken back from b, round {round}");
     }
+    numbered(&a, &b)?;
+    println!("LENT one inode number in both mounts");
     listed_while_changed(&a, &b)?;
     println!("LENT listed while changed");
     killed(dir, &a, &export.join("v000").join("d"))?;
