@@ -1,0 +1,16 @@
+HELLO from a later boot leaves the sleep standing: a sandbox put to sleep and booted again is never lent anything again.
+verus: refused
+tests: a_hello_from_a_later_boot_ends_the_sleep scenarios::slept_then_booted scenarios::slept_then_mounted_again
+diff --git a/crates/kernels/src/ownership/server/end.rs b/crates/kernels/src/ownership/server/end.rs
+index eaa85569..6bc2fb4a 100644
+--- a/crates/kernels/src/ownership/server/end.rs
++++ b/crates/kernels/src/ownership/server/end.rs
+@@ -536,7 +536,7 @@ pub(super) fn hello(
+ {
+     let (mut after, out) = greet(s, owner, principal, boot);
+     if !matches!(out.reply, Reply::NotYours) {
+-        after.sleeping = woken(after.sleeping, owner, Some(boot));
++        after.sleeping = woken(after.sleeping, owner, Some(Boot(0)));
+     }
+     (after, out)
+ }

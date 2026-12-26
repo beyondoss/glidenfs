@@ -6,11 +6,11 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::asleep;
 use super::lend::prefix;
 #[cfg(verus_keep_ghost)]
 use super::overdue::holds;
-#[cfg(verus_keep_ghost)]
-use super::asleep;
 use super::{Grant, Log, MAX_WAITERS, Sleeper, Waiter};
 #[cfg(verus_keep_ghost)]
 use super::{disjoint, folders, has_owner, holding, kept, numbered, numbers};

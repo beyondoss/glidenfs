@@ -484,7 +484,11 @@ fn handle(
             }))
         }
         procedure::SLEEP => {
-            step(&mut table, server::Event::WillSleep { owner, boot: BOOT }, at);
+            step(
+                &mut table,
+                server::Event::WillSleep { owner, boot: BOOT },
+                at,
+            );
             put(Answer::Done(()))
         }
         procedure::WOKE => {

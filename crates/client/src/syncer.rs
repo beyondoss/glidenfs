@@ -239,7 +239,10 @@ fn connect() -> io::Result<(UnixStream, u32)> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, reason = "a socket pair that fails fails the test")]
+#[allow(
+    clippy::expect_used,
+    reason = "a socket pair that fails fails the test"
+)]
 mod tests {
     use super::*;
 
@@ -254,7 +257,9 @@ mod tests {
             let mut asked = [0];
             while supervisor.read_exact(&mut asked).is_ok() {
                 assert!(asking.is_asking(TID), "its open is not known as ours");
-                supervisor.write_all(&errno.to_ne_bytes()).expect("answered");
+                supervisor
+                    .write_all(&errno.to_ne_bytes())
+                    .expect("answered");
             }
         });
         (Line(Some((worker, TID))), serving)

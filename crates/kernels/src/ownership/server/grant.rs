@@ -7,11 +7,11 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use super::asleep;
+#[cfg(verus_keep_ghost)]
 use super::cooling::contended;
 #[cfg(verus_keep_ghost)]
 use super::lend::waited_on;
-#[cfg(verus_keep_ghost)]
-use super::asleep;
 use super::lend::{lend, prefix, why};
 use super::list::{find_log, listed_asleep};
 #[cfg(verus_keep_ghost)]
