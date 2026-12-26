@@ -11,5 +11,5 @@ lent: unanswered
 +                return not_next(reply, caller.boot, again(&made, &args.change, seq).filter(|_| false));
 +            }
          };
-         made.repeat = made.repeat.and(Some(turn.after));
+         made.repeat = made.repeat.map(|_| redo::ran(turn.after, seq));
          if let Err(status) = &ran {

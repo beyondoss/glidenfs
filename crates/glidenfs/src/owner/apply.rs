@@ -404,8 +404,7 @@ impl Ownership {
             }
             reply => return not_next(reply, caller.boot, again(&made, &args.change, seq)),
         };
-        let repeat = made.repeat.map(|_| redo::ran(turn.after, seq));
-        made.repeat = repeat;
+        made.repeat = made.repeat.map(|_| redo::ran(turn.after, seq));
         if let Err(status) = &ran {
             let folder = turn.folder.as_ref();
             super::refusal::report_failed(owner, folder, seq.0, &args.change, *status);
@@ -415,7 +414,7 @@ impl Ownership {
         // What it took leaves its grant's room in the step that counts it run.
         let failed = ran.is_err();
         let outcome = self.finished(export, owner, seq, &args.change, took, ran)?;
-        if let Some(repeat) = repeat {
+        if let Some(repeat) = made.repeat {
             self.repeated(owner, repeat, failed)?;
         }
         Ok(outcome.booted(caller.boot))
