@@ -288,10 +288,19 @@ impl Mount {
         Ok(Reply::Data(reply::statfs(space).to_vec()))
     }
 
-    pub(super) fn getlk(&self, file: u64, owner: u64, lock: Lock) -> Handled {
+    pub(super) fn getlk(
+        &self,
+        asked: &Asked<'_, '_>,
+        file: u64,
+        owner: u64,
+        lock: Lock,
+    ) -> Handled {
         let held = self
             .client
             .test_lock(OpenId(file), LockOwner(owner), range(lock))?;
+        if held.is_some() && self.closing(asked) {
+            return Err(Step::Again);
+        }
         Ok(Reply::Data(reply::lock(answered(lock, held)).to_vec()))
     }
 
@@ -331,7 +340,7 @@ impl Mount {
                 drop_pages: true,
             }),
             Err(nfs::Error::Status { status, .. }) if status == glidenfs_wire::status::DENIED => {
-                if wait {
+                if wait || self.closing(asked) {
                     Err(Step::Again)
                 } else {
                     Ok(Reply::Fail(Errno::AGAIN))
