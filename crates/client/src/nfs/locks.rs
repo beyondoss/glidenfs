@@ -2,7 +2,7 @@
 //! lock held elsewhere is refused, and the caller asks again when it will.
 //! What is held is kept by range, so that a restarted server can be told.
 use super::{
-    Client, ClientId, Error, LockOwner, Locks, OpenId, Opened, Request, Result, Stateid,
+    Client, ClientId, Error, LockOwner, LockState, Locks, OpenId, Opened, Request, Result, Stateid,
     compound::Ops,
     open::{Target, stateid},
 };
@@ -80,25 +80,32 @@ fn without(held: &[Range], cut: Range) -> Vec<Range> {
 }
 
 impl Opened {
-    /// The stateid of `owner`'s locks, if it took any.
-    fn lock_stateid(&self, owner: LockOwner) -> Option<Stateid> {
+    /// The server's stateid of `owner`'s locks, if it took any. A lock the
+    /// server does not have yet has none: the call fails.
+    fn lock_stateid(&self, owner: LockOwner) -> Result<Option<Stateid>> {
         let locks = self.locks.iter().find(|l| l.owner == owner);
-        locks.map(|l| l.stateid)
+        match locks.map(|l| l.state) {
+            Some(LockState::Server(stateid)) => Ok(Some(stateid)),
+            Some(LockState::Holder(_)) => {
+                Err(Error::Protocol("a lock the server does not have yet"))
+            }
+            None => Ok(None),
+        }
     }
 
-    /// `owner` was given `range` under `stateid`.
-    pub(super) fn locked(&mut self, owner: LockOwner, stateid: Stateid, range: Range) {
+    /// `owner` holds `range` too, as `state` says.
+    pub(super) fn locked(&mut self, owner: LockOwner, state: LockState, range: Range) {
         let at = self.locks.iter().position(|l| l.owner == owner);
         let at = at.unwrap_or_else(|| {
             self.locks.push(Locks {
                 owner,
-                stateid,
+                state,
                 held: Vec::new(),
             });
             self.locks.len() - 1
         });
         if let Some(locks) = self.locks.get_mut(at) {
-            locks.stateid = stateid;
+            locks.state = state;
             // A lock over one's own replaces it (POSIX).
             locks.held = without(&locks.held, range);
             locks.held.push(range);
@@ -108,7 +115,7 @@ impl Opened {
     /// `owner` released `range`.
     fn unlocked(&mut self, owner: LockOwner, stateid: Stateid, range: Range) {
         if let Some(locks) = self.locks.iter_mut().find(|l| l.owner == owner) {
-            locks.stateid = stateid;
+            locks.state = LockState::Server(stateid);
             locks.held = without(&locks.held, range);
         }
     }
@@ -183,16 +190,16 @@ impl Request<'_> {
         let answer = self.once(&held.cred, || {
             let (stateid, existing) =
                 client.view(open, |now, stateid| (stateid, now.lock_stateid(owner)))?;
-            let locker = match existing {
+            let locker = match existing? {
                 Some(lock) => Locker::Existing(lock),
                 None => Locker::New(stateid, client.session()?.client, owner),
             };
             lock_ops(&held.handle, range, false, locker)
         })?;
         let id = stateid(answer.results().on(OpCode::Lock)?)?;
-        let recorded = client
-            .store
-            .change_open(open, &mut |now| now.locked(owner, id, range));
+        let recorded = client.store.change_open(open, &mut |now| {
+            now.locked(owner, LockState::Server(id), range)
+        });
         match recorded {
             // Closed while the lock was on its way.
             Ok(recorded) => recorded.then_some(()).ok_or(Error::NotOpen),
@@ -223,14 +230,14 @@ impl Request<'_> {
             return Ok(());
         }
         if client
-            .view_any(open, |now, _| now.lock_stateid(owner))?
+            .view_any(open, |now, _| now.lock_stateid(owner))??
             .is_none()
         {
             return Ok(());
         }
         let held = client.target_any(open)?;
         let answer = self.once(&held.cred, || {
-            let lock = client.view_any(open, |now, _| now.lock_stateid(owner))?;
+            let lock = client.view_any(open, |now, _| now.lock_stateid(owner))??;
             let lock = lock.ok_or(Error::NotOpen)?;
             locku_ops(&held.handle, lock, range)
         })?;

@@ -488,8 +488,9 @@ impl Mount {
     /// Whether some program has `node` open, or mapped: the kernel then may
     /// hold writes of it.
     pub(in crate::mount) fn is_open(&self, node: NodeId) -> bool {
-        lock(&self.opens).values().any(|open| open.node == node)
-            || !self.client.locals_of(|of| of == node.0).is_empty()
+        // `opens` is let go before the kept records are locked.
+        let served = lock(&self.opens).values().any(|open| open.node == node);
+        served || !self.client.locals_of(|of| of == node.0).is_empty()
     }
 
     /// The opens answered here that only `grant`, of `node`, protects.

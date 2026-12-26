@@ -2,8 +2,8 @@
 //! to be. Unit tests: no run can be stopped between two writes of a record.
 use super::*;
 use crate::nfs::{
-    Access, ClientId, Cred, KeptRef, LockOwner, Locks, OpenId, OpenState, Opened, Range, Session,
-    SessionId, Stateid, Store, Unique, Unkept,
+    Access, ClientId, Cred, KeptRef, LockOwner, LockState, Locks, OpenId, OpenState, Opened, Range,
+    Session, SessionId, Stateid, Store, Unique, Unkept,
 };
 use std::sync::Mutex;
 
@@ -92,7 +92,7 @@ fn opened(id: u64) -> Opened {
 fn locked(open: &mut Opened, stateid: u8, held: &[Range]) {
     open.locks = vec![Locks {
         owner: LockOwner(9),
-        stateid: Stateid([stateid; 16]),
+        state: LockState::Server(Stateid([stateid; 16])),
         held: held.to_vec(),
     }];
 }

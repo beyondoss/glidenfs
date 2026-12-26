@@ -79,13 +79,22 @@ impl KeptRef<'_> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OpenId(pub u64);
 
+/// Whose a lock is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LockState {
+    /// The server's, under this stateid.
+    Server(Stateid),
+    /// One the server does not have: the holder's name for it.
+    Holder(u64),
+}
+
 /// The locks of one owner under an open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Locks {
     /// The program's name for the owner.
     pub owner: LockOwner,
-    /// The server's stateid for them.
-    pub stateid: Stateid,
+    /// Who has them.
+    pub state: LockState,
     /// What is held.
     pub held: Vec<Range>,
 }
@@ -102,8 +111,7 @@ pub enum OpenState {
     /// The server ended the client that had it, and it held no lock: it is
     /// opened again before its next use.
     Reopen,
-    /// Opened under a grant, without the server. Its owners of locks keep
-    /// the holder's name for each in place of a stateid.
+    /// Opened under a grant, without the server.
     Local {
         /// The node it is of.
         node: u64,

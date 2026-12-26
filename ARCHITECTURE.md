@@ -346,8 +346,9 @@ answers a clean one with a start.
 disks with real Linux clients in paused guests (`verify/sleep/remote.sh`, on a
 throwaway machine; needs the GlideFS binary and a Firecracker kit beside it);
 `verify/sleep/faults/` are the launcher's planted bugs. What it measured of a storm: 256 volumes woken at once
-take 20 s (one by one 104 s), because `glidenfs-prepare` holds the claims directory's lock until it ends, so prepares
-run one at a time; their disks are all mounted 3.6 s in.
+take 20 s (one by one 104 s), with `glidenfs-prepare` then holding the claims directory's lock until it ended, so prepares
+ran one at a time; their disks were all mounted 3.6 s in. Prepares now run side by side (256 at once: 18.0 s before,
+1.6 s after); the storm has not been timed since.
 
 Verus proves the core's eight rules with no bound, and that with a caller
 waiting and steps that succeed at last the volume is served. A
@@ -2691,7 +2692,9 @@ Listing a lent folder does not move its atime there.
   process can set a ctime, so the file's ctime there is when the change ran.
   The holder shows that too once the folder is given back: the ctime then moves
   once, without a new change. Size and mtime are the closer's. A file made in
-  a lent folder and still open also keeps its own inode number here (above).
+  a lent folder and still open also keeps its own inode number here (above). A
+  folder made there changes number when the server's answer is laid over it,
+  also while a program is inside it.
 - **Locks are not listed in `/proc/locks`.** The client takes `flock` and
   `fcntl` locks itself, so that they hold against other sandboxes, and the
   guest's kernel keeps no record of its own. `/proc/locks` lists only locks

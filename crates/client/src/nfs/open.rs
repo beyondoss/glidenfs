@@ -469,7 +469,7 @@ impl Client {
                 })?;
                 stateid = Some(self::stateid(answer.results().on(OpCode::Lock)?)?);
             }
-            owner.stateid = stateid.unwrap_or(owner.stateid);
+            owner.state = stateid.map_or(owner.state, super::LockState::Server);
         }
         Ok(())
     }

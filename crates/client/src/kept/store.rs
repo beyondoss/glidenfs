@@ -4,8 +4,8 @@ use super::{Kept, Record, Records, Slot, Table};
 use crate::{
     log,
     nfs::{
-        Access, ClientId, Cred, Kept as KeptRequest, KeptRef, Limits, LockOwner, Locks, OpenId,
-        OpenState, Opened, Range, Session, SessionId, Stateid, Store, Unique, Unkept,
+        Access, ClientId, Cred, Kept as KeptRequest, KeptRef, Limits, LockOwner, LockState, Locks,
+        OpenId, OpenState, Opened, Range, Session, SessionId, Stateid, Store, Unique, Unkept,
     },
     sync::lock,
 };
@@ -246,13 +246,13 @@ impl Record for OpenRecord {
 struct Held {
     open: OpenId,
     owner: LockOwner,
-    stateid: [u8; 16],
+    state: LockState,
     /// First byte, last byte, write.
     range: Option<(u64, u64, bool)>,
 }
 
-/// A [`Held`], with the order it was written in: the newest stateid of an
-/// owner is its stateid.
+/// A [`Held`], with the order it was written in: the newest state of an
+/// owner is its state.
 pub(super) struct LockRecord {
     held: Held,
     serial: u64,
@@ -263,7 +263,16 @@ impl<'a> Xdr<'a> for LockRecord {
         let held = self.held;
         out.quad(held.open.0);
         out.quad(held.owner.0);
-        held.stateid.encode(out)?;
+        match held.state {
+            LockState::Server(stateid) => {
+                out.word(0);
+                stateid.0.encode(out)?;
+            }
+            LockState::Holder(name) => {
+                out.word(1);
+                out.quad(name);
+            }
+        }
         out.word(u32::from(held.range.is_some()));
         if let Some((lo, hi, write)) = held.range {
             out.quad(lo);
@@ -277,7 +286,11 @@ impl<'a> Xdr<'a> for LockRecord {
     fn decode(x: &mut Input<'a>) -> Coded<Self> {
         let open = OpenId(x.quad()?);
         let owner = LockOwner(x.quad()?);
-        let stateid = x.fixed()?;
+        let state = match x.word()? {
+            0 => LockState::Server(Stateid(x.fixed()?)),
+            1 => LockState::Holder(x.quad()?),
+            _ => return Err(Malformed),
+        };
         let range = x
             .boolean()?
             .then(|| Ok((x.quad()?, x.quad()?, x.boolean()?)))
@@ -286,7 +299,7 @@ impl<'a> Xdr<'a> for LockRecord {
             held: Held {
                 open,
                 owner,
-                stateid,
+                state,
                 range,
             },
             serial: x.quad()?,
@@ -295,7 +308,7 @@ impl<'a> Xdr<'a> for LockRecord {
 }
 
 impl Record for LockRecord {
-    const CAPACITY: usize = 8 + 8 + 16 + 4 + 8 + 8 + 4 + 8;
+    const CAPACITY: usize = 8 + 8 + 4 + 16 + 4 + 8 + 8 + 4 + 8;
 }
 
 /// What `open`'s locks are, one [`Held`] a record.
@@ -304,7 +317,7 @@ fn pieces(open: &Opened) -> impl Iterator<Item = Held> {
         let held = move |range| Held {
             open: open.id,
             owner: locks.owner,
-            stateid: locks.stateid.0,
+            state: locks.state,
             range,
         };
         let empty = locks.held.is_empty().then(|| held(None));
@@ -350,13 +363,13 @@ impl State {
             let (newest, locks) = owners.entry(held.owner).or_insert_with(|| {
                 let locks = Locks {
                     owner: held.owner,
-                    stateid: Stateid(held.stateid),
+                    state: held.state,
                     held: Vec::new(),
                 };
                 (*serial, locks)
             });
             if *serial > *newest {
-                (*newest, locks.stateid) = (*serial, Stateid(held.stateid));
+                (*newest, locks.state) = (*serial, held.state);
             }
             if let Some((lo, hi, write)) = held.range {
                 let range = Range { lo, hi, write };
