@@ -102,8 +102,7 @@ impl Ownership {
         if owner.0 >> 64 == 0 {
             return Err(INVAL);
         }
-        // Where nothing can be lent, plain requests need not say what they
-        // touch.
+        // Where nothing is lent, plain requests need not say what they touch.
         if self.lends {
             self.watch()?;
         }

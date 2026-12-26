@@ -2,9 +2,9 @@ A restart is given what is left of a grant, without what the changes it runs
 again took.
 verus: refused
 tests: a_restart_is_given_the_room_of_every_change_not_saved scenarios::restart_with_room
---- a/crates/kernels/src/ownership/room.rs
-+++ b/crates/kernels/src/ownership/room.rs
-@@ -206,8 +206,8 @@
+--- a/crates/kernels/src/ownership/room/taken.rs
++++ b/crates/kernels/src/ownership/room/taken.rs
+@@ -98,8 +98,8 @@
      let now = left_of(rooms, number);
      let more = taken_since(taken, number, upto);
      Disk {
