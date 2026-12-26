@@ -5,9 +5,9 @@ use vstd::prelude::*;
 use super::super::GrantId;
 #[cfg(verus_keep_ghost)]
 use super::super::holder::{Entry, owed};
-use super::{Disk, left_of};
+use super::{Disk, Promise, left_of};
 #[cfg(verus_keep_ghost)]
-use super::{Promise, left};
+use super::left;
 use alloc::vec::Vec;
 
 verus! {

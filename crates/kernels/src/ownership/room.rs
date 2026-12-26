@@ -679,7 +679,7 @@ pub enum Plain {
 }
 
 /// `free` holds `need` beside `kept` and the server's [`OWN`].
-pub open spec fn fits(free: Disk, kept: Disk, need: Disk) -> bool {
+pub open spec fn fits_beside(free: Disk, kept: Disk, need: Disk) -> bool {
     &&& free.blocks >= kept.blocks + need.blocks + OWN.blocks
     &&& free.inodes >= kept.inodes + need.inodes + OWN.inodes
 }
@@ -694,9 +694,9 @@ fn holds(free: u64, kept: u64, need: u64, own: u64) -> (result: bool)
 /// "No space" is said only of a volume that is full.
 pub fn plain(free: Disk, kept: Disk, need: Disk) -> (result: Plain)
     ensures
-        result is Runs <==> fits(free, kept, need),
-        result is Waits <==> !fits(free, kept, need) && fits(free, Disk { blocks: 0, inodes: 0 }, need),
-        result is Full <==> !fits(free, Disk { blocks: 0, inodes: 0 }, need),
+        result is Runs <==> fits_beside(free, kept, need),
+        result is Waits <==> !fits_beside(free, kept, need) && fits_beside(free, Disk { blocks: 0, inodes: 0 }, need),
+        result is Full <==> !fits_beside(free, Disk { blocks: 0, inodes: 0 }, need),
 {
     if holds(free.blocks, kept.blocks, need.blocks, OWN.blocks) && holds(
         free.inodes,
