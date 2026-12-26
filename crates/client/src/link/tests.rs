@@ -91,6 +91,8 @@ struct Far {
     unlisted: AtomicBool,
     /// The blocks a GRANT says it keeps.
     room: AtomicU64,
+    /// HELLO answers that the server restarted.
+    restarted: AtomicBool,
 }
 
 impl Far {
@@ -112,6 +114,7 @@ impl Far {
             renews: AtomicUsize::new(0),
             unlisted: AtomicBool::new(false),
             room: AtomicU64::new(1 << 30),
+            restarted: AtomicBool::new(false),
         })
     }
 
@@ -343,8 +346,7 @@ fn handle(
             return Vec::new();
         };
         table.hellos += 1;
-        let unlisted = far.unlisted.load(Ordering::Acquire);
-        return greet(&mut table, peer, principal, &hello, at, unlisted);
+        return greet(&mut table, peer, principal, &hello, at, far);
     }
     let Some(Peer {
         owner,
@@ -360,6 +362,8 @@ fn handle(
     }
     match procedure {
         procedure::SYNC if far.no_sync.load(Ordering::Acquire) => refused(DELAY),
+        // Asked again: a server that restarted has not taken the names yet.
+        procedure::NAMES => refused(DELAY),
         procedure::GRANT => {
             let Ok(grant) = GrantArgs::decode(&mut x) else {
                 return Vec::new();
@@ -562,7 +566,7 @@ fn greet(
     principal: u64,
     hello: &HelloArgs,
     at: Millis,
-    unlisted: bool,
+    far: &Far,
 ) -> Vec<u8> {
     let owner = KernelOwner(u128::from_be_bytes(hello.owner.0));
     let boot = Boot(hello.at.boot.0);
@@ -572,13 +576,17 @@ fn greet(
         boot,
     };
     let reply = step(table, event, at);
-    let held = if unlisted {
+    let held = if far.unlisted.load(Ordering::Acquire) {
         List::default()
     } else {
         held_of(table, owner)
     };
     let session = hello.session;
     let hello = match reply {
+        Reply::Greeted { upto, .. } if far.restarted.load(Ordering::Acquire) => Hello::Restarted {
+            applied: position(boot, upto),
+            held,
+        },
         Reply::Greeted { upto, .. } => Hello::Welcome {
             applied: position(boot, upto),
             held,
@@ -1060,6 +1068,31 @@ fn a_writer_past_one_grants_room_stays_lent() -> io::Result<()> {
     );
     assert_eq!(far.ran(1), (1..=12).collect::<Vec<_>>());
     Ok(())
+}
+
+/// A server that restarted may keep less than it said: it takes what is sent
+/// again off the listed room once more (audit 9 crash N2). Until it says what
+/// it keeps, the holder has no room of its own. No SYNC is answered after the
+/// restart, so nothing says.
+#[test]
+fn a_restarted_server_leaves_the_holder_no_room_until_it_says() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    let mut a = Sandbox::new(&far, "kept-less", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.writes(2, 1)?;
+    a.durable(1)?;
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    let room = |a: &Sandbox| a.owner.holder(|h| h.grants.first().map(|g| g.room.blocks));
+    assert!(room(&a).is_some_and(|blocks| blocks > 0));
+    far.no_sync.store(true, Ordering::Release);
+    far.restarted.store(true, Ordering::Release);
+    a.waits_first(Duration::from_secs(1));
+    a.start();
+    until("no room", || room(&a) == Some(0))
 }
 
 #[test]

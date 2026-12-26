@@ -1,0 +1,17 @@
+A holder that hears of a server restart keeps its blocks and inodes, though the
+server takes what is sent again off its listed room once more.
+verus: refused
+tests: scenarios::restart_with_room
+diff --git a/crates/kernels/src/ownership/holder/grants.rs b/crates/kernels/src/ownership/holder/grants.rs
+index 427f8151..04e59adc 100644
+--- a/crates/kernels/src/ownership/holder/grants.rs
++++ b/crates/kernels/src/ownership/holder/grants.rs
+@@ -197,7 +197,7 @@ pub(super) fn restarted(h: Holder) -> (result: Holder)
+     {
+         let ghost before = h.grants@;
+         let mut grant = h.grants.remove(i);
+-        grant.room = Room { blocks: 0, inodes: 0, ..grant.room };
++        grant.room = Room { ..grant.room };
+         h.grants.insert(i, grant);
+         assert(h.grants@ =~= before.update(i as int, grant));
+         i += 1;

@@ -182,6 +182,24 @@ fn server_restart() {
     check(scenario, &[LOCAL, DURABLE, SERVED]);
 }
 
+/// The server restarts after it listed the room of a change it had run and not
+/// saved: it takes that change's room once more, and the holder is told.
+#[test]
+fn restart_with_room() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        rooms: true,
+        asked: 1,
+        writes: 2,
+        fsyncs: 1,
+        restarts: 1,
+        slow: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE]);
+}
+
 /// Pauses with and without the announcement; the holder's clock misses the
 /// time it was stopped.
 #[test]
@@ -331,6 +349,7 @@ fn limits() {
         files: [&[At::F], &[At::Link]],
         plain: &[Use::Write(At::F)],
         room: 1,
+        rooms: true,
         cap: 1,
         asked: 1,
         writes: 2,
@@ -348,6 +367,7 @@ fn short_room() {
     let scenario = Scenario {
         asks: [&[At::D], &[]],
         files: [&[At::F], &[]],
+        rooms: true,
         blocks_room: takes(Takes::Write { offset: 0, len: 1 }).blocks,
         asked: 1,
         writes: 2,

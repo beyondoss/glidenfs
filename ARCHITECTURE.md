@@ -2313,10 +2313,22 @@ write needs a block.
 | room left to a grant | before SYNC is answered, in the mark | the mark; the table for a grant the mark does not list |
 
 So the room a restarted server keeps, and tells the holder at its next SYNC, is
-what it kept when the log was last saved, and what is sent again is taken off
-again. A change that ran but was not saved when the room was last listed is
-counted twice: the server then keeps less by what it takes, until a SYNC finds
-the grant low and tops it up.
+what the mark listed (`room::rooms_reloaded`, Verus), and what is sent again is
+taken off again. A change that ran but was not saved when the room was last
+listed is counted twice: the server then keeps less by what it takes, until a
+SYNC finds the grant low and tops it up. The holder counted it once, so what it
+was told is now more than is kept. When HELLO says the server restarted, the
+holder's grants are left with no blocks and no inodes (`Event::Restarted`,
+Verus) until a SYNC says what is kept: a change waits for that SYNC while there
+are unsent changes, and with none its grant goes back and it goes to the
+server like any plain request. Writes answered alone while the server was down,
+before the holder hears, are not covered: on a volume with no free room they
+are tried again like any logged change with none.
+
+A SYNC whose write of the room into the mark fails is answered with the error,
+and what it took from the table (other owners' flushes among it) is still run.
+The table and the marks have one version number; a volume with another is
+refused at start.
 
 **After a crash.** A guest that crashed may have lost the end of its log, which
 is never flushed, so the mark of a restarted server can speak of changes nobody

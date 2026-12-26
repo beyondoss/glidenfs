@@ -97,3 +97,4 @@ owners_busy_log_keeps_its_slot
 index_plain_name_unspoiled
 index_kept_file_unlisted
 index_given_up_walk_resumes
+owner_failed_room_write_drops_flush

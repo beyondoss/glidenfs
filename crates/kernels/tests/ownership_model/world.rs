@@ -3,7 +3,7 @@
 //! this file does to the world what their answers say.
 use std::collections::{BTreeMap, BTreeSet};
 
-use glidenfs_kernels::ownership::room::{LEAST, Takes, takes};
+use glidenfs_kernels::ownership::room::{LEAST, Promise, Takes, takes};
 use glidenfs_kernels::ownership::{
     Boot, CrossId, GrantId, LEASE, Millis, Node, NodeId, OwnerId, Position,
     holder::{self, Answer, Call, Clock, Holder, Kind, Tell},
@@ -73,6 +73,10 @@ pub struct Scenario {
     /// The holders have not seen the second name, only the count of two.
     pub unseen: bool,
     pub room: u64,
+    /// Keep what the server and a restart's marks have set aside for each
+    /// grant, and hold the holders to it. Elsewhere it is dropped after each
+    /// step.
+    pub rooms: bool,
     pub cap: u64,
     pub asked: u8,
     pub writes: u8,
@@ -154,7 +158,8 @@ pub struct Scenario {
     pub pending: bool,
     /// The places for opens a grant comes with.
     pub opens_room: u64,
-    /// The blocks a holder is told a new grant has room for.
+    /// The most blocks a holder takes of what the server says a new grant
+    /// has room for: less than was set aside, to run short.
     pub blocks_room: u64,
     /// A program closes `f` again, and may open it again.
     pub reopens: bool,
@@ -177,6 +182,7 @@ pub const NOTHING: Scenario = Scenario {
     linked: false,
     unseen: false,
     room: 2,
+    rooms: false,
     cap: 3,
     asked: 0,
     writes: 0,
@@ -219,7 +225,7 @@ pub const NOTHING: Scenario = Scenario {
     aside: None,
     pending: false,
     opens_room: 100,
-    blocks_room: 100,
+    blocks_room: u64::MAX,
     reopens: false,
     unanswered: false,
     unlinks: 0,
@@ -303,6 +309,8 @@ pub enum Msg {
         sent: u64,
         generation: u64,
         room: u64,
+        /// The blocks and inodes set aside for it.
+        disk: (u64, u64),
         keeps: u64,
     },
     Position {
@@ -444,6 +452,8 @@ pub struct Side {
     pub broke: bool,
     /// The server restarted: HELLO comes before anything else.
     pub greet: bool,
+    /// The server restarted: the next answer to HELLO says so.
+    pub restarted: bool,
     /// Positions a new log at the server started past, none of them ours.
     pub skipped: u64,
     /// The largest position an fsync asked for.
@@ -530,6 +540,11 @@ pub struct Left {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct World {
     pub server: Server,
+    /// The room of each grant as the table on disk has it: the figure of the
+    /// step that made the grant, the oldest there may be.
+    pub table_rooms: Vec<Promise>,
+    /// The room the owners' marks list, one row a grant.
+    pub listed: Vec<Promise>,
     pub disk: Vec<Change>,
     /// How much of `disk` survives a crash of the server.
     pub synced: usize,
@@ -713,9 +728,9 @@ pub enum Action {
 
 impl World {
     pub fn new(s: &Scenario) -> World {
-        // What lets [`World::apply`] drop what is spent of a grant's room:
-        // every write run, and run again after a restart, takes less than the
-        // least a grant is made with.
+        // What lets [`World::apply`] drop what is spent of a grant's room
+        // where a scenario does not keep it: every write run, and run again
+        // after a restart, takes less than the least a grant is made with.
         let one = takes(Takes::Write { offset: 0, len: 1 });
         let name = takes(Takes::Name);
         let writes =
@@ -742,6 +757,7 @@ impl World {
             since: 0,
             broke: false,
             greet: false,
+            restarted: false,
             skipped: 0,
             want: 0,
             paused: Paused::No,
@@ -765,6 +781,8 @@ impl World {
         };
         World {
             server: Server::new(LEASE),
+            table_rooms: Vec::new(),
+            listed: Vec::new(),
             disk: Vec::new(),
             synced: 0,
             holders: [0, 1].map(side),
@@ -883,6 +901,8 @@ impl World {
     pub fn new_owner(&mut self, h: usize) {
         self.holders[h].epoch += 1;
         self.holders[h].greet = false;
+        // Nothing lent to the old id is the new one's.
+        self.holders[h].restarted = false;
         self.net.retain(|m| m.for_holder() != Some(h));
         if holder::log_end(&self.holders[h].h).0 == 0 {
             // The shell finishes what it had at the server.

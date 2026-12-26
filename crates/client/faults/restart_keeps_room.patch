@@ -1,0 +1,15 @@
+HELLO says the server restarted and the holder keeps the room it was told,
+more than the server now keeps.
+client: link::tests::a_restarted_server_leaves_the_holder_no_room_until_it_says
+diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
+index 00a47fe4..068aee09 100644
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -1185,7 +1185,6 @@ impl Talk {
+             Hello::Restarted { applied, held } => {
+                 self.given = held.iter().map(|g| GrantId(g.0)).collect();
+                 // What it said it keeps for the grants it may keep no longer.
+-                self.event(owner, host, Event::Restarted)?;
+                 let restart = Restart::new(owner, applied, held);
+                 self.on.greeting.greet(Some(restart));
+                 Ok(())

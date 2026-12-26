@@ -466,6 +466,38 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
     Ok(())
 }
 
+/// A SYNC that cannot write the room into the mark fails, and still runs the
+/// flushes it took from the table: no log is left waiting for one (audit 9
+/// crash N1). The mark's file is gone, so no write of it succeeds.
+#[test]
+fn a_failed_room_write_drops_no_flush() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    let owned = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    let private = fixture.root.with_extension("private");
+    fs::remove_file(private.join(format!("mark-{OWNER:032x}")))?;
+    let id = glidenfs_kernels::ownership::OwnerId(OWNER);
+    owned.leave_flush_for_test(id)?;
+    assert!(owned.set_aside_for_test(&fixture.export, id).is_err());
+    let args = wire::SyncArgs {
+        session: wire::SessionId(holder.session),
+        upto: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(0),
+        },
+        known: wire::Seq(0),
+    };
+    let mut results = Output::default();
+    let answer: Answer<wire::Synced> =
+        fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
+    // The flush ran and failed, which the holder is told; a dropped one would
+    // be DELAY for good.
+    assert_ne!(answer, Answer::Refused(DELAY));
+    Ok(())
+}
+
 /// A HELLO closes its owner's older connections.
 #[test]
 fn a_hello_closes_the_older_connection() -> Result<()> {

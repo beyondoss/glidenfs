@@ -16,7 +16,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, NodeId, OwnerId, Position, Principal,
     redo::{self, Mark},
-    room::{Disk, Promise, left_of},
+    room::{Disk, Promise, left_of, raised, rooms_reloaded},
     server::{
         self, CLIENT_GRANTS, Event, Failure, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Server,
     },
@@ -31,7 +31,9 @@ use std::{
 
 const NAME: &str = "ownership";
 const TEMPORARY: &str = "ownership.new";
-const VERSION: u32 = 2;
+/// The table and the marks beside it: a change to either's layout takes a new
+/// number, and a volume of another number is refused at start.
+const VERSION: u32 = 3;
 const MARK_PREFIX: &str = "mark-";
 /// The attribute of an owner's mark file that holds its mark.
 const MARK: &str = "user.glidenfs.mark";
@@ -159,17 +161,9 @@ impl Store {
     /// List `now` as the room left to the grants of `owner`, on disk on return,
     /// where some grant has more than a restart would give it: before its
     /// holder is told of room set aside again. Nothing is written otherwise.
-    pub(super) fn keep_rooms(&self, owner: OwnerId, now: &[Promise]) -> io::Result<()> {
+    pub(super) fn keep_rooms(&self, owner: OwnerId, now: &Vec<Promise>) -> io::Result<()> {
         let (old, listed) = self.record(owner)?;
-        let raised = now.iter().any(|room| {
-            listed
-                .iter()
-                .find(|was| was.number == room.number)
-                .is_none_or(|was| {
-                    room.left.blocks > was.left.blocks || room.left.inodes > was.left.inodes
-                })
-        });
-        if !raised {
+        if !raised(&listed, now) {
             return Ok(());
         }
         self.set_mark(owner, redo::marked(old, Position(0), false), now, true)
@@ -229,12 +223,7 @@ impl Store {
         server.last = GrantId(server.last.0.max(unused_numbers()?.0));
         // The room a sync or a top-up listed since the table was written.
         for log in &server.logs {
-            for listed in self.record(log.owner)?.1 {
-                let room = server.rooms.iter_mut().find(|r| r.number == listed.number);
-                if let Some(room) = room {
-                    room.left = listed.left;
-                }
-            }
+            server.rooms = rooms_reloaded(&server.rooms, &self.record(log.owner)?.1);
         }
         for log in &mut server.logs {
             let saved = redo::reloaded(log.durable, self.record(log.owner)?.0, log.unsaved);
@@ -472,9 +461,9 @@ mod tests {
         store.mark(owner, Position(3), Some(&[room(400)]))?;
         store.mark(owner, Position(5), None)?;
         assert_eq!(restored(&mut store)?, 400);
-        store.keep_rooms(owner, &[room(900)])?;
+        store.keep_rooms(owner, &vec![room(900)])?;
         assert_eq!(restored(&mut store)?, 900);
-        store.keep_rooms(owner, &[room(100)])?;
+        store.keep_rooms(owner, &vec![room(100)])?;
         assert_eq!(restored(&mut store)?, 900, "only a raise is written");
         fs::remove_dir_all(&path)?;
         Ok(())

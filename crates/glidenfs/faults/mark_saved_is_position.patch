@@ -1,9 +1,11 @@
 A restart takes how far a log is saved from how far it has run.
 server: nfs::tests::owners::what_a_sync_saved_is_in_the_mark
+diff --git a/crates/glidenfs/src/owner/store.rs b/crates/glidenfs/src/owner/store.rs
+index e864d562..d4b5517f 100644
 --- a/crates/glidenfs/src/owner/store.rs
 +++ b/crates/glidenfs/src/owner/store.rs
-@@ -241,7 +241,10 @@
-             }
+@@ -226,7 +226,10 @@ impl Store {
+             server.rooms = rooms_reloaded(&server.rooms, &self.record(log.owner)?.1);
          }
          for log in &mut server.logs {
 -            let saved = redo::reloaded(log.durable, self.record(log.owner)?.0, log.unsaved);
