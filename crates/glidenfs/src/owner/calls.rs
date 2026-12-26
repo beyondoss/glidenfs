@@ -108,7 +108,7 @@ impl Ownership {
         }
         self.end_grace(&export.core)?;
         let now = self.now();
-        let (reply, held, effects, old) = {
+        let (reply, held, wanted, effects, old) = {
             let mut table = lock(&self.table)?;
             if table
                 .peers
@@ -136,8 +136,10 @@ impl Ownership {
                 old = table.connected(owner, peer, now);
             }
             let held = table.held(owner);
+            // Its names were dropped: it is to send them as after the restart.
+            let wanted = matches!(table.replays.get(&owner), Some(None));
             let effects = Self::effects(&mut table, &out.proceed, true);
-            (out.reply, held, effects, old)
+            (out.reply, held, wanted, effects, old)
         };
         self.apply(&export.core, effects)?;
         if let Some(old) = old {
@@ -152,7 +154,7 @@ impl Ownership {
                 owner,
                 applied: position(boot.0, upto.0),
                 held: wire::List::new(held).ok_or(SERVERFAULT)?,
-                restarted,
+                restarted: restarted || wanted,
             }),
             Reply::Unknown { .. } => Ok(Greeting::Unknown { owner }),
             Reply::Failed {

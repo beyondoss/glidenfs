@@ -8,11 +8,14 @@
 //! hold up those behind it for longer.
 //!
 //! A holder the server has begun to work for ([`Turns::work`]) keeps its slot
-//! until it is released: what the slot bounds is in the server's memory until
-//! then, however long that takes.
+//! until it is released or renewed: what the slot bounds is in the server's
+//! memory until then, however long that takes. One renewed
+//! ([`Turns::renew`]) has a lease more: a holder that goes on keeps its slot,
+//! one that stops loses it.
 //!
-//! Under the axioms that a waiting owner asks at least once a lease and that
-//! the server's work ends, it is served: those ahead of it only leave, each
+//! Under the axioms that a waiting owner asks at least once a lease, that the
+//! server's work ends and that a holder is renewed only finitely often (what a
+//! slot is for is finite), it is served: those ahead of it only leave, each
 //! served or dropped. Verus proves [`Turns::inv`], what each call does and
 //! the ranking (`line_moves`); the time bound is checked by
 //! `tests/turns_model.rs`, which runs these functions.
@@ -118,13 +121,24 @@ pub open spec fn alive(s: Seq<Turn>, now: Millis, lease: Millis) -> Seq<Turn> {
     picked(s, recent_mask(s, now, lease))
 }
 
-/// `s` with the server at work on what `owner` holds.
-pub open spec fn marked(s: Seq<Turn>, owner: OwnerId) -> Seq<Turn> {
+/// `s` with what `owner` holds stamped anew: got at `at`, or when it was, and
+/// worked on or not.
+pub open spec fn restamped(s: Seq<Turn>, owner: OwnerId, at: Option<Millis>, working: bool) -> Seq<
+    Turn,
+> {
     Seq::new(
         s.len(),
         |i: int|
             if s[i].owner == owner {
-                Turn { owner: s[i].owner, principal: s[i].principal, at: s[i].at, working: true }
+                Turn {
+                    owner: s[i].owner,
+                    principal: s[i].principal,
+                    at: match at {
+                        Some(t) => t,
+                        None => s[i].at,
+                    },
+                    working,
+                }
             } else {
                 s[i]
             },
@@ -416,8 +430,8 @@ impl Turns {
     }
 
     /// The server starts on what `owner`'s slot holds: until
-    /// [`Self::release`], no lease takes the slot back and [`Self::retain`]
-    /// does not forget it. Whether it has one.
+    /// [`Self::release`] or [`Self::renew`], no lease takes the slot back and
+    /// [`Self::retain`] does not forget it. Whether it has one.
     pub fn work(&mut self, owner: OwnerId) -> (held: bool)
         requires
             old(self).inv(),
@@ -425,7 +439,36 @@ impl Turns {
             final(self).inv(),
             final(self).cap() == old(self).cap(),
             final(self).waiting_seq() == old(self).waiting_seq(),
-            final(self).held_seq() == marked(old(self).held_seq(), owner),
+            final(self).held_seq() == restamped(old(self).held_seq(), owner, None, true),
+            held == old(self).holds(owner),
+    {
+        self.restamp(owner, None, true)
+    }
+
+    /// `owner`, a holder, has got further at `now`: its slot is as if got now,
+    /// for a lease more, and the server is no longer at work on it. Whether it
+    /// has one.
+    pub fn renew(&mut self, owner: OwnerId, now: Millis) -> (held: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).cap() == old(self).cap(),
+            final(self).waiting_seq() == old(self).waiting_seq(),
+            final(self).held_seq() == restamped(old(self).held_seq(), owner, Some(now), false),
+            held == old(self).holds(owner),
+    {
+        self.restamp(owner, Some(now), false)
+    }
+
+    fn restamp(&mut self, owner: OwnerId, at: Option<Millis>, working: bool) -> (held: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).cap() == old(self).cap(),
+            final(self).waiting_seq() == old(self).waiting_seq(),
+            final(self).held_seq() == restamped(old(self).held_seq(), owner, at, working),
             held == old(self).holds(owner),
     {
         let ghost before = self.held@;
@@ -442,27 +485,32 @@ impl Turns {
         {
             let turn = self.held[i];
             if turn.owner.0 == owner.0 {
+                let since = match at {
+                    Some(now) => now,
+                    None => turn.at,
+                };
                 self.held.set(
                     i,
-                    Turn { owner: turn.owner, principal: turn.principal, at: turn.at, working: true },
+                    Turn { owner: turn.owner, principal: turn.principal, at: since, working },
                 );
                 proof {
                     let after = self.held@;
+                    let want = restamped(before, owner, at, working);
                     assert forall|j: int| 0 <= j < before.len() implies (
-                    #[trigger] after[j]) == marked(before, owner)[j] && after[j].owner
-                        == before[j].owner && after[j].principal == before[j].principal by {
+                    #[trigger] after[j]) == want[j] && after[j].owner == before[j].owner
+                        && after[j].principal == before[j].principal by {
                         if j != i {
                             assert(before[j].owner != before[i as int].owner);
                         }
                     }
-                    assert(after =~= marked(before, owner));
+                    assert(after =~= want);
                     assert(before[i as int].owner == owner);
                 }
                 return true;
             }
             i += 1;
         }
-        assert(before =~= marked(before, owner));
+        assert(before =~= restamped(before, owner, at, working));
         false
     }
 

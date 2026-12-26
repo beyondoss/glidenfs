@@ -26,10 +26,11 @@ pub open spec fn freed(frees: Seq<bool>) -> int
 /// (`frees[i]`): those three say so in their `ensures`. After `k + 1` releases
 /// it is owed nothing, so its next ask is served ([`Turns::claim`]).
 ///
-/// [`Turns::work`] moves nobody and frees nothing: its `ensures` keeps the line
-/// and the number held. Fairness axioms: the waiting owner asks at least once a
-/// lease, and holders are released: the server's tick releases every one
-/// [`Turns::stale`] names, and the server's work on the others ends.
+/// [`Turns::work`] and [`Turns::renew`] move nobody and free nothing: their
+/// `ensures` keep the line and the number held. Fairness axioms: the waiting
+/// owner asks at least once a lease, and holders are released: the server's tick
+/// releases every one [`Turns::stale`] names, the server's work on the others
+/// ends, and a holder is renewed only finitely often.
 pub proof fn line_moves(states: Seq<Turns>, frees: Seq<bool>, principal: Principal, k: int)
     requires
         states.len() == frees.len() + 1,

@@ -20,7 +20,7 @@ use glidenfs_wire::{
         Granted, Hello, HelloArgs, Known, List, Object, ReleaseArgs, Released, RenewArgs, Renewed,
         Room, SyncArgs, procedure,
     },
-    status::{ACCESS, DELAY, STALE, STALE_CLIENT},
+    status::{ACCESS, DELAY, GRACE, STALE, STALE_CLIENT},
     xdr::{Input, Output, Status},
 };
 use std::{
@@ -93,6 +93,10 @@ struct Far {
     room: AtomicU64,
     /// HELLO answers that the server restarted.
     restarted: AtomicBool,
+    /// The next APPLY finds that the server has dropped the names of a repeat.
+    forgets_names: AtomicBool,
+    /// Every APPLY answers GRACE until a HELLO comes.
+    names_wanted: AtomicBool,
 }
 
 impl Far {
@@ -115,6 +119,8 @@ impl Far {
             unlisted: AtomicBool::new(false),
             room: AtomicU64::new(1 << 30),
             restarted: AtomicBool::new(false),
+            forgets_names: AtomicBool::new(false),
+            names_wanted: AtomicBool::new(false),
         })
     }
 
@@ -419,6 +425,12 @@ fn handle(
                 return Vec::new();
             };
             let seq = Position(apply.at.seq.0);
+            if far.forgets_names.swap(false, Ordering::AcqRel) {
+                far.names_wanted.store(true, Ordering::Release);
+            }
+            if far.names_wanted.load(Ordering::Acquire) {
+                return refused(GRACE);
+            }
             // As the server: a position of another boot than the session's is
             // refused.
             if apply.at.boot.0 != boot.0 {
@@ -577,6 +589,7 @@ fn greet(
         boot,
     };
     let reply = step(table, event, at);
+    far.names_wanted.store(false, Ordering::Release);
     let held = if far.unlisted.load(Ordering::Acquire) {
         List::default()
     } else {
@@ -924,6 +937,22 @@ fn lost_on_the_way(procedure: u32, name: &str) -> io::Result<()> {
         ..Faults::default()
     };
     lived(faults, name, Some(FIRST_WAIT)).map(|_| ())
+}
+
+/// Audit 11 L11-2: an APPLY refused GRACE is from a server that has dropped
+/// what it kept of the names and says so at the next HELLO, which is said on
+/// the same connection; sent again alone it would be refused for ever.
+#[test]
+fn an_apply_told_grace_says_hello_again() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    far.forgets_names.store(true, Ordering::Release);
+    let mut a = Sandbox::new(&far, "grace", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.writes(2, 12)?;
+    a.durable(12)?;
+    assert_eq!(far.ran(1), (1..=12).collect::<Vec<_>>());
+    Ok(())
 }
 
 #[test]
