@@ -179,6 +179,6 @@ fn a_busy_log_does_not_keep_its_slot() -> Result<()> {
     assert_eq!(page(same_sandbox, 0, true, 0)?, OK);
     assert_eq!(page(0, 1, false, 1)?, INVAL, "what was held is gone");
     assert_eq!(page(0, 0, false, 1)?, OK);
-    assert_eq!(page(0, 1, true, 1)?, OK);
+    assert_eq!(page(0, 0, true, 0)?, OK);
     Ok(())
 }

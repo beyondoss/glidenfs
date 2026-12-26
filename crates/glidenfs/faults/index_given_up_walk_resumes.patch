@@ -1,0 +1,15 @@
+A walk ending after its index was given up takes it up again.
+server: nfs::tests::owners::indexed::a_folder_moved_under_the_walk_gives_the_index_up
+diff --git a/crates/glidenfs/src/owner/index.rs b/crates/glidenfs/src/owner/index.rs
+--- a/crates/glidenfs/src/owner/index.rs
++++ b/crates/glidenfs/src/owner/index.rs
+@@ -290,9 +290,6 @@ impl Ownership {
+             return Ok(());
+         };
+         // Given up meanwhile: what was read is nothing.
+-        if !matches!(index.state, State::Reading) {
+-            return Ok(());
+-        }
+         let (todo, found) = match walked {
+             Ok(Some(walked)) => walked,
+             Ok(None) => {

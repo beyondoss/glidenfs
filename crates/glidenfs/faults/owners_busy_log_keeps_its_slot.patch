@@ -1,0 +1,16 @@
+A stale NAMES slot is kept while its owner's log is busy.
+server: nfs::tests::owners::names::a_busy_log_does_not_keep_its_slot
+diff --git a/crates/glidenfs/src/owner/ends.rs b/crates/glidenfs/src/owner/ends.rs
+--- a/crates/glidenfs/src/owner/ends.rs
++++ b/crates/glidenfs/src/owner/ends.rs
+@@ -201,6 +201,10 @@ impl Ownership {
+             let lease = table.server.lease;
+             let stale = table.held.stale(now, lease);
+             for &owner in &stale {
++                let applying = lock(&self.applying)?;
++                if applying.get(&owner).is_some_and(|log| log.try_lock().is_err()) {
++                    continue;
++                }
+                 table.held.release(owner);
+                 table.partial.remove(&owner);
+             }
