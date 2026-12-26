@@ -1,11 +1,13 @@
 The grants a HELLO answers for an id set aside are not given back.
 client: link::tests::a_successor_gives_back_the_grants_of_an_id_set_aside
+diff --git a/crates/client/src/link/talk/leaving.rs b/crates/client/src/link/talk/leaving.rs
+index fde344ba..9474ae0b 100644
 --- a/crates/client/src/link/talk/leaving.rs
 +++ b/crates/client/src/link/talk/leaving.rs
-@@ -93,7 +93,7 @@
+@@ -111,7 +111,7 @@ impl Talk {
              Asked::Hello(session) => match answer::<Hello>(results)? {
                  Answer::Done(Hello::Welcome { held, .. } | Hello::Restarted { held, .. }) => {
-                     self.greeted = true;
+                     self.on.greeting.greet(None);
 -                    self.releasing.extend(held.iter().map(|g| GrantId(g.0)));
 +                    let _held = held;
                  }

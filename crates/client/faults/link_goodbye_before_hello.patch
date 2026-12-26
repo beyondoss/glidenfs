@@ -1,13 +1,17 @@
 An unmount says goodbye before HELLO told what an earlier boot was lent.
 client: link::tests::a_leave_before_hello_is_answered_gives_back_the_earlier_boots_grants
+diff --git a/crates/client/src/link/talk/leaving.rs b/crates/client/src/link/talk/leaving.rs
+index fde344ba..a925633a 100644
 --- a/crates/client/src/link/talk/leaving.rs
 +++ b/crates/client/src/link/talk/leaving.rs
-@@ -45,7 +45,7 @@
+@@ -37,9 +37,7 @@ impl Talk {
          // Only the answer to HELLO says what the server holds: an earlier
          // boot's grants are not known here before it. A link that has ended
          // hears nothing more.
--        (self.greeted || self.given.dropped || self.ended.is_some())
+-        (self.on.greeting.greeted()
+-            || matches!(self.on.greeting, Greeting::Dropped)
+-            || self.ended.is_some())
 +        true
              && self.releasing.is_empty()
              // Also what an earlier boot was lent and the server still counts.
-             && self.given.grants.is_empty()
+             && self.given.is_empty()

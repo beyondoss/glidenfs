@@ -22,7 +22,7 @@ use glidenfs_wire::{
     status::{ACCESS, BAD_SESSION, DEAD_SESSION, STALE},
     xdr::Input,
 };
-use std::{collections::BTreeSet, io};
+use std::io;
 
 impl Talk {
     /// The mount is gone.

@@ -1,10 +1,12 @@
 A file handle names a node id alone: one of an earlier or another mount opens whatever has that id now.
 lent: handles
+diff --git a/crates/client/src/mount/names.rs b/crates/client/src/mount/names.rs
+index 1db0d756..97463b7d 100644
 --- a/crates/client/src/mount/names.rs
 +++ b/crates/client/src/mount/names.rs
-@@ -52,7 +52,7 @@ impl Mount {
-     /// bits of that object's handle, as such an id is counted again by a
-     /// successor. The same for as long as the kernel may know the node.
+@@ -58,7 +58,7 @@ impl Mount {
+     /// handle, as such an id is counted again by a successor. The same for as
+     /// long as the kernel may know the node.
      pub(super) fn generation(&self, state: &State, node: NodeId) -> u64 {
 -        if node == ROOT {
 +        if node == ROOT || true {
