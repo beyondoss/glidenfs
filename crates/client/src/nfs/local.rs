@@ -48,9 +48,9 @@ impl Opened {
     /// the server's ends in a serial that never is.
     pub(super) fn holds_own_lock(&self) -> bool {
         let local = matches!(self.state, OpenState::Local { .. });
-        self.locks.iter().any(|locks| {
-            !locks.held.is_empty() && (local || locks.stateid.0.ends_with(&[0; 8]))
-        })
+        self.locks
+            .iter()
+            .any(|locks| !locks.held.is_empty() && (local || locks.stateid.0.ends_with(&[0; 8])))
     }
 }
 

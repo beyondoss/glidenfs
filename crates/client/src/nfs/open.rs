@@ -2,8 +2,7 @@
 //! opening again of one that could not be. Each open is an open-owner of its
 //! own, so closing one leaves the others.
 use super::{
-    Of,
-    Client, ClientId, Cred, Error, Node, OpenId, OpenState, Opened, Request, Result, Session,
+    Client, ClientId, Cred, Error, Node, Of, OpenId, OpenState, Opened, Request, Result, Session,
     SetAttr, Stateid, Unique, attr,
     compound::{Ops, Results},
     decide::Class,

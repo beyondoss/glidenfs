@@ -558,9 +558,11 @@ fn after_the_loss(holder: &Path, theirs: &Path, open: Open) -> io::Result<()> {
     let on = |what: &str, e: io::Error| io::Error::other(format!("{what} after the loss: {e}"));
     idle.read_exact_at(&mut read, 0)
         .map_err(|e| on("an unrelated read", e))?;
-    check(|| format!("an unrelated file reads {read:?}"), &read == b"synced")?;
-    idle.sync_all()
-        .map_err(|e| on("an unrelated fsync", e))?;
+    check(
+        || format!("an unrelated file reads {read:?}"),
+        &read == b"synced",
+    )?;
+    idle.sync_all().map_err(|e| on("an unrelated fsync", e))?;
     for (file, name) in [
         (writer, theirs.join("writer")),
         (beside, theirs.with_extension("beside")),
@@ -572,10 +574,7 @@ fn after_the_loss(holder: &Path, theirs: &Path, open: Open) -> io::Result<()> {
             || format!("{name:?} has something else"),
             fs::read(&name)? == b"after!",
         )?;
-        check(
-            || format!("{name:?}: close"),
-            !close_fails(file)?,
-        )?;
+        check(|| format!("{name:?}: close"), !close_fails(file)?)?;
     }
     let fresh = holder.join("after-the-loss");
     fs::write(&fresh, b"plain")?;
@@ -1076,12 +1075,15 @@ fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
     locked.lock_shared()?;
     let closed = File::create(holder.join("closed"))?;
     let reopened = File::create(holder.join("reopened"))?;
+    // Open with a change and no lock.
+    let changed = File::create(holder.join("changed"))?;
     File::open(holder)?.sync_all()?;
     let (_held, within_holder) = within(holder)?;
     let cut = dir.join("cut");
     fs::write(&cut, b"")?;
     dirty.write_all_at(b"unsent", 0)?;
     reopened.write_all_at(b"unsent", 0)?;
+    changed.write_all_at(b"unsent", 0)?;
     drop(reopened);
     // The server never hears of this one, so there is no file to open again.
     fs::write(within_holder.join("unmade"), b"unsent")?;
@@ -1104,6 +1106,12 @@ fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
         || "open at the loss: close".into(),
         close_fails(dirty.try_clone()?)?,
     )?;
+    check(|| "a changed file: fsync".into(), eio(changed.sync_all()))?;
+    check(
+        || "a changed file: fsync again".into(),
+        eio(changed.sync_all()),
+    )?;
+    check(|| "a changed file: close".into(), close_fails(changed)?)?;
     let closed = File::open(holder.join("closed"))?;
     check(
         || "closed at the loss, opened again: fsync".into(),
@@ -1133,10 +1141,7 @@ fn lost_to_silence(dir: &Path, holder: &Path, other: &Path) -> io::Result<()> {
     folder.sync_all()?;
     println!("LENT the loss of a file never named is told once, to its folder");
     check(|| "a lost lock: fsync".into(), eio(locked.sync_all()))?;
-    check(
-        || "a lost lock: fsync again".into(),
-        eio(locked.sync_all()),
-    )?;
+    check(|| "a lost lock: fsync again".into(), eio(locked.sync_all()))?;
     drop(locked);
     println!("LENT the holder of a lost lock is told");
     after_the_loss(holder, other_folder, open)?;

@@ -7,8 +7,8 @@
 //! [`Owner::handles`]; both let go of what the ring no longer needs and wake
 //! the calls that may now be answered.
 use crate::{
-    nfs::{Client, Of},
     holder::{Draft, Owned},
+    nfs::{Client, Of},
     notices::Notices,
     platform::Counter,
     probe::{self, Point},
@@ -644,8 +644,7 @@ impl State {
             let change = change.and_then(Result::ok).map(|(_, change)| change);
             // What else an unreadable change touched is not known.
             self.taken.all |= change.is_none();
-            self.tree
-                .lose_change(node, change, &mut self.taken.nodes)?;
+            self.tree.lose_change(node, change, &mut self.taken.nodes)?;
         }
         Ok(())
     }
