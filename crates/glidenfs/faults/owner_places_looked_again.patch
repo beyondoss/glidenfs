@@ -1,0 +1,18 @@
+Every place is queued again each time something is found, so the lookup grows
+with the square of the log (audit 11 L11-3).
+server: owner::replay::tests::a_large_send_is_looked_up_once_a_place
+diff --git a/crates/glidenfs/src/owner/replay.rs b/crates/glidenfs/src/owner/replay.rs
+--- a/crates/glidenfs/src/owner/replay.rs
++++ b/crates/glidenfs/src/owner/replay.rs
+@@ -470,6 +470,11 @@ pub(crate) fn find(
+         if let Some(object) = look(id, place, resolved)? {
+             resolved.insert(id, object);
+             queue.extend(waiting.remove(&id).unwrap_or_default());
++            queue.extend(
++                places
++                    .iter()
++                    .flat_map(|(id, places)| places.iter().map(move |place| (*id, place))),
++            );
+         }
+     }
+     Ok(())

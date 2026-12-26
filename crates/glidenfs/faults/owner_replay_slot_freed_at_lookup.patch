@@ -1,0 +1,15 @@
+The slot is free once the names are looked up, though what they say is kept
+for the whole repeat (audit 11 L11-2).
+server: nfs::tests::owners::names::a_repeat_holds_its_slot_until_it_is_over
+diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
+--- a/crates/glidenfs/src/owner/apply.rs
++++ b/crates/glidenfs/src/owner/apply.rs
+@@ -197,7 +197,7 @@ impl Ownership {
+             table.held.release(owner);
+         } else {
+             table.replays.insert(owner, Some(Arc::new(recovery)));
+-            table.held.renew(owner, now);
++            table.held.release(owner);
+         }
+         Ok(handles)
+     }

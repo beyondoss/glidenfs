@@ -100,3 +100,7 @@ index_given_up_walk_resumes
 owner_failed_room_write_drops_flush
 owner_mark_past_a_small_block
 owner_names_slot_freed_in_lookup
+owner_replay_slot_freed_at_lookup
+owner_dropped_replay_unsaid
+owner_places_looked_again
+owner_held_not_looked_up

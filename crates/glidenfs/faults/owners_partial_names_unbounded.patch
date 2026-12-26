@@ -1,12 +1,13 @@
 server: nfs::tests::owners::names::partial_names_are_bounded_and_do_not_last
+diff --git a/crates/glidenfs/src/owner/mod.rs b/crates/glidenfs/src/owner/mod.rs
 --- a/crates/glidenfs/src/owner/mod.rs
 +++ b/crates/glidenfs/src/owner/mod.rs
-@@ -273,7 +273,7 @@
+@@ -278,7 +278,7 @@ impl Ownership {
              kept: Kept::default(),
              indexes: Indexes::default(),
              flushes: Vec::new(),
 -            held: Turns::new(held::NAMES_HELD),
 +            held: Turns::new(held::NAMES_HELD * 64),
              partial: HashMap::new(),
+             replays: HashMap::new(),
              sleepers: HashMap::new(),
-         };
