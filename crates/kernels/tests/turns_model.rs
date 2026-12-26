@@ -29,7 +29,7 @@ struct World {
     now: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Action {
     Ask(u8),
     Finish(u8),
