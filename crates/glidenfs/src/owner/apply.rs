@@ -9,6 +9,7 @@ use super::{
 use crate::{
     core::ObjectId,
     export::Export,
+    report::Counter,
     status::{DELAY, DQUOT, GRACE, INVAL, IO, NO_SPACE, SERVERFAULT, STALE},
     sync::lock,
     volume::{Lent, Placed, Placing, redo::Handles, redo::Recovering},
@@ -21,7 +22,10 @@ use glidenfs_kernels::ownership::{
     server::{Event, Reply},
 };
 use glidenfs_wire::owner as wire;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
+
+/// First pages of NAMES told to wait for others to finish.
+static NAMES_PUT_OFF: Counter = Counter::new();
 
 /// What a change the kernel tells to run does.
 enum Planned {
@@ -111,6 +115,17 @@ impl Ownership {
         };
         let log = self.log_of(owner)?;
         let mut made = log.lock()?;
+        // A log of one page is not held. Asked before anything is changed.
+        if !args.last {
+            let now = self.now();
+            if !lock(&self.table)?.held.claim(owner, principal, now) {
+                NAMES_PUT_OFF.bump(
+                    "owner_names_over_budget",
+                    &format_args!("owner {:032x}", owner.0),
+                );
+                return Err(DELAY);
+            }
+        }
         if args.before == 0 {
             made.recovery = None;
             made.repeat = None;
@@ -120,13 +135,29 @@ impl Ownership {
             return Ok(Vec::new());
         }
         let entries = std::mem::take(&mut made.names).into_entries();
+        let handles = self.recover_names(export, owner, caller.end, &lent, &entries, &mut made);
+        // Held until here: the entries are in memory as long.
+        lock(&self.table)?.held.release(owner);
+        handles
+    }
+
+    /// Look up what the log of `owner`, which ends at `end`, names and made.
+    fn recover_names(
+        &self,
+        export: &Export,
+        owner: OwnerId,
+        end: u64,
+        lent: &[(GrantId, Node)],
+        entries: &BTreeMap<u64, NameChange>,
+        made: &mut Made,
+    ) -> Result<Handles> {
         if !made.restored {
-            export.volume.restore_kept(owner.0, &mut made)?;
+            export.volume.restore_kept(owner.0, made)?;
         }
         // Before anything is repeated: what the mark says past the holder's log
         // is of changes that are gone.
         let mark = lock(&self.store)?
-            .mark_within(owner, Position(caller.end))
+            .mark_within(owner, Position(end))
             .map_err(|e| {
                 crate::report::report(format_args!("an owner's mark not read: {e}"));
                 IO
@@ -135,12 +166,12 @@ impl Ownership {
             core: &export.core,
             owners: self,
             owner: owner.0,
-            lent: &lent,
+            lent,
         };
         let (recovery, handles) =
             export
                 .volume
-                .recover(&recovering, &entries, &mut made, mark.position)?;
+                .recover(&recovering, entries, made, mark.position)?;
         made.repeat = Some(recovery.from);
         made.recovery = Some(Arc::new(recovery));
         Ok(handles)

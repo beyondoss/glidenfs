@@ -841,7 +841,9 @@ descriptors per export and two pipes per running process.
 the server does not start: each connection has a reader thread. `memory.max`
 (`MEMORY_BYTES`) of at least 1 GiB. Measured with one export: 400 KiB idle (and
 some 220 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
-lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. Writes
+lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. After a
+restart, up to 256 MiB of the names holders send can be
+held besides (see *The server's side of giving back*). Writes
 fill the rest with cached pages, up to the limit. The host's
 worst case is `MEMORY_BYTES` times the exports.
 
@@ -2336,6 +2338,14 @@ until a name in the folder moves or goes or the grant ends.
   from one owner, symlink targets included. A holder cannot have more: a byte of
   a name counts eight against its cap of 200 MiB. A log in which something is
   made in a folder before the folder is, is refused.
+* A log of more than one page of names is held until its last page, at most 8
+  such logs at once on an export and one for each sandbox
+  ([`held.rs`](crates/glidenfs/src/owner/held.rs)): under 256 MiB in all. A first
+  page past that is answered DELAY with nothing taken (`owner_names_over_budget`);
+  a later page is never refused, so whoever is let in can finish. One not
+  finished a lease after its first page is dropped (`owner_names_dropped`), and
+  its holder, told its count is wrong, starts again. Eight sandboxes together
+  that never finish can make the others wait, for as long as they keep at it.
 * A call from a client that has said no HELLO on the connection is refused
   STALE_CLIENTID.
 * META lists a lent folder in pages, a folder before what is in it.

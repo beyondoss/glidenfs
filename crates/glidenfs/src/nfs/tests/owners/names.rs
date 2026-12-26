@@ -1,0 +1,117 @@
+//! How many partial NAMES the server holds after a restart.
+use super::*;
+use crate::{owner::held::NAMES_HELD, status::INVAL};
+
+/// A first page past what is held waits, a later page does not, and whoever
+/// is let in finishes. What is not finished within a lease is dropped.
+#[test]
+fn partial_names_are_bounded_and_do_not_last() -> Result<()> {
+    let disk = crate::volume::ext4::Ext4::sized(96 << 30)?;
+    let mut fixture = Fixture::within(&disk.export(), None)?;
+    fixture._disk = Some(disk);
+    // One sandbox each, and one more of the first's.
+    let last = NAMES_HELD + 1;
+    let peer = |n: usize| {
+        100 + if n == last {
+            0
+        } else {
+            u32::try_from(n).unwrap_or(0)
+        }
+    };
+    let owner = |n: usize| (9 << 64) | n as u128;
+    let met = |fixture: &Fixture, n: usize| -> Result<(Client, Answer<wire::Hello>)> {
+        let mut client = fixture.client(peer(n), format!("holder{n}").as_bytes())?;
+        client.bindings.pusher = Some(Arc::new(Calls::default()));
+        let answer = fixture.hello(&mut client, owner(n), 1)?;
+        Ok((client, answer))
+    };
+    // The export root stays unlent, so each folder is a grant of its own.
+    for n in 0..=last {
+        fs::create_dir(fixture.root.join(format!("d{n}")))?;
+    }
+    let root = fixture
+        .export
+        .volume
+        .folder_chain(&fixture.export.core, &fixture.lent_handle()?)?;
+    fixture
+        .export
+        .owners
+        .as_deref()
+        .ok_or(ACCESS)?
+        .contend_for_test(root);
+    for n in 0..=last {
+        let (mut client, _) = met(&fixture, n)?;
+        let handle = fixture.handle_of(&format!("d{n}"))?;
+        let args = wire::GrantArgs {
+            session: wire::SessionId(client.session),
+            handle: Bytes(&handle),
+        };
+        let mut results = Output::default();
+        let answer: Answer<Option<wire::Granted>> = fixture.call(
+            &mut client,
+            procedure::GRANT,
+            &encoded(&args)?,
+            &mut results,
+        )?;
+        assert!(matches!(answer, Answer::Done(Some(_))), "{n}: {answer:?}");
+    }
+
+    let private = fixture.root.with_extension("private");
+    fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
+    let mut holders = Vec::new();
+    for n in 0..=last {
+        let (client, answer) = met(&fixture, n)?;
+        assert!(
+            matches!(answer, Answer::Done(wire::Hello::Restarted { .. })),
+            "{n}: {answer:?}"
+        );
+        holders.push(client);
+    }
+    // A page of `count` entries after `before`: the status, OK if taken.
+    let mut page = |n: usize, before: u32, end: bool, count: u32| -> Result<Status> {
+        let client = holders.get_mut(n).ok_or(SERVERFAULT)?;
+        let names = (before..before + count)
+            .map(|at| wire::Named {
+                at: wire::Seq(u64::from(at) + 1),
+                change: wire::Change::Drop {
+                    id: wire::Made(u64::from(at) + 1),
+                },
+            })
+            .collect();
+        let args = encoded(&wire::NamesArgs {
+            session: wire::SessionId(client.session),
+            before,
+            last: end,
+            names: wire::List::new(names).ok_or(SERVERFAULT)?,
+        })?;
+        let mut results = Output::default();
+        let answer: Answer<wire::NamesMade> =
+            fixture.call(client, procedure::NAMES, &args, &mut results)?;
+        Ok(match answer {
+            Answer::Done(_) => OK,
+            Answer::Refused(status) | Answer::Failed { status, .. } => status,
+        })
+    };
+
+    assert_eq!(page(0, 0, false, 1)?, OK);
+    assert_eq!(page(last, 0, false, 0)?, DELAY, "one sandbox holds one");
+    for n in 1..NAMES_HELD {
+        assert_eq!(page(n, 0, false, 0)?, OK, "{n}");
+    }
+    let ninth = NAMES_HELD;
+    assert_eq!(page(ninth, 0, false, 0)?, DELAY, "past the budget");
+    assert_eq!(page(ninth, 0, true, 0)?, OK, "one page holds nothing");
+    let owners = || fixture.export.owners.as_deref().ok_or(ACCESS);
+    owners()?.pass_for_test(Millis(45_000));
+    assert_eq!(page(0, 1, false, 1)?, OK, "a later page is never refused");
+    assert_eq!(page(1, 0, true, 0)?, OK);
+    assert_eq!(page(ninth, 0, false, 0)?, OK, "after one finished");
+
+    // A lease after the first page, whatever came since.
+    owners()?.pass_for_test(Millis(45_000));
+    owners()?.tick(&fixture.export);
+    assert_eq!(page(0, 2, false, 1)?, INVAL, "what was held is gone");
+    assert_eq!(page(0, 0, false, 1)?, OK);
+    assert_eq!(page(0, 0, true, 0)?, OK);
+    Ok(())
+}
