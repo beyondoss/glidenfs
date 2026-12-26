@@ -61,6 +61,23 @@ pub(super) fn after(attr: Attr, role: Role, change: &Change<'_>, time: Time) -> 
     attr
 }
 
+/// What is shown of the atime after the server, holding what `attr` says, has
+/// read the file. Its `relatime` leaves it after the last change of the data
+/// and the attributes; no later time is certain, and one later than the
+/// server's would go backwards when the grant goes. Never written there: that
+/// would move the change time, which a read does not.
+pub(super) fn atime_after_read(attr: &Attr) -> Time {
+    [attr.modified, attr.changed]
+        .into_iter()
+        .fold(attr.accessed, |latest, t| {
+            if (t.seconds, t.nanos) > (latest.seconds, latest.nanos) {
+                t
+            } else {
+                latest
+            }
+        })
+}
+
 /// The attributes after a write made at `time` that ends before byte `end`.
 pub(super) fn written(attr: Attr, end: u64, time: Time) -> Attr {
     let mut attr = touched(attr, time);

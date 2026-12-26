@@ -195,7 +195,7 @@ impl Mount {
         // Looked up once, and only if the server is asked.
         let opener = OnceCell::new();
         loop {
-            let (plan, mut data, handle) = {
+            let (plan, mut data, handle, mark) = {
                 let state = self.owner.state();
                 let attr = state
                     .tree
@@ -207,7 +207,9 @@ impl Mount {
                 let handle = state.named(node);
                 let served = handle.is_some();
                 let plan = state.owned.read(node, served, offset, &mut data)?;
-                (plan, data, handle)
+                // What the server holds now, before it is asked.
+                let mark = state.tree.mark(state.owned.holder().base);
+                (plan, data, handle, mark)
             };
             for range in &plan.server {
                 let at = |x: u64| usize::try_from(x - offset).unwrap_or(usize::MAX);
@@ -224,7 +226,11 @@ impl Mount {
                         .read_handle(cred, &handle.0, range.start, into)?;
                 }
             }
-            if !self.owner.state().owned.ring().stale(&plan) {
+            let mut state = self.owner.state();
+            if !state.owned.ring().stale(&plan) {
+                if handle.is_some() && !plan.server.is_empty() {
+                    state.tree.read_at_server(node, mark)?;
+                }
                 return Ok(Some(Reply::Data(data)));
             }
         }

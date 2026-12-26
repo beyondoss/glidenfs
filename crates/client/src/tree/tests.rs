@@ -126,6 +126,21 @@ fn records_and_ring_make_what_was_shown() -> io::Result<()> {
     Ok(())
 }
 
+/// The atime shown after a server read is never past what the server's
+/// `relatime` is sure to have reached: a unit test, case by case.
+#[test]
+fn a_server_read_shows_no_later_atime_than_the_last_change() {
+    let attr = |accessed, modified, changed| Attr {
+        accessed: at(accessed),
+        modified: at(modified),
+        changed: at(changed),
+        ..Attr::default()
+    };
+    assert_eq!(effect::atime_after_read(&attr(1, 5, 3)), at(5));
+    assert_eq!(effect::atime_after_read(&attr(1, 3, 7)), at(7));
+    assert_eq!(effect::atime_after_read(&attr(9, 5, 7)), at(9));
+}
+
 /// A node the program has open, or that unsent changes are about, is never the
 /// one dropped, and a full table says so to the program that asked: a unit
 /// test, because filling the mount's million records is not a test.
