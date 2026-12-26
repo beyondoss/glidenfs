@@ -347,8 +347,22 @@ impl Owned {
     /// and there are three times the rounds: what a holder left under an
     /// owner it gave up still has to come back.
     fn eventually(&self, from: &World, done: impl Fn(&World) -> bool) -> bool {
+        self.run(from, if self.0.calm { 3 } else { 1 }, done)
+    }
+
+    /// [`Self::eventually`] for what only a holder with a live lease gets. It
+    /// trusts its lease for two thirds of one after the request that
+    /// extended it was sent ([`holder::step`]), and the reply comes a round
+    /// after the request: with time passing every round each look would find
+    /// it just run out, whatever the holder does. Production renews with a
+    /// third of the lease left and hears back well inside it.
+    fn leased_eventually(&self, from: &World, done: impl Fn(&World) -> bool) -> bool {
+        self.run(from, 3, done)
+    }
+
+    /// The fair run, time passing every `slow`th round.
+    fn run(&self, from: &World, slow: usize, done: impl Fn(&World) -> bool) -> bool {
         let mut w = from.clone();
-        let slow = if self.0.calm { 3 } else { 1 };
         for round in 0..ROUNDS * slow {
             if done(&w) {
                 return true;
@@ -672,7 +686,7 @@ fn served(m: &Owned, w: &World) -> bool {
                     .any(|&kind| w.answer(&m.0, h, at, kind).1 == Answer::Wait)
             })
     };
-    let calls = (0..2).all(|h| !waits(w, h) || m.eventually(w, |w| !waits(w, h)));
+    let calls = (0..2).all(|h| !waits(w, h) || m.leased_eventually(w, |w| !waits(w, h)));
     // A folder taken back and still wanted is lent again once nobody else has
     // a use for anything.
     let wanted = |w: &World, h: usize| {
