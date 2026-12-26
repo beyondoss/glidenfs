@@ -1,0 +1,14 @@
+A new folder has the set-ID bits asked, unlike mkdir(2) and Linux nfsd.
+server: nfs::tests::volume::open::every_create_kind_takes_setgid_as_linux_does
+diff --git a/crates/glidenfs/src/volume/execute/objects.rs b/crates/glidenfs/src/volume/execute/objects.rs
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -161,7 +161,7 @@ fn settle(who: &AsCaller<'_>, pinned: &File, new: New<'_>, mode: Mode) -> Result
+         // SGID from a setgid parent (`inode_init_owner`), and Linux nfsd sets
+         // no mode after it. Even a redundant chmod can clear that SGID when
+         // the caller is outside its group.
+-        New::Directory => (mode - (Mode::SUID | Mode::SGID)) | (actual & Mode::SGID),
++        New::Directory => mode | (actual & Mode::SGID),
+         New::Special(_) => mode,
+     };
+     if actual != intended {
