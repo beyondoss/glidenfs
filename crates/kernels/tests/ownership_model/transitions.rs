@@ -1963,6 +1963,15 @@ impl World {
             takes: Takes::Write { offset: 0, len: 1 },
             keeps: false,
         };
+        // A call short of room marks the grant as going back and waits: the
+        // answer alone does not tell that from waiting for the server.
+        let gives_back = |w: &World, at: At| {
+            let (next, _) = w.answer(s, h, at, write);
+            next.grants
+                .iter()
+                .zip(&w.holders[h].h.grants)
+                .any(|(next, now)| next.recalled.is_some() && now.recalled.is_none())
+        };
         let last = events.len();
         let mut given_up = Vec::new();
         for (i, event) in events.into_iter().enumerate() {
@@ -1973,12 +1982,8 @@ impl World {
             if !exclusive(&Owned(*s), self) {
                 self.broken = Some("answered alone between the events of one answer");
             }
-            given_up.extend(
-                s.files[h]
-                    .iter()
-                    .copied()
-                    .filter(|&at| matches!(self.answer(s, h, at, write).1, Answer::After { .. })),
-            );
+            let files = s.files[h].iter().copied();
+            given_up.extend(files.filter(|&at| gives_back(self, at)));
         }
         if given_up
             .into_iter()
