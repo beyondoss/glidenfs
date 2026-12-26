@@ -2711,8 +2711,18 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   is the nearer of the two there, as it will be once given back.
 * **A server restart** gets a new session, and the opens and locks are
   reclaimed in grace. A request that may have run on the old server and is not
-  harmless to repeat answers `Indeterminate`. An open that cannot be reclaimed
-  is marked lost and counted.
+  harmless to repeat answers `Indeterminate`.
+* **A reclaim the server refuses** (NO_GRACE, RECLAIM_BAD, RECLAIM_CONFLICT: a
+  conflict ended the client, or this machine is a copy under a new name,
+  counted in `Counts::copies`) costs the locks and not the other opens
+  ([`reopen`](crates/kernels/src/reopen.rs), Verus). An open with a locked range
+  is marked lost and counted: another may have been given the range. An open
+  with none is opened again by its filehandle (CLAIM_FH, a new open, which
+  claims nothing) before its next use, not while the session is made, since the
+  server may first ask back a folder lent to this mount
+  (`Counts::reopened`). A file that is gone or may no longer be opened is
+  lost then. This is what Linux does after an expired lease. An open the
+  holder's own loss took stays lost either way, locked or not.
 * **Revoked state** is announced by SEQUENCE's status flags: the client tests
   its stateids, marks the lost opens and frees what was revoked.
 * **One connection** carries every slot's calls, matched by xid (the owner

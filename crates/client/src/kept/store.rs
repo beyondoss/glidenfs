@@ -197,6 +197,7 @@ impl<'a> Xdr<'a> for OpenRecord {
                 stateid.0.encode(out)?;
             }
             OpenState::Lost => out.word(2),
+            OpenState::Reopen => out.word(4),
             OpenState::Local { node, grant } => {
                 out.word(3);
                 out.quad(node);
@@ -223,6 +224,7 @@ impl<'a> Xdr<'a> for OpenRecord {
                 0 => OpenState::Pending,
                 1 => OpenState::Open(Stateid(x.fixed()?)),
                 2 => OpenState::Lost,
+                4 => OpenState::Reopen,
                 3 => OpenState::Local {
                     node: x.quad()?,
                     grant: x.quad()?,

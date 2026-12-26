@@ -181,6 +181,11 @@ pub struct Counts {
     pub recoveries: AtomicU64,
     /// Opens or locks the server revoked or would not give back.
     pub lost: AtomicU64,
+    /// Opens with no lock that the server would not give back, opened again.
+    pub reopened: AtomicU64,
+    /// Times this machine went on as a copy of another, under a name of its
+    /// own.
+    pub copies: AtomicU64,
     /// Opens of an earlier process that nobody waited for, and were closed.
     pub orphans: AtomicU64,
     /// Calls the server put off long enough to be said.

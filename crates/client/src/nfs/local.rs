@@ -101,7 +101,7 @@ impl Client {
     pub fn locks_of(&self, node: u64, handle: &[u8]) -> Vec<Locks> {
         let mut of = self.store.opens_if(&mut |state, theirs| match state {
             OpenState::Local { node: of, .. } => of == node,
-            OpenState::Open(_) => theirs == handle,
+            OpenState::Open(_) | OpenState::Reopen => theirs == handle,
             OpenState::Pending | OpenState::Lost => false,
         });
         of.retain(|open| !matches!(open.state, OpenState::Local { .. }) || !self.lost(open.id));

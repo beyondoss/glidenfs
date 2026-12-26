@@ -180,3 +180,5 @@ mut_ownership_room_not_returned
 mut_ownership_room_overtold
 mut_ownership_topup_unbounded
 mut_ownership_short_gives_back
+mut_reopen_a_locked_open
+mut_reopen_nothing

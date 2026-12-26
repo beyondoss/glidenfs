@@ -26,6 +26,7 @@ pub mod opcode;
 pub mod ownership;
 pub mod principal;
 pub mod range;
+pub mod reopen;
 pub mod reply;
 pub mod resume;
 pub mod session_replay;

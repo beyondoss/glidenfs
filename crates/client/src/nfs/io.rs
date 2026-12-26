@@ -59,17 +59,24 @@ impl Client {
     /// Fill `into` from `offset` of an open file; less only at its end.
     /// Nothing is read ahead: what is answered is as new as the call.
     pub fn read(&self, open: OpenId, offset: u64, into: &mut [u8]) -> Result<usize> {
-        let held = self.target(open)?;
-        self.read_at(&held, offset, into)
+        self.read_at(&|| self.target(open), offset, into)
     }
 
-    fn read_at(&self, held: &Target, offset: u64, into: &mut [u8]) -> Result<usize> {
+    /// `named` is asked for each send: a new session gives an open another
+    /// stateid.
+    fn read_at(
+        &self,
+        named: &dyn Fn() -> Result<Target>,
+        offset: u64,
+        into: &mut [u8],
+    ) -> Result<usize> {
+        let held = named()?;
         let most = self.limits()?.read;
         let mut filled = 0;
         while let Some(rest) = into.get_mut(filled..).filter(|rest| !rest.is_empty()) {
             let count = u32::try_from(rest.len()).unwrap_or(most).min(most);
             let at = offset.saturating_add(filled as u64);
-            let answer = self.call(&held.cred, || read_ops(held, at, count))?;
+            let answer = self.call(&held.cred, || read_ops(&named()?, at, count))?;
             let (data, end) = read_result(&answer)?;
             let copied = data.len().min(rest.len());
             if let (Some(to), Some(from)) = (rest.get_mut(..copied), data.get(..copied)) {
@@ -92,10 +99,12 @@ impl Client {
         offset: u64,
         into: &mut [u8],
     ) -> Result<usize> {
-        let held = Target {
-            handle: handle.to_vec(),
-            stateid: Stateid::default(),
-            cred: cred.clone(),
+        let held = || -> Result<Target> {
+            Ok(Target {
+                handle: handle.to_vec(),
+                stateid: Stateid::default(),
+                cred: cred.clone(),
+            })
         };
         self.read_at(&held, offset, into)
     }

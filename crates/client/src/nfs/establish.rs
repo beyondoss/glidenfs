@@ -9,7 +9,10 @@ use super::{
 };
 use crate::log;
 use crate::sync::lock;
-use glidenfs_kernels::opcode::OpCode;
+use glidenfs_kernels::{
+    opcode::OpCode,
+    reopen::{Refused, reclaim_refused},
+};
 use glidenfs_wire::{
     status::{BAD_SESSION, COMPLETE_ALREADY, DELAY, OK, STALE_CLIENT},
     xdr::{Input, Output, Status},
@@ -119,6 +122,10 @@ impl Client {
     pub fn copied(&self, owner: Vec<u8>) -> Result<()> {
         let mut session = lock(&self.session);
         *lock(&self.owner) = owner;
+        self.counts.copies.fetch_add(1, Ordering::Relaxed);
+        log(format_args!(
+            "this machine is a copy: it goes on under a name of its own"
+        ));
         if let Some(held) = session.as_mut() {
             lock(&self.disowned).push(held.id);
             held.reclaiming = true;
@@ -280,8 +287,8 @@ impl Client {
     /// not take back is marked lost, loudly.
     fn reclaim(&self, session: Session, mut open: Opened) -> Result<()> {
         match open.state {
-            // The server never had it.
-            OpenState::Lost | OpenState::Local { .. } => return Ok(()),
+            // The server never had it, or has it no more already.
+            OpenState::Lost | OpenState::Reopen | OpenState::Local { .. } => return Ok(()),
             // Its OPEN was never answered, and the server that had it is gone.
             OpenState::Pending => {
                 log(format_args!("open {}: dropped unanswered", open.id.0));
@@ -300,9 +307,21 @@ impl Client {
                     }
                 })?;
             }
-            Err(e @ Error::Status { .. }) => {
-                let why = format_args!("not reclaimed: {e}");
-                self.mark_lost(open.id, why);
+            Err(e @ Error::Status { op, status }) => {
+                let locked = open.locks.iter().any(|owner| !owner.held.is_empty());
+                // A lock that would not come back is a loss, whatever it said.
+                match reclaim_refused(status.0, locked) {
+                    Refused::Reopen if op == OpCode::Open => {
+                        self.store.change_open(open.id, &mut |now| {
+                            now.state = OpenState::Reopen;
+                            // Their stateids went with the client.
+                            now.locks.clear();
+                        })?;
+                    }
+                    Refused::Reopen | Refused::Lost => {
+                        self.mark_lost(open.id, format_args!("not reclaimed: {e}"));
+                    }
+                }
             }
             Err(e) => return Err(e),
         }

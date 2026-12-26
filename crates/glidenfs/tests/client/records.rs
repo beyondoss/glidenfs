@@ -231,3 +231,92 @@ fn revoked_state_is_marked_lost_when_the_server_says_so() -> Outcome {
     assert_eq!(one.counts.lost.load(Ordering::Relaxed), 1);
     Ok(())
 }
+
+// RFC 8881 §§8.4.2.1, 8.4.3: a client the server ended for a conflict has
+// nothing to reclaim. An open with no lock is asked for anew, as a new open
+// of the same file; one with a lock is lost, as is one whose file is gone.
+#[test]
+fn a_conflict_costs_a_client_its_locks_and_not_its_other_opens() -> Outcome {
+    let server = ShortLease::new("reopen", 3)?;
+    let one = client(server.address(), "lapses")?;
+    let me = me();
+    let root = volume(&one)?;
+    let open = |name: &[u8]| {
+        one.ask()
+            .open(&me, &root, name, Access::Both, How::Create(0o600))
+    };
+    let (locked, file) = open(b"f")?;
+    one.ask().lock(locked, LockOwner(1), FIRST_BYTES)?;
+    let (plain, _) = open(b"g")?;
+    one.write(plain, 0, b"kept")?;
+    let (removed, _) = open(b"h")?;
+    let (unused, _) = open(b"i")?;
+    std::thread::sleep(Duration::from_secs(5));
+    let two = client(server.address(), "takes")?;
+    let mut opening = two.ask();
+    let (other, _) = settled(|| opening.open_handle(&me, &file.handle, Access::Both))?;
+    let mut locking = two.ask();
+    settled(|| locking.lock(other, LockOwner(2), FIRST_BYTES))?;
+    let mut removing = two.ask();
+    settled(|| removing.remove(&me, &root, b"h"))?;
+
+    one.renew()?;
+    assert_eq!(one.counts.lost.load(Ordering::Relaxed), 1);
+    let mut back = [0; 4];
+    assert_eq!(one.read(plain, 0, &mut back)?, 4);
+    assert_eq!(&back, b"kept");
+    one.write(plain, 4, b" and more")?;
+    assert_eq!(one.counts.reopened.load(Ordering::Relaxed), 1);
+    one.ask().lock(plain, LockOwner(3), FIRST_BYTES)?;
+
+    let read = one.read(locked, 0, &mut back);
+    assert!(matches!(read, Err(Error::Lost)), "{read:?}");
+    let read = one.read(removed, 0, &mut back);
+    assert!(matches!(read, Err(Error::Lost)), "{read:?}");
+    assert_eq!(one.counts.lost.load(Ordering::Relaxed), 2);
+    // Never used since: there is nothing of it at the server to close.
+    one.ask().unlock(unused, LockOwner(1), FIRST_BYTES)?;
+    one.ask().close(unused)?;
+    for open in [plain, locked, removed] {
+        one.ask().close(open)?;
+    }
+    assert_eq!(one.counts.reopened.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+// A copy goes on under a name of its own, to which the server owes nothing:
+// the opens it inherited are opened again, but for the locked ones. The first
+// call after the copy is a LOCK, whose stateid must be the new client's.
+#[test]
+fn a_copy_keeps_its_unlocked_opens() -> Outcome {
+    let server = Server::new("copied")?;
+    let one = client(server.address(), "original")?;
+    let me = me();
+    let root = volume(&one)?;
+    let open = |name: &[u8]| {
+        one.ask()
+            .open(&me, &root, name, Access::Both, How::Create(0o600))
+    };
+    let (locked, _) = open(b"f")?;
+    one.ask().lock(locked, LockOwner(1), FIRST_BYTES)?;
+    let (plain, _) = open(b"g")?;
+    one.write(plain, 0, b"kept")?;
+    let (closed, _) = open(b"h")?;
+
+    one.copied(b"the-copy".to_vec())?;
+    let mut locking = one.ask();
+    settled(|| locking.lock(plain, LockOwner(2), FIRST_BYTES))?;
+    let mut back = [0; 4];
+    assert_eq!(one.read(plain, 0, &mut back)?, 4);
+    assert_eq!(&back, b"kept");
+    let lock = one.ask().lock(locked, LockOwner(1), FIRST_BYTES);
+    assert!(matches!(lock, Err(Error::Lost)), "{lock:?}");
+    one.ask().close(closed)?;
+    for open in [plain, locked] {
+        one.ask().close(open)?;
+    }
+    assert_eq!(one.counts.copies.load(Ordering::Relaxed), 1);
+    assert_eq!(one.counts.lost.load(Ordering::Relaxed), 1);
+    assert_eq!(one.counts.reopened.load(Ordering::Relaxed), 1);
+    Ok(())
+}

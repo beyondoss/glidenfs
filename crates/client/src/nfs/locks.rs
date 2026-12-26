@@ -217,6 +217,11 @@ impl Request<'_> {
     /// [`Request::unlock`], also under an open a loss took.
     fn unlock_any(&mut self, open: OpenId, owner: LockOwner, range: Range) -> Result<()> {
         let client = self.client;
+        // It holds nothing, and the server has nothing of it.
+        client.session()?;
+        if client.unopened(open) {
+            return Ok(());
+        }
         if client
             .view_any(open, |now, _| now.lock_stateid(owner))?
             .is_none()

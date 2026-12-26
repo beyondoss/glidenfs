@@ -99,6 +99,9 @@ pub enum OpenState {
     Open(Stateid),
     /// The server revoked it or would not give it back: it is gone.
     Lost,
+    /// The server ended the client that had it, and it held no lock: it is
+    /// opened again before its next use.
+    Reopen,
     /// Opened under a grant, without the server. Its owners of locks keep
     /// the holder's name for each in place of a stateid.
     Local {
