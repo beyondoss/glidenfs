@@ -1,9 +1,11 @@
 tests: room_is_promised_once
+diff --git a/crates/kernels/src/ownership/server/grant.rs b/crates/kernels/src/ownership/server/grant.rs
+index f3459d76..7bbd4d10 100644
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -234,7 +234,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
+@@ -325,7 +325,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
          Some(Reason::Revoked)
-     } else if listed(&s.sleeping, ask.owner) {
+     } else if listed_asleep(&s.sleeping, ask.owner) {
          Some(Reason::Sleeping)
 -    } else if offered.is_none() {
 +    } else if offered.is_none() && ask.free.blocks != ask.free.blocks {

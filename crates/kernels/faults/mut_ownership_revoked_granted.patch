@@ -1,13 +1,15 @@
 verus: refused
 tests: a_refusal_says_why
+diff --git a/crates/kernels/src/ownership/server/grant.rs b/crates/kernels/src/ownership/server/grant.rs
+index f3459d76..f6cb4623 100644
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -319,7 +319,7 @@
+@@ -321,7 +321,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
          ask.chain.len(),
      ) {
          Some(Reason::MaxGrants)
 -    } else if ask.revoked {
 +    } else if ask.revoked && !ask.revoked {
          Some(Reason::Revoked)
-     } else if listed(&s.sleeping, ask.owner) {
+     } else if listed_asleep(&s.sleeping, ask.owner) {
          Some(Reason::Sleeping)

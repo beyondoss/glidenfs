@@ -1,13 +1,15 @@
 tests: scenarios::pauses
+diff --git a/crates/kernels/src/ownership/server/access.rs b/crates/kernels/src/ownership/server/access.rs
+index 69d0400f..4a1fde86 100644
 --- a/crates/kernels/src/ownership/server/access.rs
 +++ b/crates/kernels/src/ownership/server/access.rs
-@@ -291,8 +291,7 @@
-     match event {
-         Event::WillSleep { owner } => {
-             s.sleeping = with(s.sleeping, owner);
+@@ -601,8 +601,7 @@ pub(super) fn platform(s: Server, event: Event, now: Millis) -> (result: (Server
+             let mut sleeping = woken(s.sleeping, owner, None);
+             sleeping.push(Sleeper { owner, boot });
+             s.sleeping = sleeping;
 -            s.recalled = recall_all(&s.grants, s.recalled, owner);
 -        },
 +                    },
          Event::Woke { owner } => {
-             s.sleeping = without(s.sleeping, owner);
+             s.sleeping = woken(s.sleeping, owner, None);
          },
