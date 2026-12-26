@@ -1,5 +1,5 @@
 Whose a lock is is read from its stateid: a server's lock ending in zeros is taken for the holder's.
-client: a_server_stateid_ending_in_zeros_is_the_servers
+client: nfs::local::tests::a_server_stateid_ending_in_zeros_is_the_servers
 diff --git a/crates/client/src/nfs/local.rs b/crates/client/src/nfs/local.rs
 --- a/crates/client/src/nfs/local.rs
 +++ b/crates/client/src/nfs/local.rs
