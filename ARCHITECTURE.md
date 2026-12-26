@@ -2429,8 +2429,10 @@ until a name in the folder moves or goes or the grant ends.
   ([`held.rs`](crates/glidenfs/src/owner/held.rs)): under 256 MiB in all. A first
   page past that is answered DELAY with nothing taken (`owner_names_over_budget`);
   a later page is never refused, so whoever is let in can finish. One not
-  finished a lease after its first page is dropped (`owner_names_dropped`), and
-  its holder, told its count is wrong, starts again.
+  finished a lease after its first page is dropped (`owner_names_dropped`),
+  whatever its owner is doing: the pages are kept beside the slots, not with the
+  owner's log, so dropping them waits for nobody. Its holder, told its count is
+  wrong, starts again.
   A sandbox told to wait is in line, once, and a slot that comes free goes to
   whoever has waited longest ([`turns.rs`](crates/kernels/src/turns.rs)); one
   dropped joins at the back. Its place is kept while it asks again within a

@@ -1,6 +1,7 @@
 //! How many partial NAMES the server holds after a restart.
 use super::*;
 use crate::{owner::held::NAMES_HELD, status::INVAL};
+use glidenfs_kernels::ownership::OwnerId;
 
 /// `sandboxes` sandboxes, each holding a folder of its own, and after them one
 /// more holder in the first's sandbox; then the server restarts and all of them
@@ -155,5 +156,29 @@ fn a_freed_slot_goes_to_who_waited() -> Result<()> {
     }
     assert_eq!(ask(NAMES_HELD - 1)?, DELAY, "the last is spoken for");
     assert_eq!(ask(ninth)?, OK);
+    Ok(())
+}
+
+/// A slot is taken back after a lease whatever its owner's log is doing, so one
+/// that keeps its log busy (SYNC after SYNC) keeps no slot, and what it had
+/// sent is gone (audit 9 N-2).
+#[test]
+fn a_busy_log_does_not_keep_its_slot() -> Result<()> {
+    let same_sandbox = NAMES_HELD + 1;
+    let (fixture, mut holders) = restarted(same_sandbox)?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    assert_eq!(page(&fixture, &mut holders, 0, 0, false, 1)?, OK);
+    owners.pass_for_test(Millis(90_000));
+    let log = owners.log_for_test(OwnerId(9 << 64))?;
+    let busy = crate::sync::lock(&log)?;
+    owners.tick(&fixture.export);
+    assert!(crate::sync::lock(&owners.table)?.partial.is_empty());
+    drop(busy);
+    let mut page = |n, before, end, count| page(&fixture, &mut holders, n, before, end, count);
+    assert_eq!(page(same_sandbox, 0, false, 0)?, OK, "the slot is free");
+    assert_eq!(page(same_sandbox, 0, true, 0)?, OK);
+    assert_eq!(page(0, 1, false, 1)?, INVAL, "what was held is gone");
+    assert_eq!(page(0, 0, false, 1)?, OK);
+    assert_eq!(page(0, 0, true, 0)?, OK);
     Ok(())
 }

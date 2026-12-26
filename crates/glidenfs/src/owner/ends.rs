@@ -2,7 +2,7 @@
 //! restart, send again the recalls that were not answered, and end the owners
 //! that have been silent too long (`ownership::expiry`). What the server had
 //! stays; what a holder had not sent is lost, and every end is reported.
-use super::{Ownership, replay::Names};
+use super::Ownership;
 use crate::{core::Core, report::Counter, sync::lock, xdr::Result};
 use crate::{core::ObjectId, export::Export};
 #[cfg(test)]
@@ -192,36 +192,25 @@ impl Ownership {
     }
 
     /// Drop the partial NAMES held for a lease: whoever still sends it is told
-    /// its count is wrong, and starts again from the first page.
+    /// its count is wrong, and starts again from the first page. Its log is not
+    /// asked for, so an owner that keeps it busy keeps no slot.
     fn drop_stale_names(&self) -> Result<()> {
         let now = self.now();
         let stale = {
-            let table = lock(&self.table)?;
-            table.held.stale(now, table.server.lease)
+            let mut table = lock(&self.table)?;
+            let lease = table.server.lease;
+            let stale = table.held.stale(now, lease);
+            for &owner in &stale {
+                table.held.release(owner);
+                table.partial.remove(&owner);
+            }
+            stale
         };
         for owner in stale {
-            // The log before the table. One that is busy waits a second.
-            let log = self.log_of(owner)?;
-            let Some(mut made) = log.try_lock()? else {
-                continue;
-            };
-            // Asked again: it may have finished and begun anew meanwhile.
-            let still = {
-                let mut table = lock(&self.table)?;
-                let lease = table.server.lease;
-                let still = table.held.stale(now, lease).contains(&owner);
-                if still {
-                    table.held.release(owner);
-                }
-                still
-            };
-            if still {
-                made.names = Names::default();
-                NAMES_DROPPED.bump(
-                    "owner_names_dropped",
-                    &format_args!("owner {:032x}: not finished in a lease", owner.0),
-                );
-            }
+            NAMES_DROPPED.bump(
+                "owner_names_dropped",
+                &format_args!("owner {:032x}: not finished in a lease", owner.0),
+            );
         }
         Ok(())
     }

@@ -92,3 +92,7 @@ index_moved_file_unlisted
 index_add_lost_in_a_walk
 index_removed_stays
 mark_room_left_out
+owners_busy_log_keeps_its_slot
+index_plain_name_unspoiled
+index_kept_file_unlisted
+index_given_up_walk_resumes
