@@ -223,10 +223,9 @@ fn restart_and_reconnect_with_room() {
 }
 
 /// The server restarts, and drops what it made of the names with the repeat
-/// under way and once more in the line for a slot: the holder is refused GRACE,
-/// says HELLO, sends them again, and every change runs once (audit 12 A12-1,
-/// N-2). The NAMES round itself is one step; its pages and lookup are not
-/// modelled.
+/// under way: the holder is refused GRACE, says HELLO, sends them again, and
+/// every change runs once (audit 12 A12-1, N-2). The NAMES round itself is one
+/// step; its pages and lookup are not modelled.
 #[test]
 fn a_repeat_dropped_part_way() {
     let scenario = Scenario {
@@ -237,12 +236,32 @@ fn a_repeat_dropped_part_way() {
         fsyncs: 1,
         restarts: 1,
         dropped_names: 1,
-        queued_names: 1,
         slow: true,
         eager: true,
         ..NOTHING
     };
     check(scenario, &[LOCAL, DURABLE, DROPPED]);
+}
+
+/// The server restarts, and the owner waits in line for a slot for its names
+/// while a plain client waits for its folder (audit 12 L12-2). Apart from the
+/// dropped repeat: only a waited-for grant has a clock for the line to hold,
+/// and there is none without somebody else.
+#[test]
+fn a_wait_in_line_for_names() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        plain: &[Use::Write(At::F)],
+        asked: 1,
+        writes: 1,
+        fsyncs: 1,
+        restarts: 1,
+        queued_names: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, SERVED]);
 }
 
 /// Pauses with and without the announcement; the holder's clock misses the

@@ -19,7 +19,11 @@
 //! server's sweep reads the grants and the opens: it is one step here, as it
 //! is under the owner's log.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Condvar, Mutex, PoisonError},
+    time::Duration,
+};
 
 mod scenarios;
 mod transitions;
@@ -1083,6 +1087,7 @@ const REBOOTED: &str = "a new boot holds durable changes";
 /// Explore `scenario`, require every rule to hold and every witness to be
 /// reached.
 fn check(scenario: Scenario, witnesses: &[&str]) {
+    let _turn = Turn::take();
     let checker = Owned(scenario)
         .checker()
         .threads(std::thread::available_parallelism().map_or(1, usize::from))
@@ -1113,6 +1118,36 @@ fn check(scenario: Scenario, witnesses: &[&str]) {
     assert!(broken.is_empty(), "a property is broken");
     assert!(unreached.is_empty(), "the scenario is vacuous");
     assert!(checker.state_count() < LIMIT, "the scenario did not close");
+}
+
+/// Scenarios explored at once. Each already works on every core, and holds its
+/// states until it ends: without a bound the test threads explore as many as
+/// there are cores, and together they do not fit a 32 GiB machine.
+const AT_ONCE: usize = 4;
+
+/// One of the [`AT_ONCE`] places, given back when dropped.
+struct Turn;
+
+static TURNS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+impl Turn {
+    fn take() -> Self {
+        let (taken, freed) = &TURNS;
+        let taken = taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut taken = freed
+            .wait_while(taken, |taken| *taken >= AT_ONCE)
+            .unwrap_or_else(PoisonError::into_inner);
+        *taken += 1;
+        Self
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let (taken, freed) = &TURNS;
+        *taken.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        freed.notify_one();
+    }
 }
 
 /// A scenario that grows past this has lost its bound.
