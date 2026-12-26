@@ -44,15 +44,18 @@ pub open spec fn needs(index: Indexed) -> bool {
     !index.complete || index.holds
 }
 
+/// Whether `node` is one of `places`.
 pub open spec fn placed(places: Seq<Node>, node: Seq<NodeId>) -> bool {
     exists|k: int| 0 <= k < places.len() && (#[trigger] places[k])@ == node
 }
 
+/// Whether some grant at `node` needs its file taken to lie under it.
 pub open spec fn needed_at(grants: Seq<Grant>, index: Seq<Indexed>, node: Seq<NodeId>) -> bool {
     exists|i: int|
         0 <= i < grants.len() && needs(#[trigger] index[i]) && grants[i].node@ == node
 }
 
+/// Whether every grant needs its file taken to lie under it.
 pub open spec fn all_need(index: Seq<Indexed>) -> bool {
     forall|i: int| 0 <= i < index.len() ==> needs(#[trigger] index[i])
 }
