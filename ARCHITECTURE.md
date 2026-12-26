@@ -2632,7 +2632,9 @@ of length of an open file reaches past the grant. It is counted and logged
    tree and parked calls. Nothing under it touches the network.
 3. Inside that, the lock of the kept NFS records, and the mount's `opens`.
 
-The mount's other maps (`notes`, `listings`, `asked`) are leaves. `filling` is
+The mount's `programs` (who holds and who waits for a lock) is taken after the
+owner's lock and before the kept records'. The mount's other maps (`notes`,
+`listings`, `asked`) are leaves. `filling` is
 held while one lent folder's names are read from the server, so that two calls
 do not read them twice; it is the one lock held over the network.
 
@@ -2646,6 +2648,23 @@ backwards when the grant goes. Nothing is logged or sent, because setting an
 atime would move the ctime. So a lent mount shows no move for a file with a
 change still on its way, nor for the day-old rule, until the grant goes.
 Listing a lent folder does not move its atime there.
+
+**Record locks** answer as the Linux NFS client does, whose own kernel keeps
+them for the programs of one machine; here the mount does
+([`waits.rs`](crates/client/src/mount/waits.rs)).
+
+- An owner's locks of a file are one set under every open: a lock or unlock
+  through one open cuts the same bytes from what the others record.
+- F_GETLK asks the mount's own holders first, then the server. It names the
+  lowest lock in the way, touching runs of one kind joined, with the process
+  that took it. Another sandbox's lock has pid 0, as on Linux, and so does one
+  taken before a restart of the client's worker.
+- F_SETLKW fails with EDEADLK where the wait would close a circle of this
+  mount's owners. A circle through another sandbox is not seen, as on Linux.
+  `flock` waits are not looked into. A circle of OFD locks alone is refused
+  too, where Linux waits: the kernel's request does not say which it is.
+- A `close` does not fail because another thread of the process, closing its
+  own open at once, already took the lock's stateid with it.
 
 **What this mount does not do**, though the Linux NFS client does:
 

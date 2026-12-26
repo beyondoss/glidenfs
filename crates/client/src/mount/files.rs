@@ -1,7 +1,12 @@
 //! Opens, data, listings and locks of files that are not owned. Data is
 //! written stable, so nothing is kept here that a restarted server could lose
 //! and fsync has only the log to wait for.
-use super::{Asked, Handled, Mount, Reply, Served, Step, attr, held, pages::Last, rule::Forgotten};
+use super::{
+    Asked, Handled, Mount, Reply, Served, Step, attr, held,
+    pages::Last,
+    rule::Forgotten,
+    waits::{self, Want},
+};
 use crate::{
     cache,
     fuse::{Lock, LockKind, reply},
@@ -44,12 +49,12 @@ pub(super) fn range(lock: Lock) -> Range {
 /// The kernel's largest offset: a lock to the end of the file.
 const OFFSET_MAX: u64 = u64::MAX >> 1;
 
-/// F_GETLK's answer to `asked`: the lock in the way, with its own kind and
-/// bytes, or that there is none. A program that is told of a write lock where
+/// F_GETLK's answer to `asked`: the lock in the way, with its own kind, bytes
+/// and process (0 where not known), or that there is none. A program that is told of a write lock where
 /// there is a read lock gives up (SQLite opening its shared memory).
-pub(super) fn answered(asked: Lock, held: Option<Range>) -> Lock {
+pub(super) fn answered(asked: Lock, held: Option<(Range, u32)>) -> Lock {
     match held {
-        Some(held) => Lock {
+        Some((held, pid)) => Lock {
             start: held.lo,
             end: held.hi.min(OFFSET_MAX),
             kind: if held.write {
@@ -57,7 +62,7 @@ pub(super) fn answered(asked: Lock, held: Option<Range>) -> Lock {
             } else {
                 LockKind::Read
             },
-            pid: 0,
+            pid,
         },
         None => Lock {
             kind: LockKind::Unlock,
@@ -291,6 +296,44 @@ impl Mount {
         Ok(Reply::Data(reply::statfs(space).to_vec()))
     }
 
+    /// What this mount's own programs hold in the way of `owner` having
+    /// `asked` of `node`: under an open answered here, or under one the server
+    /// has. Lowest first.
+    pub(super) fn in_the_way(
+        &self,
+        state: &State,
+        node: NodeId,
+        owner: LockOwner,
+        asked: Range,
+    ) -> Vec<(LockOwner, Range)> {
+        let handle = state.named(node);
+        let handle = handle.as_ref().map_or(&[][..], |h| &h.0[..]);
+        waits::in_the_way(self.client.locks_of(node.0, handle), owner, asked)
+    }
+
+    /// The first of [`Mount::in_the_way`], with its process.
+    pub(super) fn held_here(
+        &self,
+        state: &State,
+        node: NodeId,
+        owner: LockOwner,
+        asked: Range,
+    ) -> Option<(Range, u32)> {
+        let found = self.in_the_way(state, node, owner, asked);
+        let (holder, held) = *found.first()?;
+        Some((held, crate::sync::lock(&self.programs).pid(holder)))
+    }
+
+    /// Whether request `unique` may wait for `want`: not if this mount's
+    /// programs would then wait for each other for ever.
+    pub(super) fn may_wait(&self, state: &State, unique: u64, want: Want) -> bool {
+        let holders = |want: &Want| -> Vec<LockOwner> {
+            let found = self.in_the_way(state, want.node, want.owner, want.range);
+            found.into_iter().map(|(owner, _)| owner).collect()
+        };
+        crate::sync::lock(&self.programs).wait(unique, want, holders)
+    }
+
     pub(super) fn getlk(
         &self,
         asked: &Asked<'_, '_>,
@@ -298,9 +341,19 @@ impl Mount {
         owner: u64,
         lock: Lock,
     ) -> Handled {
-        let held = self
-            .client
-            .test_lock(OpenId(file), LockOwner(owner), range(lock))?;
+        let (id, owner) = (OpenId(file), LockOwner(owner));
+        // This mount's own first, as the Linux NFS client asks its kernel
+        // before the server: only those have a process to name.
+        let mut held = if self.client.lost(id) {
+            None
+        } else {
+            let state = self.owner.state();
+            self.held_here(&state, asked.node, owner, range(lock))
+        };
+        if held.is_none() {
+            let theirs = self.client.test_lock(id, owner, range(lock))?;
+            held = theirs.map(|theirs| (theirs, 0));
+        }
         if held.is_some() && self.closing(asked) {
             return Err(Step::Again);
         }
@@ -311,8 +364,8 @@ impl Mount {
         &self,
         asked: &mut Asked<'_, '_>,
         file: u64,
-        owner: u64,
-        lock: Lock,
+        (owner, lock): (u64, Lock),
+        flock: bool,
         wait: bool,
     ) -> Handled {
         let (id, owner) = (OpenId(file), LockOwner(owner));
@@ -336,17 +389,32 @@ impl Mount {
             return Ok(Reply::Data(Vec::new()));
         }
         match asked.once.lock(id, owner, range(lock)) {
-            Ok(()) => Err(Step::Pages {
-                node: asked.node,
-                grown: self.grown(asked),
-                then: Forgotten::Locked,
-                drop_pages: true,
-            }),
+            Ok(()) => {
+                crate::sync::lock(&self.programs).locked(file, owner, lock.pid);
+                Err(Step::Pages {
+                    node: asked.node,
+                    grown: self.grown(asked),
+                    then: Forgotten::Locked,
+                    drop_pages: true,
+                })
+            }
             Err(nfs::Error::Status { status, .. }) if status == glidenfs_wire::status::DENIED => {
-                if wait || self.closing(asked) {
+                if self.closing(asked) {
+                    return Err(Step::Again);
+                }
+                if !wait {
+                    return Ok(Reply::Fail(Errno::AGAIN));
+                }
+                // `flock` waits are not looked into, as on Linux.
+                let want = Want {
+                    owner,
+                    node: asked.node,
+                    range: range(lock),
+                };
+                if flock || self.may_wait(&self.owner.state(), asked.unique, want) {
                     Err(Step::Again)
                 } else {
-                    Ok(Reply::Fail(Errno::AGAIN))
+                    Ok(Reply::Fail(Errno::DEADLK))
                 }
             }
             Err(e) => Err(e.into()),

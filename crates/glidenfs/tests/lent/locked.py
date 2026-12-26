@@ -12,6 +12,7 @@ import resource
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 GUARD, ALWAYS = 0, 100
@@ -447,7 +448,91 @@ def closed(path):
     told(wrong)
 
 
+def records(path):
+    """Record locks as Linux keeps them: F_GETLK names the process and the
+    joined run, two processes waiting for each other get EDEADLK, and no
+    close fails for locks another thread's close already let go."""
+    wrong = []
+    fd = os.open(path, os.O_RDWR)
+
+    def lock(on, how, kind, start, length):
+        flock = struct.pack("hhqqi4x", kind, os.SEEK_SET, start, length, 0)
+        return struct.unpack("hhqqi4x", fcntl.fcntl(on, how, flock))
+
+    def child(work):
+        pid = os.fork()
+        if pid == 0:
+            os._exit(work())
+        return pid
+
+    second = os.open(path, os.O_RDWR)
+    lock(fd, fcntl.F_SETLK, fcntl.F_WRLCK, 10, 5)
+    lock(second, fcntl.F_SETLK, fcntl.F_WRLCK, 15, 5)
+    lock(fd, fcntl.F_SETLK, fcntl.F_RDLCK, 1, 5)
+    holder = os.getpid()
+
+    def asks():
+        got = [lock(fd, fcntl.F_GETLK, fcntl.F_WRLCK, at, 0) for at in (0, 6)]
+        said = [(kind, start, length, pid) for kind, _, start, length, pid in got]
+        want = [(fcntl.F_RDLCK, 1, 5, holder), (fcntl.F_WRLCK, 10, 10, holder)]
+        if said != want:
+            print(f"LOCKED in the way: {said}, want {want}", flush=True)
+        return said != want
+
+    same(wrong, "the asker", os.waitpid(child(asks), 0)[1], 0)
+    lock(fd, fcntl.F_SETLK, fcntl.F_UNLCK, 0, 0)
+
+    ready, go = os.pipe(), os.pipe()
+    lock(fd, fcntl.F_SETLK, fcntl.F_WRLCK, 100, 1)
+
+    def waits():
+        lock(fd, fcntl.F_SETLK, fcntl.F_WRLCK, 101, 1)
+        os.write(ready[1], b"r")
+        try:
+            lock(fd, fcntl.F_SETLKW, fcntl.F_WRLCK, 100, 1)
+        except OSError as e:
+            return 2 if e.errno == errno.EDEADLK else 1
+        return 0
+
+    other = child(waits)
+    os.read(ready[0], 1)
+    time.sleep(1.0)
+    refused = False
+    try:
+        lock(fd, fcntl.F_SETLKW, fcntl.F_WRLCK, 101, 1)
+    except OSError as e:
+        same(wrong, "the circle", e.errno, errno.EDEADLK)
+        refused = True
+    lock(fd, fcntl.F_SETLK, fcntl.F_UNLCK, 0, 0)
+    ended = os.waitpid(other, 0)[1] >> 8
+    # One of the two is refused, whichever closed the circle.
+    same(wrong, "refused once", (refused, ended) in ((True, 0), (False, 2)), True)
+    os.close(second)
+    os.close(fd)
+
+    failed = []
+
+    def turns(at):
+        for _ in range(100):
+            try:
+                mine = os.open(path, os.O_RDWR)
+                lock(mine, fcntl.F_SETLKW, fcntl.F_WRLCK, at, 8)
+                os.close(mine)
+            except OSError as e:
+                failed.append(e)
+                return
+
+    threads = [threading.Thread(target=turns, args=(at * 4,)) for at in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    same(wrong, "closes", [str(e) for e in failed], [])
+    told(wrong)
+
+
 commands = {
+    "records": records,
     "closed": closed,
     "held": held,
     "ask": ask,

@@ -9,6 +9,7 @@ mod own;
 mod pages;
 mod replay;
 mod rule;
+mod waits;
 mod worker;
 
 pub use crate::platform::{Platform, Snapshots, VMCLOCK};
@@ -172,6 +173,8 @@ pub struct Mount {
     notes: Mutex<HashMap<u64, rule::Note>>,
     /// Each RELEASE not yet answered: its number and its file.
     releases: Mutex<BTreeMap<u64, NodeId>>,
+    /// Who holds and who waits for the programs' locks ([`waits`]).
+    programs: Mutex<waits::Programs>,
     /// Each open the server has, by its file handle.
     opens: Mutex<HashMap<u64, Served>>,
     /// The verifier of each folder that is being listed.
@@ -212,6 +215,7 @@ impl Mount {
             mount,
             notes: Mutex::default(),
             releases: Mutex::default(),
+            programs: Mutex::default(),
             opens: Mutex::default(),
             listings: Mutex::default(),
             later: OnceLock::new(),
@@ -510,6 +514,7 @@ impl Mount {
     /// over, its entry may leave the ring, and what it wanted is asked for.
     fn answered(&self, unique: u64) {
         lock(&self.releases).remove(&unique);
+        lock(&self.programs).done(unique);
         self.cross_done(unique);
         if let Err(e) = self.owner.answered(unique) {
             log(format_args!(
@@ -547,6 +552,14 @@ impl Mount {
         } = call
         {
             return self.by_id(asked, name);
+        }
+        if let Call::Release {
+            directory: false,
+            handle,
+            ..
+        } = call
+        {
+            lock(&self.programs).closed(handle);
         }
         match self.own(asked, &call)? {
             Some(reply) => Ok(reply),
@@ -645,9 +658,9 @@ impl Mount {
                 handle,
                 owner,
                 lock,
+                flock,
                 wait,
-                ..
-            } => self.setlk(asked, handle, owner, lock, wait)?,
+            } => self.setlk(asked, handle, (owner, lock), flock, wait)?,
             // Our server has no extended attributes, and the kernel stops
             // asking; it does the rest itself or says it cannot.
             Call::Setxattr { .. }
