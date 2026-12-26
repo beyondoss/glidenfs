@@ -182,3 +182,4 @@ mut_ownership_topup_unbounded
 mut_ownership_short_gives_back
 mut_reopen_a_locked_open
 mut_reopen_nothing
+ownership_index_room_no_half

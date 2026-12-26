@@ -1,0 +1,16 @@
+One sandbox takes the whole index budget, and the others have none.
+verus: refused
+tests: one_principal_has_at_most_half_of_the_index_room
+diff --git a/crates/kernels/src/ownership/parents.rs b/crates/kernels/src/ownership/parents.rs
+index cd805020..cbdded70 100644
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -189,7 +189,7 @@ pub fn index_room(total: usize, own: usize, budget: usize) -> (result: usize)
+         result > 0 <==> total < budget && own < budget / 2,
+ {
+     let all = budget.saturating_sub(total);
+-    let mine = (budget / 2).saturating_sub(own);
++    let mine = budget.saturating_sub(own);
+     if all < mine {
+         all
+     } else {

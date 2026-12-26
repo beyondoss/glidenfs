@@ -1,0 +1,15 @@
+A plain name anywhere costs a holder every index it has.
+server: nfs::tests::owners::indexed::a_plain_name_outside_the_folder_keeps_the_index
+diff --git a/crates/glidenfs/src/owner/index.rs b/crates/glidenfs/src/owner/index.rs
+index 65da003c..72d014e2 100644
+--- a/crates/glidenfs/src/owner/index.rs
++++ b/crates/glidenfs/src/owner/index.rs
+@@ -186,7 +186,7 @@ impl Ownership {
+         let Table {
+             server, indexes, ..
+         } = &mut *table;
+-        let under = |g: &&Grant| folder.is_empty() || is_covered(&g.node, folder);
++        let under = |g: &&Grant| folder.is_empty() || !g.node.is_empty() || is_covered(&g.node, folder);
+         for grant in server.grants.iter().filter(|g| g.owner == owner).filter(under) {
+             let over = Index {
+                 principal: grant.principal,
