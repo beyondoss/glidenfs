@@ -149,7 +149,10 @@ impl Client {
     /// [`Error::Indeterminate`]. A payload over the server's `maxwrite` goes
     /// in parts, between which another's append may land.
     /// [`Error::Later`]: nothing of it ran; append it again after a pause.
-    pub fn append(&self, open: OpenId, data: &[u8]) -> Result<()> {
+    ///
+    /// Answers how much was appended: less than all of `data` when the server
+    /// took some parts and would not take the rest in time.
+    pub fn append(&self, open: OpenId, data: &[u8]) -> Result<usize> {
         let most = self.limits()?.write as usize;
         let mut backoff = Backoff::new(self.patience);
         let mut rest = data;
@@ -170,7 +173,7 @@ impl Client {
                     rest = rest.get(count..).unwrap_or_default();
                     if rest.is_empty() {
                         self.check_revoked();
-                        return Ok(());
+                        return Ok(data.len());
                     }
                     continue;
                 }
@@ -184,8 +187,12 @@ impl Client {
                 // Part of it is written: the rest is waited for here.
                 Finished::Later(_) | Finished::Again => {}
             }
+            // Every way here, the part just sent did not run.
             if !backoff.wait() {
-                return Err(Error::Unreachable(None));
+                return match data.len() - rest.len() {
+                    0 => Err(Error::Unreachable(None)),
+                    appended => Ok(appended),
+                };
             }
         }
     }

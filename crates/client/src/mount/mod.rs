@@ -19,7 +19,7 @@ use caller::Caller;
 
 use crate::{
     cache,
-    fuse::{self, Call, Notifier, Request, reply},
+    fuse::{self, Call, Header, Notifier, Request, reply},
     log,
     nfs::{self, Client, Cred, Unique},
     owner::Owner,
@@ -29,7 +29,7 @@ use crate::{
     syncer,
     tree::{self, Handle, ROOT},
 };
-use glidenfs_kernels::ownership::{GrantId, NodeId, holder::WriteBack};
+use glidenfs_kernels::ownership::{NodeId, holder::WriteBack};
 use glidenfs_wire::attr::Attr;
 use rustix::io::Errno;
 use std::{
@@ -206,7 +206,7 @@ impl Mount {
         let locals = client.locals();
         // Which places its grants have taken is counted again from the opens
         // kept: a worker may have died between an open and its count.
-        let held = locals.iter().map(|open| GrantId(open.grant)).collect();
+        let held = locals.iter().map(|open| open.grant).collect();
         let event = glidenfs_kernels::ownership::holder::Event::Opens { held };
         owner.event(event, owner.clock())?;
         let mount = Arc::new(Self {
@@ -230,7 +230,7 @@ impl Mount {
             // The tree's count of opens is memory: say again what is kept. One
             // whose create was never logged has no node, and runs again.
             for open in locals {
-                let node = NodeId(open.node);
+                let node = open.node;
                 if state.tree.attr(node).is_some() {
                     state.tree.opened(node, open.id.0)?;
                 }
@@ -263,11 +263,11 @@ impl Mount {
             let Some(mount) = weak.upgrade() else {
                 return;
             };
-            let unique = waiting.unique();
+            let header = waiting.header();
             match waiting.resume() {
                 Some(request) => mount.run(request),
                 // Its program gave up, and it has been answered.
-                None => mount.answered(unique),
+                None => mount.answered(header),
             }
         })?;
         let pages = pages::Pages::start(&notifier, &later)?;
@@ -328,11 +328,11 @@ impl Mount {
         self.owner.serving(unique);
         let Some(call) = request.call() else {
             request.fail(Errno::NOSYS);
-            return self.answered(unique);
+            return self.answered(header);
         };
         if let Some(reply) = self.of_a_sync(header.pid, &call) {
             request.reply(&reply);
-            return self.answered(unique);
+            return self.answered(header);
         }
         let ran = || self.ran(unique);
         let mut asked = Asked {
@@ -396,7 +396,7 @@ impl Mount {
                     Reply::Nothing => request.done(),
                 }
                 probe::at(Point::Replied, unique);
-                self.answered(unique);
+                self.answered(header);
                 self.clear_if_done();
             }
             Step::Park { seen } => {
@@ -418,7 +418,7 @@ impl Mount {
                 // leave the lock held, or not let go: only a kill does, and
                 // the program's close lets go.
                 let Some(waiting) = request.wait_until_killed() else {
-                    return self.answered(unique);
+                    return self.answered(header);
                 };
                 match self.pages.get() {
                     Some(pages) => pages.forget(pages::Forget {
@@ -447,7 +447,7 @@ impl Mount {
                     (kept.put_off, kept.told) = (note.put_off, note.told);
                 });
                 let Some(waiting) = request.wait() else {
-                    return self.answered(unique);
+                    return self.answered(header);
                 };
                 if let Some(later) = self.later.get() {
                     later.after(pause(tries), told, waiting, free);
@@ -494,13 +494,13 @@ impl Mount {
     }
 
     fn park(&self, request: Request, seen: u64) {
-        let unique = request.unique();
+        let header = request.header();
         let Some(later) = self.later.get().cloned() else {
             request.fail(Errno::IO);
-            return self.answered(unique);
+            return self.answered(header);
         };
         let Some(waiting) = request.wait() else {
-            return self.answered(unique);
+            return self.answered(header);
         };
         let again = later.clone();
         let wake = Box::new(move || again.wake(waiting));
@@ -512,9 +512,16 @@ impl Mount {
 
     /// The program has its answer to `unique`: its request at the server is
     /// over, its entry may leave the ring, and what it wanted is asked for.
-    fn answered(&self, unique: u64) {
-        lock(&self.releases).remove(&unique);
-        lock(&self.programs).done(unique);
+    fn answered(&self, asked: Header) {
+        let unique = asked.unique;
+        // Only these can have an entry: no other request takes either lock.
+        match asked.opcode {
+            fuse::opcode::RELEASE => {
+                lock(&self.releases).remove(&unique);
+            }
+            fuse::opcode::SETLKW => lock(&self.programs).done(unique),
+            _ => {}
+        }
         self.cross_done(unique);
         if let Err(e) = self.owner.answered(unique) {
             log(format_args!(
@@ -718,7 +725,7 @@ impl fuse::Filesystem for Mount {
         self.run(request);
     }
 
-    fn refused(&self, unique: u64) {
-        self.answered(unique);
+    fn refused(&self, header: Header) {
+        self.answered(header);
     }
 }

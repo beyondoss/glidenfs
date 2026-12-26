@@ -857,11 +857,6 @@ impl Tree {
         self.nodes.get(&node).is_some_and(|known| known.told)
     }
 
-    /// Whether `node` is kept after FORGET.
-    pub fn is_kept(&self, node: NodeId) -> bool {
-        self.kept.contains(&node)
-    }
-
     /// The server's handle of a node whose id was counted here, not made from
     /// the log: it has had it since its first reply.
     pub fn counted_handle(&self, node: NodeId) -> Option<Handle> {
@@ -1086,7 +1081,10 @@ impl Tree {
                 let made = matches!(new, glidenfs_wire::owner::New::Folder {});
                 [role(parent, i8::from(made)), None]
             }
-            Change::Write { .. } | Change::Setattr { .. } | Change::Drop { .. } => [None, None],
+            Change::Write { .. }
+            | Change::Setattr { .. }
+            | Change::Drop { .. }
+            | Change::Skipped {} => [None, None],
         };
         let mut all = vec![(object, Role::Object)];
         all.extend(folders.into_iter().flatten());

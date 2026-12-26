@@ -500,11 +500,11 @@ impl Mount {
             if self.client.lost(open.id) {
                 return false;
             }
-            let names = state.tree.named_chains(NodeId(open.node));
+            let names = state.tree.named_chains(open.node);
             // Locks on a file of several names go with the first grant given
             // back, and their opens with them.
             match names.as_slice() {
-                [] => open.grant == number.0,
+                [] => open.grant == number,
                 [one] => is_covered(node, one),
                 many => many.iter().any(|chain| is_covered(node, chain)) || !open.locks.is_empty(),
             }
@@ -520,10 +520,10 @@ impl Mount {
         };
         let mut adoption = Adoption::default();
         for open in self.under(&state, number, node) {
-            let of = NodeId(open.node);
+            let of = open.node;
             let file = state
                 .named(of)
-                .map_or(File::Made(Made(open.node)), File::Held);
+                .map_or(File::Made(Made(open.node.0)), File::Held);
             adoption.opens.push(LocalOpen {
                 id: open.id.0,
                 file,
@@ -550,13 +550,13 @@ impl Mount {
             let Some(local) = self.client.local(id) else {
                 continue;
             };
-            let handle = self.owner.state().tree.handle(NodeId(local.node));
+            let handle = self.owner.state().tree.handle(local.node);
             let handle =
                 handle.ok_or_else(|| io::Error::other("an adopted file with no handle"))?;
             self.client
                 .adopted_open(id, open.stateid, &handle.0)
                 .map_err(io::Error::other)?;
-            lock(&self.opens).insert(open.id, Served::of(NodeId(local.node)));
+            lock(&self.opens).insert(open.id, Served::of(local.node));
         }
         for locks in page.locks.iter() {
             self.client

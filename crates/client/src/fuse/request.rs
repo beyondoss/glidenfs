@@ -300,20 +300,20 @@ impl Request {
         self.recovered
     }
 
-    /// What [`Request::note`] kept for this request, in this server or one
-    /// that died.
-    pub fn noted(&self) -> Option<u64> {
-        let noted = self.slot.as_ref()?.notes().noted.load(Ordering::Relaxed);
-        noted.checked_sub(1)
+    /// What [`Request::set_in_flight`] last said of this request, in this
+    /// server or one that died.
+    pub fn was_in_flight(&self) -> bool {
+        let slot = self.slot.as_ref();
+        slot.is_some_and(|slot| slot.notes().in_flight.load(Ordering::Relaxed) != 0)
     }
 
-    /// Keep a choice made for this request, before anything that depends on
-    /// it is done.
-    pub fn note(&self, value: u64) {
+    /// Say, before it is sent, that what must not be done twice is on its way,
+    /// or that it did not run.
+    pub fn set_in_flight(&self, in_flight: bool) {
         if let Some(slot) = &self.slot {
             slot.notes()
-                .noted
-                .store(value.saturating_add(1), Ordering::Release);
+                .in_flight
+                .store(u64::from(in_flight), Ordering::Release);
         }
     }
 
@@ -403,6 +403,11 @@ impl Waiting {
     /// The kernel's name for the request.
     pub fn unique(&self) -> u64 {
         self.header.unique
+    }
+
+    /// The request's header.
+    pub fn header(&self) -> Header {
+        self.header
     }
 
     fn take(&self) -> Option<Slot> {

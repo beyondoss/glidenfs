@@ -92,6 +92,15 @@ fn signal(pid: &str, signal: Signal) -> io::Result<()> {
     )?)
 }
 
+/// Have the guest kernel drop what it knows of every name and file not held.
+fn forgotten() -> io::Result<()> {
+    rustix::fs::sync();
+    fs::write("/proc/sys/vm/drop_caches", "3")?;
+    // FORGET has no answer to wait for.
+    thread::sleep(Duration::from_secs(1));
+    Ok(())
+}
+
 /// The server's launcher and every process under it.
 fn processes(launcher: &str) -> io::Result<Vec<String>> {
     let mut all = vec![launcher.to_owned()];

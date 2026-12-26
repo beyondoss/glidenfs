@@ -434,7 +434,9 @@ impl Ownership {
             | wire::Change::Remove { .. }
             | wire::Change::Link { .. }
             | wire::Change::Drop { .. } => self.forget_kept(OwnerId(lent.owner))?,
-            wire::Change::Create { .. } | wire::Change::Setattr { .. } => {}
+            wire::Change::Create { .. }
+            | wire::Change::Setattr { .. }
+            | wire::Change::Skipped {} => {}
         }
         let ran = export.volume.enact(lent, change, placed);
         // Failed half way too: a plain client looks again at what was touched.
@@ -475,7 +477,9 @@ fn planned(
 /// cannot be read fails where it is placed.
 fn kind_of(change: &wire::Change<'_>) -> (Option<NameChange>, Class) {
     let class = match change {
-        wire::Change::Write { .. } | wire::Change::Setattr { .. } => Class::Data,
+        wire::Change::Write { .. } | wire::Change::Setattr { .. } | wire::Change::Skipped {} => {
+            Class::Data
+        }
         _ => Class::Names,
     };
     (NameChange::of(change).ok().flatten(), class)

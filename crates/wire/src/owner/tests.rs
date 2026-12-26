@@ -376,6 +376,7 @@ fn every_kind_of_change_takes_what_it_makes() {
             Takes::Nothing,
         ),
         (Change::Drop { id: Made(3) }, Takes::Nothing),
+        (Change::Skipped {}, Takes::Nothing),
     ] {
         assert_eq!(change.takes(), takes, "{change:?}");
     }

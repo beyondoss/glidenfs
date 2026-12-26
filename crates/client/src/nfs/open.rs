@@ -428,6 +428,7 @@ impl Client {
         }
         owners.last += 1;
         let id = OpenId(owners.last);
+        let since = self.losses();
         let added = self.store.add_open(Opened {
             id,
             unique,
@@ -436,8 +437,17 @@ impl Client {
             access,
             state: OpenState::Pending,
             locks: Vec::new(),
-            since: self.losses(),
+            since,
         })?;
+        // A loss counted since may have spared before the open was there.
+        let counted = self.losses();
+        if added && counted != since {
+            self.store.change_open(id, &mut |open| {
+                if open.since != TAKEN {
+                    open.since = counted;
+                }
+            })?;
+        }
         added
             .then_some(id)
             .ok_or(Error::Protocol("an open-owner used twice"))

@@ -165,6 +165,9 @@ union! {
             /// The name it was kept under.
             id: Made,
         },
+        /// An entry the holder gave up: it takes its position and changes
+        /// nothing.
+        8 = Skipped {},
     }
 }
 
@@ -192,7 +195,7 @@ impl Change<'_> {
             }
             Self::Rename { old, new, .. } => old.0.len() + new.0.len(),
             Self::Link { name, .. } | Self::Remove { name, .. } => name.0.len(),
-            Self::Write { .. } | Self::Setattr { .. } | Self::Drop { .. } => 0,
+            Self::Write { .. } | Self::Setattr { .. } | Self::Drop { .. } | Self::Skipped {} => 0,
         };
         u64::try_from(length).unwrap_or(u64::MAX)
     }
@@ -221,9 +224,10 @@ impl Change<'_> {
             },
             Self::Rename { .. } | Self::Link { .. } => Takes::Name,
             Self::Remove { keep: Some(_), .. } => Takes::Name,
-            Self::Remove { keep: None, .. } | Self::Setattr { .. } | Self::Drop { .. } => {
-                Takes::Nothing
-            }
+            Self::Remove { keep: None, .. }
+            | Self::Setattr { .. }
+            | Self::Drop { .. }
+            | Self::Skipped {} => Takes::Nothing,
         }
     }
 }

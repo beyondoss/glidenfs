@@ -83,6 +83,7 @@ fn kind(change: &wire::Change<'_>) -> &'static str {
         wire::Change::Remove { .. } => "remove",
         wire::Change::Create { .. } => "create",
         wire::Change::Drop { .. } => "drop",
+        wire::Change::Skipped {} => "skipped",
     }
 }
 

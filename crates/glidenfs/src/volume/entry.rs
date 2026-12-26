@@ -121,7 +121,7 @@ impl Volume {
             C::Create { parent, .. } | C::Remove { parent, .. } => (Some(parent), None),
             C::Rename { from, to, .. } => (Some(from), Some(to)),
             C::Link { object, parent, .. } => (Some(object), Some(parent)),
-            C::Drop { .. } => (None, None),
+            C::Drop { .. } | C::Skipped {} => (None, None),
         };
         let mut placed = Placed {
             first: None,
@@ -160,7 +160,7 @@ impl Volume {
             C::Create { .. } | C::Remove { .. } => (first.map(Moved::Directory), None),
             C::Rename { .. } => (first.map(Moved::Directory), second.map(Moved::Directory)),
             C::Link { .. } => (first.map(Moved::Object), second.map(Moved::Directory)),
-            C::Drop { .. } => (None, None),
+            C::Drop { .. } | C::Skipped {} => (None, None),
         };
         lent.moved.extend(first.into_iter().chain(second));
     }
@@ -244,6 +244,7 @@ impl Volume {
                 self.take_name(lent, &dir, name, directory, keep.map(|id| id.0))?;
             }
             wire::Change::Drop { id } => self.drop_kept(lent, id.0)?,
+            wire::Change::Skipped {} => {}
         }
         Ok(None)
     }
@@ -482,7 +483,7 @@ impl Volume {
                 let (_, dir) = Self::folder(placed.first.ok_or(SERVERFAULT)?)?;
                 Self::dated(lent, &dir)?;
             }
-            C::Write { .. } | C::Setattr { .. } | C::Drop { .. } => {}
+            C::Write { .. } | C::Setattr { .. } | C::Drop { .. } | C::Skipped {} => {}
         }
         Ok(None)
     }

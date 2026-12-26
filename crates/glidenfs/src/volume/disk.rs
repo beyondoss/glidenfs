@@ -156,7 +156,10 @@ fn open_dir(dir: &File) -> Result<File> {
 #[allow(clippy::disallowed_methods, reason = "a test makes its own files")]
 mod tests {
     use super::*;
-    use crate::identity::{Owned, act_as_owners};
+    use crate::{
+        identity::{Owned, act_as_owners},
+        testing::Scratch,
+    };
     use glidenfs_kernels::{
         claim::PortPolicy,
         identity::{Credentials, Policy},
@@ -185,7 +188,8 @@ mod tests {
                 Err(io::Error::other(format!("child: {status}")))
             };
         }
-        let at = std::env::temp_dir().join(format!("glidenfs-nobody-{}", std::process::id()));
+        let scratch = Scratch::new()?;
+        let at = scratch.0.join("file");
         std::fs::write(&at, b"")?;
         std::os::unix::fs::chown(&at, Some(NOBODY), Some(NOBODY))?;
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o444))?;
@@ -199,7 +203,7 @@ mod tests {
         })?;
         let path = at.clone();
         // Not this thread: the main one may not switch.
-        let found = std::thread::spawn(move || -> io::Result<()> {
+        std::thread::spawn(move || -> io::Result<()> {
             let pin = File::open(&path)?;
             let metadata = pin.metadata()?;
             for uid in [NOBODY, NOBODY - 1] {
@@ -214,8 +218,6 @@ mod tests {
             Ok(())
         })
         .join()
-        .map_err(|_| io::Error::other("panicked"))?;
-        std::fs::remove_file(&at)?;
-        found
+        .map_err(|_| io::Error::other("panicked"))?
     }
 }

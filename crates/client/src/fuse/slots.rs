@@ -81,9 +81,8 @@ pub(super) struct Notes {
     pub(super) tries: AtomicU8,
     /// The caller gave up: it may not wait.
     pub(super) interrupted: AtomicU8,
-    /// What the server chose for this request and a successor must choose
-    /// again, plus one; 0 for nothing.
-    pub(super) noted: AtomicU64,
+    /// Not 0 while what must not be done twice is on its way to the server.
+    pub(super) in_flight: AtomicU64,
     /// It waits for this process to finish what it did for it: a signal that
     /// does not kill does not end the wait.
     pub(super) bound: AtomicU8,
@@ -547,7 +546,7 @@ impl Slot {
         self.committed().store(0, Ordering::Release);
         self.notes.tries.store(0, Ordering::Relaxed);
         self.notes.interrupted.store(0, Ordering::Relaxed);
-        self.notes.noted.store(0, Ordering::Relaxed);
+        self.notes.in_flight.store(0, Ordering::Relaxed);
         self.notes.bound.store(0, Ordering::Relaxed);
         if let Some(pool) = self.pool.take() {
             pool.put(self);

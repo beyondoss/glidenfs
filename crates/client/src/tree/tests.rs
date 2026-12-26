@@ -483,10 +483,10 @@ fn a_forgotten_node_is_kept_for_its_handles() -> io::Result<()> {
         tree.forget(node, 1)?;
         tree.keep_forgotten(node)?;
     }
-    assert!(tree.is_kept(kept) && tree.attr(kept).is_some());
+    assert!(tree.kept.contains(&kept) && tree.attr(kept).is_some());
     assert_eq!(tree.attr(gone), None);
     let successor = Tree::open(&file)?;
-    assert!(successor.is_kept(kept) && successor.was_told(kept));
+    assert!(successor.kept.contains(&kept) && successor.was_told(kept));
     // Learnt and never told: it may be dropped when its grant goes.
     let listed = tree.learn(ROOT, b"listed", Handle([4; 16]), named)?;
     assert!(!tree.was_told(listed) && tree.was_told(kept));

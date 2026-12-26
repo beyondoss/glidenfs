@@ -3,7 +3,10 @@
 //! reclaim. The caller keeps them (in the sandbox, in the memory its
 //! supervisor holds).
 use super::{Access, Limits, rpc::Cred};
-use glidenfs_kernels::range::Range;
+use glidenfs_kernels::{
+    ownership::{GrantId, NodeId},
+    range::Range,
+};
 
 /// A client ID (RFC 8881 §2.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,10 +117,10 @@ pub enum OpenState {
     /// Opened under a grant, without the server.
     Local {
         /// The node it is of.
-        node: u64,
+        node: NodeId,
         /// The grant it was opened under, which a file left with no name is
         /// still covered by.
-        grant: u64,
+        grant: GrantId,
     },
 }
 

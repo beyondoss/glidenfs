@@ -61,5 +61,5 @@ pub trait Filesystem: Send + Sync + 'static {
 
     /// The transport has answered `unique` itself, which [`Filesystem::handle`]
     /// will not see: whatever was kept for its answer may go.
-    fn refused(&self, _unique: u64) {}
+    fn refused(&self, _header: Header) {}
 }

@@ -2849,7 +2849,8 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   repeatable: a lost session with no reply, or a worker that died with one on
   the way, fails it with `Indeterminate` rather than add the bytes twice. In a
   lent folder the holder is the only writer and picks the offset itself. One
-  append over the server's `maxwrite` goes in parts.
+  append over the server's `maxwrite` goes in parts; if the server takes one and
+  will not take the rest in time, the write is short, not failed.
 
 ## What would qualify a release?
 

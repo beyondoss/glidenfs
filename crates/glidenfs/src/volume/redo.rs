@@ -325,7 +325,9 @@ impl Volume {
                 }
             }
             // Dropping twice is dropping once.
-            C::Drop { .. } | C::Write { .. } | C::Setattr { .. } => return Ok(Did::Run),
+            C::Drop { .. } | C::Write { .. } | C::Setattr { .. } | C::Skipped {} => {
+                return Ok(Did::Run);
+            }
         };
         match redo::done(looked) {
             Did::Stranger => {
