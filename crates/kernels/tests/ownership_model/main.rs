@@ -19,7 +19,7 @@
 //! server's sweep reads the grants and the opens: it is one step here, as it
 //! is under the owner's log.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 mod scenarios;
 mod transitions;
@@ -27,6 +27,7 @@ mod world;
 
 use glidenfs_kernels::ownership::{
     LockId, Position,
+    asks::Asks,
     holder::{self, Answer, Clock, Due, Holder, Kind, Saved},
     room::Takes,
 };
@@ -220,7 +221,7 @@ impl Owned {
     }
 
     /// One round of a fair run.
-    fn round(&self, w: &mut World, tick: bool, quiet: Option<usize>) {
+    fn round(&self, w: &mut World, asks: &mut [Asks<Duration>; 2], tick: bool) {
         let s = &self.0;
         let go = |w: &mut World, action: Action| {
             if let Some(next) = w.apply(s, action) {
@@ -315,12 +316,21 @@ impl Owned {
             if side.paused != Paused::No || self.unborn(w, h) || side.announced || side.greet {
                 continue;
             }
-            if quiet == Some(h) {
-                continue;
-            }
             if side.h.grants.is_empty() {
                 for &at in s.asks[h] {
+                    // Its programs want the folder whether or not it is due.
                     w.holders[h].asked = w.holders[h].asked.max(1);
+                    // As the client: the kernel says it may, then `Asks`.
+                    let (held, node) = (&w.holders[h].h, at.node());
+                    let now = Duration::from_millis(w.clock(h).now.0);
+                    let (given, own) = (held.given.total(), held.given.own_call);
+                    let due = holder::may_ask(held, &node)
+                        && node
+                            .last()
+                            .is_some_and(|&folder| asks[h].due(folder, given, own, now));
+                    if !due {
+                        continue;
+                    }
                     go(w, Action::Ask(h, at));
                 }
             }
@@ -351,15 +361,13 @@ impl Owned {
     /// owner it gave up still has to come back.
     fn eventually(&self, from: &World, done: impl Fn(&World) -> bool) -> bool {
         let slow = if self.0.calm { 3 } else { 1 };
-        self.run(from, slow, None, |w| done(w))
+        self.run(from, slow, |w| done(w))
     }
 
     /// Whether holder `h`, told to wait, is answered when its program asks
     /// again until it is. Each try is the kernel's own call and keeps what it
     /// leaves in the holder, as production does: a call that gives the
-    /// holder's own grant back is what starts that. Meanwhile `h` asks for no
-    /// folder, as its link does just after a give back for its own call
-    /// (`Asks::due` in the client).
+    /// holder's own grant back is what starts that.
     ///
     /// Time passes every third round in every scenario. A holder trusts its
     /// lease for two thirds of one after the request that extended it was
@@ -368,7 +376,7 @@ impl Owned {
     /// does. Production renews with a third of the lease left and hears back
     /// well inside it.
     fn retried(&self, from: &World, h: usize, at: At, kind: Kind) -> bool {
-        self.run(from, 3, Some(h), |w| {
+        self.run(from, 3, |w| {
             let (next, answer) = w.answer(&self.0, h, at, kind);
             w.holders[h].h = next;
             answer != Answer::Wait || w.holders[h].no_session
@@ -376,14 +384,9 @@ impl Owned {
     }
 
     /// The fair run, time passing every `slow`th round.
-    fn run(
-        &self,
-        from: &World,
-        slow: usize,
-        quiet: Option<usize>,
-        mut done: impl FnMut(&mut World) -> bool,
-    ) -> bool {
+    fn run(&self, from: &World, slow: usize, mut done: impl FnMut(&mut World) -> bool) -> bool {
         let mut w = from.clone();
+        let mut asks = Default::default();
         for round in 0..ROUNDS * slow {
             if done(&mut w) {
                 return true;
@@ -391,7 +394,7 @@ impl Owned {
             // Whose they are before it: a fenced holder gives its owner up as
             // soon as it hears.
             let owners = [oid(w.owner(0)), oid(w.owner(1))];
-            self.round(&mut w, round % slow == slow - 1, quiet);
+            self.round(&mut w, &mut asks, round % slow == slow - 1);
             let mut logs = w.server.logs.iter();
             if self.0.calm && logs.any(|l| l.fenced.is_some() && owners.contains(&l.owner)) {
                 return false;
