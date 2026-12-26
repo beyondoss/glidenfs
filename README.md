@@ -1,6 +1,6 @@
 # GlideNFS
 
-Shared volumes for sandboxes. Many on one machine, cheap while idle, each walled off from the rest.
+Shared volumes for sandboxes that you can snapshot and fork. Many on one machine, cheap while idle, each walled off from the rest.
 
 GlideNFS is an NFSv4.1 server written in Rust. Stock Linux clients mount it. It is experimental.
 
@@ -8,6 +8,7 @@ GlideNFS is an NFSv4.1 server written in Rust. Stock Linux clients mount it. It 
 
 A volume is its own ext4 file system, served by its own process. That process can be stopped, restarted or put to sleep without touching its neighbours.
 
+- Snapshots and forks. Put a volume on [GlideFS](https://github.com/beyondoss/glidefs#core-properties) and you can snapshot it and fork it, from its current state or from a snapshot. Both are copy-on-write: no data is copied. A copy holds what had reached the block device: fsynced writes, not everything a client or server still has in memory. [Start it as an older copy](ARCHITECTURE.md#starting-from-an-older-copy).
 - Small when idle. An idle volume costs 887 KiB of server memory, [measured at 96 idle volumes](ARCHITECTURE.md#what-an-idle-volume-costs). The ext4 mount and the storage under it are extra.
 - Dense. One server takes up to [256 volumes](crates/kernels/src/descriptors.rs) and [1,088 connections](ARCHITECTURE.md#what-one-tenant-can-make-the-server-hold).
 - Walled off. Each volume's process is [confined](ARCHITECTURE.md#real-file-owners) to its own user namespace, two mounts, a seccomp filter and a cgroup. One tenant's crash or memory blowout [stays its own](ARCHITECTURE.md#one-process-per-export).
@@ -83,6 +84,18 @@ sudo mount -t nfs4 -o vers=4.1,port=2049,proto=tcp,sec=sys,hard SERVER_IP:/v000 
 ```
 
 Every flag, the launcher protocol and failure handling: [starting it](ARCHITECTURE.md#starting-it). The idmapped mounts need util-linux 2.39 or later.
+
+### Snapshot or fork a volume
+
+GlideFS does this on the block device under the volume, through its [API](https://github.com/beyondoss/glidefs#api). Mount the copy as its own `VOLUME_ROOT`.
+
+A copy carries the source's client records. Before its first start, remove them so no client of the source can reclaim locks on the copy:
+
+```sh
+rm -f $ROOT/private/.glidenfs-clients
+```
+
+A launcher passes `--restored` to `glidenfs-prepare --add` instead. See [starting from an older copy](ARCHITECTURE.md#starting-from-an-older-copy).
 
 ### Run the checks
 
