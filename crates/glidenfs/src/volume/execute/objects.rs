@@ -151,10 +151,32 @@ fn make(who: &AsCaller<'_>, dir: &File, new: New<'_>, name: &[u8], mode: Mode) -
     Ok(())
 }
 
+/// Whether what was just made, which has the mode `has` and the group `group`,
+/// is to be set to `mode`. Not where that would only cost it a setgid the
+/// kernel gave it: a chmod by one outside the group drops the bit, so what the
+/// kernel made (narrowed by a default ACL) stands, as after mkdir(2) or open(2).
+fn to_remode(who: &AsCaller<'_>, has: Mode, mode: Mode, group: u32) -> Result<bool> {
+    if has == mode {
+        return Ok(false);
+    }
+    Ok(!(has & mode).contains(Mode::SGID) || who.chmod_keeps_setgid(group)?)
+}
+
+/// The mode a file with no name yet is made with: the one asked, so that the
+/// kernel gives its set-ID bits, where that lets its owner go on building it.
+fn unnamed_mode(asked: Option<u32>) -> Mode {
+    let building = Mode::RUSR | Mode::WUSR;
+    asked
+        .map(|mode| create_mode(Some(mode), OWNER_ONLY))
+        .filter(|mode| mode.contains(building))
+        .unwrap_or(building)
+}
+
 /// Correct what a restrictive umask, a default ACL or a setgid parent left.
 /// Whether the mode had to be set again.
 fn settle(who: &AsCaller<'_>, pinned: &File, new: New<'_>, mode: Mode) -> Result<bool> {
-    let actual = Mode::from_raw_mode(fs::fstat(pinned)?.st_mode);
+    let made = fs::fstat(pinned)?;
+    let actual = Mode::from_raw_mode(made.st_mode);
     let intended = match new {
         New::Link(_) => return Ok(false),
         // mkdir(2) takes no set-ID bit from the mode asked (`vfs_mkdir`), only
@@ -164,10 +186,11 @@ fn settle(who: &AsCaller<'_>, pinned: &File, new: New<'_>, mode: Mode) -> Result
         New::Directory => (mode - (Mode::SUID | Mode::SGID)) | (actual & Mode::SGID),
         New::Special(_) => mode,
     };
-    if actual != intended {
+    let remode = to_remode(who, actual, intended, made.st_gid)?;
+    if remode {
         disk::caller::chmod(who, pinned, intended)?;
     }
-    Ok(actual != intended)
+    Ok(remode)
 }
 
 impl Volume {
@@ -318,7 +341,7 @@ impl Volume {
 
     fn build_file(&self, who: &AsCaller<'_>, dir: &File, request: &mut Opening<'_>) -> Outcome {
         let attrs = request.asked;
-        let staged = disk::caller::tmpfile(who, dir)?;
+        let staged = disk::caller::tmpfile(who, dir, unnamed_mode(attrs.mode))?;
         durable::fault::hit(durable::fault::Point::Created)?;
         attrs.chown(who, &staged)?;
         if let Creation::Exclusive(verifier) = request.create {
@@ -336,8 +359,12 @@ impl Volume {
         let narrow = (request.access != 3)
             .then(|| disk::caller::reopen_for(who, &staged, request.access))
             .transpose()?;
-        if let Some(mode) = attrs.mode {
-            disk::caller::fchmod(who, &staged, Mode::from_bits_truncate(mode))?;
+        if attrs.mode.is_some() {
+            let mode = create_mode(attrs.mode, OWNER_ONLY);
+            let made = staged.metadata()?;
+            if to_remode(who, Mode::from_raw_mode(made.mode()), mode, made.gid())? {
+                disk::caller::fchmod(who, &staged, mode)?;
+            }
         }
         if let Some(times) = &attrs.times {
             disk::caller::set_staged_times(who, &staged, times)?;
@@ -407,7 +434,8 @@ impl Volume {
         durable::fault::hit(durable::fault::Point::Created)?;
         let pinned = self.identify(disk::caller::pin_staged(who, file)?)?;
         // A directory's default ACL narrows the mode at creation.
-        let remoded = Mode::from_raw_mode(pinned.metadata.mode()) != mode;
+        let has = Mode::from_raw_mode(pinned.metadata.mode());
+        let remoded = to_remode(who, has, mode, pinned.metadata.gid())?;
         if remoded {
             disk::caller::fchmod(who, file, mode)?;
         }

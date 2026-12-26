@@ -1,0 +1,15 @@
+A staged file is made 0600, so a later chmod must give its setgid and cannot.
+server: nfs::tests::volume::open::a_create_keeps_the_setgid_a_local_create_keeps
+diff --git a/crates/glidenfs/src/volume/execute/objects.rs b/crates/glidenfs/src/volume/execute/objects.rs
+index 36f20cde..92054706 100644
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -169,7 +169,7 @@ fn unnamed_mode(asked: Option<u32>) -> Mode {
+     asked
+         .map(|mode| create_mode(Some(mode), OWNER_ONLY))
+         .filter(|mode| mode.contains(building))
+-        .unwrap_or(building)
++        .map_or(building, |_| building)
+ }
+ 
+ /// Correct what a restrictive umask, a default ACL or a setgid parent left.

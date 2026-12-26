@@ -145,6 +145,19 @@ impl<'a> AsCaller<'a> {
         self.0.0
     }
 
+    /// Whether a chmod by this caller leaves the setgid of an object of
+    /// `group`: the kernel's own question (the group is one of the thread's,
+    /// or it has CAP_FSETID), asked of this thread.
+    pub(crate) fn chmod_keeps_setgid(&self, group: u32) -> rustix::io::Result<bool> {
+        self.run_keeping_setgid(|| {
+            Ok(rustix::process::getegid().as_raw() == group
+                || rustix::process::getgroups()?
+                    .iter()
+                    .any(|own| own.as_raw() == group)
+                || capabilities(None)?.effective.contains(RAISED))
+        })
+    }
+
     /// [`As::run`] for a chmod or chown. For uid 0 alone CAP_FSETID is
     /// effective while `work` runs, so that root's change keeps a setgid on a
     /// file whose group root is not in, as on a local file system. It is

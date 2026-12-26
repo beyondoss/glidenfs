@@ -481,6 +481,89 @@ fn creates_in_a_setgid_folder(group: u32, mode: u32) -> Result<()> {
     Ok(())
 }
 
+// Parity with a local file system (and Linux nfsd, which sets no mode after it
+// creates): mkdir(2) "if the directory containing the new file has the
+// set-group-ID bit ... the new directory will also have the S_ISGID bit set",
+// and open(2) and mknod(2) keep an S_ISGID without S_IXGRP. A caller outside
+// the folder's group keeps that bit on every create, with a default ACL or
+// without: the server's own fix-up of the mode must not take it. Each object is
+// compared with what the same caller's system call makes beside it.
+#[test]
+fn a_create_keeps_the_setgid_a_local_create_keeps() -> std::io::Result<()> {
+    crate::volume::unprivileged::run(
+        "nfs::tests::volume::open::a_create_keeps_the_setgid_a_local_create_keeps",
+        || {
+            rustix::process::umask(rustix::fs::Mode::empty());
+            creates_beside_local_ones(false)
+                .and_then(|()| creates_beside_local_ones(true))
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))
+        },
+    )
+}
+
+/// Create every kind in a setgid folder of root's group, of which the test
+/// process is no member, and the same with system calls.
+fn creates_beside_local_ones(default_acl: bool) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    const ASKED: u32 = 0o2640;
+    let f = Fixture::new()?;
+    // Before the group changes: a chmod by one outside it would drop the bit.
+    fs::set_permissions(&f.root, fs::Permissions::from_mode(0o2777))?;
+    if default_acl {
+        rustix::fs::setxattr(
+            &f.root,
+            "system.posix_acl_default",
+            &closing_default_acl(),
+            rustix::fs::XattrFlags::empty(),
+        )?;
+    }
+    let chgrp = std::process::Command::new("sudo")
+        .args(["-n", "chgrp", "0"])
+        .arg(&f.root)
+        .status()?;
+    assert!(chgrp.success(), "sudo chgrp 0 failed");
+    let mut p = f.caller(true)?;
+    for (name, create) in create_every_kind(ASKED)? {
+        // A symbolic link has no mode of its own.
+        if name == "link" {
+            continue;
+        }
+        f.expect(&mut p, b"", &create, 0, name)?;
+        let local = f.root.join(format!("local-{name}"));
+        make_locally(name, &local, ASKED)?;
+        let made = fs::symlink_metadata(f.root.join(name))?;
+        let like = fs::symlink_metadata(&local)?;
+        assert_eq!(
+            (made.mode(), made.gid()),
+            (like.mode(), like.gid()),
+            "{name}, default ACL {default_acl}: mode and group"
+        );
+        assert_eq!(like.mode() & 0o2000, 0o2000, "{name}: local setgid");
+    }
+    Ok(())
+}
+
+/// The system call that makes what [`create_every_kind`] calls `name`.
+fn make_locally(name: &str, path: &std::path::Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let special = match name {
+        "dir" => return Ok(fs::DirBuilder::new().mode(mode).create(path)?),
+        "sock" => rustix::fs::FileType::Socket,
+        "fifo" => rustix::fs::FileType::Fifo,
+        _ => {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(path)?;
+            return Ok(());
+        }
+    };
+    let mode = rustix::fs::Mode::from_bits_truncate(mode);
+    rustix::fs::mknodat(rustix::fs::CWD, path, special, mode, 0)?;
+    Ok(())
+}
+
 // RFC 8881 §18.16.3: the createattrs are those of the new file. A file made by
 // one create call has the mode asked, set-ID bits included, whatever the mode
 // says of the access being opened: the OPEN that made it writes through it.
