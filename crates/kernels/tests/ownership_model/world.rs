@@ -3,16 +3,49 @@
 //! this file does to the world what their answers say.
 use std::collections::{BTreeMap, BTreeSet};
 
+use glidenfs_kernels::ownership::redo::{Class, Mark, Name, Redo, Replay, Touch};
 use glidenfs_kernels::ownership::room::{LEAST, Promise, Takes, takes};
 use glidenfs_kernels::ownership::{
     Boot, CrossId, GrantId, LEASE, Millis, Node, NodeId, OwnerId, Position,
     holder::{self, Answer, Call, Clock, Holder, Kind, Tell},
     server::{self, Reply, Server},
 };
-use glidenfs_kernels::turns::Turns;
 
 /// One step of the model's clock: two make a lease.
 pub const TICK: u64 = LEASE.0 / 2;
+/// A log with no mark yet.
+pub const UNMARKED: Mark = Mark {
+    position: Position(0),
+    saved: Position(0),
+    count: 0,
+};
+
+/// Whether a change is of names or of data.
+pub fn class_of(keep: Keep) -> Class {
+    match keep {
+        Keep::No => Class::Data,
+        Keep::One | Keep::Drop(_) => Class::Names,
+    }
+}
+
+/// What `batch_end` sees of a change of names: the name of the file deleted, or
+/// the hidden name closed.
+pub fn touch_of(change: &Change) -> Option<Touch> {
+    let (folder, name, objects) = match change.keep {
+        Keep::No => return None,
+        Keep::One => (0, change.at as u64, vec![NodeId(change.at as u64)]),
+        Keep::Drop(id) => (u64::MAX, u64::from(id), Vec::new()),
+    };
+    Some(Touch {
+        class: Class::Names,
+        names: vec![Name {
+            folder: NodeId(folder),
+            name,
+        }],
+        objects,
+    })
+}
+
 /// Owner ids of holder `h` are `h` plus multiples of this.
 pub const IDS: u64 = 16;
 /// The plain client's owner number.
@@ -79,9 +112,6 @@ pub struct Scenario {
     /// step.
     pub rooms: bool,
     pub cap: u64,
-    /// The most changes the logs together are told apart by, each log sure of
-    /// one, every change taken for a create; 0: none is.
-    pub budget: u64,
     pub asked: u8,
     pub writes: u8,
     /// Stores into a mapping.
@@ -110,11 +140,12 @@ pub struct Scenario {
     /// The sandbox dies, holder and log with it.
     pub deaths: u8,
     pub restarts: u8,
-    /// Times the server drops what it made of an owner's names while the
-    /// repeat is under way.
-    pub dropped_names: u8,
-    /// Times an owner is told to wait in line for a slot for its names.
-    pub queued_names: u8,
+    /// A restart may also keep every change that ran, not only what was
+    /// synced.
+    pub kept: bool,
+    /// The log positions past a create at which it is named by id; 0 where
+    /// every object is named by its handle.
+    pub window: u64,
     pub pauses: u8,
     pub copies: u8,
     /// The platform may never say which a resumed holder is: the holder then
@@ -185,7 +216,6 @@ pub struct Scenario {
 }
 
 pub const NOTHING: Scenario = Scenario {
-    budget: 0,
     asks: [&[], &[]],
     files: [&[], &[]],
     plain: &[],
@@ -204,8 +234,8 @@ pub const NOTHING: Scenario = Scenario {
     crashes: 0,
     deaths: 0,
     restarts: 0,
-    dropped_names: 0,
-    queued_names: 0,
+    kept: false,
+    window: 0,
     pauses: 0,
     copies: 0,
     no_word: false,
@@ -275,13 +305,14 @@ pub enum Msg {
         id: u8,
         at: At,
         keep: Keep,
+        /// What the holder's repeat says of it.
+        redo: Redo,
+        /// The position of a create it names by id.
+        by_id: Option<u64>,
     },
     Sync {
         owner: u64,
         upto: u64,
-        /// What the holder has written down the handles of; 0 where nothing
-        /// is told apart.
-        known: u64,
     },
     Release {
         owner: u64,
@@ -306,6 +337,8 @@ pub enum Msg {
     Hello {
         owner: u64,
         boot: u64,
+        /// Where its log ends.
+        end: u64,
     },
     /// A SYNC answered: the server has no log of this owner.
     Gone {
@@ -364,11 +397,9 @@ pub enum Msg {
         boot: u64,
         upto: u64,
         held: Vec<u64>,
-        restarted: bool,
-    },
-    /// A change refused because the server wants the names.
-    Grace {
-        h: usize,
+        instance: u8,
+        /// Where the saved mark stood, for a log read from disk.
+        mark: Option<u64>,
     },
     Unknown {
         h: usize,
@@ -442,6 +473,13 @@ pub struct Side {
     /// The changes its programs made, in order: change `i` has position
     /// `skipped + i + 1` in the log.
     pub history: Vec<Change>,
+    /// The server instance that last greeted it.
+    pub instance: u8,
+    /// The repeat it runs over its log, in the worker's memory.
+    pub replay: Replay,
+    /// It has the handles of every create up to here, read from the instance
+    /// that answers now.
+    pub read: u64,
     pub epoch: u8,
     /// What its disk kept of the log at the last guest crash, until the
     /// server has said where it got to.
@@ -514,6 +552,8 @@ pub struct Side {
 impl Side {
     /// Its log begins again, from nothing.
     pub fn start_over(&mut self) {
+        self.replay = Replay::Over;
+        self.read = 0;
         self.history.clear();
         self.skipped = 0;
         self.want = 0;
@@ -553,18 +593,12 @@ pub struct Left {
     /// Days an owner can stay silent.
     pub days: u8,
     pub unlinks: u8,
-    pub dropped_names: u8,
-    pub queued_names: u8,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct World {
     pub server: Server,
     /// What the server holds of who has waited for its NAMES since it started.
-    /// The NAMES round itself takes no slot here: `turns_model` does that.
-    pub turns: Turns,
-    /// The room of each grant as the table on disk has it: the figure of the
-    /// step that made the grant, the oldest there may be.
     pub table_rooms: Vec<Promise>,
     /// The room the owners' marks list, one row a grant.
     pub listed: Vec<Promise>,
@@ -595,7 +629,7 @@ pub struct World {
     pub net: BTreeSet<Msg>,
     pub now: u64,
     /// Changes told to run and not yet run, in order.
-    pub running: Vec<(u64, u64, Change)>,
+    pub running: Vec<(u64, u64, Change, Redo, Option<u64>)>,
     /// Syncs started: the position and how much of the disk each covers.
     pub flushes: BTreeSet<(u64, u64, usize)>,
     /// Changes running, and syncs started, whose caller's connection is gone:
@@ -645,14 +679,22 @@ pub struct World {
     pub forgotten: BTreeSet<u8>,
     /// An ADOPT that named only forgotten files was refused.
     pub late: bool,
-    /// The owners whose repeat is under way, each with where its log ended
-    /// when its names were looked up. Kept only where names are dropped.
-    pub repeating: BTreeMap<u64, u64>,
-    /// Set when something happened that nothing should allow.
-    /// The scenario's [`Scenario::budget`].
-    pub budget: u64,
-    /// The highest `known` the server has taken from each holder.
-    pub told_known: [u64; 2],
+    /// The server's instance: one more after every restart.
+    pub instance: u8,
+    /// The saved mark of each holder's log, on the server's disk, and how long
+    /// the disk was when it last moved without a flush.
+    pub marks: [Mark; 2],
+    pub mark_len: [usize; 2],
+    /// The name changes run since the mark, in the server's memory.
+    pub batch: [Vec<Change>; 2],
+    /// The mark a restarted server answers each holder, once it has cut it.
+    pub answered: [Option<u64>; 2],
+    /// The creates, by position, whose ids the server keeps.
+    pub held_ids: [BTreeSet<u64>; 2],
+    /// A change that named a create by its id ran.
+    pub named_by_id: bool,
+    /// The scenario's [`Scenario::window`].
+    pub window: u64,
     pub broken: Option<&'static str>,
 }
 
@@ -747,10 +789,8 @@ pub enum Action {
     /// The platform says a dead sandbox's holder is stopped.
     Report(usize),
     Restart,
-    /// The server drops what it made of an owner's names (`drop_stale_names`).
-    DropNames(u64),
-    /// The owner is told to wait in line for a slot for its names.
-    QueueNames(u64),
+    /// A restart that keeps every change that ran.
+    RestartKept,
     Reclaim,
     Announce(usize),
     Slept(usize),
@@ -798,6 +838,9 @@ impl World {
             slept_over: false,
             clean: false,
             is_copy: false,
+            instance: 0,
+            replay: Replay::Over,
+            read: 0,
             generation: 0,
             guest: 1,
             mount: 1,
@@ -813,10 +856,15 @@ impl World {
             kept_from: 1,
         };
         World {
-            budget: s.budget,
-            told_known: [0; 2],
+            instance: 0,
+            marks: [UNMARKED; 2],
+            mark_len: [0; 2],
+            batch: [Vec::new(), Vec::new()],
+            answered: [None; 2],
+            held_ids: [BTreeSet::new(), BTreeSet::new()],
+            named_by_id: false,
+            window: s.window,
             server: Server::new(LEASE),
-            turns: Turns::new(1),
             table_rooms: Vec::new(),
             listed: Vec::new(),
             disk: Vec::new(),
@@ -868,8 +916,6 @@ impl World {
                 drifts: s.drifts,
                 deaths: s.deaths,
                 restarts: s.restarts,
-                dropped_names: s.dropped_names,
-                queued_names: s.queued_names,
                 pauses: s.pauses,
                 copies: s.copies,
                 flush_fails: s.flush_fails,
@@ -882,7 +928,6 @@ impl World {
             shut: BTreeSet::new(),
             forgotten: BTreeSet::new(),
             late: false,
-            repeating: BTreeMap::new(),
             broken: None,
         }
     }
@@ -950,6 +995,11 @@ impl World {
             self.cut.extend(unsent.map(|c| c.id));
             side.start_over();
         }
+        // Another owner: the server has nothing of the old one's for it.
+        self.marks[h] = UNMARKED;
+        self.batch[h].clear();
+        self.answered[h] = None;
+        self.held_ids[h].clear();
     }
 
     /// The request holder `h` had at the server is done with.

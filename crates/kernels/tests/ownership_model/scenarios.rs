@@ -1,12 +1,12 @@
 //! One scenario per concern, each small enough to close.
 use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
-    ACROSS, ALONE, ASIDE, BACK, CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT, DROPPED,
+    ACROSS, ALONE, ASIDE, BACK, BY_ID, CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT,
     DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HANDED, HANDED_KEPT, KEPT, LAPSED,
     LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST, OPEN, PAST, RACED,
-    REBOOTED, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPLAYED, REPLY_LOST, RESTARTED,
-    RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED, TWO,
-    check,
+    REBOOTED, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST,
+    RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED,
+    TWO, check,
 };
 use glidenfs_kernels::ownership::room::{Takes, takes};
 
@@ -183,22 +183,23 @@ fn server_restart() {
     check(scenario, &[LOCAL, DURABLE, SERVED]);
 }
 
-/// The server tells one change apart and no more: the next waits until the
-/// log has said it has the first written down, with no fsync asking for
-/// anything (audit 13 L13-1, C13-1).
+/// A change names the oldest unsaved one's create by id, inside a window of
+/// one, and past it waits for the reply, which may be lost: the server has
+/// every id it is asked for, and nobody waits for ever.
 #[test]
-fn a_log_past_the_budget() {
+fn a_change_named_by_id() {
     let scenario = Scenario {
         asks: [&[At::D], &[]],
         files: [&[At::F], &[]],
-        budget: 1,
+        window: 1,
         asked: 1,
-        writes: 2,
+        writes: 3,
+        drops: 1,
         ticks: 2,
         slow: true,
         ..NOTHING
     };
-    check(scenario, &[LOCAL, DURABLE]);
+    check(scenario, &[LOCAL, DURABLE, BY_ID]);
 }
 
 /// The server restarts after it listed the room of a change it had run and not
@@ -240,46 +241,49 @@ fn restart_and_reconnect_with_room() {
     check(scenario, &[LOCAL, DURABLE]);
 }
 
-/// The server restarts, and drops what it made of the names with the repeat
-/// under way: the holder is refused GRACE, says HELLO, sends them again, and
-/// every change runs once (audit 12 A12-1, N-2). The NAMES round itself is one
-/// step; its pages and lookup are not modelled.
+/// The server restarts keeping what it ran, with a delete and a write past its
+/// mark, and the worker may die anywhere: the holder's successor finds what was
+/// made, computes the repeat again from the mark and its own log, and every
+/// change runs once.
 #[test]
-fn a_repeat_dropped_part_way() {
+fn a_repeat_over_a_kept_disk() {
     let scenario = Scenario {
         asks: [&[At::D], &[]],
         files: [&[At::F], &[]],
+        window: 1,
         asked: 1,
-        writes: 2,
-        fsyncs: 1,
+        writes: 1,
+        unlinks: 1,
+        keeps_most: 1,
         restarts: 1,
-        dropped_names: 1,
+        kept: true,
+        crashes: 1,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, REPEATED, BY_ID]);
+}
+
+/// A second restart with the repeat part way: a change the first found done is
+/// still in the batch after the mark, and none runs twice.
+#[test]
+fn a_restart_mid_repeat() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        window: 1,
+        asked: 1,
+        writes: 1,
+        unlinks: 1,
+        shuts: true,
+        keeps_most: 1,
+        restarts: 2,
+        kept: true,
         slow: true,
         eager: true,
         ..NOTHING
     };
-    check(scenario, &[LOCAL, DURABLE, DROPPED]);
-}
-
-/// The server restarts, and the owner waits in line for a slot for its names
-/// while a plain client waits for its folder (audit 12 L12-2). Apart from the
-/// dropped repeat: only a waited-for grant has a clock for the line to hold,
-/// and there is none without somebody else.
-#[test]
-fn a_wait_in_line_for_names() {
-    let scenario = Scenario {
-        asks: [&[At::D], &[]],
-        files: [&[At::F], &[]],
-        plain: &[Use::Write(At::F)],
-        asked: 1,
-        writes: 1,
-        fsyncs: 1,
-        restarts: 1,
-        queued_names: 1,
-        eager: true,
-        ..NOTHING
-    };
-    check(scenario, &[LOCAL, DURABLE, SERVED]);
+    check(scenario, &[LOCAL, DURABLE, REPEATED]);
 }
 
 /// Pauses with and without the announcement; the holder's clock misses the

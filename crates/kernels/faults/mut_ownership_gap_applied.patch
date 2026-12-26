@@ -1,11 +1,10 @@
 verus: refused
 diff --git a/crates/kernels/src/ownership/server/log.rs b/crates/kernels/src/ownership/server/log.rs
-index 36c23c4c..03d7f55a 100644
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -153,7 +153,7 @@ pub(super) fn change(
-             }
-         }
+@@ -130,7 +130,7 @@
+     if boot.0 != log.boot.0 || !log.heard {
+         return (s, Reply::Done);
      }
 -    if seq.0 == 0 || seq.0 - 1 != log.started.0 {
 +    if seq.0 == 0 || seq.0 <= log.started.0 {

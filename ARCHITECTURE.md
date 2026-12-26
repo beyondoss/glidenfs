@@ -996,9 +996,7 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   them, so the operations after them still fit. The
   reply's room is also bounded by
   its buffer's capacity, so no reply grows a buffer. A page of an owner's META
-  is filled to what its buffer holds, large if one is free; the last page of
-  NAMES, which answers with a handle for each CREATE, is told to wait while no
-  buffer at hand holds them (`owner_names_put_off`). A connection holds up to
+  is filled to what its buffer holds, large if one is free. A connection holds up to
   `CONNECTION_LARGE_BUFFERS` = 8, and takes more only while 8 stay free: one
   connection has at most 23, and a second still gets its 8. A peer that stops
   reading therefore keeps at most 23 until its send timeout, and one that reads
@@ -2083,10 +2081,9 @@ the last two is refused and the folder stays plain NFS; Verus), and
 `store::LARGEST`, the most that is read, is computed from the three. A
 connection is one owner's: HELLO under a new id drops the earlier one, which is
 then among the silent. A call is asked about its connection when it arrives,
-and one that names objects by id or says `known` (APPLY, NAMES, ADOPT, SYNC)
+and one that names objects by id or hands a lock over (APPLY, ADOPT, SYNC)
 again once it has its owner's log: a call of a replaced connection never gets
-the log after a call of the new one, which starts with HELLO, so none finds an
-id the holder has since let the server forget. Sleeps are not saved, and at most 8 of one sandbox are
+the log after a call of the new one, which starts with HELLO. Sleeps are not saved, and at most 8 of one sandbox are
 remembered: an owner with no log yet is remembered too, since its GRANT may be
 on the way.
 
@@ -2101,14 +2098,9 @@ starts its numbers from the clock, past any a lost one gave.
 recalled grant, its owner has one lease to make progress: a change of its log
 that ran, or a page of ADOPT that handed over something new. Progress starts the
 lease again, for at most five leases in all. RENEW, SEQUENCE, a change sent
-again and a repeated page are not progress. The clock does not run while the
-owner waits for a slot for NAMES, behind other sandboxes or behind another
-owner of its own: each first page told to wait starts every wait for its grants
-anew (`Event::Queued`). That is for 20 leases from the owner's first wait since
-the restart (`FORGIVEN_LEASES`, `Turns::forgive`) and never after, whatever it
-or any other owner does, so nobody keeps a folder by queueing: an owner is
-overdue 25 leases after its first wait at the latest, plus the one it is last
-forgiven in.
+again and a repeated page are not progress. A FIND answered is progress: it is
+how a holder recovers after a restart. Nothing else stops the clock, and there
+is no line to wait in.
 
 An overdue owner lives and may still answer alone, so it is not ended at once:
 the answers that move its own clock, GRANT and RENEW, are refused (no other
@@ -2232,7 +2224,8 @@ every fileid down to the lent folder to agree. A grant of no folder it knows is
 given back at once, as one recalled that is not held.
 
 **The small kernels.** [`redo`](crates/kernels/src/ownership/redo.rs): where a
-batch of name entries ends and what a repeat does with each after a restart;
+batch of name entries ends, and where a holder's repeat stands after a restart
+and what it does with each;
 the mark, which only moves forward, but for the one cut after a restart (below);
 what is left of keeping an open file whose
 last name goes; what to do with an id that has no place.
@@ -2347,8 +2340,8 @@ full volume too, and after a power cut, where what is sent again takes disk
 again. Until those changes have run, the server keeps more than is needed by
 what they took, where their blocks were already written out; plain writers of a
 full volume wait that long. The holder keeps the room it was told through the
-restart. A server says it restarted to every HELLO until it is told to run a
-change of that log (`Reply::Greeted`, Verus).
+restart. A server that read a log back from disk says so to every HELLO of it
+(`Reply::Greeted`, Verus).
 
 A SYNC whose write of the room into the mark fails is reported, answered with
 the error, and what it took from the table (other owners' flushes among it) is
@@ -2467,80 +2460,44 @@ until a name in the folder moves or goes or the grant ends.
 * RENEW keeps the owner known and names the grants wanted back and the gone.
   It takes one step of the table for the whole list, and none where no number
   in it is live.
-* NAMES, after a restart, takes at most 20,000 name changes and 25 MiB of names
-  from one owner, symlink targets included. A holder cannot have more: a byte of
-  a name counts eight against its cap of 200 MiB. A log in which something is
-  made in a folder before the folder is, is refused.
-* What a restart holds of the names is bounded: at most 8 owners at once on an
-  export, one for each sandbox
-  ([`held.rs`](crates/glidenfs/src/owner/held.rs)). An owner takes its slot
-  with its first page (a log of no names takes none) and keeps it until the
-  repeat of its log is over, since what was made of its names is in memory until
-  then. The worst case is 8 slots of 20,000 entries each: 25 MiB of names, 256
-  bytes beside each entry (4.9 MiB) while the pages are held, and 96 bytes an
-  entry (1.9 MiB) for what the repeat keeps (the kind of each create, what each
-  rename and remove expects, the ids gone), both at once while the names are
-  looked up: 8 × 31.7 MiB = 254 MiB, under the 256 MiB above. A first page past
-  that is answered DELAY with nothing taken (`owner_names_over_budget`); a later
-  page is never refused, so whoever is let in can finish. The 254 MiB counts
-  what is kept, not the tables of the lookup itself while it runs (the history
-  of places, the folders climbed, the hash tables at their emptiest): with
-  those the worst case is estimated at 300 to 330 MiB, not measured.
-* What the creates leave is bounded too. Each one that ran is told apart by the
-  holder's id until a SYNC names it `known`, which a holder that misbehaves
-  never does, and every log has its own. So they are counted over all logs
-  ([`told.rs`](crates/glidenfs/src/owner/told.rs); `may_tell`, `may_name`,
-  Verus): 40,000 for one log (`TOLD_LOG`, DQUOT), 80,000 for one sandbox's logs
-  together and 1,048,576 for the export's. A CREATE past the last two is not
-  run and is answered DELAY, as is a first page of NAMES
-  (`owner_creates_over_budget`). Every log is sure of 64, so that other
-  sandboxes cannot shut one out. The most there can be is the export's budget,
-  64 for each of the 4,096 logs, and 20,000 for each of the 8 NAMES let in under
-  it: 1,470,720, at 96 bytes each (a 40-byte bucket in a table no emptier than 7
-  in 16; SYNC gives back what `known` frees) 135 MiB. With the names' 330 MiB
-  that is under half of the least `memory.max`, 1 GiB.
-* An honest holder never waits for ever for that budget. It may say `known` of
-  a create once it is durable and every APPLY, ADOPT and NAMES composed before
-  it saw that is answered (`may_forget`): calls composed since name the object
-  by its handle, also for entries logged while it had only its id. So what a log
-  holds is freed by that log alone, whatever the server has put off after it and
-  whatever other logs hold. A log with nothing left to make durable sends a SYNC
-  for `known` alone (`owes_known`), so an idle one frees what it holds too
-  (`holder/known.rs`; the liveness is `a_log_frees_what_it_made`, under the
-  sender taking its turns and the server answering every call). A call dropped
-  with its connection counts as answered: after the next connection's HELLO the
-  server runs none of it (STALE_CLIENT, asked under the log's lock).
-* A slot is held for a lease in which nothing is done (`owner_names_dropped`),
-  whatever its owner's log is doing: what it holds is kept beside the slots, not
-  with the log, so dropping it waits for nobody. A holder of partial pages,
-  told its count is wrong, starts again. Each change of a repeat that runs gives
-  the slot a lease more (`Turns::renew`), and two leases after the names are
-  looked up it is taken back however much ran (`turns::HOLD_LEASES`): how long a
-  repeat is is its holder's to say. A repeat that runs nothing for a lease,
-  whose changes are all postponed, or that is out of time, loses what it kept:
-  the kernel's log is told the names are wanted again (`Event::Dropped`). Its
-  holder's next APPLY is answered GRACE, it says HELLO again, is told the server
-  restarted and sends its names again; nothing it logged is lost, and what ran
-  stays run. Both answers come from one field of the log (`server::Names`), so
-  GRACE is only given where HELLO says restarted. NAMES that name a position
-  more than 20,000 past the mark or what has run is refused INVAL
-  (`owner_names_too_far`): no holder's log reaches it. A repeat is over, and its data
-  dropped, once a change past the mark and its batch has run or none is left to
-  (`redo::ran`). While the server is looking names up the slot stays with them,
-  however long the disk takes (`Turns::work`): that is the server's work, which
-  no holder paces.
-* The names are looked up in work linear in what was sent: each place a name
-  had is looked at once, one in a folder not yet found waiting for it
-  (`replay::find`), folders also named by handle are found by it first, and a
-  folder's chain is climbed once.
-  A sandbox told to wait is in line, once, and a slot that comes free goes to
-  whoever has waited longest ([`turns.rs`](crates/kernels/src/turns.rs)); one
-  dropped joins at the back. Its place is kept while it asks again within a
-  lease, so every one that does is served once the slots ahead of it are free.
-  A sandbox keeps its one slot for at most a lease before its names are looked
-  up and two after, plus the lookup going on at either end, so whoever waits is
-  delayed by at most that for each sandbox ahead. The line holds at most one
-  entry for each sandbox.
+* The server keeps `id -> object` for a create only while what it has applied
+  is within `WINDOW` = 256 log positions past it, and drops it by position as
+  entries run ([`window`](crates/kernels/src/ownership/window.rs), Verus). The
+  holder names the object by its handle once it has read the create's reply
+  (from the server instance that answers now) or the create is durable, by its
+  id only at a position within the window, and otherwise waits for the reply.
+  So a call that can still run never finds its id gone, and no message says
+  what may be forgotten. The wait is for one reply of its own.
+* The most the ids of all logs can take is `MAX_LOGS` (4,096) x `WINDOW` x
+  96 bytes. No budget is shared between logs, and no CREATE is refused for
+  another's.
+
+  | `WINDOW` | most memory for ids |
+  |---|---|
+  | 256 | 96 MiB |
+  | 1,024 | 384 MiB |
+  | 4,096 | 1,536 MiB |
+
+**Recovery after a server restart keeps nothing on the server.** Every owner
+recovers at once; none waits for another.
+
+* HELLO answers the server's instance (random, not stored; a new one means
+  handles of creates not yet durable are forgotten) and, for a log read from
+  disk, the position of its saved mark, cut at the first HELLO as
+  `redo::cut` says.
+* The holder asks for the handles it lacks with FIND: at most 1,024 objects a
+  page, each with the places it may be found under the lent folders. It is
+  looked up under the checks an APPLY has, answered and dropped.
+* The holder works out its repeat from that mark and its own log
+  (`redo::repeat`, then `redo::step` for each entry it sends) and each APPLY
+  says what to do with it: run it, skip it, look first, or run it if its object
+  is still there. The hints are the client's, and act only inside its own lent
+  folder: coverage, permission and room are checked as for any APPLY. A change
+  found done still counts in the batch since the mark (`redo::batches`), or a
+  second restart would make a later one again.
+* The ownership model's restart runs that step at the holder and then the
+  server's apply, with a successor worker and a second restart part way
+  through.
 * A call from a client that has said no HELLO on the connection is refused
   STALE_CLIENTID.
 * META lists a lent folder in pages, a folder before what is in it.

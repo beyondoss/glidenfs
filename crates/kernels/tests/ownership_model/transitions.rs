@@ -2,27 +2,27 @@
 use glidenfs_kernels::ownership::room::{
     Disk, Promise, SHARE, Takes, left_of, listing, low, raised, rooms_reloaded, takes,
 };
-use glidenfs_kernels::turns::Turns;
 use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, LEASE, LockId, Millis, Most, Node, Position, Principal, Told,
+    Boot, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
     expiry::{SILENT_MS, Silent, expired},
     forgets,
     holder::{self, Answer, Call, Due, Kind, Mounted, Saved, Tell, Why, WriteBack},
-    is_covered, keeps_left, may_keep, may_tell,
+    is_covered, keeps_left, may_keep,
     parents::{Indexed, Since, answer, places, running_at},
+    redo::{self, Batch, Class, Mark, Redo, Replay},
     server::{self, Reply},
-    told_no_more,
+    window::{self, Naming},
 };
 
 use crate::world::{
     Action, At, BORDER, Change, Cross, Flight, Keep, Msg, OTHER, PLAIN, Paused, Scenario, TICK,
-    Use, World, oid,
+    Use, World, class_of, oid, touch_of,
 };
 use crate::{
-    DROPPED_PART_WAY, LAPSED_AFTER, Owned, RENEW_GONE, RESTART_ACROSS, RESTART_OPEN, WELCOME_DROP,
+    LAPSED_AFTER, Owned, RENEW_GONE, REPEAT_SEEN, RESTART_ACROSS, RESTART_OPEN, WELCOME_DROP,
     WELCOME_DUP, WELCOME_RECALLED, exclusive, silent,
 };
 
@@ -410,6 +410,8 @@ impl World {
                 // HELLO.
                 self.drop_link(h);
                 self.tell(h, holder::Event::WorkerRestarted);
+                // The repeat is the worker's; the next HELLO computes it again.
+                self.holders[h].replay = Replay::Over;
                 // As a new worker does: the records of requests with no answer
                 // stay, and it has those requests again.
                 let waiting = matches!(self.holders[h].blocked, Some((_, Some(_))));
@@ -500,22 +502,8 @@ impl World {
                     owner: oid(self.owner(h)),
                 });
             }
-            Action::Restart => self.restart(),
-            Action::DropNames(owner) => {
-                self.left.dropped_names -= 1;
-                self.repeating.remove(&owner);
-                let part_way = |l: &server::Log| l.owner == oid(owner) && l.applied.0 > 0;
-                if self.server.logs.iter().any(part_way) {
-                    self.together |= DROPPED_PART_WAY;
-                }
-                self.serve(server::Event::Dropped { owner: oid(owner) });
-            }
-            Action::QueueNames(owner) => {
-                self.left.queued_names -= 1;
-                if self.turns.forgive(oid(owner), Millis(self.now), LEASE) {
-                    self.serve(server::Event::Queued { owner: oid(owner) });
-                }
-            }
+            Action::Restart => self.restart(false),
+            Action::RestartKept => self.restart(true),
             Action::Reclaim => {
                 self.known = true;
                 self.grace = false;
@@ -590,10 +578,7 @@ impl World {
                     // An answer to the last HELLO, or a refusal, is its
                     // connection's.
                     && !(m.for_holder() == Some(h)
-                        && matches!(
-                            m,
-                            Msg::Greeted { .. } | Msg::Unknown { .. } | Msg::Grace { .. }
-                        ))
+                        && matches!(m, Msg::Greeted { .. } | Msg::Unknown { .. }))
         });
         self.holders[h].greet = true;
     }
@@ -667,6 +652,7 @@ impl World {
         self.cut.extend(unkept.map(|c| c.id));
         let side = &mut self.holders[h];
         side.kept = Some(kept);
+        (side.replay, side.read) = (Replay::Over, 0);
         // The new mount never said SLEEP and hears no WOKE for it.
         side.slept_over |= side.announced;
         side.announced = false;
@@ -739,7 +725,7 @@ impl World {
         let Some(index) = self.running.iter().position(|(o, ..)| *o == owner) else {
             return;
         };
-        let (_, number, change) = self.running.remove(index);
+        let (_, number, change, what, by_id) = self.running.remove(index);
         let deaf = self.deaf_runs.remove(&change);
         if ran && change.keep == Keep::One && !may_keep(most, self.kept_by(owner), false) {
             self.broken = Some("a delete answered alone found no place at the server");
@@ -751,7 +737,7 @@ impl World {
             .find(|l| l.owner == oid(owner))
             .map_or(0, |l| l.applied.0 + 1);
         if ran {
-            self.disk.push(change);
+            self.ran(h, seq, change, what, by_id);
         } else {
             self.left.fails -= 1;
             // Nothing after it runs.
@@ -767,12 +753,6 @@ impl World {
             errno,
             took,
         });
-        // Past where its log ended, the repeat is over (`redo::ran`).
-        let logs = &self.server.logs;
-        self.repeating.retain(|o, end| {
-            logs.iter()
-                .any(|l| l.owner == oid(*o) && l.applied.0 < *end && l.failed.is_none())
-        });
         match reply {
             _ if deaf => {}
             Reply::Failed { .. } => self.reply(owner, Msg::Failed { h }),
@@ -785,8 +765,62 @@ impl World {
         }
     }
 
+    /// What running the change at `seq` of holder `h`'s log does at the server,
+    /// as the holder's repeat said it.
+    fn ran(&mut self, h: usize, seq: u64, change: Change, what: Redo, by_id: Option<u64>) {
+        if let Some(create) = by_id {
+            if !self.held_ids[h].contains(&create) {
+                self.broken = Some("a change named by an id the server does not have");
+            }
+            self.named_by_id = true;
+        }
+        let present = self.disk.contains(&change);
+        let names = class_of(change.keep) == Class::Names;
+        match what {
+            Redo::Run if present && names => {
+                self.broken = Some("the repeat made a change a second time");
+            }
+            Redo::Skip if !present => {
+                self.broken = Some("the repeat skipped a change that was never made");
+            }
+            _ => {}
+        }
+        if what == Redo::Skip || what == Redo::Check && present {
+            self.together |= REPEAT_SEEN;
+        }
+        if redo::batches(what)
+            && let Some(touch) = touch_of(&change)
+        {
+            let mut batch = Batch::new();
+            for earlier in self.batch[h].iter().filter_map(touch_of) {
+                batch.join(earlier);
+            }
+            if batch.ends_before(&touch) {
+                let before = Position(seq - 1);
+                self.marks[h] = Mark {
+                    count: 0,
+                    ..redo::marked(self.marks[h], before, false)
+                };
+                self.mark_len[h] = self.disk.len();
+                self.batch[h].clear();
+            }
+            self.batch[h].push(change);
+        }
+        // Without a restart a change is run once; with one, data is written
+        // again into the same place.
+        if what != Redo::Skip && (!present || self.instance == 0) {
+            self.disk.push(change);
+        }
+        if what != Redo::Skip {
+            self.held_ids[h].insert(seq);
+        }
+        let window = self.window;
+        self.held_ids[h]
+            .retain(|&create| window::keeps_within(window, Position(create), Position(seq)));
+    }
+
     fn drop_running(&mut self, owner: u64) {
-        for (o, _, change) in &self.running {
+        for (o, _, change, ..) in &self.running {
             if *o == owner {
                 self.deaf_runs.remove(change);
             }
@@ -812,6 +846,10 @@ impl World {
             return;
         }
         self.synced = self.synced.max(disk.min(self.disk.len()));
+        self.marks[h] = Mark {
+            count: 0,
+            ..redo::marked(self.marks[h], Position(upto), true)
+        };
         // The mark lists the room as it is when the data is on disk.
         self.list(self.rooms_of(owner, Some(upto)));
         if let Reply::Synced { upto } = self.serve(server::Event::SyncDone {
@@ -908,12 +946,23 @@ impl World {
         self.lease.insert(owner, self.now + LEASE.0);
     }
 
-    fn restart(&mut self) {
+    /// The server restarts, keeping what was synced or, with `kept`, every
+    /// change that ran. A mark moved after what survives is gone with it.
+    fn restart(&mut self, kept: bool) {
         self.left.restarts -= 1;
-        self.disk.truncate(self.synced);
-        self.turns = Turns::new(1);
+        if !kept {
+            self.disk.truncate(self.synced);
+            for h in 0..2 {
+                if self.mark_len[h] > self.synced {
+                    self.marks[h].position = self.marks[h].saved;
+                }
+            }
+        }
+        self.instance += 1;
+        self.answered = [None; 2];
+        self.batch = [Vec::new(), Vec::new()];
+        self.held_ids = [BTreeSet::new(), BTreeSet::new()];
         self.running.clear();
-        self.repeating.clear();
         self.flushes.clear();
         self.deaf_runs.clear();
         self.deaf_flushes.clear();
@@ -940,10 +989,7 @@ impl World {
             m.for_holder().is_some()
                 && !matches!(
                     m,
-                    Msg::Position { .. }
-                        | Msg::Greeted { .. }
-                        | Msg::Unknown { .. }
-                        | Msg::Grace { .. }
+                    Msg::Position { .. } | Msg::Greeted { .. } | Msg::Unknown { .. }
                 )
         });
         for side in &mut self.holders {
@@ -1519,6 +1565,27 @@ impl World {
                 let number = side.h.entries.get(entry).map_or(0, |e| e.number.0);
                 let boot = side.h.boot.0;
                 if let Some(c) = side.history.get(index) {
+                    let (_, what) = redo::step(side.replay, class_of(c.keep), Position(seq));
+                    // Every change past the oldest unsaved one names what
+                    // that one made.
+                    let create = side.h.base.0 + 1;
+                    let by_id = if self.window > 0 && seq > create {
+                        let read = side.read >= create;
+                        let made = Some(Position(create));
+                        match window::naming_within(
+                            self.window,
+                            made,
+                            side.h.base,
+                            read,
+                            Position(seq),
+                        ) {
+                            Naming::Wait => return,
+                            Naming::Id => Some(create),
+                            Naming::Handle => None,
+                        }
+                    } else {
+                        None
+                    };
                     let msg = Msg::Change {
                         owner,
                         boot,
@@ -1527,6 +1594,8 @@ impl World {
                         id: c.id,
                         at: c.at,
                         keep: c.keep,
+                        redo: what,
+                        by_id,
                     };
                     self.net.insert(msg);
                 } else {
@@ -1534,14 +1603,9 @@ impl World {
                 }
             }
             Due::Sync { upto, .. } => {
-                // The changes name no object by id, so no call composed
-                // before is waited for.
-                let base = self.holders[h].h.base;
-                let taken = self.budget > 0 && holder::may_forget(base, base, Some(0), None);
                 self.net.insert(Msg::Sync {
                     owner,
                     upto: upto.0,
-                    known: if taken { base.0 } else { 0 },
                 });
             }
             Due::Drain { number } => {
@@ -1589,6 +1653,7 @@ impl World {
                 self.net.insert(Msg::Hello {
                     owner,
                     boot: boot.0,
+                    end: holder::log_end(&self.holders[h].h).0,
                 });
             }
         }
@@ -1615,6 +1680,9 @@ impl World {
                 return;
             }
         }
+        if let Msg::Position { h, upto } = msg {
+            self.holders[h].read = self.holders[h].read.max(upto);
+        }
         match msg {
             Msg::Ask {
                 owner,
@@ -1634,6 +1702,8 @@ impl World {
                 id,
                 at,
                 keep,
+                redo: what,
+                by_id,
             } => {
                 self.heard(owner);
                 let by = World::holder_of(owner) as u64;
@@ -1645,12 +1715,10 @@ impl World {
                     at,
                     keep,
                 };
-                self.change(owner, boot, number, seq, change);
+                self.change(owner, boot, number, seq, (change, what, by_id));
             }
-            Msg::Sync { owner, upto, known } => {
+            Msg::Sync { owner, upto } => {
                 self.heard(owner);
-                let told = &mut self.told_known[World::holder_of(owner)];
-                *told = (*told).max(known);
                 // Somebody waits for what is being flushed again.
                 self.deaf_flushes.retain(|f| f.0 != owner);
                 let reply = self.serve(server::Event::Sync {
@@ -1687,10 +1755,10 @@ impl World {
                 self.heard(owner);
                 self.adopt(owner, number, lock, open, &kept);
             }
-            Msg::Hello { owner, boot } => {
+            Msg::Hello { owner, boot, end } => {
                 self.holders[World::holder_of(owner)].anew = false;
                 self.heard(owner);
-                self.hello(owner, boot);
+                self.hello(owner, boot, end);
             }
             other => self.receive(s, other),
         }
@@ -1794,14 +1862,14 @@ impl World {
         }
     }
 
-    fn hello(&mut self, owner: u64, boot: u64) {
+    fn hello(&mut self, owner: u64, boot: u64, end: u64) {
         // A HELLO closes its owner's older connections: nothing still on one
         // is taken after it. A call is taken where it has its log, and the
         // server asks about its connection again there (`current_log`).
         self.net.retain(|m| {
             !matches!(m, Msg::Ask { owner: o, boot: b, .. }
                 | Msg::Change { owner: o, boot: b, .. }
-                | Msg::Hello { owner: o, boot: b } if *o == owner && *b < boot)
+                | Msg::Hello { owner: o, boot: b, .. } if *o == owner && *b < boot)
         });
         let h = World::holder_of(owner);
         match self.serve(server::Event::Hello {
@@ -1814,11 +1882,15 @@ impl World {
                 upto,
                 restarted,
             } => {
-                // Whoever is refused its changes must be told to send its
-                // names, or it says HELLO for ever.
-                if !restarted && self.server.wants_names(oid(owner)) {
-                    self.broken = Some("HELLO does not ask for names that are wanted");
+                if restarted && self.answered[h].is_none() {
+                    self.marks[h] = Mark {
+                        count: 0,
+                        ..redo::cut(self.marks[h], Position(end))
+                    };
+                    self.answered[h] = Some(self.marks[h].position.0);
                 }
+                let mark = self.answered[h].filter(|_| restarted);
+                let instance = self.instance;
                 let held = self
                     .server
                     .grants
@@ -1833,7 +1905,8 @@ impl World {
                         boot: boot.0,
                         upto: upto.0,
                         held,
-                        restarted,
+                        instance,
+                        mark,
                     },
                 );
             }
@@ -1843,17 +1916,21 @@ impl World {
         }
     }
 
-    fn change(&mut self, owner: u64, boot: u64, number: u64, seq: u64, change: Change) {
+    fn change(
+        &mut self,
+        owner: u64,
+        boot: u64,
+        number: u64,
+        seq: u64,
+        sent: (Change, Redo, Option<u64>),
+    ) {
+        let (change, what, by_id) = sent;
         let h = World::holder_of(owner);
         let live = self
             .server
             .grants
             .iter()
             .any(|g| g.owner == oid(owner) && g.number.0 == number);
-        if self.put_off(owner, seq) {
-            // DELAY: the sender goes back and sends it again.
-            return;
-        }
         let event = server::Event::Change {
             owner: oid(owner),
             boot: Boot(boot),
@@ -1866,67 +1943,13 @@ impl World {
                 if !live {
                     self.broken = Some("a change under an old number was applied");
                 }
-                self.running.push((owner, number, change));
+                self.running.push((owner, number, change, what, by_id));
             }
             // No holder here spends more than it was told it has.
             Reply::NoRoom { .. } => self.broken = Some("a holder's change was refused for room"),
-            // One already on its way to HELLO hears nothing new.
-            Reply::NamesWanted => {
-                if !self.holders[h].greet {
-                    self.reply(owner, Msg::Grace { h });
-                }
-            }
             Reply::Position { upto } => self.reply(owner, Msg::Position { h, upto: upto.0 }),
             reply => self.refuse(owner, reply),
         }
-    }
-
-    /// How many of holder `h`'s changes the server tells apart.
-    pub fn told_apart(&self, h: usize) -> u64 {
-        let owner = oid(self.owner(h));
-        let log = self.server.logs.iter().find(|l| l.owner == owner);
-        let applied = log.map_or(0, |l| l.applied.0);
-        let told = (1..=applied).filter(|&at| !told_no_more(at, self.told_known[h]));
-        u64::try_from(told.count()).unwrap_or(u64::MAX)
-    }
-
-    /// Whether the change at `seq`, the next to run, waits for the budget.
-    fn put_off(&self, owner: u64, seq: u64) -> bool {
-        let log = self.server.logs.iter().find(|l| l.owner == oid(owner));
-        if self.budget == 0 || log.map_or(0, |l| l.applied.0) + 1 != seq {
-            return false;
-        }
-        let most = Most {
-            sure: 1,
-            sandbox: self.budget,
-            export: u64::MAX,
-        };
-        let now = Told {
-            log: self.told_apart(World::holder_of(owner)),
-            sandbox: self.told_apart(0) + self.told_apart(1),
-            export: 0,
-        };
-        !may_tell(most, now)
-    }
-
-    /// The SYNC sent for `known` alone, where the holder owes one.
-    pub fn known_alone(&self, h: usize) -> Option<Due> {
-        let side = &self.holders[h];
-        let owes = self.budget > 0
-            && !side.greet
-            && !side.h.lost
-            && !side.h.rejoining
-            && self.clock(h).generation == side.h.generation
-            && holder::owes_known(
-                side.h.base,
-                Position(self.told_known[h]),
-                side.h.base,
-                side.h.applied,
-            );
-        owes.then_some(Due::Sync {
-            upto: side.h.base,
-            why: Why::Wanted,
-        })
     }
 
     fn refuse(&mut self, owner: u64, reply: Reply) {
@@ -2105,27 +2128,19 @@ impl World {
                 number: GrantId(number),
             },
             Msg::Failed { .. } => holder::Event::Failed,
-            // The link says HELLO again on the same connection.
-            Msg::Grace { .. } => {
-                if holder::greets_for_names(10013) {
-                    self.holders[h].greet = true;
-                }
-                return;
-            }
-            // After a server restart the shell only learns how far it got.
+            // After a server restart the holder repeats from the mark.
             Msg::Greeted {
                 boot,
                 upto,
                 held,
-                restarted,
+                instance,
+                mark,
                 ..
             } => {
                 // A connection says one HELLO and takes one answer to it.
                 let side = &self.holders[h];
                 if boot == side.h.boot.0 && (side.greet || side.h.rejoining) {
-                    if restarted {
-                        self.send_names(s, h);
-                    }
+                    self.repeat(h, instance, mark);
                     self.welcome(s, h, held, upto);
                 }
                 return;
@@ -2150,16 +2165,40 @@ impl World {
         self.hear(h, event);
     }
 
-    /// The NAMES round, taken as one step: the holder gets a slot, sends its
-    /// names and the server looks them up.
-    fn send_names(&mut self, s: &Scenario, h: usize) {
-        let owner = self.owner(h);
-        let end = holder::log_end(&self.holders[h].h).0;
-        self.serve(server::Event::Named { owner: oid(owner) });
-        let ran = |l: &server::Log| l.owner == oid(owner) && l.applied.0 < end;
-        if s.dropped_names > 0 && self.server.logs.iter().any(ran) {
-            self.repeating.insert(owner, end);
+    /// What the holder does with a restarted server's answer before it sends:
+    /// forgets the handles of creates that may be undone, asks for them again
+    /// (FIND, one step: found is what is on disk), and computes its repeat
+    /// from its own log.
+    fn repeat(&mut self, h: usize, instance: u8, mark: Option<u64>) {
+        let side = &mut self.holders[h];
+        let changed = instance != side.instance;
+        side.instance = instance;
+        if window::forgets_handle(Position(side.read), side.h.base, changed) {
+            side.read = side.h.base.0;
         }
+        side.replay = Replay::Over;
+        let Some(mark) = mark else { return };
+        let side = &self.holders[h];
+        let skipped = side.skipped;
+        let mut read = side.read.max(skipped);
+        while let Some(c) = side
+            .history
+            .get(usize::try_from(read - skipped).unwrap_or(usize::MAX))
+            && self.disk.contains(c)
+        {
+            read += 1;
+        }
+        let past = (skipped + 1..)
+            .zip(&side.history)
+            .filter(|(at, _)| *at > mark);
+        let (places, touches): (Vec<Position>, Vec<_>) = past
+            .filter_map(|(at, c)| touch_of(c).map(|touch| (Position(at), touch)))
+            .unzip();
+        let replay = redo::repeat(Position(mark), &places, &touches);
+        let side = &mut self.holders[h];
+        (side.replay, side.read) = (replay, read);
+        let owner = oid(self.owner(h));
+        self.serve(server::Event::Found { owner });
     }
 
     /// The answer to HELLO, as the link takes it.
@@ -2270,7 +2309,6 @@ impl Msg {
                 | Msg::Unknown { .. }
                 | Msg::Gone { .. }
                 | Msg::Adopted { .. }
-                | Msg::Grace { .. }
         )
     }
 
@@ -2299,7 +2337,6 @@ impl Msg {
             | Msg::Stale { h, .. }
             | Msg::Failed { h }
             | Msg::Greeted { h, .. }
-            | Msg::Grace { h }
             | Msg::Unknown { h }
             | Msg::Gone { h }
             | Msg::Adopted { h, .. }

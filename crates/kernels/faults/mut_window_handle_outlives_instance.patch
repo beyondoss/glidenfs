@@ -1,0 +1,16 @@
+A handle for a create that was not durable is kept across a restart of the
+server, which may have lost the object.
+verus: refused
+tests: a_new_instance_takes_back_what_was_not_durable
+diff --git a/crates/kernels/src/ownership/window.rs b/crates/kernels/src/ownership/window.rs
+--- a/crates/kernels/src/ownership/window.rs
++++ b/crates/kernels/src/ownership/window.rs
+@@ -158,7 +158,7 @@
+     ensures
+         result == (instance_changed && create.0 > durable.0),
+ {
+-    instance_changed && create.0 > durable.0
++    false
+ }
+ 
+ } // verus!

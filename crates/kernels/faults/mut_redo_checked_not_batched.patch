@@ -1,0 +1,16 @@
+A change a check found done stays out of the batch: a later one that clashes
+moves no mark, and a second restart makes it again.
+verus: refused
+tests: only_a_skipped_change_stays_out_of_the_batch
+diff --git a/crates/kernels/src/ownership/redo.rs b/crates/kernels/src/ownership/redo.rs
+--- a/crates/kernels/src/ownership/redo.rs
++++ b/crates/kernels/src/ownership/redo.rs
+@@ -80,7 +80,7 @@
+     ensures
+         result <==> !(redo is Skip),
+ {
+-    !matches!(redo, Redo::Skip)
++    matches!(redo, Redo::Run)
+ }
+ 
+ /// Why a change the server was told to run did not complete.

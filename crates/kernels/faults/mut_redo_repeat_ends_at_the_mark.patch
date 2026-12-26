@@ -1,0 +1,16 @@
+A repeat ends at the mark: the batch after it, which may have run, is run
+again without a look.
+verus: refused
+tests: a_repeat_ends_where_the_batch_after_the_mark_does
+diff --git a/crates/kernels/src/ownership/redo.rs b/crates/kernels/src/ownership/redo.rs
+--- a/crates/kernels/src/ownership/redo.rs
++++ b/crates/kernels/src/ownership/redo.rs
+@@ -425,7 +425,7 @@
+                 ))),
+ {
+     let end = batch_end(changes, 0);
+-    let end = if end == 0 { mark } else { places[end - 1] };
++    let end = if end == 0 { mark } else { mark };
+     Replay::From { mark, end }
+ }
+ 
