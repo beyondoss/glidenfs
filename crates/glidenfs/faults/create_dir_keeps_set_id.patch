@@ -11,4 +11,4 @@ diff --git a/crates/glidenfs/src/volume/execute/objects.rs b/crates/glidenfs/src
 +        New::Directory => mode | (actual & Mode::SGID),
          New::Special(_) => mode,
      };
-     if actual != intended {
+     let remode = to_remode(who, actual, intended, made.st_gid)?;

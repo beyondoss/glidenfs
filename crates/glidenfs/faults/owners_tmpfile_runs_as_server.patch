@@ -4,7 +4,7 @@ sweep: exclusive create makes the caller's own
 @@ -90,7 +90,7 @@ pub(in crate::volume) fn may_create_in(who: &AsCaller<'_>, dir: &File) -> Result
  
  /// A file with no name yet, in `dir`.
- pub(in crate::volume) fn tmpfile(who: &AsCaller<'_>, dir: &File) -> Result<File> {
+ pub(in crate::volume) fn tmpfile(who: &AsCaller<'_>, dir: &File, mode: Mode) -> Result<File> {
 -    who.run(|| {
 +    super::identity::AsServer::server().run(|| {
          Ok(File::from(fs::openat2(

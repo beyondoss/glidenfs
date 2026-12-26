@@ -479,9 +479,10 @@ current values, as nfsd refuses it (RFC 8881 §18.30.4 allows either). SETATTR
 applies size, owner, mode, then times.
 `CAP_FSETID` is effective only around a uid-0 caller's chmod and chown: root
 keeps a setgid on a file whose group it is not in, as with nfsd; anyone else's
-chmod drops it; and a write clears set-ID bits, root's too. A plain client's
-write or truncation runs at the server as the caller, so the file system there
-takes the bits; the client sends no chmod for them, which would be refused to a
+chmod drops it (so a create leaves what the kernel made, default ACL narrowing
+and all, where setting the mode again would only cost a setgid); and a write
+clears set-ID bits, root's too. A plain client's write or truncation runs at the
+server as the caller, so the file system there takes the bits; the client sends no chmod for them, which would be refused to a
 writer who does not own the file.
 It is also effective around the server's own chmod and chown of a change from a
 holder's log: the server is in no group of the volume's, and the holder has
