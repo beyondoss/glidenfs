@@ -2318,6 +2318,17 @@ then a listing is the server's and no attribute read is kept
 (`holder::changing`). Only a conflict, or an object whose
 chain is not kept, goes to the table or to a thread that may wait.
 
+**A file with no known folder costs every holder its grants.** A file with
+several names (hard links: a pnpm store, `cp -al`, `git clone --local`) is in
+no one folder, and neither is a file whose folder is no longer remembered (more
+than 262,144 files, `parents::FILES`). Any plain request on one, a read or a
+GETATTR included, takes back every grant of every other owner, waits until they
+are back, and leaves those places cooling. One sandbox that keeps asking about
+such a file keeps every other mount of the volume from being lent anything, for
+as long as it goes on. The server cannot narrow this by what each owner reached
+(`Reached`): that memory answers only whether an owner's change may run, and
+does not hold what a holder learnt by READDIR or GETATTR.
+
 **What an APPLY looks up.** An object found to lie under the folder lent is kept
 for its owner ([`kept.rs`](crates/glidenfs/src/owner/kept.rs)), at most 64,
 until a name in the folder moves or goes or the grant ends.
