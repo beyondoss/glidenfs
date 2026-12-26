@@ -1,0 +1,14 @@
+A wait that closes a circle of owners is let wait.
+client: mount::waits::tests::the_wait_that_closes_a_circle_is_refused
+diff --git a/crates/client/src/mount/waits.rs b/crates/client/src/mount/waits.rs
+--- a/crates/client/src/mount/waits.rs
++++ b/crates/client/src/mount/waits.rs
+@@ -99,7 +99,7 @@ impl Programs {
+         let mut seen = HashSet::new();
+         while let Some(holder) = next.pop() {
+             if holder == want.owner {
+-                return false;
++                break;
+             }
+             if seen.insert(holder) {
+                 let theirs = self.waits.values().filter(|w| w.owner == holder);

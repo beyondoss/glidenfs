@@ -1,0 +1,14 @@
+An owner's locks of one kind that touch are named apart.
+client: mount::waits::tests::the_lock_named_is_the_lowest_and_touching_ones_of_a_kind_are_one
+diff --git a/crates/client/src/mount/waits.rs b/crates/client/src/mount/waits.rs
+--- a/crates/client/src/mount/waits.rs
++++ b/crates/client/src/mount/waits.rs
+@@ -30,7 +30,7 @@ pub(super) fn in_the_way(
+         let mut joined: Vec<Range> = Vec::new();
+         for range in ranges {
+             match joined.last_mut() {
+-                Some(last) if range.lo <= last.hi.saturating_add(1) => {
++                Some(last) if range.lo < last.hi => {
+                     last.hi = last.hi.max(range.hi);
+                 }
+                 _ => joined.push(range),
