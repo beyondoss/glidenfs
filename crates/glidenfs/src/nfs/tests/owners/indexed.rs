@@ -40,7 +40,20 @@ struct Lent {
 
 /// `v000/lent` alone can be lent, and `a`, `b` are one file outside it.
 fn outside(most: Option<usize>) -> Result<Lent> {
-    let fixture = Fixture::new()?;
+    outside_on(Fixture::new()?, most)
+}
+
+/// [`outside`] on a volume with room to lend one sandbox many folders: a
+/// sandbox's grants keep at most half of what is free, which on the usual
+/// volume is two or three.
+fn outside_with_room(most: Option<usize>) -> Result<Lent> {
+    let disk = crate::volume::ext4::Ext4::sized(96 << 30)?;
+    let mut fixture = Fixture::within(&disk.export(), None)?;
+    fixture._disk = Some(disk);
+    outside_on(fixture, most)
+}
+
+fn outside_on(fixture: Fixture, most: Option<usize>) -> Result<Lent> {
     fs::write(fixture.root.join("a"), b"")?;
     fs::hard_link(fixture.root.join("a"), fixture.root.join("b"))?;
     let calls = Arc::new(Calls::default());
@@ -267,7 +280,7 @@ fn recalls(calls: &Calls) -> Vec<Call> {
 /// Small folders do not use up the others' indexes by their number.
 #[test]
 fn many_small_folders_leave_another_sandbox_its_index() -> Result<()> {
-    let mut lent = outside(None)?;
+    let mut lent = outside_with_room(None)?;
     assert_eq!(lent.ask("a")?, OK);
     for n in 0..8 {
         grant_new(&lent.fixture, &mut lent.holder, &format!("d{n}"), 0)?;
@@ -285,7 +298,7 @@ fn many_small_folders_leave_another_sandbox_its_index() -> Result<()> {
 #[test]
 fn one_sandbox_has_at_most_half_of_the_index_budget() -> Result<()> {
     // A budget of 16 inodes, 8 of them a sandbox's.
-    let mut lent = outside(Some(2))?;
+    let mut lent = outside_with_room(Some(2))?;
     assert_eq!(lent.ask("a")?, OK);
     let mut granted = Vec::new();
     for n in 0..5 {
