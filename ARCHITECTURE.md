@@ -2205,6 +2205,10 @@ opens and locks to the server before the grant goes. A lock through an open the
 server has is the server's, so it gives the grant back; after that no folder
 above that file is asked for while the open lives, so that a program that keeps
 such an open (a log daemon) has plain NFS speed there and no hand-over per call.
+When a folder that may be asked for is due is
+[`asks`](crates/kernels/src/ownership/asks.rs): once in five seconds unless a
+grant has been given back since, and none for five seconds after one given back
+for the holder's own call. The client and the model's fair runs both call it.
 
 **Which folder a grant is of.** GRANT is asked with a folder's handle, and the
 answer names the lent folder, that one or one above it, by the fileids from the

@@ -10,7 +10,7 @@ use crate::{
     tree::{Find, Mark, Refreshed},
 };
 use glidenfs_kernels::ownership::{
-    GrantId, Node, NodeId,
+    GrantId, Node, NodeId, asks,
     holder::{Event, Saved, changing, may_ask},
     is_covered,
 };
@@ -19,47 +19,11 @@ use rustix::io::Errno;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-/// A folder is asked for at most once in this long.
-const ASKED: Duration = Duration::from_secs(5);
-
 /// What [`Mount::ask_for`] remembers.
-#[derive(Default)]
-pub(in crate::mount) struct Asks {
-    /// When each folder was last asked for, and how many grants had been given
-    /// back then.
-    folders: HashMap<NodeId, (Instant, u64)>,
-    /// The grants given back for a call of our own that were seen here, and
-    /// when the latest of them was.
-    own: (u64, Option<Instant>),
-}
-
-impl Asks {
-    /// Whether `folder` is to be asked for now, `given` grants having been
-    /// given back, `own` of them for calls of our own. It is noted if so.
-    ///
-    /// After a grant given back for our own call nothing is asked for: the
-    /// next such call would give it back again, and a program that keeps
-    /// making them would be lent and take back without end.
-    fn due(&mut self, folder: NodeId, given: u64, own: u64, now: Instant) -> bool {
-        if own != self.own.0 {
-            self.own = (own, Some(now));
-        }
-        let recent = |at: Instant| now - at < ASKED;
-        if self.own.1.is_some_and(recent) {
-            return false;
-        }
-        let before = self.folders.get(&folder);
-        if before.is_some_and(|&(at, before)| recent(at) && before == given) {
-            return false;
-        }
-        self.folders.retain(|_, (at, _)| recent(*at));
-        self.folders.insert(folder, (now, given));
-        true
-    }
-}
+pub(in crate::mount) type Asks = asks::Asks<Instant>;
 
 /// Whether the folder of chain `folder` is not to be asked for: below it is a
 /// file, by the names `names` says it has now, that is open at the server by an
@@ -299,7 +263,7 @@ impl Mount {
     }
 
     /// Ask for `folder` if the kernel says it may be, no open leaves it plain,
-    /// and [`Asks`] says it is due. False: it may not be.
+    /// and [`asks::Asks`] says it is due. False: it may not be.
     pub(in crate::mount) fn ask_for(&self, folder: NodeId) -> bool {
         let Some(link) = lock(&self.link).clone() else {
             return true;
@@ -368,7 +332,7 @@ mod tests {
         assert!(asks.due(FOLDER, 1, 0, start));
         assert!(!asks.due(FOLDER, 2, 1, start));
         assert!(!asks.due(SIBLING, 2, 1, start));
-        assert!(asks.due(FOLDER, 2, 1, start + ASKED));
+        assert!(asks.due(FOLDER, 2, 1, start + asks::ASKED));
     }
 
     fn open(gave_back: bool) -> HashMap<u64, Served> {
