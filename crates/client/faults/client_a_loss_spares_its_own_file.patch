@@ -1,14 +1,15 @@
 An open of a file a change of which was lost goes on writing.
 lent: silence
 diff --git a/crates/client/src/owner.rs b/crates/client/src/owner.rs
+index d4d861e0..34ec1cb5 100644
 --- a/crates/client/src/owner.rs
 +++ b/crates/client/src/owner.rs
-@@ -659,7 +659,7 @@ impl State {
+@@ -657,7 +657,7 @@ impl State {
+         let Some(client) = &self.client else { return };
+         client.spare(losses, |of| match of {
              // Made here and not yet named: there is nothing to open again.
-             Of::Node(node) => {
-                 let node = NodeId(node);
--                self.taken.has(node) || self.tree.handle(node).is_none()
-+                self.tree.handle(node).is_none()
-             }
+-            Of::Node(node) => self.taken.has(node) || self.tree.handle(node).is_none(),
++            Of::Node(node) => self.tree.handle(node).is_none(),
              Of::Handle(handle) => {
                  let node = <[u8; 16]>::try_from(handle)
+                     .ok()

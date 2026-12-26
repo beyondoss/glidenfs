@@ -230,8 +230,7 @@ impl Volume {
                 let (old, new) = (component(old.0)?, component(new.0)?);
                 let from = Self::folder(first()?)?;
                 let to = Self::folder(second()?)?;
-                let keep = keep.map(|id| id.0);
-                self.move_name(lent, (&from, old), (&to, new), keep)?;
+                self.move_name(lent, (&from, old), (&to, new), keep.map(|id| id.0))?;
             }
             wire::Change::Remove {
                 name,
