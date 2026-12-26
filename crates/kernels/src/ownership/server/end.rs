@@ -11,7 +11,7 @@ use super::access::recall_all;
 use super::failed;
 #[cfg(verus_keep_ghost)]
 use super::list::removal;
-use super::list::{find_log, forget, woken};
+use super::list::{find_log, forget, woken, woken_sleepers};
 use super::log::put;
 use super::tidy::{owns, settle};
 #[cfg(verus_keep_ghost)]
@@ -536,7 +536,7 @@ pub(super) fn hello(
 {
     let (mut after, out) = greet(s, owner, principal, boot);
     if !matches!(out.reply, Reply::NotYours) {
-        after.sleeping = woken(after.sleeping, owner, Some(boot));
+        after.sleeping = woken_sleepers(after.sleeping, owner, Some(boot));
     }
     (after, out)
 }

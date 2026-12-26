@@ -242,7 +242,7 @@ pub(super) fn listed_asleep(sleeping: &Vec<Sleeper>, owner: OwnerId) -> (result:
 
 /// `sleeping` without what `owner` announced; with `before`, only what it
 /// announced in an earlier boot than that.
-pub(super) fn woken(sleeping: Vec<Sleeper>, owner: OwnerId, before: Option<Boot>) -> (result: Vec<
+pub(super) fn woken_sleepers(sleeping: Vec<Sleeper>, owner: OwnerId, before: Option<Boot>) -> (result: Vec<
     Sleeper,
 >)
     ensures

@@ -9,8 +9,8 @@ index eaa85569..6bc2fb4a 100644
  {
      let (mut after, out) = greet(s, owner, principal, boot);
      if !matches!(out.reply, Reply::NotYours) {
--        after.sleeping = woken(after.sleeping, owner, Some(boot));
-+        after.sleeping = woken(after.sleeping, owner, Some(Boot(0)));
+-        after.sleeping = woken_sleepers(after.sleeping, owner, Some(boot));
++        after.sleeping = woken_sleepers(after.sleeping, owner, Some(Boot(0)));
      }
      (after, out)
  }

@@ -15,7 +15,7 @@ use super::end::chain;
 use super::end::ended;
 #[cfg(verus_keep_ghost)]
 use super::lend::waited_on;
-use super::list::{find_log, forget, gave_up, recall_one, served, waiting, woken};
+use super::list::{find_log, forget, gave_up, recall_one, served, waiting, woken_sleepers};
 use super::log::put;
 use super::overdue::{is_over, is_overdue, moved_on, waited};
 use super::{Event, Grant, Log, Out, Reply, Server, Sleeper, Waiter};
@@ -598,13 +598,13 @@ pub(super) fn platform(s: Server, event: Event, now: Millis) -> (result: (Server
     let mut s = s;
     match event {
         Event::WillSleep { owner, boot } => {
-            let mut sleeping = woken(s.sleeping, owner, None);
+            let mut sleeping = woken_sleepers(s.sleeping, owner, None);
             sleeping.push(Sleeper { owner, boot });
             s.sleeping = sleeping;
             s.recalled = recall_all(&s.grants, s.recalled, owner);
         },
         Event::Woke { owner } => {
-            s.sleeping = woken(s.sleeping, owner, None);
+            s.sleeping = woken_sleepers(s.sleeping, owner, None);
         },
         Event::HandedOver { owner } => {
             s = moved_on(s, owner, now);
