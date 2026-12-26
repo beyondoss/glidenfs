@@ -174,3 +174,5 @@ mut_ownership_forgets_open
 mut_ownership_adopt_ungranted
 own_remount_keeps_number
 own_renewed_before_gone
+mut_reopen_a_locked_open
+mut_reopen_nothing

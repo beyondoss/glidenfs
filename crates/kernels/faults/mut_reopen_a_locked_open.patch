@@ -1,0 +1,15 @@
+A locked open is opened again: the program goes on as if it held a range
+another may have been given.
+verus: refused
+tests: a_locked_open_is_not_opened_again
+--- a/crates/kernels/src/reopen.rs
++++ b/crates/kernels/src/reopen.rs
+@@ -33,7 +33,7 @@
+     ensures
+         r == Refused::Reopen <==> !locked && gone(status),
+ {
+-    if !locked && (status == NO_GRACE || status == RECLAIM_BAD || status == RECLAIM_CONFLICT) {
++    if status == NO_GRACE || status == RECLAIM_BAD || status == RECLAIM_CONFLICT {
+         Refused::Reopen
+     } else {
+         Refused::Lost
