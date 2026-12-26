@@ -183,6 +183,13 @@ lent_phase() {
     cargo build -q --locked -p glidenfs-prepare
     GNFS_LENT_ONLY=$1 timeout 900 cargo test --locked -p glidenfs --test lent 2>&1
 }
+# The realm can fail to start (no KDC on the machine): then no test ran, which
+# is neither red nor green.
+ran() {
+    grep -q '^test result' <<<"$out" && return
+    why+=" the tests did not run: $(tail -3 <<<"$out" | tr '\n' ' ');"
+    return 1
+}
 # Each lent phase as it is without any bug, run once: a phase that fails by
 # itself turns a fault red that nothing catches.
 declare -A clean
@@ -255,7 +262,7 @@ for name in $names; do
     if want server && [ -z "$check" ]; then
         out=$(bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
             --lib --no-fail-fast -- --exact $said 2>&1)
-        for test in $said; do
+        ran && for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi
@@ -263,7 +270,7 @@ for name in $names; do
         read -r target tests <<<"$said"
         out=$(bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
             --test "$target" --no-fail-fast 2>&1)
-        for test in $tests; do
+        ran && for test in $tests; do
             grep -qE "test $test \.\.\. .*FAILED|^    $test$" <<<"$out" || why+=" $test did not fail;"
         done
     fi
