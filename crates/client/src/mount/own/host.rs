@@ -26,7 +26,6 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Weak,
-        atomic::Ordering,
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
@@ -274,10 +273,7 @@ impl Mount {
         if let Some(link) = link {
             link.stop();
         }
-        self.client
-            .counts
-            .left_unfinished
-            .fetch_add(1, Ordering::Relaxed);
+        let total = nfs::counted(&self.client.counts.left_unfinished);
         let given_back = self
             .owner
             .holder(|h| h.grants.is_empty() && h.entries.is_empty());
@@ -287,7 +283,7 @@ impl Mount {
             "the lease ends what is held, and what was not sent stays in the log"
         };
         log(format_args!(
-            "unmounted without a goodbye ({why}); the server keeps this client \
+            "left_unfinished_total={total}: unmounted without a goodbye ({why}); the server keeps this client \
              until its lease ends; {left}"
         ));
     }

@@ -2563,7 +2563,10 @@ client name, kept in the ring's folder, and a new session before its next call.
 A call out when the snapshot was taken is never sent on the original's session
 again, so it cannot be answered from that session's reply cache: one that may be
 made twice is made anew on the copy's session, and any other fails to its caller
-and is counted (`Counts::abandoned`).
+and is counted (`abandoned_total`).
+
+The NFS client's counts ([`Counts`](crates/client/src/nfs/mod.rs)) are read in
+its log: the line that tells of one carries its total, `<name>_total=N`.
 
 ### What a holder answers that the server could refuse
 
@@ -2677,7 +2680,7 @@ of length of an open file reaches past the grant. It is counted and logged
 | Failure | What happens |
 |---|---|
 | A write failed | it is answered: the program's `fsync` or `close` says it |
-| The writeback cannot be started (no supervisor, the mount gone from its target) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits`) and logged |
+| The writeback cannot be started (no supervisor, the mount gone from its target or another mounted over it) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits_total`) and logged |
 | Writes stay out | the wait goes on, said and counted every 10 s; the grant is not given back. Another FUSE file system that answers no write holds it up too |
 | A write back cannot be answered here | the grant goes back without the wait and the page reaches the server after it: counted and logged |
 | The worker dies meanwhile | its successor is asked to drain again |
@@ -2714,9 +2717,10 @@ them for the programs of one machine; here the mount does
   through one open cuts the same bytes from what the others record. An unlock
   cuts the others first and its own open last, so a successor that makes a
   request again finds the cut unfinished. A lock is recorded under its own open
-  first: if another open's record then cannot be cut, the program has the lock
-  and the failure is logged and counted (`uncut`). The extra record stays until
-  an unlock cuts it.
+  first: if another open's record then cannot be cut, or in a lent folder has
+  to wait for a grant going back, the program has the lock and that is logged
+  and counted (`uncut_total`), by one rule for both (`Client::lock_had`). The
+  extra record stays until an unlock cuts it.
 - F_GETLK asks the mount's own holders first, then the server. It names the
   lowest lock in the way, touching runs of one kind joined, with the process
   that took it. Another sandbox's lock has pid 0, as on Linux, and so does one

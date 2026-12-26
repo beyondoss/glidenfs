@@ -8,6 +8,7 @@ use super::{
     Class, Client, Error, Result,
     compound::{Compound, Ops, Results, Ticket},
     conn::{Call, Lost, Reply},
+    counted,
     decide::{self, Next, Seen, Step},
     rpc::Cred,
     store::{Kept, KeptRef, Session, SessionId, Unique},
@@ -514,9 +515,10 @@ impl Client {
     fn left_behind(&self, sent: &Sent) -> Finished {
         let repeatable = sent.class == Class::Repeatable;
         if !repeatable {
-            self.counts.abandoned.fetch_add(1, Ordering::Relaxed);
             log(format_args!(
-                "a call out when this machine was copied failed: it may not be made twice"
+                "abandoned_total={}: a call out when this machine was copied failed: \
+                 it may not be made twice",
+                counted(&self.counts.abandoned)
             ));
         }
         Finished::Gone {

@@ -4,21 +4,13 @@ krb5: client records::a_lock_whose_other_record_cannot_be_cut_is_still_had
 diff --git a/crates/client/src/nfs/locks.rs b/crates/client/src/nfs/locks.rs
 --- a/crates/client/src/nfs/locks.rs
 +++ b/crates/client/src/nfs/locks.rs
-@@ -256,19 +256,7 @@ impl Request<'_> {
+@@ -272,11 +272,7 @@
          });
          match recorded {
              // Closed while the lock was on its way.
 -            Ok(true) => {
--                // Granted and recorded, so the program has the lock. What
--                // another open still says of it is a record too many, the
--                // safe side, and the next unlock cuts it again.
--                if let Err(e) = client.elsewhere_cut(open, &held.handle, owner, range) {
--                    client.counts.uncut.fetch_add(1, Ordering::Relaxed);
--                    log(format_args!(
--                        "open {}: locked, another open's record of it not cut: {e}",
--                        open.0
--                    ));
--                }
+-                let cut = client.elsewhere_cut(open, &held.handle, owner, range);
+-                client.lock_had(open, cut);
 -                Ok(())
 -            }
 +            Ok(true) => client.elsewhere_cut(open, &held.handle, owner, range),

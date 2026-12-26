@@ -531,7 +531,48 @@ def records(path):
     told(wrong)
 
 
+def uncut(path, theirs):
+    """A lock is had, and another sandbox sees it, though another open's record
+    of its owner cannot be cut: the mount has no record left for the second
+    half of the range that is cut in two."""
+    first, second = os.open(path, os.O_RDWR), os.open(path, os.O_RDWR)
+    fcntl.lockf(first, fcntl.LOCK_EX | fcntl.LOCK_NB, 100, 0)
+
+    # Records until there is none: the mount has 16,384, a few hundred a file.
+    others = [os.open(f"{path}.{n}", os.O_RDWR | os.O_CREAT, 0o600) for n in range(80)]
+    last, full = None, False
+    for fd in others:
+        for at in range(0, 512, 2):
+            try:
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, at)
+            except OSError as e:
+                if e.errno != errno.ENOLCK:
+                    raise
+                full = True
+                break
+            last = fd, at
+        if full:
+            break
+    if not full:
+        sys.exit("the table of lock records did not fill")
+    # One record free: the new lock takes it, and the cut needs two.
+    fcntl.lockf(last[0], fcntl.LOCK_UN, 1, last[1])
+    wrong = []
+    try:
+        fcntl.lockf(second, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 50)
+    except OSError as e:
+        wrong.append(f"a lock that is had was refused: {e}")
+    for fd in others:
+        os.close(fd)
+    b = os.open(theirs, os.O_RDWR)
+    flock = struct.pack("hhqqi4x", fcntl.F_WRLCK, os.SEEK_SET, 50, 1, 0)
+    kind = struct.unpack("hhqqi4x", fcntl.fcntl(b, fcntl.F_GETLK, flock))[0]
+    same(wrong, "the other sandbox", kind, fcntl.F_WRLCK)
+    told(wrong)
+
+
 commands = {
+    "uncut": uncut,
     "records": records,
     "closed": closed,
     "held": held,

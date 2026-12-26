@@ -5,6 +5,7 @@ use super::{
     Client, ClientId, Cred, Error, Node, Of, OpenId, OpenState, Opened, Request, Result, Session,
     SetAttr, Stateid, Unique, attr,
     compound::{Ops, Results},
+    counted,
     decide::Class,
     files::{describe, described, skip_change},
     locks,
@@ -231,7 +232,11 @@ impl Client {
                     }
                 })?;
                 if newly {
-                    self.counts.reopened.fetch_add(1, Ordering::Relaxed);
+                    log(format_args!(
+                        "reopened_total={}: open {} was not given back and is opened again",
+                        counted(&self.counts.reopened),
+                        id.0
+                    ));
                 }
                 Ok(())
             }
@@ -295,7 +300,11 @@ impl Client {
             ));
         }
         if newly {
-            self.counts.lost.fetch_add(1, Ordering::Relaxed);
+            log(format_args!(
+                "lost_total={}: open {} took a change of its file that cannot be made",
+                counted(&self.counts.lost),
+                id.0
+            ));
         }
     }
 

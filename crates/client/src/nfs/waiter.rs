@@ -1,7 +1,7 @@
 //! The program's side of a call the server goes on putting off. The call is
 //! never given up for the time it takes; it is said once that it takes long,
 //! and only a kill ends it.
-use super::Client;
+use super::{Client, counted};
 use crate::log;
 use std::{
     sync::atomic::{AtomicU8, Ordering},
@@ -43,10 +43,11 @@ impl Client {
             return;
         }
         *told = true;
-        self.counts.put_off_long.fetch_add(1, Ordering::Relaxed);
         // The server's answer names no grant.
         log(format_args!(
-            "the server has only said to wait for {}s: request {}, opcode {}, node {}, grant unknown",
+            "put_off_long_total={}: the server has only said to wait for {}s: request {}, \
+             opcode {}, node {}, grant unknown",
+            counted(&self.counts.put_off_long),
             waited.as_secs(),
             waiter.unique,
             waiter.opcode,
