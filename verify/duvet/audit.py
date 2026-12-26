@@ -34,8 +34,8 @@ SOURCES = {
 KEYWORD = re.compile(rb"\b(?:MUST|SHALL|REQUIRED|MAY|OPTIONAL|SHOULD|RECOMMENDED)\b")
 SECTION = "rfc8881.txt#section-9.7"
 # Hash the sorted source spans and levels, independent of report ordering.
-INVENTORY = "0de60586b9b54238750a674444189cdcd388e83f28c0f428172888d6b7fc1a06"
-LINKS = "aac63b9ac705b77de29917f11bb47343f1766cb6332ae699fa0b76bb69c13805"
+INVENTORY = "425b127e5e35ba38dd20032324caf33fd5486a5ee71183fbc7526be9bc41f0bf"
+LINKS = "12154838c7a97c32349d9f60098b3ea565b339ee6e45d0e6fd193a79dcf180f5"
 
 
 def require(condition, reason):
