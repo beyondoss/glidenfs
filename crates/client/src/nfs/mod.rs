@@ -198,6 +198,8 @@ pub struct Counts {
     pub left_unfinished: AtomicU64,
     /// Said waits of a lent folder to be given back for writes still out.
     pub recall_waits: AtomicU64,
+    /// Locks given whose record at another open of the file could not be cut.
+    pub uncut: AtomicU64,
 }
 
 /// A client of one export.

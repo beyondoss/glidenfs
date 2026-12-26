@@ -402,6 +402,14 @@ impl Client {
         })
     }
 
+    /// The handle of the file the open `id` is of, empty while pending.
+    pub(crate) fn handle_of(&self, id: OpenId) -> Vec<u8> {
+        let mut handle = Vec::new();
+        self.store
+            .with_open(id, &mut |open| handle.clone_from(&open.handle));
+        handle
+    }
+
     /// The stateid of `open`, or the anonymous one (§8.2.3).
     pub(super) fn stateid(&self, open: Option<OpenId>) -> Result<Stateid> {
         open.map_or(Ok(Stateid::default()), |id| {

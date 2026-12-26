@@ -44,10 +44,13 @@ pub(super) fn in_the_way(
 }
 
 /// A lock a program waits for.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Want {
     pub(super) owner: LockOwner,
     pub(super) node: NodeId,
+    /// The server's handle of the node's file, empty if it has none: kept so
+    /// that looking at a wait again asks the owner nothing.
+    pub(super) handle: Vec<u8>,
     pub(super) range: Range,
 }
 
@@ -151,6 +154,7 @@ mod tests {
         let want = |owner, at| Want {
             owner: LockOwner(owner),
             node: tree::ROOT,
+            handle: Vec::new(),
             range: span(at, at, true),
         };
         let mut programs = Programs::default();

@@ -18,9 +18,14 @@ use glidenfs_kernels::{
         CrossId, LockId, NodeId,
         holder::{Answer, Call, Kind, WriteBack},
     },
-    range::subtract,
+    range::{overlaps, subtract},
 };
 use rustix::io::Errno;
+
+/// The server's handle of `node`'s file, empty if it has none.
+fn handle_in(state: &State, node: NodeId) -> Vec<u8> {
+    state.named(node).map_or_else(Vec::new, |h| h.0.to_vec())
+}
 
 /// The holder's call that unlists lock `id`, or with `keeps` lets part of it
 /// go.
@@ -42,8 +47,8 @@ impl Mount {
         let opens = self.client.locals_of(|of| of == node.0);
         let mut locks = opens.iter().flat_map(|open| open.locks.iter());
         locks.any(|locks| {
-            let overlaps = |held: &Range| held.write && held.lo <= cut.hi && cut.lo <= held.hi;
-            locks.owner == owner && locks.held.iter().any(overlaps)
+            let written = |held: &Range| held.write && overlaps(*held, cut);
+            locks.owner == owner && locks.held.iter().any(written)
         })
     }
 
@@ -58,7 +63,7 @@ impl Mount {
         let Some(locks) = open.locks.iter().find(|locks| locks.owner == owner) else {
             return Ok(());
         };
-        let touched = |held: &Range| held.lo <= cut.hi && cut.lo <= held.hi;
+        let touched = |held: &Range| overlaps(*held, cut);
         if !locks.held.iter().any(touched) {
             return Ok(());
         }
@@ -111,9 +116,8 @@ impl Mount {
         if self.client.local(OpenId(file)).is_none() {
             return self.to_server_after_all(asked, Subject::Object(asked.node));
         }
-        let state = self.owner.state();
-        let held = self.held_here(&state, asked.node, LockOwner(owner), range(lock));
-        drop(state);
+        let handle = handle_in(&self.owner.state(), asked.node);
+        let held = self.held_here(asked.node, &handle, LockOwner(owner), range(lock));
         if held.is_some() && self.closing(asked) {
             return Err(Step::Again);
         }
@@ -161,24 +165,18 @@ impl Mount {
             drop(state);
             return self.to_server_after_all(asked, Subject::Object(node));
         };
-        if !self.in_the_way(&state, node, owner, range(lock)).is_empty() {
-            if self.closing(asked) {
-                return Err(Step::Again);
-            }
-            if !wait {
-                return Ok(Some(Reply::Fail(Errno::AGAIN)));
-            }
+        let handle = handle_in(&state, node);
+        if !self
+            .in_the_way(node, &handle, owner, range(lock))
+            .is_empty()
+        {
             let want = Want {
                 owner,
                 node,
+                handle,
                 range: range(lock),
             };
-            // `flock` waits are not looked into, as on Linux.
-            return if flock || self.may_wait(&state, asked.unique, want) {
-                Err(Step::Again)
-            } else {
-                Ok(Some(Reply::Fail(Errno::DEADLK)))
-            };
+            return self.refused(asked, want, flock, wait).map(Some);
         }
         let had = open.locks.iter().find(|locks| locks.owner == owner);
         let listed = had.map_or(asked.unique, |locks| locks.name);

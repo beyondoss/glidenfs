@@ -10,7 +10,10 @@ use glidenfs_client::nfs::{
 };
 use glidenfs_wire::status::{NOENT, STALE};
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -320,5 +323,159 @@ fn a_copy_keeps_its_unlocked_opens() -> Outcome {
     assert_eq!(one.counts.copies.load(Ordering::Relaxed), 1);
     assert_eq!(one.counts.lost.load(Ordering::Relaxed), 1);
     assert_eq!(one.counts.reopened.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+/// A store that takes `left` more changes of an open and then nothing, as the
+/// records of a worker that died there, and that refuses every change of the
+/// open `refused`, as a full one refuses a range cut in two.
+struct Torn {
+    records: Memory,
+    left: AtomicU32,
+    refused: AtomicU64,
+}
+
+impl Default for Torn {
+    fn default() -> Self {
+        Self {
+            records: Memory::default(),
+            left: AtomicU32::new(u32::MAX),
+            refused: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+impl Torn {
+    fn alive(&self) -> Result<(), Unkept> {
+        match self.left.load(Ordering::SeqCst) {
+            0 => Err(Unkept::Write(std::io::Error::other("the worker died"))),
+            _ => Ok(()),
+        }
+    }
+
+    /// What is held under `open`, as its records say.
+    fn held(&self, open: OpenId) -> Vec<Range> {
+        let of = self.records.opens().into_iter().filter(|o| o.id == open);
+        of.flat_map(|o| o.locks).flat_map(|l| l.held).collect()
+    }
+}
+
+impl Store for Torn {
+    fn session(&self) -> Option<Session> {
+        self.records.session()
+    }
+    fn set_session(&self, session: Session) -> Result<(), Unkept> {
+        self.alive()?;
+        self.records.set_session(session)
+    }
+    fn sequence(&self, slot: u32) -> u32 {
+        self.records.sequence(slot)
+    }
+    fn set_slot(&self, slot: u32, sequence: u32, kept: Option<KeptRef<'_>>) -> Result<(), Unkept> {
+        self.alive()?;
+        self.records.set_slot(slot, sequence, kept)
+    }
+    fn kept(&self) -> Vec<(u32, Kept)> {
+        self.records.kept()
+    }
+    fn opens_if(&self, wanted: &mut dyn FnMut(OpenState, &[u8]) -> bool) -> Vec<Opened> {
+        self.records.opens_if(wanted)
+    }
+    fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool {
+        self.records.with_open(id, look)
+    }
+    fn add_open(&self, open: Opened) -> Result<bool, Unkept> {
+        self.alive()?;
+        self.records.add_open(open)
+    }
+    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> Result<bool, Unkept> {
+        self.alive()?;
+        if self.refused.load(Ordering::SeqCst) == id.0 {
+            return Err(Unkept::Locks);
+        }
+        self.left.fetch_sub(1, Ordering::SeqCst);
+        self.records.change_open(id, change)
+    }
+    fn drop_open(&self, id: OpenId) {
+        if self.alive().is_ok() {
+            self.records.drop_open(id);
+        }
+    }
+}
+
+const LOW: Range = Range {
+    lo: 0,
+    hi: 9,
+    write: true,
+};
+
+// Audit 9 crash, Later 1: an owner's locks of a file are cut from every open
+// that records them. A worker that dies between two of those writes leaves a
+// successor, which makes the CLOSE again, able to cut the rest.
+#[test]
+fn a_successor_finishes_a_cut_its_predecessor_died_in() -> Outcome {
+    let server = Server::new("torncut")?;
+    let store = Arc::new(Torn::default());
+    let patience = Duration::from_secs(60);
+    let first = client_on(server.address(), "torncut", store.clone(), &[], patience)?;
+    let me = me();
+    let root = volume(&first)?;
+    let (one, file) = first
+        .ask()
+        .open(&me, &root, b"f", Access::Both, How::Create(0o600))?;
+    let (two, _) = first.ask().open_handle(&me, &file.handle, Access::Both)?;
+    let high = Range {
+        lo: 20,
+        hi: 29,
+        ..LOW
+    };
+    first.ask().lock(two, LockOwner(1), LOW)?;
+    first.ask().lock(one, LockOwner(1), high)?;
+
+    // One more change of an open is written, of the two the unlock makes.
+    store.left.store(1, Ordering::SeqCst);
+    let asked = Unique(7);
+    let closed = first.request(asked, &|| ()).close(one);
+    assert!(matches!(closed, Err(Error::Unkept(_))), "{closed:?}");
+    drop(first);
+    store.left.store(u32::MAX, Ordering::SeqCst);
+
+    let second = client_on(
+        server.address(),
+        "torncut",
+        store.clone(),
+        &[asked],
+        patience,
+    )?;
+    second.request(asked, &|| ()).close(one)?;
+    assert_eq!(store.held(two), [], "a released range is still recorded");
+    second.ask().close(two)?;
+    Ok(())
+}
+
+// Audit 9 crash, Later 1: the server gave the lock and it is written down, so
+// the program has it, whatever another open's record of the owner can be made
+// to say. That failure is counted.
+#[test]
+fn a_lock_whose_other_record_cannot_be_cut_is_still_had() -> Outcome {
+    let server = Server::new("uncut")?;
+    let store = Arc::new(Torn::default());
+    let patience = Duration::from_secs(60);
+    let holder = client_on(server.address(), "uncut", store.clone(), &[], patience)?;
+    let asker = client(server.address(), "asker")?;
+    let me = me();
+    let root = volume(&holder)?;
+    let (one, file) = holder
+        .ask()
+        .open(&me, &root, b"f", Access::Both, How::Create(0o600))?;
+    let (two, _) = holder.ask().open_handle(&me, &file.handle, Access::Both)?;
+    holder.ask().lock(two, LockOwner(1), LOW)?;
+
+    store.refused.store(two.0, Ordering::SeqCst);
+    holder.ask().lock(one, LockOwner(1), LOW)?;
+    assert_eq!(holder.counts.uncut.load(Ordering::Relaxed), 1);
+    assert_eq!(store.held(one), [LOW]);
+    let (other, _) = asker.ask().open_handle(&me, &file.handle, Access::Both)?;
+    assert!(asker.test_lock(other, LockOwner(2), LOW)?.is_some());
     Ok(())
 }
