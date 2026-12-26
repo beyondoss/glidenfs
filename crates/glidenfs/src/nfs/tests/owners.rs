@@ -184,15 +184,19 @@ impl Fixture {
     /// LOOKUP of `name` in the lent folder, as plain NFS.
     fn look_up(&self, client: &mut Client, name: &[u8]) -> Result<Status> {
         client.slot_serial += 1;
+        let names: Vec<&[u8]> = name.split(|b| *b == b'/').collect();
+        let operations = 4 + u32::try_from(names.len()).map_err(|_| INVAL)?;
         let mut call = Output::default();
-        call.words(&[0, 1, 5, 53]);
+        call.words(&[0, 1, operations, 53]);
         call.0.extend_from_slice(&client.session);
         call.words(&[client.slot_serial, 0, 0, 0, 24, 15]);
         call.opaque(b"v000")?;
         call.word(15);
         call.opaque(b"lent")?;
-        call.word(15);
-        call.opaque(name)?;
+        for name in names {
+            call.word(15);
+            call.opaque(name)?;
+        }
         let mut reply = Output::default();
         let mut context = Compound::new(call.0.len() + 64, &mut client.bindings);
         compound(&mut Input(&call.0), &mut reply, &self.export, &mut context)?;

@@ -444,12 +444,19 @@ impl<'a> Holder<'a> {
                     if std::mem::replace(&mut looked, true) {
                         return Err(SERVERFAULT);
                     }
-                    let name = if id > PACK {
-                        format!("pack{}", (id - PACK) / 2)
+                    // Before the crash the server may have moved it already.
+                    let (name, moved) = if id > PACK {
+                        let g = (id - PACK) / 2;
+                        (format!("pack{g}"), format!("d{g}/final"))
                     } else {
-                        format!("old{}", id / 2)
+                        let g = id / 2;
+                        (format!("old{g}"), format!("d{g}/old"))
                     };
-                    assert_eq!(self.fixture.look_up(&mut self.client, name.as_bytes())?, OK);
+                    let mut found = self.fixture.look_up(&mut self.client, name.as_bytes())?;
+                    if found != OK {
+                        found = self.fixture.look_up(&mut self.client, moved.as_bytes())?;
+                    }
+                    assert_eq!(found, OK, "{name} nor {moved}");
                 }
                 Answer::Refused(status) => return Ok(Answer::Refused(status)),
                 Answer::Failed { at, status } => return Ok(Answer::Failed { at, status }),
