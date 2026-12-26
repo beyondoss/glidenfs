@@ -1,8 +1,10 @@
 A change from before the guest booted again takes the position of a new one.
 verus: refused
+diff --git a/crates/kernels/src/ownership/server/log.rs b/crates/kernels/src/ownership/server/log.rs
+index 36c23c4c..8e7a9037 100644
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -106,7 +106,7 @@
+@@ -135,7 +135,7 @@ pub(super) fn change(
          return (s, stale);
      }
      // From a guest that has since booted again, or one not heard from.
@@ -10,4 +12,4 @@ verus: refused
 +    if !log.heard {
          return (s, Reply::Done);
      }
-     if seq.0 == 0 || seq.0 - 1 != log.started.0 {
+     if matches!(log.names, Names::Wanted) {

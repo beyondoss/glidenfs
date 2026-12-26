@@ -20,8 +20,8 @@ use crate::world::{
     Use, World, oid,
 };
 use crate::{
-    LAPSED_AFTER, Owned, RENEW_GONE, RESTART_ACROSS, RESTART_OPEN, WELCOME_DROP, WELCOME_DUP,
-    WELCOME_RECALLED, exclusive, silent,
+    DROPPED_PART_WAY, LAPSED_AFTER, Owned, RENEW_GONE, RESTART_ACROSS, RESTART_OPEN, WELCOME_DROP,
+    WELCOME_DUP, WELCOME_RECALLED, exclusive, silent,
 };
 
 impl World {
@@ -499,6 +499,19 @@ impl World {
                 });
             }
             Action::Restart => self.restart(),
+            Action::DropNames(owner) => {
+                self.left.dropped_names -= 1;
+                self.repeating.remove(&owner);
+                let part_way = |l: &server::Log| l.owner == oid(owner) && l.applied.0 > 0;
+                if self.server.logs.iter().any(part_way) {
+                    self.together |= DROPPED_PART_WAY;
+                }
+                self.serve(server::Event::Dropped { owner: oid(owner) });
+            }
+            Action::QueueNames(owner) => {
+                self.left.queued_names -= 1;
+                self.serve(server::Event::Queued { owner: oid(owner) });
+            }
             Action::Reclaim => {
                 self.known = true;
                 self.grace = false;
@@ -570,9 +583,13 @@ impl World {
         self.net.retain(|m| {
             matches!(m, Msg::Release { .. })
                 || m.sender().is_none_or(|o| World::holder_of(o) != h)
-                    // An answer to the last HELLO is its connection's.
+                    // An answer to the last HELLO, or a refusal, is its
+                    // connection's.
                     && !(m.for_holder() == Some(h)
-                        && matches!(m, Msg::Greeted { .. } | Msg::Unknown { .. }))
+                        && matches!(
+                            m,
+                            Msg::Greeted { .. } | Msg::Unknown { .. } | Msg::Grace { .. }
+                        ))
         });
         self.holders[h].greet = true;
     }
@@ -746,6 +763,12 @@ impl World {
             errno,
             took,
         });
+        // Past where its log ended, the repeat is over (`redo::ran`).
+        let logs = &self.server.logs;
+        self.repeating.retain(|o, end| {
+            logs.iter()
+                .any(|l| l.owner == oid(*o) && l.applied.0 < *end && l.failed.is_none())
+        });
         match reply {
             _ if deaf => {}
             Reply::Failed { .. } => self.reply(owner, Msg::Failed { h }),
@@ -885,6 +908,7 @@ impl World {
         self.left.restarts -= 1;
         self.disk.truncate(self.synced);
         self.running.clear();
+        self.repeating.clear();
         self.flushes.clear();
         self.deaf_runs.clear();
         self.deaf_flushes.clear();
@@ -911,7 +935,10 @@ impl World {
             m.for_holder().is_some()
                 && !matches!(
                     m,
-                    Msg::Position { .. } | Msg::Greeted { .. } | Msg::Unknown { .. }
+                    Msg::Position { .. }
+                        | Msg::Greeted { .. }
+                        | Msg::Unknown { .. }
+                        | Msg::Grace { .. }
                 )
         });
         for side in &mut self.holders {
@@ -1769,7 +1796,16 @@ impl World {
             principal: Principal(h as u64),
             boot: Boot(boot),
         }) {
-            Reply::Greeted { boot, upto, .. } => {
+            Reply::Greeted {
+                boot,
+                upto,
+                restarted,
+            } => {
+                // Whoever is refused its changes must be told to send its
+                // names, or it says HELLO for ever.
+                if !restarted && self.server.wants_names(oid(owner)) {
+                    self.broken = Some("HELLO does not ask for names that are wanted");
+                }
                 let held = self
                     .server
                     .grants
@@ -1784,6 +1820,7 @@ impl World {
                         boot: boot.0,
                         upto: upto.0,
                         held,
+                        restarted,
                     },
                 );
             }
@@ -1816,6 +1853,12 @@ impl World {
             }
             // No holder here spends more than it was told it has.
             Reply::NoRoom { .. } => self.broken = Some("a holder's change was refused for room"),
+            // One already on its way to HELLO hears nothing new.
+            Reply::NamesWanted => {
+                if !self.holders[h].greet {
+                    self.reply(owner, Msg::Grace { h });
+                }
+            }
             Reply::Position { upto } => self.reply(owner, Msg::Position { h, upto: upto.0 }),
             reply => self.refuse(owner, reply),
         }
@@ -1987,13 +2030,27 @@ impl World {
                 number: GrantId(number),
             },
             Msg::Failed { .. } => holder::Event::Failed,
+            // The link says HELLO again on the same connection.
+            Msg::Grace { .. } => {
+                if holder::greets_for_names(10013) {
+                    self.holders[h].greet = true;
+                }
+                return;
+            }
             // After a server restart the shell only learns how far it got.
             Msg::Greeted {
-                boot, upto, held, ..
+                boot,
+                upto,
+                held,
+                restarted,
+                ..
             } => {
                 // A connection says one HELLO and takes one answer to it.
                 let side = &self.holders[h];
                 if boot == side.h.boot.0 && (side.greet || side.h.rejoining) {
+                    if restarted {
+                        self.send_names(s, h);
+                    }
                     self.welcome(s, h, held, upto);
                 }
                 return;
@@ -2016,6 +2073,19 @@ impl World {
             _ => return,
         };
         self.hear(h, event);
+    }
+
+    /// The NAMES round, taken as one step: the holder gets a slot, sends its
+    /// names and the server looks them up.
+    fn send_names(&mut self, s: &Scenario, h: usize) {
+        let owner = self.owner(h);
+        let end = holder::log_end(&self.holders[h].h).0;
+        self.serve(server::Event::Claimed { owner: oid(owner) });
+        self.serve(server::Event::Named { owner: oid(owner) });
+        let ran = |l: &server::Log| l.owner == oid(owner) && l.applied.0 < end;
+        if s.dropped_names > 0 && self.server.logs.iter().any(ran) {
+            self.repeating.insert(owner, end);
+        }
     }
 
     /// The answer to HELLO, as the link takes it.
@@ -2126,6 +2196,7 @@ impl Msg {
                 | Msg::Unknown { .. }
                 | Msg::Gone { .. }
                 | Msg::Adopted { .. }
+                | Msg::Grace { .. }
         )
     }
 
@@ -2154,6 +2225,7 @@ impl Msg {
             | Msg::Stale { h, .. }
             | Msg::Failed { h }
             | Msg::Greeted { h, .. }
+            | Msg::Grace { h }
             | Msg::Unknown { h }
             | Msg::Gone { h }
             | Msg::Adopted { h, .. }

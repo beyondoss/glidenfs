@@ -106,6 +106,11 @@ pub struct Scenario {
     /// The sandbox dies, holder and log with it.
     pub deaths: u8,
     pub restarts: u8,
+    /// Times the server drops what it made of an owner's names while the
+    /// repeat is under way.
+    pub dropped_names: u8,
+    /// Times an owner is told to wait in line for a slot for its names.
+    pub queued_names: u8,
     pub pauses: u8,
     pub copies: u8,
     /// The platform may never say which a resumed holder is: the holder then
@@ -194,6 +199,8 @@ pub const NOTHING: Scenario = Scenario {
     crashes: 0,
     deaths: 0,
     restarts: 0,
+    dropped_names: 0,
+    queued_names: 0,
     pauses: 0,
     copies: 0,
     no_word: false,
@@ -349,6 +356,11 @@ pub enum Msg {
         boot: u64,
         upto: u64,
         held: Vec<u64>,
+        restarted: bool,
+    },
+    /// A change refused because the server wants the names.
+    Grace {
+        h: usize,
     },
     Unknown {
         h: usize,
@@ -533,6 +545,8 @@ pub struct Left {
     /// Days an owner can stay silent.
     pub days: u8,
     pub unlinks: u8,
+    pub dropped_names: u8,
+    pub queued_names: u8,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -620,6 +634,9 @@ pub struct World {
     pub forgotten: BTreeSet<u8>,
     /// An ADOPT that named only forgotten files was refused.
     pub late: bool,
+    /// The owners whose repeat is under way, each with where its log ended
+    /// when its names were looked up. Kept only where names are dropped.
+    pub repeating: BTreeMap<u64, u64>,
     /// Set when something happened that nothing should allow.
     pub broken: Option<&'static str>,
 }
@@ -715,6 +732,10 @@ pub enum Action {
     /// The platform says a dead sandbox's holder is stopped.
     Report(usize),
     Restart,
+    /// The server drops what it made of an owner's names (`drop_stale_names`).
+    DropNames(u64),
+    /// The owner is told to wait in line for a slot for its names.
+    QueueNames(u64),
     Reclaim,
     Announce(usize),
     Slept(usize),
@@ -829,6 +850,8 @@ impl World {
                 drifts: s.drifts,
                 deaths: s.deaths,
                 restarts: s.restarts,
+                dropped_names: s.dropped_names,
+                queued_names: s.queued_names,
                 pauses: s.pauses,
                 copies: s.copies,
                 flush_fails: s.flush_fails,
@@ -841,6 +864,7 @@ impl World {
             shut: BTreeSet::new(),
             forgotten: BTreeSet::new(),
             late: false,
+            repeating: BTreeMap::new(),
             broken: None,
         }
     }

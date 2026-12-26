@@ -451,8 +451,33 @@ fn a_restarted_server_says_so_until_a_change_runs() {
     assert!(said);
     let (server, said) = restarted(server);
     assert!(said, "and again");
+    // Its change is refused until its names are looked up, and again once
+    // they are dropped; whoever is refused is told to send them (audit 12
+    // A12-1, N-2).
+    let change = || Event::Change {
+        owner: owner(1),
+        boot: Boot(1),
+        number,
+        seq: Position(1),
+        took: Disk::default(),
+    };
+    let (server, reply) = run(server, change(), Millis(0));
+    assert_eq!(reply, Reply::NamesWanted);
+    let (server, _) = run(server, Event::Named { owner: owner(1) }, Millis(0));
+    let (server, said) = restarted(server);
+    assert!(said, "until a change runs");
+    let (server, _) = run(server, Event::Dropped { owner: owner(1) }, Millis(0));
+    let (server, reply) = run(server, change(), Millis(0));
+    assert_eq!(reply, Reply::NamesWanted);
+    let (server, said) = restarted(server);
+    assert!(said);
+    let (server, _) = run(server, Event::Named { owner: owner(1) }, Millis(0));
     let server = ran(server, number, 1, None);
-    assert!(!restarted(server).1);
+    let (server, said) = restarted(server);
+    assert!(!said);
+    // Dropped part way through, with changes run.
+    let (server, _) = run(server, Event::Dropped { owner: owner(1) }, Millis(0));
+    assert!(restarted(server).1);
 }
 
 /// On a short volume one client's grants keep at most half of what is free,
@@ -724,4 +749,36 @@ fn nothing_below_a_folder_is_lent_while_a_name_in_it_is_taken() {
             false => assert_eq!(reply, Reply::Refused(Reason::Moving), "{asked:?}"),
         }
     }
+}
+
+/// Audit 12 L12-2: the clock of a recalled grant does not run against an owner
+/// that waits in line for its first slot after a restart, and does once it has
+/// had one.
+#[test]
+fn waiting_in_line_is_not_held_against_an_owner() {
+    let overdue_after = |seated: bool| {
+        let (server, _) = ask(new(), 1, &[1], Millis(0));
+        let (server, _) = run(server, Event::Restarted, Millis(0));
+        let (mut server, _) = run(server, Event::GraceOver, Millis(0));
+        if seated {
+            server = run(server, Event::Claimed { owner: owner(1) }, Millis(0)).0;
+        }
+        // Somebody asks for its folder twice a lease, for ten leases.
+        (0..=20).find(|half| {
+            let now = Millis(half * LEASE.0 / 2);
+            let queued = Event::Queued { owner: owner(1) };
+            let waiting = std::mem::replace(&mut server, new());
+            let waiting = run(waiting, queued, now).0;
+            let access = Event::Access {
+                who: owner(9),
+                touched: vec![chain(&[1])],
+                moves: false,
+                stale: false,
+            };
+            server = run(waiting, access, now).0;
+            server.logs.iter().any(|log| log.fenced.is_some())
+        })
+    };
+    assert_eq!(overdue_after(false), None);
+    assert_eq!(overdue_after(true), Some(2));
 }

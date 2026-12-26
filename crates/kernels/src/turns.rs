@@ -13,9 +13,11 @@
 //! ([`Turns::renew`]) has a lease more: a holder that goes on keeps its slot,
 //! one that stops loses it.
 //!
-//! Under the axioms that a waiting owner asks at least once a lease, that the
-//! server's work ends and that a holder is renewed only finitely often (what a
-//! slot is for is finite), it is served: those ahead of it only leave, each
+//! A renewed slot is taken back [`HOLD_LEASES`] after its first renewal all
+//! the same: how much a holder has to do is its own to say.
+//!
+//! Under the axioms that a waiting owner asks at least once a lease and that
+//! the server's work ends, it is served: those ahead of it only leave, each
 //! served or dropped. Verus proves [`Turns::inv`], what each call does and
 //! the ranking (`line_moves`); the time bound is checked by
 //! `tests/turns_model.rs`, which runs these functions.
@@ -29,10 +31,15 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 use crate::ownership::{Millis, OwnerId, Principal};
+use scan::{
+    find_place, has_owner, has_principal, is_recent, is_spent, or_working, others, recents, sieve,
+    verdicts,
+};
 
 #[cfg(verus_keep_ghost)]
 mod lemmas;
 pub mod liveness;
+mod scan;
 
 #[cfg(verus_keep_ghost)]
 use lemmas::{from_source, one_less, picked_facts, still_apart, survivor, within_self};
@@ -51,7 +58,16 @@ pub struct Turn {
     pub at: Millis,
     /// The server works on what the slot holds: no lease takes it back.
     pub working: bool,
+    /// Since when it has been renewed: [`HOLD_LEASES`] from then it is taken
+    /// back, however often it is renewed.
+    pub since: Option<Millis>,
 }
+
+/// The leases a slot is kept for, at the most, from the first time its holder
+/// is renewed (the server: once the names are looked up). One full lease of
+/// silence already takes it back, a repeat runs at the server's speed, and one
+/// dropped loses nothing that ran, so two are enough.
+pub const HOLD_LEASES: u64 = 2;
 
 /// The slots and the line for them.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -65,6 +81,12 @@ pub struct Turns {
 /// Whether `turn` is less than a `lease` old at `now`.
 pub open spec fn recent(turn: Turn, now: Millis, lease: Millis) -> bool {
     (if now.0 >= turn.at.0 { now.0 - turn.at.0 } else { 0int }) < lease.0
+}
+
+/// The slot has been renewed for as long as it may be.
+pub open spec fn spent(turn: Turn, now: Millis, lease: Millis) -> bool {
+    turn.since matches Some(since) && now.0 >= since.0 && now.0 - since.0 >= HOLD_LEASES
+        * lease.0
 }
 
 pub open spec fn owns_one(s: Seq<Turn>, owner: OwnerId) -> bool {
@@ -138,6 +160,10 @@ pub open spec fn restamped(s: Seq<Turn>, owner: OwnerId, at: Option<Millis>, wor
                         None => s[i].at,
                     },
                     working,
+                    since: match (s[i].since, at) {
+                        (None, Some(t)) => Some(t),
+                        _ => s[i].since,
+                    },
                 }
             } else {
                 s[i]
@@ -198,7 +224,15 @@ impl Turns {
     pub open spec fn overdue(&self, owner: OwnerId, now: Millis, lease: Millis) -> bool {
         exists|i: int|
             0 <= i < self.held_seq().len() && (#[trigger] self.held_seq()[i]).owner == owner
-                && !self.held_seq()[i].working && !recent(self.held_seq()[i], now, lease)
+                && !self.held_seq()[i].working && (!recent(self.held_seq()[i], now, lease)
+                || spent(self.held_seq()[i], now, lease))
+    }
+
+    /// `owner` holds a slot it has had for as long as it may.
+    pub open spec fn out_of_time(&self, owner: OwnerId, now: Millis, lease: Millis) -> bool {
+        exists|i: int|
+            0 <= i < self.held_seq().len() && (#[trigger] self.held_seq()[i]).owner == owner
+                && spent(self.held_seq()[i], now, lease)
     }
 
     /// `principal` is `k`th in line, from zero.
@@ -230,8 +264,9 @@ impl Turns {
     }
 
     /// Whether `owner` has a slot, now or from before. One that has keeps the
-    /// time it got it, so that asking does not put off the lease. One told no
-    /// has its place in line.
+    /// time it got it, so that asking does not put off the lease, and is told
+    /// no once that is spent ([`HOLD_LEASES`]). One without a slot that is told
+    /// no has its place in line.
     pub fn claim(
         &mut self,
         owner: OwnerId,
@@ -244,7 +279,8 @@ impl Turns {
         ensures
             final(self).inv(),
             final(self).cap() == old(self).cap(),
-            old(self).holds(owner) ==> granted && *final(self) == *old(self),
+            old(self).holds(owner) ==> granted == !old(self).out_of_time(owner, now, lease)
+                && *final(self) == *old(self),
             // Its sandbox's slot is taken: only the lapsed leave the line.
             (!old(self).holds(owner) && old(self).sits(principal)) ==> !granted
                 && final(self).held_seq() == old(self).held_seq() && final(self).waiting_seq()
@@ -254,7 +290,7 @@ impl Turns {
             (!old(self).holds(owner) && !old(self).sits(principal)) ==> forall|a: int|
                 #[trigger] is_place(alive(old(self).waiting_seq(), now, lease), principal, a) ==> {
                     let line = alive(old(self).waiting_seq(), now, lease);
-                    let turn = Turn { owner, principal, at: now, working: false };
+                    let turn = Turn { owner, principal, at: now, working: false, since: None };
                     &&& granted == (a < old(self).free())
                     &&& granted ==> final(self).held_seq() == old(self).held_seq().push(turn)
                         && final(self).waiting_seq() == (if a < line.len() {
@@ -295,7 +331,7 @@ impl Turns {
                     assert(self.waits(p, k));
                 }
             }
-            return true;
+            return !self.is_spent(owner, now, lease);
         }
         let ghost before = self.waiting@;
         let ghost mask = recent_mask(before, now, lease);
@@ -319,7 +355,7 @@ impl Turns {
             }
             return false;
         }
-        let turn = Turn { owner, principal, at: now, working: false };
+        let turn = Turn { owner, principal, at: now, working: false, since: None };
         let ahead = find_place(&self.waiting, principal);
         proof {
             assert forall|a: int| #[trigger] is_place(line, principal, a) implies a == ahead by {
@@ -429,19 +465,67 @@ impl Turns {
         true
     }
 
+    /// Whether `principal`'s sandbox is in the line.
+    #[must_use]
+    pub fn in_line(&self, principal: Principal) -> (result: bool)
+        ensures
+            result == seats(self.waiting_seq(), principal),
+    {
+        has_principal(&self.waiting, principal)
+    }
+
+    /// Whether the slot `owner` holds is spent.
+    fn is_spent(&self, owner: OwnerId, now: Millis, lease: Millis) -> (result: bool)
+        requires
+            self.inv(),
+        ensures
+            result == self.out_of_time(owner, now, lease),
+    {
+        let mut i: usize = 0;
+        while i < self.held.len()
+            invariant
+                i <= self.held.len(),
+                self.inv(),
+                forall|j: int|
+                    0 <= j < i && (#[trigger] self.held@[j]).owner == owner ==> !spent(
+                        self.held@[j],
+                        now,
+                        lease,
+                    ),
+            decreases self.held.len() - i,
+        {
+            let turn = self.held[i];
+            if turn.owner.0 == owner.0 && is_spent(turn, now, lease) {
+                assert(self.held_seq()[i as int].owner == owner);
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// The server starts on what `owner`'s slot holds: until
     /// [`Self::release`] or [`Self::renew`], no lease takes the slot back and
-    /// [`Self::retain`] does not forget it. Whether it has one.
-    pub fn work(&mut self, owner: OwnerId) -> (held: bool)
+    /// [`Self::retain`] does not forget it. Whether it has one. Not one that is
+    /// spent, so that work after work cannot keep it.
+    pub fn work(&mut self, owner: OwnerId, now: Millis, lease: Millis) -> (held: bool)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             final(self).cap() == old(self).cap(),
             final(self).waiting_seq() == old(self).waiting_seq(),
-            final(self).held_seq() == restamped(old(self).held_seq(), owner, None, true),
-            held == old(self).holds(owner),
+            old(self).out_of_time(owner, now, lease) ==> !held && *final(self) == *old(self),
+            !old(self).out_of_time(owner, now, lease) ==> final(self).held_seq() == restamped(
+                old(self).held_seq(),
+                owner,
+                None,
+                true,
+            ) && held == old(self).holds(owner),
     {
+        if self.is_spent(owner, now, lease) {
+            return false;
+        }
         self.restamp(owner, None, true)
     }
 
@@ -485,13 +569,23 @@ impl Turns {
         {
             let turn = self.held[i];
             if turn.owner.0 == owner.0 {
-                let since = match at {
+                let stamped = match at {
                     Some(now) => now,
                     None => turn.at,
                 };
+                let since = match (turn.since, at) {
+                    (None, Some(now)) => Some(now),
+                    _ => turn.since,
+                };
                 self.held.set(
                     i,
-                    Turn { owner: turn.owner, principal: turn.principal, at: since, working },
+                    Turn {
+                        owner: turn.owner,
+                        principal: turn.principal,
+                        at: stamped,
+                        working,
+                        since,
+                    },
                 );
                 proof {
                     let after = self.held@;
@@ -572,8 +666,8 @@ impl Turns {
         }
     }
 
-    /// The holders that have had a slot for a `lease` or more, without those
-    /// the server is at work on.
+    /// The holders that have had a slot for a `lease` or more, and those whose
+    /// slot is spent, without those the server is at work on.
     #[must_use]
     pub fn stale(&self, now: Millis, lease: Millis) -> (old_holders: Vec<OwnerId>)
         ensures
@@ -587,7 +681,11 @@ impl Turns {
             // and all of them.
             forall|i: int|
                 0 <= i < self.held_seq().len() && !(#[trigger] self.held_seq()[i]).working
-                    && !recent(self.held_seq()[i], now, lease) ==> old_holders@.contains(
+                    && (!recent(self.held_seq()[i], now, lease) || spent(
+                    self.held_seq()[i],
+                    now,
+                    lease,
+                )) ==> old_holders@.contains(
                     self.held_seq()[i].owner,
                 ),
     {
@@ -599,25 +697,25 @@ impl Turns {
                 forall|k: int|
                     0 <= k < found@.len() ==> self.overdue(#[trigger] found@[k], now, lease),
                 forall|j: int|
-                    0 <= j < i && !(#[trigger] self.held@[j]).working && !recent(
+                    0 <= j < i && !(#[trigger] self.held@[j]).working && (!recent(
                         self.held@[j],
                         now,
                         lease,
-                    ) ==> found@.contains(self.held@[j].owner),
+                    ) || spent(self.held@[j], now, lease)) ==> found@.contains(self.held@[j].owner),
             decreases self.held.len() - i,
         {
             let turn = self.held[i];
-            if !turn.working && !is_recent(turn, now, lease) {
+            if !turn.working && (!is_recent(turn, now, lease) || is_spent(turn, now, lease)) {
                 let ghost was = found@;
                 found.push(turn.owner);
                 proof {
                     assert(found@[was.len() as int] == turn.owner);
                     assert forall|j: int|
-                        0 <= j <= i && !(#[trigger] self.held@[j]).working && !recent(
+                        0 <= j <= i && !(#[trigger] self.held@[j]).working && (!recent(
                             self.held@[j],
                             now,
                             lease,
-                        ) implies found@.contains(self.held@[j].owner) by {
+                        ) || spent(self.held@[j], now, lease)) implies found@.contains(self.held@[j].owner) by {
                         if j < i {
                             assert(was.contains(self.held@[j].owner));
                             let k = choose|k: int|
@@ -724,197 +822,6 @@ impl Turns {
             }
         }
     }
-}
-
-fn is_recent(turn: Turn, now: Millis, lease: Millis) -> (yes: bool)
-    ensures yes == recent(turn, now, lease),
-{
-    now.0.saturating_sub(turn.at.0) < lease.0
-}
-
-fn has_owner(s: &Vec<Turn>, owner: OwnerId) -> (found: bool)
-    ensures found == owns_one(s@, owner),
-{
-    let mut i: usize = 0;
-    while i < s.len()
-        invariant
-            i <= s.len(),
-            forall|j: int| 0 <= j < i ==> (#[trigger] s@[j]).owner != owner,
-        decreases s.len() - i,
-    {
-        if s[i].owner.0 == owner.0 {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn has_principal(s: &Vec<Turn>, principal: Principal) -> (found: bool)
-    ensures found == seats(s@, principal),
-{
-    find_place(s, principal) < s.len()
-}
-
-fn find_place(s: &Vec<Turn>, principal: Principal) -> (k: usize)
-    ensures is_place(s@, principal, k as int),
-{
-    let mut i: usize = 0;
-    while i < s.len()
-        invariant
-            i <= s.len(),
-            forall|j: int| 0 <= j < i ==> (#[trigger] s@[j]).principal != principal,
-        decreases s.len() - i,
-    {
-        if s[i].principal.0 == principal.0 {
-            return i;
-        }
-        i += 1;
-    }
-    i
-}
-
-fn recents(s: &Vec<Turn>, now: Millis, lease: Millis) -> (mask: Vec<bool>)
-    ensures mask@ == recent_mask(s@, now, lease),
-{
-    let mut mask: Vec<bool> = Vec::new();
-    let mut i: usize = 0;
-    while i < s.len()
-        invariant
-            i <= s.len(),
-            mask@.len() == i,
-            forall|j: int| 0 <= j < i ==> #[trigger] mask@[j] == recent(s@[j], now, lease),
-        decreases s.len() - i,
-    {
-        mask.push(is_recent(s[i], now, lease));
-        i += 1;
-    }
-    assert(mask@ =~= recent_mask(s@, now, lease));
-    mask
-}
-
-fn others(s: &Vec<Turn>, owner: OwnerId) -> (mask: Vec<bool>)
-    ensures mask@ == other_mask(s@, owner),
-{
-    let mut mask: Vec<bool> = Vec::new();
-    let mut i: usize = 0;
-    while i < s.len()
-        invariant
-            i <= s.len(),
-            mask@.len() == i,
-            forall|j: int| 0 <= j < i ==> #[trigger] mask@[j] == (s@[j].owner != owner),
-        decreases s.len() - i,
-    {
-        mask.push(s[i].owner.0 != owner.0);
-        i += 1;
-    }
-    assert(mask@ =~= other_mask(s@, owner));
-    mask
-}
-
-/// `marks`, with every holder the server is at work on.
-fn or_working(held: &Vec<Turn>, marks: &Vec<bool>) -> (mask: Vec<bool>)
-    requires marks@.len() == held@.len(),
-    ensures
-        mask@.len() == held@.len(),
-        forall|j: int|
-            0 <= j < held@.len() ==> #[trigger] mask@[j] == (marks@[j] || held@[j].working),
-{
-    let mut mask: Vec<bool> = Vec::new();
-    let mut i: usize = 0;
-    while i < held.len()
-        invariant
-            i <= held.len(),
-            marks@.len() == held@.len(),
-            mask@.len() == i,
-            forall|j: int| 0 <= j < i ==> #[trigger] mask@[j] == (marks@[j] || held@[j].working),
-        decreases held.len() - i,
-    {
-        mask.push(marks[i] || held[i].working);
-        i += 1;
-    }
-    mask
-}
-
-/// What `keep` says of each holder and each in line.
-fn verdicts<F: Fn(&OwnerId) -> bool>(held: &Vec<Turn>, line: &Vec<Turn>, keep: F) -> (marks: (
-    Vec<bool>,
-    Vec<bool>,
-))
-    requires forall|o: OwnerId| #[trigger] call_requires(keep, (&o,)),
-    ensures
-        marks.0@.len() == held@.len(),
-        marks.1@.len() == line@.len(),
-        forall|j: int|
-            0 <= j < held@.len() ==> call_ensures(keep, (&held@[j].owner,), #[trigger] marks.0@[j]),
-        forall|j: int|
-            0 <= j < line@.len() ==> call_ensures(keep, (&line@[j].owner,), #[trigger] marks.1@[j]),
-{
-    let mut first: Vec<bool> = Vec::new();
-    let mut i: usize = 0;
-    while i < held.len()
-        invariant
-            i <= held.len(),
-            first@.len() == i,
-            forall|o: OwnerId| #[trigger] call_requires(keep, (&o,)),
-            forall|j: int|
-                0 <= j < i ==> call_ensures(keep, (&held@[j].owner,), #[trigger] first@[j]),
-        decreases held.len() - i,
-    {
-        let owner = held[i].owner;
-        assert(call_requires(keep, (&owner,)));
-        first.push(keep(&owner));
-        i += 1;
-    }
-    let mut second: Vec<bool> = Vec::new();
-    let mut k: usize = 0;
-    while k < line.len()
-        invariant
-            k <= line.len(),
-            second@.len() == k,
-            first@.len() == held@.len(),
-            forall|j: int|
-                0 <= j < held@.len() ==> call_ensures(keep, (&held@[j].owner,), #[trigger] first@[j]),
-            forall|o: OwnerId| #[trigger] call_requires(keep, (&o,)),
-            forall|j: int|
-                0 <= j < k ==> call_ensures(keep, (&line@[j].owner,), #[trigger] second@[j]),
-        decreases line.len() - k,
-    {
-        let owner = line[k].owner;
-        assert(call_requires(keep, (&owner,)));
-        second.push(keep(&owner));
-        k += 1;
-    }
-    (first, second)
-}
-
-/// The entries of `s` that `mask` marks.
-fn sieve(s: &Vec<Turn>, mask: &Vec<bool>) -> (kept: Vec<Turn>)
-    requires mask@.len() == s@.len(),
-    ensures kept@ == picked(s@, mask@),
-{
-    let mut kept: Vec<Turn> = Vec::new();
-    let mut i: usize = 0;
-    assert(s@.take(0) =~= Seq::<Turn>::empty());
-    while i < s.len()
-        invariant
-            i <= s.len(),
-            mask@.len() == s@.len(),
-            kept@ == picked(s@.take(i as int), mask@),
-        decreases s.len() - i,
-    {
-        proof {
-            assert(s@.take(i + 1).drop_last() =~= s@.take(i as int));
-            assert(s@.take(i + 1).last() == s@[i as int]);
-            reveal_with_fuel(picked, 2);
-        }
-        if mask[i] {
-            kept.push(s[i]);
-        }
-        i += 1;
-    }
-    assert(s@.take(s@.len() as int) =~= s@);
-    kept
 }
 
 } // verus!

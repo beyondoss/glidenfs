@@ -16,7 +16,7 @@ use crate::{
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, Node, OwnerId, Position,
+    Boot, GrantId, Millis, Node, OwnerId, Position, Principal,
     redo::{self, Cause, Class, Reached, Redo, Replay},
     room::{Disk, takes},
     server::{Event, Reply},
@@ -26,6 +26,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// First pages of NAMES told to wait for others to finish.
 static NAMES_PUT_OFF: Counter = Counter::new();
+/// NAMES that name a position no holder's log reaches.
+static NAMES_TOO_FAR: Counter = Counter::new();
 
 /// What a change the kernel tells to run does.
 enum Planned {
@@ -104,7 +106,7 @@ impl Ownership {
         let owner = caller.owner;
         let lent: Vec<(GrantId, Node)> = {
             let table = lock(&self.table)?;
-            if !table.server.replaying(owner) && !table.replays.contains_key(&owner) {
+            if !table.server.replaying(owner) {
                 return Err(INVAL);
             }
             table
@@ -123,12 +125,7 @@ impl Ownership {
         if !args.last || (args.before == 0 && !args.names.is_empty()) {
             let sandbox = attested(principal)?;
             let now = self.now();
-            let claimed = {
-                let mut table = lock(&self.table)?;
-                let lease = table.server.lease;
-                table.held.claim(owner, sandbox, now, lease)
-            };
-            if !claimed {
+            if !lock(&self.table)?.claim_names(owner, sandbox, now) {
                 NAMES_PUT_OFF.bump(
                     "owner_names_over_budget",
                     &format_args!("owner {:032x}", owner.0),
@@ -136,11 +133,10 @@ impl Ownership {
                 return Err(DELAY);
             }
         }
+        // Sent from the start: what was made of them before counts no more.
         if args.before == 0 {
-            made.repeat = None;
-            if let Some(replay) = lock(&self.table)?.replays.get_mut(&owner) {
-                *replay = None;
-            }
+            let now = self.now();
+            lock(&self.table)?.drop_replay(owner, now);
         }
         // Out of the table while the page is read, so that none of that is done
         // under its lock. One whose slot was taken back finds nothing here, and
@@ -157,8 +153,13 @@ impl Ownership {
         // The entries are in memory until the lookups return, however long the
         // disk takes, and the slot is theirs as long. A later page whose slot
         // was taken back while it was read is dropped, as `keep_names` does.
-        if !lock(&self.table)?.held.work(owner) && args.before != 0 {
-            return Err(INVAL);
+        if args.before != 0 || !args.names.is_empty() {
+            let now = self.now();
+            let mut table = lock(&self.table)?;
+            let lease = table.server.lease;
+            if !table.held.work(owner, now, lease) {
+                return Err(if args.before == 0 { DELAY } else { INVAL });
+            }
         }
         let entries = names.into_entries();
         crate::seam::during_recovery();
@@ -184,19 +185,14 @@ impl Ownership {
                 return Err(e);
             }
         };
-        let applied = table
-            .server
-            .logs
-            .iter()
-            .find(|log| log.owner == owner)
-            .map_or(Position(0), |log| log.applied);
-        let repeat = redo::ran(recovery.from, applied);
+        let repeat = redo::ran(recovery.from, table.applied(owner));
+        table.step(Event::Named { owner }, now);
         made.repeat = Some(repeat);
         if repeat == Replay::Over {
             table.replays.remove(&owner);
             table.held.release(owner);
         } else {
-            table.replays.insert(owner, Some(Arc::new(recovery)));
+            table.replays.insert(owner, Arc::new(recovery));
             table.held.renew(owner, now);
         }
         Ok(handles)
@@ -211,7 +207,7 @@ impl Ownership {
             if table.replays.remove(&owner).is_some() {
                 table.held.release(owner);
             }
-        } else {
+        } else if table.replays.contains_key(&owner) {
             table.held.renew(owner, now);
         }
         Ok(())
@@ -247,6 +243,16 @@ impl Ownership {
                 crate::report::report(format_args!("an owner's mark not read: {e}"));
                 IO
             })?;
+        if let Some(last) = entries.keys().next_back() {
+            let applied = lock(&self.table)?.applied(owner);
+            if !redo::names_within(Position(*last), mark.position, applied) {
+                NAMES_TOO_FAR.bump(
+                    "owner_names_too_far",
+                    &format_args!("owner {:032x}: position {last}", owner.0),
+                );
+                return Err(INVAL);
+            }
+        }
         let recovering = Recovering {
             core: &export.core,
             owners: self,
@@ -267,13 +273,12 @@ impl Ownership {
         made: &Made,
     ) -> Result<Turn> {
         let table = lock(&self.table)?;
-        let recovery = match table.replays.get(&owner) {
-            // Dropped: its holder sends the names again.
-            Some(None) => return Err(GRACE),
-            Some(Some(recovery)) => Some(Arc::clone(recovery)),
-            None if made.repeat.is_none() && table.server.replaying(owner) => return Err(GRACE),
-            None => None,
-        };
+        // Asked before anything is placed; the kernel refuses the change too,
+        // for one whose names are dropped from here on.
+        if table.server.wants_names(owner) {
+            return Err(GRACE);
+        }
+        let recovery = table.replays.get(&owner).map(Arc::clone);
         let server = &table.server;
         let next = server
             .logs
@@ -639,6 +644,33 @@ fn not_next(reply: Reply, boot: u64, made: Option<(wire::Made, ObjectId)>) -> Re
             status: Status(errno),
         }),
         Reply::Wait => Err(DELAY),
+        Reply::NamesWanted => Err(GRACE),
         _ => Err(STALE),
+    }
+}
+
+impl super::Table {
+    /// How much of `owner`'s log has run.
+    fn applied(&self, owner: OwnerId) -> Position {
+        let log = self.server.logs.iter().find(|log| log.owner == owner);
+        log.map_or(Position(0), |log| log.applied)
+    }
+
+    /// Whether `owner`, of `sandbox`, has a slot for its names. The kernel
+    /// hears which, and of one put in line behind others.
+    fn claim_names(&mut self, owner: OwnerId, sandbox: Principal, now: Millis) -> bool {
+        let claimed = self.held.claim(owner, sandbox, now, self.server.lease);
+        if claimed {
+            self.step(Event::Claimed { owner }, now);
+        } else if self.held.in_line(sandbox) {
+            self.step(Event::Queued { owner }, now);
+        }
+        claimed
+    }
+
+    /// What was made of `owner`'s names is dropped, and they are wanted again.
+    pub(super) fn drop_replay(&mut self, owner: OwnerId, now: Millis) {
+        self.replays.remove(&owner);
+        self.step(Event::Dropped { owner }, now);
     }
 }

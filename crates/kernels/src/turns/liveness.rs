@@ -2,9 +2,9 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{Turns, less};
+use super::{HOLD_LEASES, Turns, less};
 #[cfg(verus_keep_ghost)]
-use crate::ownership::Principal;
+use crate::ownership::{Millis, Principal};
 
 verus! {
 
@@ -30,7 +30,7 @@ pub open spec fn freed(frees: Seq<bool>) -> int
 /// `ensures` keep the line and the number held. Fairness axioms: the waiting
 /// owner asks at least once a lease, and holders are released: the server's tick
 /// releases every one [`Turns::stale`] names, the server's work on the others
-/// ends, and a holder is renewed only finitely often.
+/// ends. Renewing needs no axiom: [`a_renewed_holder_is_taken_back`].
 pub proof fn line_moves(states: Seq<Turns>, frees: Seq<bool>, principal: Principal, k: int)
     requires
         states.len() == frees.len() + 1,
@@ -71,6 +71,22 @@ pub proof fn line_moves(states: Seq<Turns>, frees: Seq<bool>, principal: Princip
         assert(states[n + 1].closes(principal, less(states[n].owed(j), frees[n])));
         assert(states.last() == states[n + 1]);
     }
+}
+
+/// What bounds a holder, renewed or not: once [`HOLD_LEASES`] have passed
+/// since its first renewal, the tick names it, unless the server is at work on
+/// it. No call keeps that away: [`Turns::renew`] and [`Turns::work`] keep the
+/// first renewal's time (`restamped`), and past it `claim` and `work` say no,
+/// so that the work going on then is the last.
+pub proof fn a_renewed_holder_is_taken_back(turns: Turns, i: int, now: Millis, lease: Millis)
+    requires
+        0 <= i < turns.held_seq().len(),
+        !turns.held_seq()[i].working,
+        turns.held_seq()[i].since matches Some(since) && now.0 >= since.0 && now.0 - since.0
+            >= HOLD_LEASES * lease.0,
+    ensures
+        turns.overdue(turns.held_seq()[i].owner, now, lease),
+{
 }
 
 } // verus!

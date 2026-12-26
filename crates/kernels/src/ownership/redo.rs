@@ -25,7 +25,7 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
-use super::{NodeId, Position};
+use super::{CAP_ENTRIES, NodeId, Position};
 
 verus! {
 
@@ -386,6 +386,18 @@ pub fn step(replay: Replay, class: Class, seq: Position) -> (result: (Replay, Re
             },
         },
     }
+}
+
+/// Whether NAMES may name a change at `last`: a holder keeps at most
+/// [`CAP_ENTRIES`] changes past what it was told is saved, and that is no more
+/// than the mark or what has run here. Positions further on are not a
+/// holder's, and would stretch the repeat as far as whoever sent them liked.
+pub fn names_within(last: Position, mark: Position, applied: Position) -> (result: bool)
+    ensures
+        result == (last.0 <= (if mark.0 >= applied.0 { mark.0 } else { applied.0 }) + CAP_ENTRIES),
+{
+    let from = if mark.0 >= applied.0 { mark.0 } else { applied.0 };
+    last.0.saturating_sub(from) <= CAP_ENTRIES
 }
 
 /// Where the repeat stands once the change at `seq` has run: over where no

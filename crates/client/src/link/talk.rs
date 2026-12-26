@@ -11,8 +11,8 @@ use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
     holder::{
-        Clock, Due, Event, Room, Tell, Times, hello_again, log_end, never_named, next_due, renewal,
-        rolled_back, synced_events, welcome,
+        Clock, Due, Event, Room, Tell, Times, greets_for_names, hello_again, log_end, never_named,
+        next_due, renewal, rolled_back, synced_events, welcome,
     },
     room::Disk,
 };
@@ -23,7 +23,7 @@ use glidenfs_wire::{
         ApplyArgs, Boot, GrantArgs, Granted, Hello, HelloArgs, List, NamesArgs, NamesMade, Object,
         ReleaseArgs, Released, RenewArgs, Renewed, Seq, SessionId, SyncArgs, Synced, procedure,
     },
-    status::{ACCESS, BAD_SESSION, DEAD_SESSION, DELAY, GRACE, INVAL, STALE},
+    status::{ACCESS, BAD_SESSION, DEAD_SESSION, DELAY, INVAL, STALE},
     xdr::{Input, Status},
 };
 use std::{
@@ -1054,7 +1054,7 @@ impl Talk {
                             self.refused("APPLY", status, now);
                             // The server wants the names, as after a restart:
                             // HELLO says so.
-                            if status == GRACE {
+                            if greets_for_names(status.0) {
                                 self.on.greeting.again();
                             }
                         }

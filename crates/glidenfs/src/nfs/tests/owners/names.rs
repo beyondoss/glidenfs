@@ -93,13 +93,23 @@ fn page(
     end: bool,
     count: u32,
 ) -> Result<Status> {
+    let at = (before..before + count).map(|at| u64::from(at) + 1);
+    named(fixture, holders, n, (before, end), at)
+}
+
+/// The same, naming the positions `at`.
+fn named(
+    fixture: &Fixture,
+    holders: &mut [Client],
+    n: usize,
+    (before, end): (u32, bool),
+    at: impl Iterator<Item = u64>,
+) -> Result<Status> {
     let client = holders.get_mut(n).ok_or(SERVERFAULT)?;
-    let names = (before..before + count)
+    let names = at
         .map(|at| wire::Named {
-            at: wire::Seq(u64::from(at) + 1),
-            change: wire::Change::Drop {
-                id: wire::Made(u64::from(at) + 1),
-            },
+            at: wire::Seq(at),
+            change: wire::Change::Drop { id: wire::Made(at) },
         })
         .collect();
     let args = encoded(&wire::NamesArgs {
@@ -306,10 +316,7 @@ fn a_repeat_holds_its_slot_until_it_is_over() -> Result<()> {
     assert_eq!(apply(&fixture, &mut holders, 1, one, 1)?, OK);
     let kept = |n| -> Result<bool> {
         let table = crate::sync::lock(&owners.table)?;
-        Ok(table
-            .replays
-            .get(&OwnerId(owner(n)))
-            .is_some_and(Option::is_some))
+        Ok(table.replays.contains_key(&OwnerId(owner(n))))
     };
     assert!(!kept(1)?);
     assert_eq!(page(&fixture, &mut holders, ninth, 0, true, 1)?, OK);
@@ -331,6 +338,35 @@ fn a_repeat_holds_its_slot_until_it_is_over() -> Result<()> {
     assert_eq!(page(&fixture, &mut holders, 0, 0, true, 2)?, OK);
     assert_eq!(apply(&fixture, &mut holders, 0, two, 2)?, OK);
     assert!(!kept(0)?);
+    Ok(())
+}
+
+/// Audit 12 C1: a repeat that runs a change every half lease has its slot no
+/// longer than two leases, and goes on once its names are sent again.
+#[test]
+fn a_repeat_that_goes_on_still_loses_its_slot() -> Result<()> {
+    let (fixture, mut holders) = restarted(1)?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    let grant = grant(&fixture, &mut holders, 0)?;
+    assert_eq!(page(&fixture, &mut holders, 0, 0, true, 8)?, OK);
+    for seq in 1..=4 {
+        assert_eq!(apply(&fixture, &mut holders, 0, grant, seq)?, OK, "{seq}");
+        owners.pass_for_test(Millis(45_000));
+        owners.tick(&fixture.export);
+    }
+    assert_eq!(apply(&fixture, &mut holders, 0, grant, 5)?, GRACE);
+    assert_eq!(page(&fixture, &mut holders, 0, 0, true, 8)?, OK);
+    assert_eq!(apply(&fixture, &mut holders, 0, grant, 5)?, OK);
+    Ok(())
+}
+
+/// Audit 12 C1: names at a position no holder's log reaches are refused.
+#[test]
+fn names_far_past_the_mark_are_refused() -> Result<()> {
+    let (fixture, mut holders) = restarted(1)?;
+    let far = [1, 1_000_000_000_000].into_iter();
+    assert_eq!(named(&fixture, &mut holders, 0, (0, true), far)?, INVAL);
+    assert_eq!(page(&fixture, &mut holders, 0, 0, true, 2)?, OK);
     Ok(())
 }
 

@@ -1,14 +1,16 @@
 A slot is taken back after a lease while the server still holds its names in memory.
 verus: refused
 tests: a_waiting_owner_is_served_within_a_bound
+diff --git a/crates/kernels/src/turns.rs b/crates/kernels/src/turns.rs
+index 39064589..d2da28d7 100644
 --- a/crates/kernels/src/turns.rs
 +++ b/crates/kernels/src/turns.rs
-@@ -554,7 +554,7 @@
+@@ -700,7 +700,7 @@ impl Turns {
              decreases self.held.len() - i,
          {
              let turn = self.held[i];
--            if !turn.working && !is_recent(turn, now, lease) {
-+            if !is_recent(turn, now, lease) {
+-            if !turn.working && (!is_recent(turn, now, lease) || is_spent(turn, now, lease)) {
++            if !is_recent(turn, now, lease) || is_spent(turn, now, lease) {
                  let ghost was = found@;
                  found.push(turn.owner);
                  proof {

@@ -1,0 +1,16 @@
+NAMES may name positions no holder's log reaches, and a repeat is as long as
+its sender likes (audit 12 C1).
+server: nfs::tests::owners::names::names_far_past_the_mark_are_refused
+diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
+index e8ae7413..b9f20e21 100644
+--- a/crates/glidenfs/src/owner/apply.rs
++++ b/crates/glidenfs/src/owner/apply.rs
+@@ -245,7 +245,7 @@ impl Ownership {
+             })?;
+         if let Some(last) = entries.keys().next_back() {
+             let applied = lock(&self.table)?.applied(owner);
+-            if !redo::names_within(Position(*last), mark.position, applied) {
++            if !redo::names_within(Position(*last), mark.position, applied) && applied.0 == u64::MAX {
+                 NAMES_TOO_FAR.bump(
+                     "owner_names_too_far",
+                     &format_args!("owner {:032x}: position {last}", owner.0),
