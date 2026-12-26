@@ -1,5 +1,5 @@
 //! What each action does to the world.
-use glidenfs_kernels::ownership::room::{Disk, SHARE, Takes, takes};
+use glidenfs_kernels::ownership::room::{Disk, SHARE, Takes, left_of, takes};
 use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
@@ -733,8 +733,42 @@ impl World {
             upto: Position(upto),
         }) && !deaf
         {
-            self.reply(owner, Msg::Synced { h, upto: upto.0 });
+            let (applied, kept) = self.set_aside(owner);
+            let upto = upto.0;
+            self.reply(
+                owner,
+                Msg::Synced {
+                    h,
+                    upto,
+                    applied,
+                    kept,
+                },
+            );
         }
+    }
+
+    /// What the server's SYNC does before it answers: each grant of `owner`
+    /// that is low is topped up, and the holder is told what is kept. Rooms
+    /// are whole here (see [`World::apply`]), so none is low: the top-up is
+    /// asked of every grant.
+    fn set_aside(&mut self, owner: u64) -> (u64, Vec<(u64, u64, u64)>) {
+        let grants = self.server.grants.iter().filter(|g| g.owner == oid(owner));
+        let numbers: Vec<GrantId> = grants.map(|g| g.number).collect();
+        let free = Disk {
+            blocks: u64::MAX,
+            inodes: u64::MAX,
+        };
+        for &number in &numbers {
+            self.serve(server::Event::Topped { number, free });
+        }
+        let log = self.server.logs.iter().find(|l| l.owner == oid(owner));
+        let applied = log.map_or(0, |l| l.applied.0);
+        let kept = numbers.iter().map(|&number| {
+            let left = left_of(&self.server.rooms, number);
+            (number.0, left.blocks, left.inodes)
+        });
+        let kept = kept.collect();
+        (applied, kept)
     }
 
     fn lapse(&mut self, owner: u64) {
@@ -1813,9 +1847,25 @@ impl World {
             Msg::Position { upto, .. } => holder::Event::Position {
                 upto: Position(upto),
             },
-            Msg::Synced { upto, .. } => holder::Event::Synced {
-                upto: Position(upto),
-            },
+            // Room first, as the link does.
+            Msg::Synced {
+                upto,
+                applied,
+                kept,
+                ..
+            } => {
+                for (number, blocks, inodes) in kept {
+                    let event = holder::Event::Roomed {
+                        number: GrantId(number),
+                        upto: Position(applied),
+                        left: Disk { blocks, inodes },
+                    };
+                    self.hear(h, event);
+                }
+                holder::Event::Synced {
+                    upto: Position(upto),
+                }
+            }
             Msg::Renewed {
                 sent,
                 generation,

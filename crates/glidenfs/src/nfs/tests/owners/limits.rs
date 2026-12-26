@@ -95,7 +95,7 @@ fn a_sync_waiting_for_one_owners_log_holds_up_no_other() -> Result<()> {
                 known: wire::Seq(0),
             };
             let mut results = Output::default();
-            let _: Result<Answer<wire::Position>> =
+            let _: Result<Answer<wire::Synced>> =
                 fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results);
             Ok::<_, Status>(())
         });

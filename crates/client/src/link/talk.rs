@@ -14,13 +14,14 @@ use glidenfs_kernels::ownership::{
         Clock, Due, Event, Room, Tell, Times, hello_again, log_end, never_named, next_due, renewal,
         rolled_back, welcome,
     },
+    room::Disk,
 };
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{
         self as wire, ADOPTS, AdoptArgs, AdoptLock, AdoptOpen, Adopted, Answer, Applied, Apply,
         ApplyArgs, Boot, GrantArgs, Granted, Hello, HelloArgs, List, NamesArgs, NamesMade, Object,
-        ReleaseArgs, Released, RenewArgs, Renewed, Seq, SessionId, SyncArgs, procedure,
+        ReleaseArgs, Released, RenewArgs, Renewed, Seq, SessionId, SyncArgs, Synced, procedure,
     },
     status::{ACCESS, BAD_SESSION, DEAD_SESSION, DELAY, INVAL, STALE},
     xdr::{Input, Status},
@@ -1065,10 +1066,9 @@ impl Talk {
             }
             Asked::Sync => {
                 self.on.syncing = false;
-                match answer::<wire::Position>(results)? {
-                    Answer::Done(durable) => {
-                        let upto = Position(durable.seq.0);
-                        self.event(owner, host, Event::Synced { upto })?;
+                match answer::<Synced>(results)? {
+                    Answer::Done(synced) => {
+                        self.synced(owner, host, &synced)?;
                         self.durable_creates(owner);
                         Ok(())
                     }
@@ -1316,6 +1316,27 @@ impl Talk {
                 Ok(())
             }
         }
+    }
+
+    /// What SYNC answered: what is kept for each grant, and how far the log
+    /// is durable.
+    fn synced(&mut self, owner: &Owner, host: &dyn Host, synced: &Synced) -> io::Result<()> {
+        // Room first: a call that waited for it is not to find the log durable
+        // and its grant still short.
+        let applied = Position(synced.applied.0);
+        for kept in synced.kept.iter() {
+            let event = Event::Roomed {
+                number: GrantId(kept.grant.0),
+                upto: applied,
+                left: Disk {
+                    blocks: kept.blocks,
+                    inodes: kept.inodes,
+                },
+            };
+            self.event(owner, host, event)?;
+        }
+        let upto = Position(synced.at.seq.0);
+        self.event(owner, host, Event::Synced { upto })
     }
 
     fn granted(

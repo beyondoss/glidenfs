@@ -2,7 +2,7 @@
 use glidenfs_kernels::ownership::holder::{self, Clock, Due, Event, Holder, Room, gone, step};
 use glidenfs_kernels::ownership::parents::touched;
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked, reloaded};
-use glidenfs_kernels::ownership::room::{SHARE, Takes};
+use glidenfs_kernels::ownership::room::{Disk, Promise, SHARE, Takes, topped};
 use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
 use glidenfs_kernels::ownership::valid::{Data, From, is_source, plan};
 use glidenfs_kernels::ownership::{
@@ -1078,4 +1078,142 @@ fn an_unknown_file_is_asked_only_where_an_index_may_hold_it() {
     assert_eq!(places(Vec::new(), &grants, &none), [Vec::new()]);
     let known = vec![NodeId(1), NodeId(9)];
     assert_eq!(places(known.clone(), &grants, &some), [known]);
+}
+
+/// A holder lent `/1` with room for `blocks`, and a new file it makes there.
+fn lent_with(blocks: u64, clock: Clock) -> (Holder, impl Fn(u64) -> holder::Call) {
+    let grant = Event::Granted {
+        number: GrantId(1),
+        node: chain(&[1]),
+        upto: Position(0),
+        sent: Millis(0),
+        generation: 0,
+        ids: u32::MAX,
+        times: holder::Times {
+            oldest: i64::MIN,
+            newest: i64::MAX,
+        },
+        room: Room {
+            opens: 8,
+            locks: 8,
+            blocks,
+            inodes: 100,
+        },
+        keeps: 0,
+    };
+    let (holder, _) = step(Holder::new(LEASE, LEND, 8, 8, Boot(1)), grant, clock);
+    let make = |id| holder::Call {
+        id: CrossId(id),
+        names: vec![chain(&[1, id])],
+        links: 1,
+        opened: None,
+        write_back: holder::WriteBack::Apart,
+        kind: holder::Kind::Change {
+            bytes: 0,
+            takes: Takes::File,
+            keeps: false,
+        },
+    };
+    (holder, make)
+}
+
+#[test]
+fn room_spent_is_set_aside_again_and_the_folder_is_kept() {
+    let clock = Clock {
+        now: Millis(1),
+        generation: 0,
+    };
+    // Room for two files.
+    let (mut holder, make) = lent_with(4, clock);
+    for id in [2, 3] {
+        let (next, answer) = holder::call(holder, make(id), clock);
+        assert_eq!(answer, holder::Answer::Local);
+        holder = next;
+    }
+    // The third waits for the server to have the two, and nothing is given back.
+    let (holder, answer) = holder::call(holder, make(4), clock);
+    assert_eq!(answer, holder::Answer::Wait);
+    assert_eq!(holder.given.other_room, 0);
+    assert!(holder.grants.iter().all(|g| g.recalled.is_none()));
+    let (holder, _) = step(holder, Event::Written { upto: Position(2) }, clock);
+    let sync = holder::due(&holder, clock);
+    assert!(
+        sync.iter()
+            .any(|due| matches!(due, Due::Sync { upto, .. } if *upto == Position(2))),
+        "{sync:?}"
+    );
+    // The server counted after one change: the other's two blocks are still
+    // the log's.
+    let roomed = Event::Roomed {
+        number: GrantId(1),
+        upto: Position(1),
+        left: Disk {
+            blocks: 10,
+            inodes: 100,
+        },
+    };
+    let (holder, _) = step(holder, roomed, clock);
+    assert_eq!(holder.grants.first().map(|g| g.room.blocks), Some(8));
+    let (holder, answer) = holder::call(holder, make(4), clock);
+    assert_eq!(answer, holder::Answer::Local);
+    // An answer older than what is durable says nothing.
+    let (holder, _) = step(holder, Event::Synced { upto: Position(2) }, clock);
+    let stale = Event::Roomed {
+        number: GrantId(1),
+        upto: Position(1),
+        left: Disk::default(),
+    };
+    let room = holder.grants.first().map(|g| g.room);
+    let (holder, _) = step(holder, stale, clock);
+    assert_eq!(holder.grants.first().map(|g| g.room), room);
+}
+
+#[test]
+fn a_grant_the_server_adds_nothing_to_is_given_back() {
+    let clock = Clock {
+        now: Millis(1),
+        generation: 0,
+    };
+    let (holder, make) = lent_with(2, clock);
+    let (holder, answer) = holder::call(holder, make(2), clock);
+    assert_eq!(answer, holder::Answer::Local);
+    let (holder, _) = step(holder, Event::Written { upto: Position(1) }, clock);
+    let (holder, _) = step(holder, Event::Synced { upto: Position(1) }, clock);
+    // All is at the server and there is still no room: waiting brings none.
+    let (holder, answer) = holder::call(holder, make(3), clock);
+    assert_eq!(answer, holder::Answer::Wait);
+    assert_eq!(holder.given.other_room, 1);
+}
+
+#[test]
+fn a_top_up_is_bounded_by_what_is_free_and_skips_a_grant_wanted_back() {
+    let grants = vec![server::Grant {
+        number: GrantId(1),
+        owner: OwnerId(1),
+        principal: Principal(1),
+        node: chain(&[1]),
+    }];
+    let rooms = vec![Promise {
+        number: GrantId(1),
+        left: Disk {
+            blocks: 10,
+            inodes: 10,
+        },
+    }];
+    let free = Disk {
+        blocks: 1000,
+        inodes: 1000,
+    };
+    let left = |recalled: &Vec<GrantId>, free| {
+        let rooms = topped(&grants, &rooms, recalled, GrantId(1), free);
+        rooms.first().map(|r| r.left.blocks)
+    };
+    // Up to half of what is free for this client: 10 kept and 490 more.
+    assert_eq!(left(&Vec::new(), free), Some(500));
+    let plenty = Disk {
+        blocks: u64::MAX,
+        inodes: u64::MAX,
+    };
+    assert_eq!(left(&Vec::new(), plenty), Some(SHARE.blocks));
+    assert_eq!(left(&vec![GrantId(1)], free), Some(10));
 }

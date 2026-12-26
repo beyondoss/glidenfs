@@ -10,7 +10,7 @@ use crate::{
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, Node, OwnerId, Position, Principal,
     parents::running_at,
-    room::Disk,
+    room::{Disk, left_of, low, promised},
     server::{Event, Reply, bars},
 };
 use glidenfs_state::{ClientId, SessionId};
@@ -423,7 +423,7 @@ impl Ownership {
         args: &wire::SyncArgs,
         principal: &glidenfs_kernels::admission::Principal,
         from: From,
-    ) -> Result<wire::Answer<wire::Position>> {
+    ) -> Result<wire::Answer<wire::Synced>> {
         let caller = self.caller(export, args.session, principal, from)?;
         let owner = caller.owner;
         // Not locked under the map: whoever has the log may want the map.
@@ -436,7 +436,14 @@ impl Ownership {
             .rfind(|(of, _)| *of == owner)
             .map_or(reply, |(_, reply)| reply);
         match reply {
-            Reply::Synced { upto } => Ok(wire::Answer::Done(position(caller.boot, upto.0))),
+            Reply::Synced { upto } => {
+                let (applied, kept) = self.set_aside(export, owner)?;
+                Ok(wire::Answer::Done(wire::Synced {
+                    at: position(caller.boot, upto.0),
+                    applied: wire::Seq(applied.0),
+                    kept,
+                }))
+            }
             Reply::Failed {
                 position: at,
                 errno,
@@ -447,6 +454,58 @@ impl Ownership {
             Reply::Wait | Reply::Flush { .. } => Err(DELAY),
             _ => Err(STALE),
         }
+    }
+
+    /// What `owner` is told is kept for its grants, counted at the change
+    /// given: what its changes took is first set aside again, where much of it
+    /// is spent and as far as there is room, and is on disk before the holder
+    /// hears. With its log held, no change is between having run and being
+    /// counted.
+    fn set_aside(
+        &self,
+        export: &Export,
+        owner: OwnerId,
+    ) -> Result<(Position, wire::List<wire::Kept, { wire::GRANTS }>)> {
+        let log = self.log_of(owner)?;
+        let _running = log.lock()?;
+        let free = export.volume.free_disk()?;
+        let now = self.now();
+        let (effects, applied, kept) = {
+            let mut table = lock(&self.table)?;
+            let grants = table.server.grants.iter();
+            let numbers: Vec<GrantId> = grants
+                .filter(|grant| grant.owner == owner)
+                .map(|grant| grant.number)
+                .collect();
+            let server = &table.server;
+            let before = promised(&server.grants, &server.rooms, None);
+            let mut proceed = Vec::new();
+            for &number in &numbers {
+                if low(left_of(&table.server.rooms, number)) {
+                    proceed.extend(table.step(Event::Topped { number, free }, now).proceed);
+                }
+            }
+            let server = &table.server;
+            let applied = server.logs.iter().find(|log| log.owner == owner);
+            let applied = applied.map_or(Position(0), |log| log.applied);
+            let kept = numbers.iter().map(|&number| {
+                let left = left_of(&server.rooms, number);
+                wire::Kept {
+                    grant: wire::GrantId(number.0),
+                    blocks: left.blocks,
+                    inodes: left.inodes,
+                }
+            });
+            let kept = wire::List::new(kept.collect()).ok_or(SERVERFAULT)?;
+            // Room that grew is durable state.
+            if promised(&server.grants, &server.rooms, None) != before {
+                table.generation += 1;
+            }
+            (Self::effects(&mut table, &proceed, true), applied, kept)
+        };
+        // Also what an earlier call raised and could not write.
+        self.apply(&export.core, effects)?;
+        Ok((applied, kept))
     }
 
     /// One step of the table and what it leaves to do.

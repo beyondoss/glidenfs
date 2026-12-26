@@ -41,8 +41,9 @@ pub use entry::{Change, Made, New, Object, SetAttr, SetTime};
 pub use list::List;
 pub use messages::{
     AdoptArgs, AdoptLock, AdoptOpen, Adopted, AdoptedLock, AdoptedOpen, Applied, Apply, ApplyArgs,
-    Changed, GrantArgs, Granted, Hello, HelloArgs, Known, MetaArgs, Named, NamesArgs, NamesMade,
-    Node, Page, Proceed, Recall, ReleaseArgs, Released, RenewArgs, Renewed, Room, SyncArgs,
+    Changed, GrantArgs, Granted, Hello, HelloArgs, Kept, Known, MetaArgs, Named, NamesArgs,
+    NamesMade, Node, Page, Proceed, Recall, ReleaseArgs, Released, RenewArgs, Renewed, Room,
+    SyncArgs, Synced,
 };
 pub use refused::{NAME_MOST, name_refused};
 
@@ -55,7 +56,7 @@ use crate::{
 /// The program number, in the range RFC 5531 §12 leaves to users.
 pub const PROGRAM: u32 = 0x2047_4e46;
 /// Its one version, which [`HelloArgs`] carries too.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The most grants one owner is told of: the most one export has.
 pub const GRANTS: usize = 1024;
@@ -91,7 +92,7 @@ pub mod procedure {
     pub const META: u32 = 3;
     /// [`super::ApplyArgs`] to [`super::Apply`].
     pub const APPLY: u32 = 4;
-    /// [`super::SyncArgs`] to [`super::Position`], the durable one.
+    /// [`super::SyncArgs`] to [`super::Synced`].
     pub const SYNC: u32 = 5;
     /// [`super::ReleaseArgs`] to [`super::Released`].
     pub const RELEASE: u32 = 6;

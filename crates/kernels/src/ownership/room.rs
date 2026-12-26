@@ -402,6 +402,158 @@ pub fn spent(grants: &Vec<Grant>, rooms: &Vec<Promise>, from: GrantId, took: Dis
     result
 }
 
+/// What a top-up adds to a grant that has `had` left of a `share`: up to the
+/// share, at most half of what is free and not `kept`, and no more than leaves
+/// its client's grants, which keep `own`, keeping half of what is free.
+pub open spec fn added(had: int, share: int, free: int, kept: int, own: int) -> int {
+    least_of(less(share, had), least_of(less(free, kept) / 2, less(free / 2, own)))
+}
+
+fn smallest(a: u64, b: u64, c: u64) -> (result: u64)
+    ensures
+        result == least_of(a as int, least_of(b as int, c as int)),
+{
+    let b = if b < c { b } else { c };
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn named(list: &Vec<GrantId>, number: GrantId) -> (result: bool)
+    ensures
+        result == list@.contains(number),
+{
+    let mut i: usize = 0;
+    while i < list.len()
+        invariant
+            i <= list@.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] list@[k] != number,
+        decreases list@.len() - i,
+    {
+        if list[i].0 == number.0 {
+            assert(list@[i as int] == number);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A row for each grant and no other, with what was spent of grant `number`
+/// set aside for it again out of `free`, as far as [`added`] allows: the space
+/// its holder may spend is kept before the holder hears of it. Nothing is
+/// added to a grant that is wanted back.
+pub fn topped(
+    grants: &Vec<Grant>,
+    rooms: &Vec<Promise>,
+    recalled: &Vec<GrantId>,
+    number: GrantId,
+    free: Disk,
+) -> (result: Vec<Promise>)
+    ensures
+        result@.len() == grants@.len(),
+        forall|i: int|
+            0 <= i < grants@.len() ==> {
+                let grant = #[trigger] grants@[i];
+                let had = left(rooms@, grant.number);
+                let kept = kept_for(grants@, rooms@, None);
+                let own = kept_by(grants@, rooms@, grant.principal);
+                let due = grant.number == number && !recalled@.contains(number);
+                result@[i].number == grant.number && result@[i].left.blocks == had.blocks + (if due {
+                    added(
+                        had.blocks as int,
+                        SHARE.blocks as int,
+                        free.blocks as int,
+                        capped(kept.0) as int,
+                        capped(own.0) as int,
+                    )
+                } else {
+                    0int
+                }) && result@[i].left.inodes == had.inodes + (if due {
+                    added(
+                        had.inodes as int,
+                        SHARE.inodes as int,
+                        free.inodes as int,
+                        capped(kept.1) as int,
+                        capped(own.1) as int,
+                    )
+                } else {
+                    0int
+                })
+            },
+{
+    let kept = promised(grants, rooms, None);
+    let back = named(recalled, number);
+    let mut result: Vec<Promise> = Vec::new();
+    let mut i: usize = 0;
+    while i < grants.len()
+        invariant
+            i <= grants@.len(),
+            back == recalled@.contains(number),
+            kept.blocks == capped(kept_for(grants@, rooms@, None).0),
+            kept.inodes == capped(kept_for(grants@, rooms@, None).1),
+            result@.len() == i,
+            forall|k: int|
+                0 <= k < i ==> {
+                    let grant = #[trigger] grants@[k];
+                    let had = left(rooms@, grant.number);
+                    let all = kept_for(grants@, rooms@, None);
+                    let own = kept_by(grants@, rooms@, grant.principal);
+                    let due = grant.number == number && !recalled@.contains(number);
+                    result@[k].number == grant.number && result@[k].left.blocks == had.blocks + (if due {
+                        added(
+                            had.blocks as int,
+                            SHARE.blocks as int,
+                            free.blocks as int,
+                            capped(all.0) as int,
+                            capped(own.0) as int,
+                        )
+                    } else {
+                        0int
+                    }) && result@[k].left.inodes == had.inodes + (if due {
+                        added(
+                            had.inodes as int,
+                            SHARE.inodes as int,
+                            free.inodes as int,
+                            capped(all.1) as int,
+                            capped(own.1) as int,
+                        )
+                    } else {
+                        0int
+                    })
+                },
+        decreases grants@.len() - i,
+    {
+        let at = grants[i].number;
+        let mut room = left_of(rooms, at);
+        if at.0 == number.0 && !back {
+            let own = promised_to(grants, rooms, grants[i].principal);
+            let blocks = smallest(
+                SHARE.blocks.saturating_sub(room.blocks),
+                free.blocks.saturating_sub(kept.blocks) / 2,
+                (free.blocks / 2).saturating_sub(own.blocks),
+            );
+            let inodes = smallest(
+                SHARE.inodes.saturating_sub(room.inodes),
+                free.inodes.saturating_sub(kept.inodes) / 2,
+                (free.inodes / 2).saturating_sub(own.inodes),
+            );
+            room = Disk { blocks: room.blocks + blocks, inodes: room.inodes + inodes };
+        }
+        result.push(Promise { number: at, left: room });
+        i += 1;
+    }
+    result
+}
+
+/// Whether so much of a grant's room is spent that it is worth setting aside
+/// again: that is a write of the table.
+pub fn low(left: Disk) -> bool {
+    left.blocks < SHARE.blocks / 2 || left.inodes < SHARE.inodes / 2
+}
+
 /// What becomes of a plain request that takes of the volume while room is kept.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Plain {

@@ -7,7 +7,7 @@ use crate::{
     ring::{Booted, Mount, Ring, Stamp},
     tree::{self, Tree},
 };
-use glidenfs_kernels::ownership::room::{Disk as Free, Takes};
+use glidenfs_kernels::ownership::room::{Disk as Free, Takes, left_of};
 use glidenfs_kernels::ownership::{
     Boot, CrossId, Millis, NodeId, OwnerId as KernelOwner, Position, Principal,
     holder::{Answer as Said, Call, Event, Holder, Kind},
@@ -89,6 +89,8 @@ struct Far {
     renews: AtomicUsize,
     /// The answer to HELLO lists no grant, whatever the table has.
     unlisted: AtomicBool,
+    /// The blocks a GRANT says it keeps.
+    room: AtomicU64,
 }
 
 impl Far {
@@ -109,6 +111,7 @@ impl Far {
             name_gone_on_renew: AtomicBool::new(false),
             renews: AtomicUsize::new(0),
             unlisted: AtomicBool::new(false),
+            room: AtomicU64::new(1 << 30),
         })
     }
 
@@ -284,6 +287,46 @@ fn position(boot: Boot, seq: Position) -> wire::Position {
     }
 }
 
+/// SYNC's answer, as the server makes it: what was spent is set aside again,
+/// and the holder is told what is kept.
+fn synced(
+    table: &mut Table,
+    owner: KernelOwner,
+    boot: Boot,
+    upto: Position,
+    at: u64,
+) -> wire::Synced {
+    let numbers: Vec<_> = table
+        .server
+        .grants
+        .iter()
+        .filter(|grant| grant.owner == owner)
+        .map(|grant| grant.number)
+        .collect();
+    let free = Free {
+        blocks: u64::MAX,
+        inodes: u64::MAX,
+    };
+    for &number in &numbers {
+        step(table, server::Event::Topped { number, free }, at);
+    }
+    let server = &table.server;
+    let applied = server.logs.iter().find(|log| log.owner == owner);
+    let kept = numbers.iter().map(|&number| {
+        let left = left_of(&server.rooms, number);
+        wire::Kept {
+            grant: wire::GrantId(number.0),
+            blocks: left.blocks,
+            inodes: left.inodes,
+        }
+    });
+    wire::Synced {
+        at: position(boot, upto),
+        applied: wire::Seq(applied.map_or(0, |log| log.applied.0)),
+        kept: List::new(kept.collect()).unwrap_or_default(),
+    }
+}
+
 /// The results of one call.
 fn handle(
     far: &Far,
@@ -359,7 +402,7 @@ fn handle(
                     room: Room {
                         opens: 1 << 20,
                         locks: 1 << 20,
-                        blocks: 1 << 30,
+                        blocks: far.room.load(Ordering::Acquire),
                         inodes: 1 << 20,
                     },
                 }),
@@ -426,7 +469,9 @@ fn handle(
                 return refused(DELAY);
             };
             match step(&mut table, server::Event::SyncDone { owner, upto }, at) {
-                Reply::Synced { upto } => put(Answer::Done(position(boot, upto))),
+                Reply::Synced { upto } => {
+                    put(Answer::Done(synced(&mut table, owner, boot, upto, at)))
+                }
                 _ => refused(DELAY),
             }
         }
@@ -998,6 +1043,25 @@ fn two_holders_swap_a_folder() -> io::Result<()> {
 /// A loss of which the server has heard nothing, its grant still lent, and the
 /// worker dies: the next one says HELLO under the id set aside, learns the
 /// grant from the answer and gives it back.
+/// Room for four writes, and twelve made: what the first four took is set
+/// aside again once the server has them, so the folder is never given back.
+#[test]
+fn a_writer_past_one_grants_room_stays_lent() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    far.room.store(8, Ordering::Release);
+    let mut a = Sandbox::new(&far, "past-room", 1)?;
+    a.start();
+    a.ask(2)?;
+    a.writes(2, 12)?;
+    a.durable(12)?;
+    assert_eq!(
+        a.owner.holder(|h| (h.given.other_room, h.grants.len())),
+        (0, 1)
+    );
+    assert_eq!(far.ran(1), (1..=12).collect::<Vec<_>>());
+    Ok(())
+}
+
 #[test]
 fn a_successor_gives_back_the_grants_of_an_id_set_aside() -> io::Result<()> {
     let far = Far::new(Faults::default());

@@ -299,7 +299,7 @@ fn a_failed_sync_ends_the_owner() -> Result<()> {
     };
     let mut results = Output::default();
     let from = crate::report::reported();
-    let synced: Answer<wire::Position> =
+    let synced: Answer<wire::Synced> =
         fixture.ask(&mut holder, procedure::SYNC, &args, &mut results)?;
     assert!(matches!(synced, Answer::Failed { .. }));
     let said = crate::report::reports_since(from);

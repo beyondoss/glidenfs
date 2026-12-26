@@ -1,11 +1,13 @@
 A delete answered alone does not spend its place.
 verus: refused
 tests: scenarios::kept_files
+diff --git a/crates/kernels/src/ownership/holder/call.rs b/crates/kernels/src/ownership/holder/call.rs
+index 4f225266..89cfca9f 100644
 --- a/crates/kernels/src/ownership/holder/call.rs
 +++ b/crates/kernels/src/ownership/holder/call.rs
-@@ -678,7 +678,7 @@
-             let mut h = append(h, Entry { number, bytes, linked, keeps });
-             assert(h.entries@.subrange(0, before.len() as int) =~= before);
+@@ -855,7 +855,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
+             assert(was[slot].number == number && h.grants@[slot].room.blocks + taken.blocks
+                 == was[slot].room.blocks);
              if keeps {
 -                h.keeps -= 1;
 +                h.keeps -= 0;

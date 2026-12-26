@@ -83,6 +83,9 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use grants::less_kept;
 
+use super::room::Disk;
+#[cfg(verus_keep_ghost)]
+use super::room::{capped, less};
 use super::{Boot, CrossId, GrantId, LockId, Millis, Node, Position, is_covered};
 use crate::status::{BADSESSION, DEADSESSION, STALE_CLIENTID};
 
@@ -101,11 +104,13 @@ use super::covers;
 pub use call::{Answer, CROSSINGS, Call, Kind, WriteBack, call, changing};
 pub use due::{Due, Why, due, next_due};
 pub use keep::{heard, leaves, named_by_handle, never_named, rolled_back, sets_aside, waits};
+#[cfg(verus_keep_ghost)]
+pub use log::owed;
 pub use room::may_ask;
 #[cfg(verus_keep_ghost)]
 pub use room::{askable, held_under};
 
-use grants::{adopted, counted, drained, give_back, granted, recall, refused, renewed};
+use grants::{adopted, counted, drained, give_back, granted, recall, refused, renewed, roomed};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
 use locks::{crossed, ran, unanswered};
 use log::synced;
@@ -220,6 +225,8 @@ pub struct Entry {
     pub linked: bool,
     /// The server keeps a file for it: one deleted while open.
     pub keeps: bool,
+    /// What it takes of its grant's room.
+    pub takes: Disk,
 }
 
 /// A byte-range or whole-file lock taken without the server. Nobody else can
@@ -349,6 +356,9 @@ pub enum Event {
     Yield { number: GrantId },
     /// An open taken under the grant is closed: say it once for each.
     Closed { number: GrantId },
+    /// The server keeps `left` for the grant, counted when it had applied
+    /// `upto` changes: it has set aside again what it could of what they took.
+    Roomed { number: GrantId, upto: Position, left: Disk },
     /// The grants of every open kept, one entry an open: what a successor
     /// counts by.
     Opens { held: Vec<GrantId> },
@@ -400,6 +410,16 @@ pub enum Saved {
     Yes,
     NotYet,
     Lost,
+}
+
+/// The entries past the first `upto` changes.
+pub open spec fn past(h: Holder, upto: Position) -> Seq<Entry> {
+    let from = if upto.0 - h.base.0 < h.entries@.len() {
+        upto.0 - h.base.0
+    } else {
+        h.entries@.len() as int
+    };
+    h.entries@.subrange(from, h.entries@.len() as int)
 }
 
 /// The log's end.
@@ -977,6 +997,21 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         event matches Event::Granted { upto, keeps, .. } ==> result.0.keeps == h.keeps || (
         h.base.0 <= upto.0 && result.0.keeps as int == less_kept(keeps, h, upto)),
         result.0.keeps > h.keeps ==> event is Granted,
+        // A grant's room is raised only to what the server says it keeps, less
+        // what is logged past what that counts.
+        event matches Event::Roomed { number, upto, left } ==> result.0.grants@.len()
+            == h.grants@.len() && forall|i: int|
+            0 <= i < h.grants@.len() ==> {
+                let room = (#[trigger] result.0.grants@[i]).room;
+                room == h.grants@[i].room || (h.grants@[i].number == number && h.base.0 <= upto.0
+                    && room.blocks == less(
+                    left.blocks as int,
+                    capped(owed(past(h, upto), number).0) as int,
+                ) && room.inodes == less(
+                    left.inodes as int,
+                    capped(owed(past(h, upto), number).1) as int,
+                ))
+            },
         !(event is Crossed || event is Ran || event is Unanswered || event is GuestRestarted)
             ==> same_crossings(
             h.crossings@,
@@ -1052,6 +1087,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         Event::Recalled { number } => recall(h, number, Cause::Server, clock.now),
         Event::Yield { number } => recall(h, number, Cause::OwnCall, clock.now),
         Event::Closed { number } => (closed(h, number), Tell::Done),
+        Event::Roomed { number, upto, left } => (roomed(h, number, upto, left), Tell::Done),
         Event::Opens { held } => (recounted(h, held), Tell::Done),
         Event::GiveBack { number } => give_back(h, number, clock.now),
         Event::Drained { number } => (drained(h, number), Tell::Done),
