@@ -611,19 +611,49 @@ fn lost_files(holder: &Path) -> io::Result<Open> {
     })
 }
 
+/// Audit parity P3. Outside a lent folder a READ moves the atime at the
+/// server, by its volume's `relatime`, and the `stat` after it shows that, as
+/// on the Linux NFS client (`nfs4_read_done` calls `nfs_invalidate_atime`).
+fn server_read_moves_atime(mount: &Path, export: &Path) -> io::Result<()> {
+    // Written at the server, so that the mount holds no page of them.
+    fs::create_dir(export)?;
+    let (old, ahead) = times_about_now()?;
+    for (name, accessed) in [("old", old), ("ahead", ahead)] {
+        fs::write(export.join(name), b"mail")?;
+        let file = File::options().write(true).open(export.join(name))?;
+        file.set_times(FileTimes::new().set_accessed(accessed))?;
+    }
+    let accessed =
+        |name: &str| -> io::Result<SystemTime> { fs::metadata(mount.join(name))?.accessed() };
+    let was = [accessed("old")?, accessed("ahead")?];
+    check(|| format!("before the reads: {was:?}"), was == [old, ahead])?;
+    for name in ["old", "ahead"] {
+        fs::read(mount.join(name))?;
+    }
+    until("the atime of a server read", Duration::from_secs(2), || {
+        accessed("old").is_ok_and(|now| now > old)
+    })?;
+    let stayed = accessed("ahead")?;
+    check(|| format!("relatime moved {stayed:?}"), stayed == ahead)
+}
+
+/// An atime before any change made now, which `relatime` moves, and one after
+/// every such change, which it leaves.
+fn times_about_now() -> io::Result<(SystemTime, SystemTime)> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    Ok((
+        UNIX_EPOCH + Duration::from_secs(1000),
+        UNIX_EPOCH + Duration::from_secs(now + 3600),
+    ))
+}
+
 /// A file read in a lent folder shows its atime moved, and keeps it when the
 /// folder is given back.
 fn read_moves_atime(holder: &Path, other: &Path, export: &Path) -> io::Result<()> {
-    // Old: before the last change. Ahead: after every change, so it stays.
-    let old = UNIX_EPOCH + Duration::from_secs(1000);
-    let ahead = UNIX_EPOCH
-        + Duration::from_secs(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .as_secs()
-                + 3600,
-        );
+    let (old, ahead) = times_about_now()?;
     fs::create_dir(other)?;
     for (name, accessed) in [("old", old), ("ahead", ahead)] {
         fs::write(other.join(name), b"mail")?;
@@ -1318,7 +1348,10 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             &in_b("unplaced"),
             &export.join("unplaced"),
         ),
-        "atime" => read_moves_atime(&in_a("atime"), &in_b("atime"), &export.join("atime")),
+        "atime" => {
+            server_read_moves_atime(&in_b("atime-plain"), &export.join("atime-plain"))?;
+            read_moves_atime(&in_a("atime"), &in_b("atime"), &export.join("atime"))
+        }
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "putoff" => {
