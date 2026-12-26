@@ -395,7 +395,6 @@ fn decode(bytes: &[u8], lease: Millis) -> Coded<Server> {
             asked: Position(0),
             flushing: false,
             names: server::Names::Done,
-            seated: false,
         });
     }
     for grant in &mut server.grants {
@@ -450,7 +449,6 @@ mod tests {
                 asked: Position(0),
                 flushing: false,
                 names: server::Names::Done,
-                seated: false,
             });
         }
         server

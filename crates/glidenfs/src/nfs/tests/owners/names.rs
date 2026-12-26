@@ -415,6 +415,41 @@ fn waiting_in_line_is_not_held_against_an_owner() -> Result<()> {
         assert_eq!(ask()?, DELAY);
     }
     assert_eq!(apply(&fixture, &mut holders, ninth, held, 5)?, GRACE);
+    // Audit 13 L13-2: it waits in line again, and is forgiven again.
+    for n in 0..NAMES_HELD {
+        assert_eq!(page(&fixture, &mut holders, n, 0, false, 1)?, OK, "{n}");
+    }
+    for _ in 0..4 {
+        assert_eq!(page(&fixture, &mut holders, ninth, 0, true, 8)?, DELAY);
+        owners.pass_for_test(Millis(45_000));
+        assert_eq!(ask()?, DELAY);
+        assert!(!fenced()?, "in line again");
+    }
+    Ok(())
+}
+
+/// Audit 13 C13-2: an owner whose own sandbox has the slot waits as one in line
+/// does, and is not overdue for it, though its folder is wanted for longer than
+/// a lease.
+#[test]
+fn a_wait_behind_its_own_sandbox_is_forgiven() -> Result<()> {
+    // The second holder is of the first's sandbox.
+    let twin = 1;
+    let (fixture, mut holders) = restarted(twin)?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    let mut plain = fixture.client(2, b"plain")?;
+    grant(&fixture, &mut holders, twin)?;
+    assert_eq!(page(&fixture, &mut holders, 0, 0, false, 1)?, OK);
+    for _ in 0..4 {
+        assert_eq!(page(&fixture, &mut holders, twin, 0, true, 8)?, DELAY);
+        assert_eq!(fixture.look_into(&mut plain, "d1")?, DELAY);
+        owners.pass_for_test(Millis(45_000));
+    }
+    assert_eq!(page(&fixture, &mut holders, twin, 0, true, 8)?, DELAY);
+    let table = crate::sync::lock(&owners.table)?;
+    let of = OwnerId(owner(twin));
+    let log = table.server.logs.iter().find(|log| log.owner == of);
+    assert!(log.ok_or(SERVERFAULT)?.fenced.is_none());
     Ok(())
 }
 

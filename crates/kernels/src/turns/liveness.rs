@@ -2,9 +2,9 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::{HOLD_LEASES, Turns, less};
+use super::{HOLD_LEASES, Turns, keeps_waits, less};
 #[cfg(verus_keep_ghost)]
-use crate::ownership::{Millis, Principal};
+use crate::ownership::{Millis, OwnerId, Principal};
 
 verus! {
 
@@ -87,6 +87,37 @@ pub proof fn a_renewed_holder_is_taken_back(turns: Turns, i: int, now: Millis, l
     ensures
         turns.overdue(turns.held_seq()[i].owner, now, lease),
 {
+}
+
+/// What bounds forgiveness: take any run of calls of [`Turns`], by any owners.
+/// Each keeps every first wait (`keeps_waits`: [`Turns::forgive`] says so, and
+/// the others leave the waits alone), so `owner`'s is the one it had, and from
+/// [`super::FORGIVEN_LEASES`] after it [`Turns::forgive`] answers no. The clock
+/// of its recalled grants then runs
+/// ([`crate::ownership::server::overdue::waited_long_enough`]).
+pub proof fn first_wait_stays(states: Seq<Turns>, owner: OwnerId, first: Millis)
+    requires
+        states.len() >= 1,
+        states[0].first_waited(owner) == Some(first),
+        forall|i: int|
+            0 <= i < states.len() - 1 ==> keeps_waits(states[i], #[trigger] states[i + 1]),
+    ensures
+        states.last().first_waited(owner) == Some(first),
+    decreases states.len(),
+{
+    if states.len() > 1 {
+        let shorter = states.drop_last();
+        assert forall|i: int| 0 <= i < shorter.len() - 1 implies keeps_waits(
+            shorter[i],
+            #[trigger] shorter[i + 1],
+        ) by {
+            assert(shorter[i] == states[i] && shorter[i + 1] == states[i + 1]);
+        }
+        first_wait_stays(shorter, owner, first);
+        let n = states.len() - 2;
+        assert(shorter.last() == states[n]);
+        assert(keeps_waits(states[n], states[n + 1]));
+    }
 }
 
 } // verus!

@@ -830,8 +830,7 @@ impl Model for Owned {
             out.extend(w.repeating.keys().copied().map(Action::DropNames));
         }
         if w.left.queued_names > 0 {
-            let waits =
-                |log: &&server::Log| matches!(log.names, server::Names::Wanted) && !log.seated;
+            let waits = |log: &&server::Log| matches!(log.names, server::Names::Wanted);
             let owners = w.server.logs.iter().filter(waits);
             out.extend(owners.map(|log| Action::QueueNames(id_of(log.owner))));
         }

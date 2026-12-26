@@ -2,6 +2,7 @@
 use glidenfs_kernels::ownership::room::{
     Disk, Promise, SHARE, Takes, left_of, listing, low, raised, rooms_reloaded, takes,
 };
+use glidenfs_kernels::turns::Turns;
 use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
@@ -510,7 +511,9 @@ impl World {
             }
             Action::QueueNames(owner) => {
                 self.left.queued_names -= 1;
-                self.serve(server::Event::Queued { owner: oid(owner) });
+                if self.turns.forgive(oid(owner), Millis(self.now), LEASE) {
+                    self.serve(server::Event::Queued { owner: oid(owner) });
+                }
             }
             Action::Reclaim => {
                 self.known = true;
@@ -907,6 +910,7 @@ impl World {
     fn restart(&mut self) {
         self.left.restarts -= 1;
         self.disk.truncate(self.synced);
+        self.turns = Turns::new(1);
         self.running.clear();
         self.repeating.clear();
         self.flushes.clear();
@@ -2090,7 +2094,6 @@ impl World {
     fn send_names(&mut self, s: &Scenario, h: usize) {
         let owner = self.owner(h);
         let end = holder::log_end(&self.holders[h].h).0;
-        self.serve(server::Event::Claimed { owner: oid(owner) });
         self.serve(server::Event::Named { owner: oid(owner) });
         let ran = |l: &server::Log| l.owner == oid(owner) && l.applied.0 < end;
         if s.dropped_names > 0 && self.server.logs.iter().any(ran) {

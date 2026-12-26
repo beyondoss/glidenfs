@@ -1,0 +1,17 @@
+A wait behind the owner's own sandbox is not forgiven, and a second mount is
+ended with its unsynced changes (audit 13 C13-2).
+server: nfs::tests::owners::names::a_wait_behind_its_own_sandbox_is_forgiven
+diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
+index d5ffef68..9bbdc773 100644
+--- a/crates/glidenfs/src/owner/apply.rs
++++ b/crates/glidenfs/src/owner/apply.rs
+@@ -715,7 +715,8 @@ impl super::Table {
+     /// hears of it.
+     fn claim_names(&mut self, owner: OwnerId, sandbox: Principal, now: Millis) -> bool {
+         let claimed = self.held.claim(owner, sandbox, now, self.server.lease);
+-        if !claimed && self.held.forgive(owner, now, self.server.lease) {
++        let sits = self.held.held().iter().any(|turn| turn.principal == sandbox);
++        if !claimed && !sits && self.held.forgive(owner, now, self.server.lease) {
+             self.step(Event::Queued { owner }, now);
+         }
+         claimed

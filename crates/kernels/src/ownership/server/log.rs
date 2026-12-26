@@ -589,8 +589,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
             0 <= i < s.logs@.len() ==> (#[trigger] result.logs@[i]).started == s.logs@[i].durable
                 && result.logs@[i].applied == s.logs@[i].durable && result.logs@[i].durable
                 == s.logs@[i].durable && result.logs@[i].owner == s.logs@[i].owner
-                && !result.logs@[i].heard && result.logs@[i].names is Wanted
-                && !result.logs@[i].seated,
+                && !result.logs@[i].heard && result.logs@[i].names is Wanted,
 {
     let ghost before = s.logs@;
     let mut logs = s.logs;
@@ -601,8 +600,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
             forall|k: int|
                 0 <= k < i ==> (#[trigger] logs@[k]).started == before[k].durable && logs@[k].applied
                     == before[k].durable && logs@[k].durable == before[k].durable && logs@[k].owner
-                    == before[k].owner && !logs@[k].heard && logs@[k].names is Wanted
-                    && !logs@[k].seated,
+                    == before[k].owner && !logs@[k].heard && logs@[k].names is Wanted,
             forall|k: int| i <= k < logs@.len() ==> #[trigger] logs@[k] == before[k],
         decreases logs.len() - i,
     {
@@ -611,7 +609,6 @@ pub(super) fn restart(s: Server) -> (result: Server)
             i,
             Log {
                 names: Names::Wanted,
-                seated: false,
                 started: log.durable,
                 applied: log.durable,
                 ending: false,

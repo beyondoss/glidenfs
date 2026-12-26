@@ -8,6 +8,7 @@ use glidenfs_kernels::ownership::{
         MAX_WAITERS, Reason, Reply, Server, moves_below, step,
     },
 };
+use glidenfs_kernels::turns::{FORGIVEN_LEASES, Turns};
 use std::time::{Duration, Instant};
 
 /// A volume that keeps room for any number of grants.
@@ -751,44 +752,43 @@ fn nothing_below_a_folder_is_lent_while_a_name_in_it_is_taken() {
     }
 }
 
-/// Audit 12 L12-2: the clock of a recalled grant does not run against an owner
-/// that waits in line for its first slot after a restart, and does once it has
-/// had one.
+/// Audit 12 L12-2, audit 13 L13-2: the clock of a recalled grant does not run
+/// against an owner that waits for a slot for its names, for
+/// [`FORGIVEN_LEASES`] from its first wait, and does after that however it goes
+/// on asking.
 #[test]
 fn waiting_in_line_is_not_held_against_an_owner() {
-    let overdue_after = |seated: bool| {
-        let (server, _) = ask(new(), 1, &[1], Millis(0));
-        let (server, _) = run(server, Event::Restarted, Millis(0));
-        // It is back: one the grace passed over is ended, not fenced.
-        let hello = Event::Hello {
-            owner: owner(1),
-            principal: Principal(1),
-            boot: Boot(1),
-        };
-        let (server, _) = run(server, hello, Millis(0));
-        let (mut server, _) = run(server, Event::GraceOver, Millis(0));
-        if seated {
-            server = run(server, Event::Claimed { owner: owner(1) }, Millis(0)).0;
-        }
-        // Somebody asks for its folder twice a lease, for ten leases.
-        let fenced = (0..=20).find(|half| {
-            let now = Millis(half * LEASE.0 / 2);
-            let queued = Event::Queued { owner: owner(1) };
-            let waiting = std::mem::replace(&mut server, new());
-            let waiting = run(waiting, queued, now).0;
-            let access = Event::Access {
-                who: owner(9),
-                touched: vec![chain(&[1])],
-                moves: false,
-                stale: false,
-            };
-            server = run(waiting, access, now).0;
-            server.logs.iter().any(|log| log.fenced.is_some())
-        });
-        // Never fenced means still holding, not gone without a word.
-        assert!(fenced.is_some() || !server.grants.is_empty());
-        fenced
+    let (server, _) = ask(new(), 1, &[1], Millis(0));
+    let (server, _) = run(server, Event::Restarted, Millis(0));
+    // It is back: one the grace passed over is ended, not fenced.
+    let hello = Event::Hello {
+        owner: owner(1),
+        principal: Principal(1),
+        boot: Boot(1),
     };
-    assert_eq!(overdue_after(false), None);
-    assert_eq!(overdue_after(true), Some(2));
+    let (server, _) = run(server, hello, Millis(0));
+    let (mut server, _) = run(server, Event::GraceOver, Millis(0));
+    let mut turns = Turns::new(1);
+    // Somebody asks for its folder twice a lease.
+    let fenced = (0..=2 * (FORGIVEN_LEASES + 8)).find(|half| {
+        let now = Millis(half * LEASE.0 / 2);
+        if turns.forgive(owner(1), now, LEASE) {
+            let queued = Event::Queued { owner: owner(1) };
+            server = run(std::mem::replace(&mut server, new()), queued, now).0;
+        }
+        let access = Event::Access {
+            who: owner(9),
+            touched: vec![chain(&[1])],
+            moves: false,
+            stale: false,
+        };
+        server = run(std::mem::replace(&mut server, new()), access, now).0;
+        server.logs.iter().any(|log| log.fenced.is_some())
+    });
+    let fenced = fenced.map(|half| half / 2);
+    // Fenced, so never ended without a word; and only once forgiveness is over.
+    assert!(
+        fenced.is_some_and(|at| (FORGIVEN_LEASES..=FORGIVEN_LEASES + 6).contains(&at)),
+        "{fenced:?}"
+    );
 }

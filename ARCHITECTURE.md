@@ -2098,10 +2098,13 @@ recalled grant, its owner has one lease to make progress: a change of its log
 that ran, or a page of ADOPT that handed over something new. Progress starts the
 lease again, for at most five leases in all. RENEW, SEQUENCE, a change sent
 again and a repeated page are not progress. The clock does not run while the
-owner waits in line for its first slot for NAMES since the restart: each first
-page put behind other sandboxes starts every wait for its grants anew
-(`Event::Queued`). Once it has had a slot, or where only its own sandbox is in
-its way, nothing is forgiven, so nobody keeps a folder by queueing.
+owner waits for a slot for NAMES, behind other sandboxes or behind another
+owner of its own: each first page told to wait starts every wait for its grants
+anew (`Event::Queued`). That is for 20 leases from the owner's first wait since
+the restart (`FORGIVEN_LEASES`, `Turns::forgive`) and never after, whatever it
+or any other owner does, so nobody keeps a folder by queueing: an owner is
+overdue 25 leases after its first wait at the latest, plus the one it is last
+forgiven in.
 
 An overdue owner lives and may still answer alone, so it is not ended at once:
 the answers that move its own clock, GRANT and RENEW, are refused (no other

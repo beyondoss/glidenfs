@@ -124,7 +124,7 @@ use grant::{Ask, grant};
 #[cfg(verus_keep_ghost)]
 use list::holding_kept;
 use log::{adopt, change, finished, postponed, release, renew, restart, sync};
-use names::{claimed, dropped, named, queued};
+use names::{dropped, named, queued};
 
 verus! {
 
@@ -199,9 +199,6 @@ pub struct Log {
     pub flushing: bool,
     /// What a restarted server still needs of its holder before the log runs.
     pub names: Names,
-    /// It has had a slot for its NAMES since the server started: from then on
-    /// a wait for one counts against it like any other ([`Event::Queued`]).
-    pub seated: bool,
 }
 
 /// Where a log stands with the names a restarted server asks for. A change is
@@ -375,10 +372,8 @@ pub enum Event {
     Named { owner: OwnerId },
     /// What was made of `owner`'s names is dropped: it sends them again.
     Dropped { owner: OwnerId },
-    /// `owner` has a slot for its names.
-    Claimed { owner: OwnerId },
-    /// `owner` asked for a slot for its names and was put in the line, behind
-    /// other sandboxes.
+    /// `owner` waits for a slot for its names and is forgiven the wait
+    /// ([`crate::turns::Turns::forgive`]).
     Queued { owner: OwnerId },
     GraceOver,
     /// Time passed.
@@ -941,7 +936,6 @@ pub fn step(s: Server, event: Event, now: Millis) -> (result: (Server, Out))
         Event::Restarted => out((restart(s), Reply::Done)),
         Event::Named { owner } => out((named(s, owner), Reply::Done)),
         Event::Dropped { owner } => out((dropped(s, owner), Reply::Done)),
-        Event::Claimed { owner } => out((claimed(s, owner), Reply::Done)),
         Event::Queued { owner } => out((queued(s, owner, now), Reply::Done)),
         Event::GraceOver => grace_over(s),
         other => out(platform(s, other, now)),
