@@ -2,12 +2,11 @@ A grant goes back without waiting for the write backs of the guest kernel.
 verus: refused
 tests: a_recalled_grant_takes_write_backs_and_waits_for_them scenarios::mapped_writes
 diff --git a/crates/kernels/src/ownership/holder/due.rs b/crates/kernels/src/ownership/holder/due.rs
-index b7116edb..fe220128 100644
 --- a/crates/kernels/src/ownership/holder/due.rs
 +++ b/crates/kernels/src/ownership/holder/due.rs
 @@ -318,7 +318,8 @@ pub fn due(h: &Holder, clock: Clock) -> (result: Vec<Due>)
              // Only what the server has can be opened there.
-             if !grant.drained {
+             if !grant.drained && grant.opens > 0 {
                  due.push(Due::Drain { number: grant.number });
 -            } else if !unsent(&h.entries, grant.number) {
 +            }
@@ -16,14 +15,13 @@ index b7116edb..fe220128 100644
                      due.push(Due::Adopt { number: grant.number });
                  } else if h.lend.0 <= clock.now.0 && at.0 <= clock.now.0 - h.lend.0 && !under(
 diff --git a/crates/kernels/src/ownership/holder/grants.rs b/crates/kernels/src/ownership/holder/grants.rs
-index d62eec4c..6a33fb58 100644
 --- a/crates/kernels/src/ownership/holder/grants.rs
 +++ b/crates/kernels/src/ownership/holder/grants.rs
 @@ -364,7 +364,7 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
      if under(&h.crossings, &h.grants[i].node) {
          return (h, Tell::Done);
      }
--    if !h.grants[i].drained || !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0
+-    if (!h.grants[i].drained && h.grants[i].opens > 0) || !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0
 +    if !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0
          > now.0 || at.0 > now.0 - h.lend.0 {
          return (h, Tell::Done);

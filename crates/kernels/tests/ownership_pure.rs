@@ -921,6 +921,22 @@ fn a_recalled_grant_takes_write_backs_and_waits_for_them() {
         },
     };
     let (holder, _) = step(holder, event, at(0));
+    // Nothing is open: nothing is waited for.
+    let (closed, _) = step(holder.clone(), Event::Recalled { number }, at(0));
+    assert_eq!(
+        holder::due(&closed, at(LEND.0 + 1)),
+        [Due::Adopt { number }]
+    );
+    let open = holder::Call {
+        id: CrossId(9),
+        names: vec![chain(&[1, 2])],
+        links: 1,
+        opened: None,
+        write_back: holder::WriteBack::Apart,
+        kind: holder::Kind::Open,
+    };
+    let (holder, answer) = holder::call(holder, open, at(0));
+    assert_eq!(answer, holder::Answer::Local);
     let (holder, _) = step(holder, Event::Recalled { number }, at(0));
     let over = at(LEND.0 + 1);
     let change = |id, write_back| holder::Call {

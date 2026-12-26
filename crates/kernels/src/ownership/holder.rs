@@ -58,8 +58,9 @@
 //! * a change that keeps a deleted file is answered alone only while the files
 //!   the server last said it has room to keep, less every one logged since, are
 //!   not used up;
-//! * a grant is given back only once no write back is waited for
-//!   ([`Event::Drained`]), with none of its changes unsent, its opens and
+//! * a grant with a file open under it is given back only once no write back
+//!   is waited for ([`Event::Drained`]); every grant with none of its changes
+//!   unsent, its opens and
 //!   locks adopted, none of its locks still local, and every name lent under
 //!   it run out;
 //! * a grant refused while a lock is listed makes the holder lost;
@@ -500,6 +501,13 @@ pub(super) fn remap(crossings: Vec<Crossing>, at_most: u64, kept: Option<u64>, o
     crossings
 }
 
+/// No write back of the guest kernel is waited for before the grant goes: it
+/// is drained, or nothing under it is open, and every page of a file was
+/// written before its last close or unmapping.
+pub open spec fn unwaited(grant: Held) -> bool {
+    grant.drained || grant.opens == 0
+}
+
 /// A grant under which `node` may be answered alone.
 pub open spec fn covered(grants: Seq<Held>, node: Seq<super::NodeId>) -> bool {
     exists|i: int|
@@ -825,7 +833,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         // under it has run out.
         event matches Event::GiveBack { number } ==> (result.1 is Release ==> exists|i: int|
             0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number
-                && h.grants@[i].adopted && h.grants@[i].drained && (h.grants@[i].recalled matches Some(
+                && h.grants@[i].adopted && unwaited(h.grants@[i]) && (h.grants@[i].recalled matches Some(
                 at,
             ) && at.0 + h.lend.0 <= clock.now.0)),
         // Once said, a recalled grant waits for no write back.

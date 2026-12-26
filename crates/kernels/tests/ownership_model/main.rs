@@ -91,12 +91,15 @@ impl Owned {
             out.push(Action::ShutHanded(h));
         }
         for &at in s.files[h] {
-            // A store is under a grant that is not yet asked back.
-            let mapped = side
-                .h
-                .grants
-                .iter()
-                .any(|g| g.recalled.is_none() && at.node().starts_with(&g.node));
+            // A store is through a mapping, which holds its file open, under
+            // a grant that is not yet asked back. Only `f` is opened.
+            let mapped = at == At::F
+                && side.open
+                && side
+                    .h
+                    .grants
+                    .iter()
+                    .any(|g| g.recalled.is_none() && Some(g.number) == side.under);
             if w.left.stores > 0 && side.mapped.is_none() && mapped {
                 out.push(Action::Store(h, at));
             }
@@ -112,7 +115,7 @@ impl Owned {
         if s.opens && !side.open && !side.announced {
             out.push(Action::Open(h));
         }
-        if s.reopens && side.open && !side.announced {
+        if s.reopens && side.open && side.mapped.is_none() && !side.announced {
             out.push(Action::Close(h));
         }
         if w.left.fsyncs > 0 && side.want < holder::log_end(&side.h).0 {

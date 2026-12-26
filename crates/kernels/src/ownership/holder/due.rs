@@ -15,7 +15,7 @@ use super::locks::locked;
 #[cfg(verus_keep_ghost)]
 use super::log::has_unsent;
 use super::log::unsent;
-use super::{Clock, Holder, log_end};
+use super::{Clock, Holder, log_end, unwaited};
 #[cfg(verus_keep_ghost)]
 use super::{Held, end, inv};
 use crate::ownership::{Boot, GrantId, Millis, Position};
@@ -118,7 +118,7 @@ pub open spec fn renew_from(h: Holder) -> int {
 /// opened there.
 pub open spec fn grant_due(h: Holder, g: Held, now: int) -> Seq<Due> {
     match g.recalled {
-        Some(at) => if !g.drained {
+        Some(at) => if !unwaited(g) {
             seq![Due::Drain { number: g.number }]
         } else if has_unsent(h.entries@, g.number) {
             seq![]
@@ -316,7 +316,7 @@ pub fn due(h: &Holder, clock: Clock) -> (result: Vec<Due>)
         let ghost before = due@;
         if let Some(at) = grant.recalled {
             // Only what the server has can be opened there.
-            if !grant.drained {
+            if !grant.drained && grant.opens > 0 {
                 due.push(Due::Drain { number: grant.number });
             } else if !unsent(&h.entries, grant.number) {
                 if !grant.adopted {
@@ -418,7 +418,7 @@ pub fn next_due(h: &Holder, clock: Clock) -> (result: Option<Millis>)
         let ghost before = best;
         if let Some(at) = grant.recalled {
             // One held back by a request or a lock is let go by an event.
-            if grant.drained && grant.adopted && !unsent(&h.entries, grant.number) && !under(&h.crossings, &grant.node)
+            if (grant.drained || grant.opens == 0) && grant.adopted && !unsent(&h.entries, grant.number) && !under(&h.crossings, &grant.node)
                 && !locked(&h.locks, grant.number) && at.0 <= u64::MAX - h.lend.0 {
                 let back = at.0 + h.lend.0;
                 best = sooner(best, back, now);

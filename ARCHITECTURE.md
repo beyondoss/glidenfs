@@ -2440,7 +2440,9 @@ server, a call of this mount that goes past it, a grant with no room left, a
 full disk), is marked recalled by the holder's kernel at once, and stays held
 until the kernel is told it is drained: the link asks for that (`Due::Drain`),
 and the mount waits as above if a file under it is open for writing. A file
-closed but still mapped is still open. Meanwhile every other call under it waits,
+closed but still mapped is still open. A grant with no file open under it waits
+for nothing and is not asked: every page was written before its last close or
+unmapping. Meanwhile every other call under it waits,
 and what the guest kernel still holds is answered and logged under it, so it is
 sent before the RETURN: a page written back, and a change of length of a file
 something has open, for which the kernel holds that file's write backs. A

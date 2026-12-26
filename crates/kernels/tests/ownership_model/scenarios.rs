@@ -69,6 +69,7 @@ fn mapped_writes() {
         plain: &[Use::Write(At::F)],
         asked: 1,
         stores: 1,
+        opens: true,
         eager: true,
         ..NOTHING
     };
