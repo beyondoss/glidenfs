@@ -455,7 +455,7 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
     assert!(matches!(sync(0)?, Answer::Done(done) if done.at.seq == wire::Seq(0)));
     let first = read_mark(&mark)?;
     // The mark, the owner and a row for each grant one client may have.
-    assert_eq!(first.len(), 40 + 64 * 24);
+    assert_eq!(first.len(), 40 + 64 * 14);
     assert!(matches!(sync(0)?, Answer::Done(_)));
     assert_ne!(
         read_mark(&mark)?.get(..24),

@@ -2303,7 +2303,8 @@ The mark also lists the room left to each of the owner's grants ("The room of a
 grant"), written by the flush with `saved` and, where SYNC then tops a grant up,
 once more in place of a table write; the other writes of the mark keep the list
 as it is. It has one fixed length, set when the mark file is made, so no later
-write needs a block.
+write needs a block: 936 bytes, which fits one block of 1 KiB, as a volume
+under 512 MiB is made with.
 
 | what | on disk when | a restart takes |
 |---|---|---|
