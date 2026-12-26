@@ -7,7 +7,8 @@ marking the block log before it makes a group of changes, and after every SYNC a
 disk a power cut there leaves is built, the server is restarted on it, and the holder does what the
 protocol says: HELLO, its name changes (NAMES), then APPLY from what the server answers, then SYNC.
 
-The contract: the folder then equals the changes the holder had made, run once, in order; and the server
+The contract: the folder then equals the changes the holder had made, run once, in order; the server
+keeps no more room for the grant than at the last SYNC it had answered; and it
 never answers a position below one a SYNC had acknowledged. This is what decides whether ext4 keeps the
 order of metadata operations that `owner/` rests on.
 
@@ -365,6 +366,7 @@ def record(a, seed, w):
     mnt.mkdir()
     server = None
     entries, groups = [], []
+    rooms = {}  # for each SYNC's position: the room then kept for the grant
     counts = dict(unplaced=0, syncs=0, neighbour=0)
     try:
         pc.sh("modprobe", "dm-log-writes")
@@ -398,7 +400,8 @@ def record(a, seed, w):
                     neighbour_fsync(mnt)
                     counts["neighbour"] += 1
             if script.rng.random() < 0.4:
-                retry(lambda: client.sync(group[-1][0], min(known, answered)))
+                kept = retry(lambda: client.sync(group[-1][0], min(known, answered)))
+                rooms[str(group[-1][0])] = kept[grant]
                 answered = group[-1][0]
                 counts["syncs"] += 1
                 mark(f"s{group[-1][0]}")
@@ -415,7 +418,7 @@ def record(a, seed, w):
     assert not differences(last, got), f"the run without a cut is already wrong: {differences(last, got)[:6]}"
     made = [[i, script.made_at[i], n.handle.hex()] for i, n in script.made.items() if n.handle is not None]
     had = {str(k): sorted(v) for k, v in script.had.items()}
-    json.dump(dict(seed=seed, grant=grant, entries=entries, groups=groups, made=made, had=had), open(w / "record.json", "w"))
+    json.dump(dict(seed=seed, grant=grant, entries=entries, groups=groups, made=made, had=had, rooms=rooms), open(w / "record.json", "w"))
     print(f"seed {seed}: recorded {len(entries)} changes in {len(groups)} groups, {counts['syncs']} syncs, "
           f"{counts['unplaced']} unplaced, {counts['neighbour']} journal commits by a neighbour", flush=True)
 
@@ -512,7 +515,11 @@ def check_cut(a, w, rec, log, sectorsize, c, variant, n, port):
                 for e in send:
                     apply(client, rec["grant"], e["seq"], e["change"], e["refs"], rec["had"], res)
             if last:
-                retry(lambda: client.sync(max(last, applied), 0))
+                kept = retry(lambda: client.sync(max(last, applied), 0))
+                # Changes only take room here: a share is never half spent.
+                was = rec["rooms"].get(str(synced))
+                if was and any(now > then for now, then in zip(kept[rec["grant"]], was)):
+                    res["problems"].append(f"after the restart {kept[rec['grant']]} is kept, {was} at SYNC {synced}")
         got, private = observe(mnt)
         res["private"] = len(private)
         res["problems"] += differences(want, got)[:6]

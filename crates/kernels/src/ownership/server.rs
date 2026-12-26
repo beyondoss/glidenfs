@@ -303,7 +303,7 @@ pub enum Event {
     Spent { number: GrantId, took: Disk },
     /// The holder of grant `number` is about to be told what is kept for it,
     /// with `free` on the volume: what it spent is set aside again as far as
-    /// there is room ([`super::room::topped`]). The table is kept before the
+    /// there is room ([`super::room::topped`]). It is on disk before the
     /// holder hears of it.
     Topped { number: GrantId, free: Disk },
     /// Change `seq` was told to run and did not: the server's machine is in

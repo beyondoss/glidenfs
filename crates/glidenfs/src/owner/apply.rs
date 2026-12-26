@@ -305,12 +305,13 @@ impl Ownership {
         }
         lock(&self.table)?.stuck.remove(&owner);
         let took = ran.is_ok().then_some((number, takes(args.change.takes())));
-        let outcome = self.finished(export, owner, seq, &args.change, ran)?;
-        // After what it took is taken: until then both are counted.
+        // After what it took is taken, and before the change counts as run: a
+        // mark that covers it lists the room without it.
         if let Some((number, took)) = took {
             let (_, effects) = self.step(Event::Spent { number, took })?;
             self.apply(&export.core, effects)?;
         }
+        let outcome = self.finished(export, owner, seq, &args.change, ran)?;
         Ok(outcome.booted(caller.boot))
     }
 
@@ -395,7 +396,7 @@ impl Ownership {
                 let before = Position(lent.at - 1);
                 // Before the change: nothing of it is done if this fails, and
                 // the batch is as it was.
-                let marked = lock(&self.store)?.mark(OwnerId(lent.owner), before, false);
+                let marked = lock(&self.store)?.mark(OwnerId(lent.owner), before, None);
                 if let Err(e) = marked {
                     crate::report::report(format_args!("an owner's mark not moved: {e}"));
                     return Err(Stopped {

@@ -673,11 +673,6 @@ impl World {
             self.cut.insert(change.id);
         }
         let errno = (!ran).then_some(5);
-        let reply = self.serve(server::Event::Finished {
-            owner: oid(owner),
-            seq: Position(seq),
-            errno,
-        });
         // The server takes what a change took from what it kept for it.
         if ran {
             self.serve(server::Event::Spent {
@@ -689,6 +684,11 @@ impl World {
                 }),
             });
         }
+        let reply = self.serve(server::Event::Finished {
+            owner: oid(owner),
+            seq: Position(seq),
+            errno,
+        });
         match reply {
             _ if deaf => {}
             Reply::Failed { .. } => self.reply(owner, Msg::Failed { h }),
