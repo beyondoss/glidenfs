@@ -186,3 +186,5 @@ mut_reopen_nothing
 ownership_index_room_no_half
 mut_ownership_index_partial_whole
 mut_turns_first_come
+mut_ownership_restart_keeps_room
+mut_ownership_reload_keeps_table_room

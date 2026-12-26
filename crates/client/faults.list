@@ -55,3 +55,4 @@ client_a_close_fails_for_a_siblings_closed_stateid
 client_a_loss_spares_its_own_file
 client_a_loss_takes_every_open
 client_a_lost_locks_holder_untold
+restart_keeps_room

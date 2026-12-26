@@ -1,0 +1,16 @@
+A SYNC that cannot write the room into the mark drops the work it took from
+the table: a flush in it is waited for for ever.
+server: nfs::tests::owners::a_failed_room_write_drops_no_flush
+diff --git a/crates/glidenfs/src/owner/calls.rs b/crates/glidenfs/src/owner/calls.rs
+index ae5a9696..e213202e 100644
+--- a/crates/glidenfs/src/owner/calls.rs
++++ b/crates/glidenfs/src/owner/calls.rs
+@@ -497,7 +497,7 @@ impl Ownership {
+             let kept = wire::List::new(kept.collect()).ok_or(SERVERFAULT)?;
+             (Self::effects(&mut table, &proceed, true), applied, kept)
+         };
+-        let written = self.keep_rooms_of(owner);
++        let written = Ok::<(), Status>(self.keep_rooms_of(owner)?);
+         // Also when that failed: the effects were taken from the table, and a
+         // log whose flush is among them waits for it.
+         let done = self.apply(&export.core, effects);

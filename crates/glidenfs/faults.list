@@ -92,3 +92,4 @@ index_moved_file_unlisted
 index_add_lost_in_a_walk
 index_removed_stays
 mark_room_left_out
+owner_failed_room_write_drops_flush
