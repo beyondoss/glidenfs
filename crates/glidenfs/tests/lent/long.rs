@@ -45,7 +45,7 @@ pub(super) fn program(dir: &Path) -> io::Result<()> {
     let file = File::create(folder.join("file"))?;
     let (_, plain) = counts::read(dir, "w")?;
     let logged = counts::logged(dir, "w")?;
-    let page = [7_u8; PAGE as usize];
+    let page = [7_u8; 4096];
     for write in 0..WRITES {
         file.write_all_at(&page, (write % PAGES) * PAGE)?;
         if write % 500 == 499 {

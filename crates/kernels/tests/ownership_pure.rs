@@ -1072,7 +1072,11 @@ fn an_unknown_file_is_asked_only_where_an_index_may_hold_it() {
     let some = vec![index(true, false), index(true, true), index(false, false)];
     assert_eq!(
         places(Vec::new(), &grants, &some),
-        grants.iter().skip(1).map(|g| g.node.clone()).collect::<Vec<_>>()
+        grants
+            .iter()
+            .skip(1)
+            .map(|g| g.node.clone())
+            .collect::<Vec<_>>()
     );
     let none = vec![index(false, false); 3];
     assert_eq!(places(Vec::new(), &grants, &none), [Vec::new()]);

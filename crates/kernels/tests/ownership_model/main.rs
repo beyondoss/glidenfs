@@ -28,7 +28,7 @@ mod world;
 use glidenfs_kernels::ownership::{
     LockId, Position,
     holder::{self, Answer, Clock, Due, Holder, Kind, Saved},
-    room::{Takes, takes},
+    room::Takes,
 };
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
