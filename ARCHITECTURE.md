@@ -2227,8 +2227,8 @@ every fileid down to the lent folder to agree. A grant of no folder it knows is
 given back at once, as one recalled that is not held.
 
 **The small kernels.** [`redo`](crates/kernels/src/ownership/redo.rs): where a
-batch of name entries ends and what a repeat does with each after a restart,
-which the holder runs over its own log;
+batch of name entries ends, and where a holder's repeat stands after a restart
+and what it does with each;
 the mark, which only moves forward, but for the one cut after a restart (below);
 what is left of keeping an open file whose
 last name goes; what to do with an id that has no place.
@@ -2352,20 +2352,6 @@ still run.
 The table and the marks have one version number; a volume with another is
 refused at start.
 
-**After a server restart.** The server keeps nothing of a holder's while the
-holder recovers. HELLO answers the server's instance, a random number of this
-start, and for a log read from disk the position of its mark, read and cut at
-the owner's first HELLO and the same at every later one. The holder forgets the
-handles of creates not yet durable, asks for them (FIND), and from its own log
-and the mark decides what each entry past what the server holds needs
-(`redo::repeat`, then `redo::step`). Each APPLY carries that decision: run,
-skip (it ran; its room is counted as if it ran now), look and run only if it
-did not (with what the old and new names should show), or run unless the object
-was removed since. The server looks as told, inside the lent folder. The
-decision is the holder's word: it acts only inside the folder lent to it, and
-coverage, permission and room are checked without it, so a false one loses or
-repeats only that holder's own changes. All holders recover at once.
-
 **After a crash.** A guest that crashed may have lost the end of its log, which
 is never flushed, so the mark of a restarted server can speak of changes nobody
 has, at positions new work will take. HELLO says where the holder's log ends,
@@ -2477,25 +2463,51 @@ until a name in the folder moves or goes or the grant ends.
 * RENEW keeps the owner known and names the grants wanted back and the gone.
   It takes one step of the table for the whole list, and none where no number
   in it is live.
-* The server keeps what a log's ids are for a window of positions
-  ([`window`](crates/kernels/src/ownership/window.rs), Verus): the create at
-  `c` while what has run is under `c + 256`. A holder names an object by its
-  handle once it has read the create's reply or the create is durable, by id
-  only in an entry at most 256 past the create, and past that waits for the
-  reply; so a call that can still run never finds its id gone, in any order of
-  arrival. ADOPT names what was made by handle; the files kept deleted stay by
-  id. Nothing else is counted, budgeted or said to be known. The most there can
-  be is 256 for each of the 4,096 logs at 96 bytes each (a 40-byte bucket in a
-  table no emptier than 7 in 16): 96 MiB
-  ([`applied.rs`](crates/glidenfs/src/owner/applied.rs), asserted).
-* FIND says where what a log made is now, for a holder that lacks the handles:
-  after a restart, after a lost reply, or a successor worker. A page has up to
-  1,024 items, each an id, what it was made as, the places it had (newest first:
-  a name in a folder, one under an earlier item, or a kept name) and handles it
-  may have. A place is looked at only inside a folder lent to the caller, and a
-  handle is taken only for a file or folder the log marked as its own. A file a
-  looked-at name shows is remembered there. Nothing else is kept after the
-  reply, and nothing waits for another owner.
+* The server keeps `id -> object` for a create only while what it has applied
+  is within `WINDOW` = 256 log positions past it, and drops it by position as
+  entries run ([`window`](crates/kernels/src/ownership/window.rs), Verus). The
+  holder names the object by its handle once it has read the create's reply
+  (from the server instance that answers now) or the create is durable, by its
+  id only at a position within the window, and otherwise waits for the reply.
+  So a call that can still run never finds its id gone, and no message says
+  what may be forgotten. The wait is for one reply of its own. ADOPT names what
+  was made by handle; the files kept deleted stay by id.
+* The most the ids of all logs can take is `MAX_LOGS` (4,096) x `WINDOW` x
+  96 bytes (asserted in
+  [`applied.rs`](crates/glidenfs/src/owner/applied.rs)). No budget is shared between logs, and no CREATE is refused for
+  another's.
+
+  | `WINDOW` | most memory for ids |
+  |---|---|
+  | 256 | 96 MiB |
+  | 1,024 | 384 MiB |
+  | 4,096 | 1,536 MiB |
+
+**Recovery after a server restart keeps nothing on the server.** Every owner
+recovers at once; none waits for another.
+
+* HELLO answers the server's instance (random, not stored; a new one means
+  handles of creates not yet durable are forgotten) and, for a log read from
+  disk, the position of its saved mark, cut at the first HELLO as
+  `redo::cut` says.
+* The holder asks for the handles it lacks with FIND: at most 1,024 objects a
+  page, each with the places it may be found under the lent folders. It is
+  looked up only inside folders lent to the caller, and a handle the holder had
+  is taken only for a file or folder the log marked as its own. A file a
+  looked-at name shows is remembered there; nothing else is kept after the
+  reply.
+* The holder works out its repeat from that mark and its own log
+  (`redo::repeat`, then `redo::step` for each entry it sends) and each APPLY
+  says what to do with it: run it, skip it, look first, or run it if its object
+  is still there. A skipped change's room is counted as if it ran. The hints are
+  the client's, and act only inside its own lent folder: coverage, permission and
+  room are checked as for any APPLY, so a false one loses or repeats only that
+  holder's own changes. A change
+  found done still counts in the batch since the mark (`redo::batches`), or a
+  second restart would make a later one again.
+* The ownership model's restart runs that step at the holder and then the
+  server's apply, with a successor worker and a second restart part way
+  through.
 * A call from a client that has said no HELLO on the connection is refused
   STALE_CLIENTID.
 * META lists a lent folder in pages, a folder before what is in it.

@@ -16,7 +16,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, OwnerId, Position,
-    redo::{self, Cause, Class, Reached},
+    redo::{self, Cause, Class, Reached, Redo},
     room::{Disk, takes},
     server::{Event, Reply},
 };
@@ -281,17 +281,11 @@ impl Ownership {
         args: &wire::ApplyArgs<'_>,
         planned: Planned,
     ) -> std::result::Result<Option<ObjectId>, Stopped> {
-        let placed = match planned {
-            Planned::Run(placed) => placed,
-            Planned::Gone => return Ok(None),
-            Planned::Skip => {
-                return Ok(match args.change {
-                    wire::Change::Create { id, .. } => lent.made.get(id.0),
-                    _ => None,
-                });
-            }
-        };
-        if let Some(touch) = touch(&args.change, |id| lent.made.get(id)) {
+        // Also one that turns out to be done or gone: the holder ends the batch
+        // by what it sends, not by what ran (`redo::batches`).
+        if redo::batches(decided(lent.redo))
+            && let Some(touch) = touch(&args.change, |id| lent.made.get(id))
+        {
             if lent.made.must_mark(&touch) {
                 let before = Position(lent.at - 1);
                 // Before the change: nothing of it is done if this fails, and
@@ -309,6 +303,16 @@ impl Ownership {
             // its names.
             lent.made.joined(touch);
         }
+        let placed = match planned {
+            Planned::Run(placed) => placed,
+            Planned::Gone => return Ok(None),
+            Planned::Skip => {
+                return Ok(match args.change {
+                    wire::Change::Create { id, .. } => lent.made.get(id.0),
+                    _ => None,
+                });
+            }
+        };
         self.enact(export, lent, &args.change, placed)
     }
 
@@ -370,6 +374,16 @@ fn planned(
         },
     };
     Ok(Where::Known(planned))
+}
+
+/// The holder's decision, as the kernel names it.
+fn decided(redo: wire::Redo<'_>) -> Redo {
+    match redo {
+        wire::Redo::Run {} => Redo::Run,
+        wire::Redo::Skip {} => Redo::Skip,
+        wire::Redo::Check { .. } => Redo::Check,
+        wire::Redo::IfThere { .. } => Redo::RunIfThere,
+    }
 }
 
 /// Whether running a change again ends as running it once.

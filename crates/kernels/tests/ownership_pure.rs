@@ -5,6 +5,9 @@ use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked, 
 use glidenfs_kernels::ownership::room::{Disk, Promise, SHARE, Takes, topped};
 use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
 use glidenfs_kernels::ownership::valid::{Data, From, is_source, plan};
+use glidenfs_kernels::ownership::window::{
+    Naming, WINDOW, forgets_handle, keeps, may_name_by_id, naming,
+};
 use glidenfs_kernels::ownership::{
     Boot, CAP_BYTES, CAP_ENTRIES, CrossId, GrantId, LEASE, LEND, Millis, Node, NodeId, OwnerId,
     Position, Principal,
@@ -421,12 +424,43 @@ fn a_file_with_two_names_is_reached_where_the_owner_found_it() {
     assert_eq!(reach(1, None, false), Reach::Look);
 }
 
-/// A server that crashes can undo a create its holder has the handle of.
+/// A server that crashes can undo a create its holder has the handle of, and
+/// one that has run on has dropped its id: a create is named by handle once its
+/// reply is read or it is durable, by id inside the window, else not yet.
 #[test]
 fn a_new_object_is_named_by_id_until_its_create_is_durable() {
-    assert!(!holder::named_by_handle(Some(Position(3)), Position(2)));
-    assert!(holder::named_by_handle(Some(Position(3)), Position(3)));
-    assert!(holder::named_by_handle(None, Position(0)));
+    let create = Position(3);
+    let named = |durable, read, at| naming(Some(create), Position(durable), read, Position(at));
+    assert_eq!(
+        naming(None, Position(0), false, Position(1)),
+        Naming::Handle
+    );
+    assert_eq!(named(3, false, 4), Naming::Handle);
+    assert_eq!(named(2, true, 4), Naming::Handle);
+    assert_eq!(named(2, false, 4), Naming::Id);
+    assert_eq!(named(2, false, 3 + WINDOW), Naming::Id);
+    assert_eq!(named(2, false, 4 + WINDOW), Naming::Wait);
+}
+
+/// The server keeps a create's id for as long as an entry may name it, and no
+/// longer.
+#[test]
+fn an_id_is_kept_for_its_window() {
+    let create = Position(3);
+    assert!(may_name_by_id(create, Position(3 + WINDOW)));
+    assert!(!may_name_by_id(create, Position(4 + WINDOW)));
+    assert!(keeps(create, Position(0)));
+    assert!(keeps(create, Position(2 + WINDOW)));
+    assert!(!keeps(create, Position(3 + WINDOW)));
+}
+
+/// A handle read from another server instance names nothing where the create
+/// may not have survived.
+#[test]
+fn a_new_instance_takes_back_what_was_not_durable() {
+    assert!(forgets_handle(Position(3), Position(2), true));
+    assert!(!forgets_handle(Position(3), Position(3), true));
+    assert!(!forgets_handle(Position(3), Position(2), false));
 }
 
 /// What the server says it has is taken only up to the first create with no

@@ -61,7 +61,7 @@ pub struct Touch {
 }
 
 /// What to do with one entry.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Redo {
     Run,
     /// It took effect before the crash.
@@ -70,6 +70,17 @@ pub enum Redo {
     Check,
     /// Run it again unless its object has been removed since.
     RunIfThere,
+}
+
+/// Whether a change joins the batch since the mark, as the server takes it:
+/// every one past the mark, also one a [`Redo::Check`] found done. Left out,
+/// a later change that clashes with it would not move the mark, and a second
+/// restart would end the batch before it and make it again.
+pub fn batches(redo: Redo) -> (result: bool)
+    ensures
+        result <==> !(redo is Skip),
+{
+    !matches!(redo, Redo::Skip)
 }
 
 /// Why a change the server was told to run did not complete.

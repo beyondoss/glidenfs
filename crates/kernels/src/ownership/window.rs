@@ -16,41 +16,58 @@ verus! {
 /// The log positions past a create at which it may still be named by id.
 pub const WINDOW: u64 = 256;
 
-/// The create at `create` may be named by id in the entry at `at`.
-pub open spec fn names_by_id(create: Position, at: Position) -> bool {
-    at.0 <= create.0 + WINDOW
+/// The create at `create` may be named by id in the entry at `at`, with a
+/// window of `window` positions.
+pub open spec fn names_by_id(window: u64, create: Position, at: Position) -> bool {
+    at.0 <= create.0 + window
 }
 
 /// The server, having applied `applied`, still has the id of the create at
 /// `create`.
-pub open spec fn held(create: Position, applied: Position) -> bool {
-    applied.0 < create.0 + WINDOW
+pub open spec fn held(window: u64, create: Position, applied: Position) -> bool {
+    applied.0 < create.0 + window
+}
+
+/// [`may_name_by_id`] with a window of `window`: the model's is 1.
+pub fn may_name_by_id_within(window: u64, create: Position, at: Position) -> (result: bool)
+    ensures
+        result == names_by_id(window, create, at),
+{
+    at.0.saturating_sub(create.0) <= window
 }
 
 /// Whether the entry at `at` may name the create at `create` by its id.
 pub fn may_name_by_id(create: Position, at: Position) -> (result: bool)
     ensures
-        result == names_by_id(create, at),
+        result == names_by_id(WINDOW, create, at),
 {
-    at.0.saturating_sub(create.0) <= WINDOW
+    may_name_by_id_within(WINDOW, create, at)
+}
+
+/// [`keeps`] with a window of `window`.
+pub fn keeps_within(window: u64, create: Position, applied: Position) -> (result: bool)
+    ensures
+        result == held(window, create, applied),
+{
+    applied.0 < create.0 || applied.0 - create.0 < window
 }
 
 /// Whether the server keeps the id of the create at `create` once it has
 /// applied `applied`.
 pub fn keeps(create: Position, applied: Position) -> (result: bool)
     ensures
-        result == held(create, applied),
+        result == held(WINDOW, create, applied),
 {
-    applied.0.saturating_sub(create.0) < WINDOW
+    keeps_within(WINDOW, create, applied)
 }
 
 /// Safety: an entry named by id that has not run finds the id.
-pub proof fn a_named_create_is_kept(create: Position, at: Position, applied: Position)
+pub proof fn a_named_create_is_kept(window: u64, create: Position, at: Position, applied: Position)
     requires
-        names_by_id(create, at),
+        names_by_id(window, create, at),
         applied.0 < at.0,
     ensures
-        held(create, applied),
+        held(window, create, applied),
 {
 }
 
@@ -66,16 +83,45 @@ pub enum Naming {
 }
 
 /// What [`naming`] decides.
-pub open spec fn named_as(create: Option<Position>, durable: Position, read: bool, at: Position) -> Naming {
+pub open spec fn named_as(
+    window: u64,
+    create: Option<Position>,
+    durable: Position,
+    read: bool,
+    at: Position,
+) -> Naming {
     match create {
         None => Naming::Handle,
         Some(create) => if read || create.0 <= durable.0 {
             Naming::Handle
-        } else if names_by_id(create, at) {
+        } else if names_by_id(window, create, at) {
             Naming::Id
         } else {
             Naming::Wait
         },
+    }
+}
+
+/// [`naming`] with a window of `window`.
+pub fn naming_within(
+    window: u64,
+    create: Option<Position>,
+    durable: Position,
+    read: bool,
+    at: Position,
+) -> (result: Naming)
+    ensures
+        result == named_as(window, create, durable, read, at),
+{
+    let Some(create) = create else {
+        return Naming::Handle;
+    };
+    if read || create.0 <= durable.0 {
+        Naming::Handle
+    } else if may_name_by_id_within(window, create, at) {
+        Naming::Id
+    } else {
+        Naming::Wait
     }
 }
 
@@ -85,32 +131,24 @@ pub open spec fn named_as(create: Option<Position>, durable: Position, read: boo
 /// instance that answers now.
 pub fn naming(create: Option<Position>, durable: Position, read: bool, at: Position) -> (result: Naming)
     ensures
-        result == named_as(create, durable, read, at),
+        result == named_as(WINDOW, create, durable, read, at),
 {
-    let Some(create) = create else {
-        return Naming::Handle;
-    };
-    if read || create.0 <= durable.0 {
-        Naming::Handle
-    } else if may_name_by_id(create, at) {
-        Naming::Id
-    } else {
-        Naming::Wait
-    }
+    naming_within(WINDOW, create, durable, read, at)
 }
 
 /// Liveness: an entry held at the window waits for one reply, the create's,
 /// and for nothing of another log. It is held only past the window.
 pub proof fn a_held_entry_waits_for_one_reply(
+    window: u64,
     create: Position,
     durable: Position,
     read: bool,
     at: Position,
 )
     ensures
-        named_as(Some(create), durable, true, at) == Naming::Handle,
-        named_as(Some(create), durable, read, at) == Naming::Wait ==> !read && at.0 > create.0
-            + WINDOW,
+        named_as(window, Some(create), durable, true, at) == Naming::Handle,
+        named_as(window, Some(create), durable, read, at) == Naming::Wait ==> !read && at.0
+            > create.0 + window,
 {
 }
 

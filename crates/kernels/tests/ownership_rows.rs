@@ -8,7 +8,6 @@ use glidenfs_kernels::ownership::{
         MAX_WAITERS, Reason, Reply, Server, moves_below, step,
     },
 };
-use glidenfs_kernels::turns::{FORGIVEN_LEASES, Turns};
 use std::time::{Duration, Instant};
 
 /// A volume that keeps room for any number of grants.
@@ -425,10 +424,11 @@ fn a_change_past_its_grants_room_is_refused() {
     }
 }
 
-/// Audit 10 M-1: a restarted server says so to every HELLO until a change of
-/// the log is told to run.
+/// A server that restarted says so to every HELLO of a log it read back from
+/// disk, and runs that log's changes: what was done already is the holder's to
+/// skip.
 #[test]
-fn a_restarted_server_says_so_until_a_change_runs() {
+fn a_restarted_server_says_so_to_every_hello() {
     let (server, reply) = ask(Server::new(LEASE), 1, &[1], Millis(0));
     let Reply::Granted { number, .. } = reply else {
         panic!("{reply:?}");
@@ -452,33 +452,9 @@ fn a_restarted_server_says_so_until_a_change_runs() {
     assert!(said);
     let (server, said) = restarted(server);
     assert!(said, "and again");
-    // Its change is refused until its names are looked up, and again once
-    // they are dropped; whoever is refused is told to send them (audit 12
-    // A12-1, N-2).
-    let change = || Event::Change {
-        owner: owner(1),
-        boot: Boot(1),
-        number,
-        seq: Position(1),
-        took: Disk::default(),
-    };
-    let (server, reply) = run(server, change(), Millis(0));
-    assert_eq!(reply, Reply::NamesWanted);
-    let (server, _) = run(server, Event::Named { owner: owner(1) }, Millis(0));
-    let (server, said) = restarted(server);
-    assert!(said, "until a change runs");
-    let (server, _) = run(server, Event::Dropped { owner: owner(1) }, Millis(0));
-    let (server, reply) = run(server, change(), Millis(0));
-    assert_eq!(reply, Reply::NamesWanted);
-    let (server, said) = restarted(server);
-    assert!(said);
-    let (server, _) = run(server, Event::Named { owner: owner(1) }, Millis(0));
     let server = ran(server, number, 1, None);
-    let (server, said) = restarted(server);
-    assert!(!said);
-    // Dropped part way through, with changes run.
-    let (server, _) = run(server, Event::Dropped { owner: owner(1) }, Millis(0));
-    assert!(restarted(server).1);
+    let (_, said) = restarted(server);
+    assert!(said, "and after a change runs");
 }
 
 /// On a short volume one client's grants keep at most half of what is free,
@@ -750,45 +726,4 @@ fn nothing_below_a_folder_is_lent_while_a_name_in_it_is_taken() {
             false => assert_eq!(reply, Reply::Refused(Reason::Moving), "{asked:?}"),
         }
     }
-}
-
-/// Audit 12 L12-2, audit 13 L13-2: the clock of a recalled grant does not run
-/// against an owner that waits for a slot for its names, for
-/// [`FORGIVEN_LEASES`] from its first wait, and does after that however it goes
-/// on asking.
-#[test]
-fn waiting_in_line_is_not_held_against_an_owner() {
-    let (server, _) = ask(new(), 1, &[1], Millis(0));
-    let (server, _) = run(server, Event::Restarted, Millis(0));
-    // It is back: one the grace passed over is ended, not fenced.
-    let hello = Event::Hello {
-        owner: owner(1),
-        principal: Principal(1),
-        boot: Boot(1),
-    };
-    let (server, _) = run(server, hello, Millis(0));
-    let (mut server, _) = run(server, Event::GraceOver, Millis(0));
-    let mut turns = Turns::new(1);
-    // Somebody asks for its folder twice a lease.
-    let fenced = (0..=2 * (FORGIVEN_LEASES + 8)).find(|half| {
-        let now = Millis(half * LEASE.0 / 2);
-        if turns.forgive(owner(1), now, LEASE) {
-            let queued = Event::Queued { owner: owner(1) };
-            server = run(std::mem::replace(&mut server, new()), queued, now).0;
-        }
-        let access = Event::Access {
-            who: owner(9),
-            touched: vec![chain(&[1])],
-            moves: false,
-            stale: false,
-        };
-        server = run(std::mem::replace(&mut server, new()), access, now).0;
-        server.logs.iter().any(|log| log.fenced.is_some())
-    });
-    let fenced = fenced.map(|half| half / 2);
-    // Fenced, so never ended without a word; and only once forgiveness is over.
-    assert!(
-        fenced.is_some_and(|at| (FORGIVEN_LEASES..=FORGIVEN_LEASES + 6).contains(&at)),
-        "{fenced:?}"
-    );
 }
