@@ -11,8 +11,8 @@
 //! caller's own is in its way and no folder is lent while it is in use.
 //!
 //! Beside them, pure rules the shells share: [`server::lend`] (which folder is
-//! lent), [`redo`] (batches, and replay after a server crash) and [`valid`]
-//! (where a read of a changed file comes from).
+//! lent), [`redo`] (batches, and replay after a server crash), [`window`] (how
+//! long a create is named by id) and [`valid`] (where a read of a changed file comes from).
 //!
 //! # Left out
 //!
@@ -57,6 +57,7 @@ pub mod redo;
 pub mod room;
 pub mod server;
 pub mod valid;
+pub mod window;
 
 verus! {
 
@@ -112,73 +113,6 @@ pub const LEND: Millis = Millis(500);
 /// Unsent changes a holder may keep before writers wait (measured: 50,000
 /// take over 2 s to give back).
 pub const CAP_ENTRIES: u64 = 20_000;
-
-/// The most CREATEs one log tells apart by the holder's own ids, those no SYNC
-/// has named as known: what a holder can have unsent, twice over.
-pub const TOLD_LOG: u64 = 2 * CAP_ENTRIES;
-
-/// How many of them are held: by one log, by the logs of one sandbox, by all of
-/// an export's.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Told {
-    /// Of the log that asks.
-    pub log: u64,
-    /// Of every log of its sandbox.
-    pub sandbox: u64,
-    /// Of every log there is.
-    pub export: u64,
-}
-
-/// Their budgets.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Most {
-    /// What a log may always have, whatever others hold, so that none is shut
-    /// out by them.
-    pub sure: u64,
-    /// The logs of one sandbox together.
-    pub sandbox: u64,
-    /// All logs together.
-    pub export: u64,
-}
-
-/// The budgets a server has.
-pub const TOLD: Most = Most { sure: 64, sandbox: 4 * CAP_ENTRIES, export: 1_048_576 };
-
-/// Whether the sandbox and the export are under their budgets.
-pub open spec fn within(most: Most, now: Told) -> bool {
-    now.sandbox < most.sandbox && now.export < most.export
-}
-
-/// Whether a log runs one more CREATE. One that does not is told to wait.
-pub fn may_tell(most: Most, now: Told) -> (result: bool)
-    ensures
-        result == (now.log < most.sure || within(most, now)),
-{
-    now.log < most.sure || (now.sandbox < most.sandbox && now.export < most.export)
-}
-
-/// Whether the NAMES of a log are taken: they add what it made, up to a whole
-/// log, in one step.
-pub fn may_name(most: Most, now: Told) -> (result: bool)
-    ensures
-        result == within(most, now),
-{
-    now.sandbox < most.sandbox && now.export < most.export
-}
-
-/// What [`told_no_more`] decides.
-pub open spec fn told_no_more_of(at: u64, known: u64) -> bool {
-    at <= known
-}
-
-/// Whether the server tells the create at `at` apart no more: a SYNC named it
-/// as known.
-pub fn told_no_more(at: u64, known: u64) -> (result: bool)
-    ensures
-        result == told_no_more_of(at, known),
-{
-    at <= known
-}
 
 /// The most files deleted while open the server keeps for one owner. A GRANT
 /// says how many of these are free, and a holder sends the server a change

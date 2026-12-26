@@ -9,8 +9,8 @@
 //! whoever keeps asking goes on within two leases of an owner that gets
 //! nowhere, and within [`OVERDUE_LEASES`] and one of any.
 //!
-//! Progress is a change of the owner's log that ran, or a page of ADOPT that
-//! handed over something new. The time is the server's and is not saved.
+//! Progress is a change of the owner's log that ran, a page of ADOPT that
+//! handed over something new, or an answered FIND. The time is the server's and is not saved.
 #![allow(
     clippy::indexing_slicing,
     reason = "Verus proves every index in bounds"
@@ -238,66 +238,6 @@ pub(super) fn moved_on(s: Server, owner: OwnerId, now: Millis) -> (result: Serve
         let stall = s.stalls[i];
         if find_grant_owner(&s.grants, stall.number, owner) {
             s.stalls.set(i, Stall { moved: now, ..stall });
-        }
-        i += 1;
-    }
-    assert forall|k: int| 0 <= k < s.stalls@.len() implies super::numbers(
-        s.grants@,
-        #[trigger] s.stalls@[k].number,
-    ) by {
-        assert(s.stalls@[k].number == start.stalls@[k].number);
-        assert(super::numbers(start.grants@, start.stalls@[k].number));
-    }
-    s
-}
-
-/// Every wait for one of `owner`'s grants starts anew: see
-/// [`super::Event::Queued`].
-#[verifier::loop_isolation(false)]
-pub(super) fn restarted_waits(s: Server, owner: OwnerId, now: Millis) -> (result: Server)
-    requires
-        super::inv(s),
-    ensures
-        super::inv(result),
-        result == (Server { stalls: result.stalls, ..s }),
-        result.stalls@.len() == s.stalls@.len(),
-        forall|k: int|
-            0 <= k < s.stalls@.len() ==> #[trigger] result.stalls@[k] == (if holds(
-                s.grants@,
-                s.stalls@[k].number,
-                owner,
-            ) {
-                Stall { since: now, moved: now, ..s.stalls@[k] }
-            } else {
-                s.stalls@[k]
-            }),
-{
-    let ghost start = s;
-    let mut s = s;
-    let mut i: usize = 0;
-    while i < s.stalls.len()
-        invariant
-            i <= s.stalls@.len(),
-            s == (Server { stalls: s.stalls, ..start }),
-            forall|k: int| i <= k < s.stalls@.len() ==> #[trigger] s.stalls@[k] == start.stalls@[k],
-            forall|k: int|
-                0 <= k < i ==> #[trigger] s.stalls@[k] == (if holds(
-                    start.grants@,
-                    start.stalls@[k].number,
-                    owner,
-                ) {
-                    Stall { since: now, moved: now, ..start.stalls@[k] }
-                } else {
-                    start.stalls@[k]
-                }),
-            s.stalls@.len() == start.stalls@.len(),
-            forall|k: int|
-                0 <= k < s.stalls@.len() ==> (#[trigger] s.stalls@[k]).number == start.stalls@[k].number,
-        decreases s.stalls@.len() - i,
-    {
-        let stall = s.stalls[i];
-        if find_grant_owner(&s.grants, stall.number, owner) {
-            s.stalls.set(i, Stall { since: now, moved: now, ..stall });
         }
         i += 1;
     }

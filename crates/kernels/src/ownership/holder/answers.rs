@@ -12,7 +12,7 @@ use vstd::prelude::*;
 use super::Held;
 use super::{Event, Holder, call, rolled_back};
 use crate::ownership::{GrantId, Millis, Position, room::Disk};
-use crate::status::{BADSESSION, DEADSESSION, GRACE, STALE_CLIENTID};
+use crate::status::{BADSESSION, DEADSESSION, STALE_CLIENTID};
 
 verus! {
 
@@ -274,16 +274,6 @@ pub fn welcome(h: &Holder, listed: &Vec<GrantId>, upto: Position) -> (result: Ve
         }
     }
     out
-}
-
-/// Whether a change refused with `status` is answered by HELLO, on the same
-/// connection: the server refuses one with GRACE while it wants the names
-/// again, and HELLO says so ([`super::super::server::Names`]).
-pub fn greets_for_names(status: u32) -> (result: bool)
-    ensures
-        result == (status == GRACE),
-{
-    status == GRACE
 }
 
 /// Whether the link must say HELLO again, on a new connection: the mount's NFS

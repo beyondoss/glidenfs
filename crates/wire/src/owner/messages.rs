@@ -1,7 +1,7 @@
 //! The arguments and results of each procedure.
 use super::{
-    ADOPTS, CHANGED, Change, Cursor, DEPTH, GRANTS, GrantId, HANDLES, List, Made, NAME_ENTRIES,
-    NAMES, NODES, Object, OwnerId, Position, Seq, SessionId,
+    ADOPTS, CHANGED, Change, Cursor, DEPTH, FINDS, GRANTS, GrantId, HANDLES, List, Made, NODES,
+    Object, OwnerId, Position, Redo, Seq, SessionId, Sought,
 };
 use crate::{
     attr::{Attr, Time},
@@ -34,29 +34,36 @@ pub enum Hello {
         /// Every grant of this owner. One it does not know of came from a
         /// reply it lost: it releases it.
         held: List<GrantId, GRANTS>,
+        /// The server's instance: another one after every start. A holder that
+        /// sees it change forgets the handles of creates not yet durable.
+        instance: u64,
+        /// For an owner whose log the server read from its disk: where its
+        /// saved mark stands, cut to the end of the holder's log at the first
+        /// HELLO, and the same at every HELLO of this instance. The holder
+        /// repeats from it (`redo::repeat`).
+        mark: Option<Seq>,
     },
     /// It holds nothing for this owner: what the holder has of an earlier call
     /// cannot be sent.
     Unknown,
     /// It does not speak the holder's version: this is the one it speaks.
     Version(u32),
-    /// [`Self::Welcome`] after a restart: the holder sends its name changes
-    /// ([`super::procedure::NAMES`]) before it applies.
-    Restarted {
-        /// The last change of this owner the server made durable.
-        applied: Position,
-        /// Every grant of this owner, as in `Welcome`.
-        held: List<GrantId, GRANTS>,
-    },
 }
 
 impl<'a> Xdr<'a> for Hello {
     fn encode(&self, out: &mut Output) -> Coded<()> {
         match self {
-            Self::Welcome { applied, held } => {
+            Self::Welcome {
+                applied,
+                held,
+                instance,
+                mark,
+            } => {
                 out.word(0);
                 applied.encode(out)?;
-                held.encode(out)
+                held.encode(out)?;
+                instance.encode(out)?;
+                mark.encode(out)
             }
             Self::Version(version) => {
                 out.words(&[1, *version]);
@@ -66,11 +73,6 @@ impl<'a> Xdr<'a> for Hello {
                 out.word(2);
                 Ok(())
             }
-            Self::Restarted { applied, held } => {
-                out.word(3);
-                applied.encode(out)?;
-                held.encode(out)
-            }
         }
     }
     fn decode(x: &mut Input<'a>) -> Coded<Self> {
@@ -78,13 +80,11 @@ impl<'a> Xdr<'a> for Hello {
             0 => Self::Welcome {
                 applied: Position::decode(x)?,
                 held: List::decode(x)?,
+                instance: u64::decode(x)?,
+                mark: Option::decode(x)?,
             },
             1 => Self::Version(x.word()?),
             2 => Self::Unknown,
-            3 => Self::Restarted {
-                applied: Position::decode(x)?,
-                held: List::decode(x)?,
-            },
             _ => return Err(Malformed),
         })
     }
@@ -221,6 +221,9 @@ record! {
         time: Time,
         /// The change.
         change: Change<'a>,
+        /// What the server does with it: run it, or what a repeat after its
+        /// restart needs.
+        redo: Redo<'a>,
     }
 }
 
@@ -240,8 +243,7 @@ record! {
     Applied<'a> {
         /// The end of the unbroken run of finished changes.
         upto: Position,
-        /// The handles made that the holder has not yet said it knows
-        /// ([`SyncArgs::known`]), oldest first. Repeated until it does.
+        /// The handle the change made, if it is a CREATE.
         made: List<Known<'a>, HANDLES>,
     }
 }
@@ -285,36 +287,21 @@ impl<'a> Xdr<'a> for Apply<'a> {
 }
 
 record! {
-    /// One name change of a holder's log.
-    #[derive(Copy)]
-    Named<'a> {
-        /// Its place in the log. Places rise, within and across pages.
-        at: Seq,
-        /// A create, rename, link, remove or drop; anything else is refused.
-        change: Change<'a>,
-    }
-}
-
-record! {
-    /// NAMES: a page of the name changes a holder still has, after a restart.
-    NamesArgs<'a> {
+    /// FIND: where the objects a holder's log made are now. Each is looked for
+    /// only inside folders lent to the caller, and nothing is kept.
+    FindArgs<'a> {
         /// The caller.
         session: SessionId,
-        /// How many entries went in earlier pages; 0 starts over.
-        before: u32,
-        /// No page follows.
-        last: bool,
-        /// Oldest first.
-        names: List<Named<'a>, NAMES>,
+        /// What to look for, in order: an item may name an earlier one.
+        items: List<Sought<'a>, FINDS>,
     }
 }
 
 record! {
-    /// NAMES' result.
-    NamesMade<'a> {
-        /// The handles of what the holder's CREATEs made, on the last page;
-        /// empty on the others.
-        made: List<Known<'a>, NAME_ENTRIES>,
+    /// FIND's result.
+    Found<'a> {
+        /// For each item in order, its handle, or none where it was not found.
+        handles: List<Option<Handle<'a>>, FINDS>,
     }
 }
 
@@ -326,10 +313,6 @@ record! {
         session: SessionId,
         /// The position an fsync, a take back or a full log asks for.
         upto: Position,
-        /// The holder has, in its log, the handle of every object a CREATE at
-        /// or before this made, and an earlier `SyncDone` covered it, so it
-        /// names none of them by id again: the server may forget them.
-        known: Seq,
     }
 }
 

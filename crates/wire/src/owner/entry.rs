@@ -1,5 +1,5 @@
 //! One change a holder made, as it sends it and as it keeps it on its disk.
-use super::NAME_WEIGHT;
+use super::{CANDIDATES, List, NAME_WEIGHT, PLACES};
 use crate::{
     attr::Time,
     codec::{Data, Handle, Name, Target, id, record, union},
@@ -47,19 +47,18 @@ id! {
 union! {
     /// An object a change names.
     ///
-    /// A handle is only good for an object whose CREATE is durable: at or
-    /// before the last `SyncDone`. Until then every entry the holder sends or
-    /// sends again names the object as [`Object::Created`], also when it has a
-    /// handle: a power cut can undo the create, and the repeat makes another
-    /// object. The handle a repeated CREATE answers replaces the old one
-    /// everywhere in the holder, and nothing sent after it uses the old one.
+    /// The holder names by handle what it read the CREATE's reply of from this
+    /// server instance, or what is durable, and by id only inside the window
+    /// (`glidenfs_kernels::ownership::window::naming`). A power cut can undo a
+    /// create that is not durable, and the repeat makes another object: its
+    /// handle replaces the old one everywhere in the holder.
     Object<'a> {
         /// One the holder has the server's handle of, its CREATE durable.
         0 = Held {
             /// The handle.
             handle: Handle<'a>,
         },
-        /// One the holder made whose CREATE is not durable yet.
+        /// One the holder made, within the window of its CREATE.
         1 = Created {
             /// Its name here.
             id: Made,
@@ -183,7 +182,7 @@ impl Change<'_> {
 
     /// What the change takes of the volume. The holder counts it and the
     /// The bytes of the names this change holds, a symlink's target among
-    /// them. A server that restarted keeps them all in memory.
+    /// them.
     pub fn name_bytes(&self) -> u64 {
         let length = match *self {
             Self::Create { name, new, .. } => {
@@ -229,5 +228,80 @@ impl Change<'_> {
             | Self::Drop { .. }
             | Self::Skipped {} => Takes::Nothing,
         }
+    }
+}
+
+record! {
+    /// What a name should show: the object `id`, made as `new`.
+    #[derive(Copy)]
+    Expected<'a> {
+        /// The id the holder made it under.
+        id: Made,
+        /// What it was made as, a link's text included.
+        new: New<'a>,
+    }
+}
+
+union! {
+    /// What the server does with one change of an APPLY, as the holder decided
+    /// it from its own log (`glidenfs_kernels::ownership::redo`).
+    Redo<'a> {
+        /// Run it.
+        0 = Run {},
+        /// It took effect before the crash: take its position and change
+        /// nothing, but count its room as if it ran.
+        1 = Skip {},
+        /// It may have: look, and run it only if it did not.
+        2 = Check {
+            /// What a rename's old name, or a removed name, should show where
+            /// the log made it. None: anything there is ours.
+            from: Option<Expected<'a>>,
+            /// The same for the name a rename takes over.
+            to: Option<Expected<'a>>,
+        },
+        /// Run it again unless its object has been removed since.
+        3 = IfThere {
+            /// The log removed its object later.
+            gone: bool,
+        },
+    }
+}
+
+union! {
+    /// Where an object of a FIND may be.
+    Place<'a> {
+        /// Under a name in a folder the holder has the handle of.
+        0 = In {
+            /// The folder.
+            folder: Handle<'a>,
+            /// The name.
+            name: Name<'a>,
+        },
+        /// Under a name in the folder an earlier item of the page finds.
+        1 = Under {
+            /// That item's index.
+            item: u32,
+            /// The name.
+            name: Name<'a>,
+        },
+        /// The name the log keeps a deleted file under.
+        2 = Kept {
+            /// Its id.
+            keep: Made,
+        },
+    }
+}
+
+record! {
+    /// One object a FIND looks for.
+    Sought<'a> {
+        /// The id the holder made it under.
+        id: Made,
+        /// What it was made as: how it is told from another.
+        new: New<'a>,
+        /// Where it may be, newest first.
+        places: List<Place<'a>, PLACES>,
+        /// Handles it may have: those the holder had for it before.
+        handles: List<Handle<'a>, CANDIDATES>,
     }
 }

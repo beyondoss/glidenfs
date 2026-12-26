@@ -9,41 +9,31 @@
 //! A grant the server wants back it asks for the same way
 //! ([`procedure::RECALL`]), resent until answered.
 //!
-//! # After a server restart
+//! # Naming and restarts
 //!
-//! HELLO answers [`Hello::Restarted`], not [`Hello::Welcome`], to an owner
-//! whose log the server read from its disk. The server may have made name
-//! changes it has no record of, and it has forgotten the ids of what the
-//! holder made, so before any APPLY:
-//! 1. the holder sends the name changes (create, rename, link, remove, drop;
-//!    no writes or attributes) of **every** entry it still has, those at or
-//!    before `applied` too, oldest first, as [`procedure::NAMES`] pages of at
-//!    most [`NAMES`] entries, [`NAME_ENTRIES`] in all, one call at a time. All
-//!    their names are at most the holder's cap of bytes divided by
-//!    [`NAME_WEIGHT`], and a folder is made before anything is made in it.
-//!    [`NamesArgs::before`] says how many went before this page, so a lost or
-//!    repeated page is refused (NFS4ERR_INVAL); `before == 0` starts over. An
-//!    owner with none sends one empty page. The last has
-//!    [`NamesArgs::last`] set;
-//! 2. the last page is answered with the handles of what those entries made
-//!    and the server can find ([`Named`]). A CREATE whose object a later
-//!    entry removes may get none; it needs none;
-//! 3. then APPLY from `applied` + 1 in order, as always; it is refused
-//!    NFS4ERR_GRACE until the last page was taken.
+//! An entry names an object the log made by its handle once the holder has read
+//! the CREATE's reply, or by the holder's own id only within a fixed window of
+//! log positions past the CREATE (`glidenfs_kernels::ownership::window`); the
+//! server keeps each id that long and no longer. A handle the holder lacks, it
+//! asks for ([`procedure::FIND`]).
 //!
-//! HELLO keeps answering `Restarted` until the first APPLY after the names is
-//! taken, so a lost reply of the last page is asked again from page one.
+//! HELLO answers the server's instance, which changes at every start, and for an
+//! owner whose log the server read from its disk the position of its saved mark.
+//! The server keeps nothing of the holder's while it recovers: the holder forgets
+//! the handles of creates not yet durable, asks for them with FIND, decides from
+//! its own log what each entry past what the server holds needs (`redo`), and
+//! sends it with that decision ([`Redo`]). The server runs what it is told,
+//! inside the owner's own lent folders.
 mod entry;
 mod list;
 mod messages;
 mod refused;
-pub use entry::{Change, Made, New, Object, SetAttr, SetTime};
+pub use entry::{Change, Expected, Made, New, Object, Place, Redo, SetAttr, SetTime, Sought};
 pub use list::List;
 pub use messages::{
     AdoptArgs, AdoptLock, AdoptOpen, Adopted, AdoptedLock, AdoptedOpen, Applied, Apply, ApplyArgs,
-    Changed, GrantArgs, Granted, Hello, HelloArgs, Kept, Known, MetaArgs, Named, NamesArgs,
-    NamesMade, Node, Page, Proceed, Recall, ReleaseArgs, Released, RenewArgs, Renewed, Room,
-    SyncArgs, Synced,
+    Changed, FindArgs, Found, GrantArgs, Granted, Hello, HelloArgs, Kept, Known, MetaArgs, Node,
+    Page, Proceed, Recall, ReleaseArgs, Released, RenewArgs, Renewed, Room, SyncArgs, Synced,
 };
 pub use refused::{NAME_MOST, name_refused};
 
@@ -56,7 +46,7 @@ use crate::{
 /// The program number, in the range RFC 5531 §12 leaves to users.
 pub const PROGRAM: u32 = 0x2047_4e46;
 /// Its one version, which [`HelloArgs`] carries too.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The most grants one owner is told of: the most one export has.
 pub const GRANTS: usize = 1024;
@@ -68,13 +58,13 @@ pub const NODES: usize = 8192;
 pub const HANDLES: usize = 256;
 /// The most objects one reply of RELEASE names.
 pub const CHANGED: usize = 4096;
-/// The most name changes in one page of NAMES.
-pub const NAMES: usize = 1024;
-/// The most name changes of one owner: all a holder may have unsent.
-pub const NAME_ENTRIES: usize = 20_000;
-/// What a byte of a name counts against a holder's cap of bytes. So all the
-/// names of a log, symlink targets among them, are at most that cap divided by
-/// this, which is what a server takes of one owner.
+/// The most items in one page of FIND.
+pub const FINDS: usize = 1024;
+/// The most places one item of FIND names: all a holder may have unsent.
+pub const PLACES: usize = 20_000;
+/// The most handles one item of FIND offers.
+pub const CANDIDATES: usize = 4;
+/// What a byte of a name counts against a holder's cap of bytes.
 pub const NAME_WEIGHT: u64 = 8;
 /// The most opens, and the most locks, in one page of ADOPT.
 pub const ADOPTS: usize = 256;
@@ -108,8 +98,8 @@ pub mod procedure {
     pub const ADOPT: u32 = 11;
     /// [`super::RenewArgs`] to [`super::Renewed`].
     pub const RENEW: u32 = 12;
-    /// [`super::NamesArgs`] to [`super::NamesMade`].
-    pub const NAMES: u32 = 13;
+    /// [`super::FindArgs`] to [`super::Found`].
+    pub const FIND: u32 = 13;
 }
 
 id! {

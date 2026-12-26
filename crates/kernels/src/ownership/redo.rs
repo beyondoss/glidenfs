@@ -388,38 +388,34 @@ pub fn step(replay: Replay, class: Class, seq: Position) -> (result: (Replay, Re
     }
 }
 
-/// Whether NAMES may name a change at `last`: a holder keeps at most
-/// [`CAP_ENTRIES`] changes past what it was told is saved, and that is no more
-/// than the mark or what has run here. Positions further on are not a
-/// holder's, and would stretch the repeat as far as whoever sent them liked.
-pub fn names_within(last: Position, mark: Position, applied: Position) -> (result: bool)
+/// Where a repeat stands against the last mark `mark`, given the name changes
+/// the holder still has past it, oldest first, at the places `places`: the
+/// batch after the mark may have run, and ends as [`batch_end`] says. The holder
+/// runs it over its own log, with the mark the server answers HELLO with, and
+/// then [`step`] for each entry it sends.
+pub fn repeat(mark: Position, places: &Vec<Position>, changes: &Vec<Touch>) -> (replay: Replay)
+    requires
+        places@.len() == changes@.len(),
     ensures
-        result == (last.0 <= (if mark.0 >= applied.0 { mark.0 } else { applied.0 }) + CAP_ENTRIES),
+        replay is From,
+        replay->mark == mark,
+        changes@.len() == 0 ==> replay->end == mark,
+        changes@.len() > 0 ==> exists|n: int|
+            #![trigger places@[n - 1]]
+            0 < n <= changes@.len() && replay->end == places@[n - 1] && named(changes@, 0, n)
+                <= BATCH && (n < changes@.len() ==> changes@[n].class is Names && (named(
+                changes@,
+                0,
+                n,
+            ) == BATCH || exists|k: int|
+                0 <= k < n && (#[trigger] changes@[k]).class is Names && clash(
+                    changes@[k],
+                    changes@[n],
+                ))),
 {
-    let from = if mark.0 >= applied.0 { mark.0 } else { applied.0 };
-    last.0.saturating_sub(from) <= CAP_ENTRIES
-}
-
-/// Where the repeat stands once the change at `seq` has run: over where no
-/// later one is treated as a repeat ([`step`]), so that what the repeat keeps
-/// can be dropped.
-pub fn ran(replay: Replay, seq: Position) -> (after: Replay)
-    ensures
-        replay is Over ==> after is Over,
-        replay matches Replay::From { mark, end } ==> (if seq.0 >= mark.0 && seq.0 >= end.0 {
-            after is Over
-        } else {
-            after == replay
-        }),
-{
-    match replay {
-        Replay::Over => Replay::Over,
-        Replay::From { mark, end } => if seq.0 >= mark.0 && seq.0 >= end.0 {
-            Replay::Over
-        } else {
-            replay
-        },
-    }
+    let end = batch_end(changes, 0);
+    let end = if end == 0 { mark } else { places[end - 1] };
+    Replay::From { mark, end }
 }
 
 /// Whether a change that stopped is to be told to run again, and its position

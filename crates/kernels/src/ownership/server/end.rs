@@ -17,9 +17,9 @@ use super::tidy::{owns, settle};
 #[cfg(verus_keep_ghost)]
 use super::{
     Event, disjoint, ending, explained, folders, has_owner, inv, kept, numbered, positions,
-    replaying, rival, running, sound, told, unique,
+    restarted, rival, running, sound, told, unique,
 };
-use super::{Grant, Log, Names, Out, Reply, Server};
+use super::{Grant, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::overlapping;
 use crate::ownership::room::saved;
@@ -533,9 +533,8 @@ pub(super) fn hello(
         result.1.reply matches Reply::Greeted { upto, .. } ==> forall|k: int|
             0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner && boot.0
                 > s.logs@[k].boot.0 ==> upto.0 <= s.logs@[k].durable.0,
-        // It is told of a restart exactly while nothing of its log has run
-        // since.
-        result.1.reply matches Reply::Greeted { restarted, .. } ==> restarted == replaying(
+        // It is told of a restart exactly where its log was read from disk.
+        result.1.reply matches Reply::Greeted { restarted: said, .. } ==> said == restarted(
             s.logs@,
             owner,
         ),
@@ -575,7 +574,7 @@ fn greet(
         result.1.reply matches Reply::Greeted { upto, .. } ==> forall|k: int|
             0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner && boot.0
                 > s.logs@[k].boot.0 ==> upto.0 <= s.logs@[k].durable.0,
-        result.1.reply matches Reply::Greeted { restarted, .. } ==> restarted == replaying(
+        result.1.reply matches Reply::Greeted { restarted: said, .. } ==> said == restarted(
             s.logs@,
             owner,
         ),
@@ -631,8 +630,8 @@ fn greet(
     if newer && log.durable.0 < log.applied.0 {
         return (s, Out { reply: Reply::Flush { owner, upto: log.applied }, proceed: none });
     }
-    let restarted = !matches!(log.names, Names::Done);
-    assert(restarted == replaying(s.logs@, owner)) by {
+    let said = log.restarted;
+    assert(said == restarted(s.logs@, owner)) by {
         assert forall|k: int|
             0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner implies k == i by {
             if k < i {
@@ -657,7 +656,7 @@ fn greet(
     if newer {
         s.recalled = recall_all(&s.grants, s.recalled, owner);
     }
-    (s, Out { reply: Reply::Greeted { boot, upto, restarted }, proceed: none })
+    (s, Out { reply: Reply::Greeted { boot, upto, restarted: said }, proceed: none })
 }
 
 /// Replacing a row without touching how far it got leaves what runs running.

@@ -93,7 +93,6 @@ mod call;
 mod due;
 mod grants;
 mod keep;
-mod known;
 mod life;
 mod locks;
 mod log;
@@ -104,13 +103,10 @@ use super::covers;
 
 #[cfg(verus_keep_ghost)]
 pub use answers::{gone_there, has_grant, unheard_of};
-pub use answers::{greets_for_names, hello_again, renewal, synced_events, welcome};
+pub use answers::{hello_again, renewal, synced_events, welcome};
 pub use call::{Answer, CROSSINGS, Call, Kind, WriteBack, call, changing};
 pub use due::{Due, Why, due, next_due};
-pub use keep::{heard, leaves, named_by_handle, never_named, rolled_back, sets_aside, waits};
-#[cfg(verus_keep_ghost)]
-pub use known::{Freeing, a_log_frees_what_it_made, a_step_is_always_due, frees_rank, frees_step};
-pub use known::{may_forget, owes_known};
+pub use keep::{heard, leaves, never_named, rolled_back, sets_aside, waits};
 #[cfg(verus_keep_ghost)]
 pub use log::owed;
 pub use room::may_ask;

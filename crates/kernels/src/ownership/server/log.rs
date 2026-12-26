@@ -15,9 +15,8 @@ use super::list::{find_grant, find_log};
 use super::overdue::moved_on;
 #[cfg(verus_keep_ghost)]
 use super::{Event, ending, explained, has_owner, inv, kept, live, running, sound, told};
-use super::{Failure, Log, Names, Out, Reply, Server};
+use super::{Failure, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
-use super::{replaying, wants};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::room::fits;
 use crate::ownership::room::{Disk, charged, fits_room};
@@ -111,13 +110,6 @@ pub(super) fn change(
                 && result.0.logs@[i].boot == boot && result.0.logs@[i].started == seq
                 && result.0.logs@[i].applied.0 < seq.0,
         !(result.1 is Apply || result.1 is NoRoom) ==> result.0 == s,
-        // None runs while the names are wanted.
-        result.1 is NamesWanted ==> wants(s.logs@, owner) && replaying(s.logs@, owner),
-        result.1 is Apply || result.1 is NoRoom ==> !wants(s.logs@, owner),
-        // A change told to run is past the names a restart asks for.
-        result.1 is Apply || result.1 is NoRoom ==> exists|i: int|
-            0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner
-                && result.0.logs@[i].names is Done,
         !(result.1 is Synced || result.1 is Admit || result.1 is Flush || result.1 is Granted
             || result.1 is Renewed),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
@@ -138,27 +130,11 @@ pub(super) fn change(
     if boot.0 != log.boot.0 || !log.heard {
         return (s, Reply::Done);
     }
-    if matches!(log.names, Names::Wanted) {
-        assert(s.logs@[i as int].owner == owner);
-        assert(replaying(s.logs@, owner));
-        return (s, Reply::NamesWanted);
-    }
-    assert(!wants(s.logs@, owner)) by {
-        assert forall|k: int|
-            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner implies !(
-        s.logs@[k].names is Wanted) by {
-            if k < i {
-                assert(s.logs@[k].owner != s.logs@[i as int].owner);
-            } else if k > i {
-                assert(s.logs@[i as int].owner != s.logs@[k].owner);
-            }
-        }
-    }
     if seq.0 == 0 || seq.0 - 1 != log.started.0 {
         return (s, Reply::Position { upto: log.applied });
     }
     let ghost before = s;
-    let s = put(s, i, Log { started: seq, lapsed: false, names: Names::Done, ..log });
+    let s = put(s, i, Log { started: seq, lapsed: false, ..log });
     assert(s.logs@[i as int].owner == owner);
     assert forall|o: OwnerId| running(before.logs@, o) implies #[trigger] running(s.logs@, o) by {
         let k = choose|k: int|
@@ -589,7 +565,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
             0 <= i < s.logs@.len() ==> (#[trigger] result.logs@[i]).started == s.logs@[i].durable
                 && result.logs@[i].applied == s.logs@[i].durable && result.logs@[i].durable
                 == s.logs@[i].durable && result.logs@[i].owner == s.logs@[i].owner
-                && !result.logs@[i].heard && result.logs@[i].names is Wanted,
+                && !result.logs@[i].heard && result.logs@[i].restarted,
 {
     let ghost before = s.logs@;
     let mut logs = s.logs;
@@ -600,7 +576,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
             forall|k: int|
                 0 <= k < i ==> (#[trigger] logs@[k]).started == before[k].durable && logs@[k].applied
                     == before[k].durable && logs@[k].durable == before[k].durable && logs@[k].owner
-                    == before[k].owner && !logs@[k].heard && logs@[k].names is Wanted,
+                    == before[k].owner && !logs@[k].heard && logs@[k].restarted,
             forall|k: int| i <= k < logs@.len() ==> #[trigger] logs@[k] == before[k],
         decreases logs.len() - i,
     {
@@ -608,7 +584,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
         logs.set(
             i,
             Log {
-                names: Names::Wanted,
+                restarted: true,
                 started: log.durable,
                 applied: log.durable,
                 ending: false,
