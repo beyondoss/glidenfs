@@ -655,7 +655,7 @@ fn served(m: &Owned, w: &World) -> bool {
             Kind::Read,
             Kind::Change {
                 bytes: 1,
-                takes: takes(Takes::Write { offset: 0, len: 1 }),
+                takes: Takes::Write { offset: 0, len: 1 },
                 keeps: false,
             },
             Kind::Lock {

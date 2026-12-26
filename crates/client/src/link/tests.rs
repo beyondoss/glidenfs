@@ -294,7 +294,7 @@ fn synced(
     owner: KernelOwner,
     boot: Boot,
     upto: Position,
-    at: u64,
+    at: Millis,
 ) -> wire::Synced {
     let numbers: Vec<_> = table
         .server

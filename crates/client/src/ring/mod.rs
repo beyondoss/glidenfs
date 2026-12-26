@@ -261,15 +261,8 @@ impl Ring {
             if stamp.position.0 != expected {
                 break false;
             }
-            let taken = takes(change.takes());
-            self.index(
-                stamp,
-                first,
-                at,
-                bytes.len(),
-                files::Effect::of(change)?,
-                taken,
-            );
+            let (effect, taken) = files::Effect::of(change)?;
+            self.index(stamp, first, at, bytes.len(), effect, takes(taken));
             expected += 1;
             at += (bytes.len() as u64).next_multiple_of(PAGE);
         };

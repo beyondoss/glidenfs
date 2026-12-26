@@ -3,6 +3,7 @@
 use super::Ring;
 use glidenfs_kernels::ownership::{
     NodeId, Position,
+    room::Takes,
     valid::{self, Data, From},
 };
 use glidenfs_wire::{attr::Time, codec::Xdr, owner::Change, xdr::Input};
@@ -31,13 +32,15 @@ pub(super) enum Effect {
 impl Effect {
     /// Of an entry's XDR, a time and a change: both, and whether the server
     /// keeps a file for it.
-    pub(super) fn of(bytes: &[u8]) -> io::Result<(Time, Self, bool)> {
+    /// Also what it takes of its grant's room ([`Change::takes`]).
+    pub(super) fn of(bytes: &[u8]) -> io::Result<((Time, Self, bool), Takes)> {
         let malformed =
             |_| io::Error::new(io::ErrorKind::InvalidData, "a whole entry does not decode");
         let mut input = Input(bytes);
         let time = Time::decode(&mut input).map_err(malformed)?;
         let change = Change::decode(&mut input).map_err(malformed)?;
-        Ok((time, Self::written_as(&change, bytes.len()), change.keeps()))
+        let effect = (time, Self::written_as(&change, bytes.len()), change.keeps());
+        Ok((effect, change.takes()))
     }
 
     /// Of `change`, logged as `length` bytes of XDR.
