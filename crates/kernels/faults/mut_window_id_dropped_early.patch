@@ -1,0 +1,15 @@
+The server drops a create's id while an entry may still name it.
+verus: refused
+tests: an_id_is_kept_for_its_window
+diff --git a/crates/kernels/src/ownership/window.rs b/crates/kernels/src/ownership/window.rs
+--- a/crates/kernels/src/ownership/window.rs
++++ b/crates/kernels/src/ownership/window.rs
+@@ -49,7 +49,7 @@
+     ensures
+         result == held(window, create, applied),
+ {
+-    applied.0 < create.0 || applied.0 - create.0 < window
++    applied.0 < create.0
+ }
+ 
+ /// Whether the server keeps the id of the create at `create` once it has

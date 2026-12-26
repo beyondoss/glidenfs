@@ -9,10 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glidenfs_kernels::ownership::redo::{
-    Cause, Class, Did, Looked, Mark, Name, Reached, Redo, Replay, Shows, Touch, batch_end, cut,
-    done, postpone, step,
+    Cause, Class, Did, Looked, Mark, Name, Reached, Redo, Replay, Shows, Touch, batch_end, batches,
+    cut, done, postpone, repeat, step,
 };
-use glidenfs_kernels::ownership::{CAP_ENTRIES, NodeId, Position, redo::names_within};
+use glidenfs_kernels::ownership::{NodeId, Position};
 
 /// One entry against objects and their names.
 #[derive(Clone, Copy)]
@@ -296,11 +296,35 @@ fn only_what_runs_again_the_same_is_postponed() {
     }
 }
 
-/// Audit 12 C1: NAMES name no position past what a holder can have unsaved.
+/// The holder's repeat starts at the server's mark and ends where the batch
+/// after it would.
 #[test]
-fn names_past_a_holders_cap_are_refused() {
-    let within =
-        |last, mark, applied| names_within(Position(last), Position(mark), Position(applied));
-    assert!(within(CAP_ENTRIES + 7, 7, 3) && within(CAP_ENTRIES + 7, 3, 7));
-    assert!(!within(CAP_ENTRIES + 8, 7, 3) && !within(CAP_ENTRIES + 8, 3, 7));
+fn a_repeat_ends_where_the_batch_after_the_mark_does() {
+    let changes: Vec<Touch> = [Op::Create(1, "a"), Op::Write(1, 1), Op::Remove("a")]
+        .into_iter()
+        .map(touch)
+        .collect();
+    let places = vec![Position(8), Position(9), Position(10)];
+    assert_eq!(
+        repeat(Position(7), &places, &changes),
+        Replay::From {
+            mark: Position(7),
+            end: Position(9),
+        }
+    );
+    assert_eq!(
+        repeat(Position(7), &Vec::new(), &Vec::new()),
+        Replay::From {
+            mark: Position(7),
+            end: Position(7),
+        }
+    );
+}
+
+/// A change a check found done counts in the batch, or a later one that
+/// clashes with it is made with no new mark.
+#[test]
+fn only_a_skipped_change_stays_out_of_the_batch() {
+    assert!(batches(Redo::Run) && batches(Redo::Check) && batches(Redo::RunIfThere));
+    assert!(!batches(Redo::Skip));
 }

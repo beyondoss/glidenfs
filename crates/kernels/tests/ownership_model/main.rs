@@ -160,7 +160,6 @@ impl Owned {
         }
         let due = owed(&side.h, side.greet, w.clock(h));
         out.extend(due.into_iter().map(|d| Action::Pump(h, d)));
-        out.extend(w.known_alone(h).map(|d| Action::Pump(h, d)));
         if side.paused == Paused::No && !side.no_session && w.ready(h) {
             if !s.unanswered {
                 out.push(Action::Execute(h));
@@ -264,9 +263,6 @@ impl Owned {
             go(w, Action::Written(h));
             go(w, Action::Answer(h));
             for due in owed(&w.holders[h].h, w.holders[h].greet, w.clock(h)) {
-                go(w, Action::Pump(h, due));
-            }
-            if let Some(due) = w.known_alone(h) {
                 go(w, Action::Pump(h, due));
             }
         }
@@ -509,7 +505,7 @@ fn owed(h: &Holder, greet: bool, clock: Clock) -> Vec<Due> {
 
 /// F3: what a running change writes to is still its owner's.
 fn running_owned(m: &Owned, w: &World) -> bool {
-    w.running.iter().all(|(owner, _, change)| {
+    w.running.iter().all(|(owner, _, change, ..)| {
         let names = World::names(&m.0, change.at).0;
         w.server
             .grants
@@ -750,17 +746,7 @@ fn served(m: &Owned, w: &World) -> bool {
     let again = (0..2).all(|h| {
         !wanted(w, h) || m.eventually(w, |w| !w.holders[h].h.grants.is_empty() || !wanted(w, h))
     });
-    // Under a budget every change is saved and forgotten, with no fsync to
-    // ask for it (audit 13 L13-1).
-    let freed = w.budget == 0
-        || (0..2).all(|h| {
-            let done = |w: &World| {
-                let side = &w.holders[h];
-                side.h.lost || side.h.base.0 >= side.h.written.0 && w.told_apart(h) == 0
-            };
-            w.holders[h].paused != Paused::No || m.eventually(w, done)
-        });
-    plain && fsyncs && renames && known && calls && again && freed
+    plain && fsyncs && renames && known && calls && again
 }
 
 /// An announced pause completes without the bound while nothing fails.
@@ -839,14 +825,9 @@ impl Model for Owned {
         }
         if w.left.restarts > 0 {
             out.push(Action::Restart);
-        }
-        if w.left.dropped_names > 0 {
-            out.extend(w.repeating.keys().copied().map(Action::DropNames));
-        }
-        if w.left.queued_names > 0 {
-            let waits = |log: &&server::Log| matches!(log.names, server::Names::Wanted);
-            let owners = w.server.logs.iter().filter(waits);
-            out.extend(owners.map(|log| Action::QueueNames(id_of(log.owner))));
+            if self.0.kept {
+                out.push(Action::RestartKept);
+            }
         }
         if w.left.drifts > 0 {
             out.push(Action::Drift);
@@ -1024,9 +1005,10 @@ impl Model for Owned {
             Property::sometimes(RESTARTED_OPEN, |_, w: &World| {
                 w.together & RESTART_OPEN != 0
             }),
-            Property::sometimes(DROPPED, |_, w: &World| {
-                w.together & DROPPED_PART_WAY != 0 && w.holders[0].h.base.0 == 2
+            Property::sometimes(REPEATED, |_, w: &World| {
+                w.together & REPEAT_SEEN != 0 && w.holders[0].h.base.0 == 2
             }),
+            Property::sometimes(BY_ID, |_, w: &World| w.named_by_id),
             Property::sometimes(RENEWED_GONE, |_, w: &World| w.together & RENEW_GONE != 0),
             Property::sometimes(REPLY_LOST, |_, w: &World| {
                 w.together & WELCOME_RECALLED != 0
@@ -1050,8 +1032,9 @@ const RENEW_GONE: u8 = 8;
 const WELCOME_RECALLED: u8 = 16;
 const WELCOME_DROP: u8 = 32;
 const WELCOME_DUP: u8 = 64;
-const DROPPED_PART_WAY: u8 = 128;
-const DROPPED: &str = "a repeat dropped part way still runs every change";
+const REPEAT_SEEN: u8 = 128;
+const REPEATED: &str = "a repeat finds a change made and every change still runs once";
+const BY_ID: &str = "a change that names a create by its id runs";
 const LAPSED_AFTER_CRASH: &str = "a lease runs out after the worker's death";
 const RESTARTED_ACROSS: &str = "the server restarts with a rename not yet made";
 const RESTARTED_OPEN: &str = "the server restarts with a file open";

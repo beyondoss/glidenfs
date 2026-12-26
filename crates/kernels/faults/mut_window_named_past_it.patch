@@ -1,0 +1,15 @@
+A create is named by id past the window, where the server may have dropped it.
+verus: refused
+tests: a_new_object_is_named_by_id_until_its_create_is_durable an_id_is_kept_for_its_window
+diff --git a/crates/kernels/src/ownership/window.rs b/crates/kernels/src/ownership/window.rs
+--- a/crates/kernels/src/ownership/window.rs
++++ b/crates/kernels/src/ownership/window.rs
+@@ -33,7 +33,7 @@
+     ensures
+         result == names_by_id(window, create, at),
+ {
+-    at.0.saturating_sub(create.0) <= window
++    at.0.saturating_sub(create.0) <= window.saturating_add(1)
+ }
+ 
+ /// Whether the entry at `at` may name the create at `create` by its id.
