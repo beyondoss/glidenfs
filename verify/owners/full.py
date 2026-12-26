@@ -523,7 +523,7 @@ def with_an_owner():
     assert what == "taken", what
     file = holder.held(made[1])
     patiently(lambda: client.apply(grant, 2, holder.write(file, 0, data)))
-    patiently(lambda: client.sync(2, 1))
+    patiently(lambda: client.sync(2))
 
     # Opened before the user is dropped: nobody else gets past the root's mode.
     filler = os.open(f"{ROOT}/v000/filler", os.O_DIRECTORY)
@@ -535,13 +535,13 @@ def with_an_owner():
     try:
         for seq, change in changes:
             patiently(lambda: client.apply(grant, seq, change))
-        patiently(lambda: client.sync(3, 1))
+        patiently(lambda: client.sync(3))
         check("owner-goes-on", True)
     except (holder.Refused, AssertionError) as e:
         check("owner-goes-on", False, repr(e))
 
     # The launcher's end says nothing of the export process under it: wait for
-    # every one of them, or "restarted" could be answered by the old server.
+    # every one of them, or a restarted server's welcome could be the old one's.
     def exports():
         return {pid for pid, c in processes() if b"export-child" in c}
 
@@ -561,12 +561,15 @@ def with_an_owner():
     client = holder.Holder(PORT, owner, b"full-holder")
     try:
         kind, applied = patiently(client.hello)
-        check("owner-restarted", kind == "restarted" and applied >= 3, f"{kind} {applied}")
-        patiently(lambda: client.names([c for c in changes if c[0] == 4]))
-        for seq, change in changes:
+        check("owner-restarted", kind == "welcome" and client.mark is not None and applied >= 3,
+              f"{kind} {applied} mark {client.mark}")
+        # Durable up to 3: the holder's ring is what follows.
+        ring = [c for c in changes if c[0] > 3]
+        recovery = patiently(lambda: holder.Recovery(client, ring, client.mark, {}))
+        for seq, change in ring:
             if seq > applied:
-                patiently(lambda: client.apply(grant, seq, change))
-        patiently(lambda: client.sync(4, 1))
+                patiently(lambda: client.apply(grant, seq, change, recovery.redo(seq, change)))
+        patiently(lambda: client.sync(4))
         check("owner-resumes", True)
     except (holder.Refused, AssertionError) as e:
         check("owner-resumes", False, repr(e))

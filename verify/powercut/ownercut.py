@@ -5,7 +5,8 @@ A scripted holder is lent a folder and applies a seeded mix of creates, writes, 
 links, removes (of open files too), attribute changes and SYNCs on an ext4 volume over dm-log-writes,
 marking the block log before it makes a group of changes, and after every SYNC answer. For every cut the
 disk a power cut there leaves is built, the server is restarted on it, and the holder does what the
-protocol says: HELLO, its name changes (NAMES), then APPLY from what the server answers, then SYNC.
+protocol says: HELLO, FIND for what its log made, then APPLY from what the server answers, each change with
+what the holder decided a repeat of it needs, then SYNC.
 
 The contract: the folder then equals the changes the holder had made, run once, in order; the server
 keeps no more room for the grant than at the last SYNC it had answered; and it
@@ -310,8 +311,8 @@ def lookup(client, path):
     return r.opq()
 
 
-def apply(client, grant, seq, change, refs, had, counts):
-    what, made = retry(lambda: client.apply(grant, seq, change))
+def apply(client, grant, seq, change, refs, had, counts, redo=None):
+    what, made = retry(lambda: client.apply(grant, seq, change, redo))
     if what == "unplaced":
         counts["unplaced"] += 1
         # The disk may be ahead of this change or behind the holder: every name the object has had.
@@ -319,7 +320,7 @@ def apply(client, grant, seq, change, refs, had, counts):
         assert paths, f"APPLY {seq} unplaced and nothing to look up"
         for path in paths:
             client.call(nfs.ROOT, nfs.walk(f"{LENT}/{path}"))
-        what, made = retry(lambda: client.apply(grant, seq, change))
+        what, made = retry(lambda: client.apply(grant, seq, change, redo))
         assert what == "taken", f"APPLY {seq} still unplaced after LOOKUP of {paths}"
     return made
 
@@ -380,7 +381,6 @@ def record(a, seed, w):
         grant = retry(lambda: client.grant(script.root.handle))
         assert grant is not None, "the grant was refused"
         mark("granted")
-        known = answered = 0
         # Its own generator: the holder's changes are the same with or without the neighbour.
         neighbour = random.Random(f"neighbour {seed}")
         for number in range(a.groups):
@@ -389,20 +389,18 @@ def record(a, seed, w):
                 continue
             index = len(groups)
             groups.append(dict(last=group[-1][0], expected=script.expected()))
-            entries += [dict(seq=s, change=c.hex(), refs=r) for s, c, r in group]
+            entries += [dict(seq=s, change=holder.to_json(c), refs=r) for s, c, r in group]
             had = {str(k): sorted(v) for k, v in script.had.items()}
             mark(f"g{index}")
             for seq, change, refs in group:
                 for made_id, handle in apply(client, grant, seq, change, refs, had, counts).items():
                     script.made[made_id].handle = handle
-                    known = seq
                 if neighbour.random() < NEIGHBOUR:
                     neighbour_fsync(mnt)
                     counts["neighbour"] += 1
             if script.rng.random() < 0.4:
-                kept = retry(lambda: client.sync(group[-1][0], min(known, answered)))
+                kept = retry(lambda: client.sync(group[-1][0]))
                 rooms[str(group[-1][0])] = kept[grant]
-                answered = group[-1][0]
                 counts["syncs"] += 1
                 mark(f"s{group[-1][0]}")
         mark("end")
@@ -436,10 +434,6 @@ def observe_image(w, image):
 
 
 # ---- cuts -----------------------------------------------------------------------------------------------------
-def is_name_change(change):
-    return change[:4] not in (b"\0\0\0\1", b"\0\0\0\2")
-
-
 def check_cut(a, w, rec, log, sectorsize, c, variant, n, port):
     prefix = log[:c]
     marks = [e.name for e in prefix if e.is_mark]
@@ -491,31 +485,49 @@ def check_cut(a, w, rec, log, sectorsize, c, variant, n, port):
         client = holder.Holder(port, OWNER, NAME)
         # The holder's log ends with the last group it had made.
         kind, applied = retry(lambda: client.hello(last))
-        if "granted" in marks and kind != "restarted":
-            res["problems"].append(f"HELLO answered {kind} though a grant had been answered")
+        if "granted" in marks and client.mark is None:
+            res["problems"].append(f"HELLO answered {kind} with no mark though a grant had been answered")
         if applied < synced:
             res["problems"].append(f"the server has up to {applied}, a SYNC had answered {synced}")
         # What the holder made since its last SYNC may not be on disk under the handle it was given:
-        # it names that by its id.
-        renamed = [(holder.held(bytes.fromhex(h)), holder.created(i)) for i, at, h in rec["made"] if at > synced]
+        # it forgets that handle and names the object by its id. What was durable it names by handle.
+        had_handle = {i: bytes.fromhex(h) for i, _, h in rec["made"]}
+        born = {i: at for i, at, _ in rec["made"]}
+        forgotten = {had_handle[i]: i for i, at in born.items() if at > synced}
+
+        def named(obj):
+            kind, value = obj
+            if kind == "h" and value in forgotten:
+                return holder.created(forgotten[value])
+            if kind == "m" and value in born and born[value] <= synced:
+                return holder.held(had_handle[value])
+            return obj
+
         ring = []
         for e in rec["entries"]:
             if synced < e["seq"] <= last:
-                change = bytes.fromhex(e["change"])
-                for held, created in renamed:
-                    change = change.replace(held, created)
+                change = holder.renamed(holder.from_json(e["change"]), named)
                 ring.append(dict(seq=e["seq"], change=change, refs=e["refs"]))
-        if kind == "restarted":
-            names = [(e["seq"], e["change"]) for e in ring if is_name_change(e["change"])]
-            client.names(names)
+        if kind == "welcome":
+            recovery = retry(lambda: holder.Recovery(client, [(e["seq"], e["change"]) for e in ring],
+                                                     client.mark, had_handle))
+            # A create the server has taken and FIND did not find is waited for no more: the handle
+            # the holder had names it.
+            handles = {i: h for i, h in had_handle.items() if born[i] <= applied}
+            handles.update(recovery.found)
+
+            def by_handle(obj):
+                return holder.held(handles[obj[1]]) if obj[0] == "m" and obj[1] in handles else obj
+
             send = [e for e in ring if e["seq"] > applied]
             res["resent"] = len(send)
-            if send:
-                # The grant of the recording: the server's table has it.
-                for e in send:
-                    apply(client, rec["grant"], e["seq"], e["change"], e["refs"], rec["had"], res)
+            # The grant of the recording: the server's table has it.
+            for e in send:
+                change = holder.renamed(e["change"], by_handle)
+                handles.update(apply(client, rec["grant"], e["seq"], change, e["refs"], rec["had"], res,
+                                     recovery.redo(e["seq"], change)))
             if last:
-                kept = retry(lambda: client.sync(max(last, applied), 0))
+                kept = retry(lambda: client.sync(max(last, applied)))
                 # Changes only take room here: a share is never half spent.
                 was = rec["rooms"].get(str(synced))
                 if was and any(now > then for now, then in zip(kept[rec["grant"]], was)):
