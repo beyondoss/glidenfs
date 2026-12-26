@@ -667,6 +667,40 @@ fn read_moves_atime(holder: &Path, other: &Path, export: &Path) -> io::Result<()
     )
 }
 
+/// A sparse file in a lent folder shows the blocks written and no others, and
+/// the same once the server's figure is shown (audit row: parity B1).
+fn sparse_keeps_its_blocks(holder: &Path, other: &Path, export: &Path) -> io::Result<()> {
+    const BLOCK: u64 = 4096;
+    const WRITTEN: u64 = 3 * BLOCK;
+    fs::create_dir(other)?;
+    borrow(holder)?;
+    let file = File::create(holder.join("sparse"))?;
+    // Past the end, then into the hole that left; then a longer length.
+    file.write_all_at(&[1; BLOCK as usize], 1 << 20)?;
+    file.write_all_at(&[2; 2 * BLOCK as usize], 0)?;
+    file.set_len(8 << 20)?;
+    file.sync_all()?;
+    let taken = |folder: &Path| -> io::Result<u64> {
+        Ok(fs::metadata(folder.join("sparse"))?.blocks() * 512)
+    };
+    let lent = taken(holder)?;
+    check(
+        || format!("lent, {lent} bytes of blocks for {WRITTEN} written"),
+        lent == WRITTEN,
+    )?;
+    // Another's change takes the folder back.
+    fs::write(other.join("poke"), b"x")?;
+    thread::sleep(Duration::from_millis(500));
+    for (by, folder) in [("the server", export), ("the holder", holder)] {
+        let shown = taken(folder)?;
+        check(
+            || format!("given back, {by} has {shown}, was {lent}"),
+            shown == lent,
+        )?;
+    }
+    Ok(())
+}
+
 /// What the server would refuse fails its own call in a lent folder, as it
 /// does on plain NFS: nothing of it is logged, and what follows reaches the
 /// server.
@@ -1319,6 +1353,9 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             &export.join("unplaced"),
         ),
         "atime" => read_moves_atime(&in_a("atime"), &in_b("atime"), &export.join("atime")),
+        "sparse" => {
+            sparse_keeps_its_blocks(&in_a("sparse"), &in_b("sparse"), &export.join("sparse"))
+        }
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "putoff" => {
