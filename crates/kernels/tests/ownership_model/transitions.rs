@@ -1769,11 +1769,7 @@ impl World {
             principal: Principal(h as u64),
             boot: Boot(boot),
         }) {
-            Reply::Greeted {
-                boot,
-                upto,
-                restarted,
-            } => {
+            Reply::Greeted { boot, upto, .. } => {
                 let held = self
                     .server
                     .grants
@@ -1788,7 +1784,6 @@ impl World {
                         boot: boot.0,
                         upto: upto.0,
                         held,
-                        restarted,
                     },
                 );
             }
@@ -1994,18 +1989,11 @@ impl World {
             Msg::Failed { .. } => holder::Event::Failed,
             // After a server restart the shell only learns how far it got.
             Msg::Greeted {
-                boot,
-                upto,
-                held,
-                restarted,
-                ..
+                boot, upto, held, ..
             } => {
                 // A connection says one HELLO and takes one answer to it.
                 let side = &self.holders[h];
                 if boot == side.h.boot.0 && (side.greet || side.h.rejoining) {
-                    if restarted {
-                        self.hear(h, holder::Event::Restarted);
-                    }
                     self.welcome(s, h, held, upto);
                 }
                 return;

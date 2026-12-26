@@ -1185,8 +1185,6 @@ impl Talk {
             }
             Hello::Restarted { applied, held } => {
                 self.given = held.iter().map(|g| GrantId(g.0)).collect();
-                // What it said it keeps for the grants it may keep no longer.
-                self.event(owner, host, Event::Restarted)?;
                 let restart = Restart::new(owner, applied, held);
                 self.on.greeting.greet(Some(restart));
                 Ok(())
