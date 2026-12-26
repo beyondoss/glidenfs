@@ -727,7 +727,11 @@ impl World {
         };
         let (_, number, change, what, by_id) = self.running.remove(index);
         let deaf = self.deaf_runs.remove(&change);
-        if ran && change.keep == Keep::One && !may_keep(most, self.kept_by(owner), false) {
+        // A repeat of a delete that ran has its place already: the server
+        // reads the hidden names again after a restart (`may_keep`'s `again`,
+        // and a change found done takes nothing).
+        let again = self.disk.contains(&change);
+        if ran && change.keep == Keep::One && !may_keep(most, self.kept_by(owner), again) {
             self.broken = Some("a delete answered alone found no place at the server");
         }
         let seq = self
