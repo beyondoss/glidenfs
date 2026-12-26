@@ -1,7 +1,7 @@
 //! What the link asks of the mount: the session, where a lent folder is, and
 //! the opens and locks only its grant protects.
 use super::Mount;
-use crate::mount::{Served, Step, rule};
+use crate::mount::{Served, rule};
 use crate::platform::{Platform, Word};
 use crate::{
     link::{self, Adoption, Ended, File, Identity, Link, LocalOpen, Placed},
