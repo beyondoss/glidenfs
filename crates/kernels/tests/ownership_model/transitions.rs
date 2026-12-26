@@ -1796,7 +1796,8 @@ impl World {
 
     fn hello(&mut self, owner: u64, boot: u64) {
         // A HELLO closes its owner's older connections: nothing still on one
-        // is taken after it.
+        // is taken after it. A call is taken where it has its log, and the
+        // server asks about its connection again there (`current_log`).
         self.net.retain(|m| {
             !matches!(m, Msg::Ask { owner: o, boot: b, .. }
                 | Msg::Change { owner: o, boot: b, .. }

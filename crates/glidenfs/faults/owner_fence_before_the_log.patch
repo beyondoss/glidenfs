@@ -1,0 +1,17 @@
+The connection is asked about before the wait for the log, not under it.
+server: nfs::tests::owners::superseded::a_write_of_a_replaced_connection_does_not_run_after_the_new_ones_sync
+diff --git a/crates/glidenfs/src/owner/calls.rs b/crates/glidenfs/src/owner/calls.rs
+index e99ce1fa..eb68577b 100644
+--- a/crates/glidenfs/src/owner/calls.rs
++++ b/crates/glidenfs/src/owner/calls.rs
+@@ -209,9 +209,9 @@ impl Ownership {
+         caller: &Caller,
+         from: From,
+     ) -> Result<MutexGuard<'a, Made>> {
++        lock(&self.table)?.peer_of(caller.owner, caller.client, caller.principal, from)?;
+         crate::seam::before_log();
+         let made = log.lock()?;
+-        lock(&self.table)?.peer_of(caller.owner, caller.client, caller.principal, from)?;
+         Ok(made)
+     }
+ 

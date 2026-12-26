@@ -44,7 +44,7 @@ fn create(
 }
 
 /// SYNC up to `seq`, saying the handles up to there are written down.
-fn sync_known(fixture: &Fixture, client: &mut Client, seq: u64) -> Result<()> {
+pub(super) fn sync_known(fixture: &Fixture, client: &mut Client, seq: u64) -> Result<()> {
     let args = wire::SyncArgs {
         session: wire::SessionId(client.session),
         upto: wire::Position {

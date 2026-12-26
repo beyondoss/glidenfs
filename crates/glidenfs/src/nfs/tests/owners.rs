@@ -36,6 +36,7 @@ mod limits;
 mod moved;
 mod names;
 mod overdue;
+mod superseded;
 mod told;
 mod unsaved;
 

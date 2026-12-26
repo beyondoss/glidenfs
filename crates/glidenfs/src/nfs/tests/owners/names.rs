@@ -13,14 +13,14 @@ use glidenfs_kernels::ownership::{Most, OwnerId, TOLD};
 use std::{collections::HashMap, sync::Arc, thread, time::Duration};
 
 /// The owner id of holder `n`.
-fn owner(n: usize) -> u128 {
+pub(super) fn owner(n: usize) -> u128 {
     (9 << 64) | n as u128
 }
 
 /// `sandboxes` sandboxes, each holding a folder of its own, and after them one
 /// more holder in the first's sandbox; then the server restarts and all of them
 /// say HELLO.
-fn restarted(sandboxes: usize) -> Result<(Fixture, Vec<Client>)> {
+pub(super) fn restarted(sandboxes: usize) -> Result<(Fixture, Vec<Client>)> {
     let disk = crate::volume::ext4::Ext4::sized(96 << 30)?;
     let mut fixture = Fixture::within(&disk.export(), None)?;
     fixture._disk = Some(disk);

@@ -69,6 +69,9 @@ pub(crate) fn during_rename() {}
 pub(crate) fn during_recovery() {}
 
 #[inline]
+pub(crate) fn before_log() {}
+
+#[inline]
 pub(crate) fn mid_anonymous_io() {}
 
 #[inline]

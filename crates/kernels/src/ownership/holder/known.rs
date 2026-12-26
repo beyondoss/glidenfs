@@ -4,7 +4,10 @@
 //! A create is forgettable once it is durable and every call composed before
 //! the sender saw that is answered. Calls composed since name it by its handle
 //! ([`named_by_handle`](super::named_by_handle)), so no entry that is still to
-//! be sent, and no entry the server refuses, holds it back.
+//! be sent, and no entry the server refuses, holds it back. A call dropped with
+//! its connection counts as answered: once HELLO came on the next, the server
+//! runs none of it that had not yet taken the log, asking about the connection
+//! again under that lock.
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]

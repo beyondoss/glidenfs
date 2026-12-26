@@ -2082,7 +2082,11 @@ no row says so, and the holder gives up what it had.
 the last two is refused and the folder stays plain NFS; Verus), and
 `store::LARGEST`, the most that is read, is computed from the three. A
 connection is one owner's: HELLO under a new id drops the earlier one, which is
-then among the silent. Sleeps are not saved, and at most 8 of one sandbox are
+then among the silent. A call is asked about its connection when it arrives,
+and one that names objects by id or says `known` (APPLY, NAMES, ADOPT, SYNC)
+again once it has its owner's log: a call of a replaced connection never gets
+the log after a call of the new one, which starts with HELLO, so none finds an
+id the holder has since let the server forget. Sleeps are not saved, and at most 8 of one sandbox are
 remembered: an owner with no log yet is remembered too, since its GRANT may be
 on the way.
 
@@ -2503,7 +2507,9 @@ until a name in the folder moves or goes or the grant ends.
   whatever other logs hold. A log with nothing left to make durable sends a SYNC
   for `known` alone (`owes_known`), so an idle one frees what it holds too
   (`holder/known.rs`; the liveness is `a_log_frees_what_it_made`, under the
-  sender taking its turns and the server answering every call).
+  sender taking its turns and the server answering every call). A call dropped
+  with its connection counts as answered: after the next connection's HELLO the
+  server runs none of it (STALE_CLIENT, asked under the log's lock).
 * A slot is held for a lease in which nothing is done (`owner_names_dropped`),
   whatever its owner's log is doing: what it holds is kept beside the slots, not
   with the log, so dropping it waits for nobody. A holder of partial pages,

@@ -121,7 +121,7 @@ impl Ownership {
                 .collect()
         };
         let log = self.log_of(owner)?;
-        let mut made = log.lock()?;
+        let mut made = self.current_log(&log, &caller, from)?;
         made.charged_to(&self.told, attested(principal)?);
         // Held for as long as the names, or what is made of them, are in
         // memory: all but a first page that is also the last and names
@@ -364,7 +364,7 @@ impl Ownership {
         }
         let owner = caller.owner;
         let log = self.log_of(owner)?;
-        let mut made = log.lock()?;
+        let mut made = self.current_log(&log, &caller, from)?;
         let sandbox = attested(principal)?;
         self.open_log(export, owner, sandbox, &mut made)?;
         let number = GrantId(args.grant.0);

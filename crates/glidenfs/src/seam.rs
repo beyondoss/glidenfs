@@ -126,6 +126,7 @@ thread_local! {
     static UNDER_SETATTR_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static BEFORE_RECORD: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static DURING_RECOVERY: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static BEFORE_LOG: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static SITE: RefCell<Option<SiteHook>> = const { RefCell::new(None) };
 }
 
@@ -156,6 +157,7 @@ enum Slot {
     UnderSetattrLock,
     BeforeRecord,
     DuringRecovery,
+    BeforeLog,
     Site,
 }
 
@@ -179,6 +181,7 @@ impl Drop for Armed {
             Slot::UnderSetattrLock => UNDER_SETATTR_LOCK.with(|armed| *armed.borrow_mut() = None),
             Slot::BeforeRecord => BEFORE_RECORD.with(|armed| *armed.borrow_mut() = None),
             Slot::DuringRecovery => DURING_RECOVERY.with(|armed| *armed.borrow_mut() = None),
+            Slot::BeforeLog => BEFORE_LOG.with(|armed| *armed.borrow_mut() = None),
             Slot::Site => SITE.with(|armed| *armed.borrow_mut() = None),
         }
     }
@@ -208,6 +211,20 @@ pub(crate) fn arm_during_recovery(hook: impl FnOnce() + 'static) -> Armed {
 /// Called by NAMES before it looks up what the log names.
 pub(crate) fn during_recovery() {
     if let Some(hook) = DURING_RECOVERY.with(|armed| armed.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Run `hook` once, in the next ownership call on this thread that names
+/// objects, after its connection was checked and before it takes its log.
+pub(crate) fn arm_before_log(hook: impl FnOnce() + 'static) -> Armed {
+    BEFORE_LOG.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::BeforeLog)
+}
+
+/// Called before an ownership call that names objects takes its log.
+pub(crate) fn before_log() {
+    if let Some(hook) = BEFORE_LOG.with(|armed| armed.borrow_mut().take()) {
         hook();
     }
 }

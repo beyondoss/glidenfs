@@ -139,7 +139,7 @@ impl Ownership {
         };
         let opens = {
             let log = self.log_of(caller.owner)?;
-            let mut made = log.lock()?;
+            let mut made = self.current_log(&log, &caller, from)?;
             if !made.restored {
                 export.volume.restore_kept(caller.owner.0, &mut made)?;
             }

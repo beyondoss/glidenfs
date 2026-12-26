@@ -1,6 +1,10 @@
 //! What the owner procedures do: HELLO, GRANT, SYNC, RELEASE, SLEEP and WOKE
 //! (`apply` has NAMES and APPLY). A call is checked (connection, session, principal) before anything is looked at.
-use super::{Effects, Ownership, Peer, Pusher, SLEEPERS, looks::View};
+use super::{
+    Effects, Ownership, Peer, Pusher, SLEEPERS,
+    applied::{LogOf, Made},
+    looks::View,
+};
 use crate::{
     export::Export,
     report::report,
@@ -15,7 +19,7 @@ use glidenfs_kernels::ownership::{
 };
 use glidenfs_state::{ClientId, SessionId};
 use glidenfs_wire::owner as wire;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 /// What a holder is told it may take under a grant: the disk kept for it, and
 /// the opens and locks one client of State may hold.
@@ -183,10 +187,7 @@ impl Ownership {
         let now = self.now();
         let mut table = lock(&self.table)?;
         table.heard.insert(owner, now);
-        let peer = table.peers.get(&owner).ok_or(STALE_CLIENT)?;
-        if peer.conn != from.conn || peer.client != client || peer.principal != principal {
-            return Err(STALE_CLIENT);
-        }
+        let peer = table.peer_of(owner, client, principal, from)?;
         Ok(Caller {
             owner,
             client,
@@ -194,6 +195,24 @@ impl Ownership {
             boot: peer.boot,
             end: peer.end,
         })
+    }
+
+    /// The caller's log, locked for a call that names objects by their ids or
+    /// says which ids are no longer needed. The connection is asked about
+    /// again under the lock: a HELLO on a new one may have come during the
+    /// wait, after which a SYNC there frees the ids of calls the holder gave
+    /// up on. HELLO comes first on a connection, so no call of a replaced one
+    /// gets the log after a call of the new one (audit 14 C14-1, N14-1).
+    pub(super) fn current_log<'a>(
+        &self,
+        log: &'a LogOf<'_>,
+        caller: &Caller,
+        from: From,
+    ) -> Result<MutexGuard<'a, Made>> {
+        crate::seam::before_log();
+        let made = log.lock()?;
+        lock(&self.table)?.peer_of(caller.owner, caller.client, caller.principal, from)?;
+        Ok(made)
     }
 
     /// Every node a request has its hands on that bars `asker`: one noted
@@ -428,7 +447,8 @@ impl Ownership {
         let caller = self.caller(export, args.session, principal, from)?;
         let owner = caller.owner;
         // Not locked under the map: whoever has the log may want the map.
-        self.log_of(owner)?.lock()?.known(args.known.0);
+        let log = self.log_of(owner)?;
+        self.current_log(&log, &caller, from)?.known(args.known.0);
         let upto = Position(args.upto.seq.0);
         let (reply, effects) = self.step(Event::Sync { owner, upto })?;
         let answers = self.apply(&export.core, effects)?;
@@ -553,6 +573,23 @@ pub(super) fn position(boot: u64, seq: u64) -> wire::Position {
 }
 
 impl super::Table {
+    /// What `owner` said at HELLO, if the call of `client` comes on the
+    /// connection it said it on; else STALE_CLIENT.
+    fn peer_of(
+        &self,
+        owner: OwnerId,
+        client: ClientId,
+        principal: Principal,
+        from: From,
+    ) -> Result<&Peer> {
+        self.peers
+            .get(&owner)
+            .filter(|peer| {
+                peer.conn == from.conn && peer.client == client && peer.principal == principal
+            })
+            .ok_or(STALE_CLIENT)
+    }
+
     /// `owner` said HELLO as `peer`; the connection it had before, if any, is
     /// returned to be closed. A connection is one owner's: an earlier one of
     /// this connection is no longer connected, and is among the silent.
