@@ -9,7 +9,7 @@ use glidenfs_kernels::ownership::{
     forgets,
     holder::{self, Answer, Call, Due, Kind, Mounted, Saved, Tell, WriteBack},
     is_covered, keeps_left, may_keep,
-    parents::{Indexed, places},
+    parents::{Indexed, index_room, places},
     server::{self, Reply},
 };
 
@@ -1323,13 +1323,23 @@ impl World {
         // A folder is always placed; a file not known is asked where the
         // indexes say, by the kernel the server calls.
         if s.unplaced && s.indexed && !at.folder() {
+            // Room for one grant's file a principal and two in all, by the
+            // kernel the server calls: a grant refused it is not complete.
+            let mut kept = Vec::new();
             let index: Vec<Indexed> = self
                 .server
                 .grants
                 .iter()
-                .map(|g| Indexed {
-                    complete: true,
-                    holds: is_covered(&g.node, &at.node()),
+                .map(|g| {
+                    let own = kept.iter().filter(|&&p| p == g.principal).count();
+                    let complete = index_room(kept.len(), own, 2) > 0;
+                    if complete {
+                        kept.push(g.principal);
+                    }
+                    Indexed {
+                        complete,
+                        holds: complete && is_covered(&g.node, &at.node()),
+                    }
                 })
                 .collect();
             touched = places(Vec::new(), &self.server.grants, &index);

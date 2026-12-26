@@ -177,6 +177,26 @@ pub proof fn no_owner_left(
     }
 }
 
+/// How many more inodes may go into one principal's indexes: `total` are held
+/// by all indexes, `own` by this principal's, and `budget` is the most of all.
+/// One principal has at most half, so it cannot switch the narrowing off for
+/// the others. An index refused room is not complete: its grant is needed for
+/// every file ([`places`]).
+pub fn index_room(total: usize, own: usize, budget: usize) -> (result: usize)
+    ensures
+        total <= budget && own <= budget / 2 ==> total + result <= budget && own + result <= budget
+            / 2,
+        result > 0 <==> total < budget && own < budget / 2,
+{
+    let all = budget.saturating_sub(total);
+    let mine = (budget / 2).saturating_sub(own);
+    if all < mine {
+        all
+    } else {
+        mine
+    }
+}
+
 /// What an access to a file touches, from its count of names and the folder
 /// chain remembered for it.
 pub fn touched(links: u64, remembered: Option<Node>) -> (result: Node)

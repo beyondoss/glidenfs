@@ -258,10 +258,17 @@ impl Fixture {
     }
 
     pub(super) fn grant(&self, client: &mut Client) -> Result<Option<wire::Granted>> {
-        let handle = self.lent_handle()?;
+        self.grant_handle(client, &self.lent_handle()?)
+    }
+
+    pub(super) fn grant_handle(
+        &self,
+        client: &mut Client,
+        handle: &[u8],
+    ) -> Result<Option<wire::Granted>> {
         let args = wire::GrantArgs {
             session: wire::SessionId(client.session),
-            handle: Bytes(&handle),
+            handle: Bytes(handle),
         };
         let mut results = Output::default();
         let answer: Answer<Option<wire::Granted>> =

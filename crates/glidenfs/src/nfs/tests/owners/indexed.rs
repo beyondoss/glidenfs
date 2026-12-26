@@ -186,3 +186,119 @@ fn a_file_the_log_made_recalls_its_grant() -> Result<()> {
     assert_eq!(lent.ask("out")?, DELAY);
     Ok(())
 }
+
+/// Plain `mkdir made` in `v000/<folder>`.
+fn make(fixture: &Fixture, client: &mut Client, folder: &[u8]) -> Result<Status> {
+    client.slot_serial += 1;
+    let mut call = Output::default();
+    call.words(&[0, 1, 5, 53]);
+    call.0.extend_from_slice(&client.session);
+    call.words(&[client.slot_serial, 0, 0, 0, 24, 15]);
+    call.opaque(b"v000")?;
+    call.word(15);
+    call.opaque(folder)?;
+    // CREATE of a directory, with no attributes.
+    call.words(&[6, 2]);
+    call.opaque(b"made")?;
+    call.words(&[0, 0]);
+    let mut reply = Output::default();
+    let mut context = Compound::new(call.0.len() + 64, &mut client.bindings);
+    compound(
+        &mut Input(&call.0),
+        &mut reply,
+        &fixture.export,
+        &mut context,
+    )?;
+    Ok(Status(Input(&reply.0).word()?))
+}
+
+/// A holder's plain name costs it the index of the folder it lands in only.
+#[test]
+fn a_plain_name_outside_the_folder_keeps_the_index() -> Result<()> {
+    let mut lent = outside(None)?;
+    fs::create_dir(lent.fixture.root.join("shared"))?;
+    assert_eq!(lent.ask("a")?, OK);
+    lent.grant()?;
+    assert_eq!(make(&lent.fixture, &mut lent.holder, b"shared")?, OK);
+    assert_eq!(lent.ask("a")?, OK);
+    assert!(!lent.recalled());
+    assert_eq!(make(&lent.fixture, &mut lent.holder, b"lent")?, OK);
+    assert_eq!(lent.ask("a")?, DELAY);
+    assert!(lent.recalled());
+    Ok(())
+}
+
+/// A grant to `client` of a new folder of `files` files.
+fn grant_new(
+    fixture: &Fixture,
+    client: &mut Client,
+    name: &str,
+    files: usize,
+) -> Result<wire::GrantId> {
+    let folder = fixture.root.join(name);
+    fs::create_dir(&folder)?;
+    for file in 0..files {
+        fs::write(folder.join(file.to_string()), b"")?;
+    }
+    let handle = handle(fixture, name)?;
+    let granted = fixture.grant_handle(client, &handle)?;
+    Ok(granted.ok_or(ACCESS)?.grant)
+}
+
+impl Lent {
+    /// The holder of another sandbox, and what it is called with.
+    fn second(&self) -> Result<(Client, Arc<Calls>)> {
+        let calls = Arc::new(Calls::default());
+        let mut client = self.fixture.client(3, b"second")?;
+        client.bindings.pusher = Some(Arc::clone(&calls) as Arc<dyn Pusher>);
+        self.fixture.hello(&mut client, 8 << 64, 1)?;
+        Ok((client, calls))
+    }
+}
+
+fn recalls(calls: &Calls) -> Vec<Call> {
+    let Ok(calls) = calls.0.lock() else {
+        return Vec::new();
+    };
+    let recall = |c: &&Call| matches!(c, Call::Recall(_));
+    calls.iter().filter(recall).copied().collect()
+}
+
+/// Small folders do not use up the others' indexes by their number.
+#[test]
+fn many_small_folders_leave_another_sandbox_its_index() -> Result<()> {
+    let mut lent = outside(None)?;
+    assert_eq!(lent.ask("a")?, OK);
+    for n in 0..8 {
+        grant_new(&lent.fixture, &mut lent.holder, &format!("d{n}"), 0)?;
+    }
+    let (mut second, theirs) = lent.second()?;
+    grant_new(&lent.fixture, &mut second, "theirs", 1)?;
+    assert_eq!(lent.ask("a")?, OK);
+    assert!(!lent.recalled());
+    assert!(recalls(&theirs).is_empty());
+    Ok(())
+}
+
+/// One sandbox has at most half of the budget: its grant past that is taken
+/// back and counted, and another's is still told apart.
+#[test]
+fn one_sandbox_has_at_most_half_of_the_index_budget() -> Result<()> {
+    // A budget of 16 inodes, 8 of them a sandbox's.
+    let mut lent = outside(Some(2))?;
+    assert_eq!(lent.ask("a")?, OK);
+    let mut granted = Vec::new();
+    for n in 0..5 {
+        let name = format!("d{n}");
+        granted.push(grant_new(&lent.fixture, &mut lent.holder, &name, 2)?);
+    }
+    let (mut second, theirs) = lent.second()?;
+    grant_new(&lent.fixture, &mut second, "theirs", 2)?;
+    assert_eq!(lent.ask("a")?, DELAY);
+    let last = granted.last().ok_or(ACCESS)?.0;
+    assert_eq!(recalls(&lent.calls), [Call::Recall(last)]);
+    assert!(recalls(&theirs).is_empty());
+    let owners = lent.fixture.export.owners.as_deref().ok_or(SERVERFAULT)?;
+    assert_eq!(crate::sync::lock(&owners.table)?.indexes.refused.get(), 1);
+    Ok(())
+}

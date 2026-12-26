@@ -1,6 +1,6 @@
 //! The small kernels, case by case.
 use glidenfs_kernels::ownership::holder::{self, Clock, Due, Event, Holder, Room, gone, step};
-use glidenfs_kernels::ownership::parents::touched;
+use glidenfs_kernels::ownership::parents::{index_room, touched};
 use glidenfs_kernels::ownership::redo::{Found, Keep, Mark, found, keep, marked, reloaded};
 use glidenfs_kernels::ownership::room::{Disk, Promise, SHARE, Takes, topped};
 use glidenfs_kernels::ownership::server::{self, Reason, Reply, Server};
@@ -99,6 +99,15 @@ fn an_id_with_no_place_is_skipped_only_if_removed() {
     assert_eq!(found(true, true), Found::Use);
     assert_eq!(found(false, true), Found::Skip);
     assert_eq!(found(false, false), Found::Fail);
+}
+
+#[test]
+fn one_principal_has_at_most_half_of_the_index_room() {
+    assert_eq!(index_room(0, 0, 16), 8);
+    assert_eq!(index_room(8, 8, 16), 0);
+    assert_eq!(index_room(8, 0, 16), 8);
+    assert_eq!(index_room(14, 0, 16), 2);
+    assert_eq!(index_room(16, 0, 16), 0);
 }
 
 #[test]

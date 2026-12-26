@@ -2,17 +2,20 @@
 //! with no known folder takes back only the grants that may hold it
 //! (`ownership::parents::places`). Built by a walk of the folder's names, at
 //! most once per grant, and kept by the changes of the holder's log. Until the
-//! walk ends, or for a grant over a cap, the grant is taken back as any other.
+//! walk ends, or for a grant refused room, the grant is taken back as any other.
+//! All indexes share one budget of inodes, of which one principal has at most
+//! half (`ownership::parents::index_room`).
 //!
 //! An inode more than is there costs a take back; one less would let two have
 //! the file. So nothing is removed but by the log taking a last name, and what
 //! the log cannot account for (a plain request of the holder's that gives a
-//! name, a folder moved under the walk) gives the index up for good.
+//! name under the folder, a folder moved under the walk) gives the index up for
+//! good.
 use super::{Ownership, Table};
-use crate::{core::ObjectId, export::Export, sync::lock, xdr::Result};
+use crate::{core::ObjectId, export::Export, report::Counter, sync::lock, xdr::Result};
 use glidenfs_kernels::ownership::{
-    GrantId, Node, OwnerId, is_covered,
-    parents::{Indexed, places},
+    GrantId, Node, OwnerId, Principal, is_covered,
+    parents::{Indexed, index_room, places},
     server::Grant,
 };
 use std::{
@@ -23,8 +26,9 @@ use std::{
 /// The most inodes of one index: what a table of 2^18 buckets holds, 2,359,312
 /// bytes.
 pub(crate) const MOST: usize = 229_376;
-/// The most grants of one export indexed at once: 18,874,496 bytes in all.
-pub(crate) const INDEXES: usize = 8;
+/// The inodes all indexes of one export hold at most, in full indexes:
+/// 18,874,496 bytes of tables that are full.
+const FULL: usize = 8;
 /// About how many names one step of a walk reads.
 const SLICE: usize = 16_384;
 
@@ -41,6 +45,7 @@ enum State {
 }
 
 struct Index {
+    principal: Principal,
     state: State,
     inodes: HashSet<u64>,
 }
@@ -50,21 +55,14 @@ impl Index {
         self.state = State::Over;
         self.inodes = HashSet::new();
     }
-
-    fn add(&mut self, inode: u64, most: usize) {
-        if matches!(self.state, State::Over) {
-            return;
-        }
-        self.inodes.insert(inode);
-        if self.inodes.len() > most {
-            self.give_up();
-        }
-    }
 }
 
 pub(crate) struct Indexes {
     grants: HashMap<u64, Index>,
+    /// The most inodes of one index; the budget of all is `FULL` of these.
     pub(crate) most: usize,
+    /// Indexes given up for want of room.
+    pub(crate) refused: Counter,
 }
 
 impl Default for Indexes {
@@ -72,6 +70,7 @@ impl Default for Indexes {
         Self {
             grants: HashMap::new(),
             most: MOST,
+            refused: Counter::new(),
         }
     }
 }
@@ -82,9 +81,38 @@ impl Indexes {
             .retain(|number, _| grants.iter().any(|g| g.number.0 == *number));
     }
 
-    fn live(&self) -> usize {
-        let live = |index: &&Index| !matches!(index.state, State::Over);
-        self.grants.values().filter(live).count()
+    /// Put the inodes in the grant's index, or give it up when it, its
+    /// principal or all of them have no room left.
+    fn add(&mut self, grant: u64, inodes: &[u64]) {
+        let Some(principal) = self.grants.get(&grant).map(|index| index.principal) else {
+            return;
+        };
+        let (mut total, mut own) = (0, 0);
+        for index in self.grants.values() {
+            total += index.inodes.len();
+            if index.principal == principal {
+                own += index.inodes.len();
+            }
+        }
+        let mut room = index_room(total, own, self.most.saturating_mul(FULL));
+        let Some(index) = self.grants.get_mut(&grant) else {
+            return;
+        };
+        if matches!(index.state, State::Over) {
+            return;
+        }
+        for &inode in inodes {
+            if index.inodes.contains(&inode) {
+                continue;
+            }
+            if room == 0 || index.inodes.len() >= self.most {
+                index.give_up();
+                self.refused.bump("index_refused", &"a lent folder not indexed");
+                return;
+            }
+            index.inodes.insert(inode);
+            room -= 1;
+        }
     }
 
     fn of(&self, grant: GrantId, inodes: &[u64]) -> Indexed {
@@ -129,11 +157,7 @@ impl Table {
 impl Ownership {
     /// The log gave the inode a name under `grant`.
     pub(crate) fn index_add(&self, grant: GrantId, inode: u64) -> Result<()> {
-        let mut table = lock(&self.table)?;
-        let most = table.indexes.most;
-        if let Some(index) = table.indexes.grants.get_mut(&grant.0) {
-            index.add(inode, most);
-        }
+        lock(&self.table)?.indexes.add(grant.0, &[inode]);
         Ok(())
     }
 
@@ -155,14 +179,17 @@ impl Ownership {
         Ok(())
     }
 
-    /// Give up the indexes of every grant of `owner`, those not begun too.
-    pub(crate) fn index_spoil(&self, owner: OwnerId) -> Result<()> {
+    /// Give up the indexes of the grants of `owner` whose folder holds
+    /// `folder`, those not begun too; of every one when `folder` is not known.
+    pub(crate) fn index_spoil(&self, owner: OwnerId, folder: &Node) -> Result<()> {
         let mut table = lock(&self.table)?;
         let Table {
             server, indexes, ..
         } = &mut *table;
-        for grant in server.grants.iter().filter(|g| g.owner == owner) {
+        let under = |g: &&Grant| folder.is_empty() || is_covered(&g.node, folder);
+        for grant in server.grants.iter().filter(|g| g.owner == owner).filter(under) {
             let over = Index {
+                principal: grant.principal,
                 state: State::Over,
                 inodes: HashSet::new(),
             };
@@ -196,19 +223,12 @@ impl Ownership {
                 .iter()
                 .filter(|g| only.is_none_or(|only| g.number == only))
             {
-                if !indexes.grants.contains_key(&grant.number.0) {
-                    if indexes.live() >= INDEXES {
-                        continue;
-                    }
-                    let index = Index {
-                        state: State::Fresh,
-                        inodes: HashSet::new(),
-                    };
-                    indexes.grants.insert(grant.number.0, index);
-                }
-                let Some(index) = indexes.grants.get_mut(&grant.number.0) else {
-                    continue;
-                };
+                let index = indexes.grants.entry(grant.number.0);
+                let index = index.or_insert_with(|| Index {
+                    principal: grant.principal,
+                    state: State::Fresh,
+                    inodes: HashSet::new(),
+                });
                 let todo = match &mut index.state {
                     State::Fresh => None,
                     State::Waiting(todo) => Some(std::mem::take(todo)),
@@ -236,6 +256,10 @@ impl Ownership {
             Ok(Some(walked)) => walked,
             Ok(None) => {
                 index.give_up();
+                table
+                    .indexes
+                    .refused
+                    .bump("index_refused", &"a lent folder has too many names");
                 return Ok(());
             }
             Err(status) => {
@@ -248,9 +272,7 @@ impl Ownership {
         } else {
             State::Waiting(todo)
         };
-        for inode in found {
-            index.add(inode, most);
-        }
+        table.indexes.add(grant.number.0, &found);
         Ok(())
     }
 
