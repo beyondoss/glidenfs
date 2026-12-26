@@ -123,7 +123,7 @@ mod tests {
     fn locks(owner: u64, held: &[Range]) -> Locks {
         Locks {
             owner: LockOwner(owner),
-            stateid: Default::default(),
+            state: crate::nfs::LockState::Server(Default::default()),
             held: held.to_vec(),
         }
     }
