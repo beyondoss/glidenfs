@@ -1,12 +1,16 @@
 //! How many partial NAMES the server holds after a restart.
 use super::*;
 use crate::{
-    owner::held::NAMES_HELD,
+    core::ObjectId,
+    owner::{
+        held::NAMES_HELD,
+        replay::{Obj, Place, find},
+    },
     seam,
     status::{GRACE, INVAL},
 };
 use glidenfs_kernels::ownership::OwnerId;
-use std::{sync::Arc, thread, time::Duration};
+use std::{collections::HashMap, sync::Arc, thread, time::Duration};
 
 /// The owner id of holder `n`.
 fn owner(n: usize) -> u128 {
@@ -327,5 +331,45 @@ fn a_repeat_holds_its_slot_until_it_is_over() -> Result<()> {
     assert_eq!(page(&fixture, &mut holders, 0, 0, true, 2)?, OK);
     assert_eq!(apply(&fixture, &mut holders, 0, two, 2)?, OK);
     assert!(!kept(0)?);
+    Ok(())
+}
+
+/// Audit 11 L11-3, on the lookup alone, so that looks can be counted: a chain of
+/// folders each made in the one before, and creates under names that are
+/// not there in the last of them, take one look each.
+#[test]
+fn a_large_send_is_looked_up_once_a_place() -> Result<()> {
+    const CHAIN: u64 = 2_000;
+    const DECOYS: u64 = 2_000;
+    let lent = Obj::Held(ObjectId::new(&[1; 8]).ok_or(INVAL)?);
+    let folder = |id: u64| {
+        let parent = match id {
+            1 => lent,
+            _ => Obj::Made(id - 1),
+        };
+        vec![Place::Name {
+            folder: parent,
+            name: b"n",
+        }]
+    };
+    let mut places: HashMap<u64, Vec<Place<'_>>> = (1..=CHAIN).map(|id| (id, folder(id))).collect();
+    for id in CHAIN + 1..=CHAIN + DECOYS {
+        places.insert(
+            id,
+            vec![Place::Name {
+                folder: Obj::Made(CHAIN),
+                name: b"decoy",
+            }],
+        );
+    }
+    let found = ObjectId::new(&[2; 8]).ok_or(INVAL)?;
+    let mut resolved = HashMap::new();
+    let mut looks = 0;
+    find(&places, &mut resolved, |id, _, _| {
+        looks += 1;
+        Ok((id <= CHAIN).then_some(found))
+    })?;
+    assert_eq!(u64::try_from(resolved.len()).ok(), Some(CHAIN));
+    assert_eq!(looks, CHAIN + DECOYS);
     Ok(())
 }
