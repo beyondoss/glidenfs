@@ -710,13 +710,12 @@ impl super::Table {
         log.map_or(Position(0), |log| log.applied)
     }
 
-    /// Whether `owner`, of `sandbox`, has a slot for its names. The kernel
-    /// hears which, and of one put in line behind others.
+    /// Whether `owner`, of `sandbox`, has a slot for its names. One that has
+    /// to wait, whatever for, is forgiven for a bounded time, and the kernel
+    /// hears of it.
     fn claim_names(&mut self, owner: OwnerId, sandbox: Principal, now: Millis) -> bool {
         let claimed = self.held.claim(owner, sandbox, now, self.server.lease);
-        if claimed {
-            self.step(Event::Claimed { owner }, now);
-        } else if self.held.in_line(sandbox) {
+        if !claimed && self.held.forgive(owner, now, self.server.lease) {
             self.step(Event::Queued { owner }, now);
         }
         claimed

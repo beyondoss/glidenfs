@@ -412,7 +412,6 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
                     failed: None,
                     flushing: false,
                     names: Names::Done,
-                    seated: false,
                     unsaved: false,
                     ending: false,
                     lapsed: false,

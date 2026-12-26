@@ -9,6 +9,7 @@ use glidenfs_kernels::ownership::{
     holder::{self, Answer, Call, Clock, Holder, Kind, Tell},
     server::{self, Reply, Server},
 };
+use glidenfs_kernels::turns::Turns;
 
 /// One step of the model's clock: two make a lease.
 pub const TICK: u64 = LEASE.0 / 2;
@@ -552,6 +553,9 @@ pub struct Left {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct World {
     pub server: Server,
+    /// What the server holds of who has waited for its NAMES since it started.
+    /// The NAMES round itself takes no slot here: `turns_model` does that.
+    pub turns: Turns,
     /// The room of each grant as the table on disk has it: the figure of the
     /// step that made the grant, the oldest there may be.
     pub table_rooms: Vec<Promise>,
@@ -799,6 +803,7 @@ impl World {
         };
         World {
             server: Server::new(LEASE),
+            turns: Turns::new(1),
             table_rooms: Vec::new(),
             listed: Vec::new(),
             disk: Vec::new(),

@@ -16,6 +16,11 @@
 //! A renewed slot is taken back [`HOLD_LEASES`] after its first renewal all
 //! the same: how much a holder has to do is its own to say.
 //!
+//! An owner that asks and is not served may be forgiven by the server's clock
+//! for recalled grants, for [`FORGIVEN_LEASES`] from the first time it was
+//! ([`Turns::forgive`]): whatever stands in its way, and whatever any owner
+//! does meanwhile.
+//!
 //! Under the axioms that a waiting owner asks at least once a lease and that
 //! the server's work ends, it is served: those ahead of it only leave, each
 //! served or dropped. Verus proves [`Turns::inv`], what each call does and
@@ -69,6 +74,19 @@ pub struct Turn {
 /// dropped loses nothing that ran, so two are enough.
 pub const HOLD_LEASES: u64 = 2;
 
+/// The leases for which an owner that waits for a slot is forgiven, counted
+/// from its first wait. Long beside what a repeat keeps a slot for
+/// ([`HOLD_LEASES`]), so that one dropped part way waits again forgiven; and
+/// an end, so that no mix of owners keeps one forgiven for ever.
+pub const FORGIVEN_LEASES: u64 = 20;
+
+/// When an owner was first forgiven a wait.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Waited {
+    pub owner: OwnerId,
+    pub first: Millis,
+}
+
 /// The slots and the line for them.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Turns {
@@ -76,6 +94,29 @@ pub struct Turns {
     held: Vec<Turn>,
     /// The longest waiting first.
     waiting: Vec<Turn>,
+    /// Every owner that has had to wait. None is forgotten, or it would be
+    /// forgiven anew: the server asks only for owners whose logs it loaded
+    /// when it started.
+    waited: Vec<Waited>,
+}
+
+/// No owner has two first waits.
+pub open spec fn one_first(s: Seq<Waited>) -> bool {
+    forall|i: int, j: int|
+        0 <= i < s.len() && 0 <= j < s.len() && i != j ==> (#[trigger] s[i]).owner
+            != (#[trigger] s[j]).owner
+}
+
+/// How long ago `first` was.
+pub open spec fn since_first(first: Millis, now: Millis) -> int {
+    if now.0 >= first.0 { now.0 - first.0 } else { 0int }
+}
+
+/// No first wait of `before` is another, or gone, in `after`.
+pub open spec fn keeps_waits(before: Turns, after: Turns) -> bool {
+    forall|o: OwnerId|
+        (#[trigger] before.first_waited(o)) is Some ==> after.first_waited(o)
+            == before.first_waited(o)
 }
 
 /// Whether `turn` is less than a `lease` old at `now`.
@@ -196,6 +237,20 @@ impl Turns {
         self.waiting@
     }
 
+    pub closed spec fn waited_seq(&self) -> Seq<Waited> {
+        self.waited@
+    }
+
+    /// When `owner` was first forgiven a wait.
+    pub open spec fn first_waited(&self, owner: OwnerId) -> Option<Millis> {
+        let s = self.waited_seq();
+        if exists|i: int| 0 <= i < s.len() && (#[trigger] s[i]).owner == owner {
+            Some(s[choose|i: int| 0 <= i < s.len() && (#[trigger] s[i]).owner == owner].first)
+        } else {
+            None
+        }
+    }
+
     /// Never more holders than slots, no owner with two, and each sandbox
     /// holds or waits once.
     pub open spec fn inv(&self) -> bool {
@@ -204,6 +259,7 @@ impl Turns {
         &&& one_principal(self.held_seq())
         &&& one_principal(self.waiting_seq())
         &&& apart(self.held_seq(), self.waiting_seq())
+        &&& one_first(self.waited_seq())
     }
 
     pub open spec fn free(&self) -> int {
@@ -259,8 +315,9 @@ impl Turns {
             turns.cap() == slots as int,
             turns.held_seq().len() == 0,
             turns.waiting_seq().len() == 0,
+            turns.waited_seq().len() == 0,
     {
-        Self { slots, held: Vec::new(), waiting: Vec::new() }
+        Self { slots, held: Vec::new(), waiting: Vec::new(), waited: Vec::new() }
     }
 
     /// Whether `owner` has a slot, now or from before. One that has keeps the
@@ -279,6 +336,7 @@ impl Turns {
         ensures
             final(self).inv(),
             final(self).cap() == old(self).cap(),
+            final(self).waited_seq() == old(self).waited_seq(),
             old(self).holds(owner) ==> granted == !old(self).out_of_time(owner, now, lease)
                 && *final(self) == *old(self),
             // Its sandbox's slot is taken: only the lapsed leave the line.
@@ -465,13 +523,74 @@ impl Turns {
         true
     }
 
-    /// Whether `principal`'s sandbox is in the line.
-    #[must_use]
-    pub fn in_line(&self, principal: Principal) -> (result: bool)
+    /// `owner` asked at `now` and was not served ([`Self::claim`]), be it
+    /// behind other sandboxes or behind an owner of its own: whether it is
+    /// forgiven the wait. It is for [`FORGIVEN_LEASES`] from the first time,
+    /// which no call moves ([`liveness::first_wait_stays`]).
+    pub fn forgive(&mut self, owner: OwnerId, now: Millis, lease: Millis) -> (forgiven: bool)
+        requires
+            old(self).inv(),
         ensures
-            result == seats(self.waiting_seq(), principal),
+            final(self).inv(),
+            final(self).cap() == old(self).cap(),
+            final(self).held_seq() == old(self).held_seq(),
+            final(self).waiting_seq() == old(self).waiting_seq(),
+            keeps_waits(*old(self), *final(self)),
+            final(self).first_waited(owner) == Some(
+                match old(self).first_waited(owner) {
+                    Some(first) => first,
+                    None => now,
+                },
+            ),
+            forgiven == (since_first(final(self).first_waited(owner)->0, now) < FORGIVEN_LEASES
+                * lease.0),
     {
-        has_principal(&self.waiting, principal)
+        let mut i: usize = 0;
+        while i < self.waited.len()
+            invariant
+                i <= self.waited.len(),
+                *self == *old(self),
+                old(self).inv(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] self.waited@[j]).owner != owner,
+            decreases self.waited.len() - i,
+        {
+            let waited = self.waited[i];
+            if waited.owner.0 == owner.0 {
+                proof {
+                    first_at(*self, i as int);
+                }
+                return within(waited.first, now, lease);
+            }
+            i += 1;
+        }
+        let ghost before = *self;
+        self.waited.push(Waited { owner, first: now });
+        proof {
+            let after = self.waited_seq();
+            let n = before.waited_seq().len() as int;
+            assert(after[n] == (Waited { owner, first: now }));
+            assert forall|a: int, b: int|
+                0 <= a < after.len() && 0 <= b < after.len() && a != b implies (
+            #[trigger] after[a]).owner != (#[trigger] after[b]).owner by {
+                if a < n {
+                    assert(after[a] == before.waited@[a]);
+                }
+                if b < n {
+                    assert(after[b] == before.waited@[b]);
+                }
+            }
+            first_at(*self, n);
+            assert(before.first_waited(owner) is None);
+            assert forall|o: OwnerId| (#[trigger] before.first_waited(o)) is Some implies self.first_waited(
+                o,
+            ) == before.first_waited(o) by {
+                let k = choose|k: int| 0 <= k < n && (#[trigger] before.waited_seq()[k]).owner == o;
+                assert(after[k] == before.waited_seq()[k]);
+                first_at(before, k);
+                first_at(*self, k);
+            }
+        }
+        within(now, now, lease)
     }
 
     /// Whether the slot `owner` holds is spent.
@@ -514,6 +633,7 @@ impl Turns {
         ensures
             final(self).inv(),
             final(self).cap() == old(self).cap(),
+            final(self).waited_seq() == old(self).waited_seq(),
             final(self).waiting_seq() == old(self).waiting_seq(),
             old(self).out_of_time(owner, now, lease) ==> !held && *final(self) == *old(self),
             !old(self).out_of_time(owner, now, lease) ==> final(self).held_seq() == restamped(
@@ -538,6 +658,7 @@ impl Turns {
         ensures
             final(self).inv(),
             final(self).cap() == old(self).cap(),
+            final(self).waited_seq() == old(self).waited_seq(),
             final(self).waiting_seq() == old(self).waiting_seq(),
             final(self).held_seq() == restamped(old(self).held_seq(), owner, Some(now), false),
             held == old(self).holds(owner),
@@ -551,6 +672,7 @@ impl Turns {
         ensures
             final(self).inv(),
             final(self).cap() == old(self).cap(),
+            final(self).waited_seq() == old(self).waited_seq(),
             final(self).waiting_seq() == old(self).waiting_seq(),
             final(self).held_seq() == restamped(old(self).held_seq(), owner, at, working),
             held == old(self).holds(owner),
@@ -615,6 +737,7 @@ impl Turns {
         ensures
             final(self).inv(),
             final(self).cap() == old(self).cap(),
+            final(self).waited_seq() == old(self).waited_seq(),
             final(self).held_seq() == picked(
                 old(self).held_seq(),
                 other_mask(old(self).held_seq(), owner),
@@ -750,6 +873,7 @@ impl Turns {
         ensures
             final(self).inv(),
             final(self).cap() == old(self).cap(),
+            final(self).waited_seq() == old(self).waited_seq(),
             final(self).free() >= old(self).free(),
             forall|i: int|
                 0 <= i < final(self).held_seq().len() ==> (
@@ -822,6 +946,29 @@ impl Turns {
             }
         }
     }
+}
+
+/// The first wait at `i` is the one its owner has.
+proof fn first_at(turns: Turns, i: int)
+    requires
+        turns.inv(),
+        0 <= i < turns.waited_seq().len(),
+    ensures
+        turns.first_waited(turns.waited_seq()[i].owner) == Some(turns.waited_seq()[i].first),
+{
+    let s = turns.waited_seq();
+    let owner = s[i].owner;
+    let k = choose|k: int| 0 <= k < s.len() && (#[trigger] s[k]).owner == owner;
+    assert(0 <= k < s.len() && s[k].owner == owner);
+    assert(k == i);
+}
+
+/// Whether `now` is within [`FORGIVEN_LEASES`] of `first`.
+fn within(first: Millis, now: Millis, lease: Millis) -> (result: bool)
+    ensures
+        result == (since_first(first, now) < FORGIVEN_LEASES * lease.0),
+{
+    now.0.saturating_sub(first.0) / FORGIVEN_LEASES < lease.0
 }
 
 } // verus!

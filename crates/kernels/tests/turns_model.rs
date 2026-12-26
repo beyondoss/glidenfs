@@ -21,7 +21,7 @@
 //! or has waited past [`BOUND`].
 use glidenfs_kernels::{
     ownership::{Millis, OwnerId, Principal},
-    turns::{HOLD_LEASES, Turns},
+    turns::{FORGIVEN_LEASES, HOLD_LEASES, Turns},
 };
 use stateright::{Checker, Model, Property};
 use std::collections::BTreeMap;
@@ -204,4 +204,95 @@ fn a_renewed_holder_is_taken_back() {
     assert_eq!(turns.stale(Millis(end), LEASE), [owner(1)]);
     assert!(!turns.claim(owner(1), Principal(1), Millis(end), LEASE));
     assert!(!turns.work(owner(1), Millis(end), LEASE));
+}
+
+/// The lease of [`Twins`]: one unit, so that forgiveness ends within it.
+const TWIN_LEASE: Millis = Millis(1);
+
+/// Two owners of one sandbox, which has one slot between them (audit 13 L13-3,
+/// C13-2). Either asks, finishes or does neither, in any order, so one can take
+/// every turn. Time passing drops what has been held for a lease.
+struct Twins;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Pair {
+    turns: Turns,
+    now: u64,
+    /// When each was first refused, by the model's own count.
+    first: [Option<u64>; 2],
+    broken: bool,
+    /// The last ask was of one whose sibling had the slot.
+    behind_sibling: Option<bool>,
+}
+
+impl Model for Twins {
+    type State = Pair;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<Pair> {
+        vec![Pair {
+            turns: Turns::new(1),
+            now: 0,
+            first: [None; 2],
+            broken: false,
+            behind_sibling: None,
+        }]
+    }
+
+    fn actions(&self, w: &Pair, actions: &mut Vec<Action>) {
+        if w.now > FORGIVEN_LEASES * TWIN_LEASE.0 + 1 {
+            return;
+        }
+        for n in 0..2 {
+            actions.extend([Action::Ask(n), Action::Finish(n)]);
+        }
+        actions.push(Action::Tick);
+    }
+
+    fn next_state(&self, w: &Pair, action: Action) -> Option<Pair> {
+        let mut next = w.clone();
+        next.behind_sibling = None;
+        let now = Millis(w.now);
+        match action {
+            Action::Ask(n) => {
+                if !next.turns.claim(owner(n), Principal(1), now, TWIN_LEASE) {
+                    let sibling = next.turns.held().iter().any(|t| t.owner != owner(n));
+                    let forgiven = next.turns.forgive(owner(n), now, TWIN_LEASE);
+                    let first = *next.first[usize::from(n)].get_or_insert(w.now);
+                    next.broken |= forgiven != (w.now < first + FORGIVEN_LEASES * TWIN_LEASE.0);
+                    next.behind_sibling = sibling.then_some(forgiven);
+                }
+            }
+            Action::Finish(n) => next.turns.release(owner(n)),
+            Action::Tick => {
+                next.now += 1;
+                for stale in next.turns.stale(Millis(next.now), TWIN_LEASE) {
+                    next.turns.release(stale);
+                }
+            }
+            Action::Work(_) | Action::Renew(_) | Action::End(_) => return None,
+        }
+        (next != *w).then_some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always(
+                "a waiting owner is forgiven for so long from its first wait, and no longer",
+                |_, w: &Pair| !w.broken,
+            ),
+            Property::sometimes("one behind its sibling is forgiven", |_, w: &Pair| {
+                w.behind_sibling == Some(true)
+            }),
+            Property::sometimes("one behind its sibling is counted", |_, w: &Pair| {
+                w.behind_sibling == Some(false)
+            }),
+        ]
+    }
+}
+
+#[test]
+fn a_sibling_keeps_no_owner_forgiven() {
+    let checker = Twins.checker().spawn_bfs().join();
+    checker.assert_properties();
 }
