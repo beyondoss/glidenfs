@@ -196,6 +196,10 @@ impl Tree {
             if record.id.0 < MADE {
                 tree.next = tree.next.max(record.id.0 + 1);
             }
+            // Forgotten under an earlier worker: kept, as it kept them.
+            if record.lookups == 0 && record.id != ROOT {
+                tree.kept.insert(record.id);
+            }
             tree.hold(slot, record);
         }
         Ok(tree)
@@ -737,17 +741,34 @@ impl Tree {
         })
     }
 
-    /// FORGET left `node` here: count it. Past [`KEPT_MOST`] they are swept,
-    /// and a folder that loses a name so is listed again when next looked in.
+    /// FORGET left `node` unused: keep it, so that a file handle of it opens,
+    /// and count it. One with no name left is dropped. Past [`KEPT_MOST`] they
+    /// are swept, and a folder that loses a name so is listed again when next
+    /// looked in.
     pub fn keep_forgotten(&mut self, node: NodeId) -> Result<()> {
         let known = self.nodes.get(&node);
-        if known.is_some_and(|known| self.unused(node, known)) {
+        if let Some(known) = known.filter(|known| self.unused(node, known)) {
+            if known.now.links == 0 {
+                self.evict(node)?;
+                return Ok(());
+            }
             self.kept.insert(node);
             if self.kept.len() > KEPT_MOST {
                 self.sweep(None)?;
             }
         }
         Ok(())
+    }
+
+    /// Whether `node` is kept after FORGET.
+    pub fn is_kept(&self, node: NodeId) -> bool {
+        self.kept.contains(&node)
+    }
+
+    /// The server's handle of a node whose id was counted here, not made from
+    /// the log: it has had it since its first reply.
+    pub fn counted_handle(&self, node: NodeId) -> Option<Handle> {
+        (node.0 < MADE).then(|| self.handle(node)).flatten()
     }
 
     /// Whether `node` may be forgotten: not one the kernel knows, a program

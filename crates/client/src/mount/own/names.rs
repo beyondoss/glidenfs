@@ -65,14 +65,15 @@ impl Mount {
     }
 
     /// The reply that names `node` to the kernel, its lookup count raised.
-    pub(super) fn entry(&self, state: &mut State, node: NodeId) -> Result<[u8; 128], Step> {
+    pub(in crate::mount) fn entry(&self, state: &mut State, node: NodeId) -> Result<[u8; 128], Step> {
         let attr = state
             .tree
             .attr(node)
             .ok_or_else(|| Step::fail(Errno::STALE))?;
         state.tree.looked_up(node)?;
         let valid = self.lent(state, node);
-        Ok(reply::entry(node.0, 0, valid, &stat(node, &attr)))
+        let generation = self.generation(state, node);
+        Ok(reply::entry(node.0, generation, valid, &stat(node, &attr)))
     }
 
     fn attributes_of(&self, node: NodeId) -> Owned {

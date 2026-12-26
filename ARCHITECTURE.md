@@ -2513,9 +2513,18 @@ do not read them twice; it is the one lock held over the network.
 - **Access times are not kept for reads.** The guest's kernel never moves the
   atime of a FUSE file, and a read answered from its pages sends no request.
   `utimes` sets one.
-- **`open_by_handle_at` can answer `ESTALE`.** A handle opens only while the
-  guest kernel still has the file in its cache: the mount does not offer to find
-  a file again by number (`FUSE_EXPORT_SUPPORT`), so it cannot be re-exported.
+- **A file handle does not outlive its mount.** `open_by_handle_at` finds a
+  file the guest kernel has forgotten (`FUSE_EXPORT_SUPPORT`: a LOOKUP of `.`
+  by node id, answered as GETATTR is, lent folder or not), and after a lent
+  folder went back. It answers `ESTALE` after an unmount and mount, where the
+  Linux client opens the file, and once the node is no longer known: a FUSE
+  handle holds 96 bits, too few for the server's 128-bit filehandle, so it
+  names the client's node. The handle's generation is the mount's name, with
+  bits of the server's filehandle for a node the server named, so a handle of
+  another mount, export or earlier mount never opens another file. A forgotten
+  node is kept until 65,536 are
+  ([`KEPT_MOST`](crates/client/src/tree/mod.rs)), each a record in the memory
+  file and its names in the guest's memory; then all unused ones are dropped.
 - **Locks are not listed in `/proc/locks`.** The client takes `flock` and
   `fcntl` locks itself, so that they hold against other sandboxes, and the
   guest's kernel keeps no record of its own.

@@ -30,9 +30,11 @@ use std::time::Duration;
 /// elsewhere is never seen. `AUTO_INVAL_DATA` has it drop pages when the size
 /// or mtime we report moved, and ask before a read once attributes expire.
 /// `HANDLE_KILLPRIV_V2` saves a round trip before every write and leaves
-/// [`privileges`](crate::privileges) to us.
+/// [`privileges`](crate::privileges) to us. `EXPORT_SUPPORT` has it look a
+/// node up by id (the name `.`) for a file handle whose file it has forgotten.
 pub const INIT_FLAGS: u32 = flag::ASYNC_READ
     | flag::AUTO_INVAL_DATA
+    | flag::EXPORT_SUPPORT
     | flag::POSIX_LOCKS
     | flag::FLOCK_LOCKS
     | flag::HANDLE_KILLPRIV_V2;

@@ -17,6 +17,8 @@ mod full;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
+#[path = "lent/handles.rs"]
+mod handles;
 #[path = "lent/kept.rs"]
 mod kept;
 #[path = "lent/left.rs"]
@@ -698,7 +700,7 @@ const SHARDS: [&[&str]; 4] = [
         "loaded",
         "unplaced",
     ],
-    &["stale", "silence", "locked", "names", "crossed"],
+    &["stale", "silence", "locked", "names", "crossed", "handles"],
     &[
         "signalled",
         "left",
@@ -922,6 +924,9 @@ fn parent() -> io::Result<()> {
         rare::run(&dir, "names", server.id())?;
         unmounted(&dir, "k", k)?;
     }
+    if wanted("handles") {
+        handles::run(&dir, &server)?;
+    }
     if wanted("locked") {
         let way = through(server.address(), dir.join("cut"))?;
         let l = mounted(&dir, "l", way)?;
@@ -1038,6 +1043,7 @@ fn main() -> io::Result<()> {
         Ok("writer") => waiting::program(&dir()?),
         Ok("waiting") => waiting::run(&dir()?),
         Ok("kept") => kept::run(&dir()?),
+        Ok("handles") => handles::program(&dir()?),
         _ if guest::is_init() => guest::init(|| {
             Command::new("ip")
                 .args(["link", "set", "lo", "up"])
