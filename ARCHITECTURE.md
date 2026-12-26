@@ -2856,8 +2856,11 @@ them for the programs of one machine; here the mount does
 
 **Holes of a lent file** take no blocks in `du`. The client counts a write's
 blocks until the server says (`tree/effect.rs`): exact for a file with no hole
-and for what is written past the end; a block of a sparse file written twice
-counts twice, never past the length. `SEEK_HOLE` and `SEEK_DATA` see one run of
+and for what is written past the end. In a file with holes it can be too high:
+a block written twice counts twice, and a cut does not take off the blocks cut,
+never past the length. It then falls when the server's figure is shown. Exact
+would need a map of each file's blocks, which the client does not keep.
+`fallocate` and hole punching are not offered. `SEEK_HOLE` and `SEEK_DATA` see one run of
 data, lent or not, as with the Linux client on NFSv4.1.
 
 ## Client FUSE transport

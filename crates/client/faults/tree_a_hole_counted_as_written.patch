@@ -1,5 +1,6 @@
 The hole a write past the end leaves is counted as written: du of a sparse lent file is its length.
 client: tree::tests::a_hole_takes_no_blocks
+lent: sparse
 diff --git a/crates/client/src/tree/effect.rs b/crates/client/src/tree/effect.rs
 --- a/crates/client/src/tree/effect.rs
 +++ b/crates/client/src/tree/effect.rs
