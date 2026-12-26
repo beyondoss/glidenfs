@@ -115,9 +115,10 @@ impl Mount {
         if self.client.local(OpenId(file)).is_none() {
             return self.to_server_after_all(asked, Subject::Object(asked.node));
         }
+        let closing = self.closing(asked);
         let handle = handle_in(&self.owner.state(), asked.node);
         let held = self.held_here(asked.node, &handle, LockOwner(owner), range(lock));
-        if held.is_some() && self.closing(asked) {
+        if held.is_some() && closing {
             return Err(Step::Again);
         }
         let answer = answered(lock, held);
@@ -156,6 +157,7 @@ impl Mount {
             self.release_of(node, owner, range(lock))?;
             return Ok(Some(Reply::Data(Vec::new())));
         }
+        let closing = self.closing(asked);
         // Checked and recorded under one lock, so that two owners cannot both
         // find the range free, and nothing is added to what is being adopted.
         let mut state = self.owner.state();
@@ -169,6 +171,9 @@ impl Mount {
             .in_the_way(node, &handle, owner, range(lock))
             .is_empty()
         {
+            if closing {
+                return Err(Step::Again);
+            }
             let want = Want {
                 owner,
                 node,

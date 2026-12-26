@@ -332,7 +332,8 @@ impl Mount {
         crate::sync::lock(&self.programs).wait(unique, want, holders)
     }
 
-    /// What a `setlk` answers while the lock it `want`s is held.
+    /// What a `setlk` answers while the lock it `want`s is held, with no
+    /// RELEASE on its way when that was found ([`Mount::closing`]).
     pub(super) fn refused(
         &self,
         asked: &Asked<'_, '_>,
@@ -340,9 +341,6 @@ impl Mount {
         flock: bool,
         wait: bool,
     ) -> Handled {
-        if self.closing(asked) {
-            return Err(Step::Again);
-        }
         if !wait {
             return Ok(Reply::Fail(Errno::AGAIN));
         }
@@ -362,6 +360,7 @@ impl Mount {
         lock: Lock,
     ) -> Handled {
         let (id, owner) = (OpenId(file), LockOwner(owner));
+        let closing = self.closing(asked);
         // This mount's own first, as the Linux NFS client asks its kernel
         // before the server: only those have a process to name.
         // Without the owner's lock, which every call of a lent folder takes.
@@ -375,7 +374,7 @@ impl Mount {
             let theirs = self.client.test_lock(id, owner, range(lock))?;
             held = theirs.map(|theirs| (theirs, 0));
         }
-        if held.is_some() && self.closing(asked) {
+        if held.is_some() && closing {
             return Err(Step::Again);
         }
         Ok(Reply::Data(reply::lock(answered(lock, held)).to_vec()))
@@ -409,6 +408,7 @@ impl Mount {
             asked.once.unlock(id, owner, range(lock))?;
             return Ok(Reply::Data(Vec::new()));
         }
+        let closing = self.closing(asked);
         match asked.once.lock(id, owner, range(lock)) {
             Ok(()) => {
                 crate::sync::lock(&self.programs).locked(file, owner, lock.pid);
@@ -420,6 +420,9 @@ impl Mount {
                 })
             }
             Err(nfs::Error::Status { status, .. }) if status == glidenfs_wire::status::DENIED => {
+                if closing {
+                    return Err(Step::Again);
+                }
                 let want = Want {
                     owner,
                     node: asked.node,

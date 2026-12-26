@@ -481,6 +481,9 @@ impl Mount {
     /// held: a lock found in the way then is not believed, and is asked about
     /// again. Only an earlier one counts, so closes that follow cannot put a
     /// call off for ever.
+    ///
+    /// Asked before the lock is looked for, never after: a RELEASE may end and
+    /// be answered in between, and what was found would then be believed.
     fn closing(&self, asked: &Asked<'_, '_>) -> bool {
         let releases = lock(&self.releases);
         let mut earlier = releases.range(..asked.unique);

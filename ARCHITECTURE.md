@@ -2764,7 +2764,8 @@ them for the programs of one machine; here the mount does
   says so; FUSE sends it in the background. So the client does not believe a
   lock is in the way while a RELEASE of that file sent before the question is
   unanswered (`Mount::closing`): F_GETLK and a lock that does not wait are
-  asked again. Two cases remain. The kernel holds a RELEASE back, unnumbered,
+  asked again. It looks for such a RELEASE before it looks for the lock: one
+  answered in between would otherwise leave an old answer believed. Two cases remain. The kernel holds a RELEASE back, unnumbered,
   while `max_background` (64) background requests are out, and one reader may
   take the question in the instant before another has noted the RELEASE. Either
   says a lock is held that is about to end, never the reverse. Another sandbox
