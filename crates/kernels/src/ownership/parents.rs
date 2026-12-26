@@ -2,17 +2,175 @@
 //!
 //! Only a file with one name is remembered; a link, or a remove or rename of a
 //! file with more names, makes it not known. Not known is the empty chain,
-//! which may be in any folder: all that others were lent is taken back.
+//! which may be in any folder: all that others were lent is taken back, but
+//! for the grants whose index ([`places`]) says the file is not under them.
 //!
 //! Whether an owner's own change of a file's data may run under a grant is
 //! another question ([`reach`]): a file with two names is in no one folder for
 //! others, and still the holder's to write where it reached it.
+#![allow(
+    clippy::indexing_slicing,
+    clippy::ptr_arg,
+    reason = "Verus proves every index in bounds and reads `Vec` directly"
+)]
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
 use super::Node;
+#[cfg(verus_keep_ghost)]
+use super::NodeId;
+#[cfg(verus_keep_ghost)]
+use super::OwnerId;
+#[cfg(verus_keep_ghost)]
+use super::covers;
+#[cfg(verus_keep_ghost)]
+use super::server::in_the_way;
+use super::server::{Grant, prefix};
 
 verus! {
+
+/// What the index of one grant says of a file. A complete index names every
+/// object under the grant's folder; that is the shell's to keep.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Indexed {
+    pub complete: bool,
+    pub holds: bool,
+}
+
+/// Whether the file must be taken to lie under the grant.
+pub open spec fn needs(index: Indexed) -> bool {
+    !index.complete || index.holds
+}
+
+pub open spec fn placed(places: Seq<Node>, node: Seq<NodeId>) -> bool {
+    exists|k: int| 0 <= k < places.len() && (#[trigger] places[k])@ == node
+}
+
+pub open spec fn needed_at(grants: Seq<Grant>, index: Seq<Indexed>, node: Seq<NodeId>) -> bool {
+    exists|i: int|
+        0 <= i < grants.len() && needs(#[trigger] index[i]) && grants[i].node@ == node
+}
+
+pub open spec fn all_need(index: Seq<Indexed>) -> bool {
+    forall|i: int| 0 <= i < index.len() ==> needs(#[trigger] index[i])
+}
+
+/// The places an access to `chain` is asked at, `index` saying for each grant
+/// whether the file is under it. A known chain is itself. A file with no known
+/// folder is at the folders of the grants that may hold it, and nowhere else;
+/// with no grant ruled out it stays the empty chain.
+pub fn places(chain: Node, grants: &Vec<Grant>, index: &Vec<Indexed>) -> (result: Vec<Node>)
+    requires
+        index@.len() == grants@.len(),
+    ensures
+        chain@.len() > 0 || all_need(index@) ==> result@.len() == 1 && result@[0]@ == chain@,
+        chain@.len() == 0 && !all_need(index@) ==> (forall|i: int|
+            0 <= i < grants@.len() && needs(#[trigger] index@[i]) ==> placed(
+                result@,
+                grants@[i].node@,
+            )) && forall|k: int|
+            0 <= k < result@.len() ==> needed_at(grants@, index@, (#[trigger] result@[k])@),
+{
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < index.len()
+        invariant
+            i <= index.len(),
+            all == forall|k: int| 0 <= k < i ==> needs(#[trigger] index@[k]),
+        decreases index.len() - i,
+    {
+        if index[i].complete && !index[i].holds {
+            all = false;
+        }
+        i += 1;
+    }
+    let mut result: Vec<Node> = Vec::new();
+    if chain.len() > 0 || all {
+        result.push(chain);
+        return result;
+    }
+    let mut i: usize = 0;
+    while i < grants.len()
+        invariant
+            i <= grants.len(),
+            index@.len() == grants@.len(),
+            forall|k: int|
+                0 <= k < i && needs(#[trigger] index@[k]) ==> placed(result@, grants@[k].node@),
+            forall|k: int|
+                0 <= k < result@.len() ==> needed_at(grants@, index@, (#[trigger] result@[k])@),
+        decreases grants.len() - i,
+    {
+        if !index[i].complete || index[i].holds {
+            let node = prefix(&grants[i].node, grants[i].node.len());
+            assert(node@ =~= grants@[i as int].node@);
+            let ghost before = result@;
+            result.push(node);
+            assert(result@[before.len() as int]@ == grants@[i as int].node@);
+            assert forall|k: int| 0 <= k <= i && needs(#[trigger] index@[k]) implies placed(
+                result@,
+                grants@[k].node@,
+            ) by {
+                if k < i {
+                    let at = choose|at: int|
+                        0 <= at < before.len() && (#[trigger] before[at])@ == grants@[k].node@;
+                    assert(result@[at] == before[at]);
+                }
+            }
+            assert forall|k: int| 0 <= k < result@.len() implies needed_at(
+                grants@,
+                index@,
+                (#[trigger] result@[k])@,
+            ) by {
+                if k < before.len() {
+                    assert(result@[k] == before[k]);
+                } else {
+                    assert(needs(index@[i as int]));
+                }
+            }
+        }
+        i += 1;
+    }
+    result
+}
+
+/// One owner of a file at a time, a file with no known folder included: once
+/// the access is admitted at its [`places`] (no grant of `after` in the way of
+/// any, as `server::step` ensures of `Admit`), every grant still there whose
+/// folder may hold the file is the asker's own.
+pub proof fn no_owner_left(
+    grants: Seq<Grant>,
+    index: Seq<Indexed>,
+    asked: Seq<Node>,
+    after: Seq<Grant>,
+    who: OwnerId,
+    i: int,
+)
+    requires
+        index.len() == grants.len(),
+        0 <= i < grants.len(),
+        needs(index[i]),
+        after.contains(grants[i]),
+        all_need(index) ==> asked.len() == 1 && asked[0]@.len() == 0,
+        !all_need(index) ==> placed(asked, grants[i].node@),
+        forall|g: int, t: int|
+            0 <= g < after.len() && 0 <= t < asked.len() ==> !in_the_way(
+                #[trigger] after[g],
+                who,
+                (#[trigger] asked[t])@,
+                false,
+            ),
+    ensures
+        grants[i].owner == who,
+{
+    let g = choose|g: int| 0 <= g < after.len() && after[g] == grants[i];
+    if all_need(index) {
+        assert(!in_the_way(after[g], who, asked[0]@, false));
+    } else {
+        let t = choose|t: int| 0 <= t < asked.len() && (#[trigger] asked[t])@ == grants[i].node@;
+        assert(!in_the_way(after[g], who, asked[t]@, false));
+        assert(covers(grants[i].node@, grants[i].node@));
+    }
+}
 
 /// What an access to a file touches, from its count of names and the folder
 /// chain remembered for it.

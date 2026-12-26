@@ -134,6 +134,8 @@ pub struct Scenario {
     pub calm: bool,
     /// The server does not know which folder the plain client's file is in.
     pub unplaced: bool,
+    /// Every grant's index is complete and true.
+    pub indexed: bool,
     /// One holder and nobody else wants anything: nothing of its own takes
     /// anything back, and it keeps what it is lent.
     pub alone: bool,
@@ -207,6 +209,7 @@ pub const NOTHING: Scenario = Scenario {
     days: 0,
     calm: false,
     unplaced: false,
+    indexed: false,
     alone: false,
     long_moves: false,
     raced: false,

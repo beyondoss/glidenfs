@@ -222,6 +222,7 @@ impl Volume {
                 let (object, pin) = first()?;
                 let (into, dir) = Self::folder(second()?)?;
                 disk::entry::link(&server, &pin, &dir, name)?;
+                Self::indexed(lent, &pin)?;
                 Self::linked(lent, object, into);
                 Self::dated(lent, &dir)?;
             }
@@ -256,7 +257,10 @@ impl Volume {
             Ok(()) | Err(Errno::NOENT) => lent.made.dropped(id),
             Err(e) => return Err(e.into()),
         }
-        if let Some((object, links)) = taken {
+        if let Some((object, links, inode)) = taken {
+            if links == 1 {
+                lent.owners.index_remove(lent.grant, inode)?;
+            }
             let dir = self.identify(dir)?.id;
             let last = links == 1;
             lent.moved.push(Moved::Name { dir, object, last });
@@ -303,7 +307,7 @@ impl Volume {
         let over = self.shown(to, new)?;
         let id = self.identify(moved.try_clone()?)?.id;
         disk::entry::rename(&server, (from, old), (to, new), RenameFlags::empty())?;
-        if let Some((over, links)) = over.filter(|(over, _)| *over != id) {
+        if let Some((over, links, _)) = over.filter(|(over, ..)| *over != id) {
             Self::unnamed(lent, over, *into);
             lent.moved.push(Moved::Name {
                 dir: *into,
@@ -322,11 +326,12 @@ impl Volume {
     }
 
     /// The object `name` shows in `dir`, if any, and how many names it has.
-    fn shown(&self, dir: &File, name: &[u8]) -> Result<Option<(ObjectId, u64)>> {
+    fn shown(&self, dir: &File, name: &[u8]) -> Result<Option<(ObjectId, u64, u64)>> {
         match disk::server::lookup(&AsServer::server(), dir, name, None) {
             Ok(pin) => {
-                let links = Self::metadata(&pin)?.nlink();
-                Ok(Some((self.identify(pin)?.id, links)))
+                let metadata = Self::metadata(&pin)?;
+                let (links, inode) = (metadata.nlink(), metadata.ino());
+                Ok(Some((self.identify(pin)?.id, links, inode)))
             }
             Err(NOENT) => Ok(None),
             Err(e) => Err(e),
@@ -343,7 +348,14 @@ impl Volume {
         into: ObjectId,
     ) -> Result<()> {
         Self::unnamed(lent, id, out);
-        if Self::metadata(pin)?.nlink() == 1 {
+        let metadata = Self::metadata(pin)?;
+        // A folder that moves while its grant is being walked takes what is
+        // below it past the walk.
+        if metadata.is_dir() {
+            lent.owners.index_folder_moved(lent.grant)?;
+        }
+        Self::indexed(lent, pin)?;
+        if metadata.nlink() == 1 {
             let stamp = lent.owners.parents.stamp();
             lent.owners.parents.remember(id, into, stamp);
         }
@@ -351,6 +363,12 @@ impl Volume {
             .reached
             .found(OwnerId(lent.owner), id, (lent.grant, into));
         Ok(())
+    }
+
+    /// What `pin` shows has a name under the grant.
+    fn indexed(lent: &Lent<'_>, pin: &File) -> Result<()> {
+        let inode = Self::metadata(pin)?.ino();
+        lent.owners.index_add(lent.grant, inode)
     }
 
     /// `file` has another name in `into`: it is in no one folder.
@@ -388,10 +406,13 @@ impl Volume {
             }
             None => disk::server::unlink(&server, dir, name, AtFlags::empty())?,
         }
-        if let Some((object, links)) = taken {
+        if let Some((object, links, inode)) = taken {
             Self::unnamed(lent, object, *folder);
             // A kept file still has its hidden name.
             let last = keep.is_none() && (directory || links == 1);
+            if last {
+                lent.owners.index_remove(lent.grant, inode)?;
+            }
             lent.moved.push(Moved::Name {
                 dir: *folder,
                 object,
@@ -409,6 +430,7 @@ impl Volume {
         folder: ObjectId,
         id: u64,
     ) -> Result<ObjectId> {
+        Self::indexed(lent, &pin)?;
         let Pinned { file, id: made, .. } = self.identify(pin)?;
         let pin = data::Descriptor::pin(file);
         lent.owners
@@ -722,6 +744,7 @@ impl Volume {
         }
         lent.owners.parents.forget(object);
         lent.made.kept(id, object);
+        Self::indexed(lent, &pin)?;
         Ok(())
     }
 }

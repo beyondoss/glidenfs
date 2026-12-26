@@ -1004,3 +1004,29 @@ fn a_recalled_grant_takes_write_backs_and_waits_for_them() {
     let (_, tell) = step(holder, Event::GiveBack { number }, over);
     assert_eq!(tell, holder::Tell::Release { number });
 }
+
+#[test]
+fn an_unknown_file_is_asked_only_where_an_index_may_hold_it() {
+    use glidenfs_kernels::ownership::{
+        GrantId, OwnerId, Principal,
+        parents::{Indexed, places},
+        server::Grant,
+    };
+    let grant = |n: u64| Grant {
+        number: GrantId(n),
+        owner: OwnerId(u128::from(n)),
+        principal: Principal::default(),
+        node: vec![NodeId(1), NodeId(n)],
+    };
+    let grants = vec![grant(2), grant(3), grant(4)];
+    let index = |complete, holds| Indexed { complete, holds };
+    let some = vec![index(true, false), index(true, true), index(false, false)];
+    assert_eq!(
+        places(Vec::new(), &grants, &some),
+        [grants[1].node.clone(), grants[2].node.clone()]
+    );
+    let none = vec![index(false, false); 3];
+    assert_eq!(places(Vec::new(), &grants, &none), [Vec::new()]);
+    let known = vec![NodeId(1), NodeId(9)];
+    assert_eq!(places(known.clone(), &grants, &some), [known]);
+}

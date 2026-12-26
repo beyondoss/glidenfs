@@ -2208,7 +2208,8 @@ last name goes; what to do with an id that has no place.
 [`valid`](crates/kernels/src/ownership/valid.rs): how much of the server's copy
 of a file with unsent changes still counts, computed from the log.
 [`parents`](crates/kernels/src/ownership/parents.rs): a file's folder is
-remembered only while it has one name; otherwise everything lent is taken back.
+remembered only while it has one name; otherwise every grant that may hold it
+is taken back.
 Where an owner may change a file is a second memory, per owner and grant: the
 folders its log made, moved or linked it in, or its own LOOKUP found it in. A
 file with two names is written there and nowhere else. The newest two are kept.
@@ -2318,16 +2319,33 @@ then a listing is the server's and no attribute read is kept
 (`holder::changing`). Only a conflict, or an object whose
 chain is not kept, goes to the table or to a thread that may wait.
 
-**A file with no known folder costs every holder its grants.** A file with
-several names (hard links: a pnpm store, `cp -al`, `git clone --local`) is in
-no one folder, and neither is a file whose folder is no longer remembered (more
-than 262,144 files, `parents::FILES`). Any plain request on one, a read or a
-GETATTR included, takes back every grant of every other owner, waits until they
-are back, and leaves those places cooling. One sandbox that keeps asking about
-such a file keeps every other mount of the volume from being lent anything, for
-as long as it goes on. The server cannot narrow this by what each owner reached
-(`Reached`): that memory answers only whether an owner's change may run, and
-does not hold what a holder learnt by READDIR or GETATTR.
+**A file with no known folder** has several names (hard links: a pnpm store,
+`cp -al`, `git clone --local`) or a folder no longer remembered (more than
+262,144 files, `parents::FILES`). A plain request on one, a GETATTR included,
+takes back the grants whose folder may hold it
+([`parents::places`](crates/kernels/src/ownership/parents.rs), Verus:
+`no_owner_left`), told by an index of the inodes under each lent folder
+([`index.rs`](crates/glidenfs/src/owner/index.rs)). A grant without a complete
+index is taken back as if the file were in it.
+
+* **When.** No walk until the volume is first asked about such a file; that
+  request is as without indexes. After it, a grant's folder is walked once, the
+  first 16,384 names before GRANT is answered and as many each second after.
+  Until a walk ends the grant is taken back, so a large folder under steady
+  traffic on such files may never be indexed.
+* **Cost.** A walk reads each folder's names (`getdents`); only a folder is
+  looked up and opened, no other file.
+* **Memory.** At most 229,376 inodes a grant (2,359,312 bytes) and 8 grants an
+  export (18,874,496 bytes), whatever the number of grants. Past either, the
+  grant has no index.
+* **Upkeep.** The holder's log adds what it makes, links, moves and keeps, and
+  removes a last name taken. A plain request of the holder's that gives a name,
+  or a folder its log moves during the walk, gives the index up for good.
+* **Order.** An index rules a grant out only once its walk has ended, so the
+  holder's first reach of a file cannot overlap a plain request admitted
+  without recall: a file the index lacks is not under the folder.
+* **What stays.** While such a request runs, no new folder is lent. Each asks
+  the table, not the copy of the grants, while another owner holds one.
 
 **What an APPLY looks up.** An object found to lie under the folder lent is kept
 for its owner ([`kept.rs`](crates/glidenfs/src/owner/kept.rs)), at most 64,

@@ -40,6 +40,19 @@ impl Ownership {
         }
     }
 
+    /// As if others kept contending for `node` alone: what is below it can
+    /// still be lent.
+    #[cfg(test)]
+    pub(crate) fn keep_from_lending_for_test(&self, node: glidenfs_kernels::ownership::Node) {
+        if let Ok(mut table) = lock(&self.table) {
+            table.server.cooled.push(Cooled {
+                node,
+                whole: false,
+                until: Millis(u64::MAX),
+            });
+        }
+    }
+
     /// Once a second.
     pub(crate) fn tick(&self, export: &Export) {
         let core = &export.core;
@@ -52,6 +65,7 @@ impl Ownership {
         if let Err(status) = self.look_over(core) {
             crate::report::report(format_args!("owners not looked over: {}", status.0));
         }
+        self.build_index(export, None);
     }
 
     /// Remove the hidden names of files nobody will ask for: their owner

@@ -36,6 +36,7 @@ pub(crate) mod applied;
 mod apply;
 mod calls;
 mod ends;
+pub(crate) mod index;
 mod kept;
 mod listing;
 mod looks;
@@ -48,6 +49,7 @@ pub(crate) mod rpc;
 mod store;
 pub(crate) mod touched;
 
+use index::Indexes;
 use kept::Kept;
 use looks::{Looks, View};
 use parents::{Parents, Reached};
@@ -142,6 +144,7 @@ pub(crate) struct Table {
     /// What each owner wrote that no sync covers yet.
     touched: HashMap<OwnerId, Touched>,
     kept: Kept,
+    pub(crate) indexes: Indexes,
     /// What the kernel asked to have made durable and nobody has taken yet.
     flushes: Vec<(OwnerId, Position)>,
     /// Owners whose log an earlier instance left and of which nothing has
@@ -222,6 +225,8 @@ pub(crate) struct Ownership {
     kept_blocks: AtomicU64,
     kept_inodes: AtomicU64,
     pub(crate) parents: Parents,
+    /// A file with no known folder has been asked about.
+    index_wanted: AtomicBool,
     pub(crate) reached: Reached,
     /// One lock per owner, taken through [`Self::log_of`].
     pub(crate) applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
@@ -270,6 +275,8 @@ pub(crate) struct Reach {
     pub(crate) taking: Vec<Node>,
     /// [`Ownership::moves_ended`] from before any of it was read.
     pub(crate) seen: u64,
+    /// The inodes of what has an empty chain among the above.
+    pub(crate) lost: Vec<u64>,
 }
 
 /// What a plain request holds while it runs.
@@ -502,6 +509,7 @@ impl Ownership {
             owed: HashSet::new(),
             touched: HashMap::new(),
             kept: Kept::default(),
+            indexes: Indexes::default(),
             flushes: Vec::new(),
             unreplayed,
             sleepers: HashMap::new(),
@@ -517,6 +525,7 @@ impl Ownership {
             kept_blocks: AtomicU64::new(kept_room.blocks),
             kept_inodes: AtomicU64::new(kept_room.inodes),
             parents: Parents::default(),
+            index_wanted: AtomicBool::new(false),
             reached: Reached::default(),
             applying: Mutex::default(),
             filesystem,
@@ -678,6 +687,7 @@ impl Ownership {
             .walks
             .retain(|number, _| server.grants.iter().any(|g| g.number.0 == *number));
         table.kept.retain(&server.grants);
+        table.indexes.retain(&server.grants);
         effects
     }
 
@@ -882,7 +892,19 @@ impl Ownership {
             unnamed,
             taking,
             seen,
+            lost,
         } = reach;
+        let unknown = touched
+            .iter()
+            .chain(&unnamed)
+            .chain(&moved)
+            .filter(|node| node.is_empty())
+            .count();
+        // Only with every unknown file told apart may a grant be ruled out.
+        let narrow = unknown > 0 && lost.len() >= unknown;
+        if unknown > 0 {
+            self.index_wanted.store(true, Ordering::Relaxed);
+        }
         if taking.is_empty() && self.looks.admit(pass, client, &touched)? {
             return Ok(true);
         }
@@ -903,10 +925,18 @@ impl Ownership {
                     if nodes.is_empty() || !admitted {
                         continue;
                     }
+                    let asked = if narrow && !stale {
+                        table.asked_at(who, nodes, &lost)
+                    } else {
+                        nodes.clone()
+                    };
+                    if asked.is_empty() {
+                        continue;
+                    }
                     let out = table.step(
                         Event::Access {
                             who,
-                            touched: nodes.clone(),
+                            touched: asked,
                             moves,
                             stale,
                         },

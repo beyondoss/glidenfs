@@ -581,6 +581,24 @@ fn unplaced() {
     check(scenario, &[LOCAL, SERVED]);
 }
 
+/// The same with every grant indexed: only the grant that may hold the file is
+/// taken back, and nobody is shown less than a holder had done.
+#[test]
+fn unplaced_indexed() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[At::E]],
+        files: [&[At::F], &[At::G]],
+        plain: &[Use::Read(At::F)],
+        unplaced: true,
+        indexed: true,
+        asked: 2,
+        writes: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, SERVED]);
+}
+
 /// A holder asks for a folder while a plain move of the one above it runs.
 #[test]
 fn running_move() {
