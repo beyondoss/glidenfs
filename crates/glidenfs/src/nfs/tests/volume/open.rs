@@ -340,7 +340,7 @@ fn create_with_mode(how: u32, access: u32, mode: u32, name: &[u8]) -> Result<Out
 // §18.4.3: "The createattrs field ... " gives the attributes of the new object,
 // whatever its type. In a set-group-id folder the host gives the folder's group
 // to every object made there; a member of that group keeps the bits it asks
-// (LTP mknod05, parity with nfsd).
+// (LTP mknod05, parity with nfsd); a folder has only the SGID it inherits.
 #[test]
 fn every_create_kind_keeps_the_mode_asked_and_takes_the_setgid_folders_group() -> std::io::Result<()>
 {
@@ -391,19 +391,34 @@ fn create_every_kind(mode: u32) -> Result<[(&'static str, Output); 7]> {
     ])
 }
 
-// RFC 8881 §6.2.4 defines MODE4_SGID. The host kernel drops it for a caller
-// who is not a member of the new object's group, here the set-group-id folder's,
-// and the kernel's rules are the export's, as with Linux nfsd (audit 10 L10-3).
-// The folder's group is made root's, of which the test process is no member.
-// A folder keeps the bit it inherited: inode(7), "directories created there
-// will also get the S_ISGID bit set", whoever makes them.
+// RFC 8881 §6.2.4 defines MODE4_SGID; the kernel's rules for it are the
+// export's, as with Linux nfsd, which passes the mode to the create and sets
+// none after it (`nfsd_create_setattr`: "Mode has already been set by file
+// creation"). For a folder, mkdir(2): "(mode & ~umask & 01777)", and "if the
+// directory containing the new file has the set-group-ID bit ... the new
+// directory will also have the S_ISGID bit set" (`vfs_mkdir` masks the mode to
+// S_IRWXUGO|S_ISVTX; `inode_init_owner`: "Directories are special, and always
+// inherit S_ISGID"). So the SGID asked never makes a folder setgid, and a
+// setgid parent makes it so whoever creates it. For what is not a folder the
+// SGID asked is dropped only in a setgid folder for a caller outside its group
+// (`mode_strip_sgid`, audit 10 L10-3). The server runs with umask 0, so this
+// runs in a child of its own that has it.
 #[test]
-fn every_create_kind_drops_a_setgid_asked_by_a_caller_outside_the_group() -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    assert!(
-        !rustix::process::geteuid().is_root(),
-        "needs an unprivileged server uid"
-    );
+fn every_create_kind_takes_setgid_as_linux_does() -> std::io::Result<()> {
+    crate::volume::unprivileged::run(
+        "nfs::tests::volume::open::every_create_kind_takes_setgid_as_linux_does",
+        || {
+            rustix::process::umask(rustix::fs::Mode::empty());
+            creates_outside_a_setgid_folders_group()
+                .and_then(|()| creates_in_a_plain_folder())
+                .map_err(|e| std::io::Error::other(format!("{e:?}")))
+        },
+    )
+}
+
+/// The folder's group is made root's, of which the test process is no member.
+fn creates_outside_a_setgid_folders_group() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new()?;
     // Before the group changes: a chmod by one outside it would drop the bit.
     fs::set_permissions(&f.root, fs::Permissions::from_mode(0o2777))?;
@@ -412,13 +427,29 @@ fn every_create_kind_drops_a_setgid_asked_by_a_caller_outside_the_group() -> Res
         .arg(&f.root)
         .status()?;
     assert!(chgrp.success(), "sudo chgrp 0 failed");
+    creates_end_as(&f, 0, 0o2750, 0o2750, 0o750)
+}
+
+fn creates_in_a_plain_folder() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new()?;
+    fs::set_permissions(&f.root, fs::Permissions::from_mode(0o777))?;
+    let own = rustix::process::getegid().as_raw();
+    creates_end_as(&f, own, 0o2750, 0o750, 0o2750)
+}
+
+/// Create every kind with `asked` in the export's root: each has `group`, the
+/// folder the mode `folder` and the others `other`.
+fn creates_end_as(f: &Fixture, group: u32, asked: u32, folder: u32, other: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     let mut p = f.caller(true)?;
-    for (name, create) in create_every_kind(0o2750)? {
+    for (name, create) in create_every_kind(asked)? {
         f.expect(&mut p, b"", &create, 0, name)?;
         let made = fs::symlink_metadata(f.root.join(name))?;
-        assert_eq!(made.gid(), 0, "{name}: group");
+        assert_eq!(made.gid(), group, "{name}: group");
+        // A symbolic link has no mode of its own.
         if !made.is_symlink() {
-            let mode = if name == "dir" { 0o2750 } else { 0o750 };
+            let mode = if name == "dir" { folder } else { other };
             assert_eq!(made.mode() & 0o7777, mode, "{name}: mode");
         }
     }
@@ -438,7 +469,13 @@ fn creates_in_a_setgid_folder(group: u32, mode: u32) -> Result<()> {
         assert_eq!(made.gid(), group, "{name}: group");
         // A symbolic link has no mode of its own.
         if !made.is_symlink() {
-            assert_eq!(made.mode() & 0o7777, mode, "{name}: mode");
+            // A folder has no set-ID bit but the SGID it inherits (mkdir(2)).
+            let expected = if name == "dir" {
+                mode & 0o1777 | 0o2000
+            } else {
+                mode
+            };
+            assert_eq!(made.mode() & 0o7777, expected, "{name}: mode");
         }
     }
     Ok(())
