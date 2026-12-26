@@ -106,3 +106,5 @@ owner_dropped_replay_unsaid
 owner_places_looked_again
 owner_held_not_looked_up
 create_dir_keeps_set_id
+bare_handle_by_inode_alone
+bare_handle_private_opened

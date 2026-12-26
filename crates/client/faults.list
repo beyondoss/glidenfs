@@ -61,3 +61,5 @@ client_a_lost_open_read_as_released
 restart_keeps_room
 client_a_failed_cut_refuses_a_lent_lock
 client_a_grace_is_only_sent_again
+client_a_served_ids_counted
+client_a_served_generation_names_the_mount

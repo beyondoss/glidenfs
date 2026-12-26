@@ -1,0 +1,13 @@
+A handle's generation is of the mount also where the id names the object: none opens after a remount.
+lent: handles
+--- a/crates/client/src/tree/served.rs
++++ b/crates/client/src/tree/served.rs
+@@ -43,7 +43,7 @@
+     /// For an id that says which object it is, 4 bytes of the server's check of
+     /// it, which every mount of the export is told alike.
+     pub fn check_of(&self, node: NodeId) -> Option<u32> {
+-        native(node)?;
++        native(node).filter(|_| false)?;
+         let [_, _, _, _, _, _, _, _, c0, c1, c2, c3, ..] = self.handle(node)?.0;
+         Some(u32::from_le_bytes([c0, c1, c2, c3]))
+     }

@@ -20,6 +20,16 @@ pub fn openable(inode: u32) -> (may: bool)
     inode >= FIRST_OPENABLE
 }
 
+/// Whether an inode and generation that carry no check (an 8-byte handle) may
+/// be asked of the helper: a file's inode, and a generation that names one use
+/// of it. ext4 takes generation 0 as any generation, so a guess of the inode
+/// alone would open it.
+pub fn bare_openable(inode: u32, generation: u32) -> (may: bool)
+    ensures may == (inode >= 11 && generation != 0),
+{
+    openable(inode) && generation != 0
+}
+
 /// Most lanes one volume's helper answers: one socket each and one request at
 /// a time on it, so no reply is ever matched across two.
 pub const MAX_LANES: usize = 16;

@@ -9,8 +9,10 @@
 //! death, never too low.
 mod effect;
 mod record;
+mod served;
 
 pub use record::Handle;
+pub use served::native;
 
 use crate::{
     cache,
@@ -312,26 +314,7 @@ impl Tree {
             !matches!(self.find(folder, name), Find::Node(node) if self.unanswered(node)),
             "a second node for a name whose create is unanswered"
         );
-        let id = match self.by_handle.get(&handle) {
-            Some(id) => *id,
-            None => {
-                let id = NodeId(self.next);
-                let record = NodeRecord {
-                    id,
-                    handle: Some(handle),
-                    parents: [folder, NodeId(0)],
-                    base: attr,
-                    laid: Position(0),
-                    lookups: 0,
-                    listings: 0,
-                    listed_under: 0,
-                    loss: Loss::None,
-                };
-                self.keep(record, spare)?;
-                self.next += 1;
-                id
-            }
-        };
+        let id = self.object(handle, attr, folder, spare)?;
         self.name(folder, name, id)?;
         Ok(id)
     }

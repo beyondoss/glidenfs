@@ -1,0 +1,18 @@
+An 8-byte handle is opened by its inode alone, so another generation and a reused number open.
+server: nfs::tests::volume::forged::a_bare_handle_opens_only_the_live_file_it_names
+--- a/crates/glidenfs/src/volume/handles.rs
++++ b/crates/glidenfs/src/volume/handles.rs
+@@ -50,8 +50,11 @@
+         let [i0, i1, i2, i3, g0, g1, g2, g3] = native;
+         let inode = u32::from_le_bytes([i0, i1, i2, i3]);
+         let generation = u32::from_le_bytes([g0, g1, g2, g3]);
+-        let opened = if bare_openable(inode, generation) {
+-            self.open_sealed(object::seal(&self.volume.identity_key, native)?)
++        let opened = if bare_openable(inode, 1) {
++            let any = [i0, i1, i2, i3, 0, 0, 0, 0];
++            let found = self.volume.reopen(&any)?;
++            let real = found.id.first_chunk().copied().unwrap_or(native);
++            self.open_sealed(object::seal(&self.volume.identity_key, real)?)
+         } else {
+             Err(STALE)
+         };

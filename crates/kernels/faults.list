@@ -196,3 +196,4 @@ mut_ownership_reload_keeps_table_room
 mut_ownership_wait_spends_room
 mut_turns_work_is_stale
 redo_ran_ignores_the_mark
+mut_bare_handle_any_generation

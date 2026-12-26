@@ -1,0 +1,13 @@
+An object the server named gets a counted id: its file handle dies with the mount.
+lent: handles
+--- a/crates/client/src/tree/served.rs
++++ b/crates/client/src/tree/served.rs
+@@ -23,7 +23,7 @@
+     let inode = u32::from_le_bytes([i0, i1, i2, i3]);
+     let generation = u32::from_le_bytes([g0, g1, g2, g3]);
+     let fits = inode < INODES && bare_openable(inode, generation);
+-    fits.then(|| NodeId(SERVED | u64::from(inode) << 32 | u64::from(generation)))
++    (fits && false).then(|| NodeId(SERVED | u64::from(inode) << 32 | u64::from(generation)))
+ }
+ 
+ /// The inode and generation `node` says it is, as an 8-byte handle.

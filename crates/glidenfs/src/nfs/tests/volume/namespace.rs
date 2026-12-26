@@ -24,8 +24,9 @@ fn sn_01_secinfo_no_name_parent_of_a_subdirectory_consumes_the_handle() -> Resul
 
 // RFC 8881 4.2.1 and 4.2.2: a filehandle is opaque up to NFS4_FHSIZE (128)
 // bytes, and "a server ... MUST return NFS4ERR_BADHANDLE" for one it did not
-// issue. This server issues 8-byte (pseudo-root) and 16-byte handles only, so
-// every other length up to 128 is BADHANDLE. XDR: nfs_fh4 is opaque<128>, so
+// issue. This server issues 16-byte handles and takes an 8-byte one (inode and
+// generation, from its own client), so every other length up to 128 is
+// BADHANDLE. XDR: nfs_fh4 is opaque<128>, so
 // 129 bytes is malformed (BADXDR, 15.1.1.1), whatever its content. A handle
 // the server issued is accepted.
 #[test]
@@ -40,7 +41,7 @@ fn putfh_rejects_impossible_handle_lengths() -> Result<()> {
     let root = f.handle_of(&mut p, b"")?;
     let mut noop = Output::default();
     noop.word(10); // GETFH: any operation that needs the filehandle
-    for len in [0, 3, 7, 9, 15, 17, 128] {
+    for len in [0, 3, 7, 9, 12, 15, 17, 128] {
         let got = f.at(&mut p, Place::Handle(&vec![0; len]), &noop)?.status;
         assert_eq!(got, BADHANDLE.0, "length {len}");
     }

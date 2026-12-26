@@ -1457,6 +1457,43 @@ it. A file is not: the volume is a file system of its own, so a file can leave
 `v000` only by the host's own doing, and a client that already holds its handle
 keeps reaching it.
 
+### A handle of inode and generation alone
+
+The mount client's `open_by_handle_at` after a remount has only the guest
+kernel's handle: no filehandle, and no room for one. Its node id says the
+object's inode and generation
+([`served`](crates/client/src/tree/served.rs)), and PUTFH also takes those 8
+bytes alone. The client then asks GETFH for the usual handle. Nothing is stored
+for this, and no list of handles given out is kept.
+
+Such a handle has no check, so anyone who can reach the export can make one.
+What it may open is judged by what it names:
+
+- **Another volume or export:** a volume is a file system of its own with its
+  own helper and process. An inode number names nothing outside it.
+- **The server's own files** (`private`: the key, the records, the keytab) are
+  on the same file system, owned by the private id, outside every export's
+  ids: refused as any object outside them is. `lost+found` holds only the
+  volume's own orphans.
+- **The volume root and ext4's own inodes** (below 11), and **generation 0**,
+  which ext4 takes as any generation, are never asked of the helper
+  ([`bare_openable`](crates/kernels/src/handle.rs), Verus).
+- **A removed file whose number was reused** has another generation, and one
+  with no name left is refused.
+- **A folder moved out of `v000`** is refused by the same containment proof as
+  for any folder handle. A file moved out by the host is not, as above.
+
+Every refusal is STALE, so it does not say whether a number is in use, and is
+counted as `bare_handle_stale`.
+
+What this gives up: a file inside the export can be reached without search
+permission on its folders, and without ever having been looked up, by guessing
+its 32-bit generation (ext4 draws it at random). Linux nfsd's handles carry no
+check either and give the same (`no_subtree_check`). The 16-byte handles keep
+their check. The file's own mode is still asked at OPEN, READ and WRITE, and a
+client that is root on AUTH_SYS could claim any user anyway
+([who a request is](#who-a-request-is)).
+
 ## Descriptors
 
 At start the server raises its soft `RLIMIT_NOFILE` to the hard limit and
@@ -2775,26 +2812,31 @@ them for the programs of one machine; here the mount does
 
 **What this mount does not do**, though the Linux NFS client does:
 
-- **A file handle does not outlive its mount.** `open_by_handle_at` finds a
-  file the guest kernel has forgotten (`FUSE_EXPORT_SUPPORT`: a LOOKUP of `.`
-  by node id, answered as GETATTR is, lent folder or not), and after a lent
-  folder went back. It answers `ESTALE` after an unmount and mount, where the
-  Linux client opens the file (a limit that stands, xfstests generic/477), and
-  once the node is no longer known: a FUSE
-  handle holds 96 bits, too few for the server's 128-bit filehandle, so it
-  names the client's node. The handle's generation is 32 bits: of the mount's
-  name, with bits of the server's filehandle for a node the server named. A
-  handle of another mount, export or earlier mount that names a node id used
-  here opens that node's file with a chance of about 1 in 2^32. The ids of
-  nodes made in a lent folder repeat after 1,024 losses in one mount, and a
-  handle from that far back can open another file. At most
-  8,192 forgotten nodes are kept
+- **A handle of a file made in a lent folder does not outlive its mount.**
+  `open_by_handle_at` finds any file the guest kernel has forgotten
+  (`FUSE_EXPORT_SUPPORT`: a LOOKUP of `.` by node id, answered as GETATTR is,
+  lent folder or not), and after a lent folder went back. A FUSE handle is a
+  64-bit node id and a 32-bit generation. For an object the server named, the
+  id is its inode and generation ([filehandles](#filehandles)), so the handle
+  also opens after an unmount and mount, and in another mount of the export
+  (xfstests generic/477). An object made in a lent folder is named by the
+  client before the server has it, and the guest kernel keeps that id for as
+  long as it knows the node: its handle answers `ESTALE` after a remount, where
+  the Linux client opens the file (a limit that stands, also for generic/477
+  when its files are made in a lent folder). Removing it needs inodes the
+  server makes in advance for a holder, which it does not do. The generation of
+  such a handle is 32 bits of the mount's name: a handle of another mount,
+  export or earlier mount that names a node id used here opens that node's
+  file with a chance of about 1 in 2^32. Ids made in a lent folder repeat after
+  1,024 losses in one mount, and a handle from that far back can open another
+  file. Inodes from 2^31 up (a volume of 32 TiB) get counted ids, with the same
+  limit. At most 8,192 forgotten nodes are kept
   ([`KEPT_MOST`](crates/client/src/tree/mod.rs)); past that all unused ones are
-  dropped and their handles are `ESTALE`. A kept node with a ten-byte name
-  holds 1,190 bytes of the guest's heap with 8,192 kept (756 with 7,168, before
-  the hash tables double) and a 408-byte record of the memory file: 13 MB at
-  the limit. Counted by allocating the tree's own field types (Rust, x86-64),
-  not in a running mount.
+  dropped, and only those with an id of the server's object are asked for
+  again. A kept node with a ten-byte name holds 1,190 bytes of the guest's heap
+  with 8,192 kept (756 with 7,168, before the hash tables double) and a
+  408-byte record of the memory file: 13 MB at the limit. Counted by
+  allocating the tree's own field types (Rust, x86-64), not in a running mount.
 - **A lent file's ctime is not the one others see.** The holder stamps a change
   with its own clock; the server gives its file the change's mtime, but no
   process can set a ctime, so the file's ctime there is when the change ran.

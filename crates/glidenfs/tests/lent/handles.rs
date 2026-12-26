@@ -1,6 +1,7 @@
 //! A file handle (`open_by_handle_at`) opens its file after the guest kernel
 //! forgot it, lent or not, and never another one: not after the file is gone,
-//! not through another mount and not after a new one.
+//! and not by a forged handle. A file the server named opens in every mount of
+//! the export, a new one too.
 use super::{DIR, PID, again, borrow, caches_dropped, check, mounted, server::Server, unmounted};
 use name_to_handle_at::{FileHandle, name_to_handle_at, open_by_handle_at};
 use std::{
@@ -107,19 +108,37 @@ pub(crate) fn run(dir: &Path, server: &Server) -> io::Result<()> {
     let status = phase.status()?;
     check(|| format!("the handles ended: {status}"), status.success())?;
 
-    // Two new mounts, each shown another file first, so that both give it the
-    // same node id.
     unmounted(dir, "h1", one)?;
     unmounted(dir, "h2", two)?;
     let (one, two) = both()?;
     let x = handle(&there, "x")?;
-    fs::metadata(second.join("handles/y"))?;
+    let sub = handle(&there, "sub")?;
+    let y = handle(&there, "y")?;
     expect("its own mount", &first, &x, Some("x"))?;
-    expect("another mount", &second, &x, None)?;
+    expect("another mount", &second, &x, Some("x"))?;
     unmounted(dir, "h1", one)?;
     let one = mounted(dir, "h1", server.address())?;
-    fs::metadata(there.join("y"))?;
-    expect("a new mount", &first, &x, None)?;
+    // The folder first: nothing of the tree is known yet.
+    drop(open_by_handle_at(
+        &File::open(&first)?,
+        &sub,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+    )?);
+    expect("a new mount", &first, &x, Some("x"))?;
+    // A FUSE handle ends in 4 bytes of generation, checked against ours.
+    let mut forged = handle(&there, "x")?;
+    let at = forged.handle.len() - 4;
+    if let Some(generation) = forged.handle.get_mut(at..) {
+        generation.fill(0);
+    }
+    expect("a forged handle", &first, &forged, None)?;
+    fs::remove_file(second.join("handles/y"))?;
+    for n in 0..64 {
+        fs::write(second.join(format!("handles/after{n}")), "another")?;
+    }
+    unmounted(dir, "h1", one)?;
+    let one = mounted(dir, "h1", server.address())?;
+    expect("removed, then a new mount", &first, &y, None)?;
     println!("LENT handles, never another file");
     unmounted(dir, "h1", one)?;
     unmounted(dir, "h2", two)

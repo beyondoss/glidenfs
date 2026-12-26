@@ -4,6 +4,10 @@
 //! A handle is the object's ext4 handle, inode and generation, and a keyed
 //! check of them: nothing a rename, a link, a chmod or a restart changes. The
 //! pseudo-root's is that of inode 0, which no object has.
+//!
+//! The client of a mount also sends the first 8 bytes alone, the inode and the
+//! generation: all it has of a file after a remount (ARCHITECTURE.md,
+//! Filehandles).
 use super::*;
 use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
 use std::io;
