@@ -38,16 +38,16 @@ pub use glidenfs_wire::{
     attr::Time,
     owner::{SetAttr, SetTime},
 };
-pub use local::Local;
 pub(crate) use local::Of;
+pub use local::{HolderLocks, Local};
 pub(crate) use locks::ALL;
 pub use open::{Access, How};
 pub use request::Request;
 pub(crate) use rpc::dial;
 pub use rpc::{Cred, Route};
 pub use store::{
-    ClientId, Kept, KeptRef, LockOwner, Locks, OpenId, OpenState, Opened, Session, SessionId,
-    Stateid, Store, Unique, Unkept,
+    ClientId, Kept, KeptRef, LockOwner, LockState, Locks, OpenId, OpenState, Opened, Session,
+    SessionId, Stateid, Store, Unique, Unkept,
 };
 pub use waiter::Waiter;
 

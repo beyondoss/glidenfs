@@ -80,7 +80,7 @@ impl Mount {
             .held
             .iter()
             .any(|held| subtract(*held, cut) != (None, None));
-        let call = unlock(LockId(nfs::Local::held_as(locks)), keeps);
+        let call = unlock(LockId(locks.name), keeps);
         let seen = state.ends();
         if self.owner.call(state, call, None, self.owner.clock())? == Answer::Wait {
             return Err(Step::Park { seen });
@@ -182,7 +182,7 @@ impl Mount {
             };
         }
         let had = open.locks.iter().find(|locks| locks.owner == owner);
-        let listed = had.map_or(asked.unique, nfs::Local::held_as);
+        let listed = had.map_or(asked.unique, |locks| locks.name);
         let named = self.object_named(&state, node);
         let call = Call {
             id: CrossId(asked.unique),
@@ -213,7 +213,7 @@ impl Mount {
             .client
             .locals()
             .iter()
-            .flat_map(|open| open.locks.iter().map(nfs::Local::held_as))
+            .flat_map(|open| open.locks.iter().map(|locks| locks.name))
             .collect();
         let listed: Vec<LockId> = self
             .owner

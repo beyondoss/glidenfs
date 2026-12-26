@@ -303,7 +303,7 @@ impl Client {
                     now.state = open.state;
                     for owner in &mut now.locks {
                         let new = open.locks.iter().find(|l| l.owner == owner.owner);
-                        owner.stateid = new.map_or(owner.stateid, |new| new.stateid);
+                        owner.state = new.map_or(owner.state, |new| new.state);
                     }
                 })?;
             }

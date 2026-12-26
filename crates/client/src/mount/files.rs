@@ -395,10 +395,24 @@ impl Mount {
         node: Option<NodeId>,
         entry: &nfs::Entry,
     ) -> (u64, u32) {
-        let kept =
-            node.filter(|node| entry.object.kind != FileType::Directory && self.is_open(*node));
-        let ino = kept.map_or(entry.object.fileid, |node| state.tree.number(node));
+        let server = entry.object.fileid;
+        let ino = node.map_or(server, |node| {
+            let directory = entry.object.kind == FileType::Directory;
+            let ours = state.tree.number(node);
+            listed_number(ours, server, directory, || self.is_open(node))
+        });
         (ino, attr::entry_type(entry.object.kind))
+    }
+}
+
+/// `ours` while the file is open, else the server's. Only a number that
+/// differs is worth asking about: `open` walks every open of the mount, and a
+/// listing asks under the owner's lock.
+fn listed_number(ours: u64, server: u64, directory: bool, open: impl FnOnce() -> bool) -> u64 {
+    if ours != server && !directory && open() {
+        ours
+    } else {
+        server
     }
 }
 
@@ -459,5 +473,27 @@ impl Mount {
             }
         }
         Ok(Reply::Data(filling.out.bytes().to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::listed_number;
+
+    /// A listing of the server's files asks about no open.
+    #[test]
+    fn a_listing_asks_only_about_a_number_of_its_own() {
+        let mut asked = 0;
+        for file in 0..1000 {
+            let number = listed_number(file, file, false, || {
+                asked += 1;
+                true
+            });
+            assert_eq!(number, file);
+        }
+        assert_eq!(asked, 0);
+        assert_eq!(listed_number(1, 2, true, || true), 2);
+        assert_eq!(listed_number(1, 2, false, || true), 1);
+        assert_eq!(listed_number(1, 2, false, || false), 2);
     }
 }

@@ -1,8 +1,8 @@
 //! Opens and locks answered without the server: kept in the same records as
 //! the server's, so that an open keeps its name when the server takes it over.
 use super::{
-    Access, Client, Cred, Error, LockOwner, Locks, OpenId, OpenState, Opened, Range, Result,
-    Stateid, Unique,
+    Access, Client, Cred, Error, LockOwner, LockState, Locks, OpenId, OpenState, Opened, Range,
+    Result, Stateid, Unique,
 };
 use crate::sync::lock;
 use glidenfs_kernels::range::subtract;
@@ -20,17 +20,19 @@ pub struct Local {
     pub access: Access,
     /// Who opened it.
     pub cred: Cred,
-    /// Its locks, by owner; [`Local::held_as`] names each.
-    pub locks: Vec<Locks>,
+    /// Its locks, by owner.
+    pub locks: Vec<HolderLocks>,
 }
 
-/// The holder's name for a lock in the place of a stateid.
-fn named(lock: u64) -> Stateid {
-    let mut bytes = [0; 16];
-    if let Some(first) = bytes.first_chunk_mut::<8>() {
-        *first = lock.to_be_bytes();
-    }
-    Stateid(bytes)
+/// The locks of one owner under an open the server does not have.
+#[derive(Clone, Debug)]
+pub struct HolderLocks {
+    /// The program's name for the owner.
+    pub owner: LockOwner,
+    /// The holder's name for them.
+    pub name: u64,
+    /// What is held.
+    pub held: Vec<Range>,
 }
 
 /// The file an open is of, as far as its record says.
@@ -42,25 +44,16 @@ pub(crate) enum Of<'a> {
 }
 
 impl Opened {
-    /// Whether it holds a lock the server does not have: any of an open
-    /// answered here, and one not yet adopted of the server's. Such a lock is
-    /// under the holder's name, whose last eight bytes are zero; a stateid of
-    /// the server's ends in a serial that never is.
+    /// Whether it holds a lock the server does not have: one of an open
+    /// answered here, or one not yet adopted of the server's.
     pub(super) fn holds_own_lock(&self) -> bool {
-        let local = matches!(self.state, OpenState::Local { .. });
         self.locks
             .iter()
-            .any(|locks| !locks.held.is_empty() && (local || locks.stateid.0.ends_with(&[0; 8])))
+            .any(|locks| !locks.held.is_empty() && matches!(locks.state, LockState::Holder(_)))
     }
 }
 
 impl Local {
-    /// The holder's name for `locks`, of an open the server does not have.
-    pub fn held_as(locks: &Locks) -> u64 {
-        let first = locks.stateid.0.first_chunk().copied();
-        first.map_or(0, u64::from_be_bytes)
-    }
-
     fn of(open: Opened) -> Option<Self> {
         let OpenState::Local { node, grant } = open.state else {
             return None;
@@ -71,7 +64,19 @@ impl Local {
             grant,
             access: open.access,
             cred: open.cred,
-            locks: open.locks,
+            // The server has no lock of an open it does not have.
+            locks: open
+                .locks
+                .into_iter()
+                .filter_map(|locks| match locks.state {
+                    LockState::Holder(name) => Some(HolderLocks {
+                        owner: locks.owner,
+                        name,
+                        held: locks.held,
+                    }),
+                    LockState::Server(_) => None,
+                })
+                .collect(),
         })
     }
 }
@@ -142,9 +147,9 @@ impl Client {
         range: Range,
         lock: u64,
     ) -> Result<()> {
-        let done = self
-            .store
-            .change_open(open, &mut |now| now.locked(owner, named(lock), range))?;
+        let done = self.store.change_open(open, &mut |now| {
+            now.locked(owner, LockState::Holder(lock), range)
+        })?;
         done.then_some(()).ok_or(Error::NotOpen)
     }
 
@@ -199,7 +204,7 @@ impl Client {
     pub fn adopted_lock(&self, open: OpenId, owner: LockOwner, stateid: [u8; 16]) -> Result<()> {
         self.store.change_open(open, &mut |now| {
             for locks in now.locks.iter_mut().filter(|l| l.owner == owner) {
-                locks.stateid = Stateid(stateid);
+                locks.state = LockState::Server(Stateid(stateid));
             }
         })?;
         Ok(())
@@ -215,5 +220,34 @@ impl Client {
     /// everything itself makes none.
     pub fn session_gone(&self, old: [u8; 16]) -> super::Result<()> {
         self.recover(super::store::SessionId(old))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whose a lock is does not depend on the bytes of a server's stateid.
+    #[test]
+    fn a_server_stateid_ending_in_zeros_is_the_servers() {
+        let range = Range {
+            lo: 0,
+            hi: 9,
+            write: true,
+        };
+        let mut open = Opened {
+            id: OpenId(1),
+            unique: Unique(1),
+            handle: Vec::new(),
+            cred: Cred::default(),
+            access: Access::Both,
+            state: OpenState::Open(Stateid([2; 16])),
+            locks: Vec::new(),
+            since: 0,
+        };
+        open.locked(LockOwner(9), LockState::Server(Stateid([0; 16])), range);
+        assert!(!open.holds_own_lock());
+        open.locked(LockOwner(8), LockState::Holder(7), range);
+        assert!(open.holds_own_lock());
     }
 }

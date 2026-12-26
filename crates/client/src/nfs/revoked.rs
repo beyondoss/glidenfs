@@ -1,7 +1,8 @@
 //! State the server revoked (RFC 8881 §§8.5, 18.38, 18.48): SEQUENCE says
 //! some was, TEST_STATEID finds which, FREE_STATEID acknowledges the loss.
 use super::{
-    Client, Cred, Error, OpenId, OpenState, Result, Stateid, compound::Ops, decide::Class,
+    Client, Cred, Error, LockState, OpenId, OpenState, Result, Stateid, compound::Ops,
+    decide::Class,
 };
 use crate::log;
 use glidenfs_kernels::opcode::OpCode;
@@ -31,7 +32,11 @@ impl Client {
         for open in self.store.opens() {
             if let OpenState::Open(stateid) = open.state {
                 held.push((open.id, stateid));
-                held.extend(open.locks.iter().map(|l| (open.id, l.stateid)));
+                held.extend(open.locks.iter().filter_map(|l| match l.state {
+                    LockState::Server(stateid) => Some((open.id, stateid)),
+                    // The server does not have it, so cannot revoke it.
+                    LockState::Holder(_) => None,
+                }));
             }
         }
         if held.is_empty() {
