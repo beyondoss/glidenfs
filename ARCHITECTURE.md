@@ -2508,11 +2508,15 @@ The mount's other maps (`notes`, `listings`, `asked`) are leaves. `filling` is
 held while one lent folder's names are read from the server, so that two calls
 do not read them twice; it is the one lock held over the network.
 
+**Access times** move as on the Linux NFS client. Neither kernel client moves an
+atime itself (their inodes are `S_NOATIME`): the server's volume does, by its
+`relatime`, when a READ reaches it, and a read answered from the guest's pages
+moves none. In a lent folder such a READ reaches the server too, and the tree
+moves the atime it shows by the same rule, with no log entry or request of its
+own. Listing a lent folder does not move its atime there.
+
 **What this mount does not do**, though the Linux NFS client does:
 
-- **Access times are not kept for reads.** The guest's kernel never moves the
-  atime of a FUSE file, and a read answered from its pages sends no request.
-  `utimes` sets one.
 - **`open_by_handle_at` can answer `ESTALE`.** A handle opens only while the
   guest kernel still has the file in its cache: the mount does not offer to find
   a file again by number (`FUSE_EXPORT_SUPPORT`), so it cannot be re-exported.

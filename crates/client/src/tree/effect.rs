@@ -61,6 +61,16 @@ pub(super) fn after(attr: Attr, role: Role, change: &Change<'_>, time: Time) -> 
     attr
 }
 
+/// Whether a read at `time` moves the atime, by Linux's `relatime`: it is not
+/// after the last change of the data or the attributes, or a day old.
+pub(super) fn atime_moves(attr: &Attr, time: Time) -> bool {
+    let at = |t: Time| (t.seconds, t.nanos);
+    let atime = at(attr.accessed);
+    at(attr.modified) >= atime
+        || at(attr.changed) >= atime
+        || time.seconds.saturating_sub(attr.accessed.seconds) >= 24 * 60 * 60
+}
+
 /// The attributes after a write made at `time` that ends before byte `end`.
 pub(super) fn written(attr: Attr, end: u64, time: Time) -> Attr {
     let mut attr = touched(attr, time);

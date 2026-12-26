@@ -8,7 +8,7 @@ use glidenfs_client::probe::{self, Point};
 use rustix::{io::Errno, process::Signal};
 use std::{
     cell::Cell,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, FileTimes, OpenOptions},
     io::{self, Write},
     os::fd::AsRawFd,
     os::unix::{
@@ -22,7 +22,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const PHASE: &str = "GNFS_LENT_PHASE";
@@ -548,6 +548,43 @@ fn lost_files(holder: &Path) -> io::Result<(File, File)> {
     let idle = File::open(holder.join("synced"))?;
     File::open(holder)?.sync_all()?;
     Ok((dirty, idle))
+}
+
+/// A file read in a lent folder shows the atime `relatime` gives it.
+fn read_moves_atime(holder: &Path, other: &Path, export: &Path) -> io::Result<()> {
+    // Old: before the last change. Ahead: after every change, so it stays.
+    let old = UNIX_EPOCH + Duration::from_secs(1000);
+    let ahead = UNIX_EPOCH
+        + Duration::from_secs(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(io::Error::other)?
+                .as_secs()
+                + 3600,
+        );
+    fs::create_dir(other)?;
+    for (name, accessed) in [("old", old), ("ahead", ahead)] {
+        fs::write(other.join(name), b"mail")?;
+        let file = File::options().write(true).open(other.join(name))?;
+        file.set_times(FileTimes::new().set_accessed(accessed))?;
+        file.sync_all()?;
+    }
+    borrow(holder)?;
+    let accessed =
+        |name: &str| -> io::Result<SystemTime> { fs::metadata(holder.join(name))?.accessed() };
+    let was = [accessed("old")?, accessed("ahead")?];
+    check(|| format!("before the reads: {was:?}"), was == [old, ahead])?;
+    for name in ["old", "ahead"] {
+        fs::read(holder.join(name))?;
+    }
+    until("the atime of a file read", Duration::from_secs(2), || {
+        accessed("old").is_ok_and(|now| now > old)
+    })?;
+    let stayed = accessed("ahead")?;
+    check(|| format!("relatime moved {stayed:?}"), stayed == ahead)?;
+    // And the server has its own.
+    let kept = fs::metadata(export.join("old"))?.accessed()?;
+    check(|| format!("the server has {kept:?}"), kept > old)
 }
 
 /// What the server would refuse fails its own call in a lent folder, as it
@@ -1156,6 +1193,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             &in_b("unplaced"),
             &export.join("unplaced"),
         ),
+        "atime" => read_moves_atime(&in_a("atime"), &in_b("atime"), &export.join("atime")),
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "putoff" => {

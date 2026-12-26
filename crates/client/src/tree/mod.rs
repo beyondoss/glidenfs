@@ -659,6 +659,21 @@ impl Tree {
         Ok(Refreshed::Laid(shown))
     }
 
+    /// The server has read some of `node` for this mount at `time`, and moved
+    /// its atime if `relatime` does. Shown here too; the server has it, so
+    /// nothing is logged. A node no longer known shows nothing.
+    pub fn read_at_server(&mut self, node: NodeId, time: Time) -> Result<()> {
+        let Some(known) = self.nodes.get(&node) else {
+            return Ok(());
+        };
+        if !effect::atime_moves(&known.now, time) {
+            return Ok(());
+        }
+        self.record(node, |record| record.base.accessed = time)?;
+        self.known(node)?.now.accessed = time;
+        Ok(())
+    }
+
     /// The node `handle` names, if the kernel was told of one.
     pub fn of_handle(&self, handle: Handle) -> Option<NodeId> {
         self.by_handle.get(&handle).copied()

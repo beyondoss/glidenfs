@@ -2,7 +2,7 @@
 //! the log.
 use super::{
     Asked, Mount, Owned, Reply, Step,
-    change::{Appended, Said, object},
+    change::{Appended, Said, now, object},
     names::{FILE_MOST, too_long},
     route::{Named, Subject, grant_over},
 };
@@ -224,7 +224,11 @@ impl Mount {
                         .read_handle(cred, &handle.0, range.start, into)?;
                 }
             }
-            if !self.owner.state().owned.ring().stale(&plan) {
+            let mut state = self.owner.state();
+            if !state.owned.ring().stale(&plan) {
+                if handle.is_some() && !plan.server.is_empty() {
+                    state.tree.read_at_server(node, now())?;
+                }
                 return Ok(Some(Reply::Data(data)));
             }
         }

@@ -1,0 +1,14 @@
+A read of a lent file the server answered leaves the atime the mount shows where it was.
+lent: atime
+diff --git a/crates/client/src/mount/own/data.rs b/crates/client/src/mount/own/data.rs
+--- a/crates/client/src/mount/own/data.rs
++++ b/crates/client/src/mount/own/data.rs
+@@ -226,7 +226,7 @@ impl Mount {
+             }
+             let mut state = self.owner.state();
+             if !state.owned.ring().stale(&plan) {
+-                if handle.is_some() && !plan.server.is_empty() {
++                if handle.is_some() && plan.server.is_empty() {
+                     state.tree.read_at_server(node, now())?;
+                 }
+                 return Ok(Some(Reply::Data(data)));
