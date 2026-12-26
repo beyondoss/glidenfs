@@ -346,8 +346,7 @@ fn handle(
             return Vec::new();
         };
         table.hellos += 1;
-        let answer = greet(&mut table, peer, principal, &hello, at, far);
-        return answer;
+        return greet(&mut table, peer, principal, &hello, at, far);
     }
     let Some(Peer {
         owner,
