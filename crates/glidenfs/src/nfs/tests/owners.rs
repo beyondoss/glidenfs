@@ -434,7 +434,8 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
     let private = fixture.root.with_extension("private");
     let mark = private.join(format!("mark-{OWNER:032x}"));
     let read_mark = |path: &std::path::Path| -> Result<Vec<u8>> {
-        let mut value = [0; 24];
+        // The attribute at its full length: the mark, then its rooms.
+        let mut value = [0; 4096];
         let file = fs::File::open(path)?;
         let n = rustix::fs::fgetxattr(&file, "user.glidenfs.mark", &mut value)?;
         Ok(value.get(..n).unwrap_or_default().to_vec())
@@ -453,9 +454,14 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
     };
     assert!(matches!(sync(0)?, Answer::Done(done) if done.at.seq == wire::Seq(0)));
     let first = read_mark(&mark)?;
-    assert_eq!(first.len(), 24);
+    // The mark, the owner and a row for each grant one client may have.
+    assert_eq!(first.len(), 40 + 64 * 24);
     assert!(matches!(sync(0)?, Answer::Done(_)));
-    assert_ne!(read_mark(&mark)?, first, "the mark never stands still");
+    assert_ne!(
+        read_mark(&mark)?.get(..24),
+        first.get(..24),
+        "the mark never stands still"
+    );
     assert_eq!(sync(5)?, Answer::Refused(DELAY));
     Ok(())
 }
@@ -812,8 +818,10 @@ fn what_a_sync_saved_is_in_the_mark() -> Result<()> {
     Ok(())
 }
 
-/// The room a change took before a crash stays taken: a restarted server says
-/// it keeps what it said before, not what the table had at the grant.
+/// The room a change took before a crash stays taken once the change is saved,
+/// by that alone: no SYNC is answered before the restart, whose set-aside would
+/// list the room a second time. A restarted server does not take the table's
+/// figure, which is the one at the grant.
 #[test]
 fn a_restart_keeps_the_room_a_sync_saved() -> Result<()> {
     let mut fixture = Fixture::new()?;
@@ -865,7 +873,9 @@ fn a_restart_keeps_the_room_a_sync_saved() -> Result<()> {
         &mut results,
     )?;
     assert!(matches!(answer, Answer::Done(_)), "{answer:?}");
-    let before = kept(&mut holder, &fixture)?;
+    // As before a planned restart: saved, and nobody told.
+    let owned = fixture.export.owners.as_ref().ok_or(ACCESS)?;
+    owned.write_out(&fixture.export.core)?;
     let private = fixture.root.with_extension("private");
     fixture.export.owners = None;
     fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
@@ -874,12 +884,9 @@ fn a_restart_keeps_the_room_a_sync_saved() -> Result<()> {
     fixture.hello(&mut again, OWNER, 1)?;
     fixture.no_names(&mut again)?;
     let after = kept(&mut again, &fixture)?;
-    assert_eq!(after, before);
-    assert!(
-        after
-            .iter()
-            .all(|&(_, inodes)| inodes < granted.room.inodes)
-    );
+    // A new file takes one inode, and nothing is half spent to be topped up.
+    let inodes: Vec<u64> = after.iter().map(|&(_, inodes)| inodes).collect();
+    assert_eq!(inodes, [granted.room.inodes - 1]);
     Ok(())
 }
 
