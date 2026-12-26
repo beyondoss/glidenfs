@@ -629,6 +629,25 @@ fn a_crash_with_a_table_of_sixteen_parents() -> Result<()> {
     Ok(())
 }
 
+/// A folder the log made is named by id until the holder has its handle, and
+/// by handle after: a file created under the one and renamed under the other is
+/// found where the rename put it (audit 11 L11-3). The server finds what the
+/// log names by handle before it follows the names.
+#[test]
+fn a_folder_named_by_id_and_then_by_handle_is_one_folder() -> Result<()> {
+    use Op::{Create, Rename, Write};
+    let disk = crate::volume::ext4::Ext4::roomy()?;
+    let n = |name: &str| name.to_string();
+    let ops = vec![
+        Create(Ref::Lent, n("d"), 1, What::Folder),
+        Create(Ref::Made(1), n("x"), 2, What::File),
+        Rename(Ref::Learned(1), n("x"), Ref::Lent, n("y"), None),
+        Write(Ref::Made(2), 0, "found"),
+    ];
+    let want = wanted(&disk.export(), &ops, 0)?;
+    run(&disk.export(), &ops, &want, (0, EVERY), (3, None), 0)
+}
+
 /// Somebody else's file under the name a CREATE made is not that CREATE having
 /// run: the owner fails, loudly, and the file stays. A rename over an open file
 /// that crashed between the hidden link and the rename is finished.

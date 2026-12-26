@@ -1,6 +1,6 @@
 What the log made and names by handle is not looked up by it first, so a
 folder named both ways is two folders and what is under one is not found.
-server: nfs::tests::owners::crash::a_crash_after_any_entry_loses_and_repeats_nothing
+server: nfs::tests::owners::crash::a_folder_named_by_id_and_then_by_handle_is_one_folder
 diff --git a/crates/glidenfs/src/volume/redo.rs b/crates/glidenfs/src/volume/redo.rs
 --- a/crates/glidenfs/src/volume/redo.rs
 +++ b/crates/glidenfs/src/volume/redo.rs
