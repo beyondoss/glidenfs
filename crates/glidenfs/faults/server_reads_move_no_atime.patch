@@ -1,0 +1,15 @@
+The server reads a file without moving its atime: a stat after a read shows the old one.
+lent: atime
+diff --git a/crates/glidenfs/src/volume/disk.rs b/crates/glidenfs/src/volume/disk.rs
+--- a/crates/glidenfs/src/volume/disk.rs
++++ b/crates/glidenfs/src/volume/disk.rs
+@@ -118,7 +118,9 @@ fn proc_path(file: &File) -> String {
+ /// Open the object behind a descriptor again, with `access` (1 reads, 2
+ /// writes).
+ fn reopen(file: &File, access: u32) -> Result<File> {
++    use std::os::unix::fs::OpenOptionsExt;
+     Ok(OpenOptions::new()
++        .custom_flags(OFlags::NOATIME.bits().cast_signed())
+         .read(access & 1 != 0)
+         .write(access & 2 != 0)
+         .open(proc_path(file))?)

@@ -2746,16 +2746,28 @@ owner's lock and before the kept records'. The mount's other maps (`notes`,
 held while one lent folder's names are read from the server, so that two calls
 do not read them twice; it is the one lock held over the network.
 
-**Access times** move as on the Linux NFS client. Neither kernel client moves an
-atime itself (their inodes are `S_NOATIME`): the server's volume does, by its
-`relatime`, when a READ reaches it, and a read answered from the guest's pages
-moves none. In a lent folder such a READ reaches the server too. If the server
-then held every change of the file, the tree shows the atime moved up to the
-last of them (mtime, ctime): the server's is that or later, so it does not go
-backwards when the grant goes. Nothing is logged or sent, because setting an
-atime would move the ctime. So a lent mount shows no move for a file with a
-change still on its way, nor for the day-old rule, until the grant goes.
-Listing a lent folder does not move its atime there.
+**Access times** move as on the Linux NFS client (6.12). Neither kernel client
+moves an atime itself (`S_NOATIME`: `fs/nfs/inode.c`, `nfs_fhget`;
+`fs/fuse/inode.c`, `fuse_iget`). The server's volume does, by its `relatime`
+(after mtime or ctime passes it, or when it is more than 24 h old;
+`fs/inode.c`, `relatime_need_update`), when a READ reaches it. A read answered
+from the guest's pages sends nothing and moves none. After a READ both kernels
+mark the atime stale (`nfs4_read_done`, `fuse_invalidate_atime`), so the next
+`stat` asks. No call is added to a read.
+
+In a lent folder such a READ reaches the server too. If the server then held
+every change of the file, the tree shows the atime moved up to the last of them
+(mtime, ctime): the server's is that or later, so it does not go backwards when
+the grant goes. This is a note in the client's memory: nothing is logged or
+sent, because setting an atime would move the ctime. So a lent mount shows no
+move for a file with a change still on its way, nor for the day-old rule, until
+the grant goes. A read of bytes only the holder has reaches no server and moves
+none. Listing a lent folder does not move its atime there.
+
+The mount takes no `noatime` option. As on the Linux NFS client, a `noatime`
+remount cannot stop the server from moving atime; it only stops the NFS client
+asking for it again (`nfs_getattr`), and FUSE has no such step, so a `stat`
+here still shows the server's.
 
 **Record locks** answer as the Linux NFS client does, whose own kernel keeps
 them for the programs of one machine; here the mount does
