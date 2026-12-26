@@ -49,7 +49,7 @@ impl Mount {
             let valid = cache::valid(None);
             Ok(reply::entry(
                 stamp.node.0,
-                0,
+                self.generation(&state, stamp.node),
                 valid,
                 &stat(stamp.node, &shown),
             ))

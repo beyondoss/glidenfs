@@ -7,10 +7,11 @@ use super::{
 };
 use crate::{
     cache,
-    fuse::{Changes, reply},
+    fuse::{Call, Changes, reply},
     nfs::{self, How, OpenId, Special},
+    owner::State,
     privileges::{self, SET_ID, SetId},
-    tree::{self, Handle, Mark},
+    tree::{self, Handle, Mark, ROOT},
 };
 use glidenfs_kernels::ownership::NodeId;
 use glidenfs_wire::{attr::FileType, owner::SetAttr};
@@ -41,7 +42,56 @@ impl Mount {
         let held = self.holding_in(&state, node);
         let shown = state.tree.refresh(node, object.attr, mark, held)?.shown();
         state.tree.looked_up(node)?;
-        Ok(reply::entry(node.0, 0, valid(), &stat(node, &shown)))
+        let generation = self.generation(&state, node);
+        Ok(reply::entry(
+            node.0,
+            generation,
+            valid(),
+            &stat(node, &shown),
+        ))
+    }
+
+    /// What the kernel keeps beside a node's id in a file handle, and checks
+    /// when it opens one: this mount's name, so that no handle of another mount
+    /// or of an earlier one opens here, and for an id the server's object gave,
+    /// bits of that object's handle, as such an id is counted again by a
+    /// successor. The same for as long as the kernel may know the node.
+    pub(super) fn generation(&self, state: &State, node: NodeId) -> u64 {
+        if node == ROOT {
+            return 0;
+        }
+        let of_object = state.tree.counted_handle(node);
+        let bits = of_object.and_then(|handle| handle.0.last_chunk().copied());
+        // The low half of the name is enough to tell mounts apart.
+        let mount = self.mount.0 & u64::from(u32::MAX);
+        mount ^ u64::from(u32::from_le_bytes(bits.unwrap_or_default()))
+    }
+
+    /// LOOKUP of `.` or `..`: a file handle opened after the kernel forgot its
+    /// file. The node is asked about as GETATTR asks, so it is answered under
+    /// the same rules, lent or not. One no longer known here, or with no name
+    /// left, is ESTALE.
+    pub(super) fn by_id(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
+        let node = {
+            let state = self.owner.state();
+            let node = match name {
+                b"." => Some(asked.node),
+                _ => state.tree.parent(asked.node),
+            };
+            node.filter(|node| state.tree.attr(*node).is_some())
+        };
+        let Some(node) = node else {
+            return Ok(Reply::Fail(Errno::STALE));
+        };
+        asked.node = node;
+        if let Reply::Fail(error) = self.dispatch(asked, Call::Getattr { handle: None })? {
+            return Ok(Reply::Fail(error));
+        }
+        let mut state = self.owner.state();
+        if state.tree.attr(node).is_none_or(|attr| attr.links == 0) {
+            return Ok(Reply::Fail(Errno::STALE));
+        }
+        Ok(Reply::Data(self.entry(&mut state, node)?.to_vec()))
     }
 
     /// The server's handle of what `asked` is about.
@@ -73,10 +123,10 @@ impl Mount {
     pub(super) fn forget(&self, nodes: impl IntoIterator<Item = (NodeId, u64)>) -> Reply {
         let mut state = self.owner.state();
         for (node, count) in nodes {
+            // Kept: a file handle may still ask for it by id.
             let forgotten = state
                 .tree
                 .forget(node, count)
-                .and_then(|()| state.drop_unwanted(vec![node]))
                 .and_then(|()| state.tree.keep_forgotten(node));
             if let Err(e) = forgotten
                 && !matches!(e, tree::Error::Unknown)

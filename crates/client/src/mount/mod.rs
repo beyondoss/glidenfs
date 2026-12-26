@@ -507,6 +507,13 @@ impl Mount {
 
     /// The one place a request goes to the owned answers or to the server.
     fn dispatch(&self, asked: &mut Asked<'_, '_>, call: Call<'_>) -> Handled {
+        // No program's lookup says these: the kernel asks for a file handle.
+        if let Call::Lookup {
+            name: name @ (b"." | b".."),
+        } = call
+        {
+            return self.by_id(asked, name);
+        }
         match self.own(asked, &call)? {
             Some(reply) => Ok(reply),
             None => self.served(asked, call),

@@ -459,6 +459,40 @@ fn a_folder_renamed_over_one_leaves_it_with_no_link() -> io::Result<()> {
     Ok(())
 }
 
+/// A file handle asks for a node the guest kernel forgot: it is still here,
+/// for this worker and the next, unless it has no name left.
+#[test]
+fn a_forgotten_node_is_kept_for_its_handles() -> io::Result<()> {
+    let memory = memory()?;
+    let file = Kept::create(Arc::clone(&memory), GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let folder = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), folder)?;
+    let named = Attr {
+        links: 1,
+        ..Attr::default()
+    };
+    let kept = tree.learn(ROOT, b"kept", Handle([2; 16]), named)?;
+    let gone = tree.learn(ROOT, b"gone", Handle([3; 16]), Attr::default())?;
+    for node in [kept, gone] {
+        tree.looked_up(node)?;
+        tree.forget(node, 1)?;
+        tree.keep_forgotten(node)?;
+    }
+    assert!(tree.is_kept(kept) && tree.attr(kept).is_some());
+    assert_eq!(tree.attr(gone), None);
+    let successor = Tree::open(&file)?;
+    assert!(successor.is_kept(kept) && successor.was_told(kept));
+    // Learnt and never told: it may be dropped when its grant goes.
+    let listed = tree.learn(ROOT, b"listed", Handle([4; 16]), named)?;
+    assert!(!tree.was_told(listed) && tree.was_told(kept));
+    Ok(())
+}
+
 /// Names kept after FORGET have their own limit, far below the table's. A unit
 /// test: a mount would need more than that many files.
 #[test]
@@ -480,7 +514,11 @@ fn names_kept_after_forget_stop_at_their_limit() -> io::Result<()> {
     tree.filled(ROOT, GrantId(1))?;
     let learnt = |tree: &mut Tree, n: usize| {
         let handle = Handle((n as u128 + 1).to_le_bytes());
-        tree.learn(ROOT, &n.to_le_bytes(), handle, Attr::default())
+        let named = Attr {
+            links: 1,
+            ..Attr::default()
+        };
+        tree.learn(ROOT, &n.to_le_bytes(), handle, named)
     };
     // One the kernel asked for again is not counted while it knows it.
     let back = learnt(&mut tree, 0)?;

@@ -54,6 +54,7 @@ pub mod opcode {
 pub mod flag {
     pub const ASYNC_READ: u32 = 1;
     pub const POSIX_LOCKS: u32 = 1 << 1;
+    pub const EXPORT_SUPPORT: u32 = 1 << 4;
     pub const BIG_WRITES: u32 = 1 << 5;
     pub const AUTO_INVAL_DATA: u32 = 1 << 12;
     pub const FLOCK_LOCKS: u32 = 1 << 10;

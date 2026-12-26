@@ -42,7 +42,7 @@ const DEPTH: usize = 2048;
 
 /// The most names kept after FORGET: far below the node table, for the memory
 /// is the guest's.
-pub const KEPT_MOST: usize = 1 << 16;
+pub const KEPT_MOST: usize = 1 << 13;
 /// Positions of one log fit below this; the count of losses before it goes
 /// above, because a log begun after a loss numbers its entries anew.
 const LOG: u32 = 41;
@@ -123,6 +123,9 @@ struct Known {
     fresh: Option<GrantId>,
     /// The text of a symbolic link, once known.
     target: Option<Vec<u8>>,
+    /// The kernel was told of it, so there may be a file handle of it: once
+    /// unused it is kept, not dropped. An earlier worker's nodes all count.
+    told: bool,
 }
 
 /// The nodes of one mount.
@@ -196,7 +199,12 @@ impl Tree {
             if record.id.0 < MADE {
                 tree.next = tree.next.max(record.id.0 + 1);
             }
+            // Forgotten under an earlier worker: kept, as it kept them.
+            if record.lookups == 0 && record.handle.is_some() && record.id != ROOT {
+                tree.kept.insert(record.id);
+            }
             tree.hold(slot, record);
+            tree.known(record.id)?.told = true;
         }
         Ok(tree)
     }
@@ -216,6 +224,7 @@ impl Tree {
             filled: None,
             fresh: None,
             target: None,
+            told: false,
         };
         self.nodes.insert(record.id, known);
     }
@@ -785,6 +794,7 @@ impl Tree {
     /// Record that the kernel is being told of `node`, before the reply.
     pub fn looked_up(&mut self, node: NodeId) -> Result<()> {
         self.kept.remove(&node);
+        self.known(node)?.told = true;
         self.record(node, |record| record.lookups += 1)
     }
 
@@ -795,17 +805,39 @@ impl Tree {
         })
     }
 
-    /// FORGET left `node` here: count it. Past [`KEPT_MOST`] they are swept,
-    /// and a folder that loses a name so is listed again when next looked in.
+    /// FORGET left `node` unused: keep it, so that a file handle of it opens,
+    /// and count it. One with no name left is dropped. Past [`KEPT_MOST`] they
+    /// are swept, and a folder that loses a name so is listed again when next
+    /// looked in.
     pub fn keep_forgotten(&mut self, node: NodeId) -> Result<()> {
         let known = self.nodes.get(&node);
-        if known.is_some_and(|known| self.unused(node, known)) {
+        if let Some(known) = known.filter(|known| self.unused(node, known)) {
+            if known.now.links == 0 {
+                self.evict(node)?;
+                return Ok(());
+            }
             self.kept.insert(node);
             if self.kept.len() > KEPT_MOST {
                 self.sweep(None)?;
             }
         }
         Ok(())
+    }
+
+    /// Whether the kernel was ever told of `node`.
+    pub fn was_told(&self, node: NodeId) -> bool {
+        self.nodes.get(&node).is_some_and(|known| known.told)
+    }
+
+    /// Whether `node` is kept after FORGET.
+    pub fn is_kept(&self, node: NodeId) -> bool {
+        self.kept.contains(&node)
+    }
+
+    /// The server's handle of a node whose id was counted here, not made from
+    /// the log: it has had it since its first reply.
+    pub fn counted_handle(&self, node: NodeId) -> Option<Handle> {
+        (node.0 < MADE).then(|| self.handle(node)).flatten()
     }
 
     /// Whether `node` may be forgotten: not one the kernel knows, a program
