@@ -785,8 +785,9 @@ fn unplaced_indexed() {
 }
 
 /// A holder asks for a folder while a plain move of the one above it runs,
-/// also after what the move contended has cooled: the running move alone then
-/// bars the grant.
+/// also after what the move contended has cooled and before the move has
+/// changed the name, when its own chain is still known: the running move
+/// alone then bars the grant.
 #[test]
 fn running_move() {
     let scenario = Scenario {

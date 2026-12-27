@@ -131,8 +131,10 @@ impl World {
             }
             Action::Try(indexes) => w.plain(s, indexes),
             Action::Swap => w.swap(),
+            Action::Renamed => w.renamed = true,
             Action::Moved => {
                 let at = w.moving.take()?;
+                w.renamed = false;
                 w.names_ended = w.names_ended.saturating_add(u8::from(s.raced));
                 w.moved(at);
             }
@@ -986,6 +988,7 @@ impl World {
         self.known = self.delegated.is_none();
         // A request running on the old server died with it.
         self.moving = None;
+        self.renamed = false;
         self.grace = true;
         // Requests on the old connections are gone; late answers are not, but
         // one that says how far the log got is its connection's.
@@ -1997,12 +2000,12 @@ impl World {
             .map(|at| World::chain(s, at))
             .into_iter()
             .collect();
-        // Placed as the server places what runs: the move changed a name after
-        // it read its chains, of a folder or of its own file.
+        // Placed as the server places what runs: a folder is known to have
+        // moved only once the move has changed the name; a move of a file
+        // changes its own file's.
         let placed = |node: Node, own: bool| {
-            let folder = self.moving.is_some_and(At::folder);
             let since = Since {
-                folders: u64::from(folder),
+                folders: u64::from(self.renamed),
                 object: u64::from(own),
             };
             running_at(node, 0, 1, since, own)

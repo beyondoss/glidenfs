@@ -812,6 +812,9 @@ impl Model for Owned {
         }
         if w.moving.is_some() {
             out.push(Action::Moved);
+            if !w.renamed && w.moving.is_some_and(At::folder) {
+                out.push(Action::Renamed);
+            }
         }
         if self.0.raced && !w.swapped {
             out.push(Action::Swap);
