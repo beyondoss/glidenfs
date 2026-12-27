@@ -336,6 +336,9 @@ mod tests {
         assert!(asks.due(FOLDER, 1, 0, start));
         assert!(!asks.due(FOLDER, 2, 1, start));
         assert!(!asks.due(SIBLING, 2, 1, start));
+        // Nor is one queued before the give-back sent after it.
+        assert!(asks.paused(1, start));
+        assert!(!asks.paused(1, start + asks::ASKED));
         assert!(asks.due(FOLDER, 2, 1, start + asks::ASKED));
     }
 

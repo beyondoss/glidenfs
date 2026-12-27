@@ -106,15 +106,22 @@ impl link::Host for Lent {
         let Some(mount) = self.0.upgrade() else {
             return false;
         };
-        let state = mount.owner.state();
-        let node = state.tree.node_of(folder);
-        // Only what is held: the rest was looked at when it was queued, and a
-        // request of ours under it since does not take the ask back.
-        let Some(chain) = node.map(|node| rule::chain(&state, node)) else {
-            return true;
+        // Only what is held and the pause after a give-back for our own call:
+        // the rest was looked at when it was queued, and a request of ours
+        // under it since does not take the ask back.
+        let (held, own) = {
+            let state = mount.owner.state();
+            let holder = state.owned.holder();
+            let chain = state.tree.node_of(folder);
+            let chain = chain.map(|node| rule::chain(&state, node));
+            let held = chain.is_some_and(|chain| {
+                let mut grants = holder.grants.iter();
+                grants.any(|g| is_covered(&g.node, &chain) || is_covered(&chain, &g.node))
+            });
+            (held, holder.given.own_call)
         };
-        let mut grants = state.owned.holder().grants.iter();
-        !grants.any(|g| is_covered(&g.node, &chain) || is_covered(&chain, &g.node))
+        // Not under the state's lock: `ask_for` takes it while it holds this.
+        !held && !lock(&mount.asked).paused(own, Instant::now())
     }
 
     fn adoption(&self, grant: GrantId) -> Adoption {
