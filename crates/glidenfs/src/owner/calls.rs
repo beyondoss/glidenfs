@@ -412,6 +412,10 @@ impl Ownership {
     ) -> Result<wire::Released> {
         let caller = self.caller(export, args.session, principal, from)?;
         let number = GrantId(args.grant.0);
+        // Held through the step: no change of this owner's runs while its
+        // grant goes, on this connection or on one it has since replaced.
+        let log = self.log_of(caller.owner)?;
+        let _running = self.current_log(&log, &caller, from)?;
         // Read while nobody else can change it. A grant that has gone already
         // answers with nothing.
         let mut changed = Vec::new();

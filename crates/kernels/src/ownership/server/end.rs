@@ -188,12 +188,14 @@ fn take_out(s: Server, owner: OwnerId, which: Which, proceed: Vec<OwnerId>) -> (
 }
 
 /// Take the selected grants out, tell who waited, and forget what only they
-/// had.
+/// had. Every grant goes through here, and none while a change of its owner
+/// runs: no grant is free while a change under it does.
 pub(super) fn drop_grants(s: Server, owner: OwnerId, which: Which, proceed: Vec<OwnerId>) -> (result: (
     Server,
     Vec<OwnerId>,
 ))
     requires
+        !running(s.logs@, owner),
         disjoint(s.grants@),
         numbered(s.grants@, s.last),
         positions(s.logs@),
@@ -302,6 +304,18 @@ pub(super) fn ended(s: Server, i: usize, proceed: Vec<OwnerId>) -> (result: (Ser
     // A row kept only to say what is durable has nothing to give up.
     if !owns(&s.grants, log.owner) {
         return (s, Reply::Done, proceed);
+    }
+    // One row for each owner, and this one's is not running.
+    assert(!running(s.logs@, log.owner)) by {
+        assert forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == log.owner implies s.logs@[k].started.0
+            <= s.logs@[k].applied.0 by {
+            if k < i {
+                assert(s.logs@[k].owner != s.logs@[i as int].owner);
+            } else if k > i {
+                assert(s.logs@[i as int].owner != s.logs@[k].owner);
+            }
+        }
     }
     let ghost before = s;
     let (after, proceed) = drop_grants(s, log.owner, Which::All, proceed);
@@ -453,6 +467,8 @@ pub(super) fn owner_ended(s: Server, owner: OwnerId) -> (result: (Server, Out))
             (after, Out { reply, proceed })
         },
         None => {
+            // With no row, no change of it runs.
+            assert(!running(s.logs@, owner));
             let (after, proceed) = drop_grants(s, owner, Which::All, Vec::new());
             proof {
                 assert forall|o: OwnerId| running(start.logs@, o) implies #[trigger] has_owner(

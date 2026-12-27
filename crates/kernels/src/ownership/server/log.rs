@@ -403,6 +403,10 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
         // in use, and it has forgotten what it was told is gone.
         super::fenced(s.logs@, owner) && live(s, owner, number) ==> result.0 == s
             && result.1.reply is Wait,
+        // Nor does any owner while a change of its own runs: that change may
+        // be under this grant, and the folder would be lent on under it.
+        running(s.logs@, owner) ==> result.0.grants == s.grants,
+        running(s.logs@, owner) && live(s, owner, number) ==> result.1.reply is Wait,
         explained(s, Event::Release { owner, number }, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
@@ -440,11 +444,11 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
     if over {
         return (s, Out { reply: Reply::Wait, proceed: none });
     }
-    // The last grant stays while a change runs.
+    // Every grant stays while a change runs.
     if let Some(l) = row {
         let log = s.logs[l];
         assert(sound(s.logs@[l as int]));
-        if log.started.0 > log.applied.0 && !other_grant(&s, owner, number) {
+        if log.started.0 > log.applied.0 {
             let ghost before = s;
             let s = put(s, l, Log { asked: log.started, ..log });
             proof {
@@ -454,6 +458,18 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
                 }
             }
             return (s, Out { reply: Reply::Wait, proceed: none });
+        }
+    }
+    assert(!running(s.logs@, owner)) by {
+        assert forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner implies s.logs@[k].started.0
+            <= s.logs@[k].applied.0 by {
+            let l = row->0 as int;
+            if k < l {
+                assert(s.logs@[k].owner != s.logs@[l].owner);
+            } else if k > l {
+                assert(s.logs@[l].owner != s.logs@[k].owner);
+            }
         }
     }
     let ghost before = s;
@@ -467,43 +483,14 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
             let k = choose|k: int|
                 0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
                     && before.logs@[k].started.0 > before.logs@[k].applied.0;
-            let g = if o == owner {
-                let l = row.unwrap() as int;
-                if k < l {
-                    assert(before.logs@[k].owner != before.logs@[l].owner);
-                } else if k > l {
-                    assert(before.logs@[l].owner != before.logs@[k].owner);
-                }
-                choose|g: int|
-                    0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == owner
-                        && before.grants@[g].number != number
-            } else {
-                choose|g: int| 0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == o
-            };
+            assert(o != owner);
+            assert(has_owner(before.grants@, o));
+            let g = choose|g: int| 0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == o;
             assert(!super::end::selects(before.grants@[g], owner, Which::One(number)));
             super::end::keeps(before.grants@, after.grants@, g, o);
         }
     }
     (after, Out { reply: out, proceed })
-}
-
-/// Whether `owner` has a grant besides `number`.
-fn other_grant(s: &Server, owner: OwnerId, number: GrantId) -> (result: bool)
-    ensures
-        result ==> exists|g: int|
-            0 <= g < s.grants@.len() && (#[trigger] s.grants@[g]).owner == owner
-                && s.grants@[g].number != number,
-{
-    let mut i: usize = 0;
-    while i < s.grants.len()
-        decreases s.grants@.len() - i,
-    {
-        if s.grants[i].number.0 != number.0 && s.grants[i].owner.0 == owner.0 {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 pub(super) fn renew(s: Server, owner: OwnerId, number: GrantId) -> (result: (Server, Reply))

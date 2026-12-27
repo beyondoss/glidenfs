@@ -185,3 +185,95 @@ fn an_adopt_or_find_of_a_replaced_connection_is_refused() -> Result<()> {
     assert_eq!(said, STALE_CLIENT, "FIND");
     Ok(())
 }
+
+/// RELEASE takes the log like APPLY, so the check that no change runs and the
+/// give-back are one step: one of a replaced connection gives nothing back.
+#[test]
+fn a_release_of_a_replaced_connection_is_refused() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut old = owner(&fixture, &Arc::new(Calls::default()))?;
+    let grant = fixture.grant(&mut old)?.ok_or(ACCESS)?.grant;
+    let mut new = second_link(&old);
+    let args = encoded(&wire::ReleaseArgs {
+        session: wire::SessionId(old.session),
+        grant,
+    })?;
+    let send = |old: &mut Client| {
+        let mut results = Output::default();
+        let answer: Answer<wire::Released> =
+            fixture.call(old, procedure::RELEASE, &args, &mut results)?;
+        Ok(status(answer))
+    };
+    let said = overtaken(&mut old, send, || welcomed(&fixture, &mut new))?;
+    assert_eq!(said, STALE_CLIENT);
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    assert_eq!(crate::sync::lock(&owners.table)?.server.grants.len(), 1);
+    Ok(())
+}
+
+/// A grant that ends while a FIND waits for its log is not looked in: the
+/// folder may be another's by then.
+#[test]
+fn a_find_looks_only_in_what_is_lent_once_it_has_its_log() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut client = owner(&fixture, &Arc::new(Calls::default()))?;
+    let lent = fixture.lent_handle()?;
+    let grant = fixture
+        .grant_handle(&mut client, &lent)?
+        .ok_or(ACCESS)?
+        .grant;
+    let create = wire::Change::Create {
+        parent: wire::Object::Held {
+            handle: Bytes(&lent),
+        },
+        name: Bytes(b"f"),
+        id: wire::Made(1),
+        new: wire::New::File {},
+        mode: 0o644,
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+    };
+    let create = entry(&client, grant, 1, create)?;
+    taken(&fixture, &mut client, &create, 1)?;
+    let args = encoded(&wire::FindArgs {
+        session: wire::SessionId(client.session),
+        items: wire::List::new(vec![wire::Sought {
+            id: wire::Made(1),
+            new: wire::New::File {},
+            places: wire::List::new(vec![wire::Place::In {
+                folder: Bytes(&lent),
+                name: Bytes(b"f"),
+            }])
+            .ok_or(SERVERFAULT)?,
+            handles: wire::List::new(Vec::new()).ok_or(SERVERFAULT)?,
+        }])
+        .ok_or(SERVERFAULT)?,
+    })?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    let entered = Arc::new(seam::Gate::default());
+    let release = Arc::new(seam::Gate::default());
+    let found = thread::scope(|scope| -> Result<bool> {
+        let _release = release.opens_on_drop();
+        let held = scope.spawn(|| -> Result<bool> {
+            let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+            let _armed = seam::arm_before_log(move || {
+                entered.open();
+                release.wait(Duration::from_secs(60));
+            });
+            let mut results = Output::default();
+            let answer: Answer<wire::Found> =
+                fixture.call(&mut client, procedure::FIND, &args, &mut results)?;
+            let Answer::Done(answer) = answer else {
+                return Err(SERVERFAULT);
+            };
+            Ok(answer.handles.iter().any(Option::is_some))
+        });
+        assert!(entered.wait(Duration::from_secs(30)), "never at its log");
+        // As any end of the grant leaves the table.
+        crate::sync::lock(&owners.table)?.server.grants.clear();
+        release.open();
+        held.join().map_err(|_| SERVERFAULT)?
+    })?;
+    assert!(!found, "looked in a folder no longer lent");
+    Ok(())
+}

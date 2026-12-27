@@ -20,6 +20,11 @@ impl Ownership {
     ) -> Result<Vec<Option<ObjectId>>> {
         let caller = self.caller(export, args.session, principal, from)?;
         let owner = caller.owner;
+        // Held so that no change of this owner's runs while it is looked at.
+        let log = self.log_of(owner)?;
+        let _running = self.current_log(&log, &caller, from)?;
+        // Read with the log held: what was lent before the wait for it may
+        // since have been given back and lent to another.
         let lent: Vec<(GrantId, Node)> = lock(&self.table)?
             .server
             .grants
@@ -27,9 +32,6 @@ impl Ownership {
             .filter(|grant| grant.owner == owner)
             .map(|grant| (grant.number, grant.node.clone()))
             .collect();
-        // Held so that no change of this owner's runs while it is looked at.
-        let log = self.log_of(owner)?;
-        let _running = self.current_log(&log, &caller, from)?;
         let looking = Recovering {
             core: &export.core,
             owners: self,

@@ -51,7 +51,8 @@
 //!   but the caller's own;
 //! * no folder is lent that a running move or remove is at, above or below, or
 //!   while a node in use has a folder that is not known;
-//! * an owner with a change running keeps its grants, whatever happens;
+//! * an owner with a change running keeps its grants, whatever happens: every
+//!   one of them, so none is given back, or lent on, under the change;
 //! * a grant goes only for one of the reasons above ([`may_drop_at`]), and
 //!   everybody waiting for something it covered is told to ask again;
 //! * nothing is kept about an owner that holds nothing: a recalled number is a
@@ -580,7 +581,8 @@ pub open spec fn rival(s: Server, owner: OwnerId) -> bool {
 /// The one table of endings.
 pub open spec fn may_drop(s: Server, event: Event, grant: Grant) -> bool {
     match event {
-        Event::Release { owner, number } => grant.owner == owner && grant.number == number,
+        Event::Release { owner, number } => grant.owner == owner && grant.number == number
+            && !running(s.logs@, owner),
         Event::OwnerEnded { owner } => grant.owner == owner,
         Event::Lapsed { owner } => grant.owner == owner && (rival(s, owner) || ending(s.logs@, owner)),
         Event::Access { who, .. } => grant.owner != who && gone_quiet(s.logs@, grant.owner),

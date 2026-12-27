@@ -1,0 +1,14 @@
+A grant goes under a change still running because its owner holds another.
+verus: refused
+tests: a_grant_is_not_given_back_while_a_change_under_it_runs
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -448,7 +448,7 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
+     if let Some(l) = row {
+         let log = s.logs[l];
+         assert(sound(s.logs@[l as int]));
+-        if log.started.0 > log.applied.0 {
++        if log.started.0 > log.applied.0 && s.grants.len() < 2 {
+             let ghost before = s;
+             let s = put(s, l, Log { asked: log.started, ..log });
+             proof {
