@@ -63,8 +63,8 @@ def volume():
     size, inodes = ("256M", "") if mode == "blocks" else ("64M", "-N 2048")
     if owned:  # a grant sets 200 MiB and 20,000 inodes aside
         size, inodes = "768M", "" if mode == "blocks" else "-N 40000"
-    if room:  # room for several grants beside what fills it
-        size, inodes = "1G", "-N 60000" if mode == "blocks" else "-N 30000"
+    if room:  # one client's grants keep at most half of what is free: a whole share for each
+        size, inodes = "2G" if room == "two" else "1G", "-N 60000"
     must(f"mkdir -p {ROOT} {MNT} && chmod 755 /srv /srv/full && truncate -s {size} {IMG} && mkfs.ext4 -q -F {inodes} {IMG}"
          f" && mount -o loop {IMG} {ROOT} && rmdir {ROOT}/lost+found && mkdir {ROOT}/v000 {ROOT}/private"
          f" && chmod 700 {ROOT} {ROOT}/private && chmod 755 {ROOT}/v000"
@@ -163,6 +163,15 @@ class Filled:
         if self.grant is None:
             stop_here("grant", "a grant on an empty volume was refused")
         self.seq, self.numbers = 0, 0
+        self.grants, self.promise = [self.grant], None
+
+    def give_back(self):
+        """What the holder does when asked back: it logs what its grants let it
+        answer alone, from the room kept for that, and gives them back."""
+        promise, self.promise = self.promise, None
+        promise()
+        for grant in self.grants:
+            patiently(lambda: self.a.release(grant))
 
     def number(self):
         self.numbers += 1
@@ -175,6 +184,9 @@ class Filled:
             st, r = client.call(USERS, ops)
             if st not in (holder.DELAY, holder.GRACE) or time.time() > until:
                 return st, r
+            if st == holder.DELAY and self.promise and self.a.asked_back():
+                self.give_back()
+                until = time.time() + 30
             time.sleep(0.05)
 
     def new_file(self, client, name):
@@ -285,36 +297,51 @@ def with_room(case):
     blocks, entries = 200 * MiB // 4096, 20_000
     v = Filled()
     v.said = "nothing"
-    if case == "own" and mode == "inodes":
-        print(f"ROOM a made {v.fill_inodes(v.a)} files", flush=True)
+    def own_files():
         taken = next((n for n in range(entries) if v.made("file") is False), entries)
         said("own-files", taken, entries, v.said)
+
+    def folders():
+        taken = next((n for n in range(entries - 500) if v.made("dir") is False), entries - 500)
+        said("folders", taken, entries - 500, v.said)
+        said("folders-then-data", v.data(blocks), blocks, v.said)
+
+    # The server asks every grant back once only what is kept for them is in a
+    # plain request's way: the holder's promise is checked then, and the plain
+    # writer goes on to NFS4ERR_NOSPC.
+    if case == "own" and mode == "inodes":
+        v.promise = own_files
+        print(f"ROOM a made {v.fill_inodes(v.a)} files", flush=True)
     elif case == "own":
+        v.promise = lambda: said("own-inside", v.data(blocks), blocks, v.said)
         print(f"ROOM a wrote {v.fill_blocks(v.a, 'big') // MiB} MiB outside its folder", flush=True)
-        said("own-inside", v.data(blocks), blocks, v.said)
         # Its own delete, on the volume it filled, is served at once.
         before = time.time()
         st, _ = v.plain(v.a, nfs.walk("work") + [nfs.remove("big")])
         check("own-remove", st == nfs.OK and time.time() - before < 2, f"{st} after {time.time() - before:.1f}s")
     elif case == "other":
+        v.promise = lambda: said("other-data", v.data(blocks), blocks, v.said)
         print(f"ROOM b wrote {v.fill_blocks(v.b, 'big') // MiB} MiB", flush=True)
-        said("other-data", v.data(blocks), blocks, v.said)
     elif case == "folders":
+        v.promise = folders
         print(f"ROOM b wrote {v.fill_blocks(v.b, 'big') // MiB} MiB", flush=True)
-        taken = next((n for n in range(entries - 500) if v.made("dir") is False), entries - 500)
-        said("folders", taken, entries - 500, v.said)
-        said("folders-then-data", v.data(blocks), blocks, v.said)
     elif case == "two":
         two = handle_of(v.a, "work/two")
         second = patiently(lambda: v.a.grant(two))
         assert second is not None, "no second grant"
+        v.grants.append(second)
+
+        def both():
+            said("two-first", v.data(blocks), blocks, v.said)
+            said("two-second", v.data(blocks, holder.held(two), second), blocks, v.said)
+
+        v.promise = both
         print(f"ROOM b wrote {v.fill_blocks(v.b, 'big') // MiB} MiB", flush=True)
-        said("two-first", v.data(blocks), blocks, v.said)
-        said("two-second", v.data(blocks, holder.held(two), second), blocks, v.said)
     elif case == "outside":
         filled_behind_the_back(v)
     else:
         sys.exit(f"no case {case}")
+    check("asked-back", v.promise is None, "the volume was filled and no grant was asked back")
     for pid, _ in processes():
         os.kill(int(pid), signal.SIGKILL)
     v.server.wait(30)

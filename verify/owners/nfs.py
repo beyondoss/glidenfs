@@ -155,9 +155,9 @@ class Client:
                 out += self.exact(n)
             r = R(out)
             xid, kind = r.u32(), r.u32()
-            # A call of the server's own (a holder is recalled) is passed over.
             if kind != 0:
                 break
+            self.called(r)
         assert xid == self.xid and kind == 1, "not the reply"
         if r.u32():
             # MSG_DENIED: reject_stat, then auth_stat (RFC 5531 section 9).
@@ -165,6 +165,9 @@ class Client:
         r.u32(), r.opq()
         assert r.u32() == 0, "rpc not accepted"
         return r
+
+    def called(self, r):
+        """A call of the server's own (a holder is recalled), its xid and kind read: passed over."""
 
     def exact(self, n):
         out = b""
