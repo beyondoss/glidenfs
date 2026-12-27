@@ -2900,12 +2900,13 @@ them for the programs of one machine; here the mount does
   asked again. It looks for such a RELEASE before it looks for the lock: one
   answered in between would otherwise leave an old answer believed. The kernel
   hands requests out in order but to any of the reader threads, so a reader
-  holds a shared gate over its read and the note of a RELEASE, and the question
-  takes the gate alone before it looks (`Request::earlier_taken`): the readers
-  therefore wait for requests in `epoll`, not in `read`. One case remains. The
-  kernel holds a RELEASE back, unnumbered, while `max_background` (64)
-  background requests are out. It says a lock is held that is about to end,
-  never the reverse. Another sandbox
+  marks itself busy over its read and the note of a RELEASE, in a counter only
+  it writes, and the question waits for every read then under way before it
+  looks (`Request::earlier_taken`). Readers share nothing for this. They wait
+  for requests in `epoll`, not in `read`, so a busy mark never waits on the
+  kernel. One case remains. The kernel holds a RELEASE back, unnumbered, while
+  `max_background` (64) background requests are out. It says a lock is held
+  that is about to end, never the reverse. Another sandbox
   can see it too, until the CLOSE reaches the server.
 - **A mount put over this one.** With another file system mounted over the
   target, the client cannot start the writeback of its own mount (`syncfs`
