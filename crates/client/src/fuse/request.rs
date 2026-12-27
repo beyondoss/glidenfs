@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     os::fd::{AsFd, OwnedFd},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
         atomic::{AtomicU8, Ordering},
     },
     thread,
@@ -47,6 +47,9 @@ pub(super) struct Shared {
     /// For answering a request that left its slot.
     pub(super) spare: Mutex<Slot>,
     pub(super) room: Mutex<Room>,
+    /// Shared by a reader from before the kernel hands it a request until
+    /// [`Filesystem::taken`](super::Filesystem::taken) has had it.
+    pub(super) intake: RwLock<()>,
 }
 
 impl Shared {
@@ -265,6 +268,15 @@ pub struct Request {
 }
 
 impl Request {
+    /// Returns once [`Filesystem::taken`](super::Filesystem::taken) has had
+    /// every request the kernel handed out before this one. The kernel hands
+    /// them out in the order it queued them, but to any reader, and one reader
+    /// may run this request while another is still to say what it read.
+    pub fn earlier_taken(&self) {
+        let intake = self.shared.intake.write();
+        drop(intake.unwrap_or_else(PoisonError::into_inner));
+    }
+
     pub(super) fn new(slot: Slot, shared: Arc<Shared>, header: Header, recovered: bool) -> Self {
         shared
             .room()
