@@ -2053,6 +2053,9 @@ the log ([`history.rs`](crates/client/src/link/history.rs),
   instance; after another, the handles of creates not yet durable count as not
   read (`window::forgets_handle`), as do all of them in a new worker, and the
   ring is not let go past the first.
+* A create that an entry names by id stays in the ring until that entry is
+  durable: FIND needs the places the ring gives, and a new boot's memory holds
+  no handle. A worker shows in its tree only what its own boot logged.
 * After HELLO and before any APPLY the holder asks FIND for each of those,
   folders first: the places its log gave the object, newest first, and the
   handle it had. A page is at most 1,024 items and 512 KiB. What is found in a
@@ -2061,8 +2064,8 @@ the log ([`history.rs`](crates/client/src/link/history.rs),
   A create FIND did not find that the server has taken is not sent again and
   is no longer waited for: a skip after a restart carries no handle. A new
   boot has no node of what the old one made and keeps what is said of it beside
-  the tree, for the entries that still name it by id. A second new worker after
-  the create left the ring has nothing to ask with.
+  the tree, for the entries that still name it by id. That is memory alone, so
+  a second new worker asks again.
 * A server that read the log from its disk also says where its mark stands.
   The holder runs `redo::repeat` and `redo::step` over its own name entries and
   sends each APPLY with what they say (`Redo`): run, skip, look first and

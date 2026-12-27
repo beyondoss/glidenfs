@@ -31,6 +31,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub(crate) use talk::named::ids as named_ids;
 use talk::{Talk, Turn};
 
 /// How often a sleep's or a leave's caller looks again when nothing woke it.
