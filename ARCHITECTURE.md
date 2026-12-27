@@ -2610,7 +2610,8 @@ asks by the access of a folder that is not known (`Event::Access`), so that the
 same rules end a holder that does not answer: the wait is the longest of one
 hand-over among the holders, not their sum. A holder that answers takes a
 round trip and the sending of its unsent log; one that has lapsed ends at
-once; one that renews and does nothing is ended within two leases; one that
+once; one that renews and does nothing is ended within two leases (the holder
+that asks is not ended for its own request: only its own calls wait on it); one that
 keeps moving, within six ("When an owner's grants end"). Nothing is lent again
 at once: the whole volume counts as contended for 30 s after the last such
 request asked, and no grant is made while it is remembered as waiting, up to a

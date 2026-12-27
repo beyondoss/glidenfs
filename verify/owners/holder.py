@@ -2,13 +2,15 @@
 full-volume check speak through. The messages are `glidenfs_wire::owner`; what a holder does after the
 server restarted (`Recovery`) is the client's `link/history.rs` and `link/recover.rs`, with
 `ownership::redo`."""
+import select
 import struct
 
 import nfs
 from nfs import R, opq, u32, u64
 
 PROGRAM, VERSION = 0x20474E46, 3
-HELLO, GRANT, APPLY, SYNC, FIND = 1, 2, 4, 5, 13
+HELLO, GRANT, APPLY, SYNC, RELEASE, FIND = 1, 2, 4, 5, 6, 13
+RECALL = 9
 DELAY, GRACE = 10008, 10013
 FAILED = 0xFFFFFFFF
 # `ownership::redo::BATCH`, and the limits of one FIND page.
@@ -290,6 +292,24 @@ class Holder(nfs.Client):
         # What the last Welcome said: the server's instance, and where its saved mark stands if it read
         # this owner's log from disk.
         self.instance, self.mark = None, None
+        # The grants the server has asked back.
+        self.recalled = set()
+
+    def called(self, r):
+        _, program, _, procedure = r.u32(), r.u32(), r.u32(), r.u32()
+        for _ in range(2):  # credential, verifier
+            r.u32(), r.opq()
+        if program == PROGRAM and procedure == RECALL:
+            self.recalled.add(r.u64())
+
+    def asked_back(self):
+        """Read the server's calls that have come in, between calls of our own: the grants asked back."""
+        while select.select([self.sock], [], [], 0)[0]:
+            r = R(self.rpc_record())
+            r.u32()
+            assert r.u32() == 0, "a reply nobody waits for"
+            self.called(r)
+        return self.recalled
 
     def rpc_record(self):
         out, last = b"", False
@@ -301,7 +321,7 @@ class Holder(nfs.Client):
 
     def ask(self, procedure, args):
         """The result of `procedure`, or `Refused`. A call of the server's own
-        (RECALL, PROCEED) is passed over."""
+        is noted if it asks a grant back, and passed over."""
         self.xid += 1
         message = u32(self.xid, 0, 2, PROGRAM, VERSION, procedure) + nfs.ROOT + u32(0, 0) + args
         self.sock.sendall(u32(0x80000000 | len(message)) + message)
@@ -311,6 +331,8 @@ class Holder(nfs.Client):
             xid, kind = r.u32(), r.u32()
             if kind == 1 and xid == self.xid:
                 break
+            if kind == 0:
+                self.called(r)
         assert r.u32() == 0, f"rpc denied for procedure {procedure}"
         r.u32(), r.opq()
         accepted = r.u32()
@@ -354,6 +376,10 @@ class Holder(nfs.Client):
         """The grant's number, or None when refused."""
         r = self.answer(GRANT, self.session + opq(handle))
         return r.u64() if r.u32() else None
+
+    def release(self, grant):
+        """Give `grant` back."""
+        self.answer(RELEASE, self.session + u64(grant))
 
     def apply(self, grant, seq, change, redo=None):
         """("taken", handles made by id) or ("unplaced", {}). `redo` is `Recovery.redo`'s; None: Run."""
