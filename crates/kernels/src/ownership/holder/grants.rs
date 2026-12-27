@@ -494,10 +494,9 @@ fn answers_for(g: &Held, names: &Vec<Node>, opened: Option<GrantId>) -> (result:
     ensures
         result == lends_under(*g, names@, opened),
 {
-    if let Some(number) = opened {
-        if number.0 == g.number.0 {
-            return true;
-        }
+    match opened {
+        Some(number) if number.0 == g.number.0 => return true,
+        _ => {}
     }
     let mut j: usize = 0;
     while j < names.len()

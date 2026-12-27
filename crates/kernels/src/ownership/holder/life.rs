@@ -8,7 +8,9 @@ use super::grants::refused;
 #[cfg(verus_keep_ghost)]
 use super::log;
 use super::log::{synced, truncate};
-use super::{Held, Holder, Tell, remap};
+#[cfg(verus_keep_ghost)]
+use super::Held;
+use super::{Holder, Tell, remap};
 #[cfg(verus_keep_ghost)]
 use super::{end, inv};
 #[cfg(verus_keep_ghost)]
