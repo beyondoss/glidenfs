@@ -1,10 +1,6 @@
 //! Names and attributes of files that are not owned: the server's, with what
 //! it says kept under node ids so that the next call can name the object.
-use super::{
-    Asked, Handled, Mount, Reply, Step,
-    attr::{split_device, stat},
-    held,
-};
+use super::{Asked, Handled, Mount, Reply, Step, attr::stat, held};
 use crate::{
     cache,
     fuse::{Call, Changes, reply},
@@ -256,17 +252,11 @@ impl Mount {
         Ok(Reply::Data(entry.to_vec()))
     }
 
-    pub(super) fn mknod(
-        &self,
-        asked: &mut Asked<'_, '_>,
-        name: &[u8],
-        mode: u32,
-        rdev: u32,
-    ) -> Handled {
-        let (major, minor) = split_device(rdev);
+    pub(super) fn mknod(&self, asked: &mut Asked<'_, '_>, name: &[u8], mode: u32) -> Handled {
         let new = match mode & 0o170_000 {
-            0o060_000 => Special::Block(major, minor),
-            0o020_000 => Special::Character(major, minor),
+            // The server makes no device nodes, and mknod(2)'s errno for a
+            // kind the filesystem does not make is EPERM.
+            0o060_000 | 0o020_000 => return Ok(Reply::Fail(Errno::PERM)),
             0o010_000 => Special::Fifo,
             0o140_000 => Special::Socket,
             0 | 0o100_000 => return self.make_file(asked, name, mode & 0o7777),

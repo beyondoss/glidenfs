@@ -1625,7 +1625,8 @@ A poisoned lock is reported and fails the request; a poisoned state mutex aborts
 ## Files and locks
 
 CREATE supports directories, symlinks, FIFOs and unbound Unix socket
-inodes. Block and character device creation is disabled. For FIFOs and
+inodes. Block and character device creation is disabled, and the client
+answers `mknod` of one `EPERM` without asking the server. For FIFOs and
 sockets the server checks the new inode through its pinned `O_PATH`
 descriptor. If umask removed requested permission bits, the server
 corrects them via that descriptor's procfs entry, before the object is

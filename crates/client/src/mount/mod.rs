@@ -612,7 +612,7 @@ impl Mount {
             Call::Symlink { name, target } => {
                 self.make(asked, name, nfs::Special::Symlink(target), 0o777)?
             }
-            Call::Mknod { name, mode, rdev } => self.mknod(asked, name, mode, rdev)?,
+            Call::Mknod { name, mode, .. } => self.mknod(asked, name, mode)?,
             Call::Mkdir { name, mode } => {
                 self.make(asked, name, nfs::Special::Directory, mode & 0o7777)?
             }

@@ -1169,6 +1169,10 @@ fn parent() -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    // No named tests: a runner that lists finds none, and nothing runs.
+    if std::env::args().any(|arg| arg == "--list") {
+        return Ok(());
+    }
     // Folders made here are walked by other ids (`only_what_runs`), and
     // `verify/kerberos.sh` runs its command under 077.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));

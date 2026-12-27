@@ -49,10 +49,6 @@ pub enum Special<'a> {
     Directory,
     /// A symbolic link to this text.
     Symlink(&'a [u8]),
-    /// A block device.
-    Block(u32, u32),
-    /// A character device.
-    Character(u32, u32),
     /// A socket.
     Socket,
     /// A named pipe.
@@ -64,8 +60,6 @@ impl Special<'_> {
         match self {
             Self::Directory => FileType::Directory,
             Self::Symlink(_) => FileType::Symlink,
-            Self::Block(..) => FileType::Block,
-            Self::Character(..) => FileType::Character,
             Self::Socket => FileType::Socket,
             Self::Fifo => FileType::Fifo,
         }
@@ -279,9 +273,6 @@ impl Request<'_> {
             out.word(new.kind() as u32);
             match new {
                 Special::Symlink(target) => out.opaque(target)?,
-                Special::Block(major, minor) | Special::Character(major, minor) => {
-                    out.words(&[major, minor]);
-                }
                 Special::Directory | Special::Socket | Special::Fifo => {}
             }
             out.opaque(name)?;
