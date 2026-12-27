@@ -1,6 +1,6 @@
 //! An answer the server gave before a change made here says nothing of what was
 //! changed: it is held back on the way, the change is made, and it arrives.
-use super::{LENDS, check, counts, joined};
+use super::{LENDS, check, counts, joined, tell};
 use std::{
     fs::{self, File, OpenOptions},
     io,
@@ -39,9 +39,7 @@ fn held<T: Send + 'static>(
     naming: &str,
     ask: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<JoinHandle<io::Result<T>>> {
-    let staged = dir.join("hold.new");
-    fs::write(&staged, naming)?;
-    fs::rename(staged, dir.join("hold"))?;
+    tell(dir, "hold", naming)?;
     let asking = thread::spawn(ask);
     let began = Instant::now();
     while !dir.join("held").exists() {

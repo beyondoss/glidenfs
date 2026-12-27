@@ -569,6 +569,15 @@ fn asks_to_borrow(record: &[u8]) -> bool {
         .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
 }
 
+/// Tell the relay, or whatever else reads the file `name` in `dir`, what to
+/// wait for. Renamed into place: it is read while it is written, and a part of
+/// it, or none, asks for something else.
+fn tell(dir: &Path, name: &str, naming: impl AsRef<[u8]>) -> io::Result<()> {
+    let staged = dir.join(format!("{name}.new"));
+    fs::write(&staged, naming)?;
+    fs::rename(staged, dir.join(name))
+}
+
 /// Count one in the file `name` beside `cut`.
 fn note(cut: &Path, name: &str) {
     let file = fs::OpenOptions::new()

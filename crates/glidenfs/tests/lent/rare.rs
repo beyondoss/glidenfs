@@ -2,7 +2,7 @@
 //! change and answering it, a guest that boots again, an owner the server ends
 //! or forgets, a mapping written while its folder is taken back.
 use super::{
-    PATIENCE, again, borrow, check, contents, counts, joined, signal_server, variable, within,
+    PATIENCE, again, borrow, check, contents, counts, joined, signal_server, tell, variable, within,
 };
 use glidenfs_client::probe::{self, Point};
 use rustix::{io::Errno, process::Signal};
@@ -802,7 +802,7 @@ fn renamed_above(dir: &Path, other: &Path, export: &Path) -> io::Result<()> {
     // Another holds a file open beside: no folder above `t` is lent here.
     fs::write(export.join("s-above").join("pin"), b"pin")?;
     let pinned = File::open(other.join("s-above").join("pin"))?;
-    let (unlent, stall) = (dir.join("unlent"), dir.join("stall"));
+    let unlent = dir.join("unlent");
     fs::write(&unlent, b"")?;
     // Served plainly, and `t` is asked for: the request is kept back.
     fs::write(holder.join("s-above").join("t").join("file"), b"held")?;
@@ -811,7 +811,7 @@ fn renamed_above(dir: &Path, other: &Path, export: &Path) -> io::Result<()> {
         Ok(said.matches("lent: grant").count())
     };
     let before = granted()?;
-    fs::write(&stall, b"s-above\nmoved-above")?;
+    tell(dir, "stall", b"s-above\nmoved-above")?;
     let (from, to) = (holder.join("s-above"), holder.join("moved-above"));
     let renaming = thread::spawn(move || fs::rename(from, to));
     until("the rename on its way", PATIENCE, || {
@@ -845,10 +845,10 @@ fn linked_once(dir: &Path, other: &Path, export: &Path) -> io::Result<()> {
     let holder = dir.join("v").join("linking");
     fs::create_dir(export)?;
     fs::write(export.join("source"), b"source")?;
-    let (unlent, hold, held) = (dir.join("unlent"), dir.join("hold"), dir.join("held"));
+    let (unlent, held) = (dir.join("unlent"), dir.join("held"));
     fs::write(&unlent, b"")?;
     // OP_LINK and the name it makes: no LOOKUP of the name says this.
-    fs::write(&hold, b"\0\0\0\x0b\0\0\0\x06linked")?;
+    tell(dir, "hold", b"\0\0\0\x0b\0\0\0\x06linked")?;
     let (from, to) = (holder.join("source"), holder.join("linked"));
     let linking = thread::spawn(move || fs::hard_link(from, to));
     until("the LINK on its way", PATIENCE, || held.exists())?;

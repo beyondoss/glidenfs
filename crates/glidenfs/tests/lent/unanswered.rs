@@ -1,6 +1,6 @@
 //! A create the server ran, whose answer the killed worker never read: the
 //! handle in it is lost unless the successor sends the create again.
-use super::{PATIENCE, borrow, check, joined, signal};
+use super::{PATIENCE, borrow, check, joined, signal, tell};
 use rustix::{
     fs::{Mode, OFlags},
     process::Signal,
@@ -55,8 +55,8 @@ impl Folder {
         create: impl FnOnce() -> io::Result<T>,
         run: impl Fn(&Path) -> bool,
     ) -> io::Result<T> {
-        let (lose, held) = (self.dir.join("lose"), self.dir.join("held"));
-        fs::write(&lose, LOST)?;
+        let held = self.dir.join("held");
+        tell(&self.dir, "lose", LOST)?;
         let made = create()?;
         until("the create on its way", || held.exists())?;
         until("the create run", || run(&self.there))?;
@@ -163,7 +163,7 @@ fn resent(dir: &Path, export: &Path) -> io::Result<()> {
     let held = dir.join("held");
     signal(&fs::read_to_string(dir.join("pid-r"))?, Signal::KILL)?;
     fs::remove_file(&held)?;
-    fs::write(dir.join("lose"), LOST)?;
+    tell(dir, "lose", LOST)?;
     until("the create sent again", || held.exists())?;
     let here = folder.here.clone();
     let listing = thread::spawn(move || -> io::Result<Vec<u64>> {
