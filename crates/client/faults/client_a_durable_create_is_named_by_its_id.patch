@@ -1,6 +1,6 @@
 An entry logged before its folder was durable is sent naming it by id, which
 the server may have forgotten.
-client: link::tests::two_busy_mounts_past_the_budget_both_finish
+client: link::tests::an_entry_past_the_window_waits_for_the_reply
 diff --git a/crates/client/src/link/talk/named.rs b/crates/client/src/link/talk/named.rs
 index b8b5e49e..6a9dacb7 100644
 --- a/crates/client/src/link/talk/named.rs

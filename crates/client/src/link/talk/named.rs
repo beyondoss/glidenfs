@@ -45,7 +45,7 @@ pub(in crate::link) fn handles(
 }
 
 /// `change` as it is sent: with each of `handles` in place of its id.
-pub(super) fn by_handle<'a>(
+pub(in crate::link) fn by_handle<'a>(
     mut change: Change<'a>,
     handles: &'a [Option<Handle>; 2],
 ) -> Change<'a> {
