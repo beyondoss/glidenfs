@@ -286,8 +286,12 @@ fn a_restart_mid_repeat() {
     check(scenario, &[LOCAL, DURABLE, REPEATED]);
 }
 
-/// The same with a change of data beside a change of names. With the close as
-/// well, the three do not close on a 32 GiB machine (44.7 million states).
+/// The same with a change of data beside a change of names, on a server that
+/// finishes what it starts at once: a restart still falls between the repeat's
+/// changes, but never inside a run or a flush. That is left to
+/// `a_restart_mid_repeat` (names) and `restart_with_room` (data, one restart).
+/// Neither the slow server with this pair nor the close beside it closes on a
+/// 32 GiB machine (40.5 and 44.7 million states).
 #[test]
 fn a_restart_mid_repeat_with_data() {
     let scenario = Scenario {
@@ -300,7 +304,6 @@ fn a_restart_mid_repeat_with_data() {
         keeps_most: 1,
         restarts: 2,
         kept: true,
-        slow: true,
         eager: true,
         ..NOTHING
     };
