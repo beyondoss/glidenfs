@@ -1,0 +1,15 @@
+An overdue owner in its own way is never ended: its request waits for ever.
+verus: refused
+tests: an_owner_in_its_own_way_is_over_too
+--- a/crates/kernels/src/ownership/server/access.rs
++++ b/crates/kernels/src/ownership/server/access.rs
+@@ -324,6 +324,9 @@ fn quiet(s: &Server, i: usize, who: OwnerId, now: Millis) -> (found: Option<usiz
+                 ==> !row_over(s.logs@[k], now, s.lease),
+ {
+     let owner = s.grants[i].owner;
++    if owner.0 == who.0 {
++        return None;
++    }
+     let l = find_log(&s.logs, owner)?;
+     assert(sound(s.logs@[l as int]));
+     assert forall|k: int|
