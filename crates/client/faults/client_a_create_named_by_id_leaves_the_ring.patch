@@ -1,0 +1,15 @@
+A create leaves the ring while an unsent entry names it by id.
+client: link::tests::a_create_named_by_id_stays_until_what_names_it_is_durable
+diff --git a/crates/client/src/owner.rs b/crates/client/src/owner.rs
+index 129222aa..7db1b57d 100644
+--- a/crates/client/src/owner.rs
++++ b/crates/client/src/owner.rs
+@@ -863,7 +863,7 @@ impl State {
+         // The first create that stays: its handle is waited for, or an entry
+         // to be sent still names it by id.
+         let waited = self.unhandled.keys().next();
+-        let needed = self.by_id.keys().next();
++        let needed: Option<&Position> = None;
+         let stays = waited.into_iter().chain(needed).min().copied();
+         let serving = &self.serving;
+         let boot = self.owned.holder().boot;
