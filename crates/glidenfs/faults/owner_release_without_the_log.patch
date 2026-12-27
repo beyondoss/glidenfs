@@ -1,0 +1,13 @@
+RELEASE takes no log: it gives a grant back while a change may run under it.
+server: nfs::tests::owners::superseded::a_release_of_a_replaced_connection_is_refused
+--- a/crates/glidenfs/src/owner/calls.rs
++++ b/crates/glidenfs/src/owner/calls.rs
+@@ -414,8 +414,6 @@ impl Ownership {
+         let number = GrantId(args.grant.0);
+         // Held through the step: no change of this owner's runs while its
+         // grant goes, on this connection or on one it has since replaced.
+-        let log = self.log_of(caller.owner)?;
+-        let _running = self.current_log(&log, &caller, from)?;
+         // Read while nobody else can change it. A grant that has gone already
+         // answers with nothing.
+         let mut changed = Vec::new();

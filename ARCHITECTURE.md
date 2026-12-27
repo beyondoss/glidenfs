@@ -2119,12 +2119,17 @@ the last two is refused and the folder stays plain NFS; Verus), and
 `store::LARGEST`, the most that is read, is computed from the three. A
 connection is one owner's: HELLO under a new id drops the earlier one, which is
 then among the silent. A call is asked about its connection when it arrives,
-and one that names objects by id or looks at them (APPLY, ADOPT, FIND) again
-once it has its owner's log: a call of a replaced connection never gets the log
+and one that names objects by id, looks at them or gives a grant back (APPLY,
+ADOPT, FIND, RELEASE) again once it has its owner's log: a call of a replaced connection never gets the log
 after a call of the new one, which starts with HELLO, so none runs late and
 finds its id past the window. Sleeps are not saved, and at most 8 of one sandbox are
 remembered: an owner with no log yet is remembered too, since its GRANT may be
 on the way.
+
+**Nothing is lent on under a running change.** No grant is taken out of the
+table while a change of its owner runs, whichever grant the change is under
+(Verus): RELEASE is told to wait. RELEASE also takes the log, so the check and
+the give-back are one step, and FIND reads what is lent only once it has it.
 
 **A server whose table is destroyed** keeps every synced file. What a holder
 answered alone and had not synced is lost: no holder can know of it before the

@@ -103,6 +103,8 @@ owner_apply_past_room
 create_dir_keeps_set_id
 server_reads_move_no_atime
 owner_fence_before_the_log
+owner_release_without_the_log
+owner_find_lent_before_the_log
 owner_id_dropped_early
 owner_id_never_dropped
 owner_mark_read_again

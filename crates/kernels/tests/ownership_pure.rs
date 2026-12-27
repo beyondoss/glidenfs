@@ -295,6 +295,43 @@ fn a_file_of_unknown_folder_meets_every_other_grant() {
     }
 }
 
+/// Also with another grant left to its owner: the folder given back would be
+/// lent on with the change still writing in it.
+#[test]
+fn a_grant_is_not_given_back_while_a_change_under_it_runs() {
+    let (s, _) = ask(Server::new(LEASE), &[1, 2], Vec::new(), Vec::new());
+    let (s, reply) = ask(s, &[3], Vec::new(), Vec::new());
+    let Reply::Granted { number, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    let change = server::Event::Change {
+        owner: OwnerId(1),
+        boot: Boot(1),
+        number,
+        seq: Position(1),
+        took: Disk::default(),
+    };
+    let (s, out) = server::step(s, change, Millis(0));
+    assert_eq!(out.reply, Reply::Apply { seq: Position(1) });
+    let release = || server::Event::Release {
+        owner: OwnerId(1),
+        number,
+    };
+    let (s, out) = server::step(s, release(), Millis(0));
+    assert_eq!(out.reply, Reply::Wait);
+    assert_eq!(s.grants.len(), 2);
+    let finished = server::Event::Finished {
+        owner: OwnerId(1),
+        seq: Position(1),
+        errno: None,
+        took: None,
+    };
+    let (s, _) = server::step(s, finished, Millis(0));
+    let (s, out) = server::step(s, release(), Millis(0));
+    assert_eq!(out.reply, Reply::Released { number });
+    assert_eq!(s.grants.len(), 1);
+}
+
 #[test]
 fn nothing_is_lent_while_a_file_of_unknown_folder_is_in_use() {
     let (_, reply) = ask(Server::new(LEASE), &[1, 2], vec![Node::new()], Vec::new());
