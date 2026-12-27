@@ -129,7 +129,8 @@ owners() {
         norun+=" it does not build;"
         return
     fi
-    bounded 900 sudo -n bash "verify/owners/$script.sh" "$CARGO_TARGET_DIR/debug"
+    # The gate alone runs past 15 minutes when a fault makes its waits time out.
+    bounded 2400 sudo -n bash "verify/owners/$script.sh" "$CARGO_TARGET_DIR/debug"
     grep -qF "FAIL $want" <<<"$out" && return
     if grep -qF "PASS $want" <<<"$out"; then
         why+=" '$want' did not fail;"
