@@ -13,8 +13,8 @@ use std::{
     collections::HashMap,
     os::fd::{AsFd, OwnedFd},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, RwLock,
-        atomic::{AtomicU8, Ordering},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -47,9 +47,36 @@ pub(super) struct Shared {
     /// For answering a request that left its slot.
     pub(super) spare: Mutex<Slot>,
     pub(super) room: Mutex<Room>,
-    /// Shared by a reader from before the kernel hands it a request until
-    /// [`Filesystem::taken`](super::Filesystem::taken) has had it.
-    pub(super) intake: RwLock<()>,
+    /// One for each reader.
+    pub(super) intakes: Box<[Intake]>,
+}
+
+/// Odd from before a reader asks the kernel for a request until
+/// [`Filesystem::taken`](super::Filesystem::taken) has had it. Only its reader
+/// writes it, and each has a cache line pair to itself: readers share nothing.
+#[derive(Default)]
+#[repr(align(128))]
+pub(super) struct Intake(AtomicU64);
+
+impl Intake {
+    pub(super) fn begin(&self) {
+        // Before the read: the kernel's queue lock orders this ahead of
+        // whatever a later request's reader does.
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn end(&self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+
+    /// Returns once the read under way now, if any, has ended. Reads do not
+    /// block, so this is short.
+    fn pass(&self) {
+        let seen = self.0.load(Ordering::SeqCst);
+        while seen & 1 != 0 && self.0.load(Ordering::Acquire) == seen {
+            thread::yield_now();
+        }
+    }
 }
 
 impl Shared {
@@ -273,8 +300,7 @@ impl Request {
     /// them out in the order it queued them, but to any reader, and one reader
     /// may run this request while another is still to say what it read.
     pub fn earlier_taken(&self) {
-        let intake = self.shared.intake.write();
-        drop(intake.unwrap_or_else(PoisonError::into_inner));
+        self.shared.intakes.iter().for_each(Intake::pass);
     }
 
     pub(super) fn new(slot: Slot, shared: Arc<Shared>, header: Header, recovered: bool) -> Self {
