@@ -264,8 +264,9 @@ fn a_repeat_over_a_kept_disk() {
     check(scenario, &[LOCAL, DURABLE, REPEATED, BY_ID]);
 }
 
-/// A second restart with the repeat part way: a change the first found done is
-/// still in the batch after the mark, and none runs twice.
+/// A second restart with the repeat part way: a name change the first found
+/// done is still in the batch after the mark, and none runs twice. Two changes
+/// of names, the delete of an open file and its close.
 #[test]
 fn a_restart_mid_repeat() {
     let scenario = Scenario {
@@ -273,9 +274,29 @@ fn a_restart_mid_repeat() {
         files: [&[At::F], &[]],
         window: 1,
         asked: 1,
-        writes: 1,
         unlinks: 1,
         shuts: true,
+        keeps_most: 1,
+        restarts: 2,
+        kept: true,
+        slow: true,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[LOCAL, DURABLE, REPEATED]);
+}
+
+/// The same with a change of data beside a change of names. With the close as
+/// well, the three do not close on a 32 GiB machine (44.7 million states).
+#[test]
+fn a_restart_mid_repeat_with_data() {
+    let scenario = Scenario {
+        asks: [&[At::D], &[]],
+        files: [&[At::F], &[]],
+        window: 1,
+        asked: 1,
+        writes: 1,
+        unlinks: 1,
         keeps_most: 1,
         restarts: 2,
         kept: true,
