@@ -1,6 +1,6 @@
 //! A delete that ran at the server, its worker killed before the program is
 //! answered, the folder lent in between.
-use super::{LENDS, PATIENCE, check, joined, signal, within, without_server};
+use super::{LENDS, PATIENCE, check, joined, signal, tell, within, without_server};
 use rustix::process::Signal;
 use std::{
     fs::{self, File},
@@ -68,8 +68,7 @@ fn deleted(dir: &Path, export: &Path) -> io::Result<()> {
     let mut naming = REMOVE.to_be_bytes().to_vec();
     naming.extend(u32::try_from(NAME.len()).unwrap_or(0).to_be_bytes());
     naming.extend(NAME.as_bytes());
-    fs::write(dir.join("hold.new"), &naming)?;
-    fs::rename(dir.join("hold.new"), dir.join("hold"))?;
+    tell(dir, "hold", &naming)?;
     let (deleted, inside) = (path.clone(), here.clone());
     let deleting = thread::spawn(move || fs::remove_file(deleted));
     until("the delete on its way", || held.exists())?;

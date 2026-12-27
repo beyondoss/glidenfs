@@ -2,7 +2,7 @@
 //! nothing is told it is saved that is not.
 use super::{
     LENDS, PATIENCE, PID, borrow, check, forget_owners, joined, mounted, mounted_saying, rare,
-    server::Server, signal_server, unmounted, variable, within,
+    server::Server, signal_server, tell, unmounted, variable, within,
 };
 use rustix::process::Signal;
 use std::{
@@ -139,7 +139,7 @@ pub(super) fn answers_unread(dir: &Path, export: &Path) -> io::Result<()> {
     fs::create_dir(&holder)?;
     borrow(&holder)?;
     let name = "name-never-answered";
-    fs::write(dir.join("lose"), name)?;
+    tell(dir, "lose", name)?;
     let path = holder.join(name);
     File::create_new(&path)?;
     fs::remove_file(&path)?;
