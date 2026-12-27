@@ -469,6 +469,43 @@ fn a_folder_renamed_over_one_leaves_it_with_no_link() -> io::Result<()> {
     Ok(())
 }
 
+/// A file renamed over, which has another name left, shows the time of the
+/// rename (pjdfstest rename/23): under a grant the server is not asked again.
+#[test]
+fn a_file_renamed_over_is_changed() -> io::Result<()> {
+    let file = Kept::create(memory()?, GEOMETRY)?;
+    let mut tree = Tree::open(&file)?;
+    let folder = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    tree.root(Handle([1; 16]), folder)?;
+    let linked = Attr {
+        links: 2,
+        change: 5,
+        changed: at(1),
+        ..Attr::default()
+    };
+    let over = tree.learn(ROOT, b"dst", Handle([2; 16]), linked)?;
+    tree.learn(ROOT, b"other", Handle([2; 16]), linked)?;
+    let moved = tree.learn(ROOT, b"src", Handle([3; 16]), Attr::default())?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let rename = Change::Rename {
+        from: root,
+        old: Bytes(b"src"),
+        to: root,
+        new: Bytes(b"dst"),
+        keep: None,
+    };
+    tree.apply(Position(1), moved, at(7), &rename)?;
+    let shown = tree.attr(over).map(|a| (a.links, a.changed, a.change));
+    assert_eq!(shown, Some((1, at(7), 6)));
+    Ok(())
+}
+
 /// A file handle asks for a node the guest kernel forgot: it is still here,
 /// for this worker and the next, unless it has no name left.
 #[test]

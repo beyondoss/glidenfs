@@ -1157,8 +1157,7 @@ impl Tree {
                         // A folder has one name: under another, nothing names
                         // it, and the folder it was in has one folder fewer.
                         let folder = known.now.kind == FileType::Directory;
-                        let left = known.now.links.saturating_sub(1);
-                        known.now.links = if folder { 0 } else { left };
+                        known.now = effect::replaced(known.now, time);
                         known.changed = position;
                         if folder && let Some(into) = self.nodes.get_mut(&to) {
                             into.now.links = into.now.links.saturating_sub(1);
