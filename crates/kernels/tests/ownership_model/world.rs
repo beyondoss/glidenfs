@@ -613,6 +613,8 @@ pub struct World {
     pub delegated: Option<At>,
     /// What a plain move that was admitted and has not landed is on.
     pub moving: Option<At>,
+    /// The running move, of a folder, has changed the name and not landed.
+    pub renamed: bool,
     /// The plain client's move has read its name: whether it showed `E` then,
     /// and how many moves had ended.
     pub placed: Option<(bool, u8)>,
@@ -762,6 +764,8 @@ pub enum Action {
     /// The plain request is made, the indexes answering as the number says.
     Try(u8),
     Done,
+    /// The running plain move of a folder changes the name, before it lands.
+    Renamed,
     /// The running plain move lands.
     Moved,
     Tick,
@@ -875,6 +879,7 @@ impl World {
             recalls: 0,
             delegated: None,
             moving: None,
+            renamed: false,
             placed: None,
             names_ended: 0,
             swapped: false,
