@@ -485,6 +485,7 @@ impl Mount {
     /// Asked before the lock is looked for, never after: a RELEASE may end and
     /// be answered in between, and what was found would then be believed.
     fn closing(&self, asked: &Asked<'_, '_>) -> bool {
+        asked.request.earlier_taken();
         let releases = lock(&self.releases);
         let mut earlier = releases.range(..asked.unique);
         earlier.any(|(_, node)| *node == asked.node)
@@ -720,12 +721,14 @@ fn held(state: &crate::owner::State, node: NodeId) -> Result<Handle, Step> {
 
 impl fuse::Filesystem for Mount {
     fn handle(&self, request: Request) {
-        // Noted by the reader that took it, before it is run: see `closing`.
-        let header = request.header();
+        self.run(request);
+    }
+
+    fn taken(&self, header: Header) {
+        // Noted before it is run, here or by another reader: see `closing`.
         if header.opcode == fuse::opcode::RELEASE {
             lock(&self.releases).insert(header.unique, NodeId(header.nodeid));
         }
-        self.run(request);
     }
 
     fn refused(&self, header: Header) {

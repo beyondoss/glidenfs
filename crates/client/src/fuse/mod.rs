@@ -59,6 +59,10 @@ pub trait Filesystem: Send + Sync + 'static {
     /// here.
     fn handle(&self, request: Request);
 
+    /// The reader that read `header` says so before anything runs it, and
+    /// before [`Request::earlier_taken`] returns in any later request.
+    fn taken(&self, _header: Header) {}
+
     /// The transport has answered `unique` itself, which [`Filesystem::handle`]
     /// will not see: whatever was kept for its answer may go.
     fn refused(&self, _header: Header) {}

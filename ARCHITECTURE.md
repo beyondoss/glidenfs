@@ -2888,10 +2888,14 @@ them for the programs of one machine; here the mount does
   lock is in the way while a RELEASE of that file sent before the question is
   unanswered (`Mount::closing`): F_GETLK and a lock that does not wait are
   asked again. It looks for such a RELEASE before it looks for the lock: one
-  answered in between would otherwise leave an old answer believed. Two cases remain. The kernel holds a RELEASE back, unnumbered,
-  while `max_background` (64) background requests are out, and one reader may
-  take the question in the instant before another has noted the RELEASE. Either
-  says a lock is held that is about to end, never the reverse. Another sandbox
+  answered in between would otherwise leave an old answer believed. The kernel
+  hands requests out in order but to any of the reader threads, so a reader
+  holds a shared gate over its read and the note of a RELEASE, and the question
+  takes the gate alone before it looks (`Request::earlier_taken`): the readers
+  therefore wait for requests in `epoll`, not in `read`. One case remains. The
+  kernel holds a RELEASE back, unnumbered, while `max_background` (64)
+  background requests are out. It says a lock is held that is about to end,
+  never the reverse. Another sandbox
   can see it too, until the CLOSE reaches the server.
 - **A mount put over this one.** With another file system mounted over the
   target, the client cannot start the writeback of its own mount (`syncfs`
