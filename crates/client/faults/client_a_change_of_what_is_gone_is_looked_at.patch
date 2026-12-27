@@ -1,0 +1,13 @@
+A change naming what is gone and found nowhere is looked at, and refused.
+client: link::tests::a_change_of_what_is_gone_is_skipped_not_looked_at
+--- a/crates/client/src/link/recover.rs
++++ b/crates/client/src/link/recover.rs
+@@ -91,7 +91,7 @@
+             redo::Redo::Run => wire::Redo::Run {},
+             redo::Redo::Skip => wire::Redo::Skip {},
+             // It ran before the object went; a look would be refused STALE.
+-            redo::Redo::Check if self.names_lost(change) => wire::Redo::Skip {},
++            redo::Redo::Check if self.names_lost(change) && self.lost.is_empty() => wire::Redo::Skip {},
+             redo::Redo::Check => {
+                 let expect = self.expects.get(&seq.0).copied().unwrap_or_default();
+                 wire::Redo::Check {

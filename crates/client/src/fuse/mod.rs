@@ -10,10 +10,10 @@
 //! [`Request::recovered`]; answering one the dead process had answered already
 //! is harmless (the kernel says ENOENT).
 //!
-//! A request that must wait for something leaves its slot for a parked area
-//! in the same file ([`Request::wait`]), so waiting programs never stop the
-//! request that would free them from being read. What is locked and why is in
-//! `slots.rs`; `vm.compact_unevictable_allowed=0` keeps compaction from moving
+//! A request that must wait for something leaves the readers free
+//! ([`Request::wait`]), so waiting programs never stop the request that would
+//! free them from being read, and none is refused for want of a place. Where
+//! it waits, and what is locked and why, is in `slots.rs`; `vm.compact_unevictable_allowed=0` keeps compaction from moving
 //! it. `tests/restart.rs` kills the server under compaction.
 //!
 //! What a successor cannot recover, and the file system must keep elsewhere:
@@ -28,6 +28,7 @@ mod refuse;
 pub mod reply;
 mod request;
 mod server;
+mod signals;
 mod slots;
 
 pub use abi::{Header, flag, fopen, opcode};
@@ -36,12 +37,13 @@ pub use mount::{Device, attach, detach};
 pub use notify::Notifier;
 pub use refuse::refuse;
 pub use request::{Request, Waiting};
-pub use server::serve;
+pub use server::{serve, up};
+pub(crate) use signals::ends_wait;
 
 /// What both processes must agree on.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// Requests that can be held at once, and the threads that read them.
+    /// The threads that read requests, each with a buffer ready.
     pub slots: usize,
     /// The largest WRITE and READ, at most 1 MiB.
     pub max_write: u32,
@@ -52,8 +54,16 @@ pub struct Config {
 /// What answers requests.
 pub trait Filesystem: Send + Sync + 'static {
     /// Answer `request`, now or later, from any thread. One answered later
-    /// keeps its slot until then: if it waits on something another request
-    /// does, give the slot back with [`Request::wait`]. INTERRUPT never comes
+    /// keeps a reader's buffer until then: if it waits on something another
+    /// request does, say so with [`Request::wait`]. INTERRUPT never comes
     /// here.
     fn handle(&self, request: Request);
+
+    /// The reader that read `header` says so before anything runs it, and
+    /// before [`Request::earlier_taken`] returns in any later request.
+    fn taken(&self, _header: Header) {}
+
+    /// The transport has answered `unique` itself, which [`Filesystem::handle`]
+    /// will not see: whatever was kept for its answer may go.
+    fn refused(&self, _header: Header) {}
 }

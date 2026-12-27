@@ -136,6 +136,7 @@ fn every_change_survives_and_no_torn_one_reads() -> Coded<()> {
                 nanos: 2
             },
             change,
+            redo: Redo::Run {},
         });
     }
     Ok(())
@@ -143,6 +144,30 @@ fn every_change_survives_and_no_torn_one_reads() -> Coded<()> {
 
 #[test]
 fn every_call_and_result_survives() -> Coded<()> {
+    for redo in [
+        Redo::Run {},
+        Redo::Skip {},
+        Redo::Check {
+            from: Some(Expected {
+                id: Made(1),
+                new: New::Folder {},
+            }),
+            to: None,
+        },
+        Redo::IfThere { gone: true },
+    ] {
+        survives!(ApplyArgs {
+            session: SESSION,
+            grant: GrantId(1),
+            at: AT,
+            time: Time {
+                seconds: 1,
+                nanos: 2
+            },
+            change: Change::Skipped {},
+            redo,
+        });
+    }
     survives!(HelloArgs {
         version: VERSION,
         session: SESSION,
@@ -152,27 +177,40 @@ fn every_call_and_result_survives() -> Coded<()> {
     survives!(Hello::Welcome {
         applied: AT,
         held: listed(vec![GrantId(1), GrantId(2)])?,
+        instance: 9,
+        mark: None,
+    });
+    survives!(Hello::Welcome {
+        applied: AT,
+        held: listed(vec![GrantId(1)])?,
+        instance: u64::MAX,
+        mark: Some(Seq(7)),
     });
     survives!(Hello::Unknown);
     survives!(Hello::Version(2));
-    survives!(Hello::Restarted {
-        applied: AT,
-        held: listed(vec![GrantId(1)])?,
-    });
-    survives!(NamesArgs {
+    survives!(FindArgs {
         session: SESSION,
-        before: 3,
-        last: true,
-        names: listed(vec![Named {
-            at: Seq(4),
-            change: Change::Drop { id: Made(2) },
+        items: listed(vec![Sought {
+            id: Made(2),
+            new: New::Symlink {
+                target: Bytes(b"to"),
+            },
+            places: listed(vec![
+                Place::In {
+                    folder: Bytes(b"fh"),
+                    name: Bytes(b"n"),
+                },
+                Place::Under {
+                    item: 0,
+                    name: Bytes(b"m"),
+                },
+                Place::Kept { keep: Made(3) },
+            ])?,
+            handles: listed(vec![Bytes(b"h")])?,
         }])?,
     });
-    survives!(NamesMade {
-        made: listed(vec![Known {
-            id: Made(2),
-            handle: Bytes(b"h"),
-        }])?,
+    survives!(Found {
+        handles: listed(vec![Some(Bytes(b"h")), None])?,
     });
     survives!(GrantArgs {
         session: SESSION,
@@ -188,6 +226,10 @@ fn every_call_and_result_survives() -> Coded<()> {
             blocks: 3,
             inodes: 4,
         },
+        ids: 65_536,
+        oldest: u64::MAX,
+        newest: 15_032_385_535,
+        keeps: 40_000,
     }));
     survives!(MetaArgs {
         session: SESSION,
@@ -219,7 +261,6 @@ fn every_call_and_result_survives() -> Coded<()> {
     survives!(SyncArgs {
         session: SESSION,
         upto: AT,
-        known: Seq(3),
     });
     survives!(AdoptArgs {
         session: SESSION,
@@ -257,6 +298,15 @@ fn every_call_and_result_survives() -> Coded<()> {
         recalled: listed(vec![GrantId(1)])?,
         stale: listed(vec![GrantId(2)])?,
     });
+    survives!(Synced {
+        at: AT,
+        applied: AT.seq,
+        kept: listed(vec![Kept {
+            grant: GrantId(1),
+            blocks: 2,
+            inodes: 3,
+        }])?,
+    });
     survives!(ReleaseArgs {
         session: SESSION,
         grant: GrantId(9),
@@ -292,5 +342,79 @@ fn a_list_longer_than_its_type_is_neither_built_nor_read() {
 fn no_refusal_is_written_as_another_answer() {
     for status in [OK, Status(u32::MAX)] {
         assert_eq!(encoded(&Answer::<()>::Refused(status)), Err(Malformed));
+    }
+}
+
+// The one count of what a change takes, which the holder and the server both use.
+#[test]
+fn every_kind_of_change_takes_what_it_makes() {
+    use glidenfs_kernels::ownership::room::Takes;
+    let folder = Object::Created { id: Made(1) };
+    let name = Bytes(b"n".as_slice());
+    let create = |new| Change::Create {
+        parent: folder,
+        name,
+        id: Made(2),
+        new,
+        mode: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let remove = |keep| Change::Remove {
+        parent: folder,
+        name,
+        directory: false,
+        keep,
+    };
+    for (change, takes) in [
+        (
+            Change::Write {
+                file: folder,
+                offset: 7,
+                data: Bytes(b"abc".as_slice()),
+            },
+            Takes::Write { offset: 7, len: 3 },
+        ),
+        (create(New::File {}), Takes::File),
+        (create(New::Fifo {}), Takes::File),
+        (create(New::Socket {}), Takes::File),
+        (create(New::Folder {}), Takes::Folder),
+        (
+            create(New::Symlink {
+                target: Bytes(b"t".as_slice()),
+            }),
+            Takes::Symlink,
+        ),
+        (
+            Change::Rename {
+                from: folder,
+                old: name,
+                to: folder,
+                new: name,
+                keep: None,
+            },
+            Takes::Name,
+        ),
+        (
+            Change::Link {
+                object: folder,
+                parent: folder,
+                name,
+            },
+            Takes::Name,
+        ),
+        (remove(Some(Made(3))), Takes::Name),
+        (remove(None), Takes::Nothing),
+        (
+            Change::Setattr {
+                object: folder,
+                set: SetAttr::default(),
+            },
+            Takes::Nothing,
+        ),
+        (Change::Drop { id: Made(3) }, Takes::Nothing),
+        (Change::Skipped {}, Takes::Nothing),
+    ] {
+        assert_eq!(change.takes(), takes, "{change:?}");
     }
 }

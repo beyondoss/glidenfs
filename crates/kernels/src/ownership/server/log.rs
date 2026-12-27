@@ -16,6 +16,10 @@ use super::overdue::moved_on;
 #[cfg(verus_keep_ghost)]
 use super::{Event, ending, explained, has_owner, inv, kept, live, running, sound, told};
 use super::{Failure, Log, Out, Reply, Server};
+#[cfg(verus_keep_ghost)]
+#[cfg(verus_keep_ghost)]
+use crate::ownership::room::fits;
+use crate::ownership::room::{Disk, charged, fits_room};
 use crate::ownership::{Boot, GrantId, Millis, OwnerId, Position};
 
 verus! {
@@ -41,6 +45,8 @@ pub(super) fn put(s: Server, i: usize, log: Log) -> (result: Server)
         result.cooled == s.cooled,
         result.sleeping == s.sleeping,
         result.stalls == s.stalls,
+        result.rooms == s.rooms,
+        result.taken == s.taken,
         result.grace == s.grace,
         result.lease == s.lease,
 {
@@ -75,10 +81,14 @@ fn row(s: &Server, owner: OwnerId, number: GrantId) -> (found: Option<usize>)
     find_log(&s.logs, owner)
 }
 
-pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq: Position) -> (result: (
-    Server,
-    Reply,
-))
+pub(super) fn change(
+    s: Server,
+    owner: OwnerId,
+    boot: Boot,
+    number: GrantId,
+    seq: Position,
+    took: Disk,
+) -> (result: (Server, Reply))
     requires
         inv(s),
     ensures
@@ -86,14 +96,20 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
         result.0.last == s.last,
         result.0.grants == s.grants,
         !live(s, owner, number) ==> result.0 == s && result.1 == (Reply::Stale { number }),
-        result.1 matches Reply::Apply { seq: run } ==> run == seq && live(s, owner, number)
+        // Only a change within its grant's room runs.
+        result.1 is Apply ==> fits(s.rooms@, number, took),
+        result.1 is NoRoom ==> !fits(s.rooms@, number, took),
+        (result.1 matches Reply::Apply { seq: run } ==> run == seq) && (result.1 matches Reply::NoRoom {
+            seq: run,
+        } ==> run == seq),
+        result.1 is Apply || result.1 is NoRoom ==> live(s, owner, number)
             && (exists|i: int|
             0 <= i < s.logs@.len() && (#[trigger] s.logs@[i]).owner == owner && seq.0
                 == s.logs@[i].started.0 + 1) && exists|i: int|
             0 <= i < result.0.logs@.len() && (#[trigger] result.0.logs@[i]).owner == owner
                 && result.0.logs@[i].boot == boot && result.0.logs@[i].started == seq
                 && result.0.logs@[i].applied.0 < seq.0,
-        !(result.1 is Apply) ==> result.0 == s,
+        !(result.1 is Apply || result.1 is NoRoom) ==> result.0 == s,
         !(result.1 is Synced || result.1 is Admit || result.1 is Flush || result.1 is Granted
             || result.1 is Renewed),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] running(result.0.logs@, o),
@@ -126,6 +142,10 @@ pub(super) fn change(s: Server, owner: OwnerId, boot: Boot, number: GrantId, seq
                 && before.logs@[k].started.0 > before.logs@[k].applied.0;
         assert(s.logs@[k].owner == o && s.logs@[k].started.0 > s.logs@[k].applied.0);
     }
+    // One over its room is next in order all the same: it is told to fail.
+    if !fits_room(&s.rooms, number, took) {
+        return (s, Reply::NoRoom { seq });
+    }
     (s, Reply::Apply { seq })
 }
 
@@ -134,6 +154,7 @@ pub(super) fn finished(
     owner: OwnerId,
     seq: Position,
     errno: Option<u32>,
+    took: Option<(GrantId, Disk)>,
     now: Millis,
 ) -> (result: (
     Server,
@@ -147,7 +168,7 @@ pub(super) fn finished(
         kept(result.0.grants@, s.grants@),
         !(result.1.reply is Apply || result.1.reply is Synced || result.1.reply is Stale
             || result.1.reply is Admit || result.1.reply is Granted || result.1.reply is Renewed),
-        explained(s, Event::Finished { owner, seq, errno }, result.0.grants@),
+        explained(s, Event::Finished { owner, seq, errno, took }, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) && o != owner ==> #[trigger] has_owner(result.0.grants@, o),
 {
@@ -190,7 +211,11 @@ pub(super) fn finished(
         proceed.push(owner);
     }
     let ghost before = s;
-    let s = put(s, i, next);
+    let mut s = put(s, i, next);
+    // What it took leaves its grant's room as it counts as run.
+    if let (None, Some((number, took))) = (errno, took) {
+        s.rooms = charged(&s.grants, &s.rooms, &mut s.taken, owner, number, took);
+    }
     // The change ran: its owner is getting on with giving back.
     let s = if errno.is_none() { moved_on(s, owner, now) } else { s };
     let ghost mid = s;
@@ -378,6 +403,10 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
         // in use, and it has forgotten what it was told is gone.
         super::fenced(s.logs@, owner) && live(s, owner, number) ==> result.0 == s
             && result.1.reply is Wait,
+        // Nor does any owner while a change of its own runs: that change may
+        // be under this grant, and the folder would be lent on under it.
+        running(s.logs@, owner) ==> result.0.grants == s.grants,
+        running(s.logs@, owner) && live(s, owner, number) ==> result.1.reply is Wait,
         explained(s, Event::Release { owner, number }, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
@@ -415,11 +444,11 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
     if over {
         return (s, Out { reply: Reply::Wait, proceed: none });
     }
-    // The last grant stays while a change runs.
+    // Every grant stays while a change runs.
     if let Some(l) = row {
         let log = s.logs[l];
         assert(sound(s.logs@[l as int]));
-        if log.started.0 > log.applied.0 && !other_grant(&s, owner, number) {
+        if log.started.0 > log.applied.0 {
             let ghost before = s;
             let s = put(s, l, Log { asked: log.started, ..log });
             proof {
@@ -429,6 +458,18 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
                 }
             }
             return (s, Out { reply: Reply::Wait, proceed: none });
+        }
+    }
+    assert(!running(s.logs@, owner)) by {
+        assert forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner implies s.logs@[k].started.0
+            <= s.logs@[k].applied.0 by {
+            let l = row->0 as int;
+            if k < l {
+                assert(s.logs@[k].owner != s.logs@[l].owner);
+            } else if k > l {
+                assert(s.logs@[l].owner != s.logs@[k].owner);
+            }
         }
     }
     let ghost before = s;
@@ -442,43 +483,14 @@ pub(super) fn release(s: Server, owner: OwnerId, number: GrantId) -> (result: (S
             let k = choose|k: int|
                 0 <= k < before.logs@.len() && (#[trigger] before.logs@[k]).owner == o
                     && before.logs@[k].started.0 > before.logs@[k].applied.0;
-            let g = if o == owner {
-                let l = row.unwrap() as int;
-                if k < l {
-                    assert(before.logs@[k].owner != before.logs@[l].owner);
-                } else if k > l {
-                    assert(before.logs@[l].owner != before.logs@[k].owner);
-                }
-                choose|g: int|
-                    0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == owner
-                        && before.grants@[g].number != number
-            } else {
-                choose|g: int| 0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == o
-            };
+            assert(o != owner);
+            assert(has_owner(before.grants@, o));
+            let g = choose|g: int| 0 <= g < before.grants@.len() && (#[trigger] before.grants@[g]).owner == o;
             assert(!super::end::selects(before.grants@[g], owner, Which::One(number)));
             super::end::keeps(before.grants@, after.grants@, g, o);
         }
     }
     (after, Out { reply: out, proceed })
-}
-
-/// Whether `owner` has a grant besides `number`.
-fn other_grant(s: &Server, owner: OwnerId, number: GrantId) -> (result: bool)
-    ensures
-        result ==> exists|g: int|
-            0 <= g < s.grants@.len() && (#[trigger] s.grants@[g]).owner == owner
-                && s.grants@[g].number != number,
-{
-    let mut i: usize = 0;
-    while i < s.grants.len()
-        decreases s.grants@.len() - i,
-    {
-        if s.grants[i].number.0 != number.0 && s.grants[i].owner.0 == owner.0 {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 pub(super) fn renew(s: Server, owner: OwnerId, number: GrantId) -> (result: (Server, Reply))
@@ -540,7 +552,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
             0 <= i < s.logs@.len() ==> (#[trigger] result.logs@[i]).started == s.logs@[i].durable
                 && result.logs@[i].applied == s.logs@[i].durable && result.logs@[i].durable
                 == s.logs@[i].durable && result.logs@[i].owner == s.logs@[i].owner
-                && !result.logs@[i].heard,
+                && !result.logs@[i].heard && result.logs@[i].restarted,
 {
     let ghost before = s.logs@;
     let mut logs = s.logs;
@@ -551,7 +563,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
             forall|k: int|
                 0 <= k < i ==> (#[trigger] logs@[k]).started == before[k].durable && logs@[k].applied
                     == before[k].durable && logs@[k].durable == before[k].durable && logs@[k].owner
-                    == before[k].owner && !logs@[k].heard,
+                    == before[k].owner && !logs@[k].heard && logs@[k].restarted,
             forall|k: int| i <= k < logs@.len() ==> #[trigger] logs@[k] == before[k],
         decreases logs.len() - i,
     {
@@ -559,6 +571,7 @@ pub(super) fn restart(s: Server) -> (result: Server)
         logs.set(
             i,
             Log {
+                restarted: true,
                 started: log.durable,
                 applied: log.durable,
                 ending: false,
@@ -581,6 +594,9 @@ pub(super) fn restart(s: Server) -> (result: Server)
         waiters: alloc::vec::Vec::new(),
         cooled: alloc::vec::Vec::new(),
         stalls: alloc::vec::Vec::new(),
+        rooms: s.rooms,
+        // What a restart takes counts what was not saved.
+        taken: Vec::new(),
         sleeping: alloc::vec::Vec::new(),
         grace: true,
         lease: s.lease,

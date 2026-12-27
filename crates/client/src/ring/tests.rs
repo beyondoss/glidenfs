@@ -88,7 +88,10 @@ fn a_torn_entry_ends_the_log() -> io::Result<()> {
         drop(ring);
         let ring = Ring::open(&folder.0, OWNER)?;
         assert_eq!(ring.last(), Some(Position(3)), "after cut at {cut}");
-        assert_eq!(ring.answered(Boot(1), Mount(2), 30), Some(300));
+        assert_eq!(
+            ring.answered(Boot(1), Mount(2), 30).map(|s| s.result),
+            Some(300)
+        );
     }
     Ok(())
 }
@@ -160,7 +163,8 @@ fn a_read_is_the_file_the_changes_make() -> io::Result<()> {
         }
         let offset = random(100);
         let mut got = vec![0xee; LENGTH];
-        let plan = ring.read(NODE, offset, &mut got)?;
+        // The server holds `released` and no more, so every entry kept is one.
+        let plan = ring.read(NODE, offset, &mut got, None)?;
         let theirs = server.get(usize::try_from(released).unwrap_or(0));
         let theirs = theirs.ok_or(io::ErrorKind::NotFound)?;
         for run in plan.server {
@@ -182,5 +186,107 @@ fn a_read_is_the_file_the_changes_make() -> io::Result<()> {
             assert_eq!(got, expected, "position {position}, released {released}");
         }
     }
+    Ok(())
+}
+
+/// The id a loss sets aside is found by the next worker until it is said to
+/// be given back, however many ids follow it.
+#[test]
+fn an_id_set_aside_outlives_its_worker() -> io::Result<()> {
+    let folder = Folder::new("spent")?;
+    let first = identity(&folder.0, OWNER)?;
+    let mut ring = Ring::open(&folder.0, first)?;
+    write(&mut ring, 1, 0, &[1; 100], 0)?;
+    assert_eq!(ring.spent()?, None);
+    let second = ring.set_aside()?;
+    drop(ring);
+    assert_eq!(identity(&folder.0, OwnerId(8))?, second);
+    let mut ring = Ring::open(&folder.0, second)?;
+    assert_eq!(ring.spent()?, Some(first));
+    // Lost again before the first one's grants were back.
+    let third = ring.set_aside()?;
+    assert_eq!(ring.spent()?, Some(first));
+    ring.returned(third)?;
+    assert_eq!(ring.spent()?, Some(first));
+    ring.returned(first)?;
+    assert_eq!(ring.spent()?, None);
+    assert_eq!(identity(&folder.0, OwnerId(8))?, third);
+    Ok(())
+}
+
+/// Two workers of one log, with a power cut that left `lost` empty between
+/// them, the guest booting again: the second is the same owner, finds what was
+/// logged, and numbers its boot past the first's.
+#[test]
+fn an_emptied_name_does_not_orphan_the_log() -> io::Result<()> {
+    for lost in ["owner", "boot"] {
+        let folder = Folder::new(&format!("emptied-{lost}"))?;
+        let id = folder.0.join("boot-id");
+        std::fs::write(&id, "one")?;
+        identity(&folder.0, OWNER)?;
+        let first = Booted::of(&folder.0, &id, Mount(1), None)?;
+        let mut ring = Ring::open(&folder.0, OWNER)?;
+        write(&mut ring, 1, 0, &[1; 100], 0)?;
+        drop(ring);
+        std::fs::write(folder.0.join(lost), [])?;
+        std::fs::write(&id, "two")?;
+        // What a new mount would take for itself.
+        let owner = identity(&folder.0, OwnerId(8))?;
+        assert_eq!(owner, OWNER, "with {lost} empty");
+        let ring = Ring::open(&folder.0, owner)?;
+        assert_eq!(ring.last(), Some(Position(1)), "with {lost} empty");
+        let second = Booted::of(&folder.0, &id, Mount(2), ring.latest_boot())?;
+        assert!(second.number > first.number, "with {lost} empty");
+    }
+    Ok(())
+}
+
+/// A write leaves the log from what the index keeps, also in an index rebuilt
+/// from the segments; any other change is read back.
+#[test]
+fn a_write_leaves_from_the_index() -> io::Result<()> {
+    let folder = Folder::new("leaving")?;
+    let time = Time {
+        seconds: 5,
+        nanos: 6,
+    };
+    let change = Change::Write {
+        file: FILE,
+        offset: 100,
+        data: Bytes(b"abc"),
+    };
+    let mut ring = Ring::open(&folder.0, OWNER)?;
+    ring.append(stamp(1, 0), time, &change)?;
+    truncate(&mut ring, 2, 1, 103)?;
+    for ring in [ring, Ring::open(&folder.0, OWNER)?] {
+        let left = ring.leaving(Position(1))?;
+        assert!(
+            matches!(left, Some(Leaving::Write { time: t, offset: 100, end: 103, .. }) if t == time),
+            "the write"
+        );
+        assert!(matches!(ring.leaving(Position(2))?, Some(Leaving::Read(_))));
+    }
+    Ok(())
+}
+
+/// A boot number is not kept while the disk refuses it, and the log says so.
+#[test]
+fn a_boot_number_that_the_disk_refuses_is_not_taken_for_kept() -> io::Result<()> {
+    let folder = Folder::new("unrecorded")?;
+    let id = folder.0.join("boot-id");
+    std::fs::write(&id, "one")?;
+    let booted = Booted::of(&folder.0, &id, Mount(1), None)?;
+    let mut ring = Ring::open(&folder.0, OWNER)?;
+    ring.booted(booted);
+    // Every write to it answers ENOSPC.
+    let record = folder.0.join("boot");
+    std::fs::remove_file(&record)?;
+    std::os::unix::fs::symlink("/dev/full", &record)?;
+    assert!(ring.keep_names().is_err_and(|e| no_room(&e)));
+    assert!(!ring.room()?);
+    std::fs::remove_file(&record)?;
+    ring.keep_names()?;
+    let next = Booted::of(&folder.0, &id, Mount(2), None)?;
+    assert!(next.number > booted.number);
     Ok(())
 }

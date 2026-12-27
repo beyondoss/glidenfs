@@ -6,13 +6,18 @@ use super::{
     slots::{self, Pool, Slot},
 };
 use crate::log;
-use rustix::io::Errno;
+use rustix::{
+    buffer::spare_capacity,
+    event::epoll,
+    fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    io::Errno,
+};
 use std::{
     collections::HashSet,
     io,
     os::fd::AsFd,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, atomic::Ordering, mpsc},
+    sync::{Arc, Mutex, PoisonError, RwLock, atomic::Ordering, mpsc},
     thread,
 };
 
@@ -20,28 +25,36 @@ use std::{
 /// be what kills them.
 const MOST_TRIES: u8 = 3;
 
+/// Tell the supervisor this server has come up, before it asks anything of
+/// another: the start limit is on our own process alone.
+pub fn up(device: &Device) -> io::Result<()> {
+    slots::serving(&device.memory)
+}
+
 /// Serve the mount until it is unmounted. Returns at the first error of any
 /// reader, a panic included: the caller ends the process, and its successor is
 /// the recovery.
 pub fn serve(device: Device, config: Config, filesystem: Arc<impl Filesystem>) -> io::Result<()> {
     let memory = slots::map(&device.memory, config)?;
     slots::serving(&device.memory)?;
-    let (held, free): (Vec<_>, Vec<_>) =
-        memory.slots.into_iter().partition(|s| s.header().is_some());
     let (waited, unused): (Vec<_>, Vec<_>) = memory
         .parked
         .into_iter()
         .partition(|s| s.header().is_some());
     let shared = Arc::new(Shared {
         device: device.fuse.try_clone()?,
-        slots: Arc::new(Pool::new(free)),
-        parked: Arc::new(Pool::new(unused)),
+        slots: Arc::new(Pool::new(memory.free, memory.reserve, memory.held.len())),
+        parked: Arc::new(Pool::fixed(unused)),
         spare: Mutex::new(memory.spare),
         room: Mutex::default(),
-        count: config.slots,
+        intake: RwLock::default(),
     });
+    // A reader waits in `epoll`, never in `read`: it holds `intake` over the
+    // read, and nobody may be waited for who waits for a request.
+    let flags = fcntl_getfl(&shared.device)?;
+    fcntl_setfl(&shared.device, flags | OFlags::NONBLOCK)?;
     let server = Arc::new(Server { shared, filesystem });
-    server.recover(held, waited);
+    server.recover(memory.held, waited);
     let (ended, first) = mpsc::channel();
     for _ in 0..config.slots {
         let (server, ended) = (Arc::clone(&server), ended.clone());
@@ -91,18 +104,47 @@ impl<F: Filesystem> Server<F> {
                 ));
                 let failed = abi::error_of(Errno::IO);
                 self.shared.answer(slot, failed, &[]);
+                self.filesystem.refused(header);
                 continue;
+            }
+            if let Some(header) = slot.header() {
+                self.filesystem.taken(header);
             }
             self.dispatch(slot, true);
         }
     }
 
     fn read(&self) -> io::Result<()> {
+        // One for each reader, so that a request wakes one of them.
+        let ready = epoll::create(epoll::CreateFlags::CLOEXEC)?;
+        let wanted = epoll::EventFlags::IN | epoll::EventFlags::EXCLUSIVE;
+        let data = epoll::EventData::new_u64(0);
+        epoll::add(&ready, &self.shared.device, data, wanted)?;
+        let mut events = Vec::with_capacity(1);
         loop {
             let mut slot = self.shared.slots.take();
-            match slot.read(self.shared.device.as_fd()) {
+            events.clear();
+            match epoll::wait(&ready, spare_capacity(&mut events), None) {
+                Ok(_) => {}
+                Err(Errno::INTR) => {
+                    slot.free();
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let intake = self.shared.intake.read();
+            let intake = intake.unwrap_or_else(PoisonError::into_inner);
+            let read = slot.read(self.shared.device.as_fd());
+            if read.is_ok()
+                && let Some(header) = slot.header()
+            {
+                self.filesystem.taken(header);
+            }
+            drop(intake);
+            match read {
                 Ok(()) => self.dispatch(slot, false),
-                // The request was interrupted before it could be read.
+                // Another reader had it, or it was interrupted before it
+                // could be read.
                 Err(Errno::NOENT | Errno::INTR | Errno::AGAIN) => slot.free(),
                 // Unmounted.
                 Err(Errno::NODEV) => return Ok(()),

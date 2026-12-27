@@ -1,4 +1,9 @@
 //! Under a lock, and many writers taking it in turn.
+//!
+//! The file system of these cells does the lock rules of
+//! [`cache`](glidenfs_client::cache) itself, so they show what a kernel does
+//! under them. That our client does them is shown on real mounts, by the cases
+//! `mapped` and `appended` of `crates/glidenfs/tests/lent/locked.rs`.
 use super::*;
 
 pub(super) fn lock(file: &File) -> io::Result<()> {

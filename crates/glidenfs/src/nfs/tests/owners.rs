@@ -30,19 +30,26 @@ use std::{
 mod adopt;
 mod changes;
 mod crash;
+mod find;
 mod gone;
+mod indexed;
+mod limits;
 mod moved;
 mod overdue;
+mod superseded;
+mod unsaved;
+mod window;
 
 /// What the server called the owner with.
 #[derive(Default)]
 pub(super) struct Calls(pub(super) Mutex<Vec<Call>>);
 
 impl Pusher for Calls {
-    fn push(&self, call: &Call) {
+    fn push(&self, call: &Call) -> bool {
         if let Ok(mut calls) = self.0.lock() {
             calls.push(*call);
         }
+        true
     }
     fn close(&self) {}
 }
@@ -137,6 +144,11 @@ impl Fixture {
 
     /// LOOKUP `v000`, `lent`: a plain client looking into the lent folder.
     pub(super) fn look_into_lent(&self, client: &mut Client) -> Result<Status> {
+        self.look_into(client, "lent")
+    }
+
+    /// The same, of the root's folder `name`.
+    pub(super) fn look_into(&self, client: &mut Client, name: &str) -> Result<Status> {
         client.slot_serial += 1;
         let mut call = Output::default();
         call.words(&[0, 1, 5, 53]);
@@ -144,7 +156,7 @@ impl Fixture {
         call.words(&[client.slot_serial, 0, 0, 0, 24, 15]);
         call.opaque(b"v000")?;
         call.word(15);
-        call.opaque(b"lent")?;
+        call.opaque(name.as_bytes())?;
         // GETATTR of the type, inside the folder.
         call.words(&[9, 1, 2]);
         let mut reply = Output::default();
@@ -172,15 +184,19 @@ impl Fixture {
     /// LOOKUP of `name` in the lent folder, as plain NFS.
     fn look_up(&self, client: &mut Client, name: &[u8]) -> Result<Status> {
         client.slot_serial += 1;
+        let names: Vec<&[u8]> = name.split(|b| *b == b'/').collect();
+        let operations = 4 + u32::try_from(names.len()).map_err(|_| crate::status::INVAL)?;
         let mut call = Output::default();
-        call.words(&[0, 1, 5, 53]);
+        call.words(&[0, 1, operations, 53]);
         call.0.extend_from_slice(&client.session);
         call.words(&[client.slot_serial, 0, 0, 0, 24, 15]);
         call.opaque(b"v000")?;
         call.word(15);
         call.opaque(b"lent")?;
-        call.word(15);
-        call.opaque(name)?;
+        for name in names {
+            call.word(15);
+            call.opaque(name)?;
+        }
         let mut reply = Output::default();
         let mut context = Compound::new(call.0.len() + 64, &mut client.bindings);
         compound(&mut Input(&call.0), &mut reply, &self.export, &mut context)?;
@@ -218,7 +234,8 @@ impl Fixture {
             owner: wire::OwnerId(owner.to_be_bytes()),
             at: wire::Position {
                 boot: wire::Boot(boot),
-                seq: wire::Seq(0),
+                // A log that reaches past anything: nothing of it was lost.
+                seq: wire::Seq(u64::MAX),
             },
         };
         self.call(
@@ -235,27 +252,18 @@ impl Fixture {
         Ok(crate::volume::handle_for_test(&self.export.volume, &file)?)
     }
 
-    /// NAMES with nothing in it, as an owner with nothing unsent says after a
-    /// restart.
-    fn no_names(&self, client: &mut Client) -> Result<()> {
-        let args = wire::NamesArgs {
-            session: wire::SessionId(client.session),
-            before: 0,
-            last: true,
-            names: wire::List::default(),
-        };
-        let mut results = Output::default();
-        let answer: Answer<wire::NamesMade> =
-            self.call(client, procedure::NAMES, &encoded(&args)?, &mut results)?;
-        assert!(matches!(answer, Answer::Done(_)), "{answer:?}");
-        Ok(())
+    pub(super) fn grant(&self, client: &mut Client) -> Result<Option<wire::Granted>> {
+        self.grant_handle(client, &self.lent_handle()?)
     }
 
-    pub(super) fn grant(&self, client: &mut Client) -> Result<Option<wire::Granted>> {
-        let handle = self.lent_handle()?;
+    pub(super) fn grant_handle(
+        &self,
+        client: &mut Client,
+        handle: &[u8],
+    ) -> Result<Option<wire::Granted>> {
         let args = wire::GrantArgs {
             session: wire::SessionId(client.session),
-            handle: Bytes(&handle),
+            handle: Bytes(handle),
         };
         let mut results = Output::default();
         let answer: Answer<Option<wire::Granted>> =
@@ -421,29 +429,65 @@ fn a_sync_moves_the_mark_first() -> Result<()> {
     let private = fixture.root.with_extension("private");
     let mark = private.join(format!("mark-{OWNER:032x}"));
     let read_mark = |path: &std::path::Path| -> Result<Vec<u8>> {
-        let mut value = [0; 24];
+        // The attribute at its full length: the mark, then its rooms.
+        let mut value = [0; 4096];
         let file = fs::File::open(path)?;
         let n = rustix::fs::fgetxattr(&file, "user.glidenfs.mark", &mut value)?;
         Ok(value.get(..n).unwrap_or_default().to_vec())
     };
-    let mut sync = |seq| -> Result<Answer<wire::Position>> {
+    let mut sync = |seq| -> Result<Answer<wire::Synced>> {
         let args = wire::SyncArgs {
             session: wire::SessionId(holder.session),
             upto: wire::Position {
                 boot: wire::Boot(1),
                 seq: wire::Seq(seq),
             },
-            known: wire::Seq(0),
         };
         let mut results = Output::default();
         fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)
     };
-    assert!(matches!(sync(0)?, Answer::Done(at) if at.seq == wire::Seq(0)));
+    assert!(matches!(sync(0)?, Answer::Done(done) if done.at.seq == wire::Seq(0)));
     let first = read_mark(&mark)?;
-    assert_eq!(first.len(), 24);
+    // The mark, the owner and a row for each grant one client may have.
+    assert_eq!(first.len(), 40 + 64 * 14);
     assert!(matches!(sync(0)?, Answer::Done(_)));
-    assert_ne!(read_mark(&mark)?, first, "the mark never stands still");
+    assert_ne!(
+        read_mark(&mark)?.get(..24),
+        first.get(..24),
+        "the mark never stands still"
+    );
     assert_eq!(sync(5)?, Answer::Refused(DELAY));
+    Ok(())
+}
+
+/// A SYNC that cannot write the room into the mark fails, and still runs the
+/// flushes it took from the table: no log is left waiting for one (audit 9
+/// crash N1). The mark's file is gone, so no write of it succeeds.
+#[test]
+fn a_failed_room_write_drops_no_flush() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    let owned = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    let private = fixture.root.with_extension("private");
+    fs::remove_file(private.join(format!("mark-{OWNER:032x}")))?;
+    let id = glidenfs_kernels::ownership::OwnerId(OWNER);
+    owned.leave_flush_for_test(id)?;
+    assert!(owned.set_aside_for_test(&fixture.export, id).is_err());
+    let args = wire::SyncArgs {
+        session: wire::SessionId(holder.session),
+        upto: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(0),
+        },
+    };
+    let mut results = Output::default();
+    let answer: Answer<wire::Synced> =
+        fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
+    // The flush ran and failed, which the holder is told; a dropped one would
+    // be DELAY for good.
+    assert_ne!(answer, Answer::Refused(DELAY));
     Ok(())
 }
 
@@ -453,7 +497,9 @@ fn a_hello_closes_the_older_connection() -> Result<()> {
     #[derive(Default)]
     struct Closed(std::sync::atomic::AtomicBool);
     impl Pusher for Closed {
-        fn push(&self, _: &Call) {}
+        fn push(&self, _: &Call) -> bool {
+            true
+        }
         fn close(&self) {
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -467,6 +513,74 @@ fn a_hello_closes_the_older_connection() -> Result<()> {
     again.bindings.pusher = Some(Arc::new(Calls::default()));
     fixture.hello(&mut again, OWNER, 1)?;
     assert!(old.0.load(std::sync::atomic::Ordering::SeqCst));
+    Ok(())
+}
+
+/// A deleted file that is still open has a hidden name the server keeps, and
+/// it keeps only so many for one owner: a GRANT says how many are free, and a
+/// change that would keep one more is refused. What a log has created and not
+/// yet synced takes none of them.
+#[test]
+fn a_grant_says_how_many_deleted_files_can_still_be_kept() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.export.owners.as_mut().ok_or(ACCESS)?.kept_most = 2;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let granted = fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    assert_eq!(granted.keeps, 2);
+    let grant = granted.grant;
+    let lent = fixture.lent_handle()?;
+    let lent = wire::Object::Held {
+        handle: Bytes(&lent),
+    };
+    let session = wire::SessionId(holder.session);
+    let mut send = |seq, change| -> Result<bool> {
+        let args = wire::ApplyArgs {
+            session,
+            grant,
+            at: wire::Position {
+                boot: wire::Boot(1),
+                seq: wire::Seq(seq),
+            },
+            time: glidenfs_wire::attr::Time {
+                seconds: 1_000 + seq,
+                nanos: 0,
+            },
+            change,
+            redo: wire::Redo::Run {},
+        };
+        let mut results = Output::default();
+        let answer: Answer<wire::Apply> = fixture.call(
+            &mut holder,
+            procedure::APPLY,
+            &encoded(&args)?,
+            &mut results,
+        )?;
+        Ok(matches!(answer, Answer::Done(wire::Apply::Taken(applied)) if applied.upto.seq.0 == seq))
+    };
+    let names: [&[u8]; 3] = [b"a", b"b", b"c"];
+    for (name, id) in names.into_iter().zip(1..) {
+        let create = wire::Change::Create {
+            parent: lent,
+            name: Bytes(name),
+            id: wire::Made(id),
+            new: wire::New::File {},
+            mode: 0o644,
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        };
+        assert!(send(id, create)?, "create {id}");
+    }
+    for (name, id) in names.into_iter().zip(1..) {
+        let remove = wire::Change::Remove {
+            parent: lent,
+            name: Bytes(name),
+            directory: false,
+            keep: Some(wire::Made(id)),
+        };
+        assert_eq!(send(3 + id, remove)?, id <= 2, "keep {id}");
+    }
+    assert!(fixture.root.join("lent/c").exists());
     Ok(())
 }
 
@@ -506,6 +620,7 @@ fn a_log_is_applied_inside_the_lent_folder_only() -> Result<()> {
                 nanos: 0,
             },
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let answer: Answer<wire::Apply> = fixture.call(
@@ -613,6 +728,7 @@ fn a_planned_restart_forgets_no_change() -> Result<()> {
             uid: rustix::process::geteuid().as_raw(),
             gid: rustix::process::getegid().as_raw(),
         },
+        redo: wire::Redo::Run {},
     };
     let mut results = Output::default();
     let answer: Answer<wire::Apply> = fixture.call(
@@ -630,7 +746,8 @@ fn a_planned_restart_forgets_no_change() -> Result<()> {
     let answer = fixture.hello(&mut again, OWNER, 1)?;
     assert!(matches!(
         answer,
-        Answer::Done(wire::Hello::Restarted { applied, .. }) if applied.seq == wire::Seq(1)
+        Answer::Done(wire::Hello::Welcome { applied, mark: Some(_), .. })
+            if applied.seq == wire::Seq(1)
     ));
     Ok(())
 }
@@ -659,6 +776,7 @@ fn what_a_sync_saved_is_in_the_mark() -> Result<()> {
             at: at(seq),
             time: glidenfs_wire::attr::Time::default(),
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let answer: Answer<wire::Apply> =
@@ -679,10 +797,9 @@ fn what_a_sync_saved_is_in_the_mark() -> Result<()> {
         let args = wire::SyncArgs {
             session,
             upto: at(seq),
-            known: wire::Seq(0),
         };
         let mut results = Output::default();
-        let answer: Answer<wire::Position> =
+        let answer: Answer<wire::Synced> =
             fixture.call(holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
         assert!(matches!(answer, Answer::Done(_)), "sync {seq}: {answer:?}");
         Ok::<_, Status>(())
@@ -723,10 +840,86 @@ fn what_a_sync_saved_is_in_the_mark() -> Result<()> {
     let mut again = fixture.client(1, b"holder")?;
     again.bindings.pusher = Some(Arc::new(Calls::default()));
     let answer = fixture.hello(&mut again, OWNER, 1)?;
-    let Answer::Done(wire::Hello::Restarted { applied, .. }) = answer else {
+    let Answer::Done(wire::Hello::Welcome {
+        applied,
+        mark: Some(_),
+        ..
+    }) = answer
+    else {
         return Err(SERVERFAULT);
     };
     assert_eq!(applied.seq, wire::Seq(101));
+    Ok(())
+}
+
+/// The room a change took before a crash stays taken once the change is saved,
+/// by that alone: no SYNC is answered before the restart, whose set-aside would
+/// list the room a second time. A restarted server does not take the table's
+/// figure, which is the one at the grant.
+#[test]
+fn a_restart_keeps_the_room_a_sync_saved() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let granted = fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    let at = wire::Position {
+        boot: wire::Boot(1),
+        seq: wire::Seq(1),
+    };
+    let kept = |holder: &mut Client, fixture: &Fixture| {
+        let args = wire::SyncArgs {
+            session: wire::SessionId(holder.session),
+            upto: at,
+        };
+        let mut results = Output::default();
+        let answer: Answer<wire::Synced> =
+            fixture.call(holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
+        let Answer::Done(synced) = answer else {
+            return Err(SERVERFAULT);
+        };
+        let kept = synced.kept.iter();
+        Ok(kept.map(|k| (k.blocks, k.inodes)).collect::<Vec<_>>())
+    };
+    let lent = fixture.lent_handle()?;
+    let args = wire::ApplyArgs {
+        session: wire::SessionId(holder.session),
+        grant: granted.grant,
+        at,
+        time: glidenfs_wire::attr::Time::default(),
+        change: wire::Change::Create {
+            parent: wire::Object::Held {
+                handle: Bytes(&lent),
+            },
+            name: Bytes(b"a"),
+            id: wire::Made(1),
+            new: wire::New::File {},
+            mode: 0o644,
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        },
+        redo: wire::Redo::Run {},
+    };
+    let mut results = Output::default();
+    let answer: Answer<wire::Apply> = fixture.call(
+        &mut holder,
+        procedure::APPLY,
+        &encoded(&args)?,
+        &mut results,
+    )?;
+    assert!(matches!(answer, Answer::Done(_)), "{answer:?}");
+    // As before a planned restart: saved, and nobody told.
+    let owned = fixture.export.owners.as_ref().ok_or(ACCESS)?;
+    owned.write_out(&fixture.export.core)?;
+    let private = fixture.root.with_extension("private");
+    fixture.export.owners = None;
+    fixture.export.owners = Some(Box::new(owners(&private, &fixture.root)?));
+    let mut again = fixture.client(1, b"holder")?;
+    again.bindings.pusher = Some(Arc::new(Calls::default()));
+    fixture.hello(&mut again, OWNER, 1)?;
+    let after = kept(&mut again, &fixture)?;
+    // A new file takes one inode, and nothing is half spent to be topped up.
+    let inodes: Vec<u64> = after.iter().map(|&(_, inodes)| inodes).collect();
+    assert_eq!(inodes, [granted.room.inodes - 1]);
     Ok(())
 }
 
@@ -759,7 +952,6 @@ fn a_file_of_unknown_place_is_looked_up_not_refused() -> Result<()> {
     let mut holder = fixture.client(1, b"holder")?;
     holder.bindings.pusher = Some(Arc::new(Calls::default()));
     fixture.hello(&mut holder, OWNER, 1)?;
-    fixture.no_names(&mut holder)?;
     let mut unplaced = 0;
     for (n, handle) in (0..FILES).zip(&handles) {
         let name = n.to_string();
@@ -778,6 +970,7 @@ fn a_file_of_unknown_place_is_looked_up_not_refused() -> Result<()> {
                 offset: 0,
                 data: Bytes(name.as_bytes()),
             },
+            redo: wire::Redo::Run {},
         };
         loop {
             let mut results = Output::default();
@@ -832,6 +1025,7 @@ fn a_kept_file_is_known_after_a_restart() -> Result<()> {
             },
             time: glidenfs_wire::attr::Time::default(),
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let answer: Answer<wire::Apply> =
@@ -853,7 +1047,6 @@ fn a_kept_file_is_known_after_a_restart() -> Result<()> {
     let mut holder = fixture.client(1, b"holder")?;
     holder.bindings.pusher = Some(Arc::new(Calls::default()));
     fixture.hello(&mut holder, OWNER, 1)?;
-    fixture.no_names(&mut holder)?;
     let write = wire::Change::Write {
         file: wire::Object::Held {
             handle: Bytes(&file),
@@ -862,6 +1055,71 @@ fn a_kept_file_is_known_after_a_restart() -> Result<()> {
         data: Bytes(b"still"),
     };
     assert!(apply(&fixture, &mut holder, 2, write)?);
+    Ok(())
+}
+
+/// A file that went without the log saying so is the holder's to give up: the
+/// write is answered as one the server cannot place, a change of nothing takes
+/// its number, and what follows runs.
+#[test]
+fn a_write_to_a_gone_file_ends_nothing() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("lent/gone"), b"")?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let file = fs::File::open(fixture.root.join("lent/gone"))?;
+    let gone = crate::volume::handle_for_test(&fixture.export.volume, &file)?;
+    drop(file);
+    let lent = fixture.lent_handle()?;
+    fs::remove_file(fixture.root.join("lent/gone"))?;
+    // (unplaced, taken)
+    let mut apply = |seq, change| -> Result<(bool, bool)> {
+        let args = wire::ApplyArgs {
+            session: wire::SessionId(holder.session),
+            grant,
+            at: wire::Position {
+                boot: wire::Boot(1),
+                seq: wire::Seq(seq),
+            },
+            time: glidenfs_wire::attr::Time::default(),
+            change,
+            redo: wire::Redo::Run {},
+        };
+        let mut results = Output::default();
+        let args = encoded(&args)?;
+        let answer: Answer<wire::Apply> =
+            fixture.call(&mut holder, procedure::APPLY, &args, &mut results)?;
+        Ok((
+            matches!(answer, Answer::Done(wire::Apply::Unplaced { .. })),
+            matches!(answer, Answer::Done(wire::Apply::Taken(_))),
+        ))
+    };
+    let write = wire::Change::Write {
+        file: wire::Object::Held {
+            handle: Bytes(&gone),
+        },
+        offset: 0,
+        data: Bytes(b"new"),
+    };
+    assert_eq!(apply(1, write)?, (true, false));
+    let nothing = wire::Change::Drop {
+        id: wire::Made(u64::MAX),
+    };
+    assert_eq!(apply(1, nothing)?, (false, true));
+    let next = wire::Change::Create {
+        parent: wire::Object::Held {
+            handle: Bytes(&lent),
+        },
+        name: Bytes(b"next"),
+        id: wire::Made(1),
+        new: wire::New::File {},
+        mode: 0o644,
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+    };
+    assert_eq!(apply(2, next)?, (false, true));
+    assert!(fixture.root.join("lent/next").exists());
     Ok(())
 }
 
@@ -886,6 +1144,7 @@ fn what_is_kept_goes_with_the_name_and_the_grant() -> Result<()> {
             },
             time: glidenfs_wire::attr::Time::default(),
             change,
+            redo: wire::Redo::Run {},
         };
         let mut results = Output::default();
         let answer: Answer<wire::Apply> =
@@ -1052,6 +1311,7 @@ fn a_sync_covers_more_files_than_are_held() -> Result<()> {
                 at: at(seq),
                 time: glidenfs_wire::attr::Time::default(),
                 change,
+                redo: wire::Redo::Run {},
             };
             let mut results = Output::default();
             let answer: Answer<wire::Apply> = fixture.call(
@@ -1066,11 +1326,13 @@ fn a_sync_covers_more_files_than_are_held() -> Result<()> {
     let args = wire::SyncArgs {
         session,
         upto: at(seq),
-        known: wire::Seq(0),
     };
     let mut results = Output::default();
-    let synced: Answer<wire::Position> =
+    let synced: Answer<wire::Synced> =
         fixture.call(&mut holder, procedure::SYNC, &encoded(&args)?, &mut results)?;
-    assert_eq!(synced, Answer::Done(at(seq)));
+    assert!(
+        matches!(&synced, Answer::Done(done) if done.at == at(seq)),
+        "{synced:?}"
+    );
     Ok(())
 }

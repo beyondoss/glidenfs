@@ -1,0 +1,14 @@
+A plain name under a lent folder leaves its index whole.
+server: nfs::tests::owners::indexed::a_plain_name_outside_the_folder_keeps_the_index
+diff --git a/crates/glidenfs/src/volume/gate.rs b/crates/glidenfs/src/volume/gate.rs
+--- a/crates/glidenfs/src/volume/gate.rs
++++ b/crates/glidenfs/src/volume/gate.rs
+@@ -293,7 +293,7 @@ impl<'a> Files<'a> {
+                 Some(id) => self.volume.chain_of(core, owners, id)?,
+                 None => Node::new(),
+             };
+-            owners.index_spoil(owner, &folder)?;
++            let _ = (owner, folder);
+         }
+         match takes(op) {
+             Takes::Nothing => {}

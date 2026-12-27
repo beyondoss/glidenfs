@@ -1,0 +1,17 @@
+An entry whose request has no answer leaves the log: a successor makes the
+change a second time.
+verus: refused
+tests: scenarios::answered_again
+diff --git a/crates/kernels/src/ownership/holder/keep.rs b/crates/kernels/src/ownership/holder/keep.rs
+index a6df364c..bbd8df06 100644
+--- a/crates/kernels/src/ownership/holder/keep.rs
++++ b/crates/kernels/src/ownership/holder/keep.rs
+@@ -21,7 +21,7 @@ pub fn leaves(position: Position, durable: Position, unhandled: Option<Position>
+         Some(first) => position.0 < first.0,
+         None => true,
+     };
+-    position.0 <= durable.0 && !awaited && handled
++    position.0 <= durable.0 && handled
+ }
+ 
+ /// How much of what the server says it has (`said`) the holder takes: never

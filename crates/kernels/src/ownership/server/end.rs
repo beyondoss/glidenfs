@@ -11,17 +11,18 @@ use super::access::recall_all;
 use super::failed;
 #[cfg(verus_keep_ghost)]
 use super::list::removal;
-use super::list::{find_log, forget, woken};
+use super::list::{find_log, forget, woken, woken_sleepers};
 use super::log::put;
 use super::tidy::{owns, settle};
 #[cfg(verus_keep_ghost)]
 use super::{
-    Event, disjoint, ending, explained, has_owner, inv, kept, numbered, positions, rival, running,
-    sound, told, unique,
+    Event, disjoint, ending, explained, folders, has_owner, inv, kept, numbered, positions,
+    restarted, rival, running, sound, told, unique,
 };
 use super::{Grant, Log, Out, Reply, Server};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::overlapping;
+use crate::ownership::room::saved;
 use crate::ownership::{Boot, GrantId, OwnerId, Position, Principal, overlaps};
 
 verus! {
@@ -64,6 +65,7 @@ spec fn taking(
     &&& disjoint(left)
     &&& kept(left, all)
     &&& left.len() <= all.len()
+    &&& folders(left) <= folders(all)
     &&& forall|j: int|
         0 <= j < all.len() && !selects(#[trigger] all[j], owner, which) ==> left.contains(all[j])
     &&& (exists|j: int|
@@ -186,18 +188,22 @@ fn take_out(s: Server, owner: OwnerId, which: Which, proceed: Vec<OwnerId>) -> (
 }
 
 /// Take the selected grants out, tell who waited, and forget what only they
-/// had.
+/// had. Every grant goes through here, and none while a change of its owner
+/// runs: no grant is free while a change under it does.
 pub(super) fn drop_grants(s: Server, owner: OwnerId, which: Which, proceed: Vec<OwnerId>) -> (result: (
     Server,
     Vec<OwnerId>,
 ))
     requires
+        !running(s.logs@, owner),
         disjoint(s.grants@),
         numbered(s.grants@, s.last),
         positions(s.logs@),
         unique(s.logs@),
         s.waiters@.len() <= super::MAX_WAITERS,
         s.cooled@.len() <= super::MAX_COOLED,
+        folders(s.grants@) <= super::MAX_CHAINS,
+        s.logs@.len() <= super::MAX_LOGS,
     ensures
         inv(result.0),
         result.0.last == s.last,
@@ -206,6 +212,8 @@ pub(super) fn drop_grants(s: Server, owner: OwnerId, which: Which, proceed: Vec<
         result.0.cooled == s.cooled,
         result.0.grace == s.grace,
         result.0.lease == s.lease,
+        result.0.rooms == s.rooms,
+        result.0.taken == s.taken,
         result.0.floor.0 >= s.floor.0,
         kept(result.0.grants@, s.grants@),
         result.0.grants@.len() <= s.grants@.len(),
@@ -296,6 +304,18 @@ pub(super) fn ended(s: Server, i: usize, proceed: Vec<OwnerId>) -> (result: (Ser
     // A row kept only to say what is durable has nothing to give up.
     if !owns(&s.grants, log.owner) {
         return (s, Reply::Done, proceed);
+    }
+    // One row for each owner, and this one's is not running.
+    assert(!running(s.logs@, log.owner)) by {
+        assert forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == log.owner implies s.logs@[k].started.0
+            <= s.logs@[k].applied.0 by {
+            if k < i {
+                assert(s.logs@[k].owner != s.logs@[i as int].owner);
+            } else if k > i {
+                assert(s.logs@[i as int].owner != s.logs@[k].owner);
+            }
+        }
     }
     let ghost before = s;
     let (after, proceed) = drop_grants(s, log.owner, Which::All, proceed);
@@ -447,6 +467,8 @@ pub(super) fn owner_ended(s: Server, owner: OwnerId) -> (result: (Server, Out))
             (after, Out { reply, proceed })
         },
         None => {
+            // With no row, no change of it runs.
+            assert(!running(s.logs@, owner));
             let (after, proceed) = drop_grants(s, owner, Which::All, Vec::new());
             proof {
                 assert forall|o: OwnerId| running(start.logs@, o) implies #[trigger] has_owner(
@@ -503,9 +525,8 @@ proof fn forgot_nothing(
     }
 }
 
-/// HELLO. A higher boot is taken once the old one's last change has run and is
-/// durable, so the two never share a position, and what older boots held is
-/// recalled.
+/// HELLO. Who says it in a later boot than the one that announced a sleep is
+/// not asleep: that boot is gone, and nothing else would end its sleep.
 pub(super) fn hello(
     s: Server,
     owner: OwnerId,
@@ -524,6 +545,55 @@ pub(super) fn hello(
         explained(s, Event::Hello { owner, principal, boot }, result.0.grants@),
         told(s, result.0.grants@, result.1.proceed@),
         forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
+        // A boot above the last is told `upto` only once that much is durable.
+        result.1.reply matches Reply::Greeted { upto, .. } ==> forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner && boot.0
+                > s.logs@[k].boot.0 ==> upto.0 <= s.logs@[k].durable.0,
+        // It is told of a restart exactly where its log was read from disk.
+        result.1.reply matches Reply::Greeted { restarted: said, .. } ==> said == restarted(
+            s.logs@,
+            owner,
+        ),
+        !(result.1.reply is NotYours) ==> forall|k: int|
+            0 <= k < result.0.sleeping@.len() && (#[trigger] result.0.sleeping@[k]).owner == owner
+                ==> result.0.sleeping@[k].boot.0 >= boot.0,
+{
+    let (mut after, out) = greet(s, owner, principal, boot);
+    if !matches!(out.reply, Reply::NotYours) {
+        after.sleeping = woken_sleepers(after.sleeping, owner, Some(boot));
+    }
+    (after, out)
+}
+
+/// HELLO, but for sleeps. A higher boot is taken once the old one's last change
+/// has run and is durable, so the two never share a position, and what older
+/// boots held is recalled.
+fn greet(
+    s: Server,
+    owner: OwnerId,
+    principal: Principal,
+    boot: Boot,
+) -> (result: (Server, Out))
+    requires
+        inv(s),
+    ensures
+        inv(result.0),
+        result.0.last == s.last,
+        kept(result.0.grants@, s.grants@),
+        result.1.reply is Greeted || result.1.reply is Unknown || result.1.reply is NotYours || result.1.reply is Wait
+            || result.1.reply is Flush || result.1.reply is Done || result.1.reply is Stale
+            || result.1.reply is Failed,
+        explained(s, Event::Hello { owner, principal, boot }, result.0.grants@),
+        told(s, result.0.grants@, result.1.proceed@),
+        forall|o: OwnerId| running(s.logs@, o) ==> #[trigger] has_owner(result.0.grants@, o),
+        // A boot above the last is told `upto` only once that much is durable.
+        result.1.reply matches Reply::Greeted { upto, .. } ==> forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner && boot.0
+                > s.logs@[k].boot.0 ==> upto.0 <= s.logs@[k].durable.0,
+        result.1.reply matches Reply::Greeted { restarted: said, .. } ==> said == restarted(
+            s.logs@,
+            owner,
+        ),
 {
     let ghost event = Event::Hello { owner, principal, boot };
     assert(kept(s.grants@, s.grants@));
@@ -576,6 +646,17 @@ pub(super) fn hello(
     if newer && log.durable.0 < log.applied.0 {
         return (s, Out { reply: Reply::Flush { owner, upto: log.applied }, proceed: none });
     }
+    let said = log.restarted;
+    assert(said == restarted(s.logs@, owner)) by {
+        assert forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner implies k == i by {
+            if k < i {
+                assert(s.logs@[k].owner != s.logs@[i as int].owner);
+            } else if k > i {
+                assert(s.logs@[i as int].owner != s.logs@[k].owner);
+            }
+        }
+    }
     let taken = if newer { Log { boot, ..log } } else { log };
     let ghost before = s;
     let mut s = put(s, i, Log { heard: true, lapsed: false, ..taken });
@@ -591,7 +672,7 @@ pub(super) fn hello(
     if newer {
         s.recalled = recall_all(&s.grants, s.recalled, owner);
     }
-    (s, Out { reply: Reply::Greeted { boot, upto }, proceed: none })
+    (s, Out { reply: Reply::Greeted { boot, upto, restarted: said }, proceed: none })
 }
 
 /// Replacing a row without touching how far it got leaves what runs running.
@@ -647,7 +728,9 @@ pub(super) fn sync_done(s: Server, owner: OwnerId, upto: Position) -> (result: (
     let durable = if log.durable.0 < upto.0 { upto } else { log.durable };
     // A silent owner has nothing that is not durable.
     let ghost before = s;
-    let s = put(s, i, Log { durable, flushing: false, ..log });
+    let mut s = put(s, i, Log { durable, flushing: false, ..log });
+    // What is saved is not run again.
+    s.taken = saved(&s.taken, owner, durable);
     let ghost mid = s;
     proof {
         same_running(before.logs@, mid.logs@, i as int);

@@ -1,0 +1,14 @@
+A grant given back for our own call is asked for again at once.
+lent: churn
+diff --git a/crates/kernels/src/ownership/asks.rs b/crates/kernels/src/ownership/asks.rs
+--- a/crates/kernels/src/ownership/asks.rs
++++ b/crates/kernels/src/ownership/asks.rs
+@@ -38,7 +38,7 @@
+         if own != self.own.0 {
+             self.own = (own, Some(now));
+         }
+-        self.own.1.is_some_and(|at| now - at < ASKED)
++        false
+     }
+ 
+     /// Whether `folder` is to be asked for now, `given` grants having been

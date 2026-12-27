@@ -13,15 +13,14 @@
 //! copy, the kernel says [`Tell::NewOwner`] and the link ends.
 //!
 //! [`Tell::NewOwner`]: glidenfs_kernels::ownership::holder::Tell::NewOwner
+mod history;
+mod recover;
 mod rpc;
 mod talk;
 
 pub use crate::nfs::{Cred, Route};
 use crate::{log, owner::Owner, sync::lock, tree::Handle};
-use glidenfs_kernels::ownership::{
-    GrantId, Node,
-    holder::{Clock, Event},
-};
+use glidenfs_kernels::ownership::{GrantId, Node, Position, holder::Clock};
 use glidenfs_wire::owner::{AdoptLock, Adopted, Made, OwnerId, SessionId};
 use std::{
     io::{self, Read, Write},
@@ -32,10 +31,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub(crate) use talk::named::ids as named_ids;
 use talk::{Talk, Turn};
 
-/// How often the sender looks again when nothing woke it: the kernel's due
-/// list moves with time.
+/// How often a sleep's or a leave's caller looks again when nothing woke it.
 const TICK: Duration = Duration::from_millis(20);
 /// The first and the longest pause before a connection is opened again.
 const PAUSE: Duration = Duration::from_millis(5);
@@ -70,17 +69,53 @@ pub struct Adoption {
     pub locks: Vec<AdoptLock>,
 }
 
+/// What became of looking a file up for the server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Placed {
+    /// The server was asked for one of its names and answered with it.
+    Found,
+    /// The server did not answer: nothing is known, ask again.
+    Later,
+    /// Every folder it is known to be in was read and none has it: the server
+    /// no longer has the file.
+    Nowhere,
+}
+
 /// What the link asks of the worker round it.
 pub trait Host: Send + Sync {
     /// The NFS session the calls are made under, once there is one.
     fn session(&self) -> Option<SessionId>;
+    /// The server no longer knows session `old`: make another.
+    fn session_gone(&self, old: SessionId);
+    /// This machine is a copy of the one the calls were made from: before the
+    /// next, be another client of the server.
+    fn copied(&self) {}
     /// The time and the platform's generation.
     fn clock(&self) -> Clock;
-    /// The holder's own chain of the folder the server names by these fileids,
-    /// the export root first.
-    fn lent(&self, fileids: &[u64]) -> Node;
+    /// The holder's own chain of the folder lent in answer to a GRANT of
+    /// `asked`, which the server names by the fileids from the export root to
+    /// it. None: it is no folder the holder knows.
+    fn lent(&self, asked: Handle, fileids: &[u64]) -> Option<Node>;
+    /// `grant` is going back. True: its files may have writes only in the
+    /// guest's kernel, which are being written back, and the holder hears
+    /// [`Event::Drained`](glidenfs_kernels::ownership::holder::Event::Drained)
+    /// from the host once they are answered. False: it has none.
+    fn drain(&self, _grant: GrantId) -> bool {
+        false
+    }
+    /// Whether `folder`, queued to be asked for, still overlaps nothing held.
+    fn askable(&self, folder: Handle) -> bool;
     /// What `grant` alone protects.
     fn adoption(&self, grant: GrantId) -> Adoption;
+    /// The server cannot tell which folder a file of the change at `at` is
+    /// in: look the file up by a name it has there, which makes the server
+    /// remember.
+    fn place(&self, at: Position) -> io::Result<Placed>;
+    /// The server made an object again, after a crash: what was open on
+    /// `old` is open on `new`.
+    fn rehandled(&self, old: &Handle, new: &Handle) -> io::Result<()>;
+    /// The server says to ask again what it told to wait (PROCEED).
+    fn proceed(&self);
     /// The server has a page of it, under these stateids.
     fn adopted(&self, grant: GrantId, page: &Adopted) -> io::Result<()>;
 }
@@ -147,10 +182,21 @@ pub struct Link {
 impl Link {
     /// A link for `owner`, which [`Link::run`] keeps up.
     pub fn new(owner: Arc<Owner>, host: Arc<dyn Host>, identity: Identity) -> Self {
+        Self::waiting(owner, host, identity, talk::SILENCE)
+    }
+
+    /// [`Link::new`] that waits `first` for an answer before it takes the
+    /// connection for silent.
+    fn waiting(
+        owner: Arc<Owner>,
+        host: Arc<dyn Host>,
+        identity: Identity,
+        first: Duration,
+    ) -> Self {
         Self {
             owner,
             host,
-            talk: Mutex::new(Talk::new(identity)),
+            talk: Mutex::new(Talk::new(identity, first)),
             stop: AtomicBool::new(false),
         }
     }
@@ -158,6 +204,12 @@ impl Link {
     /// End [`Link::run`].
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.owner.poke();
+    }
+
+    /// The owner id is spent: end [`Link::run`] with [`Ended::NewOwner`].
+    pub fn renew(&self) {
+        lock(&self.talk).renew();
         self.owner.poke();
     }
 
@@ -189,6 +241,30 @@ impl Link {
             }
             seen = self.owner.wait(seen, TICK);
         }
+    }
+
+    /// Send what is unsent and give every grant back. True: nothing is left.
+    /// False: the link was stopped first, by whoever waited long enough.
+    pub fn leave(&self) -> bool {
+        lock(&self.talk).leave();
+        self.owner.poke();
+        let mut seen = 0;
+        loop {
+            if lock(&self.talk).gone(&self.owner) {
+                return true;
+            }
+            if self.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            seen = self.owner.wait(seen, TICK);
+        }
+    }
+
+    /// The sandbox is to sleep, as [`Link::prepare_sleep`] says, with nobody
+    /// waiting for it.
+    pub(crate) fn sleep(&self) {
+        lock(&self.talk).sleep();
+        self.owner.poke();
     }
 
     /// The platform's word after a resume: this is the sandbox that slept, or
@@ -267,10 +343,12 @@ impl Link {
             // What moves the count past this and our own events came from
             // elsewhere, and is looked at before any wait.
             let before = self.owner.changes();
+            let generation = self.host.clock().generation;
             let mut talk = lock(&self.talk);
             let events = talk.events();
             let turn = talk.turn(&self.owner, self.host.as_ref());
             let own = talk.events() - events;
+            let sleeps = talk.sleeps(&self.owner, self.host.as_ref());
             drop(talk);
             let records = match turn {
                 Ok(Turn::Send(records)) => records,
@@ -278,26 +356,38 @@ impl Link {
                     log(format_args!("owner link: the server stopped answering"));
                     return;
                 }
+                Ok(Turn::Anew) => {
+                    log(format_args!(
+                        "owner link: the server is to be told who this is: a new connection"
+                    ));
+                    return;
+                }
                 Err(e) => {
                     log(format_args!("owner link: {e}"));
                     return;
                 }
             };
-            let sent = records.iter().try_for_each(|r| write.write_all(r));
+            let sent = records.iter().try_for_each(|r| {
+                // The last step before every send: the sandbox may have been
+                // restored since the records were made.
+                if self.host.clock().generation != generation {
+                    return Err(io::Error::other("restored with records unsent"));
+                }
+                write.write_all(r)
+            });
             if let Err(e) = sent {
                 log(format_args!("owner link: {e}"));
                 return;
             }
-            if records.is_empty() {
-                self.owner.wait(before + own, TICK);
+            #[cfg(test)]
+            {
+                lock(&self.talk).turns += 1;
+            }
+            // An event of this turn may have made something due at once.
+            if records.is_empty() && own == 0 {
+                self.owner.wait(before, sleeps);
             }
         }
-    }
-
-    /// The owner's event, for what the worker hears elsewhere (a request that
-    /// crossed, a lock let go).
-    pub fn event(&self, event: Event) -> io::Result<()> {
-        lock(&self.talk).event(&self.owner, self.host.as_ref(), event)
     }
 }
 

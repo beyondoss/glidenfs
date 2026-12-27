@@ -2,12 +2,12 @@ Every access walks a table with no bound.
 verus: refused
 --- a/crates/kernels/src/ownership/server/grant.rs
 +++ b/crates/kernels/src/ownership/server/grant.rs
-@@ -229,7 +229,7 @@
-         Some(Reason::Moving)
-     } else if s.grace {
+@@ -313,7 +313,7 @@
          Some(Reason::Grace)
--    } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS {
-+    } else if s.last.0 == u64::MAX {
-         Some(Reason::MaxGrants)
-     } else if ask.revoked {
-         Some(Reason::Revoked)
+     } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS || client_spent(ask.free, own) {
+         Some(Reason::Share)
+-    } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS || crowded(
++    } else if s.last.0 == u64::MAX || crowded(
+         &s,
+         row.is_none(),
+         ask.chain.len(),

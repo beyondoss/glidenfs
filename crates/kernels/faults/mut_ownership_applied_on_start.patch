@@ -1,9 +1,10 @@
 F3: a change counts as applied before it has run.
 verus: refused
 tests: scenarios::slow_server
+diff --git a/crates/kernels/src/ownership/server/log.rs b/crates/kernels/src/ownership/server/log.rs
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -113,7 +113,7 @@
+@@ -134,7 +134,7 @@
          return (s, Reply::Position { upto: log.applied });
      }
      let ghost before = s;

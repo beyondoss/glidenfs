@@ -2,7 +2,10 @@
 //! handle can be placed. Bounded; what is not remembered is not known, which
 //! takes back everything lent (`ownership::parents`).
 use crate::{core::ObjectId, sync::lock};
-use glidenfs_kernels::ownership::{GrantId, Node, OwnerId};
+use glidenfs_kernels::ownership::{
+    GrantId, Node, OwnerId,
+    parents::{Since, running_at},
+};
 use std::{
     collections::HashMap,
     sync::{Mutex, RwLock},
@@ -10,6 +13,15 @@ use std::{
 
 /// The most files remembered: about 40 bytes each.
 const FILES: usize = 1 << 18;
+
+/// What a change of names may have made wrong.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Changed {
+    /// A folder may sit elsewhere than it did.
+    Folder,
+    /// Only a name of the object with this inode: no folder moved.
+    Name(u64),
+}
 
 #[derive(Default)]
 struct Map {
@@ -20,6 +32,13 @@ struct Map {
     /// Counts what was forgotten, so that a lookup that began before does not
     /// put back a folder a rename has made wrong.
     forgotten: u64,
+    /// [`Self::forgotten`] as of the latest change that may have moved a folder.
+    folders_moved: u64,
+    /// [`Self::forgotten`] as of the latest change of a name of each inode.
+    named: HashMap<u64, u64>,
+    /// An inode not in `named` may have had a name changed as late as this: the
+    /// map was cleared then.
+    named_floor: u64,
 }
 
 pub(crate) struct Parents {
@@ -66,11 +85,47 @@ impl Parents {
         map.folders.insert(file, folder);
     }
 
-    pub(crate) fn forget(&self, file: ObjectId) {
+    pub(crate) fn forget(&self, file: ObjectId, changed: Changed) {
         if let Ok(mut map) = self.map.write() {
             map.folders.remove(&file);
             map.chains.clear();
             map.forgotten += 1;
+            let stamp = map.forgotten;
+            match changed {
+                Changed::Folder => map.folders_moved = stamp,
+                Changed::Name(inode) => {
+                    if map.named.len() >= self.most && !map.named.contains_key(&inode) {
+                        map.named.clear();
+                        map.named_floor = stamp;
+                    }
+                    map.named.insert(inode, stamp);
+                }
+            }
+        }
+    }
+
+    /// Where a running request's chain, read at `read_at`, counts as being
+    /// now (`ownership::parents::running_at`). `own`: the request itself
+    /// changes the name of what the chain ends in.
+    pub(crate) fn running(&self, chain: &Node, read_at: u64, own: bool) -> Node {
+        let Ok(map) = self.map.read() else {
+            return Node::new();
+        };
+        let object = chain.last().and_then(|node| map.named.get(&node.0));
+        let since = Since {
+            folders: map.folders_moved,
+            object: object.copied().unwrap_or(map.named_floor),
+        };
+        running_at(chain.clone(), read_at, map.forgotten, since, own)
+    }
+
+    /// A folder may sit elsewhere than it did, and no one object's name is
+    /// known to have changed.
+    pub(crate) fn folder_moved(&self) {
+        if let Ok(mut map) = self.map.write() {
+            map.chains.clear();
+            map.forgotten += 1;
+            map.folders_moved = map.forgotten;
         }
     }
 
@@ -104,7 +159,7 @@ impl Parents {
 
 /// The most files one owner's memory holds.
 const REACHED: usize = 1 << 17;
-/// A file with more names is plain NFS to a holder.
+/// The most folders one file is remembered in: the newest.
 const NAMES: usize = 2;
 
 type Folders = HashMap<ObjectId, Vec<(GrantId, ObjectId)>>;
@@ -135,20 +190,17 @@ impl Reached {
         if entry.is_empty() {
             folders.remove(&file);
         }
+        if folders.is_empty() {
+            owners.remove(&owner);
+        }
     }
 
-    /// A LOOKUP found a name of `file` in `folder`.
+    /// A LOOKUP found a name of `file` in a folder, or a change of the log
+    /// gave it one there. The newest is kept: one that no longer fit would be
+    /// looked up for ever, its holder's earlier grants filling every place.
     pub(crate) fn found(&self, owner: OwnerId, file: ObjectId, at: (GrantId, ObjectId)) {
         self.with(owner, file, |folders| {
-            if !folders.contains(&at) && folders.len() < NAMES {
-                folders.push(at);
-            }
-        });
-    }
-
-    /// A change of the log gave `file` a name in `folder`.
-    pub(crate) fn named(&self, owner: OwnerId, file: ObjectId, at: (GrantId, ObjectId)) {
-        self.with(owner, file, |folders| {
+            folders.retain(|held| *held != at);
             if folders.len() >= NAMES {
                 folders.remove(0);
             }
@@ -180,7 +232,15 @@ impl Reached {
             .collect()
     }
 
-    /// The owner holds no grant.
+    /// Only those that hold a grant keep anything: one may have been found
+    /// for an owner as it ended.
+    pub(crate) fn retain(&self, granted: &[OwnerId]) {
+        if let Ok(mut owners) = lock(&self.owners) {
+            owners.retain(|owner, _| granted.contains(owner));
+        }
+    }
+
+    /// The owner's log has gone.
     pub(crate) fn drop_owner(&self, owner: OwnerId) {
         if let Ok(mut owners) = lock(&self.owners) {
             owners.remove(&owner);
@@ -196,6 +256,17 @@ mod tests {
     // overlaps one is a race no wire test can time.
     #[test]
     #[allow(clippy::unreachable, reason = "one byte is a handle")]
+    fn a_lookup_under_a_later_grant_is_remembered() {
+        let id = |byte| ObjectId::new(&[byte]).unwrap_or_else(|| unreachable!());
+        let (reached, owner) = (Reached::default(), OwnerId(1));
+        for grant in 1..=4 {
+            reached.found(owner, id(1), (GrantId(grant), id(2)));
+            assert_eq!(reached.of(owner, id(1), GrantId(grant)), [id(2)]);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unreachable, reason = "one byte is a handle")]
     fn a_kept_chain_goes_with_anything_forgotten() {
         let id = |byte| ObjectId::new(&[byte]).unwrap_or_else(|| unreachable!());
         let parents = Parents::default();
@@ -203,7 +274,7 @@ mod tests {
         let before = parents.stamp();
         parents.keep_chain(id(1), &chain, before);
         assert!(parents.chain(id(1)).is_some());
-        parents.forget(id(2));
+        parents.forget(id(2), Changed::Folder);
         assert!(parents.chain(id(1)).is_none());
         parents.keep_chain(id(1), &chain, before);
         assert!(parents.chain(id(1)).is_none(), "read before the rename");

@@ -69,6 +69,10 @@ pub enum OpCode {
     ReclaimComplete = 58,
     /// What a reply carries for an operation number that names none.
     Illegal = 10044,
+    /// GlideNFS's own operation, with a number no version of NFS uses: a
+    /// WRITE with no offset, at the end of the file as it is when the server
+    /// writes (`O_APPEND`). Only our client sends it.
+    Append = 0x474e_0001,
 }
 
 } // verus!
@@ -182,6 +186,7 @@ impl OpCode {
             57 => Self::DestroyClientid,
             58 => Self::ReclaimComplete,
             10044 => Self::Illegal,
+            0x474e_0001 => Self::Append,
             _ => return None,
         })
     }
@@ -244,6 +249,7 @@ impl OpCode {
             | Self::Setattr
             | Self::Verify
             | Self::Write
+            | Self::Append
             | Self::BackchannelCtl
             | Self::BindConnToSession
             | Self::ExchangeId
@@ -325,16 +331,21 @@ impl OpCode {
             | Self::Rename
             | Self::Setattr
             | Self::TestStateid
-            | Self::Write => RunsOn::Worker,
+            | Self::Write
+            | Self::Append => RunsOn::Worker,
         }
     }
 
     /// The storage checks before it runs.
     pub fn storage(self) -> Storage {
         let (gate, writeback) = match self {
-            Self::Link | Self::Read | Self::Remove | Self::Rename | Self::Setattr | Self::Write => {
-                (Gate::Io, true)
-            }
+            Self::Link
+            | Self::Read
+            | Self::Remove
+            | Self::Rename
+            | Self::Setattr
+            | Self::Write
+            | Self::Append => (Gate::Io, true),
             Self::Lockt => (Gate::Io, false),
             Self::Create => (Gate::Recovery, true),
             Self::Commit => (Gate::Open, true),

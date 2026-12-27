@@ -1,7 +1,7 @@
 //! The mount and what only the process holding it does: made once, kept while
 //! servers come and go, and its settings undone when it ends.
 use super::{Config, abi};
-use crate::log;
+use crate::{log, syncer::Mounted};
 use rustix::{
     io::Errno,
     mount::{MountFlags, UnmountFlags},
@@ -34,6 +34,8 @@ pub struct Device {
     pub(super) memory: OwnedFd,
     /// What the compaction setting was before [`attach`].
     compaction: Option<String>,
+    /// Where it is mounted: known to the process that mounted it only.
+    pub(crate) mounted: Option<Mounted>,
 }
 
 impl Device {
@@ -44,6 +46,7 @@ impl Device {
             fuse: rustix::io::dup(rustix::stdio::stdin())?,
             memory: rustix::io::dup(rustix::stdio::stdout())?,
             compaction: None,
+            mounted: None,
         };
         rustix::stdio::dup2_stdout(rustix::stdio::stderr())?;
         Ok(device)
@@ -55,6 +58,24 @@ impl Device {
         let pass = |fd: &OwnedFd| fd.try_clone().map(Stdio::from);
         server.stdin(pass(&self.fuse)?).stdout(pass(&self.memory)?);
         Ok(())
+    }
+
+    /// The requests of earlier servers that have no answer: what
+    /// [`serve`](super::serve) will hand out again.
+    pub fn unanswered(&self, config: Config) -> io::Result<Vec<u64>> {
+        super::slots::held(&self.memory, config)
+    }
+
+    /// Have `bytes` more of the memory file outlive the servers, for what
+    /// the caller keeps there. Once, before any server starts.
+    pub fn reserve(&self, config: Config, bytes: u64) -> io::Result<()> {
+        super::slots::reserve(&self.memory, config, bytes).map(drop)
+    }
+
+    /// The memory file, and where in it the reserved bytes start.
+    pub fn reserved(&self, config: Config) -> io::Result<(File, u64)> {
+        let file = File::from(self.memory.try_clone()?);
+        Ok((file, super::slots::reserved(config)?))
     }
 
     /// How many servers have got as far as serving: what tells a supervisor
@@ -107,11 +128,12 @@ pub fn attach(target: &Path, config: Config) -> io::Result<Device> {
         fuse,
         memory,
         compaction: None,
+        mounted: None,
     };
     device.compaction = stop_compaction();
     init(&device.fuse, config)?;
     // Only now: the INIT reply caps the read-ahead it was offered.
-    read_ahead(target)?;
+    device.mounted = Some(read_ahead(target)?);
     Ok(device)
 }
 
@@ -152,7 +174,8 @@ fn init(fuse: &OwnedFd, config: Config) -> io::Result<()> {
     Ok(abi::reply(fuse.as_fd(), &mut out, unique, 0, &reply)?)
 }
 
-fn read_ahead(target: &Path) -> io::Result<()> {
+/// Set the read-ahead of the mount at `target`, and say what is there.
+fn read_ahead(target: &Path) -> io::Result<Mounted> {
     let target = std::path::absolute(target)?;
     let table = std::fs::read_to_string(MOUNTS)?;
     let device = device_of(&table, &target.to_string_lossy())
@@ -160,7 +183,9 @@ fn read_ahead(target: &Path) -> io::Result<()> {
     std::fs::write(
         format!("/sys/class/bdi/{device}/read_ahead_kb"),
         READ_AHEAD_KIB.to_string(),
-    )
+    )?;
+    let device = device.to_owned();
+    Ok(Mounted { target, device })
 }
 
 /// The `major:minor` of the last mount at `target` in a `mountinfo` table:

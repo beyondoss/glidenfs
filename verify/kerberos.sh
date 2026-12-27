@@ -2,6 +2,9 @@
 # One private MIT realm for a trusted local RPCSEC_GSS test command.
 set +x
 set -euo pipefail
+# Before the umask below, which tests rely on for their private trees: mount
+# tests walk this one as other ids, and a first cargo build would close it.
+mkdir -p "${CARGO_TARGET_DIR:-target}/tmp"
 umask 077
 if (( $# == 0 || EUID == 0 )); then
     echo 'usage: bash verify/kerberos.sh COMMAND [ARGS ...] (unprivileged)' >&2

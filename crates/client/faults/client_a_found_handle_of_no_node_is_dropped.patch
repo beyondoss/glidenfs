@@ -1,0 +1,13 @@
+A new boot drops the handle FIND gave of what it has no node of.
+client: link::tests::a_new_boot_names_what_it_has_no_node_of
+--- a/crates/client/src/owner.rs
++++ b/crates/client/src/owner.rs
+@@ -579,7 +579,7 @@
+         for (id, handle) in made {
+             let node = NodeId(id.0);
+             if let Some(orphan) = state.orphans.get_mut(&node) {
+-                *orphan = Some(*handle);
++                let _ = (orphan, handle);
+             }
+             let had = state.tree.handle(node);
+             // Said of a node since evicted: nothing of it is left.

@@ -121,7 +121,7 @@ impl Volume {
         to: &At<Server>,
         args: &mut Args<'_, '_>,
     ) -> Outcome {
-        let Args::Names { second } = *args else {
+        let Args::Names { second, .. } = *args else {
             return Err(SERVERFAULT.into());
         };
         let flushable = parents(to, from)?;
@@ -138,6 +138,14 @@ impl Volume {
             Errno::ISDIR | Errno::NOTDIR | Errno::NOTEMPTY => Failure::from(EXIST),
             other => other.into(),
         })?;
+        if let Args::Names { folder_moved, .. } = args {
+            // Before anything below can fail: it has moved. One not told is
+            // taken for a folder.
+            *folder_moved = disk::server::stat(&AsServer::server(), &to.pin, &to.name)
+                .map_or(true, |stat| {
+                    fs::FileType::from_raw_mode(stat.st_mode).is_dir()
+                });
+        }
         crate::seam::during_rename();
         for dir in flushable.iter().flatten() {
             self.writeback.sync(dir)?;

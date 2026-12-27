@@ -1,8 +1,9 @@
 A change from before the guest booted again takes the position of a new one.
 verus: refused
+diff --git a/crates/kernels/src/ownership/server/log.rs b/crates/kernels/src/ownership/server/log.rs
 --- a/crates/kernels/src/ownership/server/log.rs
 +++ b/crates/kernels/src/ownership/server/log.rs
-@@ -106,7 +106,7 @@
+@@ -127,7 +127,7 @@
          return (s, stale);
      }
      // From a guest that has since booted again, or one not heard from.

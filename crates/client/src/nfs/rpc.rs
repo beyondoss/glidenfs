@@ -1,12 +1,12 @@
-//! One TCP connection to the server: RFC 5531 record marking, the NFS program
-//! and AUTH_SYS. One request is outstanding on it at a time.
+//! What goes over a connection to the server: RFC 5531 record marking, the NFS
+//! program and AUTH_SYS; and how one is dialled.
 use glidenfs_wire::xdr::{Input, Output};
 use rustix::net::{
-    AddressFamily, RecvFlags, SocketType, bind, connect, recv, socket,
+    AddressFamily, SocketType, bind, connect, socket,
     sockopt::{Timeout, set_socket_timeout},
 };
 use std::{
-    io::{self, IoSlice, Read, Write},
+    io::{self, Read},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream},
     time::Duration,
 };
@@ -39,11 +39,6 @@ pub struct Route {
     pub privileged_port: bool,
     /// The longest one read or write of the socket may stall.
     pub stall: Duration,
-}
-
-pub(super) struct Conn {
-    stream: TcpStream,
-    xid: u32,
 }
 
 fn invalid(what: &'static str) -> io::Error {
@@ -92,92 +87,60 @@ pub(crate) fn dial(route: &Route) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-impl Conn {
-    pub(super) fn open(route: &Route) -> io::Result<Self> {
-        let stream = dial(route)?;
-        Ok(Self { stream, xid: 0 })
-    }
+/// The head of one call of NFSv4's COMPOUND, record mark and all;
+/// `arguments` bytes follow it.
+pub(super) fn call_head(xid: u32, cred: &Cred, arguments: usize) -> io::Result<Vec<u8>> {
+    let mut auth = Output::default();
+    auth.word(0);
+    auth.opaque(b"glidenfs")
+        .map_err(|_| invalid("credential"))?;
+    auth.words(&[cred.uid, cred.gid]);
+    let groups = cred
+        .groups
+        .get(..cred.groups.len().min(16))
+        .unwrap_or_default();
+    auth.word(u32::try_from(groups.len()).unwrap_or(0));
+    auth.words(groups);
+    let mut head = Output::default();
+    // Mark, xid, CALL, RPC version 2, NFS, version 4, COMPOUND, AUTH_SYS.
+    head.words(&[0, xid, 0, 2, 100_003, 4, 1, 1]);
+    head.opaque(&auth.0).map_err(|_| invalid("credential"))?;
+    head.words(&[0, 0]);
+    let length = head.0.len() - 4 + arguments;
+    let mark = u32::try_from(length).map_err(|_| invalid("request too long"))?;
+    head.patch(0, LAST | mark)
+        .map_err(|_| invalid("record mark"))?;
+    Ok(head.0)
+}
 
-    /// Whether the peer closed or reset this idle connection. A request sent
-    /// on it would never arrive, yet count as one that may have run.
-    pub(super) fn closed(&self) -> bool {
-        let mut byte = [0_u8; 1];
-        let flags = RecvFlags::PEEK | RecvFlags::DONTWAIT;
-        // Nothing to read is the one healthy answer: no reply is outstanding.
-        !matches!(
-            recv(&self.stream, &mut byte, flags),
-            Err(rustix::io::Errno::AGAIN)
-        )
-    }
-
-    /// Send one call of NFSv4's COMPOUND; `arguments` are its bytes.
-    pub(super) fn send(&mut self, cred: &Cred, arguments: &[u8]) -> io::Result<()> {
-        self.xid = self.xid.wrapping_add(1);
-        let mut auth = Output::default();
-        auth.word(0);
-        auth.opaque(b"glidenfs")
-            .map_err(|_| invalid("credential"))?;
-        auth.words(&[cred.uid, cred.gid]);
-        let groups = cred
-            .groups
-            .get(..cred.groups.len().min(16))
-            .unwrap_or_default();
-        auth.word(u32::try_from(groups.len()).unwrap_or(0));
-        auth.words(groups);
-        let mut head = Output::default();
-        // Mark, xid, CALL, RPC version 2, NFS, version 4, COMPOUND, AUTH_SYS.
-        head.words(&[0, self.xid, 0, 2, 100_003, 4, 1, 1]);
-        head.opaque(&auth.0).map_err(|_| invalid("credential"))?;
-        head.words(&[0, 0]);
-        let length = head.0.len() - 4 + arguments.len();
-        let mark = u32::try_from(length).map_err(|_| invalid("request too long"))?;
-        head.patch(0, LAST | mark)
-            .map_err(|_| invalid("record mark"))?;
-        // Both in one write, without copying the arguments behind the head.
-        let mut both = [IoSlice::new(&head.0), IoSlice::new(arguments)];
-        let mut left = both.as_mut_slice();
-        while !left.is_empty() {
-            match self.stream.write_vectored(left) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => IoSlice::advance_slices(&mut left, n),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
+/// The next record of the stream.
+pub(super) fn read_record(stream: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut record = Vec::new();
+    loop {
+        let mut mark = [0; 4];
+        stream.read_exact(&mut mark)?;
+        let mark = u32::from_be_bytes(mark);
+        let length = usize::try_from(mark & !LAST).map_err(|_| invalid("record mark"))?;
+        let start = record.len();
+        if length > MAX_REPLY - start {
+            return Err(invalid("reply too long"));
         }
-        Ok(())
-    }
-
-    /// The reply to the call sent last, as its COMPOUND4res bytes.
-    pub(super) fn receive(&mut self) -> io::Result<Reply> {
-        let mut record = Vec::new();
-        loop {
-            let mut mark = [0; 4];
-            self.stream.read_exact(&mut mark)?;
-            let mark = u32::from_be_bytes(mark);
-            let length = usize::try_from(mark & !LAST).map_err(|_| invalid("record mark"))?;
-            let start = record.len();
-            if length > MAX_REPLY - start {
-                return Err(invalid("reply too long"));
-            }
-            record.reserve_exact(length);
-            let read = Read::by_ref(&mut self.stream)
-                .take(u64::from(mark & !LAST))
-                .read_to_end(&mut record)?;
-            if read != length {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            if mark & LAST != 0 {
-                break;
-            }
+        record.reserve_exact(length);
+        let read = Read::by_ref(stream)
+            .take(u64::from(mark & !LAST))
+            .read_to_end(&mut record)?;
+        if read != length {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        let body = accepted(&record, self.xid)?;
-        Ok(Reply { record, body })
+        if mark & LAST != 0 {
+            return Ok(record);
+        }
     }
 }
 
 /// Where the results start in an accepted, successful reply to `xid`. The
 /// error says how it was refused (RFC 5531 §9).
-fn accepted(record: &[u8], xid: u32) -> io::Result<usize> {
+pub(super) fn accepted(record: &[u8], xid: u32) -> io::Result<usize> {
     let mut x = Input(record);
     let short = |_| invalid("a reply too short");
     let [their, kind, stat] = [
@@ -201,17 +164,5 @@ fn accepted(record: &[u8], xid: u32) -> io::Result<usize> {
             io::ErrorKind::InvalidData,
             format!("the call was not accepted: accept_stat {status}"),
         )),
-    }
-}
-
-/// A reply record.
-pub(super) struct Reply {
-    record: Vec<u8>,
-    body: usize,
-}
-
-impl Reply {
-    pub(super) fn body(&self) -> &[u8] {
-        self.record.get(self.body..).unwrap_or_default()
     }
 }

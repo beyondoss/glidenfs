@@ -50,7 +50,9 @@ that crate's `faults.list`; production source holds none. The runner applies
 each to a copy of the tree and requires what its header names to go red: the
 prover, kernel tests, tests of glidenfs-prepare, a scenario of the state model with the properties and
 witnesses it names, wire tests, the owners sweep or gate, or the power-cut
-harness. `--check` asks only that each patch applies and compiles.
+harness. `GREEN` means the checks ran and did not refuse the fault; a missing tool
+(`FAIL NO-VERUS`, `NO-KDC`, ...) or a run with no verdict (`FAIL NOT-RUN`) fails the run.
+`--check` asks only that each patch applies and compiles.
 
 ```sh
 verify/faults.sh                              # every fault

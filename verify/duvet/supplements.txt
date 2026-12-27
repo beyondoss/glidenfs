@@ -30,3 +30,14 @@
 18.3.4       AUTO   21607 21614
 18.3.4       AUTO   21616 21629
 18.3.4       AUTO   21631 21633
+# Sentences the NFS tests take their expectation from that Duvet's keyword
+# extraction leaves out or splits. Each row is whole source lines.
+18.37.3      AUTO    26662 26664
+18.46.3      AUTO    28116 28119
+8.2.3        AUTO    7821 7825
+8.2.4        AUTO    7970 7971
+8.2.5        SHOULD  8040 8044
+13.1         AUTO    16094 16096
+14.5         AUTO    17585 17590
+15.1.4.5     AUTO    18161 18163
+18.31.3      AUTO    24834 24838

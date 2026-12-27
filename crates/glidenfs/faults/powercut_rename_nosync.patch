@@ -2,9 +2,9 @@ RENAME replies before either directory is durable (policy; atomicity 18.26.3 mus
 powercut: --no-server
 --- a/crates/glidenfs/src/volume/execute/names.rs
 +++ b/crates/glidenfs/src/volume/execute/names.rs
-@@ -135,9 +135,7 @@
-             other => other.into(),
-         })?;
+@@ -147,9 +147,7 @@ impl Volume {
+                 });
+         }
          crate::seam::during_rename();
 -        for dir in flushable.iter().flatten() {
 -            self.writeback.sync(dir)?;

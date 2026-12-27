@@ -41,6 +41,8 @@ use crate::{
 use follow::Followers;
 pub(crate) use frame::ReplyFrame;
 use glidenfs_wire::owner as owner_wire;
+#[cfg(test)]
+pub(crate) use lend::owner_results;
 use lend::{closed, owner_call, push_to_owners};
 use std::{
     io::{self, Read, Write},

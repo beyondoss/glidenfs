@@ -1,0 +1,24 @@
+The mark is as long as it was with whole words a row: on blocks of 1 KiB its
+attribute cannot be set, and no folder is lent.
+server: nfs::tests::owners::limits::a_small_volume_lends_a_folder
+diff --git a/crates/glidenfs/src/owner/store.rs b/crates/glidenfs/src/owner/store.rs
+index 70299f8a..3b0465a2 100644
+--- a/crates/glidenfs/src/owner/store.rs
++++ b/crates/glidenfs/src/owner/store.rs
+@@ -40,7 +40,7 @@ const MARK: &str = "user.glidenfs.mark";
+ /// Its length, always: the mark, the owner, so that no two files hold the same
+ /// block (ext4 would share it, and a later write would need one of its own),
+ /// and a row for each grant one client may have; number 0 is an empty row.
+-const RECORD: usize = 24 + 16 + CLIENT_GRANTS * ROW;
++const RECORD: usize = 24 + 16 + CLIENT_GRANTS * ROW + 640;
+ /// A row of it: the grant's number, then the blocks and inodes left to it, in
+ /// the widths a [`SHARE`] fits.
+ const ROW: usize = 8 + 4 + 2;
+@@ -48,7 +48,6 @@ const ROW: usize = 8 + 4 + 2;
+ /// system with ext4's header and its name, and a volume under 512 MiB is made
+ /// with blocks of 1 KiB (`mke2fs.conf`, "small").
+ const MOST_IN_A_SMALL_BLOCK: usize = 936;
+-const _: () = assert!(RECORD <= MOST_IN_A_SMALL_BLOCK);
+ #[allow(clippy::cast_lossless, reason = "`From` is not const")]
+ const _: () = assert!(SHARE.blocks <= u32::MAX as u64 && SHARE.inodes <= u16::MAX as u64);
+ /// What the largest table a server makes takes: its head, then every grant,

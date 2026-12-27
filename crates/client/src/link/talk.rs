@@ -4,20 +4,31 @@
 //!
 //! What is out is forgotten with its connection, and asked again from the
 //! kernel's due list. What must not be forgotten (a grant to give back) stays.
-use super::{Adoption, Ended, File, Host, Identity, rpc};
-use crate::{log, owner::Owner, tree::Handle};
+mod leaving;
+pub(super) mod named;
+
+use super::{
+    Adoption, Ended, File, Host, Identity, Placed,
+    recover::{Recovering, Redoing, Step},
+    rpc,
+};
+use crate::{log, owner::Owner, probe, tree::Handle};
 use glidenfs_kernels::ownership::{
     GrantId, Millis, Position,
-    holder::{Due, Event, Holder, Room, Tell},
+    holder::{
+        Clock, Due, Event, Room, Tell, Times, hello_again, log_end, never_named, next_due, renewal,
+        rolled_back, synced_events, welcome,
+    },
+    room::Disk,
 };
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{
-        self as wire, ADOPTS, AdoptArgs, AdoptLock, AdoptOpen, Adopted, Answer, Applied, ApplyArgs,
-        Boot, GrantArgs, Granted, Hello, HelloArgs, List, Object, ReleaseArgs, RenewArgs, Renewed,
-        Seq, SessionId, SyncArgs, procedure,
+        self as wire, ADOPTS, AdoptArgs, AdoptLock, AdoptOpen, Adopted, Answer, Applied, Apply,
+        ApplyArgs, Boot, FindArgs, Found, GrantArgs, Granted, Hello, HelloArgs, List, Object, Redo,
+        ReleaseArgs, Released, RenewArgs, Renewed, Seq, SessionId, SyncArgs, Synced, procedure,
     },
-    status::{ACCESS, DELAY, STALE},
+    status::{ACCESS, BAD_SESSION, DEAD_SESSION, DELAY, STALE},
     xdr::{Input, Status},
 };
 use std::{
@@ -33,8 +44,18 @@ const HOLD_MS: u64 = 10;
 const LONGEST_HOLD_MS: u64 = 1_000;
 /// Changes unanswered this long after the last reply are sent again.
 const RESEND_MS: u64 = 1_000;
-/// A call unanswered this long means a new connection.
-const SILENCE: Duration = Duration::from_secs(30);
+/// A call unanswered this long, with nothing else heard either or with a call
+/// sent after it answered, means a new connection. Twice as long after each, up
+/// to a lease, until the changes and syncs out are all answered: a server that
+/// is only slow is not asked afresh for ever.
+pub(crate) const SILENCE: Duration = Duration::from_secs(30);
+/// The longest the sender sleeps: what else it watches (silence, the clock's
+/// generation, the session) is coarser than this.
+const IDLE: Duration = Duration::from_secs(1);
+/// How long the platform may take to say what a changed generation was before
+/// the holder takes itself for a copy. Nothing is answered alone or sent while
+/// it is waited for.
+const WORD: Duration = Duration::from_secs(5);
 
 /// What to do with the connection.
 pub(super) enum Turn {
@@ -42,15 +63,20 @@ pub(super) enum Turn {
     Send(Vec<Vec<u8>>),
     /// The server has stopped answering.
     Silent,
+    /// HELLO is to be said again, on a new connection ([`hello_again`]).
+    Anew,
 }
 
 /// A call that is out.
 enum Asked {
-    Hello,
+    Hello(SessionId),
+    Find,
     /// The change at this position, sent in this pass over the log.
     Apply {
         number: GrantId,
         pass: u32,
+        /// Where the change is, if it makes an object.
+        create: Option<Position>,
     },
     Sync,
     Adopt {
@@ -64,11 +90,29 @@ enum Asked {
         generation: u64,
     },
     Grant {
+        folder: Handle,
         sent: Millis,
         generation: u64,
+        /// What was durable when it was asked.
+        base: Position,
     },
     Sleep,
     Woke,
+}
+
+/// A call on the wire.
+struct Call {
+    asked: Asked,
+    sent: Instant,
+}
+
+fn number(session: SessionId) -> u128 {
+    u128::from_be_bytes(session.0)
+}
+
+/// Whether xid `a` was given after `b`. Xids wrap.
+fn after(a: u32, b: u32) -> bool {
+    a != b && a.wrapping_sub(b) < 1 << 31
 }
 
 /// A page of opens and locks on its way, and those still to go.
@@ -78,6 +122,100 @@ struct Adopting {
     locks: VecDeque<AdoptLock>,
     /// A page is out.
     out: bool,
+}
+
+/// Where this connection stands with HELLO.
+#[derive(Default)]
+enum Greeting {
+    /// HELLO is to be said.
+    #[default]
+    Unsaid,
+    /// HELLO waits for the boot number to be on disk.
+    Unrecorded,
+    /// HELLO is out.
+    Said,
+    /// HELLO was answered with a failure: a failed owner's grants are dropped
+    /// with it.
+    Dropped,
+    /// HELLO was answered: what the server holds is known, and the handles the
+    /// log lacks are asked for before anything of the log is sent.
+    Finding(Box<Recovering>),
+    /// The log is sent; a server that read it from its disk is told with each
+    /// change what a repeat needs.
+    Greeted(Option<Box<Redoing>>),
+    /// The server said it does not know who calls: a new connection is made.
+    /// `greeted`: HELLO had been answered.
+    Unheard { greeted: bool },
+}
+
+impl Greeting {
+    /// The server has said what it holds of this owner.
+    fn greeted(&self) -> bool {
+        matches!(
+            self,
+            Self::Finding(_) | Self::Greeted(_) | Self::Unheard { greeted: true }
+        )
+    }
+
+    /// HELLO went out, so another session means it is to be said again.
+    fn said(&self) -> bool {
+        matches!(
+            self,
+            Self::Said | Self::Dropped | Self::Finding(_) | Self::Greeted(_)
+        )
+    }
+
+    /// HELLO was answered. A connection that is unheard stays so.
+    fn greet(&mut self, recovering: Option<Box<Recovering>>) {
+        match self {
+            Self::Unheard { greeted } => *greeted = true,
+            _ => *self = recovering.map_or(Self::Greeted(None), Self::Finding),
+        }
+    }
+
+    /// HELLO was refused for now: said again, unless another was answered.
+    fn refused(&mut self) {
+        if matches!(self, Self::Said) {
+            *self = Self::Unsaid;
+        }
+    }
+
+    fn unheard(&mut self) {
+        let greeted = self.greeted();
+        *self = Self::Unheard { greeted };
+    }
+
+    /// HELLO is to be said once more.
+    fn again(&mut self) {
+        match self {
+            Self::Unheard { greeted } => *greeted = false,
+            _ => *self = Self::Unsaid,
+        }
+    }
+}
+
+/// What the link is for. It only ever moves down this list.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Purpose {
+    Serving,
+    /// The mount is gone: every grant goes back.
+    Leaving,
+    /// The owner id is given up ([`leaving`]).
+    GivenUp,
+}
+
+/// What is out, and what was learnt, on one connection: a new one starts with
+/// none of it.
+#[derive(Default)]
+struct Connection {
+    greeting: Greeting,
+    /// The log is on the wire up to here.
+    sent: u64,
+    applies_out: usize,
+    syncing: bool,
+    renewing: bool,
+    adopting: Option<Adopting>,
+    released_out: BTreeSet<GrantId>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -97,37 +235,47 @@ pub(super) struct Talk {
     identity: Identity,
     ended: Option<Ended>,
     xid: u32,
-    asked: HashMap<u32, Asked>,
+    asked: HashMap<u32, Call>,
+    /// The latest call answered, on this connection.
+    answered: u32,
+    /// How long a call is waited for now.
+    patience: Duration,
+    /// The first wait for an answer, before a silence has made it longer.
+    first: Duration,
     /// Records ready: answers to the server's calls.
     ready: Vec<Vec<u8>>,
-    hello_said: bool,
-    greeted: bool,
-    /// The log is on the wire up to here, on this connection.
-    sent: u64,
+    /// Starts anew with every connection.
+    on: Connection,
+    /// The session HELLO was last said with.
+    said: Option<SessionId>,
     /// Rises when the log is sent again from further back: the replies of the
     /// pass before are not acted on a second time.
     pass: u32,
-    applies_out: usize,
+    /// The last entry whose file was looked up for the server.
+    looked: Option<Position>,
+    /// The entries whose file the server no longer has: each is sent as a
+    /// change of nothing, so that the log goes on past it.
+    skipped: BTreeSet<Position>,
     applied_heard: Millis,
-    syncing: bool,
-    renewing: bool,
-    adopting: Option<Adopting>,
     /// Grants to tell the server are given back, until it says it heard.
     releasing: BTreeSet<GrantId>,
-    released_out: BTreeSet<GrantId>,
+    /// The grants the server says this owner has.
+    given: BTreeSet<GrantId>,
+    purpose: Purpose,
     wanted: VecDeque<Handle>,
     sleep: Sleep,
+    /// A generation the holder was not told about, and since when.
+    unworded: Option<(u64, Instant)>,
     hold_until: Millis,
     hold_ms: u64,
     /// Since the oldest call out, or the last reply.
     heard: Instant,
-    /// Creates whose handles came: up to which position, and where the log
-    /// ended then.
-    handled: VecDeque<(Position, Position)>,
-    /// What the server may forget the handles of.
-    known: Position,
     /// Events given so far: each moves the owner's count once.
     events: u64,
+    /// Turns the sender has taken and written out: what a test that expects
+    /// silence waits for.
+    #[cfg(test)]
+    pub(super) turns: u32,
 }
 
 fn bad(why: &'static str) -> io::Error {
@@ -144,6 +292,13 @@ fn answer<'a, T: Xdr<'a>>(results: &'a [u8]) -> io::Result<Answer<T>> {
     let answer = coded(Answer::decode(&mut x))?;
     coded(x.end())?;
     Ok(answer)
+}
+
+fn handle_of(bytes: &[u8]) -> io::Result<Handle> {
+    let handle = <[u8; 16]>::try_from(bytes).ok();
+    handle
+        .map(Handle)
+        .ok_or_else(|| bad("a handle of another length"))
 }
 
 fn wire_position(boot: u64, seq: Position) -> wire::Position {
@@ -175,41 +330,45 @@ fn adopt_open(open: &super::LocalOpen) -> AdoptOpen<'_> {
 }
 
 impl Talk {
-    pub(super) fn new(identity: Identity) -> Self {
+    /// Calls composed so far.
+    #[cfg(test)]
+    pub(super) fn calls(&self) -> u32 {
+        self.xid
+    }
+
+    pub(super) fn new(identity: Identity, first: Duration) -> Self {
         Self {
             identity,
             ended: None,
             xid: 0,
             asked: HashMap::new(),
+            answered: 0,
+            patience: first,
+            first,
+            #[cfg(test)]
+            turns: 0,
             ready: Vec::new(),
-            hello_said: false,
-            greeted: false,
-            sent: 0,
+            on: Connection::default(),
+            said: None,
             pass: 0,
-            applies_out: 0,
+            looked: None,
+            skipped: BTreeSet::new(),
             applied_heard: Millis(0),
-            syncing: false,
-            renewing: false,
-            adopting: None,
             releasing: BTreeSet::new(),
-            released_out: BTreeSet::new(),
+            given: BTreeSet::new(),
+            purpose: Purpose::Serving,
             wanted: VecDeque::new(),
             sleep: Sleep::Awake,
+            unworded: None,
             hold_until: Millis(0),
             hold_ms: HOLD_MS,
             heard: Instant::now(),
-            handled: VecDeque::new(),
-            known: Position(0),
             events: 0,
         }
     }
 
     pub(super) fn events(&self) -> u64 {
         self.events
-    }
-
-    pub(super) fn ended(&self) -> Option<Ended> {
-        self.ended
     }
 
     pub(super) fn ask(&mut self, folder: Handle) {
@@ -229,22 +388,20 @@ impl Talk {
 
     pub(super) fn woke(&mut self, owner: &Owner, host: &dyn Host, copy: bool) -> io::Result<()> {
         self.sleep = if copy { Sleep::Awake } else { Sleep::Waking };
+        // Before the event lets anything go on.
+        if copy {
+            host.copied();
+        }
         self.event(owner, host, Event::Woke { copy })
     }
 
     /// A connection was made: nothing is out on it.
     pub(super) fn connected(&mut self) {
         self.asked.clear();
+        self.answered = self.xid;
         self.ready.clear();
-        self.hello_said = false;
-        self.greeted = false;
-        self.sent = 0;
+        self.on = Connection::default();
         self.pass = self.pass.wrapping_add(1);
-        self.applies_out = 0;
-        self.syncing = false;
-        self.renewing = false;
-        self.adopting = None;
-        self.released_out.clear();
         self.hold_until = Millis(0);
         self.hold_ms = HOLD_MS;
         self.heard = Instant::now();
@@ -257,6 +414,9 @@ impl Talk {
     /// Give the kernel an event and do what it says.
     pub(super) fn event(&mut self, owner: &Owner, host: &dyn Host, event: Event) -> io::Result<()> {
         self.events += 1;
+        if let Event::Stale { number } = &event {
+            self.given.remove(number);
+        }
         match owner.event(event, host.clock())? {
             Tell::Done => {}
             Tell::Release { number } => {
@@ -274,18 +434,51 @@ impl Talk {
         args: &impl Xdr<'a>,
         asked: Asked,
     ) -> io::Result<()> {
+        let xid = self.xid.wrapping_add(1);
+        let record = coded(rpc::call(xid, &self.identity.cred, procedure, args))?;
+        self.send(out, xid, record, asked);
+        Ok(())
+    }
+
+    /// The record of `xid` is out.
+    fn send(&mut self, out: &mut Vec<Vec<u8>>, xid: u32, record: Vec<u8>, asked: Asked) {
         if self.asked.is_empty() {
             self.heard = Instant::now();
         }
-        self.xid = self.xid.wrapping_add(1);
-        out.push(coded(rpc::call(
-            self.xid,
-            &self.identity.cred,
-            procedure,
-            args,
-        ))?);
-        self.asked.insert(self.xid, asked);
-        Ok(())
+        self.xid = xid;
+        out.push(record);
+        self.put_out(asked);
+    }
+
+    /// The call just composed is out.
+    fn put_out(&mut self, asked: Asked) {
+        let call = Call {
+            asked,
+            sent: Instant::now(),
+        };
+        self.asked.insert(self.xid, call);
+    }
+
+    /// Whether the server has stopped answering: altogether, or one call that
+    /// it has since answered past. A call lost on the way is noticed only
+    /// here: what it was to do is not asked again while it is out.
+    fn silent(&self) -> bool {
+        !self.asked.is_empty()
+            && (self.heard.elapsed() >= self.patience
+                || self.asked.iter().any(|(xid, call)| {
+                    after(self.answered, *xid) && call.sent.elapsed() >= self.patience
+                }))
+    }
+
+    /// The next connection waits longer. Said the first time.
+    fn wait_longer(&mut self, lease: Duration) {
+        if self.patience == self.first {
+            log(format_args!(
+                "owner link: a call is unanswered after {} s: it is asked again, and waited for longer",
+                self.first.as_secs()
+            ));
+        }
+        self.patience = (self.patience * 2).min(lease.max(self.first));
     }
 
     /// The server said not now.
@@ -296,30 +489,77 @@ impl Talk {
 
     /// Send the log again from where the server is.
     fn rewind(&mut self) {
-        self.sent = 0;
+        self.on.sent = 0;
         self.pass = self.pass.wrapping_add(1);
+    }
+
+    /// How long the sender may sleep if nothing happens: until the kernel's
+    /// due list or one of the link's own deadlines moves with time.
+    pub(super) fn sleeps(&self, owner: &Owner, host: &dyn Host) -> Duration {
+        // HELLO is due all along: tried again, not spun on.
+        if matches!(self.on.greeting, Greeting::Unrecorded) {
+            return IDLE;
+        }
+        let clock = host.clock();
+        let due = owner.holder(|h| next_due(h, clock));
+        let held = (clock.now < self.hold_until).then_some(self.hold_until);
+        let at = due.into_iter().chain(held).min();
+        let left = at.map_or(IDLE, |at| {
+            Duration::from_millis(at.0.saturating_sub(clock.now.0))
+        });
+        left.min(IDLE)
     }
 
     /// What is owed now.
     pub(super) fn turn(&mut self, owner: &Owner, host: &dyn Host) -> io::Result<Turn> {
-        if !self.asked.is_empty() && self.heard.elapsed() >= SILENCE {
+        if self.silent() {
+            let lease = owner.holder(|h| h.lease);
+            self.wait_longer(Duration::from_millis(lease.0));
             return Ok(Turn::Silent);
         }
-        let mut out = std::mem::take(&mut self.ready);
         let clock = host.clock();
-        let (generation, boot) = owner.holder(|h| (h.generation, h.boot));
+        let (generation, boot, base) = owner.holder(|h| (h.generation, h.boot, h.base));
         // Restored or copied, and nobody has said which: not a byte.
-        if self.ended.is_some() || clock.generation != generation || clock.now < self.hold_until {
+        if clock.generation != generation {
+            self.unworded(owner, host, clock.generation)?;
+            return Ok(Turn::Send(Vec::new()));
+        }
+        let mut out = std::mem::take(&mut self.ready);
+        if self.ended.is_some() || clock.now < self.hold_until {
             return Ok(Turn::Send(out));
         }
         let Some(session) = host.session() else {
             return Ok(Turn::Send(out));
         };
-        if !self.greeted {
-            if !self.hello_said {
-                self.hello(&mut out, owner, session)?;
+        let moved = |said| hello_again(number(said), number(session), None);
+        if self.on.greeting.said() && self.said.is_some_and(moved) {
+            return Ok(Turn::Anew);
+        }
+        match self.on.greeting {
+            Greeting::Unheard { .. } => return Ok(Turn::Anew),
+            Greeting::Unsaid | Greeting::Unrecorded => {
+                // Never a number that another mount could take again.
+                if owner.named() {
+                    self.hello(&mut out, owner, session)?;
+                } else {
+                    self.on.greeting = Greeting::Unrecorded;
+                }
+                return Ok(Turn::Send(out));
             }
+            Greeting::Said | Greeting::Dropped => return Ok(Turn::Send(out)),
+            Greeting::Finding(_) | Greeting::Greeted(_) => {}
+        }
+        if self.purpose == Purpose::GivenUp {
+            // Nothing is borrowed for an id that is going.
+            self.wanted.clear();
+            self.asks(&mut out, host, session, clock, base)?;
             return Ok(Turn::Send(out));
+        }
+        if !self.recover(&mut out, owner, session)? {
+            return Ok(Turn::Send(out));
+        }
+        if self.purpose == Purpose::Leaving {
+            self.hand_back(owner, host)?;
         }
         for due in owner.due(clock) {
             match due {
@@ -328,12 +568,17 @@ impl Talk {
                 Due::Entries { from, upto } => {
                     self.entries(&mut out, owner, session, clock.now, (from, upto))?;
                 }
-                Due::Sync { upto, .. } => self.sync(&mut out, owner, session, boot.0, upto)?,
+                Due::Sync { upto, .. } => self.sync(&mut out, session, boot.0, upto)?,
+                Due::Drain { number } => {
+                    if !host.drain(number) {
+                        self.event(owner, host, Event::Drained { number })?;
+                    }
+                }
                 Due::Adopt { number } => self.adopt(&mut out, owner, host, session, number)?,
                 Due::GiveBack { number } => {
                     self.event(owner, host, Event::GiveBack { number })?;
                 }
-                Due::Renew if !self.renewing => {
+                Due::Renew if !self.on.renewing => {
                     let grants =
                         owner.holder(|h| wire_grants(h.grants.iter().map(|g| g.number)))?;
                     let args = RenewArgs { session, grants };
@@ -342,13 +587,34 @@ impl Talk {
                         generation: clock.generation,
                     };
                     self.call(&mut out, procedure::RENEW, &args, asked)?;
-                    self.renewing = true;
+                    self.on.renewing = true;
                 }
                 Due::Renew => {}
             }
         }
-        self.asks(&mut out, session, clock.now, clock.generation)?;
+        self.asks(&mut out, host, session, clock, base)?;
         Ok(Turn::Send(out))
+    }
+
+    /// The generation moved. If the platform does not say what that was, this
+    /// is a copy: the safe word, which only costs what was unsent.
+    fn unworded(&mut self, owner: &Owner, host: &dyn Host, moved: u64) -> io::Result<()> {
+        match self.unworded {
+            Some((generation, since)) if generation == moved => {
+                if self.ended.is_none() && since.elapsed() >= WORD {
+                    log(format_args!(
+                        "owner link: restored or copied, and no word in {} s: taken for a copy",
+                        WORD.as_secs()
+                    ));
+                    self.woke(owner, host, true)?;
+                }
+            }
+            _ => {
+                self.unworded = Some((moved, Instant::now()));
+                owner.stopped();
+            }
+        }
+        Ok(())
     }
 
     fn hello(
@@ -358,7 +624,7 @@ impl Talk {
         session: SessionId,
     ) -> io::Result<()> {
         let at = owner.holder(|h| {
-            let end = glidenfs_kernels::ownership::holder::log_end(h);
+            let end = log_end(h);
             wire_position(h.boot.0, end)
         });
         let args = HelloArgs {
@@ -367,22 +633,84 @@ impl Talk {
             owner: self.identity.owner,
             at,
         };
-        self.call(out, procedure::HELLO, &args, Asked::Hello)?;
-        self.hello_said = true;
+        self.call(out, procedure::HELLO, &args, Asked::Hello(session))?;
+        self.on.greeting = Greeting::Said;
+        self.said = Some(session);
         Ok(())
+    }
+
+    /// Send the next page of FIND where one is owed. True: the log may be
+    /// sent.
+    fn recover(
+        &mut self,
+        out: &mut Vec<Vec<u8>>,
+        owner: &Owner,
+        session: SessionId,
+    ) -> io::Result<bool> {
+        let Greeting::Finding(recovering) = &mut self.on.greeting else {
+            return Ok(true);
+        };
+        match recovering.step(owner)? {
+            Step::Wait => Ok(false),
+            Step::Ask(items) => {
+                let sought = items.iter().map(|item| item.sought());
+                let sought = sought.collect::<io::Result<Vec<_>>>()?;
+                let items = List::new(sought).ok_or_else(|| bad("a page too long"))?;
+                let args = FindArgs { session, items };
+                self.call(out, procedure::FIND, &args, Asked::Find)?;
+                Ok(false)
+            }
+            Step::Done(redoing) => {
+                // A create FIND did not find holds the holder's position short
+                // of it: it is sent again, and that answer ends the wait.
+                self.on.greeting = Greeting::Greeted(redoing.map(Box::new));
+                Ok(true)
+            }
+        }
+    }
+
+    fn found(
+        &mut self,
+        owner: &Owner,
+        host: &dyn Host,
+        results: &[u8],
+        now: Millis,
+    ) -> io::Result<()> {
+        let Greeting::Finding(recovering) = &mut self.on.greeting else {
+            return Ok(());
+        };
+        match answer::<Found<'_>>(results)? {
+            Answer::Done(found) => {
+                let handles = found
+                    .handles
+                    .iter()
+                    .map(|handle| handle.map(|h| handle_of(h.0)).transpose());
+                let made = recovering.found(&handles.collect::<io::Result<Vec<_>>>()?)?;
+                self.hold_ms = HOLD_MS;
+                owner.handles(&made, |old, new| host.rehandled(old, new))
+            }
+            Answer::Failed { .. } => self.event(owner, host, Event::Failed),
+            Answer::Refused(status) => {
+                recovering.not_taken();
+                self.refused("FIND", status, now);
+                Ok(())
+            }
+        }
     }
 
     /// The releases, grants asked for and sleep that are not the kernel's due.
     fn asks(
         &mut self,
         out: &mut Vec<Vec<u8>>,
+        host: &dyn Host,
         session: SessionId,
-        now: Millis,
-        generation: u64,
+        clock: Clock,
+        base: Position,
     ) -> io::Result<()> {
+        let (now, generation) = (clock.now, clock.generation);
         let back: Vec<GrantId> = self
             .releasing
-            .difference(&self.released_out)
+            .difference(&self.on.released_out)
             .copied()
             .collect();
         for number in back {
@@ -391,7 +719,7 @@ impl Talk {
                 grant: wire::GrantId(number.0),
             };
             self.call(out, procedure::RELEASE, &args, Asked::Release { number })?;
-            self.released_out.insert(number);
+            self.on.released_out.insert(number);
         }
         match self.sleep {
             Sleep::Due => {
@@ -403,14 +731,25 @@ impl Talk {
                 self.sleep = Sleep::Awake;
             }
             Sleep::Awake => {
-                while let Some(folder) = self.wanted.pop_front() {
+                // One at a time, none while a grant is on its way back, and
+                // none that what was lent meanwhile covers: the server lends
+                // a folder above the one named, and would refuse each as our
+                // own.
+                let grant = |call: &Call| matches!(call.asked, Asked::Grant { .. });
+                if self.releasing.is_empty()
+                    && !self.asked.values().any(grant)
+                    && let Some(folder) = std::iter::from_fn(|| self.wanted.pop_front())
+                        .find(|folder| host.askable(*folder))
+                {
                     let args = GrantArgs {
                         session,
                         handle: Bytes(&folder.0),
                     };
                     let asked = Asked::Grant {
+                        folder,
                         sent: now,
                         generation,
+                        base,
                     };
                     self.call(out, procedure::GRANT, &args, asked)?;
                 }
@@ -430,34 +769,55 @@ impl Talk {
     ) -> io::Result<()> {
         // All answered, yet the server is short of what was sent: a change
         // was lost on the way. Send from where it is.
-        if self.applies_out == 0
-            && from.0 <= self.sent
+        if self.on.applies_out == 0
+            && from.0 <= self.on.sent
             && now.0 >= self.applied_heard.0.saturating_add(RESEND_MS)
         {
             self.rewind();
         }
-        let start = from.0.max(self.sent.saturating_add(1));
+        let start = from.0.max(self.on.sent.saturating_add(1));
         let end = upto.0.min(start.saturating_add(BATCH - 1));
+        // A position is in the log of the boot that sends it: the server takes
+        // no other, and an entry logged before a restart is sent by this one.
+        let boot = owner.holder(|h| h.boot);
         for seq in start..=end {
             let Some(entry) = owner.entry(Position(seq))? else {
                 return Err(bad("an entry that is due is not in the ring"));
             };
-            let (time, change) = entry.change()?;
+            let (time, mut change) = entry.change()?;
+            if self.skipped.contains(&Position(seq)) {
+                change = wire::Change::Skipped {};
+            }
+            // Past the window of a create not yet answered: its reply first.
+            let Some(handles) = named::handles(owner, &change, Position(seq)) else {
+                break;
+            };
+            let change = named::by_handle(change, &handles);
+            let redo = match &self.on.greeting {
+                Greeting::Greeted(Some(redoing)) => redoing.redo(Position(seq), &change),
+                _ => Redo::Run {},
+            };
             let number = entry.stamp.grant;
             let args = ApplyArgs {
                 session,
                 grant: wire::GrantId(number.0),
-                at: wire_position(entry.stamp.boot.0, Position(seq)),
+                at: wire_position(boot.0, Position(seq)),
                 time,
                 change,
+                redo,
             };
+            let create = matches!(change, wire::Change::Create { .. }).then_some(Position(seq));
             let asked = Asked::Apply {
                 number,
                 pass: self.pass,
+                create,
             };
-            self.call(out, procedure::APPLY, &args, asked)?;
-            self.applies_out += 1;
-            self.sent = seq;
+            // Encoded before `self` is borrowed again: the decision borrows it.
+            let xid = self.xid.wrapping_add(1);
+            let record = coded(rpc::call(xid, &self.identity.cred, procedure::APPLY, &args))?;
+            self.send(out, xid, record, asked);
+            self.on.applies_out += 1;
+            self.on.sent = seq;
         }
         Ok(())
     }
@@ -465,28 +825,19 @@ impl Talk {
     fn sync(
         &mut self,
         out: &mut Vec<Vec<u8>>,
-        owner: &Owner,
         session: SessionId,
         boot: u64,
         upto: Position,
     ) -> io::Result<()> {
-        if self.syncing {
+        if self.on.syncing {
             return Ok(());
-        }
-        let base = owner.progress().base;
-        while let Some((created, end)) = self.handled.front().copied()
-            && end <= base
-        {
-            self.known = self.known.max(created);
-            self.handled.pop_front();
         }
         let args = SyncArgs {
             session,
             upto: wire_position(boot, upto),
-            known: Seq(self.known.0),
         };
         self.call(out, procedure::SYNC, &args, Asked::Sync)?;
-        self.syncing = true;
+        self.on.syncing = true;
         Ok(())
     }
 
@@ -499,11 +850,16 @@ impl Talk {
         session: SessionId,
         number: GrantId,
     ) -> io::Result<()> {
-        if self.adopting.as_ref().is_some_and(|a| a.number != number) {
+        if self
+            .on
+            .adopting
+            .as_ref()
+            .is_some_and(|a| a.number != number)
+        {
             // One at a time: its turn comes.
             return Ok(());
         }
-        let adopting = self.adopting.get_or_insert_with(|| {
+        let adopting = self.on.adopting.get_or_insert_with(|| {
             let Adoption { opens, locks } = host.adoption(number);
             Adopting {
                 number,
@@ -516,8 +872,16 @@ impl Talk {
             return Ok(());
         }
         if adopting.opens.is_empty() && adopting.locks.is_empty() {
-            self.adopting = None;
+            self.on.adopting = None;
             return self.event(owner, host, Event::Adopted { number });
+        }
+        // Sent once the replies of what they are of are read.
+        let mut next = adopting.opens.iter().take(ADOPTS);
+        if next.any(|open| named::awaits_handle(owner, open)) {
+            return Ok(());
+        }
+        for open in adopting.opens.iter_mut().take(ADOPTS) {
+            named::open_by_handle(owner, open);
         }
         // Every open before a lock under it: locks start once no open is left.
         let opens: Vec<AdoptOpen<'_>> =
@@ -534,18 +898,10 @@ impl Talk {
             locks: List::new(locks).ok_or_else(|| bad("a page too long"))?,
         };
         // Encoded before `self` is borrowed again.
-        self.xid = self.xid.wrapping_add(1);
-        out.push(coded(rpc::call(
-            self.xid,
-            &self.identity.cred,
-            procedure::ADOPT,
-            &args,
-        ))?);
+        let xid = self.xid.wrapping_add(1);
+        let record = coded(rpc::call(xid, &self.identity.cred, procedure::ADOPT, &args))?;
         adopting.out = true;
-        if self.asked.is_empty() {
-            self.heard = Instant::now();
-        }
-        self.asked.insert(self.xid, Asked::Adopt { number });
+        self.send(out, xid, record, Asked::Adopt { number });
         Ok(())
     }
 
@@ -564,12 +920,21 @@ impl Talk {
             } => self.called(owner, host, xid, procedure, args),
             rpc::Message::Reply { xid, results } => {
                 // A second reply to one call: nothing is waiting for it.
-                let Some(asked) = self.asked.remove(&xid) else {
+                let Some(Call { asked, .. }) = self.asked.remove(&xid) else {
                     return Ok(());
                 };
                 self.heard = Instant::now();
+                if after(xid, self.answered) {
+                    self.answered = xid;
+                }
                 let results = results.ok_or_else(|| bad("a call was not accepted"))?;
-                self.replied(owner, host, asked, results)
+                // What a busy disk can make slow.
+                let slow = matches!(asked, Asked::Apply { .. } | Asked::Sync | Asked::Find);
+                self.replied(owner, host, asked, results)?;
+                if slow && self.on.applies_out == 0 && !self.on.syncing {
+                    self.patience = self.first;
+                }
+                Ok(())
             }
         }
     }
@@ -585,14 +950,21 @@ impl Talk {
         let mut x = Input(args);
         match procedure {
             procedure::RECALL => {
+                if self.purpose == Purpose::GivenUp {
+                    self.left_recalled(args)?;
+                    self.ready.push(coded(rpc::answer(xid))?);
+                    return Ok(());
+                }
                 let recall = coded(wire::Recall::decode(&mut x))?;
                 let number = GrantId(recall.grant.0);
+                log(format_args!("lent: grant {} is asked back", number.0));
                 self.event(owner, host, Event::Recalled { number })?;
             }
             procedure::PROCEED => {
                 coded(wire::Proceed::decode(&mut x))?;
                 self.hold_until = Millis(0);
                 self.hold_ms = HOLD_MS;
+                host.proceed();
             }
             _ => return Err(bad("a call this side does not serve")),
         }
@@ -609,32 +981,100 @@ impl Talk {
         results: &[u8],
     ) -> io::Result<()> {
         let now = host.clock().now;
+        // The first word of an answer is its status.
+        if !matches!(asked, Asked::Hello(_))
+            && let Some(said) = self.said
+            && let Ok(status) = Input(results).word().map(Status)
+            && hello_again(number(said), number(said), Some(status.0))
+        {
+            // Nothing this connection says from here on is taken. What was
+            // asked on it is asked again after HELLO.
+            if status == BAD_SESSION || status == DEAD_SESSION {
+                host.session_gone(said);
+            }
+            if matches!(asked, Asked::Woke) {
+                self.sleep = Sleep::Waking;
+            }
+            self.on.greeting.unheard();
+            return Ok(());
+        }
+        if self.purpose == Purpose::GivenUp {
+            return self.left(host, asked, results, now);
+        }
         match asked {
-            Asked::Hello => match answer::<Hello>(results)? {
+            Asked::Find => self.found(owner, host, results, now),
+            Asked::Hello(session) => match answer::<Hello>(results)? {
                 Answer::Done(hello) => self.welcomed(owner, host, hello),
-                Answer::Failed { .. } => self.event(owner, host, Event::Failed),
+                Answer::Failed { .. } => {
+                    self.on.greeting = Greeting::Dropped;
+                    self.given.clear();
+                    self.releasing.clear();
+                    self.event(owner, host, Event::Failed)
+                }
                 // NOT_YOURS.
                 Answer::Refused(ACCESS) => {
+                    // Nothing held under this id is ours to send: the kernel
+                    // says what is lost, and the next link has another id.
+                    self.releasing.clear();
+                    self.given.clear();
+                    self.event(owner, host, Event::Unknown)?;
                     self.ended = Some(Ended::NewOwner);
                     Ok(())
                 }
                 Answer::Refused(status) => {
-                    self.hello_said = false;
+                    if status == BAD_SESSION || status == DEAD_SESSION {
+                        host.session_gone(session);
+                    }
+                    self.on.greeting.refused();
                     self.refused("HELLO", status, now);
                     Ok(())
                 }
             },
-            Asked::Apply { number, pass } => {
+            Asked::Apply {
+                number,
+                pass,
+                create,
+            } => {
                 if pass == self.pass {
-                    self.applies_out = self.applies_out.saturating_sub(1);
+                    self.on.applies_out = self.on.applies_out.saturating_sub(1);
                     self.applied_heard = now;
                 }
-                match answer::<Applied<'_>>(results)? {
-                    Answer::Done(applied) => self.applied(owner, host, &applied),
+                match answer::<Apply<'_>>(results)? {
+                    Answer::Done(Apply::Taken(applied)) => {
+                        self.applied(owner, host, &applied, create)
+                    }
+                    // Of a pass already abandoned: that change was sent again.
+                    Answer::Done(Apply::Unplaced { .. }) if pass != self.pass => Ok(()),
+                    Answer::Done(Apply::Unplaced { at }) => {
+                        let at = Position(at.seq.0);
+                        // Looked up for this entry already and still not
+                        // placed: again, but not at once.
+                        let again = self.looked == Some(at);
+                        match host.place(at)? {
+                            // That file's loss, which the worker has told its
+                            // programs, and no other's.
+                            Placed::Nowhere => {
+                                let done = owner.holder(|h| h.base);
+                                self.skipped.retain(|skipped| *skipped > done);
+                                self.skipped.insert(at);
+                            }
+                            Placed::Found if !again => self.looked = Some(at),
+                            Placed::Found | Placed::Later => {
+                                log(format_args!(
+                                    "owner link: the server has not placed {} yet",
+                                    at.0
+                                ));
+                                self.hold(now);
+                            }
+                        }
+                        self.on.applies_out = 0;
+                        self.rewind();
+                        Ok(())
+                    }
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                     Answer::Refused(status) => {
                         if pass == self.pass {
-                            self.applies_out = 0;
+                            self.on.applies_out = 0;
                             self.rewind();
                             self.refused("APPLY", status, now);
                         }
@@ -646,12 +1086,9 @@ impl Talk {
                 }
             }
             Asked::Sync => {
-                self.syncing = false;
-                match answer::<wire::Position>(results)? {
-                    Answer::Done(durable) => {
-                        let upto = Position(durable.seq.0);
-                        self.event(owner, host, Event::Synced { upto })
-                    }
+                self.on.syncing = false;
+                match answer::<Synced>(results)? {
+                    Answer::Done(synced) => self.synced(owner, host, &synced),
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
                     Answer::Refused(status) => {
                         self.refused("SYNC", status, now);
@@ -661,11 +1098,12 @@ impl Talk {
             }
             Asked::Adopt { number } => self.page_adopted(owner, host, number, results, now),
             Asked::Release { number } => {
-                self.released_out.remove(&number);
-                match answer::<()>(results)? {
+                self.on.released_out.remove(&number);
+                match answer::<Released>(results)? {
                     // Stale: the server no longer has it, which is the same.
-                    Answer::Done(()) | Answer::Refused(STALE) => {
+                    Answer::Done(_) | Answer::Refused(STALE) => {
                         self.releasing.remove(&number);
+                        self.given.remove(&number);
                         Ok(())
                     }
                     Answer::Failed { .. } => self.event(owner, host, Event::Failed),
@@ -676,17 +1114,13 @@ impl Talk {
                 }
             }
             Asked::Renew { sent, generation } => {
-                self.renewing = false;
+                self.on.renewing = false;
                 match answer::<Renewed>(results)? {
-                    Answer::Done(renewed) => {
-                        self.event(owner, host, Event::Renewed { sent, generation })?;
-                        for grant in renewed.recalled {
-                            let number = GrantId(grant.0);
-                            self.event(owner, host, Event::Recalled { number })?;
-                        }
-                        for grant in renewed.stale {
-                            let number = GrantId(grant.0);
-                            self.event(owner, host, Event::Stale { number })?;
+                    Answer::Done(answer) => {
+                        let recalled = answer.recalled.iter().map(|g| GrantId(g.0)).collect();
+                        let stale = answer.stale.iter().map(|g| GrantId(g.0)).collect();
+                        for event in renewal(&recalled, &stale, sent, generation) {
+                            self.event(owner, host, event)?;
                         }
                         Ok(())
                     }
@@ -697,10 +1131,19 @@ impl Talk {
                     }
                 }
             }
-            Asked::Grant { sent, generation } => {
+            Asked::Grant {
+                folder,
+                sent,
+                generation,
+                base,
+            } => {
                 match answer::<Option<Granted>>(results)? {
                     Answer::Done(Some(granted)) => {
-                        self.granted(owner, host, granted, sent, generation)
+                        if rolled_back(Position(granted.applied.seq.0), base) {
+                            self.given.insert(GrantId(granted.grant.0));
+                            return self.forgot(owner, host, granted.applied.seq.0, base);
+                        }
+                        self.granted(owner, host, folder, granted, sent, generation)
                     }
                     // Refused: carry on with plain NFS.
                     Answer::Done(None) => Ok(()),
@@ -752,59 +1195,92 @@ impl Talk {
                 Ok(())
             }
             Hello::Unknown => {
-                self.greeted = true;
+                self.on.greeting.greet(None);
                 self.releasing.clear();
                 self.event(owner, host, Event::Unknown)
             }
-            // Not built: the client does not yet send its name changes, which
-            // the server wants before any APPLY. Fails loudly until it does.
-            Hello::Restarted { .. } => Err(bad("the server restarted: names not sent")),
-            Hello::Welcome { applied, held } => {
-                self.greeted = true;
+            Hello::Welcome {
+                applied,
+                held,
+                instance,
+                mark,
+            } => {
+                // Before the position is taken: what another instance said of
+                // creates not yet durable is asked again.
+                owner.met(instance);
+                let lacks = mark.is_some() || !owner.state().unfound().is_empty();
+                let recovering = lacks
+                    .then(|| Recovering::new(owner, mark).map(Box::new))
+                    .transpose()?;
+                self.on.greeting.greet(recovering);
+                self.given = held.iter().map(|g| GrantId(g.0)).collect();
                 self.hold_ms = HOLD_MS;
                 let upto = Position(applied.seq.0);
-                let (rejoining, boot, ours): (bool, _, Vec<GrantId>) =
-                    owner.holder(|h: &Holder| {
-                        let ours = h.grants.iter().map(|g| g.number).collect();
-                        (h.rejoining, h.boot, ours)
-                    });
-                if rejoining {
-                    self.event(owner, host, Event::Greeted { boot, upto })?;
-                } else {
-                    self.event(owner, host, Event::Position { upto })?;
+                let listed: Vec<GrantId> = held.iter().map(|g| GrantId(g.0)).collect();
+                let (events, base) = owner.holder(|h| (welcome(h, &listed, upto), h.base));
+                if matches!(events.first(), Some(Event::Failed)) {
+                    return self.forgot(owner, host, upto.0, base);
                 }
-                // A grant we do not have came from a reply that was lost: the
-                // kernel gives it back. One it does not have is gone.
-                for number in held.iter().map(|g| GrantId(g.0)) {
-                    if !ours.contains(&number) {
-                        self.event(owner, host, Event::Recalled { number })?;
-                    }
-                }
+                // One the server no longer lists is not owed to it.
                 self.releasing
                     .retain(|n| held.contains(&wire::GrantId(n.0)));
-                for number in ours {
-                    if !held.contains(&wire::GrantId(number.0)) {
-                        self.event(owner, host, Event::Stale { number })?;
-                    }
+                for event in events {
+                    self.event(owner, host, event)?;
                 }
                 Ok(())
             }
         }
     }
 
-    fn applied(&mut self, owner: &Owner, host: &dyn Host, applied: &Applied<'_>) -> io::Result<()> {
-        if !applied.made.is_empty() {
-            let mut made = Vec::with_capacity(applied.made.len());
-            for known in applied.made.iter() {
-                let handle = <[u8; 16]>::try_from(known.handle.0)
-                    .ok()
-                    .ok_or_else(|| bad("a handle of another length"))?;
-                made.push((known.id, Handle(handle)));
-            }
-            let handled = owner.handles(&made)?;
-            self.handled.push_back((handled.upto, handled.end));
+    /// The server is behind what it had made durable: what it was lent and
+    /// what was saved there may be gone, and the programs are told.
+    fn forgot(
+        &mut self,
+        owner: &Owner,
+        host: &dyn Host,
+        said: u64,
+        base: Position,
+    ) -> io::Result<()> {
+        log(format_args!(
+            "owner link: the server is at position {said}, short of {} that it had saved: lost",
+            base.0
+        ));
+        owner.rolled_back();
+        self.event(owner, host, Event::Failed)
+    }
+
+    /// Keep the handles the server gave of what was made here.
+    fn made<const MAX: usize>(
+        &mut self,
+        owner: &Owner,
+        host: &dyn Host,
+        known: &List<wire::Known<'_>, MAX>,
+    ) -> io::Result<()> {
+        if known.is_empty() {
+            return Ok(());
         }
+        let mut made = Vec::with_capacity(known.len());
+        for known in known.iter() {
+            made.push((known.id, handle_of(known.handle.0)?));
+        }
+        owner.handles(&made, |old, new| host.rehandled(old, new))
+    }
+
+    fn applied(
+        &mut self,
+        owner: &Owner,
+        host: &dyn Host,
+        applied: &Applied<'_>,
+        create: Option<Position>,
+    ) -> io::Result<()> {
+        self.made(owner, host, &applied.made)?;
         let upto = Position(applied.upto.seq.0);
+        if let Some(create) = create
+            && never_named(create, upto, !applied.made.is_empty())
+        {
+            owner.unnamed(create);
+        }
+        probe::at(probe::Point::Applied, 0);
         self.event(owner, host, Event::Position { upto })
     }
 
@@ -816,7 +1292,7 @@ impl Talk {
         results: &[u8],
         now: Millis,
     ) -> io::Result<()> {
-        let Some(adopting) = self.adopting.as_mut().filter(|a| a.number == number) else {
+        let Some(adopting) = self.on.adopting.as_mut().filter(|a| a.number == number) else {
             return Ok(());
         };
         match answer::<Adopted>(results)? {
@@ -831,14 +1307,14 @@ impl Talk {
                 adopting.opens.drain(..opens);
                 adopting.out = false;
                 if adopting.opens.is_empty() && adopting.locks.is_empty() {
-                    self.adopting = None;
+                    self.on.adopting = None;
                     self.event(owner, host, Event::Adopted { number })?;
                 }
                 Ok(())
             }
             Answer::Failed { .. } => self.event(owner, host, Event::Failed),
             Answer::Refused(status) => {
-                self.adopting = None;
+                self.on.adopting = None;
                 if status == STALE {
                     self.event(owner, host, Event::Stale { number })?;
                 }
@@ -848,10 +1324,29 @@ impl Talk {
         }
     }
 
+    /// What SYNC answered: what is kept for each grant, and how far the log
+    /// is durable.
+    fn synced(&mut self, owner: &Owner, host: &dyn Host, synced: &Synced) -> io::Result<()> {
+        let kept = synced.kept.iter().map(|kept| {
+            let left = Disk {
+                blocks: kept.blocks,
+                inodes: kept.inodes,
+            };
+            (GrantId(kept.grant.0), left)
+        });
+        let kept: Vec<_> = kept.collect();
+        let applied = Position(synced.applied.0);
+        for event in synced_events(&kept, applied, Position(synced.at.seq.0)) {
+            self.event(owner, host, event)?;
+        }
+        Ok(())
+    }
+
     fn granted(
         &mut self,
         owner: &Owner,
         host: &dyn Host,
+        folder: Handle,
         granted: Granted,
         sent: Millis,
         generation: u64,
@@ -862,14 +1357,36 @@ impl Talk {
             blocks: granted.room.blocks,
             inodes: granted.room.inodes,
         };
+        let number = GrantId(granted.grant.0);
+        // One that covers nothing here would be held for nothing, and the
+        // folder asked for refused as this holder's own: it is as one recalled
+        // that is not held, and goes back at once.
+        let Some(node) = host.lent(folder, &granted.node) else {
+            log(format_args!(
+                "lent: grant {} is of no folder here",
+                number.0
+            ));
+            return self.event(owner, host, Event::Recalled { number });
+        };
+        self.given.insert(number);
         let event = Event::Granted {
-            number: GrantId(granted.grant.0),
-            node: host.lent(&granted.node),
+            number,
+            node,
             upto: Position(granted.applied.seq.0),
             sent,
             generation,
             room,
+            ids: granted.ids,
+            times: Times {
+                oldest: granted.oldest.cast_signed(),
+                newest: granted.newest.cast_signed(),
+            },
+            keeps: granted.keeps,
         };
-        self.event(owner, host, event)
+        self.event(owner, host, event)?;
+        // Said once it is held: a run shows by it that it worked from a lent
+        // folder, and may count on the grant from then on.
+        log(format_args!("lent: grant {}", number.0));
+        Ok(())
     }
 }

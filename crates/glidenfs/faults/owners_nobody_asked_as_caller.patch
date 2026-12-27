@@ -1,0 +1,29 @@
+Whether 65534 is a real id is asked as whoever the thread last was: a user who may not write a file of nobody is refused it.
+server: volume::disk::tests::a_file_of_nobody_is_known_to_a_user_who_may_not_write_it
+diff --git a/crates/glidenfs/src/volume/disk.rs b/crates/glidenfs/src/volume/disk.rs
+--- a/crates/glidenfs/src/volume/disk.rs
++++ b/crates/glidenfs/src/volume/disk.rs
+@@ -43,16 +43,13 @@
+     // Asked as the server, whoever the thread last was: a user who may not
+     // write a file of the real 65534 is refused by its mode, not by its ids.
+     let unmapped = (m.uid() == NOBODY || m.gid() == NOBODY)
+-        && AsServer::server()
+-            .run(|| {
+-                fs::accessat(
+-                    fs::CWD,
+-                    proc_path(pin).as_str(),
+-                    fs::Access::WRITE_OK,
+-                    AtFlags::EACCESS,
+-                )
+-            })
+-            .is_err();
++        && fs::accessat(
++            fs::CWD,
++            proc_path(pin).as_str(),
++            fs::Access::WRITE_OK,
++            AtFlags::EACCESS,
++        )
++        .is_err();
+     if inside(m.uid()) && inside(m.gid()) && !unmapped {
+         return Ok(());
+     }

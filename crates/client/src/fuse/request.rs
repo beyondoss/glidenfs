@@ -3,6 +3,7 @@
 use super::{
     Header, abi,
     call::Call,
+    signals::ends_wait,
     slots::{Pool, Slot},
 };
 use crate::log;
@@ -11,8 +12,16 @@ use rustix::io::Errno;
 use std::{
     collections::HashMap,
     os::fd::{AsFd, OwnedFd},
-    sync::{Arc, Mutex, MutexGuard, atomic::Ordering},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicU8, Ordering},
+    },
+    thread,
+    time::Duration,
 };
+
+/// How often a signalled call that waits is looked at for a kill.
+const LOOK: Duration = Duration::from_millis(100);
 
 /// Where a request that has not been answered is.
 pub(super) enum Live {
@@ -26,8 +35,8 @@ pub(super) enum Live {
 pub(super) struct Room {
     /// By `unique`.
     pub(super) live: HashMap<u64, Live>,
-    /// Waiting requests too large to leave their slot.
-    in_slots: usize,
+    /// A thread is looking after signalled calls that wait.
+    watching: bool,
 }
 
 /// What requests share.
@@ -38,8 +47,9 @@ pub(super) struct Shared {
     /// For answering a request that left its slot.
     pub(super) spare: Mutex<Slot>,
     pub(super) room: Mutex<Room>,
-    /// Of this many slots, a quarter never hold a waiting request.
-    pub(super) count: usize,
+    /// Shared by a reader from before the kernel hands it a request until
+    /// [`Filesystem::taken`](super::Filesystem::taken) has had it.
+    pub(super) intake: RwLock<()>,
 }
 
 impl Shared {
@@ -52,8 +62,9 @@ impl Shared {
     fn send(&self, slot: &mut Slot, unique: u64, error: i32, data: &[u8]) {
         let device = self.device.as_fd();
         let mut spare;
+        let loose = slot.loose();
         let mut out = slot.after_request();
-        if out.len() < abi::OUT_HEADER + data.len() {
+        if loose || out.len() < abi::OUT_HEADER + data.len() {
             spare = lock(&self.spare);
             out = spare.whole();
         }
@@ -84,9 +95,10 @@ impl Shared {
         self.answer(slot, abi::error_of(error), &[]);
     }
 
-    /// The request named `unique` is to stop waiting, or never to start.
-    /// False: it is not known here (yet).
-    pub(super) fn interrupt(&self, unique: u64) -> bool {
+    /// The program of the request named `unique` was signalled. If that ends
+    /// its wait ([`ends_wait`]) it stops waiting, or never starts. False: the
+    /// request is not known here (yet).
+    pub(super) fn interrupt(self: &Arc<Self>, unique: u64) -> bool {
         let slot = {
             let mut room = self.room();
             match room.live.get(&unique) {
@@ -95,10 +107,65 @@ impl Shared {
                     notes.interrupted.store(1, Ordering::Relaxed);
                     return true;
                 }
-                Some(Live::Waiting(_)) => self.unpark(&mut room, unique),
+                Some(Live::Waiting(slot)) => {
+                    if ends(slot) {
+                        self.unpark(&mut room, unique)
+                    } else {
+                        slot.notes().interrupted.store(1, Ordering::Relaxed);
+                        self.watch(&mut room);
+                        return true;
+                    }
+                }
             }
         };
         if let Some(slot) = slot {
+            self.refuse(slot, Errno::INTR);
+        }
+        true
+    }
+
+    /// The kernel says once that a program was signalled, and nothing when a
+    /// kill follows: while signalled calls wait, a thread looks.
+    fn watch(self: &Arc<Self>, room: &mut Room) {
+        if room.watching {
+            return;
+        }
+        let shared = Arc::clone(self);
+        let started = thread::Builder::new().spawn(move || while shared.end_the_killed() {});
+        match started {
+            Ok(_) => room.watching = true,
+            Err(e) => log(format_args!(
+                "a kill of a waiting program may not be seen: {e}"
+            )),
+        }
+    }
+
+    /// One look. False: no signalled call waits any more.
+    fn end_the_killed(&self) -> bool {
+        thread::sleep(LOOK);
+        let ending: Vec<Slot> = {
+            let mut room = self.room();
+            let signalled: Vec<(u64, bool)> = room
+                .live
+                .iter()
+                .filter_map(|(unique, live)| match live {
+                    Live::Waiting(slot) => {
+                        let flag = slot.notes().interrupted.load(Ordering::Relaxed);
+                        (flag != 0).then(|| (*unique, ends(slot)))
+                    }
+                    Live::Running(_) => None,
+                })
+                .collect();
+            if signalled.is_empty() {
+                room.watching = false;
+                return false;
+            }
+            let killed = signalled.into_iter().filter(|(_, ends)| *ends);
+            killed
+                .filter_map(|(unique, _)| self.unpark(&mut room, unique))
+                .collect()
+        };
+        for slot in ending {
             self.refuse(slot, Errno::INTR);
         }
         true
@@ -109,7 +176,7 @@ impl Shared {
         match room.live.remove(&unique)? {
             Live::Waiting(slot) => {
                 if slot.is_from(&self.slots) {
-                    room.in_slots -= 1;
+                    self.slots.resumed();
                 }
                 Some(slot)
             }
@@ -120,45 +187,76 @@ impl Shared {
         }
     }
 
-    /// Put the request in `slot` to wait, out of its slot if it fits. The
-    /// error says why it may not.
-    fn park(&self, slot: Slot, unique: u64) -> Result<(), (Slot, Errno)> {
+    /// Put the request in `slot` to wait: in a parked entry if it is small and
+    /// one is free, else where it is, with another buffer made ready for the
+    /// readers. `Err`: its caller has given up.
+    fn park(self: &Arc<Self>, slot: Slot, unique: u64) -> Result<(), Slot> {
+        let mut in_place = false;
         let mut room = self.room();
-        if slot.notes().interrupted.load(Ordering::Relaxed) != 0 {
-            return Err((slot, Errno::INTR));
+        let signalled = slot.notes().interrupted.load(Ordering::Relaxed);
+        let bound = slot.notes().bound.load(Ordering::Relaxed);
+        if signalled != 0 && ends(&slot) {
+            return Err(slot);
         }
-        let fits = slot
-            .header()
-            .is_some_and(|h| h.len as usize <= super::slots::PARKED_SIZE);
-        let kept = if !slot.is_from(&self.slots) {
-            slot
-        } else if fits {
-            let Some(mut entry) = self.parked.try_take() else {
-                log(format_args!(
-                    "the parked area is full; {unique} gets EAGAIN"
-                ));
-                return Err((slot, Errno::AGAIN));
-            };
-            if !entry.copy_from(&slot) {
-                entry.free();
-                return Err((slot, Errno::IO));
+        let kept = match self.entry_for(&slot) {
+            Some(entry) => {
+                slot.free();
+                entry
             }
-            slot.free();
-            entry
-        } else if room.in_slots < self.count - self.count.div_ceil(4) {
-            room.in_slots += 1;
-            slot
-        } else {
-            log(format_args!(
-                "too many large requests wait; {unique} gets EAGAIN"
-            ));
-            return Err((slot, Errno::AGAIN));
+            None => {
+                let mut slot = slot;
+                // A request parked before is where it may stay.
+                if slot.is_from(&self.slots) {
+                    slot.trim();
+                    self.slots.set_aside();
+                    in_place = true;
+                }
+                slot
+            }
         };
         // It waits, so it is not what kills its servers.
         kept.notes().tries.store(0, Ordering::Relaxed);
+        // A parked copy starts with notes of its own.
+        kept.notes().interrupted.store(signalled, Ordering::Relaxed);
+        kept.notes().bound.store(bound, Ordering::Relaxed);
         room.live.insert(unique, Live::Waiting(kept));
+        if signalled != 0 {
+            self.watch(&mut room);
+        }
+        drop(room);
+        // Not under the room's lock: it faults a megabyte in.
+        if in_place {
+            self.slots.refill();
+        }
         Ok(())
     }
+
+    /// A parked entry holding a copy of the request in `slot`.
+    fn entry_for(&self, slot: &Slot) -> Option<Slot> {
+        let small = slot
+            .header()
+            .is_some_and(|h| h.len as usize <= super::slots::PARKED_SIZE);
+        if !small || !slot.is_from(&self.slots) {
+            return None;
+        }
+        let mut entry = self.parked.try_take()?;
+        if entry.copy_from(slot) {
+            Some(entry)
+        } else {
+            entry.free();
+            None
+        }
+    }
+}
+
+/// Whether the signalled program of the request in `slot` waits no longer.
+fn ends(slot: &Slot) -> bool {
+    let bound = slot.notes().bound.load(Ordering::Relaxed) != 0;
+    slot.header().is_none_or(|header| {
+        // A call that did what it was asked is ended only by a kill.
+        let opcode = if bound { 0 } else { header.opcode };
+        ends_wait(opcode, header.pid)
+    })
 }
 
 /// One request the kernel waits on.
@@ -170,6 +268,15 @@ pub struct Request {
 }
 
 impl Request {
+    /// Returns once [`Filesystem::taken`](super::Filesystem::taken) has had
+    /// every request the kernel handed out before this one. The kernel hands
+    /// them out in the order it queued them, but to any reader, and one reader
+    /// may run this request while another is still to say what it read.
+    pub fn earlier_taken(&self) {
+        let intake = self.shared.intake.write();
+        drop(intake.unwrap_or_else(PoisonError::into_inner));
+    }
+
     pub(super) fn new(slot: Slot, shared: Arc<Shared>, header: Header, recovered: bool) -> Self {
         shared
             .room()
@@ -193,10 +300,33 @@ impl Request {
         self.header.unique
     }
 
+    /// Set once the program that asked is signalled, for a file system that
+    /// waits on something itself. Good until the request is answered.
+    pub fn interruption(&self) -> Option<&'static AtomicU8> {
+        Some(&self.slot.as_ref()?.notes().interrupted)
+    }
+
     /// A process that died held this request: it may have run, and have been
     /// answered.
     pub fn recovered(&self) -> bool {
         self.recovered
+    }
+
+    /// What [`Request::set_in_flight`] last said of this request, in this
+    /// server or one that died.
+    pub fn was_in_flight(&self) -> bool {
+        let slot = self.slot.as_ref();
+        slot.is_some_and(|slot| slot.notes().in_flight.load(Ordering::Relaxed) != 0)
+    }
+
+    /// Say, before it is sent, that what must not be done twice is on its way,
+    /// or that it did not run.
+    pub fn set_in_flight(&self, in_flight: bool) {
+        if let Some(slot) = &self.slot {
+            slot.notes()
+                .in_flight
+                .store(u64::from(in_flight), Ordering::Release);
+        }
     }
 
     /// The arguments that follow the header.
@@ -207,6 +337,16 @@ impl Request {
     /// What is asked, or `None` for a request this transport cannot read.
     pub fn call(&self) -> Option<Call<'_>> {
         Call::read(self.header.opcode, self.body())
+    }
+
+    /// [`Request::wait`] for something this process does itself, after which
+    /// the call must still be answered with what it did: only a kill ends it,
+    /// whatever the call.
+    pub fn wait_until_killed(self) -> Option<Waiting> {
+        if let Some(slot) = &self.slot {
+            slot.notes().bound.store(1, Ordering::Relaxed);
+        }
+        self.wait()
     }
 
     /// Answer with a result.
@@ -227,17 +367,17 @@ impl Request {
         }
     }
 
-    /// Let this request wait for something that is not its own to do: it
-    /// leaves its slot, so that whatever ends the wait can still be read. The
-    /// caller keeps the returned ticket.
+    /// Let this request wait for something that is not its own to do, without
+    /// holding up the readers, so that whatever ends the wait can still be
+    /// read. The caller keeps the returned ticket.
     ///
-    /// `None`: it may not wait and has been answered, EINTR if its caller gave
-    /// up, EAGAIN if too many wait already.
+    /// `None`: its caller gave up and it has been answered EINTR. No request
+    /// is refused for want of a place to wait (`slots.rs`).
     pub fn wait(mut self) -> Option<Waiting> {
         let slot = self.slot.take()?;
         let unique = self.header.unique;
-        if let Err((slot, error)) = self.shared.park(slot, unique) {
-            self.shared.refuse(slot, error);
+        if let Err(slot) = self.shared.park(slot, unique) {
+            self.shared.refuse(slot, Errno::INTR);
             return None;
         }
         Some(Waiting {
@@ -277,9 +417,16 @@ impl Waiting {
         self.header.unique
     }
 
+    /// The request's header.
+    pub fn header(&self) -> Header {
+        self.header
+    }
+
     fn take(&self) -> Option<Slot> {
         let mut room = self.shared.room();
         let slot = self.shared.unpark(&mut room, self.header.unique)?;
+        // What waits next waits on its own terms.
+        slot.notes().bound.store(0, Ordering::Relaxed);
         room.live
             .insert(self.header.unique, Live::Running(slot.notes()));
         Some(slot)

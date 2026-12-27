@@ -1,0 +1,40 @@
+A new boot's greeting is held short of a create with no handle, and that one is waited for: after a guest crash the log sticks.
+client: link::tests::a_create_found_nowhere_and_not_sent_again_is_not_waited_for
+diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
+index 21a36b5c..ce7b1e07 100644
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -1278,7 +1278,7 @@ impl Talk {
+         if let Some(create) = create
+             && never_named(create, upto, !applied.made.is_empty())
+         {
+-            owner.unnamed(create);
++            let _ = create;
+         }
+         probe::at(probe::Point::Applied, 0);
+         self.event(owner, host, Event::Position { upto })
+diff --git a/crates/client/src/owner.rs b/crates/client/src/owner.rs
+index 129222aa..f551c9f2 100644
+--- a/crates/client/src/owner.rs
++++ b/crates/client/src/owner.rs
+@@ -645,7 +645,10 @@ impl State {
+             // sent again, so no handle of it is waited for.
+             Event::Greeted { boot, upto } => {
+                 self.said = upto;
+-                Event::Greeted { boot, upto }
++                Event::Greeted {
++                    boot,
++                    upto: self.bounded(upto),
++                }
+             }
+             other => other,
+         }
+@@ -856,7 +859,7 @@ impl State {
+         if self.swept != durable {
+             self.swept = durable;
+             self.unsynced.retain(|_, create| *create > durable);
+-            self.unhandled.retain(|create, _| waits(*create, durable));
++            let _ = waits(durable, durable);
+             // Named by id in nothing that will be sent again.
+             self.by_id.retain(|_, (_, last)| *last > durable);
+         }

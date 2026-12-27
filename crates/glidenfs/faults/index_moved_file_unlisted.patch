@@ -1,0 +1,13 @@
+A file moved by the log is not listed where it went.
+server: nfs::tests::owners::indexed::the_index_keeps_up_with_the_log
+diff --git a/crates/glidenfs/src/volume/entry.rs b/crates/glidenfs/src/volume/entry.rs
+--- a/crates/glidenfs/src/volume/entry.rs
++++ b/crates/glidenfs/src/volume/entry.rs
+@@ -354,7 +354,6 @@
+         if metadata.is_dir() {
+             lent.owners.index_folder_moved(lent.grant)?;
+         }
+-        Self::indexed(lent, pin)?;
+         if metadata.nlink() == 1 {
+             let stamp = lent.owners.parents.stamp();
+             lent.owners.parents.remember(id, into, stamp);

@@ -136,7 +136,7 @@ impl Files<'_> {
         budget.check(16)?;
         let mut request = Args::Write {
             bytes: args.data,
-            offset: args.offset,
+            at: args.at,
             count: 0,
         };
         let Res::Written { committed } =

@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glidenfs_kernels::ownership::redo::{
-    Cause, Class, Did, Looked, Name, Reached, Redo, Replay, Shows, Touch, batch_end, done,
-    postpone, step,
+    Cause, Class, Did, Looked, Mark, Name, Reached, Redo, Replay, Shows, Touch, batch_end, batches,
+    cut, done, postpone, repeat, step,
 };
 use glidenfs_kernels::ownership::{NodeId, Position};
 
@@ -205,6 +205,51 @@ fn replay_survives_a_second_crash_and_removed_objects() {
     }
 }
 
+/// The server and the guest crash together: the folder is as after `ran`
+/// entries, the mark says so, and the guest's disk kept only `kept` of them,
+/// none short of what was saved. The new boot's changes take the positions
+/// after those, and the server crashes again during them. All of them run.
+#[test]
+fn a_log_cut_short_of_the_mark_skips_nothing_new() {
+    let log: Vec<Touch> = OPS.into_iter().map(touch).collect();
+    let names: Vec<usize> = (0..OPS.len())
+        .filter(|i| OPS[*i].class() == Class::Names)
+        .collect();
+    for ran in names {
+        for kept in 0..ran {
+            let mark = Mark {
+                position: Position(ran as u64),
+                saved: Position(0),
+                count: 0,
+            };
+            let cut_mark = cut(mark, Position(kept as u64));
+            assert_eq!(cut_mark.position, Position(kept as u64));
+            // The new boot's first name change after what was kept.
+            let next = Position(kept as u64 + 1);
+            let end = Position(batch_end(&log, kept) as u64);
+            for (from, seq) in [
+                (cut_mark.position, next),
+                (cut_mark.position, Position(ran as u64)),
+            ] {
+                let replay = Replay::From { mark: from, end };
+                assert_ne!(
+                    step(replay, Class::Names, seq).1,
+                    Redo::Skip,
+                    "ran {ran}, kept {kept}, entry {seq:?}"
+                );
+            }
+        }
+    }
+    // Never back past what is saved, and nowhere where the log reaches it.
+    let mark = Mark {
+        position: Position(9),
+        saved: Position(4),
+        count: 0,
+    };
+    assert_eq!(cut(mark, Position(2)).position, Position(4));
+    assert_eq!(cut(mark, Position(9)), Mark { count: 1, ..mark });
+}
+
 /// A name that shows somebody else's object is never taken as this entry's
 /// work, nor changed.
 #[test]
@@ -249,4 +294,37 @@ fn only_what_runs_again_the_same_is_postponed() {
             }
         }
     }
+}
+
+/// The holder's repeat starts at the server's mark and ends where the batch
+/// after it would.
+#[test]
+fn a_repeat_ends_where_the_batch_after_the_mark_does() {
+    let changes: Vec<Touch> = [Op::Create(1, "a"), Op::Write(1, 1), Op::Remove("a")]
+        .into_iter()
+        .map(touch)
+        .collect();
+    let places = vec![Position(8), Position(9), Position(10)];
+    assert_eq!(
+        repeat(Position(7), &places, &changes),
+        Replay::From {
+            mark: Position(7),
+            end: Position(9),
+        }
+    );
+    assert_eq!(
+        repeat(Position(7), &Vec::new(), &Vec::new()),
+        Replay::From {
+            mark: Position(7),
+            end: Position(7),
+        }
+    );
+}
+
+/// A change a check found done counts in the batch, or a later one that
+/// clashes with it is made with no new mark.
+#[test]
+fn only_a_skipped_change_stays_out_of_the_batch() {
+    assert!(batches(Redo::Run) && batches(Redo::Check) && batches(Redo::RunIfThere));
+    assert!(!batches(Redo::Skip));
 }

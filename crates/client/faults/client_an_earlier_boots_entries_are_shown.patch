@@ -1,0 +1,16 @@
+A second worker of a new boot shows what an earlier boot logged.
+client: link::tests::a_second_worker_of_a_new_boot_shows_nothing_an_earlier_boot_logged
+diff --git a/crates/client/src/owner.rs b/crates/client/src/owner.rs
+index 129222aa..d4b224e8 100644
+--- a/crates/client/src/owner.rs
++++ b/crates/client/src/owner.rs
+@@ -171,7 +171,8 @@ impl Owner {
+             if let Some(entry) = state.owned.entry(position)? {
+                 let (time, change) = entry.change()?;
+                 let node = entry.stamp.node;
+-                if shown && logged == boot {
++                let _ = (logged, boot);
++                if shown {
+                     state.show(position, node, time, &change)?;
+                     continue;
+                 }

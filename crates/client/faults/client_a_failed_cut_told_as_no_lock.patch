@@ -1,0 +1,19 @@
+A lock the server gave is told as refused when another open's record of it
+cannot be cut.
+krb5: client records::a_lock_whose_other_record_cannot_be_cut_is_still_had
+diff --git a/crates/client/src/nfs/locks.rs b/crates/client/src/nfs/locks.rs
+--- a/crates/client/src/nfs/locks.rs
++++ b/crates/client/src/nfs/locks.rs
+@@ -272,11 +272,7 @@
+         });
+         match recorded {
+             // Closed while the lock was on its way.
+-            Ok(true) => {
+-                let cut = client.elsewhere_cut(open, &held.handle, owner, range);
+-                client.lock_had(open, cut);
+-                Ok(())
+-            }
++            Ok(true) => client.elsewhere_cut(open, &held.handle, owner, range),
+             Ok(false) => Err(Error::NotOpen),
+             // A lock that cannot be written down could not be reclaimed: it
+             // is given back before the program hears.

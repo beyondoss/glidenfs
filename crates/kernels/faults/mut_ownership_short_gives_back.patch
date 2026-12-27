@@ -1,0 +1,15 @@
+A change short of room gives the folder back though unsent changes hold the room.
+tests: room_spent_is_set_aside_again_and_the_folder_is_kept
+diff --git a/crates/kernels/src/ownership/holder/call.rs b/crates/kernels/src/ownership/holder/call.rs
+index 4f225266..63db1faa 100644
+--- a/crates/kernels/src/ownership/holder/call.rs
++++ b/crates/kernels/src/ownership/holder/call.rs
+@@ -817,7 +817,7 @@ pub fn call(h: Holder, asked: Call, clock: Clock) -> (result: (Holder, Answer))
+                 // What the unsent changes took is set aside again when the
+                 // server has them: wait for that, and keep the folder.
+                 let end = log_end(&h);
+-                if matches!(asked.kind, Kind::Change { .. }) && alone && h.base.0 < end.0 {
++                if matches!(asked.kind, Kind::Change { .. }) && alone && h.base.0 > end.0 {
+                     return (wants(h, end), Answer::Wait);
+                 }
+                 if reads && asked.links <= 1 {

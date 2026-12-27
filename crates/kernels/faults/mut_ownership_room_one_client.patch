@@ -1,0 +1,14 @@
+One client's grants keep all the room a short volume has.
+verus: refused
+tests: one_client_keeps_at_most_half_of_what_is_free
+--- a/crates/kernels/src/ownership/server/grant.rs
++++ b/crates/kernels/src/ownership/server/grant.rs
+@@ -277,7 +277,7 @@
+         #[trigger] s.grants@[i],
+     ) by {}
+     // What a grant made now would be given.
+-    let own = promised_to(&s.grants, &s.rooms, ask.principal);
++    let own = Disk { blocks: 0, inodes: 0 };
+     let offered = offer(ask.free, promised(&s.grants, &s.rooms, None), own);
+     let row = find_log(&s.logs, ask.owner);
+     assert forall|k: int|

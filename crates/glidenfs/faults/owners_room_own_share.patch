@@ -1,0 +1,16 @@
+server: nfs::tests::owners::adopt::room_set_aside_is_not_a_plain_clients_to_take
+--- a/crates/glidenfs/src/volume/gate.rs
++++ b/crates/glidenfs/src/volume/gate.rs
+@@ -297,7 +297,11 @@ impl<'a> Files<'a> {
+         }
+         match takes(op) {
+             Takes::Nothing => {}
+-            change => owners.room_for(core, client, change)?,
++            change => {
++                if owners.promised_from(Some(client)) != Disk::default() {
++                    owners.room_for(core, client, change)?;
++                }
++            }
+         }
+         Ok(Some(Watch {
+             owners,

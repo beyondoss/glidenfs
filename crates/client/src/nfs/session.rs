@@ -1,20 +1,22 @@
 //! Slots, their connections and the calls made on them (RFC 8881 §2.10).
 //!
-//! A slot owns a TCP connection, so a reply needs no matching and a failed
-//! connection concerns one request. A call is [`Client::start`], which sends
-//! it, and [`Client::finish`], which takes its reply: several started before
-//! one is finished are in flight at once, without a thread for any.
+//! All slots send on one connection ([`Channel`]). A call is
+//! [`Client::start`], which sends it, and [`Client::finish`], which takes its
+//! reply: several started before one is finished are in flight at once,
+//! without a thread for any.
 use super::{
     Class, Client, Error, Result,
     compound::{Compound, Ops, Results, Ticket},
+    conn::{Call, Lost, Reply},
+    counted,
     decide::{self, Next, Seen, Step},
-    rpc::{Conn, Cred, Reply, Route},
+    rpc::Cred,
     store::{Kept, KeptRef, Session, SessionId, Unique},
 };
-use crate::sync::lock;
+use crate::{log, sync::lock};
 use glidenfs_kernels::opcode::OpCode;
 use glidenfs_wire::{
-    status::OK,
+    status::{MISORDERED, OK},
     xdr::{Input, Status},
 };
 use std::{
@@ -31,50 +33,6 @@ const LONGEST_PAUSE: Duration = Duration::from_millis(500);
 /// ADMIN_STATE_REVOKED and RECALLABLE_STATE_REVOKED (RFC 8881 §18.46.3).
 const STATE_REVOKED: u32 = 0x08 | 0x10 | 0x20 | 0x40;
 
-/// A slot's connection.
-#[derive(Default)]
-struct Line {
-    conn: Option<Conn>,
-    /// A request went out on `conn` and its reply was not taken.
-    unread: bool,
-}
-
-impl Line {
-    /// Send, after reading the reply nobody took, so that this request does
-    /// not overtake that one.
-    fn send(&mut self, route: &Route, cred: &Cred, arguments: &[u8]) -> io::Result<()> {
-        if self.unread {
-            // A failure here concerns the old request: connect again.
-            drop(self.receive());
-        }
-        if self.conn.as_ref().is_some_and(Conn::closed) {
-            self.conn = None;
-        }
-        let conn = match &mut self.conn {
-            Some(conn) => conn,
-            empty => empty.insert(Conn::open(route)?),
-        };
-        if let Err(e) = conn.send(cred, arguments) {
-            self.conn = None;
-            return Err(e);
-        }
-        self.unread = true;
-        Ok(())
-    }
-
-    fn receive(&mut self) -> io::Result<Reply> {
-        let unread = std::mem::take(&mut self.unread);
-        let reply = match &mut self.conn {
-            Some(conn) if unread => conn.receive(),
-            _ => Err(io::ErrorKind::NotConnected.into()),
-        };
-        if reply.is_err() {
-            self.conn = None;
-        }
-        reply
-    }
-}
-
 /// The slots nobody is using.
 pub(super) struct Slots {
     free: Mutex<Free>,
@@ -82,7 +40,8 @@ pub(super) struct Slots {
 }
 
 struct Free {
-    slots: Vec<(u32, Line)>,
+    /// Each with the call sent on it whose reply was not taken.
+    slots: Vec<(u32, Option<Call>)>,
     /// Slots the server grants: the others are not used.
     granted: u32,
 }
@@ -92,15 +51,46 @@ struct Free {
 pub(super) struct Lease {
     home: Arc<Slots>,
     index: u32,
-    line: Line,
+    /// A request went out on the slot and its reply was not taken.
+    unread: Option<Call>,
+}
+
+impl Lease {
+    /// Send, after taking the reply nobody took, so that this request does not
+    /// overtake that one.
+    fn send(
+        &mut self,
+        client: &Client,
+        cred: &Cred,
+        arguments: &[u8],
+    ) -> std::result::Result<(), Lost> {
+        if let Some(old) = self.unread.take()
+            && let Err(lost) = old.receive()
+        {
+            // It concerns the old request: this one goes on a new connection.
+            client.failed(&lost);
+        }
+        self.unread = Some(client.channel.send(cred, arguments)?);
+        Ok(())
+    }
+
+    fn receive(&mut self) -> std::result::Result<Reply, Lost> {
+        match self.unread.take() {
+            Some(call) => call.receive(),
+            None => Err(Lost {
+                error: io::ErrorKind::NotConnected.into(),
+                first: false,
+            }),
+        }
+    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let line = std::mem::take(&mut self.line);
+        let unread = self.unread.take();
         let mut free = lock(&self.home.free);
         if self.index < free.granted {
-            free.slots.push((self.index, line));
+            free.slots.push((self.index, unread));
             self.home.returned.notify_one();
         }
     }
@@ -108,7 +98,7 @@ impl Drop for Lease {
 
 impl Slots {
     pub(super) fn new(count: u32) -> Self {
-        let slots = (0..count).rev().map(|index| (index, Line::default()));
+        let slots = (0..count).rev().map(|index| (index, None));
         Self {
             free: Mutex::new(Free {
                 slots: slots.collect(),
@@ -129,11 +119,11 @@ impl Slots {
         free.slots.retain(|(index, _)| *index < granted);
     }
 
-    fn lease(self: &Arc<Self>, (index, line): (u32, Line)) -> Lease {
+    fn lease(self: &Arc<Self>, (index, unread): (u32, Option<Call>)) -> Lease {
         Lease {
             home: Arc::clone(self),
             index,
-            line,
+            unread,
         }
     }
 
@@ -188,9 +178,21 @@ pub(super) struct Sent {
     ticket: Ticket,
     step: Step,
     /// Why the last transmission never left.
-    failure: Option<io::Error>,
+    failure: Option<Lost>,
     /// A transmission got no answer.
     unanswered: bool,
+}
+
+impl Pending {
+    /// The session the request is made under.
+    pub(super) fn session(&self) -> SessionId {
+        self.sent.ticket.session
+    }
+
+    /// The slot and the sequence number the request took.
+    pub(super) fn used(&self) -> (u32, u32) {
+        (self.sent.ticket.slot, self.sent.ticket.sequence)
+    }
 }
 
 /// How a finished call came out.
@@ -233,28 +235,62 @@ impl Answer {
     }
 }
 
+/// The time given to trying again. It runs from the first failure, not from
+/// the first send: a call that waited its whole patience for a connection
+/// that then failed is still sent again.
+pub(super) struct Patience {
+    for_: Duration,
+    deadline: Option<Instant>,
+}
+
+impl Patience {
+    pub(super) fn new(for_: Duration) -> Self {
+        Self {
+            for_,
+            deadline: None,
+        }
+    }
+
+    /// Whether there is no more time; the first asking starts the clock.
+    pub(super) fn out(&mut self) -> bool {
+        let now = Instant::now();
+        now >= *self.deadline.get_or_insert(now + self.for_)
+    }
+
+    /// The last tries got somewhere.
+    pub(super) fn renew(&mut self) {
+        self.deadline = None;
+    }
+}
+
 /// The pauses between tries, until patience is out.
 pub(super) struct Backoff {
     pause: Duration,
-    deadline: Instant,
+    patience: Patience,
 }
 
 impl Backoff {
     pub(super) fn new(patience: Duration) -> Self {
         Self {
             pause: PAUSE,
-            deadline: Instant::now() + patience,
+            patience: Patience::new(patience),
         }
     }
 
     /// Pause, and say yes; or say that there is no more time.
     pub(super) fn wait(&mut self) -> bool {
-        if Instant::now() >= self.deadline {
+        if self.patience.out() {
             return false;
         }
+        self.put_off();
+        true
+    }
+
+    /// Pause, however long it has been: a server that says to ask again is
+    /// waited for, as by a hard mount.
+    pub(super) fn put_off(&mut self) {
         std::thread::sleep(self.pause);
         self.pause = (self.pause * 2).min(LONGEST_PAUSE);
-        true
     }
 }
 
@@ -315,7 +351,7 @@ impl Client {
         cred: &Cred,
         class: Class,
         keep: Option<Unique>,
-    ) -> Pending {
+    ) -> Result<Pending> {
         let ticket = Ticket {
             session: session.id,
             slot: slot.index,
@@ -332,10 +368,10 @@ impl Client {
             failure: None,
             unanswered: false,
         };
-        self.record(&sent);
+        self.record(&sent)?;
         let mut pending = Pending { slot, sent };
         self.transmit(&mut pending);
-        pending
+        Ok(pending)
     }
 
     /// A kept request, to be sent again byte for byte on its own slot: the
@@ -359,24 +395,48 @@ impl Client {
     /// Send `pending`'s bytes; a failure is told by [`Client::finish`].
     pub(super) fn transmit(&self, pending: &mut Pending) {
         let Pending { slot, sent } = pending;
-        let done = slot
-            .line
-            .send(&self.route, &sent.cred, sent.request.bytes());
-        if let Err(e) = done {
-            self.failed(&e);
-            sent.failure = Some(e);
+        // Sent again, a request of the original's session would be answered
+        // from its reply cache.
+        let done = if !self.worded() {
+            Err(Lost {
+                error: io::ErrorKind::TimedOut.into(),
+                first: false,
+            })
+        } else if self.disowned(sent.ticket.session) {
+            Err(Lost {
+                error: io::ErrorKind::NotConnected.into(),
+                first: false,
+            })
+        } else {
+            slot.send(self, &sent.cred, sent.request.bytes())
+        };
+        if let Err(lost) = done {
+            self.failed(&lost);
+            sent.failure = Some(lost);
         }
     }
 
+    /// A request SEQUENCE refused leaves the slot's sequence where it was
+    /// (RFC 8881 §2.10.6.1): the next one takes this one's. Counted as used,
+    /// a second refusal would leave the slot misordered for good.
+    fn not_consumed(&self, sent: &Sent, status: Status) -> Result<()> {
+        if status != MISORDERED {
+            let before = sent.ticket.sequence.wrapping_sub(1);
+            self.store.set_slot(sent.ticket.slot, before, None)?;
+        }
+        Ok(())
+    }
+
     /// Write down what is about to be sent.
-    fn record(&self, sent: &Sent) {
+    fn record(&self, sent: &Sent) -> Result<()> {
         let kept = sent.keep.map(|unique| KeptRef {
             unique,
             cred: &sent.cred,
             request: sent.request.bytes(),
         });
         self.store
-            .set_slot(sent.ticket.slot, sent.ticket.sequence, kept);
+            .set_slot(sent.ticket.slot, sent.ticket.sequence, kept)?;
+        Ok(())
     }
 
     /// Take the reply, reconnecting and sending the request again as long as
@@ -388,9 +448,12 @@ impl Client {
         let mut broke = None;
         loop {
             let received = match pending.sent.failure.take() {
-                Some(e) => Err(e),
-                None => pending.slot.line.receive().inspect_err(|e| self.failed(e)),
+                Some(lost) => Err(lost),
+                None => pending.slot.receive().inspect_err(|e| self.failed(e)),
             };
+            if self.disowned(pending.sent.ticket.session) {
+                return Ok(self.left_behind(&pending.sent));
+            }
             let sent = &mut pending.sent;
             let (seen, reply) = match received {
                 Ok(reply) => {
@@ -400,8 +463,8 @@ impl Client {
                     }
                     (seen, Some(Answer { reply, at }))
                 }
-                Err(e) => {
-                    broke = Some(e);
+                Err(lost) => {
+                    broke = Some(lost.error);
                     sent.unanswered = true;
                     (Seen::Nothing, None)
                 }
@@ -409,7 +472,10 @@ impl Client {
             match decide::next(seen, sent.class, sent.step) {
                 Next::Finish => {
                     return match (seen, reply) {
-                        (Seen::Refused(status), _) => Err(refused_by_sequence(status)),
+                        (Seen::Refused(status), _) => {
+                            self.not_consumed(sent, status)?;
+                            Err(refused_by_sequence(status))
+                        }
                         (_, Some(answer)) => Ok(Finished::Reply(answer)),
                         (_, None) => Err(Error::Protocol("no reply to finish with")),
                     };
@@ -428,7 +494,9 @@ impl Client {
                 Next::StepForward => self.resequence(sent, Step::Forward)?,
                 // Also when it was the server that refused the connection.
                 Next::Reconnect => {
-                    pending.slot.line = Line::default();
+                    if let Some(answer) = &reply {
+                        answer.reply.retire_connection("the server refused it");
+                    }
                     if !backoff.wait() {
                         return Err(match seen {
                             Seen::Refused(status) => refused_by_sequence(status),
@@ -441,13 +509,34 @@ impl Client {
         }
     }
 
+    /// A call out when the machine was copied. It never goes on that session
+    /// again: one that may be made twice is made anew on the copy's, and any
+    /// other fails, as after a lost session.
+    fn left_behind(&self, sent: &Sent) -> Finished {
+        let repeatable = sent.class == Class::Repeatable;
+        if !repeatable {
+            log(format_args!(
+                "abandoned_total={}: a call out when this machine was copied failed: \
+                 it may not be made twice",
+                counted(&self.counts.abandoned)
+            ));
+        }
+        Finished::Gone {
+            old: sent.ticket.session,
+            repeatable,
+        }
+    }
+
     /// [`Client::finish`] for the client's own calls, which have nobody to
     /// hand a wait to: one the server still runs is sent again here.
     pub(super) fn finish_waiting(&self, pending: &mut Pending) -> Result<Finished> {
         let mut backoff = Backoff::new(self.patience);
         loop {
             match self.finish(pending)? {
-                Finished::Later(Later::Resend) if backoff.wait() => self.transmit(pending),
+                Finished::Later(Later::Resend) => {
+                    backoff.put_off();
+                    self.transmit(pending);
+                }
                 finished => return Ok(finished),
             }
         }
@@ -459,7 +548,7 @@ impl Client {
         let mut backoff = Backoff::new(self.patience);
         loop {
             match call() {
-                Err(Error::Later) if backoff.wait() => {}
+                Err(Error::Later) => backoff.put_off(),
                 done => return done,
             }
         }
@@ -473,19 +562,19 @@ impl Client {
         };
         sent.step = step;
         sent.request.set_sequence(sent.ticket.sequence)?;
-        self.record(sent);
+        self.record(sent)?;
         Ok(())
     }
 
     /// Make one call that may be repeated, building it again for each new
     /// start. [`Error::Later`]: ask again after a pause.
     pub(super) fn call(&self, cred: &Cred, build: impl Fn() -> Result<Ops>) -> Result<Answer> {
-        let deadline = Instant::now() + self.patience;
+        let mut patience = Patience::new(self.patience);
         loop {
             let session = self.session()?;
             let ops = build()?;
             let slot = self.slots.wait();
-            let mut pending = self.start(slot, session, ops, cred, Class::Repeatable, None);
+            let mut pending = self.start(slot, session, ops, cred, Class::Repeatable, None)?;
             let finished = self.finish(&mut pending)?;
             drop(pending);
             match finished {
@@ -497,7 +586,7 @@ impl Client {
                 Finished::Again => {}
                 Finished::Later(_) => return Err(Error::Later),
             }
-            if Instant::now() >= deadline {
+            if patience.out() {
                 return Err(Error::Unreachable(None));
             }
         }

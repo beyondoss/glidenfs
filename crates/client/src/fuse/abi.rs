@@ -54,6 +54,7 @@ pub mod opcode {
 pub mod flag {
     pub const ASYNC_READ: u32 = 1;
     pub const POSIX_LOCKS: u32 = 1 << 1;
+    pub const EXPORT_SUPPORT: u32 = 1 << 4;
     pub const BIG_WRITES: u32 = 1 << 5;
     pub const AUTO_INVAL_DATA: u32 = 1 << 12;
     pub const FLOCK_LOCKS: u32 = 1 << 10;
@@ -68,6 +69,8 @@ pub mod flag {
 pub mod fopen {
     pub const DIRECT_IO: u32 = 1;
     pub const KEEP_CACHE: u32 = 1 << 1;
+    /// Keep the listing the kernel reads through this handle.
+    pub const CACHE_DIR: u32 = 1 << 3;
 }
 
 /// What the server tells the kernel unasked (`enum fuse_notify_code`).

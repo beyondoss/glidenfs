@@ -5,7 +5,7 @@ use glidenfs_kernels::ownership::{NodeId, Position};
 use glidenfs_wire::{
     attr::Attr,
     codec::Xdr,
-    xdr::{Coded, Input, Output},
+    xdr::{Coded, Input, Malformed, Output},
 };
 
 /// The server's handle of an object: 16 bytes.
@@ -26,6 +26,25 @@ pub(super) struct NodeRecord {
     pub(super) laid: Position,
     /// How often the kernel was told of it. May only be too high.
     pub(super) lookups: u64,
+    /// Open directory handles that were answered with a listing the kernel
+    /// keeps. May only be too high.
+    pub(super) listings: u32,
+    /// The grant under which a listing was read through a handle that dropped
+    /// the kept one: from then on a handle may keep it.
+    pub(super) listed_under: u64,
+    /// A change of it that was lost, and whether a program knows.
+    pub(super) loss: Loss,
+}
+
+/// Linux's rule for a write that failed behind its program: the next call that
+/// can say so says it, once, through whichever open.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Loss {
+    #[default]
+    None,
+    Unseen,
+    /// Told in answer to the request of this number: its rerun is told too.
+    Told(u64),
 }
 
 impl<'a> Xdr<'a> for NodeRecord {
@@ -41,6 +60,16 @@ impl<'a> Xdr<'a> for NodeRecord {
         self.base.encode(out)?;
         out.quad(self.laid.0);
         out.quad(self.lookups);
+        out.word(self.listings);
+        out.quad(self.listed_under);
+        match self.loss {
+            Loss::None => out.word(0),
+            Loss::Unseen => out.word(1),
+            Loss::Told(unique) => {
+                out.word(2);
+                out.quad(unique);
+            }
+        }
         Ok(())
     }
 
@@ -55,6 +84,14 @@ impl<'a> Xdr<'a> for NodeRecord {
             base: Attr::decode(x)?,
             laid: Position(x.quad()?),
             lookups: x.quad()?,
+            listings: x.word()?,
+            listed_under: x.quad()?,
+            loss: match x.word()? {
+                0 => Loss::None,
+                1 => Loss::Unseen,
+                2 => Loss::Told(x.quad()?),
+                _ => return Err(Malformed),
+            },
         })
     }
 }

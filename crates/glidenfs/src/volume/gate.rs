@@ -4,10 +4,14 @@
 //! A folder is placed by climbing `..`. A file is placed by the folder it was
 //! last found in; a file with several names, or one found before any owner
 //! came, is not known, and asking for it takes back everything lent.
+use super::args::WriteAt;
 use super::*;
-use crate::owner::{Ownership, Pass, Reach, Running};
+use crate::owner::{Ownership, Pass, Reach, Running, parents::Changed};
 use crate::status::{DELAY, NOENT, NOTDIR, STALE};
-use glidenfs_kernels::ownership::{CAP_BYTES, CAP_ENTRIES, Node, NodeId, is_covered, parents};
+use glidenfs_kernels::ownership::{
+    Node, NodeId, is_covered, parents,
+    room::{BLOCK, Disk, OWN, Takes},
+};
 use glidenfs_state::ClientId;
 
 /// How deep a folder can lie and still be lent or placed.
@@ -68,15 +72,24 @@ fn touch<'a>(op: &'a FileOp<'a>) -> Touch<'a> {
     }
 }
 
-/// The room an operation takes of the file system: bytes, and new files.
-fn takes(op: &FileOp<'_>) -> (u64, u64) {
+/// What a plain operation takes of the volume.
+fn takes(op: &FileOp<'_>) -> Takes {
     match op {
-        FileOp::Write(args) => (u64::try_from(args.data.len()).unwrap_or(u64::MAX), 0),
-        FileOp::Create(_) => (0, 1),
+        FileOp::Write(args) => Takes::Write {
+            offset: match args.at {
+                WriteAt::Offset(offset) => offset,
+                // Wherever the end is, no offset takes more blocks than one
+                // that ends a block.
+                WriteAt::End => BLOCK - 1,
+            },
+            len: u64::try_from(args.data.len()).unwrap_or(u64::MAX),
+        },
+        // A folder is the dearest of what CREATE makes.
+        FileOp::Create(_) => Takes::Folder,
         FileOp::Open(args) if matches!(&args.create, Ok((create, _)) if !matches!(create, Creation::Existing)) => {
-            (0, 1)
+            Takes::File
         }
-        _ => (0, 0),
+        _ => Takes::Nothing,
     }
 }
 
@@ -87,8 +100,9 @@ pub(super) struct Watch<'a> {
     stamp: u64,
     /// The folder a name may be found in by this operation.
     folder: Option<ObjectId>,
-    /// Objects whose remembered folder the operation makes wrong.
-    renamed: Vec<ObjectId>,
+    /// Objects whose remembered folder the operation makes wrong, and what
+    /// else it may make wrong.
+    renamed: Vec<(ObjectId, Changed)>,
 }
 
 /// What an operation reaches: what it touches, what it moves and whose
@@ -102,7 +116,9 @@ struct Placed {
     /// The folders in which a name is taken, whether or not it names anything
     /// yet.
     taking: Vec<Node>,
-    renamed: Vec<ObjectId>,
+    renamed: Vec<(ObjectId, Changed)>,
+    /// The inodes of those whose chain is not known.
+    lost: Vec<u64>,
 }
 
 impl<'a> Files<'a> {
@@ -112,6 +128,20 @@ impl<'a> Files<'a> {
             Some(Handle::Real(id)) => Some(id),
             Some(Handle::Pseudo) | None => None,
         }
+    }
+
+    /// What a change of a name of `id`, at `chain`, may make wrong. `carries`:
+    /// a folder goes with the name. One whose inode is not told is taken for
+    /// a folder too.
+    fn name_changed(&self, id: ObjectId, chain: &Node, carries: bool) -> Changed {
+        if carries {
+            return Changed::Folder;
+        }
+        chain
+            .last()
+            .map(|node| node.0)
+            .or_else(|| self.volume.inode_of(self.core, id))
+            .map_or(Changed::Folder, Changed::Name)
     }
 
     /// Where what `touched_by` reaches lies, as grants are placed.
@@ -128,12 +158,22 @@ impl<'a> Files<'a> {
         };
         let volume = self.volume;
         let core = self.core;
+        let mut lost = Vec::new();
+        let mut note = |id: ObjectId, chain: &Node| {
+            if chain.is_empty()
+                && let Some(inode) = volume.inode_of(core, id)
+            {
+                lost.push(inode);
+            }
+        };
         let place = |id| volume.chain_of(core, owners, id);
         match touched_by {
             Touch::Nothing => {}
             Touch::Current => {
                 if let Some(id) = current {
-                    touched.push(place(id)?);
+                    let chain = place(id)?;
+                    note(id, &chain);
+                    touched.push(chain);
                 }
             }
             Touch::Unlinks(name) => {
@@ -142,8 +182,10 @@ impl<'a> Files<'a> {
                     taking.push(chain.clone());
                     touched.push(chain);
                     if let Some((id, chain, folder)) = volume.named(core, dir, name)? {
+                        note(id, &chain);
+                        // A folder REMOVE takes is empty: none moves.
+                        renamed.push((id, self.name_changed(id, &chain, false)));
                         if folder { &mut moved } else { &mut unnamed }.push(chain);
-                        renamed.push(id);
                     }
                 }
             }
@@ -154,8 +196,9 @@ impl<'a> Files<'a> {
                     taking.push(chain.clone());
                     touched.push(chain);
                     if let Some((id, chain, folder)) = volume.named(core, dir, name)? {
+                        note(id, &chain);
+                        renamed.push((id, self.name_changed(id, &chain, folder)));
                         if folder { &mut moved } else { &mut unnamed }.push(chain);
-                        renamed.push(id);
                     }
                 }
             }
@@ -164,8 +207,10 @@ impl<'a> Files<'a> {
                     touched.push(place(dir)?);
                 }
                 if let Some(id) = saved {
-                    touched.push(place(id)?);
-                    renamed.push(id);
+                    let chain = place(id)?;
+                    note(id, &chain);
+                    renamed.push((id, self.name_changed(id, &chain, false)));
+                    touched.push(chain);
                 }
             }
         }
@@ -175,6 +220,7 @@ impl<'a> Files<'a> {
             unnamed,
             taking,
             renamed,
+            lost,
         })
     }
 
@@ -215,9 +261,48 @@ impl<'a> Files<'a> {
         }
         let client = self.running.client().unwrap_or(ClientId(0));
         let core = self.core;
-        // What a name shows may change before the claim on it is made: it is
-        // then read again, a few times, and then the client is told to wait.
-        let mut read = None;
+        // A holder that gives a name under its own grant by a plain request
+        // does it past its log: that grant's index may then lack a file. The
+        // name goes in the current folder.
+        let names = matches!(
+            op,
+            FileOp::Link(_) | FileOp::Rename { .. } | FileOp::Create(_)
+        ) || matches!(op, FileOp::Open(_)) && takes(op) != Takes::Nothing;
+        let (stamp, renamed) = self.place_and_claim(owners, running, client, touched_by)?;
+        let current = self.current_object();
+        // Before the operation runs, so that no index lacking the new name is
+        // asked once the name is there.
+        if names && let Some((owner, _)) = owners.lent_to(client) {
+            let folder = match current {
+                Some(id) => self.volume.chain_of(core, owners, id)?,
+                None => Node::new(),
+            };
+            owners.index_spoil(owner, &folder)?;
+        }
+        match takes(op) {
+            Takes::Nothing => {}
+            change => owners.room_for(core, client, change)?,
+        }
+        Ok(Some(Watch {
+            owners,
+            _pass: pass,
+            stamp,
+            folder: current,
+            renamed,
+        }))
+    }
+
+    /// Place what `touched_by` reaches and claim it for `client`: the stamp
+    /// its chains were read under, and what is renamed. What a name shows may
+    /// change before the claim on it is made: it is then read again, a few
+    /// times, and then the client is told to wait.
+    fn place_and_claim(
+        &self,
+        owners: &Ownership,
+        running: &mut Running<'_>,
+        client: ClientId,
+        touched_by: Touch<'_>,
+    ) -> Result<(u64, Vec<(ObjectId, Changed)>)> {
         for _ in 0..PLACINGS {
             running.read_at = owners.parents.stamp();
             let seen = owners.moves_ended()?;
@@ -228,36 +313,25 @@ impl<'a> Files<'a> {
                 unnamed,
                 taking,
                 renamed,
+                lost,
             } = self.placed(owners, touched_by)?;
             // Before it runs: a chain read meanwhile is not kept past `seen`.
-            renamed.iter().for_each(|id| owners.parents.forget(*id));
+            for (id, changed) in &renamed {
+                owners.parents.forget(*id, *changed);
+            }
             let reach = Reach {
                 touched,
                 moved,
                 unnamed,
                 taking,
                 seen,
+                lost,
             };
-            if owners.access(core, running, client, reach)? {
-                read = Some((stamp, renamed));
-                break;
+            if owners.access(self.core, running, client, reach)? {
+                return Ok((stamp, renamed));
             }
         }
-        let Some((stamp, renamed)) = read else {
-            return Err(DELAY);
-        };
-        let current = self.current_object();
-        let (bytes, inodes) = takes(op);
-        if (bytes, inodes) != (0, 0) {
-            owners.room_for(self.running.client(), bytes, inodes)?;
-        }
-        Ok(Some(Watch {
-            owners,
-            _pass: pass,
-            stamp,
-            folder: current,
-            renamed,
-        }))
+        Err(DELAY)
     }
 
     /// Admit an operation on the current object from what is kept alone: its
@@ -270,7 +344,7 @@ impl<'a> Files<'a> {
         touched_by: &Touch<'_>,
         op: &FileOp<'_>,
     ) -> Result<bool> {
-        if !matches!(touched_by, Touch::Current) || takes(op) != (0, 0) {
+        if !matches!(touched_by, Touch::Current) || takes(op) != Takes::Nothing {
             return Ok(false);
         }
         let touched = match self.current_object() {
@@ -286,9 +360,14 @@ impl<'a> Files<'a> {
 
     /// After the operation: remember where an object was found, and forget
     /// where renamed ones were.
-    pub(super) fn seen(&self, op: &FileOp<'_>, watch: Watch<'_>, ran: bool) {
-        for id in &watch.renamed {
-            watch.owners.parents.forget(*id);
+    pub(super) fn seen(&mut self, op: &FileOp<'_>, watch: Watch<'_>, ran: bool) {
+        let moved_folder = std::mem::take(&mut self.moved_folder);
+        for (id, changed) in &watch.renamed {
+            watch.owners.parents.forget(*id, *changed);
+        }
+        // Whatever the gate saw under the names, none at all included.
+        if moved_folder {
+            watch.owners.parents.folder_moved();
         }
         let found = matches!(op, FileOp::Lookup(_) | FileOp::Open(_) | FileOp::Create(_));
         if let (true, true, Some(folder), Some(Handle::Real(id))) =
@@ -486,11 +565,60 @@ impl Volume {
             .collect()
     }
 
-    /// How many holders' worth of unsent changes the file system has room for.
-    pub(crate) fn promisable(&self) -> Result<u64> {
+    /// `None` when `id` cannot be looked at.
+    pub(crate) fn inode_of(&self, core: &Core, id: ObjectId) -> Option<u64> {
+        let pin = self.pin_of(core, id).ok()?;
+        Some(Self::metadata(&pin).ok()?.ino())
+    }
+
+    /// Every inode in the folders of `todo` and below, into `found`, stopping
+    /// between folders once `slice` are found: the rest stays in `todo`. No
+    /// file is looked at but to tell a folder. False: more than `most` were
+    /// found, and a folder was left half read.
+    pub(crate) fn inodes_in(
+        &self,
+        core: &Core,
+        todo: &mut Vec<ObjectId>,
+        (slice, most): (usize, usize),
+        found: &mut Vec<u64>,
+    ) -> Result<bool> {
+        let server = AsServer::server();
+        while found.len() < slice {
+            let Some(folder) = todo.pop() else { break };
+            let pin = self.pin_of(core, folder)?;
+            for entry in fs::Dir::new(disk::server::flushable(&server, &pin)?)? {
+                let entry = entry?;
+                let name = entry.file_name().to_bytes();
+                if matches!(name, b"." | b"..") || crate::volume::private(name) {
+                    continue;
+                }
+                found.push(entry.ino());
+                if found.len() > most {
+                    return Ok(false);
+                }
+                if matches!(
+                    entry.file_type(),
+                    fs::FileType::Directory | fs::FileType::Unknown
+                ) {
+                    let file = disk::server::lookup(&server, &pin, name, None)?;
+                    if Self::metadata(&file)?.is_dir() {
+                        todo.push(object::of(&self.identity_key, &file)?);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// What a GRANT may promise: what the file system has free for anyone,
+    /// less what the server makes for itself.
+    pub(crate) fn free_disk(&self) -> Result<Disk> {
         let stat = fs::fstatvfs(&self.root.file)?;
-        let bytes = stat.f_bavail.saturating_mul(stat.f_frsize);
-        Ok((bytes / CAP_BYTES).min(stat.f_favail / CAP_ENTRIES))
+        Ok(Disk {
+            blocks: (stat.f_bavail.saturating_mul(stat.f_frsize) / BLOCK)
+                .saturating_sub(OWN.blocks),
+            inodes: stat.f_favail.saturating_sub(OWN.inodes),
+        })
     }
 
     /// A descriptor on the export's file system, to ask it for its room.

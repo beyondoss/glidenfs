@@ -1,0 +1,18 @@
+A save forgets what ran beside the flush, which it did not save.
+verus: refused
+tests: a_restart_is_given_the_room_of_every_change_not_saved
+--- a/crates/kernels/src/ownership/room/taken.rs
++++ b/crates/kernels/src/ownership/room/taken.rs
+@@ -429,7 +429,11 @@
+         let one = taken[i];
+         result.push(
+             if one.owner.0 == owner.0 && durable.0 >= one.cut.0 {
+-                Taken { before: Disk { blocks: 0, inodes: 0 }, ..one }
++                Taken {
++                    before: Disk { blocks: 0, inodes: 0 },
++                    after: Disk { blocks: 0, inodes: 0 },
++                    ..one
++                }
+             } else {
+                 one
+             },

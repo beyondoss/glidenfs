@@ -1,0 +1,14 @@
+A slot counts a request SEQUENCE refused, and two refusals leave it misordered.
+lent: answerable
+--- a/crates/client/src/nfs/session.rs
++++ b/crates/client/src/nfs/session.rs
+@@ -437,8 +437,7 @@
+                 Next::Finish => {
+                     return match (seen, reply) {
+                         (Seen::Refused(status), _) => {
+-                            self.not_consumed(sent, status)?;
+-                            Err(refused_by_sequence(status))
++                                                        Err(refused_by_sequence(status))
+                         }
+                         (_, Some(answer)) => Ok(Finished::Reply(answer)),
+                         (_, None) => Err(Error::Protocol("no reply to finish with")),

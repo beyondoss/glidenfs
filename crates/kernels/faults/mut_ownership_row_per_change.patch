@@ -1,0 +1,14 @@
+Every change adds a row to what is kept until a restart, without end.
+verus: refused
+tests: a_holder_that_never_syncs_is_remembered_in_one_row_a_grant
+--- a/crates/kernels/src/ownership/room/taken.rs
++++ b/crates/kernels/src/ownership/room/taken.rs
+@@ -490,7 +490,7 @@
+         Some(i) => {
+             let row = taken[i];
+             let one = Taken { after: sum(row.after, took), ..row };
+-            taken.set(i, one);
++            taken.push(one);
+             assert forall|of: GrantId| #[trigger] row_of(taken@, of) == if of == number {
+                 Some(one)
+             } else {

@@ -59,7 +59,10 @@ impl Volume {
         let mut args = if granted {
             Args::Adopt
         } else {
-            Args::Names { second: false }
+            Args::Names {
+                second: false,
+                folder_moved: false,
+            }
         };
         let Res::Opened { stateid, .. } =
             files.run(op, |work| self.execute(&who, work, &mut args))?

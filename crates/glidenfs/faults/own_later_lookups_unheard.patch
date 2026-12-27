@@ -1,0 +1,20 @@
+A LOOKUP of a file whose places earlier grants filled is not remembered: the holder looks the file up for ever.
+server: owner::parents::tests::a_lookup_under_a_later_grant_is_remembered
+diff --git a/crates/glidenfs/src/owner/parents.rs b/crates/glidenfs/src/owner/parents.rs
+index 96ae4cc2..f59f7dad 100644
+--- a/crates/glidenfs/src/owner/parents.rs
++++ b/crates/glidenfs/src/owner/parents.rs
+@@ -142,11 +142,9 @@ impl Reached {
+     /// looked up for ever, its holder's earlier grants filling every place.
+     pub(crate) fn found(&self, owner: OwnerId, file: ObjectId, at: (GrantId, ObjectId)) {
+         self.with(owner, file, |folders| {
+-            folders.retain(|held| *held != at);
+-            if folders.len() >= NAMES {
+-                folders.remove(0);
++            if !folders.contains(&at) && folders.len() < NAMES {
++                folders.push(at);
+             }
+-            folders.push(at);
+         });
+     }
+ 

@@ -1,0 +1,15 @@
+The holder takes the server's word for a create whose handle it never had.
+verus: refused
+tests: a_holder_takes_no_create_as_applied_without_its_handle
+client: link::tests::a_create_find_misses_is_sent_again
+--- a/crates/kernels/src/ownership/holder/keep.rs
++++ b/crates/kernels/src/ownership/holder/keep.rs
+@@ -41,7 +41,7 @@ pub fn heard(said: Position, durable: Position, unhandled: Option<Position>) ->
+         unhandled is None ==> result == said,
+ {
+     match unhandled {
+-        Some(first) if durable.0 < first.0 && first.0 <= said.0 => Position(first.0 - 1),
++        Some(first) if durable.0 < first.0 && first.0 <= said.0 => said,
+         _ => said,
+     }
+ }

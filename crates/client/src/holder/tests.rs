@@ -3,10 +3,13 @@
 use super::*;
 use crate::{
     kept::Geometry,
+    owner::Owner,
     ring::{Mount, Stamp},
+    tree::Tree,
 };
+use glidenfs_kernels::ownership::room::{Disk as Free, Takes};
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, Millis, Node, NodeId, OwnerId, Principal,
+    Boot, CrossId, GrantId, Millis, Node, NodeId, OwnerId, Principal,
     holder::Room,
     server::{self, Reply, Server},
 };
@@ -118,7 +121,10 @@ impl Sandbox {
                 taking: Vec::new(),
                 revoked: false,
                 stale: false,
-                room: 8,
+                free: Free {
+                    blocks: u64::MAX,
+                    inodes: u64::MAX,
+                },
             },
             now,
         );
@@ -126,6 +132,7 @@ impl Sandbox {
             number,
             depth,
             upto,
+            ..
         } = reply
         else {
             return Err(io::Error::other(format!("no grant: {reply:?}")));
@@ -142,6 +149,12 @@ impl Sandbox {
             upto,
             sent: Millis(now),
             generation: 0,
+            ids: u32::MAX,
+            times: holder::Times {
+                oldest: i64::MIN,
+                newest: i64::MAX,
+            },
+            keeps: 1 << 20,
             room,
         };
         self.owned.event(event, clock(now))?;
@@ -153,12 +166,15 @@ impl Sandbox {
         let mut file = chain.clone();
         file.push(NodeId(name));
         let asked = Call {
+            id: CrossId(name),
             names: vec![file],
             links: 1,
             opened: None,
+            write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
             kind: Kind::Change {
                 bytes: 1,
-                inodes: 0,
+                takes: Takes::Write { offset: 0, len: 1 },
+                keeps: false,
             },
         };
         let draft = Draft {
@@ -194,7 +210,7 @@ impl Sandbox {
         for due in self.owned.due(clock(now)) {
             did |= self.pay(server, due, now)?;
         }
-        self.owned.release(None, |_| Ok(()))?;
+        self.owned.release(None, |_| false, |_| Ok(()))?;
         Ok(did)
     }
 
@@ -230,6 +246,7 @@ impl Sandbox {
                     Event::Synced { upto }
                 }
             }
+            Due::Drain { number } => Event::Drained { number },
             Due::Adopt { number } => {
                 server.step(server::Event::Adopt { owner, number }, now);
                 Event::Adopted { number }
@@ -277,6 +294,7 @@ impl Far {
             boot: BOOT,
             number,
             seq,
+            took: Free::default(),
         };
         if self.step(change, now) != (Reply::Apply { seq }) {
             return false;
@@ -287,6 +305,7 @@ impl Far {
                 owner,
                 seq,
                 errno: None,
+                took: None,
             },
             now,
         );
@@ -344,6 +363,37 @@ fn take_back_with_a_full_log() -> io::Result<()> {
     Ok(())
 }
 
+/// A grant goes back, the file is written at the server, and it is lent again,
+/// while the log still keeps the older write (a request is yet to be answered
+/// from it): the read takes the server's bytes, not the log's.
+#[test]
+fn a_write_given_back_is_not_read_from_the_log_again() -> io::Result<()> {
+    let mut server = Far::new();
+    let mut a = Sandbox::new("given", 7)?;
+    a.hello(&mut server, 0);
+    let root = vec![ROOT];
+    a.grant(&mut server, root.clone(), Vec::new(), 0)?;
+    assert_eq!(a.write(&root, 10, 1)?, Answer::Local);
+    let mut into = [0];
+    let plan = a.owned.read(NodeId(10), true, 0, &mut into)?;
+    assert_eq!((plan.server, into), (vec![], *b"x"), "the log has it first");
+    // Sent, synced and given back, with no entry let go.
+    let number = a.owned.holder().grants.first().map(|g| g.number);
+    let number = number.ok_or_else(|| io::Error::other("no grant"))?;
+    a.owned.event(Event::Recalled { number }, clock(2))?;
+    for now in (2_000..20_000).step_by(1_000) {
+        for due in a.owned.due(clock(now)) {
+            a.pay(&mut server, due, now)?;
+        }
+    }
+    assert!(a.owned.holder().grants.is_empty(), "given back");
+    assert!(a.owned.ring().last().is_some(), "and still logged");
+    // The plain write is at the server now, and only there.
+    let plan = a.owned.read(NodeId(10), true, 0, &mut into)?;
+    assert_eq!(plan.server, std::iter::once(0..1).collect::<Vec<_>>());
+    Ok(())
+}
+
 /// A worker dies between writes and sends, over and over: the successor has
 /// every answered change, and the server runs each once.
 #[test]
@@ -388,7 +438,7 @@ fn a_failed_sync_loses_the_holder() -> io::Result<()> {
     // Once a change has waited a second it is synced.
     drain(&mut [&mut a], &mut server, 2_000)?;
     assert_eq!(a.owned.saved(upto), Saved::Lost);
-    assert_eq!(a.write(&root, 11, 3_000)?, Answer::Error);
+    assert_eq!(a.write(&root, 11, 3_000)?, Answer::Server);
     a.restart(3_100)?;
     assert_eq!(a.owned.saved(upto), Saved::Lost);
     assert!(server.table.grants.is_empty());
@@ -421,9 +471,11 @@ fn two_holders_cross_into_each_other() -> io::Result<()> {
                 continue;
             }
             let rename = Call {
+                id: CrossId(u64::try_from(i).unwrap_or_default()),
                 names: vec![from.clone(), to.clone()],
                 links: 1,
                 opened: None,
+                write_back: glidenfs_kernels::ownership::holder::WriteBack::Apart,
                 kind: Kind::Outside,
             };
             match sandbox.owned.call(rename, None, clock(now))? {
@@ -454,5 +506,90 @@ fn two_holders_cross_into_each_other() -> io::Result<()> {
     assert_eq!(waiting, [false, false]);
     assert_eq!(server.ran(a.owner), [1]);
     assert_eq!(server.ran(b.owner), [1]);
+    Ok(())
+}
+
+/// The files of `sandbox` as a worker's owner, holding what `unanswered` wrote.
+fn owner_of(sandbox: &Sandbox, unanswered: &[u64]) -> io::Result<Owner> {
+    let owned = worker(&sandbox.memory, &sandbox.folder, sandbox.owner, 10)?;
+    let kept = Kept::open(Arc::new(sandbox.memory.try_clone()?), GEOMETRY)?;
+    let owner = Owner::new(owned, Tree::open(&kept)?)?;
+    owner.resume(Mount(1), unanswered.iter().copied());
+    Ok(owner)
+}
+
+/// A worker dies after logging a change and before answering: its successor
+/// finds the answer, also once the server holds the change durably, and lets
+/// the entry go only when the program has it. A unit test: no run can be
+/// stopped between the append and the reply.
+#[test]
+fn a_logged_and_unanswered_change_outlives_its_worker() -> io::Result<()> {
+    let mut server = Far::new();
+    let mut a = Sandbox::new("unanswered", 5)?;
+    a.hello(&mut server, 0);
+    a.grant(&mut server, vec![ROOT], Vec::new(), 0)?;
+    assert_eq!(a.write(&vec![ROOT], 10, 1)?, Answer::Local);
+    let logged = |owner: &Owner| {
+        let state = owner.state();
+        state.owned.ring().answered(BOOT, Mount(1), 10).is_some()
+    };
+    let synced = Event::Synced { upto: Position(1) };
+    let first = owner_of(&a, &[10])?;
+    first.event(synced, first.clock())?;
+    assert!(logged(&first), "kept while the program waits");
+    let successor = owner_of(&a, &[10])?;
+    assert!(logged(&successor), "its successor answers from it");
+    successor.answered(10)?;
+    assert!(!logged(&successor), "told: it may go");
+    Ok(())
+}
+
+/// A new memory file (the guest, or the mount, began again) sends what the
+/// ring holds: the server is told where the log ends.
+#[test]
+fn a_new_memory_file_sends_the_log_again() -> io::Result<()> {
+    let mut server = Far::new();
+    let mut a = Sandbox::new("rebooted", 6)?;
+    a.hello(&mut server, 0);
+    a.grant(&mut server, vec![ROOT], Vec::new(), 0)?;
+    for name in [10, 11] {
+        assert_eq!(a.write(&vec![ROOT], name, 1)?, Answer::Local);
+    }
+    rustix::fs::ftruncate(&a.memory, 0)?;
+    rustix::fs::ftruncate(&a.memory, Kept::length(GEOMETRY))?;
+    Kept::create(Arc::new(a.memory.try_clone()?), GEOMETRY)?;
+    a.restart(5)?;
+    let holder = a.owned.holder();
+    assert_eq!((holder.entries.len(), holder.grants.len()), (2, 0));
+    let tail = holder::log_end(holder);
+    assert_eq!(a.owned.due(clock(5)), [Due::Hello { boot: BOOT, tail }]);
+    Ok(())
+}
+
+/// A lost log is set aside and the next begins under another owner id, so that
+/// nothing of the old one can reach the server in the new one's name.
+#[test]
+fn a_lost_log_is_set_aside_under_a_new_owner() -> io::Result<()> {
+    let mut server = Far::new();
+    let mut a = Sandbox::new("aside", 7)?;
+    a.hello(&mut server, 0);
+    a.grant(&mut server, vec![ROOT], Vec::new(), 0)?;
+    assert_eq!(a.write(&vec![ROOT], 10, 1)?, Answer::Local);
+    a.owned.event(Event::Failed, clock(2))?;
+    let next = a.owned.clear(false, clock(3))?;
+    assert!(next.is_some_and(|owner| owner != a.owner));
+    let holder = a.owned.holder();
+    assert!(!holder.lost && holder.entries.is_empty() && holder.losses == 1);
+    assert_eq!(a.owned.ring().stamps().count(), 0);
+    let kept = std::fs::read_dir(&a.folder)?
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.path()
+                .extension()
+                .is_some_and(|x| x.to_string_lossy() == format!("lost-{:032x}", a.owner.0))
+        })
+        .count();
+    assert_eq!(kept, 1, "the segment is beside the new log");
+    assert_eq!(a.owned.clear(false, clock(4))?, None);
     Ok(())
 }

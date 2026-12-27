@@ -2,17 +2,210 @@
 //!
 //! Only a file with one name is remembered; a link, or a remove or rename of a
 //! file with more names, makes it not known. Not known is the empty chain,
-//! which may be in any folder: all that others were lent is taken back.
+//! which may be in any folder: all that others were lent is taken back, but
+//! for the grants whose index ([`places`]) says the file is not under them.
 //!
 //! Whether an owner's own change of a file's data may run under a grant is
 //! another question ([`reach`]): a file with two names is in no one folder for
 //! others, and still the holder's to write where it reached it.
+#![allow(
+    clippy::indexing_slicing,
+    clippy::ptr_arg,
+    reason = "Verus proves every index in bounds and reads `Vec` directly"
+)]
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
 use super::Node;
+#[cfg(verus_keep_ghost)]
+use super::NodeId;
+#[cfg(verus_keep_ghost)]
+use super::OwnerId;
+#[cfg(verus_keep_ghost)]
+use super::covers;
+#[cfg(verus_keep_ghost)]
+use super::server::in_the_way;
+use super::server::{Grant, prefix};
 
 verus! {
+
+/// What the index of one grant says of a file. A complete index names every
+/// object under the grant's folder; that is the shell's to keep.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Indexed {
+    /// The index names every object under the grant's folder.
+    pub complete: bool,
+    /// The file is one of them.
+    pub holds: bool,
+}
+
+/// What one grant's index answers of a file: `whole`, its walk has ended;
+/// `listed`, the file is in it. A walk not ended rules nothing out.
+pub fn answer(whole: bool, listed: bool) -> (result: Indexed)
+    ensures
+        result.complete == whole,
+        result.holds == (whole && listed),
+{
+    Indexed { complete: whole, holds: whole && listed }
+}
+
+/// Whether the file must be taken to lie under the grant.
+pub open spec fn needs(index: Indexed) -> bool {
+    !index.complete || index.holds
+}
+
+/// Whether `node` is one of `places`.
+pub open spec fn placed(places: Seq<Node>, node: Seq<NodeId>) -> bool {
+    exists|k: int| 0 <= k < places.len() && (#[trigger] places[k])@ == node
+}
+
+/// Whether some grant at `node` needs its file taken to lie under it.
+pub open spec fn needed_at(grants: Seq<Grant>, index: Seq<Indexed>, node: Seq<NodeId>) -> bool {
+    exists|i: int|
+        0 <= i < grants.len() && needs(#[trigger] index[i]) && grants[i].node@ == node
+}
+
+/// Whether every grant needs its file taken to lie under it.
+pub open spec fn all_need(index: Seq<Indexed>) -> bool {
+    forall|i: int| 0 <= i < index.len() ==> needs(#[trigger] index[i])
+}
+
+/// The places an access to `chain` is asked at, `index` saying for each grant
+/// whether the file is under it. A known chain is itself. A file with no known
+/// folder is at the folders of the grants that may hold it, and nowhere else;
+/// with no grant ruled out it stays the empty chain.
+pub fn places(chain: Node, grants: &Vec<Grant>, index: &Vec<Indexed>) -> (result: Vec<Node>)
+    requires
+        index@.len() == grants@.len(),
+    ensures
+        chain@.len() > 0 || all_need(index@) ==> result@.len() == 1 && result@[0]@ == chain@,
+        chain@.len() == 0 && !all_need(index@) ==> (forall|i: int|
+            0 <= i < grants@.len() && needs(#[trigger] index@[i]) ==> placed(
+                result@,
+                grants@[i].node@,
+            )) && forall|k: int|
+            0 <= k < result@.len() ==> needed_at(grants@, index@, (#[trigger] result@[k])@),
+{
+    let mut all = true;
+    let mut i: usize = 0;
+    while i < index.len()
+        invariant
+            i <= index.len(),
+            all == forall|k: int| 0 <= k < i ==> needs(#[trigger] index@[k]),
+        decreases index.len() - i,
+    {
+        if index[i].complete && !index[i].holds {
+            all = false;
+        }
+        i += 1;
+    }
+    let mut result: Vec<Node> = Vec::new();
+    if chain.len() > 0 || all {
+        result.push(chain);
+        return result;
+    }
+    let mut i: usize = 0;
+    while i < grants.len()
+        invariant
+            i <= grants.len(),
+            index@.len() == grants@.len(),
+            forall|k: int|
+                0 <= k < i && needs(#[trigger] index@[k]) ==> placed(result@, grants@[k].node@),
+            forall|k: int|
+                0 <= k < result@.len() ==> needed_at(grants@, index@, (#[trigger] result@[k])@),
+        decreases grants.len() - i,
+    {
+        if !index[i].complete || index[i].holds {
+            let node = prefix(&grants[i].node, grants[i].node.len());
+            assert(node@ =~= grants@[i as int].node@);
+            let ghost before = result@;
+            result.push(node);
+            assert(result@[before.len() as int]@ == grants@[i as int].node@);
+            assert forall|k: int| 0 <= k <= i && needs(#[trigger] index@[k]) implies placed(
+                result@,
+                grants@[k].node@,
+            ) by {
+                if k < i {
+                    let at = choose|at: int|
+                        0 <= at < before.len() && (#[trigger] before[at])@ == grants@[k].node@;
+                    assert(result@[at] == before[at]);
+                }
+            }
+            assert forall|k: int| 0 <= k < result@.len() implies needed_at(
+                grants@,
+                index@,
+                (#[trigger] result@[k])@,
+            ) by {
+                if k < before.len() {
+                    assert(result@[k] == before[k]);
+                } else {
+                    assert(needs(index@[i as int]));
+                }
+            }
+        }
+        i += 1;
+    }
+    result
+}
+
+/// One owner of a file at a time, a file with no known folder included: once
+/// the access is admitted at its [`places`] (no grant of `after` in the way of
+/// any, as `server::step` ensures of `Admit`), every grant still there whose
+/// folder may hold the file is the asker's own.
+pub proof fn no_owner_left(
+    grants: Seq<Grant>,
+    index: Seq<Indexed>,
+    asked: Seq<Node>,
+    after: Seq<Grant>,
+    who: OwnerId,
+    i: int,
+)
+    requires
+        index.len() == grants.len(),
+        0 <= i < grants.len(),
+        needs(index[i]),
+        after.contains(grants[i]),
+        all_need(index) ==> asked.len() == 1 && asked[0]@.len() == 0,
+        !all_need(index) ==> placed(asked, grants[i].node@),
+        forall|g: int, t: int|
+            0 <= g < after.len() && 0 <= t < asked.len() ==> !in_the_way(
+                #[trigger] after[g],
+                who,
+                (#[trigger] asked[t])@,
+                false,
+            ),
+    ensures
+        grants[i].owner == who,
+{
+    let g = choose|g: int| 0 <= g < after.len() && after[g] == grants[i];
+    if all_need(index) {
+        assert(!in_the_way(after[g], who, asked[0]@, false));
+    } else {
+        let t = choose|t: int| 0 <= t < asked.len() && (#[trigger] asked[t])@ == grants[i].node@;
+        assert(!in_the_way(after[g], who, asked[t]@, false));
+        assert(covers(grants[i].node@, grants[i].node@));
+    }
+}
+
+/// How many more inodes may go into one principal's indexes: `total` are held
+/// by all indexes, `own` by this principal's, and `budget` is the most of all.
+/// One principal has at most half, so it cannot switch the narrowing off for
+/// the others. An index refused room is not complete: its grant is needed for
+/// every file ([`places`]).
+pub fn index_room(total: usize, own: usize, budget: usize) -> (result: usize)
+    ensures
+        total <= budget && own <= budget / 2 ==> total + result <= budget && own + result <= budget
+            / 2,
+        result > 0 <==> total < budget && own < budget / 2,
+{
+    let all = budget.saturating_sub(total);
+    let mine = (budget / 2).saturating_sub(own);
+    if all < mine {
+        all
+    } else {
+        mine
+    }
+}
 
 /// What an access to a file touches, from its count of names and the folder
 /// chain remembered for it.
@@ -31,16 +224,35 @@ pub fn touched(links: u64, remembered: Option<Node>) -> (result: Node)
     }
 }
 
+/// The stamps of the latest changes of names that may have made a chain wrong.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Since {
+    /// The latest change after which a folder may sit elsewhere.
+    pub folders: u64,
+    /// The latest change of a name of the object the chain ends in.
+    pub object: u64,
+}
+
+/// Whether a chain read at `read_at` still says where its object is, at `now`.
+/// A request's own change of a name (`own`) leaves its object within what the
+/// request claims: its chain and the folders it takes a name in.
+pub open spec fn still_placed(read_at: u64, now: u64, since: Since, own: bool) -> bool {
+    read_at <= now && since.folders <= read_at && (own || since.object <= read_at)
+}
+
 /// Where a request that is still running counts as being, for a grant: where
-/// its chain said, if nothing was forgotten from `read_at`, when the chain was
-/// about to be read, to `now`. Otherwise a rename may have taken what it has its
-/// hands on anywhere: the empty chain, over which nothing is lent.
-pub fn running_at(chain: Node, read_at: u64, now: u64) -> (result: Node)
+/// its chain said, unless a folder may have moved since `read_at`, when the
+/// chain was about to be read, or another request changed a name of the object
+/// itself. Then what it has its hands on may be anywhere: the empty chain, over
+/// which nothing is lent. A change of a file's name moves no folder.
+pub fn running_at(chain: Node, read_at: u64, now: u64, since: Since, own: bool) -> (result: Node)
     ensures
-        read_at == now ==> result@ == chain@,
-        read_at != now ==> result@.len() == 0,
+        still_placed(read_at, now, since, own) ==> result@ == chain@,
+        !still_placed(read_at, now, since, own) ==> result@.len() == 0,
+        // No folder that may have moved is vouched for, whoever moved it.
+        since.folders > read_at ==> result@.len() == 0,
 {
-    if read_at == now {
+    if read_at <= now && since.folders <= read_at && (own || since.object <= read_at) {
         chain
     } else {
         Vec::new()

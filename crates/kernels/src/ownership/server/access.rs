@@ -15,10 +15,10 @@ use super::end::chain;
 use super::end::ended;
 #[cfg(verus_keep_ghost)]
 use super::lend::waited_on;
-use super::list::{find_log, forget, gave_up, recall_one, served, waiting, with, without};
+use super::list::{find_log, forget, gave_up, recall_one, served, waiting, woken_sleepers};
 use super::log::put;
 use super::overdue::{is_over, is_overdue, moved_on, waited};
-use super::{Event, Grant, Log, Out, Reply, Server, Waiter};
+use super::{Event, Grant, Log, Out, Reply, Server, Sleeper, Waiter};
 #[cfg(verus_keep_ghost)]
 use super::{
     MAX_COOLED, MAX_WAITERS, explained_at, fenced_out, gone_quiet, has_owner, in_the_way, inv,
@@ -307,22 +307,35 @@ fn recall(s: Server, i: usize, touched: &Vec<Node>, moves: bool, now: Millis) ->
     s
 }
 
-/// Where the owner of the grant at `i` has its row, if `who` is somebody else
-/// and that owner is lapsed, ending or has been overdue for a lease.
+/// Where the owner of the grant at `i` has its row, if that owner has been
+/// overdue for a lease, or is somebody else than `who` and lapsed or ending.
 fn quiet(s: &Server, i: usize, who: OwnerId, now: Millis) -> (found: Option<usize>)
     requires
+        inv(*s),
         i < s.grants@.len(),
     ensures
-        found matches Some(l) ==> l < s.logs@.len() && s.grants@[i as int].owner != who
-            && s.logs@[l as int].owner == s.grants@[i as int].owner && (s.logs@[l as int].lapsed
-            || s.logs@[l as int].ending || row_over(s.logs@[l as int], now, s.lease)),
+        found matches Some(l) ==> l < s.logs@.len() && s.logs@[l as int].owner
+            == s.grants@[i as int].owner && (row_over(s.logs@[l as int], now, s.lease) || (
+        s.grants@[i as int].owner != who && (s.logs@[l as int].lapsed
+            || s.logs@[l as int].ending))),
+        // Nor does one overdue for a lease wait on itself.
+        found is None ==> forall|k: int|
+            0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == s.grants@[i as int].owner
+                ==> !row_over(s.logs@[k], now, s.lease),
 {
     let owner = s.grants[i].owner;
-    if owner.0 == who.0 {
-        return None;
-    }
     let l = find_log(&s.logs, owner)?;
-    if s.logs[l].lapsed || s.logs[l].ending || is_over(s.logs[l], now, s.lease) {
+    assert(sound(s.logs@[l as int]));
+    assert forall|k: int|
+        0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == owner implies k == l by {
+        if k < l {
+            assert(s.logs@[k].owner != s.logs@[l as int].owner);
+        } else if k > l {
+            assert(s.logs@[l as int].owner != s.logs@[k].owner);
+        }
+    }
+    let other = owner.0 != who.0;
+    if is_over(s.logs[l], now, s.lease) || (other && (s.logs[l].lapsed || s.logs[l].ending)) {
         Some(l)
     } else {
         None
@@ -330,7 +343,8 @@ fn quiet(s: &Server, i: usize, who: OwnerId, now: Millis) -> (found: Option<usiz
 }
 
 /// The owner of the grant at `i`, which `who` is about to be told to wait for,
-/// is renewed no more if it has had its time.
+/// is renewed no more if it has had its time, whether or not it is `who`.
+#[allow(unused_variables)] // `who`: an owner is fenced whether or not it is the one asking.
 fn fence(s: Server, i: usize, who: OwnerId, now: Millis) -> (result: Server)
     requires
         inv(s),
@@ -350,7 +364,7 @@ fn fence(s: Server, i: usize, who: OwnerId, now: Millis) -> (result: Server)
         // And an overdue one is never passed over.
         forall|k: int|
             0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == s.grants@[i as int].owner
-                && s.grants@[i as int].owner != who && super::grant_overdue(
+                && super::grant_overdue(
                 s,
                 s.grants@[i as int],
                 now,
@@ -372,7 +386,7 @@ fn fence(s: Server, i: usize, who: OwnerId, now: Millis) -> (result: Server)
             assert(s.logs@[l as int].owner != s.logs@[k].owner);
         }
     }
-    if owner.0 == who.0 || log.fenced.is_some() || !is_overdue(&s, s.grants[i].number, now) {
+    if log.fenced.is_some() || !is_overdue(&s, s.grants[i].number, now) {
         return s;
     }
     assert(super::grant_overdue(s, s.grants@[i as int], now));
@@ -463,6 +477,9 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, s
                 0 <= k < s.logs@.len() && ((#[trigger] s.logs@[k]).lapsed || s.logs@[k].ending
                     || row_over(s.logs@[k], now, s.lease)) ==> gone_quiet(start.logs@, s.logs@[k].owner)
                     || fenced_out(start.logs@, s.logs@[k].owner, now, start.lease),
+            forall|k: int|
+                0 <= k < s.logs@.len() && row_over(#[trigger] s.logs@[k], now, s.lease)
+                    ==> fenced_out(start.logs@, s.logs@[k].owner, now, start.lease),
         decreases s.grants@.len(),
     {
         let Some(i) = blocker(&s.grants, who, &touched, moves) else {
@@ -498,6 +515,8 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, s
         assert(sound(s.logs@[l as int]));
         let ghost here = s;
         assert(gone_quiet(start.logs@, log.owner) || fenced_out(start.logs@, log.owner, now, start.lease));
+        // Its own request ends an owner only once it is overdue for a lease.
+        assert(log.owner != who || fenced_out(start.logs@, log.owner, now, start.lease));
         let s1 = put(s, l, Log { ending: true, ..log });
         let ghost marked = s1;
         proof {
@@ -545,6 +564,17 @@ pub(super) fn access(s: Server, who: OwnerId, touched: Vec<Node>, moves: bool, s
                 let j = choose|j: int| 0 <= j < marked.logs@.len() && marked.logs@[j] == after.logs@[k];
                 if j != l {
                     assert(marked.logs@[j] == here.logs@[j]);
+                }
+            }
+            assert forall|k: int|
+                0 <= k < after.logs@.len() && row_over(#[trigger] after.logs@[k], now, after.lease)
+                    implies fenced_out(start.logs@, after.logs@[k].owner, now, start.lease) by {
+                assert(marked.logs@.contains(after.logs@[k]));
+                let j = choose|j: int| 0 <= j < marked.logs@.len() && marked.logs@[j] == after.logs@[k];
+                if j != l {
+                    assert(marked.logs@[j] == here.logs@[j]);
+                } else {
+                    assert(row_over(here.logs@[l as int], now, here.lease));
                 }
             }
         }
@@ -597,12 +627,14 @@ pub(super) fn platform(s: Server, event: Event, now: Millis) -> (result: (Server
 {
     let mut s = s;
     match event {
-        Event::WillSleep { owner } => {
-            s.sleeping = with(s.sleeping, owner);
+        Event::WillSleep { owner, boot } => {
+            let mut sleeping = woken_sleepers(s.sleeping, owner, None);
+            sleeping.push(Sleeper { owner, boot });
+            s.sleeping = sleeping;
             s.recalled = recall_all(&s.grants, s.recalled, owner);
         },
         Event::Woke { owner } => {
-            s.sleeping = without(s.sleeping, owner);
+            s.sleeping = woken_sleepers(s.sleeping, owner, None);
         },
         Event::HandedOver { owner } => {
             s = moved_on(s, owner, now);

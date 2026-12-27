@@ -11,8 +11,8 @@
 //! caller's own is in its way and no folder is lent while it is in use.
 //!
 //! Beside them, pure rules the shells share: [`server::lend`] (which folder is
-//! lent), [`redo`] (batches, and replay after a server crash) and [`valid`]
-//! (where a read of a changed file comes from).
+//! lent), [`redo`] (batches, and replay after a server crash), [`window`] (how
+//! long a create is named by id) and [`valid`] (where a read of a changed file comes from).
 //!
 //! # Left out
 //!
@@ -49,12 +49,15 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+pub mod asks;
 pub mod expiry;
 pub mod holder;
 pub mod parents;
 pub mod redo;
+pub mod room;
 pub mod server;
 pub mod valid;
+pub mod window;
 
 verus! {
 
@@ -110,6 +113,45 @@ pub const LEND: Millis = Millis(500);
 /// Unsent changes a holder may keep before writers wait (measured: 50,000
 /// take over 2 s to give back).
 pub const CAP_ENTRIES: u64 = 20_000;
+
+/// The most files deleted while open the server keeps for one owner. A GRANT
+/// says how many of these are free, and a holder sends the server a change
+/// that would keep one more than that.
+pub const KEPT_MOST: u64 = 2 * CAP_ENTRIES;
+/// How many more files deleted while open may be kept for an owner that has
+/// `kept` of `most`: what a GRANT says.
+pub fn keeps_left(most: u64, kept: u64) -> (result: u64)
+    ensures
+        result == if kept < most {
+            most - kept
+        } else {
+            0int
+        },
+{
+    most.saturating_sub(kept)
+}
+
+/// Whether the server keeps one more for an owner that has `kept` of `most`.
+/// `again`: this one is kept already, and a repeat keeps it again.
+pub fn may_keep(most: u64, kept: u64, again: bool) -> (result: bool)
+    ensures
+        result == (again || kept < most),
+{
+    again || keeps_left(most, kept) > 0
+}
+
+/// Whether the server removes the hidden name of a file deleted while open:
+/// nobody will ask for it once its owner holds no grant, so has nothing left
+/// to hand over, and no client has it open. Never during grace, while opens
+/// are still being reclaimed. The caller asks `holds` and `open` while nothing
+/// of the owner's can be handed over, and `open` after `holds`.
+pub fn forgets(grace: bool, holds: bool, open: bool) -> (result: bool)
+    ensures
+        result == (!grace && !holds && !open),
+{
+    !grace && !holds && !open
+}
+
 /// The same limit in bytes.
 pub const CAP_BYTES: u64 = 200 * 1024 * 1024;
 

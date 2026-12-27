@@ -7,6 +7,7 @@
 use super::independent_b::{Reply, Request, Wire};
 use super::*;
 use crate::seam::{self, Site};
+use crate::testing::Scratch;
 use crate::volume::{
     DurableDirectory, Entry, Records, SNAPSHOT_LIMIT, Snapshot, SnapshotKind, VolumeRoot,
     arm_fault, ext4::Ext4,
@@ -19,7 +20,7 @@ use std::{
     cell::RefCell,
     os::{
         fd::BorrowedFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::Path,
     rc::Rc,
@@ -44,26 +45,6 @@ const EXECUTE: u32 = 32;
 const V: &[u8] = b"v000";
 /// errno EIO: the one status the injected probe failures surface as.
 const EIO_PLAN: &str = "errno:5";
-
-/// A private scratch directory, removed on drop.
-struct Scratch(std::path::PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!(
-            "glidenfs-durable-{:x}",
-            u64::from_be_bytes(random()?)
-        ));
-        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = std::fs::OpenOptions::new()

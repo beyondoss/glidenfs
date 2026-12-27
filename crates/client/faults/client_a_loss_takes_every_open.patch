@@ -1,0 +1,14 @@
+A loss fails every open made before it: a file it never touched answers EIO.
+lent: silence
+diff --git a/crates/client/src/nfs/open.rs b/crates/client/src/nfs/open.rs
+--- a/crates/client/src/nfs/open.rs
++++ b/crates/client/src/nfs/open.rs
+@@ -314,7 +314,7 @@ impl Client {
+                 OpenState::Pending => false,
+                 OpenState::Lost => true,
+             };
+-            if taken {
++            if taken || self.losses() <= losses {
+                 continue;
+             }
+             let kept = self.store.change_open(open.id, &mut |now| {

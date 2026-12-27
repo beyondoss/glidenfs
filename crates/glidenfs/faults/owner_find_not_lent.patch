@@ -1,0 +1,15 @@
+FIND looks in a folder that is not lent.
+server: nfs::tests::owners::find::find_looks_only_in_lent_folders
+diff --git a/crates/glidenfs/src/volume/redo.rs b/crates/glidenfs/src/volume/redo.rs
+index 00f4fb85..9eca3edb 100644
+--- a/crates/glidenfs/src/volume/redo.rs
++++ b/crates/glidenfs/src/volume/redo.rs
+@@ -243,7 +243,7 @@ impl Volume {
+                 under
+             }
+         };
+-        Ok((!under.is_empty()).then_some((pin, under)))
++        Ok(Some((pin, under)))
+     }
+ 
+     fn is_ours(&self, pin: &File, owner: u128, id: u64, kind: &Kind) -> Result<bool> {

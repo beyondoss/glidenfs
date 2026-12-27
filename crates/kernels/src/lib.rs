@@ -5,6 +5,11 @@
 
 extern crate alloc;
 
+/// The server's private names start with this: an object that one call cannot
+/// make whole is made under one and renamed. Clients can never see, name or
+/// create one, and a start removes what an earlier run recorded and left.
+pub const STAGED_PREFIX: &[u8] = b".glidenfs-new-";
+
 pub mod admission;
 pub mod budget;
 pub mod callback_security;
@@ -21,6 +26,7 @@ pub mod opcode;
 pub mod ownership;
 pub mod principal;
 pub mod range;
+pub mod reopen;
 pub mod reply;
 pub mod resume;
 pub mod session_replay;

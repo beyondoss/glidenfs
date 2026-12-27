@@ -109,10 +109,15 @@ fn answer(request: Request) {
         } => {
             let mut listing = Dirents::new(size);
             if offset == 0 {
-                let entry = plus.then(|| entry(2));
-                listing.push(2, 1, 8, b"f", entry.as_ref());
+                listing.push(2, 1, 8, b"f");
             }
-            request.reply(listing.bytes());
+            let mut out = Vec::new();
+            // READDIRPLUS puts the entry before the name it is of.
+            if plus && offset == 0 {
+                out.extend_from_slice(&entry(2));
+            }
+            out.extend_from_slice(listing.bytes());
+            request.reply(&out);
         }
         Call::Statfs => request.reply(&reply::statfs(Space {
             blocks: [1000, 600, 500],
@@ -129,7 +134,7 @@ fn answer(request: Request) {
             pid: 0,
             ..lock
         })),
-        Call::Lseek { offset: from, .. } => request.reply(&reply::offset(from + 5)),
+        Call::Lseek { offset: from, .. } => request.reply(&(from + 5).to_ne_bytes()),
         Call::CopyFileRange { length, .. } => {
             request.reply(&reply::size(u32::try_from(length).unwrap_or(0)));
         }
@@ -284,6 +289,16 @@ fn parent() -> io::Result<()> {
     device.hand_over(&mut server)?;
     let mut server = server.spawn()?;
     let calls = names(&mount).and_then(|()| files(&mount));
+    // A RELEASE follows its `close`: wait for it to be read before the server
+    // is killed.
+    let began = std::time::Instant::now();
+    while began.elapsed() < std::time::Duration::from_secs(10) {
+        let read = std::fs::read_to_string(&log)?;
+        if READ.iter().all(|line| read.contains(*line)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     fuse::detach(&mount)?;
     // With every copy of the device closed the mount is gone for good.
     drop(device);

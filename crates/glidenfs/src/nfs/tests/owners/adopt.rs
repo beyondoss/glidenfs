@@ -4,11 +4,11 @@
 use super::{Calls, Client, Fixture, OWNER, encoded, owner, owners, untrusting};
 use crate::{
     owner::{Pusher, push::Call},
-    status::{ACCESS, BAD_STATE, DELAY, NO_SPACE, OK},
+    status::{ACCESS, BAD_STATE, DELAY, OK},
     volume,
     xdr::{Input, Output, Result, Status},
 };
-use glidenfs_kernels::ownership::{CAP_BYTES, OwnerId};
+use glidenfs_kernels::ownership::{CAP_BYTES, Millis, OwnerId};
 use glidenfs_wire::{
     codec::{Bytes, Xdr},
     owner::{self as wire, Answer, procedure},
@@ -295,11 +295,10 @@ fn a_failed_sync_ends_the_owner() -> Result<()> {
             boot: wire::Boot(1),
             seq: wire::Seq(0),
         },
-        known: wire::Seq(0),
     };
     let mut results = Output::default();
     let from = crate::report::reported();
-    let synced: Answer<wire::Position> =
+    let synced: Answer<wire::Synced> =
         fixture.ask(&mut holder, procedure::SYNC, &args, &mut results)?;
     assert!(matches!(synced, Answer::Failed { .. }));
     let said = crate::report::reports_since(from);
@@ -310,8 +309,9 @@ fn a_failed_sync_ends_the_owner() -> Result<()> {
     Ok(())
 }
 
-/// Room set aside for a grant is not free to anyone else: a plain client reads
-/// less space and gets NOSPC first, and has it back with the grant.
+/// Room set aside for a grant is not free to any plain request: another client
+/// reads less space, nobody makes a file into it, and it comes back with the
+/// grant.
 #[test]
 fn room_set_aside_is_not_a_plain_clients_to_take() -> Result<()> {
     const GETATTR: u32 = 9;
@@ -336,7 +336,8 @@ fn room_set_aside_is_not_a_plain_clients_to_take() -> Result<()> {
         &filler,
         rustix::fs::FallocateFlags::empty(),
         0,
-        theirs.saturating_add(CAP_BYTES / 2),
+        // What is left holds a cap of data, and not what it takes beside.
+        theirs.saturating_add(CAP_BYTES / 5),
     )?;
     // NF4DIR, a name and no attributes.
     let make: (&[u32], &[&[u8]]) = (&[CREATE, 2], &[b"d"]);
@@ -363,9 +364,60 @@ fn room_set_aside_is_not_a_plain_clients_to_take() -> Result<()> {
         )?;
         Ok(Status(Input(&reply.0).word()?))
     };
-    assert_eq!(create(&mut plain)?, NO_SPACE);
+    // Only what is kept is in the way: it waits, and the grant is asked back.
+    assert_eq!(create(&mut plain)?, DELAY);
+    let asked = calls
+        .0
+        .lock()
+        .is_ok_and(|calls| calls.iter().any(|call| matches!(call, Call::Recall(_))));
+    assert!(asked, "the holder was not asked");
+    // The holder's own plain requests are held to the same: what it takes this
+    // way would leave its log no room.
+    assert_eq!(create(&mut holder)?, DELAY);
     fixture.release(&mut holder, grant)?;
     assert_eq!(create(&mut plain)?, OK);
+    Ok(())
+}
+
+/// A connection is one owner's: HELLO under a new id drops the earlier one.
+#[test]
+fn a_connection_says_hello_as_one_owner_at_a_time() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    for n in 1..=1_000 {
+        fixture.hello(&mut holder, OWNER + n, 1)?;
+    }
+    let owners = fixture.export.owners.as_ref().ok_or(BAD_STATE)?;
+    assert_eq!(owners.peers_for_test()?, 1);
+    Ok(())
+}
+
+/// HELLO under new ids and a sleep of each, without end, leaves a sandbox its
+/// bound of sleeps and no more, and its last is among them.
+#[test]
+fn a_sandbox_has_only_so_many_sleeps_remembered() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let mut holder = owner(&fixture, &calls)?;
+    for n in 1..=100 {
+        fixture.hello(&mut holder, OWNER + n, 1)?;
+        let session = wire::SessionId(holder.session);
+        let mut results = Output::default();
+        let slept: Answer<()> =
+            fixture.ask(&mut holder, procedure::SLEEP, &session, &mut results)?;
+        assert!(matches!(slept, Answer::Done(())));
+    }
+    let owners = fixture.export.owners.as_ref().ok_or(BAD_STATE)?;
+    let sleeping = owners
+        .table
+        .lock()
+        .map_err(|_| BAD_STATE)?
+        .server
+        .sleeping
+        .clone();
+    assert_eq!(sleeping.len(), 8);
+    assert!(sleeping.iter().any(|s| s.owner == OwnerId(OWNER + 100)));
     Ok(())
 }
 
@@ -486,6 +538,7 @@ fn a_kept_file_is_adopted_and_goes_with_its_last_open() -> Result<()> {
             directory: false,
             keep: Some(wire::Made(7)),
         },
+        redo: wire::Redo::Run {},
     };
     let mut results = Output::default();
     let applied: Answer<wire::Apply> =
@@ -523,6 +576,154 @@ fn a_kept_file_is_adopted_and_goes_with_its_last_open() -> Result<()> {
     fixture.export.core.forget_for_test(client);
     owners.tick(&fixture.export);
     assert!(!kept.exists());
+    Ok(())
+}
+
+/// Owners come and go, each leaving a file it removed and holds open: the
+/// sweep looks at those files once their owners are gone, and nothing of an
+/// owner stays in the server's memory.
+#[test]
+fn an_owner_that_has_gone_leaves_no_lock_behind() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    // One at a time: a folder is not lent while a removed file is open.
+    for n in 0..8_u32 {
+        let file = format!("f{n}");
+        fs::write(fixture.root.join("lent").join(&file), b"x")?;
+        let mut holder = fixture.client(n + 1, file.as_bytes())?;
+        holder.bindings.pusher = Some(Arc::clone(&calls) as Arc<dyn Pusher>);
+        assert!(matches!(
+            fixture.hello(&mut holder, OWNER + u128::from(n), 1)?,
+            Answer::Done(wire::Hello::Unknown)
+        ));
+        let grant = keep_open(&fixture, &mut holder, file.as_bytes())?;
+        let args = wire::AdoptArgs {
+            session: wire::SessionId(holder.session),
+            grant,
+            opens: wire::List::new(vec![wire::AdoptOpen {
+                id: 1,
+                file: wire::Object::Created { id: wire::Made(7) },
+                access: 1,
+            }])
+            .ok_or(BAD_STATE)?,
+            locks: wire::List::new(Vec::new()).ok_or(BAD_STATE)?,
+        };
+        let mut results = Output::default();
+        let adopted: Answer<wire::Adopted> =
+            fixture.ask(&mut holder, procedure::ADOPT, &args, &mut results)?;
+        assert!(matches!(adopted, Answer::Done(_)));
+        let client = crate::sync::lock(&owners.table)?
+            .clients
+            .get(&OwnerId(OWNER + u128::from(n)))
+            .copied()
+            .ok_or(BAD_STATE)?;
+        // Silent, and its client's lease run out: ended with its grant. Its
+        // open stays, and so its file, which the next sweep comes to with the
+        // owner gone.
+        fixture.export.core.advance_for_test(1_000);
+        owners.pass_for_test(Millis(90_000_000));
+        owners.tick(&fixture.export);
+        assert!(crate::sync::lock(&owners.table)?.server.logs.is_empty());
+        owners.tick(&fixture.export);
+        assert_eq!(fixture.export.volume.kept_names()?.len(), 1);
+        fixture.export.core.forget_for_test(client);
+        owners.tick(&fixture.export);
+        assert!(fixture.export.volume.kept_names()?.is_empty());
+    }
+    assert_eq!(crate::sync::lock(&owners.applying)?.len(), 0);
+    Ok(())
+}
+
+/// An owner's holder removes `lent/{name}`, keeping it open as `Made(7)`.
+fn keep_open(fixture: &Fixture, holder: &mut Client, name: &[u8]) -> Result<wire::GrantId> {
+    let granted = fixture.grant(holder)?.ok_or(ACCESS)?;
+    let grant = granted.grant;
+    let lent = fixture.lent_handle()?;
+    let remove = wire::ApplyArgs {
+        session: wire::SessionId(holder.session),
+        grant,
+        at: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(granted.applied.seq.0 + 1),
+        },
+        time: glidenfs_wire::attr::Time {
+            seconds: 1,
+            nanos: 0,
+        },
+        change: wire::Change::Remove {
+            parent: wire::Object::Held {
+                handle: Bytes(&lent),
+            },
+            name: Bytes(name),
+            directory: false,
+            keep: Some(wire::Made(7)),
+        },
+        redo: wire::Redo::Run {},
+    };
+    let mut results = Output::default();
+    let applied: Answer<wire::Apply> =
+        fixture.ask(holder, procedure::APPLY, &remove, &mut results)?;
+    assert!(matches!(applied, Answer::Done(wire::Apply::Taken(_))));
+    Ok(grant)
+}
+
+/// The sweep of kept files asks what is open only once nothing more of the
+/// owner's can be handed over: a file adopted while it works on another
+/// owner's keeps its name.
+#[test]
+fn a_kept_file_adopted_during_the_sweep_stays() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.root.join("lent/one"), b"x")?;
+    fs::write(fixture.root.join("lent/two"), b"x")?;
+    let calls = Arc::new(Calls::default());
+    let mut first = owner(&fixture, &calls)?;
+    let grant = keep_open(&fixture, &mut first, b"one")?;
+    fixture.release(&mut first, grant)?;
+    let mut second = fixture.client(3, b"second")?;
+    second.bindings.pusher = Some(Arc::clone(&calls) as Arc<dyn Pusher>);
+    assert!(matches!(
+        fixture.hello(&mut second, OWNER + 1, 1)?,
+        Answer::Done(wire::Hello::Unknown)
+    ));
+    let mut grant = keep_open(&fixture, &mut second, b"two")?;
+    let owners = fixture.export.owners.as_deref().ok_or(ACCESS)?;
+    // While the sweep is at the first owner it comes to, the other one adopts.
+    let names = fixture.export.volume.kept_names()?;
+    let first_swept = names.first().ok_or(BAD_STATE)?.0;
+    let mut adopter = second;
+    if first_swept == OWNER + 1 {
+        fixture.release(&mut adopter, grant)?;
+        grant = fixture.grant(&mut first)?.ok_or(ACCESS)?.grant;
+        adopter = first;
+    }
+    let args = wire::AdoptArgs {
+        session: wire::SessionId(adopter.session),
+        grant,
+        opens: wire::List::new(vec![wire::AdoptOpen {
+            id: 1,
+            file: wire::Object::Created { id: wire::Made(7) },
+            access: 1,
+        }])
+        .ok_or(BAD_STATE)?,
+        locks: wire::List::new(Vec::new()).ok_or(BAD_STATE)?,
+    };
+    let mut met = false;
+    owners.sweep_names(&fixture.export, |owner| {
+        if owner == OwnerId(first_swept) {
+            let mut results = Output::default();
+            let adopted: Answer<wire::Adopted> =
+                fixture.ask(&mut adopter, procedure::ADOPT, &args, &mut results)?;
+            assert!(matches!(adopted, Answer::Done(_)));
+            fixture.release(&mut adopter, grant)?;
+            met = true;
+        }
+        Ok(())
+    })?;
+    assert!(met, "the sweep never came");
+    let left = fixture.export.volume.kept_names()?;
+    assert_eq!(left.len(), 1, "the file that is open keeps its name");
+    assert_ne!(left.first().ok_or(BAD_STATE)?.0, first_swept);
     Ok(())
 }
 

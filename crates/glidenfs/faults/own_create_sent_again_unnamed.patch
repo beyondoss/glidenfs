@@ -1,0 +1,17 @@
+A create sent again is answered without the handle of what it made.
+server: nfs::tests::owners::window::a_create_sent_again_is_answered_with_what_it_made
+diff --git a/crates/glidenfs/src/owner/apply.rs b/crates/glidenfs/src/owner/apply.rs
+index f3d6b20e..efd895df 100644
+--- a/crates/glidenfs/src/owner/apply.rs
++++ b/crates/glidenfs/src/owner/apply.rs
+@@ -196,7 +196,9 @@ impl Ownership {
+                 self.count_over_room(owner, number, seq, took)?;
+                 (seq, Err(NO_SPACE))
+             }
+-            reply => return not_next(reply, caller.boot, again(&made, &args.change, seq)),
++            reply => {
++                return not_next(reply, caller.boot, again(&made, &args.change, seq).filter(|_| false));
++            }
+         };
+         made.applied(seq);
+         if let Err(status) = &ran {

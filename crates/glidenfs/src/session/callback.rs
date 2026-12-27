@@ -400,20 +400,18 @@ impl Callback {
                     u32::try_from(groups.len()).map_err(|_| BAD_XDR)?,
                 ]);
                 out.words(groups);
-                // discard: TryFromIntError carries no information; the size is the caller's
-                let size = u32::try_from(out.0.len() - offset - 4).map_err(|_| BAD_XDR)?;
-                out.patch(offset, size)?;
+                close_body(out, offset)?;
             }
             Security::Gss(Gss { handle, peer }) => {
                 // RFC 2203 §5.3.1: the credential names the back handle and the
                 // integrity service the client chose; the verifier is a MIC of
                 // the header through the credential.
                 let seq = peer.seq().ok_or(INVAL)?;
-                // discard: TryFromIntError carries no information
-                let size = u32::try_from(16 + 4 + handle.len().next_multiple_of(4))
-                    .map_err(|_| BAD_XDR)?;
-                out.words(&[6, size, 1, 0, seq, 2]);
+                out.word(6);
+                let offset = out.0.len();
+                out.words(&[0, 1, 0, seq, 2]);
                 out.opaque(handle)?;
+                close_body(out, offset)?;
                 let tag = peer.mic(out.0.get(4..).ok_or(INVAL)?).ok_or(INVAL)?;
                 out.word(6);
                 out.opaque(&tag)?;
@@ -444,4 +442,12 @@ impl Callback {
         out.opaque(&data)?;
         Ok(out.opaque(&tag)?)
     }
+}
+
+/// Write at `offset`, where a zero stands for it, the length of the
+/// `opaque_auth` body that follows.
+fn close_body(out: &mut Output, offset: usize) -> Result<()> {
+    // discard: TryFromIntError carries no information; the size is the caller's
+    let size = u32::try_from(out.0.len() - offset - 4).map_err(|_| BAD_XDR)?;
+    Ok(out.patch(offset, size)?)
 }

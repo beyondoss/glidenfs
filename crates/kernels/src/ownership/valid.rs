@@ -16,6 +16,7 @@
     clippy::unreachable,
     reason = "without the prover Verus writes a ghost argument as a closure that is never called"
 )]
+use super::Position;
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
@@ -28,6 +29,24 @@ pub enum Data {
     Write { at: u64, len: u64 },
     /// The length set.
     Truncate { size: u64 },
+}
+
+/// Whether the entry at `at` is still where the bytes it wrote come from. One
+/// the server holds durably (`durable` and before) is not, though the log may
+/// still keep it: once its grant is gone the file may have been written at the
+/// server since. `durable` is none for a file the server cannot be asked about,
+/// which only the log then has.
+pub fn is_source(at: Position, durable: Option<Position>) -> (result: bool)
+    ensures
+        result == match durable {
+            Some(durable) => durable.0 < at.0,
+            None => true,
+        },
+{
+    match durable {
+        Some(durable) => durable.0 < at.0,
+        None => true,
+    }
 }
 
 /// Where a byte comes from.

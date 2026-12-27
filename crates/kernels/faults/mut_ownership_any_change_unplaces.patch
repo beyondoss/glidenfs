@@ -1,0 +1,15 @@
+Any rename or remove since a chain was read unplaces it, a file's included.
+verus: refused
+tests: a_folder_move_unplaces_every_running_chain_and_a_file_rename_only_its_own_file
+server: nfs::tests::owners::moved::a_file_rename_running_beside_leaves_an_unrelated_folder_to_be_lent
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -252,7 +252,7 @@ pub fn running_at(chain: Node, read_at: u64, now: u64, since: Since, own: bool)
+         // No folder that may have moved is vouched for, whoever moved it.
+         since.folders > read_at ==> result@.len() == 0,
+ {
+-    if read_at <= now && since.folders <= read_at && (own || since.object <= read_at) {
++    if read_at == now {
+         chain
+     } else {
+         Vec::new()

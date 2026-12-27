@@ -2,11 +2,19 @@
 #![allow(clippy::panic, reason = "a wrong reply fails the test")]
 use glidenfs_kernels::ownership::{
     Boot, GrantId, LEASE, Millis, NodeId, OwnerId, Position, Principal,
+    room::{Disk, LEAST, SHARE, Takes, listing, promised, takes},
     server::{
-        Event, Grant, MAX_COOLED, MAX_GRANTS, MAX_WAITERS, Reason, Reply, Server, moves_below, step,
+        CLIENT_GRANTS, Cooled, Event, Grant, MAX_CHAINS, MAX_COOLED, MAX_GRANTS, MAX_LOGS,
+        MAX_WAITERS, Reason, Reply, Server, moves_below, step,
     },
 };
 use std::time::{Duration, Instant};
+
+/// A volume that keeps room for any number of grants.
+const PLENTY: Disk = Disk {
+    blocks: u64::MAX,
+    inodes: u64::MAX,
+};
 
 fn owner(n: u64) -> OwnerId {
     OwnerId(u128::from(n))
@@ -33,7 +41,7 @@ fn ask(server: Server, who: u64, node: &[u64], now: Millis) -> (Server, Reply) {
         taking: Vec::new(),
         revoked: false,
         stale: false,
-        room: u64::MAX,
+        free: PLENTY,
     };
     run(server, event, now)
 }
@@ -61,7 +69,14 @@ fn nothing_is_kept_about_an_ended_owner() {
     // Owner 1 waits for owner 2, and is asked to give its own back.
     let (server, _) = access(server, 1, &[2], Millis(0));
     let (server, _) = access(server, 2, &[1], Millis(0));
-    let (server, _) = run(server, Event::WillSleep { owner: owner(1) }, Millis(0));
+    let (server, _) = run(
+        server,
+        Event::WillSleep {
+            owner: owner(1),
+            boot: Boot(1),
+        },
+        Millis(0),
+    );
     let (server, _) = run(server, Event::OwnerEnded { owner: owner(1) }, Millis(0));
     // The platform's word ends the sleep.
     let (server, _) = run(server, Event::Woke { owner: owner(1) }, Millis(0));
@@ -75,6 +90,31 @@ fn nothing_is_kept_about_an_ended_owner() {
             .iter()
             .all(|r| server.grants.iter().any(|g| g.number == *r))
     );
+}
+
+/// A sleep ends with the boot that announced it: nobody says WOKE for a mount
+/// that booted again. The same boot heard again is still asleep.
+#[test]
+fn a_hello_from_a_later_boot_ends_the_sleep() {
+    let sleeper = owner(1);
+    let slept = Event::WillSleep {
+        owner: sleeper,
+        boot: Boot(1),
+    };
+    let hello = |boot| Event::Hello {
+        owner: sleeper,
+        principal: Principal(1),
+        boot: Boot(boot),
+    };
+    // It holds nothing, so the server has no log to tell a newer boot by.
+    let (server, _) = run(new(), slept, Millis(0));
+    let (server, _) = run(server, hello(1), Millis(0));
+    let (server, reply) = ask(server, 1, &[1], Millis(0));
+    assert_eq!(reply, Reply::Refused(Reason::Sleeping));
+    let (server, _) = run(server, hello(2), Millis(0));
+    assert!(server.sleeping.is_empty());
+    let (_, reply) = ask(server, 1, &[1], Millis(0));
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
 }
 
 /// A client told to wait that never asks again does not keep a node from
@@ -101,6 +141,7 @@ fn grants_are_bounded_and_the_walk_over_them_is_timed() {
         server.grants.push(Grant {
             number: GrantId(n + 1),
             owner: owner(n),
+            principal: Principal(n),
             node: chain(&folder(n)),
         });
     }
@@ -118,6 +159,59 @@ fn grants_are_bounded_and_the_walk_over_them_is_timed() {
     // It runs under the export's one lock. Measured 6.5 us in release; the
     // bound allows a slow machine and an unoptimised build.
     assert!(each < Duration::from_micros(500), "{each:?}");
+}
+
+/// Under however many owner ids, one client is lent its share and no more;
+/// another is lent beside it, and the first again once it gives one back.
+#[test]
+fn a_client_is_lent_its_share_and_no_more() {
+    let ask = |server, owner_id: u64, client: u64, folder: u64| {
+        let event = Event::Grant {
+            owner: owner(owner_id),
+            principal: Principal(client),
+            boot: Boot(1),
+            chain: chain(&[1, folder]),
+            busy: Vec::new(),
+            held: Vec::new(),
+            moving: Vec::new(),
+            taking: Vec::new(),
+            revoked: false,
+            stale: false,
+            free: PLENTY,
+        };
+        run(server, event, Millis(0))
+    };
+    let mut server = new();
+    // The root is contended, so that each folder is lent by itself.
+    server.cooled.push(Cooled {
+        node: chain(&[1]),
+        whole: false,
+        until: Millis(u64::MAX),
+    });
+    let share = CLIENT_GRANTS as u64;
+    let mut first = None;
+    for n in 0..share {
+        let (next, reply) = ask(server, n, 1, n);
+        let Reply::Granted { number, .. } = reply else {
+            panic!("grant {n}: {reply:?}");
+        };
+        first.get_or_insert(number);
+        server = next;
+    }
+    let (server, reply) = ask(server, share, 1, share);
+    assert_eq!(reply, Reply::Refused(Reason::Share));
+    let (server, reply) = ask(server, share + 1, 2, share + 1);
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
+    let Some(number) = first else {
+        panic!("nothing was lent");
+    };
+    let release = Event::Release {
+        owner: owner(0),
+        number,
+    };
+    let (server, _) = run(server, release, Millis(0));
+    let (_, reply) = ask(server, share, 1, share);
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
 }
 
 /// F18: one client touching file after file under a grant adds rows only up to
@@ -143,10 +237,13 @@ fn an_admitted_request_keeps_the_others_place() {
     assert_eq!(server.waiters.len(), 1, "{:?}", server.waiters);
 }
 
-/// The volume has room for so many holders' unsent changes and no more.
+/// What is kept for the grants is never more than the volume has free: each
+/// grant has its own, a second one of the same owner too, a smaller one where
+/// less is left and none where that is next to nothing. A change that ran
+/// leaves that much less kept.
 #[test]
 fn room_is_promised_once() {
-    let ask = |server, who, node: &[u64], room| {
+    let ask = |server, who, node: &[u64], free| {
         let event = Event::Grant {
             owner: owner(who),
             principal: Principal(who),
@@ -158,15 +255,277 @@ fn room_is_promised_once() {
             taking: Vec::new(),
             revoked: false,
             stale: false,
-            room,
+            free,
         };
         run(server, event, Millis(0))
     };
-    let (server, reply) = ask(new(), 1, &[1, 2], 1);
-    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
-    let (server, reply) = ask(server, 2, &[1, 3], 1);
+    let free = |shares: u64, more: u64| Disk {
+        blocks: shares * SHARE.blocks + more,
+        inodes: PLENTY.inodes,
+    };
+    let kept = |server: &Server| promised(&server.grants, &server.rooms, None).blocks;
+    // Half of what is free and not kept is offered.
+    let (server, reply) = ask(new(), 1, &[1, 2], free(2, 0));
+    let Reply::Granted { number, room, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(room, SHARE);
+    // A second grant needs room of its own.
+    let (_, reply) = ask(server.clone(), 2, &[1, 3], free(1, 2 * LEAST.blocks - 1));
     assert_eq!(reply, Reply::Refused(Reason::NoRoom));
-    let (_, reply) = ask(server, 2, &[1, 3], 2);
+    let (two, reply) = ask(server.clone(), 2, &[1, 3], free(1, 2 * LEAST.blocks));
+    assert!(
+        matches!(reply, Reply::Granted { room, .. } if room.blocks == LEAST.blocks),
+        "{reply:?}"
+    );
+    assert_eq!(kept(&two), SHARE.blocks + LEAST.blocks);
+    let took = takes(Takes::Write {
+        offset: 1,
+        len: 4096,
+    });
+    assert_eq!(took.blocks, 3, "two blocks and one of the extent tree");
+    let server = ran(server, number, 1, Some((number, took)));
+    assert_eq!(kept(&server), SHARE.blocks - took.blocks);
+}
+
+/// Change `seq` of owner 1, under grant `number`, is told to run and does.
+fn ran(server: Server, number: GrantId, seq: u64, took: Option<(GrantId, Disk)>) -> Server {
+    let change = Event::Change {
+        owner: owner(1),
+        boot: Boot(1),
+        number,
+        seq: Position(seq),
+        took: took.map_or_else(Disk::default, |(_, took)| took),
+    };
+    let (server, reply) = run(server, change, Millis(0));
+    assert_eq!(reply, Reply::Apply { seq: Position(seq) });
+    let finished = Event::Finished {
+        owner: owner(1),
+        seq: Position(seq),
+        errno: None,
+        took,
+    };
+    run(server, finished, Millis(0)).0
+}
+
+/// Audit 10 M1: a server that restarts runs every change past the saved
+/// position again, so its mark lists their room as not yet taken; a save takes
+/// it, and no earlier.
+#[test]
+fn a_restart_is_given_the_room_of_every_change_not_saved() {
+    let (server, reply) = ask(Server::new(LEASE), 1, &[1], Millis(0));
+    let Reply::Granted { number, room, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    let took = Disk {
+        blocks: 3,
+        inodes: 1,
+    };
+    let server = ran(server, number, 1, Some((number, took)));
+    let server = ran(server, number, 2, Some((number, took)));
+    let at = |server: &Server, upto| {
+        let rows = listing(
+            &server.grants,
+            &server.rooms,
+            &server.taken,
+            owner(1),
+            Position(upto),
+        );
+        rows.first().map(|row| row.left.blocks)
+    };
+    assert_eq!(at(&server, 0), Some(room.blocks));
+    let sync = |server, upto| {
+        let asked = Event::Sync {
+            owner: owner(1),
+            upto: Position(upto),
+        };
+        run(server, asked, Millis(0))
+    };
+    let done = |server, upto| {
+        let done = Event::SyncDone {
+            owner: owner(1),
+            upto: Position(upto),
+        };
+        run(server, done, Millis(0)).0
+    };
+    let (server, reply) = sync(server, 1);
+    assert!(
+        matches!(reply, Reply::Flush { upto, .. } if upto == Position(2)),
+        "{reply:?}"
+    );
+    // Asked for and not done: neither change is saved.
+    assert_eq!(at(&server, 0), Some(room.blocks));
+    // What runs beside the flush is not what it saves.
+    let server = ran(server, number, 3, Some((number, took)));
+    assert_eq!(at(&server, 0), Some(room.blocks));
+    assert_eq!(at(&server, 2), Some(room.blocks - 6));
+    let server = done(server, 2);
+    assert_eq!(at(&server, 2), Some(room.blocks - 6));
+    let (server, _) = sync(server, 3);
+    let server = done(server, 3);
+    assert_eq!(at(&server, 3), Some(room.blocks - 9), "all is saved");
+}
+
+/// Audit 11 N1: a holder is not trusted to SYNC. What the server keeps to
+/// restart its changes is a row for the grant, however many they are.
+#[test]
+fn a_holder_that_never_syncs_is_remembered_in_one_row_a_grant() {
+    let (server, reply) = ask(Server::new(LEASE), 1, &[1], Millis(0));
+    let Reply::Granted { number, room, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    let took = Disk {
+        blocks: 0,
+        inodes: 1,
+    };
+    let server = (1..=1_000).fold(server, |server, seq| {
+        ran(server, number, seq, Some((number, took)))
+    });
+    assert_eq!(server.taken.len(), 1);
+    let rows = listing(
+        &server.grants,
+        &server.rooms,
+        &server.taken,
+        owner(1),
+        Position(0),
+    );
+    assert_eq!(rows.first().map(|row| row.left.inodes), Some(room.inodes));
+}
+
+/// Audit 11 L11-1: a change past what is left to its grant is not to run, so
+/// that it takes nothing kept for another.
+#[test]
+fn a_change_past_its_grants_room_is_refused() {
+    let (server, reply) = ask(Server::new(LEASE), 1, &[1], Millis(0));
+    let Reply::Granted { number, room, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    let change = |took| Event::Change {
+        owner: owner(1),
+        boot: Boot(1),
+        number,
+        seq: Position(1),
+        took,
+    };
+    let (_, reply) = run(server.clone(), change(room), Millis(0));
+    assert_eq!(reply, Reply::Apply { seq: Position(1) }, "all of it");
+    for past in [
+        Disk {
+            blocks: room.blocks + 1,
+            ..room
+        },
+        Disk {
+            inodes: room.inodes + 1,
+            ..room
+        },
+    ] {
+        let (_, reply) = run(server.clone(), change(past), Millis(0));
+        assert_eq!(reply, Reply::NoRoom { seq: Position(1) });
+    }
+}
+
+/// A server that restarted says so to every HELLO of a log it read back from
+/// disk, and runs that log's changes: what was done already is the holder's to
+/// skip.
+#[test]
+fn a_restarted_server_says_so_to_every_hello() {
+    let (server, reply) = ask(Server::new(LEASE), 1, &[1], Millis(0));
+    let Reply::Granted { number, .. } = reply else {
+        panic!("{reply:?}");
+    };
+    let restarted = |server: Server| {
+        let hello = Event::Hello {
+            owner: owner(1),
+            principal: Principal(1),
+            boot: Boot(1),
+        };
+        let (server, reply) = run(server, hello, Millis(0));
+        let Reply::Greeted { restarted, .. } = reply else {
+            panic!("{reply:?}");
+        };
+        (server, restarted)
+    };
+    let (server, said) = restarted(server);
+    assert!(!said);
+    let (server, _) = run(server, Event::Restarted, Millis(0));
+    let (server, said) = restarted(server);
+    assert!(said);
+    let (server, said) = restarted(server);
+    assert!(said, "and again");
+    let server = ran(server, number, 1, None);
+    let (_, said) = restarted(server);
+    assert!(said, "and after a change runs");
+}
+
+/// On a short volume one client's grants keep at most half of what is free,
+/// so another is still lent with room.
+#[test]
+fn one_client_keeps_at_most_half_of_what_is_free() {
+    let ask = |server, who: u64, client: u64, node: u64| {
+        let event = Event::Grant {
+            owner: owner(who),
+            principal: Principal(client),
+            boot: Boot(1),
+            chain: chain(&[1, node]),
+            busy: vec![chain(&[1, 99])],
+            held: Vec::new(),
+            moving: Vec::new(),
+            taking: Vec::new(),
+            revoked: false,
+            stale: false,
+            free: Disk {
+                blocks: 2 * SHARE.blocks,
+                inodes: PLENTY.inodes,
+            },
+        };
+        run(server, event, Millis(0))
+    };
+    let (server, reply) = ask(new(), 1, 1, 2);
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
+    // Its half is kept: under however many owner ids.
+    let (server, reply) = ask(server, 2, 1, 3);
+    assert_eq!(reply, Reply::Refused(Reason::Share));
+    let (_, reply) = ask(server, 3, 2, 3);
+    assert!(
+        matches!(reply, Reply::Granted { room, .. } if room.blocks == SHARE.blocks / 2),
+        "{reply:?}"
+    );
+}
+
+/// No GRANT makes a table larger than one that is read back: not more logs,
+/// and not more folders in the grants' chains.
+#[test]
+fn a_grant_past_the_tables_limits_is_refused() {
+    let mut server = new();
+    for n in 0..MAX_LOGS as u64 {
+        let (next, reply) = ask(server, n, &[n], Millis(0));
+        let Reply::Granted { number, .. } = reply else {
+            panic!("{n}: {reply:?}");
+        };
+        let release = Event::Release {
+            owner: owner(n),
+            number,
+        };
+        server = run(next, release, Millis(0)).0;
+    }
+    assert_eq!(server.logs.len(), MAX_LOGS);
+    let (server, reply) = ask(server, 1_000_000, &[1_000_000], Millis(0));
+    assert_eq!(reply, Reply::Refused(Reason::MaxGrants));
+    // An owner that has its row still borrows.
+    let (_, reply) = ask(server, 7, &[7], Millis(0));
+    assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
+
+    let mut server = new();
+    server.grants.push(Grant {
+        number: GrantId(1),
+        owner: owner(1),
+        principal: Principal(1),
+        node: chain(&vec![1; MAX_CHAINS - 1]),
+    });
+    server.last = GrantId(1);
+    let (server, reply) = ask(server, 2, &[2, 3], Millis(0));
+    assert_eq!(reply, Reply::Refused(Reason::MaxGrants));
+    let (_, reply) = ask(server, 2, &[2], Millis(0));
     assert!(matches!(reply, Reply::Granted { .. }), "{reply:?}");
 }
 
@@ -182,12 +541,14 @@ fn a_failed_owner_is_not_waited_for() {
         boot: Boot(1),
         number,
         seq: Position(1),
+        took: Disk::default(),
     };
     let (server, _) = run(server, change, Millis(0));
     let failed = Event::Finished {
         owner: owner(1),
         seq: Position(1),
         errno: Some(5),
+        took: None,
     };
     let (server, _) = run(server, failed, Millis(0));
     let (_, reply) = access(server, 2, &[1], Millis(0));
@@ -306,7 +667,7 @@ fn a_refusal_says_why() {
             taking: Vec::new(),
             revoked,
             stale: false,
-            room: u64::MAX,
+            free: PLENTY,
         };
         assert_eq!(run(new(), event, Millis(0)).1, Reply::Refused(reason));
     }
@@ -354,7 +715,7 @@ fn nothing_below_a_folder_is_lent_while_a_name_in_it_is_taken() {
             taking: vec![chain(&[1, 2])],
             revoked: false,
             stale: false,
-            room: u64::MAX,
+            free: PLENTY,
         };
         let reply = run(new(), event, Millis(0)).1;
         match lent {

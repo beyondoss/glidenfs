@@ -34,6 +34,18 @@ pub(super) fn segment_header(owner: OwnerId) -> Vec<u8> {
     page
 }
 
+/// The owner a segment of this layout names, if `page` starts one.
+pub(super) fn segment_owner(page: &[u8]) -> Option<OwnerId> {
+    let found = page.get(..SEGMENT_HEADER)?;
+    let (kind, owner) = found.split_at(SEGMENT_HEADER - 16);
+    let ours = segment_header(OwnerId(0));
+    (Some(kind) == ours.get(..kind.len())).then(|| {
+        owner
+            .first_chunk()
+            .map(|b| OwnerId(u128::from_le_bytes(*b)))
+    })?
+}
+
 /// Refuse a segment of another layout or another owner. `Ok(false)`: the worker
 /// died making it, and it holds nothing.
 pub(super) fn check_segment(page: &[u8], owner: OwnerId) -> io::Result<bool> {
@@ -62,7 +74,7 @@ fn checksum(length: u32, stamp: &[u8], change: &[u8]) -> [u8; CHECKSUM] {
     out
 }
 
-fn stamp_bytes(stamp: &Stamp) -> Vec<u8> {
+fn stamp_bytes(stamp: &Stamp) -> [u8; STAMP] {
     let numbers = [
         stamp.position.0,
         stamp.boot.0,
@@ -73,8 +85,13 @@ fn stamp_bytes(stamp: &Stamp) -> Vec<u8> {
         stamp.node.0,
         stamp.size_before,
     ];
-    let mut out: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
-    out.push(u8::from(stamp.linked));
+    let mut out = [0; STAMP];
+    for (to, number) in out.chunks_exact_mut(8).zip(numbers) {
+        to.copy_from_slice(&number.to_le_bytes());
+    }
+    if let Some(flag) = out.last_mut() {
+        *flag = u8::from(stamp.linked);
+    }
     out
 }
 
@@ -97,14 +114,23 @@ fn stamp_read(bytes: &[u8]) -> Option<Stamp> {
     })
 }
 
-/// An entry as it is written: whole pages.
-pub(super) fn entry(stamp: &Stamp, change: &[u8]) -> io::Result<Vec<u8>> {
+/// Make an entry of `out`, which is [`HEADER`] bytes of room and then the
+/// change: fill the room and pad to whole pages.
+pub(super) fn seal(stamp: &Stamp, out: &mut Vec<u8>) -> io::Result<()> {
+    let change = out.get(HEADER..).ok_or(io::ErrorKind::InvalidInput)?;
     let length = u32::try_from(change.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     let stamp = stamp_bytes(stamp);
     let sum = checksum(length, &stamp, change);
-    let mut out = [&ENTRY[..], &length.to_le_bytes(), &sum, &stamp, change].concat();
+    let mut rest = out.as_mut_slice();
+    for part in [&ENTRY[..], &length.to_le_bytes(), &sum, &stamp] {
+        let (to, after) = rest
+            .split_at_mut_checked(part.len())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        to.copy_from_slice(part);
+        rest = after;
+    }
     out.resize(out.len().next_multiple_of(PAGE), 0);
-    Ok(out)
+    Ok(())
 }
 
 /// How long the entry that starts with `header` says it is, without its

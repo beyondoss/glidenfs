@@ -113,7 +113,7 @@ start, restart, kill and give-up; a
 | --- | --- |
 | Supervisor dies | The kernel kills its processes (`PR_SET_PDEATHSIG`). The launcher starts a new one, which waits up to 5 s for the addresses. |
 | Process exits, panics or is killed | Reported; restarted with recovery, at once if it had been ready for 30 s, else after 0.1 s doubling to 30 s. |
-| Process hangs | No heartbeat for 30 s: killed, then as above. The heartbeat comes from the accept loop after it has taken the lease sweep's locks. A deadlock that leaves that loop running is not detected. |
+| Process hangs | No heartbeat for 30 s: killed, then as above. The heartbeat comes from the accept loop after it has taken the lease sweep's locks. That loop waits for no owner's log: its sweep of kept files leaves a busy owner for the next second. A deadlock that leaves that loop running is not detected. |
 | Process exceeds its memory | The cgroup kills it; the report says `killed for memory`; then as above. |
 | An export's process cannot be watched (its pipe, its status) or its cgroup is gone | Reported under its port and counted as that export's exit, so it is restarted and then given up. Only the launcher's pipe and `poll` end the whole server. |
 | Crash loop | Given up after 10 restarts in a row (5 if it never was ready): the listener closes and `DOWN PORT` is printed. Only a new supervisor starts it again. |
@@ -346,8 +346,9 @@ answers a clean one with a start.
 disks with real Linux clients in paused guests (`verify/sleep/remote.sh`, on a
 throwaway machine; needs the GlideFS binary and a Firecracker kit beside it);
 `verify/sleep/faults/` are the launcher's planted bugs. What it measured of a storm: 256 volumes woken at once
-take 20 s (one by one 104 s), because `glidenfs-prepare` holds the claims directory's lock until it ends, so prepares
-run one at a time; their disks are all mounted 3.6 s in.
+take 20 s (one by one 104 s), with `glidenfs-prepare` then holding the claims directory's lock until it ended, so prepares
+ran one at a time; their disks were all mounted 3.6 s in. Prepares now run side by side (256 at once: 18.0 s before,
+1.6 s after); the storm has not been timed since.
 
 Verus proves the core's eight rules with no bound, and that with a caller
 waiting and steps that succeed at last the volume is served. A
@@ -478,7 +479,19 @@ current values, as nfsd refuses it (RFC 8881 §18.30.4 allows either). SETATTR
 applies size, owner, mode, then times.
 `CAP_FSETID` is effective only around a uid-0 caller's chmod and chown: root
 keeps a setgid on a file whose group it is not in, as with nfsd; anyone else's
-chmod drops it; and a write clears set-ID bits, root's too.
+chmod drops it (so a create leaves what the kernel made, default ACL narrowing
+and all, where setting the mode again would only cost a setgid); and a write
+clears set-ID bits, root's too. A plain client's write or truncation runs at the
+server as the caller, so the file system there takes the bits; the client sends no chmod for them, which would be refused to a
+writer who does not own the file.
+It is also effective around the server's own chmod and chown of a change from a
+holder's log: the server is in no group of the volume's, and the holder has
+already decided, by its program's groups, who keeps the bit.
+So is a write or truncation from that log: the holder has logged, as a change of
+mode, the set-ID bits it takes, which its kernel asks only for a program
+without `CAP_FSETID`. The client's kernel is told to keep no attributes of a
+file with such a bit: after a WRITE it holds only size and times to be old, and
+would answer `statx` for the mode alone with the old bits.
 
 ### How it is checked
 
@@ -722,7 +735,9 @@ All three Kerberos services are implemented (RFC 2203 §5.3.2): krb5 passes
 arguments and results unprotected under a signed header, krb5i signs them
 and krb5p wraps them with confidentiality (the reply token must carry the
 Sealed flag, RFC 4121 §4.2.2, and adds the request token's overhead, which
-is reserved like the MIC). Each export accepts a set of services
+is reserved like the MIC). krb5 is supported, as RFC 8881 §2.2.1.1.1.2 requires
+("NFSv4.1 clients and servers MUST support the Kerberos V5 security mechanism",
+audit row SN07), and the default export is AUTH_SYS, like EFS. Each export accepts a set of services
 (`glidenfs_kernels::admission::Services`, part of the `--krb5i` grant, launcher flag
 `--krb5-services krb5,krb5i,krb5p`, default `krb5i,krb5p`). A call under a
 refused service is not an RPC error: SEQUENCE and session operations run,
@@ -831,7 +846,9 @@ descriptors per export and two pipes per running process.
 the server does not start: each connection has a reader thread. `memory.max`
 (`MEMORY_BYTES`) of at least 1 GiB. Measured with one export: 400 KiB idle (and
 some 220 KiB for its open helper), 800 KiB doing light work, 360 MiB with 20,000
-lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. Writes
+lock owners and 130,939 opens, 430 MiB with 1,087 connections as well. The ids
+owners' logs keep for what they made add at most 96 MiB (see *The server's side
+of giving back*), and a restart holds nothing more. Writes
 fill the rest with cached pages, up to the limit. The host's
 worst case is `MEMORY_BYTES` times the exports.
 
@@ -978,7 +995,9 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   READs then share one small buffer's data, less a page for the results around
   them, so the operations after them still fit. The
   reply's room is also bounded by
-  its buffer's capacity, so no reply grows a buffer. A connection holds up to
+  its buffer's capacity, so no reply grows a buffer. A page of an owner's META
+  is filled to what its buffer holds, large if one is free; a page of FIND, at
+  most 1,024 handles, fits a small one. A connection holds up to
   `CONNECTION_LARGE_BUFFERS` = 8, and takes more only while 8 stay free: one
   connection has at most 23, and a second still gets its 8. A peer that stops
   reading therefore keeps at most 23 until its send timeout, and one that reads
@@ -1249,7 +1268,8 @@ unprotected callback, which keeps the AUTH_SYS-only-on-attested rule of
 `verify/isolation-design.md` D1. It takes the first RPCSEC_GSS offer for
 the integrity service whose `gcbp_handle_from_server` names a live
 context of that export. A handle that names no context fails the whole
-request with NOENT. If nothing offered is usable, CREATE_SESSION clears
+request with NOENT (RFC 8881 §18.36.3; nfsd accepts an unknown handle, pynfs
+CSESS16 and CSESS16a). If nothing offered is usable, CREATE_SESSION clears
 `CONN_BACK_CHAN` and the session has no callback path. RPCSEC_GSS privacy
 and plain-authentication offers are not honored.
 
@@ -1272,6 +1292,10 @@ counter saturates at its last value instead of refusing: reaching it takes
 2^64 OPENs and LOCKs in one server instance.
 
 ### Returning slots under pressure
+
+A failed CREATE_SESSION uses up its sequence ID: sent again, it gets the cached
+error (RFC 8881 §18.36.4), even with arguments that would now succeed (pynfs
+CSESS29).
 
 A CREATE_SESSION State refuses for room is counted
 (`session_space_refused`), its cached result stays NOSPC, and the server asks
@@ -1427,7 +1451,8 @@ from its hash bucket since the stamp; otherwise the open is made again.
 
 An object is refused with ACCESS, and counted as `object_outside_ids`, when its
 owner is outside the export's ids; READDIR reports it for that entry and lists
-the rest. A directory is proved to lie in the export each time PUTFH resolves
+the rest. An unmapped id shows as 65534, a real user's id too; the two are told
+apart by whether the server, never the caller, may write the file. A directory is proved to lie in the export each time PUTFH resolves
 it. A file is not: the volume is a file system of its own, so a file can leave
 `v000` only by the host's own doing, and a client that already holds its handle
 keeps reaching it.
@@ -1449,6 +1474,12 @@ everything below, held at once, fits the limit.
 | Running requests (lookups, reopens, directory handles, staged files) | set aside | 12,672: six for each of 1,088 readers and 1,024 workers |
 | Resident objects, one pinned descriptor each | | 131,073 |
 | OPEN data descriptors (the data slots) | as many as resident objects | 131,073 |
+| Owners' files, with `--owners` (**not set aside**) | 128 an owner: 64 written and not yet synced (`touched::HELD`), 64 kept (`KEPT`) | 8,192 one client, 131,072 an export |
+
+The last row is not in the kernel's plan, so its proof does not cover it. Only
+an owner with a grant holds such files, one client has at most 64 grants and so
+owners with one, and an export 1,024. A limit that does not have them on top of
+the rest can run out: the change that opens the file is then not run.
 
 Each export's process has the limit to itself. Above the minimum, connections,
 writeback and running requests grow with it until they reach their maximum;
@@ -1945,6 +1976,12 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
 
 ## Limits of this implementation
 
+- NFSv4.1 only: no NFSv3, 4.0 or 4.2. No pNFS, an optional feature (RFC 8881
+  §12): its operations answer NOTSUPP. No NFSv4 ACLs, whose attribute is
+  RECOMMENDED, not REQUIRED (RFC 8881 §5.7).
+- LINK runs as the caller, so the server host's `fs.protected_hardlinks`
+  applies: a hard link to another user's file that the caller could not make
+  there is refused. Linux nfsd does not apply it (xfstests `generic/597`).
 - An export can hold 65,536 lock states (one per lock owner and file) and
   65,536 locked ranges in all, 4,096 per lock state. States are found by file
   and owner, and ranges by file, length class and first byte, so a LOCK does
@@ -1993,6 +2030,54 @@ change counts as applied only once it has run and as saved only once it is
 durable. The [model](crates/kernels/tests/ownership_model/main.rs) runs these
 functions; what it leaves out is listed in the module's header.
 
+A worker's link dies with it, so its successor learns what was lent from the
+answer to its HELLO. What that answer means is the kernel's
+(`holder::welcome`): a server short of what was saved there is a loss;
+otherwise the position is taken, then each listed grant the holder does not
+have (its reply was lost) is given back, then each it has and the server does
+not list is gone. The model's crash drops the link and what was on it, and its
+successor is greeted through the same function.
+
+**What the holder keeps for itself.** The server keeps no name of a holder's
+log, so what it needs after a lost reply, a successor or a restart comes from
+the log ([`history.rs`](crates/client/src/link/history.rs),
+[`recover.rs`](crates/client/src/link/recover.rs)).
+
+* An entry names an object made in the log by its handle once the create's
+  reply has been read or the create is durable, by the id it was made under
+  only up to `window::WINDOW` (256) log positions past the create, and past
+  that it waits for the reply (`window::naming`). The sender stops there, so
+  nothing after it goes either. ADOPT names what a log made by handle only, and
+  a page that would not is sent once the replies are read.
+* A handle is trusted from the server instance that gave it. HELLO says the
+  instance; after another, the handles of creates not yet durable count as not
+  read (`window::forgets_handle`), as do all of them in a new worker, and the
+  ring is not let go past the first.
+* A create that an entry names by id stays in the ring until that entry is
+  durable: FIND needs the places the ring gives, and a new boot's memory holds
+  no handle. A worker shows in its tree only what its own boot logged.
+* After HELLO and before any APPLY the holder asks FIND for each of those,
+  folders first: the places its log gave the object, newest first, and the
+  handle it had. A page is at most 1,024 items and 512 KiB. What is found in a
+  folder found late is asked in another pass. A create the server never ran is
+  not found, and gets its handle from its reply.
+  A create FIND did not find that the server has taken is not sent again and
+  is no longer waited for: a skip after a restart carries no handle. A new
+  boot has no node of what the old one made and keeps what is said of it beside
+  the tree, for the entries that still name it by id. That is memory alone, so
+  a second new worker asks again.
+* A server that read the log from its disk also says where its mark stands.
+  The holder runs `redo::repeat` and `redo::step` over its own name entries and
+  sends each APPLY with what they say (`Redo`): run, skip, look first and
+  expect this, or run unless a later entry removed the object.
+  A change that would be looked at, naming by id an object made at or before
+  the mark, removed since and not found, is sent as skip: it ran before the
+  object went, and the server holds no such id.
+
+The holder holds the ring's name entries, at most the 20,000 of its cap, while
+it asks, and then what a rename or remove expects, what each create made and
+the ids gone, until the connection ends.
+
 ```
 holder     base <= applied <= written <= end
 server                durable <= applied <= started
@@ -2001,10 +2086,24 @@ saved      Sync -> Flush -> (write-out and mark, no lock held) -> SyncDone -> Sy
 ```
 
 The server lends the highest folder of the asked chain that nobody else uses,
-waits for or contended in the last 30 s. A refusal names its reason, counted
-as `owner_grant_refused{reason}`. A grant says how many opens, locks,
-blocks and inodes it is good for; a call that needs more goes through the
-server. A holder sends its whole written log without waiting; the server says
+waits for or contended in the last 30 s. It looks at each open and request in
+progress once, whatever the depth of the chain (`server::used_to`). A refusal names its reason, counted
+as `owner_grant_refused{reason}`. One client (the attested peer, all its owner
+ids together) holds at most 64 of the export's 1,024 grants
+(`server::CLIENT_GRANTS`, Verus), so that no sandbox takes them all from the
+others; past that it is refused as `client_share` and carries on with plain NFS.
+A client under its share is never refused for it: once others give back or end
+their grants it is lent again. The room kept for one client's grants is at most
+half of what is free (`room::offer`, which alone decides room), so on a short
+volume the others are still offered theirs; this too is `client_share`. A grant says how many opens it may hold at
+once, a place coming back at each close, and how many locks, blocks and inodes
+it is good for; a call that needs more goes through the server. A holder does
+not ask for a folder that overlaps one it holds, nor for one under which a call
+of its own is at the server. One ask is out at a time, none while a grant is on
+its way back, and one waiting that a grant has since covered is dropped. It counts what it gave back by cause
+(`giveback_total{cause}`). After a grant given back for a call of its own it
+asks for nothing for 5 s, so a program that keeps making such calls works as
+plain NFS instead of being lent and taken back without end. A holder sends its whole written log without waiting; the server says
 to run only the next position. One flush is out for an owner at a time.
 
 **When an owner's grants end.** When it releases one; when the sandbox is gone;
@@ -2017,11 +2116,38 @@ of an owner's log outlives its grants, so a late message still meets the boot
 and position it belongs to; it goes when the owner is over. A server that has
 no row says so, and the holder gives up what it had.
 
+**A saved table is always read back.** The table holds at most 1,024 grants,
+2^20 folders in their chains together and 4,096 logs (a grant past either of
+the last two is refused and the folder stays plain NFS; Verus), and
+`store::LARGEST`, the most that is read, is computed from the three. A
+connection is one owner's: HELLO under a new id drops the earlier one, which is
+then among the silent. A call is asked about its connection when it arrives,
+and one that names objects by id, looks at them or gives a grant back (APPLY,
+ADOPT, FIND, RELEASE) again once it has its owner's log: a call of a replaced connection never gets the log
+after a call of the new one, which starts with HELLO, so none runs late and
+finds its id past the window. Sleeps are not saved, and at most 8 of one sandbox are
+remembered: an owner with no log yet is remembered too, since its GRANT may be
+on the way.
+
+**Nothing is lent on under a running change.** No grant is taken out of the
+table while a change of its owner runs, whichever grant the change is under
+(Verus): RELEASE is told to wait. RELEASE also takes the log, so the check and
+the give-back are one step, and FIND reads what is lent only once it has it.
+
+**A server whose table is destroyed** keeps every synced file. What a holder
+answered alone and had not synced is lost: no holder can know of it before the
+server answers again, and the program hears it at its next fsync. HELLO goes
+before any change, so nothing of it lands on what others did since. A holder
+refuses a grant number up to the last it saw, so a table that is not there
+starts its numbers from the clock, past any a lost one gave.
+
 **An owner that does not give back.** Once somebody is told to wait for a
 recalled grant, its owner has one lease to make progress: a change of its log
-that ran, or a page of ADOPT that handed over something new. Progress starts the
-lease again, for at most five leases in all. RENEW, SEQUENCE, a change sent
-again and a repeated page are not progress.
+that ran, a page of ADOPT that handed over something new, or an answered FIND.
+Progress starts the lease again, for at most five leases in all. RENEW,
+SEQUENCE, a change sent again and a repeated page are not progress. No clock is
+paused: the server has no line a holder waits in, so every wait it has is for a
+reply to its own call.
 
 An overdue owner lives and may still answer alone, so it is not ended at once:
 the answers that move its own clock, GRANT and RENEW, are refused (no other
@@ -2031,7 +2157,10 @@ lapsed owner in the way is. There is no way back: progress after it is overdue
 does not count. Nor does it give anything back early: names it lent may still
 be in use, and it has forgotten what it was told is gone, so RELEASE is told to
 wait. What was applied stays. So whoever keeps asking goes on within
-two leases of an owner that gets nowhere, and within six of any.
+two leases of an owner that gets nowhere, and within six of any, after a
+restart too. The owner's own plain request is one that waits (a rename above
+what it holds, or a write that needs the room kept for it): a holder that never
+answers that recall is ended the same way, and the request then goes on.
 
 The time is kept only while somebody keeps asking (a gap of a lease starts it
 again), not during grace, and not on disk, so a restart starts it again. A
@@ -2044,36 +2173,167 @@ A holder that hears of a failure is lost. It answers alone for two thirds of a
 lease from the time it sent the request that renewed it. A guest that boots
 again keeps its id and part of its log; the new boot's grants are recalled, and
 a grant with unsent changes under it is not given back until they are sent.
+A second mount in the same boot holds no more than a new boot does, and takes
+the next boot number too: the server makes what it applied durable before it
+takes a higher number, so what it says it has is on disk.
+
+A RENEW's answer is taken in order: what is gone, then what is wanted back, and
+the lease runs longer only if nothing was gone. A call refused because the
+server does not know who sent it (STALE_CLIENTID; STALE is for a grant that is
+gone), and a mount with a new NFS session, each end the link's connection, and
+HELLO is said again on the next.
 
 **Changes that are not entries.** A rename or link that reaches outside a grant
 is a crossing: the holder first gives back its own grants over both ends, holds
-local calls on those names, and sends it after its log. One the server tells to
-wait is said done at once and asked again, so it never keeps a grant from
-going back. A grant is given back once its opens and locks are adopted, nothing
+local calls on those names, and sends it after its log. A grant is given back once its opens and locks are adopted, nothing
 under it is unsaved, no running crossing is under it, and 500 ms have passed
-since it was recalled.
+since it was recalled. A give-back is owed only then, so the sender is never
+given one the kernel refuses; the crossing that ends, the lock that is let go
+and a call that itself took a grant back each wake it.
+
+The server sends neither RECALL nor PROCEED to a connection whose socket is
+full: each would hold a buffer, and recalls go again every second. What was not
+sent goes with a later step, at the latest the next second's.
+
+A put-off call waits 10 ms, twice as long after each answer, up to 1 s, or
+until the server's PROCEED, which makes every put-off call of the mount at
+once, one whose answer the PROCEED overtook included. So a mount that wants a
+lent folder waits the 500 ms and one round trip more.
+
+**A crossing is named by the program's request number.** A request asked again
+finds its record, goes to the server with the same number and gets the answer
+the server saved; it is not decided anew. The record ends when the request is
+answered, however, or is put off with nothing of it running. A new worker ends
+the records of requests the FUSE memory no longer holds and keeps the others
+(`Event::Unanswered`); a new guest boot drops them all. One still waiting for
+changes the server does not hold when they are lost never goes: EIO.
+
+**What a mount says of a lent folder.** A name that is not among a folder's
+names is absent only while all of them are known. A file the guest kernel's
+FORGET drops keeps its node and name while its folder is lent and listed: they go
+when more than 8,192 forgotten nodes are kept, or when the node table
+(2^20 nodes) is full, and the folder is then not listed. A call that looks for a name lost so is made again, after
+the folder is listed again. A listing is READDIR with each entry's filehandle and
+attributes, with LOOKUP only for an entry that comes without them; one caller
+lists a folder at a time, other folders beside it. A folder removed or renamed
+over while a program holds it has no link: its getattr is answered from the tree,
+for it has no name to be lent by and the server no longer has it. The guest kernel is trusted with a name or an attribute only if, at the
+reply, the grant over the node is still held and the node was taken under it.
+
+**Nothing holds a lent folder while it waits for the server to be ready.** A
+request the server puts off ends its crossing and is made again as a new one,
+decided again: what it waits for may be a folder lent to the holder itself,
+asked for before the crossing and given after it. A request of which a call has
+already run cannot be made again (LINK's LOOKUP, the CLOSE of a file made by
+name): its crossing is kept but names nothing (`Event::Ran`), so the folder can
+go back while it waits where it is, and a successor of the worker still sends it
+to the server. A request the server may
+still be running keeps its crossing until its answer is known. However long it
+takes, a put-off call is not given up, as by a hard mount; a signal ends one
+that did not run.
+
+**The guest's disk is full** (blocks, inodes or quota). Each change is one
+entry of the holder's log, and one place writes it: when there is no room the
+entry is not made, every grant is given back, and the call waits until the
+server has the log and then goes to it. No program is told: ENOSPC is the
+volume's to say. No grant is asked for while the log cannot take the longest
+entry, so the mount works as plain NFS until there is room. What the log holds
+stays and is sent. The owner id and boot number are written over themselves; a
+worker that finds no block for them starts anyway, and the mount is plain NFS:
+it says no HELLO and borrows nothing until both are on disk (tried every second,
+said and counted as `boot_unrecorded_total`). A number the server heard is thus
+never taken again by a later mount. What an earlier boot logged waits too.
+The two names of a log, its owner and boot files, are synced with their folder
+when a worker takes the log up (never per call): under another owner or an older
+boot number the server would refuse what the log still has to send. An emptied
+owner file is read back from the log.
+
+**An id set aside is remembered until the server has its grants back.** It is
+written beside the new id in the owner file, in one write. A successor of the
+worker says HELLO under it first, learns its grants from the answer and releases
+them: the NFS client that carries the id lives on, so nothing else ends them
+until whoever waits has sat out a lease.
 
 A lock on an owned file is the holder's alone: nobody else can hold one that
 conflicts, because their open recalls the grant first. Adoption hands the
-opens and locks to the server before the grant goes.
+opens and locks to the server before the grant goes. A lock through an open the
+server has is the server's, so it gives the grant back; after that no folder
+above that file is asked for while the open lives, so that a program that keeps
+such an open (a log daemon) has plain NFS speed there and no hand-over per call.
+When a folder that may be asked for is due is
+[`asks`](crates/kernels/src/ownership/asks.rs): once in five seconds unless a
+grant has been given back since, and none for five seconds after one given back
+for the holder's own call. The client and the model's fair runs both call it.
+The client queues a due folder until it can be sent, and puts it to the same
+pause again then: one queued before such a give-back is dropped.
+
+**Which folder a grant is of.** GRANT is asked with a folder's handle, and the
+answer names the lent folder, that one or one above it, by the fileids from the
+export root. The file system gives a fileid to a new object once the old one is
+gone, while a client may still know the old one, so a fileid names nothing
+alone: the client takes its own chain of the handle it asked with and requires
+every fileid down to the lent folder to agree. A grant of no folder it knows is
+given back at once, as one recalled that is not held.
 
 **The small kernels.** [`redo`](crates/kernels/src/ownership/redo.rs): where a
-batch of name entries ends and what a repeat does with each after a restart;
-the mark, which only moves forward; what is left of keeping an open file whose
+batch of name entries ends, and where a holder's repeat stands after a restart
+and what it does with each;
+the mark, which only moves forward, but for the one cut after a restart (below);
+what is left of keeping an open file whose
 last name goes; what to do with an id that has no place.
 [`valid`](crates/kernels/src/ownership/valid.rs): how much of the server's copy
 of a file with unsent changes still counts, computed from the log.
 [`parents`](crates/kernels/src/ownership/parents.rs): a file's folder is
-remembered only while it has one name; otherwise everything lent is taken back.
+remembered only while it has one name; otherwise every grant that may hold it
+is taken back. It also says where a request still running counts as being after
+a change of names.
 Where an owner may change a file is a second memory, per owner and grant: the
 folders its log made, moved or linked it in, or its own LOOKUP found it in. A
-file with two names is written there and nowhere else; after a restart the
-holder is told to look it up once.
+file with two names is written there and nowhere else. The newest two are kept.
+
+When the server knows no folder for a file it runs nothing and answers
+`Unplaced`; the holder looks the file up
+([`host.rs`](crates/client/src/mount/own/host.rs)): by the names it knows and
+those later entries take, then by reading every folder it knows the file to be
+in. It does not ask for a listing of its own, which goes with a grant and with
+any node dropped from it. No answer from the server, or an answer of
+`Unplaced` again after it was found, waits and asks again. Only a file that is
+in none of those folders is given up: something removed it past the log. Its
+change is sent as a change of nothing, so the rest of the log runs, and only
+that file is lost: its open files answer `EIO` at the next write, `fsync` or
+`close`, as after a lapsed lease. A write or `setattr` of a file that is gone is
+answered `Unplaced` by the server, not refused.
+
+**A loss takes only what it touched**, as Linux's NFS client reports a failed
+write on its own file. Of the opens made before it, those fail whose file, or
+folder, had a change the server does not hold, and those holding a lock the
+server does not have (answered here, or not yet adopted). Every other goes on;
+one answered here is given to the server at its next use, as after any grant
+that went. A `fsync` waiting when the loss came fails only for such a file or
+folder. Where it cannot be known, everything open is taken: the server is short
+of what it had made durable, or a change in the log cannot be read. Also lost:
+a file made here whose handle was never heard, and every earlier open when the
+worker died between the loss and sparing them.
+
+**A lost change of a closed file is told later, once** (Linux's rule for a
+failed write back). Each file with a change the server does not hold when it is
+lost, whichever way, is marked in its node record. The next `fsync` of the
+file, through any open, or the next `close` of one that may write, answers `EIO`
+once, also one opened after the loss; a `close` or `fsync` that fails on an open
+the loss took counts as that. A reader's `close` does not take it. A folder
+whose names a lost change made, moved or removed is marked too, and its `fsync`
+answers `EIO` once; so is the folder of a file the server never named, which
+there may be nothing to open again. After a loss, an `fsync` asked from then on
+fails only by these marks.
+The record of a marked file or folder is kept though the
+guest kernel forgets it, until the error is told, so a later lookup of the same
+object hears it. Marks nobody asks for stay, and a full table of records fails
+a call with `ENFILE`.
 
 The wiring must provide: the volume sync a `Flush` asks for; every request of a
 non-holder through the server; a mark per owner, written after each batch of
 name entries, on a file system that keeps metadata operations in order; the
-folders above every file handle; room on the volume for one cap per holder; a
+folders above every file handle; the free room of the volume at each GRANT; a
 HELLO that closes its owner's older connections, and replies of a closed
 connection dropped; and an owner identity drawn at random.
 
@@ -2097,6 +2357,64 @@ writes no ownership table, and after a restart a log is saved as far as the
 larger of the table and the mark say, except after a failed flush, where the
 table's word stands.
 
+The mark also lists the room of each of the owner's grants ("The room of a
+grant") as a restarted server is to keep it: what is left of it, and what every
+change past `saved` took of it, since the holder sends each of those again and
+each is then taken from it. The kernel keeps two figures for each grant that a
+change took from (`Server::taken`): what was taken up to the position of the
+last flush asked for, and past it. A change leaves its grant's room and joins
+the second in the same step that counts it as run (`room::charged`); asking for
+a flush moves the second into the first (`room::cut_flush`); and a finished
+flush forgets the first (`room::saved`). A holder that never asks for a SYNC
+therefore grows nothing: there is a row a grant at most. A log saved short of
+the last flush asked for is given both figures, which may keep more than is
+needed and never less. The flush writes the list with `saved`
+(`room::listing`) and, where SYNC then tops a grant up, once more in place of a
+table write; the other writes of the mark keep the list as it is. The table
+says the same of each grant, against how far the table says its log is saved.
+The mark has one fixed length, set when its file is made, so no later write
+needs a block: 936 bytes, which fits one block of 1 KiB, as a volume under
+512 MiB is made with.
+
+| what | on disk when | a restart takes |
+|---|---|---|
+| grants, logs, grant numbers | the step that changes them, in the table | the table |
+| how far a log ran (`position`) | before each batch of name entries, in the mark | the mark |
+| how far it is saved (`saved`) | before SYNC is answered, in the mark | the larger of mark and table |
+| room of a grant at `saved` | before SYNC is answered, in the mark | the mark; the table for a grant the mark does not list |
+
+So a restarted server keeps what the mark listed (`room::rooms_reloaded`,
+Verus), which is never less than what it kept before plus what it will take
+again (Verus: a change that runs never lowers what a restart is given until it
+is saved, and a save loses nothing of it). A holder that wrote alone while the
+server was down, or before it heard of the restart, is therefore covered, on a
+full volume too, and after a power cut, where what is sent again takes disk
+again. Until those changes have run, the server keeps more than is needed by
+what they took, where their blocks were already written out; plain writers of a
+full volume wait that long. The holder keeps the room it was told through the
+restart. A server says it restarted to every HELLO of an owner whose log it
+read from its disk (`Reply::Greeted`, Verus).
+
+A SYNC whose write of the room into the mark fails is reported, answered with
+the error, and what it took from the table (other owners' flushes among it) is
+still run.
+The table and the marks have one version number; a volume with another is
+refused at start.
+
+**After a crash.** A guest that crashed may have lost the end of its log, which
+is never flushed, so the mark of a restarted server can speak of changes nobody
+has, at positions new work will take. HELLO says where the holder's log ends,
+and before anything is repeated the stored mark is taken back to that, never
+past what is saved, and synced (`redo::cut`). A new boot is greeted only once
+all the server applied is durable, so the holder takes that position as it is
+and waits for no handle of a create at or before it (`holder::waits`). Nor does
+it wait for one the server answers as taken without giving
+(`holder::never_named`): the object has gone, and no later answer would have it.
+A HELLO or GRANT that answers short of what the holder already had as durable
+means the server's disk or table went back, and is a loss
+(`holder::rolled_back`). Of the logs set aside after losses only the latest is
+kept.
+
 **Who may be lent a folder.** Under a grant no permission is asked, so the
 server lends only where plain NFS already takes the client's ids as claimed:
 an export with neither root squash nor a forced identity
@@ -2108,7 +2426,16 @@ they had not sent.
 **What lending costs the others.** While any owner is connected, a plain
 request is placed: its object's chain of folders is kept
 ([`parents.rs`](crates/glidenfs/src/owner/parents.rs)) and all of it is dropped
-when anything is renamed, linked or removed. Only a folder has
+when anything is renamed, linked or removed. A request that is still running is
+another matter: a chain it read before the change may now be wrong
+([`parents::running_at`](crates/kernels/src/ownership/parents.rs), Verus). Only
+a change that may move a folder makes every such chain count as anywhere, so
+that nothing is lent: a RENAME of a folder, by a plain request or a holder's
+log. Any other change of a name unplaces only the chains that end in that file,
+and not those of the RENAME or REMOVE that changes it: what it has its hands on
+stays in the folders it claims. Whether a RENAME moved a folder is told again
+once it has run, while State reserves both names, since another request may have
+changed what a name shows after it was looked at. Only a folder has
 anything below it, so removing or renaming another object takes no lent folder
 with it: it is claimed as touched, not moved. A name may show something else
 between being read and being claimed, so a remove or rename that finds one was
@@ -2118,8 +2445,58 @@ asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
 whether anything is in the way (`server::clear`, proven to be what a step would
 answer) and takes no lock that another such request holds but to note itself as
 running. GRANT holds the copy to itself while it decides, so it has either seen
-a request or the request sees the grant. Only a conflict, or an object whose
+a request or the request sees the grant. One of the client that asks does not bar the
+grant (`server::bars`): it would run under the grant just as well, and a client
+working in a folder would otherwise refuse itself every time. Which owner a client
+is comes from its HELLO and outlives the connection that said it
+(`Table::owner_of`): a holder's plain request that reaches the server between a
+closed ownership connection and the next HELLO is still its own, and takes
+nothing back. Were it a stranger's, the holder would take its own folder from
+itself and be refused it for `COOL_MS` after every reconnect. That request may
+not have run when the grant arrives. The holder has it as a request at the
+server (`crossings`), so it does not ask while one is under the folder, what
+depends on it waits, the grant is not given back before it is done, and until
+then a listing is the server's and no attribute read is kept
+(`holder::changing`). Only a conflict, or an object whose
 chain is not kept, goes to the table or to a thread that may wait.
+
+**A file with no known folder** has several names (hard links: a pnpm store,
+`cp -al`, `git clone --local`) or a folder no longer remembered (more than
+262,144 files, `parents::FILES`). A plain request on one, a GETATTR included,
+takes back the grants whose folder may hold it
+([`parents::places`](crates/kernels/src/ownership/parents.rs), Verus:
+`no_owner_left`), told by an index of the inodes under each lent folder
+([`index.rs`](crates/glidenfs/src/owner/index.rs)). A grant without a complete
+index is taken back as if the file were in it.
+
+* **When.** No walk until the volume is first asked about such a file; that
+  request is as without indexes. After it, a grant's folder is walked once, the
+  first 16,384 names before GRANT is answered and as many each second after.
+  Until a walk ends the grant is taken back, so a large folder under steady
+  traffic on such files may never be indexed.
+* **Cost.** A walk reads each folder's names (`getdents`); only a folder is
+  looked up and opened, no other file.
+* **Memory.** At most 229,376 inodes a grant (2,359,312 bytes) and 1,835,008
+  over all grants of an export (8 full indexes, 18,874,496 bytes of full
+  tables), of which one sandbox has at most half
+  ([`parents::index_room`](crates/kernels/src/ownership/parents.rs), Verus),
+  whatever the number of grants. Past any of them the grant has no index for as
+  long as it is lent, is taken back as if the file were in it, and
+  `index_refused` counts it. Small folders cost little, so a sandbox holding
+  many does not use up the others' share; two sandboxes can use up all of it.
+* **Upkeep.** The holder's log adds what it makes, links, moves and keeps, and
+  removes a last name taken. A plain request of the holder's that gives a name
+  in a folder under a grant (in any folder, if the folder cannot be placed), or
+  a folder its log moves during the walk, gives that index up for good.
+* **Order.** An index rules a grant out only once its walk has ended, so the
+  holder's first reach of a file cannot overlap a plain request admitted
+  without recall: a file the index lacks is not under the folder.
+* **Checked.** What an index answers is [`parents::answer`](crates/kernels/src/ownership/parents.rs)
+  (Verus), and the model takes every answer it can give with the folder's files
+  listed. That a complete index does list them is tested, not proven:
+  walk steps with the log applied between a step's read and its end.
+* **What stays.** While such a request runs, no new folder is lent. Each asks
+  the table, not the copy of the grants, while another owner holds one.
 
 **What an APPLY looks up.** An object found to lie under the folder lent is kept
 for its owner ([`kept.rs`](crates/glidenfs/src/owner/kept.rs)), at most 64,
@@ -2133,16 +2510,135 @@ until a name in the folder moves or goes or the grant ends.
   file the server cannot place, the user's own permission is asked, and no
   other owner may hold a grant. A page asked again changes nothing.
 * RENEW keeps the owner known and names the grants wanted back and the gone.
+  It takes one step of the table for the whole list, and none where no number
+  in it is live.
+* The server keeps `id -> object` for a create only while what it has applied
+  is within `WINDOW` = 256 log positions past it, and drops it by position as
+  entries run ([`window`](crates/kernels/src/ownership/window.rs), Verus). The
+  holder names the object by its handle once it has read the create's reply
+  (from the server instance that answers now) or the create is durable, by its
+  id only at a position within the window, and otherwise waits for the reply.
+  So a call that can still run never finds its id gone, and no message says
+  what may be forgotten. The wait is for one reply of its own. ADOPT names what
+  was made by handle; the files kept deleted stay by id.
+* The most the ids of all logs can take is `MAX_LOGS` (4,096) x `WINDOW` x
+  96 bytes (asserted in
+  [`applied.rs`](crates/glidenfs/src/owner/applied.rs)). No budget is shared between logs, and no CREATE is refused for
+  another's.
+
+  | `WINDOW` | most memory for ids |
+  |---|---|
+  | 256 | 96 MiB |
+  | 1,024 | 384 MiB |
+  | 4,096 | 1,536 MiB |
+
+**Recovery after a server restart keeps nothing on the server.** Every owner
+recovers at once; none waits for another.
+
+* HELLO answers the server's instance (random, not stored; a new one means
+  handles of creates not yet durable are forgotten) and, for a log read from
+  disk, the position of its saved mark, cut at the first HELLO as
+  `redo::cut` says.
+* The holder asks for the handles it lacks with FIND: at most 1,024 objects a
+  page, each with the places it may be found under the lent folders. It is
+  looked up only inside folders lent to the caller, and a handle the holder had
+  is taken only for a file or folder the log marked as its own. A file a
+  looked-at name shows is remembered there; nothing else is kept after the
+  reply.
+* The holder works out its repeat from that mark and its own log
+  (`redo::repeat`, then `redo::step` for each entry it sends) and each APPLY
+  says what to do with it: run it, skip it, look first, or run it if its object
+  is still there. A skipped change's room is counted as if it ran. The hints are
+  the client's, and act only inside its own lent folder: coverage, permission and
+  room are checked as for any APPLY, so a false one loses or repeats only that
+  holder's own changes. A change
+  found done still counts in the batch since the mark (`redo::batches`), or a
+  second restart would make a later one again.
+* The ownership model's restart runs that step at the holder and then the
+  server's apply, with a successor worker and a second restart part way
+  through.
+* A call from a client that has said no HELLO on the connection is refused
+  STALE_CLIENTID.
 * META lists a lent folder in pages, a folder before what is in it.
 * RELEASE answers the lent folder's change attribute.
 * A file removed while open keeps a hidden name. ADOPT makes it an ordinary
   open; the name goes once its owner holds no grant and nobody has the file
-  open (looked at once a second after a grant ends, and after a restart).
+  open (looked at once a second after a grant ends, and after a restart;
+  the decision is `ownership::forgets`, and what is open is asked only with
+  the owner's log held and no grant seen, so an ADOPT cannot slip between).
 * An owner whose client has lapsed is ended after a day of silence, and the
   longest silent past 128 of them
   ([`expiry`](crates/kernels/src/ownership/expiry.rs), Verus).
-* The room a grant sets aside is taken off the free space and inodes that other
-  clients read, and their writes meet NOSPC that much sooner.
+* The room kept for a grant ([`room`](crates/kernels/src/ownership/room.rs),
+  Verus) is taken off the free space and inodes that other clients read.
+
+**The room of a grant.** What a holder answers alone must still find disk when
+it arrives, or its log could never run. So a grant is given room, in blocks and
+inodes of the file system: a share (the cap of data, and the cap of entries at
+what the dearest takes: 434 MiB and 20,000 inodes), or half of what is free and
+not kept for another grant where that is less, or none where the half is below
+4 MiB. Every grant has its own,
+a second one of the same owner too. No plain request may take it, the holder's
+own included: only a change of the log does, and then that much less is kept.
+Holder and server count a change with one function (`room::takes`): the blocks
+a write touches and its extent tree, a new name's growth of its folder, a new
+folder's block. A GRANT and every plain request leave two blocks and two
+inodes over (`room::OWN`) for what the server makes beside a grant: the folder
+of hidden names and an owner's mark file.
+
+**A change past the room is not run.** A holder is not trusted to keep to what
+it was told: one that does not would fill disk kept for other grants. APPLY
+tells the kernel what the change takes, and one that takes more than its grant
+has left is answered NOSPC, ends the owner like any change that cannot run, and
+is counted (`owner_apply_over_room`; `Reply::NoRoom`, `room::fits_room`). A
+holder that keeps to its room is never refused: what it may still spend and
+what its changes not yet run take are together no more than the server has
+left (`room::a_covered_change_fits`, Verus; the model runs the same check and
+fails if a holder is refused).
+
+**Room comes back with each SYNC.** What a change took is gone from the grant's
+room once it ran, on both sides. Before SYNC is answered, the server sets aside
+room again for each grant with less than half a share left
+(`room::topped`, Verus: up to the share, within the same halves as a GRANT,
+nothing for a grant wanted back), writes the owner's mark, and only then says
+what it keeps for every grant of the owner and how far the log had run when it counted.
+The holder takes that, less what it logged past that point
+(`Event::Roomed`, Verus), and never invents room. A change the grant has no
+room for while changes are unsent waits for them; only when the server has all
+and there is still no room, as on a short volume, does the grant go back and
+the change go to the server like any plain request. Overwriting a block takes
+room like writing it first: neither side tracks which blocks are allocated,
+and the next SYNC returns it. A grant that went back under a program that
+holds locks through an open the server then has is not borrowed again while
+that open lives.
+
+**A short volume.** A plain request that the volume holds, but not beside what
+is kept, waits (NFS4ERR_DELAY) while every grant is asked back, all at once;
+it gets NOSPC only when the volume has no room for it whatever is given back
+(`room::plain`, Verus). The holder's own plain requests are no different: it
+has given back every grant over what it asks for before it asks, so none of
+its grants waits for the request, and it can give back the rest. The server
+asks by the access of a folder that is not known (`Event::Access`), so that the
+same rules end a holder that does not answer: the wait is the longest of one
+hand-over among the holders, not their sum. A holder that answers takes a
+round trip and the sending of its unsent log; one that has lapsed ends at
+once; one that renews and does nothing is ended within two leases (the holder
+that asks is not ended for its own request: only its own calls wait on it); one that
+keeps moving, within six ("When an owner's grants end"). Nothing is lent again
+at once: the whole volume counts as contended for 30 s after the last such
+request asked, and no grant is made while it is remembered as waiting, up to a
+lease after. After that a grant takes at most half of what is free, so only a
+writer that needs more than the other half asks for it back again, and each
+time it goes on. A holder loses nothing by being asked: its log runs from the
+room kept for it before the grant ends. Each retry of a waiting request takes
+one step of the table for each grant, up to 1,025, each of which walks the
+grants and logs, under the table's lock.
+
+What the function
+says of ext4 is assumed, not proven. Only a writer on the server's own disk,
+past glidenfs, can then leave a logged change no room: it is tried again, and
+if somebody waits for the folder the owner becomes overdue, which the server's
+line gives as the reason.
 
 In a Firecracker guest the holder's generation is `vm_generation_counter` in
 the VMClock page (`/dev/vmclock0`, mapped read-only). On the 6.1.167 guest
@@ -2155,19 +2651,302 @@ before its address is changed, so a changed counter stops every local answer
 and every send until the platform says which this is. The one that slept keeps
 what it has and renews before it answers alone; a copy takes a new id.
 
-## Client FUSE transport (not wired)
+The counter is loaded again inside the holder's lock before each local answer,
+and compared before each record is written to the server. The platform speaks
+through [`Platform`](crates/client/src/platform.rs), which the process holding
+the mount takes before it supervises: `prepare_sleep(patience)` and
+`woke(copy)` write a word into a page of the memory file, on which a worker's
+thread sleeps (a futex). A word a dead worker had not finished is its
+successor's, and a sleep stands, in every worker and link, until `woke`. The
+server lends a sleeper nothing until WOKE, or a HELLO from a later boot number
+than the one it slept in: a sandbox booted or mounted again says no WOKE. A
+changed counter with no word for 5 s is a copy. The guest kernel is told to
+forget every node when the link first sees the counter moved, and again when
+the holder is told, so what it cached before the stop goes. The one who mounts says which machine this is
+(`mount::Snapshots`): `Told(/dev/vmclock0)`, or `Never` for one that is never
+snapshotted. A mount that is `Told` and cannot read the page says so in one
+line and borrows no folder.
+
+A copy also starts with the original's NFS session and client name, so while the
+word is out every new NFS call waits (at most 10 s), and a copy takes a random
+client name, kept in the ring's folder, and a new session before its next call.
+A call out when the snapshot was taken is never sent on the original's session
+again, so it cannot be answered from that session's reply cache: one that may be
+made twice is made anew on the copy's session, and any other fails to its caller
+and is counted (`abandoned_total`).
+
+The NFS client's counts ([`Counts`](crates/client/src/nfs/mod.rs)) are read in
+its log: the line that tells of one carries its total, `<name>_total=N`.
+
+### What a holder answers that the server could refuse
+
+A change a holder has answered and the server then refuses ends its log, so
+every refusal must be stopped before the holder answers. What depends only on
+the change and fixed facts of the volume is one function,
+[`Change::refused`](crates/wire/src/owner/refused.rs), asked by the holder
+before it logs (`mount/own/change.rs`, the one place) and by the server before
+it runs (`volume/entry.rs`). It matches every kind of change by name: a new
+kind does not compile until it has a row here.
+
+| The server would refuse | Who stops it |
+|---|---|
+| a user or group id outside the volume's (chown, create) | `Change::refused`; the grant says how many ids there are |
+| a new name that is `.`, `..`, has `/` or NUL, is empty or too long, or starts with the server's private prefix | `Change::refused`, the check plain NFS names go through |
+| a symlink target too long; a size past the largest file; a size change of what is no file; too many links | the holder (`mount/own/names.rs`, `data.rs`) |
+| EEXIST, ENOENT, ENOTDIR, EISDIR, ENOTEMPTY | the holder, from its copy of the folder |
+| permission, supplementary groups, who may chown, a chmod of a symlink, a rename into its own subtree | the guest kernel (`default_permissions`); the server applies as itself |
+| ids rewritten by root squash or `identity=` | such an export lends nothing (`identity::lends`) |
+| no space or quota | the room a grant reserves; a quota shared with other writers can still beat it |
+
+**Deleted files still open** have a hidden name the server keeps, at most
+40,000 for one owner (`KEPT_MOST`). A GRANT says how many are free, counted
+after the position it gives, and the holder takes off those its log keeps past
+that position (`ownership::holder`). Each change that would keep one uses one;
+with none left it goes to the server, its grants given back first, as with a
+full grant. The server still refuses one past its count.
+
+## The client's mount
+
+**A worker that serves the mount may die at any instant, so nothing it alone
+knows matters.** A change in a lent folder happens when its entry is whole in the
+log on disk, and everything else a successor needs is in a memory file that the
+[supervisor](crates/client/src/supervisor.rs) keeps. Whatever is only in the
+worker's memory is rebuilt from those two and from the server.
+
+| Part | What it holds | Where |
+|---|---|---|
+| [`mount/`](crates/client/src/mount/mod.rs) | each request of the guest kernel: put to the holder's kernel, then answered by the server or here ([`own/`](crates/client/src/mount/own/mod.rs)) | memory |
+| [`kept/`](crates/client/src/kept/mod.rs) | what outlives a worker: the holder, the node records, the NFS session, opens and locks | memory file |
+| [`ring/`](crates/client/src/ring/mod.rs) | the log of changes not yet durable at the server | the guest's disk |
+| [`tree/`](crates/client/src/tree/mod.rs) | the objects the guest kernel knows: ids, names, attributes with the log laid over them | records kept, names in memory |
+| [`holder/`](crates/client/src/holder/mod.rs) | the ownership kernels over `kept/` and `ring/` | |
+| [`link/`](crates/client/src/link/mod.rs) | the line to the server that sends the log | memory |
+
+A request takes one of two ways. **A file that is not lent** goes to the server:
+data is written stable, and the kernel may trust no name or attribute. **In a
+lent folder** the answer comes from the tree and a change is an entry of the
+log, sent later by the link.
+
+**Inode numbers are the server's**, so one file has one number in every
+sandbox and `stat` of a file changed elsewhere converges. The holder of a
+lent folder makes an object before the server has it, so it shows a number of
+its own (2^52 and up, never an ext4 one) until the server's answer is laid over
+it. While a program holds the file open its number does not move: programs
+take a number for the file it names (SQLite shares its locks by it). A folder
+takes the server's number at once, since a grant is found by folder numbers
+(`tree::Tree::refresh`).
+A file made in a lent folder therefore changes number once after it is closed:
+`tail -F` of one sees it replaced, and prints it again from the start.
+
+A call that has to wait (for the server, for the log to be durable, for a lock)
+is parked: it holds no reader, slot or worker, and is made again, and decided
+again, when what it waits for may have come.
+
+**Telling the kernel to forget** can write dirty pages back, which sends WRITE
+to this same mount, so the thread that answers never does it. One thread drops
+kept listings. Four drop a file's pages around a lock held at the server, with
+the lock call parked meanwhile: after the lock is had and before the program
+hears of it, and before the server hears an unlock or a read lock
+([`pages.rs`](crates/client/src/mount/pages.rs)). From then on only a kill ends
+the call's wait, so no lock is left behind that the program does not know of.
+
+**A lock is let go, and a lent folder given back, only once the writes are
+answered.** Telling the kernel to forget does not wait for a page it is already
+writing back: FUSE ends a page's writeback when it has copied it for the
+request. `fsync` waits for the requests but takes the file's inode lock, which
+the very call that needs the give-back may hold. So the wait takes no lock
+([`syncer.rs`](crates/client/src/syncer.rs)): `syncfs` of the mount starts the
+writeback of every dirty page, then `WritebackTmp` in `/proc/meminfo`, which
+counts the pages of every unanswered FUSE write, is waited for to be 0. The
+supervisor makes the `syncfs`, asked over a socket, because opening the mount's
+folder is a request and a worker waiting on its own cannot be killed. The
+requests of that open are answered by the worker and reach no server. They are
+known by the id of the supervisor's thread, only while that sync is out: Linux
+gives the id of an ended thread to another, which may be a program's.
+
+For a file that is not lent it is waited for before every lock call but one for
+a write lock: an unlock, and a read lock, also a first one with nothing held, as
+the Linux NFS client writes out before it takes or lets go a lock. For a lent
+file, only before a write lock is let go or made weaker. A grant that is going back, whoever asked (the
+server, a call of this mount that goes past it, a grant with no room left, a
+full disk), is marked recalled by the holder's kernel at once, and stays held
+until the kernel is told it is drained: the link asks for that (`Due::Drain`),
+and the mount waits as above if a file under it is open for writing. A file
+closed but still mapped is still open. A grant with no file open under it waits
+for nothing and is not asked: every page was written before its last close or
+unmapping. Meanwhile every other call under it waits,
+and what the guest kernel still holds is answered and logged under it, so it is
+sent before the RETURN: a page written back, and a change of length of a file
+something has open, for which the kernel holds that file's write backs. A
+`close` (FLUSH) is answered too, and every call of the thread that makes the
+`syncfs` (the `getattr` of the mount's folder, which a grant may be over): what
+is waited for needs them.
+
+That wait is given up, and the write follows its grant to the server, only when
+it cannot be answered here: the grant or the disk has no room for it, or a change
+of length of an open file reaches past the grant. It is counted and logged
+(`given_back_behind_total`).
+
+| Failure | What happens |
+|---|---|
+| A write failed | it is answered: the program's `fsync` or `close` says it |
+| The writeback cannot be started (no supervisor, the mount gone from its target or another mounted over it) | the unlock fails with EIO, the lock still held; a grant is not given back, tried again each second, counted (`recall_waits_total`) and logged |
+| Writes stay out | the wait goes on, said and counted every 10 s; the grant is not given back. Another FUSE file system that answers no write holds it up too |
+| A write back cannot be answered here | the grant goes back without the wait and the page reaches the server after it: counted and logged |
+| The worker dies meanwhile | its successor is asked to drain again |
+
+**Who holds which lock.** Taken in this order, never the other way.
+
+1. The link's `talk`: what is out on the connection.
+2. The owner's one lock ([`owner.rs`](crates/client/src/owner.rs)): holder, log,
+   tree and parked calls. Nothing under it touches the network.
+3. Inside that, the lock of the kept NFS records, and the mount's `opens`.
+
+The mount's `programs` (who holds and who waits for a lock) is taken after the
+owner's lock and before the kept records'. The mount's other maps (`notes`,
+`listings`, `asked`) are leaves. `filling` is
+held while one lent folder's names are read from the server, so that two calls
+do not read them twice; it is the one lock held over the network.
+
+**Access times** move as on the Linux NFS client (6.12). Neither kernel client
+moves an atime itself (`S_NOATIME`: `fs/nfs/inode.c`, `nfs_fhget`;
+`fs/fuse/inode.c`, `fuse_iget`). The server's volume does, by its `relatime`
+(after mtime or ctime passes it, or when it is more than 24 h old;
+`fs/inode.c`, `relatime_need_update`), when a READ reaches it. A read answered
+from the guest's pages sends nothing and moves none. After a READ both kernels
+mark the atime stale (`nfs4_read_done`, `fuse_invalidate_atime`), so the next
+`stat` asks. No call is added to a read.
+
+In a lent folder such a READ reaches the server too. If the server then held
+every change of the file, the tree shows the atime moved up to the last of them
+(mtime, ctime): the server's is that or later, so it does not go backwards when
+the grant goes. This is a note in the client's memory: nothing is logged or
+sent, because setting an atime would move the ctime. So a lent mount shows no
+move for a file with a change still on its way, nor for the day-old rule, until
+the grant goes. A read of bytes only the holder has reaches no server and moves
+none. Listing a lent folder does not move its atime there.
+
+The mount takes no `noatime` option. As on the Linux NFS client, a `noatime`
+remount cannot stop the server from moving atime; it only stops the NFS client
+asking for it again (`nfs_getattr`), and FUSE has no such step, so a `stat`
+here still shows the server's.
+
+**Record locks** answer as the Linux NFS client does, whose own kernel keeps
+them for the programs of one machine; here the mount does
+([`waits.rs`](crates/client/src/mount/waits.rs)).
+
+- An owner's locks of a file are one set under every open: a lock or unlock
+  through one open cuts the same bytes from what the others record. An unlock
+  cuts the others first and its own open last, so a successor that makes a
+  request again finds the cut unfinished. A lock is recorded under its own open
+  first: if another open's record then cannot be cut, or in a lent folder has
+  to wait for a grant going back, the program has the lock and that is logged
+  and counted (`uncut_total`), by one rule for both (`Client::lock_had`). The
+  extra record stays until an unlock cuts it.
+- F_GETLK asks the mount's own holders first, then the server. It names the
+  lowest lock in the way, touching runs of one kind joined, with the process
+  that took it. Another sandbox's lock has pid 0, as on Linux, and so does one
+  taken before a restart of the client's worker. For a file that is not lent,
+  neither it nor a waiting F_SETLKW takes the owner's lock.
+- F_SETLKW fails with EDEADLK where the wait would close a circle of this
+  mount's owners. A circle through another sandbox is not seen, as on Linux.
+  `flock` waits are not looked into. A circle of OFD locks alone is refused
+  too, where Linux waits: the kernel's request does not say which it is.
+- A `close` does not fail because another thread of the process, closing its
+  own open at once, already took the lock's stateid with it.
+
+**What this mount does not do**, though the Linux NFS client does:
+
+- **A file handle does not outlive its mount.** `open_by_handle_at` finds a
+  file the guest kernel has forgotten (`FUSE_EXPORT_SUPPORT`: a LOOKUP of `.`
+  by node id, answered as GETATTR is, lent folder or not), and after a lent
+  folder went back. It answers `ESTALE` after an unmount and mount, where the
+  Linux client opens the file (a limit that stands, xfstests generic/477), and
+  once the node is no longer known: a FUSE
+  handle holds 96 bits, too few for the server's 128-bit filehandle, so it
+  names the client's node. The handle's generation is 32 bits: of the mount's
+  name, with bits of the server's filehandle for a node the server named. A
+  handle of another mount, export or earlier mount that names a node id used
+  here opens that node's file with a chance of about 1 in 2^32. The ids of
+  nodes made in a lent folder repeat after 1,024 losses in one mount, and a
+  handle from that far back can open another file. At most
+  8,192 forgotten nodes are kept
+  ([`KEPT_MOST`](crates/client/src/tree/mod.rs)); past that all unused ones are
+  dropped and their handles are `ESTALE`. A kept node with a ten-byte name
+  holds 1,190 bytes of the guest's heap with 8,192 kept (756 with 7,168, before
+  the hash tables double) and a 408-byte record of the memory file: 13 MB at
+  the limit. Counted by allocating the tree's own field types (Rust, x86-64),
+  not in a running mount.
+- **A lent file's ctime is not the one others see.** The holder stamps a change
+  with its own clock; the server gives its file the change's mtime, but no
+  process can set a ctime, so the file's ctime there is when the change ran.
+  The holder shows that too once the folder is given back: the ctime then moves
+  once, without a new change. Size and mtime are the closer's. A file made in
+  a lent folder and still open also keeps its own inode number here (above). A
+  folder made there changes number when the server's answer is laid over it,
+  also while a program is inside it.
+- **Locks are not listed in `/proc/locks`.** The client takes `flock` and
+  `fcntl` locks itself, so that they hold against other sandboxes, and the
+  guest's kernel keeps no record of its own. `/proc/locks` lists only locks
+  the kernel holds (`fs/locks.c`, `locks_insert_global_locks`), and FUSE
+  either sends a lock to its server or holds it locally, never both
+  (`fs/fuse/file.c`, `fuse_file_lock` and `fuse_file_flock`, Linux 6.12).
+  Listing them needs a guest kernel change.
+- **`close` does not wait for the lock it ends.** An OFD or `flock` lock
+  ends with its file description, and only the RELEASE the kernel then sends
+  says so; FUSE sends it in the background. So the client does not believe a
+  lock is in the way while a RELEASE of that file sent before the question is
+  unanswered (`Mount::closing`): F_GETLK and a lock that does not wait are
+  asked again. It looks for such a RELEASE before it looks for the lock: one
+  answered in between would otherwise leave an old answer believed. The kernel
+  hands requests out in order but to any of the reader threads, so a reader
+  holds a shared gate over its read and the note of a RELEASE, and the question
+  takes the gate alone before it looks (`Request::earlier_taken`): the readers
+  therefore wait for requests in `epoll`, not in `read`. One case remains. The
+  kernel holds a RELEASE back, unnumbered, while `max_background` (64)
+  background requests are out. It says a lock is held that is about to end,
+  never the reverse. Another sandbox
+  can see it too, until the CLOSE reaches the server.
+- **A mount put over this one.** With another file system mounted over the
+  target, the client cannot start the writeback of its own mount (`syncfs`
+  needs a file that is open for it). Then a lent file's unlock fails with `EIO`,
+  the lock still held, and a give-back waits until the lease is over (`syncfs`
+  would answer for the other file system: `EXDEV`). It is loud
+  (`recall_waits_total`, the log) and bounded by the lease, after which what was
+  not sent is lost and said; no `fsync` answer is broken by it. It takes a
+  mount the sandbox made itself.
+- **No swap file.** `swapon` of a file on the mount fails with `EINVAL`
+  ("swapfile has holes"): FUSE has no `swap_activate`, and its `bmap` answers 0
+  for a mount with no block device (`mm/page_io.c`,
+  `generic_swapfile_activate`; `fs/fuse/file.c`, `fuse_bmap`, Linux 6.12).
+
+**Holes of a lent file** take no blocks in `du`. The client counts a write's
+blocks until the server says (`tree/effect.rs`): exact for a file with no hole
+and for what is written past the end. In a file with holes it can be too high:
+a block written twice counts twice, and a cut does not take off the blocks cut,
+never past the length. It then falls when the server's figure is shown. Exact
+would need a map of each file's blocks, which the client does not keep.
+`fallocate` and hole punching are not offered. `SEEK_HOLE` and `SEEK_DATA` see one run of
+data, lent or not, as with the Linux client on NFSv4.1.
+
+## Client FUSE transport
 
 `crates/client` mounts `/dev/fuse` in one process and serves it from another,
 so the serving process can be killed at any instant and no program on the mount
 sees it. The parent keeps the device and a memory file; each request is read
-straight into a slot of that file, where a successor finds it. It has no file
-system behind it yet. `fuse::Call` and `fuse::reply` are the requests and
+straight into a slot of that file, where a successor finds it. [The
+mount](#the-clients-mount) is the file system on it. `fuse::Call` and `fuse::reply` are the requests and
 answers as values; `tests/calls.rs` sends each request through a real mount. `src/fuse/mod.rs` states the three conditions the kernel
 needs (pre-faulted, locked, not moved by compaction) and what a file system
 must keep elsewhere; `tests/restart.rs` kills the server 2,000 times under
 compaction (needs root).
 
-## Client NFS (not wired)
+A write that waits keeps its own buffer, so waiting writes use one 1 MiB buffer
+for each blocked thread and never more than the program itself holds in that
+write; there are at most 32,768 such buffers (`WAITING`, `fuse/slots.rs`), and
+reading stops if one cannot be locked.
+
+## Client NFS
 
 `crates/client/src/nfs` talks NFSv4.1 to our server only: no backchannel, no
 callbacks, no thread that waits for a lock. The XDR codec is the server's
@@ -2178,8 +2957,7 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   and sequence, so the server's reply cache makes the request run once.
 * **What must outlive a connection** (session, slot sequences, opens and locks)
   lives behind the caller's `Store`, and an open is changed only in one step
-  (`change_open`). The client keeps no written data: a caller compares the
-  verifiers of its writes and its commit.
+  (`change_open`). The client keeps no written data: every WRITE is stable.
 * **A request that must not run twice** is made through `Client::request`,
   named by the program's own request. Its bytes are written down before it is
   sent, and its slot is not reused until the caller drops the `Request`. A
@@ -2187,14 +2965,61 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   and sends the same bytes: the server answers from its cache. An open is
   written down before OPEN is sent; a successor closes one that has no reply
   and that nobody waits for.
+* **The client's name** at the server (co_ownerid) is the same for the life of
+  the mount. It is the log's owner id as the first worker found it, kept in the
+  memory that survives a worker: after a loss the log gets a new id, and a
+  client under a new name would be given none of its opens back after a server
+  restart. Its verifier is the mount's too: the next mount of the same log ends
+  whatever an earlier one left at the server. With one verifier for a whole
+  boot, one mount that died without its goodbye kept its session for good, and
+  every later unmount was refused NFS4ERR_CLIENTID_BUSY.
+* **An unmount** says goodbye only once the holder's link has an answer to
+  HELLO: only that says what an earlier boot was lent, which is given back
+  first. A server that answers nothing is given up as ever, to the lease.
+* **A lent folder's times** are the ones the volume keeps: each grant says the
+  oldest and newest second its file system holds, and a time set outside them
+  is the nearer of the two there, as it will be once given back.
 * **A server restart** gets a new session, and the opens and locks are
   reclaimed in grace. A request that may have run on the old server and is not
-  harmless to repeat answers `Indeterminate`. An open that cannot be reclaimed
-  is marked lost and counted.
+  harmless to repeat answers `Indeterminate`.
+* **A reclaim the server refuses** (NO_GRACE, RECLAIM_BAD, RECLAIM_CONFLICT: a
+  conflict ended the client, or this machine is a copy under a new name,
+  counted in `Counts::copies`) costs the locks and not the other opens
+  ([`reopen`](crates/kernels/src/reopen.rs), Verus). An open with a locked range
+  is marked lost and counted: another may have been given the range. An open
+  with none is opened again by its filehandle (CLAIM_FH, a new open, which
+  claims nothing) before its next use, not while the session is made, since the
+  server may first ask back a folder lent to this mount
+  (`Counts::reopened`). A file that is gone or may no longer be opened is
+  lost then. This is what Linux does after an expired lease. An open the
+  holder's own loss took (above) stays lost either way, locked or not.
 * **Revoked state** is announced by SEQUENCE's status flags: the client tests
   its stateids, marks the lost opens and frees what was revoked.
-* **Large reads and writes** are split over slots, each with its own TCP
-  connection. Sequential reads fetch ahead, from 128 KiB doubling to 4 MiB.
+* **One connection** carries every slot's calls, matched by xid (the owner
+  link has its own, so a client holds two; while one is replaced the server may
+  briefly count the old one too). There is no thread for it: of those waiting
+  for a reply one reads, leaves the others theirs and passes the reading on. A
+  sender whose socket is full reads meanwhile if nobody else does.
+* **When that connection fails**, every call out on it is unanswered, once, and
+  the next send opens one new connection. It fails when the reader gets no byte
+  for the route's `stall`, when a send makes no progress for as long, or when a
+  call has waited the client's patience: a slow call alone does not fail it
+  while others are answered, as nothing is sent again on the connection it is
+  on. The time for trying again runs from the failure, not from the send.
+* **Large reads and writes** are split over slots, so several parts are at the
+  server at once. Nothing is read ahead: the guest's kernel does that.
+* **An `O_APPEND` write** of a file the server has is APPEND, our own
+  operation (`OpCode::Append`, a number NFS does not use): WRITE without an
+  offset, so a WRITE at any offset is still only a WRITE. The server runs it as
+  `pwritev2(RWF_APPEND)`:
+  the kernel finds the end under the inode's lock, so no sandbox's append lands
+  over another's. NFS has no word for it, and a client that asked the length
+  first and wrote there lost appends to whoever wrote between. It is not
+  repeatable: a lost session with no reply, or a worker that died with one on
+  the way, fails it with `Indeterminate` rather than add the bytes twice. In a
+  lent folder the holder is the only writer and picks the offset itself. One
+  append over the server's `maxwrite` goes in parts; if the server takes one and
+  will not take the rest in time, the write is short, not failed.
 
 ## What would qualify a release?
 

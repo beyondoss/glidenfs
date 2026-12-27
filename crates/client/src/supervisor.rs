@@ -1,18 +1,22 @@
 //! The process that holds the mount: it starts the
-//! server, starts it again whenever it ends, and says so. It opens nothing on
-//! the mount.
+//! server, starts it again whenever it ends, and says so. The thread that does
+//! this opens nothing on the mount; others sync files for the server
+//! (`syncer.rs`).
 use crate::fuse::{self, Config, Device};
-use crate::log;
+use crate::{
+    log,
+    syncer::{self, Syncer},
+};
 use std::{
     collections::VecDeque,
     io,
-    path::Path,
     process::{Child, Command, ExitStatus},
     thread,
     time::{Duration, Instant},
 };
 
-/// A server that has not begun to serve by now is killed.
+/// A server that has not come up by now is killed. Only our own process is timed:
+/// one says it is up before it waits for the server.
 const START_LIMIT: Duration = Duration::from_secs(10);
 /// A server that dies sooner than this after it began did not work: something
 /// other than one request is killing them.
@@ -39,22 +43,29 @@ pub enum Event {
     Working,
 }
 
-/// Mount at `target` and keep a server running until the mount is unmounted.
+/// Keep a server of the mounted `device` running until it is unmounted.
 /// `worker` makes the command of a server, which finds the mount as
 /// [`Device::inherited`] and calls [`fuse::serve`].
 pub fn supervise(
-    target: &Path,
+    device: Device,
     config: Config,
     mut worker: impl FnMut() -> io::Result<Command>,
     mut report: impl FnMut(Event),
 ) -> io::Result<()> {
-    let device = fuse::attach(target, config)?;
+    let syncer = device.mounted.clone().map(Syncer::start).transpose()?;
+    let mut command = || {
+        let mut command = worker()?;
+        if let Some(syncer) = &syncer {
+            command.env(syncer::ADDRESS, syncer.name());
+        }
+        Ok::<_, io::Error>(command)
+    };
     let mut starts = Starts::default();
     let mut restarts = 0;
     let mut broken = false;
     loop {
         let served = device.served()?;
-        let lived = start(&device, worker()).and_then(|mut server| {
+        let lived = start(&device, command()).and_then(|mut server| {
             follow(&device, served, &mut server, || {
                 if std::mem::take(&mut broken) {
                     report(Event::Working);

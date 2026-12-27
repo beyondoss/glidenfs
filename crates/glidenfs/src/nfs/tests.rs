@@ -15,6 +15,7 @@ mod independent;
 mod independent_b;
 mod independent_b_red;
 mod independent_c;
+mod independent_ss;
 mod lifecycle_rows;
 mod lifecycle_wire;
 mod limits;

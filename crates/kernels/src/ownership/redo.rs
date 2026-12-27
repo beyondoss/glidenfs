@@ -25,6 +25,8 @@
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::CAP_ENTRIES;
 use super::{NodeId, Position};
 
 verus! {
@@ -61,7 +63,7 @@ pub struct Touch {
 }
 
 /// What to do with one entry.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Redo {
     Run,
     /// It took effect before the crash.
@@ -70,6 +72,17 @@ pub enum Redo {
     Check,
     /// Run it again unless its object has been removed since.
     RunIfThere,
+}
+
+/// Whether a change joins the batch since the mark, as the server takes it:
+/// every one past the mark, also one a [`Redo::Check`] found done. Left out,
+/// a later change that clashes with it would not move the mark, and a second
+/// restart would end the batch before it and make it again.
+pub fn batches(redo: Redo) -> (result: bool)
+    ensures
+        result <==> !(redo is Skip),
+{
+    !matches!(redo, Redo::Skip)
 }
 
 /// Why a change the server was told to run did not complete.
@@ -352,6 +365,9 @@ impl Batch {
 pub fn step(replay: Replay, class: Class, seq: Position) -> (result: (Replay, Redo))
     ensures
         replay is Over ==> result == (Replay::Over, Redo::Run),
+        // Past the mark and the batch, a change of data is as any.
+        replay matches Replay::From { mark, end } ==> (class is Data && seq.0 > end.0 && seq.0
+            > mark.0 ==> result == (Replay::Over, Redo::Run)),
         // A name change the mark covers is never made twice; one in the batch
         // after it is looked at; past that batch nothing was done.
         replay matches Replay::From { mark, end } ==> (class is Names ==> {
@@ -383,6 +399,36 @@ pub fn step(replay: Replay, class: Class, seq: Position) -> (result: (Replay, Re
             },
         },
     }
+}
+
+/// Where a repeat stands against the last mark `mark`, given the name changes
+/// the holder still has past it, oldest first, at the places `places`: the
+/// batch after the mark may have run, and ends as [`batch_end`] says. The holder
+/// runs it over its own log, with the mark the server answers HELLO with, and
+/// then [`step`] for each entry it sends.
+pub fn repeat(mark: Position, places: &Vec<Position>, changes: &Vec<Touch>) -> (replay: Replay)
+    requires
+        places@.len() == changes@.len(),
+    ensures
+        replay is From,
+        replay->mark == mark,
+        changes@.len() == 0 ==> replay->end == mark,
+        changes@.len() > 0 ==> exists|n: int|
+            #![trigger places@[n - 1]]
+            0 < n <= changes@.len() && replay->end == places@[n - 1] && named(changes@, 0, n)
+                <= BATCH && (n < changes@.len() ==> changes@[n].class is Names && (named(
+                changes@,
+                0,
+                n,
+            ) == BATCH || exists|k: int|
+                0 <= k < n && (#[trigger] changes@[k]).class is Names && clash(
+                    changes@[k],
+                    changes@[n],
+                ))),
+{
+    let end = batch_end(changes, 0);
+    let end = if end == 0 { mark } else { places[end - 1] };
+    Replay::From { mark, end }
 }
 
 /// Whether a change that stopped is to be told to run again, and its position
@@ -436,6 +482,29 @@ pub fn marked(old: Mark, position: Position, synced: bool) -> (new: Mark)
     let position = if old.position.0 < position.0 { position } else { old.position };
     let count = if old.count < u64::MAX { old.count + 1 } else { old.count };
     Mark { position, saved, count }
+}
+
+/// What to write over `old` when the holder of a server that restarted says its
+/// log ends at `end`, before it repeats any of it. A guest that crashed too may
+/// have lost the end of its log: what the mark says past it speaks of entries
+/// nobody has, and new changes take those positions, so none of them may be
+/// skipped as run. This is the one place a mark goes back, never past what is
+/// saved. It must be on disk before the first change: kept in memory only, a
+/// second restart would skip them.
+pub fn cut(old: Mark, end: Position) -> (new: Mark)
+    ensures
+        new.saved == old.saved,
+        new.position.0 <= old.position.0,
+        old.position.0 <= end.0 ==> new.position == old.position,
+        new.position.0 <= end.0 || new.position.0 <= old.saved.0,
+        new.position == old.position || new.position == end || new.position == old.saved,
+        old.saved.0 <= old.position.0 ==> old.saved.0 <= new.position.0,
+        new.position != old.position ==> new != old,
+{
+    let floor = if end.0 < old.saved.0 { old.saved } else { end };
+    let position = if old.position.0 <= floor.0 { old.position } else { floor };
+    let count = if old.count < u64::MAX { old.count + 1 } else { old.count };
+    Mark { position, saved: old.saved, count }
 }
 
 /// How far an owner's log is saved after a restart. The table is not written at

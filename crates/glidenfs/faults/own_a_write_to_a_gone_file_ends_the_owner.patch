@@ -1,0 +1,15 @@
+A write to a file the server no longer has fails the change, which ends the owner with everything it logged after it.
+server: nfs::tests::owners::a_write_to_a_gone_file_ends_nothing
+diff --git a/crates/glidenfs/src/volume/entry.rs b/crates/glidenfs/src/volume/entry.rs
+index c616ec71..add63e26 100644
+--- a/crates/glidenfs/src/volume/entry.rs
++++ b/crates/glidenfs/src/volume/entry.rs
+@@ -135,7 +135,7 @@ impl Volume {
+                     // file's loss: the holder looks for it, and finding it
+                     // nowhere sends the rest on. A change refused here ends
+                     // the whole log.
+-                    Err(STALE) if matches!(change, C::Write { .. } | C::Setattr { .. }) => {
++                    Err(STALE) if matches!(change, C::Drop { .. }) => {
+                         Located::Unplaced
+                     }
+                     located => located?,

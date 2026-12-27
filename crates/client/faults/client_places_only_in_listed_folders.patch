@@ -1,0 +1,17 @@
+A file the server cannot place is looked for only in folders listed here: one dropped node leaves a folder unlisted, and the file is given up.
+client: tree::tests::two_names_in_one_folder_are_counted_until_both_are_gone
+--- a/crates/client/src/tree/mod.rs
++++ b/crates/client/src/tree/mod.rs
+@@ -423,10 +423,12 @@
+     pub fn seen_at(&self, node: NodeId) -> (Vec<(Handle, Vec<u8>)>, Vec<Handle>) {
+         let names = self
+             .names_of(node)
++            .filter(|(folder, _)| self.names(*folder).is_some())
+             .filter_map(|(folder, name)| Some((self.handle(folder)?, name.to_vec())));
+         let folders = self
+             .folders(node)
+             .into_iter()
++            .filter(|folder| self.names(*folder).is_some())
+             .filter_map(|folder| self.handle(folder));
+         (names.collect(), folders.collect())
+     }

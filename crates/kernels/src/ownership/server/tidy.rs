@@ -116,6 +116,7 @@ fn drop_logs(s: Server) -> (result: Server)
         super::positions(result.logs@),
         super::unique(result.logs@),
         result == (Server { logs: result.logs, floor: result.floor, ..s }),
+        result.logs@.len() <= s.logs@.len(),
         forall|i: int| 0 <= i < result.logs@.len() ==> s.logs@.contains(#[trigger] result.logs@[i]),
         forall|i: int|
             0 <= i < s.logs@.len() && super::needed(s.grants@, #[trigger] s.logs@[i])
@@ -140,6 +141,7 @@ fn drop_logs(s: Server) -> (result: Server)
         invariant
             i <= s.logs.len(),
             from.len() == s.logs@.len(),
+            s.logs@.len() <= all.len(),
             floor.0 >= s.floor.0,
             s.grants == start.grants,
             s.recalled == start.recalled,
@@ -255,7 +257,10 @@ pub(super) fn settle(s: Server) -> (result: Server)
         result.sleeping == s.sleeping,
         result.cooled == s.cooled,
         result.lease == s.lease,
+        result.rooms == s.rooms,
+        result.taken == s.taken,
         result.floor.0 >= s.floor.0,
+        result.logs@.len() <= s.logs@.len(),
         forall|i: int| 0 <= i < result.logs@.len() ==> s.logs@.contains(#[trigger] result.logs@[i]),
         forall|i: int|
             0 <= i < s.logs@.len() && super::needed(s.grants@, #[trigger] s.logs@[i])

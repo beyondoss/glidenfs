@@ -1,0 +1,12 @@
+A read takes an entry the server holds durably from the log, over what was
+written there since its grant went back.
+verus: refused
+tests: an_entry_the_server_holds_durably_is_not_read_from_the_log
+--- a/crates/kernels/src/ownership/valid.rs
++++ b/crates/kernels/src/ownership/valid.rs
+@@ -42,4 +42,4 @@
+     match durable {
+-        Some(durable) => durable.0 < at.0,
++        Some(_) => true,
+         None => true,
+     }

@@ -1,0 +1,16 @@
+A change whose file the server no longer has loses the whole log, not that file's change.
+lent: unplaced
+diff --git a/crates/client/src/link/talk.rs b/crates/client/src/link/talk.rs
+index 488e2d91..1531faed 100644
+--- a/crates/client/src/link/talk.rs
++++ b/crates/client/src/link/talk.rs
+@@ -913,6 +913,9 @@ impl Talk {
+                             // That file's loss, which the worker has told its
+                             // programs, and no other's.
+                             Placed::Nowhere => {
++                                if at.0 != 0 {
++                                    return self.event(owner, host, Event::Failed);
++                                }
+                                 let done = owner.holder(|h| h.base);
+                                 self.skipped.retain(|skipped| *skipped > done);
+                                 self.skipped.insert(at);

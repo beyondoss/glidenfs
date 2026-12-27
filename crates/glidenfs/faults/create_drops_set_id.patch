@@ -1,0 +1,14 @@
+A create loses the set-ID bits it asked: a FIFO made with S_ISGID in a
+set-group-id folder is shown without it (LTP mknod05).
+server: nfs::tests::volume::open::every_create_kind_keeps_the_mode_asked_and_takes_the_setgid_folders_group
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -137,7 +137,7 @@ pub(crate) struct Setting<'r> {
+ /// all (RFC 8881 §6.2.4), or `unasked`. The host kernel's rules for them hold:
+ /// which the caller may set, and what a set-group-id folder passes on.
+ fn create_mode(asked: Option<u32>, unasked: u32) -> Mode {
+-    Mode::from_bits_truncate(asked.unwrap_or(unasked))
++    Mode::from_bits_truncate(asked.unwrap_or(unasked) & 0o1777)
+ }
+ 
+ /// Make the object under `name`.

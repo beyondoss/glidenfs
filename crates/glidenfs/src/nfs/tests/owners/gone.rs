@@ -59,6 +59,23 @@ fn a_holder_back_before_its_lease_ends_keeps_its_grant() -> Result<()> {
     Ok(())
 }
 
+/// A request of the holder's own may arrive before its HELLO does: it is not
+/// a stranger's, and takes nothing back.
+#[test]
+fn a_holder_between_two_connections_is_not_in_its_own_way() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let calls = Arc::new(Calls::default());
+    let (mut holder, grant) = holder_gone(&fixture, &calls)?;
+    assert_eq!(fixture.look_into_lent(&mut holder)?, OK);
+    holder.bindings.pusher = Some(Arc::clone(&calls) as _);
+    let Answer::Done(wire::Hello::Welcome { held, .. }) = fixture.hello(&mut holder, OWNER, 1)?
+    else {
+        return Err(BAD_STATE);
+    };
+    assert!(held.iter().eq([&grant]), "it keeps what it was lent");
+    Ok(())
+}
+
 /// The holder's machine came back as another boot. What its disk kept is still
 /// to come, so a rival waits until the holder is back or its lease is over.
 #[test]

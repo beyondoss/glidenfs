@@ -74,6 +74,12 @@ impl Ext4 {
         Self::build(false, 2 << 30)
     }
 
+    /// As [`Self::new`], with a volume of `bytes`.
+    /// The image is sparse.
+    pub(crate) fn sized(bytes: u64) -> io::Result<Self> {
+        Self::build(false, bytes)
+    }
+
     /// As [`Self::new`], with the image on a tmpfs of [`BACKING_BYTES`]. Once
     /// [`Self::exhaust_backing`] has filled that tmpfs, the kernel cannot
     /// write a page of the image, so writeback of the ext4 on it fails with a

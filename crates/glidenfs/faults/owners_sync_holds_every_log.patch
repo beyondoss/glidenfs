@@ -1,0 +1,17 @@
+A SYNC waits for its owner's log with the map of all logs in hand.
+server: nfs::tests::owners::limits::a_sync_waiting_for_one_owners_log_holds_up_no_other
+diff --git a/crates/glidenfs/src/owner/calls.rs b/crates/glidenfs/src/owner/calls.rs
+index 591d600a..9799a6ac 100644
+--- a/crates/glidenfs/src/owner/calls.rs
++++ b/crates/glidenfs/src/owner/calls.rs
+@@ -505,8 +505,8 @@ impl Ownership {
+         export: &Export,
+         owner: OwnerId,
+     ) -> Result<(Position, wire::List<wire::Kept, { wire::GRANTS }>)> {
+-        let log = self.log_of(owner)?;
+-        let _running = log.lock()?;
++        let map = lock(&self.applying)?;
++        let _running = map.get(&owner).map(|log| lock(log)).transpose()?;
+         let free = export.volume.free_disk()?;
+         let now = self.now();
+         let (effects, applied, kept) = {

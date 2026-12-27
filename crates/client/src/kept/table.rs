@@ -123,8 +123,38 @@ impl<T: Record> Records<T> {
     /// [`Records::open`] gave.
     pub fn write(&mut self, slot: Slot, value: &T) -> io::Result<()> {
         let mut out = Output::default();
+        Self::encoded(value, &mut out)?;
+        self.commit(slot, &out.0)
+    }
+
+    /// [`Records::write`] for a value written often and changed seldom:
+    /// nothing is written when `last`, what the slot was given before, is what
+    /// it encodes to now. `scratch` is room to encode in.
+    pub fn rewrite(
+        &mut self,
+        slot: Slot,
+        value: &T,
+        last: &mut Vec<u8>,
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        let mut out = Output(std::mem::take(scratch));
+        out.0.clear();
+        let encoded = Self::encoded(value, &mut out);
+        *scratch = out.0;
+        encoded?;
+        if scratch != last {
+            // A commit that fails part way leaves the slot unknown: the next
+            // call writes it whatever it encodes to.
+            last.clear();
+            self.commit(slot, scratch)?;
+            std::mem::swap(last, scratch);
+        }
+        Ok(())
+    }
+
+    fn encoded(value: &T, out: &mut Output) -> io::Result<()> {
         value
-            .encode(&mut out)
+            .encode(out)
             .ok()
             .filter(|()| out.0.len() <= T::CAPACITY)
             .ok_or_else(|| {
@@ -132,8 +162,7 @@ impl<T: Record> Records<T> {
                     io::ErrorKind::InvalidInput,
                     "a value larger than its record",
                 )
-            })?;
-        self.commit(slot, &out.0)
+            })
     }
 
     /// Keep `value` in a free record, or `None` if every one is taken.

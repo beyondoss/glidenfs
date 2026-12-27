@@ -12,6 +12,25 @@ use crate::{
 use glidenfs_kernels::admission::Principal;
 use glidenfs_state::{ClientId, Limits};
 
+/// A private scratch directory, removed on drop.
+pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
+
+impl Scratch {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let id = u64::from_be_bytes(crate::random::random()?);
+        let path = std::env::temp_dir().join(format!("glidenfs-scratch-{id:x}"));
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 const OP_BIND_CONN_TO_SESSION: u32 = 41;
 const OP_EXCHANGE_ID: u32 = 42;
 const OP_CREATE_SESSION: u32 = 43;

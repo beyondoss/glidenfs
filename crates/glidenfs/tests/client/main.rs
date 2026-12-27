@@ -8,6 +8,7 @@
 mod port;
 mod records;
 mod rig;
+mod server;
 
 use glidenfs_client::nfs::{Access, Error, How, LockOwner, Range, SetAttr, Special};
 use glidenfs_wire::{
@@ -16,7 +17,15 @@ use glidenfs_wire::{
     xdr::Status,
 };
 use rig::{Ask, Server, client, me, relay, settled, volume};
-use std::{error::Error as Failure, path::PathBuf, process::Command, sync::atomic::Ordering};
+use std::{
+    error::Error as Failure,
+    path::PathBuf,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 type Outcome = Result<(), Box<dyn Failure>>;
 
@@ -62,18 +71,17 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
     );
     assert!(refused(&again.err(), EXIST));
 
-    one.write(open, 0, b"", false)?;
+    one.write(open, 0, b"")?;
     // Several transfers' worth, over several slots.
     let data = pattern(5 * (1 << 20) + 17, 3);
-    let written = one.write(open, 0, &data, false)?;
-    assert_eq!(one.commit(open)?, written.verifier);
-    let mut reader = one.reader(open);
+    one.write(open, 0, &data)?;
     let mut back = vec![0; data.len() + 100];
     let mut got = 0;
-    // Sequential, so it reads ahead; then from the middle.
+    // In pieces; then from the middle.
     while got < back.len() {
         let end = (got + 70_000).min(back.len());
-        let n = reader.read(got as u64, back.get_mut(got..end).unwrap_or_default())?;
+        let into = back.get_mut(got..end).unwrap_or_default();
+        let n = one.read(open, got as u64, into)?;
         if n == 0 {
             break;
         }
@@ -82,9 +90,8 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
     let differs = data.iter().zip(&back).position(|(a, b)| a != b);
     assert_eq!((got, differs), (data.len(), None), "sequential read");
     let mut middle = [0; 9];
-    assert_eq!(reader.read(1 << 20, &mut middle)?, 9);
+    assert_eq!(one.read(open, 1 << 20, &mut middle)?, 9);
     assert_eq!(data.get(1 << 20..(1 << 20) + 9), Some(&middle[..]));
-    drop(reader);
 
     let shorter = SetAttr {
         size: Some(10),
@@ -100,7 +107,7 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
 
     one.ask().lock(open, LockOwner(7), FIRST_BYTES)?;
     let (other, _) = two.ask().open_handle(&me, &file.handle, Access::Both)?;
-    assert!(!two.test_lock(other, LockOwner(9), FIRST_BYTES)?);
+    assert!(two.test_lock(other, LockOwner(9), FIRST_BYTES)?.is_some());
     assert!(matches!(
         two.ask().lock(other, LockOwner(9), FIRST_BYTES),
         Err(Error::Status { .. })
@@ -122,7 +129,7 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
         },
     )?;
     assert!(
-        !two.test_lock(other, LockOwner(9), FIRST_BYTES)?,
+        two.test_lock(other, LockOwner(9), FIRST_BYTES)?.is_some(),
         "the rest is held"
     );
     two.ask().close(other)?;
@@ -149,6 +156,37 @@ fn every_operation_answers_as_the_server_says() -> Outcome {
     assert!(refused(&one.lookup(&me, &root, b"d").err(), NOENT));
     one.ask().close(open)?;
     one.renew()?;
+    Ok(())
+}
+
+// A loss of the owner's log takes the opens made before it: calls through
+// them fail. They are still closed, locks and all: one that stayed would keep
+// the log from ever being set aside.
+#[test]
+fn an_open_a_loss_took_is_still_closed() -> Outcome {
+    let server = Server::new("lost-close")?;
+    let (one, two) = (
+        client(server.address(), "one")?,
+        client(server.address(), "two")?,
+    );
+    let losses = Arc::new(AtomicU64::new(0));
+    one.follow_losses(Arc::clone(&losses));
+    let me = me();
+    let root = volume(&one)?;
+    let (open, file) = one
+        .ask()
+        .open(&me, &root, b"f", Access::Both, How::Create(0o600))?;
+    one.ask().lock(open, LockOwner(7), FIRST_BYTES)?;
+
+    losses.store(1, Ordering::Release);
+    assert!(one.lost(open) && one.any_lost());
+    one.ask().close(open)?;
+    assert!(!one.any_lost(), "the record of the open is kept");
+
+    // The server let its lock go.
+    let (other, _) = two.ask().open_handle(&me, &file.handle, Access::Both)?;
+    two.ask().lock(other, LockOwner(9), FIRST_BYTES)?;
+    two.ask().close(other)?;
     Ok(())
 }
 
@@ -179,7 +217,7 @@ fn a_lost_reply_does_not_run_a_request_twice() -> Outcome {
     lose();
     one.ask().lock(open, LockOwner(1), FIRST_BYTES)?;
     lose();
-    one.write(open, 0, b"once", true)?;
+    one.write(open, 0, b"once")?;
     lose();
     one.ask().link(&me, &file.handle, &folder, b"l")?;
     lose();
@@ -205,9 +243,8 @@ fn calls_keep_their_connections() -> Outcome {
     for _ in 0..50 {
         one.getattr(&me, &root)?;
     }
-    // EXCHANGE_ID, CREATE_SESSION and at most one for each of the 8 slots.
-    let accepted = faults.accepted.load(Ordering::SeqCst);
-    assert!(accepted <= 10, "{accepted} connections");
+    // EXCHANGE_ID, CREATE_SESSION and every slot's calls on the one.
+    assert_eq!(faults.accepted.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
@@ -256,7 +293,7 @@ fn two_of_our_clients_and_linuxs_share_files() -> Outcome {
     let (open, file) = one
         .ask()
         .open(&me, &root, b"f", Access::Both, How::Create(0o644))?;
-    one.write(open, 0, b"from ours", true)?;
+    one.write(open, 0, b"from ours")?;
     let path = linux.0.join("f");
     assert_eq!(std::fs::read(&path)?, b"from ours");
 
@@ -275,7 +312,7 @@ fn two_of_our_clients_and_linuxs_share_files() -> Outcome {
     std::fs::write(&path, b"from Linux")?;
     let (other, _) = two.ask().open_handle(&me, &file.handle, Access::Read)?;
     let mut back = [0; 32];
-    let n = two.reader(other).read(0, &mut back)?;
+    let n = two.read(other, 0, &mut back)?;
     assert_eq!(back.get(..n), Some(&b"from Linux"[..]));
 
     two.ask().rename(&me, &root, b"f", &root, b"g")?;
@@ -303,25 +340,19 @@ fn a_killed_server_gets_the_opens_and_locks_back() -> Outcome {
     let (open, file) = one
         .ask()
         .open(&me, &root, b"f", Access::Both, How::Create(0o600))?;
-    let written = one.write(open, 0, b"before", true)?;
+    one.write(open, 0, b"before")?;
     one.ask().lock(open, LockOwner(1), FIRST_BYTES)?;
     let (other, _) = two.ask().open_handle(&me, &file.handle, Access::Both)?;
 
     server.kill()?;
     server.restart()?;
 
-    let after = settled(|| one.write(open, 6, b" and after", true))?;
-    assert_ne!(after.verifier, written.verifier, "a new server instance");
+    settled(|| one.write(open, 6, b" and after"))?;
     settled(|| two.getattr(&me, &file.handle))?;
     // Refused for grace until both have reclaimed, then for the lock.
-    assert!(!settled(|| two.test_lock(
-        other,
-        LockOwner(2),
-        FIRST_BYTES
-    ))?);
+    assert!(settled(|| two.test_lock(other, LockOwner(2), FIRST_BYTES))?.is_some());
     let mut back = [0; 16];
-    let mut reader = one.reader(open);
-    assert_eq!(settled(|| reader.read(0, &mut back))?, 16);
+    assert_eq!(settled(|| one.read(open, 0, &mut back))?, 16);
     assert_eq!(&back, b"before and after");
     assert_eq!(one.counts.recoveries.load(Ordering::Relaxed), 1);
     assert_eq!(one.counts.lost.load(Ordering::Relaxed), 0);

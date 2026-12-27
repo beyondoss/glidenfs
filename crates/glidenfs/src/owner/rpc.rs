@@ -5,10 +5,11 @@ use super::{
     calls::{From, Greeting},
 };
 use crate::{
+    core::ObjectId,
     export::Export,
+    limits::BUFFER,
     session::{Bindings, SysCred},
     status::NOTSUPP,
-    volume::redo::Handles,
     xdr::Input,
     xdr::Output,
 };
@@ -19,12 +20,22 @@ use glidenfs_wire::{
     xdr::{Coded, Malformed},
 };
 
+/// What a reply's buffer keeps for the headers around what it lists and for
+/// the one entry that may pass the line: a name and a link's text at their
+/// longest.
+const AROUND: usize = 8192;
+/// The bytes a list in a reply may take without growing the buffer under it,
+/// which is counted at its first size.
+pub(super) fn room(out: &Output) -> usize {
+    out.0.capacity().max(BUFFER) - AROUND
+}
+
 /// Whether `number` is a procedure an owner may call.
 pub(crate) fn has(number: u32) -> bool {
     number <= procedure::WOKE
         || matches!(
             number,
-            procedure::ADOPT | procedure::RENEW | procedure::NAMES
+            procedure::ADOPT | procedure::RENEW | procedure::FIND
         )
 }
 
@@ -66,13 +77,14 @@ fn hello(
             owner,
             applied,
             held,
-            restarted,
+            mark,
         }) => {
             bindings.owner = Some(owner);
-            Answer::Done(if restarted {
-                wire::Hello::Restarted { applied, held }
-            } else {
-                wire::Hello::Welcome { applied, held }
+            Answer::Done(wire::Hello::Welcome {
+                applied,
+                held,
+                instance: owners.instance,
+                mark,
             })
             .encode(out)
         }
@@ -83,18 +95,6 @@ fn hello(
         Ok(Greeting::Failed { at, status }) => Answer::<()>::Failed { at, status }.encode(out),
         Err(status) => answer::<()>(out, Err(status)),
     }
-}
-
-fn names_made(out: &mut Output, made: &Handles) -> Coded<()> {
-    let known = made
-        .iter()
-        .map(|(id, object)| wire::Known {
-            id: *id,
-            handle: Bytes(&object[..]),
-        })
-        .collect();
-    let made = wire::List::new(known).ok_or(Malformed)?;
-    Answer::Done(wire::NamesMade { made }).encode(out)
 }
 
 fn apply(
@@ -155,10 +155,10 @@ pub(crate) fn call(
             out,
         ),
         procedure::APPLY => apply(export, owners, &read(args)?, &principal, from, out),
-        procedure::NAMES => {
-            let names = read(args)?;
-            match owners.names(export, &names, &principal, from) {
-                Ok(made) => names_made(out, &made),
+        procedure::FIND => {
+            let page: wire::FindArgs<'_> = read(args)?;
+            match owners.find(export, &page, &principal, from) {
+                Ok(found) => found_reply(out, &found),
                 Err(status) => answer::<()>(out, Err(status)),
             }
         }
@@ -204,4 +204,17 @@ pub(crate) fn call(
         }
         _ => answer::<()>(out, Err(NOTSUPP)),
     }
+}
+
+/// A page of handles is at most 40 bytes an item, so that it fits a small
+/// buffer and is never asked again for want of one.
+const _: () = assert!(wire::FINDS * 40 <= BUFFER - AROUND);
+
+fn found_reply(out: &mut Output, found: &[Option<ObjectId>]) -> Coded<()> {
+    let handles = found
+        .iter()
+        .map(|object| object.as_ref().map(|object| Bytes(&object[..])))
+        .collect();
+    let handles = wire::List::new(handles).ok_or(Malformed)?;
+    Answer::Done(wire::Found { handles }).encode(out)
 }

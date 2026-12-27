@@ -1,17 +1,29 @@
-//! OPEN and CLOSE (RFC 8881 §§18.16, 18.2), and the reclaim of an open. Each
-//! open is an open-owner of its own, so closing one leaves the others.
+//! OPEN and CLOSE (RFC 8881 §§18.16, 18.2), the reclaim of an open, and the
+//! opening again of one that could not be. Each open is an open-owner of its
+//! own, so closing one leaves the others.
 use super::{
-    Client, ClientId, Cred, Error, Node, OpenId, OpenState, Opened, Request, Result, Session,
+    Client, ClientId, Cred, Error, Node, Of, OpenId, OpenState, Opened, Request, Result, Session,
     SetAttr, Stateid, Unique, attr,
     compound::{Ops, Results},
+    counted,
     decide::Class,
     files::{describe, described, skip_change},
     locks,
 };
-use crate::sync::lock;
-use glidenfs_kernels::opcode::OpCode;
+use crate::{log, sync::lock};
+use glidenfs_kernels::{opcode::OpCode, ownership::holder::gone};
 use glidenfs_wire::xdr::Output;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+/// The `since` of an open taken by itself ([`Client::lose_open`]): no count of
+/// losses reaches it.
+const TAKEN: u64 = u64::MAX;
 
 /// How an open by name treats a missing or an existing file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +48,11 @@ pub(super) struct Owners {
 }
 
 impl Owners {
+    /// `unique` has its answer.
+    pub(super) fn unanswered_done(&mut self, unique: Unique) {
+        self.unanswered.remove(&unique);
+    }
+
     /// Those recorded by an earlier process.
     pub(super) fn of(opens: &[Opened]) -> Self {
         Self {
@@ -164,6 +181,81 @@ impl Client {
         id: OpenId,
         look: impl FnOnce(&Opened, Stateid) -> T,
     ) -> Result<T> {
+        if self.lost(id) {
+            return Err(Error::Lost);
+        }
+        self.reopen(id)?;
+        self.view_any(id, look)
+    }
+
+    /// Whether the open `id` waits to be opened again.
+    pub(super) fn unopened(&self, id: OpenId) -> bool {
+        let mut unopened = false;
+        self.store.with_open(id, &mut |open| {
+            unopened = open.state == OpenState::Reopen;
+        });
+        unopened
+    }
+
+    /// Open `id` again, if the server ended the client that had it: a new
+    /// open of the same file (CLAIM_FH), which grace puts off like any other.
+    /// Not while the session is made: the server may first ask back a folder
+    /// lent to this mount, whose link needs the session to hear it. Two
+    /// threads that both do it open under one owner, which is one open.
+    ///
+    /// The session comes first: making one is what finds that an open is to
+    /// be opened again, and a stateid taken before it would be the old
+    /// client's.
+    fn reopen(&self, id: OpenId) -> Result<()> {
+        self.session()?;
+        if !self.unopened(id) {
+            return Ok(());
+        }
+        let mut held = None;
+        self.store.with_open(id, &mut |open| {
+            held = Some((open.handle.clone(), open.cred.clone(), open.access));
+        });
+        let (handle, cred, access) = held.ok_or(Error::NotOpen)?;
+        let answered = self.patiently(|| {
+            self.call(&cred, || {
+                let client = self.session()?.client;
+                open_ops(client, id, access, How::Existing, Claim::Handle(&handle))
+            })
+        });
+        match answered.and_then(|answer| opened(&mut answer.results())) {
+            Ok((stateid, _)) => {
+                let mut newly = false;
+                self.store.change_open(id, &mut |open| {
+                    newly = open.state == OpenState::Reopen;
+                    if newly {
+                        open.state = OpenState::Open(stateid);
+                    }
+                })?;
+                if newly {
+                    log(format_args!(
+                        "reopened_total={}: open {} was not given back and is opened again",
+                        counted(&self.counts.reopened),
+                        id.0
+                    ));
+                }
+                Ok(())
+            }
+            // The file is gone, or may not be opened so any more. A refused
+            // SEQUENCE says nothing of the file.
+            Err(e @ Error::Status { op, .. }) if op != OpCode::Sequence => {
+                self.mark_lost(id, format_args!("not opened again: {e}"));
+                Err(Error::Lost)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Client::view`], also of an open a loss took: it is still closed.
+    pub(super) fn view_any<T>(
+        &self,
+        id: OpenId,
+        look: impl FnOnce(&Opened, Stateid) -> T,
+    ) -> Result<T> {
         let mut look = Some(look);
         let mut seen = Err(Error::NotOpen);
         self.store.with_open(id, &mut |open| {
@@ -172,20 +264,159 @@ impl Client {
                     .take()
                     .map(|look| look(open, stateid))
                     .ok_or(Error::NotOpen),
-                OpenState::Pending => Err(Error::NotOpen),
+                OpenState::Pending | OpenState::Reopen | OpenState::Local { .. } => {
+                    Err(Error::NotOpen)
+                }
                 OpenState::Lost => Err(Error::Lost),
             };
         });
         seen
     }
 
+    fn losses(&self) -> u64 {
+        self.losses
+            .get()
+            .map_or(0, |count| count.load(Ordering::Acquire))
+    }
+
+    /// Fail opens made before what `count` says is lost.
+    pub fn follow_losses(&self, count: Arc<AtomicU64>) {
+        // A client follows one holder: a second call changes nothing.
+        let _first = self.losses.set(count);
+    }
+
+    /// Take the open `id` with a change of its file that cannot be made: it
+    /// is lost, as by a loss of the whole log, and stays so for a successor.
+    pub fn lose_open(&self, id: OpenId) {
+        let mut newly = false;
+        let kept = self.store.change_open(id, &mut |open| {
+            newly = open.since != TAKEN;
+            open.since = TAKEN;
+        });
+        if let Err(e) = kept {
+            log(format_args!(
+                "open {} is lost, and that was not kept: {e:?}",
+                id.0
+            ));
+        }
+        if newly {
+            log(format_args!(
+                "lost_total={}: open {} took a change of its file that cannot be made",
+                counted(&self.counts.lost),
+                id.0
+            ));
+        }
+    }
+
+    /// The loss that made the count `losses` takes, of the opens made before
+    /// it, those that hold a lock the server does not have and those `takes`
+    /// says of. Every other is kept as made after it.
+    pub(crate) fn spare(&self, losses: u64, mut takes: impl FnMut(Of<'_>) -> bool) {
+        for open in self.store.opens() {
+            if open.since == TAKEN || !gone(open.since, losses) || open.holds_own_lock() {
+                continue;
+            }
+            let taken = match open.state {
+                OpenState::Local { node, .. } => takes(Of::Node(node)),
+                OpenState::Open(_) | OpenState::Reopen => takes(Of::Handle(&open.handle)),
+                // Its file is not known yet: the server has not answered.
+                OpenState::Pending => false,
+                OpenState::Lost => true,
+            };
+            if taken {
+                continue;
+            }
+            let kept = self.store.change_open(open.id, &mut |now| {
+                if now.since != TAKEN {
+                    now.since = losses;
+                }
+            });
+            if let Err(e) = kept {
+                // It stays lost, which fails closed.
+                log(format_args!(
+                    "open {} goes on, and that was not kept: {e:?}",
+                    open.id.0
+                ));
+            }
+        }
+    }
+
+    /// Take every open.
+    pub(crate) fn lose_all(&self) {
+        for open in self.store.opens() {
+            self.lose_open(open.id);
+        }
+    }
+
+    /// Whether the open `id` may write.
+    pub fn writes(&self, id: OpenId) -> bool {
+        let mut writes = false;
+        self.store
+            .with_open(id, &mut |open| writes = open.access != Access::Read);
+        writes
+    }
+
+    /// Whether a loss took the open `id`: calls through it fail from then on.
+    pub fn lost(&self, id: OpenId) -> bool {
+        let losses = self.losses();
+        let mut lost = false;
+        self.store.with_open(id, &mut |open| {
+            lost = open.since == TAKEN || gone(open.since, losses)
+        });
+        lost
+    }
+
+    /// Whether any open a loss took is still open.
+    pub fn any_lost(&self) -> bool {
+        let losses = self.losses();
+        let opens = self.store.opens();
+        opens
+            .iter()
+            .any(|open| open.since == TAKEN || gone(open.since, losses))
+    }
+
+    /// How many opens are kept.
+    pub(crate) fn open_count(&self) -> usize {
+        let mut count = 0;
+        self.store.opens_if(&mut |_, _| {
+            count += 1;
+            false
+        });
+        count
+    }
+
+    /// Every open of the server's, with the handle of its file.
+    pub fn opens(&self) -> Vec<(OpenId, Vec<u8>)> {
+        let opens = self.store.opens().into_iter();
+        let open =
+            opens.filter(|open| matches!(open.state, OpenState::Open(_) | OpenState::Reopen));
+        open.map(|open| (open.id, open.handle)).collect()
+    }
+
     /// What a call on the open `id` names it by.
     pub(super) fn target(&self, id: OpenId) -> Result<Target> {
-        self.view(id, |open, stateid| Target {
+        if self.lost(id) {
+            return Err(Error::Lost);
+        }
+        self.reopen(id)?;
+        self.target_any(id)
+    }
+
+    /// [`Client::target`], also of an open a loss took.
+    pub(super) fn target_any(&self, id: OpenId) -> Result<Target> {
+        self.view_any(id, |open, stateid| Target {
             handle: open.handle.clone(),
             stateid,
             cred: open.cred.clone(),
         })
+    }
+
+    /// The handle of the file the open `id` is of, empty while pending.
+    pub(crate) fn handle_of(&self, id: OpenId) -> Vec<u8> {
+        let mut handle = Vec::new();
+        self.store
+            .with_open(id, &mut |open| handle.clone_from(&open.handle));
+        handle
     }
 
     /// The stateid of `open`, or the anonymous one (§8.2.3).
@@ -197,7 +428,12 @@ impl Client {
 
     /// The open-owner of the open `unique` asks for: the one already recorded
     /// for it, or a new one, recorded before OPEN is sent.
-    fn pending_open(&self, unique: Unique, cred: &Cred, access: Access) -> Result<OpenId> {
+    pub(super) fn pending_open(
+        &self,
+        unique: Unique,
+        cred: &Cred,
+        access: Access,
+    ) -> Result<OpenId> {
         let mut owners = lock(&self.owners);
         if let Some(id) = owners.unanswered.remove(&unique) {
             let mut still = false;
@@ -209,6 +445,7 @@ impl Client {
         }
         owners.last += 1;
         let id = OpenId(owners.last);
+        let since = self.losses();
         let added = self.store.add_open(Opened {
             id,
             unique,
@@ -217,7 +454,17 @@ impl Client {
             access,
             state: OpenState::Pending,
             locks: Vec::new(),
-        });
+            since,
+        })?;
+        // A loss counted since may have spared before the open was there.
+        let counted = self.losses();
+        if added && counted != since {
+            self.store.change_open(id, &mut |open| {
+                if open.since != TAKEN {
+                    open.since = counted;
+                }
+            })?;
+        }
         added
             .then_some(id)
             .ok_or(Error::Protocol("an open-owner used twice"))
@@ -249,7 +496,7 @@ impl Client {
                 })?;
                 stateid = Some(self::stateid(answer.results().on(OpCode::Lock)?)?);
             }
-            owner.stateid = stateid.unwrap_or(owner.stateid);
+            owner.state = stateid.map_or(owner.state, super::LockState::Server);
         }
         Ok(())
     }
@@ -304,31 +551,53 @@ impl Request<'_> {
                 return Err(e);
             }
         };
+        // The record is there since before OPEN was sent: this replaces it.
         client.store.change_open(id, &mut |open| {
             open.handle.clone_from(&node.handle);
             open.state = OpenState::Open(stateid);
-        });
+        })?;
         Ok((id, node))
     }
 
     /// Close an open, after unlocking what it holds. One that is gone already
-    /// is closed.
+    /// is closed, as is one a loss took. No one asks twice to close an open, so
+    /// the record goes however the server answers, unless the call is to be
+    /// made again: one that stayed would keep a lost log from being set aside
+    /// for good.
     pub fn close(&mut self, id: OpenId) -> Result<()> {
-        let client = self.client;
-        let open = match client.target(id) {
-            Err(Error::Lost) => {
-                client.store.drop_open(id);
-                return Ok(());
+        loop {
+            match self.close_at_server(id) {
+                // It restarted with the CLOSE unanswered: say it to the new
+                // one, with what reclaiming made of the open.
+                Err(Error::Indeterminate) => {}
+                Err(e @ (Error::Later | Error::NotRun)) => return Err(e),
+                closed => {
+                    let kept = self.client.store.with_open(id, &mut |_| ());
+                    self.client.store.drop_open(id);
+                    return match closed {
+                        Err(Error::Lost) => Ok(()),
+                        Err(Error::NotOpen) if !kept => Ok(()),
+                        closed => closed,
+                    };
+                }
             }
-            Err(_) if !client.store.with_open(id, &mut |_| ()) => return Ok(()),
-            open => open?,
-        };
+        }
+    }
+
+    fn close_at_server(&mut self, id: OpenId) -> Result<()> {
+        let client = self.client;
+        // The server has nothing of it to close. The session first, which
+        // finds that.
+        client.session()?;
+        if client.unopened(id) {
+            return Ok(());
+        }
+        let open = client.target_any(id)?;
         self.unlock_all(id)?;
         let answer = self.once(&open.cred, || {
-            close_ops(&open.handle, client.stateid(Some(id))?)
+            close_ops(&open.handle, client.view_any(id, |_, stateid| stateid)?)
         })?;
         answer.results().on(OpCode::Close)?;
-        client.store.drop_open(id);
         Ok(())
     }
 }

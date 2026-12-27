@@ -1,0 +1,15 @@
+A walk not ended rules its grant out.
+verus: refused
+tests: an_unknown_file_is_asked_only_where_an_index_may_hold_it
+diff --git a/crates/kernels/src/ownership/parents.rs b/crates/kernels/src/ownership/parents.rs
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -46,7 +46,7 @@
+         result.complete == whole,
+         result.holds == (whole && listed),
+ {
+-    Indexed { complete: whole, holds: whole && listed }
++    Indexed { complete: true, holds: whole && listed }
+ }
+ 
+ /// Whether the file must be taken to lie under the grant.

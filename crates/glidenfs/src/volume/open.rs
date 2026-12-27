@@ -187,7 +187,10 @@ impl Files<'_> {
         let mut request = if reclaim {
             Args::Reclaim
         } else {
-            Args::Names { second: false }
+            Args::Names {
+                second: false,
+                folder_moved: false,
+            }
         };
         let Res::Opened { stateid, .. } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?

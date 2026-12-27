@@ -1,17 +1,29 @@
 //! What each action does to the world.
+use glidenfs_kernels::ownership::room::{
+    Disk, Promise, SHARE, Takes, left_of, listing, low, raised, rooms_reloaded, takes,
+};
 use std::collections::BTreeSet;
 
 use glidenfs_kernels::courtesy::{self, Standing};
 use glidenfs_kernels::ownership::{
-    Boot, CrossId, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
+    Boot, GrantId, LEASE, LockId, Millis, Node, Position, Principal,
     expiry::{SILENT_MS, Silent, expired},
-    holder::{self, Answer, Due, Kind, Saved, Tell},
+    forgets,
+    holder::{self, Answer, Call, Due, Kind, Mounted, Saved, Tell, WriteBack},
+    is_covered, keeps_left, may_keep,
+    parents::{Indexed, Since, answer, places, running_at},
+    redo::{self, Batch, Class, Mark, Redo, Replay},
     server::{self, Reply},
+    window::{self, Naming},
 };
 
-use crate::silent;
 use crate::world::{
-    Action, At, Change, Cross, Msg, PLAIN, Paused, Scenario, TICK, Use, World, oid,
+    Action, At, BORDER, Change, Cross, Flight, Keep, Msg, OTHER, PLAIN, Paused, Scenario, TICK,
+    Use, World, class_of, oid, touch_of,
+};
+use crate::{
+    LAPSED_AFTER, Owned, RENEW_GONE, REPEAT_SEEN, RESTART_ACROSS, RESTART_OPEN, WELCOME_DROP,
+    WELCOME_DUP, WELCOME_RECALLED, exclusive, silent,
 };
 
 impl World {
@@ -21,13 +33,57 @@ impl World {
         let sent = w.net.clone();
         match action {
             Action::Ask(h, at) => w.ask(h, at),
-            Action::Write(h, at) => w.write(s, h, at),
+            Action::Write(h, at) => w.change_alone(s, h, at, Keep::No),
+            Action::Store(h, at) => {
+                w.left.stores -= 1;
+                w.holders[h].mapped = Some(at);
+            }
+            Action::Back(h) => w.write_back(s, h),
+            Action::Unlink(h, at) => w.change_alone(s, h, at, Keep::One),
+            Action::Shut(h) => {
+                let oldest = w.deleted_open(h).next();
+                if let Some(c) = oldest {
+                    w.change_alone(s, h, c.at, Keep::Drop(c.id));
+                    // One it has at the server is closed there too.
+                    if w.holders[h]
+                        .history
+                        .iter()
+                        .any(|d| d.keep == Keep::Drop(c.id))
+                    {
+                        w.handed.remove(&c.id);
+                    }
+                }
+            }
+            Action::ShutHanded(h) => {
+                let handed = w
+                    .deleted_open(h)
+                    .map(|c| c.id)
+                    .find(|id| w.handed.contains(id));
+                if let Some(id) = handed {
+                    w.handed.remove(&id);
+                    w.shut.insert(id);
+                }
+            }
+            Action::Sweep(owner) => w.sweep(owner),
             Action::Border(h, at) => w.border(s, h, at),
             Action::Lock(h) => w.lock(s, h),
             Action::Unlock(h) => w.unlock(h),
+            Action::Relock(h) => {
+                let id = LockId(u64::from(w.holders[h].taken));
+                w.relock(s, h, Kind::Lock { id });
+            }
+            Action::Narrow(h) => {
+                let id = LockId(u64::from(w.holders[h].taken));
+                w.relock(s, h, Kind::Unlock { id, keeps: true });
+            }
             Action::Look(h, at) => w.look(s, h, at),
             Action::Open(h) => w.open(s, h),
+            Action::Close(h) => w.close(h),
             Action::Execute(h) => w.execute(s, h),
+            Action::Send(h) => w.holders[h].flight = Flight::Sent,
+            Action::Returned(h) => w.returned(h),
+            Action::PutOff(h) => w.tell_ran(h),
+            Action::Replay(h) => w.replay(s, h),
             Action::Heard(h) => {
                 w.recover(h);
             }
@@ -38,10 +94,18 @@ impl World {
                 w.tell(h, holder::Event::Wanted { upto });
             }
             Action::Pump(h, due) => w.pump(h, due),
-            Action::Finish(owner, ran) => w.finish(owner, ran),
+            Action::Finish(owner, ran) => w.finish(owner, ran, s.keeps_most),
             Action::Postpone(owner) => w.postpone(owner),
-            Action::Flushed(owner, upto, disk, ok) => w.flushed(owner, upto, disk, ok),
-            Action::Lapse(owner) => w.lapse(owner),
+            Action::Flushed(owner, upto, disk, ok) => w.flushed(s, owner, upto, disk, ok),
+            Action::Lapse(owner) => {
+                if w.left.crashes < s.crashes {
+                    w.together |= LAPSED_AFTER;
+                }
+                w.lapse(owner);
+            }
+            Action::Spent(owner, number) => {
+                w.net.insert(Msg::Release { owner, number });
+            }
             Action::ADay => w.a_day(),
             Action::Deliver(msg) => {
                 w.net.remove(&msg);
@@ -65,10 +129,12 @@ impl World {
                 }
                 w.waiting = Some(wanted);
             }
-            Action::Try => w.plain(s),
+            Action::Try(indexes) => w.plain(s, indexes),
             Action::Swap => w.swap(),
+            Action::Renamed => w.renamed = true,
             Action::Moved => {
                 let at = w.moving.take()?;
+                w.renamed = false;
                 w.names_ended = w.names_ended.saturating_add(u8::from(s.raced));
                 w.moved(at);
             }
@@ -79,6 +145,10 @@ impl World {
             other => w.event(other),
         }
         w.unblock(s);
+        w.trim();
+        if s.alone && w.holders.iter().any(|side| side.h.given.opens_room > 0) {
+            w.broken = Some("a client alone ran out of places for opens");
+        }
         // The move runs by name: what it takes is what the name shows now.
         if let Some(at) = w.moving
             && s.raced
@@ -90,35 +160,101 @@ impl World {
             w.broken = Some("a folder was moved from under its grant");
         }
         if !s.slow {
-            w.settle();
+            w.settle(s);
             if s.eager {
-                w.deliver_replies(&sent);
+                w.deliver_replies(s, &sent);
             }
         }
-        // A crossing's name matters only while it is at the server; counting
-        // on for ever would make every state new.
-        for side in &mut w.holders {
-            if side.h.crossings.is_empty() {
-                side.h.next = CrossId(0);
+        for h in 0..w.holders.len() {
+            if matches!(w.holders[h].blocked, Some((_, Some(_)))) && w.border_upto(h).is_none() {
+                w.broken = Some("a request at the server lost its record");
             }
+        }
+        if s.rooms {
+            let grants = &w.server.grants;
+            let live = |p: &Promise| grants.iter().any(|g| g.number == p.number);
+            w.table_rooms.retain(live);
+            w.listed.retain(live);
+            if !w.holders_within_rooms() {
+                w.broken = Some("a holder believes more room than the server keeps");
+            }
+        } else {
+            // What a scenario spends of a grant's room ([`World::new`] bounds
+            // it) is too little to change what another is given, and kept it
+            // would only tell apart worlds that behave alike. A grant with no
+            // row has a whole share, so a later SYNC may say more than was
+            // set aside: the scenarios with `rooms` are the ones that look.
+            w.server.rooms.clear();
+            w.server.taken.clear();
+            w.table_rooms.clear();
+            w.listed.clear();
         }
         (w != *self).then_some(w)
     }
 
+    /// No holder may take more of the disk, with what it has logged and the
+    /// server has not applied, than the server keeps for its grant.
+    fn holders_within_rooms(&self) -> bool {
+        self.holders.iter().enumerate().all(|(h, side)| {
+            let owner = oid(self.owner(h));
+            let log = self.server.logs.iter().find(|l| l.owner == owner);
+            let applied = log.map_or(0, |l| l.applied.0);
+            side.h.grants.iter().all(|held| {
+                let lent = self
+                    .server
+                    .grants
+                    .iter()
+                    .any(|g| g.number == held.number && g.owner == owner);
+                let unapplied = side.h.entries.iter().zip(side.h.base.0 + 1..);
+                let (blocks, inodes) = unapplied
+                    .filter(|(e, at)| e.number == held.number && *at > applied)
+                    .fold((0, 0), |(blocks, inodes), (e, _)| {
+                        (blocks + e.takes.blocks, inodes + e.takes.inodes)
+                    });
+                let left = left_of(&self.server.rooms, held.number);
+                !lent
+                    || (held.room.blocks.saturating_add(blocks) <= left.blocks
+                        && held.room.inodes.saturating_add(inodes) <= left.inodes)
+            })
+        })
+    }
+
+    /// The room a restart is to keep for each grant of `owner`, its log saved
+    /// up to `upto`; with none, as far as the table says.
+    fn rooms_of(&self, owner: u64, upto: Option<u64>) -> Vec<Promise> {
+        let log = self.server.logs.iter().find(|l| l.owner == oid(owner));
+        let upto = upto.unwrap_or_else(|| log.map_or(0, |l| l.durable.0));
+        listing(
+            &self.server.grants,
+            &self.server.rooms,
+            &self.server.taken,
+            oid(owner),
+            Position(upto),
+        )
+    }
+
+    /// The owner's mark lists `now`.
+    fn list(&mut self, now: Vec<Promise>) {
+        self.listed
+            .retain(|was| now.iter().all(|p| p.number != was.number));
+        self.listed.extend(now);
+        self.listed.sort_by_key(|p| p.number.0);
+    }
+
     /// A server that does not take its time finishes what it started.
-    fn settle(&mut self) {
+    fn settle(&mut self, s: &Scenario) {
         loop {
-            if let Some(&(owner, _)) = self.running.first() {
-                self.finish(owner, true);
+            if let Some(&(owner, ..)) = self.running.first() {
+                self.finish(owner, true, s.keeps_most);
             } else if let Some(&(owner, upto, disk)) = self.flushes.first() {
-                self.flushed(owner, upto, disk, true);
+                self.flushed(s, owner, upto, disk, true);
             } else {
                 return;
             }
         }
     }
 
-    fn deliver_replies(&mut self, sent: &BTreeSet<Msg>) {
+    fn deliver_replies(&mut self, s: &Scenario, sent: &BTreeSet<Msg>) {
         let replies: Vec<Msg> = self
             .net
             .difference(sent)
@@ -131,7 +267,7 @@ impl World {
                 .is_some_and(|h| self.holders[h].paused == Paused::No)
             {
                 self.net.remove(&msg);
-                self.receive(msg);
+                self.receive(s, msg);
             }
         }
     }
@@ -140,13 +276,14 @@ impl World {
     /// given up when its changes were lost.
     fn unblock(&mut self, s: &Scenario) {
         for h in 0..2 {
+            // One that was sent, or that no successor has asked about yet, is
+            // moved on by its own steps.
+            if self.holders[h].flight != Flight::Unsent || self.holders[h].again {
+                continue;
+            }
             match self.holders[h].blocked {
                 Some((at, None)) => self.border(s, h, at),
-                Some((_, Some(cross)))
-                    if holder::saved(&self.holders[h].h, Position(cross.upto)) == Saved::Lost =>
-                {
-                    self.drop_crossing(h);
-                }
+                Some((_, Some(_))) if self.saved(h) == Some(Saved::Lost) => self.drop_crossing(h),
                 _ => {}
             }
         }
@@ -154,8 +291,12 @@ impl World {
 
     /// Whether the rename sent beside the log may run now.
     pub fn ready(&self, h: usize) -> bool {
-        matches!(self.holders[h].blocked, Some((_, Some(cross)))
-            if holder::saved(&self.holders[h].h, Position(cross.upto)) == Saved::Yes)
+        matches!(self.holders[h].blocked, Some((_, Some(_)))) && self.saved(h) == Some(Saved::Yes)
+    }
+
+    fn saved(&self, h: usize) -> Option<Saved> {
+        let upto = self.border_upto(h)?;
+        Some(holder::saved(&self.holders[h].h, upto))
     }
 
     fn execute(&mut self, s: &Scenario, h: usize) {
@@ -185,9 +326,13 @@ impl World {
         }
         if reply != Reply::Admit {
             // D1: one told to wait is said `Crossed` at once and asked again
-            // as a new call, so it never holds back a take back.
-            self.drop_crossing(h);
-            self.holders[h].blocked = Some((at, None));
+            // as a new call, so it never holds back a take back. With the
+            // worker that sent it gone, nobody says so yet.
+            self.holders[h].flight = Flight::Unsent;
+            if !self.holders[h].again {
+                self.drop_crossing(h);
+                self.holders[h].blocked = Some((at, None));
+            }
             return;
         }
         // H8: nothing logged since it was let go may be about what it moves.
@@ -202,7 +347,43 @@ impl World {
         }
         self.left.writes = self.left.writes.saturating_sub(1);
         self.changed(h as u64, at);
+        if s.unanswered {
+            self.holders[h].flight = Flight::Ran;
+        } else {
+            self.drop_crossing(h);
+        }
+    }
+
+    /// The answer of a request that ran: its program is told, and it is over.
+    fn returned(&mut self, h: usize) {
+        self.holders[h].flight = Flight::Unsent;
         self.drop_crossing(h);
+    }
+
+    /// The request a dead worker had at the server, put to the kernel as the
+    /// successor does: it finds its record, whatever it names now
+    /// (`mount/rule.rs` `decided`). Told to the server again, it is the same
+    /// request on the same slot, and runs once.
+    fn replay(&mut self, s: &Scenario, h: usize) {
+        let Some((at, Some(_))) = self.holders[h].blocked else {
+            return;
+        };
+        let (names, links) = World::told(s, at);
+        let call = Call {
+            id: BORDER,
+            names,
+            links,
+            opened: None,
+            write_back: WriteBack::Apart,
+            kind: Kind::Read,
+        };
+        let had = self.border_upto(h);
+        let (next, answer) = holder::call(self.holders[h].h.clone(), call, self.clock(h));
+        let found = matches!(answer, Answer::After { upto, id: BORDER } if Some(upto) == had);
+        if !found || next != self.holders[h].h {
+            self.broken = Some("a request asked again did not find its record");
+        }
+        self.holders[h].again = false;
     }
 
     /// What holder `h`'s rename of `at` is about.
@@ -226,33 +407,93 @@ impl World {
             }
             Action::Crash(h) => {
                 self.left.crashes -= 1;
+                // The link is the worker's: it dies with it, with what was on
+                // it either way. The successor's first call on its own is
+                // HELLO.
+                self.drop_link(h);
                 self.tell(h, holder::Event::WorkerRestarted);
+                // The repeat is the worker's; the next HELLO computes it again.
+                self.holders[h].replay = Replay::Over;
+                // As a new worker does: the records of requests with no answer
+                // stay, and it has those requests again.
+                let waiting = matches!(self.holders[h].blocked, Some((_, Some(_))));
+                let held = waiting.then_some(BORDER).into_iter().collect();
+                self.tell(h, holder::Event::Unanswered { held });
+                self.holders[h].again = waiting;
+                // The successor counts the places again from the opens kept.
+                let held = self.holders[h].under.into_iter().collect();
+                self.tell(h, holder::Event::Opens { held });
                 let written = self.holders[h].h.written.0;
                 let side = &mut self.holders[h];
                 side.history
                     .truncate(usize::try_from(written - side.skipped).unwrap_or(usize::MAX));
                 side.want = side.want.min(written);
+                // The successor has the request again: a whole entry answers
+                // it; without one it runs, which must only happen to a change
+                // that never was.
+                if let Some(position) = side.awaited.take()
+                    && position <= written
+                    && position < side.kept_from
+                {
+                    self.broken = Some("a change was made a second time");
+                }
             }
-            Action::Reboot(h, all) => self.reboot(h, all),
+            Action::Answer(h) => self.holders[h].awaited = None,
+            Action::Reboot(h, all) => {
+                self.left.reboots -= 1;
+                self.mount_again(h, all, true);
+            }
+            Action::Remount(h) => {
+                self.left.remounts -= 1;
+                self.mount_again(h, true, false);
+            }
+            Action::Forget(h) => {
+                self.left.forgets -= 1;
+                self.holders[h].anew = true;
+            }
+            Action::Notice(h) => {
+                // The session it said HELLO with, and the one there is now.
+                if holder::hello_again(0, u128::from(self.holders[h].anew), None) {
+                    self.say_hello_again(h);
+                }
+            }
             Action::Drift => {
                 self.left.drifts -= 1;
                 let side = &mut self.holders[0];
                 side.lag = self.now.min(side.lag + LEASE.0 / 3);
             }
             Action::Wake(h) => self.wake(h),
+            Action::NoWord(h) => {
+                self.tell(h, holder::Event::Woke { copy: true });
+                self.holders[h].is_copy = false;
+            }
             Action::Written(h) => {
                 let upto = holder::log_end(&self.holders[h].h);
                 self.tell(h, holder::Event::Written { upto });
             }
             Action::Clear(h) => {
-                self.tell(h, holder::Event::Cleared);
+                let side = &mut self.holders[h];
+                let awaited = side.awaited.is_some_and(|p| p >= side.kept_from);
+                if holder::sets_aside(&side.h, awaited) {
+                    if awaited {
+                        self.broken = Some("an unanswered change was dropped from the ring");
+                    }
+                    let side = &mut self.holders[h];
+                    side.kept_from = 1;
+                    side.awaited = None;
+                    self.tell(h, holder::Event::Cleared);
+                }
             }
             Action::Die(h) => {
                 self.left.deaths -= 1;
                 let side = &mut self.holders[h];
                 (side.dead, side.paused) = (true, Paused::Cut);
                 side.blocked = None;
+                (side.flight, side.again) = (Flight::Unsent, false);
+                side.put_off = false;
+                side.awaited = None;
                 side.open = false;
+                side.under = None;
                 side.lent.clear();
                 // Its programs died with it: nobody is owed the unsent changes.
                 let unsent = side.history.iter().filter(|c| !self.disk.contains(c));
@@ -263,7 +504,8 @@ impl World {
                     owner: oid(self.owner(h)),
                 });
             }
-            Action::Restart => self.restart(),
+            Action::Restart => self.restart(false),
+            Action::RestartKept => self.restart(true),
             Action::Reclaim => {
                 self.known = true;
                 self.grace = false;
@@ -276,6 +518,7 @@ impl World {
                 self.holders[h].announced = true;
                 self.serve(server::Event::WillSleep {
                     owner: oid(self.owner(h)),
+                    boot: self.holders[h].h.boot,
                 });
             }
             Action::Slept(h) => self.holders[h].paused = Paused::Clean,
@@ -301,6 +544,19 @@ impl World {
         }
     }
 
+    /// Holder `h`'s connection is gone: nothing on it arrives, and what the
+    /// server has yet to answer on it reaches nobody.
+    fn drop_link(&mut self, h: usize) {
+        let theirs = |o: u64| World::holder_of(o) == h;
+        self.net
+            .retain(|m| m.for_holder() != Some(h) && !m.sender().is_some_and(theirs));
+        let running = self.running.iter().filter(|(o, ..)| theirs(*o));
+        self.deaf_runs.extend(running.map(|r| r.2));
+        let flushes = self.flushes.iter().filter(|f| theirs(f.0));
+        self.deaf_flushes.extend(flushes.copied());
+        self.holders[h].greet = true;
+    }
+
     /// It has a new client and session. What the old one still carries is
     /// refused, HELLO comes first, and its program hears of the loss.
     fn recover(&mut self, h: usize) {
@@ -310,6 +566,23 @@ impl World {
         side.no_session = false;
         side.stolen = false;
         side.greet = true;
+    }
+
+    /// The link ends its connection, and says HELLO on the next: what was out
+    /// is forgotten, but what is owed (a grant to give back) stays.
+    fn say_hello_again(&mut self, h: usize) {
+        if !self.holders[h].anew || self.holders[h].greet {
+            return;
+        }
+        self.net.retain(|m| {
+            matches!(m, Msg::Release { .. })
+                || m.sender().is_none_or(|o| World::holder_of(o) != h)
+                    // An answer to the last HELLO, or a refusal, is its
+                    // connection's.
+                    && !(m.for_holder() == Some(h)
+                        && matches!(m, Msg::Greeted { .. } | Msg::Unknown { .. }))
+        });
+        self.holders[h].greet = true;
     }
 
     /// Nothing `h` has sent will be taken.
@@ -344,15 +617,28 @@ impl World {
         self.holders[h].is_copy = false;
     }
 
-    /// The guest dies with its programs, grants and locks, and boots again.
-    fn reboot(&mut self, h: usize, all: bool) {
-        self.left.reboots -= 1;
+    /// The file system is mounted anew over the log: its programs, grants and
+    /// locks are gone, and its guest has booted again if `booted`.
+    fn mount_again(&mut self, h: usize, all: bool, booted: bool) {
         if self.holders[h].no_session {
             self.forget_sent(h);
         }
         let (base, written) = (self.holders[h].h.base.0, self.holders[h].h.written.0);
         let kept = if all { written } else { base };
-        let boot = Boot(self.holders[h].h.boot.0 + 1);
+        let side = &self.holders[h];
+        let before = Mounted {
+            boot: side.guest,
+            mount: side.mount,
+        };
+        let now = Mounted {
+            boot: side.guest + u64::from(booted),
+            mount: side.mount + 1,
+        };
+        let boot = holder::boot_number(Some((before, side.h.boot)), now, None);
+        self.holders[h].guest = now.boot;
+        self.holders[h].mount = now.mount;
+        // Its new link says HELLO with its own session.
+        self.holders[h].anew = false;
         // The guest's connection ended with it.
         self.net.retain(|m| m.for_holder() != Some(h));
         self.tell(
@@ -368,9 +654,18 @@ impl World {
         self.cut.extend(unkept.map(|c| c.id));
         let side = &mut self.holders[h];
         side.kept = Some(kept);
+        (side.replay, side.read) = (Replay::Over, 0);
+        // The new mount never said SLEEP and hears no WOKE for it.
+        side.slept_over |= side.announced;
+        side.announced = false;
+        side.paused = Paused::No;
+        side.awaited = None;
         side.blocked = None;
+        (side.flight, side.again) = (Flight::Unsent, false);
+        side.put_off = false;
         side.open = false;
-        side.greet = false;
+        side.under = None;
+        side.greet = true;
         side.lent.clear();
         side.locked = false;
         side.no_session = false;
@@ -410,11 +705,11 @@ impl World {
     /// again after a while, and the position is not taken.
     fn postpone(&mut self, owner: u64) {
         self.left.postpones -= 1;
-        if !self.running.iter().any(|(o, _)| *o == owner) {
+        if !self.running.iter().any(|(o, ..)| *o == owner) {
             return;
         }
         // Nothing told to run after it runs either.
-        self.running.retain(|(o, _)| *o != owner);
+        self.drop_running(owner);
         let seq = self
             .server
             .logs
@@ -427,12 +722,20 @@ impl World {
         });
     }
 
-    fn finish(&mut self, owner: u64, ran: bool) {
+    fn finish(&mut self, owner: u64, ran: bool, most: u64) {
         let h = World::holder_of(owner);
-        let Some(index) = self.running.iter().position(|(o, _)| *o == owner) else {
+        let Some(index) = self.running.iter().position(|(o, ..)| *o == owner) else {
             return;
         };
-        let (_, change) = self.running.remove(index);
+        let (_, number, change, what, by_id) = self.running.remove(index);
+        let deaf = self.deaf_runs.remove(&change);
+        // A repeat of a delete that ran has its place already: the server
+        // reads the hidden names again after a restart (`may_keep`'s `again`,
+        // and a change found done takes nothing).
+        let again = self.disk.contains(&change);
+        if ran && change.keep == Keep::One && !may_keep(most, self.kept_by(owner), again) {
+            self.broken = Some("a delete answered alone found no place at the server");
+        }
         let seq = self
             .server
             .logs
@@ -440,19 +743,24 @@ impl World {
             .find(|l| l.owner == oid(owner))
             .map_or(0, |l| l.applied.0 + 1);
         if ran {
-            self.disk.push(change);
+            self.ran(h, seq, change, what, by_id);
         } else {
             self.left.fails -= 1;
             // Nothing after it runs.
-            self.running.retain(|(o, _)| *o != owner);
+            self.drop_running(owner);
             self.cut.insert(change.id);
         }
         let errno = (!ran).then_some(5);
-        match self.serve(server::Event::Finished {
+        // The server takes what a change took from what it kept for it.
+        let took = ran.then(|| (GrantId(number), taken_by(change.keep)));
+        let reply = self.serve(server::Event::Finished {
             owner: oid(owner),
             seq: Position(seq),
             errno,
-        }) {
+            took,
+        });
+        match reply {
+            _ if deaf => {}
             Reply::Failed { .. } => self.reply(owner, Msg::Failed { h }),
             _ => {
                 if let Some(log) = self.server.logs.iter().find(|l| l.owner == oid(owner)) {
@@ -463,8 +771,72 @@ impl World {
         }
     }
 
-    fn flushed(&mut self, owner: u64, upto: u64, disk: usize, ok: bool) {
+    /// What running the change at `seq` of holder `h`'s log does at the server,
+    /// as the holder's repeat said it.
+    fn ran(&mut self, h: usize, seq: u64, change: Change, what: Redo, by_id: Option<u64>) {
+        if let Some(create) = by_id {
+            if !self.held_ids[h].contains(&create) {
+                self.broken = Some("a change named by an id the server does not have");
+            }
+            self.named_by_id = true;
+        }
+        let present = self.disk.contains(&change);
+        let names = class_of(change.keep) == Class::Names;
+        match what {
+            Redo::Run if present && names => {
+                self.broken = Some("the repeat made a change a second time");
+            }
+            Redo::Skip if !present => {
+                self.broken = Some("the repeat skipped a change that was never made");
+            }
+            _ => {}
+        }
+        if what == Redo::Skip || what == Redo::Check && present {
+            self.together |= REPEAT_SEEN;
+        }
+        if redo::batches(what)
+            && let Some(touch) = touch_of(&change)
+        {
+            let mut batch = Batch::new();
+            for earlier in self.batch[h].iter().filter_map(touch_of) {
+                batch.join(earlier);
+            }
+            if batch.ends_before(&touch) {
+                let before = Position(seq - 1);
+                self.marks[h] = Mark {
+                    count: 0,
+                    ..redo::marked(self.marks[h], before, false)
+                };
+                self.mark_len[h] = self.disk.len();
+                self.batch[h].clear();
+            }
+            self.batch[h].push(change);
+        }
+        // Without a restart a change is run once; with one, data is written
+        // again into the same place.
+        if what != Redo::Skip && (!present || self.instance == 0) {
+            self.disk.push(change);
+        }
+        if what != Redo::Skip {
+            self.held_ids[h].insert(seq);
+        }
+        let window = self.window;
+        self.held_ids[h]
+            .retain(|&create| window::keeps_within(window, Position(create), Position(seq)));
+    }
+
+    fn drop_running(&mut self, owner: u64) {
+        for (o, _, change, ..) in &self.running {
+            if *o == owner {
+                self.deaf_runs.remove(change);
+            }
+        }
+        self.running.retain(|(o, ..)| *o != owner);
+    }
+
+    fn flushed(&mut self, s: &Scenario, owner: u64, upto: u64, disk: usize, ok: bool) {
         self.flushes.remove(&(owner, upto, disk));
+        let deaf = self.deaf_flushes.remove(&(owner, upto, disk));
         let h = World::holder_of(owner);
         if !ok {
             self.left.flush_fails -= 1;
@@ -473,22 +845,90 @@ impl World {
             self.cut.extend(lost.collect::<Vec<_>>());
             if let Reply::Failed { .. } =
                 self.serve(server::Event::SyncFailed { owner: oid(owner) })
+                && !deaf
             {
                 self.reply(owner, Msg::Failed { h });
             }
             return;
         }
         self.synced = self.synced.max(disk.min(self.disk.len()));
+        self.marks[h] = Mark {
+            count: 0,
+            ..redo::marked(self.marks[h], Position(upto), true)
+        };
+        // The mark lists the room as it is when the data is on disk.
+        self.list(self.rooms_of(owner, Some(upto)));
         if let Reply::Synced { upto } = self.serve(server::Event::SyncDone {
             owner: oid(owner),
             upto: Position(upto),
-        }) {
-            self.reply(owner, Msg::Synced { h, upto: upto.0 });
+        }) && !deaf
+        {
+            let (applied, kept) = self.set_aside(s, owner);
+            let upto = upto.0;
+            self.reply(
+                owner,
+                Msg::Synced {
+                    h,
+                    upto,
+                    applied,
+                    kept,
+                },
+            );
         }
+    }
+
+    /// What the server's SYNC does before it answers: each grant of `owner`
+    /// that is low is topped up, the mark lists what that raised, and the
+    /// holder is told what is kept.
+    fn set_aside(&mut self, s: &Scenario, owner: u64) -> (u64, Vec<(u64, u64, u64)>) {
+        let free = Disk {
+            blocks: s.room * SHARE.blocks,
+            inodes: s.room * SHARE.inodes,
+        };
+        // The holder is told what is left; the mark lists what a restart is
+        // to keep.
+        let held: Vec<GrantId> = self
+            .server
+            .grants
+            .iter()
+            .filter(|g| g.owner == oid(owner))
+            .map(|g| g.number)
+            .collect();
+        for &number in &held {
+            if low(left_of(&self.server.rooms, number)) {
+                self.serve(server::Event::Topped { number, free });
+            }
+        }
+        let due = self.rooms_of(owner, None);
+        if raised(&self.listed, &due) {
+            self.list(due);
+        }
+        let log = self.server.logs.iter().find(|l| l.owner == oid(owner));
+        let applied = log.map_or(0, |l| l.applied.0);
+        let kept = held.iter().map(|&number| {
+            let left = left_of(&self.server.rooms, number);
+            (number.0, left.blocks, left.inodes)
+        });
+        (applied, kept.collect())
     }
 
     fn lapse(&mut self, owner: u64) {
         self.serve(server::Event::Lapsed { owner: oid(owner) });
+    }
+
+    /// The server removes the hidden names of `owner`'s that nobody will ask
+    /// for. Its log is held meanwhile: no ADOPT of this owner runs between
+    /// the kernel's questions.
+    fn sweep(&mut self, owner: u64) {
+        let gone: Vec<u8> = self
+            .hidden()
+            .filter(|&(o, id)| {
+                let open = self.handed.contains(&id);
+                o == owner && forgets(self.server.grace, self.owns(owner), open)
+            })
+            .map(|(_, id)| id)
+            .collect();
+        self.forgotten.extend(gone);
     }
 
     /// The server ends the owners it has not heard from for a day.
@@ -498,7 +938,7 @@ impl World {
             .into_iter()
             .map(|owner| Silent {
                 owner: oid(owner),
-                since: Millis(self.lease.get(&owner).map_or(0, |end| end - LEASE.0)),
+                since: Millis(self.leased(owner).map_or(0, |end| end - LEASE.0)),
             })
             .collect();
         let now = silent.iter().map(|one| one.since.0).max().unwrap_or(0) + SILENT_MS;
@@ -512,17 +952,43 @@ impl World {
         self.lease.insert(owner, self.now + LEASE.0);
     }
 
-    fn restart(&mut self) {
+    /// The server restarts, keeping what was synced or, with `kept`, every
+    /// change that ran. A mark moved after what survives is gone with it.
+    fn restart(&mut self, kept: bool) {
         self.left.restarts -= 1;
-        self.disk.truncate(self.synced);
+        if !kept {
+            self.disk.truncate(self.synced);
+            for h in 0..2 {
+                if self.mark_len[h] > self.synced {
+                    self.marks[h].position = self.marks[h].saved;
+                }
+            }
+        }
+        self.instance += 1;
+        self.answered = [None; 2];
+        self.batch = [Vec::new(), Vec::new()];
+        self.held_ids = [BTreeSet::new(), BTreeSet::new()];
         self.running.clear();
         self.flushes.clear();
+        self.deaf_runs.clear();
+        self.deaf_flushes.clear();
+        if self
+            .holders
+            .iter()
+            .any(|side| matches!(side.blocked, Some((_, Some(_)))))
+        {
+            self.together |= RESTART_ACROSS;
+        }
+        if self.holders.iter().any(|side| side.open) {
+            self.together |= RESTART_OPEN;
+        }
         for until in self.lease.values_mut() {
             *until = self.now + LEASE.0;
         }
         self.known = self.delegated.is_none();
         // A request running on the old server died with it.
         self.moving = None;
+        self.renamed = false;
         self.grace = true;
         // Requests on the old connections are gone; late answers are not, but
         // one that says how far the log got is its connection's.
@@ -536,10 +1002,38 @@ impl World {
         for side in &mut self.holders {
             side.greet = true;
         }
+        // A reply to a SYNC on an old connection does not come after the new
+        // one's HELLO, so the room it told is not heard.
+        self.net = std::mem::take(&mut self.net)
+            .into_iter()
+            .map(|mut msg| {
+                if let Msg::Synced { kept, .. } = &mut msg {
+                    kept.clear();
+                }
+                msg
+            })
+            .collect();
+        self.server.rooms = rooms_reloaded(&self.table_rooms, &self.listed);
+        // A restarted server keeps for no grant more than its mark listed.
+        for grant in &self.server.grants {
+            let listed = left_of(&self.listed, grant.number);
+            let kept = left_of(&self.server.rooms, grant.number);
+            if kept.blocks > listed.blocks || kept.inodes > listed.inodes {
+                self.broken = Some("a restarted server keeps more than its mark listed");
+            }
+        }
         self.serve(server::Event::Restarted);
     }
 
     fn ask(&mut self, h: usize, at: At) {
+        // Said from what the program still has at the server, not by the kernel
+        // that decides whether to ask.
+        if let Some((moving, Some(_))) = self.holders[h].blocked
+            && moving.node().starts_with(&at.node())
+            && !self.holders[h].put_off
+        {
+            self.broken = Some("a folder was asked for under a call of its asker's own");
+        }
         let msg = Msg::Ask {
             owner: self.owner(h),
             boot: self.holders[h].h.boot.0,
@@ -552,26 +1046,86 @@ impl World {
         }
     }
 
-    fn write(&mut self, s: &Scenario, h: usize, at: At) {
-        let (next, answer) = self.answer(
-            s,
-            h,
-            at,
-            Kind::Change {
-                bytes: 1,
-                inodes: 0,
-            },
-        );
+    /// The guest kernel writes back what a program stored into a mapping.
+    fn write_back(&mut self, s: &Scenario, h: usize) {
+        if let Some(at) = self.holders[h].mapped {
+            self.made(s, h, at, Keep::No, true);
+        }
+    }
+
+    /// A write, a delete of an open file, or the close of one.
+    fn change_alone(&mut self, s: &Scenario, h: usize, at: At, keep: Keep) {
+        self.made(s, h, at, keep, false);
+    }
+
+    /// `back`: the write is one the guest kernel writes back.
+    fn made(&mut self, s: &Scenario, h: usize, at: At, keep: Keep, back: bool) {
+        if self.holders[h].awaited.is_some() {
+            return;
+        }
+        // A close only gives back: the server's own drop takes nothing.
+        let (bytes, took) = match keep {
+            Keep::No => (1, Takes::Write { offset: 0, len: 1 }),
+            Keep::One => (0, Takes::Name),
+            Keep::Drop(_) => (0, Takes::Nothing),
+        };
+        let keeps = keep == Keep::One;
+        // Under a grant, and with no place left to keep one more.
+        let lent = |h: &holder::Holder| {
+            h.grants
+                .iter()
+                .any(|g| g.recalled.is_none() && at.node().starts_with(&g.node))
+        };
+        let full = keeps && self.holders[h].h.keeps == 0 && lent(&self.holders[h].h);
+        let kind = Kind::Change {
+            bytes,
+            takes: took,
+            keeps,
+        };
+        let (names, links) = World::told(s, at);
+        let write_back = if back {
+            WriteBack::Back
+        } else {
+            WriteBack::Apart
+        };
+        let call = Call {
+            id: OTHER,
+            names,
+            links,
+            opened: None,
+            write_back,
+            kind,
+        };
+        let (next, answer) = self.asked_of(h, call);
         let lost = next.lost;
+        // Such a delete gives the grant back, to be made at the server.
+        self.past |= full && !matches!(answer, Answer::Local) && !lent(&next);
         self.holders[h].h = next;
         match answer {
             Answer::After { id, .. } => {
                 // Sent through the server instead: not what this counts.
                 self.tell(h, holder::Event::Crossed { id });
+                if back {
+                    self.holders[h].mapped = None;
+                }
             }
             Answer::Local => {
-                self.lend(s, h, at);
-                self.left.writes = self.left.writes.saturating_sub(1);
+                // No name is lent with a write back, which the kernel began.
+                if back {
+                    self.holders[h].mapped = None;
+                    let h = &self.holders[h].h;
+                    let number = h.entries.back().map(|e| e.number);
+                    let going = |g: &holder::Held| Some(g.number) == number && g.recalled.is_some();
+                    self.backed |= h.grants.iter().any(going);
+                } else {
+                    self.lend(s, h, at);
+                }
+                match keep {
+                    Keep::No if back => {}
+                    Keep::No => self.left.writes = self.left.writes.saturating_sub(1),
+                    Keep::One => self.left.unlinks = self.left.unlinks.saturating_sub(1),
+                    Keep::Drop(_) => {}
+                }
                 // Only a crash can tell an entry from its data being in place.
                 if s.crashes == 0 && s.reboots == 0 {
                     let upto = holder::log_end(&self.holders[h].h);
@@ -581,12 +1135,62 @@ impl World {
                 self.next_id = self.next_id.wrapping_add(1);
                 let by = h as u64;
                 let epoch = self.holders[h].epoch;
-                self.holders[h].history.push(Change { by, epoch, id, at });
+                self.holders[h].history.push(Change {
+                    by,
+                    epoch,
+                    id,
+                    at,
+                    keep,
+                });
+                if s.pending {
+                    let end = holder::log_end(&self.holders[h].h).0;
+                    self.holders[h].awaited = Some(end);
+                }
                 self.changed(by, at);
             }
-            Answer::Error if !lost => self.broken = Some("a write failed"),
-            _ => {}
+            // A lost holder has no log: its writes are plain NFS.
+            Answer::Server if lost => {
+                self.serve(server::Event::Access {
+                    who: oid(self.owner(h)),
+                    touched: vec![at.node()],
+                    moves: false,
+                    stale: false,
+                });
+            }
+            Answer::Server => self.broken = Some("a write went round the log"),
+            Answer::Wait => {}
         }
+    }
+
+    /// Whether the call the wait for writes makes is answered: it opens the
+    /// mount's folder, which looks its attributes up, and the grant going back
+    /// may be over that folder. The grant's own stands for the mount's.
+    fn sync_answered(&self, h: usize, number: GrantId) -> bool {
+        let grants = &self.holders[h].h.grants;
+        let Some(grant) = grants.iter().find(|g| g.number == number) else {
+            return true;
+        };
+        let call = Call {
+            id: OTHER,
+            names: vec![grant.node.clone()],
+            links: 1,
+            opened: None,
+            write_back: WriteBack::Back,
+            kind: Kind::Read,
+        };
+        self.asked_of(h, call).1 == Answer::Local
+    }
+
+    /// Whether a page stored under the grant `number` is still to be written
+    /// back.
+    fn mapped_under(&self, h: usize, number: GrantId) -> bool {
+        let side = &self.holders[h];
+        side.mapped.is_some_and(|at| {
+            side.h
+                .grants
+                .iter()
+                .any(|g| g.number == number && at.node().starts_with(&g.node))
+        })
     }
 
     /// A name the guest kernel may go on using without asking.
@@ -615,29 +1219,69 @@ impl World {
             Answer::After { id, .. } => {
                 self.tell(h, holder::Event::Crossed { id });
             }
-            Answer::Wait | Answer::Error => {}
+            Answer::Wait => {}
         }
     }
 
+    /// As the mount does it: an open the holder counts only under a grant
+    /// over the file, any other at the server.
     fn open(&mut self, s: &Scenario, h: usize) {
-        let (next, answer) = self.answer(s, h, At::F, Kind::Read);
+        let node = At::F.node();
+        let over = self.holders[h]
+            .h
+            .grants
+            .iter()
+            .find(|g| node.starts_with(&g.node))
+            .map(|g| g.number);
+        if over.is_none() {
+            self.open_at_server(h);
+            return;
+        }
+        let (next, answer) = self.answer(s, h, At::F, Kind::Open);
         self.holders[h].h = next;
         match answer {
-            Answer::Local => self.holders[h].open = true,
-            Answer::Server if !self.holders[h].no_session => {
-                let access = server::Event::Access {
-                    who: oid(self.owner(h)),
-                    touched: vec![At::F.node()],
-                    moves: false,
-                    stale: false,
-                };
-                if self.serve(access) == Reply::Admit {
-                    self.holders[h].open = true;
-                    self.opened[h] = true;
-                }
+            Answer::Local => {
+                self.opened_here(h);
+                self.holders[h].under = over;
             }
-            _ => {}
+            Answer::Server => self.open_at_server(h),
+            // The folder is given up first; then the open goes the plain way.
+            Answer::After { id, .. } => {
+                self.tell(h, holder::Event::Crossed { id });
+            }
+            Answer::Wait => {}
         }
+    }
+
+    fn open_at_server(&mut self, h: usize) {
+        // Without a session the server never sees the request.
+        if self.holders[h].no_session {
+            return;
+        }
+        let access = server::Event::Access {
+            who: oid(self.owner(h)),
+            touched: vec![At::F.node()],
+            moves: false,
+            stale: false,
+        };
+        if self.serve(access) == Reply::Admit {
+            self.opened_here(h);
+            self.holders[h].under = None;
+            self.opened[h] = true;
+        }
+    }
+
+    fn close(&mut self, h: usize) {
+        self.holders[h].open = false;
+        if let Some(number) = self.holders[h].under.take() {
+            self.closed = true;
+            self.tell(h, holder::Event::Closed { number });
+        }
+    }
+
+    fn opened_here(&mut self, h: usize) {
+        let side = &mut self.holders[h];
+        (side.open, side.since, side.broke) = (true, side.h.losses, false);
     }
 
     /// A rename or link across the grant's edge goes through the server, after
@@ -645,29 +1289,30 @@ impl World {
     fn border(&mut self, s: &Scenario, h: usize, at: At) {
         let (mut names, links) = World::told(s, at);
         names.extend(s.into[h].map(At::node));
-        let call = holder::Call {
+        let call = Call {
+            id: BORDER,
             names,
             links,
             opened: None,
+            write_back: WriteBack::Apart,
             kind: Kind::Outside,
         };
         let (next, answer) = holder::call(self.holders[h].h.clone(), call, self.clock(h));
+        let lost = next.lost;
         self.holders[h].h = next;
         self.holders[h].blocked = match answer {
+            Answer::Server if lost => None,
             Answer::Local | Answer::Server => {
                 self.broken = Some("a change across the grant's edge was not held");
                 None
             }
-            Answer::After { upto, id } => {
+            Answer::After { .. } => {
                 let cross = Cross {
-                    upto: upto.0,
-                    id,
                     since: self.holders[h].history.len(),
                 };
                 Some((at, Some(cross)))
             }
             Answer::Wait => Some((at, None)),
-            Answer::Error => None,
         };
     }
 
@@ -711,13 +1356,40 @@ impl World {
         taken
     }
 
+    /// A further lock under the listed name, or a part of it let go: neither
+    /// changes what is listed, and neither is answered while the server is
+    /// being given it.
+    fn relock(&mut self, s: &Scenario, h: usize, kind: Kind) {
+        let listed = self.holders[h].h.locks.len();
+        let (next, answer) = self.answer(s, h, At::F, kind);
+        // A grant that is going back takes the locks taken under it, and every
+        // lock of a file with several names.
+        let back = next.grants.iter().any(|g| {
+            let bound = |l: &holder::Lock| l.number == g.number || l.linked;
+            g.recalled.is_some() && next.locks.iter().any(bound)
+        });
+        if next.locks.len() != listed {
+            self.broken = Some("a change of a listed lock listed or unlisted one");
+        }
+        if answer == Answer::Local && back {
+            self.broken = Some("a lock was changed while the server was being given it");
+        }
+        self.holders[h].h = next;
+        // Nothing is made of an answer that is not Local; what it held is over.
+        if let Answer::After { id, .. } = answer {
+            self.tell(h, holder::Event::Crossed { id });
+        }
+    }
+
     fn unlock(&mut self, h: usize) {
         let id = LockId(u64::from(self.holders[h].taken));
-        let call = holder::Call {
+        let call = Call {
+            id: OTHER,
             names: Vec::new(),
             links: 1,
             opened: None,
-            kind: Kind::Unlock { id },
+            write_back: WriteBack::Apart,
+            kind: Kind::Unlock { id, keeps: false },
         };
         let (next, answer) = holder::call(self.holders[h].h.clone(), call, self.clock(h));
         self.holders[h].h = next;
@@ -758,6 +1430,8 @@ impl World {
             self.holders[h].no_session = true;
             self.lock = None;
             self.opened[h] = false;
+            let gone: Vec<u8> = self.deleted_open(h).map(|c| c.id).collect();
+            self.handed.retain(|id| !gone.contains(id));
         }
         revoke
     }
@@ -797,7 +1471,7 @@ impl World {
     }
 
     /// The plain client makes one request at a time.
-    fn plain(&mut self, s: &Scenario) {
+    fn plain(&mut self, s: &Scenario, indexes: u8) {
         let (Some(wanted), None) = (self.waiting, self.moving) else {
             return;
         };
@@ -820,7 +1494,28 @@ impl World {
         };
         // The server is only taken to know the name the request came by, if
         // it knows its folder at all.
-        let touched = vec![World::chain(s, at)];
+        let mut touched = vec![World::chain(s, at)];
+        // A folder is always placed; a file not known is asked where the
+        // indexes say, by the kernel the server calls.
+        if s.unplaced && s.indexed && !at.folder() {
+            // Each grant's index answers whatever the server's can, by the
+            // kernel it calls: not yet complete, or complete and listing
+            // what is under the folder and maybe the file that is not. One
+            // base 3 digit of `indexes` a grant.
+            let mut left = indexes;
+            let index: Vec<Indexed> = self
+                .server
+                .grants
+                .iter()
+                .map(|g| {
+                    let choice = left % 3;
+                    left /= 3;
+                    let listed = choice == 2 || is_covered(&g.node, &at.node());
+                    answer(choice != 0, listed)
+                })
+                .collect();
+            touched = places(Vec::new(), &self.server.grants, &index);
+        }
         let recalled = self.server.recalled.len();
         let reply = self.serve(server::Event::Access {
             who: oid(PLAIN),
@@ -877,6 +1572,27 @@ impl World {
                 let number = side.h.entries.get(entry).map_or(0, |e| e.number.0);
                 let boot = side.h.boot.0;
                 if let Some(c) = side.history.get(index) {
+                    let (_, what) = redo::step(side.replay, class_of(c.keep), Position(seq));
+                    // Every change past the oldest unsaved one names what
+                    // that one made.
+                    let create = side.h.base.0 + 1;
+                    let by_id = if self.window > 0 && seq > create {
+                        let read = side.read >= create;
+                        let made = Some(Position(create));
+                        match window::naming_within(
+                            self.window,
+                            made,
+                            side.h.base,
+                            read,
+                            Position(seq),
+                        ) {
+                            Naming::Wait => return,
+                            Naming::Id => Some(create),
+                            Naming::Handle => None,
+                        }
+                    } else {
+                        None
+                    };
                     let msg = Msg::Change {
                         owner,
                         boot,
@@ -884,6 +1600,9 @@ impl World {
                         seq,
                         id: c.id,
                         at: c.at,
+                        keep: c.keep,
+                        redo: what,
+                        by_id,
                     };
                     self.net.insert(msg);
                 } else {
@@ -896,8 +1615,19 @@ impl World {
                     upto: upto.0,
                 });
             }
+            Due::Drain { number } => {
+                // The guest kernel answers every write back: until then
+                // nothing is said, and it gets to [`Action::Back`].
+                if !self.mapped_under(h, number) && self.sync_answered(h, number) {
+                    self.tell(h, holder::Event::Drained { number });
+                }
+            }
             Due::GiveBack { number } => {
+                let left = self.mapped_under(h, number);
                 if let Tell::Release { number } = self.tell(h, holder::Event::GiveBack { number }) {
+                    if left {
+                        self.broken = Some("a write back was left behind its grant");
+                    }
                     self.net.insert(Msg::Release {
                         owner,
                         number: number.0,
@@ -912,20 +1642,25 @@ impl World {
                     number: number.0,
                     lock,
                     open: self.holders[h].open,
+                    kept: self.deleted_open(h).map(|c| c.id).collect(),
                 });
             }
             Due::Renew => {
                 let (sent, generation) = (self.clock(h).now.0, self.holders[h].generation);
+                let grants = self.holders[h].h.grants.iter().map(|g| g.number.0);
+                let grants = grants.collect();
                 self.net.insert(Msg::Renew {
                     owner,
                     sent,
                     generation,
+                    grants,
                 });
             }
             Due::Hello { boot, .. } => {
                 self.net.insert(Msg::Hello {
                     owner,
                     boot: boot.0,
+                    end: holder::log_end(&self.holders[h].h).0,
                 });
             }
         }
@@ -937,6 +1672,23 @@ impl World {
             && self.holders[World::holder_of(owner)].no_session
         {
             return;
+        }
+        // As the server's look at who calls, before anything else: all but
+        // HELLO is refused from a client it has not been told of.
+        if let Some(owner) = msg.sender()
+            && !matches!(msg, Msg::Hello { .. })
+        {
+            let h = World::holder_of(owner);
+            if self.holders[h].anew {
+                if matches!(msg, Msg::Release { .. }) {
+                    self.net.insert(msg);
+                }
+                self.reply(owner, Msg::Unheard { h });
+                return;
+            }
+        }
+        if let Msg::Position { h, upto } = msg {
+            self.holders[h].read = self.holders[h].read.max(upto);
         }
         match msg {
             Msg::Ask {
@@ -956,12 +1708,26 @@ impl World {
                 seq,
                 id,
                 at,
+                keep,
+                redo: what,
+                by_id,
             } => {
                 self.heard(owner);
-                self.change(owner, boot, number, seq, id, at);
+                let by = World::holder_of(owner) as u64;
+                let epoch = u8::try_from(owner / 16).unwrap_or(u8::MAX);
+                let change = Change {
+                    by,
+                    epoch,
+                    id,
+                    at,
+                    keep,
+                };
+                self.change(owner, boot, number, seq, (change, what, by_id));
             }
             Msg::Sync { owner, upto } => {
                 self.heard(owner);
+                // Somebody waits for what is being flushed again.
+                self.deaf_flushes.retain(|f| f.0 != owner);
                 let reply = self.serve(server::Event::Sync {
                     owner: oid(owner),
                     upto: Position(upto),
@@ -984,21 +1750,24 @@ impl World {
                 owner,
                 sent,
                 generation,
-            } => self.renew(owner, sent, generation),
+                grants,
+            } => self.renew(owner, sent, generation, &grants),
             Msg::Adopt {
                 owner,
                 number,
                 lock,
                 open,
+                kept,
             } => {
                 self.heard(owner);
-                self.adopt(owner, number, lock, open);
+                self.adopt(owner, number, lock, open, &kept);
             }
-            Msg::Hello { owner, boot } => {
+            Msg::Hello { owner, boot, end } => {
+                self.holders[World::holder_of(owner)].anew = false;
                 self.heard(owner);
-                self.hello(owner, boot);
+                self.hello(owner, boot, end);
             }
-            other => self.receive(other),
+            other => self.receive(s, other),
         }
     }
 
@@ -1014,34 +1783,42 @@ impl World {
         }
     }
 
-    /// State renews the lease of an owner that still has something.
-    fn renew(&mut self, owner: u64, sent: u64, generation: u64) {
+    /// State renews the owner's lease, and each grant said is answered for.
+    fn renew(&mut self, owner: u64, sent: u64, generation: u64, grants: &[u64]) {
         let h = World::holder_of(owner);
         self.heard(owner);
-        let held = self.server.grants.iter().find(|g| g.owner == oid(owner));
-        let Some(number) = held.map(|g| g.number) else {
-            self.reply(owner, Msg::Expired { h });
-            return;
-        };
-        match self.serve(server::Event::Renew {
-            owner: oid(owner),
-            number,
-        }) {
-            Reply::Renewed { .. } => self.reply(
-                owner,
-                Msg::Renewed {
-                    h,
-                    sent,
-                    generation,
-                },
-            ),
-            Reply::Stale { .. } => self.reply(owner, Msg::Expired { h }),
-            reply => self.refuse(owner, reply),
+        let (mut recalled, mut stale) = (Vec::new(), Vec::new());
+        for &number in grants {
+            let event = server::Event::Renew {
+                owner: oid(owner),
+                number: GrantId(number),
+            };
+            match self.serve(event) {
+                Reply::Renewed { .. } => {
+                    if self.server.recalled.contains(&GrantId(number)) {
+                        recalled.push(number);
+                    }
+                }
+                _ => stale.push(number),
+            }
         }
+        if !stale.is_empty() {
+            self.together |= RENEW_GONE;
+        }
+        self.reply(
+            owner,
+            Msg::Renewed {
+                h,
+                sent,
+                generation,
+                recalled,
+                stale,
+            },
+        );
     }
 
     /// The server takes the opens and locks under a grant.
-    fn adopt(&mut self, owner: u64, number: u64, lock: bool, open: bool) {
+    fn adopt(&mut self, owner: u64, number: u64, lock: bool, open: bool, kept: &BTreeSet<u8>) {
         let h = World::holder_of(owner);
         match self.serve(server::Event::Adopt {
             owner: oid(owner),
@@ -1050,7 +1827,25 @@ impl World {
             Reply::Adopted { .. } => {
                 let new_lock = lock && self.owner(h) == owner && self.lock != Some(h);
                 let new_open = open && self.owner(h) == owner && !self.opened[h];
-                if new_lock || new_open {
+                // A file closed since the page was sent is not there to open.
+                let dropped: Vec<u8> = self
+                    .disk
+                    .iter()
+                    .filter_map(|c| match c.keep {
+                        Keep::Drop(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                if kept.iter().any(|id| self.forgotten.contains(id)) {
+                    self.broken = Some("an adopt was answered for a file the server forgot");
+                }
+                let mut new_kept = false;
+                if self.owner(h) == owner {
+                    for &id in kept.iter().filter(|id| !dropped.contains(id)) {
+                        new_kept |= self.handed.insert(id);
+                    }
+                }
+                if new_lock || new_open || new_kept {
                     self.serve(server::Event::HandedOver { owner: oid(owner) });
                 }
                 if lock && self.owner(h) == owner {
@@ -1065,17 +1860,23 @@ impl World {
                 }
                 self.reply(owner, Msg::Adopted { h, number });
             }
-            reply => self.refuse(owner, reply),
+            reply => {
+                self.late |= matches!(reply, Reply::Stale { .. })
+                    && !kept.is_empty()
+                    && kept.iter().all(|id| self.forgotten.contains(id));
+                self.refuse(owner, reply);
+            }
         }
     }
 
-    fn hello(&mut self, owner: u64, boot: u64) {
+    fn hello(&mut self, owner: u64, boot: u64, end: u64) {
         // A HELLO closes its owner's older connections: nothing still on one
-        // is taken after it.
+        // is taken after it. A call is taken where it has its log, and the
+        // server asks about its connection again there (`current_log`).
         self.net.retain(|m| {
             !matches!(m, Msg::Ask { owner: o, boot: b, .. }
                 | Msg::Change { owner: o, boot: b, .. }
-                | Msg::Hello { owner: o, boot: b } if *o == owner && *b < boot)
+                | Msg::Hello { owner: o, boot: b, .. } if *o == owner && *b < boot)
         });
         let h = World::holder_of(owner);
         match self.serve(server::Event::Hello {
@@ -1083,21 +1884,54 @@ impl World {
             principal: Principal(h as u64),
             boot: Boot(boot),
         }) {
-            Reply::Greeted { boot, upto } => self.reply(
-                owner,
-                Msg::Greeted {
-                    h,
-                    boot: boot.0,
-                    upto: upto.0,
-                },
-            ),
+            Reply::Greeted {
+                boot,
+                upto,
+                restarted,
+            } => {
+                if restarted && self.answered[h].is_none() {
+                    self.marks[h] = Mark {
+                        count: 0,
+                        ..redo::cut(self.marks[h], Position(end))
+                    };
+                    self.answered[h] = Some(self.marks[h].position.0);
+                }
+                let mark = self.answered[h].filter(|_| restarted);
+                let instance = self.instance;
+                let held = self
+                    .server
+                    .grants
+                    .iter()
+                    .filter(|g| g.owner == oid(owner))
+                    .map(|g| g.number.0)
+                    .collect();
+                self.reply(
+                    owner,
+                    Msg::Greeted {
+                        h,
+                        boot: boot.0,
+                        upto: upto.0,
+                        held,
+                        instance,
+                        mark,
+                    },
+                );
+            }
             Reply::Unknown { .. } => self.reply(owner, Msg::Unknown { h }),
             Reply::NotYours => self.broken = Some("an owner was refused its own id"),
             reply => self.refuse(owner, reply),
         }
     }
 
-    fn change(&mut self, owner: u64, boot: u64, number: u64, seq: u64, id: u8, at: At) {
+    fn change(
+        &mut self,
+        owner: u64,
+        boot: u64,
+        number: u64,
+        seq: u64,
+        sent: (Change, Redo, Option<u64>),
+    ) {
+        let (change, what, by_id) = sent;
         let h = World::holder_of(owner);
         let live = self
             .server
@@ -1109,20 +1943,17 @@ impl World {
             boot: Boot(boot),
             number: GrantId(number),
             seq: Position(seq),
+            took: taken_by(change.keep),
         };
         match self.serve(event) {
             Reply::Apply { .. } => {
                 if !live {
                     self.broken = Some("a change under an old number was applied");
                 }
-                let change = Change {
-                    by: h as u64,
-                    epoch: u8::try_from(owner / 16).unwrap_or(u8::MAX),
-                    id,
-                    at,
-                };
-                self.running.push((owner, change));
+                self.running.push((owner, number, change, what, by_id));
             }
+            // No holder here spends more than it was told it has.
+            Reply::NoRoom { .. } => self.broken = Some("a holder's change was refused for room"),
             Reply::Position { upto } => self.reply(owner, Msg::Position { h, upto: upto.0 }),
             reply => self.refuse(owner, reply),
         }
@@ -1143,6 +1974,18 @@ impl World {
         }
     }
 
+    /// The chain of what a running move is at or below is about to change:
+    /// nothing on it is lent.
+    fn not_under_a_move(&mut self, at: At, reply: &Reply) {
+        let (Some(moving), Reply::Granted { depth, .. }) = (self.moving, reply) else {
+            return;
+        };
+        let lent = at.node().into_iter().take(*depth);
+        if moving.node().into_iter().zip(lent).all(|(a, b)| a == b) {
+            self.broken = Some("a folder was lent under a running move");
+        }
+    }
+
     fn grant(&mut self, s: &Scenario, owner: u64, boot: u64, at: At, sent: u64, generation: u64) {
         let h = World::holder_of(owner);
         let mut held = match self.delegated {
@@ -1157,12 +2000,22 @@ impl World {
             .map(|at| World::chain(s, at))
             .into_iter()
             .collect();
-        busy.extend(moving.iter().cloned());
+        // Placed as the server places what runs: a folder is known to have
+        // moved only once the move has changed the name; a move of a file
+        // changes its own file's.
+        let placed = |node: Node, own: bool| {
+            let since = Since {
+                folders: u64::from(self.renamed),
+                object: u64::from(own),
+            };
+            running_at(node, 0, 1, since, own)
+        };
+        busy.extend(moving.iter().map(|node| placed(node.clone(), true)));
         // And the folder whose name it takes.
         let taking = moving
             .iter()
             .filter(|_| s.raced)
-            .map(|node| node[..node.len().saturating_sub(1)].to_vec())
+            .map(|node| placed(node[..node.len().saturating_sub(1)].to_vec(), false))
             .collect();
         // A lock at the server, another's, is a use of the file.
         if self.plain_locked || self.lock.is_some_and(|by| by != h) {
@@ -1180,10 +2033,14 @@ impl World {
             // Stands for an owner the server ended: it is lent nothing more.
             revoked: self.ended.contains(&owner),
             stale: false,
-            room: s.room,
+            free: Disk {
+                blocks: s.room * SHARE.blocks,
+                inodes: s.room * SHARE.inodes,
+            },
         };
         let held = self.owns(owner);
         let reply = self.serve(event);
+        self.not_under_a_move(at, &reply);
         if h == 0 && s.aside == Some(at) && !held && !matches!(reply, Reply::Granted { .. }) {
             self.broken = Some("the folder beside was not lent at once");
         }
@@ -1191,8 +2048,10 @@ impl World {
             number,
             depth,
             upto,
+            room,
         } = reply
         {
+            self.table_rooms.push(Promise { number, left: room });
             if self.issued.insert(number.0, h as u64).is_some() {
                 self.broken = Some("a grant number was given twice");
             }
@@ -1206,13 +2065,16 @@ impl World {
                     depth,
                     sent,
                     generation,
+                    room: s.opens_room,
+                    disk: (room.blocks, room.inodes),
+                    keeps: keeps_left(s.keeps_most, self.kept_by(owner)),
                 },
             );
         }
     }
 
     /// A message to a holder; a paused one receives nothing.
-    fn receive(&mut self, msg: Msg) {
+    fn receive(&mut self, s: &Scenario, msg: Msg) {
         let Some(h) = msg.for_holder() else { return };
         let event = match msg {
             Msg::Granted {
@@ -1222,14 +2084,23 @@ impl World {
                 depth,
                 sent,
                 generation,
+                room,
+                disk,
+                keeps,
                 ..
             } => holder::Event::Granted {
-                // More than any scenario uses.
+                // Of the rest, more than any scenario uses.
+                ids: u32::MAX,
+                times: holder::Times {
+                    oldest: i64::MIN,
+                    newest: i64::MAX,
+                },
+                keeps,
                 room: holder::Room {
-                    opens: 100,
+                    opens: room,
                     locks: 100,
-                    blocks: 100,
-                    inodes: 100,
+                    blocks: disk.0.min(s.blocks_room),
+                    inodes: disk.1,
                 },
                 number: GrantId(number),
                 node: server::prefix(&at.node(), depth),
@@ -1240,39 +2111,61 @@ impl World {
             Msg::Position { upto, .. } => holder::Event::Position {
                 upto: Position(upto),
             },
-            Msg::Synced { upto, .. } => holder::Event::Synced {
-                upto: Position(upto),
-            },
+            Msg::Synced {
+                upto,
+                applied,
+                kept,
+                ..
+            } => {
+                let kept = kept
+                    .into_iter()
+                    .map(|(number, blocks, inodes)| (GrantId(number), Disk { blocks, inodes }));
+                let kept: Vec<_> = kept.collect();
+                let events = holder::synced_events(&kept, Position(applied), Position(upto));
+                self.hear_synced(s, h, events);
+                return;
+            }
             Msg::Renewed {
-                sent, generation, ..
-            } => holder::Event::Renewed {
-                sent: Millis(sent),
+                sent,
                 generation,
-            },
-            Msg::Expired { .. } => holder::Event::Expired {
-                at: self.clock(h).now,
-            },
+                recalled,
+                stale,
+                ..
+            } => {
+                let ids = |of: Vec<u64>| -> Vec<GrantId> { of.into_iter().map(GrantId).collect() };
+                let events = holder::renewal(&ids(recalled), &ids(stale), Millis(sent), generation);
+                self.hear_all(s, h, events);
+                return;
+            }
+            Msg::Unheard { .. } => {
+                // STALE_CLIENT.
+                if holder::hello_again(0, 0, Some(10022)) {
+                    self.say_hello_again(h);
+                }
+                return;
+            }
             Msg::Stale { number, .. } => holder::Event::Stale {
                 number: GrantId(number),
             },
             Msg::Failed { .. } => holder::Event::Failed,
-            // After a server restart the shell only learns how far it got.
-            Msg::Greeted { boot, upto, .. } => {
-                self.holders[h].greet = false;
-                if self.holders[h].h.rejoining {
-                    holder::Event::Greeted {
-                        boot: Boot(boot),
-                        upto: Position(upto),
-                    }
-                } else {
-                    holder::Event::Position {
-                        upto: Position(upto),
-                    }
+            // After a server restart the holder repeats from the mark.
+            Msg::Greeted {
+                boot,
+                upto,
+                held,
+                instance,
+                mark,
+                ..
+            } => {
+                // A connection says one HELLO and takes one answer to it.
+                let side = &self.holders[h];
+                if boot == side.h.boot.0 && (side.greet || side.h.rejoining) {
+                    self.repeat(h, instance, mark);
+                    self.welcome(s, h, held, upto);
                 }
+                return;
             }
-            // A late Unknown, after this connection's HELLO was answered. A
-            // second Greeted is taken above as a position, which the kernel
-            // must bear.
+            // A late Unknown, after this connection's HELLO was answered.
             Msg::Unknown { .. } if !self.holders[h].greet && !self.holders[h].h.rejoining => {
                 return;
             }
@@ -1289,12 +2182,121 @@ impl World {
             },
             _ => return,
         };
+        self.hear(h, event);
+    }
+
+    /// What the holder does with a restarted server's answer before it sends:
+    /// forgets the handles of creates that may be undone, asks for them again
+    /// (FIND, one step: found is what is on disk), and computes its repeat
+    /// from its own log.
+    fn repeat(&mut self, h: usize, instance: u8, mark: Option<u64>) {
+        let side = &mut self.holders[h];
+        let changed = instance != side.instance;
+        side.instance = instance;
+        if window::forgets_handle(Position(side.read), side.h.base, changed) {
+            side.read = side.h.base.0;
+        }
+        side.replay = Replay::Over;
+        let Some(mark) = mark else { return };
+        let side = &self.holders[h];
+        let skipped = side.skipped;
+        let mut read = side.read.max(skipped);
+        while let Some(c) = side
+            .history
+            .get(usize::try_from(read - skipped).unwrap_or(usize::MAX))
+            && self.disk.contains(c)
+        {
+            read += 1;
+        }
+        let past = (skipped + 1..)
+            .zip(&side.history)
+            .filter(|(at, _)| *at > mark);
+        let (places, touches): (Vec<Position>, Vec<_>) = past
+            .filter_map(|(at, c)| touch_of(c).map(|touch| (Position(at), touch)))
+            .unzip();
+        let replay = redo::repeat(Position(mark), &places, &touches);
+        let side = &mut self.holders[h];
+        (side.replay, side.read) = (replay, read);
+        let owner = oid(self.owner(h));
+        self.serve(server::Event::Found { owner });
+    }
+
+    /// The answer to HELLO, as the link takes it.
+    fn welcome(&mut self, s: &Scenario, h: usize, held: Vec<u64>, upto: u64) {
+        self.holders[h].greet = false;
+        let held = held.into_iter().map(GrantId).collect();
+        let events = holder::welcome(&self.holders[h].h, &held, Position(upto));
+        if events
+            .iter()
+            .any(|e| matches!(e, holder::Event::Recalled { .. }))
+        {
+            self.together |= WELCOME_RECALLED;
+        }
+        if self.left.crashes < s.crashes {
+            if self.left.drops < s.drops {
+                self.together |= WELCOME_DROP;
+            }
+            if self.left.dups < s.dups {
+                self.together |= WELCOME_DUP;
+            }
+        }
+        self.hear_all(s, h, events);
+    }
+
+    /// Several events of one answer: programs are answered between them.
+    fn hear_all(&mut self, s: &Scenario, h: usize, events: Vec<holder::Event>) {
+        let last = events.len();
+        for (i, event) in events.into_iter().enumerate() {
+            self.hear(h, event);
+            if i + 1 < last && !exclusive(&Owned(*s), self) {
+                self.broken = Some("answered alone between the events of one answer");
+            }
+        }
+    }
+
+    /// The events of SYNC's answer. A program that writes between two of them
+    /// does not give the folder back unless it still would after them all.
+    fn hear_synced(&mut self, s: &Scenario, h: usize, events: Vec<holder::Event>) {
+        let write = Kind::Change {
+            bytes: 1,
+            takes: Takes::Write { offset: 0, len: 1 },
+            keeps: false,
+        };
+        // A call short of room marks the grant as going back and waits: the
+        // answer alone does not tell that from waiting for the server.
+        let gives_back = |w: &World, at: At| {
+            let (next, _) = w.answer(s, h, at, write);
+            next.grants
+                .iter()
+                .zip(&w.holders[h].h.grants)
+                .any(|(next, now)| next.recalled.is_some() && now.recalled.is_none())
+        };
+        let last = events.len();
+        let mut given_up = Vec::new();
+        for (i, event) in events.into_iter().enumerate() {
+            self.hear(h, event);
+            if i + 1 == last {
+                break;
+            }
+            if !exclusive(&Owned(*s), self) {
+                self.broken = Some("answered alone between the events of one answer");
+            }
+            let files = s.files[h].iter().copied();
+            given_up.extend(files.filter(|&at| gives_back(self, at)));
+        }
+        if given_up
+            .into_iter()
+            .any(|at| self.answer(s, h, at, write).1 == Answer::Local)
+        {
+            self.broken = Some("a folder was given back between the events of a sync");
+        }
+    }
+
+    /// Give holder `h` what it was told, and do what follows.
+    fn hear(&mut self, h: usize, event: holder::Event) {
         let base = self.holders[h].h.base.0;
         let granted = matches!(event, holder::Event::Granted { .. });
         let rejoining = self.holders[h].h.rejoining;
-        // One that has not been told what it woke as hears nothing.
-        let expired = matches!(event, holder::Event::Expired { .. })
-            && self.holders[h].generation == self.holders[h].h.generation;
         if let Tell::Release { number } = self.tell(h, event) {
             self.net.insert(Msg::Release {
                 owner: self.owner(h),
@@ -1303,10 +2305,6 @@ impl World {
         }
         if granted {
             self.holders[h].skipped += self.holders[h].h.base.0 - base;
-        }
-        // An expired client is a new one.
-        if expired && !self.holders[h].h.lost && holder::log_end(&self.holders[h].h).0 == 0 {
-            self.new_owner(h);
         }
         if rejoining && !self.holders[h].h.rejoining && holder::log_end(&self.holders[h].h).0 > 0 {
             let upto = self.holders[h].h.base.0;
@@ -1324,7 +2322,7 @@ impl Msg {
             Msg::Position { .. }
                 | Msg::Synced { .. }
                 | Msg::Renewed { .. }
-                | Msg::Expired { .. }
+                | Msg::Unheard { .. }
                 | Msg::Stale { .. }
                 | Msg::Failed { .. }
                 | Msg::Greeted { .. }
@@ -1355,7 +2353,7 @@ impl Msg {
             | Msg::Position { h, .. }
             | Msg::Synced { h, .. }
             | Msg::Renewed { h, .. }
-            | Msg::Expired { h }
+            | Msg::Unheard { h }
             | Msg::Stale { h, .. }
             | Msg::Failed { h }
             | Msg::Greeted { h, .. }
@@ -1366,4 +2364,13 @@ impl Msg {
             _ => None,
         }
     }
+}
+
+/// What the server counts a change of this kind as taking, as the holder does.
+fn taken_by(keep: Keep) -> Disk {
+    takes(match keep {
+        Keep::No => Takes::Write { offset: 0, len: 1 },
+        Keep::One => Takes::Name,
+        Keep::Drop(_) => Takes::Nothing,
+    })
 }

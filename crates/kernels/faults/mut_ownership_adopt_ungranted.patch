@@ -1,0 +1,14 @@
+ADOPT is taken under a grant that has gone, after its files were forgotten.
+verus: refused
+tests: scenarios::kept_files_forgotten
+--- a/crates/kernels/src/ownership/server/log.rs
++++ b/crates/kernels/src/ownership/server/log.rs
+@@ -354,7 +354,7 @@
+         result.1 is Adopted ==> live(s, owner, number),
+ {
+     let Some(i) = row(&s, owner, number) else {
+-        return (s, Reply::Stale { number });
++        return (s, Reply::Adopted { number });
+     };
+     let log = s.logs[i];
+     if let Some(failure) = log.failed {

@@ -28,7 +28,8 @@ pub(crate) const KEPT: CapabilitySet = CapabilitySet::SETUID
     .union(CapabilitySet::FOWNER)
     .union(CapabilitySet::DAC_OVERRIDE)
     .union(CapabilitySet::DAC_READ_SEARCH);
-/// Permitted, and effective only around a root caller's chmod and chown.
+/// Permitted, and effective only around a root caller's chmod and chown and a
+/// holder's logged changes.
 pub(crate) const RAISED: CapabilitySet = CapabilitySet::FSETID;
 
 /// Supplementary groups an identity may hold (RFC 5531 §14, AUTH_SYS).
@@ -50,6 +51,23 @@ pub(crate) fn act_as_owners(owned: Owned) -> io::Result<()> {
         return Err(io::Error::other("this process already acts as owners"));
     }
     Ok(())
+}
+
+/// The volume's user and group ids are `0..ids()`: the namespace's window,
+/// and all but "leave unchanged" where there is none.
+pub(crate) fn ids() -> u32 {
+    if let Some(owned) = OWNED.get() {
+        return owned.policy.window;
+    }
+    // An unconfined fixture server has every id, unless a test gives it fewer.
+    #[cfg(any(test, feature = "fixture"))]
+    if let Some(ids) = std::env::var("GLIDENFS_FIXTURE_IDS")
+        .ok()
+        .and_then(|ids| ids.parse().ok())
+    {
+        return ids;
+    }
+    u32::MAX
 }
 
 /// The export's identity settings, in a confined process.
@@ -127,6 +145,19 @@ impl<'a> AsCaller<'a> {
         self.0.0
     }
 
+    /// Whether a chmod by this caller leaves the setgid of an object of
+    /// `group`: the kernel's own question (the group is one of the thread's,
+    /// or it has CAP_FSETID), asked of this thread.
+    pub(crate) fn chmod_keeps_setgid(&self, group: u32) -> rustix::io::Result<bool> {
+        self.run_keeping_setgid(|| {
+            Ok(rustix::process::getegid().as_raw() == group
+                || rustix::process::getgroups()?
+                    .iter()
+                    .any(|own| own.as_raw() == group)
+                || capabilities(None)?.effective.contains(RAISED))
+        })
+    }
+
     /// [`As::run`] for a chmod or chown. For uid 0 alone CAP_FSETID is
     /// effective while `work` runs, so that root's change keeps a setgid on a
     /// file whose group root is not in, as on a local file system. It is
@@ -180,6 +211,18 @@ fn without_raised() -> rustix::io::Result<()> {
 impl AsServer {
     pub(crate) const fn server() -> Self {
         Self(Server(()))
+    }
+
+    /// [`As::run`] for a change a holder decided on: a chmod, chown, write or
+    /// truncation. CAP_FSETID is effective while `work` runs, so that no set-ID
+    /// bit goes but those the holder logged: it knows its program's groups and
+    /// whether it has CAP_FSETID.
+    pub(crate) fn run_keeping_setgid<R>(&self, work: impl FnOnce() -> R) -> R {
+        let confined = OWNED.get().is_some();
+        self.run(|| {
+            let _raised = confined.then(Raised::new);
+            work()
+        })
     }
 }
 

@@ -1,0 +1,14 @@
+A table started after a lost one gives the same numbers again.
+verus: refused
+tests: a_table_started_after_a_lost_one_gives_later_numbers
+--- a/crates/kernels/src/ownership/server.rs
++++ b/crates/kernels/src/ownership/server.rs
+@@ -545,7 +545,7 @@
+             result.last == given,
+     {
+         Server {
+-            last: given,
++            last: GrantId(0),
+             grants: Vec::new(),
+             logs: Vec::new(),
+             floor: Position(0),

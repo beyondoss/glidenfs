@@ -1,0 +1,13 @@
+A new worker ends every request's record, also of one with no answer, which then runs again.
+lent: crossed
+--- a/crates/client/src/mount/worker.rs
++++ b/crates/client/src/mount/worker.rs
+@@ -132,7 +132,7 @@
+     owner_state.resume(name, unanswered.iter().copied());
+     // Before any request is served: one the guest kernel no longer has open
+     // is over, and so is what it had at the server.
+-    let held = unanswered.into_iter().map(CrossId).collect();
++    let held = unanswered.into_iter().map(CrossId).take(0).collect();
+     owner_state.event(Event::Unanswered { held }, owner_state.clock())?;
+     let folder: Vec<&[u8]> = settings.folder.iter().map(Vec::as_slice).collect();
+     let notifier = fuse::Notifier::new(&device)?;

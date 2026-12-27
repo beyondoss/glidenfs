@@ -1,0 +1,14 @@
+A close fails for a stateid another open took with it when it was closed.
+client: nfs::locks::tests::an_unlock_of_a_closed_opens_stateid_fails_only_with_something_held
+diff --git a/crates/client/src/nfs/locks.rs b/crates/client/src/nfs/locks.rs
+--- a/crates/client/src/nfs/locks.rs
++++ b/crates/client/src/nfs/locks.rs
+@@ -44,7 +44,7 @@ fn released_already(status: Status, holds: impl FnOnce() -> Result<bool>) -> Res
+         return Ok(false);
+     }
+     match holds() {
+-        Ok(holds) => Ok(!holds),
++        Ok(holds) => Ok(holds),
+         Err(Error::NotOpen) => Ok(true),
+         Err(e) => Err(e),
+     }

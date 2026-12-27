@@ -2,11 +2,11 @@
 //! slot's sequence number and the request on it, and the opens and locks to
 //! reclaim. The caller keeps them (in the sandbox, in the memory its
 //! supervisor holds).
-use crate::sync::lock;
-use glidenfs_kernels::range::Range;
-use std::{collections::BTreeMap, sync::Mutex};
-
 use super::{Access, Limits, rpc::Cred};
+use glidenfs_kernels::{
+    ownership::{GrantId, NodeId},
+    range::Range,
+};
 
 /// A client ID (RFC 8881 §2.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,7 +17,7 @@ pub struct ClientId(pub u64);
 pub struct SessionId(pub [u8; 16]);
 
 /// A stateid with a zero seqid, "the most current" (§8.2.2).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Stateid(pub [u8; 16]);
 
 /// The program's name for an owner of locks.
@@ -68,7 +68,8 @@ pub struct KeptRef<'a> {
 }
 
 impl KeptRef<'_> {
-    fn to_kept(self) -> Kept {
+    /// A copy to keep.
+    pub fn to_kept(self) -> Kept {
         Kept {
             unique: self.unique,
             cred: self.cred.clone(),
@@ -81,13 +82,22 @@ impl KeptRef<'_> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OpenId(pub u64);
 
+/// Whose a lock is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LockState {
+    /// The server's, under this stateid.
+    Server(Stateid),
+    /// One the server does not have: the holder's name for it.
+    Holder(u64),
+}
+
 /// The locks of one owner under an open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Locks {
     /// The program's name for the owner.
     pub owner: LockOwner,
-    /// The server's stateid for them.
-    pub stateid: Stateid,
+    /// Who has them.
+    pub state: LockState,
     /// What is held.
     pub held: Vec<Range>,
 }
@@ -101,6 +111,17 @@ pub enum OpenState {
     Open(Stateid),
     /// The server revoked it or would not give it back: it is gone.
     Lost,
+    /// The server ended the client that had it, and it held no lock: it is
+    /// opened again before its next use.
+    Reopen,
+    /// Opened under a grant, without the server.
+    Local {
+        /// The node it is of.
+        node: NodeId,
+        /// The grant it was opened under, which a file left with no name is
+        /// still covered by.
+        grant: GrantId,
+    },
 }
 
 /// One open file.
@@ -120,6 +141,19 @@ pub struct Opened {
     pub state: OpenState,
     /// Its locks.
     pub locks: Vec<Locks>,
+    /// The holder's count of losses when it was made: a later loss takes it.
+    pub since: u64,
+}
+
+/// Why something could not be kept, so the call it was for is not made.
+#[derive(Debug)]
+pub enum Unkept {
+    /// Every record of an open is taken.
+    Opens,
+    /// Every record of a locked range is taken.
+    Locks,
+    /// The record could not be written.
+    Write(std::io::Error),
 }
 
 /// The caller's storage. A write must be visible to the next read, also one by
@@ -129,91 +163,29 @@ pub trait Store: Send + Sync {
     fn session(&self) -> Option<Session>;
     /// Replace it. Under a new session ID every slot's sequence is 0; the
     /// requests kept stay.
-    fn set_session(&self, session: Session);
+    fn set_session(&self, session: Session) -> Result<(), Unkept>;
     /// The last sequence number used on `slot`.
     fn sequence(&self, slot: u32) -> u32;
     /// Record, before it is sent, the sequence number of the request on
     /// `slot` and, if it must not run twice, the request. Replaces both.
-    fn set_slot(&self, slot: u32, sequence: u32, kept: Option<KeptRef<'_>>);
+    fn set_slot(&self, slot: u32, sequence: u32, kept: Option<KeptRef<'_>>) -> Result<(), Unkept>;
     /// The slots that keep a request.
     fn kept(&self) -> Vec<(u32, Kept)>;
     /// Every open.
-    fn opens(&self) -> Vec<Opened>;
+    fn opens(&self) -> Vec<Opened> {
+        self.opens_if(&mut |_, _| true)
+    }
+    /// The opens `wanted` says of, told where each stands and the handle of its
+    /// file: no other is copied. It must not call the store.
+    fn opens_if(&self, wanted: &mut dyn FnMut(OpenState, &[u8]) -> bool) -> Vec<Opened>;
     /// Lend one open to `look`, which must not call the store. False if there
     /// is none.
     fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool;
     /// Add an open. False, and nothing changes, if its id is taken.
-    fn add_open(&self, open: Opened) -> bool;
+    fn add_open(&self, open: Opened) -> Result<bool, Unkept>;
     /// Change one open in one step: nothing else reads or changes it while
     /// `change` runs, which must not call the store. False if there is none.
-    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> bool;
+    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> Result<bool, Unkept>;
     /// Forget one.
     fn drop_open(&self, id: OpenId);
-}
-
-/// A [`Store`] that lasts as long as the process.
-#[derive(Default)]
-pub struct Memory(Mutex<State>);
-
-#[derive(Default)]
-struct State {
-    session: Option<Session>,
-    slots: BTreeMap<u32, (u32, Option<Kept>)>,
-    opens: BTreeMap<OpenId, Opened>,
-}
-
-impl Memory {
-    fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
-        f(&mut lock(&self.0))
-    }
-}
-
-impl Store for Memory {
-    fn session(&self) -> Option<Session> {
-        self.with(|s| s.session)
-    }
-    fn set_session(&self, session: Session) {
-        self.with(|s| {
-            if s.session.is_none_or(|old| old.id != session.id) {
-                s.slots.values_mut().for_each(|slot| slot.0 = 0);
-            }
-            s.session = Some(session);
-        });
-    }
-    fn sequence(&self, slot: u32) -> u32 {
-        self.with(|s| s.slots.get(&slot).map_or(0, |slot| slot.0))
-    }
-    fn set_slot(&self, slot: u32, sequence: u32, kept: Option<KeptRef<'_>>) {
-        let kept = kept.map(KeptRef::to_kept);
-        self.with(|s| s.slots.insert(slot, (sequence, kept)));
-    }
-    fn kept(&self) -> Vec<(u32, Kept)> {
-        self.with(|s| {
-            let kept = |(&slot, (_, kept)): (&u32, &(u32, Option<Kept>))| {
-                kept.clone().map(|kept| (slot, kept))
-            };
-            s.slots.iter().filter_map(kept).collect()
-        })
-    }
-    fn opens(&self) -> Vec<Opened> {
-        self.with(|s| s.opens.values().cloned().collect())
-    }
-    fn with_open(&self, id: OpenId, look: &mut dyn FnMut(&Opened)) -> bool {
-        self.with(|s| s.opens.get(&id).map(look).is_some())
-    }
-    fn add_open(&self, open: Opened) -> bool {
-        self.with(|s| match s.opens.entry(open.id) {
-            std::collections::btree_map::Entry::Vacant(free) => {
-                free.insert(open);
-                true
-            }
-            std::collections::btree_map::Entry::Occupied(_) => false,
-        })
-    }
-    fn change_open(&self, id: OpenId, change: &mut dyn FnMut(&mut Opened)) -> bool {
-        self.with(|s| s.opens.get_mut(&id).map(change).is_some())
-    }
-    fn drop_open(&self, id: OpenId) {
-        self.with(|s| s.opens.remove(&id));
-    }
 }

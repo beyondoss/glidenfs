@@ -12,9 +12,9 @@
 //! (RFC 2203 §5, RFC 8881 §§2.2.1.1.1.1, 2.6.3.1). A server must implement
 //! krb5, krb5i and krb5p, but each export chooses which it accepts. A call
 //! under a service the export refuses is not an RPC error: session operations
-//! still work and every operation that sets the current filehandle answers
-//! NFS4ERR_WRONGSEC unless SECINFO or SECINFO_NO_NAME follows, which lists
-//! exactly the accepted services. The default accepts integrity and privacy
+//! still work and a put-filehandle operation or name lookup answers
+//! NFS4ERR_WRONGSEC where §2.6.3.1.1 places it; SECINFO and SECINFO_NO_NAME
+//! list exactly the accepted services. The default accepts integrity and privacy
 //! and refuses authentication only. [`judge`] is the one decision for every
 //! call, so who may call and how are never two parallel checks.
 // Verus generates undocumented accessors for variants that carry fields.
@@ -344,7 +344,7 @@ pub fn admit(grant: &Grant, evidence: Evidence<'_>, flavor: Flavor) -> (decision
 pub enum Verdict {
     /// Uniform reject (RFC 2203 §5.2.3.1), never an oracle for the grant.
     Deny,
-    /// Run the call; each put-filehandle operation answers NFS4ERR_WRONGSEC.
+    /// Run the call; puts and name lookups answer NFS4ERR_WRONGSEC (§2.6.3.1.1).
     Wrongsec,
     /// Run the call.
     Allow,

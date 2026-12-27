@@ -1,0 +1,17 @@
+A restarted server takes the table's room, older than what the owner's mark
+lists.
+verus: refused
+tests: scenarios::restart_with_room
+diff --git a/crates/kernels/src/ownership/room.rs b/crates/kernels/src/ownership/room.rs
+index 5f569269..235684dc 100644
+--- a/crates/kernels/src/ownership/room.rs
++++ b/crates/kernels/src/ownership/room.rs
+@@ -228,7 +228,7 @@ pub fn rooms_reloaded(table: &Vec<Promise>, listed: &Vec<Promise>) -> (result: V
+     {
+         let number = table[i].number;
+         let room = match listed_for(listed, number) {
+-            Some(room) => room,
++            Some(_) => table[i].left,
+             None => table[i].left,
+         };
+         result.push(Promise { number, left: room });

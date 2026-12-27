@@ -8,11 +8,10 @@
 //! noted by then, and the grant waits for it, or looks only once the grant is
 //! in the copy. Whatever takes a grant or a waiter away may reach the copy
 //! late: it then only sends more requests to the table.
-use super::{Running, Table};
+use super::{Running, Table, parents::Parents};
 use glidenfs_kernels::ownership::{
     Node, OwnerId,
-    parents::running_at,
-    server::{Grant, Waiter, clear},
+    server::{Grant, Look, Waiter, clear},
 };
 use glidenfs_state::ClientId;
 use std::sync::{
@@ -28,6 +27,7 @@ const SHARDS: usize = 16;
 /// One chain a request admitted on the copy has its hands on.
 struct Noted {
     id: u64,
+    client: u64,
     node: Node,
     read_at: u64,
 }
@@ -36,7 +36,8 @@ struct Noted {
 pub(super) struct View {
     grants: Vec<Grant>,
     waiters: Vec<Waiter>,
-    /// The owners that are connected, by their NFS client.
+    /// The owners that are connected, and those holding a grant, by their NFS
+    /// client.
     holders: Vec<(ClientId, OwnerId)>,
     /// The grace after a restart still runs.
     grace: bool,
@@ -49,6 +50,16 @@ impl View {
             .iter()
             .map(|(owner, peer)| (peer.client, *owner))
             .collect();
+        // A holder between two connections is still itself.
+        let gone: Vec<_> = table
+            .server
+            .grants
+            .iter()
+            .filter(|grant| !table.peers.contains_key(&grant.owner))
+            .filter_map(|grant| Some((*table.clients.get(&grant.owner)?, grant.owner)))
+            .filter(|(client, _)| !holders.iter().any(|(of, _)| of == client))
+            .collect();
+        holders.extend(gone);
         holders.sort_unstable_by_key(|(client, owner)| (client.0, owner.0));
         Self {
             grants: table.server.grants.clone(),
@@ -103,6 +114,7 @@ impl Looks {
             let id = self.next.fetch_add(1, Ordering::Relaxed);
             let noted = Noted {
                 id,
+                client: client.0,
                 node: node.clone(),
                 read_at: pass.read_at,
             };
@@ -136,12 +148,16 @@ impl Looks {
         })
     }
 
-    /// Where what is noted as running counts as being, `now` being the
-    /// parents' stamp. Only whole while [`Self::exclude`] is held.
-    pub(super) fn running(&self, now: u64) -> Result<Vec<Node>> {
+    /// Where what is noted as running counts as being, by `parents`. Only
+    /// whole while [`Self::exclude`] is held.
+    pub(super) fn running(&self, parents: &Parents) -> Result<Vec<Look>> {
         let mut nodes = Vec::new();
         for shard in &self.noted {
-            let placed = |n: &Noted| running_at(n.node.clone(), n.read_at, now);
+            let placed = |n: &Noted| Look {
+                client: n.client,
+                // A request noted here moves nothing.
+                node: parents.running(&n.node, n.read_at, false),
+            };
             nodes.extend(lock(shard)?.iter().map(placed));
         }
         Ok(nodes)

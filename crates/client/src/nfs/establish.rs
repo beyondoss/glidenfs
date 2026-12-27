@@ -1,28 +1,31 @@
 //! The session: made, renewed, and made again after the server lost it, with
 //! the opens and locks reclaimed (RFC 8881 §§8.4.2, 18.35, 18.36, 18.51).
 use super::{
-    Client, ClientId, Cred, Error, Limits, OpenState, Opened, Result, Session, SessionId,
+    Client, ClientId, Cred, Error, Limits, OpenState, Opened, Result, Session, SessionId, Unique,
     compound::{Ops, Results},
+    conn::Call,
+    counted,
     decide::Class,
-    rpc::Conn,
-    session::{Answer, Backoff, Finished, Later},
+    session::{Answer, Backoff, Finished, Later, Patience},
 };
 use crate::log;
 use crate::sync::lock;
-use glidenfs_kernels::opcode::OpCode;
+use glidenfs_kernels::{
+    opcode::OpCode,
+    reopen::{Refused, reclaim_refused},
+};
 use glidenfs_wire::{
-    status::{COMPLETE_ALREADY, DELAY, OK},
-    xdr::{Input, Output},
+    status::{BAD_SESSION, COMPLETE_ALREADY, DELAY, OK, STALE_CLIENT},
+    xdr::{Input, Output, Status},
 };
-use std::{
-    sync::atomic::Ordering,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// EXCHGID4_FLAG_CONFIRMED_R (§18.35.3): the server still knows the client.
 const CONFIRMED: u32 = 0x8000_0000;
 /// The fore channel asked for: one transfer and its headers each way.
 const LARGEST: u32 = (1 << 20) + 4096;
+/// The longest a call waits for the platform's word.
+const UNWORDED: Duration = Duration::from_secs(10);
 /// The longest reply kept for a retry.
 const CACHED: u32 = 2048;
 
@@ -34,16 +37,16 @@ fn bare<T>(
     args: &[u8],
     read: impl Fn(&mut Input<'_>) -> Result<T>,
 ) -> Result<T> {
-    let deadline = Instant::now() + client.patience;
+    let mut patience = Patience::new(client.patience);
     let mut request = Output::default();
     request.opaque(&[])?;
     request.words(&[1, 1, code.wire()]);
     request.0.extend_from_slice(args);
     loop {
-        let reply = Conn::open(&client.route).and_then(|mut conn| {
-            conn.send(&Cred::default(), &request.0)?;
-            conn.receive()
-        });
+        let reply = client
+            .channel
+            .send(&Cred::default(), &request.0)
+            .and_then(Call::receive);
         match reply {
             Ok(reply) => {
                 let mut x = Input(reply.body());
@@ -53,14 +56,14 @@ fn bare<T>(
                 let mut results = Results { x };
                 match results.status(code)? {
                     OK => return read(&mut results.x),
-                    DELAY if Instant::now() < deadline => {}
+                    DELAY => {}
                     status => return Err(Error::Status { op: code, status }),
                 }
             }
-            Err(e) => {
-                client.failed(&e);
-                if Instant::now() >= deadline {
-                    return Err(Error::Unreachable(Some(e)));
+            Err(lost) => {
+                client.failed(&lost);
+                if patience.out() {
+                    return Err(Error::Unreachable(Some(lost.error)));
                 }
             }
         }
@@ -69,8 +72,66 @@ fn bare<T>(
 }
 
 impl Client {
+    /// The session a call is made under. While the platform's word is out
+    /// there is none to use: it may be another machine's.
     pub(super) fn session(&self) -> Result<Session> {
-        lock(&self.session).ok_or(Error::Unreachable(None))
+        if !self.worded() {
+            return Err(Error::Unreachable(None));
+        }
+        self.current()
+    }
+
+    /// Wait while the platform's word is out. False: it did not come.
+    pub(super) fn worded(&self) -> bool {
+        let held = Instant::now();
+        while self.unworded.get().is_some_and(|unworded| unworded()) {
+            // The link takes itself for a copy well within this.
+            if held.elapsed() > UNWORDED {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// Whether `session` is that of the machine this one is a copy of.
+    pub(super) fn disowned(&self, session: SessionId) -> bool {
+        lock(&self.disowned).contains(&session)
+    }
+
+    /// The session kept, made anew if it is not this client's to use.
+    pub(super) fn current(&self) -> Result<Session> {
+        let mut session = lock(&self.session);
+        if session.is_some_and(|s| s.reclaiming) {
+            self.establish(&mut session)?;
+        }
+        session.ok_or(Error::Unreachable(None))
+    }
+
+    /// Hold calls while `unworded` says so.
+    pub fn hold_while(&self, unworded: Box<dyn Fn() -> bool + Send + Sync>) {
+        // Set once, before the mount serves anything.
+        let _ = self.unworded.set(unworded);
+    }
+
+    /// This machine is a copy of the one that made the session: go on as the
+    /// client `owner`. The session is the original's, so the next call makes
+    /// another. Kept, so that a successor does so too.
+    pub fn copied(&self, owner: Vec<u8>) -> Result<()> {
+        let mut session = lock(&self.session);
+        *lock(&self.owner) = owner;
+        log(format_args!(
+            "copies_total={}: this machine is a copy: it goes on under a name of its own",
+            counted(&self.counts.copies)
+        ));
+        if let Some(held) = session.as_mut() {
+            lock(&self.disowned).push(held.id);
+            held.reclaiming = true;
+            self.store.set_session(*held)?;
+        }
+        // Calls waiting on it go again, or fail, now.
+        self.channel.retire("this machine is a copy");
+        Ok(())
     }
 
     /// The server no longer has session `old`. One caller does the work.
@@ -79,7 +140,10 @@ impl Client {
         if session.is_some_and(|s| s.id != old) {
             return Ok(());
         }
-        self.counts.recoveries.fetch_add(1, Ordering::Relaxed);
+        log(format_args!(
+            "recoveries_total={}: the server no longer has the session: establishing another",
+            counted(&self.counts.recoveries)
+        ));
         self.establish(&mut session)
     }
 
@@ -102,14 +166,14 @@ impl Client {
             reclaiming: !confirmed || unfinished,
             limits: session.and_then(|old| old.limits),
         };
-        self.store.set_session(made);
+        self.store.set_session(made)?;
         if made.reclaiming {
             for open in self.store.opens() {
                 self.reclaim(made, open)?;
             }
             self.complete_reclaim(made)?;
             made.reclaiming = false;
-            self.store.set_session(made);
+            self.store.set_session(made)?;
         }
         *session = Some(made);
         Ok(())
@@ -133,7 +197,7 @@ impl Client {
     fn exchange_id(&self) -> Result<(ClientId, u32, bool)> {
         let mut args = Output::default();
         args.quad(self.verifier);
-        args.opaque(&self.owner)?;
+        args.opaque(&lock(&self.owner))?;
         // No flags, SP4_NONE, no implementation ID.
         args.words(&[0, 0, 0]);
         bare(self, OpCode::ExchangeId, &args.0, |x| {
@@ -162,6 +226,40 @@ impl Client {
         })
     }
 
+    /// The mount is gone and holds nothing: the server may forget this client
+    /// now, not at the end of its lease (RFC 8881 §18.37, §18.50).
+    pub fn depart(&self) -> Result<()> {
+        // DESTROY_SESSION is taken only on a connection that carried a
+        // SEQUENCE of that session, which this one may not have yet.
+        self.root(&Cred::default())?;
+        // A RELEASE the kernel had not sent when it unmounted never comes, and
+        // a client with an open is not forgotten.
+        for open in self.store.opens() {
+            if let Err(e) = self.request(Unique(0), &|| ()).close(open.id) {
+                log(format_args!(
+                    "open {}: not closed at unmount: {e}",
+                    open.id.0
+                ));
+            }
+        }
+        let Some(session) = lock(&self.session).take() else {
+            return Ok(());
+        };
+        // Gone already: the answer to an earlier send was lost.
+        let gone = |done: Result<()>, as_gone: Status| match done {
+            Err(Error::Status { status, .. }) if status == as_gone => Ok(()),
+            done => done,
+        };
+        let mut args = Output::default();
+        args.0.extend_from_slice(&session.id.0);
+        let done = bare(self, OpCode::DestroySession, &args.0, |_| Ok(()));
+        gone(done, BAD_SESSION)?;
+        let mut args = Output::default();
+        args.quad(session.client.0);
+        let done = bare(self, OpCode::DestroyClientid, &args.0, |_| Ok(()));
+        gone(done, STALE_CLIENT)
+    }
+
     /// A call on a session still being established: it may not ask for
     /// another, so the server losing this one fails it.
     pub(super) fn on_new_session(
@@ -175,10 +273,11 @@ impl Client {
         loop {
             let ops = build()?;
             let slot = self.slots.wait();
-            let mut pending = self.start(slot, session, ops, cred, class, None);
+            let mut pending = self.start(slot, session, ops, cred, class, None)?;
             match self.finish_waiting(&mut pending)? {
                 Finished::Reply(answer) => return Ok(answer),
-                Finished::Again | Finished::Later(Later::Rebuild) if backoff.wait() => {}
+                Finished::Later(Later::Rebuild) => backoff.put_off(),
+                Finished::Again if backoff.wait() => {}
                 Finished::Again | Finished::Later(_) => return Err(Error::Later),
                 Finished::Gone { .. } => return Err(Error::Unreachable(None)),
             }
@@ -189,7 +288,8 @@ impl Client {
     /// not take back is marked lost, loudly.
     fn reclaim(&self, session: Session, mut open: Opened) -> Result<()> {
         match open.state {
-            OpenState::Lost => return Ok(()),
+            // The server never had it, or has it no more already.
+            OpenState::Lost | OpenState::Reopen | OpenState::Local { .. } => return Ok(()),
             // Its OPEN was never answered, and the server that had it is gone.
             OpenState::Pending => {
                 log(format_args!("open {}: dropped unanswered", open.id.0));
@@ -204,13 +304,25 @@ impl Client {
                     now.state = open.state;
                     for owner in &mut now.locks {
                         let new = open.locks.iter().find(|l| l.owner == owner.owner);
-                        owner.stateid = new.map_or(owner.stateid, |new| new.stateid);
+                        owner.state = new.map_or(owner.state, |new| new.state);
                     }
-                });
+                })?;
             }
-            Err(e @ Error::Status { .. }) => {
-                let why = format_args!("not reclaimed: {e}");
-                self.mark_lost(open.id, why);
+            Err(e @ Error::Status { op, status }) => {
+                let locked = open.locks.iter().any(|owner| !owner.held.is_empty());
+                // A lock that would not come back is a loss, whatever it said.
+                match reclaim_refused(status.0, locked) {
+                    Refused::Reopen if op == OpCode::Open => {
+                        self.store.change_open(open.id, &mut |now| {
+                            now.state = OpenState::Reopen;
+                            // Their stateids went with the client.
+                            now.locks.clear();
+                        })?;
+                    }
+                    Refused::Reopen | Refused::Lost => {
+                        self.mark_lost(open.id, format_args!("not reclaimed: {e}"));
+                    }
+                }
             }
             Err(e) => return Err(e),
         }
@@ -230,7 +342,7 @@ impl Client {
         let mut session = lock(&self.session);
         let made = session.as_mut().ok_or(Error::Unreachable(None))?;
         made.limits = Some(limits);
-        self.store.set_session(*made);
+        self.store.set_session(*made)?;
         Ok(())
     }
 }

@@ -1,0 +1,14 @@
+A loss is not said to the close of a writer that opened after it.
+lent: silence
+diff --git a/crates/client/src/mount/files.rs b/crates/client/src/mount/files.rs
+--- a/crates/client/src/mount/files.rs
++++ b/crates/client/src/mount/files.rs
+@@ -213,7 +213,7 @@
+         }
+         // A writer's close says a loss nobody has heard of, as Linux's NFS
+         // client does. A reader's would take it unheard.
+-        if self.client.writes(OpenId(file)) && self.told(asked)? {
++        if !self.client.writes(OpenId(file)) && self.told(asked)? {
+             return Ok(Reply::Fail(Errno::IO));
+         }
+         Ok(Reply::Data(Vec::new()))

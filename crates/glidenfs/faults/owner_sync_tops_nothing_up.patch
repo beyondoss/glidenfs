@@ -1,0 +1,13 @@
+SYNC sets nothing aside: what a holder spends of a grant never comes back.
+lent: longwrite
+--- a/crates/glidenfs/src/owner/calls.rs
++++ b/crates/glidenfs/src/owner/calls.rs
+@@ -479,7 +479,7 @@
+                 .collect();
+             let mut proceed = Vec::new();
+             for &number in &numbers {
+-                if low(left_of(&table.server.rooms, number)) {
++                if low(left_of(&table.server.rooms, number)) && number.0 == 0 {
+                     proceed.extend(table.step(Event::Topped { number, free }, now).proceed);
+                 }
+             }

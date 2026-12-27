@@ -89,13 +89,13 @@ pub(in crate::volume) fn may_create_in(who: &AsCaller<'_>, dir: &File) -> Result
 }
 
 /// A file with no name yet, in `dir`.
-pub(in crate::volume) fn tmpfile(who: &AsCaller<'_>, dir: &File) -> Result<File> {
+pub(in crate::volume) fn tmpfile(who: &AsCaller<'_>, dir: &File, mode: Mode) -> Result<File> {
     who.run(|| {
         Ok(File::from(fs::openat2(
             dir,
             c".",
             OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(0o600),
+            mode,
             RESOLVE,
         )?))
     })

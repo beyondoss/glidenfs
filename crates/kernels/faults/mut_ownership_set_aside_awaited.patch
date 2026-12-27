@@ -1,0 +1,14 @@
+A lost log is set aside with a request still to be answered from it.
+verus: refused
+tests: scenarios::answered_again
+--- a/crates/kernels/src/ownership/holder/keep.rs
++++ b/crates/kernels/src/ownership/holder/keep.rs
+@@ -30,7 +30,7 @@ pub fn sets_aside(h: &Holder, awaited: bool) -> (result: bool)
+     ensures
+         result <==> h.lost && !awaited,
+ {
+-    h.lost && !awaited
++    h.lost
+ }
+ 
+ }

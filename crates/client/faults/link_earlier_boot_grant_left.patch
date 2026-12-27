@@ -1,0 +1,37 @@
+An unmount does not give back a grant of an earlier boot, and the server is left without a goodbye.
+lent: reboot
+diff --git a/crates/client/src/link/talk/leaving.rs b/crates/client/src/link/talk/leaving.rs
+index fde344ba..8b90bdea 100644
+--- a/crates/client/src/link/talk/leaving.rs
++++ b/crates/client/src/link/talk/leaving.rs
+@@ -41,8 +41,6 @@ impl Talk {
+             || matches!(self.on.greeting, Greeting::Dropped)
+             || self.ended.is_some())
+             && self.releasing.is_empty()
+-            // Also what an earlier boot was lent and the server still counts.
+-            && self.given.is_empty()
+             && !self
+                 .asked
+                 .values()
+@@ -58,20 +56,7 @@ impl Talk {
+             let kept = h.grants.iter().filter(|g| g.recalled.is_none());
+             kept.map(|g| g.number).collect()
+         });
+-        // A grant of an earlier boot is held by the server and not here: the
+-        // kernel gives it back once nothing of it is unsent.
+-        let earlier: Vec<GrantId> = owner.holder(|h| {
+-            let here = |n: &GrantId| h.grants.iter().any(|g| g.number == *n);
+-            // Asked about only once it can go: each asking wakes the sender.
+-            let unsent = |n: &GrantId| h.entries.iter().any(|e| e.number == *n || e.linked);
+-            let elsewhere = self.given.iter();
+-            elsewhere
+-                .filter(|n| !here(n) && !unsent(n))
+-                .filter(|n| !self.releasing.contains(n))
+-                .copied()
+-                .collect()
+-        });
+-        for number in kept.into_iter().chain(earlier) {
++        for number in kept {
+             self.event(owner, host, Event::Recalled { number })?;
+         }
+         Ok(())

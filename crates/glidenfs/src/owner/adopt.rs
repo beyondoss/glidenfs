@@ -25,8 +25,7 @@ use glidenfs_kernels::{
 };
 use glidenfs_state::Conn;
 use glidenfs_wire::owner as wire;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
 
 impl Ownership {
     pub(super) fn renew(
@@ -44,28 +43,48 @@ impl Ownership {
             .renew(glidenfs_state::SessionId(u128::from_be_bytes(
                 args.session.0,
             )));
-        let mut recalled = Vec::new();
-        let mut stale = Vec::new();
-        for &grant in args.grants.iter() {
-            let number = GrantId(grant.0);
+        // One step answers for all: what a RENEW does and says turns on the
+        // owner's log, and on the number only for whether it is live. A list of
+        // numbers that are not takes no step at all.
+        let live = self.live(caller.owner)?;
+        let asked = args.grants.iter().map(|grant| GrantId(grant.0));
+        let mut lives = false;
+        if let Some(number) = asked.clone().find(|number| live.contains(number)) {
             let (reply, effects) = self.step(Event::Renew {
                 owner: caller.owner,
                 number,
             })?;
             self.apply(&export.core, effects)?;
-            match reply {
-                Reply::Renewed { .. } => {
-                    if lock(&self.table)?.server.recalled.contains(&number) {
-                        recalled.push(grant);
-                    }
-                }
-                _ => stale.push(grant),
+            lives = matches!(reply, Reply::Renewed { .. });
+        }
+        let mut recalled = Vec::new();
+        let mut stale = Vec::new();
+        // The step may have ended some.
+        let live = self.live(caller.owner)?;
+        let table = lock(&self.table)?;
+        for &grant in args.grants.iter() {
+            let number = GrantId(grant.0);
+            if !lives || !live.contains(&number) {
+                stale.push(grant);
+            } else if table.server.recalled.contains(&number) {
+                recalled.push(grant);
             }
         }
+        drop(table);
         Ok(wire::Renewed {
             recalled: wire::List::new(recalled).ok_or(SERVERFAULT)?,
             stale: wire::List::new(stale).ok_or(SERVERFAULT)?,
         })
+    }
+
+    /// The numbers of `owner`'s grants.
+    fn live(&self, owner: OwnerId) -> Result<HashSet<GrantId>> {
+        let table = lock(&self.table)?;
+        let grants = table.server.grants.iter();
+        Ok(grants
+            .filter(|grant| grant.owner == owner)
+            .map(|grant| grant.number)
+            .collect())
     }
 
     /// The folder `owner`'s live grant `number` lends.
@@ -119,8 +138,8 @@ impl Ownership {
             client: caller.client,
         };
         let opens = {
-            let log = Arc::clone(lock(&self.applying)?.entry(caller.owner).or_default());
-            let mut made = lock(&log)?;
+            let log = self.log_of(caller.owner)?;
+            let mut made = self.current_log(&log, &caller, from)?;
             if !made.restored {
                 export.volume.restore_kept(caller.owner.0, &mut made)?;
             }
@@ -184,8 +203,8 @@ impl Ownership {
             .filter(|g| g.owner == owner)
             .map(|g| g.number)
             .collect();
-        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
-        if lock(&log)?.hand_over(&page, &live) {
+        let log = self.log_of(owner)?;
+        if log.lock()?.hand_over(&page, &live) {
             let (_, effects) = self.step(Event::HandedOver { owner })?;
             self.apply(&export.core, effects)?;
         }
@@ -207,7 +226,8 @@ impl Ownership {
     ) -> Result<wire::AdoptedOpen> {
         let file = match &open.file {
             wire::Object::Held { handle } => export.volume.object_of(handle.0)?,
-            wire::Object::Created { id } => made.named(id.0).ok_or(BAD_STATE)?,
+            // A create is named by its handle here; an id is a kept file's.
+            wire::Object::Created { id } => made.kept_file(id.0).ok_or(BAD_STATE)?,
         };
         // A file with no name left is kept for the owner that removed it.
         let chain = export.volume.chain_of(&export.core, self, file)?;

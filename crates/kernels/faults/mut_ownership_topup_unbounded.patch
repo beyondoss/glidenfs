@@ -1,0 +1,18 @@
+A top-up sets aside up to a share whatever is free.
+verus: refused
+tests: a_top_up_is_bounded_by_what_is_free_and_skips_a_grant_wanted_back
+diff --git a/crates/kernels/src/ownership/room.rs b/crates/kernels/src/ownership/room.rs
+index d057d3fb..f72ec220 100644
+--- a/crates/kernels/src/ownership/room.rs
++++ b/crates/kernels/src/ownership/room.rs
+@@ -532,8 +532,8 @@ pub fn topped(
+             let own = promised_to(grants, rooms, grants[i].principal);
+             let blocks = smallest(
+                 SHARE.blocks.saturating_sub(room.blocks),
+-                free.blocks.saturating_sub(kept.blocks) / 2,
+-                (free.blocks / 2).saturating_sub(own.blocks),
++                u64::MAX,
++                u64::MAX,
+             );
+             let inodes = smallest(
+                 SHARE.inodes.saturating_sub(room.inodes),

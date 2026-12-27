@@ -1,0 +1,14 @@
+No refused open is opened again: a conflict costs a client its unlocked opens.
+verus: refused
+tests: an_unlocked_open_the_server_will_not_reclaim_is_opened_again
+--- a/crates/kernels/src/reopen.rs
++++ b/crates/kernels/src/reopen.rs
+@@ -33,7 +33,7 @@
+     ensures
+         r == Refused::Reopen <==> !locked && gone(status),
+ {
+-    if !locked && (status == NO_GRACE || status == RECLAIM_BAD || status == RECLAIM_CONFLICT) {
++    if !locked && status == 0 {
+         Refused::Reopen
+     } else {
+         Refused::Lost

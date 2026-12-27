@@ -1,0 +1,16 @@
+A create sets its mode again although that drops the setgid the kernel gave.
+server: nfs::tests::volume::open::a_create_keeps_the_setgid_a_local_create_keeps
+diff --git a/crates/glidenfs/src/volume/execute/objects.rs b/crates/glidenfs/src/volume/execute/objects.rs
+index 36f20cde..29d0b216 100644
+--- a/crates/glidenfs/src/volume/execute/objects.rs
++++ b/crates/glidenfs/src/volume/execute/objects.rs
+@@ -159,7 +159,8 @@ fn to_remode(who: &AsCaller<'_>, has: Mode, mode: Mode, group: u32) -> Result<bo
+     if has == mode {
+         return Ok(false);
+     }
+-    Ok(!(has & mode).contains(Mode::SGID) || who.chmod_keeps_setgid(group)?)
++    let _ = (who, group);
++    Ok(true)
+ }
+ 
+ /// The mode a file with no name yet is made with: the one asked, so that the

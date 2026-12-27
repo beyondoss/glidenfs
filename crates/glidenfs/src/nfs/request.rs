@@ -142,6 +142,15 @@ impl Admitted {
     }
 }
 
+/// What one operation left of its COMPOUND.
+enum Step {
+    Next,
+    /// It would have had to wait: the COMPOUND runs where it may.
+    WouldWait,
+    /// The COMPOUND ends here, with this status and number of results.
+    Stop((u32, u32)),
+}
+
 // The operations of one COMPOUND after SEQUENCE, in order.
 struct Execution<'a> {
     export: &'a crate::export::Export,
@@ -158,6 +167,81 @@ pub(crate) struct Connection<'a> {
 }
 
 impl Execution<'_> {
+    /// The operation at `index`, with its header and status in `out`.
+    fn step(
+        &mut self,
+        ops: &Ops<'_, '_>,
+        admitted: &Admitted,
+        index: u32,
+        out: &mut Output,
+    ) -> Result<Step> {
+        let Admitted {
+            count,
+            wrongsec,
+            limit,
+            too_big,
+            ..
+        } = *admitted;
+        crate::seam::before(index);
+        let op = ops.get(index).ok_or(SERVERFAULT)?;
+        let code = op.code();
+        let offset = out.0.len();
+        out.words(&[code.wire(), OK.0]);
+        let following = count - index - 1;
+        let budget = Budget::new(room(out, limit), following, too_big.0)
+            .before(ops.code(index + 1), ops.code(index + 2));
+        // Earlier operations in this COMPOUND may have blocked past another
+        // client's deadline. Recheck before granting a lock or share.
+        if code.grants_state() {
+            self.export.core.tick_if_due();
+        }
+        let refused = wrongsec && {
+            let next = (index + 1..count)
+                .filter_map(|i| ops.get(i))
+                .find(|next| next.code() != OpCode::Savefh);
+            answers_wrongsec(op, next)
+        };
+        // A lookup is refused before it runs: an OPEN would create the file
+        // and grant a share. With no current filehandle (SECINFO took it) it
+        // runs and answers NFS4ERR_NOFILEHANDLE.
+        let result = if refused && !code.puts_filehandle() && self.files.has_filehandle() {
+            Err(WRONGSEC)
+        } else {
+            self.run(op, out, budget, following)
+        };
+        if self.files.would_have_waited() {
+            return Ok(Step::WouldWait);
+        }
+        // A put runs first: its own error stands.
+        let result = if refused {
+            result.and(Err(WRONGSEC))
+        } else {
+            result
+        };
+        // Read-only responses can be sized after encoding. A failure may
+        // itself carry data (LOCK_DENIED or a partially applied SETATTR).
+        let result = match result {
+            Ok(()) => budget.check(out.0.len() - offset - 8),
+            Err(_) if out.0.len() > limit + 4 => {
+                out.0.truncate(offset + 8);
+                Err(too_big)
+            }
+            Err(e) => Err(e),
+        };
+        let error = record_error(code, offset, result, out)?;
+        // The header is already present, and index < count <= u32::MAX.
+        if let Some(stop) =
+            glidenfs_kernels::reply::finish_operation(&mut out.0, offset + 8, code, index, error)
+        {
+            //= rfc8881.txt#section-16.2.3
+            //# The server continues this
+            //# process until there are no more operations to be executed or until
+            //# one of the operations has a status value other than NFS4_OK.
+            return Ok(Step::Stop(stop));
+        }
+        Ok(Step::Next)
+    }
+
     // One operation, after SEQUENCE.
     fn run(&mut self, op: &Op<'_>, out: &mut Output, budget: Budget, following: u32) -> Result<()> {
         let export = self.export;
@@ -217,20 +301,23 @@ impl Execution<'_> {
     }
 }
 
-// RFC 8881 §2.6.3.1.1.5: a put-filehandle operation made under a service the
-// export refuses fails WRONGSEC, except when SECINFO or SECINFO_NO_NAME follows
-// so the client can learn the accepted ones.
-fn refuse_wrongsec(
-    wrongsec: bool,
-    op: OpCode,
-    next: Option<OpCode>,
-    result: Result<()>,
-) -> Result<()> {
-    if wrongsec && op.puts_filehandle() && result.is_ok() && !next.is_some_and(OpCode::is_secinfo) {
-        Err(WRONGSEC)
-    } else {
-        result
+/// Which operations of a call under a service the export refuses answer
+/// NFS4ERR_WRONGSEC (RFC 8881 §2.6.3.1.1): a LOOKUP, LOOKUPP or OPEN by name,
+/// and a put-filehandle operation unless the next one is such a lookup, another
+/// put, SECINFO, SECINFO_NO_NAME or nothing. `next` is the first operation
+/// after `op` that is not SAVEFH, which the rule pretends is absent.
+//= rfc8881.txt#section-2.6.3.1.1.7
+//# Therefore, the put filehandle
+//# operation MUST return NFS4ERR_WRONGSEC when there is a security tuple
+//# mismatch.
+fn answers_wrongsec(op: &Op<'_>, next: Option<&Op<'_>>) -> bool {
+    if !op.code().puts_filehandle() {
+        return op.looks_up_a_name();
     }
+    next.is_some_and(|next| {
+        let code = next.code();
+        !(next.looks_up_a_name() || code.puts_filehandle() || code.is_secinfo())
+    })
 }
 
 // The bytes left for results: under the channel's limit (the TCP record mark
@@ -281,9 +368,6 @@ fn execute(
         ref running,
         ref credentials,
         count,
-        wrongsec,
-        limit,
-        too_big,
         ..
     } = *admitted;
     let mut files =
@@ -304,44 +388,10 @@ fn execute(
     //# and the status of that operation is NFS4_OK, then the next operation
     //# in the COMPOUND procedure is executed.
     for index in 1..count {
-        crate::seam::before(index);
-        let op = ops.get(index).ok_or(SERVERFAULT)?;
-        let code = op.code();
-        let offset = out.0.len();
-        out.words(&[code.wire(), OK.0]);
-        let following = count - index - 1;
-        let budget = Budget::new(room(out, limit), following, too_big.0)
-            .before(ops.code(index + 1), ops.code(index + 2));
-        // Earlier operations in this COMPOUND may have blocked past another
-        // client's deadline. Recheck before granting a lock or share.
-        if code.grants_state() {
-            export.core.tick_if_due();
-        }
-        let result = run.run(op, out, budget, following);
-        if run.files.would_have_waited() {
-            return Ok(None);
-        }
-        let result = refuse_wrongsec(wrongsec, code, ops.code(index + 1), result);
-        // Read-only responses can be sized after encoding. A failure may
-        // itself carry data (LOCK_DENIED or a partially applied SETATTR).
-        let result = match result {
-            Ok(()) => budget.check(out.0.len() - offset - 8),
-            Err(_) if out.0.len() > limit + 4 => {
-                out.0.truncate(offset + 8);
-                Err(too_big)
-            }
-            Err(e) => Err(e),
-        };
-        let error = record_error(code, offset, result, out)?;
-        // The header is already present, and index < count <= u32::MAX.
-        if let Some(stop) =
-            glidenfs_kernels::reply::finish_operation(&mut out.0, offset + 8, code, index, error)
-        {
-            //= rfc8881.txt#section-16.2.3
-            //# The server continues this
-            //# process until there are no more operations to be executed or until
-            //# one of the operations has a status value other than NFS4_OK.
-            return Ok(Some(stop));
+        match run.step(ops, admitted, index, out)? {
+            Step::Next => {}
+            Step::WouldWait => return Ok(None),
+            Step::Stop(stop) => return Ok(Some(stop)),
         }
     }
     Ok(Some((OK.0, count)))

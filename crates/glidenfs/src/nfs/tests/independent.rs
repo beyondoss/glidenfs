@@ -298,6 +298,26 @@ fn cl8_exchange_id_replies_only_with_an_acceptable_role_combination() -> Result<
     Ok(())
 }
 
+// RFC 8881 §13.1 and Table 8: a server that answers pNFS operations with NFS4ERR_NOTSUPP has neither the
+// metadata-server nor the data-server role, whatever the client asks for, so
+// of Table 8's combinations only EXCHGID4_FLAG_USE_NON_PNFS is true of it
+// (PN04).
+#[test]
+fn exchange_id_claims_no_pnfs_role_however_it_is_asked() -> Result<()> {
+    let f = Fixture::new()?;
+    let roles = EXCHGID4_FLAG_USE_NON_PNFS | EXCHGID4_FLAG_USE_PNFS_MDS | EXCHGID4_FLAG_USE_PNFS_DS;
+    for requested in 0..8u32 {
+        let (_, flags) =
+            exchange_with(&f, format!("pn04-{requested}").as_bytes(), requested << 16)?;
+        assert_eq!(
+            flags & roles,
+            EXCHGID4_FLAG_USE_NON_PNFS,
+            "asked {requested:#05b}"
+        );
+    }
+    Ok(())
+}
+
 // 18.35.4 item 1: a co_ownerid with no client record gets "a new shorthand
 // client ID" and "the following unconfirmed record is added"; the confirmed
 // record of another owner is not among the things that item changes. 18.35.4

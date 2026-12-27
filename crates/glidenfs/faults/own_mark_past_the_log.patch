@@ -1,0 +1,13 @@
+The mark stays past the end of a cut log: new name changes are skipped as run.
+lent: bothcrashed
+--- a/crates/glidenfs/src/owner/store.rs
++++ b/crates/glidenfs/src/owner/store.rs
+@@ -185,7 +185,7 @@
+     pub(super) fn mark_within(&self, owner: OwnerId, end: Position) -> io::Result<Mark> {
+         let (old, listed) = self.record(owner)?;
+         let new = redo::cut(old, end);
+-        if new.position == old.position {
++        if new.position == old.position || old.count > 0 {
+             return Ok(old);
+         }
+         self.set_mark(owner, new, &listed, true)?;

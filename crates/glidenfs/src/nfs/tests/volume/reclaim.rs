@@ -464,3 +464,91 @@ fn changed_identity_settings_drop_the_records() -> Result<()> {
     }
     Ok(())
 }
+
+// G-15. RFC 8881 18.51.3: "Once a RECLAIM_COMPLETE is done, there can be no
+// further reclaim operations for locks"; "If these are attempted, will return
+// NFS4ERR_NO_GRACE". Grace is still running here (another client has not
+// completed), so only the client's own RECLAIM_COMPLETE refuses them.
+#[test]
+fn g_15_a_reclaim_after_the_clients_own_reclaim_complete_is_no_grace() -> Result<()> {
+    let r = recovery(&BOTH_OWNERS)?;
+    let mut first = r.client(b"first")?;
+    let claim = open_claim(BOTH_ACCESS, 0, b"first", CLAIM_PREVIOUS)?;
+    let reply = r.after.at(&mut first, Place::Child(ITEM), &claim)?;
+    assert_eq!(reply.status, 0, "reclaim OPEN");
+    let open = reply.stateid()?;
+    r.complete(&mut first)?;
+    assert_eq!(r.item(&mut first, &claim)?, NO_GRACE.0, "OPEN");
+    let lock = lock_new(open, b"l", WRITE_LT, 1, 0, 4)?;
+    assert_eq!(r.item(&mut first, &lock)?, NO_GRACE.0, "LOCK");
+    Ok(())
+}
+
+// LK-56. RFC 8881 15.1.9.4: RECLAIM_BAD is for a reclaim the server can tell
+// "does not match" what it saved, and 8.4.3 lets a server keep only enough to
+// decide which clients may reclaim, so a byte-range lock the client never held
+// may be refused (NO_GRACE, RECLAIM_BAD, RECLAIM_CONFLICT) or granted. A
+// granted one excludes others like any lock; a refused one does not.
+#[test]
+fn lk_56_a_reclaim_of_a_lock_never_granted_is_refused_or_held_whole() -> Result<()> {
+    let r = recovery(&BOTH_OWNERS)?;
+    let (mut first, mut second) = (r.client(b"first")?, r.client(b"second")?);
+    let claim = open_claim(BOTH_ACCESS, 0, b"first", CLAIM_PREVIOUS)?;
+    let reply = r.after.at(&mut first, Place::Child(ITEM), &claim)?;
+    assert_eq!(reply.status, 0, "reclaim OPEN");
+    let lock = lock_new(reply.stateid()?, b"never", WRITE_LT, 1, 2, 1)?;
+    let got = r.item(&mut first, &lock)?;
+    assert!(
+        [0, NO_GRACE.0, RECLAIM_BAD.0, RECLAIM_CONFLICT.0].contains(&got),
+        "{got}"
+    );
+    r.complete(&mut first)?;
+    r.complete(&mut second)?;
+    let probe = lock_test(WRITE_LT, 2, 1, b"other")?;
+    let want = if got == 0 { DENIED.0 } else { 0 };
+    assert_eq!(r.item(&mut second, &probe)?, want, "after reclaim {got}");
+    Ok(())
+}
+
+// S-06. RFC 8881 8.4.2.1 requires GRACE for READ, WRITE and non-reclaim
+// locking; SETATTR of mode or time is none of those, and 15.2 lets it answer
+// GRACE. So each is done or is GRACE with nothing changed, and is done once
+// every pending client completed.
+#[test]
+fn s_06_setattr_of_mode_and_time_in_grace_is_done_or_grace_and_unchanged() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let r = recovery(&BOTH_OWNERS)?;
+    let (mut first, mut second) = (r.client(b"first")?, r.client(b"second")?);
+    let mut stranger = r.client(b"stranger")?;
+    let path = r.after.root.join("item");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    // Mode (attribute 33) and time_modify_set (54, SET_TO_SERVER_TIME4).
+    let mode = |bits: u32| -> Result<Output> {
+        let mut a = Output::default();
+        a.word(OP_SETATTR);
+        a.words(&ANONYMOUS);
+        a.words(&[2, 0, 1 << 1]);
+        a.opaque(&bits.to_be_bytes())?;
+        Ok(a)
+    };
+    let mut time = Output::default();
+    time.word(OP_SETATTR);
+    time.words(&ANONYMOUS);
+    time.words(&[2, 0, 1 << 22]);
+    time.opaque(&0_u32.to_be_bytes())?;
+    let got = r.item(&mut stranger, &mode(0o600)?)?;
+    assert!(got == 0 || got == GRACE.0, "mode: {got}");
+    let now = fs::metadata(&path)?.permissions().mode() & 0o777;
+    assert_eq!(now, if got == 0 { 0o600 } else { 0o644 });
+    let before = fs::metadata(&path)?.modified()?;
+    let got = r.item(&mut stranger, &time)?;
+    assert!(got == 0 || got == GRACE.0, "time: {got}");
+    if got == GRACE.0 {
+        assert_eq!(fs::metadata(&path)?.modified()?, before);
+    }
+    r.complete(&mut first)?;
+    r.complete(&mut second)?;
+    assert_eq!(r.item(&mut stranger, &mode(0o640)?)?, 0, "mode after");
+    assert_eq!(r.item(&mut stranger, &time)?, 0, "time after");
+    Ok(())
+}

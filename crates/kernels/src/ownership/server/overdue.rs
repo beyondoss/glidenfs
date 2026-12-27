@@ -9,8 +9,8 @@
 //! whoever keeps asking goes on within two leases of an owner that gets
 //! nowhere, and within [`OVERDUE_LEASES`] and one of any.
 //!
-//! Progress is a change of the owner's log that ran, or a page of ADOPT that
-//! handed over something new. The time is the server's and is not saved.
+//! Progress is a change of the owner's log that ran, a page of ADOPT that
+//! handed over something new, or an answered FIND. The time is the server's and is not saved.
 #![allow(
     clippy::indexing_slicing,
     reason = "Verus proves every index in bounds"

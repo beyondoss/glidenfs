@@ -1,0 +1,14 @@
+A last name taken stays in the index.
+server: nfs::tests::owners::indexed::the_index_keeps_up_with_the_log
+diff --git a/crates/glidenfs/src/owner/index.rs b/crates/glidenfs/src/owner/index.rs
+--- a/crates/glidenfs/src/owner/index.rs
++++ b/crates/glidenfs/src/owner/index.rs
+@@ -183,7 +183,7 @@
+     /// The log took the inode's last name.
+     pub(crate) fn index_remove(&self, grant: GrantId, inode: u64) -> Result<()> {
+         if let Some(index) = lock(&self.table)?.indexes.grants.get_mut(&grant.0) {
+-            index.inodes.remove(&inode);
++            let _ = (index, inode);
+         }
+         Ok(())
+     }

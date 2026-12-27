@@ -1,0 +1,15 @@
+A change of data of an object the holder says was removed is not skipped.
+server: nfs::tests::owners::crash::a_crash_after_any_entry_loses_and_repeats_nothing
+diff --git a/crates/glidenfs/src/volume/entry.rs b/crates/glidenfs/src/volume/entry.rs
+index ae0d29dc..eab796a9 100644
+--- a/crates/glidenfs/src/volume/entry.rs
++++ b/crates/glidenfs/src/volume/entry.rs
+@@ -630,7 +630,7 @@ impl Volume {
+         // else reaches a lent folder.
+         let removed = match lent.redo {
+             wire::Redo::Run {} => false,
+-            wire::Redo::IfThere { gone } => id.is_none() || gone,
++            wire::Redo::IfThere { gone } => id.is_none() && gone,
+             wire::Redo::Skip {} | wire::Redo::Check { .. } => id.is_none(),
+         };
+         match found(false, removed) {

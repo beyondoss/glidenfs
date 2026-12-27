@@ -1,0 +1,15 @@
+A sync thread's id is never taken back: a program given it later has its open answered by the mount.
+client: syncer::tests::a_sync_thread_is_known_only_while_it_syncs syncer::tests::a_line_that_breaks_leaves_no_mark
+diff --git a/crates/client/src/syncer.rs b/crates/client/src/syncer.rs
+index 99e7b182..bd868a3e 100644
+--- a/crates/client/src/syncer.rs
++++ b/crates/client/src/syncer.rs
+@@ -172,7 +172,7 @@ impl Drop for Marked<'_> {
+     fn drop(&mut self) {
+         let mut asking = crate::sync::lock(&self.asking.0);
+         if let Some(at) = asking.iter().position(|&tid| tid == self.tid) {
+-            asking.swap_remove(at);
++            let _kept = at;
+         }
+     }
+ }

@@ -1,8 +1,8 @@
 //! Each authority holds a pinned volume directory. No client-supplied absolute
 //! paths, process working-directory changes or path concatenation during lookup.
 use crate::status::{
-    ACCESS, BAD_STATE, BADHANDLE, BADNAME, DELAY, INVAL, IO, ISDIR, NAMETOOLONG, NO_FH, NOENT,
-    NOTDIR, ROFS, SYMLINK, WRONG_TYPE, XDEV,
+    ACCESS, BAD_STATE, BADHANDLE, DELAY, IO, ISDIR, NO_FH, NOENT, NOTDIR, ROFS, SYMLINK,
+    WRONG_TYPE, XDEV,
 };
 use crate::{
     budget::Budget,
@@ -169,6 +169,8 @@ fn instance_epoch(recovery: Option<&recovery::Index>) -> io::Result<([u8; 8], u6
 pub(crate) struct Volume {
     root: Root,
     max_file_size: u64,
+    /// [`Self::time_range`], once asked.
+    times: OnceLock<(i64, i64)>,
     /// The `maxread` and `maxwrite` this export advertises.
     max_transfer: u32,
     recovery: Option<recovery::Index>,
@@ -346,6 +348,7 @@ impl Volume {
         Ok(Self {
             root,
             max_file_size,
+            times: OnceLock::new(),
             max_transfer: crate::limits::TRANSFER,
             identity_key,
             identity: match disk::identity::owned() {
@@ -381,6 +384,15 @@ impl Volume {
         })
     }
     /// The helper a confined process was handed.
+    /// The oldest and newest whole seconds since 1970 the volume keeps of a
+    /// file's times ([`disk::entry::time_range`]).
+    pub(crate) fn time_range(&self) -> Result<(i64, i64)> {
+        if let Some(range) = self.times.get() {
+            return Ok(*range);
+        }
+        let range = disk::entry::time_range(&AsServer::server(), &self.root.file)?;
+        Ok(*self.times.get_or_init(|| range))
+    }
     pub(crate) fn use_opener(&mut self, opener: Opener) {
         self.opener = OnceLock::from(opener);
     }
@@ -403,6 +415,7 @@ impl Volume {
             state: None,
             saved: None,
             must_not_wait: None,
+            moved_folder: false,
             most_read: usize::MAX,
         }
     }
@@ -450,6 +463,8 @@ pub(crate) struct Files<'a> {
     /// The most data one READ returns: less than asked when the reply's buffer
     /// is smaller than the request wanted.
     pub(crate) most_read: usize,
+    /// The RENAME just performed moved a folder, whatever the gate saw there.
+    moved_folder: bool,
 }
 
 impl Files<'_> {
@@ -459,23 +474,14 @@ impl Files<'_> {
             .is_some_and(std::cell::Cell::get)
     }
 }
-const MAX_NAME: u32 = 255;
+const MAX_NAME: u32 = glidenfs_wire::owner::NAME_MOST;
 
 /// A component4 as decoded: it has no XDR bound, so maxname and the name
 /// rules are checked when the operation runs (RFC 8881 §14.2).
 fn component(name: &[u8]) -> Result<&[u8]> {
-    if name.len() > MAX_NAME as usize {
-        return Err(NAMETOOLONG);
-    }
-    if name.is_empty() {
-        return Err(INVAL);
-    }
-    if name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) || private(name) {
-        return Err(BADNAME);
-    }
-    Ok(name)
+    glidenfs_wire::owner::name_refused(name).map_or(Ok(name), Err)
 }
-/// A name that is the server's own (`glidenfs_state::STAGED_PREFIX`).
+/// A name that is the server's own.
 fn private(name: &[u8]) -> bool {
     name.starts_with(glidenfs_state::STAGED_PREFIX)
 }
@@ -490,6 +496,9 @@ impl<'a> Files<'a> {
         AsCaller::caller(self.credentials)
     }
     pub(crate) fn has_handle(&self) -> bool {
+        self.current.is_some()
+    }
+    pub(crate) fn has_filehandle(&self) -> bool {
         self.current.is_some()
     }
     fn handle(&self) -> Result<&Handle> {

@@ -1,0 +1,17 @@
+A file made in a lent folder keeps its own inode number: no other sandbox shows it.
+lent: shared
+diff --git a/crates/client/src/tree/mod.rs b/crates/client/src/tree/mod.rs
+--- a/crates/client/src/tree/mod.rs
++++ b/crates/client/src/tree/mod.rs
+@@ -675,7 +675,10 @@
+         // A folder's number is the server's at once: a grant is found by it.
+         let held_open = server.fileid != ours
+             && server.kind != FileType::Directory
+-            && (!known.opens.is_empty() || open());
++            && {
++                let _ = open;
++                true
++            };
+         let shown = Attr {
+             fileid: if held_open { ours } else { server.fileid },
+             modified: cache::shown(before, told(&server)).mtime,

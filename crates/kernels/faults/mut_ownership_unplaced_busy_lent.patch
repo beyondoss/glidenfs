@@ -3,12 +3,13 @@ verus: refused
 tests: nothing_is_lent_while_a_file_of_unknown_folder_is_in_use scenarios::unplaced
 --- a/crates/kernels/src/ownership/server/lend.rs
 +++ b/crates/kernels/src/ownership/server/lend.rs
-@@ -132,7 +132,7 @@
-                 0 <= k < i ==> (#[trigger] nodes@[k])@.len() > 0 && !covers(node@, nodes@[k]@),
+@@ -211,9 +211,6 @@ pub fn used_to(nodes: &Vec<Node>, chain: &Node) -> (result: (Option<usize>, u64)
          decreases nodes.len() - i,
      {
--        if nodes[i].len() == 0 || is_covered(node, &nodes[i]) {
-+        if is_covered(node, &nodes[i]) {
-             return false;
-         }
-         i += 1;
+         let node = &nodes[i];
+-        if node.len() == 0 {
+-            return (None, compared);
+-        }
+         let mut same: usize = 0;
+         while same < chain.len() && same < node.len() && chain[same].0 == node[same].0
+             invariant

@@ -1,0 +1,15 @@
+What a server sets aside again never reaches the holder.
+tests: room_spent_is_set_aside_again_and_the_folder_is_kept
+diff --git a/crates/kernels/src/ownership/holder/grants.rs b/crates/kernels/src/ownership/holder/grants.rs
+index 3260f3f8..9b8d63ee 100644
+--- a/crates/kernels/src/ownership/holder/grants.rs
++++ b/crates/kernels/src/ownership/holder/grants.rs
+@@ -137,7 +137,7 @@ pub(super) fn roomed(h: Holder, number: GrantId, upto: Position, left: Disk) ->
+                 )))
+             },
+ {
+-    if upto.0 < h.base.0 {
++    if upto.0 < h.base.0 || upto.0 >= h.base.0 {
+         return h;
+     }
+     let Some(i) = held(&h.grants, number) else {

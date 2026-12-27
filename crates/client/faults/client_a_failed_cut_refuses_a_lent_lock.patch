@@ -1,0 +1,21 @@
+In a lent folder, a lock that is recorded is told as refused when another
+open's record of it cannot be cut.
+lent: locked
+diff --git a/crates/client/src/mount/own/locks.rs b/crates/client/src/mount/own/locks.rs
+--- a/crates/client/src/mount/own/locks.rs
++++ b/crates/client/src/mount/own/locks.rs
+@@ -209,11 +209,9 @@
+         // A process's locks on a file are one set: what another of its opens
+         // held of these bytes is this lock now.
+         let others = self.client.locals_of(|of| of == node.0);
+-        let cut = others
+-            .iter()
+-            .filter(|other| other.id != id)
+-            .try_for_each(|other| self.release_locks(&mut state, other, owner, range(lock)));
+-        self.client.lock_had(id, cut);
++        for other in others.iter().filter(|other| other.id != id) {
++            self.release_locks(&mut state, other, owner, range(lock))?;
++        }
+         Ok(Some(Reply::Data(Vec::new())))
+     }
+ 

@@ -3,7 +3,7 @@
 use super::Record;
 use glidenfs_kernels::ownership::{
     Boot, CrossId, GrantId, LockId, Millis, Node, NodeId, Position,
-    holder::{self, Crossing, Holder, Lock, Room},
+    holder::{self, Crossing, Given, Holder, Lock, Room, Times},
 };
 use glidenfs_wire::{
     codec::Xdr,
@@ -50,13 +50,14 @@ fn put_grant(grant: &holder::Held, out: &mut Output) -> Coded<()> {
         out.quad(at.0);
     }
     out.word(u32::from(grant.adopted));
+    out.word(u32::from(grant.drained));
     let Room {
         opens,
         locks,
         blocks,
         inodes,
     } = grant.room;
-    [opens, locks, blocks, inodes]
+    [opens, locks, blocks, inodes, grant.opens]
         .into_iter()
         .for_each(|n| out.quad(n));
     Ok(())
@@ -68,12 +69,14 @@ fn grant(x: &mut Input<'_>) -> Coded<holder::Held> {
         node: node(x)?,
         recalled: x.boolean()?.then(|| x.quad().map(Millis)).transpose()?,
         adopted: x.boolean()?,
+        drained: x.boolean()?,
         room: Room {
             opens: x.quad()?,
             locks: x.quad()?,
             blocks: x.quad()?,
             inodes: x.quad()?,
         },
+        opens: x.quad()?,
     })
 }
 
@@ -85,13 +88,15 @@ impl<'a> Xdr<'a> for Held {
             grants,
             base,
             applied,
-            written,
+            // The ring says it: every change moves it, and a holder taken up
+            // counts it again from the entries there. `applied` stands in.
+            written: _,
             entries: _,
             bytes: _,
             locks,
             crossings,
-            next,
             lost,
+            losses,
             generation,
             lease,
             lend,
@@ -102,14 +107,19 @@ impl<'a> Xdr<'a> for Held {
             rejoining,
             cap_entries,
             cap_bytes,
+            given,
+            ids,
+            times,
+            keeps,
         } = &self.0;
         for number in [
             seen.0,
             boot.0,
             base.0,
             applied.0,
-            written.0,
-            next.0,
+            applied.0,
+            // A word no longer used.
+            0,
             *generation,
             lease.0,
             lend.0,
@@ -119,10 +129,18 @@ impl<'a> Xdr<'a> for Held {
             synced_at.0,
             *cap_entries,
             *cap_bytes,
+            *losses,
+            given.opens_room,
+            given.other_room,
+            given.own_call,
+            given.server,
+            *keeps,
+            times.oldest.cast_unsigned(),
+            times.newest.cast_unsigned(),
         ] {
             out.quad(number);
         }
-        out.words(&[u32::from(*lost), u32::from(*rejoining)]);
+        out.words(&[u32::from(*lost), u32::from(*rejoining), *ids]);
         count(grants.len(), out)?;
         grants.iter().try_for_each(|g| put_grant(g, out))?;
         count(locks.len(), out)?;
@@ -142,7 +160,7 @@ impl<'a> Xdr<'a> for Held {
     }
 
     fn decode(x: &mut Input<'a>) -> Coded<Self> {
-        let mut numbers = [0; 15];
+        let mut numbers = [0; 23];
         for number in &mut numbers {
             *number = x.quad()?;
         }
@@ -152,7 +170,7 @@ impl<'a> Xdr<'a> for Held {
             base,
             applied,
             written,
-            next,
+            _,
             generation,
             lease,
             lend,
@@ -162,8 +180,16 @@ impl<'a> Xdr<'a> for Held {
             synced_at,
             cap_entries,
             cap_bytes,
+            losses,
+            opens_room,
+            other_room,
+            own_call,
+            server,
+            keeps,
+            oldest,
+            newest,
         ] = numbers;
-        let (lost, rejoining) = (x.boolean()?, x.boolean()?);
+        let (lost, rejoining, ids) = (x.boolean()?, x.boolean()?, x.word()?);
         Ok(Self(Holder {
             seen: GrantId(seen),
             boot: Boot(boot),
@@ -187,8 +213,8 @@ impl<'a> Xdr<'a> for Held {
                     names: many(x, node)?,
                 })
             })?,
-            next: CrossId(next),
             lost,
+            losses,
             generation,
             lease: Millis(lease),
             lend: Millis(lend),
@@ -199,6 +225,18 @@ impl<'a> Xdr<'a> for Held {
             rejoining,
             cap_entries,
             cap_bytes,
+            ids,
+            times: Times {
+                oldest: oldest.cast_signed(),
+                newest: newest.cast_signed(),
+            },
+            keeps,
+            given: Given {
+                opens_room,
+                other_room,
+                own_call,
+                server,
+            },
         }))
     }
 }

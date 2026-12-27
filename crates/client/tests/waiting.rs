@@ -1,6 +1,8 @@
-//! More programs wait on locks than there are slots. Everything
-//! else is still answered, a killed program is gone within a second, a
-//! successor still holds the waiters, and all of them get their lock.
+//! More programs wait on locks, and on writes that a taking back holds up,
+//! than there are slots. Everything else is still answered, a killed program
+//! is gone within a second, a successor still holds the waiters, and all of
+//! them get their lock and every byte arrives: no request is refused for want
+//! of a place to wait.
 //!
 //! Roles of this binary as in `restart.rs`: the parent mounts, each server is
 //! a child, and each waiting program is one too.
@@ -10,10 +12,15 @@ use glidenfs_client::fuse::{
     self, Call, Config, Device, Filesystem, Request, Waiting, flag,
     reply::{self, Stat},
 };
-use rustix::{fs::FlockOperation, io::Errno};
+use rustix::{
+    fs::{FlockOperation, Mode, OFlags},
+    io::Errno,
+    mm::{MapFlags, MsyncFlags, ProtFlags},
+};
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io,
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{Arc, Mutex, PoisonError},
@@ -24,16 +31,29 @@ use std::{
 const CONFIG: Config = Config {
     slots: 4,
     max_write: 128 << 10,
-    flags: flag::FLOCK_LOCKS,
+    flags: flag::FLOCK_LOCKS | flag::ASYNC_READ,
 };
 const WAITERS: usize = 16;
+/// Programs writing a file of their own with `O_DIRECT`, one request each.
+const DIRECT: usize = 24;
+/// Programs writing through a mapping, whose pages the kernel writes back.
+const MAPPED: usize = 4;
+/// What each writes: one request with `O_DIRECT`, several written back.
+const DIRECT_BYTES: usize = 128 << 10;
+const MAPPED_BYTES: usize = 1 << 20;
+/// The files `w0`.. are nodes from here, and as far apart in the backing file.
+const FIRST_NODE: u64 = 100;
 const ROLE: &str = "GNFS_FUSE_ROLE";
 const DIR: &str = "GNFS_FUSE_DIR";
+const NUMBER: &str = "GNFS_FUSE_NUMBER";
 
-/// One file whose lock is given to nobody until the gate opens, and then to
-/// everybody: what is tested is the waiting.
+/// The file whose lock is given to nobody until the gate opens, and then to
+/// everybody, and the files whose writes wait for it as they do for a folder
+/// being taken back: what is tested is the waiting.
 struct Gate {
     open: PathBuf,
+    /// Where the written bytes go.
+    backing: File,
     waiting: Mutex<Vec<Waiting>>,
 }
 
@@ -50,9 +70,27 @@ impl Gate {
             }
             for waiting in self.waiting().drain(..) {
                 if let Some(request) = waiting.resume() {
-                    request.reply(&[]);
+                    self.finish(request);
                 }
             }
+        }
+    }
+
+    /// Answer a request that waited. A WRITE's bytes are read only now, from
+    /// wherever it waited.
+    fn finish(&self, request: Request) {
+        let node = request.header().nodeid;
+        let written = match request.call() {
+            Some(Call::Write { offset, data, .. }) => {
+                let at = (node - FIRST_NODE) * MAPPED_BYTES as u64 + offset;
+                let kept = self.backing.write_all_at(data, at);
+                kept.ok().and_then(|()| u32::try_from(data.len()).ok())
+            }
+            _ => return request.reply(&[]),
+        };
+        match written {
+            Some(written) => request.reply(&reply::size(written)),
+            None => request.fail(Errno::IO),
         }
     }
 }
@@ -62,6 +100,11 @@ impl Filesystem for Gate {
         let attr = |ino: u64| Stat {
             ino,
             mode: if ino == 1 { 0o040_777 } else { 0o100_666 },
+            size: if ino >= FIRST_NODE {
+                MAPPED_BYTES as u64
+            } else {
+                0
+            },
             nlink: 1,
             ..Stat::default()
         };
@@ -73,20 +116,36 @@ impl Filesystem for Gate {
             Call::Lookup { name: b"f" } => {
                 request.reply(&reply::entry(2, 0, Duration::ZERO, &attr(2)));
             }
-            Call::Lookup { .. } => request.fail(Errno::NOENT),
+            Call::Lookup { name } => match written_node(name) {
+                Some(node) => {
+                    request.reply(&reply::entry(node, 0, Duration::ZERO, &attr(node)));
+                }
+                None => request.fail(Errno::NOENT),
+            },
             Call::Getattr { .. } => {
                 request.reply(&reply::attributes(Duration::ZERO, &attr(node)));
             }
             Call::Open { .. } => request.reply(&reply::opened(1, 0)),
-            Call::Setlk { wait: true, .. } => {
+            Call::Setlk { wait: true, .. } | Call::Write { .. } => {
                 if let Some(waiting) = request.wait() {
                     self.waiting().push(waiting);
                 }
             }
             Call::Forget { .. } | Call::BatchForget { .. } => request.done(),
+            // A page is read before a mapping writes to it, and a short answer
+            // would say the file ends there.
+            Call::Read { size, .. } => request.reply(&vec![0; size as usize]),
+            // Asked before a write; an empty answer would be refused.
+            Call::Getxattr { .. } => request.fail(Errno::NOSYS),
             _ => request.reply(&[]),
         }
     }
+}
+
+/// The node of the file `w<n>`.
+fn written_node(name: &[u8]) -> Option<u64> {
+    let number = std::str::from_utf8(name.strip_prefix(b"w")?).ok()?;
+    Some(FIRST_NODE + number.parse::<u64>().ok()?)
 }
 
 fn again(role: &str) -> io::Result<Command> {
@@ -99,6 +158,11 @@ fn server(dir: &Path) -> io::Result<()> {
     let device = Device::inherited()?;
     let gate = Arc::new(Gate {
         open: dir.join("open"),
+        backing: OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("backing"))?,
         waiting: Mutex::default(),
     });
     let watched = Arc::clone(&gate);
@@ -113,15 +177,116 @@ fn start(device: &Device, dir: &Path) -> io::Result<Child> {
     server.spawn()
 }
 
-fn waiter(dir: &Path) -> io::Result<()> {
+fn locker(dir: &Path) -> io::Result<()> {
     let file = File::open(dir.join("mnt/f"))?;
     Ok(rustix::fs::flock(&file, FlockOperation::LockExclusive)?)
 }
 
-/// Whether the process is in `flock` (x86-64 system call 73).
-fn blocked(child: &Child) -> bool {
+/// What writer `n` puts at byte `at` of its file.
+fn byte(n: usize, at: usize) -> u8 {
+    u8::try_from((n * 31 + at / 4096 + at) % 251).unwrap_or_default()
+}
+
+fn pattern(n: usize, len: usize) -> impl Iterator<Item = u8> {
+    (0..len).map(move |at| byte(n, at))
+}
+
+/// Write file `w<n>` as one `O_DIRECT` call, from a page-aligned buffer.
+fn direct(dir: &Path, n: usize) -> io::Result<()> {
+    let flags = OFlags::WRONLY | OFlags::DIRECT;
+    let file = rustix::fs::open(dir.join(format!("mnt/w{n}")), flags, Mode::empty())?;
+    let mut room = vec![0; DIRECT_BYTES + 4096];
+    let start = room.as_ptr().align_offset(4096);
+    let buffer = room
+        .get_mut(start..start + DIRECT_BYTES)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    for (to, from) in buffer.iter_mut().zip(pattern(n, DIRECT_BYTES)) {
+        *to = from;
+    }
+    let wrote = rustix::io::pwrite(&file, buffer, 0)?;
+    if wrote != DIRECT_BYTES {
+        return Err(io::Error::other(format!("a short write of {wrote}")));
+    }
+    Ok(())
+}
+
+/// Write file `w<n>` through a mapping and have the kernel write it back.
+#[allow(unsafe_code, reason = "a mapping is what makes the kernel write back")]
+fn mapped(dir: &Path, n: usize) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(format!("mnt/w{n}")))?;
+    let prot = ProtFlags::READ | ProtFlags::WRITE;
+    // SAFETY: a new mapping at an address the kernel picks, unmapped below;
+    // the slice over it is the only reference and ends before that.
+    unsafe {
+        let null = std::ptr::null_mut();
+        let at = rustix::mm::mmap(null, MAPPED_BYTES, prot, MapFlags::SHARED, &file, 0)?;
+        let bytes = std::slice::from_raw_parts_mut(at.cast::<u8>(), MAPPED_BYTES);
+        for (to, from) in bytes.iter_mut().zip(pattern(n, MAPPED_BYTES)) {
+            *to = from;
+        }
+        let synced = rustix::mm::msync(at, MAPPED_BYTES, MsyncFlags::SYNC);
+        rustix::mm::munmap(at, MAPPED_BYTES)?;
+        synced?;
+    }
+    file.sync_all()
+}
+
+/// The system calls the programs wait in, on x86-64.
+const FLOCK: &str = "73 ";
+const PWRITE: &str = "18 ";
+const MSYNC: &str = "26 ";
+/// No system call: a page fault, where dirtying a mapping waits for the pages
+/// it wrote before to be written back.
+const FAULT: &str = "-1 ";
+
+/// Whether the process is in the system call `number`.
+fn blocked(child: &Child, number: &str) -> bool {
     let call = std::fs::read_to_string(format!("/proc/{}/syscall", child.id()));
-    call.is_ok_and(|s| s.starts_with("73 "))
+    call.is_ok_and(|s| s.starts_with(number))
+}
+
+/// The programs that wait for the gate.
+#[derive(Default)]
+struct Programs {
+    locking: Vec<Child>,
+    /// `w0` up to `w<DIRECT - 1>`.
+    direct: Vec<Child>,
+    mapped: Vec<Child>,
+}
+
+impl Programs {
+    fn start(&mut self, dir: &Path) -> io::Result<()> {
+        let run = |role: &str, n: usize| {
+            again(role)?
+                .env(DIR, dir)
+                .env(NUMBER, n.to_string())
+                .spawn()
+        };
+        for n in 0..WAITERS {
+            self.locking.push(run("locker", n)?);
+        }
+        for n in 0..DIRECT {
+            self.direct.push(run("direct", n)?);
+        }
+        for n in DIRECT..DIRECT + MAPPED {
+            self.mapped.push(run("mapped", n)?);
+        }
+        Ok(())
+    }
+
+    fn all_wait(&self) -> bool {
+        let each = |all: &[Child], call| all.iter().all(|c| blocked(c, call));
+        let mapped = |c: &Child| blocked(c, MSYNC) || blocked(c, FAULT);
+        each(&self.locking, FLOCK) && each(&self.direct, PWRITE) && self.mapped.iter().all(mapped)
+    }
+
+    fn all(&mut self) -> impl Iterator<Item = &mut Child> {
+        let locking = self.locking.iter_mut();
+        locking.chain(&mut self.direct).chain(&mut self.mapped)
+    }
 }
 
 fn until(what: &str, mut done: impl FnMut() -> bool) -> io::Result<()> {
@@ -158,39 +323,56 @@ fn answered(dir: &Path) -> io::Result<()> {
     })
 }
 
+/// Every byte of every file that was not killed is in the backing file.
+fn arrived(dir: &Path, direct: usize) -> io::Result<()> {
+    let backing = File::open(dir.join("backing"))?;
+    let lens = (0..direct)
+        .map(|n| (n, DIRECT_BYTES))
+        .chain((DIRECT..DIRECT + MAPPED).map(|n| (n, MAPPED_BYTES)));
+    for (n, len) in lens {
+        let mut found = vec![0; len];
+        backing.read_exact_at(&mut found, (n * MAPPED_BYTES) as u64)?;
+        if !found.iter().copied().eq(pattern(n, len)) {
+            return Err(io::Error::other(format!("w{n} did not arrive whole")));
+        }
+    }
+    Ok(())
+}
+
 fn cells(
     device: &Device,
     dir: &Path,
     server: &mut Child,
-    waiters: &mut Vec<Child>,
+    programs: &mut Programs,
 ) -> io::Result<()> {
-    for _ in 0..WAITERS {
-        waiters.push(again("waiter")?.env(DIR, dir).spawn()?);
-    }
-    until("all wait", || waiters.iter().all(blocked))?;
+    programs.start(dir)?;
+    until("all wait", || programs.all_wait())?;
     answered(dir)?;
-    let first = killed(waiters.pop())?;
+    let first = killed(programs.locking.pop())?;
+    // A write that waits is interrupted as a lock is.
+    let written = killed(programs.direct.pop())?;
     server.kill()?;
     server.wait()?;
     *server = start(device, dir)?;
     answered(dir)?;
-    let second = killed(waiters.pop())?;
-    if !waiters.iter().all(blocked) {
+    let second = killed(programs.locking.pop())?;
+    if !programs.all_wait() {
         return Err(io::Error::other("a waiter did not survive its server"));
     }
     File::create(dir.join("open"))?;
-    until("all locked", || {
-        waiters
-            .iter_mut()
-            .all(|w| w.try_wait().is_ok_and(|s| s.is_some()))
+    until("all done", || {
+        programs
+            .all()
+            .all(|p| p.try_wait().is_ok_and(|s| s.is_some()))
     })?;
-    for waiter in waiters {
-        if !waiter.wait()?.success() {
+    for program in programs.all() {
+        if !program.wait()?.success() {
             return Err(io::Error::other("a waiter saw an error"));
         }
     }
+    arrived(dir, programs.direct.len())?;
     println!(
-        "FUSE waiting: {WAITERS} on {} slots; killed in {first} and {second} ms",
+        "FUSE waiting: {WAITERS} locks, {DIRECT} direct and {MAPPED} mapped writers on {} slots; killed in {first}, {written} and {second} ms",
         CONFIG.slots
     );
     Ok(())
@@ -202,8 +384,8 @@ fn parent() -> io::Result<()> {
     std::fs::create_dir_all(&mount)?;
     let device = fuse::attach(&mount, CONFIG)?;
     let mut server = start(&device, &dir)?;
-    let mut waiters = Vec::new();
-    let result = cells(&device, &dir, &mut server, &mut waiters);
+    let mut programs = Programs::default();
+    let result = cells(&device, &dir, &mut server, &mut programs);
     // Unmounting and killing the server ends anything still stuck.
     fuse::detach(&mount)?;
     server.kill()?;
@@ -223,9 +405,15 @@ fn main() -> io::Result<()> {
             .map(PathBuf::from)
             .ok_or(io::ErrorKind::NotFound)
     };
+    let number = || {
+        let given = std::env::var(NUMBER).ok().and_then(|n| n.parse().ok());
+        given.ok_or(io::ErrorKind::NotFound)
+    };
     match std::env::var(ROLE).as_deref() {
         Ok("server") => server(&dir()?),
-        Ok("waiter") => waiter(&dir()?),
+        Ok("locker") => locker(&dir()?),
+        Ok("direct") => direct(&dir()?, number()?),
+        Ok("mapped") => mapped(&dir()?, number()?),
         Ok("stat") => std::fs::metadata(dir()?.join("mnt/f")).map(drop),
         Ok("parent") => parent(),
         _ if guest::is_init() => guest::init(|| again("parent")),

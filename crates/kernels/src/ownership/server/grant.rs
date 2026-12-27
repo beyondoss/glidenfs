@@ -7,38 +7,27 @@ use alloc::vec::Vec;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use super::asleep;
+#[cfg(verus_keep_ghost)]
 use super::cooling::contended;
 #[cfg(verus_keep_ghost)]
 use super::lend::waited_on;
 use super::lend::{lend, prefix, why};
+use super::list::{find_log, listed_asleep};
 #[cfg(verus_keep_ghost)]
-use super::list::pushed;
-use super::list::{find_log, listed, with};
+use super::list::{no_more, pushed};
 use super::log::put;
-use super::{Grant, Log, MAX_GRANTS, Reply, Server};
+use super::{CLIENT_GRANTS, Grant, Log, MAX_CHAINS, MAX_GRANTS, MAX_LOGS, Reply, Server};
 #[cfg(verus_keep_ghost)]
-use super::{disjoint, has_owner, inv, live};
+use super::{disjoint, folders, has_owner, holding, inv, live};
+use crate::ownership::room::{Disk, Promise, client_spent, offer, promised, promised_to, spent};
+#[cfg(verus_keep_ghost)]
+use crate::ownership::room::{LEAST, capped, half_spent, kept_by, kept_for, less};
 use crate::ownership::{Boot, GrantId, Millis, Node, OwnerId, Position, Principal, is_covered};
 #[cfg(verus_keep_ghost)]
 use crate::ownership::{NodeId, covers, overlapping};
 
 verus! {
-
-/// How many holders' unsent changes the volume has promised room for, not
-/// counting `but`. The caller keeps this much from plain writers.
-pub fn promised(grants: &Vec<Grant>, but: OwnerId) -> u64 {
-    let mut owners: Vec<OwnerId> = Vec::new();
-    let mut i: usize = 0;
-    while i < grants.len()
-        decreases grants.len() - i,
-    {
-        if grants[i].owner.0 != but.0 {
-            owners = with(owners, grants[i].owner);
-        }
-        i += 1;
-    }
-    owners.len() as u64
-}
 
 /// Why a GRANT was refused. Exactly one is given, and it holds
 /// ([`refused_for`]); where several do, the first of this list.
@@ -50,7 +39,14 @@ pub enum Reason {
     Moved,
     /// The server has just restarted.
     Grace,
-    /// The export has its most grants, or has no number left.
+    /// The client has had its share: of the export's grants
+    /// ([`CLIENT_GRANTS`](super::CLIENT_GRANTS)), or of the room kept for
+    /// grants, half of what is free. One under both is never refused for
+    /// this, so once the grants others hold are given back or ended (the fair
+    /// run of the model) it is granted.
+    Share,
+    /// The table has its most grants, logs or folders in grants' chains, or
+    /// has no number left.
     MaxGrants,
     /// State of the owner's was revoked and it has not heard.
     Revoked,
@@ -96,11 +92,23 @@ pub open spec fn refused_for(s: Server, ask: Ask, reason: Reason, now: Millis) -
                 || !s.logs@[i].heard || s.logs@[i].boot != ask.boot),
         Reason::Moved => ask.stale,
         Reason::Grace => s.grace,
-        Reason::MaxGrants => s.grants@.len() >= MAX_GRANTS || s.last.0 == u64::MAX,
+        Reason::Share => holding(s.grants@, ask.principal) >= CLIENT_GRANTS || {
+            let own = kept_by(s.grants@, s.rooms@, ask.principal);
+            half_spent(ask.free, Disk { blocks: capped(own.0), inodes: capped(own.1) })
+        },
+        Reason::MaxGrants => s.grants@.len() >= MAX_GRANTS || s.last.0 == u64::MAX || folders(
+            s.grants@,
+        ) + chain.len() > MAX_CHAINS || (s.logs@.len() >= MAX_LOGS && forall|i: int|
+            0 <= i < s.logs@.len() ==> (#[trigger] s.logs@[i]).owner != ask.owner),
         Reason::Revoked => ask.revoked,
-        Reason::Sleeping => s.sleeping@.contains(ask.owner),
-        // The count is [`promised`]'s.
-        Reason::NoRoom => true,
+        Reason::Sleeping => asleep(s.sleeping@, ask.owner),
+        Reason::NoRoom => {
+            let kept = kept_for(s.grants@, s.rooms@, None);
+            less(ask.free.blocks as int, capped(kept.0) as int) / 2 < LEAST.blocks || less(
+                ask.free.inodes as int,
+                capped(kept.1) as int,
+            ) / 2 < LEAST.inodes
+        },
         Reason::OverlapOwn => exists|i: int|
             0 <= i < s.grants@.len() && (#[trigger] s.grants@[i]).owner == ask.owner && overlapping(
                 s.grants@[i].node@,
@@ -132,7 +140,7 @@ pub struct Ask {
     pub taking: Vec<Node>,
     pub revoked: bool,
     pub stale: bool,
-    pub room: u64,
+    pub free: Disk,
 }
 
 /// Whether `chain` goes through one of `folders` to something below it.
@@ -163,6 +171,59 @@ fn passed(folders: &Vec<Node>, chain: &Node) -> (result: bool)
     false
 }
 
+/// How many of the grants are `client`'s.
+fn held_by(grants: &Vec<Grant>, client: Principal) -> (count: usize)
+    ensures
+        count == holding(grants@, client),
+{
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < grants.len()
+        invariant
+            i <= grants@.len(),
+            count <= i,
+            count == holding(grants@.take(i as int), client),
+        decreases grants@.len() - i,
+    {
+        assert(grants@.take(i + 1).drop_last() =~= grants@.take(i as int));
+        if grants[i].principal.0 == client.0 {
+            count += 1;
+        }
+        i += 1;
+    }
+    assert(grants@.take(i as int) =~= grants@);
+    count
+}
+
+/// Whether one more grant over `chain`, or one more log, is more than a saved
+/// table may hold.
+fn crowded(s: &Server, new_log: bool, chain: usize) -> (result: bool)
+    requires
+        inv(*s),
+    ensures
+        result == (folders(s.grants@) + chain > MAX_CHAINS || (new_log && s.logs@.len()
+            >= MAX_LOGS)),
+{
+    let mut sum: usize = 0;
+    let mut i: usize = 0;
+    while i < s.grants.len()
+        invariant
+            i <= s.grants@.len(),
+            sum == folders(s.grants@.take(i as int)),
+            folders(s.grants@) <= MAX_CHAINS,
+        decreases s.grants@.len() - i,
+    {
+        proof {
+            no_more(s.grants@, i + 1);
+        }
+        assert(s.grants@.take(i + 1).drop_last() =~= s.grants@.take(i as int));
+        sum += s.grants[i].node.len();
+        i += 1;
+    }
+    assert(s.grants@.take(i as int) =~= s.grants@);
+    chain > MAX_CHAINS - sum || (new_log && s.logs.len() >= MAX_LOGS)
+}
+
 pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply))
     requires
         inv(s),
@@ -173,10 +234,30 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         // A refusal names what holds.
         result.1 matches Reply::Refused(reason) ==> refused_for(s, ask, reason, now),
         !(result.1 is Granted) ==> result.0 == s,
+        // The asker's grants keep at most half of what is free.
+        result.1 matches Reply::Granted { room, .. } ==> room.blocks + capped(
+            kept_by(s.grants@, s.rooms@, ask.principal).0,
+        ) <= ask.free.blocks / 2 && room.inodes + capped(
+            kept_by(s.grants@, s.rooms@, ask.principal).1,
+        ) <= ask.free.inodes / 2,
+        // One more of the asker's, which was under its share, and no other's.
+        result.1 is Granted ==> holding(s.grants@, ask.principal) < CLIENT_GRANTS && forall|
+            client: Principal,
+        | #[trigger] holding(result.0.grants@, client) == holding(s.grants@, client) + if client
+            == ask.principal {
+            1int
+        } else {
+            0int
+        },
         result.1 is Granted ==> !super::fenced(s.logs@, ask.owner),
+        // Never more than is free and not promised.
+        result.1 matches Reply::Granted { room, .. } ==> room.blocks + capped(
+            kept_for(s.grants@, s.rooms@, None).0,
+        ) <= ask.free.blocks && room.inodes + capped(kept_for(s.grants@, s.rooms@, None).1)
+            <= ask.free.inodes,
         result.1 matches Reply::Granted { number, depth, .. } ==> number.0 > s.last.0
             && result.0.last == number && live(result.0, ask.owner, number) && !s.grace
-            && !ask.revoked && !s.sleeping@.contains(ask.owner) && s.grants@.len() < MAX_GRANTS
+            && !ask.revoked && !asleep(s.sleeping@, ask.owner) && s.grants@.len() < MAX_GRANTS
             && !ask.stale && !passes(ask.taking@, ask.chain@) && 1 <= depth <= ask.chain@.len() && (forall|i: int|
             0 <= i < s.grants@.len() ==> !crate::ownership::overlapping(
                 (#[trigger] s.grants@[i]).node@,
@@ -197,6 +278,9 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
     assert forall|i: int| 0 <= i < s.grants@.len() implies s.grants@.contains(
         #[trigger] s.grants@[i],
     ) by {}
+    // What a grant made now would be given.
+    let own = promised_to(&s.grants, &s.rooms, ask.principal);
+    let offered = offer(ask.free, promised(&s.grants, &s.rooms, None), own);
     let row = find_log(&s.logs, ask.owner);
     assert forall|k: int|
         0 <= k < s.logs@.len() && (#[trigger] s.logs@[k]).owner == ask.owner implies row
@@ -229,13 +313,21 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
         Some(Reason::Moving)
     } else if s.grace {
         Some(Reason::Grace)
-    } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS {
+    } else if held_by(&s.grants, ask.principal) >= CLIENT_GRANTS || client_spent(ask.free, own) {
+        Some(Reason::Share)
+    } else if s.last.0 == u64::MAX || s.grants.len() >= MAX_GRANTS || crowded(
+        &s,
+        row.is_none(),
+        ask.chain.len(),
+    ) {
         Some(Reason::MaxGrants)
     } else if ask.revoked {
         Some(Reason::Revoked)
-    } else if listed(&s.sleeping, ask.owner) {
+    } else if listed_asleep(&s.sleeping, ask.owner) {
         Some(Reason::Sleeping)
-    } else if promised(&s.grants, ask.owner) >= ask.room {
+    } else if offered.is_none() {
+        // Every grant has room of its own kept, an owner's second one too: it
+        // may answer alone under each.
         Some(Reason::NoRoom)
     } else {
         None
@@ -264,8 +356,16 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
     };
     let number = GrantId(s.last.0 + 1);
     s.last = number;
+    // Refused above where there is none.
+    let room = match offered {
+        Some(room) => room,
+        None => Disk { blocks: 0, inodes: 0 },
+    };
+    // The rows of grants that are gone go with this.
+    s.rooms = spent(&s.grants, &s.rooms, GrantId(0), Disk { blocks: 0, inodes: 0 });
+    s.rooms.push(Promise { number, left: room });
     let ghost before = s.grants@;
-    let made = Grant { number, owner: ask.owner, node };
+    let made = Grant { number, owner: ask.owner, principal: ask.principal, node };
     s.grants.push(made);
     assert(disjoint(s.grants@)) by {
         assert forall|a: int, b: int| 0 <= a < b < s.grants@.len() implies !crate::ownership::overlapping(
@@ -294,6 +394,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
     proof {
         pushed(before, made);
     }
+    assert(s.grants@.drop_last() =~= before);
     assert(has_owner(s.grants@, ask.owner));
     let upto = match row {
         Some(i) => s.logs[i].applied,
@@ -310,6 +411,7 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
                     durable: floor,
                     failed: None,
                     flushing: false,
+                    restarted: false,
                     unsaved: false,
                     ending: false,
                     lapsed: false,
@@ -322,6 +424,6 @@ pub(super) fn grant(s: Server, ask: Ask, now: Millis) -> (result: (Server, Reply
             floor
         },
     };
-    (s, Reply::Granted { number, depth, upto })
+    (s, Reply::Granted { number, depth, upto, room })
 }
 }

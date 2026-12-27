@@ -14,22 +14,30 @@
 //! assumption a holder that never answers a recall (`mute`) needs: it is
 //! overdue a lease after someone waits, and ended a lease later.
 //!
-//! What is left out is listed in `ownership`'s header.
+//! What is left out is listed in `ownership`'s header. Of deleted files also:
+//! a sandbox's death closing what it had open, and the order in which the
+//! server's sweep reads the grants and the opens: it is one step here, as it
+//! is under the owner's log.
 #![allow(clippy::indexing_slicing, reason = "the model's own fixed tables")]
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::{Condvar, Mutex, PoisonError},
+    time::Duration,
+};
 
 mod scenarios;
 mod transitions;
 mod world;
 
 use glidenfs_kernels::ownership::{
-    Position,
+    LockId, Position,
+    asks::Asks,
     holder::{self, Answer, Clock, Due, Holder, Kind, Saved},
-    server,
+    room::Takes,
 };
-use stateright::{Checker, Expectation, Model, Property};
+use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
-use world::{Action, At, Change, Msg, Paused, Scenario, World, id_of, oid};
+use world::{Action, At, Change, Flight, IDS, Keep, Msg, Paused, Scenario, World, id_of, oid};
 
 struct Owned(Scenario);
 
@@ -57,8 +65,14 @@ impl Owned {
             out.push(Action::Resume(h));
             return;
         }
-        if side.asked > 0 && !side.announced {
-            out.extend(s.asks[h].iter().map(|&at| Action::Ask(h, at)));
+        // Nothing is borrowed before HELLO is answered.
+        if side.asked > 0 && !side.announced && !side.greet {
+            out.extend(
+                s.asks[h]
+                    .iter()
+                    .filter(|at| holder::may_ask(&side.h, &at.node()))
+                    .map(|&at| Action::Ask(h, at)),
+            );
         }
         for &at in s.files[h] {
             if w.left.writes > 0 {
@@ -67,6 +81,38 @@ impl Owned {
                     out.push(Action::Border(h, at));
                 }
             }
+            if w.left.unlinks > 0 {
+                out.push(Action::Unlink(h, at));
+            }
+        }
+        // A loss leaves nothing of an open file to close.
+        if s.shuts && !side.h.lost && w.deleted_open(h).next().is_some() {
+            out.push(Action::Shut(h));
+        }
+        if s.shuts
+            && !side.h.lost
+            && !side.no_session
+            && side.h.grants.is_empty()
+            && w.deleted_open(h).any(|c| w.handed.contains(&c.id))
+        {
+            out.push(Action::ShutHanded(h));
+        }
+        for &at in s.files[h] {
+            // A store is through a mapping, which holds its file open, under
+            // a grant that is not yet asked back. Only `f` is opened.
+            let mapped = at == At::F
+                && side.open
+                && side
+                    .h
+                    .grants
+                    .iter()
+                    .any(|g| g.recalled.is_none() && Some(g.number) == side.under);
+            if w.left.stores > 0 && side.mapped.is_none() && mapped {
+                out.push(Action::Store(h, at));
+            }
+        }
+        if side.mapped.is_some() {
+            out.push(Action::Back(h));
         }
         for &at in s.files[h] {
             if s.looks {
@@ -76,6 +122,9 @@ impl Owned {
         if s.opens && !side.open && !side.announced {
             out.push(Action::Open(h));
         }
+        if s.reopens && side.open && side.mapped.is_none() && !side.announced {
+            out.push(Action::Close(h));
+        }
         if w.left.fsyncs > 0 && side.want < holder::log_end(&side.h).0 {
             out.push(Action::Fsync(h));
         }
@@ -84,12 +133,20 @@ impl Owned {
         }
         if side.locked && !side.no_session {
             out.push(Action::Unlock(h));
+            // Only for a lock taken alone: the server's are not listed.
+            if !side.h.locks.is_empty() {
+                out.push(Action::Relock(h));
+                out.push(Action::Narrow(h));
+            }
         }
         if side.no_session {
             out.push(Action::Heard(h));
         }
         if side.generation != side.h.generation {
             out.push(Action::Wake(h));
+            if s.no_word {
+                out.push(Action::NoWord(h));
+            }
         }
         if side.h.written.0 < holder::log_end(&side.h).0 {
             out.push(Action::Written(h));
@@ -97,10 +154,34 @@ impl Owned {
         if side.h.lost && !side.locked {
             out.push(Action::Clear(h));
         }
+        if side.awaited.is_some() && side.paused == Paused::No {
+            out.push(Action::Answer(h));
+        }
         let due = owed(&side.h, side.greet, w.clock(h));
         out.extend(due.into_iter().map(|d| Action::Pump(h, d)));
         if side.paused == Paused::No && !side.no_session && w.ready(h) {
+            if !s.unanswered {
+                out.push(Action::Execute(h));
+            } else if side.flight == Flight::Unsent && !side.again {
+                out.push(Action::Send(h));
+            }
+        }
+        // What the server has, it runs whatever became of the worker; an
+        // answer is taken by the worker that waits for it.
+        if side.flight == Flight::Sent {
             out.push(Action::Execute(h));
+        }
+        if side.flight == Flight::Ran && !side.again {
+            out.push(Action::Returned(h));
+            if w.holds_back(h) {
+                out.push(Action::PutOff(h));
+            }
+        }
+        if side.again {
+            out.push(Action::Replay(h));
+        }
+        if side.anew && !side.greet && !side.no_session {
+            out.push(Action::Notice(h));
         }
     }
 
@@ -113,9 +194,18 @@ impl Owned {
         if w.left.crashes > 0 && present && side.paused == Paused::No {
             out.push(Action::Crash(h));
         }
-        if w.left.reboots > 0 && present && side.paused == Paused::No && !side.announced {
+        // A sandbox put to sleep may be stopped, and booted again.
+        let up = side.paused == Paused::No || side.announced;
+        if w.left.reboots > 0 && present && !side.dead && up {
             out.push(Action::Reboot(h, true));
             out.push(Action::Reboot(h, false));
+        }
+        if w.left.remounts > 0 && present && side.paused == Paused::No {
+            out.push(Action::Remount(h));
+        }
+        let can = !side.anew && !side.no_session && side.paused == Paused::No;
+        if w.left.forgets > 0 && present && can {
+            out.push(Action::Forget(h));
         }
 
         if w.left.pauses > 0 && present && side.paused == Paused::No && !side.announced {
@@ -135,7 +225,7 @@ impl Owned {
     }
 
     /// One round of a fair run.
-    fn round(&self, w: &mut World, tick: bool) {
+    fn round(&self, w: &mut World, asks: &mut [Asks<Duration>; 2], tick: bool) {
         let s = &self.0;
         let go = |w: &mut World, action: Action| {
             if let Some(next) = w.apply(s, action) {
@@ -165,12 +255,17 @@ impl Owned {
             if w.holders[h].no_session {
                 go(w, Action::Heard(h));
             }
+            if w.holders[h].anew {
+                go(w, Action::Notice(h));
+            }
+            go(w, Action::Back(h));
             go(w, Action::Written(h));
+            go(w, Action::Answer(h));
             for due in owed(&w.holders[h].h, w.holders[h].greet, w.clock(h)) {
                 go(w, Action::Pump(h, due));
             }
         }
-        while let Some(&(owner, _)) = w.running.first() {
+        while let Some(&(owner, ..)) = w.running.first() {
             go(w, Action::Finish(owner, true));
         }
         while let Some(&(owner, upto, disk)) = w.flushes.first() {
@@ -186,9 +281,21 @@ impl Owned {
             }
         }
         for h in 0..2 {
-            if w.holders[h].paused == Paused::No && w.ready(h) {
-                go(w, Action::Execute(h));
+            if w.holders[h].paused == Paused::No {
+                go(w, Action::Replay(h));
+                if s.unanswered && w.ready(h) && w.holders[h].flight == Flight::Unsent {
+                    go(w, Action::Send(h));
+                }
+                if w.ready(h) || w.holders[h].flight == Flight::Sent {
+                    go(w, Action::Execute(h));
+                }
+                if w.holders[h].flight == Flight::Ran {
+                    go(w, Action::Returned(h));
+                }
             }
+        }
+        for (owner, number) in spent(w) {
+            go(w, Action::Spent(owner, number));
         }
         for msg in w.net.clone() {
             if msg
@@ -208,14 +315,26 @@ impl Owned {
         }
         // A greedy holder asks again as soon as it has given back, ahead of
         // the waiter's retry.
-        for h in 0..2 {
+        for (h, ask) in asks.iter_mut().enumerate() {
             let side = &w.holders[h];
-            if side.paused != Paused::No || self.unborn(w, h) || side.announced {
+            if side.paused != Paused::No || self.unborn(w, h) || side.announced || side.greet {
                 continue;
             }
             if side.h.grants.is_empty() {
                 for &at in s.asks[h] {
+                    // Its programs want the folder whether or not it is due.
                     w.holders[h].asked = w.holders[h].asked.max(1);
+                    // As the client: the kernel says it may, then `Asks`.
+                    let (held, node) = (&w.holders[h].h, at.node());
+                    let now = Duration::from_millis(w.clock(h).now.0);
+                    let (given, own) = (held.given.total(), held.given.own_call);
+                    let due = holder::may_ask(held, &node)
+                        && node
+                            .last()
+                            .is_some_and(|&folder| ask.due(folder, given, own, now));
+                    if !due {
+                        continue;
+                    }
                     go(w, Action::Ask(h, at));
                 }
             }
@@ -225,10 +344,10 @@ impl Owned {
                 go(w, Action::Deliver(msg));
             }
         }
-        go(w, Action::Try);
+        go(w, Action::Try(0));
         // A move that reads its name in a step of its own asks in the next.
         if s.raced {
-            go(w, Action::Try);
+            go(w, Action::Try(0));
         }
         for owner in lapsed(w) {
             go(w, Action::Lapse(owner));
@@ -243,24 +362,49 @@ impl Owned {
     /// overdue: that end would hide holders that wait on each other. Time
     /// passes there every third round, so an answer is well inside a lease,
     /// and there are three times the rounds: what a holder left under an
-    /// owner it gave up still has to lapse.
+    /// owner it gave up still has to come back.
     fn eventually(&self, from: &World, done: impl Fn(&World) -> bool) -> bool {
-        let mut w = from.clone();
         let slow = if self.0.calm { 3 } else { 1 };
+        self.run(from, slow, |w| done(w))
+    }
+
+    /// Whether holder `h`, told to wait, is answered when its program asks
+    /// again until it is. Each try is the kernel's own call and keeps what it
+    /// leaves in the holder, as production does: a call that gives the
+    /// holder's own grant back is what starts that.
+    ///
+    /// Time passes every third round in every scenario. A holder trusts its
+    /// lease for two thirds of one after the request that extended it was
+    /// sent, and the reply comes a round after the request: with time passing
+    /// every round each try would find it just run out, whatever the holder
+    /// does. Production renews with a third of the lease left and hears back
+    /// well inside it.
+    fn retried(&self, from: &World, h: usize, at: At, kind: Kind) -> bool {
+        self.run(from, 3, |w| {
+            let (next, answer) = w.answer(&self.0, h, at, kind);
+            w.holders[h].h = next;
+            answer != Answer::Wait || w.holders[h].no_session
+        })
+    }
+
+    /// The fair run, time passing every `slow`th round.
+    fn run(&self, from: &World, slow: usize, mut done: impl FnMut(&mut World) -> bool) -> bool {
+        let mut w = from.clone();
+        let mut asks = Default::default();
         for round in 0..ROUNDS * slow {
-            if done(&w) {
+            if done(&mut w) {
                 return true;
             }
             // Whose they are before it: a fenced holder gives its owner up as
             // soon as it hears.
             let owners = [oid(w.owner(0)), oid(w.owner(1))];
-            self.round(&mut w, round % slow == slow - 1);
+            self.round(&mut w, &mut asks, round % slow == slow - 1);
             let mut logs = w.server.logs.iter();
             if self.0.calm && logs.any(|l| l.fenced.is_some() && owners.contains(&l.owner)) {
                 return false;
             }
         }
-        done(&w)
+        done(&mut w)
     }
 }
 
@@ -305,7 +449,22 @@ fn silent(w: &World) -> BTreeSet<u64> {
         .grants
         .iter()
         .map(|g| id_of(g.owner))
-        .filter(|o| w.lease.get(o).is_none_or(|&until| w.now >= until))
+        .filter(|&o| w.leased(o).is_none_or(|until| w.now >= until))
+        .collect()
+}
+
+/// The grants of owner ids their holders gave up, which the link of each gives
+/// back: nothing else does while the NFS client lives.
+fn spent(w: &World) -> Vec<(u64, u64)> {
+    w.server
+        .grants
+        .iter()
+        .map(|g| (id_of(g.owner), g.number.0))
+        .filter(|&(owner, _)| {
+            let h = World::holder_of(owner);
+            let side = &w.holders[h];
+            owner != w.owner(h) && !side.dead && side.paused == Paused::No
+        })
         .collect()
 }
 
@@ -317,7 +476,7 @@ fn lapsed(w: &World) -> BTreeSet<u64> {
         .iter()
         .filter(|l| !l.lapsed && !l.ending)
         .map(|l| id_of(l.owner))
-        .filter(|o| w.owns(*o) && w.lease.get(o).is_none_or(|&until| w.now >= until))
+        .filter(|&o| w.owns(o) && w.leased(o).is_none_or(|until| w.now >= until))
         .collect()
 }
 
@@ -325,7 +484,7 @@ fn lapsed(w: &World) -> BTreeSet<u64> {
 /// them may be on the wire.
 fn owed(h: &Holder, greet: bool, clock: Clock) -> Vec<Due> {
     // The first call on a new connection is HELLO.
-    if greet && !h.lost && clock.generation == h.generation {
+    if greet && clock.generation == h.generation {
         let (boot, tail) = (h.boot, holder::log_end(h));
         return vec![Due::Hello { boot, tail }];
     }
@@ -345,7 +504,7 @@ fn owed(h: &Holder, greet: bool, clock: Clock) -> Vec<Due> {
 
 /// F3: what a running change writes to is still its owner's.
 fn running_owned(m: &Owned, w: &World) -> bool {
-    w.running.iter().all(|(owner, change)| {
+    w.running.iter().all(|(owner, _, change, ..)| {
         let names = World::names(&m.0, change.at).0;
         w.server
             .grants
@@ -389,6 +548,14 @@ fn resendable(w: &World, h: usize) -> bool {
 /// Lost work is never silent: a change not on the server's disk is still in
 /// the log, and the holder either still owns what it was made under or says it
 /// is lost. A sandbox that died took its programs with it.
+/// Whatever happens after, a clearing included, a file that was open when the
+/// holder was lost is refused.
+fn lost_files_gone(_: &Owned, w: &World) -> bool {
+    w.holders
+        .iter()
+        .all(|side| !(side.open && side.broke) || holder::gone(side.since, side.h.losses))
+}
+
 fn never_silent(_: &Owned, w: &World) -> bool {
     w.holders.iter().enumerate().all(|(h, side)| {
         let waiting = side
@@ -451,9 +618,38 @@ fn clean_sleep(_: &Owned, w: &World) -> bool {
         .all(|(h, side)| side.paused != Paused::Clean || !w.owns(w.owner(h)))
 }
 
-/// R8: room was promised for every holder that owns something.
+/// R8: room was promised for every grant.
 fn room(m: &Owned, w: &World) -> bool {
-    server::promised(&w.server.grants, oid(u64::MAX)) <= m.0.room
+    w.server.grants.len() as u64 <= m.0.room
+}
+
+/// The server keeps no more deleted files for an owner than a GRANT counts
+/// against, and keeps each of them once.
+fn kept_within(m: &Owned, w: &World) -> bool {
+    let kept = |c: &&Change| c.keep == Keep::One;
+    w.disk.iter().filter(kept).all(|c| {
+        let owner = c.by + IDS * u64::from(c.epoch);
+        let once = w
+            .disk
+            .iter()
+            .filter(|d| d.by == c.by && d.id == c.id && d.epoch == c.epoch);
+        w.kept_by(owner) <= m.0.keeps_most && once.count() == 1
+    })
+}
+
+/// A deleted file a program still has open keeps its name, unless the program
+/// has been told it lost it.
+fn open_kept(_: &Owned, w: &World) -> bool {
+    (0..2).all(|h| {
+        let side = &w.holders[h];
+        let owner = w.owner(h);
+        side.h.lost
+            || side.dead
+            || side.no_session
+            || w.ended.contains(&owner)
+            || w.failed.contains(&owner)
+            || w.deleted_open(h).all(|c| !w.forgotten.contains(&c.id))
+    })
 }
 
 /// The cap slows the writer.
@@ -485,7 +681,71 @@ fn served(m: &Owned, w: &World) -> bool {
             || w.holders[h].blocked.is_none()
             || m.eventually(w, |w| w.holders[h].blocked.is_none())
     });
-    plain && fsyncs && renames
+    // One that has a new NFS client and still wants or holds a folder is
+    // known to the server again.
+    let known = (0..2).all(|h| {
+        let side = &w.holders[h];
+        let wants = !side.h.grants.is_empty() || side.asked > 0;
+        side.paused != Paused::No
+            || !side.anew
+            || !wants
+            || m.eventually(w, |w| !w.holders[h].anew || w.holders[h].h.lost)
+    });
+    // A holder's own read, write or lock that was told to wait is answered.
+    let calls = (0..2).all(|h| {
+        let kinds = [
+            Kind::Read,
+            Kind::Change {
+                bytes: 1,
+                takes: Takes::Write { offset: 0, len: 1 },
+                keeps: false,
+            },
+            Kind::Lock {
+                id: LockId(u64::MAX),
+            },
+        ];
+        let side = &w.holders[h];
+        side.paused != Paused::No
+            || side.dead
+            || side.no_session
+            || m.0.files[h].iter().all(|&at| {
+                kinds.iter().all(|&kind| {
+                    w.answer(&m.0, h, at, kind).1 != Answer::Wait || m.retried(w, h, at, kind)
+                })
+            })
+    });
+    // A folder taken back and still wanted is lent again once nobody else has
+    // a use for anything.
+    let wanted = |w: &World, h: usize| {
+        let side = &w.holders[h];
+        let owner = w.owner(h);
+        side.paused == Paused::No
+            && !side.dead
+            && !side.no_session
+            && !side.announced
+            && !side.h.lost
+            && side.blocked.is_none()
+            && side.asked > 0
+            && !m.0.asks[h].is_empty()
+            && side.h.seen.0 > 0
+            && side.h.grants.is_empty()
+            && w.waiting.is_none()
+            && w.delegated.is_none()
+            && !w.plain_locked
+            && w.moving.is_none()
+            && w.holders[1 - h].h.grants.is_empty()
+            && !w.ended.contains(&owner)
+            && !w.failed.contains(&owner)
+            // A log that takes nothing more is never granted on.
+            && !w.server.logs.iter().any(|l| {
+                l.owner == oid(owner)
+                    && (l.failed.is_some() || l.unsaved || l.ending || l.fenced.is_some())
+            })
+    };
+    let again = (0..2).all(|h| {
+        !wanted(w, h) || m.eventually(w, |w| !w.holders[h].h.grants.is_empty() || !wanted(w, h))
+    });
+    plain && fsyncs && renames && known && calls && again
 }
 
 /// An announced pause completes without the bound while nothing fails.
@@ -532,8 +792,15 @@ impl Model for Owned {
                 out.push(Action::Recall(h, g.number.0));
             }
         }
+        let owners: BTreeSet<u64> = w.hidden().map(|(owner, _)| owner).collect();
+        out.extend(owners.into_iter().map(Action::Sweep));
         if w.waiting.is_some() {
-            out.push(Action::Try);
+            let ways = if self.0.unplaced && self.0.indexed {
+                3u8.pow(u32::try_from(w.server.grants.len()).unwrap_or(u32::MAX))
+            } else {
+                1
+            };
+            out.extend((0..ways).map(Action::Try));
         } else {
             let todo = self
                 .0
@@ -545,6 +812,9 @@ impl Model for Owned {
         }
         if w.moving.is_some() {
             out.push(Action::Moved);
+            if !w.renamed && w.moving.is_some_and(At::folder) {
+                out.push(Action::Renamed);
+            }
         }
         if self.0.raced && !w.swapped {
             out.push(Action::Swap);
@@ -557,15 +827,19 @@ impl Model for Owned {
         }
         if w.left.restarts > 0 {
             out.push(Action::Restart);
+            if self.0.kept {
+                out.push(Action::RestartKept);
+            }
         }
         if w.left.drifts > 0 {
             out.push(Action::Drift);
         }
         out.extend(lapsed(w).into_iter().map(Action::Lapse));
+        out.extend(spent(w).into_iter().map(|(o, n)| Action::Spent(o, n)));
         if w.left.days > 0 && !silent(w).is_empty() {
             out.push(Action::ADay);
         }
-        if let Some(&(owner, _)) = w.running.first() {
+        if let Some(&(owner, ..)) = w.running.first() {
             out.push(Action::Finish(owner, true));
             if w.left.fails > 0 {
                 out.push(Action::Finish(owner, false));
@@ -606,18 +880,22 @@ impl Model for Owned {
             Property::always("saved is durable and in order", saved_and_ordered),
             Property::always("a running change is its owner's", running_owned),
             Property::always("lost work is never silent", never_silent),
+            Property::always("a file open at a loss stays gone", lost_files_gone),
             Property::always("one lock holder", one_lock),
             Property::always("a lock is never silently gone", lock_never_silent),
             Property::always("an announced sleeper owns nothing", clean_sleep),
             Property::always("room was promised", room),
             Property::always("the cap holds", capped),
+            Property::always("no more is kept than the grant allows", kept_within),
             Property::always("nothing is lost without a cause", calm),
+            Property::always("a file open and deleted keeps its name", open_kept),
             Property::always("every waiter is served", served),
             Property::always("company costs one take back in the time", |_, w: &World| {
                 w.recalls <= 1
             }),
             Property::always("an announced pause completes", gives_back),
             Property::sometimes(LOCAL, |_, w: &World| !w.holders[0].history.is_empty()),
+            Property::sometimes(BACK, |_, w: &World| w.backed),
             Property::sometimes(DURABLE, |_, w: &World| w.holders[0].h.base.0 > 0),
             Property::sometimes(STREAMED, |_, w: &World| {
                 let changes = w
@@ -654,8 +932,18 @@ impl Model for Owned {
             }),
             Property::sometimes(ENDED, |m: &Owned, w: &World| w.left.days < m.0.days),
             Property::sometimes(OPEN, |_, w: &World| w.opened[0] && w.holders[0].open),
+            Property::sometimes(REPLAYED, |_, w: &World| {
+                w.holders.iter().any(|side| side.again)
+            }),
             Property::sometimes(CROSSED, |_, w: &World| {
                 (0..2).any(|h| w.ready(h)) && !w.holders[0].h.entries.is_empty()
+            }),
+            Property::sometimes(REOPENED, |_, w: &World| {
+                w.closed && w.holders[0].under.is_some()
+            }),
+            Property::sometimes(LENT_AGAIN, |_, w: &World| {
+                let h = &w.holders[0].h;
+                h.given.own_call > 0 && h.grants.iter().any(|g| g.recalled.is_none())
             }),
             Property::sometimes(REBOOTED, |_, w: &World| {
                 w.holders[0].h.boot.0 > 1 && w.holders[0].h.base.0 > 0 && !w.holders[0].h.rejoining
@@ -667,6 +955,19 @@ impl Model for Owned {
                         .is_some_and(|at| w.server.grants.iter().any(|g| g.node == at.node()))
             }),
             Property::sometimes(RACED, |_, w: &World| w.again),
+            Property::sometimes(REMOUNTED, |_, w: &World| {
+                let side = &w.holders[0];
+                side.mount > 1 && side.h.base.0 > 0 && !side.h.rejoining
+            }),
+            Property::sometimes(LENT_ANEW, |_, w: &World| {
+                let side = &w.holders[0];
+                w.left.forgets == 0 && !side.anew && !side.h.grants.is_empty()
+            }),
+            Property::sometimes(LENT_AWAKE, |_, w: &World| {
+                let side = &w.holders[0];
+                // Under the id that slept: a new id was never asleep.
+                side.slept_over && side.epoch == 0 && !side.h.grants.is_empty()
+            }),
             Property::sometimes(RUNS_SWAPPED, |_, w: &World| w.swapped && w.moving.is_some()),
             Property::sometimes(ACROSS, |_, w: &World| {
                 (0..2).any(|h| {
@@ -675,6 +976,49 @@ impl Model for Owned {
                         && w.owns(w.owner(h))
                 })
             }),
+            Property::sometimes(KEPT, |_, w: &World| {
+                w.disk.iter().any(|c| c.keep == Keep::One)
+            }),
+            Property::sometimes(PAST, |_, w: &World| w.past),
+            Property::sometimes(HANDED_KEPT, |_, w: &World| !w.handed.is_empty()),
+            Property::sometimes(FORGOTTEN, |_, w: &World| !w.forgotten.is_empty()),
+            Property::sometimes(LATE, |_, w: &World| w.late),
+            Property::sometimes(CLOSED, |_, w: &World| {
+                w.disk.iter().any(|c| matches!(c.keep, Keep::Drop(_)))
+            }),
+            Property::sometimes(GIVEN_BACK, |_, w: &World| {
+                w.holders[0].h.base.0 > 0
+                    && w.server.grants.is_empty()
+                    && w.cut.is_empty()
+                    && w.disk.iter().any(|c| c.keep == Keep::One)
+            }),
+            Property::sometimes(RECOVERED, |m: &Owned, w: &World| {
+                w.left.crashes < m.0.crashes && w.disk.iter().any(|c| c.keep == Keep::One)
+            }),
+            Property::sometimes(RESTARTED, |m: &Owned, w: &World| {
+                w.left.restarts < m.0.restarts && w.disk.iter().any(|c| c.keep == Keep::One)
+            }),
+            Property::sometimes(LAPSED_AFTER_CRASH, |_, w: &World| {
+                w.together & LAPSED_AFTER != 0
+            }),
+            Property::sometimes(RESTARTED_ACROSS, |_, w: &World| {
+                w.together & RESTART_ACROSS != 0
+            }),
+            Property::sometimes(RESTARTED_OPEN, |_, w: &World| {
+                w.together & RESTART_OPEN != 0
+            }),
+            Property::sometimes(REPEATED, |_, w: &World| {
+                w.together & REPEAT_SEEN != 0 && w.holders[0].h.base.0 == 2
+            }),
+            Property::sometimes(BY_ID, |_, w: &World| w.named_by_id),
+            Property::sometimes(RENEWED_GONE, |_, w: &World| w.together & RENEW_GONE != 0),
+            Property::sometimes(REPLY_LOST, |_, w: &World| {
+                w.together & WELCOME_RECALLED != 0
+            }),
+            Property::sometimes(CRASH_AND_DROP, |_, w: &World| {
+                w.together & WELCOME_DROP != 0
+            }),
+            Property::sometimes(CRASH_AND_DUP, |_, w: &World| w.together & WELCOME_DUP != 0),
             Property::sometimes(FULL, |m: &Owned, w: &World| {
                 w.holders[0].h.entries.len() as u64 == m.0.cap
             }),
@@ -682,7 +1026,41 @@ impl Model for Owned {
     }
 }
 
+/// The bits of [`World::together`].
+const LAPSED_AFTER: u8 = 1;
+const RESTART_ACROSS: u8 = 2;
+const RESTART_OPEN: u8 = 4;
+const RENEW_GONE: u8 = 8;
+const WELCOME_RECALLED: u8 = 16;
+const WELCOME_DROP: u8 = 32;
+const WELCOME_DUP: u8 = 64;
+const REPEAT_SEEN: u8 = 128;
+const REPEATED: &str = "a repeat finds a change made and every change still runs once";
+const BY_ID: &str = "a change that names a create by its id runs";
+const LAPSED_AFTER_CRASH: &str = "a lease runs out after the worker's death";
+const RESTARTED_ACROSS: &str = "the server restarts with a rename not yet made";
+const RESTARTED_OPEN: &str = "the server restarts with a file open";
+const RENEWED_GONE: &str = "a RENEW names a grant that is gone";
+const REPLY_LOST: &str = "a HELLO's answer names a grant whose reply was lost";
+const CRASH_AND_DROP: &str = "a successor is greeted after a lost message";
+const CRASH_AND_DUP: &str = "a successor is greeted after a doubled message";
+const REPLAYED: &str = "a successor has a request the server was sent";
+const KEPT: &str = "a file deleted while open is kept";
+const PAST: &str = "a delete past the count goes to the server";
+const CLOSED: &str = "a kept file is closed and goes";
+const GIVEN_BACK: &str = "a grant goes back with a kept file";
+const RECOVERED: &str = "a kept file outlives a holder's crash";
+const RESTARTED: &str = "a kept file outlives a server restart";
+const HANDED_KEPT: &str = "a file deleted while open is handed to the server";
+const FORGOTTEN: &str = "the server removes a kept file nobody will ask for";
+const LATE: &str = "a late adopt of a forgotten file is refused";
+const REMOUNTED: &str = "a second mount holds durable changes";
+const LENT_ANEW: &str = "a new NFS client is lent a folder";
+const LENT_AWAKE: &str = "a mount booted over its sleep is lent a folder under its id";
+const REOPENED: &str = "a place given back is taken again";
+const LENT_AGAIN: &str = "a folder given up for its owner's own call is lent to it again";
 const LOCAL: &str = "a change is answered alone";
+const BACK: &str = "a write back is logged under a grant going back";
 const DURABLE: &str = "a change becomes durable";
 const STREAMED: &str = "two changes are on the wire at once";
 const RETURNED: &str = "a grant is given back with its changes";
@@ -707,10 +1085,13 @@ const REBOOTED: &str = "a new boot holds durable changes";
 /// Explore `scenario`, require every rule to hold and every witness to be
 /// reached.
 fn check(scenario: Scenario, witnesses: &[&str]) {
+    let _turn = Turn::take();
     let checker = Owned(scenario)
         .checker()
         .threads(std::thread::available_parallelism().map_or(1, usize::from))
         .target_state_count(LIMIT)
+        // A broken property ends the run: a planted bug's space may never close.
+        .finish_when(HasDiscoveries::AnyFailures)
         .spawn_bfs()
         .join();
     println!(
@@ -737,5 +1118,35 @@ fn check(scenario: Scenario, witnesses: &[&str]) {
     assert!(checker.state_count() < LIMIT, "the scenario did not close");
 }
 
+/// Scenarios explored at once. Each already works on every core, and holds its
+/// states until it ends: without a bound the test threads explore as many as
+/// there are cores, and together they do not fit a 32 GiB machine.
+const AT_ONCE: usize = 4;
+
+/// One of the [`AT_ONCE`] places, given back when dropped.
+struct Turn;
+
+static TURNS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+impl Turn {
+    fn take() -> Self {
+        let (taken, freed) = &TURNS;
+        let taken = taken.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut taken = freed
+            .wait_while(taken, |taken| *taken >= AT_ONCE)
+            .unwrap_or_else(PoisonError::into_inner);
+        *taken += 1;
+        Self
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let (taken, freed) = &TURNS;
+        *taken.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        freed.notify_one();
+    }
+}
+
 /// A scenario that grows past this has lost its bound.
-const LIMIT: usize = 80_000_000;
+const LIMIT: usize = 160_000_000;

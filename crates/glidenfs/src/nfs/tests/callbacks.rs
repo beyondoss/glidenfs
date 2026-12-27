@@ -1163,3 +1163,45 @@ fn a_failed_cb_sequence_result_is_the_only_one_and_names_the_compounds_status() 
     }
     Ok(())
 }
+
+// Row DS7: DESTROY_SESSION while a CB_COMPOUND of the session is unanswered.
+// The server may destroy it anyway, or refuse for one of the two backchannel
+// reasons and then keep the session.
+//= rfc8881.txt#section-18.37.3
+//= type=test
+//# If there is a backchannel on the session and the server has
+//# outstanding CB_COMPOUND operations for the session which have not
+//# been replied to, then the server MAY refuse to destroy the session
+//# and return an error.
+#[test]
+fn ds7_destroy_with_a_callback_outstanding_refuses_only_for_the_backchannel() -> Result<()> {
+    const CB_PATH_DOWN_ERROR: u32 = 10_048;
+    const BACK_CHAN_BUSY: u32 = 10_057;
+    let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
+    bring_up(&export, id, &mut bindings)?;
+    let _unanswered = recall(&export, id, &mut bindings)?;
+    let mut call = Output::default();
+    call.words(&[0, 1, 1, 44]);
+    call.0.extend_from_slice(&id);
+    let mut reply = Output(vec![0; 28]);
+    crate::nfs::compound(
+        &mut Input(&call.0),
+        &mut reply,
+        &export,
+        &mut crate::nfs::Call::new(call.0.len() + 64, &mut bindings),
+    )?;
+    let status = Input(reply.0.get(28..).ok_or(BAD_XDR)?).word()?;
+    let after = fore_sequence(&export, id, 1)?.0;
+    assert!(
+        [0, CB_PATH_DOWN_ERROR, BACK_CHAN_BUSY].contains(&status),
+        "DESTROY_SESSION: {status}"
+    );
+    // Destroyed, or refused and kept.
+    let want = if status == 0 {
+        crate::status::BAD_SESSION.0
+    } else {
+        0
+    };
+    assert_eq!(after, want, "SEQUENCE after DESTROY_SESSION: {status}");
+    Ok(())
+}

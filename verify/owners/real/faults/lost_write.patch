@@ -1,19 +1,33 @@
 Every 16th WRITE is answered and not done. Used by verify/owners/real to show its durability checks can fail.
 diff --git a/crates/glidenfs/src/volume/execute/transfer.rs b/crates/glidenfs/src/volume/execute/transfer.rs
-index 04edfa47..5d4b8d83 100644
+index ddfaff36..a3543791 100644
 --- a/crates/glidenfs/src/volume/execute/transfer.rs
 +++ b/crates/glidenfs/src/volume/execute/transfer.rs
-@@ -113,7 +113,12 @@ impl Volume {
-             .flatten();
-         let synced = sync || witness && opened.is_none() && !bytes.is_empty();
+@@ -117,14 +117,19 @@ impl Volume {
          if !bytes.is_empty() {
--            *count = file.write_at(bytes, offset)?;
+             // As the caller, not whoever the thread last was: the kernel takes
+             // the set-id bits by the writer's capabilities and groups.
+-            *count = match at {
+-                WriteAt::Offset(offset) => who.run(|| file.write_at(bytes, offset))?,
+-                // The kernel finds the end and writes under the inode's lock,
+-                // so no other write comes between.
+-                WriteAt::End => who.run(|| {
+-                    pwritev2(file, &[IoSlice::new(bytes)], 0, ReadWriteFlags::APPEND)
+-                        .map_err(std::io::Error::from)
+-                })?,
 +            static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 +            *count = if WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 16 == 15 {
 +                bytes.len()
 +            } else {
-+                file.write_at(bytes, offset)?
-+            };
++                match at {
++                    WriteAt::Offset(offset) => who.run(|| file.write_at(bytes, offset))?,
++                    // The kernel finds the end and writes under the inode's lock,
++                    // so no other write comes between.
++                    WriteAt::End => who.run(|| {
++                        pwritev2(file, &[IoSlice::new(bytes)], 0, ReadWriteFlags::APPEND)
++                            .map_err(std::io::Error::from)
++                    })?,
++                }
+             };
              if *count == 0 {
                  return Err(crate::status::IO.into());
-             }

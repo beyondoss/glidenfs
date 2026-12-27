@@ -71,7 +71,10 @@ impl Files<'_> {
             dir,
             name: name.to_vec(),
         };
-        let mut request = Args::Names { second: false };
+        let mut request = Args::Names {
+            second: false,
+            folder_moved: false,
+        };
         let Res::Changed { dir, .. } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {
@@ -82,7 +85,7 @@ impl Files<'_> {
     }
 
     pub(super) fn rename(
-        &self,
+        &mut self,
         (old, new): (&[u8], &[u8]),
         out: &mut Output,
         budget: Budget,
@@ -100,10 +103,20 @@ impl Files<'_> {
             to,
             newname: new.to_vec(),
         };
-        let mut request = Args::Names { second: false };
-        let Res::Renamed { from, to } =
-            self.run(op, |work| self.volume.execute(&who, work, &mut request))?
-        else {
+        let mut request = Args::Names {
+            second: false,
+            folder_moved: false,
+        };
+        let done = self.run(op, |work| self.volume.execute(&who, work, &mut request));
+        // Also when the rename failed after it had moved.
+        self.moved_folder = matches!(
+            request,
+            Args::Names {
+                folder_moved: true,
+                ..
+            }
+        );
+        let Res::Renamed { from, to } = done? else {
             return Err(SERVERFAULT);
         };
         change_info(out, from.before, from.after);
@@ -127,7 +140,10 @@ impl Files<'_> {
             dir,
             name: name.to_vec(),
         };
-        let mut request = Args::Names { second: false };
+        let mut request = Args::Names {
+            second: false,
+            folder_moved: false,
+        };
         let Res::Changed { dir, .. } =
             self.run(op, |work| self.volume.execute(&who, work, &mut request))?
         else {

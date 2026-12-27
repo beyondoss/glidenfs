@@ -99,3 +99,7 @@ On a throwaway server and two clients (`client-setup.sh real` and `second`):
 changes the mount. `run.sh red SCRIPT` uses a server built with
 `faults/lost_write.patch`; `BREAK=local` (watch) and `BREAK=uncommitted` (wal)
 show those checks fail.
+
+On one machine that is thrown away, `GNFS_THROWAWAY=1 bash local.sh lost_write
+archive` runs `archive` against the tree's server (it must pass) and against
+one built with the fault (its checks must fail).

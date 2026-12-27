@@ -1,26 +1,26 @@
-//! NAMES and APPLY: an owner's log, one change at a time, and after a restart
-//! its names first.
+//! APPLY: an owner's log, one change at a time, each with what the holder
+//! decided the server does with it ([`wire::Redo`]).
 use super::{
     Ownership,
     applied::Made,
     calls::{From, position},
-    replay::NameChange,
+    replay::touch,
 };
 use crate::{
     core::ObjectId,
     export::Export,
-    status::{DELAY, DQUOT, GRACE, INVAL, IO, NO_SPACE, SERVERFAULT, STALE},
+    status::{DELAY, DQUOT, NO_SPACE, SERVERFAULT, STALE},
     sync::lock,
-    volume::{Lent, Placed, Placing, redo::Handles, redo::Recovering},
+    volume::{Lent, Placed, Placing},
     xdr::{Result, Status},
 };
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Node, OwnerId, Position,
-    redo::{self, Cause, Class, Reached, Redo, Replay},
+    redo::{self, Cause, Class, Reached, Redo},
+    room::{Disk, takes},
     server::{Event, Reply},
 };
 use glidenfs_wire::owner as wire;
-use std::sync::Arc;
 
 /// What a change the kernel tells to run does.
 enum Planned {
@@ -74,103 +74,21 @@ impl std::convert::From<Status> for Stopped {
     }
 }
 
-/// Where one change of a log falls.
-struct Turn {
-    /// The folder lent to it: only the next change of the log has one.
-    folder: Option<Node>,
-    redo: Redo,
-    /// Where the repeat stands after it.
-    after: Replay,
-}
-
 impl Ownership {
-    /// Take a page of the names a holder sends after a restart. The last page
-    /// looks up what they made and says where the repeat stands.
-    pub(super) fn names(
-        &self,
-        export: &Export,
-        args: &wire::NamesArgs<'_>,
-        principal: &glidenfs_kernels::admission::Principal,
-        from: From,
-    ) -> Result<Handles> {
-        let owner = self.caller(export, args.session, principal, from)?.owner;
-        let lent: Vec<(GrantId, Node)> = {
-            let table = lock(&self.table)?;
-            if !table.unreplayed.contains(&owner) {
-                return Err(INVAL);
-            }
-            table
-                .server
-                .grants
-                .iter()
-                .filter(|grant| grant.owner == owner)
-                .map(|grant| (grant.number, grant.node.clone()))
-                .collect()
-        };
-        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
-        let mut made = lock(&log)?;
-        if args.before == 0 {
-            made.recovery = None;
-            made.repeat = None;
-        }
-        made.names.page(args.before, &args.names)?;
-        if !args.last {
-            return Ok(Vec::new());
-        }
-        let entries = std::mem::take(&mut made.names).into_entries();
-        if !made.restored {
-            export.volume.restore_kept(owner.0, &mut made)?;
-        }
-        let mark = lock(&self.store)?.mark_of(owner).map_err(|e| {
-            crate::report::report(format_args!("an owner's mark not read: {e}"));
-            IO
-        })?;
-        let recovering = Recovering {
-            core: &export.core,
-            owners: self,
-            owner: owner.0,
-            lent: &lent,
-        };
-        let (recovery, handles) =
-            export
-                .volume
-                .recover(&recovering, &entries, &mut made, mark.position)?;
-        made.repeat = Some(recovery.from);
-        made.recovery = Some(Arc::new(recovery));
-        Ok(handles)
-    }
-
-    fn turn(
-        &self,
-        owner: OwnerId,
-        number: GrantId,
-        seq: Position,
-        class: Class,
-        made: &Made,
-    ) -> Result<Turn> {
+    /// The folder lent to the change at `seq` of `owner`'s log: only the next
+    /// change of the log has one.
+    fn lent_to_next(&self, owner: OwnerId, number: GrantId, seq: Position) -> Result<Option<Node>> {
         let table = lock(&self.table)?;
-        if made.recovery.is_none() && table.unreplayed.contains(&owner) {
-            return Err(GRACE);
-        }
         let server = &table.server;
         let next = server
             .logs
             .iter()
             .any(|log| log.owner == owner && log.applied.0.checked_add(1) == Some(seq.0));
-        let folder = server
+        Ok(server
             .grants
             .iter()
             .find(|grant| next && grant.number == number && grant.owner == owner)
-            .map(|grant| grant.node.clone());
-        let (after, redo) = match made.repeat {
-            Some(repeat) => redo::step(repeat, class, seq),
-            None => (Replay::Over, Redo::Run),
-        };
-        Ok(Turn {
-            folder,
-            redo,
-            after,
-        })
+            .map(|grant| grant.node.clone()))
     }
 
     /// A change the machine could not run yet is not taken: the holder sends
@@ -184,7 +102,9 @@ impl Ownership {
     ) -> Result<Ran> {
         let (_, effects) = self.step(Event::Postponed { owner, seq })?;
         self.apply(&export.core, effects)?;
-        lock(&self.table)?.postponed.bump(
+        let mut table = lock(&self.table)?;
+        table.stuck.insert(owner, (seq, status.0));
+        table.postponed.bump(
             "owner_apply_postponed",
             &format_args!(
                 "owner {:032x} position {}, errno {}",
@@ -192,6 +112,25 @@ impl Ownership {
             ),
         );
         Err(DELAY)
+    }
+
+    /// A holder sent a change that takes more than its grant has left: one
+    /// that keeps to what it was told never does.
+    fn count_over_room(
+        &self,
+        owner: OwnerId,
+        number: GrantId,
+        seq: Position,
+        took: Disk,
+    ) -> Result<()> {
+        lock(&self.table)?.over_room.bump(
+            "owner_apply_over_room",
+            &format_args!(
+                "owner {:032x} position {}, grant {}: {} blocks, {} inodes",
+                owner.0, seq.0, number.0, took.blocks, took.inodes
+            ),
+        );
+        Ok(())
     }
 
     /// Run one change of the caller's log, if it is the next one.
@@ -207,17 +146,16 @@ impl Ownership {
             return Err(STALE);
         }
         let owner = caller.owner;
-        let log = Arc::clone(lock(&self.applying)?.entry(owner).or_default());
-        let mut made = lock(&log)?;
+        let log = self.log_of(owner)?;
+        let mut made = self.current_log(&log, &caller, from)?;
         if !made.restored {
             export.volume.restore_kept(owner.0, &mut made)?;
         }
         let number = GrantId(args.grant.0);
         let seq = Position(args.at.seq.0);
-        let (names, class) = kind_of(&args.change);
-        let turn = self.turn(owner, number, seq, class, &made)?;
-        let recovery = made.recovery.clone();
-        let mut lent = turn.folder.as_ref().map(|folder| Lent {
+        let class = class_of(&args.change);
+        let folder = self.lent_to_next(owner, number, seq)?;
+        let mut lent = folder.as_ref().map(|folder| Lent {
             core: &export.core,
             owners: self,
             folder,
@@ -226,53 +164,76 @@ impl Ownership {
             made: &mut made,
             at: seq.0,
             time: args.time,
-            recovery: recovery.as_deref(),
-            redo: turn.redo,
+            redo: args.redo,
             moved: Vec::new(),
         });
         // Placed before the kernel is told: not knowing where a file is must
         // end nothing.
-        let planned = match lent.as_ref() {
-            None => None,
-            Some(_) if turn.redo == Redo::Skip => Some(Ok(Planned::Skip)),
-            Some(lent) => match export.volume.place(lent, &args.change) {
-                Ok(Placing::Unplaced) => return Ok(Ran::Unplaced { at: args.at }),
-                Ok(Placing::At(placed)) => Some(Ok(Planned::Run(placed))),
-                Ok(Placing::Gone) => Some(Ok(Planned::Gone)),
-                Err(DELAY) => return Err(DELAY),
-                Err(e) => Some(Err(e)),
-            },
+        let planned = match planned(export, lent.as_ref(), &args.change)? {
+            Where::Unplaced => return Ok(Ran::Unplaced { at: args.at }),
+            Where::Known(planned) => planned,
         };
+        let took = takes(args.change.takes());
+        let reply = self.start(export, owner, Boot(caller.boot), number, seq, took)?;
+        let (seq, ran) = match reply {
+            Reply::Apply { seq } => {
+                let ran = match (lent.as_mut(), planned) {
+                    (Some(lent), Some(planned)) => planned
+                        .map_err(Stopped::from)
+                        .and_then(|planned| self.run(export, lent, args, planned)),
+                    _ => Err(Stopped::from(STALE)),
+                };
+                if let Err(stopped) = &ran
+                    && redo::postpone(class, stopped.cause(), stopped.reached)
+                {
+                    return self.postponed(export, owner, seq, stopped.status);
+                }
+                (seq, ran.map_err(|stopped| stopped.status))
+            }
+            // Past its grant's room: it would write into another's. Not run,
+            // and not tried again.
+            Reply::NoRoom { seq } => {
+                self.count_over_room(owner, number, seq, took)?;
+                (seq, Err(NO_SPACE))
+            }
+            reply => return not_next(reply, caller.boot, again(&made, &args.change, seq)),
+        };
+        made.applied(seq);
+        if let Err(status) = &ran {
+            super::refusal::report_failed(owner, folder.as_ref(), seq.0, &args.change, *status);
+        }
+        lock(&self.table)?.stuck.remove(&owner);
+        let took = ran.is_ok().then_some((number, took));
+        // What it took leaves its grant's room in the step that counts it run.
+        let outcome = self.finished(export, owner, seq, &args.change, took, ran)?;
+        Ok(outcome.booted(caller.boot))
+    }
+
+    /// Tell the kernel a change came: whether it is to run.
+    fn start(
+        &self,
+        export: &Export,
+        owner: OwnerId,
+        boot: Boot,
+        number: GrantId,
+        seq: Position,
+        took: Disk,
+    ) -> Result<Reply> {
         let (reply, effects) = self.step(Event::Change {
             owner,
-            boot: Boot(caller.boot),
+            boot,
             number,
             seq,
+            took,
         })?;
-        self.apply(&export.core, effects)?;
-        let Reply::Apply { seq } = reply else {
-            return not_next(reply, caller.boot);
-        };
-        lock(&self.table)?.unreplayed.remove(&owner);
-        let ran = match (lent.as_mut(), planned) {
-            (Some(lent), Some(planned)) => planned
-                .map_err(Stopped::from)
-                .and_then(|planned| self.run(export, lent, args, planned, names.as_ref())),
-            _ => Err(Stopped::from(STALE)),
-        };
-        if let Err(stopped) = &ran
-            && redo::postpone(class, stopped.cause(), stopped.reached)
-        {
-            return self.postponed(export, owner, seq, stopped.status);
+        let saved = self.apply(&export.core, effects);
+        // Noted as started and not run: the kernel must hear that it was not,
+        // or every later change and the next boot wait for it for ever.
+        if let (Reply::Apply { seq } | Reply::NoRoom { seq }, Err(status)) = (&reply, &saved) {
+            self.postponed(export, owner, *seq, *status)?;
         }
-        let ran = ran.map_err(|stopped| stopped.status);
-        made.repeat = made.repeat.and(Some(turn.after));
-        if let Err(status) = &ran {
-            let folder = turn.folder.as_ref();
-            super::refusal::report_failed(owner, folder, seq.0, &args.change, *status);
-        }
-        self.finished(export, owner, seq, &args.change, ran)
-            .map(|ran| ran.booted(caller.boot))
+        saved?;
+        Ok(reply)
     }
 
     /// Tell the kernel the change ran, or could not.
@@ -282,6 +243,7 @@ impl Ownership {
         owner: OwnerId,
         seq: Position,
         change: &wire::Change<'_>,
+        took: Option<(GrantId, Disk)>,
         ran: Result<Option<ObjectId>>,
     ) -> Result<Outcome> {
         if matches!(
@@ -292,7 +254,12 @@ impl Ownership {
             lock(&self.table)?.moved += 1;
         }
         let errno = ran.as_ref().err().map(|status| status.0);
-        let (_, effects) = self.step(Event::Finished { owner, seq, errno })?;
+        let (_, effects) = self.step(Event::Finished {
+            owner,
+            seq,
+            errno,
+            took,
+        })?;
         self.apply(&export.core, effects)?;
         let made = match *change {
             wire::Change::Create { id, .. } => Some(id),
@@ -313,25 +280,17 @@ impl Ownership {
         lent: &mut Lent<'_>,
         args: &wire::ApplyArgs<'_>,
         planned: Planned,
-        names: Option<&NameChange>,
     ) -> std::result::Result<Option<ObjectId>, Stopped> {
-        let placed = match planned {
-            Planned::Run(placed) => placed,
-            Planned::Gone => return Ok(None),
-            Planned::Skip => {
-                return Ok(match args.change {
-                    wire::Change::Create { id, .. } => lent.made.get(id.0),
-                    _ => None,
-                });
-            }
-        };
-        if let Some(names) = names {
-            let touch = names.touch(|id| lent.made.get(id));
+        // Also one that turns out to be done or gone: the holder ends the batch
+        // by what it sends, not by what ran (`redo::batches`).
+        if redo::batches(decided(lent.redo))
+            && let Some(touch) = touch(&args.change, |id| lent.made.get(id))
+        {
             if lent.made.must_mark(&touch) {
                 let before = Position(lent.at - 1);
                 // Before the change: nothing of it is done if this fails, and
                 // the batch is as it was.
-                let marked = lock(&self.store)?.mark(OwnerId(lent.owner), before, false);
+                let marked = lock(&self.store)?.mark(OwnerId(lent.owner), before, None);
                 if let Err(e) = marked {
                     crate::report::report(format_args!("an owner's mark not moved: {e}"));
                     return Err(Stopped {
@@ -344,6 +303,16 @@ impl Ownership {
             // its names.
             lent.made.joined(touch);
         }
+        let placed = match planned {
+            Planned::Run(placed) => placed,
+            Planned::Gone => return Ok(None),
+            Planned::Skip => {
+                return Ok(match args.change {
+                    wire::Change::Create { id, .. } => lent.made.get(id.0),
+                    _ => None,
+                });
+            }
+        };
         self.enact(export, lent, &args.change, placed)
     }
 
@@ -369,7 +338,9 @@ impl Ownership {
             | wire::Change::Remove { .. }
             | wire::Change::Link { .. }
             | wire::Change::Drop { .. } => self.forget_kept(OwnerId(lent.owner))?,
-            wire::Change::Create { .. } | wire::Change::Setattr { .. } => {}
+            wire::Change::Create { .. }
+            | wire::Change::Setattr { .. }
+            | wire::Change::Skipped {} => {}
         }
         let ran = export.volume.enact(lent, change, placed);
         // Failed half way too: a plain client looks again at what was touched.
@@ -378,14 +349,47 @@ impl Ownership {
     }
 }
 
-/// What a change takes and leaves by name, and how it is run again. One that
-/// cannot be read fails where it is placed.
-fn kind_of(change: &wire::Change<'_>) -> (Option<NameChange>, Class) {
-    let class = match change {
-        wire::Change::Write { .. } | wire::Change::Setattr { .. } => Class::Data,
-        _ => Class::Names,
+/// Where a change's objects are.
+enum Where {
+    /// One of them is not known.
+    Unplaced,
+    /// What is to be done with it; `None` with no folder lent.
+    Known(Option<Result<Planned>>),
+}
+
+fn planned(export: &Export, lent: Option<&Lent<'_>>, change: &wire::Change<'_>) -> Result<Where> {
+    let planned = match lent {
+        None => None,
+        Some(lent) if matches!(lent.redo, wire::Redo::Skip {}) => Some(Ok(Planned::Skip)),
+        Some(lent) => match export.volume.place(lent, change) {
+            Ok(Placing::Unplaced) => return Ok(Where::Unplaced),
+            Ok(Placing::At(placed)) => Some(Ok(Planned::Run(placed))),
+            Ok(Placing::Gone) => Some(Ok(Planned::Gone)),
+            Err(DELAY) => return Err(DELAY),
+            Err(e) => Some(Err(e)),
+        },
     };
-    (NameChange::of(change).ok().flatten(), class)
+    Ok(Where::Known(planned))
+}
+
+/// The holder's decision, as the kernel names it.
+fn decided(redo: wire::Redo<'_>) -> Redo {
+    match redo {
+        wire::Redo::Run {} => Redo::Run,
+        wire::Redo::Skip {} => Redo::Skip,
+        wire::Redo::Check { .. } => Redo::Check,
+        wire::Redo::IfThere { .. } => Redo::RunIfThere,
+    }
+}
+
+/// Whether running a change again ends as running it once.
+fn class_of(change: &wire::Change<'_>) -> Class {
+    match change {
+        wire::Change::Write { .. } | wire::Change::Setattr { .. } | wire::Change::Skipped {} => {
+            Class::Data
+        }
+        _ => Class::Names,
+    }
 }
 
 /// A change that ran, before it is given its boot.
@@ -404,13 +408,22 @@ impl Outcome {
     }
 }
 
+/// A create that ran is sent again by a holder that never read its handle: what
+/// it made, for the answer to have it again.
+fn again(made: &Made, change: &wire::Change<'_>, seq: Position) -> Option<(wire::Made, ObjectId)> {
+    let wire::Change::Create { id, .. } = *change else {
+        return None;
+    };
+    made.made_at(id.0, seq.0).map(|object| (id, object))
+}
+
 /// The answer to a change that is not the one to run.
-fn not_next(reply: Reply, boot: u64) -> Result<Ran> {
+fn not_next(reply: Reply, boot: u64, made: Option<(wire::Made, ObjectId)>) -> Result<Ran> {
     match reply {
         // Not the next: the holder sends from what is answered here.
         Reply::Position { upto } => Ok(Ran::Done {
             upto: position(boot, upto.0),
-            made: None,
+            made,
         }),
         Reply::Failed {
             position: at,

@@ -1,0 +1,14 @@
+The server removes a kept file's name while a client has it open.
+verus: refused
+tests: scenarios::kept_files_forgotten
+--- a/crates/kernels/src/ownership/mod.rs
++++ b/crates/kernels/src/ownership/mod.rs
+@@ -147,7 +147,7 @@
+     ensures
+         result == (!grace && !holds && !open),
+ {
+-    !grace && !holds && !open
++    !grace && !holds
+ }
+ 
+ /// The same limit in bytes.

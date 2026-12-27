@@ -1,0 +1,22 @@
+A lock is looked for while another reader has yet to note the RELEASE
+that ends it (the delay makes the overtaking certain).
+lent: locked
+diff --git a/crates/client/src/mount/mod.rs b/crates/client/src/mount/mod.rs
+--- a/crates/client/src/mount/mod.rs
++++ b/crates/client/src/mount/mod.rs
+@@ -485,7 +485,6 @@ impl Mount {
+     /// Asked before the lock is looked for, never after: a RELEASE may end and
+     /// be answered in between, and what was found would then be believed.
+     fn closing(&self, asked: &Asked<'_, '_>) -> bool {
+-        asked.request.earlier_taken();
+         let releases = lock(&self.releases);
+         let mut earlier = releases.range(..asked.unique);
+         earlier.any(|(_, node)| *node == asked.node)
+@@ -727,6 +726,7 @@ impl fuse::Filesystem for Mount {
+     fn taken(&self, header: Header) {
+         // Noted before it is run, here or by another reader: see `closing`.
+         if header.opcode == fuse::opcode::RELEASE {
++            std::thread::sleep(std::time::Duration::from_millis(5));
+             lock(&self.releases).insert(header.unique, NodeId(header.nodeid));
+         }
+     }
