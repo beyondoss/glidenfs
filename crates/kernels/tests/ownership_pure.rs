@@ -302,6 +302,7 @@ fn a_file_of_unknown_folder_meets_every_other_grant() {
 /// Also with another grant left to its owner: the folder given back would be
 /// lent on with the change still writing in it.
 #[test]
+#[allow(clippy::panic)]
 fn a_grant_is_not_given_back_while_a_change_under_it_runs() {
     let (s, _) = ask(Server::new(LEASE), &[1, 2], Vec::new(), Vec::new());
     let (s, reply) = ask(s, &[3], Vec::new(), Vec::new());
