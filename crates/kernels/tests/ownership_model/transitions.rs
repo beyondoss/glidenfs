@@ -1971,6 +1971,18 @@ impl World {
         }
     }
 
+    /// The chain of what a running move is at or below is about to change:
+    /// nothing on it is lent.
+    fn not_under_a_move(&mut self, at: At, reply: &Reply) {
+        let (Some(moving), Reply::Granted { depth, .. }) = (self.moving, reply) else {
+            return;
+        };
+        let lent = at.node().into_iter().take(*depth);
+        if moving.node().into_iter().zip(lent).all(|(a, b)| a == b) {
+            self.broken = Some("a folder was lent under a running move");
+        }
+    }
+
     fn grant(&mut self, s: &Scenario, owner: u64, boot: u64, at: At, sent: u64, generation: u64) {
         let h = World::holder_of(owner);
         let mut held = match self.delegated {
@@ -2025,6 +2037,7 @@ impl World {
         };
         let held = self.owns(owner);
         let reply = self.serve(event);
+        self.not_under_a_move(at, &reply);
         if h == 0 && s.aside == Some(at) && !held && !matches!(reply, Reply::Granted { .. }) {
             self.broken = Some("the folder beside was not lent at once");
         }

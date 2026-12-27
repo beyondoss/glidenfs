@@ -1361,6 +1361,34 @@ fn a_successor_asks_where_what_its_log_made_is() -> io::Result<()> {
     until("found", || b.owner.state().named(made) == Some(had))
 }
 
+/// FIND may miss a create the server ran. The holder takes no position past a
+/// create it has no handle for (`ownership::holder::heard`), so the create is
+/// sent again and that answer names it.
+#[test]
+fn a_create_find_misses_is_sent_again() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    far.no_sync.store(true, Ordering::Release);
+    let mut a = creating(&far, "missed", 1, 2)?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let made = create(&a, (2, root), 1, wire::New::File {})?;
+    let had = handle_of(Made(made.0));
+    until("a handle", || a.owner.state().named(made) == Some(had))?;
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    let disk = std::mem::take(&mut a.folder);
+    let memory = a.memory.try_clone()?;
+    drop(a);
+    far.forgets.store(true, Ordering::Release);
+    let mut b = Sandbox::over(&far, 1, 1, memory, disk, 0, BOOT)?;
+    b.start();
+    until("asked", || lock(&far.table).finds > 0)?;
+    until("sent again", || b.owner.state().named(made) == Some(had))
+}
+
 /// A new boot has no node of what the old one made, and still sends entries
 /// that name it: what FIND says of it is kept for them.
 #[test]
