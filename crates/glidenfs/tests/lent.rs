@@ -624,11 +624,9 @@ fn finds(record: &[u8], naming: &[u8]) -> bool {
 
 fn says(record: &[u8], procedure: u32, naming: &[u8]) -> bool {
     let words = [(16, PROGRAM), (24, procedure)];
-    // Empty while the test is still writing the file that names it.
-    !naming.is_empty()
-        && words
-            .iter()
-            .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
+    words
+        .iter()
+        .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
         && record.windows(naming.len()).any(|w| w == naming)
 }
 
