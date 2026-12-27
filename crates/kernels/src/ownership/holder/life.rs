@@ -4,12 +4,12 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::Held;
 use super::grants::refused;
 #[cfg(verus_keep_ghost)]
 use super::log;
 use super::log::{synced, truncate};
-#[cfg(verus_keep_ghost)]
-use super::Held;
 use super::{Holder, Tell, remap};
 #[cfg(verus_keep_ghost)]
 use super::{end, inv};
