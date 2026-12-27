@@ -234,6 +234,16 @@ fn two_names_in_one_folder_are_counted_until_both_are_gone() -> io::Result<()> {
     };
     let node = tree.learn(ROOT, b"a", Handle([2; 16]), two)?;
     assert_eq!(tree.learn(ROOT, b"b", Handle([2; 16]), two)?, node);
+    // The folder was never listed, and the file is still looked for in it.
+    assert!(tree.names(ROOT).is_none());
+    let (names, folders) = tree.seen_at(node);
+    for name in [b"a", b"b"] {
+        assert!(
+            names.contains(&(Handle([1; 16]), name.to_vec())),
+            "{names:?}"
+        );
+    }
+    assert!(folders.contains(&Handle([1; 16])), "{folders:?}");
     let chain = vec![ROOT, node];
     assert_eq!(tree.named_chains(node), [chain.clone(), chain.clone()]);
     let remove = |name| Change::Remove {

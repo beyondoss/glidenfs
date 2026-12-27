@@ -389,17 +389,7 @@ impl Mount {
             let Some(handle) = state.tree.handle(node) else {
                 return Ok(Placed::Later);
             };
-            let names: Vec<(Handle, Vec<u8>)> = state
-                .tree
-                .names_of(node)
-                .filter_map(|(folder, name)| Some((state.tree.handle(folder)?, name.to_vec())))
-                .collect();
-            let folders: Vec<Handle> = state
-                .tree
-                .folders(node)
-                .into_iter()
-                .filter_map(|folder| state.tree.handle(folder))
-                .collect();
+            let (names, folders) = state.tree.seen_at(node);
             (handle, names, folders)
         };
         let end = self.owner.holder(log_end);

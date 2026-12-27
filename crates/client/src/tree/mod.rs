@@ -416,6 +416,21 @@ impl Tree {
         at.map(|(folder, name)| (*folder, &**name))
     }
 
+    /// Where `node` may be looked for at the server: its names here, by the
+    /// handles of their folders, and the handles of every folder it is known to
+    /// be in. A folder need not be listed: one node dropped from it leaves it
+    /// unlisted, and what it names is there still.
+    pub fn seen_at(&self, node: NodeId) -> (Vec<(Handle, Vec<u8>)>, Vec<Handle>) {
+        let names = self
+            .names_of(node)
+            .filter_map(|(folder, name)| Some((self.handle(folder)?, name.to_vec())));
+        let folders = self
+            .folders(node)
+            .into_iter()
+            .filter_map(|folder| self.handle(folder));
+        (names.collect(), folders.collect())
+    }
+
     /// The names of a listed folder, in order.
     pub fn names(&self, folder: NodeId) -> Option<impl Iterator<Item = (&[u8], NodeId)>> {
         let names = &self.nodes.get(&folder)?.names;

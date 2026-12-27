@@ -102,7 +102,8 @@ struct Far {
     restarted: AtomicBool,
     /// The server's instance.
     instance: AtomicU64,
-    /// FIND knows nothing that was made.
+    /// The objects made are gone and forgotten: neither FIND nor a create
+    /// sent again is answered with a handle.
     forgets: AtomicBool,
 }
 
@@ -500,7 +501,8 @@ fn handle(
                 Reply::Stale { .. } => return refused(STALE),
                 _ => return refused(DELAY),
             };
-            let theirs = table.made.iter();
+            let known = !far.forgets.load(Ordering::Acquire);
+            let theirs = table.made.iter().filter(|_| known);
             let theirs = theirs.filter(|(of, create, _)| *of == owner && *create == apply.at.seq.0);
             let handles: Vec<_> = theirs.map(|(.., id)| (*id, handle_of(*id))).collect();
             let made = handles.iter().map(|(id, handle)| Known {
@@ -926,16 +928,8 @@ fn taken_back(far: &Far, folder: u64) -> io::Result<()> {
 
 /// Grant, write, sync and give back, whatever happens to the connection.
 fn whole_life(faults: Faults, name: &str) -> io::Result<usize> {
-    lived(faults, name, None)
-}
-
-/// [`whole_life`], with a link that waits `first` for an answer, not the 30 s a sandbox waits.
-fn lived(faults: Faults, name: &str, first: Option<Duration>) -> io::Result<usize> {
     let far = Far::new(faults);
     let mut a = Sandbox::new(&far, name, 1)?;
-    if let Some(first) = first {
-        a.waits_first(first);
-    }
     a.start();
     a.ask(2)?;
     a.writes(2, 12)?;
@@ -965,14 +959,31 @@ fn a_cut_at_any_message_changes_nothing() -> io::Result<()> {
     Ok(())
 }
 
-/// One request of `procedure` is lost and the server answers all else, so the
-/// connection is never silent: the call is still noticed and asked again.
+/// One request of `procedure` is lost and the server answers all else: the
+/// program goes on writing, so the connection is never silent. The call is
+/// still noticed, by the calls answered past it, and asked again.
 fn lost_on_the_way(procedure: u32, name: &str) -> io::Result<()> {
-    let faults = Faults {
+    let far = Far::new(Faults {
         swallow: Some(procedure),
         ..Faults::default()
-    };
-    lived(faults, name, Some(FIRST_WAIT)).map(|_| ())
+    });
+    let mut a = Sandbox::new(&far, name, 1)?;
+    a.waits_first(FIRST_WAIT);
+    a.start();
+    a.ask(2)?;
+    a.writes(2, 12)?;
+    let mut next = 200;
+    until("durable", || {
+        // Slow enough that the log has room for as long as this waits.
+        std::thread::sleep(Duration::from_millis(20));
+        if matches!(a.write(2, next), Ok(Said::Local)) {
+            next += 1;
+        }
+        a.owner.progress().base.0 >= 12
+    })?;
+    let ran = far.ran(1);
+    assert_eq!(ran, (1..).take(ran.len()).collect::<Vec<_>>(), "{name}");
+    Ok(())
 }
 
 #[test]
@@ -1330,6 +1341,16 @@ fn an_entry_past_the_window_waits_for_the_reply() -> io::Result<()> {
     assert_eq!(
         named::handles(&a.owner, &change, past),
         Some([Some(had), None])
+    );
+    // And is sent by it: past the window the server has forgotten the id.
+    let handles = [Some(had), None];
+    let sent = named::by_handle(change, &handles);
+    assert!(
+        matches!(
+            sent,
+            wire::Change::Remove { parent: Object::Held { handle }, .. } if handle.0 == had.0
+        ),
+        "sent naming the folder by its id"
     );
     Ok(())
 }
