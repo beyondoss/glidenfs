@@ -1,5 +1,6 @@
 //! The supervisor against servers that die, a request that kills them and
-//! servers that do not start, hang while starting or die as soon as they serve.
+//! servers that do not start, hang while starting or die as soon as they serve;
+//! and a mount's own worker whose NFS server refuses it.
 //!
 //! Roles of this binary as in `restart.rs`. The parent runs the supervisor on
 //! a thread; everything that touches the mount is a child process, because a
@@ -11,11 +12,14 @@ use glidenfs_client::{
         self, Call, Config, Device, Filesystem, Request,
         reply::{self, Stat},
     },
+    mount,
+    nfs::Route,
     supervisor::{self, Event},
 };
 use rustix::io::Errno;
 use std::{
     io,
+    net::TcpListener,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex, PoisonError},
@@ -33,6 +37,9 @@ const ROLE: &str = "GNFS_FUSE_ROLE";
 const DIR: &str = "GNFS_FUSE_DIR";
 /// A checker's exit code for EIO.
 const EIO: i32 = 5;
+/// The mount's patience: longer than a server must last not to count as a
+/// failed start, or the supervisor's own EIO would answer.
+const PATIENCE: Duration = Duration::from_secs(3);
 
 /// One file, `f`, and a name whose lookup kills the server. Nothing is kept
 /// by the kernel, so that every `stat` asks.
@@ -75,6 +82,9 @@ fn again(role: &str, dir: &Path) -> io::Result<Command> {
 /// while `hang-start` does, and dies soon after it serves while `die-serving`
 /// does.
 fn server(dir: &Path) -> io::Result<()> {
+    if let Ok(address) = std::fs::read_to_string(dir.join("refused-by")) {
+        return worker(dir, &address);
+    }
     if dir.join("refuse-start").exists() {
         return Err(io::Error::other("told not to start"));
     }
@@ -94,6 +104,32 @@ fn server(dir: &Path) -> io::Result<()> {
     std::fs::write(dir.join("pid.new"), std::process::id().to_string())?;
     std::fs::rename(dir.join("pid.new"), dir.join("pid"))?;
     fuse::serve(device, CONFIG, Arc::new(Toy))
+}
+
+/// A real worker of a mount of the server at `address`.
+fn worker(dir: &Path, address: &str) -> io::Result<()> {
+    let settings = mount::Settings {
+        route: Route {
+            server: address.parse().map_err(io::Error::other)?,
+            privileged_port: false,
+            stall: Duration::from_secs(5),
+        },
+        folder: Vec::new(),
+        ring: dir.join("ring"),
+        patience: PATIENCE,
+        boot_id: mount::BOOT_ID.into(),
+        snapshots: mount::Snapshots::Never,
+    };
+    mount::work(Device::inherited()?, &settings)
+}
+
+/// A server that closes every connection unanswered, as ours does to a source
+/// that holds its share of them. Its address is left for the worker.
+fn refuser(dir: &Path) -> io::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    std::fs::write(dir.join("refused-by"), listener.local_addr()?.to_string())?;
+    thread::spawn(move || listener.incoming().for_each(drop));
+    Ok(())
 }
 
 /// Ask about `name` on the mount in a process of its own, which must end
@@ -268,13 +304,29 @@ fn cells(dir: &Path, events: &Mutex<Vec<Event>>) -> io::Result<()> {
     check("reported broken twice", count(|e| *e == Event::Broken) == 1)
 }
 
+/// A call on a mount that was never connected fails; it does not wait for a
+/// server without end.
+fn refused(dir: &Path, events: &Mutex<Vec<Event>>) -> io::Result<()> {
+    let got = stat(dir, "f", Duration::from_secs(20))?;
+    check(&format!("stat ended {got}, want {EIO}"), got == EIO)?;
+    check(
+        "reported broken",
+        count(events, |e| *e == Event::Broken) == 0,
+    )
+}
+
 type Scenario = fn(&Path, &Mutex<Vec<Event>>) -> io::Result<()>;
 
 /// Each on a mount and a supervisor of its own: failed starts are counted over
 /// a minute.
 fn parent() -> io::Result<()> {
     let mut failed = 0;
-    let all: [(&str, Scenario); 3] = [("deaths", cells), ("hangs", hangs), ("dies", dies)];
+    let all: [(&str, Scenario); 4] = [
+        ("deaths", cells),
+        ("hangs", hangs),
+        ("dies", dies),
+        ("refused", refused),
+    ];
     for (name, scenario) in all {
         match supervised(name, scenario) {
             Ok(()) => println!("SUPERVISOR {name}: ok"),
@@ -297,13 +349,21 @@ fn supervised(name: &str, scenario: Scenario) -> io::Result<()> {
     let before = std::fs::read_to_string(COMPACTION)?;
     std::fs::write(COMPACTION, "1")?;
     let events = Arc::new(Mutex::new(Vec::new()));
+    let real = name == "refused";
+    if real {
+        refuser(&dir)?;
+    }
     let supervisor = {
         let (dir, mount, events) = (dir.clone(), mount.clone(), Arc::clone(&events));
         thread::spawn(move || {
-            let device = glidenfs_client::fuse::attach(&mount, CONFIG)?;
+            let (device, config) = if real {
+                (mount::attach(&mount)?, mount::FUSE)
+            } else {
+                (fuse::attach(&mount, CONFIG)?, CONFIG)
+            };
             supervisor::supervise(
                 device,
-                CONFIG,
+                config,
                 || again("server", &dir),
                 |event| {
                     let mut events = events.lock().unwrap_or_else(PoisonError::into_inner);
