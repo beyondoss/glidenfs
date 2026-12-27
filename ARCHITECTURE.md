@@ -2254,6 +2254,8 @@ When a folder that may be asked for is due is
 [`asks`](crates/kernels/src/ownership/asks.rs): once in five seconds unless a
 grant has been given back since, and none for five seconds after one given back
 for the holder's own call. The client and the model's fair runs both call it.
+The client queues a due folder until it can be sent, and puts it to the same
+pause again then: one queued before such a give-back is dropped.
 
 **Which folder a grant is of.** GRANT is asked with a folder's handle, and the
 answer names the lent folder, that one or one above it, by the fileids from the
