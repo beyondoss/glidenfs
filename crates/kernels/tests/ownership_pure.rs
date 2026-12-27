@@ -944,6 +944,47 @@ fn an_owner_that_moves_on_is_kept_for_five_leases() {
     cut(s, at);
 }
 
+/// Owner 1's own plain request that moves what is above its folder.
+fn own(s: Server, at: u64) -> (Server, Reply) {
+    let event = server::Event::Access {
+        who: OwnerId(1),
+        touched: vec![chain(&[1])],
+        moves: true,
+        stale: false,
+    };
+    let (s, out) = server::step(s, event, Millis(at));
+    (s, out.reply)
+}
+
+/// A holder that renews and never answers the recall its own request made does
+/// not wait for itself for ever.
+#[test]
+fn an_owner_in_its_own_way_is_over_too() {
+    let (s, _) = ask(Server::new(LEASE), &[1, 2], Vec::new(), Vec::new());
+    let (s, reply) = own(s, NOW);
+    assert_eq!(reply, Reply::Wait);
+    let (s, reply) = renews(s, NOW + STEP);
+    assert!(matches!(reply, Reply::Renewed { .. }), "{reply:?}");
+    let (s, reply) = own(s, NOW + STEP);
+    assert_eq!(reply, Reply::Wait);
+    let (s, reply) = own(s, NOW + LEASE.0);
+    assert_eq!(reply, Reply::Wait);
+    let (s, reply) = renews(s, NOW + LEASE.0);
+    assert!(matches!(reply, Reply::Stale { .. }), "{reply:?}");
+    let (s, reply) = own(s, NOW + 2 * LEASE.0 - 1);
+    assert_eq!(reply, Reply::Wait, "its lease is not over");
+    let (s, reply) = own(s, NOW + 2 * LEASE.0);
+    let (_, reply) = match reply {
+        Reply::Flush { owner, upto } => {
+            let done = server::Event::SyncDone { owner, upto };
+            let (s, _) = server::step(s, done, Millis(NOW + 2 * LEASE.0));
+            own(s, NOW + 2 * LEASE.0)
+        }
+        reply => (s, reply),
+    };
+    assert_eq!(reply, Reply::Admit);
+}
+
 #[test]
 fn nobody_waiting_for_a_lease_starts_the_time_again() {
     let s = waited_for();

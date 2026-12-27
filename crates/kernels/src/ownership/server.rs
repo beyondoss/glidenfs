@@ -595,12 +595,11 @@ pub open spec fn may_drop(s: Server, event: Event, grant: Grant) -> bool {
     }
 }
 
-/// The third way of a rival's: the owner of `grant` lives, has had its time
+/// The third way of an access: the owner of `grant` lives, has had its time
 /// to give back what somebody waits for, and has not been renewed for a lease
-/// since.
+/// since. Its own request is somebody too.
 pub open spec fn may_drop_at(s: Server, event: Event, now: Millis, grant: Grant) -> bool {
-    may_drop(s, event, grant) || (event matches Event::Access { who, .. } && grant.owner != who
-        && fenced_out(s.logs@, grant.owner, now, s.lease))
+    may_drop(s, event, grant) || (event is Access && fenced_out(s.logs@, grant.owner, now, s.lease))
 }
 
 /// Everybody waiting for something a dropped grant covered is told.

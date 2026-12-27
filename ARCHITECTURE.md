@@ -2150,7 +2150,9 @@ does not count. Nor does it give anything back early: names it lent may still
 be in use, and it has forgotten what it was told is gone, so RELEASE is told to
 wait. What was applied stays. So whoever keeps asking goes on within
 two leases of an owner that gets nowhere, and within six of any, after a
-restart too.
+restart too. The owner's own plain request is one that waits (a rename above
+what it holds, or a write that needs the room kept for it): a holder that never
+answers that recall is ended the same way, and the request then goes on.
 
 The time is kept only while somebody keeps asking (a gap of a lease starts it
 again), not during grace, and not on disk, so a restart starts it again. A

@@ -1,0 +1,14 @@
+An owner in its own way is renewed for ever.
+verus: refused
+tests: an_owner_in_its_own_way_is_over_too
+--- a/crates/kernels/src/ownership/server/access.rs
++++ b/crates/kernels/src/ownership/server/access.rs
+@@ -385,7 +385,7 @@ fn fence(s: Server, i: usize, who: OwnerId, now: Millis) -> (result: Server)
+             assert(s.logs@[l as int].owner != s.logs@[k].owner);
+         }
+     }
+-    if log.fenced.is_some() || !is_overdue(&s, s.grants[i].number, now) {
++    if owner.0 == who.0 || log.fenced.is_some() || !is_overdue(&s, s.grants[i].number, now) {
+         return s;
+     }
+     assert(super::grant_overdue(s, s.grants@[i as int], now));

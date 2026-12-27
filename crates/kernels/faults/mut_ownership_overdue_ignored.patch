@@ -7,8 +7,8 @@ tests: an_owner_that_gets_nowhere_is_over_two_leases_later
              assert(s.logs@[l as int].owner != s.logs@[k].owner);
          }
      }
--    if owner.0 == who.0 || log.fenced.is_some() || !is_overdue(&s, s.grants[i].number, now) {
-+    if owner.0 == who.0 || log.fenced.is_some() || is_overdue(&s, s.grants[i].number, now) || true {
+-    if log.fenced.is_some() || !is_overdue(&s, s.grants[i].number, now) {
++    if log.fenced.is_some() || is_overdue(&s, s.grants[i].number, now) || true {
          return s;
      }
      assert(super::grant_overdue(s, s.grants@[i as int], now));
