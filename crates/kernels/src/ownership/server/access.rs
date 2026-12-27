@@ -344,6 +344,7 @@ fn quiet(s: &Server, i: usize, who: OwnerId, now: Millis) -> (found: Option<usiz
 
 /// The owner of the grant at `i`, which `who` is about to be told to wait for,
 /// is renewed no more if it has had its time, whether or not it is `who`.
+#[allow(unused_variables)] // `who`: an owner is fenced whether or not it is the one asking.
 fn fence(s: Server, i: usize, who: OwnerId, now: Millis) -> (result: Server)
     requires
         inv(s),

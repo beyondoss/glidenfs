@@ -274,7 +274,11 @@ fn ask(s: Server, nodes: &[u64], busy: Vec<Node>, moving: Vec<Node>) -> (Server,
         taking: Vec::new(),
         revoked: false,
         stale: false,
-        free: SHARE,
+        // Room for a second grant beside what the first keeps.
+        free: Disk {
+            blocks: 4 * SHARE.blocks,
+            inodes: 4 * SHARE.inodes,
+        },
     };
     let (s, out) = server::step(s, event, Millis(0));
     (s, out.reply)
