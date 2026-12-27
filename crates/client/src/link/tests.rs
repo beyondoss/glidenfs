@@ -1380,8 +1380,8 @@ fn a_new_boot_names_what_it_has_no_node_of() -> io::Result<()> {
     until("found", || b.owner.state().named(made) == Some(had))
 }
 
-/// The server has taken the create and knows nothing it made: no reply is to
-/// come, so nothing waits for one.
+/// A new boot is greeted past a create the server knows nothing it made of: no
+/// reply is to come, so nothing waits for one.
 #[test]
 fn a_create_found_nowhere_and_not_sent_again_is_not_waited_for() -> io::Result<()> {
     let far = Far::new(Faults::default());

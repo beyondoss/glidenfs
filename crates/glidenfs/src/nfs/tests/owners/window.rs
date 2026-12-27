@@ -80,6 +80,46 @@ fn an_id_is_kept_a_window_and_no_longer() -> Result<()> {
     Ok(())
 }
 
+/// A holder that did not read the answer to a create sends it again, and is
+/// told what it made: nothing runs twice.
+#[test]
+fn a_create_sent_again_is_answered_with_what_it_made() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut holder = owner(&fixture, &Arc::new(Calls::default()))?;
+    let grant = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    let lent = fixture.lent_handle()?;
+    let lent = wire::Object::Held {
+        handle: Bytes(&lent),
+    };
+    let args = encoded(&wire::ApplyArgs {
+        session: wire::SessionId(holder.session),
+        grant,
+        at: wire::Position {
+            boot: wire::Boot(1),
+            seq: wire::Seq(1),
+        },
+        time: glidenfs_wire::attr::Time::default(),
+        change: create(lent, b"f", 1, wire::New::File {}),
+        redo: wire::Redo::Run {},
+    })?;
+    for _ in 0..2 {
+        let mut results = Output::default();
+        let answer: Answer<wire::Apply> =
+            fixture.call(&mut holder, procedure::APPLY, &args, &mut results)?;
+        let Answer::Done(wire::Apply::Taken(taken)) = answer else {
+            return Err(SERVERFAULT);
+        };
+        let made: Vec<(u64, Vec<u8>)> = taken
+            .made
+            .iter()
+            .map(|known| (known.id.0, known.handle.0.to_vec()))
+            .collect();
+        assert_eq!(made, [(1, fixture.handle_of("lent/f")?)]);
+        assert_eq!(taken.upto.seq.0, 1);
+    }
+    Ok(())
+}
+
 /// The server's instance and its mark, from HELLO.
 fn greeted(fixture: &Fixture, client: &mut Client) -> Result<(u64, Option<wire::Seq>)> {
     let answer = fixture.hello(client, OWNER, 1)?;
