@@ -1,4 +1,5 @@
-//! The mount with no server that will start: every call gets EIO, not a hang.
+//! The mount with no server that will start, or none that reaches the NFS
+//! server: every call gets EIO, not a hang.
 use super::{Config, Device, abi, slots};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -11,7 +12,7 @@ use std::{
 };
 
 /// Answer everything with EIO for `time`, starting with what dead servers
-/// held. Only while no server runs. False: the mount is gone.
+/// held. Only while no server takes requests. False: the mount is gone.
 pub fn refuse(device: &Device, config: Config, time: Duration) -> io::Result<bool> {
     let failed = abi::error_of(Errno::IO);
     let mut out = [0; abi::OUT_HEADER];

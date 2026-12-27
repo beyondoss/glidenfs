@@ -26,6 +26,9 @@ use std::{
     time::Duration,
 };
 
+/// How long [`unserved`] answers what has queued.
+const DRAIN: Duration = Duration::from_secs(1);
+
 /// What a mount's tables hold at most. Only what is used takes memory.
 const GEOMETRY: Geometry = Geometry {
     slots: 32,
@@ -175,7 +178,10 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     };
     let owned = Owned::open(&kept, ring, fresh, clock)?;
     let unworded = counter.again(owned.holder().generation) != owned.holder().generation;
-    let client = Client::connect_while(config, held, unworded).map_err(io::Error::other)?;
+    let client = match Client::connect_while(config, held, unworded) {
+        Ok(client) => client,
+        Err(e) => return unserved(&device, io::Error::other(e)),
+    };
     let client = Arc::new(client);
     let owner_state = Arc::new(Owner::new(owned, tree)?.counting(counter));
     owner_state.resume(name, unanswered.iter().copied());
@@ -189,8 +195,23 @@ pub fn work(device: Device, settings: &Settings) -> io::Result<()> {
     mount.hears(platform, borrows, settings.ring.clone());
     mount.lend(settings.route, owner)?;
     mount.listen()?;
-    mount.find_root(&folder)?;
+    if let Err(e) = mount.find_root(&folder) {
+        return unserved(&device, e);
+    }
     fuse::serve(device, FUSE, Arc::clone(&mount))?;
     mount.leave();
     Ok(())
+}
+
+/// The server gave no session, or no folder to mount, within the patience: what
+/// programs have asked meanwhile gets EIO. Left queued, it would wait for the
+/// next worker, which fails the same way, for ever. Ends well once the mount is
+/// gone, so that its supervisor ends too.
+fn unserved(device: &Device, why: io::Error) -> io::Result<()> {
+    log(format_args!("what was asked of the mount gets EIO: {why}"));
+    if fuse::refuse(device, FUSE, DRAIN)? {
+        Err(why)
+    } else {
+        Ok(())
+    }
 }
