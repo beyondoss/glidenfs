@@ -130,7 +130,8 @@ owners() {
         return
     fi
     # The gate alone runs past 15 minutes when a fault makes its waits time out.
-    bounded 2400 sudo -n bash "verify/owners/$script.sh" "$CARGO_TARGET_DIR/debug"
+    # No bytecode: root's cache in the copy of the tree stops the next run removing it.
+    bounded 2400 sudo -n env PYTHONDONTWRITEBYTECODE=1 bash "verify/owners/$script.sh" "$CARGO_TARGET_DIR/debug"
     grep -qF "FAIL $want" <<<"$out" && return
     if grep -qF "PASS $want" <<<"$out"; then
         why+=" '$want' did not fail;"
