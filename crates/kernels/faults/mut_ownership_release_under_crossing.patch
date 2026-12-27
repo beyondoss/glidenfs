@@ -1,11 +1,11 @@
 D1: a grant goes while a request under it is running.
 verus: refused
 diff --git a/crates/kernels/src/ownership/holder/grants.rs b/crates/kernels/src/ownership/holder/grants.rs
-index a4480a97..88476b5d 100644
+index 87bff1e9..b515292a 100644
 --- a/crates/kernels/src/ownership/holder/grants.rs
 +++ b/crates/kernels/src/ownership/holder/grants.rs
-@@ -361,7 +361,7 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
-     };
+@@ -439,7 +439,7 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
+     }
      // A request the server is running under it: one told to wait is said
      // `Crossed` at once, so only a running one is here.
 -    if under(&h.crossings, &h.grants[i].node) {

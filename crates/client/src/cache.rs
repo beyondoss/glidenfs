@@ -8,7 +8,8 @@
 //! [`Notifier`](crate::fuse::Notifier):
 //! - taking a file back: nothing is dropped, as dropping a name needs a lock a
 //!   waiting program holds; no new name or attribute is lent, and it is given
-//!   up only once all that was lent has run out;
+//!   up once all that was lent has run out, at once if nothing was lent for
+//!   [`LEND`](glidenfs_kernels::ownership::LEND);
 //! - a lock held at the server: forget the file before the program is told it
 //!   has the lock, and again before the server is told it is gone or weaker;
 //! - a lock that is let go or made weaker: every write is answered first, one

@@ -118,13 +118,13 @@ pub open spec fn renew_from(h: Holder) -> int {
 /// opened there.
 pub open spec fn grant_due(h: Holder, g: Held, now: int) -> Seq<Due> {
     match g.recalled {
-        Some(at) => if !unwaited(g) {
+        Some(_) => if !unwaited(g) {
             seq![Due::Drain { number: g.number }]
         } else if has_unsent(h.entries@, g.number) {
             seq![]
         } else if !g.adopted {
             seq![Due::Adopt { number: g.number }]
-        } else if now >= at.0 + h.lend.0 && !runs_under(h.crossings@, g.node@) && !binds(
+        } else if now >= g.lent_at.0 + h.lend.0 && !runs_under(h.crossings@, g.node@) && !binds(
             h.locks@,
             g.number,
         ) {
@@ -314,14 +314,14 @@ pub fn due(h: &Holder, clock: Clock) -> (result: Vec<Due>)
     {
         let grant = &h.grants[i];
         let ghost before = due@;
-        if let Some(at) = grant.recalled {
+        if grant.recalled.is_some() {
             // Only what the server has can be opened there.
             if !grant.drained && grant.opens > 0 {
                 due.push(Due::Drain { number: grant.number });
             } else if !unsent(&h.entries, grant.number) {
                 if !grant.adopted {
                     due.push(Due::Adopt { number: grant.number });
-                } else if h.lend.0 <= clock.now.0 && at.0 <= clock.now.0 - h.lend.0 && !under(
+                } else if h.lend.0 <= clock.now.0 && grant.lent_at.0 <= clock.now.0 - h.lend.0 && !under(
                     &h.crossings,
                     &grant.node,
                 ) && !locked(&h.locks, grant.number) {
@@ -416,11 +416,11 @@ pub fn next_due(h: &Holder, clock: Clock) -> (result: Option<Millis>)
     {
         let grant = &h.grants[i];
         let ghost before = best;
-        if let Some(at) = grant.recalled {
+        if grant.recalled.is_some() {
             // One held back by a request or a lock is let go by an event.
             if (grant.drained || grant.opens == 0) && grant.adopted && !unsent(&h.entries, grant.number) && !under(&h.crossings, &grant.node)
-                && !locked(&h.locks, grant.number) && at.0 <= u64::MAX - h.lend.0 {
-                let back = at.0 + h.lend.0;
+                && !locked(&h.locks, grant.number) && grant.lent_at.0 <= u64::MAX - h.lend.0 {
+                let back = grant.lent_at.0 + h.lend.0;
                 best = sooner(best, back, now);
                 proof {
                     if best != before {

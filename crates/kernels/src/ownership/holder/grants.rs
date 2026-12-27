@@ -2,7 +2,8 @@
 #![allow(
     clippy::indexing_slicing,
     clippy::len_zero,
-    reason = "Verus proves every index in bounds and reads `len` directly"
+    clippy::ptr_arg,
+    reason = "Verus proves every index in bounds and reads `len` and `Vec` directly"
 )]
 use alloc::vec::Vec;
 use vstd::prelude::*;
@@ -12,6 +13,8 @@ use super::call::held;
 #[cfg(verus_keep_ghost)]
 use super::call::runs_under;
 use super::call::under;
+#[cfg(verus_keep_ghost)]
+use super::covers;
 #[cfg(verus_keep_ghost)]
 use super::due::{Due, grant_due};
 #[cfg(verus_keep_ghost)]
@@ -28,7 +31,7 @@ use super::log::{kept_from, numbered_in, unsent};
 use super::lose;
 #[cfg(verus_keep_ghost)]
 use super::past;
-use super::{Cause, Held, Holder, Node, Tell};
+use super::{Cause, Clock, Held, Holder, Node, Tell, is_covered};
 #[cfg(verus_keep_ghost)]
 use super::{moved, same_crossings, unwaited};
 use crate::ownership::room::Disk;
@@ -174,6 +177,7 @@ pub(super) fn granted(
     upto: Position,
     sent: Millis,
     room: Room,
+    now: Millis,
 ) -> (result: Holder)
     requires
         inv(h),
@@ -191,6 +195,9 @@ pub(super) fn granted(
         result.locks == h.locks,
         result.crossings == h.crossings,
         result.lost == h.lost,
+        // A new grant answers for what was lent before it was taken.
+        number.0 > h.seen.0 && !h.lost && !h.rejoining ==> result.grants@.len() == h.grants@.len()
+            + 1 && result.grants@.last().lent_at == now,
 {
     if number.0 <= h.seen.0 {
         return h;
@@ -205,7 +212,18 @@ pub(super) fn granted(
         h.applied = upto;
         h.written = upto;
     }
-    h.grants.push(Held { number, node, recalled: None, adopted: false, drained: false, room, opens: 0 });
+    h.grants.push(
+        Held {
+            number,
+            node,
+            recalled: None,
+            adopted: false,
+            drained: false,
+            room,
+            opens: 0,
+            lent_at: now,
+        },
+    );
     extend(h, sent)
 }
 
@@ -401,9 +419,8 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
             0 <= i < h.entries@.len() ==> (#[trigger] h.entries@[i]).number != number
                 && !h.entries@[i].linked) && exists|i: int|
             0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number
-                && h.grants@[i].adopted && unwaited(h.grants@[i]) && (h.grants@[i].recalled matches Some(
-                at,
-            ) && at.0 + h.lend.0 <= now.0),
+                && h.grants@[i].adopted && unwaited(h.grants@[i]) && h.grants@[i].recalled is Some
+                && h.grants@[i].lent_at.0 + h.lend.0 <= now.0,
         // What `due` lists is taken: the link never asks in vain, again and again.
         forall|i: int|
             0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number && (forall|k: int|
@@ -417,22 +434,165 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
     let Some(i) = held(&h.grants, number) else {
         return (h, Tell::Done);
     };
-    let Some(at) = h.grants[i].recalled else {
+    if h.grants[i].recalled.is_none() {
         return (h, Tell::Done);
-    };
+    }
     // A request the server is running under it: one told to wait is said
     // `Crossed` at once, so only a running one is here.
     if under(&h.crossings, &h.grants[i].node) {
         return (h, Tell::Done);
     }
     if (!h.grants[i].drained && h.grants[i].opens > 0) || !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0
-        > now.0 || at.0 > now.0 - h.lend.0 {
+        > now.0 || h.grants[i].lent_at.0 > now.0 - h.lend.0 {
         return (h, Tell::Done);
     }
     assert(h.grants@[i as int].number == number);
     let mut h = h;
     let _given = h.grants.remove(i);
     (h, Tell::Release { number })
+}
+
+/// A name or attribute of an object with these names, or with none left and
+/// opened under `opened`, is one `g` answers for.
+pub open spec fn lends_under(g: Held, names: Seq<Node>, opened: Option<GrantId>) -> bool {
+    opened == Some(g.number) || exists|j: int|
+        0 <= j < names.len() && covers(g.node@, (#[trigger] names[j])@)
+}
+
+/// The object may be lent: something answers for it, and none of that is
+/// being taken back.
+pub open spec fn may_lend(h: Holder, names: Seq<Node>, opened: Option<GrantId>, clock: Clock) -> bool {
+    &&& clock.generation == h.generation
+    &&& exists|i: int| 0 <= i < h.grants@.len() && lends_under(#[trigger] h.grants@[i], names, opened)
+    &&& forall|i: int|
+        0 <= i < h.grants@.len() && lends_under(#[trigger] h.grants@[i], names, opened)
+            ==> h.grants@[i].recalled is None
+}
+
+/// What a grant is after a lend at `now`: the time only ever rises.
+pub open spec fn lent_one(g: Held, names: Seq<Node>, opened: Option<GrantId>, now: Millis) -> Held {
+    if lends_under(g, names, opened) && g.lent_at.0 < now.0 {
+        Held { lent_at: now, ..g }
+    } else {
+        g
+    }
+}
+
+/// Every grant of `new` is that of `old` after the lend.
+pub open spec fn lent_now(
+    old: Seq<Held>,
+    new: Seq<Held>,
+    names: Seq<Node>,
+    opened: Option<GrantId>,
+    now: Millis,
+) -> bool {
+    new.len() == old.len() && forall|i: int|
+        0 <= i < old.len() ==> #[trigger] new[i] == lent_one(old[i], names, opened, now)
+}
+
+fn answers_for(g: &Held, names: &Vec<Node>, opened: Option<GrantId>) -> (result: bool)
+    ensures
+        result == lends_under(*g, names@, opened),
+{
+    if let Some(number) = opened {
+        if number.0 == g.number.0 {
+            return true;
+        }
+    }
+    let mut j: usize = 0;
+    while j < names.len()
+        invariant
+            j <= names.len(),
+            opened != Some(g.number),
+            forall|k: int| 0 <= k < j ==> !covers(g.node@, (#[trigger] names@[k])@),
+        decreases names.len() - j,
+    {
+        if is_covered(&g.node, &names[j]) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Whether a name or attribute of the object may be lent to the guest kernel
+/// now, and if so that it was: every grant that answers for it goes back no
+/// sooner than `lend` from now. Every name of the object that is known is
+/// given, so that a linked file holds back each folder it is in.
+pub fn lend(h: Holder, names: &Vec<Node>, opened: Option<GrantId>, clock: Clock) -> (result: (
+    Holder,
+    bool,
+))
+    requires
+        inv(h),
+    ensures
+        inv(result.0),
+        result.1 == may_lend(h, names@, opened, clock),
+        !result.1 ==> result.0 == h,
+        result.1 ==> result.0 == (Holder { grants: result.0.grants, ..h }) && lent_now(
+            h.grants@,
+            result.0.grants@,
+            names@,
+            opened,
+            clock.now,
+        ),
+{
+    if clock.generation != h.generation {
+        return (h, false);
+    }
+    let mut any = false;
+    let mut i: usize = 0;
+    while i < h.grants.len()
+        invariant
+            i <= h.grants.len(),
+            inv(h),
+            any ==> exists|k: int|
+                0 <= k < i && lends_under(#[trigger] h.grants@[k], names@, opened),
+            !any ==> forall|k: int|
+                0 <= k < i ==> !lends_under(#[trigger] h.grants@[k], names@, opened),
+            forall|k: int|
+                0 <= k < i && lends_under(#[trigger] h.grants@[k], names@, opened)
+                    ==> h.grants@[k].recalled is None,
+        decreases h.grants.len() - i,
+    {
+        if answers_for(&h.grants[i], names, opened) {
+            if h.grants[i].recalled.is_some() {
+                assert(lends_under(h.grants@[i as int], names@, opened));
+                return (h, false);
+            }
+            any = true;
+        }
+        i += 1;
+    }
+    if !any {
+        return (h, false);
+    }
+    let ghost before = h.grants@;
+    let mut h = h;
+    let ghost start = h;
+    let now = clock.now;
+    let mut i: usize = 0;
+    while i < h.grants.len()
+        invariant
+            i <= h.grants.len(),
+            inv(h),
+            h == (Holder { grants: h.grants, ..start }),
+            h.grants@.len() == before.len(),
+            forall|k: int|
+                0 <= k < i ==> #[trigger] h.grants@[k] == lent_one(before[k], names@, opened, now),
+            forall|k: int| i <= k < before.len() ==> #[trigger] h.grants@[k] == before[k],
+        decreases h.grants.len() - i,
+    {
+        if answers_for(&h.grants[i], names, opened) && h.grants[i].lent_at.0 < now.0 {
+            let ghost was = h.grants@;
+            let mut grant = h.grants.remove(i);
+            grant.lent_at = now;
+            h.grants.insert(i, grant);
+            assert(h.grants@ =~= was.update(i as int, grant));
+        }
+        i += 1;
+    }
+    (h, true)
 }
 
 }

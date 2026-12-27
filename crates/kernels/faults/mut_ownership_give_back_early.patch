@@ -1,0 +1,39 @@
+A grant goes back while a name lent under it may still be used.
+verus: refused
+tests: a_name_lent_before_the_recall_holds_the_grant a_new_grant_waits_out_what_was_lent_before_it lent_names
+diff --git a/crates/kernels/src/ownership/holder/due.rs b/crates/kernels/src/ownership/holder/due.rs
+index cf83675f..cc35fe95 100644
+--- a/crates/kernels/src/ownership/holder/due.rs
++++ b/crates/kernels/src/ownership/holder/due.rs
+@@ -124,7 +124,7 @@ pub open spec fn grant_due(h: Holder, g: Held, now: int) -> Seq<Due> {
+             seq![]
+         } else if !g.adopted {
+             seq![Due::Adopt { number: g.number }]
+-        } else if now >= g.lent_at.0 + h.lend.0 && !runs_under(h.crossings@, g.node@) && !binds(
++        } else if !runs_under(h.crossings@, g.node@) && !binds(
+             h.locks@,
+             g.number,
+         ) {
+@@ -321,7 +321,7 @@ pub fn due(h: &Holder, clock: Clock) -> (result: Vec<Due>)
+             } else if !unsent(&h.entries, grant.number) {
+                 if !grant.adopted {
+                     due.push(Due::Adopt { number: grant.number });
+-                } else if h.lend.0 <= clock.now.0 && grant.lent_at.0 <= clock.now.0 - h.lend.0 && !under(
++                } else if !under(
+                     &h.crossings,
+                     &grant.node,
+                 ) && !locked(&h.locks, grant.number) {
+diff --git a/crates/kernels/src/ownership/holder/grants.rs b/crates/kernels/src/ownership/holder/grants.rs
+index 87bff1e9..c80d90b0 100644
+--- a/crates/kernels/src/ownership/holder/grants.rs
++++ b/crates/kernels/src/ownership/holder/grants.rs
+@@ -442,8 +442,7 @@ pub(super) fn give_back(h: Holder, number: GrantId, now: Millis) -> (result: (Ho
+     if under(&h.crossings, &h.grants[i].node) {
+         return (h, Tell::Done);
+     }
+-    if (!h.grants[i].drained && h.grants[i].opens > 0) || !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) || h.lend.0
+-        > now.0 || h.grants[i].lent_at.0 > now.0 - h.lend.0 {
++    if (!h.grants[i].drained && h.grants[i].opens > 0) || !h.grants[i].adopted || unsent(&h.entries, number) || locked(&h.locks, number) {
+         return (h, Tell::Done);
+     }
+     assert(h.grants@[i as int].number == number);

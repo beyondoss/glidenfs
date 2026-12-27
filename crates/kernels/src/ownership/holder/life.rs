@@ -8,7 +8,7 @@ use super::grants::refused;
 #[cfg(verus_keep_ghost)]
 use super::log;
 use super::log::{synced, truncate};
-use super::{Holder, Tell, remap};
+use super::{Held, Holder, Tell, remap};
 #[cfg(verus_keep_ghost)]
 use super::{end, inv};
 #[cfg(verus_keep_ghost)]
@@ -18,7 +18,7 @@ use crate::ownership::{Boot, Millis, Position};
 verus! {
 
 /// Only what was answered must survive the worker, and all of it was written.
-pub(super) fn worker_restarted(h: Holder) -> (result: Holder)
+pub(super) fn worker_restarted(h: Holder, now: Millis) -> (result: Holder)
     requires
         inv(h),
     ensures
@@ -29,7 +29,16 @@ pub(super) fn worker_restarted(h: Holder) -> (result: Holder)
         result.lost == h.lost,
         result.locks == h.locks,
         moved(h.crossings@, result.crossings@, h.written.0, None, h.written.0),
-        result.grants == h.grants,
+        result.grants@.len() == h.grants@.len(),
+        forall|i: int|
+            0 <= i < h.grants@.len() ==> #[trigger] result.grants@[i] == (Held {
+                lent_at: if h.grants@[i].lent_at.0 < now.0 {
+                    now
+                } else {
+                    h.grants@[i].lent_at
+                },
+                ..h.grants@[i]
+            }),
         end(result) == h.written.0,
         result.entries@ == h.entries@.subrange(0, h.written.0 - h.base.0),
 {
@@ -38,6 +47,37 @@ pub(super) fn worker_restarted(h: Holder) -> (result: Holder)
     let mut h = truncate(h, keep);
     // What was cut was never answered: no request waits for it.
     h.crossings = remap(h.crossings, end, None, end);
+    // What the dead worker lent last is not kept: take it that all was.
+    let ghost before = h.grants@;
+    let ghost start = h;
+    let mut i: usize = 0;
+    while i < h.grants.len()
+        invariant
+            i <= h.grants.len(),
+            inv(h),
+            h == (Holder { grants: h.grants, ..start }),
+            h.grants@.len() == before.len(),
+            forall|k: int|
+                0 <= k < i ==> #[trigger] h.grants@[k] == (Held {
+                    lent_at: if before[k].lent_at.0 < now.0 {
+                        now
+                    } else {
+                        before[k].lent_at
+                    },
+                    ..before[k]
+                }),
+            forall|k: int| i <= k < before.len() ==> #[trigger] h.grants@[k] == before[k],
+        decreases h.grants.len() - i,
+    {
+        let ghost was = h.grants@;
+        let mut grant = h.grants.remove(i);
+        if grant.lent_at.0 < now.0 {
+            grant.lent_at = now;
+        }
+        h.grants.insert(i, grant);
+        assert(h.grants@ =~= was.update(i as int, grant));
+        i += 1;
+    }
     h
 }
 

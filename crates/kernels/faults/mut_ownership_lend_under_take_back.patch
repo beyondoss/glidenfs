@@ -1,0 +1,18 @@
+A name is lent under a grant that is going back.
+verus: refused
+tests: nothing_is_lent_under_a_grant_going_back_or_under_none
+diff --git a/crates/kernels/src/ownership/holder/grants.rs b/crates/kernels/src/ownership/holder/grants.rs
+index 87bff1e9..f694b06b 100644
+--- a/crates/kernels/src/ownership/holder/grants.rs
++++ b/crates/kernels/src/ownership/holder/grants.rs
+@@ -556,10 +556,6 @@ pub fn lend(h: Holder, names: &Vec<Node>, opened: Option<GrantId>, clock: Clock)
+         decreases h.grants.len() - i,
+     {
+         if answers_for(&h.grants[i], names, opened) {
+-            if h.grants[i].recalled.is_some() {
+-                assert(lends_under(h.grants@[i as int], names@, opened));
+-                return (h, false);
+-            }
+             any = true;
+         }
+         i += 1;
