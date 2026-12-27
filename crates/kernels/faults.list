@@ -202,3 +202,4 @@ mut_window_id_dropped_early
 mut_window_handle_outlives_instance
 mut_redo_checked_not_batched
 mut_redo_repeat_ends_at_the_mark
+mut_bare_handle_any_generation

@@ -49,10 +49,6 @@ pub enum Special<'a> {
     Directory,
     /// A symbolic link to this text.
     Symlink(&'a [u8]),
-    /// A block device.
-    Block(u32, u32),
-    /// A character device.
-    Character(u32, u32),
     /// A socket.
     Socket,
     /// A named pipe.
@@ -64,8 +60,6 @@ impl Special<'_> {
         match self {
             Self::Directory => FileType::Directory,
             Self::Symlink(_) => FileType::Symlink,
-            Self::Block(..) => FileType::Block,
-            Self::Character(..) => FileType::Character,
             Self::Socket => FileType::Socket,
             Self::Fifo => FileType::Fifo,
         }
@@ -133,6 +127,32 @@ impl Client {
         })?;
         let mut results = answer.results();
         results.ok(OpCode::Putrootfh)?;
+        described(&mut results)
+    }
+
+    /// The object an inode and generation name, as an 8-byte handle, which the
+    /// server judges (ARCHITECTURE.md, Filehandles).
+    pub fn object(&self, cred: &Cred, native: &[u8; 8]) -> Result<Node> {
+        let answer = self.call(cred, || {
+            let mut ops = Ops::default();
+            ops.put_handle(native)?;
+            describe(&mut ops);
+            Ok(ops)
+        })?;
+        let mut results = answer.results();
+        results.ok(OpCode::Putfh)?;
+        described(&mut results)
+    }
+
+    /// The folder `folder` is in.
+    pub fn parent(&self, cred: &Cred, folder: &[u8]) -> Result<Node> {
+        let answer = self.call(cred, || {
+            let mut ops = Ops::on(folder, OpCode::Lookupp)?;
+            describe(&mut ops);
+            Ok(ops)
+        })?;
+        let mut results = answer.results();
+        results.on(OpCode::Lookupp)?;
         described(&mut results)
     }
 
@@ -253,9 +273,6 @@ impl Request<'_> {
             out.word(new.kind() as u32);
             match new {
                 Special::Symlink(target) => out.opaque(target)?,
-                Special::Block(major, minor) | Special::Character(major, minor) => {
-                    out.words(&[major, minor]);
-                }
                 Special::Directory | Special::Socket | Special::Fifo => {}
             }
             out.opaque(name)?;

@@ -113,3 +113,5 @@ owner_find_handle_not_tried
 owner_find_not_progress
 owner_check_not_looked
 owner_removed_not_skipped
+bare_handle_by_inode_alone
+bare_handle_private_opened

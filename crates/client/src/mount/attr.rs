@@ -29,11 +29,6 @@ fn device(major: u32, minor: u32) -> u32 {
     (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
 }
 
-/// A device number of MKNOD, back to its two halves.
-pub(super) fn split_device(rdev: u32) -> (u32, u32) {
-    ((rdev >> 8) & 0xfff, (rdev & 0xff) | ((rdev >> 12) & !0xff))
-}
-
 /// `stat` of `node`.
 pub(super) fn stat(attr: &Attr) -> Stat {
     Stat {

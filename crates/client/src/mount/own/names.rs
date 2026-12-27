@@ -250,8 +250,9 @@ impl Mount {
             0o010_000 => New::Fifo {},
             0o140_000 => New::Socket {},
             0 | 0o100_000 => New::File {},
-            // The log has no word for a device.
-            _ => return self.to_server_after_all(asked, Subject::Name(asked.node, name)),
+            // Refused here, so that a lent folder is not given back for it.
+            0o060_000 | 0o020_000 => return fail(Errno::PERM),
+            _ => return fail(Errno::INVAL),
         };
         self.make_owned(asked, name, new, mode & 0o7777)
     }

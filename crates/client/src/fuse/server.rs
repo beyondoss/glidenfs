@@ -2,7 +2,7 @@
 //! kernel sends.
 use super::{
     Config, Device, Filesystem, abi, opcode,
-    request::{Request, Shared},
+    request::{Intake, Request, Shared},
     slots::{self, Pool, Slot},
 };
 use crate::log;
@@ -17,7 +17,7 @@ use std::{
     io,
     os::fd::AsFd,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, PoisonError, RwLock, atomic::Ordering, mpsc},
+    sync::{Arc, Mutex, atomic::Ordering, mpsc},
     thread,
 };
 
@@ -47,19 +47,19 @@ pub fn serve(device: Device, config: Config, filesystem: Arc<impl Filesystem>) -
         parked: Arc::new(Pool::fixed(unused)),
         spare: Mutex::new(memory.spare),
         room: Mutex::default(),
-        intake: RwLock::default(),
+        intakes: (0..config.slots).map(|_| Intake::default()).collect(),
     });
-    // A reader waits in `epoll`, never in `read`: it holds `intake` over the
+    // A reader waits in `epoll`, never in `read`: its `Intake` is odd over the
     // read, and nobody may be waited for who waits for a request.
     let flags = fcntl_getfl(&shared.device)?;
     fcntl_setfl(&shared.device, flags | OFlags::NONBLOCK)?;
     let server = Arc::new(Server { shared, filesystem });
     server.recover(memory.held, waited);
     let (ended, first) = mpsc::channel();
-    for _ in 0..config.slots {
+    for reader in 0..config.slots {
         let (server, ended) = (Arc::clone(&server), ended.clone());
         thread::Builder::new().spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| server.read()));
+            let result = catch_unwind(AssertUnwindSafe(|| server.read(reader)));
             let result = result.unwrap_or_else(|_| Err(io::Error::other("a FUSE reader panicked")));
             // Nobody listens after the first, which is all that matters.
             let _ = ended.send(result);
@@ -114,7 +114,9 @@ impl<F: Filesystem> Server<F> {
         }
     }
 
-    fn read(&self) -> io::Result<()> {
+    fn read(&self, reader: usize) -> io::Result<()> {
+        let intake = self.shared.intakes.get(reader);
+        let intake = intake.ok_or_else(|| io::Error::other("a FUSE reader has no intake"))?;
         // One for each reader, so that a request wakes one of them.
         let ready = epoll::create(epoll::CreateFlags::CLOEXEC)?;
         let wanted = epoll::EventFlags::IN | epoll::EventFlags::EXCLUSIVE;
@@ -132,15 +134,14 @@ impl<F: Filesystem> Server<F> {
                 }
                 Err(e) => return Err(e.into()),
             }
-            let intake = self.shared.intake.read();
-            let intake = intake.unwrap_or_else(PoisonError::into_inner);
+            intake.begin();
             let read = slot.read(self.shared.device.as_fd());
             if read.is_ok()
                 && let Some(header) = slot.header()
             {
                 self.filesystem.taken(header);
             }
-            drop(intake);
+            intake.end();
             match read {
                 Ok(()) => self.dispatch(slot, false),
                 // Another reader had it, or it was interrupted before it

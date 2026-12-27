@@ -1,15 +1,13 @@
-A file handle names a node id alone: one of an earlier or another mount opens whatever has that id now.
+A file handle's generation is not checked: a forged one opens whatever the id names.
 lent: handles
-diff --git a/crates/client/src/mount/names.rs b/crates/client/src/mount/names.rs
-index 1db0d756..97463b7d 100644
 --- a/crates/client/src/mount/names.rs
 +++ b/crates/client/src/mount/names.rs
-@@ -58,7 +58,7 @@ impl Mount {
-     /// handle, as such an id is counted again by a successor. The same for as
-     /// long as the kernel may know the node.
+@@ -57,7 +57,7 @@
+     /// handle, as a successor counts it again. The same for as long as the
+     /// kernel may know the node.
      pub(super) fn generation(&self, state: &State, node: NodeId) -> u64 {
 -        if node == ROOT {
 +        if node == ROOT || true {
              return 0;
          }
-         let of_object = state.tree.counted_handle(node);
+         if let Some(check) = state.tree.check_of(node) {

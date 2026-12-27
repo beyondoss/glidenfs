@@ -2,7 +2,10 @@
 //! mount has to send to the server: the folder is not given back and asked for
 //! again without end.
 use super::{DIR, borrow, check, variable};
-use rustix::fs::{CWD, FileType, Mode, makedev, mknodat};
+use rustix::{
+    fs::{CWD, FileType, Mode, makedev, mknodat},
+    io::Errno,
+};
 use std::{
     fs::{self, File},
     io,
@@ -70,7 +73,10 @@ fn work(folders: &[PathBuf], own: usize) -> io::Result<()> {
         let device = at(own + i + 3).join(format!("{name}-device"));
         let mode = Mode::from_raw_mode(0o600);
         let made = mknodat(CWD, &device, FileType::CharacterDevice, mode, makedev(1, 3));
-        check(|| "a device was made".into(), made.is_err())?;
+        check(
+            || format!("mknod of a device: {made:?}, not EPERM"),
+            made == Err(Errno::PERM),
+        )?;
         thread::sleep(Duration::from_millis(10));
     }
     Ok(())

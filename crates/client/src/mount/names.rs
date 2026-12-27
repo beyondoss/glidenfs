@@ -1,10 +1,6 @@
 //! Names and attributes of files that are not owned: the server's, with what
 //! it says kept under node ids so that the next call can name the object.
-use super::{
-    Asked, Handled, Mount, Reply, Step,
-    attr::{split_device, stat},
-    held,
-};
+use super::{Asked, Handled, Mount, Reply, Step, attr::stat, held};
 use crate::{
     cache,
     fuse::{Call, Changes, reply},
@@ -49,14 +45,19 @@ impl Mount {
     }
 
     /// What the kernel keeps beside a node's id in a file handle, and checks
-    /// when it opens one, 32 bits of it: of this mount's name, so that a handle
-    /// of another mount or of an earlier one opens here with a chance of about
-    /// 1 in 2^32, and for an id the server's object gave, bits of that object's
-    /// handle, as such an id is counted again by a successor. The same for as
-    /// long as the kernel may know the node.
+    /// when it opens one, 32 bits of it. For an id that says which object it is
+    /// ([`tree::native`]), bits of the server's check of that object: the same
+    /// in every mount, and another in every export. Else of this mount's name,
+    /// so that a handle of another mount or of an earlier one opens here with a
+    /// chance of about 1 in 2^32, and for a counted id, bits of the object's
+    /// handle, as a successor counts it again. The same for as long as the
+    /// kernel may know the node.
     pub(super) fn generation(&self, state: &State, node: NodeId) -> u64 {
         if node == ROOT {
             return 0;
+        }
+        if let Some(check) = state.tree.check_of(node) {
+            return u64::from(check);
         }
         let of_object = state.tree.counted_handle(node);
         let bits = of_object.and_then(|handle| handle.0.last_chunk().copied());
@@ -67,7 +68,8 @@ impl Mount {
 
     /// LOOKUP of `.` or `..`: a file handle opened after the kernel forgot its
     /// file. The node is asked about as GETATTR asks, so it is answered under
-    /// the same rules, lent or not. One no longer known here, or with no name
+    /// the same rules, lent or not. One not known here is asked of the server
+    /// ([`Mount::find_by_id`]); one the server cannot name, or with no name
     /// left, is ESTALE.
     pub(super) fn by_id(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Handled {
         let node = {
@@ -77,6 +79,10 @@ impl Mount {
                 _ => state.tree.parent(asked.node),
             };
             node.filter(|node| state.tree.attr(*node).is_some())
+        };
+        let node = match node {
+            Some(node) => Some(node),
+            None => self.find_by_id(asked, name)?,
         };
         let Some(node) = node else {
             return Ok(Reply::Fail(Errno::STALE));
@@ -90,6 +96,28 @@ impl Mount {
             return Ok(Reply::Fail(Errno::STALE));
         }
         Ok(Reply::Data(self.entry(&mut state, node)?.to_vec()))
+    }
+
+    /// Ask the server for what a handle names that this mount does not know,
+    /// as after a remount: the node of `asked` itself (`.`), by the inode and
+    /// generation its id carries, or the folder it is in (`..`).
+    fn find_by_id(&self, asked: &Asked<'_, '_>, name: &[u8]) -> Result<Option<NodeId>, Step> {
+        let cred = asked.caller.cred();
+        let found = if name == b"." {
+            let Some(native) = tree::native(asked.node) else {
+                return Ok(None);
+            };
+            self.client.object(cred, &native)?
+        } else {
+            let folder = self.owner.state().tree.handle(asked.node);
+            let Some(folder) = folder else {
+                return Ok(None);
+            };
+            self.client.parent(cred, &folder.0)?
+        };
+        let handle = super::handle(&found.handle)?;
+        let node = self.owner.state().tree.adopt(handle, found.attr)?;
+        Ok((name != b"." || node == asked.node).then_some(node))
     }
 
     /// The server's handle of what `asked` is about.
@@ -224,17 +252,11 @@ impl Mount {
         Ok(Reply::Data(entry.to_vec()))
     }
 
-    pub(super) fn mknod(
-        &self,
-        asked: &mut Asked<'_, '_>,
-        name: &[u8],
-        mode: u32,
-        rdev: u32,
-    ) -> Handled {
-        let (major, minor) = split_device(rdev);
+    pub(super) fn mknod(&self, asked: &mut Asked<'_, '_>, name: &[u8], mode: u32) -> Handled {
         let new = match mode & 0o170_000 {
-            0o060_000 => Special::Block(major, minor),
-            0o020_000 => Special::Character(major, minor),
+            // The server makes no device nodes, and mknod(2)'s errno for a
+            // kind the filesystem does not make is EPERM.
+            0o060_000 | 0o020_000 => return Ok(Reply::Fail(Errno::PERM)),
             0o010_000 => Special::Fifo,
             0o140_000 => Special::Socket,
             0 | 0o100_000 => return self.make_file(asked, name, mode & 0o7777),
