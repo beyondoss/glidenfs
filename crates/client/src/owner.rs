@@ -8,6 +8,7 @@
 //! the calls that may now be answered.
 use crate::{
     holder::{Draft, Owned},
+    link::named_ids,
     nfs::{Client, Of},
     notices::Notices,
     platform::Counter,
@@ -81,6 +82,10 @@ pub(crate) struct State {
     said: Position,
     /// Objects the log made, by the entry that did, until that is durable.
     unsynced: BTreeMap<NodeId, Position>,
+    /// The creates that an entry still to be sent names by id, by where they
+    /// are, each with the last entry that does. Such a create stays in the
+    /// ring: it is all a successor, or a new boot, has to find the object by.
+    by_id: BTreeMap<Position, (NodeId, Position)>,
     /// The durable position `unsynced` was last swept to.
     swept: Position,
     /// Counts what may have changed what is due.
@@ -140,6 +145,7 @@ impl Owner {
             instance: None,
             said: Position(0),
             unsynced: BTreeMap::new(),
+            by_id: BTreeMap::new(),
             swept: Position(0),
             waiting: 0,
             changes: 0,
@@ -149,17 +155,28 @@ impl Owner {
             taken: Taken::default(),
             client: None,
         };
-        // A new memory file names no node, and lost changes are not so: then
+        // A new memory file names no node, and lost changes are not so. Nor is
+        // what an earlier boot logged: its programs and nodes went with it,
+        // and this boot's tree need not know the folders it names. Of those,
         // only the handles the ring's creates wait for are kept up with.
         let shown = !state.tree.is_empty() && !state.owned.holder().lost;
-        let held: Vec<Position> = state.owned.ring().stamps().map(|s| s.position).collect();
-        for position in held {
+        let boot = state.owned.holder().boot;
+        let held: Vec<(Position, Boot)> = state
+            .owned
+            .ring()
+            .stamps()
+            .map(|s| (s.position, s.boot))
+            .collect();
+        for (position, logged) in held {
             if let Some(entry) = state.owned.entry(position)? {
                 let (time, change) = entry.change()?;
                 let node = entry.stamp.node;
-                if shown {
+                if shown && logged == boot {
                     state.show(position, node, time, &change)?;
-                } else if matches!(change, Change::Create { .. }) {
+                    continue;
+                }
+                state.names_by_id(position, &change);
+                if matches!(change, Change::Create { .. }) {
                     state.unhandled.insert(position, node);
                     state.unsynced.insert(node, position);
                     state.orphans.insert(node, None);
@@ -287,6 +304,7 @@ impl Owner {
                 state.unhandled.clear();
                 state.orphans.clear();
                 state.unsynced.clear();
+                state.by_id.clear();
                 state.said = Position(0);
                 state.ends += 1;
                 self.stir(&mut state);
@@ -321,6 +339,7 @@ impl Owner {
         state.unhandled.clear();
         state.orphans.clear();
         state.unsynced.clear();
+        state.by_id.clear();
         state.said = Position(0);
         self.stir(&mut state);
         Ok(true)
@@ -493,6 +512,7 @@ impl Owner {
                 state.tree.forget_unsent();
                 state.unhandled.clear();
                 state.orphans.clear();
+                state.by_id.clear();
                 state.said = Position(0);
             }
             // What was lent under a grant that is gone, however it went.
@@ -640,6 +660,7 @@ impl State {
         change: &Change<'_>,
     ) -> io::Result<()> {
         self.tree.apply(position, node, time, change)?;
+        self.names_by_id(position, change);
         if matches!(change, Change::Create { .. }) {
             self.unsynced.insert(node, position);
             // A record may hold the handle an earlier instance gave: the one
@@ -647,6 +668,15 @@ impl State {
             self.unhandled.insert(position, node);
         }
         Ok(())
+    }
+
+    /// Keep the create of each object the entry at `position` names by id.
+    fn names_by_id(&mut self, position: Position, change: &Change<'_>) {
+        for node in named_ids(change).into_iter().flatten() {
+            if let Some(&create) = self.unsynced.get(&node) {
+                self.by_id.entry(create).or_insert((node, position)).1 = position;
+            }
+        }
     }
 
     /// The log is lost: each file with a change the server does not hold
@@ -770,9 +800,16 @@ impl State {
         create.is_some_and(|c| *c > durable && self.unhandled.contains_key(c))
     }
 
-    /// The nodes of the creates whose handle is to be read, in the log's order.
+    /// The nodes of the creates whose handle is to be read, in the log's order:
+    /// those waited for, and those only an unsent entry's id still needs.
     pub(crate) fn unfound(&self) -> Vec<NodeId> {
-        self.unhandled.values().copied().collect()
+        let mut wanted = self.unhandled.clone();
+        for (create, (node, _)) in &self.by_id {
+            if self.handle(*node).is_none() {
+                wanted.insert(*create, *node);
+            }
+        }
+        wanted.into_values().collect()
     }
 
     /// The id of the object the next entry of the log makes.
@@ -820,24 +857,29 @@ impl State {
             self.swept = durable;
             self.unsynced.retain(|_, create| *create > durable);
             self.unhandled.retain(|create, _| waits(*create, durable));
+            // Named by id in nothing that will be sent again.
+            self.by_id.retain(|_, (_, last)| *last > durable);
         }
-        let unhandled = self.unhandled.keys().next().copied();
+        // The first create that stays: its handle is waited for, or an entry
+        // to be sent still names it by id.
+        let waited = self.unhandled.keys().next();
+        let needed = self.by_id.keys().next();
+        let stays = waited.into_iter().chain(needed).min().copied();
         let serving = &self.serving;
         let boot = self.owned.holder().boot;
         let tree = &mut self.tree;
         let awaited = |stamp: &Stamp| serving.awaits(boot, stamp);
-        self.owned
-            .release(unhandled, awaited, |leaving| match leaving {
-                Leaving::Write {
-                    stamp,
-                    time,
-                    offset,
-                    end,
-                } => Ok(tree.lay_write(stamp.position, stamp.node, time, offset, end)?),
-                Leaving::Read(entry) => {
-                    let (time, change) = entry.change()?;
-                    Ok(tree.lay(entry.stamp.position, entry.stamp.node, time, &change)?)
-                }
-            })
+        self.owned.release(stays, awaited, |leaving| match leaving {
+            Leaving::Write {
+                stamp,
+                time,
+                offset,
+                end,
+            } => Ok(tree.lay_write(stamp.position, stamp.node, time, offset, end)?),
+            Leaving::Read(entry) => {
+                let (time, change) = entry.change()?;
+                Ok(tree.lay(entry.stamp.position, entry.stamp.node, time, &change)?)
+            }
+        })
     }
 }

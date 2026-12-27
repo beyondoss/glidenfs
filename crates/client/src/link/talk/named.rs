@@ -21,6 +21,15 @@ fn objects<'c, 'a>(change: &'c mut Change<'a>) -> [Option<&'c mut Object<'a>>; 2
     }
 }
 
+/// The ids `change` names objects by.
+pub(crate) fn ids(change: &Change<'_>) -> [Option<NodeId>; 2] {
+    let mut change = *change;
+    objects(&mut change).map(|object| match object {
+        Some(Object::Created { id }) => Some(NodeId(id.0)),
+        _ => None,
+    })
+}
+
 /// The handles that stand for the ids in `change`, sent at `at`; none where
 /// the id does. `None`: the entry waits for a create's reply.
 pub(in crate::link) fn handles(

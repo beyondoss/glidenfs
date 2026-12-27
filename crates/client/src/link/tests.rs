@@ -19,6 +19,7 @@ use glidenfs_kernels::ownership::{
     window::{WINDOW, keeps},
 };
 use glidenfs_wire::{
+    attr::{Attr, FileType},
     codec::{Bytes, Xdr},
     owner::{
         self as wire, AdoptArgs, AdoptedOpen, Answer, Applied, Apply, ApplyArgs, FindArgs, Found,
@@ -1447,6 +1448,69 @@ fn a_create_found_nowhere_and_not_sent_again_is_not_waited_for() -> io::Result<(
     far.forgets.store(true, Ordering::Release);
     b.start();
     until("released", || !b.owner.state().awaits_handle(made))
+}
+
+/// A folder made and then named by its id in an entry not yet durable: its
+/// create stays in the ring, so that a second worker of a new boot, whose
+/// memory never had the handle, can still ask for it.
+#[test]
+fn a_create_named_by_id_stays_until_what_names_it_is_durable() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    far.no_sync.store(true, Ordering::Release);
+    let mut a = creating(&far, "kept", 1, 2)?;
+    let root = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    let folder = create(&a, (2, root), 1, wire::New::Folder {})?;
+    let parent = Object::Created { id: Made(folder.0) };
+    let file = create(&a, (2, parent), 2, wire::New::File {})?;
+    let had = handle_of(Made(folder.0));
+    until("handles", || {
+        let state = a.owner.state();
+        state.named(folder).is_some() && state.named(file).is_some()
+    })?;
+    until("applied", || a.owner.progress().applied == Position(2))?;
+    a.link.stop();
+    if let Some(running) = a.running.take() {
+        assert!(matches!(running.join(), Ok(Ended::Stopped)));
+    }
+    // The folder's create is durable, the create in it is not.
+    let synced = Event::Synced { upto: Position(1) };
+    a.owner.event(synced, a.worker.clock())?;
+    assert_eq!(a.owner.first(), Some(Position(1)));
+    let mut b = booted_again(&far, &mut a)?;
+    drop(a);
+    let disk = std::mem::take(&mut b.folder);
+    let memory = b.memory.try_clone()?;
+    drop(b);
+    let mut c = Sandbox::over(&far, 1, 1, memory, disk, 0, Boot(2))?;
+    c.start();
+    until("found", || c.owner.state().named(folder) == Some(had))
+}
+
+/// The second worker of a new boot has a tree with the root and not the folder
+/// an earlier boot logged in: it takes up the log all the same.
+#[test]
+fn a_second_worker_of_a_new_boot_shows_nothing_an_earlier_boot_logged() -> io::Result<()> {
+    let far = Far::new(Faults::default());
+    far.no_sync.store(true, Ordering::Release);
+    let mut a = creating(&far, "unshown", 1, 2)?;
+    let lent = Object::Held {
+        handle: Bytes(&[1; 16]),
+    };
+    create(&a, (2, lent), 1, wire::New::File {})?;
+    let mut b = booted_again(&far, &mut a)?;
+    drop(a);
+    let attr = Attr {
+        kind: FileType::Directory,
+        links: 2,
+        ..Attr::default()
+    };
+    b.owner.state().tree.root(Handle([7; 16]), attr)?;
+    let disk = std::mem::take(&mut b.folder);
+    let memory = b.memory.try_clone()?;
+    drop(b);
+    Sandbox::over(&far, 1, 1, memory, disk, 0, Boot(2)).map(drop)
 }
 
 /// Stop the link of `a` and take its disk to a new boot, whose memory is new.
