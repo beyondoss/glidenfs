@@ -784,7 +784,9 @@ fn unplaced_indexed() {
     check(scenario, &[LOCAL, SERVED]);
 }
 
-/// A holder asks for a folder while a plain move of the one above it runs.
+/// A holder asks for a folder while a plain move of the one above it runs,
+/// also after what the move contended has cooled: the running move alone then
+/// bars the grant.
 #[test]
 fn running_move() {
     let scenario = Scenario {
@@ -794,6 +796,7 @@ fn running_move() {
         long_moves: true,
         asked: 1,
         writes: 1,
+        ticks: 1,
         eager: true,
         ..NOTHING
     };

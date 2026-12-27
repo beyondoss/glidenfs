@@ -1,7 +1,7 @@
 The holder takes the server's word for a create whose handle it never had.
 verus: refused
 tests: a_holder_takes_no_create_as_applied_without_its_handle
-lent: unanswered
+client: link::tests::a_create_find_misses_is_sent_again
 --- a/crates/kernels/src/ownership/holder/keep.rs
 +++ b/crates/kernels/src/ownership/holder/keep.rs
 @@ -41,7 +41,7 @@ pub fn heard(said: Position, durable: Position, unhandled: Option<Position>) ->
