@@ -18,10 +18,7 @@ use crate::{
 };
 use glidenfs_kernels::ownership::{
     Boot, GrantId, Millis, Node, NodeId, OwnerId, Position,
-    holder::{
-        Answer, Call, Clock, Due, Event, Holder, Saved, Tell, gone, heard, log_end, never_named,
-        waits,
-    },
+    holder::{Answer, Call, Clock, Due, Event, Holder, Saved, Tell, gone, heard, log_end, waits},
     window::{Naming, forgets_handle, naming},
 };
 use glidenfs_wire::{
@@ -556,14 +553,6 @@ impl Owner {
 
     /// The server has taken the create at `position` and will never give a
     /// handle for it: it is not waited for.
-    /// FIND knows nothing of these creates and the server has taken them
-    /// (`upto`): none is sent again, so no reply will bring a handle.
-    pub(crate) fn not_found(&self, upto: Position) {
-        let mut state = self.state();
-        let waited = |create: &Position, _: &mut NodeId| !never_named(*create, upto, false);
-        state.unhandled.retain(waited);
-    }
-
     pub(crate) fn unnamed(&self, position: Position) {
         self.state().unhandled.remove(&position);
     }
