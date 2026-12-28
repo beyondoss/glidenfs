@@ -420,11 +420,19 @@ impl Ownership {
         // answers with nothing.
         let mut changed = Vec::new();
         if let Ok(node) = self.lent(caller.owner, number) {
-            let folder = export.volume.folder_at(&export.core, &node)?;
-            changed.push(wire::Changed {
-                fileid: node.last().ok_or(SERVERFAULT)?.0,
-                change: export.core.change_of(folder),
-            });
+            // What is said of the folder never keeps the grant here: the
+            // holder takes a STALE answer to RELEASE for a grant already gone,
+            // and would not give it back again.
+            match export.volume.folder_at(&export.core, &node) {
+                Ok(folder) => changed.push(wire::Changed {
+                    fileid: node.last().ok_or(SERVERFAULT)?.0,
+                    change: export.core.change_of(folder),
+                }),
+                Err(status) => report(format_args!(
+                    "owner {:032x}: grant {} given back, its folder is not where it was lent: status {}",
+                    caller.owner.0, number.0, status.0
+                )),
+            }
         }
         let (reply, effects) = self.step(Event::Release {
             owner: caller.owner,

@@ -1,13 +1,13 @@
 //! A holder that goes away without giving back: its grant ends with its NFS
 //! client's lease and no later. A restarted server's absent owner is in
 //! `adopt`.
-use super::{Calls, Client, Fixture, OWNER, owner};
+use super::{Calls, Client, Fixture, OWNER, encoded, owner};
 use crate::{
     status::{ACCESS, BAD_STATE, DELAY, OK},
-    xdr::Result,
+    xdr::{Output, Result},
 };
 use glidenfs_kernels::ownership::LEASE;
-use glidenfs_wire::owner::{self as wire, Answer};
+use glidenfs_wire::owner::{self as wire, Answer, List, procedure};
 use std::sync::Arc;
 
 /// A holder of the lent folder whose connection then closed.
@@ -111,5 +111,42 @@ fn a_holder_whose_client_rebooted_and_never_came_back_is_ended_with_its_lease() 
     }
     let mut rival = fixture.client(2, b"rival")?;
     assert_eq!(fixture.look_into_lent(&mut rival)?, OK);
+    Ok(())
+}
+
+/// A lent folder that is no longer where it was lent is still given back. An
+/// answer of STALE would be taken for a grant already gone: the holder forgets
+/// it, the server keeps it, and whoever waits for it waits until the holder is
+/// ended.
+#[test]
+fn a_grant_whose_folder_is_gone_is_given_back() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut holder = owner(&fixture, &Arc::default())?;
+    let mut plain = fixture.client(2, b"plain")?;
+    // Somebody looks at the root: from then on `lent` alone is lent.
+    let root = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    assert_eq!(fixture.stat_root(&mut plain)?, DELAY);
+    fixture.release(&mut holder, root)?;
+    let granted = fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    assert_eq!(granted.node.len(), 2);
+
+    std::fs::remove_dir(fixture.root.join("lent")).map_err(|_| BAD_STATE)?;
+
+    assert_eq!(fixture.release(&mut holder, granted.grant)?, 0);
+    let renew = wire::RenewArgs {
+        session: wire::SessionId(holder.session),
+        grants: List::new(vec![granted.grant]).ok_or(BAD_STATE)?,
+    };
+    let mut results = Output::default();
+    let renewed: Answer<wire::Renewed> = fixture.call(
+        &mut holder,
+        procedure::RENEW,
+        &encoded(&renew)?,
+        &mut results,
+    )?;
+    assert!(
+        matches!(renewed, Answer::Done(renewed) if renewed.stale.iter().eq([&granted.grant])),
+        "the server no longer has it"
+    );
     Ok(())
 }
