@@ -13,6 +13,7 @@
 //! the guest kernel may answer without us).
 pub mod cache;
 pub mod fuse;
+mod haltpoll;
 pub mod holder;
 pub mod kept;
 pub mod link;
