@@ -49,9 +49,6 @@ impl Peers {
 /// Who may use one listener (verify/isolation-design.md section 3.1). Only
 /// [`glidenfs_kernels::admission`] turns evidence into a principal.
 pub(super) enum Access {
-    /// RPCSEC_GSS. Each context completes under a principal in the grant
-    /// ([`rpc::krb5i`]); a connection alone proves nothing.
-    Principals,
     /// AUTH_SYS from peers the host attests on this listener's own path.
     /// The server receives the address the connection arrived on and the
     /// transport peer address. The host guarantees that the listener
@@ -64,64 +61,33 @@ pub(super) enum Access {
     Fixture(Peers),
 }
 
-/// The exported names of a Kerberos grant, as a context's source name is
-/// compared with them.
-#[cfg(feature = "krb5i")]
-fn principals(grant: &str) -> io::Result<Vec<Principal>> {
-    Ok(crate::rpc::krb5i::names(grant)?
-        .into_iter()
-        .map(Principal::Gss)
-        .collect())
-}
-
-#[cfg(not(feature = "krb5i"))]
-fn principals(_grant: &str) -> io::Result<Vec<Principal>> {
-    Err(usage())
-}
-
 /// The outcome of admission at accept.
 pub(super) enum Admitted {
     /// No reply bytes, connection closed.
     Refused,
-    /// RPCSEC_GSS: the principal arrives with the first signed RPC.
-    Pending,
     /// The transport peer, attested by the grant.
     As(Arc<Principal>),
 }
 
 impl Access {
-    /// The one flavor this listener's calls may carry: an RPCSEC_GSS listener
-    /// answers every AUTH_SYS call AUTH_TOOWEAK, and the others know no GSS.
-    pub(super) fn flavor(&self) -> Flavor {
-        match self {
-            Self::Principals => Flavor::Gss,
-            Self::Attested(_) => Flavor::Sys,
-            #[cfg(feature = "fixture")]
-            Self::Fixture(_) => Flavor::Sys,
-        }
-    }
-
     /// The principals `grant`, the listener's, admits.
-    pub(super) fn members(&self, grant: &str) -> io::Result<Vec<Principal>> {
+    pub(super) fn members(&self) -> Vec<Principal> {
         match self {
-            Self::Principals => principals(grant),
             Self::Attested(Grant::Attested { peers, .. }) => {
-                Ok(peers.iter().map(|&p| Principal::Peer(p)).collect())
+                peers.iter().map(|&p| Principal::Peer(p)).collect()
             }
-            Self::Attested(Grant::Krb5i { .. }) => Err(usage()),
             #[cfg(feature = "fixture")]
-            Self::Fixture(peers) => Ok(peers
+            Self::Fixture(peers) => peers
                 .addresses()
                 .iter()
                 .map(|&a| Principal::Peer(a.into()))
-                .collect()),
+                .collect(),
         }
     }
 
     /// Admission before any byte is read. A refused peer gets no reply.
     pub(super) fn admit(&self, stream: &TcpStream, peer: SocketAddr) -> Admitted {
         let grant = match self {
-            Self::Principals => return Admitted::Pending,
             Self::Attested(grant) => grant,
             #[cfg(feature = "fixture")]
             Self::Fixture(peers) => {

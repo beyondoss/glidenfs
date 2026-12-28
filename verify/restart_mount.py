@@ -59,11 +59,10 @@ class Guest:
 
 
 @contextmanager
-def guest(name, port, probe, network, step_timeout, krb5i):
+def guest(name, port, probe, network, step_timeout):
     launcher = Path(__file__).with_name("client.sh")
     env = dict(os.environ, TMPDIR="/dev/shm", CACHE_PROFILE="normal", GLIDENFS_RESTART_NET=network)
-    args = ["krb5i", probe] if krb5i else [probe]
-    with subprocess.Popen(["bash", launcher, str(port), name, *args], env=env,
+    with subprocess.Popen(["bash", launcher, str(port), name, probe], env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           start_new_session=True) as process:
         try:
@@ -80,9 +79,9 @@ def guest(name, port, probe, network, step_timeout, krb5i):
                     raise
 
 
-def prepare_clients(stack, port, probe, network="", step_timeout=15, krb5i=False):
-    a = stack.enter_context(guest("client-a", port, probe, network, step_timeout, krb5i))
-    b = stack.enter_context(guest("client-b", port, probe, network, step_timeout, krb5i))
+def prepare_clients(stack, port, probe, network="", step_timeout=15):
+    a = stack.enter_context(guest("client-a", port, probe, network, step_timeout))
+    b = stack.enter_context(guest("client-b", port, probe, network, step_timeout))
     a.step("create")
     b.step("read-exclusive")
     a.step("hold-lock")
@@ -111,23 +110,8 @@ def recover(a, b, observe, inode, start, preserve_marker=False):
     b.unmount()
 
 
-def eligible(snapshot):
-    data = snapshot.read_bytes()
-    require(len(data) == 80 + 2 * 65 and data.startswith(b"GNFSCL04"),
-            "expected two recovery records")
-    records = data[40:-40]
-    first, second = records[:65], records[65:]
-    require(first[:24] < second[:24] and first[32] == second[32] == 1,
-            "expected distinct eligible client owners")
-    return data
-
-
-def verify(base, command, probe, krb5i=False):
-    machine = "nfs/client-a.glidenfs.test@GLIDENFS.TEST" if krb5i else None
-    ports = prepare(base, command, machine)
-    # The kernels initiate their own GSS contexts without the wire clients.
-    wire_ports = () if krb5i else ports
-    snapshot = base / "first/.glidenfs-clients"
+def verify(base, command, probe):
+    ports = prepare(base, command)
     directory = base / "first/v000/d000"
     directory.mkdir()
     path = directory / "shared/first"
@@ -137,17 +121,12 @@ def verify(base, command, probe, krb5i=False):
         return path.stat().st_ino
 
     with ExitStack() as clients:
-        with running(command, wire_ports, crash=True):
-            a, b = prepare_clients(clients, ports[0], probe, krb5i=krb5i)
+        with running(command, ports, crash=True):
+            a, b = prepare_clients(clients, ports[0], probe)
             inode = observe(b"client A creation\n")
-            if krb5i:
-                before = eligible(snapshot)
         start = time.monotonic()
         print("SIGKILL with A's lock held and both clients still mounted", flush=True)
-        if krb5i:
-            require(eligible(snapshot) == before, "recovery snapshot changed at crash")
-            print("Two eligible owners for one machine principal", flush=True)
-        with running(command, wire_ports):
+        with running(command, ports):
             recover(a, b, observe, inode, start)
     print("PASS two Linux kernels, restart under lock, synced held write, conflict, handoff and unmount")
 
@@ -182,12 +161,11 @@ def crash_both(a, server, network):
     return start
 
 
-def glide_restart(binary, probe, backing, network, crash_vm, step_timeout, crash_storage, krb5i):
+def glide_restart(binary, probe, backing, network, crash_vm, step_timeout, crash_storage):
     with socket.socket() as endpoint:
         endpoint.bind(("127.0.0.1", 0))
         port = endpoint.getsockname()[1]
-    env = dict(os.environ, TMPDIR="/dev/shm", GLIDENFS_RESTART="1", GLIDENFS_RESTART_NET=network,
-               GLIDENFS_SIGNED_RESTART="1" if krb5i else "0")
+    env = dict(os.environ, TMPDIR="/dev/shm", GLIDENFS_RESTART="1", GLIDENFS_RESTART_NET=network)
     command = ["bash", Path(__file__).with_name("linux.sh"), str(port), binary, *backing]
     with subprocess.Popen(command, env=env, stdin=subprocess.PIPE if crash_storage else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, start_new_session=True) as child:
@@ -206,7 +184,7 @@ def glide_restart(binary, probe, backing, network, crash_vm, step_timeout, crash
         try:
             server.expect("READY", 100)
             with ExitStack() as clients:
-                a, b = prepare_clients(clients, port, probe, network, step_timeout, krb5i)
+                a, b = prepare_clients(clients, port, probe, network, step_timeout)
                 inode = observe(b"client A creation\n")
                 if crash_storage:
                     start = crash_both(a, server, network)
@@ -251,7 +229,6 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--probe", type=Path, default=Path("target/debug/mount-probe"))
     parser.add_argument("--ephemeral", action="store_true", help="omit --recovery for a negative control")
-    parser.add_argument("--krb5i", action="store_true", help="disposable Kerberos kernel clients")
     parser.add_argument("--direct", action="store_true", help="connect guest NICs over private Unix sockets")
     parser.add_argument("--crash-vm", action="store_true", help="kill the entire NFS guest before journal replay")
     parser.add_argument("--crash-storage", action="store_true", help="persistent.sh coordinates a storage VM cut too")
@@ -283,10 +260,6 @@ if __name__ == "__main__":
     binary = args.binary.resolve(strict=True)
     probe = args.probe.resolve(strict=True)
     command = [binary] if args.ephemeral else [binary, "--recovery"]
-    if args.krb5i:
-        if args.ephemeral or args.glidefs or not os.environ.get("GLIDENFS_GUEST_REALM"):
-            parser.error("use kerberos.sh --restart-mount or --persistent-restart")
-        command.extend(["--krb5i", "nfs/server.glidenfs.test@GLIDENFS.TEST"])
     for file in (binary, probe):
         print("SHA-256", hashlib.sha256(file.read_bytes()).hexdigest(), file, flush=True)
     try:
@@ -296,9 +269,9 @@ if __name__ == "__main__":
                 network = stack.enter_context(tempfile.TemporaryDirectory(
                     dir="/dev/shm", prefix="glidenfs-link.")) if args.direct else ""
                 glide_restart(binary, probe, storage, network, args.crash_vm,
-                              90 if args.diagnose_io else 15, args.crash_storage, args.krb5i)
+                              90 if args.diagnose_io else 15, args.crash_storage)
         else:
             with tempfile.TemporaryDirectory(prefix="restart-mount.", dir="target") as private:
-                verify(Path(private), command, probe, args.krb5i)
+                verify(Path(private), command, probe)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         raise SystemExit(f"FAIL {error}") from error

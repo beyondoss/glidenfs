@@ -1,17 +1,12 @@
 //! One export under supervision: the kernel's state for it and the things its
 //! actions are done to. Every event goes through [`Tenant::handle`].
-use super::{
-    cgroup::Cell,
-    handed::Volume,
-    launcher::Name,
-    process::{Process, persist_confined},
-};
+use super::{cgroup::Cell, handed::Volume, launcher::Name, process::Process};
 use crate::{report::report, server::say};
 use glidenfs_kernels::supervise::{
     Action, End, Event, Export, Phase, delay_ms, new, step, stopped,
 };
 use rustix::process::Signal;
-use std::{ffi::OsString, io, net::TcpListener, path::PathBuf, sync::Arc, thread};
+use std::{ffi::OsString, io, net::TcpListener, path::PathBuf};
 
 /// What one export is, apart from what it is started with.
 pub(super) struct Identity {
@@ -36,18 +31,12 @@ pub(super) struct Tenant {
     args: Vec<OsString>,
     /// Held until shutdown or giving up, so a restart never refuses a client.
     listener: Option<TcpListener>,
-    volume: Arc<Volume>,
+    volume: Volume,
     cell: Option<Cell>,
     pub(super) state: Export,
     pub(super) process: Option<Process>,
-    /// The supervisor's own marker write, off its loop.
-    persisting: Option<thread::JoinHandle<io::Result<()>>>,
     /// The server identity its process reported.
     pub(super) identity: Option<String>,
-    /// A revocation command has no answer yet.
-    pub(super) asked: bool,
-    /// The last answer the controller got.
-    answered: Option<bool>,
     memory_kills: u64,
     /// Its last process ended because its open helper was gone.
     helper_gone: bool,
@@ -80,14 +69,11 @@ impl Tenant {
             data,
             args,
             listener: Some(listener),
-            volume: Arc::new(volume),
+            volume,
             cell,
             state: new(restored),
             process: None,
-            persisting: None,
             identity: None,
-            asked: false,
-            answered: None,
             memory_kills: memory_kills.unwrap_or(0),
             helper_gone: false,
             failed: false,
@@ -97,7 +83,7 @@ impl Tenant {
 
     /// Nothing runs for this export.
     pub(super) fn idle(&self) -> bool {
-        self.process.is_none() && self.persisting.is_none()
+        self.process.is_none()
     }
 
     /// How the export was left, once it has stopped and nothing runs for it.
@@ -153,7 +139,6 @@ impl Tenant {
                 self.signal(Signal::KILL);
                 Ok(())
             }
-            Action::Persist => self.persist(now),
             Action::GiveUp => {
                 self.listener = None;
                 report(format_args!(
@@ -168,27 +153,7 @@ impl Tenant {
                 ));
                 say(format_args!("DOWN {}", self.shown()))
             }
-            Action::Answer { revoked } => {
-                if self.state.phase == Phase::GaveUp {
-                    // An export that cannot be revoked durably stays shut.
-                    self.listener = None;
-                }
-                // A process may have answered for this command already.
-                if self.asked {
-                    self.answer(revoked)
-                } else {
-                    Ok(())
-                }
-            }
         }
-    }
-
-    /// Tell the controller how a revocation ended.
-    pub(super) fn answer(&mut self, revoked: bool) -> io::Result<()> {
-        self.asked = false;
-        self.answered = Some(revoked);
-        let word = if revoked { "REVOKED" } else { "REVOKE_FAILED" };
-        say(format_args!("{word} {}", self.shown()))
     }
 
     /// How the lines about this export name it.
@@ -198,11 +163,6 @@ impl Tenant {
         } else {
             self.port.to_string()
         }
-    }
-
-    /// The export is durably revoked and the controller was told.
-    pub(super) fn revoked(&self) -> bool {
-        self.answered == Some(true)
     }
 
     pub(super) fn signal(&self, signal: Signal) {
@@ -250,43 +210,8 @@ impl Tenant {
         }
     }
 
-    fn persist(&mut self, now: u64) -> io::Result<()> {
-        let volume = Arc::clone(&self.volume);
-        // A slow sync must not hold up the other exports.
-        let port = self.port;
-        let cell = self.cell.clone();
-        let write = move || match &*volume {
-            #[cfg(any(test, feature = "fixture"))]
-            Volume::Path(directory) => directory.persist(),
-            Volume::Handed(handed) => {
-                report(format_args!(
-                    "export {port}: a confined process writes its marker"
-                ));
-                persist_confined(handed, cell.as_ref())
-            }
-        };
-        match thread::Builder::new().spawn(write) {
-            Ok(writer) => {
-                self.persisting = Some(writer);
-                Ok(())
-            }
-            Err(e) => {
-                report(format_args!("export {}: revoking: {e}", self.port));
-                self.handle(Event::Persisted { durable: false }, now)
-            }
-        }
-    }
-
-    /// Collect a finished marker write and a finished process.
+    /// Collect a finished process.
     pub(super) fn settle(&mut self, now: u64) -> io::Result<()> {
-        if let Some(writer) = self.persisting.take_if(|w| w.is_finished()) {
-            let written = crate::report::joined("revocation", writer.join()).and_then(|r| r);
-            if let Err(e) = &written {
-                report(format_args!("export {}: revoking: {e}", self.port));
-            }
-            let durable = written.is_ok();
-            self.handle(Event::Persisted { durable }, now)?;
-        }
         let Some(process) = self.process.as_mut().filter(|p| p.closed) else {
             return Ok(());
         };

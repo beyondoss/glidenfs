@@ -3,19 +3,10 @@
 use super::usage;
 use std::io;
 
-/// The longest `REVOKE <port>` line: seven bytes of verb, five of port.
-const REVOKE_MAX: usize = 12;
-
 /// A line under construction, of at most `max` bytes.
 pub(crate) struct Commands {
     line: Vec<u8>,
     max: usize,
-}
-
-impl Default for Commands {
-    fn default() -> Self {
-        Self::longest(REVOKE_MAX)
-    }
 }
 
 impl Commands {
@@ -46,13 +37,4 @@ impl Commands {
         }
         Ok(())
     }
-}
-
-/// The port of a `REVOKE <port>` line. Any other line is a broken controller.
-pub(crate) fn revoked_port(line: &[u8]) -> io::Result<u16> {
-    line.strip_prefix(b"REVOKE ")
-        .filter(|_| line.len() <= REVOKE_MAX)
-        .and_then(|s| std::str::from_utf8(s).ok())
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(usage)
 }

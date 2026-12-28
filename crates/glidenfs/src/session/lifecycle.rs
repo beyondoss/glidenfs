@@ -3,8 +3,7 @@
 //! running; State's clock is moved by the test.
 use super::*;
 use crate::status::{
-    BAD_SESSION, CONN_NOT_BOUND_TO_SESSION, DELAY, FALSE_RETRY, INVAL, MISORDERED, NO_SPACE,
-    NOTSUPP, STALE_CLIENT,
+    BAD_SESSION, CONN_NOT_BOUND_TO_SESSION, DELAY, FALSE_RETRY, MISORDERED, NO_SPACE, STALE_CLIENT,
 };
 use crate::{
     core::{Admission, Running},
@@ -139,32 +138,6 @@ fn refusal_of(admission: Admission) -> Option<Status> {
         Admission::Refused(status) => Some(status),
         _ => None,
     }
-}
-
-// Kept: its NOTSUPP arm needs an integrity-protected (krb5i) connection, which the in-process harness lacks; the INVAL arm is nfs::tests::lifecycle_wire::cl_ssv_requires_both_algorithm_lists_and_a_window.
-#[test]
-fn ssv_requires_both_algorithm_lists_and_a_window_even_with_integrity() -> Result<()> {
-    for (hashes, ciphers, window) in [(0, 1, 4), (1, 0, 4), (1, 1, 0), (1, 1, 4)] {
-        let mut args = Output::default();
-        args.words(&[2, 0, 0]);
-        for count in [hashes, ciphers] {
-            args.word(count);
-            if count == 1 {
-                args.opaque(&[6, 1, 42])?;
-            }
-        }
-        args.words(&[window, 0]); // zero requested handles is legal
-        let mut x = Input(&args.0);
-        let offer = StateProtection::read(&mut x)?;
-        x.end()?;
-        if hashes == 0 || ciphers == 0 || window == 0 {
-            assert_eq!(offer.validate(true), Err(INVAL));
-        } else {
-            // Structural validation succeeded. Negotiation remains unsupported.
-            assert_eq!(offer.validate(true), Err(NOTSUPP));
-        }
-    }
-    Ok(())
 }
 
 // Kept: its //= type=test annotation is the Duvet grant link verify/duvet/test_audit.py and evidence.py GRANT_TESTS pin by name; its wire twin is nfs::tests::lifecycle_wire::cs_a_session_declines_persistence_even_when_requested.

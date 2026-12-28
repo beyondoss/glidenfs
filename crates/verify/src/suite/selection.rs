@@ -86,7 +86,6 @@ pub(super) fn route(id: &str) -> Result<String, String> {
         ("utf8", UTF8),
         ("identity", IDENTITY),
         ("callbacks", CALLBACKS),
-        ("callback-parameters", CALLBACK_PARAMETERS),
         ("binding", BINDING),
         ("protection", PROTECTION),
     ] {

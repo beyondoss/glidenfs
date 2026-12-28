@@ -30,7 +30,7 @@ pub struct Credentials {
     pub groups: Vec<u32>,
 }
 
-/// What the RPC header claimed. A Kerberos call claims no ids.
+/// What the RPC header claimed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Wire<'a> {
     /// AUTH_NONE, or a flavor without ids.
@@ -62,8 +62,6 @@ pub struct Policy {
 pub enum Refusal {
     /// The uid or primary gid is outside the export's window.
     Unmapped,
-    /// A Kerberos principal on an export without a forced identity.
-    NeedsForced,
 }
 
 /// Whether the export has this id.
@@ -91,15 +89,14 @@ pub open spec fn kept(groups: Seq<u32>, window: u32, squash: bool) -> Seq<u32>
 }
 
 /// The ids chosen before squash and window: forced, else the wire's for an
-/// attested peer. A Kerberos principal has none of its own.
-pub open spec fn source(policy: Policy, principal: Principal, wire: Wire) -> Option<(u32, u32, Seq<u32>)> {
+/// attested peer.
+pub open spec fn source(policy: Policy, principal: Principal, wire: Wire) -> (u32, u32, Seq<u32>) {
     match policy.forced {
-        Some(forced) => Some((forced.uid, forced.gid, forced.groups@)),
+        Some(forced) => (forced.uid, forced.gid, forced.groups@),
         None => match principal {
-            Principal::Gss(_) => None,
             Principal::Peer(_) => match wire {
-                Wire::Anonymous => Some((NOBODY, NOBODY, Seq::<u32>::empty())),
-                Wire::Sys { uid, gid, groups } => Some((uid, gid, groups@)),
+                Wire::Anonymous => (NOBODY, NOBODY, Seq::<u32>::empty()),
+                Wire::Sys { uid, gid, groups } => (uid, gid, groups@),
             },
         },
     }
@@ -164,7 +161,7 @@ pub fn lends(policy: &Policy) -> (r: bool)
             #![trigger source(*policy, Principal::Peer(0), Wire::Sys { uid, gid, groups })]
             squashed(uid, policy.root_squash) == uid && squashed(gid, policy.root_squash) == gid
                 && source(*policy, Principal::Peer(0), Wire::Sys { uid, gid, groups })
-                == Some((uid, gid, groups@)),
+                == (uid, gid, groups@),
 {
     !policy.root_squash && policy.forced.is_none()
 }
@@ -212,19 +209,17 @@ fn supplementary(groups: &[u32], window: u32, squash: bool) -> (out: Vec<u32>)
 pub fn credentials(policy: &Policy, principal: &Principal, wire: Wire<'_>) -> (r: Result<Credentials, Refusal>)
     ensures
         // The verdict is this function of the three arguments alone.
-        match source(*policy, *principal, wire) {
-            None => r == Err::<Credentials, Refusal>(Refusal::NeedsForced),
-            Some((uid, gid, groups)) => {
-                let uid = squashed(uid, policy.root_squash);
-                let gid = squashed(gid, policy.root_squash);
-                if mapped(uid, policy.window) && mapped(gid, policy.window) {
-                    r matches Ok(c) && c.uid == uid && c.gid == gid
-                        && c.groups@ == kept(groups, policy.window, policy.root_squash)
-                } else {
-                    r == Err::<Credentials, Refusal>(Refusal::Unmapped)
-                }
-            },
-        },
+        ({
+            let (uid, gid, groups) = source(*policy, *principal, wire);
+            let uid = squashed(uid, policy.root_squash);
+            let gid = squashed(gid, policy.root_squash);
+            if mapped(uid, policy.window) && mapped(gid, policy.window) {
+                r matches Ok(c) && c.uid == uid && c.gid == gid
+                    && c.groups@ == kept(groups, policy.window, policy.root_squash)
+            } else {
+                r == Err::<Credentials, Refusal>(Refusal::Unmapped)
+            }
+        }),
         // Nothing outside the window, so never the private id or -1.
         r matches Ok(c) ==> mapped(c.uid, policy.window) && mapped(c.gid, policy.window)
             && forall|g: u32| #[trigger] c.groups@.contains(g) ==> mapped(g, policy.window),
@@ -234,17 +229,17 @@ pub fn credentials(policy: &Policy, principal: &Principal, wire: Wire<'_>) -> (r
         r matches Ok(c) ==> (policy.forced matches Some(f) ==> c.uid == squashed(f.uid, policy.root_squash)
             && c.gid == squashed(f.gid, policy.root_squash)
             && c.groups@ == kept(f.groups@, policy.window, policy.root_squash)),
-        // Kerberos needs a forced identity.
-        principal is Gss && policy.forced is None ==> r == Err::<Credentials, Refusal>(Refusal::NeedsForced),
         // Only out-of-window groups are dropped.
-        r matches Ok(c) ==> (source(*policy, *principal, wire) matches Some((_, _, groups)) ==>
+        r matches Ok(c) ==> ({
+            let groups = source(*policy, *principal, wire).2;
             forall|i: int| 0 <= i < groups.len()
                 && mapped(squashed(#[trigger] groups[i], policy.root_squash), policy.window)
-                ==> c.groups@.contains(squashed(groups[i], policy.root_squash))),
+                ==> c.groups@.contains(squashed(groups[i], policy.root_squash))
+        }),
         // Completeness: every in-window AUTH_SYS credential of an attested peer
         // on an unforced export is accepted unchanged, root included unless
         // the export squashes it.
-        (policy.forced is None && principal is Peer) ==> (wire matches Wire::Sys { uid, gid, groups } ==>
+        policy.forced is None ==> (wire matches Wire::Sys { uid, gid, groups } ==>
             (mapped(uid, policy.window) && mapped(gid, policy.window)
                 && (forall|i: int| 0 <= i < groups@.len() ==> mapped(#[trigger] groups@[i], policy.window))
                 && (policy.root_squash ==> uid != 0 && gid != 0 && !groups@.contains(0)))
@@ -255,7 +250,6 @@ pub fn credentials(policy: &Policy, principal: &Principal, wire: Wire<'_>) -> (r
     let (uid, gid, groups) = match forced {
         Some(forced) => (forced.uid, forced.gid, forced.groups.as_slice()),
         None => match principal {
-            Principal::Gss(_) => return Err(Refusal::NeedsForced),
             Principal::Peer(_) => match wire {
                 Wire::Anonymous => (NOBODY, NOBODY, none),
                 Wire::Sys { uid, gid, groups } => (uid, gid, groups),

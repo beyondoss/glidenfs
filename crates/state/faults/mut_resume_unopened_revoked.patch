@@ -3,7 +3,7 @@ client stays eligible to reclaim while another takes its lock.
 model: resume-unreadable
 red: no state lost without a record
 red: what is revoked has no file
-krb5: wirefx resume::an_open_that_cannot_be_made_again_leaves_its_lock_to_be_reclaimed
+binary: wirefx resume::an_open_that_cannot_be_made_again_leaves_its_lock_to_be_reclaimed
 --- a/crates/state/src/image.rs
 +++ b/crates/state/src/image.rs
 @@ -343,7 +343,9 @@

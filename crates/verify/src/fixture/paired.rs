@@ -11,7 +11,7 @@ pub(super) fn launch(
     glide: Option<&Path>,
     socket: Option<&Path>,
 ) -> Result<Service> {
-    launch_as(dir, name, bin, glide, socket, wire::Auth::Sys)
+    launch_as(dir, name, bin, glide, socket)
 }
 
 pub(super) fn launch_as(
@@ -20,12 +20,11 @@ pub(super) fn launch_as(
     bin: Option<&Path>,
     glide: Option<&Path>,
     socket: Option<&Path>,
-    auth: wire::Auth,
 ) -> Result<Service> {
     let instance = dir.join(name);
     fs::create_dir(&instance)?;
     let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
-    let cmd = guest_command(addr, bin, glide, socket, auth)?;
+    let cmd = guest_command(addr, bin, glide, socket)?;
     println!("Starting {name}");
     Service::start(&instance, cmd, addr, "READY")
 }
@@ -34,17 +33,12 @@ fn guest_command(
     bin: Option<&Path>,
     glide: Option<&Path>,
     socket: Option<&Path>,
-    auth: wire::Auth,
 ) -> Result<Command> {
     let mut cmd = Command::new("bash");
     cmd.arg(workspace().join("verify/linux.sh").canonicalize()?)
         .arg(addr.port().to_string())
         .env_remove("SUITE_DIR");
-    match auth {
-        wire::Auth::Sys => cmd.env_remove("GLIDENFS_GUEST_SIGNED_LOAD"),
-        #[cfg(feature = "krb5i")]
-        wire::Auth::Krb5i => cmd.env("GLIDENFS_GUEST_SIGNED_LOAD", "1"),
-    };
+
     cmd.arg(bin.unwrap_or_else(|| Path::new("")));
     if let Some(glide) = glide {
         cmd.arg(glide);
@@ -171,62 +165,31 @@ fn run_shared(dir: &Path, bin: &Path, glide: &Path) -> Result<()> {
 fn ext4_pair_two_exports(
     run: impl Fn(&mut Service, SocketAddr, &Path, wire::Peer, u64, &mut File, &str) -> Result<()>,
 ) -> Result<()> {
-    ext4_pair_on(
-        true,
-        wire::Auth::Sys,
-        |server, second, dir, peer, nonce, log, expected| {
-            run(
-                server,
-                second.ok_or("no second export")?,
-                dir,
-                peer,
-                nonce,
-                log,
-                expected,
-            )
-        },
-    )
+    ext4_pair_on(true, |server, second, dir, peer, nonce, log, expected| {
+        run(
+            server,
+            second.ok_or("no second export")?,
+            dir,
+            peer,
+            nonce,
+            log,
+            expected,
+        )
+    })
 }
 
 #[cfg(test)]
 fn ext4_pair(
     run: impl Fn(&mut Service, &Path, wire::Peer, u64, &mut File, &str) -> Result<()>,
 ) -> Result<()> {
-    ext4_pair_on(
-        false,
-        wire::Auth::Sys,
-        |server, _, dir, peer, nonce, log, expected| run(server, dir, peer, nonce, log, expected),
-    )
-}
-
-/// `ext4_pair_two_exports` with both peers on RPCSEC_GSS krb5i: GlideNFS grants alice and bob on each
-/// export, Linux nfsd authenticates them through gssproxy (which gives it each principal). Run under verify/kerberos.sh with
-/// `KRB5CCNAME=$GLIDENFS_CCACHE_COLLECTION` (verify/EVIDENCE.md "Two principals").
-#[cfg(all(test, feature = "krb5i"))]
-fn ext4_pair_krb5(
-    run: impl Fn(&mut Service, SocketAddr, &Path, wire::Peer, u64, &mut File, &str) -> Result<()>,
-) -> Result<()> {
-    ext4_pair_on(
-        true,
-        wire::Auth::Krb5i,
-        |server, second, dir, peer, nonce, log, expected| {
-            run(
-                server,
-                second.ok_or("no second export")?,
-                dir,
-                peer,
-                nonce,
-                log,
-                expected,
-            )
-        },
-    )
+    ext4_pair_on(false, |server, _, dir, peer, nonce, log, expected| {
+        run(server, dir, peer, nonce, log, expected)
+    })
 }
 
 #[cfg(test)]
 fn ext4_pair_on(
     two_exports: bool,
-    auth: wire::Auth,
     run: impl Fn(
         &mut Service,
         Option<SocketAddr>,
@@ -243,7 +206,7 @@ fn ext4_pair_on(
             fs::create_dir(&dir)?;
             let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
             let second = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
-            let mut cmd = guest_command(addr, exe, None, None, auth)?;
+            let mut cmd = guest_command(addr, exe, None, None)?;
             cmd.env("GLIDENFS_SECOND_EXPORT_PORT", second.port().to_string());
             println!("Starting {name} with two exports");
             (Service::start(&dir, cmd, addr, "READY")?, Some(second))
@@ -474,24 +437,6 @@ fn live_ext4_sessions_exports() -> Result<()> {
     })
 }
 
-#[cfg(feature = "krb5i")]
-#[test]
-#[ignore = "requires KVM, a trusted CANDIDATE and the realm of verify/kerberos.sh"]
-fn live_ext4_sessions_principals() -> Result<()> {
-    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
-    ext4_pair_krb5(|server, _, dir, peer, nonce, _, _| {
-        wire::sessions_rows::principals::check(
-            "sessions_principals",
-            (link(server)?, File::create_new(dir.join("client.wire"))?),
-            nonce,
-            peer,
-            &build,
-            dir,
-        )?;
-        Ok(())
-    })
-}
-
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_io_recovery() -> Result<()> {
@@ -530,46 +475,6 @@ fn live_ext4_locking() -> Result<()> {
     })
 }
 
-#[cfg(feature = "krb5i")]
-#[test]
-#[ignore = "requires KVM, a trusted CANDIDATE and the realm of verify/kerberos.sh"]
-fn live_ext4_identity() -> Result<()> {
-    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
-    ext4_pair_krb5(|server, second, dir, peer, nonce, _, _| {
-        wire::identity_rows::check(
-            [
-                (link(server)?, File::create_new(dir.join("client.wire"))?),
-                (
-                    connect(&second)?,
-                    File::create_new(dir.join("client-b.wire"))?,
-                ),
-            ],
-            nonce,
-            peer,
-            &build,
-            dir,
-        )?;
-        Ok(())
-    })
-}
-
-#[cfg(feature = "krb5i")]
-#[test]
-#[ignore = "requires KVM, a trusted CANDIDATE and the realm of verify/kerberos.sh"]
-fn live_ext4_machine() -> Result<()> {
-    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
-    ext4_pair_krb5(|server, _, dir, peer, nonce, _, _| {
-        wire::machine_rows::check(
-            (link(server)?, File::create_new(dir.join("client.wire"))?),
-            nonce,
-            peer,
-            &build,
-            dir,
-        )?;
-        Ok(())
-    })
-}
-
 /// A guest whose server the case can stop and start (`linux/rows-restart`), with the same
 /// witnesses as `ext4_pair`.
 #[cfg(test)]
@@ -580,7 +485,7 @@ fn ext4_restart_pair(
         let dir = base.join(name);
         fs::create_dir(&dir)?;
         let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
-        let mut cmd = guest_command(addr, exe, None, None, wire::Auth::Sys)?;
+        let mut cmd = guest_command(addr, exe, None, None)?;
         cmd.env("GLIDENFS_ROWS_RESTART", "1");
         let mut server = Service::start(&dir, cmd, addr, "READY")?;
         let model = dir.join("model");
@@ -1125,37 +1030,6 @@ fn live_ext4_remainder_courtesy() -> Result<()> {
 
 #[test]
 #[ignore = "requires KVM and a trusted CANDIDATE"]
-fn live_ext4_remainder_cbparms() -> Result<()> {
-    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
-    ext4_pair(|server, dir, peer, nonce, _, _| {
-        wire::remainder_rows::check_callback_parameters(
-            (link(server)?, File::create_new(dir.join("client.wire"))?),
-            "remainder_cbparms",
-            nonce,
-            (peer, &build, dir),
-        )?;
-        Ok(())
-    })
-}
-
-#[cfg(feature = "krb5i")]
-#[test]
-#[ignore = "requires KVM, a trusted CANDIDATE and the realm of verify/kerberos.sh"]
-fn live_ext4_remainder_principals() -> Result<()> {
-    let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
-    ext4_pair_krb5(|server, _, dir, peer, nonce, _, _| {
-        wire::remainder_rows::check_principals(
-            (link(server)?, File::create_new(dir.join("client.wire"))?),
-            "remainder_principals",
-            nonce,
-            (peer, &build, dir),
-        )?;
-        Ok(())
-    })
-}
-
-#[test]
-#[ignore = "requires KVM and a trusted CANDIDATE"]
 fn live_ext4_remainder_programs() -> Result<()> {
     let build = digest(Path::new(&std::env::var("CANDIDATE")?))?;
     ext4_pair(|server, dir, peer, nonce, _, _| {
@@ -1193,7 +1067,7 @@ fn live_ext4_commit_budget() -> Result<()> {
         let dir = base.join(name);
         fs::create_dir(&dir)?;
         let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
-        let mut cmd = guest_command(addr, exe, None, None, wire::Auth::Sys)?;
+        let mut cmd = guest_command(addr, exe, None, None)?;
         cmd.env("GLIDENFS_TRACE_BUDGET", "1")
             .env("GLIDENFS_BUDGET_TRIAL", nonce.to_string());
         let mut server = Service::start(&dir, cmd, addr, "READY")?;

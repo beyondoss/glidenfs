@@ -146,8 +146,6 @@ pub(super) fn send_call_io(stream: &mut TcpStream, req: &[u8]) -> std::io::Resul
 }
 
 pub(super) enum Channel<'a> {
-    #[cfg(feature = "krb5i")]
-    Signed(Box<super::integrity::Client<'a>>),
     Live {
         stream: &'a mut TcpStream,
         capture: &'a mut dyn Write,
@@ -173,8 +171,6 @@ impl Channel<'_> {
 
     pub(super) fn send(&mut self, req: &[u8]) -> Result<Vec<u8>> {
         match self {
-            #[cfg(feature = "krb5i")]
-            Self::Signed(_) => Err("raw RPC unavailable on signed channel".into()),
             Self::Live { stream, capture } => {
                 write_frame(*capture, req, 0)?;
                 send_call(stream, req).map_err(|e| format!("sending RPC call: {e}"))?;
@@ -198,8 +194,6 @@ impl Channel<'_> {
 
     pub(super) fn finish(self) -> Result<()> {
         match self {
-            #[cfg(feature = "krb5i")]
-            Self::Signed(mut client) => client.destroy(),
             Self::Live { capture, .. } => capture.flush().map_err(io),
             Self::Replay { capture, pending } => ensure(
                 pending.is_none() && capture.read(&mut [0]).map_err(io)? == 0,

@@ -19,7 +19,7 @@ import steps as steps_module
 from commit_range import retry_within_window
 from upstream import outcomes
 
-FEATURES = ["--locked", "--workspace", "--features", "glidenfs/krb5i,glidenfs/fixture,glidenfs-verify/krb5i"]
+FEATURES = ["--locked", "--workspace", "--features", "glidenfs/fixture"]
 REPLAY = "glidenfs-kernels::session_replay_model replay_holds"
 SHARE = "glidenfs-kernels::share all_base_masks_and_two_prior_reservations"
 ERROR_SET = "glidenfs-kernels::commit storage_failures_stay_within_commit_errors"
@@ -608,8 +608,8 @@ def collect(root, out, run, src, data, steps):
         require(table == (src / "verify/fixtures/share-status.in").read_text(), "stale share table")
         # `--workspace --features pkg/feature` leaves the server binary without its features
         # (the guest would refuse the trusted loopback fixture, D6): name each package.
-        execute("build.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs-verify", "--features", "krb5i")
-        execute("build-server.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs", "--features", "krb5i,fixture")
+        execute("build.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs-verify")
+        execute("build-server.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs", "--features", "fixture")
         # Live steps run the candidate as it ships: verify/linux.sh boots it behind this.
         execute("build-prepare.log", "cargo", "build", "--locked", "--release", "-p", "glidenfs-prepare")
         shutil.copy(target / "release/glidenfs-prepare", run / "prepare")
@@ -656,10 +656,12 @@ def collect(root, out, run, src, data, steps):
 
     @steps("rust")
     def rust():
-        # The glidenfs/krb5i tests acquire real GSS contexts: run them in the private
-        # realm. kdb5_util and krb5kdc live in /usr/sbin, absent from a non-login PATH.
+        # The tests' private trees rely on umask 077; the target's own tmp is made first and
+        # stays open, since mount tests walk it as other ids. Some tools they call live in
+        # /usr/sbin, absent from a non-login PATH.
         try:
-            execute("rust.log", "bash", "verify/kerberos.sh", "cargo", "nextest", "run", *FEATURES, "--user-config-file", "none",
+            execute("rust.log", "bash", "-c", 'mkdir -p "${CARGO_TARGET_DIR:-target}/tmp"; umask 077; exec "$@"', "tests",
+                    "cargo", "nextest", "run", *FEATURES, "--user-config-file", "none",
                     "--config-file", "verify/duvet/nextest.toml", "-P", "evidence", "-j", "4",
                     PATH=env["PATH"] + os.pathsep + "/usr/sbin")
         finally:
@@ -680,7 +682,7 @@ def collect(root, out, run, src, data, steps):
                       CARGO_TARGET_DIR=str(src / "verus-target"), RUSTFLAGS="")
         data["verus"] = proofs(raw)
 
-    def live_case(name, key, *, paired_capture, realm=False):
+    def live_case(name, key, *, paired_capture):
         @steps(name)
         def case():
             tests[key] = "INCOMPLETE"
@@ -688,12 +690,6 @@ def collect(root, out, run, src, data, steps):
             log = test.split("::")[-1]
             command = [binaries[suite], test, "--exact", "--ignored", "--nocapture", "--test-threads=1"]
             overrides = {"CANDIDATE": str(server)}
-            if realm:
-                # Two principals (verify/EVIDENCE.md): a private realm whose ticket collection holds both,
-                # which the recorder reads by name. kdb5_util and krb5kdc live in /usr/sbin.
-                command = ["bash", "verify/kerberos.sh", "bash", "-c",
-                           'KRB5CCNAME=$GLIDENFS_CCACHE_COLLECTION exec "$@"', "realm", *command]
-                overrides["PATH"] = env["PATH"] + os.pathsep + "/usr/sbin"
             text = execute(log, *command, **overrides)
             require("test result: ok. 1 passed; 0 failed; 0 ignored;" in text, f"did not run {test}")
             if paired_capture:
@@ -705,7 +701,7 @@ def collect(root, out, run, src, data, steps):
 
     live_case("two_restarts", RECOVERY, paired_capture=False)
     for case in sorted(LIVE_CASES - {"commit_tags"}):
-        live_case("live_ext4_" + case, LIVE + case, paired_capture=True, realm=case in rowev.realm_cases())
+        live_case("live_ext4_" + case, LIVE + case, paired_capture=True)
 
     def row_family(family):
         @steps("rows_" + family)

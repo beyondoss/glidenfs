@@ -28,12 +28,12 @@ pub enum PortPolicy {
 
 /// Whether calls of `flavor` from `port` are admitted. The port vouches only
 /// for the uid an AUTH_SYS body claims: a privileged one says a privileged
-/// process on the peer wrote it. RPCSEC_GSS proves who calls by itself.
-pub fn port_admission(policy: PortPolicy, flavor: Flavor, port: u16) -> (admitted: bool)
-    ensures admitted == (policy is Any || flavor is Gss || port < PRIVILEGED_PORTS),
+/// process on the peer wrote it.
+pub fn port_admission(policy: PortPolicy, _flavor: Flavor, port: u16) -> (admitted: bool)
+    ensures admitted == (policy is Any || port < PRIVILEGED_PORTS),
 {
     let privileged = port < PRIVILEGED_PORTS;
-    matches!(policy, PortPolicy::Any) || matches!(flavor, Flavor::Gss) || privileged
+    matches!(policy, PortPolicy::Any) || privileged
 }
 
 /// Who holds a range of host ids.

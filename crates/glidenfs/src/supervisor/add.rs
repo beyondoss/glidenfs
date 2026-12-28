@@ -8,11 +8,9 @@ use super::{
     tenant::{Identity, Tenant},
 };
 use crate::server::child::RESUME;
-#[cfg(any(test, feature = "fixture"))]
-use crate::server::revocation::Directory;
 use crate::{
     report::report,
-    server::{self, Flags, owned::Settings, say},
+    server::{self, Flags, say},
 };
 use glidenfs_kernels::supervise::Phase;
 use std::{
@@ -45,7 +43,6 @@ impl Terms {
     /// in for its folder; without it only a fixture build serves.
     pub(super) fn tenant(
         &self,
-        flags: &Flags<'_>,
         group: &server::Group<'_>,
         handed: Option<Handed>,
         restored: bool,
@@ -58,21 +55,12 @@ impl Terms {
         ];
         let (mut volume, data) = match handed {
             Some(handed) => {
-                let settings = handed.settings.to_str().ok_or_else(server::usage)?;
-                if flags.kerberos() && !Settings::parse(settings)?.forces_identity() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "a Kerberos export needs identity=UID:GID[:GID,...]",
-                    ));
-                }
+                handed.settings.to_str().ok_or_else(server::usage)?;
                 asked_with.push(handed.settings.clone());
                 (Volume::Handed(handed), group.root.join("v000"))
             }
             #[cfg(any(test, feature = "fixture"))]
-            None => (
-                Volume::Path(Directory::open(group.root)?),
-                group.root.join("v000").canonicalize()?,
-            ),
+            None => (Volume::Path, group.root.join("v000").canonicalize()?),
             #[cfg(not(any(test, feature = "fixture")))]
             None => return Err(server::handed_only()),
         };
@@ -250,20 +238,13 @@ impl Supervisor {
                 crate::invalid("another export serves this folder"),
             ));
         }
-        #[cfg(any(test, feature = "fixture"))]
-        if handed.is_none() {
-            let marker = Directory::open(&root).map_err(invalid)?;
-            if marker.revoked().map_err(invalid)? {
-                return Err((Refusal::Revoked, io::Error::other("it is revoked")));
-            }
-        }
         let listener = match listener {
             Some(listener) => listener,
             // The address is free or it is not: a running server does not wait.
             None => TcpListener::bind(add.name).map_err(|e| (Refusal::Listen, e))?,
         };
         self.terms
-            .tenant(&flags, &group, handed, add.restored, add.resume, listener)
+            .tenant(&group, handed, add.restored, add.resume, listener)
             .map_err(invalid)
     }
 }

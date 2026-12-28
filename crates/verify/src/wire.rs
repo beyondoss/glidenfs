@@ -24,8 +24,6 @@ mod conformance;
 pub(crate) mod evidence;
 #[cfg(test)]
 pub(crate) use evidence::Stop;
-#[cfg(all(test, feature = "krb5i"))]
-pub(crate) mod identity_rows;
 #[cfg(test)]
 pub(crate) mod io_recovery_rows;
 #[cfg(test)]
@@ -40,11 +38,7 @@ pub(crate) mod sessions_rows;
 pub(crate) mod state_rows;
 #[cfg(test)]
 pub(crate) use conformance::{commit_access, devices, moves, orders, owners, shares};
-#[cfg(feature = "krb5i")]
-pub(crate) mod integrity;
 mod load;
-#[cfg(all(test, feature = "krb5i"))]
-pub(crate) mod machine_rows;
 #[cfg(test)]
 pub(crate) mod namespace_rows;
 #[cfg(test)]
@@ -52,7 +46,7 @@ pub(crate) mod pagination;
 mod recovery;
 mod rename;
 pub(crate) use conformance::{Backing, Peer, conformance, delegation, lock_retirement};
-pub(crate) use load::{Auth, Traffic, load, shared_image, validate_load};
+pub(crate) use load::{Traffic, load, shared_image, validate_load};
 pub(crate) use recovery::{Cut, RetryStats, SyncStep, acknowledge, group_commit, observer_commit};
 mod transport;
 #[cfg(test)]
@@ -485,18 +479,6 @@ impl<'a> Trace<'a> {
     }
 
     fn rpc(&mut self, mut req: Request) -> Result<Vec<u8>> {
-        #[cfg(feature = "krb5i")]
-        if let Channel::Signed(client) = &mut self.channel {
-            let result = client.compound(&req.args)?;
-            let body = self.compound_result(
-                Xdr(&result.body),
-                &req,
-                if req.miss { NOENT } else { 0 },
-                req.count - u32::from(req.miss),
-                result.wire_lengths,
-            )?;
-            return Ok(body.to_vec());
-        }
         let reply = self.exchange(&mut req, false)?;
         let payload = self.envelope(&reply, &req)?;
         if self.measuring {

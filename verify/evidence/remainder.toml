@@ -24,15 +24,6 @@ name = "remainder_courtesy"
 test = "live_ext4_remainder_courtesy"
 
 [[case]]
-name = "remainder_cbparms"
-test = "live_ext4_remainder_cbparms"
-
-[[case]]
-name = "remainder_principals"
-test = "live_ext4_remainder_principals"
-realm = true
-
-[[case]]
 name = "remainder_restart"
 test = "live_ext4_remainder_restart"
 
@@ -3460,8 +3451,8 @@ step = "cb-compound"
 expect_any = [["CB_SEQUENCE:OK", "CB_RECALL:OK"], ["CB_SEQUENCE:OK", "CB_RECALL_SLOT:OK"]]
 assert = ["req.rpc['flavor'] == 0"]
 
-# RFC 8881 §18.33.3: BACKCHANNEL_CTL "replaces the backchannel's callback program number and adds (not replaces)
-# RPCSEC_GSS handles": the AUTH_SYS parameters it carries are the ones the server offers from then on.
+# RFC 8881 §18.33.3: BACKCHANNEL_CTL replaces the backchannel's callback program number and security
+# parameters: the AUTH_SYS parameters it carries are the ones the server offers from then on.
 [[row]]
 id = "DELEG7"
 case = "remainder_deleg7"
@@ -3484,159 +3475,3 @@ assert = [
   "req.CB_SEQUENCE.csa_sessionid == at('create-session-2').res.CREATE_SESSION.csr_sessionid",
   "req.CB_SEQUENCE.csa_sessionid != at('create-session-1').res.CREATE_SESSION.csr_sessionid",
 ]
-
-# RFC 8881 §18.36.3: "If the RPCSEC_GSS handle identified by gcbp_handle_from_server does not exist on the server,
-# the server will return NFS4ERR_NOENT" -- the handles pynfs offers were never established.
-[[row]]
-id = "CSESS16"
-case = "remainder_cbparms"
-offsets = [1339658]
-quote = "If the RPCSEC_GSS handle identified by gcbp_handle_from_server"
-step = "offered-gss-middle"
-expect = ["CREATE_SESSION:NOENT"]
-
-[row.deviation.linux]
-why = "Linux nfsd (fs/nfsd/nfs4xdr.c nfsd4_decode_gss_cb_handles4, v6.12) reads the RPCSEC_GSS service and both handles with nfsd4_decode_ignored_string and never looks the handle up, so a handle that does not exist is accepted and the session is created; RFC 8881 §18.36.3 requires NFS4ERR_NOENT when the handle identified by gcbp_handle_from_server does not exist on the server"
-expect = ["CREATE_SESSION:OK"]
-
-[[row]]
-id = "CSESS16a"
-case = "remainder_cbparms"
-offsets = [1339658]
-quote = "If the RPCSEC_GSS handle identified by gcbp_handle_from_server"
-step = "offered-gss-last"
-expect = ["CREATE_SESSION:NOENT"]
-
-[row.deviation.linux]
-why = "Linux nfsd (fs/nfsd/nfs4xdr.c nfsd4_decode_gss_cb_handles4, v6.12) reads the RPCSEC_GSS service and both handles with nfsd4_decode_ignored_string and never looks the handle up, so a handle that does not exist is accepted and the session is created; RFC 8881 §18.36.3 requires NFS4ERR_NOENT when the handle identified by gcbp_handle_from_server does not exist on the server"
-expect = ["CREATE_SESSION:OK"]
-
-# RFC 8881 §18.35.4 and §18.36.4 with two principals: alice owns the client record, bob presents it.
-
-[[row]]
-id = "CSESS9"
-case = "remainder_principals"
-offsets = [1346950]
-quote = "Neither of these cases is permissible."
-
-[[row.check]]
-step = "confirmation-bob-create-session"
-expect = ["CREATE_SESSION:CLID_INUSE"]
-
-[[row]]
-id = "CSESS6"
-case = "remainder_principals"
-offsets = [1346950]
-quote = "Neither of these cases is permissible."
-
-[[row.check]]
-step = "confirmation-bob-replay-1"
-expect = ["CREATE_SESSION:CLID_INUSE"]
-
-[[row.check]]
-step = "confirmation-bob-replay-2"
-expect = ["CREATE_SESSION:CLID_INUSE"]
-
-[[row]]
-id = "EID5a"
-case = "remainder_principals"
-offsets = [1322045]
-quote = "the server deletes the unconfirmed record, generates a"
-
-[[row.check]]
-step = "replacement-bob-exchange-id"
-expect = ["EXCHANGE_ID:OK"]
-assert = ["res.EXCHANGE_ID.eir_clientid != at('replacement-alice-exchange-id').res.EXCHANGE_ID.eir_clientid"]
-
-[[row]]
-id = "EID5c"
-case = "remainder_principals"
-offsets = [1322045]
-quote = "the server deletes the unconfirmed record, generates a"
-
-[[row.check]]
-step = "replacement-bob-exchange-id"
-expect = ["EXCHANGE_ID:OK"]
-assert = ["res.EXCHANGE_ID.eir_clientid != at('replacement-alice-exchange-id').res.EXCHANGE_ID.eir_clientid"]
-
-[[row]]
-id = "EID5e"
-case = "remainder_principals"
-offsets = [1320412]
-quote = "If there is currently no state associated with old_clientid_ret,"
-
-[[row.check]]
-step = "collision-bob-exchange-id"
-expect = ["EXCHANGE_ID:OK"]
-assert = ["res.EXCHANGE_ID.eir_clientid != at('collision-alice-exchange-id').res.EXCHANGE_ID.eir_clientid"]
-
-[[row.check]]
-step = "collision-alice-create-session-old"
-expect = ["CREATE_SESSION:STALE_CLIENTID"]
-
-[[row]]
-id = "EID5g"
-case = "remainder_principals"
-offsets = [1320412]
-quote = "If there is currently no state associated with old_clientid_ret,"
-
-[[row.check]]
-step = "collision-bob-exchange-id"
-expect = ["EXCHANGE_ID:OK"]
-assert = ["res.EXCHANGE_ID.eir_clientid != at('collision-alice-exchange-id').res.EXCHANGE_ID.eir_clientid"]
-
-[[row.check]]
-step = "collision-alice-create-session-old"
-expect = ["CREATE_SESSION:STALE_CLIENTID"]
-
-[[row]]
-id = "EID6a"
-case = "remainder_principals"
-offsets = [1325037]
-quote = "has no confirmed record corresponding ownerid_arg"
-
-[[row.check]]
-step = "update-bob-exchange-id"
-expect = ["EXCHANGE_ID:NOENT"]
-
-[[row]]
-id = "EID6c"
-case = "remainder_principals"
-offsets = [1325037]
-quote = "has no confirmed record corresponding ownerid_arg"
-
-[[row.check]]
-step = "update-bob-exchange-id"
-expect = ["EXCHANGE_ID:NOENT"]
-
-[[row]]
-id = "EID6e"
-case = "remainder_principals"
-offsets = [1325536]
-quote = "The server returns NFS4ERR_NOT_SAME and leaves the client record intact."
-
-[[row.check]]
-step = "update-bob-exchange-id"
-expect = ["EXCHANGE_ID:NOT_SAME"]
-
-[row.check.deviation.linux]
-why = "Linux nfsd (fs/nfsd/nfs4state.c nfsd4_exchange_id, v6.12) tests the principal before the verifier on an update and answers PERM (its `case 9` branch) when both differ; RFC 8881 §18.35.4 case 9 is the record `{ownerid_arg, verifier_arg, old_principal_arg}`, which needs the verifier to match, while case 8 `{ownerid_arg, old_verifier_arg, *}` matches any principal, so a different verifier is NFS4ERR_NOT_SAME"
-expect = ["EXCHANGE_ID:PERM"]
-
-[[row.check]]
-step = "update-alice-still-serving"
-expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]
-
-[[row]]
-id = "EID6g"
-case = "remainder_principals"
-offsets = [1325949]
-quote = "The server returns NFS4ERR_PERM and leaves the client record intact."
-
-[[row.check]]
-step = "update-bob-exchange-id"
-expect = ["EXCHANGE_ID:PERM"]
-
-[[row.check]]
-step = "update-alice-still-serving"
-expect = ["SEQUENCE:OK", "PUTROOTFH:OK"]

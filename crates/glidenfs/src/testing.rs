@@ -287,40 +287,19 @@ pub(crate) fn book_keys() -> crate::volume::records::Keys {
     }
 }
 
-/// Every principal the wire tests' clients use, as a grant naming them all.
-pub(crate) fn members() -> Vec<Principal> {
-    let named = ["alice", "bob", "flooder", "newcomer"]
-        .map(|name| Principal::Gss(format!("{name}@GLIDENFS.TEST").into_bytes()));
-    std::iter::once(crate::session::test_principal())
-        .chain(named)
-        .collect()
+/// The wire tests' client of this name, as an attested peer.
+pub(crate) fn named(name: &str) -> Principal {
+    let at = NAMES.iter().position(|n| *n == name).unwrap_or(NAMES.len());
+    Principal::Peer(1 + u32::try_from(at).unwrap_or(0))
 }
 
-impl Export {
-    /// EXCHANGE_ID whose result must fit `budget`.
-    #[cfg(feature = "krb5i")]
-    pub(crate) fn exchange_within(
-        &self,
-        args: &[u8],
-        out: &mut Output,
-        budget: crate::budget::Budget,
-    ) -> Result<()> {
-        let arrival = glidenfs_state::Arrival {
-            conn: Bindings::default().conn(),
-            caller: caller(&test_principal(), None),
-            identity: self.core.identity(&[])?,
-            bytes: args.len(),
-            ops: 1,
-            sequence: None,
-        };
-        let Admission::Run(running, _) = self.core.admit(arrival, |_| None) else {
-            return Err(BAD_XDR);
-        };
-        let args = crate::session::ExchangeArgs::decode(&mut Input(args))?;
-        let answered = crate::session::exchange_id(self, &running, &args, out, budget);
-        self.core.complete(running, None);
-        answered
-    }
+const NAMES: [&str; 4] = ["alice", "bob", "flooder", "newcomer"];
+
+/// Every principal the wire tests' clients use, as a grant naming them all.
+pub(crate) fn members() -> Vec<Principal> {
+    std::iter::once(crate::session::test_principal())
+        .chain(NAMES.map(named))
+        .collect()
 }
 
 impl Export {

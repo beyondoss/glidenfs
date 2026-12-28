@@ -114,14 +114,6 @@ const LK_62: (&str, &[u64]) = ("LK-62", &[390_976]);
 pub(super) const LK_51: (&str, &[u64]) = ("LK-51", &[423_947]);
 pub(super) const LK_52: (&str, &[u64]) = ("LK-52", &[424_811]);
 pub(super) const LK_53: (&str, &[u64]) = ("LK-53", &[1_448_684]);
-#[cfg(feature = "krb5i")]
-pub(super) const TI_03: (&str, &[u64]) = ("TI-03", &[922_491]);
-#[cfg(feature = "krb5i")]
-pub(super) const TI_11: (&str, &[u64]) = ("TI-11", &[944_586]);
-#[cfg(feature = "krb5i")]
-pub(super) const TI_12: (&str, &[u64]) = ("TI-12", &[1_346_950]);
-#[cfg(feature = "krb5i")]
-pub(super) const TI_14: (&str, &[u64]) = ("TI-14", &[932_210]);
 
 const LK_31: (&str, &[u64]) = ("LK-31", &[456_376]);
 const LK_34: (&str, &[u64]) = ("LK-34", &[457_896]);

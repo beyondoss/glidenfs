@@ -50,9 +50,7 @@ that crate's `faults.list`; production source holds none. The runner applies
 each to a copy of the tree and requires what its header names to go red: the
 prover, kernel tests, tests of glidenfs-prepare, a scenario of the state model with the properties and
 witnesses it names, wire tests, the owners sweep or gate, or the power-cut
-harness. `GREEN` means the checks ran and did not refuse the fault; a missing tool
-(`FAIL NO-VERUS`, `NO-KDC`, ...) or a run with no verdict (`FAIL NOT-RUN`) fails the run.
-`--check` asks only that each patch applies and compiles.
+harness. `--check` asks only that each patch applies and compiles.
 
 ```sh
 verify/faults.sh                              # every fault
@@ -63,11 +61,7 @@ verify/faults.sh --check                      # every fault applies and compiles
 `mut_replay_executes_twice` makes a finished request's retry run again.
 
 `mut_replay_ignores_principal` makes a retry by another caller get the
-cached reply. Verus reports the `Replay` and `RetryUncached` postconditions
-failing, `a_retry_by_another_caller_is_a_false_retry` fails in the kernel
-test, and the wire tests `a_retry_by_another_user_is_a_false_retry`
-(`tests/properties/sessions.rs`) and `a_retry_by_another_principal_is_a_false_retry`
-(`tests/krb5_state_protection.rs`, under `verify/kerberos.sh`) fail.
+cached reply.
 
 For `mut_replay_executes_twice`, Verus reports the `Run` and `Replay` postconditions failing. The model's
 `replay_holds` fails and `control_counterexample` prints a trace that

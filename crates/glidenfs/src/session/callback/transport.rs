@@ -266,8 +266,6 @@ impl Link {
         // Never recycle a callback XID on this transport.
         *xid = xid.checked_add(1).ok_or(DELAY)?;
         let reply = routes.config.encode_header(out, *xid, 0)?;
-        let body = out.0.len();
-        Callback::seal(out, body, &reply)?;
         if out.0.len() - 4 > channel.back.request as usize {
             return Ok(false);
         }

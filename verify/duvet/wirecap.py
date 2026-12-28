@@ -66,15 +66,7 @@ NAME_OF_STATUS = {name: code for code, name in STATUS.items()}
 NAME_OF_OP = {name: code for code, name in OPS.items()}
 NAME_OF_CB_OP = {name: code for code, name in CB_OPS.items()}
 
-# RPCSEC_GSS (RFC 2203 §5, RFC 5403 §2.2 and §3): numbers written out from the RFC XDR, not derived.
-RPCSEC_GSS = 6
-GSS_VERSIONS = (1, 2)  # RFC 5403: version 2 has the version 1 credential
-GSS_PROCEDURES = {0: "DATA", 1: "INIT", 2: "CONTINUE_INIT", 3: "DESTROY", 4: "BIND_CHANNEL"}
-GSS_SERVICES = {1: "none", 2: "integrity", 3: "privacy", 4: "channel_prot"}
-GSS_MAJOR = {0: "COMPLETE", 1: "CONTINUE_NEEDED"}
-# RFC 5531 §9 auth_stat values RFC 2203 §5.3.3.3 adds for a context the server does not accept.
-AUTH_STAT = {1: "BADCRED", 2: "REJECTEDCRED", 3: "BADVERF", 4: "REJECTEDVERF", 5: "TOOWEAK",
-             13: "RPCSEC_GSS_CREDPROBLEM", 14: "RPCSEC_GSS_CTXPROBLEM"}
+AUTH_STAT = {1: "BADCRED", 2: "REJECTEDCRED", 3: "BADVERF", 4: "REJECTEDVERF", 5: "TOOWEAK"}
 
 CHANNEL = ("{ca_headerpadsize:u32 ca_maxrequestsize:u32 ca_maxresponsesize:u32 ca_maxresponsesize_cached:u32 "
            "ca_maxoperations:u32 ca_maxrequests:u32 ca_rdma_ird:[u32]}")
@@ -172,7 +164,7 @@ RESULTS = {
     "GETATTR": "{obj_attributes:fattr}",
     "LOOKUP": "void", "WRITE": "{count:u32 committed:u32 writeverf:b8}", "READ": "{eof:bool data:opaque}",
     "SETATTR": "{attrsset:[u32]}",
-    # RFC 8881 §18.29 secinfo4, shared by SECINFO and SECINFO_NO_NAME; 6 is RPCSEC_GSS (RFC 2203).
+    # RFC 8881 §18.29 secinfo4, shared by SECINFO and SECINFO_NO_NAME.
     "SECINFO_NO_NAME": "[{flavor:u32 flavor_info:switch(flavor){6:{oid:opaque qop:u32 service:u32} *:void}}]",
     "SECINFO": "[{flavor:u32 flavor_info:switch(flavor){6:{oid:opaque qop:u32 service:u32} *:void}}]",
     "CREATE": "{cinfo:" + CHANGE_INFO + " attrset:[u32]}", "REMOVE": "{cinfo:" + CHANGE_INFO + "}",
@@ -223,8 +215,7 @@ class WireError(ValueError):
 
 
 class Reader:
-    """Cursor over `data`. `limit` bounds a nested body (an RPCSEC_GSS databody_integ) in the same bytes,
-    so every position stays an offset into the whole message."""
+    """Cursor over `data`. `limit` bounds a nested body in the same bytes, so every position stays an offset into the whole message."""
 
     def __init__(self, data, pos=0, limit=None):
         self.data, self.pos = bytes(data), pos
@@ -462,8 +453,7 @@ class Message:
         self.rpc, self.partial, self.tag, self.cred = rpc, partial, tag, cred
         self.trailing = 0  # bytes of a call after its last operation (RFC 8881 §15.1.1.1; a row asserts them)
         self.accept_at = None  # byte offset of a reply's accept_stat word, for the tamper controls
-        self.gss = None  # RPCSEC_GSS credential fields, and a reply's context-creation result
-        self.verifier = None  # (flavor, body) of a reply's verifier; a GSS MIC is recorded, never verified
+        self.verifier = None  # (flavor, body) of a reply's verifier, recorded, never verified
 
 
 def frames(capture):
@@ -563,103 +553,13 @@ def _is_null(rpc, back):
     return rpc["vers"] == 1 if back else (rpc["prog"], rpc["vers"]) == (NFS_PROGRAM, NFS_VERSION)
 
 
-def decode_gss_cred(body):
-    """RFC 2203 §5.1 / RFC 5403 §2.2 credential: version, procedure, seq_num, service, handle."""
-    r = Reader(body)
-    version = r.u32()
-    if version not in GSS_VERSIONS:
-        raise WireError(f"RPCSEC_GSS version {version}")
-    procedure, seq_num, service, handle = r.u32(), r.u32(), r.u32(), r.opaque()
-    r.end()
-    if procedure not in GSS_PROCEDURES:
-        raise WireError(f"RPCSEC_GSS procedure {procedure}")
-    if service not in GSS_SERVICES:
-        raise WireError(f"RPCSEC_GSS service {service}")
-    return {"version": version, "procedure": GSS_PROCEDURES[procedure], "seq_num": seq_num,
-            "service": GSS_SERVICES[service], "handle": handle}
-
-
-def gss_body(r, gss, message, direction):
-    """The reader positioned on a data body, given the RPCSEC_GSS service (RFC 2203 §5.3.2, §5.3.3.4.2).
-
-    svc_none and channel_prot (RFC 5403 §3.4): the body is in the clear. integrity: a databody_integ
-    holds seq_num then the body, and must repeat the credential's seq_num; the checksum is recorded,
-    never verified (the decoder has no keys). privacy: opaque, so the exchange decodes to nothing and
-    `message.partial` says why. Returns None for an opaque body.
-    """
-    service = gss["service"]
-    if service in ("none", "channel_prot"):
-        return r
-    if service == "privacy":
-        gss["privacy_bytes"] = len(r.opaque())
-        message.partial = "RPCSEC_GSS privacy body is encrypted (RFC 2203 §5.3.2.3): not decoded"
-        return None
-    start = r.pos + 4
-    length = len(r.opaque())
-    gss["checksum"] = r.opaque()
-    inner = Reader(r.data, start, start + length)
-    gss["seq_at"] = inner.pos
-    gss["body_seq_num"] = inner.u32()
-    if gss["body_seq_num"] != gss["seq_num"]:
-        raise WireError(f"RPCSEC_GSS {direction} body seq_num {gss['body_seq_num']} differs from "
-                        f"the credential's {gss['seq_num']} (RFC 2203 §5.3.2.2)")
-    return inner
-
-
-def gss_control_call(r, xid, rpc, body, gss):
-    """A NULL-procedure call that creates, destroys or binds a context (RFC 2203 §5.2, RFC 5403 §3.3)."""
-    message = Message(xid, [], rpc=rpc, cred=body)
-    message.gss = gss
-    if gss["procedure"] in ("INIT", "CONTINUE_INIT"):
-        gss["token"] = r.opaque()  # rpc_gss_init_arg
-    elif gss["procedure"] == "BIND_CHANNEL":
-        v = Reader(gss["verifier"])  # rgss2_bind_chan_verf_args, in the verifier (RFC 5403 §3.3)
-        gss["bind"] = {"prefix": v.opaque(), "hash_oid": v.opaque(), "mic": v.opaque()}
-        v.end()
-    r.end()
-    return message
-
-
-def gss_control_reply(r, request, reply):
-    """The results of a context creation or channel binding (RFC 2203 §5.2.3, RFC 5403 §3.3)."""
-    gss = request.gss
-    out = {}
-    if gss["procedure"] in ("INIT", "CONTINUE_INIT"):
-        out = {"handle": r.opaque(), "major": r.u32(), "minor": r.u32(), "seq_window": r.u32(), "token": r.opaque()}
-        out["major_name"] = GSS_MAJOR.get(out["major"], f"GSS{out['major']}")
-    elif gss["procedure"] == "BIND_CHANNEL":
-        v = Reader(reply.verifier[1])  # rgss2_bind_chan_verf_res
-        out = {"stat": v.u32()}
-        if out["stat"] in (1, 2):
-            out["list"] = [v.opaque() for _ in range(v.u32())]
-        elif out["stat"] != 0:
-            raise WireError(f"rgss2_bind_chan_status {out['stat']}")
-        out["mic"] = v.opaque()
-        v.end()
-    r.end()
-    reply.gss = {**gss, "result": out}
-
-
 def decode_call(data, back=False):
     """A CALL. A COMPOUND (or CB_COMPOUND when `back`) is decoded; NULL and any other call keep only the
-    RPC header in `rpc` (rows read it as `req.rpc['prog']`). Call bodies this decoder does not know stay unread.
-    An RPCSEC_GSS credential (RFC 2203 §5) is decoded into `gss`; an integrity body is read through it."""
+    RPC header in `rpc` (rows read it as `req.rpc['prog']`). Call bodies this decoder does not know stay unread."""
     r = Reader(data)
     xid, rpc, cred, verifier = _call_header(r)
-    gss = decode_gss_cred(cred) if rpc["flavor"] == RPCSEC_GSS and not back else None
-    if gss is not None:
-        gss["verifier"], gss["verifier_flavor"] = verifier, rpc["verf_flavor"]
-        if gss["procedure"] != "DATA":
-            if not _is_null(rpc, back):
-                raise WireError("an RPCSEC_GSS control call is not the NULL procedure")
-            return gss_control_call(r, xid, rpc, cred, gss)
     if _is_compound(rpc, back):
         message = Message(xid, [], rpc=rpc, cred=cred)
-        message.gss = gss
-        if gss is not None:
-            r = gss_body(r, gss, message, "request")
-            if r is None:
-                return message
         tag, minor, ops, partial = _compound_args(r, back)
         rpc["minor"] = minor
         message.ops, message.partial, message.tag = ops, partial, tag
@@ -696,7 +596,6 @@ def decode_reply(data, request=None):
         return Message(xid, [], rpc=rpc)
     rpc = {"verf_flavor": r.u32()}
     verifier = (rpc["verf_flavor"], r.opaque())
-    gss = getattr(request, "gss", None)
     accept_at = r.pos
     accept = r.u32()
     if accept != 0:
@@ -705,12 +604,7 @@ def decode_reply(data, request=None):
             rpc["low"], rpc["high"] = r.u32(), r.u32()
         r.end()
         message = Message(xid, [], rpc=rpc)
-        message.accept_at, message.verifier, message.gss = accept_at, verifier, gss  # for the tamper controls
-        return message
-    if gss is not None and gss["procedure"] != "DATA":
-        message = Message(xid, [], rpc=rpc)
-        message.accept_at, message.verifier, message.gss = accept_at, verifier, dict(gss)
-        gss_control_reply(r, request, message)
+        message.accept_at, message.verifier = accept_at, verifier  # for the tamper controls
         return message
     if request is not None and not _is_compound(request.rpc, back):
         if _is_null(request.rpc, back):
@@ -720,11 +614,6 @@ def decode_reply(data, request=None):
         return message
     results, names = (CB_RESULTS, CB_OPS) if back else (RESULTS, OPS)
     shell = Message(xid, [], rpc=rpc)
-    if gss is not None:
-        shell.accept_at, shell.verifier, shell.gss = accept_at, verifier, dict(gss)
-        r = gss_body(r, shell.gss, shell, "reply")
-        if r is None:
-            return shell
     status_at = r.pos
     status = STATUS.get(r.u32(), "UNKNOWN")
     tag, count = r.opaque(), r.u32()

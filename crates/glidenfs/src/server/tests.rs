@@ -1,6 +1,5 @@
 //! Unit tests for `server.rs` internals whose inputs no peer can choose.
 use super::*;
-#[cfg(feature = "krb5i")]
 use crate::report::reported;
 use rustix::io::Errno;
 
@@ -54,7 +53,6 @@ fn an_accept_loop_survives_what_accept_and_poll_say_is_transient_and_ends_on_the
 /// The counter's own contract (its doc comment): a peer can cause one event per
 /// request, so the first, second, fourth, eighth... is reported, with the
 /// count, and no other.
-#[cfg(feature = "krb5i")]
 #[test]
 fn a_peer_event_counter_reports_the_powers_of_two_and_counts_every_event() {
     let counter = Counter::default();

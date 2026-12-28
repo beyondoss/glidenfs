@@ -124,11 +124,6 @@ elif [[ ${1:-} == --errors ]]; then
     comparison=compare-errors
     traffic=(--showtraffic)
     shift
-elif [[ ${1:-} == --callback-parameters ]]; then
-    selection=callback-parameter-cases
-    comparison=compare-callback-parameters
-    traffic=(--showtraffic)
-    shift
 elif [[ ${1:-} == --callbacks ]]; then
     selection=callback-cases
     comparison=compare-callbacks
@@ -161,7 +156,7 @@ elif [[ ${1:-} == --baseline ]]; then
     shift
 fi
 if (( $# < 1 || $# > 2 || EUID == 0 )); then
-    echo "usage: bash verify/pynfs.sh [--verifier TRUSTED_VERIFIER_BINARY] [--case ID|--baseline|--expanded|--extended|--tree|--identity|--protection|--cross-fs|--special|--special-nodes|--reboot [REBT_ID]|--errors|--utf8|--xdr|--session-errors|--session-limits|--lease|--courtesy COUR_ID|--callbacks|--callback-parameters|--binding] PYNFS_GIT_DIR [TRUSTED_CANDIDATE_BINARY] (unprivileged)" >&2
+    echo "usage: bash verify/pynfs.sh [--verifier TRUSTED_VERIFIER_BINARY] [--case ID|--baseline|--expanded|--extended|--tree|--identity|--protection|--cross-fs|--special|--special-nodes|--reboot [REBT_ID]|--errors|--utf8|--xdr|--session-errors|--session-limits|--lease|--courtesy COUR_ID|--callbacks|--binding] PYNFS_GIT_DIR [TRUSTED_CANDIDATE_BINARY] (unprivileged)" >&2
     exit 2
 fi
 

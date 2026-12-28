@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 # The step 9 gate (design: real file owners, section 4.8) on a real machine.
-# Root only, on a machine that is thrown away afterwards: it writes /srv,
-# /etc/krb5.conf and a systemd unit.
+# Root only, on a machine that is thrown away afterwards: it writes /srv and a
+# systemd unit.
 #
 #   sudo bash verify/owners/gate.sh BINDIR     BINDIR holds glidenfs (features
-#                                              fixture,krb5i) and glidenfs-prepare
+#                                              fixture) and glidenfs-prepare
 set -uo pipefail
 bin=${1:?BINDIR}
 here=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "run as root on a throwaway machine"; exit 2; }
-# Without these the Kerberos section fails as if the server did.
-PATH=$PATH:/usr/sbin command -v kdb5_util kadmin.local >/dev/null || { echo "install krb5-kdc, krb5-admin-server and krb5-user first"; exit 2; }
+export PATH=$PATH:/usr/sbin
 failed=0
 check() { local name=$1; shift; if "$@" >/tmp/check.out 2>&1; then echo "PASS $name"; else echo "FAIL $name: $(tail -5 /tmp/check.out)"; failed=1; fi; }
 wait_for() { local i; for i in $(seq 100); do "$@" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1; }
@@ -92,7 +91,6 @@ check ready wait_for ready
 check no-mount-left-in-host test "$(grep -c . /proc/self/mountinfo)" -eq "$mounts_before"
 supervisor=$(pgrep -u $user -f '[h]anded-over' | head -1)
 export_pid() { pgrep -u "$1" -f '[e]xport-child' | head -1; }
-export_pid_again() { sleep 0.5; [ -n "$(export_pid 270532610)" ]; }
 check supervisor-is-ordinary bash -c "[ -n '$supervisor' ] && grep -q '^CapEff:.0000000000000000' /proc/$supervisor/status"
 check export-uid test -n "$(export_pid 268435456)"
 check export-in-cgroup bash -c "grep -q 'gnfs-gate.service/export-' /proc/$(export_pid 268435456)/cgroup"
@@ -162,86 +160,6 @@ done
 for case in "blocks own" "blocks other" "blocks folders" "blocks two" "inodes own" "blocks outside"; do
     timeout 900 python3 "$here/full.py" ${case% *} --room ${case#* } || failed=1
 done
-
-echo "== revocation with no export process: the confined writer"
-mkdir -p /srv/krb && chmod 755 /srv/krb
-cat >/etc/krb5.conf <<K
-[libdefaults]
-    default_realm = GLIDENFS.TEST
-    dns_lookup_kdc = false
-    rdns = false
-[realms]
-    GLIDENFS.TEST = {
-        kdc = 127.0.0.1
-    }
-K
-export PATH=$PATH:/usr/sbin
-[ -e /var/lib/krb5kdc/principal ] || printf 'pw\npw\n' | kdb5_util create -s -r GLIDENFS.TEST >/dev/null 2>&1
-kadmin.local addprinc -randkey nfs/localhost@GLIDENFS.TEST >/dev/null 2>&1
-# A root of its own: recovery records are bound to the grant they were written under.
-new_root /srv/owners/e3
-rm -f /srv/owners/e3/private/keytab
-kadmin.local ktadd -k /srv/owners/e3/private/keytab -norandkey nfs/localhost@GLIDENFS.TEST >/dev/null 2>&1
-chmod 600 /srv/owners/e3/private/keytab
-marker=/srv/owners/e3/private/.glidenfs-revoked
-refuses kerberos-without-identity "needs identity=" "${prepare[@]}" \
-    --export "$ip" 20491 /srv/owners/e3 alice@GLIDENFS.TEST 270532610 -- \
-    /usr/local/bin/glidenfs --recovery --krb5i nfs/localhost@GLIDENFS.TEST
-# A controlled Kerberos server of one handed-over export, its export process
-# killed twice so the second restart waits, and no process is there to revoke.
-controlled() {
-    rm -f $marker /tmp/control /tmp/said /tmp/said.err
-    mkfifo /tmp/control
-    # With limits, so the marker's writer has to join the export's cgroup.
-    # A directory gets only the controllers that the one above it passes on.
-    echo "+cpu +io +memory +pids" >/sys/fs/cgroup/cgroup.subtree_control || return 1
-    local cg; cg=$(mktemp -d /sys/fs/cgroup/gnfs-gate-XXXXXX) || return 1
-    sh -c 'echo $$ >"$0/cgroup.procs" && exec "$@"' "$cg" "${prepare[@]}" --cgroup "$cg" --export "$ip" 20491 /srv/owners/e3 alice@GLIDENFS.TEST 270532610 \
-        --identity 1000:1000 -- \
-        /usr/local/bin/glidenfs --cgroup "$cg" 536870912 1280 --recovery --krb5i nfs/localhost@GLIDENFS.TEST --control-stdin \
-        </tmp/control >/tmp/said 2>/tmp/said.err &
-    server_pid=$!
-    exec 9>/tmp/control
-    wait_for grep -qx READY /tmp/said || { cat /tmp/said.err; return 1; }
-    kill -9 "$(export_pid 270532610)"
-    wait_for export_pid_again
-}
-finished() {
-    exec 9>&-
-    kill -TERM $server_pid 2>/dev/null
-    wait $server_pid 2>/dev/null
-    cat /tmp/said.err | tail -4
-}
-check krb5-ready controlled
-check kerberos-from-any-port timeout 60 python3 "$here/krbport.py" "$ip" 20491
-kill -9 "$(export_pid 270532610)"
-sleep 0.02
-echo "REVOKE 20491" >&9
-check revoked wait_for grep -qx 'REVOKED 20491' /tmp/said
-check by-the-confined-writer grep -q 'a confined process writes' /tmp/said.err
-check marker-owner-and-mode bash -c "[ \"\$(stat -c %u:%a:%s $marker)\" = 4294967294:600:0 ]"
-finished
-# A marker that is not as written: the write fails, and says so.
-check krb5-ready-again controlled
-touch $marker; chmod 644 $marker
-kill -9 "$(export_pid 270532610)"
-sleep 0.02
-echo "REVOKE 20491" >&9
-check revoke-failed-is-reported wait_for grep -qx 'REVOKE_FAILED 20491' /tmp/said
-check failed-by-the-confined-writer grep -q "marker's writer" /tmp/said.err
-finished
-# No inode left on the volume: the marker is the spare file made at start, renamed.
-check krb5-ready-to-fill controlled
-mkdir /srv/owners/e3/v000/fill
-python3 -c 'for n in range(1 << 30): open(f"/srv/owners/e3/v000/fill/{n}", "x").close()' 2>/dev/null
-kill -9 "$(export_pid 270532610)"
-sleep 0.02
-echo "REVOKE 20491" >&9
-check revoked-with-no-inode-free wait_for grep -qx 'REVOKED 20491' /tmp/said
-check no-inode-was-free test "$(stat -f -c %d /srv/owners/e3)" = 0
-check marker-on-the-full-volume test -f $marker
-finished
-rm -rf /srv/owners/e3/v000/fill
 
 echo "== the two-user sweep and the escape test"
 bash "$here/sweep.sh" "$bin" || failed=1

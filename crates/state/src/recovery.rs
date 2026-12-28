@@ -89,7 +89,6 @@ impl Weigh for Recovered {
     type By = Vec<u8>;
     fn weight(&self) -> usize {
         let name = match &self.principal {
-            Principal::Gss(name) => name.len(),
             Principal::Peer(_) => 0,
         };
         size_of::<Self>() + self.owner.len() + name

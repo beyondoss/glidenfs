@@ -1,17 +1,16 @@
 //! Stateright drives `supervise::step` against one export's process, its
-//! marker on disk and a controller.
+//! a controller.
 //!
 //! The world is modelled apart from what the supervisor believes: whether a
-//! process exists, whether it serves without the marker having been read,
-//! and whether the marker is durable. The supervisor does to the world only
-//! what an [`Action`] says. The environment may at any time: let a ready
-//! process beat or die, let a starting one become ready or die, end a marker
-//! write either way, revoke, shut down, and let time pass in one of the steps
-//! the kernel's deadlines distinguish.
+//! process exists and what it has left on disk. The supervisor does to the
+//! world only what an [`Action`] says. The environment may at any time: let a
+//! ready process beat or die, let a starting one become ready or die, shut
+//! down, and let time pass in one of the steps the kernel's deadlines
+//! distinguish.
 //!
 //! Histories are unbounded: the kernel only compares times with each other,
 //! so each state is rebased to one instant ([`rebase`]) and the state space
-//! closes. Bounds: one export, one revocation request, and time passing in the
+//! closes. Bounds: one export and time passing in the
 //! steps of [`STEPS`]. Exports do not interact in the kernel. Not covered:
 //! heartbeat and pipe transport, cgroups, and a supervisor that itself dies.
 use glidenfs_kernels::supervise::{
@@ -59,7 +58,6 @@ struct World {
     kernel: Export,
     now: u64,
     process: Process,
-    marker: bool,
     /// A process has served and no drain has synced the data since.
     unsynced: bool,
     /// The folder is a restored copy and its old client records are there.
@@ -72,8 +70,6 @@ struct World {
     heard: Option<bool>,
     /// Times the launcher was told the export serves.
     announced: u8,
-    /// The controller asked to revoke.
-    asked: bool,
     /// Set when the supervisor did something no state should allow.
     broken: Option<&'static str>,
 }
@@ -89,11 +85,6 @@ enum Step {
     Die {
         drained: bool,
     },
-    Revoke,
-    /// The process persists the marker and acknowledges.
-    Acknowledge,
-    /// The supervisor's marker write ends.
-    Persisted(bool),
     Stop,
 }
 
@@ -106,8 +97,6 @@ fn apply(world: &mut World, event: Event) {
         Action::Spawn => {
             if world.process != Process::None {
                 world.broken = Some("a second process");
-            } else if world.asked && !world.marker {
-                world.broken = Some("a process started before the revocation was durable");
             } else if next.stopping {
                 world.broken = Some("a process started during shutdown");
             }
@@ -127,15 +116,7 @@ fn apply(world: &mut World, event: Event) {
             }
             world.heard = Some(busy);
         }
-        Action::Answer { revoked } => {
-            if revoked && !world.marker {
-                world.broken = Some("acknowledged without a marker");
-            }
-        }
-        Action::Persist if world.process != Process::None => {
-            world.broken = Some("marker written beside a live process");
-        }
-        Action::Nothing | Action::Persist | Action::GiveUp => {}
+        Action::Nothing | Action::GiveUp => {}
     }
 }
 
@@ -153,11 +134,9 @@ impl Model for Supervised {
                 records: false,
                 now: NOW,
                 process: Process::None,
-                marker: false,
                 unsynced: false,
                 announced: 0,
                 heard: None,
-                asked: false,
                 broken: None,
             })
             .collect()
@@ -175,9 +154,6 @@ impl Model for Supervised {
                 });
                 actions.extend([true, false].map(Step::Beat));
                 actions.extend([true, false].map(|drained| Step::Die { drained }));
-                if world.asked && !world.marker {
-                    actions.push(Step::Acknowledge);
-                }
             }
             Process::Draining => {
                 actions.push(if world.discarding {
@@ -189,12 +165,6 @@ impl Model for Supervised {
             }
             Process::Killed => actions.push(Step::Die { drained: false }),
             Process::None => {}
-        }
-        if !world.asked {
-            actions.push(Step::Revoke);
-        }
-        if matches!(world.kernel.phase, Phase::Persisting { .. }) {
-            actions.extend([Step::Persisted(true), Step::Persisted(false)]);
         }
         if !world.kernel.stopping {
             actions.push(Step::Stop);
@@ -232,18 +202,6 @@ impl Model for Supervised {
                 }
                 world.process = Process::None;
                 apply(&mut world, Event::Exited { success: drained });
-            }
-            Step::Revoke => {
-                world.asked = true;
-                apply(&mut world, Event::Revoke);
-            }
-            Step::Acknowledge => {
-                world.marker = true;
-                apply(&mut world, Event::Revoked);
-            }
-            Step::Persisted(durable) => {
-                world.marker |= durable;
-                apply(&mut world, Event::Persisted { durable });
             }
             Step::Stop => apply(&mut world, Event::Stop),
         }
@@ -297,9 +255,6 @@ impl Model for Supervised {
             }),
             Property::sometimes("a shutdown completes", |_, w: &World| {
                 w.kernel.phase == Phase::Stopped
-            }),
-            Property::sometimes("a revoked export restarts closed", |_, w: &World| {
-                w.marker && w.kernel.phase == Phase::Starting
             }),
         ]
     }

@@ -15,11 +15,8 @@ type Object = <Server as Types>::Object;
 const MAGIC: [u8; 6] = *b"GNFSST";
 /// Raised when the layout changes, as saving delegations will.
 const VERSION: u32 = 1;
-/// The longest GSS source name read back.
-const MAX_PRINCIPAL: usize = 64 << 10;
 
 const PRINCIPAL_PEER: u32 = 0;
-const PRINCIPAL_GSS: u32 = 1;
 const HELD_OPEN: u32 = 0;
 const HELD_LOCK: u32 = 1;
 const HELD_REVOKED: u32 = 2;
@@ -145,10 +142,6 @@ fn put_client(out: &mut Output, c: &ClientImage) -> Result<()> {
     out.quad(c.verifier);
     match &c.principal {
         Principal::Peer(address) => out.words(&[PRINCIPAL_PEER, *address]),
-        Principal::Gss(name) => {
-            out.word(PRINCIPAL_GSS);
-            out.opaque(name)?;
-        }
     }
     put_optional(out, c.machine);
     flag(out, c.created.is_some());
@@ -175,7 +168,6 @@ fn put_client(out: &mut Output, c: &ClientImage) -> Result<()> {
 fn principal(input: &mut Input<'_>) -> Result<Principal> {
     match input.word()? {
         PRINCIPAL_PEER => Ok(Principal::Peer(input.word()?)),
-        PRINCIPAL_GSS => Ok(Principal::Gss(input.opaque(MAX_PRINCIPAL)?.to_vec())),
         _ => Err(BAD_XDR),
     }
 }

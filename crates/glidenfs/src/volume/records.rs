@@ -107,7 +107,6 @@ impl Records {
     /// The hash the snapshot names `principal` by.
     fn who(&self, principal: &Principal) -> Id {
         let (flavor, name): (u8, &[u8]) = match principal {
-            Principal::Gss(name) => (1, name),
             Principal::Peer(address) => (0, &address.to_be_bytes()),
         };
         *blake3::Hasher::new_keyed(&self.names)

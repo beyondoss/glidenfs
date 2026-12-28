@@ -653,14 +653,13 @@ def many(b, plant, cycles, count=256):
             f"peak rises <{LATER_KIB // 1024} MiB from the first half of the sleeps to the second", run)
 
 
-from cases_krb5 import krb5
 from cases_lent import lent
 from cases_move import move
 from cases_numbers import awake, numbers
 
 CASES = {"data": data, "state": state, "boundaries": boundaries, "packets": packets, "update": update, "kills": kills,
          "storage": storage, "rivals": rivals, "stranger": stranger, "many": many,
-         "lent": lent, "krb5": krb5, "numbers": numbers, "awake": awake, "move": move}
+         "lent": lent, "numbers": numbers, "awake": awake, "move": move}
 
 
 def main():

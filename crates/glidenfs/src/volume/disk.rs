@@ -9,7 +9,7 @@
 //! - [`server`], with [`AsServer`]: what the server opens and does for itself
 //!   (flushes, the writeback witness, cold handles, undo, staged names, the
 //!   create verifier). A caller's authority does not fit these.
-//! - [`durable`], [`recovery`] and [`revocation`], with [`AsPrivate`]: the
+//! - [`durable`] and [`recovery`], with [`AsPrivate`]: the
 //!   server's own files.
 //!
 //! [`held`] has the calls on held descriptors that ask no permission. The
@@ -23,7 +23,6 @@ pub(crate) mod durable;
 pub(super) mod entry;
 pub(super) mod held;
 pub(crate) mod recovery;
-pub(crate) mod revocation;
 pub(super) mod root;
 pub(super) mod server;
 pub(super) mod staging;

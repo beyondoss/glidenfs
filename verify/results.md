@@ -113,7 +113,7 @@ case use the [72b6c4b server and kernel](#partial-commit-recording-at-72b6c4b)
 and run the following with `CANDIDATE` set to its absolute path.
 
 ```sh
-RUSTFLAGS=-Dwarnings cargo test --locked -p glidenfs-verify --features krb5i \
+RUSTFLAGS=-Dwarnings cargo test --locked -p glidenfs-verify \
   --bin glidenfs-verify fixture::paired::live_ext4_commit_limits \
   -- --exact --ignored --nocapture --test-threads=1
 ```
@@ -181,8 +181,7 @@ pairs, 18 storage trials and 40 writer or observer captures.
 
 **Focused results.** Use the [delayed writeback commands](linux/README.md#delayed-writeback)
 with the [d71f8ed release server](#partial-commit-recording-at-d71f8ed)
-and Linux kernel. The focused harness used the debug test profile with
-`RUSTFLAGS=-Dwarnings` and `--features krb5i`. Its executable SHA-256
+and Linux kernel. Its executable SHA-256
 was `2f56fb19d3f118ec858a9d7be2e3419f8d6cf910eb4f40609860887d6b340a62`.
 
 In trial `49880bc5ad1b688f` a guest release marker split the GlideNFS
@@ -267,7 +266,7 @@ Run `501c3daea9648705` used the [0fee22f server and GlideFS](#incomplete-commit-
 with the same eight-second socket limit and a debug verifier. Its
 source SHA-256 was `9b41e09a904595f83acb7c04361e64f985909e808a4f934f896c9b26a4993e68`.
 The verifier SHA-256 was `63c47af0a99456bee6b2ad0cb466a9d3ede00f0859c97fc083885774aae2b176`.
-Build with `RUSTFLAGS=-Dwarnings cargo build --locked -p glidenfs-verify --features krb5i`
+Build with `RUSTFLAGS=-Dwarnings cargo build --locked -p glidenfs-verify`
 and use the [suffix-commit pair](linux/persistent.md#commit-range-recovery).
 
 Both peers passed. The sync intervals were 8.015 ms on GlideNFS and
@@ -328,7 +327,7 @@ Verus verified 44 functions with zero errors.
 **Focused checks only.** Source SHA-256
 `15052b2663e0c54c1f394a61ec544530220a291e351840b6d54679fc37b06bec`. Run
 `python3 -B -m unittest discover -s verify/duvet` and
-`cargo test --locked -p glidenfs-kernels --test commit -p glidenfs --lib --features glidenfs/krb5i`.
+`cargo test --locked -p glidenfs-kernels --test commit -p glidenfs --lib`.
 All 202 Python checks, 181 active server tests and nine kernel tests
 passed. Five server tests were ignored. Formatting and Clippy passed.
 Verus verified 46 functions. Allowing PERSIST through the mask in a
@@ -353,7 +352,7 @@ additions reproduced both previous inventory and link digests.
 
 **Focused checks only.** Use the [storage setup](linux/persistent.md#commit-range-recovery)
 with the 54181aa release server and GlideFS below. Build the verifier
-with `RUSTFLAGS=-Dwarnings cargo build --locked -p glidenfs-verify --features krb5i`.
+with `RUSTFLAGS=-Dwarnings cargo build --locked -p glidenfs-verify`.
 Use the `linked-commit` and `blocked-commit` profiles. The verifier
 source digest was `8cd93ea2673e26ab5d857fc11a9075fef747c0271b8e32d7cddf5235612686c2`.
 The debug verifier SHA-256 was
@@ -428,7 +427,7 @@ These totals do not establish a COMMIT verdict.
 
 **Focused checks only.** Trial `epint.Bnj6X56J` used Linux
 `6.12.74+deb13+1-amd64` and the debug server built with
-`RUSTFLAGS=-Dwarnings cargo build --locked -p glidenfs --features krb5i,fixture`.
+`RUSTFLAGS=-Dwarnings cargo build --locked -p glidenfs --features fixture`.
 
 | Identity | SHA-256 |
 | --- | --- |
@@ -439,10 +438,7 @@ These totals do not establish a COMMIT verdict.
 At f87e37b a recovery server reached READY with no epoch record. This
 build refused startup. Two exports without client snapshots each
 advanced from 1 through 9 across nine starts. All nine competing
-launches failed. A restrictive umask (0277) exposed a file mode failure.
-Setting permissions on the newly created staging descriptor fixed it.
-The [signed restart tests](kerberos.md#revocation-across-restart) passed.
-Injecting a sync failure at either the staging file or the parent
+launches failed. A restrictive umask (0277) exposed a file mode failure. Setting permissions on the newly created staging descriptor fixed it. Injecting a sync failure at either the staging file or the parent
 directory stopped startup before READY.
 
 The [three-start check](restart.md#three-instance-recording) validated
@@ -501,7 +497,7 @@ at `f87e37b` with `GLIDENFS_RANGE_CUTS=1` to repeat the check.
 
 **Focused checks only.** Run the [selected-commit case](linux/persistent.md#commit-range-recovery)
 with the b03e7bc release server and GlideFS below and the debug verifier
-built with `cargo build --locked -p glidenfs-verify --features krb5i`.
+built with `cargo build --locked -p glidenfs-verify`.
 Trial `881f6ab02d256d77` used verifier SHA-256
 `4eea0e96e5771eb3d3923fffd31aedaaa10c1a4be214837e19dea4448b1e4e79`.
 
@@ -634,7 +630,7 @@ trial `33f08334159f133a`.
 
 **Focused check only.** Run the [shared case](linux/persistent.md#commit-range-recovery)
 with the aaa117d release server and the debug verifier built with
-`cargo build --locked -p glidenfs-verify --features krb5i`.
+`cargo build --locked -p glidenfs-verify`.
 Trial `5961b44334aa09bc` used the same GlideFS executable as aaa117d.
 The verifier SHA-256 was
 `25a399c04b50308a7aa1834a0afd4fddf375c0a0b544521ef9779a88d09ac298`.
@@ -930,7 +926,7 @@ this host) produced IO, while ECOMM (70) produced STALE. Named errno
 conversion corrected both. The [writeback suite](methodology.md#error-conversion-and-overlapping-writes)
 also checked the retained file description during a second UNSTABLE
 write and failure of a stable WRITE on an older pending sync error.
-Reproduce with `cargo test --locked -p glidenfs --features krb5i,fixture --lib volume::writeback::tests -- --test-threads=1`.
+Reproduce with `cargo test --locked -p glidenfs --features fixture --lib volume::writeback::tests -- --test-threads=1`.
 These local results do not establish a direct STALE response over NFS.
 
 ## Returning to service after ext4 writeback loss
@@ -1420,8 +1416,8 @@ To repeat with the [fixture prerequisites](README.md), export
 Use a private tmpfs directory for the mixed run.
 
 ```sh
-cargo test --locked -p glidenfs-verify --features krb5i fixture::paired::live_ext4_operations -- --exact --ignored --nocapture --test-threads=1
-cargo build --locked -p glidenfs-verify --features krb5i
+cargo test --locked -p glidenfs-verify fixture::paired::live_ext4_operations -- --exact --ignored --nocapture --test-threads=1
+cargo build --locked -p glidenfs-verify
 verifier=$(realpath "${CARGO_TARGET_DIR:-target}/debug/glidenfs-verify")
 scratch=$(mktemp -d /dev/shm/glidenfs-focus.XXXXXXXX)
 mkdir "$scratch/target"
@@ -1825,7 +1821,7 @@ keywords and five repeated spans.
 Run the [writeback check](methodology.md#commit-reply-limits) directly.
 
 ```sh
-cargo test --locked -p glidenfs --features krb5i,fixture --lib volume::writeback::tests::short_commit_reply_keeps_the_pending_witness -- --exact
+cargo test --locked -p glidenfs --features fixture --lib volume::writeback::tests::short_commit_reply_keeps_the_pending_witness -- --exact
 ```
 
 Require `1 passed` in the test summary. An empty filter match can exit
@@ -2322,7 +2318,7 @@ have left dirty pages in the host cache.
 
 Use the [delayed-writeback fixture](linux/README.md) with the release
 server and both ignored tests. The exact harness here was built with
-`cargo test --locked --features krb5i -p glidenfs-verify --bin glidenfs-verify`
+`cargo test --locked -p glidenfs-verify --bin glidenfs-verify`
 and each filter followed by `-- --ignored --nocapture --test-threads=1`.
 Both tests observed EIO through a separate file description and verified
 the old bytes remained on disk. Decode each `client.wire` with the
@@ -2402,7 +2398,7 @@ copy, replace the `file.sync_all()` argument to `finish_sync` with
 Repeat with 30. Run the following for each variant.
 
 ```sh
-cargo test --locked --features krb5i -p glidenfs --lib \
+cargo test --locked -p glidenfs --lib \
   volume::writeback::tests::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest -- --exact
 ```
 
@@ -2687,9 +2683,7 @@ has SHA-256 `76c6b2f61f26e99a4017c96ee77c1e2fa53243d3aa459c61a1e9c5ebc6bb5140`.
 ### Rerun with the merged replay kernel
 
 On top of `63c5cff`, the workspace's former `--all-features` command
-activated the [replay negative control](replay.md#negative-control).
-Nine server tests failed. The normal check now explicitly selects
-the server and verifier Kerberos features. It passed 147 server
+activated the [replay negative control](replay.md#negative-control). Nine server tests failed. It passed 147 server
 tests, the replay model, 90 verifier tests and one doctest. All six
 paired ext4 tests passed separately. Verus was not rerun here.
 
@@ -2700,7 +2694,7 @@ Run `8c4346a504345786` repeated all 60 schedules on each server.
 Independent pynfs decoding confirmed the same results as below.
 
 For a separate negative run, build with a private target directory and
-`cargo build --locked --release --workspace --exclude glidenfs-verify --features glidenfs/krb5i,glidenfs-kernels/mut_replay_executes_twice`.
+`cargo build --locked --release --workspace --exclude glidenfs-verify,glidenfs-kernels/mut_replay_executes_twice`.
 Point `live_ext4_orders` at that directory's release server.
 Run `e4e23d77abb22922` failed at creator RPC 7 on schedule 0.
 The replay duplicated the original request except for the XID.
@@ -3483,10 +3477,6 @@ credit from that command.
   23 malformed tags executing RENAME on the previous build.
 * `python3 -B verify/restart.py "$server"` passed alone and with each of
   `--namespace`, `--edges`, `--isolation`, `--enrollment`, `--expiry`.
-  The [revocation check](kerberos.md) passed with unsigned control
-  `fdf5464f7bb8c552a9f36b7e6e245269f66b8191212a09dcc86cca0d8695ff2d`.
-  On `d454160c` an acknowledged revocation without reclaim tracking
-  was lost after SIGKILL. The fixed server persisted it across restart.
 * [Recovery checks](restart.md) explored 4,517 Stateright states and
   2,048 terminal histories, including all 576 original histories.
   Five separate mutations produced counterexamples for lost expiry,
@@ -3556,159 +3546,6 @@ check. Both upstream tests require OK. These are separate verdicts.
 The 179 selectable cases across all profiles do not establish a complete
 run on one build.
 
-## Signed Linux and GlideNFS trials on persistent GlideFS
-
-Use the [paired commands](linux/persistent.md#signed-server-comparison-on-persistent-storage).
-The release server was `d454160ce55c97b0005e6253fbe47e1c5073cb5cc17532ee4abdbdc55dc6153a`,
-the verifier `87b641055140f862764a78ae78cfd30977480ea7b4fdb01fd467d98c838bff43`
-and GlideFS `2885cf718f547d6ac19d940eca3f06c6cd30075111263d189fe8e793338444f2`.
-The storage fixture used local MinIO `7c5bd851` with the conditional
-DELETE adapter `878e2ebf`. Each side ran on fresh storage with
-a drained seed, one principal, one volume and a 15-second schedule.
-Linux ran first in each pair with four nfsd threads.
-
-Each cycle used two lookups, a 4 KiB read, a 4 KiB write, COMMIT and
-a 64 KiB read. Every completed write returned UNSTABLE. The first
-count is completions within the window, the second includes draining
-the backlog. Times start at scheduled arrival. CPU includes setup and
-teardown. The VM columns cover QEMU and the NFS guest together and
-exclude the separate storage guest.
-
-| Sessions @ offered cycles/s | Server | In window / total completed | p50 / p95 / p99 ms | VM / client CPU s | VM peak KiB | COMMIT share |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 @ 8 | Linux | 120 / 120 | 29.64 / 79.48 / 87.91 | 0.95 / 0.08 | 223,740 | 92.8% |
-| 1 @ 8 | GlideNFS | 120 / 120 | 77.94 / 184.67 / 228.48 | 0.93 / 0.09 | 217,000 | 94.3% |
-| 16 @ 64 | Linux | 661 / 960 | 2,224.89 / 7,842.43 / 8,859.98 | 4.03 / 0.67 | 227,128 | 39.6% |
-| 16 @ 64 | GlideNFS | 957 / 960 | 49.38 / 112.92 / 160.32 | 4.27 / 0.68 | 225,696 | 91.0% |
-
-Both servers finished 120 and 960 cycles, respectively, and both
-recovered the expected 1 MiB file after storage SIGKILL with the cache
-disk intact. SHA-256 prefixes were `4f40975dabba` and `71ace7d90e94`.
-An independent calculation checked the raw timing percentiles and
-regenerated each file from the last 16 writes per active session.
-The check also covered unused bytes and the unchanged item. Linux
-returned WRONGSEC on the unsigned namespace probe. GlideNFS refused
-the unsigned RPC before namespace access.
-
-In the shared trial, Linux drained 299 late cycles and GlideNFS three.
-Actual rates including that time were 41.19 and 63.94 cycles/s. The
-host's 10-second I/O pressure reading (`some`) was 99% during the pair.
-A previous traced run with a debug driver finished all 960 on time on
-each server. An earlier 8/s release pair using verifier `58ba5585` also
-recovered correctly with p99 of 71.55 ms on Linux and 134.19 ms on
-GlideNFS. COMMIT share is the fraction of summed client stage time.
-It includes waits throughout the storage path.
-
-**Single session at 64/s failed on both servers.** Of 960 scheduled
-cycles, Linux completed 736 in the window and 939 before stopping,
-leaving 21 unissued. GlideNFS completed 165 in the window and 279
-before stopping, leaving 681 unissued. Both hit the ten-second
-backlog limit. COMMIT accounted for 23.03 and 23.74 seconds of the
-roughly 25 seconds on Linux and GlideNFS, respectively. Neither
-trial reached recovery. An earlier debug attempt had 689 unissued
-on Linux and GlideNFS failed to start until the guest Kerberos
-configuration became readable by its service user.
-
-These are local diagnostics. The fixed order, variable host load
-and single pair per profile cannot establish parity or a winner.
-The storage cut followed readback and teardown. It did not test
-failure at the instant of COMMIT or loss of the cache disk.
-
-`mise run check` passed 128 server tests, 48 verifier tests and one
-documentation test, with 21 ignored tests. The private-realm signed
-reply check passed separately. Default verifier tests and Clippy
-passed. The candidate hash in each guest matched the recorded
-snapshot. The storage image and replay digests verified on every
-completed recovery.
-
-## Signed load with recovery enabled
-
-The [signed multiplexing commands](README.md#signed-multiplexing)
-used server `d454160ce55c97b0005e6253fbe47e1c5073cb5cc17532ee4abdbdc55dc6153a`
-and verifier `d034bbd3476c5bce463ad1fc553085d2113a1df28703cb64182c10eaeb6e16be`.
-Each row is a fresh process on the same busy host and local ext4.
-The two schedules offered 640 and 1,024 six-RPC cycles per second,
-respectively, for 15 seconds. Times run from scheduled arrival through
-completion. The rate includes any time to finish a backlog. Late counts
-completions after the window. Peak is the server's reported VmHWM.
-
-| Sessions / volumes | Mode | Cycles/s | p50 / p95 / p99 ms | Late | Server / client CPU s | Peak KiB | COMMIT share |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 / 4 | krb5i | 638.4 | 7.66 / 23.34 / 81.51 | 23 | 5.00 / 4.06 | 19,428 | 79% |
-| 64 / 4 | AUTH_SYS | 630.4 | 8.55 / 24.28 / 114.71 | 43 | 3.17 / 2.32 | 9,872 | 80% |
-| 64 / 4 | AUTH_SYS | 633.3 | 8.27 / 24.91 / 42.13 | 35 | 3.27 / 2.46 | 9,856 | 78% |
-| 64 / 4 | krb5i | 414.0 | 8.22 / 31.87 / 913.04 | 177 | 5.22 / 4.30 | 19,568 | 57% |
-| 256 / 256 | krb5i | 1,023.8 | 8.66 / 69.75 / 158.37 | 10 | 8.45 / 7.28 | 64,680 | 75% |
-| 256 / 256 | AUTH_SYS | 667.8 | 262.46 / 4,559.14 / 5,403.87 | 2,502 | 5.18 / 3.56 | 32,428 | 85% |
-| 256 / 256 | AUTH_SYS | 1,024.0 | 9.30 / 135.63 / 192.38 | 1 | 5.09 / 3.71 | 32,332 | 86% |
-| 256 / 256 | krb5i | 1,023.7 | 6.47 / 15.56 / 57.35 | 3 | 8.03 / 6.68 | 64,844 | 77% |
-
-All 99,840 cycles completed, including 2,794 late. No cycles failed or
-went unissued. All writes returned UNSTABLE. All 1,040 backing file
-pairs matched, recovery snapshots were empty after client teardown,
-and shutdown took 101 to 990 ms. A separate calculation over the raw
-timestamps reproduced the queue, service and scheduled percentiles.
-It reconstructed each file by finding the last generation written to
-each 4 KiB page and checked the bytes and manifest digests.
-
-COMMIT share measures its fraction of summed client-side stage time.
-The extra server CPU in the two signed runs combined was 59% at 64
-sessions and 60% at 256 sessions, including setup and teardown.
-The 64-session signed repeat saw dispatch queue p99 reach 625 ms.
-The first 256-session AUTH_SYS run reached 4,878 ms. Jain's index of
-the per-volume fraction served inside the window stayed at or above
-0.999411, even with the large backlog.
-
-Host I/O pressure varied, and a verifier test build overlapped part
-of the 256-session series. There are only two runs per condition.
-These observations do not establish the cause of the stalls or rank
-the modes by latency. The signed profile used one Kerberos principal,
-warm extents and a separate GSS context per session. Matched Linux
-nfsd measurements at these two scales on persistent GlideFS remain open.
-
-The signed reply check accepted the two valid controls and rejected
-an incorrect XID, wrong verifier flavor, invalid verifier MIC, invalid
-body MIC, signed sequence mismatch and trailing XDR. The default
-verifier passed 47 tests. The all-feature check passed 128 server,
-47 verifier and one documentation test. The reply check requires
-the private realm and was run separately.
-
-## Grant revocation after server and storage crashes
-
-Signed release SHA-256 `d454160ce55c97b0005e6253fbe47e1c5073cb5cc17532ee4abdbdc55dc6153a`.
-Default build `e396e9e80bcc31c2059b35eafa2cbb7c3e99bfb21206b10961110d94715aacd1`.
-Reproduce with the [Kerberos and crash tests](kerberos.md#revocation-across-restart).
-
-* On `60004cd3`, the revoked principal could write again after SIGKILL
-  and restart. A storage cut after acknowledgment also recovered both
-  keys and the random witness with no marker. On `d454160c` the retired
-  listener closed connections across changed ports, principals, modes
-  and the switch to the default build. The other principal completed
-  signed WRITE, READ and COMMIT with a backing file check. Separate
-  signed tests passed live cutoff, replay, two-export grace isolation,
-  restart, lock reclaim and handoff.
-* During an injected five-second sync delay, `cc03a873` still had both
-  ports listening 1.5 seconds after controller EOF. On `d454160c` both
-  had stopped by then. With the controller present, the other grant
-  finished revocation while the first directory sync was still pending.
-  Injecting EIO into either sync returned `REVOKE_FAILED` twice on two
-  commands, kept the listener denied and left its neighbor responsive.
-* Both `nfs` and `nfs-drained` passed on the
-  [GlideFS c985c3f3 build](#storage-rerun-with-glidefs-c985c3f3),
-  local MinIO `7c5bd851` and conditional DELETE adapter `878e2ebf`.
-  Both recovered a zero-length 0600 marker with one link on the first
-  export, none on the second, and matching key and witness digests.
-  A new VM served only the second listener on the replayed copy.
-  Both directories shared one underlying volume. Both trials retained
-  the cache disk. No claim about object-only recovery follows.
-
-`mise run check` passed 128 server tests, 47 verifier tests and one
-documentation test. The default library passed 125 tests. The separate
-release recovery model passed 576 histories. All eight additional
-live load and backchannel tests passed. `mise run verify` passed the
-wire, isolation and mounted profiles and 113 paired pynfs cases.
-Other cases and performance results below belong to earlier binaries.
-
 ## Release `60004cd3` and Linux nfsd
 
 GlideNFS passed 170 distinct [pynfs cases](suite.md) individually.
@@ -3770,9 +3607,7 @@ attribute mask, and missing retention flag.
 Both guests observed a 0777 symlink to `/etc/X11` and a 0755 FIFO and
 socket. Linux reported applying MODE to the symlink. GlideNFS returned
 an empty attribute set for that operation, since the requested 0755
-was not applied. See the [CREATE rule](protocol.md#create-and-special-inodes).
-The [Kerberos check](kerberos.md) also passed with a FIFO on one export
-and a socket on the other at the same path. Both signed CREATE requests
+was not applied. See the [CREATE rule](protocol.md#create-and-special-inodes). Both signed CREATE requests
 returned identical NFS results on retry. The original binary failed
 this check at CREATE with status 10004.
 
@@ -3851,7 +3686,7 @@ A deterministic test on the previous code showed that the waiter
 instead took the next writer's batch. The tests now include the
 failed-flush case and an intervening hard link. `mise run check`
 passed 127 server, 46 verifier and one documentation test. Five server
-and 15 verifier tests are separate. AUTH_SYS and krb5i wire loss
+and 15 verifier tests are separate. AUTH_SYS wire loss
 and both mounted [unstable-write retries](restart.md#loss-of-uncommitted-writes)
 passed. The paired delayed-error test failed on Linux. GlideNFS
 returned IO in both cases and Linux returned the old verifier.
@@ -3927,57 +3762,6 @@ passed on the unchanged production path. This bounds event ordering
 at the lock boundaries and leaves kernel scheduling unconstrained.
 The 12 writeback tests also passed with release optimizations.
 
-### Signed client recovery and shared-file load
-
-The signed two-VM crash passed with the same `6965bbf6` release and
-GlideFS build. Storage SIGKILL was sent by 0.277 ms after observing the
-client's fsync acknowledgment. The NFS VM was reaped at 87.798 ms,
-storage became ready at 4.033 s and the NFS service at 4.957 s.
-The held write and conflict passed at 5.078 s. Three writes and two
-flushes covered the marker at byte 9,438,226. The entire image and
-handed-off file matched after clean drain and fresh-cache restart.
-
-The GlideFS tree used here matches merge `f5dae86a` of
-[GlideFS #367](https://github.com/beyondoss/glidefs/pull/367).
-Both servers passed all ten individual cuts after CREATE, FILE_SYNC,
-COMMIT, RENAME and REMOVE with and without pre-drain. Both also passed
-the mounted cut with two Linux clients. An initial mounted attempt
-stopped before exercising either server because the verifier had been
-copied without its sibling `mount-probe`. The rerun used the same
-verifier hash with the helper present. Running `sha256sum --check hashes`
-in all 22 stores verified the 106 recorded digests.
-
-The [two-writer SQLite test](README.md#competing-batches-and-storage-death)
-passed with `GLIDENFS_STORAGE_VM=1` on both servers. Each recovered
-the seed transaction and all 32 competing transactions. In both
-ledgers B completed its whole batch before A. This demonstrates
-serialization for that schedule with rollback journals and FULL
-sync. The test kills storage after both batches acknowledge success.
-It leaves writer death inside a transaction and other schedules open.
-
-The [Kerberos client](kerberos.md) passed the two-grant check,
-including cross-export denials, reconnect replay and live revocation.
-Signed restart, grace expiry, repeated restart, independent grace
-during an enrollment failure and cold namespace lookup also passed.
-The tests used the same OS identity for filesystem access.
-
-Three more untraced `after-load` runs used the same schedule, verifier
-and backing as the [earlier comparison](#concurrent-commit-on-one-glidefs-file).
-All six server trials completed 128
-cycles and passed the storage checks. The second pair missed the
-tail-latency target. Only 17 GlideNFS cycles finished inside the window.
-The host was shared with other tests.
-
-| Trial | GlideNFS p50 / p95 / p99 ms | In window | Linux p50 / p95 / p99 ms | In window |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 34.05 / 48.35 / 76.44 | 126 | 103.86 / 194.20 / 244.67 | 119 |
-| 2 | 2676.53 / 2930.33 / 2978.57 | 17 | 96.66 / 1289.63 / 2205.69 | 96 |
-| 3 | 70.53 / 111.82 / 129.18 | 120 | 93.96 / 146.00 / 176.56 | 121 |
-
-A separate traced `after-load` pair passed recovery with 46 ext4 file
-sync calls on GlideNFS and 144 on Linux. The timing runs above used
-AUTH_SYS. The Kerberos recovery run establishes no performance comparison.
-
 ### Local multiplexing with recovery enabled
 
 These 210-second [loopback runs](README.md#local-multiplexing-exercise)
@@ -4031,7 +3815,6 @@ not establish saturation or isolation under persistent storage stalls.
 
 ## Concurrent COMMIT on one GlideFS file
 
-Release builds with Kerberos compiled in, exercised here with AUTH_SYS.
 The verifier and storage binaries stayed fixed.
 
 | Build | SHA-256 |
@@ -4094,181 +3877,12 @@ all recovered files matched. Counts do not measure physical writes.
 The same `a4165583` binary passed `mise run verify`, including 113
 upstream cases per side, and both delayed writeback cases. Linux again
 returned success with the old verifier despite stale bytes on disk.
-That comparison failed. In the signed two-VM cut, storage SIGKILL
-was sent by 3.823 ms and the NFS VM was reaped at 173 ms. Storage
-became ready at 6.189 s, NFS at 8.426 s and both clients recovered
-with lock exclusion at 8.753 s. The seed objects were unchanged.
-Three writes and two flushes covered the saved marker at byte
-9,441,298. The complete image matched after drain and fresh restart.
-
-## Signed recovery and independent exports
-
-GlideNFS SHA-256
-`2f6c58b16d246071cddc59723768dfc601a34f7e662388d12b0bcfd5c3806b70`.
-The release build includes the Kerberos feature. The listener is
-still an experimental fixture. `mise run check` passed 121 server
-tests, 46 verifier tests and one documentation test. The command
-skipped five server and 15 verifier tests marked for explicit execution.
-
-* `mise run verify` passed 87 pairs of wire exchanges, 20 replay checks,
-  two-export isolation, both mounted profiles and the extended set of
-  113 upstream cases per server. Two of the 87 raw RPC pairs were
-  byte-identical. The [comparison](README.md) checks the meaning of
-  values specific to each server separately.
-* All 164 selected [pynfs cases](suite.md) passed individually on
-  GlideNFS. Of these, 161 passed on Linux too. CSESS20, CSESS21 and
-  DSESS9001 still failed on Linux. The remaining 102 of 266 are
-  classified outside these runs. The 11 reboot comparisons used
-  unequal leases and do not qualify as matched runs. See the
-  [correction](#reboot-comparison-correction). In a 12-second reference
-  run Linux granted an OPEN where REBT4c expected GRACE. An edit to
-  the live shell driver interrupted comparison after some captures.
-  The five lease cases were checked again with `suite compare-lease`
-  on both complete captures. The reboot cases used fresh runs.
-* [Signed RPCs](kerberos.md) passed distinct grants on two exports,
-  refusal of the wrong principal, integrity, replay and live revocation.
-  The signed upgrade from `de13cccd`, namespace, failure and expiry
-  profiles passed. Two Linux clients remained mounted through a server
-  process kill with a shared machine grant. Recovery took 138 ms in
-  this local run. Both kernel traces passed.
-* [Concurrent enrollment](restart.md) passed with AUTH_SYS and krb5i.
-  Identical NFS client identities on two exports had independent grace
-  periods. A forced staging failure stopped new writes on one export
-  while the neighbor acquired a lock and completed a FILE_SYNC write.
-  A second crash preserved the different reclaim decisions. This tests
-  one metadata failure on local ext4.
-* The [two-restart model](restart.md#recovery-state-exploration) passed
-  576 histories. In separate source copies, it rejected four changes
-  individually. These omitted persistence on timeout, preserved retired
-  records, granted reclaim to participants or omitted participants from
-  the grace wait. The unmodified source passed again.
-* Admission passed with 512 connections, two refusals and a successful
-  transfer. Replay pressure tests passed, including 933 full payload
-  retries alongside a neighbor. READDIR pagination, anonymous I/O
-  progress, backchannel and both slot recall tests passed. The
-  [delayed writeback](#delayed-writeback) pair failed again. GlideNFS
-  returned IO before and after early CLOSE. Linux returned success with
-  the original verifier despite the old data on disk.
-
-### Linux retransmission across restart
-
-The [local loss tests](restart.md#loss-of-uncommitted-writes) passed
-with this release. The wire client passed with both AUTH_SYS and
-krb5i, including a second restart after the stable retry. The mounted
-AUTH_SYS client used Linux 6.12.74 and probe SHA-256
-`76f77a158fa5109bb0a5875f02060caf77b47fed20a5175b4b888737bb49ac7b`.
-Both the held and dropped COMMIT runs passed at the default `timeo=600`.
-Linux received BADSESSION, reclaimed the open and lock, received the
-new verifier, resent both 64 KiB blocks and committed them during the
-original fsync. The host verified the original inode and all 128 KiB
-after first restoring its stable 18-byte contents during the outage.
-
-Two early disconnect attempts timed out at 125 s and 45 s. The
-explicit socket shutdown and reconnect test passed at `timeo=15` and
-then at the default. In the latter run the last original WRITE
-completed at 0.834 s on the guest clock, TCP_CLOSE_WAIT at 62.462 s,
-BADSESSION at 62.467 s and final COMMIT at 62.714 s. Most elapsed time
-preceded the observed TCP transition. This covers the QEMU forwarding
-path and simulated loss on local ext4.
-
-### Local registration and steady work
-
-The four [load commands](README.md#local-multiplexing-exercise) used release verifier
-`36d41fdf287e8730b0bbc2831d84d8a7e33d09518c0430f60d320cf9e5d8cdf2`.
-Six trials per configuration alternated the order of the two modes.
-Each scheduled one cycle per session per second for four seconds.
-All 15,360 measured cycles completed. File comparison and teardown
-passed, including the recovery snapshot checks. Setup includes the
-verified warmup and excludes key creation and TCP connection time.
-
-| Sessions / volumes | Recovery | Setup ms | Scheduled p50 / p95 / p99 ms | p99 range ms | Late cycles | Server CPU s | Max peak KiB | End FDs |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 / 4 | off | 253.6 | 5.6 / 141.4 / 186.1 | 10–1,944 | 2 | 0.145 | 9,896 | 23 |
-| 64 / 4 | on | 999.1 | 4.7 / 42.7 / 78.3 | 12–4,730 | 92 | 0.205 | 9,964 | 27 |
-| 256 / 256 | off | 524.1 | 98.8 / 479.2 / 619.8 | 18–1,371 | 415 | 0.620 | 32,504 | 1,283 |
-| 256 / 256 | on | 456.2 | 8.5 / 24.1 / 104.6 | 18–976 | 110 | 0.775 | 32,776 | 1,539 |
-
-Values are medians across trials except the p99 range, total cycles
-finishing after the window and maximum peak memory. The shared host
-had sustained I/O pressure. Variation exceeds the apparent differences.
-These short AUTH_SYS trials on local ext4 cannot establish the effect
-of recovery on throughput or compare performance with nfsd.
-
-### Kerberos clients through simultaneous VM loss
-
-This [signed storage run](kerberos.md#signed-recovery-after-loss-of-both-vms)
-used the development GlideFS build `fcaaa726d1d7b132945c03145dac20693203c110`
-with binary SHA-256
-`b71b5bc1fee7be6757cdacb1e9b9d8ebc1c3d11772ba08ed618345bd6cdcb08c`,
-local MinIO and the test conditional-delete adapter. It used one
-export and retained the GlideFS cache disk. The independent handoff
-test found a resize failure on this storage revision. This run involved
-no live resize or daemon handoff.
-
-| Event | Seconds after observing the client's sync acknowledgment |
-| --- | ---: |
-| SIGKILL sent to storage VM | 0.000191 |
-| NFS VM reaped | 0.089 |
-| GlideFS ready after replay | 4.148 |
-| Replacement NFS service ready | 5.328 |
-| Held write synced and conflict reconfirmed | 5.458 |
-
-All seed objects were unchanged at the cut. The saved cache contained
-the prefix and appended marker before replay. Three writes covered the
-marker with two flushes and no FUA. On a new boot the guest checked
-the unclean ext4 filesystem, key, two eligible records and marker
-before serving requests. Both Linux kernels passed the reclaim trace
-checks. The final file and entire 64 MiB image matched after clean
-drain and another restart with a fresh cache. The clean drain matters.
-This cannot establish object-only recovery immediately after a crash.
-
-An earlier attempt rejected the signed guest configuration at startup.
-After adding the restricted guest listener the first end-to-end attempt
-recovered both clients, then failed the read-only filesystem check on
-a future superblock timestamp. The same image passed on recheck.
-The timings above come from a new run with the bounded clock wait.
-
-### Storage rerun with GlideFS c985c3f3
-
-The same NFS binary ran with GlideFS
-`c985c3f3f9089d2e68a9db56adef4692581a5d41`, binary SHA-256
-`2885cf718f547d6ac19d940eca3f06c6cd30075111263d189fe8e793338444f2`,
-the retained cache disk, local MinIO and the same adapter. With both
-Kerberos clients still mounted, storage SIGKILL was sent 0.237 ms
-after the observed sync acknowledgment. The NFS VM was reaped at
-96.456 ms. Storage was ready at 4.255 s, NFS at 6.127 s and the
-held write and second lock conflict passed at 6.331 s. Seed objects
-were unchanged at the cut. Three writes, two flushes and zero FUA
-covered the saved marker at byte 8,914,962. The complete 64 MiB image
-and final file matched after replay, clean drain and fresh-cache restart.
-
-Both servers passed the [storage cuts](linux/persistent.md) after
-CREATE, FILE_SYNC, COMMIT, RENAME and REMOVE with and without an
-initial drain. Both passed the mounted cut. The two-client SQLite
-recovery workload passed on each server with and without the stale
-PID fixture. Both stale PID runs confirmed the unrelated process
-remained alive through recovery.
-
-The first 16-session `after-load` trial failed **before the cut**.
-Linux completed 70/128 cycles with 58 unissued. GlideNFS completed 11,
-had 10 socket errors (OS error 11) and left 107 unissued. All 16 Linux
-sessions and the other six GlideNFS sessions hit the drain deadline.
-Setup and warmup already took 3.07 s and 12.02 s respectively.
-An unchanged repeat took 0.154 s and 0.166 s for setup. Both completed
-128/128 and passed the crash and image checks. Linux completed 127
-in the two-second window and GlideNFS 109. The host was under heavy
-I/O pressure. The cause of the original failure remains unproven.
+That comparison failed.
 
 ## Restart behavior and registration cost
 
 GlideNFS SHA-256
 `9eba169882db6f5c15c27f756fa6803245d64f3e90ff5f93df6e0f993f62db13`.
-The earlier loopback-only signed listener passed all 164 selectable
-[pynfs cases](suite.md) individually. Linux passed 161. CSESS20,
-CSESS21 and DSESS9001 still failed on Linux. Of 266 pinned cases,
-102 remain outside these profiles. Selection count does not measure
-RFC completeness.
-
 Both servers passed all 11 reboot cases, including 1,000 file holders,
 a second reboot during grace and 42 late reclaims. In REBT5 a poll
 thread closed its old socket during the 85-second wait. Both clients
@@ -4519,9 +4133,6 @@ passed tree (16), errors (9) and session errors (7). The three individual
 callback and binding assertions passed on GlideNFS. Their paired commands
 failed with the same Linux differences recorded below. These six
 profiles cover 148 of 266. The earlier five lease results are separate.
-The signed two-export grant and revocation exercise passed. Ordinary
-restart, namespace changes, edge cases and grace expiry passed in both
-trusted and Kerberos wire profiles.
 
 The separate lease (5) and [reboot (1)](suite.md) profiles also passed
 on both servers with this binary. REBT1 restarted the services with
@@ -4639,13 +4250,6 @@ CSESS21 and DSESS9001. The Linux captures lacked the expected CB_NULL
 calls and accepted an unassociated connection on DESTROY_SESSION.
 The 113 remaining inventory cases have no result here.
 
-The test realm exercised signed RPCs, two principal grants, both
-cross-export denials, reconnect replay and revocation. The restart,
-namespace, edges and actual grace-expiry checks passed with both the
-trusted fixture and Kerberos. A Linux client mounted with `sec=krb5i`,
-read a seed, synced a new file and unmounted. The backing data matched.
-This last mount used one machine principal.
-
 ### Multiplexing and descriptor exhaustion
 
 One process served balanced loopback loads on tmpfs for 210 seconds
@@ -4735,10 +4339,8 @@ exposed five failures. Linux passed all 16 cases.
   deleted object still returns STALE. This build passed all
   seven session error cases and all nine earlier error cases.
 
-The [signed wire client](kerberos.md#signed-nfsv41-operations) passed
-with two principals, two exports, reconnect replay and live revocation.
 The [restart client](restart.md) passed the ordinary, namespace, edge
-and expiry runs with both AUTH_SYS and Kerberos integrity. These are
+and expiry runs with both AUTH_SYS integrity. These are
 local wire tests. They do not establish authenticated kernel recovery.
 
 ### Acknowledged writes, metadata and SQLite
@@ -4886,11 +4488,8 @@ high throughout. These are diagnostic timings only.
 
 ### Loss of the NFS guest
 
-The release server passed all 98 library tests with the optional
-Kerberos cases enabled and three independent authenticated wire runs.
 The [VM cut](restart.md#losing-the-nfs-server-vm) used probe
-`27a222c5bc126f72ae35b5172a52443a21493638cbbd9a204ba6ece84b9f29e2`.
-The first controller never delivered the kill. It failed waiting for
+`27a222c5bc126f72ae35b5172a52443a21493638cbbd9a204ba6ece84b9f29e2`. The first controller never delivered the kill. It failed waiting for
 the guest to reboot. Killing QEMU directly in the signal handler fixed
 that defect. A memory-backed run recovered both clients in 1.966 s,
 then failed during GlideFS shutdown with a cancelled flusher task.
@@ -4966,10 +4565,8 @@ Observed recovery intervals were 171, 646, 248, 488 and 160 ms
 measures one small ext4 tree, AUTH_SYS and two mounted clients.
 It includes a backing read and a second lock attempt after reconnect.
 
-The same binary passed the main restart test, six edges, namespace
-test and 92-second expiry test using Kerberos integrity with two export grants and new GSS
-contexts after restart. Each server launch verified both cross-export
-refusals. No kernel client used Kerberos for a restart in these tests.
+Each server launch verified both cross-export
+refusals.
 
 ### Live GlideFS remount
 
@@ -4998,12 +4595,9 @@ storage and restart procedure. These timings cannot isolate GlideFS cost.
 
 ### Default listener regression checks
 
-`mise run check` passed. The release library passed 97/97 tests with
-all opt-in cases enabled under a disposable Kerberos realm. The
+`mise run check` passed. The
 recovery state tests covered the exact grace boundary, loss of an
-incomplete client and a failed snapshot publication. Three independent
-wire tests of Kerberos revocation also passed outside recovery mode.
-During the first `mise run verify` the
+incomplete client and a failed snapshot publication. During the first `mise run verify` the
 client launcher changed while Bash was reading it and the guest
 teardown failed with exit 127. A new run passed with the finalized
 launcher. Both servers passed the 113-case extended and separate
@@ -5015,45 +4609,13 @@ checks exercised the default listener, outside recovery mode.
 
 SHA-256 `84eff2057872f3521b88edbbfbff95205634f43666da379a4ec5fca5e49043b6`.
 
-### Kerberos and revocation
-
-The [independent Python wire client](kerberos.md#signed-nfsv41-operations)
-passed 10/10 runs with fresh local MIT realms. Each run checked two
-listener grants, cross-export refusal in both directions, refusal of
-AUTH_SYS, signed reads and FILE_SYNC writes, replay across a fresh TCP
-connection and GSS context, SECINFO_NO_NAME, revocation and DESTROY.
-The original write replay returned its old bytes while a later overwrite
-remained on disk. After revocation the old principal could get neither
-the cached result nor a fresh write. The other principal kept writing.
-This covers two single-principal exports on a disposable filesystem.
-
-The separate [Linux kernel test](kerberos.md#linux-kernel-mount)
-passed 5/5 fresh mounts with Linux 6.12.74, rpc.gssd and GSS Proxy.
-Each checked active NFSv4.1 `sec=krb5i`, read the seeded file, created
-and synced a second file, unmounted and checked both backing files.
-The client needed explicit mutual authentication through GSS Proxy.
-The unmodified rpc.gssd defaults failed here. Each guest used one
-machine principal. Encrypted traffic, protected callbacks, per-user
-access and persistent storage remain untested in this mode.
-
-Source review found that each export acquires the same service credential
-separately. New context negotiation also checks up to 64 entries under the
-table lock used for data requests. Measure startup cost at 256 exports
-and signed request latency during context churn before tuning either.
-The revocation acknowledgment covers reply transmission. It can precede
-the last request's lease renewal.
-
 ### Linux comparison on the same executable
 
-`mise run check` and 89/89 release server tests passed with the Kerberos
-feature enabled. The [trusted fixture](README.md) passed `mise run verify`,
+The [trusted fixture](README.md) passed `mise run verify`,
 including 87 semantic wire comparisons with 20 retries, two-volume
-isolation, both mount profiles and 113/113 pinned cases on both servers.
-Only 2/87 replies matched byte for byte. The separate [special-file
+isolation, both mount profiles and 113/113 pinned cases on both servers. Only 2/87 replies matched byte for byte. The separate [special-file
 profile](suite.md#existing-special-files) passed 16/16 on both. The
-prior `15dea20d` executable failed all 16 with ACCESS on lookup.
-The guest limits these tests to existing metadata on a nodev mount.
-All five [lease cases](suite.md) passed on both servers, including
+prior `15dea20d` executable failed all 16 with ACCESS on lookup. The guest limits these tests to existing metadata on a nodev mount. All five [lease cases](suite.md) passed on both servers, including
 conflicting opens and locks after real expiry and the unconfirmed
 client ID case. These tests leave restart and reclaim unproved.
 
@@ -6288,14 +5850,3 @@ xfstests' owner tests (generic/087, 088, 123, 126, 128, 193, 314, 317, 355, 378,
 | generic/696 | `mknod` of a character device is refused. | Device nodes are disabled, as on Amazon EFS. |
 
 The third failure of that run, generic/193 (a non-owner's chown that changes nothing succeeded), is fixed in 93d6b882. Later groups found generic/125 (a writer who does not own a file got EPERM from `ftruncate`), which [the sweep](owners/sweep.py) now covers.
-
-## A stock Linux client mounts with Kerberos
-
-Debian 13, Linux 6.12.122, nfs-utils 2.8.3, client and server on one machine.
-Plain `rpc.gssd` and, as a second case, GSS Proxy; `krb5`, `krb5i` and
-`krb5p`; GlideNFS with owners off and on, and Linux nfsd. Each mount without a
-size option wrote 64 MiB and read the same bytes back, on the wire and on the
-server's disk: 18 of 18. GlideNFS advertised 256 KiB, nfsd 1 MiB. The server
-before this change (462af846) refused every plain `rpc.gssd` mount and every
-GSS Proxy mount with owners on, and failed the GSS Proxy write with owners off
-with EIO.

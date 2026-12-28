@@ -13,7 +13,7 @@ verus! {
 pub const MAX_EXPORTS: usize = 256;
 /// Standard streams, the control pipe and files held briefly at startup.
 pub const STANDING: usize = 8;
-/// A listener, the export root and the revocation marker's directory; an
+/// A listener, the export root and the private directory; an
 /// export also has a socket for each lane of its open helper (`handle`).
 pub const PER_EXPORT: usize = 3;
 /// A socket and the two eventfds that may wake its threads.

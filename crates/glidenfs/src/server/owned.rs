@@ -62,12 +62,6 @@ impl Settings {
         Ok(settings)
     }
 
-    /// RFC 2203: a Kerberos request carries no uid, so such an export must act
-    /// as one configured user.
-    pub(crate) fn forces_identity(&self) -> bool {
-        self.forced.is_some()
-    }
-
     /// What the export does with these settings in a namespace that maps ids
     /// `0..window`. A forced identity outside it starts nothing.
     pub(crate) fn owned(self, window: u32) -> io::Result<Owned> {

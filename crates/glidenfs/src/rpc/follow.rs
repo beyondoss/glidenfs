@@ -397,12 +397,11 @@ pub(super) fn home(
     lent: &mut Option<u64>,
     serving: &Serving<'_, Arc<Socket>>,
     staff: &Staff<'_, '_>,
-    on_auth: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
     let hand = staff.0;
     let followers = &hand.capacity.followers;
     while let Some(held) = role.as_mut() {
-        let Some(job) = super::drive(held, serving, on_auth)? else {
+        let Some(job) = super::drive(held, serving)? else {
             break;
         };
         if lent.is_none() {
@@ -457,13 +456,12 @@ fn turn(role: &mut Role, serving: &Serving<'_, Arc<Socket>>) -> io::Result<Next>
         }
         first = false;
         role.heard = Instant::now();
-        let Some(mut taken) = take(role, serving, &mut || Ok(()))? else {
+        let Some(mut taken) = take(role, serving)? else {
             continue;
         };
         let needs = taken.admitted.needs();
         let (backlog, running) = (role.input.backlog(), serving.replies.running()? != 0);
-        role.placement
-            .place(needs, backlog, running, taken.out.protects_results());
+        role.placement.place(needs, backlog, running);
         if !needs.blocks() {
             // What only the connection's reader can run has its bindings here.
             let unrun = inline(

@@ -1176,7 +1176,6 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     // Folders made here are walked by other ids (`only_what_runs`), and
-    // `verify/kerberos.sh` runs its command under 077.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
     let dir = || variable(DIR).map(PathBuf::from);
     match std::env::var(ROLE).as_deref() {

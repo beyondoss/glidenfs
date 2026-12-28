@@ -16,7 +16,8 @@ GlideNFS is an experimental NFSv4.1 server written in Rust. Stock Linux clients 
 Experimental. Use disposable data on a trusted machine.
 
 - The server implements a subset of NFSv4.1. Production authentication, delegations and recovery after storage loss are unfinished. See [limits](ARCHITECTURE.md#limits-of-this-implementation) and [what would qualify a release](ARCHITECTURE.md#what-would-qualify-a-release).
-- A release build [admits only granted peers](ARCHITECTURE.md#who-can-access-a-volume): Kerberos principals, or addresses the host vouches for (`--attested`). `--attested` is only as strong as the host's anti-spoofing, and root inside a client can claim any user.
+- A release build [admits only granted peers](ARCHITECTURE.md#who-can-access-a-volume): addresses the host vouches for (`--attested`). `--attested` is only as strong as the host's anti-spoofing, and root inside a client can claim any user.
+- Kerberos (RPCSEC_GSS) is not supported, as with EFS; RFC 8881 requires it, so GlideNFS does not meet that MUST.
 - After a server crash, an `unlink` or `rename` that happened can [report "no such file"](ARCHITECTURE.md#what-happens-when-something-fails).
 - `fsync` is durable on the server's disk. On GlideFS, [upload to object storage happens afterwards](verify/linux/persistent.md), so it is not durable off the machine when `fsync` returns. See [what is durable when](ARCHITECTURE.md#what-is-durable-when).
 - Do not share a live SQLite database across ordinary NFS mounts. After a writer died, another client read an uncommitted row on both GlideNFS and Linux nfsd. SQLite's integrity check passed in that state. See the [writer crash results](verify/results.md#sqlite-writer-crash).
@@ -78,9 +79,7 @@ A launcher passes `--restored` to `glidenfs-prepare --add` instead. See [startin
 
 ## Testing
 
-Use Rust 1.92.0 with Clippy and rustfmt. The local check also needs
-MIT Kerberos development headers, pkg-config and libclang. The default
-`cargo build --locked` has no Kerberos dependency. From this directory, run
+Use Rust 1.92.0 with Clippy and rustfmt. From this directory, run
 
 ```sh
 mise run check
@@ -100,7 +99,7 @@ stay in place. Use a checkout with a real `target` directory for retained
 evidence. A managed link leads to disposable cache storage. The build
 recorder disables mbx and uses fresh Cargo targets.
 
-The check enables Kerberos on the server and verifier. Avoid
+Avoid
 `--all-features` for workspace builds because it activates a
 [deliberate replay fault](verify/replay.md#negative-controls).
 

@@ -13,8 +13,6 @@
 //! `readdir-entry` (before an entry's child descriptor is opened), and
 //! `renamed`, `linked` and `unlinked` (immediately after the rename, link or
 //! unlink took effect, where a later fallible step would fail), and
-//! `marker-created` (a revocation marker was just created, before its final
-//! mode is set: the window of a crash that leaves a marker with the creation
 //! mode only), and `access-exec` and `access-append` (before the execute
 //! probe and the append-only attribute read of ACCESS), and `created` (CREATE
 //! made its object: the steps that follow can still fail), and `resume-open`
@@ -33,8 +31,6 @@ pub(crate) enum Point {
     StatVfs,
     /// Before a READDIR entry's child descriptor is opened.
     ReaddirEntry,
-    /// The revocation marker exists, created but not yet given its final mode.
-    MarkerCreated,
     /// Before ACCESS probes execute permission for a directory or executable.
     AccessExec,
     /// Before ACCESS reads the attributes that make a file append-only.
@@ -81,7 +77,6 @@ mod armed {
                 "epoch-staged" => Point::EpochStaged,
                 "statvfs" => Point::StatVfs,
                 "readdir-entry" => Point::ReaddirEntry,
-                "marker-created" => Point::MarkerCreated,
                 "access-exec" => Point::AccessExec,
                 "access-append" => Point::AccessAppend,
                 "created" => Point::Created,
@@ -199,10 +194,6 @@ mod tests {
         ] {
             assert_eq!(Plan::parse(bad), None, "{bad}");
         }
-        assert_eq!(
-            Plan::parse("marker-created=kill"),
-            Some(Plan(Point::MarkerCreated, Action::Kill))
-        );
         assert_eq!(
             Plan::parse("readdir-entry=errno:2"),
             Some(Plan(Point::ReaddirEntry, Action::Errno(2)))

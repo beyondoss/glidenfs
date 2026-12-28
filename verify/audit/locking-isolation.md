@@ -23,24 +23,13 @@ flavors), §2.4 and §2.4.3 (client owners, principal, CLID_INUSE), §18.35.4
 DESTROY_CLIENTID, §2.6 and §2.6.3 (security negotiation, WRONGSEC), §18.29
 SECINFO, §18.45 SECINFO_NO_NAME, §4 and §4.2-4.2.3 (filehandles: BADHANDLE,
 STALE, FHEXPIRED), §8.2.4 (stateids qualified by client), §2.10 (session ids),
-§2.5 (server owner). Product invariants come from AGENTS.md ("Isolate tenants
-by construction"), ARCHITECTURE.md "Who can access a volume?", `verify/identity.md`,
-`verify/kerberos.md`, `verify/protection.md`.
+§2.5 (server owner).
 
 Tenancy model found in code: one **tenant = one export = one listener = one
-`Export { sessions, volume }`** (`crates/glidenfs/src/server.rs:19-22`, `:150-176`).
-Nothing in the protocol layer names a tenant; isolation is by object
-ownership (per-export `Sessions` registry, `Volume` handle/open/lock tables,
-GSS acceptor and context table). Shared across tenants: the process, the
+`Export { sessions, volume }`** (`crates/glidenfs/src/server.rs:19-22`, `:150-176`). Shared across tenants: the process, the
 OS filesystem, `static AVAILABLE` counters in `session/space.rs:9` and
 `volume/writeback.rs:11`, the connection `Pool` (`server/admission.rs`),
 `getrandom`.
-
-Not covered: delegations, layouts, CB_NOTIFY_LOCK delivery (not implemented),
-SP4_MACH_CRED/SSV (see `verify/protection.md`), multi-principal behaviour
-beyond the already-recorded `verify/identity.md` rows (cross-referenced, not
-re-split), Kerberos context security (see `verify/kerberos.md`), RECLAIM
-semantics beyond what a LOCK carries (state/grace lane).
 
 Existing checks cited:
 
@@ -139,14 +128,13 @@ and ARCHITECTURE.md), not RFC keywords. Severity order: cross-tenant reach first
 | id | rule / quote | kw | party | D | production path | existing check | Cmp | proof candidate | status |
 |---|---|---|---|---|---|---|---|---|---|
 | TI-01 | INV: a connection reaches only its listener's export; sessions, FHs, stateids, clientids belong to it (ARCHITECTURE "A connection inherits its listener's export") | INV | server | A | `server.rs:150-176` one `Export` per listener; `accept(...export...)`; `rpc.rs:47-59` | ISO two exports: foreign session -> BADSESSION, foreign FH -> STALE, foreign open stateid -> BAD_STATEID, own file still readable | n | - | covered |
-| TI-02 | INV: a principal/host with no grant for export B cannot connect to B's port (client-to-export grant) | INV | server | A | `server.rs:53-68` `Peers::contains` accepts the one fixed address; AUTH_SYS cred contents ignored (`rpc.rs:155-165`); every loopback process may connect to every port | none; ARCHITECTURE.md "anyone able to reach both listeners can mount both volumes" | n | listener-grant kernel `(peer, export)->Allow` | covered: crates/kernels/tests/admission.rs::foreign_name_is_denied, default_deny, peer_from_another_path_is_denied + crates/glidenfs/tests/isolation.rs::attested_listener_admits_only_attested_peers; row stays open for the SB-T1 red-to-green recording |
-| TI-03 | INV with krb5i: only the one granted principal reaches the export; contexts, windows and grants are per export | INV | server | A | `krb5i.rs:80-110` per-`Acceptor` principal, `contexts` table; `server.rs:162-170` | `verify/kerberos.md` witnesses (not re-read here) | n | - | covered (cited, not re-verified) |
-| TI-04 | INV: a GSS context created on export A is unusable on export B (context handle namespaces are per acceptor; random 16 byte handle) | INV | server | A | `krb5i.rs:115-165` | `a_context_handle_minted_on_one_export_is_rejected_on_another` (`crates/glidenfs/tests/krb5_isolation.rs`, real TCP, T1.3) | n | - | covered (isolation-3): B answers an A handle byte-for-byte as an unminted one |
+| TI-02 | INV: a principal/host with no grant for export B cannot connect to B's port (client-to-export grant) | INV | server | A | `server.rs:53-68` `Peers::contains` accepts the one fixed address; AUTH_SYS cred contents ignored (`rpc.rs:155-165`); every loopback process may connect to every port | none; ARCHITECTURE.md "anyone able to reach both listeners can mount both volumes" | n | listener-grant kernel `(peer, export)->Allow` | covered: crates/kernels/tests/admission.rs::default_deny, peer_from_another_path_is_denied + crates/glidenfs/tests/isolation.rs::attested_listener_admits_only_attested_peers; row stays open for the SB-T1 red-to-green recording |
+
 | TI-05 | §4 PUTFH: FH of another export -> STALE (not a data path); wrong-length FH -> BADHANDLE (NFS4ERR_BADHANDLE) | MUST | server | A | `vol.rs:415-423` length check (10001) then `by_id` then `catalog` miss gives STALE (`cache.rs:242`); ids are `blake3_keyed(identity_key, created, native handle)` (`recovery.rs:48-62`), 128-bit, key per export | ISO (STALE) ; `vol.rs` test `putfh_rejects_impossible_handle_lengths` (BADHANDLE) | n | - | covered |
 | TI-06 | INV: errors do not reveal object existence in another tenant | INV | server | A | same as TI-05: an unknown 16-byte id gives STALE whether it exists elsewhere or never existed | ISO (STALE only) | n | - | covered |
 | TI-07 | §4.2.3 volatile FH: server advertises `fh_expire_type`; definitive removal gives STALE, "In all other cases ... should return NFS4ERR_FHEXPIRED" | SHOULD | server | A | `attrs.rs:261` advertises FH4_VOLATILE_ANY (2) but `grep 10014` is empty: cache eviction (`cache.rs:242`), restart in non-recovery mode (random key, `vol.rs:274-276`), and foreign FH all give STALE | none | y | - | closed (decision): FHEXPIRED is not returned, STALE is kept; `crates/glidenfs/src/nfs/tests/volume/handles.rs::fh_expire_type_describes_the_handles_the_export_really_gives` |
-| TI-08 | §18.19 / §2.6.3.1.1 PUTFH, PUTROOTFH, PUTPUBFH: set the FH; WRONGSEC only when the flavor is not in the export's SECINFO set | MUST | server | I | applicable on an RPCSEC_GSS export: a call under a service `--krb5-services` does not accept runs, and WRONGSEC is placed as §2.6.3.1.1 says (`nfs/request.rs` `answers_wrongsec`, `rpc/krb5i.rs` `wrongsec`); a wrong flavor is still refused at RPC | `nfs::tests::volume::rfc_fx::fx_wrongsec_waits_for_a_following_lookup_lookupp_or_open_by_name`, `fx_wrongsec_refuses_an_open_create_before_it_makes_the_file`, `fx_wrongsec_is_not_given_to_a_put_alone_before_savefh_or_before_another_put`, `nfs::tests::remainder::a_refused_service_gets_wrongsec_where_the_rfc_places_it`, `tests/krb5_state_protection.rs::a_service_the_listener_does_not_accept_gets_wrongsec_on_the_filehandle` | y | - | covered (fixed by FZ) |
-| TI-09 | §18.29.3 SECINFO consumes the current FH; returns the flavors the export accepts | MUST | server | A | `vol.rs:576-614` returns AUTH_SYS or krb5i(integrity) list, then `self.current=None` | pynfs SEC1/SEC2/SECNN1-4 registered | y | - | covered: `crates/glidenfs/src/nfs/tests/volume/attrs.rs::at_secinfo_lists_flavors_and_consumes_the_current_filehandle` (§18.29.3 consumed filehandle, INVAL for an empty name, NOENT, NOTDIR, pseudo root) Wire: `crates/glidenfs/tests/wirefx/tenants.rs::ti_09_secinfo_and_secinfo_no_name_give_one_ordered_array_and_consume_the_filehandle`. |
+
+| TI-09 | §18.29.3 SECINFO consumes the current FH; returns the flavors the export accepts | MUST | server | A | `vol.rs:576-614` returns AUTH_SYS(integrity) list, then `self.current=None` | pynfs SEC1/SEC2/SECNN1-4 registered | y | - | covered: `crates/glidenfs/src/nfs/tests/volume/attrs.rs::at_secinfo_lists_flavors_and_consumes_the_current_filehandle` (§18.29.3 consumed filehandle, INVAL for an empty name, NOENT, NOTDIR, pseudo root) Wire: `crates/glidenfs/tests/wirefx/tenants.rs::ti_09_secinfo_and_secinfo_no_name_give_one_ordered_array_and_consume_the_filehandle`. |
 | TI-10 | §2.6.3.1.1.3 / §18.29: SECINFO on a name in another tenant's namespace cannot occur (single export per FH) | INV | server | A | `Handle::Pseudo` only knows `v000` (`vol.rs:498-505`) | none | n | - | covered: crates/glidenfs/src/nfs/tests/volume/namespace.rs::ns_the_pseudo_root_is_read_only_and_lists_only_v000 (LOOKUP of any name but v000 on the pseudo-root is NOENT); SECINFO on a pseudo name not covered Wire: `crates/glidenfs/tests/wirefx/tenants.rs::ti_10_secinfo_in_the_pseudo_root_finds_only_this_exports_name`. |
 | TI-11 | §2.4.3 / §18.35.4 case 5-9: EXCHANGE_ID with an owner whose confirmed record has a different principal and live state must return CLID_INUSE; update by wrong principal -> PERM | MUST | server | A | `session.rs:192-236` `Registry::exchange` never consults a principal; `grep 10017` empty | verify/identity.md rows EID5e, EID5g, EID6e, EID6g: GlideNFS FAILURE/NOT_SAME vs Linux (recorded, red) | y | principal-binding kernel `(record, request principal)->Decision` | covered: crates/glidenfs/src/nfs/tests/principals.rs::t3_1_another_principal_cannot_replace_a_client_with_live_state, crates/glidenfs/src/nfs/tests/principals.rs::t3_2_update_by_another_principal_is_perm_and_a_wrong_verifier_is_not_same, the_owner_is_never_locked_out + crates/kernels/tests/principal.rs::every_scenario_of_the_rfc_table; fixed c4f89e6 |
 | TI-12 | §18.36.3-4 / pynfs CSESS9: CREATE_SESSION confirming a client record created by a different principal -> CLID_INUSE | MUST | server | A | `session.rs:451-512` `create` checks serial only | verify/identity.md: CSESS9 FAILURE (first CREATE_SESSION succeeded) | y | same kernel | covered: crates/glidenfs/src/nfs/tests/principals.rs::t3_3_another_principal_cannot_confirm_or_create_on_a_client_id (CLID_INUSE on CREATE_SESSION); fixed c4f89e6 |
@@ -165,11 +153,10 @@ and ARCHITECTURE.md), not RFC keywords. Severity order: cross-tenant reach first
 | TI-25 | INV resource: open descriptors / handle cache and catalog partitioned per export; the plan fits `RLIMIT_NOFILE`; a full open table gets an answer that ends (§15.1.1.6) | INV | server | A | `kernels/src/descriptors.rs` (Verus), `cache.rs` catalog `free`, `open.rs` `open_stateid` | `wirefx/descriptors.rs`, `kernels/tests/descriptors.rs`, `data.rs` and `cache/tests.rs` unit tests | n | - | covered |
 | TI-26 | INV resource: writeback witness descriptors: 128 per export, 1024 per process, first-come | INV | server | A | `writeback.rs:9-11, 94-99` `Permit::acquire` | tests in `writeback/tests.rs` (budgets); `a_hammering_export_cannot_starve_another_of_its_floor` | n | `budget` kernel | covered (isolation-3): floor per export, 128 ceiling Wire: `crates/glidenfs/tests/wirefx/tenants.rs::ti_26_eight_exports_hammering_writeback_leave_the_ninth_its_floor`. |
 | TI-27 | INV resource: byte-range lock table is bounded per export (65,536 owners and ranges) but not per process | INV | server | A | `locks.rs:5-9`, per-`Volume` `locks` Vec | U1 limit tests (per export) | n | `budget` kernel | covered per export: 65,536 lock stateids and 65,536 ranges in each export's State; no process-wide pool since the state core, so a process holds at most that times its exports until each export is its own process Wire: `crates/glidenfs/tests/properties/tenants.rs::an_export_out_of_lock_owners_leaves_the_other_export_its_locks` (A refused with DELAY, B still locks). |
-| TI-28 | INV resource: client records (1024 per export), session objects (<=2048 per export), GSS contexts (64 per export, unauthenticated INIT counts) | INV | server | A | `session.rs:210`, `space.rs:84`, `krb5i.rs:154-166` | `lifecycle.rs:1143-1213` (client/sessions limits); none for GSS INIT flood | n | - | covered: crates/glidenfs/src/rpc/krb5i/tests.rs::negotiation_is_capped_per_source_and_per_export_not_by_established (GSS INIT flood) + crates/state/src/model/mod.rs::every_scenario, a_flood_of_unconfirmed_records_never_blocks_a_new_owner |
+
 | TI-29 | INV resource: threads. One OS thread per admitted connection, read timeout 180 s | INV | server | A | `server.rs:300-318`, `rpc.rs:34` | `an_attested_peer_cannot_take_the_whole_export`, `exports_that_fill_the_process_leave_another_export_its_connections` | n | - | covered (slow-loris across exports and across peers; within one peer's own cap slots stay first-come, SB-T4, accepted) Wire: same test as TI-23 (held authenticated connections cannot shut out another export); one export's own slots under a holding peer stay first-come (SB-T4). |
 | TI-30 | INV: a writeback or filesystem failure in one export must not fail another | INV | server | A | `writeback.rs:14, 56-62` `failed` flag per `Writeback` (per volume); `syncfs` on a shared filesystem still stalls neighbours (ARCHITECTURE "can stall unrelated work on the same filesystem") | `writeback/tests/stateright.rs` per export | n | - | covered: crates/glidenfs/src/volume/writeback/tests.rs::one_failed_barrier_fences_only_its_export_and_shutdown_drains_the_rest; shared-filesystem syncfs stall is a launcher duty |
-| TI-31 | INV: revoking export A (control channel) leaves B functional | INV | server | A | `server/control.rs`, `revocation.rs`, per-target `Grant` | `verify/kerberos.md` "revocation" witnesses; `revoking_one_export_cuts_off_its_open_connection_and_leaves_the_other` (`krb5_isolation.rs`, real binary and control pipe, T1.4) | n | revocation kernel (exists, `server/revocation.rs`) | covered (isolation-3) |
-| TI-32 | §2.2.1 / SP4 state protection: SP4_MACH_CRED and SP4_SSV, server must enforce `spo_must_enforce` ops with the machine credential | MUST (if accepted) | server | I | server rejects (`session.rs:373-384`: INVAL without krb5i, NOTSUPP with krb5i) | verify/protection.md (red against Linux, "open protocol failure") | y | - | covered: SP4_MACH_CRED is implemented and enforced (sessions.md CL10, `tests/krb5_state_protection.rs::a_machine_credential_offer_is_accepted_noted_and_enforced`); SP4_SSV is refused NOTSUPP, a MAY (§18.35.3 SP4_SSV is optional for servers) |
+
 | TI-33 | §2.4.3 / §18.35.4 case 1-4: same owner + same principal: replace state only after CREATE_SESSION confirms; old client record removed | MUST | server | A | `session.rs:192-236`, `create` `:238-336` (`volume.release_clients(old)`) | LR step 3 (replacement), lifecycle.rs `cl_a_replacement_commits_only_on_confirmation` | n | registry kernel | covered |
 | TI-34 | INV: clientid / session id / stateid `other` are unguessable (getrandom, 64/128/96 bits) | INV | server | A | `session.rs:24-28`, `:205`, `state.rs:14-22` | none (statistical, not testable) | n | - | covered (by construction; note `session.rs:205` clientid 64 bits) |
 | TI-35 | §8.2.3 stateid specials are not tenant-bound ("can be used with all valid client IDs and filehandles") but anonymous access still checks share denies | MUST | server | A | `vol.rs:880-892` | `shares` tests (other lane) | n | share kernel (exists) | covered (other lane) |
@@ -185,49 +172,23 @@ Order: tenant isolation and security first, then data loss, then protocol
 violations. Every expected outcome below is derived from the RFC text or the
 stated product invariant, not from the code.
 
-### SB-T1 (tenant isolation, high) No client-to-export grant outside krb5i
-
-Evidence: `server.rs:53-68` (`Peers::fixture`/`contains` allow one address,
-the same for every export), `server.rs:300-308` (admit if the peer address
-matches), `rpc.rs:155-165` (AUTH_SYS credential bytes parsed and dropped).
-ARCHITECTURE.md states it: "anyone able to reach both listeners can mount
-both volumes ... Production needs a trusted client-to-export grant,
-revocation and containment."
-Rule: AGENTS.md "Isolate tenants by construction. Scope authority to the tenant. Fail closed."
-Test sketch: start two exports A (port pA) and B (port pB) on one process in
-AUTH_SYS mode. A process with a workload that was granted only A opens a TCP
-connection to pB, runs EXCHANGE_ID, CREATE_SESSION, SEQUENCE, PUTROOTFH,
-LOOKUP v000, READDIR. Expected: no RPC reply or `AUTH_ERROR` before any COMPOUND
-(the connection is closed by the grant check). Today: succeeds.
-Fix direction (recommendation for team-lead): listener grant must be a
-verified principal or an authenticated transport; keep AUTH_SYS fixture-only
-(TI-02/TI-03).
-
 ### SB-T2 (security, intra-export principals, high when multi-principal ships) No principal binding anywhere
 
 Evidence: `session.rs:192-236` (`Registry::exchange` keyed by owner and
 verifier only), `:451-512` (`create` keyed by clientid and serial only),
 `:547-563` (`destroy_client`), no `10017`/`10027` branches except verifier
 mismatch on update. Already recorded red in `verify/identity.md`: CSESS9
-(GlideNFS first CREATE_SESSION succeeded), EID5e, EID5g, EID6g.
-Extra reach that identity.md does not call out: clientids are disclosed
+(GlideNFS first CREATE_SESSION succeeded), EID5e, EID5g, EID6g. Extra reach that identity.md does not call out: clientids are disclosed
 inside `LOCK4denied` (`locks.rs:307`) and `LOCKT` replies, so any client in
 the export learns another client's clientid (RFC requires it, §18.10.3) and,
 because `Client.serial` starts at 0 and CREATE_SESSION accepts `serial+1`
 (`session.rs:476-486`), can create a session on that client id with no
 second credential. That session inherits the victim's opens and locks
-(`Files::client`, `vol.rs:334-342`).
-Rule: §2.4.3 "If none of the above situations apply, the server MUST return
-NFS4ERR_CLID_INUSE"; §18.35.4 case 9 -> PERM; §8.2.4 stateids qualified by client.
-Test sketch (needs two principals, krb5i multi-principal or the identity
-lane's AUTH_SYS variant): A: EXCHANGE_ID(owner O, v1), CREATE_SESSION, OPEN,
-LOCK WRITE_LT [0,10). B (different principal) sends EXCHANGE_ID(O, v2, no
+(`Files::client`, `vol.rs:334-342`). Rule: §2.4.3 "If none of the above situations apply, the server MUST return
+NFS4ERR_CLID_INUSE"; §18.35.4 case 9 -> PERM; §8.2.4 stateids qualified by client. B (different principal) sends EXCHANGE_ID(O, v2, no
 update): expected CLID_INUSE with A's lease live; A's lock still held (LOCKT
 from a third client returns DENIED). B sends CREATE_SESSION(A.clientid,
 A.serial+1): expected CLID_INUSE / WRONG_CRED; no session created.
-Note: in krb5i mode there is one granted principal per export
-(`krb5i.rs:80-110`), so cross-tenant exploitation is closed there; the
-exposure is AUTH_SYS fixtures and any future multi-principal export.
 
 ### SB-T3 (tenant isolation, resource, medium) Process-wide pools are first-come
 
@@ -261,28 +222,8 @@ back connection. Expected under "no tenant is starved to one connection": the
 second connection to C is admitted (needs a documented per-export minimum >1).
 Today: closed without a reply.
 
-Status (isolation-2): the per-source part is covered. A Kerberos listener caps
-one source address at 32 connections (`admission::may_connect`, Verus, mutant
-`mut_connect_unbounded`; real-TCP test `a_kerberos_listener_caps_one_source_address`
-in `crates/glidenfs/tests/krb5_sources.rs`, lead decision: 32 keeps nconnect
-legal). Superseded (secfix): attested listeners are capped too, a grant
+Status (isolation-2): the per-source part is covered. Superseded (secfix): attested listeners are capped too, a grant
 names up to 64 peers.
-
-Status (secfix, security audit of 640d313): five holes closed, each with a
-real-TCP or dispatcher attack test written red first and a kernel decision
-in `admission.rs` (Verus, liveness partner, red mutant):
-(1) pre-auth pool per-source cap 4, taken before the pool of 16
-(`may_preauth_from`; `a_silent_source_cannot_fill_the_pre_auth_pool`;
-mutant `mut_preauth_source_unbounded`); (2) the 5 s pre-auth deadline covers
-writes (`a_peer_that_never_reads_loses_its_pre_auth_slot`); (3) 8 established
-contexts per principal, 64 per export (`may_establish`;
-`one_principal_cannot_fill_the_export_with_contexts`; mutant
-`mut_establish_unbounded`); (4) attested peers capped at 32 connections like
-Kerberos sources (`an_attested_peer_cannot_take_the_whole_export`; mutant
-`mut_connect_unbounded`); (5) a REPLY record passes the revocation barrier
-and closes a revoked connection (`a_revoked_listener_closes_a_connection_that_sends_a_reply`),
-and CONTINUE is bound to the source that began the context
-(`a_continue_from_another_source_is_an_unknown_handle`).
 
 Status (isolation-3, amended by the state core): (a) and (b) are covered.
 Writeback permits (1024 per process, 128 per export) draw on `pool::Pool`, the
@@ -408,18 +349,9 @@ Each batch shares one fixture so later lanes record once.
   52 (post-expiry LOCKU), 54, 55, 56 (grace LOCKT, reclaim conflict, never-held
   reclaim), 59 (advisory), TI-13, TI-14, TI-15. Needs a restart harness for
   the grace rows (reuse `verify/restart.md` fixture).
-- **B3, two-export isolation batch** (extend `isolation.rs`): TI-04 (GSS
-  context cross-export, krb5i only), TI-10, TI-17 (foreign clientid in
-  CREATE_SESSION and DESTROY_CLIENTID), foreign lock stateid (LOCK, LOCKU,
-  TEST_STATEID, FREE_STATEID), wrong-length FH BADHANDLE vs STALE (TI-05),
-  TI-20 startup rejection of overlapping roots. Costs one extra stateid and
+- Costs one extra stateid and
   clientid pair on top of what `isolate()` already sets up.
-- **B4, N-export resource batch** (new load fixture with 4 and 12 exports,
-  extends `verify/src/wire/load.rs` / `capacity.rs`): SB-T3a, SB-T3b, SB-T4,
-  TI-28 (GSS INIT flood), TI-29 (idle connections), TI-30 (writeback failure
-  injected in one export only). Same launcher, different assertions.
-- **B5, multi-principal batch** (identity lane's krb5i-with-two-principals
-  fixture): SB-T2, TI-11, TI-12, TI-14, LK-37 under distinct principals.
+- Same launcher, different assertions.
 - **B6, restart/eviction batch**: SB-T7 (FHEXPIRED) shares the cache-eviction
   and restart harness with the recovery tests.
 - **B7, kernels**: a `range`/`lock-table` kernel (Region parse, split, merge,
@@ -438,5 +370,3 @@ not in that table, these are not wire evidence by their nature, with the reason:
   LK-32, LK-50, LK-64, TI-23 to TI-29, TI-36.
 - Decided by the peer address, the launcher, a failing filesystem or the control channel, not a COMPOUND:
   TI-02, TI-20, TI-21, TI-22 (the dot-name replies are namespace NL-05), TI-30, TI-31, TI-34.
-- Need a second principal (the decoder cannot read RPCSEC_GSS, AUTH_SYS has one principal): TI-03, TI-04,
-  TI-11, TI-12, TI-14, TI-32.

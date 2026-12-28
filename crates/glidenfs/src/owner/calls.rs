@@ -71,7 +71,6 @@ pub(super) enum Greeting {
 pub(super) fn attested(principal: &glidenfs_kernels::admission::Principal) -> Result<Principal> {
     match principal {
         glidenfs_kernels::admission::Principal::Peer(peer) => Ok(Principal(u64::from(*peer))),
-        glidenfs_kernels::admission::Principal::Gss(_) => Err(ACCESS),
     }
 }
 

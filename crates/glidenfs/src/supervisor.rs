@@ -1,6 +1,6 @@
 //! One server process per export. This process holds the listeners, starts
 //! each export's process inside its own cgroup, restarts the one that exits
-//! or stops beating, passes on revocation and shutdown, and serves nothing
+//! or stops beating, passes on shutdown, and serves nothing
 //! itself. What to do about each event is decided by
 //! [`glidenfs_kernels::supervise`].
 mod add;
@@ -22,7 +22,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     ffi::OsString,
     io,
-    net::{Ipv4Addr, TcpListener},
+    net::TcpListener,
     os::fd::{AsFd, OwnedFd},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -41,7 +41,6 @@ const SLOW_START: Duration = Duration::from_secs(30);
 pub fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     match args {
         [first, rest @ ..] if first == child::FLAG => child::serve(rest, stop),
-        [first, rest @ ..] if first == child::PERSIST_FLAG => child::persist(rest),
         _ => Supervisor::start(args)?.run(stop),
     }
 }
@@ -95,7 +94,7 @@ struct Controller {
 
 struct Supervisor {
     tenants: Vec<Tenant>,
-    /// The launcher's pipe, under `--control-stdin` or `--launcher`.
+    /// The launcher's pipe, under `--launcher`.
     controller: Option<Controller>,
     /// What an export is started with, for one added later.
     terms: add::Terms,
@@ -105,8 +104,6 @@ struct Supervisor {
     launcher: Option<Launcher>,
     /// An export failed or was down when the server stopped it.
     failed: bool,
-    /// Its processes read `REVOKE` (`--control-stdin`).
-    revocable: bool,
     started: Instant,
     /// `READY` has been said.
     ready: bool,
@@ -136,15 +133,6 @@ impl Supervisor {
         };
         // Each export's process has that limit to itself.
         crate::descriptors::plan(1)?;
-        // `REVOKE <port>` must mean one export.
-        let mut ports = std::collections::HashSet::new();
-        if flags.controlled() && launcher.is_none() && !groups.iter().all(|g| ports.insert(g.port))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--control-stdin names an export by its port: give each its own, or use --launcher",
-            ));
-        }
         if let Some(limits) = &limits {
             limits.prepare()?;
         }
@@ -158,14 +146,11 @@ impl Supervisor {
         for group in &groups {
             let handed = handover.claim(group.address());
             let listener = add::bind_at_start(group.address())?;
-            tenants.push(terms.tenant(&flags, group, handed, false, None, listener)?);
+            tenants.push(terms.tenant(group, handed, false, None, listener)?);
         }
-        let commands = if launcher.is_some() {
-            Commands::longest(launcher::LINE_MAX)
-        } else {
-            Commands::default()
-        };
-        let controller = (flags.controlled() || launcher.is_some())
+        let commands = Commands::longest(launcher::LINE_MAX);
+        let controller = launcher
+            .is_some()
             .then(|| handover.controller())
             .transpose()?
             .map(|pipe| Controller {
@@ -181,7 +166,6 @@ impl Supervisor {
             waiting: Vec::new(),
             launcher,
             failed: false,
-            revocable: flags.controlled(),
             started: Instant::now(),
             ready: false,
             slow_reported: Instant::now(),
@@ -349,12 +333,6 @@ impl Supervisor {
                 tenant.saved = blake3::Hash::from_hex(rest).ok();
                 Ok(())
             }
-            "REVOKED" => {
-                tenant.handle(Event::Revoked, now)?;
-                tenant.answer(true)
-            }
-            // The flag stays: no process starts again without the marker.
-            "REVOKE_FAILED" => tenant.answer(false),
             _ => {
                 report(format_args!(
                     "export {}: unexpected line from its process: {line}",
@@ -370,13 +348,12 @@ impl Supervisor {
     fn command(&mut self) -> io::Result<()> {
         let mut buffer = [0; launcher::LINE_MAX];
         let now = self.now();
-        let launched = self.launcher.is_some();
         let Some(controller) = &mut self.controller else {
             return Ok(());
         };
         let (count, mut fds) = launcher::read(controller.pipe.as_fd(), &mut buffer)?;
         if count == 0 {
-            return Err(io::Error::other("grant controller closed"));
+            return Err(io::Error::other("the launcher closed its pipe"));
         }
         controller.handed.append(&mut fds);
         // One `ADD` is read at a time, so more is nobody's.
@@ -387,12 +364,11 @@ impl Supervisor {
         let read = controller
             .commands
             .feed(buffer.get(..count).unwrap_or_default(), |line| {
-                lines.push(Line::parse(line, launched)?);
+                lines.push(Line::parse(line)?);
                 Ok(())
             });
         for line in lines {
             match line {
-                Line::Revoke(address, port) => self.revocation(address, port, now)?,
                 Line::Stop(name) => self.stop(name, now)?,
                 Line::Listen(name) => {
                     let fds = self.handed();
@@ -417,20 +393,6 @@ impl Supervisor {
             .as_mut()
             .map(|c| std::mem::take(&mut c.handed))
             .unwrap_or_default()
-    }
-
-    /// `REVOKE`, of the export named. Under a launcher it may be gone by now,
-    /// or have no way to revoke: both are answered.
-    fn revocation(&mut self, address: Option<Ipv4Addr>, port: u16, now: u64) -> io::Result<()> {
-        let revocable = address.is_none() || self.revocable;
-        let named = |t: &&mut Tenant| t.port == port && address.is_none_or(|a| a == t.name.0);
-        match self.tenants.iter_mut().find(named) {
-            Some(tenant) if revocable => revoke(tenant, now),
-            _ => match address {
-                Some(address) => say(format_args!("REVOKE_FAILED {address} {port}")),
-                None => Err(server::usage()),
-            },
-        }
     }
 
     /// `STOP`: the export alone drains and is reported by [`Self::retire`].
@@ -495,22 +457,4 @@ impl Supervisor {
         self.ready = true;
         say(format_args!("READY"))
     }
-}
-
-/// A live process cuts admission off, drains and answers. Without one, the
-/// kernel has the supervisor write the marker.
-fn revoke(tenant: &mut Tenant, now: u64) -> io::Result<()> {
-    if tenant.process.is_none() && tenant.revoked() {
-        return tenant.answer(true);
-    }
-    tenant.asked = true;
-    tenant.handle(Event::Revoke, now)?;
-    let port = tenant.port;
-    if let Some(process) = &mut tenant.process
-        && let Err(e) = process.tell(&format!("REVOKE {port}\n"))
-    {
-        // It is exiting: the marker is written when it has.
-        report(format_args!("export {port}: passing on a revocation: {e}"));
-    }
-    Ok(())
 }

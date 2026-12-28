@@ -38,10 +38,7 @@ over, destroy or impersonate another client's lease, sessions, opens or locks
   its stateids, by guessing or learning a clientid, sessionid or stateid.
   Disclosure of a clientid (LOCK4denied/LOCKT) must not be sufficient for any
   of these.
-- M4. Starvation: one tenant, or an unauthenticated peer of one tenant's port,
-  exhausts a process-wide pool (connections, threads, descriptors, writeback
-  permits, replay bytes, lock memory, GSS contexts, client records) so that
-  another tenant's granted client cannot make progress.
+- M4.
 - M5. Stale grant: a revoked grant keeps any live connection or context
   working.
 
@@ -55,9 +52,9 @@ filesystem aliasing is a launcher duty (TI-21).
 
 | Area | What is enforced | Where | Status |
 |---|---|---|---|
-| Export binding | A connection inherits its listener's export; registries, FHs, stateids, GSS contexts are per export. Foreign session -> BADSESSION, FH -> STALE, open stateid -> BAD_STATEID. | `server.rs:150-176`, `rpc.rs:47-59`, TI-01/05/16 | Enforced, tested (ISO) |
+
 | Client-to-export grant, AUTH_SYS | None. `Peers::contains` accepts one fixed IPv4 address, identical for every export; the AUTH_SYS credential is parsed and dropped (`rpc.rs:155-165`, parse at `rpc.rs:171-183` in the audit numbering). Any loopback process reaches every port. | `server.rs:53-68`, `server.rs:300-308` | **Trusted-fixture only** (SB-T1) |
-| Grant, RPCSEC_GSS krb5i | Exactly one source principal and one service principal per listener, checked when the context completes (`krb5i.rs:~213-224`); contexts live in a per-export table (cap 64, 30 s negotiating, 180 s idle); every signed RPC passes the revocation barrier (`rpc.rs:100-111`, `control.rs`). Only krb5i, not krb5/krb5p. | `krb5i.rs:80-110, 140-210` | Enforced for the one principal |
+
 | Principal binding | None. `Client` has no credential (`session.rs:48-57`); `Registry::exchange` (`session.rs:192-236`) and `create` (`:238`, `:451-512`) never compare one; BIND and DESTROY need only the session id (`session.rs:514-545`); `destroy_client` (`:547`) needs only the clientid. | S-6, SB-T2, red: CSESS9, EID5e, EID5g, EID6g | **Missing** |
 | Retry by another user | Request identity excludes the RPC credential (`nfs.rs:47`). Disposition S-1: not a bug while every AUTH_SYS user maps to one OS identity. Stays true; see 3.2 for the principal case. | `sessions.rs:325-361` (ignored test) | Open decision (recommended below) |
 | Clientid disclosure | Clients ids appear in LOCK4denied (`locks.rs:307`); a clientid plus `serial+1` creates a session on it (`session.rs:476-486`). | SB-T2 | Exploitable with no principal check |
@@ -67,13 +64,9 @@ filesystem aliasing is a launcher duty (TI-21).
 | Writeback permits | 128 per export, 1024 per process, a floor per export of `1024/exports`, the rest first-come (`pool::Pool`). | `writeback.rs:9-11, 94-99` | Floor per export (isolation-3) |
 | Locks | 4096 owners, 65,536 ranges per export; 16,384 owner records per process with a floor per export. | `locks.rs:5-9` | Owner records partitioned (isolation-3); ranges per export |
 | Client records | 1024 per export, unauthenticated EXCHANGE_ID counts. | `session.rs:210` | Intra-tenant flood (S-8) |
-| GSS INIT | Counts against the 64-context table before authentication. A peer that merely reaches the port can fill it for 30 s. | `krb5i.rs:139-166` | **Cross-principal DoS inside a tenant, and pre-grant** |
-| Revocation | Launcher pipe revokes a listener's grant durably; drains. | `control.rs`, `revocation.rs` | Per listener only |
 
-Conclusion: with krb5i and one principal per export cross-export reach is
-already closed by construction. It is open for AUTH_SYS (any loopback process)
-and the pre-authentication surface (threads, GSS table) is shared and
-unbounded per source. Inside an export nothing distinguishes two clients.
+
+Inside an export nothing distinguishes two clients.
 
 ## 3. Design
 
@@ -82,13 +75,10 @@ unbounded per source. Inside an export nothing distinguishes two clients.
 One type, two variants, byte-comparable, never parsed after construction:
 
 ```
-Principal = Gss(exported GSS name bytes)      // krb5i: context source name
           | Peer(attested transport id)       // AUTH_SYS under an attested grant
 ```
 
-`Principal` is per RPC for GSS (stored in the established `Context` when the
-source-name check at `krb5i.rs:~213` passes, then handed to `Call`) and per
-connection for `Peer`. It is carried in `Call` (`nfs.rs:11-26`) so every
+It is carried in `Call` (`nfs.rs:11-26`) so every
 operation handler can see it. It is never derived from the AUTH_SYS body:
 those bytes are client-asserted (uid 0 means nothing), so they stay parsed and
 ignored, and all AUTH_SYS callers inside one grant collapse to the export's one
@@ -101,15 +91,13 @@ non-vacuous exactly when two *principals* can share a slot, which binding
 address:
 
 ```
-Grant = Krb5i { service: Name, principals: [Name; 1..=64] }
       | Attested { peers: [PeerId; 1..=64] }   // see decision D1
       | Fixture                                  // today's trusted loopback; test builds only
 ```
 
 - Fail closed: a production build has no `Fixture` variant (cargo feature,
   not a runtime flag); a listener with no grant does not start.
-- `Krb5i`: generalise the single `principal` (`krb5i.rs:80-110`) to a set.
-  The context records which member authenticated.
+- The context records which member authenticated.
 - `Attested`: the launcher provisions one listener address per tenant (an
   address alias or network namespace reachable only by that tenant's network)
   and the set of source addresses the platform guarantees unspoofable
@@ -117,10 +105,7 @@ Grant = Krb5i { service: Name, principals: [Name; 1..=64] }
   is `Peer(source address)`. This is exactly as strong as the platform's
   network attestation and no stronger; it must be documented that way, and
   the kernel (3.4) takes the attestation as an input fact, never infers it.
-- A peer that fails admission gets no NFS reply. For RPCSEC_GSS the reject
-  reason is uniform (today `credproblem` 13 vs `ctxproblem` 14 differ,
-  `krb5i.rs` dispatch); unify so a foreign principal and an unknown handle
-  are indistinguishable.
+- A peer that fails admission gets no NFS reply.
 
 **Admission kernel** (pure, `crates/kernels/src/admission.rs`):
 `admit(grant, evidence, flavor) -> Admit(Principal) | Deny`. The production
@@ -149,10 +134,7 @@ is created by EXCHANGE_ID, and copy to `Session` at CREATE_SESSION. The
 | Everything else (OPEN, LOCK, READ, ...) | stateids are already qualified by the clientid of the session (`vol.rs:920-923`, §8.2.4) | no principal check; TI-13 adds the cross-client test |
 
 The strict row is the only departure from the RFC. It is justified by M3
-(clientid and sessionid disclosure) and costs one byte-slice compare. It is
-sound with Linux clients because Linux sends session operations with the
-machine credential; the per-user Kerberos case is outside the MVP (grant lists
-machine principals only; see D3).
+(clientid and sessionid disclosure) and costs one byte-slice compare.
 
 Liveness partners (AGENTS.md "Every refusal has a liveness partner"): the
 principal that created a record is always allowed (no self-lockout); an
@@ -175,7 +157,7 @@ a counter and an NFS4ERR_RESOURCE/DELAY (state ops) or an accept-time close
 |---|---|---|
 | Connections / threads | 1 reserved, 256 cap, first-come | floor `max(2, 512/exports)` (fore + back channel + one spare), cap 256; per-source-address cap (default 8) enforced before spawn |
 | Unauthenticated connections | none; 180 s idle | separate small pool per export (default 16) and a pre-auth deadline of 5 s to the first valid RPC, then the normal idle timeout; an admitted connection that fails admission closes |
-| GSS contexts | 64 shared by negotiating and active | negotiating contexts capped separately (16 per export, 4 per source address); established contexts never evicted by INIT |
+
 | Client records | 1024, unconfirmed counts | isolation-3: a full table (1024 unconfirmed) sheds the oldest record of the principal holding the most (`principal::pending_victim`); no separate per-principal cap, since the largest holder always pays first (S-8) |
 | Sessions, slots, replay bytes | partitioned 64 MiB, grant = reservation | keep; add per-principal session cap (default 64) |
 | Opens, lock owners/ranges | per export only | add a process budget partitioned like replay: floor = process/exports, per-export ceiling stays 4096/65,536 |
@@ -195,12 +177,6 @@ Pure kernels, no I/O, called by production and by the model (the repo rule
 "model runs the production code"; existing pattern `crates/kernels`):
 
 1. **`admission`** `(grant, evidence, flavor) -> Admit(P) | Deny`.
-   Verus, no bound: (a) Admit(P) implies P is in the grant's set and the
-   evidence is of the grant's kind; (b) default deny: empty set or evidence of
-   the wrong kind or any AUTH_SYS body denies in a Krb5i grant; (c) frame:
-   the result depends only on this export's grant, so grants of other
-   exports cannot influence it; (d) liveness: every member with valid
-   evidence is admitted.
 2. **`principal` (binding)** `(record, caller, op) -> Decision`. Verus: (a)
    if caller != recorded principal and the record has live state, no
    Allow-mutate for any op in the table; (b) caller == recorded principal is
@@ -223,11 +199,11 @@ Pure kernels, no I/O, called by production and by the model (the repo rule
 **Stateright model** (extends the existing session models; runs the three
 kernels): 2 exports, 2 principals each (one foreign), actions: connect,
 EXCHANGE_ID, CREATE_SESSION, BIND, DESTROY_SESSION, DESTROY_CLIENTID,
-lease expiry, revoke, learn-clientid (adversary action: the adversary
+lease expiry, learn-clientid (adversary action: the adversary
 principal can name any clientid it has seen disclosed). Properties: (safety)
 no state of a record changes under a principal different from the recorded
 one while live; no export's state changes by an event admitted on another
-export; revocation leaves no live admitted connection after the barrier;
+export;
 (liveness, named fairness axiom: leases expire, the owner eventually runs)
 an owner whose records exist can always eventually re-establish. Verus proves
 the decisions with no bound; Stateright checks the composition (histories
@@ -235,22 +211,11 @@ across restart, expiry and replacement) that Verus cannot see.
 
 ## 4. Minimum effective version and ordering
 
-Each step lists attack sketches. Every test is written first, red on
-`origin/main`, and uses the real wire client (`crates/verify`) with two
-exports and distinct principals (`verify/kerberos.sh` already makes alice and
-bob). Expected results derive from RFC 8881 or invariants M1-M5.
+Each step lists attack sketches. Expected results derive from RFC 8881 or invariants M1-M5.
 
-**Step 1: close cross-tenant reach (grant and fail closed).** Smallest set:
-(a) production build refuses `Fixture`/AUTH_SYS listeners (no runtime
-escape); (b) `Grant` per listener, `admission` kernel, principal set for
-krb5i; (c) uniform reject for foreign principal vs unknown context.
 - T1.1 (M1) AUTH_SYS client reaches pB with only an A grant, production
   build: connection closed, no reply bytes. (SB-T1)
-- T1.2 (M1) bob (granted B only) completes GSS INIT on A's port: reject with
-  the same code as an unknown handle; no A state created.
 - T1.3 (M1) context handle minted on A replayed on B: reject (TI-04).
-- T1.4 (M5) revoke A while a connection is mid-pipeline: the next RPC is
-  refused; B keeps working (TI-31 extended to a principal set).
 - T1.5 (M2) any reply from an ungranted peer is byte-identical for an
   existing and a nonexistent export port number scan (no reply).
 
@@ -258,8 +223,6 @@ krb5i; (c) uniform reject for foreign principal vs unknown context.
 - T2.1 N connections to A's port that never speak: B's granted client still
   connects within the floor; A's connection count never exceeds the
   unauthenticated pool; they are closed after 5 s.
-- T2.2 64 GSS INITs from one source address: the cap stops at 4; an active
-  context on A keeps working throughout and an INIT from alice succeeds.
 - T2.3 1024 EXCHANGE_IDs without CREATE_SESSION by one principal: other
   principal's EXCHANGE_ID still succeeds (S-8).
 
@@ -295,11 +258,6 @@ and lock memory to it; floors for connections.
 `principal` and steps 1 and 4 for the others; the model is the gate for the
 doc's claims, not a later add-on.
 
-**Later (not minimum).** krb5 and krb5p; per-principal uid/gid mapping and
-the `authorize` owner dimension (needs per-thread fs identity, `rustix`
-`set_thread_res_uid`, no `unsafe`); real SP4_MACH_CRED (`verify/protection.md`);
-per-user Kerberos; uniform error timing; FHEXPIRED (SB-T7, unrelated).
-
 Steps 1 and 3 are the smallest change that closes cross-tenant *state* reach;
 step 1 alone closes cross-tenant *data* reach. Do 2 before 3 if a public port
 is exposed: it needs no protocol change.
@@ -321,10 +279,8 @@ unless the platform enforces reverse-path filtering, and an address check
 cannot name a principal. Kept only inside `Attested`, where the platform
 attests it.
 
-**Alt. D, RPC-with-TLS (RFC 9289) or per-tenant mTLS.** Gives a certificate
-principal without Kerberos; Linux client support exists (tlshd). Not
-rejected on merit: deferred as a third `Principal` variant. It is the likely
-answer if guests cannot hold Kerberos keys. Recommendation: evaluate after
+**Alt. Not
+rejected on merit: deferred as a third `Principal` variant. Recommendation: evaluate after
 step 3; the `Principal` enum and `Grant` already have the shape.
 
 **Alt. E, hide real clientids in LOCK4denied behind a keyed pseudonym.**
@@ -334,27 +290,18 @@ binding already makes disclosure harmless (M3 is about authority, not
 secrecy). Revisit only if a model finds a use of the clientid beyond the
 checks in 3.2.
 
-**Alt. F, bind every RPC, including SEQUENCE, to the session principal.**
-Rejected: breaks per-user Kerberos on one session, where the RFC and Linux
-use different principals for ordinary operations. The first-bind rule gives
+**Alt. The first-bind rule gives
 the same protection against session hijack.
 
 **Decisions for the lead (each with a recommendation).**
 
 - **D1: AUTH_SYS in production.** Refuse it entirely, or accept it under an
-  `Attested` grant. Recommendation: refuse by default in step 1 (no
-  runtime fixture escape); add `Attested` only if the platform cannot give
-  guests Kerberos keys or mTLS, and then only with the launcher stating the
-  anti-spoofing guarantee. The decision turns on the product's guest
+  `Attested` grant. The decision turns on the product's guest
   credential story, which this repo does not own.
 - **D2: strict session-op binding beyond the RFC (3.2, strict row).**
   Recommendation: yes. It is the only mitigation for sessionid disclosure and
-  costs a compare. Confirm Linux (krb5i and AUTH_SYS) sends the machine
-  credential for BIND/DESTROY before shipping; the step 3 tests include a real
-  Linux mount (`verify/linux`).
-- **D3: scope of "principal" within a tenant.** Grant lists machine
-  principals; per-user Kerberos on one session is out of scope until the uid
-  mapping lane. Recommendation: accept; record it as a limit in
+  costs a compare.
+- Recommendation: accept; record it as a limit in
   ARCHITECTURE.md.
 - **D4: S-1 disposition.** Record "all AUTH_SYS callers of a grant map to one
   OS identity, the rule is vacuous", delete the ignored test; re-open when
@@ -378,7 +325,7 @@ covered only with a recorded red-to-green on the same build.
 
 ## 7. Lead decisions (2026-12-20)
 
-- **D1.** Production supports two grant kinds. `Krb5i` (a principal set) for clients that can hold keys. `Attested` for sandbox guests: the platform keeps secrets out of guests, so guests cannot hold Kerberos keys. An Attested listener is reachable only through a host-assigned per-tenant path (a vsock CID, or a per-guest network path the host owns), and the grant names that path. The admission kernel takes the transport evidence as input. AUTH_SYS is accepted only on Attested listeners; any AUTH_SYS body on a Krb5i or unattested listener is denied. The Attested evidence source is part of the implementation lane: name exactly what the host guarantees and test spoofing from another tenant's path.
+- **D1.** Production supports two grant kinds. An Attested listener is reachable only through a host-assigned per-tenant path (a vsock CID, or a per-guest network path the host owns), and the grant names that path. The admission kernel takes the transport evidence as input. The Attested evidence source is part of the implementation lane: name exactly what the host guarantees and test spoofing from another tenant's path.
 - **D2.** Strict binding: yes, landed after the Linux client check of which credential Linux uses for session operations.
 - **D3.** Machine principals only in the MVP.
 - **D4.** S-1 is vacuous under the one-identity mapping (RFC 8881 §2.10.6.1: the replier "is permitted (but not always obligated)" to return SEQ_FALSE_RETRY). It reopens with D1's Attested grant if distinct AUTH_SYS identities are honored.

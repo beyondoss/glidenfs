@@ -672,7 +672,7 @@ and BOTH for BACK_OR_BOTH under [§18.34.3](https://www.rfc-editor.org/rfc/rfc88
 
 [Lease tracking](../crates/glidenfs/src/session/lease.rs) uses a monotonic clock shared by a client's sessions. [Lifecycle tests](../crates/glidenfs/src/session/lifecycle.rs) cross the deadline with two pending replies and exercise invalidation. The [lease profile](suite.md) tests expiry with a real clock. Still exercise live renewals during long operations, lost replies, repeated churn and reclaim after restart.
 
-[BACKCHANNEL_CTL](../crates/glidenfs/src/session/callback.rs) stores one security choice and callback program per session. The fixture bounds the offer at 16 alternatives. An unknown RPCSEC_GSS handle returns NOENT. [§18.46.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.46.3) keeps CB_PATH_DOWN set on every SEQUENCE response until a callback path exists. This includes cached replies. The [live client](README.md#callback-probes) checks this across sessions and after disconnects.
+[BACKCHANNEL_CTL](../crates/glidenfs/src/session/callback.rs) stores one security choice and callback program per session. The fixture bounds the offer at 16 alternatives. [§18.46.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.46.3) keeps CB_PATH_DOWN set on every SEQUENCE response until a callback path exists. This includes cached replies. The [live client](README.md#callback-probes) checks this across sessions and after disconnects.
 
 For [CB_NULL](https://www.rfc-editor.org/rfc/rfc8881.html#section-19.1)
 the server sends callback version 1. The prose in [§18.36.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.3)
@@ -687,14 +687,11 @@ can confirm AUTH_SYS, but the server never reuses the shorthand.
 [RFC 8881 §18.4.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.4.3)
 requires the new object to become the current filehandle and the
 reply to identify attributes actually set. [§15.1.4.1](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.1.4.1)
-defines BADTYPE for unsupported and inappropriate object types.
-CREATE permits directories, symlinks, FIFOs and unbound Unix socket
+defines BADTYPE for unsupported and inappropriate object types. CREATE permits directories, symlinks, FIFOs and unbound Unix socket
 inodes. Block and character device creation returns BADTYPE. The
 [guest checks](suite.md#creating-and-renaming-special-files) verify a
 cross-directory rename for each non-directory type, including the
-exact absolute link text. The [signed replay check](kerberos.md)
-reads the type and mode from the new filehandle before retrying the
-same slot.
+exact absolute link text.
 
 ### Device metadata
 
@@ -1163,24 +1160,17 @@ a layout. These calls establish no layout or feature-refusal coverage.
 The [restart tests](restart.md) exercise saved handles, lost sessions,
 [OPEN reclaim](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.16),
 LOCK reclaim, exclusion, early completion, grace expiry and repeated
-server crashes. The default listener still rejects all reclaims.
-The opt-in mode records eligible clients as described in
-[§8.4.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.4).
-Two Kerberos principals on separate exports have passed the independent
-wire recovery test. [Two Linux kernels](kerberos.md#signed-recovery-after-loss-of-both-vms)
-also exercise reclaim with a shared machine principal. The
-[reboot cases](suite.md) check recovery on GlideNFS and Linux independently.
-Exact claim validation, lost-reply races, concurrent expiration and
-crashes during publication of recovery state still need evidence.
-The [double crash](linux/persistent.md#losing-both-vms-with-the-cache-disk-intact)
-keeps both clients mounted and restores the original cache disk.
-Verify recovery after device failure, object-only failover and automatic
+server crashes. The default listener still rejects all reclaims. The opt-in mode records eligible clients as described in
+[§8.4.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.4). The
+[reboot cases](suite.md) check recovery on GlideNFS and Linux independently. Exact claim validation, lost-reply races, concurrent expiration and
+crashes during publication of recovery state still need evidence. The [double crash](linux/persistent.md#losing-both-vms-with-the-cache-disk-intact)
+keeps both clients mounted and restores the original cache disk. Verify recovery after device failure, object-only failover and automatic
 retransmission during an actual persistent-storage outage separately.
 
 ## Absent requirements
 
 * **Callbacks.** Servers [must support a backchannel](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.3) even when a client declines it. The [pressure tests](README.md#returning-slots-under-pressure) exercise CB_COMPOUND, reconnect replay and [CB_RECALL_SLOT](https://www.rfc-editor.org/rfc/rfc8881.html#section-20.8.3). Test prolonged disconnection, protected RPCs and additional callback errors. The table labels CB_SEQUENCE optional, but [§20.9.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-20.9.3) requires it first and exactly once in every CB_COMPOUND. See also [verified erratum 6015 on RFC 5661](https://www.rfc-editor.org/errata/eid6015).
-* **Full identity and authorization.** The [default fixture](../crates/glidenfs/src/rpc.rs) accepts AUTH_SYS with a fixed export identity and allows AUTH_NONE only for NULL. The [integrity fixture](kerberos.md) covers a subset of [RPCSEC_GSS and Kerberos](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.2.1.1.1.2.1) with one granted principal per export. A Linux client mounted with krb5i and GSS Proxy. krb5 and krb5p are implemented and tested in process against libgssapi (`rpc::krb5i::tests`) but not yet with a Linux client. Still exercise callback protection and multiple identities on the same export. Check ACCESS and actual reads and writes under the same permission model.
+* **Full identity and authorization.** The [default fixture](../crates/glidenfs/src/rpc.rs) accepts AUTH_SYS with a fixed export identity and allows AUTH_NONE only for NULL. Still exercise callback protection and multiple identities on the same export. Check ACCESS and actual reads and writes under the same permission model.
 
 ## Conditional behavior
 

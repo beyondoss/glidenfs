@@ -354,33 +354,6 @@ fn create_with_offer(tail: &Output) -> Result<u32> {
     Ok(f.outcome(&x)?.0)
 }
 
-/// A CREATE_SESSION whose one callback alternative is RPCSEC_GSS with a
-/// `handle_len`-byte gcbp_handle_from_server: the COMPOUND status.
-fn create_with_gss_handle(handle_len: usize) -> Result<u32> {
-    // One alternative: RPCSEC_GSS, rpc_gss_svc_integrity, the server-chosen
-    // handle, the client-chosen handle.
-    let mut tail = Output::default();
-    tail.words(&[1, 6, 2]);
-    tail.opaque(&vec![7; handle_len])?;
-    tail.opaque(b"back")?;
-    create_with_offer(&tail)
-}
-
-// RFC 8881 §18.36.3 carries the GSS handles as XDR opaques; RFC 5531 §8.2 bounds
-// an opaque_auth body at 400 bytes, so a handle that cannot fit one is
-// malformed (NFS4ERR_BADXDR, §16.2.3), and one that fits is not.
-#[test]
-fn an_oversized_gss_callback_handle_is_badxdr() -> Result<()> {
-    const BADXDR: u32 = 10036;
-    // 400 bytes of credential less the 16 of version, procedure, sequence and
-    // service, less the 4-byte length of the opaque.
-    const FITS: usize = 400 - 16 - 4;
-    assert_ne!(create_with_gss_handle(FITS)?, BADXDR);
-    assert_eq!(create_with_gss_handle(FITS + 1)?, BADXDR);
-    assert_eq!(create_with_gss_handle(1 << 20)?, BADXDR);
-    Ok(())
-}
-
 /// The size of the RPC message (without its record mark) the server writes
 /// when it next flushes the back connection; zero when it writes nothing.
 fn limit_word(n: usize) -> u32 {

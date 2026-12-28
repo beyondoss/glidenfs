@@ -50,8 +50,6 @@ pub(crate) struct Export {
     pub owner: [u8; 18],
     /// The flavors it takes, as a saved state is compared under.
     security: Vec<u8>,
-    #[cfg(feature = "krb5i")]
-    pub integrity: Option<crate::rpc::krb5i::Acceptor>,
 }
 
 impl Export {
@@ -97,8 +95,6 @@ impl Export {
             owners: None,
             owner: random()?,
             security: start.security.to_vec(),
-            #[cfg(feature = "krb5i")]
-            integrity: None,
         })
     }
 
@@ -183,21 +179,5 @@ impl Export {
     /// The replay share of each of `exports`.
     pub(crate) fn replay_bytes(exports: usize) -> usize {
         (PROCESS_REPLAY_BYTES / exports.max(1)).min(EXPORT_REPLAY_BYTES)
-    }
-
-    /// The RPCSEC_GSS services this export accepts, or `None` when it is not
-    /// a Kerberos export.
-    pub(crate) fn services(&self) -> Option<glidenfs_kernels::admission::Services> {
-        #[cfg(feature = "krb5i")]
-        return self.integrity.as_ref().and_then(|a| a.services());
-        #[cfg(not(feature = "krb5i"))]
-        None
-    }
-
-    pub(crate) fn protected(&self) -> bool {
-        #[cfg(feature = "krb5i")]
-        return self.integrity.is_some();
-        #[cfg(not(feature = "krb5i"))]
-        false
     }
 }

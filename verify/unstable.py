@@ -13,7 +13,7 @@ import socket
 import tempfile
 from threading import Event
 
-from krb5i import Xdr, require
+from rpcwire import Xdr, require
 from restart import instance, prepare
 from restart_mount import guest, terminate
 

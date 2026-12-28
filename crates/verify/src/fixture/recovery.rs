@@ -601,23 +601,6 @@ pub(super) fn wait_recovery(storage: &mut Service, store: &Path) -> Result<bool>
     Ok(operations)
 }
 
-// Charge the entire server VM, including the virtual network and block
-// device. Do not compare process RSS with kernel nfsd thread accounting.
-fn server_vm(guest: &Service) -> Result<PathBuf> {
-    let pid = guest.child.id();
-    let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))?;
-    let qemu = fs::canonicalize("/usr/bin/qemu-system-x86_64")?;
-    let mut vms = children
-        .split_whitespace()
-        .map(|id| PathBuf::from(format!("/proc/{id}")))
-        .filter(|path| fs::read_link(path.join("exe")).is_ok_and(|exe| exe == qemu));
-    let vm = vms.next().ok_or("missing QEMU child")?;
-    if vms.next().is_some() {
-        return Err("ambiguous QEMU child".into());
-    }
-    Ok(vm)
-}
-
 fn save_writers(dir: &Path, writers: &[Vec<u8>]) -> Result<()> {
     for (i, capture) in writers.iter().enumerate() {
         File::create_new(dir.join(format!("writer-{i}.wire")))?.write_all(capture)?;
@@ -652,7 +635,6 @@ fn trial(
     cut: Cut,
     nonce: u64,
     profile: &str,
-    signed: Option<(usize, wire::Traffic)>,
 ) -> Result<()> {
     fs::create_dir(dir)?;
     let mut log = File::create_new(dir.join("manifest"))?;
@@ -661,14 +643,8 @@ fn trial(
     let (mut storage, store) = start(dir, glide, profile, false)?;
     writeln!(log, "store={} owner={nonce}", store.display())?;
     let socket = store.join("first/state/nbd");
-    let auth = signed.map_or(wire::Auth::Sys, |(_, traffic)| traffic.auth);
-    let mut guest = paired::launch_as(dir, "vm", bin, None, Some(&socket), auth)?;
+    let mut guest = paired::launch_as(dir, "vm", bin, None, Some(&socket))?;
     witness(&mut guest, None, &model, &mut log, None)?;
-    #[cfg(feature = "krb5i")]
-    if signed.is_some() {
-        let proof = wire::integrity::unsigned_denied(&mut paired::link(&guest)?, !nonce)?;
-        writeln!(log, "auth=krb5i unsigned_denied={proof}")?;
-    }
     let mut clients = if cut == Cut::AfterMount {
         Some(mounted::clients(dir, &guest, &mut log, "revalidate")?)
     } else {
@@ -676,7 +652,7 @@ fn trial(
     };
     let observer_writers = cut.observer_writers();
     let count = match cut {
-        Cut::AfterLoad => signed.map_or(16, |(sessions, _)| sessions),
+        Cut::AfterLoad => 16,
         Cut::GroupCommit | Cut::FirstCommit => 16,
         Cut::AfterMount => 0,
         _ => 1 + observer_writers.unwrap_or(0),
@@ -734,43 +710,12 @@ fn trial(
         (group.image, None)
     } else if cut == Cut::AfterLoad {
         let mut metrics = File::create_new(dir.join("measurements"))?;
-        let image = if let Some((_, traffic)) = signed {
-            let vm = server_vm(&guest)?;
-            let client = Path::new("/proc/self");
-            let hz = Command::new("getconf").arg("CLK_TCK").output()?;
-            if !hz.status.success() {
-                return Err("missing clock rate".into());
-            }
-            writeln!(
-                log,
-                "ticks_per_second={}",
-                std::str::from_utf8(&hz.stdout)?.trim()
-            )?;
-            let vm_before = load::observe_process(&vm, "vm_ready", &mut log)?;
-            let before = load::observe_process(client, "client_ready", &mut log)?;
-            let result =
-                wire::shared_image(std::mem::take(&mut streams), nonce, traffic, &mut metrics);
-            let vm_after = load::observe_process(&vm, "vm_after", &mut log)?;
-            let after = load::observe_process(client, "client_after", &mut log)?;
-            if server_vm(&guest)? != vm {
-                return Err("server VM changed".into());
-            }
-            writeln!(
-                log,
-                "vm_cpu_ticks={} client_cpu_ticks={}",
-                vm_after
-                    .checked_sub(vm_before)
-                    .ok_or("VM ticks decreased")?,
-                after.checked_sub(before).ok_or("client ticks decreased")?
-            )?;
-            result?
-        } else {
+        let image = {
             let traffic = wire::Traffic {
                 volumes: 1,
                 rate: 64,
                 cycles: 8,
                 hot: 1,
-                auth: wire::Auth::Sys,
             };
             wire::shared_image(std::mem::take(&mut streams), nonce, traffic, &mut metrics)?
         };
@@ -974,35 +919,7 @@ pub(crate) fn recovery(
             Cut::Rename,
             Cut::Remove,
         ][..];
-        #[cfg(not(feature = "krb5i"))]
-        let signed: Option<(usize, wire::Traffic)> = None;
-        #[cfg(feature = "krb5i")]
-        let signed = match mode {
-            Some("signed-single" | "signed-shared" | "signed-single-low") => {
-                wire::integrity::check_realm()?;
-                if std::env::var("GLIDENFS_STORAGE_VM").as_deref() != Ok("1") {
-                    return Err("signed loads require GLIDENFS_STORAGE_VM=1".into());
-                }
-                let (sessions, rate, cycles) = match mode {
-                    Some("signed-shared") => (16, 64, 60),
-                    Some("signed-single-low") => (1, 8, 120),
-                    _ => (1, 64, 960),
-                };
-                Some((
-                    sessions,
-                    wire::Traffic {
-                        volumes: 1,
-                        rate,
-                        cycles,
-                        hot: 1,
-                        auth: wire::Auth::Krb5i,
-                    },
-                ))
-            }
-            _ => None,
-        };
         let (profile, cuts) = match mode {
-            _ if signed.is_some() => ("nfs-drained", &[Cut::AfterLoad][..]),
             None => ("nfs", direct),
             Some("pre-drained") => ("nfs-drained", direct),
             Some("special") => ("nfs", &[Cut::Fifo, Cut::Socket][..]),
@@ -1033,18 +950,6 @@ pub(crate) fn recovery(
             fs::copy(&bin, &snapshot)?;
             writeln!(verdict, "verifier={}", digest(Path::new("/proc/self/exe"))?)?;
             snapshot
-        } else if let Some((sessions, traffic)) = signed {
-            // A rebuild during the Linux half must not change the candidate.
-            let snapshot = dir.join("glidenfs");
-            fs::copy(&bin, &snapshot)?;
-            writeln!(
-                verdict,
-                "verifier={} auth=krb5i sessions={sessions} volumes=1 rate={} cycles_per_session={}",
-                digest(Path::new("/proc/self/exe"))?,
-                traffic.rate,
-                traffic.cycles
-            )?;
-            snapshot
         } else {
             bin
         };
@@ -1063,8 +968,7 @@ pub(crate) fn recovery(
             for (label, exe) in [("linux", None), ("candidate", Some(bin.as_path()))] {
                 let name = format!("{label}-{cut:?}");
                 println!("Starting {name}");
-                let result = match trial(&dir.join(&name), exe, &glide, cut, nonce, profile, signed)
-                {
+                let result = match trial(&dir.join(&name), exe, &glide, cut, nonce, profile) {
                     Ok(()) => "PASS storage=PASS operations=PASS".to_owned(),
                     Err(e) => {
                         failed = true;

@@ -9,13 +9,8 @@ use std::{fs::File, io, os::fd::AsFd};
 pub(crate) struct VolumeRoot {
     /// The client tree, `v000`.
     pub(crate) tree: File,
-    /// The server's own files: the key, the recovery records and the
-    /// revocation marker.
+    /// The server's own files: the key and the recovery records.
     pub(crate) private: File,
-    /// Handed to a confined process as two mounts: `private` is then
-    /// `ROOT/private`, and `v000` is not below it.
-    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
-    pub(crate) confined: bool,
     /// The volume's open helper. An unconfined fixture has none and starts
     /// its own when it first needs one.
     pub(crate) opener: Option<Opener>,
@@ -39,7 +34,6 @@ impl VolumeRoot {
         Ok(Self {
             tree: tree.into(),
             private: private.into(),
-            confined: false,
             opener: None,
         })
     }
@@ -51,7 +45,6 @@ impl VolumeRoot {
         Ok(Self {
             tree: reopen(tree)?,
             private: reopen(private)?,
-            confined: true,
             opener: None,
         })
     }

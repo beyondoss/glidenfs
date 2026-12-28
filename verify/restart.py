@@ -21,7 +21,7 @@ import tempfile
 from threading import Barrier
 import time
 
-from krb5i import HOST, SERVICE, Client, connect_context, exchange, header, opaque, require, words
+from rpcwire import HOST, exchange, header, opaque, require, words
 
 STALE, DENIED, BADSESSION = 70, 10010, 10052
 GRACE, NO_GRACE = 10013, 10033
@@ -36,8 +36,6 @@ def put(handle):
 
 
 def rpc(sock, *ops, status=0, capture=None):
-    if isinstance(sock, Client):
-        return sock.call(*ops, status=status)
     body = words(0, 1, len(ops)) + b"".join(ops)
     call = header(1, 1, AUTH_SYS) + words(0, 0) + body
     result = exchange(sock, call)
@@ -238,17 +236,6 @@ def instance(command, ports, *, crash=False):
                     child.stdout.readline() == b"READY\n", "server did not become ready")
             with ExitStack() as stack:
                 socks = [stack.enter_context(socket.create_connection((HOST, p), 10)) for p in ports]
-                if ports and "--krb5i" in command:
-                    import gssapi
-
-                    caches = ("KRB5CCNAME", "GLIDENFS_BOB_CCACHE")
-                    credentials = [gssapi.Credentials(usage="initiate", store={"ccache": os.environ[c]})
-                                   for c in caches]
-                    for port, other in zip(ports, reversed(credentials), strict=True):
-                        with socket.create_connection((HOST, port), 10) as denied:
-                            connect_context(denied, other, False)
-                    socks = [connect_context(s, c, True)
-                             for s, c in zip(socks, credentials, strict=True)]
                 yield child.pid, socks
                 if crash:
                     require(child.poll() is None, "server exited before crash point")
@@ -266,10 +253,10 @@ def instance(command, ports, *, crash=False):
             require(child.returncode == 0, "unclean shutdown")
 
 
-def prepare(base, command, machine=None):
+def prepare(base, command):
     ports = []
     with ExitStack() as stack:
-        for name in (("first",) if machine else ("first", "second")):
+        for name in ("first", "second"):
             root = base / name
             folder = root / "v000/old"
             folder.mkdir(parents=True)
@@ -287,9 +274,7 @@ def prepare(base, command, machine=None):
             sock = stack.enter_context(socket.socket())
             sock.bind((HOST, 0))
             ports.append(sock.getsockname()[1])
-            user = "alice" if name == "first" else "bob"
-            peer = f"{user}@GLIDENFS.TEST" if "--krb5i" in command else HOST
-            command.extend([HOST, str(ports[-1]), root, machine or peer])
+            command.extend([HOST, str(ports[-1]), root, HOST])
     return ports
 
 
@@ -1007,7 +992,6 @@ def edges(base, command):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--krb5i", action="store_true", help="use two test realm identities and signed requests")
     parser.add_argument("--ephemeral", action="store_true", help="omit --recovery for a negative control")
     parser.add_argument("--record-unstable", type=Path, metavar="DIRECTORY",
                         help="save the AUTH_SYS restart exchanges and local backing observations")
@@ -1023,7 +1007,7 @@ if __name__ == "__main__":
     mode.add_argument("--churn", action="store_true", help="exercise handle eviction under a 4096 FD limit")
     mode.add_argument("--deep", action="store_true", help="restart a 256-level tree under a 200 FD limit")
     args = parser.parse_args()
-    if args.record_unstable and (not args.unstable or args.krb5i or args.ephemeral):
+    if args.record_unstable and (not args.unstable or args.ephemeral):
         parser.error("--record-unstable requires --unstable with AUTH_SYS and recovery")
     if args.upgrade_from:
         if args.ephemeral:
@@ -1033,9 +1017,6 @@ if __name__ == "__main__":
     binary = args.binary.resolve(strict=True)
     print("Server SHA-256", hashlib.sha256(binary.read_bytes()).hexdigest())
     command = [binary] if args.ephemeral else [binary, "--recovery"]
-    if args.krb5i:
-        command.extend(["--krb5i", SERVICE])
-        print("Kerberos integrity, two grants, fresh contexts and cross-export refusal on each boot")
     try:
         scratch = None if (args.churn or args.deep) and args.ephemeral else "target"
         with tempfile.TemporaryDirectory(prefix="restart.", dir=scratch) as private:

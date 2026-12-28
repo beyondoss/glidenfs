@@ -1,0 +1,13 @@
+verus: refused
+tests: default_deny isolation_holds
+--- a/crates/kernels/src/admission.rs
++++ b/crates/kernels/src/admission.rs
+@@ -162,7 +162,7 @@
+         Grant::Attested { path, peers } => match (evidence, flavor) {
+             (Evidence::Path { local, peer }, Flavor::Sys) => {
+                 let here = local == *path;
+-                if here && has_peer(peers.as_slice(), peer) {
++                if here {
+                     Decision::Admit(Principal::Peer(peer))
+                 } else {
+                     Decision::Deny

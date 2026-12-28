@@ -1,7 +1,7 @@
 //! The launcher's lines under `--launcher SLOTS`: one export at a time is
 //! added or stopped, and every refusal and end is reported. An export is named `ADDRESS PORT`,
 //! as two may share a port.
-use crate::server::{commands::revoked_port, say, usage};
+use crate::server::{say, usage};
 use glidenfs_kernels::supervise::End;
 use std::{
     collections::VecDeque,
@@ -28,7 +28,6 @@ pub(super) type Name = (Ipv4Addr, u16);
 pub(super) enum Line {
     /// Without a launcher the export is named by its port alone, which the
     /// start then requires to be one export's.
-    Revoke(Option<Ipv4Addr>, u16),
     Stop(Name),
     /// The launcher's own listening socket for the next `ADD` of this name,
     /// sent with the line.
@@ -87,39 +86,29 @@ impl Add {
 }
 
 impl Line {
-    /// Only a launcher knows more than `REVOKE`. A line that is no command is
-    /// a broken controller.
-    pub(super) fn parse(line: &[u8], launched: bool) -> io::Result<Self> {
-        if let Some(rest) = line.strip_prefix(b"STOP ").filter(|_| launched) {
+    /// A line that is no command is a broken controller.
+    pub(super) fn parse(line: &[u8]) -> io::Result<Self> {
+        if let Some(rest) = line.strip_prefix(b"STOP ") {
             let text = std::str::from_utf8(rest).map_err(io::Error::other)?;
             return name(&mut text.split(' '))
                 .filter(|_| text.split(' ').count() == 2)
                 .map(Self::Stop)
                 .ok_or_else(usage);
         }
-        if let Some(rest) = line.strip_prefix(b"LISTEN ").filter(|_| launched) {
+        if let Some(rest) = line.strip_prefix(b"LISTEN ") {
             let text = std::str::from_utf8(rest).map_err(io::Error::other)?;
             return name(&mut text.split(' '))
                 .filter(|_| text.split(' ').count() == 2)
                 .map(Self::Listen)
                 .ok_or_else(usage);
         }
-        if let Some(rest) = line.strip_prefix(b"ADD ").filter(|_| launched) {
+        if let Some(rest) = line.strip_prefix(b"ADD ") {
             let text = std::str::from_utf8(rest).map_err(io::Error::other)?;
             return Add::parse(text)
                 .map(|add| Self::Add(Box::new(add)))
                 .ok_or_else(usage);
         }
-        if launched {
-            let text = std::str::from_utf8(line).map_err(io::Error::other)?;
-            return text
-                .strip_prefix("REVOKE ")
-                .filter(|rest| rest.split(' ').count() == 2)
-                .and_then(|rest| name(&mut rest.split(' ')))
-                .map(|(address, port)| Self::Revoke(Some(address), port))
-                .ok_or_else(usage);
-        }
-        revoked_port(line).map(|port| Self::Revoke(None, port))
+        Err(usage())
     }
 }
 
@@ -147,8 +136,6 @@ pub(super) enum Refusal {
     Stopping,
     /// As many exports run as `SLOTS`.
     Full,
-    #[cfg(any(test, feature = "fixture"))]
-    Revoked,
     /// stderr says what is wrong.
     Invalid,
     /// The address could not be bound.
@@ -161,8 +148,6 @@ impl Refusal {
             Self::Exists => "exists",
             Self::Stopping => "stopping",
             Self::Full => "full",
-            #[cfg(any(test, feature = "fixture"))]
-            Self::Revoked => "revoked",
             Self::Invalid => "invalid",
             Self::Listen => "listen",
         };

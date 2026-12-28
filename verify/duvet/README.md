@@ -270,7 +270,7 @@ a worklist explaining why evidence is unavailable. The build section links the p
 `results.json` and raw logs. The local directory also retains the exact
 server, verifier, mount probe, test executables and captures. Each run
 starts with a private source copy and empty build directories. It builds
-the release with the same Kerberos features as `mise run check`. To
+the release with the same features as `mise run check`. To
 require a particular candidate, set `CANDIDATE` to that binary. A byte
 mismatch aborts recording. Without this variable, the recorded identity
 always refers to the retained server in that run.

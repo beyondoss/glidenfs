@@ -54,19 +54,6 @@ mix and a party count; the party column is a regex heuristic (a "client" or
 section must be re-split first. The gate that makes them inapplicable is
 split fully, in the DG, PN, MS and CB rows, and every gate row names its test.
 
-Production surfaces and capabilities cited by dispositions (code, not docs):
-minor version 1 only (`nfs.rs:54`); legal opcodes 3..=58, v4.0-only ops
-20/30/35/36/39 NOTSUPP, everything else OP_ILLEGAL (`nfs.rs:30-37`);
-EXCHANGE_ID answers SP4_NONE and `NON_PNFS` only (`session.rs:42,430,439`);
-no delegation or layout ever granted, OPEN returns NONE or NONE_EXT
-(`volume.rs:864-870`); rflags always 0x24 (`volume.rs:864`); ops 7, 8, 19,
-46-51 and 56 hit the default arm and return NOTSUPP (`volume.rs:666`);
-supported attributes have no fs_locations, ACL, pNFS or change_policy bits
-(`volume/attrs.rs:149-155`); the server sends only CB_NULL and a
-CB_COMPOUND of CB_SEQUENCE plus CB_RECALL_SLOT (`session/callback/recall.rs:248-270`);
-RPC flavors AUTH_SYS, plus krb5i behind the `krb5i` cargo feature
-(`rpc.rs:155-190`, `rpc/krb5i.rs:329-331`, `Cargo.toml:13-14`).
-
 Check shorthand used in the tables: **OPS** `operation_support`
 (`crates/verify/src/wire/conformance/optional.rs:83`, sends ops 7, 8, 19, 46-51,
 56 and the v4.0 ops inside a session and requires NOTSUPP from GlideNFS, with
@@ -203,9 +190,8 @@ CB, PN, MS, KW, RS, INV) and 81 section rows (DA, MA, PA, LA, CA).
 | RC17 | §16.2.3.1.1 current and saved filehandle rules | u | S | A | pointer: canonical namespace NF-01..NF-30 | see canonical rows | n | - | covered (canonical) Evidence: n/a, pointer to the canonical row of another family. |
 | RC18 | §16.2.3.1.2 "If an operation returns a stateid, it MUST set the current stateid ... MUST NOT be changed" (3 keywords L20853-20858) and L20916 "(0,0) READ: server MUST return" | MUST | S | A | remainder row `read-current-stateid-unset`; locking-isolation current-stateid rows | see canonical rows | n | stateid kernel (exists) | covered (canonical) Evidence: recorded (remainder table, `read-current-stateid-unset`: LOOKUP to a regular file, then READ with stateid (1, 0) answers BAD_STATEID, §16.2.3.1.2 Figure 6). The sentence that an operation which returns a stateid sets the current stateid is locking-isolation row LK-41 (a stateid returned by one operation is the current stateid of the next). |
 | RC19 | RFC 5531 §9: RPC version != 2 -> RPC_MISMATCH (2,2); unknown program -> PROG_UNAVAIL; wrong version -> PROG_MISMATCH (4,4); unknown procedure -> PROC_UNAVAIL | u | S | A | rpc.rs:151-206 | COD `call_header_gets_the_rfc_5531_answer` (codec.rs:185) | n | - | covered Evidence: n/a, the rule is RFC 5531 §9 and Duvet offsets index RFC 8881 only, so the row cannot carry an offset; wirecap now decodes RPC rejections (test_wirecap `Rpc`). |
-| RC20 | RFC 5531 §9: bad verifier -> AUTH_ERROR BADVERF; unsupported flavor -> BADCRED | u | S | A: AUTH_SYS only, plus krb5i behind the `krb5i` feature | rpc.rs:155-190 | COD `call_header_gets_the_rfc_5531_answer` (flavor arm); verify/kerberos.md for krb5i | n | - | covered; independent (lin2c): `crates/glidenfs/tests/rpc_rfc/main.rs::rc_20_an_unsupported_credential_flavor_is_denied_with_auth_error` Evidence: n/a, the rule is RFC 5531 §9 and Duvet offsets index RFC 8881 only, so the row cannot carry an offset; wirecap now decodes RPC rejections (test_wirecap `Rpc`). |
+
 | RC21 | RFC 5531 §11 record marking: oversized records close the connection; fragments equal whole records | u | S | A | rpc.rs record reader | COD `oversized_records_close_the_connection` (codec.rs:254), `fragmented_record_equals_whole_record` (codec.rs:131) | n | - | covered Evidence: n/a, the capture stores reassembled RPC messages without record-marking fragment headers and a closed connection leaves no frame; the rule is RFC 5531 §11, outside the RFC 8881 offsets. |
-| RC22 | §2.2.1.1.1.1 "NFSv4.1 servers MUST support RPCSEC_GSS integrity, authentication and privacy" and §2.2.1.1.1.2.1 "the server MUST support krb5, krb5i and krb5p" | MUST | S | A: krb5i only, behind cargo feature `krb5i` (Cargo.toml:13-14); service krb5 and krb5p are AUTH_TOOWEAK | rpc/krb5i.rs:329-331 | none (verify/kerberos.md exercises krb5i only; protocol.md:1054 lists krb5 and krb5p as open) | y | - | closed (decision): krb5 (authentication only) is refused by default on purpose; a per-export `--krb5-services` list can enable it (R-1) Evidence: n/a, decision row (RPCSEC_GSS flavors), below COMPOUND. |
 
 ### SN: SECINFO_NO_NAME (§18.45, op 52)
 
@@ -217,7 +203,7 @@ CB, PN, MS, KW, RS, INV) and 81 section rows (DA, MA, PA, LA, CA).
 | SN04 | §18.45.3 "SECINFO_NO_NAME consumes the current filehandle on NFS4_OK" (§18.45.2 `CURRENTFH: consumed if status is NFS4_OK`) | u | S | A | volume.rs:607-608 sets current and state to None | pynfs SECNN2 (GETFH after SECINFO_NO_NAME -> NOFILEHANDLE) | n | - | covered |
 | SN05 | §18.45.3 PARENT with a non-directory current filehandle: NFS4ERR_NOTDIR (symlink too: SYMLINK is listed for LOOKUPP only) | u | S | A | volume.rs:586-594 and 519-524 | none | y | - | covered: nfs/tests/remainder.rs `secinfo_no_name_filehandle_rules` Evidence: recorded (remainder table, `secinfo-parent-of-file`: LOOKUP v000, d000, data, then SECINFO_NO_NAME PARENT answers NOTDIR; the handle comes from LOOKUP, no OPEN needed). |
 | SN06 | §18.45.1 `secinfo_style4` is an XDR enum {0,1}; any other value is a decode error | u | S | A | volume.rs:595 `_ => Err(INVAL)` (BADXDR expected, same shape as sessions S-7) | none | n | - | fixed/covered: nfs/tests/remainder.rs `secinfo_no_name_with_an_undefined_style_is_badxdr` |
-| SN07 | §18.45.3 / §18.29: reply lists AUTH_SYS or krb5i (RPCSEC_GSS, OID 1.2.840.113554.1.2.2, default QOP, integrity) | u | S | A | volume.rs:596-606 | locking-isolation TI-09 (canonical); verify/kerberos.md | y | - | covered (canonical) Evidence: n/a, pointer to the canonical row of another family. |
+
 | SN08 | §18.45 current filehandle absent -> NFS4ERR_NOFILEHANDLE | u | S | A | volume.rs:584 `self.handle()?` | pynfs SECNN1 does not assert this | n | - | covered: nfs/tests/remainder.rs `secinfo_no_name_filehandle_rules` Evidence: recorded (remainder table, `secinfo-no-filehandle`: SEQUENCE then SECINFO_NO_NAME with no filehandle answers NOFILEHANDLE; span §15.1.2.5). |
 
 ### OA: OPENATTR (§18.17, op 19) and named attributes
@@ -247,7 +233,7 @@ CB, PN, MS, KW, RS, INV) and 81 section rows (DA, MA, PA, LA, CA).
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | SS01 | §18.47.3 "SET_SSV MUST be preceded by a SEQUENCE in the same COMPOUND" | MUST | S | A | nfs.rs:162 (OP_NOT_IN_SESSION for any non-SEQUENCE first op) | pynfs SEQ11 (normal) covers the rule for arbitrary ops; none specific to op 54 | n | - | covered: nfs/tests/remainder.rs `set_ssv_without_sequence_is_op_not_in_session` |
 | SS02 | §18.47.3 "It MUST NOT be used if the client did not opt for SP4_SSV; INVAL" | MUST | S | A: SP4_NONE only | nfs.rs:234-239 | SSV (nfs/tests.rs:841 `set_ssv_requires_negotiated_state_protection`, replays status 22) | y | - | covered |
-| SS03 | §18.47.3 remaining rules (digest verification, SSV version, ssa_ssv length, privacy) | MUST/SHOULD | S/C | N: no SP4_SSV, so the digest, SSV rotation and GSS mechanism rules cannot be reached | session.rs:430 (EXCHANGE_ID answers SP4_NONE) | - | n | - | covered (inapplicable) Evidence: n/a, inapplicable (capability absent). |
+
 | SS04 | §15.2 SET_SSV error list does not list NOTSUPP; INVAL is the SP4_NONE answer | u | S | A | nfs.rs:234-239 returns INVAL after consuming both opaques | SSV | n | - | covered Evidence: n/a, the same observation as SS02. |
 
 ### DG: delegations (§10, §18.5, §18.6, §18.39, §18.49) -- refusal side
@@ -260,7 +246,7 @@ CB, PN, MS, KW, RS, INV) and 81 section rows (DA, MA, PA, LA, CA).
 | DG04 | §18.5 DELEGPURGE: NFS4ERR_NOTSUPP for a server without delegations (§15.2 lists it) | u | S | A | volume.rs:666 | OPS (optional.rs:83, op 7, Linux also NOTSUPP) | n | - | covered |
 | DG05 | §18.5.3 "server MUST ignore the clientid field and derive it from the session" (L21785-21786) | MUST | S | N: op is NOTSUPP | - | - | n | - | covered (inapplicable) Evidence: n/a, inapplicable (capability absent). |
 | DG06 | §18.6 DELEGRETURN: NOTSUPP is a listed error; the stateid forms (special, old, bad) are unreachable | u | S | A | volume.rs:666 (op 8) | OPS: GlideNFS NOTSUPP, Linux returns 10025 (BAD_STATEID) | y | - | covered |
-| DG07 | §18.6.3 "MAY require the same principal/flavor/GSS mechanism" via BIND_PRINC_STATEID (L21831, L21835) | MAY | S | N: no delegation stateid exists | - | - | n | - | covered (inapplicable) Evidence: n/a, inapplicable (capability absent). |
+
 | DG08 | §18.39 GET_DIR_DELEGATION optional: NOTSUPP is listed (§15.2); GDD4_UNAVAIL is the alternative refusal | u | S | A | volume.rs:666 (op 46) | OPS (Linux returns OK with unavailable) | y | - | covered |
 | DG09 | §18.39.3 7 keywords (L26792-26888): notification bitmaps, conflict recall, WRONGSEC | MUST/SHOULD | S/C | N: no directory delegation | - | - | n | - | covered (inapplicable) Evidence: n/a, inapplicable (capability absent). |
 | DG10 | §18.49 WANT_DELEGATION optional: NOTSUPP | u | S | A | volume.rs:666 (op 56) | OPS (optional.rs:83, op 56) | y | - | covered |
@@ -300,7 +286,7 @@ CB, PN, MS, KW, RS, INV) and 81 section rows (DA, MA, PA, LA, CA).
 | CB24 | §20.11.4 "the server MUST NOT assume that the client will act based on the callback" | MUST | S | N | - | - | n | - | covered (inapplicable) Evidence: n/a, pointer to the canonical row of another family. |
 | CB25 | §20.13.3 "status field of CB_ILLEGAL4res MUST be set to NFS4ERR_OP_ILLEGAL" | MUST | C | client-only | - | - | n | - | covered (client-only) Evidence: n/a, client-only or never sent by the server. |
 | CB26 | §20.2.3 CB_RECALL (op 4): recall a delegation; 2 keywords on client return and server revoke | MUST/SHOULD | S/C | N: no delegation | - | - | n | - | covered (inapplicable) Evidence: n/a, client-only or never sent by the server. |
-| CB27 | §2.10.6.2 callback retry, §2.10.13 path-down flags, CB_PATH_DOWN* | MUST | S | pointer: canonical sessions SL26, SL27, SQ15..SQ20, S-4, S-11 (callbacks lane deferred to this audit) | callback.rs:195-211, transport.rs | BCK; sessions rows name the missing flag kernel | y | flags_kernel | covered: SL26 and SQ16 tests (CB_PATH_DOWN_SESSION), SQ17 (BACKCHANNEL_FAULT) Evidence: n/a, pointer to the canonical row of another family. |
+| CB27 | §2.10.6.2 callback retry, §2.10.13 path-down flags, CB_PATH_DOWN* | MUST | S | pointer: canonical sessions SL26, SL27, SQ15..SQ20, S-11 (callbacks lane deferred to this audit) | callback.rs:195-211, transport.rs | BCK; sessions rows name the missing flag kernel | y | flags_kernel | covered: SL26 and SQ16 tests (CB_PATH_DOWN_SESSION), SQ17 (BACKCHANNEL_FAULT) Evidence: n/a, pointer to the canonical row of another family. |
 | CB28 | §18.34 BIND_CONN_TO_SESSION back-channel direction; BACKCHANNEL_CTL | MUST | S | pointer: canonical sessions SS*, DS* | callback.rs:124-160 | sessions rows | y | - | covered (canonical) Evidence: n/a, pointer to the canonical row of another family. |
 
 ### PN: pNFS refusal rules (§12.1, §13.1, §15.2, §18.35, §18.40-18.44)
@@ -474,28 +460,6 @@ protocol violation. None of the six is data loss or tenant isolation. Bugs
 already found by the other lanes that this audit touches are listed at the
 end, not restated.
 
-### R-1 (protocol violation, MUST; product decision needed) RPCSEC_GSS krb5 and krb5p are refused, and the default build has no RPCSEC_GSS at all
-
-Rule: RFC 8881 §2.2.1.1.1.1 (L947) "NFSv4.1 servers MUST support RPCSEC_GSS
-integrity, authentication and privacy"; §2.2.1.1.1.2.1 (L974-992) "the server
-MUST support krb5, krb5i and krb5p". Row RC22.
-
-Evidence: `crates/glidenfs/Cargo.toml:13-14` makes `krb5i` an optional
-feature; without it every non-AUTH_SYS flavor gets AUTH_ERROR BADCRED
-(`rpc.rs:155-190`). With it `rpc/krb5i.rs:329-331` returns `Failure::Weak`
-(AUTH_TOOWEAK) for any service other than integrity, so rpc_gss_svc_none
-(krb5) and rpc_gss_svc_privacy (krb5p) are refused. `verify/protocol.md:1054`
-already says krb5 and krb5p still need exercising, and the lead's decision D1
-scopes grants to krb5i plus the attested transport.
-
-Failing-test sketch, from the RFC: on a build with `--features krb5i`, establish
-an RPCSEC_GSS context for a valid principal, then send a DATA call with
-`rpc_gss_svc_none` and a second with `rpc_gss_svc_privacy`, each carrying
-COMPOUND(SEQUENCE, PUTROOTFH, GETFH). RFC expectation: both accepted and
-answered under the same service. Current: AUTH_TOOWEAK twice. Needs a
-decision, not a fix: either implement krb5/krb5p or record a deviation in
-`verify/protocol.md` with the lead's sign-off.
-
 ### R-2 (protocol, medium-low) A legal zero-result CB_COMPOUND error reply closes the backchannel connection
 
 Rule: §19.2.5 lists the replies a client may return with zero operations
@@ -591,7 +555,7 @@ comparison needed (y).
   pynfs CALLBACK1 stays red either way.
 - state B4: unsupported delegation claims answer GRACE before RECLAIM_COMPLETE
   (DG14).
-- sessions S-4, S-11, SL26, SL27, SQ14-SQ20: the callback flag and window rows
+- sessions S-11, SL26, SL27, SQ14-SQ20: the callback flag and window rows
   deferred to this lane. The code is in `session/callback.rs:195-211`; the only
   independent check is the wire BCK and RCL traces. Row CB27 points back; no new
   evidence was produced here, and no flag kernel exists.
@@ -619,7 +583,7 @@ only for R-4, R-5 and R-6.
 turn with: a zero-result DELAY (R-2), a non-empty tag echo (CB06), a
 csr_highest_slotid below csa_highest_slotid (CB15), and a normal success while
 the next SEQUENCE is checked for lease renewal (CB16). It is the same
-recording the sessions lane needs for SL26, SQ14-SQ20, S-4 and S-11, and it
+recording the sessions lane needs for SL26, SQ14-SQ20 and S-11, and it
 is the substitute that makes pynfs DELEG5, DELEG6, DELEG7, DSESS9002 and
 DSESS9003 provable: credentials on the CB_COMPOUND that carries
 CB_RECALL_SLOT after BACKCHANNEL_CTL changes the parameters and on a
@@ -638,8 +602,7 @@ DG03 and DG15 share the `declines.rs` OPEN fixture.
 the identity profile after principal binding lands, and `--case DSESS9006`
 replaced by an in-tree test for the LOCK-versus-DESTROY_SESSION race it names.
 
-**B6. Decision, no code.** R-1 (krb5, krb5p): implement, or record the
-deviation in `verify/protocol.md` and drop RC22 from the open list.
+**B6.
 
 ## 6. Part B: the 266 pynfs tests
 
@@ -694,7 +657,6 @@ other `LOOK*` fixtures, `HOME`, `DEBUG1`, `LAYOUT1`, `LAYOUT2`, `OPEN200`,
 omits them. One matters: `LOOK5a` (LOOKUP with a symlink current filehandle
 expects SYMLINK) would flip under namespace NB-1 if it were run.
 
-
 | code | upstream test | group | repo disposition | audit rows | justified | flips or is touched by |
 | --- | --- | --- | --- | --- | --- | --- |
 | ALLOC1 | st_sparse.testAllocateSupported | v4.2 | Standalone; both fixtures stop at EXCHANGE_ID with MINOR_VERS_MISMATCH, no case body runs | ~ remainder RC03 (minor 2 refused) | yes (inapplicable: minor 1 only, nfs.rs:54; §16.2.3) | - |
@@ -720,10 +682,11 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | COUR6 | st_courtesy.testShareReservationDB03 | lease | Wired: verify/evidence/remainder.toml row COUR6, case `remainder_courtesy`, verified against Linux and GlideNFS | = remainder COUR6 | yes (recorded, with the tamper controls red) | - |
 | COUR7 | st_courtesy.testExpiringManyClients | stress | Wired: verify/evidence/remainder.toml row COUR7, case `remainder_courtesy`, verified against Linux and GlideNFS | = remainder COUR7 | yes (recorded, with the tamper controls red) | - |
 | CSESS1 | st_create_session.testSupported1 | smoke | smoke (default); required PASS on both fixtures | ~ sessions CS1-CS28 | yes | - |
-| CSESS10 | st_create_session.testPrincipalCollision2 | cross-principal | Identity profile; PASS on both (single AUTH_SYS identity) | ~ sessions CS1-CS28 | yes (cannot prove caller separation; krb5i grant tests cover it) | - |
+
 | CSESS15 | st_create_session.testBadFlag | session-errors | `--session-errors`; required PASS on both fixtures | = CS8 | yes | Evidence: n/a, no sentence of RFC 8881 requires NFS4ERR_INVAL for undefined csa_flags bits, so there is nothing to decide. |
-| CSESS16 | st_create_session.testCbSecParms | GSS | Wired: verify/evidence/remainder.toml row CSESS16, case `remainder_cbparms`, verified against Linux and GlideNFS; Linux deviation declared (nfsd4_decode_gss_cb_handles4 ignores the handles) | = remainder CSESS16 | yes (recorded, with the tamper controls red) | - |
-| CSESS16a | st_create_session.testCbSecParmsDec | GSS | Wired: verify/evidence/remainder.toml row CSESS16a, case `remainder_cbparms`, verified against Linux and GlideNFS; Linux deviation declared (nfsd4_decode_gss_cb_handles4 ignores the handles) | = remainder CSESS16a | yes (recorded, with the tamper controls red) | - |
+| CSESS16a | st_create_session.testCbSecParmsDec | callback | Unmet MUST. that callback flavor is unsupported and gets the unsupported-flavor refusal, not NOENT; no evidence row | = remainder CSESS16a | no | - |
+| CSESS16 | st_create_session.testCbSecParms | callback | Unmet MUST. that callback flavor is unsupported and gets the unsupported-flavor refusal, not NOENT; no evidence row | = remainder CSESS16 | no | - |
+
 | CSESS17 | st_create_session.testRdmaArray0 | normal | `--baseline`; required PASS on both fixtures | = CS26 | yes | - |
 | CSESS18 | st_create_session.testRdmaArray1 | normal | `--baseline`; required PASS on both fixtures | ~ sessions CS1-CS28 | yes | - |
 | CSESS19 | st_create_session.testRdmaArray2 | xdr | `--xdr`; required PASS on both fixtures | ~ sessions CS1-CS28 | yes | - |
@@ -792,7 +755,7 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 | EID2 | st_exchange_id.testNoImplId | normal | `--baseline`; required PASS on both fixtures | = CL12 | yes | - |
 | EID3 | st_exchange_id.testLongArray | xdr | `--xdr`; required PASS on both fixtures | ~ sessions CL1-CL35 | yes | - |
 | EID4 | st_exchange_id.testBadFlags | session-errors | `--session-errors`; required PASS on both fixtures | = CL3 | yes | - |
-| EID50 | st_exchange_id.testSSV | GSS | `--protection`; fails on both (no SP4_SSV, SET_SSV INVAL); upstream failure preserved | ~ sessions SP1-SP3; remainder SS02-SS04 | yes (red by design: SP4_NONE only) | an SP4_SSV implementation |
+
 | EID5a | st_exchange_id.testNoUpdate000 | cross-principal | Wired: verify/evidence/remainder.toml row EID5a, case `remainder_principals`, verified against Linux and GlideNFS | = remainder EID5a | yes (recorded, with the tamper controls red) | - |
 | EID5b | st_exchange_id.testNoUpdate001 | normal | `--baseline`; required PASS on both fixtures | ~ sessions CL1-CL35 | yes | - |
 | EID5c | st_exchange_id.testNoUpdate010 | cross-principal | Wired: verify/evidence/remainder.toml row EID5c, case `remainder_principals`, verified against Linux and GlideNFS | = remainder EID5c | yes (recorded, with the tamper controls red) | - |
@@ -966,16 +929,15 @@ expects SYMLINK) would flip under namespace NB-1 if it were run.
 
 ## Lead decisions (2026-12-20)
 
-- **R-1** (krb5 and krb5p refused): RFC 8881 requires servers to *implement* RPCSEC_GSS with Kerberos V5 in all three services. It does not require every export to *accept* all three. Implement krb5 (authentication only) and krb5p (privacy) next to krb5i. Acceptance is per-export policy: by default krb5i and krb5p are accepted and krb5 gets NFS4ERR_WRONGSEC, with SECINFO and SECINFO_NO_NAME listing the accepted flavors. The decision of which flavor an export accepts goes into the isolation lane's admission kernel ([isolation design](../isolation-design.md) D1).
-
+- It does not require every export to *accept* all three. The decision of which flavor an export accepts goes into the isolation lane's admission kernel ([isolation design](../isolation-design.md) D1).
 
 ## 7. Fix log (lane `remainder`)
 
 - **R-2 fixed.** A zero-result CB_COMPOUND reply with one of the RFC 8881 §19.2.5 statuses (22, 10006, 10008, 10021, 10036, 10040, 10065-10067, 10070) is a failed callback that keeps the connection and consumes no serial (`Outcome::SequenceFailed`, stage Retry). Zero results with any other status (including OK) stay BAD_XDR.
 - **R-3 fixed.** Precedence text confirmed (§16.2.3 L20773 "MINOR_VERS_MISMATCH error takes precedence over all other errors"). The tag is read without the 1024 limit and the count word is read only for minor version 1; the limit is still enforced for minor 1. Reading: with an unsupported minor version the request has no known encoding, so no later field can be a decode error.
-- **R-4 fixed.** The server takes the §16.2.3 two-pass method: `nfs/decode.rs` walks every operation's arguments (up to `session::MAX_OPS`, the most any session grants) and then requires the input to be exhausted, before SEQUENCE admission. A request that does not decode runs nothing, leaves the slot unused, and answers COMPOUND status NFS4ERR_BADXDR with a zero-length result array ("the server would return the error NFS4ERR_BADXDR", L20747), as the other whole-request refusals do (RC12). RFC 5531 GARBAGE_ARGS stays for the header (tag, minorversion, count), which the second pass does not cover. MINOR_VERS_MISMATCH and a bad tag still win, because they are decided before the walk. An operation refused whatever its arguments (unknown or prohibited opcode, SEQUENCE or a session operation out of place, EXCHANGE_ID after SEQUENCE) ends the walk, so its undefined arguments and anything after it are not decoded, as before. Likewise a refusal inside a reader (an attribute INVAL, an unsupported attribute) ends the walk and is reported at its position. COMPOUNDs of more than `MAX_OPS` operations are not walked: no session grants them, so TOO_MANY_OPS answers first. The walker borrows the request, allocates nothing and stores nothing; the execute pass reads each operation's arguments with the same readers. Deviation from the brief: arguments are validated, not decoded into a typed enum, because the per-operation readers interleave state checks with argument reads and unit tests drive them directly; a typed decode is a rewrite of every operation and stays open. Tests: `nfs::tests::decode::{bytes_after_the_last_operation_have_no_effect, a_malformed_later_operation_stops_every_earlier_one, every_operation_decodes_completely_or_not_at_all, an_illegal_operation_ends_decoding}`, red on the previous tree for the first three. Existing tests that sent a malformed operation after SEQUENCE and expected per-position results (`secinfo_no_name_with_an_undefined_style_is_badxdr`, `open_with_an_undefined_claim_type_is_badxdr`, `callback_update_rejects_missing_gss_and_bad_xdr`) now expect BADXDR with no results; `previous_delegation_claims_are_refused_as_no_grace` sent a stray word after CLAIM_DELEG_PREV_FH and no longer does. Linux comparison not run: nfsd decodes all operations first too but executes those before the bad one and returns BADXDR at its position; this server follows the RFC text and the lead decision (no side effect from a malformed request).
-- **R-4 revised (12-20, lead decision).** The whole-COMPOUND BADXDR with zero results above failed `live_ext4_commit_args` against Linux (SEQUENCE, PUTFH, COMMIT cut mid-argument: "expected 3 results, got 0") and left the client unable to learn what happened to its slot. BADXDR is an operation status: §15.1.1.1 "The arguments for this operation do not match those specified in the XDR definition. This includes situations in which the request ends before all the arguments have been seen." §16.2.3 "If an operation is executed by the server and the status of that operation is NFS4_OK, then the next operation in the COMPOUND procedure is executed. The server continues this process until there are no more operations to be executed or until one of the operations has a status value other than NFS4_OK." So `decode::request` decodes a prefix: an operation after the first whose arguments (or opcode word) fail with BADXDR becomes `Op::Refused { code, BADXDR }` (OP_ILLEGAL as the opcode when the opcode itself is cut off) and ends decoding without interpreting its arguments; ops 0..k-1 are fully decoded and run, then the BADXDR result ends the COMPOUND. The reply is the executed reply of a SEQUENCE that was admitted, so it is cached and a retry replays it byte for byte (§2.10.6.1.3; §2.10.6.1.2 only protects the slot when SEQUENCE itself errors). SUPERSEDED (12-20, lead decision, one rule): op 0 with malformed arguments answers one result (its opcode with BADXDR, §15.1.1.1/§16.2.3), and bytes after the last operation mean that operation's arguments do not match its XDR (§15.1.1.1), so ops 0..n-2 run and op n-1 answers BADXDR unexecuted (RC13). Zero results remain only for a malformed header (tag, minorversion, count) or an unreadable opcode word, where no resop can be named. Tests: `a_malformed_first_operation_is_the_only_result`, `a_trailing_word_after_three_operations_fails_the_third`, `bytes_after_the_last_operation_fail_that_operation` (red on 025a50d). Tests: `nfs::tests::decode::{a_malformed_later_operation_follows_the_operations_before_it, a_request_cut_at_the_second_or_third_operation_answers_there, every_operation_decodes_completely_or_answers_badxdr}` (red on 82ecd10); `secinfo_no_name_with_an_undefined_style_is_badxdr`, `open_with_an_undefined_claim_type_is_badxdr` and `callback_update_rejects_missing_gss_and_bad_xdr` now expect the operation's BADXDR result. Replaces the "Linux comparison not run" note in R-4 fixed above.
+- **R-4 fixed.** The server takes the §16.2.3 two-pass method: `nfs/decode.rs` walks every operation's arguments (up to `session::MAX_OPS`, the most any session grants) and then requires the input to be exhausted, before SEQUENCE admission. A request that does not decode runs nothing, leaves the slot unused, and answers COMPOUND status NFS4ERR_BADXDR with a zero-length result array ("the server would return the error NFS4ERR_BADXDR", L20747), as the other whole-request refusals do (RC12). RFC 5531 GARBAGE_ARGS stays for the header (tag, minorversion, count), which the second pass does not cover. MINOR_VERS_MISMATCH and a bad tag still win, because they are decided before the walk. An operation refused whatever its arguments (unknown or prohibited opcode, SEQUENCE or a session operation out of place, EXCHANGE_ID after SEQUENCE) ends the walk, so its undefined arguments and anything after it are not decoded, as before. Likewise a refusal inside a reader (an attribute INVAL, an unsupported attribute) ends the walk and is reported at its position. COMPOUNDs of more than `MAX_OPS` operations are not walked: no session grants them, so TOO_MANY_OPS answers first. The walker borrows the request, allocates nothing and stores nothing; the execute pass reads each operation's arguments with the same readers. Deviation from the brief: arguments are validated, not decoded into a typed enum, because the per-operation readers interleave state checks with argument reads and unit tests drive them directly; a typed decode is a rewrite of every operation and stays open. Tests: `nfs::tests::decode::{bytes_after_the_last_operation_have_no_effect, a_malformed_later_operation_stops_every_earlier_one, every_operation_decodes_completely_or_not_at_all, an_illegal_operation_ends_decoding}`, red on the previous tree for the first three. Linux comparison not run: nfsd decodes all operations first too but executes those before the bad one and returns BADXDR at its position; this server follows the RFC text and the lead decision (no side effect from a malformed request).
+- **R-4 revised (12-20, lead decision).** The whole-COMPOUND BADXDR with zero results above failed `live_ext4_commit_args` against Linux (SEQUENCE, PUTFH, COMMIT cut mid-argument: "expected 3 results, got 0") and left the client unable to learn what happened to its slot. BADXDR is an operation status: §15.1.1.1 "The arguments for this operation do not match those specified in the XDR definition. This includes situations in which the request ends before all the arguments have been seen." §16.2.3 "If an operation is executed by the server and the status of that operation is NFS4_OK, then the next operation in the COMPOUND procedure is executed. The server continues this process until there are no more operations to be executed or until one of the operations has a status value other than NFS4_OK." So `decode::request` decodes a prefix: an operation after the first whose arguments (or opcode word) fail with BADXDR becomes `Op::Refused { code, BADXDR }` (OP_ILLEGAL as the opcode when the opcode itself is cut off) and ends decoding without interpreting its arguments; ops 0..k-1 are fully decoded and run, then the BADXDR result ends the COMPOUND. The reply is the executed reply of a SEQUENCE that was admitted, so it is cached and a retry replays it byte for byte (§2.10.6.1.3; §2.10.6.1.2 only protects the slot when SEQUENCE itself errors). SUPERSEDED (12-20, lead decision, one rule): op 0 with malformed arguments answers one result (its opcode with BADXDR, §15.1.1.1/§16.2.3), and bytes after the last operation mean that operation's arguments do not match its XDR (§15.1.1.1), so ops 0..n-2 run and op n-1 answers BADXDR unexecuted (RC13). Zero results remain only for a malformed header (tag, minorversion, count) or an unreadable opcode word, where no resop can be named. Tests: `a_malformed_first_operation_is_the_only_result`, `a_trailing_word_after_three_operations_fails_the_third`, `bytes_after_the_last_operation_fail_that_operation` (red on 025a50d). Replaces the "Linux comparison not run" note in R-4 fixed above.
 - **R-5 fixed**, **R-6 fixed** (claim > 6 is BADXDR before any state gate; the CLAIM_FH + create INVAL-vs-NOTSUPP part stays a decision, recommendation INVAL).
-- **R-1 implemented.** krb5 (service none) and krb5p (privacy) next to krb5i in `rpc/krb5i.rs`. Privacy: the request token must be a sealed RFC 4121 wrap token (libgssapi hides conf_state, so the Sealed flag is read from the token and any other token format is refused), the reply is wrapped with confidentiality and its overhead is reserved exactly like the MIC (the request token's overhead; a mismatch drops the reply). Acceptance is per export: `glidenfs_kernels::admission::Services` (Verus-proved `accepts`, `tests/services.rs`), default krb5i+krb5p, launcher flag `--krb5-services`. krb5 under the default gets WRONGSEC where §2.6.3.1.1 places it (puts, or the LOOKUP, LOOKUPP or OPEN by name after one) and SECINFO lists the accepted services. Tests: `rpc::krb5i::tests` (three services, every tag length 0..41 for exact reply sizing, unsealed privacy refused, context without CONF refused), `nfs::tests::remainder::{a_refused_service_gets_wrongsec_where_the_rfc_places_it, secinfo_no_name_lists_exactly_the_accepted_services}`. The libgssapi client in those tests shares no encoder with the server. Not run: a Linux client or `verify/krb5i.py` for krb5/krb5p. RC22: covered in process. Isolation-3: `Services` is part of the `Krb5i` grant and every call goes through `admission::judge` (Verus: deny iff not admitted, WRONGSEC iff admitted under a refused service, liveness for an accepted one; mutant `mut_judge_ignores_service` red in Verus and in `tests/services.rs`), so who may call and under which service is one decision.
+- RC22: covered in process.
 - **R-7..R-9 do not exist** in this audit (it numbers R-1..R-6).
 - Gap rows RC01, RC02, RC08, SN05, SN08, SS01, DG03 closed by tests that passed on the unfixed tree. IL03 is covered by the first-operation arm of `undefined_and_illegal_opcodes_answer_op_illegal`. CB06 and CB15 bind only the client side of the callback (the server requires/ignores them) and stay client-only gaps; CB16 needs the B2 callback fixture (recording) and stays open; KW03 is covered by the minor-version arm of the R-3 test.

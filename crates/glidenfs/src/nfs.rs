@@ -31,25 +31,14 @@ pub(crate) struct Call<'a> {
     bindings: &'a mut Bindings,
     len: usize,
     pub(crate) trailer: usize,
-    /// The transport peer, for per-source caps before authentication.
-    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
-    pub(crate) source: Option<std::net::IpAddr>,
-    /// Set when this RPC passed integrity verification as a granted principal.
-    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
-    pub(crate) authenticated: bool,
-    /// The RPC security service of this call is one the export refuses
-    /// (RFC 8881 §2.6.3.1): puts and name lookups answer NFS4ERR_WRONGSEC
-    /// where §2.6.3.1.1 places it.
-    pub(crate) wrongsec: bool,
     /// The AUTH_SYS user of this RPC, when that is its flavor.
     pub(crate) sys: Option<crate::session::SysCred>,
     /// The caller of this RPC, issued by the admission kernel. A value of the
-    /// request, not of the connection: a GSS connection can carry several
-    /// principals, and a request that runs elsewhere must not read another's.
+    /// request, not of the connection: a request that runs elsewhere must not
+    /// read another's.
     pub(crate) principal: Option<std::sync::Arc<Principal>>,
-    /// The transport decides where an admitted COMPOUND runs. Off for a
-    /// request whose reply the RPC layer still has to seal (RPCSEC_GSS) and
-    /// for callers that have no transport: [`compound`] then runs it.
+    /// The transport decides where an admitted COMPOUND runs. Off for
+    /// callers that have no transport: [`compound`] then runs it.
     pub(crate) defer: bool,
     /// The COMPOUND SEQUENCE admitted, left for the transport to run, when
     /// `defer` allowed it.
@@ -65,18 +54,10 @@ impl<'a> Call<'a> {
     pub(crate) fn bindings(&mut self) -> &mut Bindings {
         self.bindings
     }
-    /// The admitted caller, from the GSS context.
-    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
-    pub(crate) fn admit(&mut self, who: Option<std::sync::Arc<Principal>>) {
-        self.principal = who;
-    }
     pub(crate) fn unauthenticated(len: usize, bindings: &'a mut Bindings) -> Self {
         Self {
             len,
             trailer: 0,
-            source: None,
-            authenticated: false,
-            wrongsec: false,
             sys: None,
             principal: bindings.principal.clone(),
             bindings,
@@ -186,7 +167,6 @@ pub(crate) fn compound(
                 ops_tail,
                 reply_start,
                 count,
-                wrongsec: call.wrongsec,
                 needs: costs.needs,
                 read_bytes: costs.read_bytes,
             };

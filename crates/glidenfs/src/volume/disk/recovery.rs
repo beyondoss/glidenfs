@@ -1,6 +1,5 @@
 //! What an export with recovery keeps in its private directory: the key its
 //! handles are checked with, and from it the identity of its records.
-use super::revocation;
 use super::staging::Staging;
 use super::*;
 use crate::volume::{object, resume, snapshot};
@@ -82,7 +81,6 @@ impl Volume {
             // While the volume has room: clients may leave none.
             snapshot::provision(private)?;
             resume::provision(private)?;
-            revocation::Directory::of(private)?.provision()?;
             let private = Some(private.try_clone()?);
             return held(Self::from_root(tree, private, exports, shares));
         }

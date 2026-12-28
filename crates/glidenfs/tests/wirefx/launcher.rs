@@ -370,7 +370,7 @@ fn one_export_is_stopped_and_added_a_hundred_times_beside_two_that_serve() -> Re
 fn an_add_serves_one_more_export_or_says_why_not() -> Res<()> {
     let _turn = Turn::real_lease();
     let folders = folders("launcher-add", 3)?;
-    let [a, b, revoked] = &folders[..] else {
+    let [a, b, c] = &folders[..] else {
         return fail("three folders");
     };
     let mut server = Launched::start(2, &[])?;
@@ -381,9 +381,6 @@ fn an_add_serves_one_more_export_or_says_why_not() -> Res<()> {
     let refused = |server: &mut Launched, folder: &Folder, why: &str| -> Res<()> {
         server.expect(&format!("REFUSED ADD {LO} {} {why}", folder.port))
     };
-    // Without `--control-stdin` nothing can revoke, and the server says so.
-    server.tell(&format!("REVOKE {LO} {}", a.port))?;
-    server.expect(&format!("REVOKE_FAILED {LO} {}", a.port))?;
     let root = a.root.display().to_string();
     server.tell(&format!("ADD {LO} {} {root} 127.0.0.2 direct", a.port))?;
     refused(&mut server, a, "exists")?;
@@ -403,12 +400,9 @@ fn an_add_serves_one_more_export_or_says_why_not() -> Res<()> {
     server.add(b, "")?;
     refused(&mut server, b, "listen")?;
     drop(taken);
-    std::fs::write(revoked.root.join(".glidenfs-revoked"), "").map_err(|e| e.to_string())?;
-    server.add(revoked, "")?;
-    refused(&mut server, revoked, "revoked")?;
     server.serve(b, "")?;
-    server.add(revoked, "")?;
-    refused(&mut server, revoked, "full")?;
+    server.add(c, "")?;
+    refused(&mut server, c, "full")?;
     // Held still, so that it is still stopping when it is added again.
     let pid = server.process(b)?;
     signal(pid, rustix::process::Signal::STOP)?;

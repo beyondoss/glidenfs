@@ -246,16 +246,6 @@ impl<T: Transport> ReplyStream<T> {
     /// [`ReplyStream::post`], and with `finishes` the running request whose
     /// reply this is stops being counted, in the same step.
     fn queue(&self, mut record: ReplyFrame, finishes: bool) {
-        // Under no lock of this stream: protecting a reply costs what it
-        // carries. One that cannot be protected is dropped (RFC 2203
-        // §5.3.3.4.1).
-        if !record.protect() {
-            drop(record);
-            if finishes {
-                self.uncount();
-            }
-            return;
-        }
         record.mark();
         record.send_by = record
             .is_large()

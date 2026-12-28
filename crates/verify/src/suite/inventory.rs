@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    BINDING, CALLBACK_PARAMETERS, CALLBACKS, CASES, COURTESY, CROSS_FS, ERRORS, IDENTITY,
-    PROTECTION, REBOOT, SESSION_ERRORS, SESSION_LIMITS, SPECIAL, SPECIAL_NODES, TREE, UTF8, XDR,
+    BINDING, CALLBACKS, CASES, COURTESY, CROSS_FS, ERRORS, IDENTITY, PROTECTION, REBOOT,
+    SESSION_ERRORS, SESSION_LIMITS, SPECIAL, SPECIAL_NODES, TREE, UTF8, XDR,
 };
 
 pub(super) const LEDGER: &str = include_str!("../../../../verify/pynfs.tsv");
@@ -53,7 +53,7 @@ pub(super) fn load() -> Result<Inventory<'static>, String> {
 impl Inventory<'_> {
     pub(super) fn show(&self) {
         println!(
-            "{} registered, {} extended (including {} expanded and {} smoke), {} tree, {} identity, {} protection, {} cross-fs (adapted CLI), {} special, {} special node, {} UTF-8, {} XDR, {} error cases, {} session error cases, {} session limit cases, {} lease, {} courtesy, {} reboot, {} callback probe, {} callback parameter and {} binding cases. No tests executed.",
+            "{} registered, {} extended (including {} expanded and {} smoke), {} tree, {} identity, {} protection, {} cross-fs (adapted CLI), {} special, {} special node, {} UTF-8, {} XDR, {} error cases, {} session error cases, {} session limit cases, {} lease, {} courtesy, {} reboot, {} callback probe and {} binding cases. No tests executed.",
             self.registry.lines().count(),
             self.extended.len(),
             self.expanded.len(),
@@ -73,7 +73,6 @@ impl Inventory<'_> {
             COURTESY.len(),
             REBOOT.len(),
             CALLBACKS.len(),
-            CALLBACK_PARAMETERS.len(),
             BINDING.len()
         );
         for (name, count) in &self.groups {
@@ -94,7 +93,6 @@ fn parse(ledger: &str) -> Result<Inventory<'_>, String> {
     let mut additional = Vec::new();
     let mut lease = Vec::new();
     let mut probes = Vec::new();
-    let mut parameters = Vec::new();
     let mut binding = Vec::new();
     let mut tree = Vec::new();
     let mut cross_fs = Vec::new();
@@ -150,10 +148,6 @@ fn parse(ledger: &str) -> Result<Inventory<'_>, String> {
                 identity.push((code, test))
             }
             ("GSS", "EID50", "-", "exchange_id") => protection.push((code, test)),
-            // Only these two GSS cases use fixed handles and need no context.
-            ("GSS", "CSESS16" | "CSESS16a", "-", "create_session all") => {
-                parameters.push((code, test))
-            }
             ("callbacks", "CALLBACK1", "-", "callback") => {}
             ("callbacks", _, "-", "ganesha") => probes.push((code, test)),
             ("binding", _, "-", "destroy_session ganesha") => binding.push((code, test)),
@@ -220,9 +214,6 @@ fn parse(ledger: &str) -> Result<Inventory<'_>, String> {
     }
     if session_limits != SESSION_LIMITS {
         return Err("unexpected session limit cases".into());
-    }
-    if parameters != CALLBACK_PARAMETERS {
-        return Err("unexpected callback parameter cases".into());
     }
     if probes != CALLBACKS || binding != BINDING {
         return Err("unexpected callback probe or binding cases".into());
@@ -306,25 +297,6 @@ mod tests {
             "special-node\t-\trename char all",
         ] {
             assert!(parse(&LEDGER.replacen(value, "st_other.testNew", 1)).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn callback_parameters_use_only_the_mixed_offers() -> Result<(), String> {
-        let inventory = parse(LEDGER)?;
-        assert_eq!(super::super::cases(CALLBACK_PARAMETERS), "CSESS16 CSESS16a");
-        assert!(
-            CALLBACK_PARAMETERS
-                .iter()
-                .all(|case| !inventory.extended.contains(case) && !CALLBACKS.contains(case))
-        );
-        for field in [
-            "testCbSecParms",
-            "testCbSecParmsDec",
-            "GSS\t-\tcreate_session all",
-        ] {
-            assert!(parse(&LEDGER.replacen(field, "testOther", 1)).is_err());
         }
         Ok(())
     }

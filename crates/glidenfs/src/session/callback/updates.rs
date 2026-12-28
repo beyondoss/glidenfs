@@ -15,10 +15,6 @@ use crate::{
 use glidenfs_state::ClientId;
 use std::io;
 
-/// AUTH_NONE followed by an unknown (but correctly encoded) GSS handle.
-/// RFC 8881 §18.33.3 requires NOENT even if another option was offered.
-const MISSING_GSS: &[u32] = &[2, 0, 6, 3, 4, 1, 4, 2];
-
 /// A session of a new client, its callback program 123 under AUTH_NONE.
 fn fixture() -> Result<(Export, ClientId, SessionId)> {
     let export = crate::testing::export(Volume::new(std::path::Path::new("."))?)?;
@@ -96,7 +92,6 @@ fn stored(export: &Export, session: SessionId) -> Result<(u32, String)> {
     let security = match &routes.config.security {
         Security::Unavailable => "unavailable".to_owned(),
         Security::AuthNone => "none".to_owned(),
-        Security::Gss(_) => "gss".to_owned(),
         Security::AuthSys {
             stamp,
             machine,
@@ -142,13 +137,14 @@ fn callback_update_and_replay() -> Result<()> {
 }
 
 #[test]
-fn callback_update_rejects_missing_gss_and_bad_xdr() -> Result<()> {
+fn callback_update_rejects_an_unsupported_flavor_and_bad_xdr() -> Result<()> {
     let (export, _, id) = fixture()?;
-    control(&export, id, 0, 456, MISSING_GSS, 2)?;
+    // RPCSEC_GSS (6) is an unsupported flavor: BADXDR.
+    control(&export, id, 0, 456, &[2, 0, 6, 3, 4, 1, 4, 2], 10036)?;
     control(&export, id, 1, 456, &[1, 1, 0], 10036)?;
     control(&export, id, 2, 456, &[1, 2], 10036)?;
     control(&export, id, 3, 456, &[1, 1, 99, 0, 1, 2, 17], 10036)?;
-    control(&export, id, 4, 456, &[1, 6, 1, 0, 0], 2)?;
+    control(&export, id, 4, 456, &[1, 6, 1, 0, 0], 10036)?;
     control(
         &export,
         id,

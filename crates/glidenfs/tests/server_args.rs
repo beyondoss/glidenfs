@@ -73,12 +73,10 @@ fn invalid(ended: &Result<()>) -> bool {
 
 // ARCHITECTURE.md "Who can access a volume?": a volume has one owner, so an
 // export root that equals, contains or lies inside another served root is
-// refused before any listener binds; the
-// controller and service-list flags belong to Kerberos listeners only, so
-// they are not accepted anywhere else (verify/kerberos.md). Two distinct
-// roots, each its own export, start.
+// refused before any listener binds. Two distinct roots, each its own export,
+// start.
 #[test]
-fn startup_refuses_overlapping_roots_and_misplaced_flags() -> Result<()> {
+fn startup_refuses_overlapping_roots() -> Result<()> {
     let (a, b) = (root("args-a")?, root("args-b")?);
     let inner = a.join("v000").join("inner");
     std::fs::create_dir_all(inner.join("v000"))?;
@@ -102,14 +100,6 @@ fn startup_refuses_overlapping_roots_and_misplaced_flags() -> Result<()> {
         (
             "root containing another",
             vec![lo, &p, inner, lo, lo, &q, a, lo],
-        ),
-        (
-            "controller without kerberos",
-            vec!["--control-stdin", lo, &p, a, lo],
-        ),
-        (
-            "services without kerberos",
-            vec!["--krb5-services", "krb5i", lo, &p, a, lo],
         ),
     ] {
         let ended = run(&args, true);

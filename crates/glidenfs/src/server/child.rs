@@ -3,19 +3,17 @@
 //! Stdin is a socket: the listener arrives on it (`SCM_RIGHTS`), with it the
 //! namespace and two mounts of a handed-over export, then the controller's
 //! lines. Stdout carries `READY IDENTITY`, `BEAT BUSY` or `BEAT IDLE` and
-//! revocation answers back, and `SAVED TOKEN` as a clean stop ends. The supervisor keeps its own copy of the listener, so a
+//! `SAVED TOKEN` as a clean stop ends. The supervisor keeps its own copy of the listener, so a
 //! connection that arrives while no process runs waits instead of being
 //! refused.
 #[cfg(feature = "fixture")]
 mod fault;
 
-use super::{
-    Flags, Setup, confine::confine, group, owned::Settings, revocation::Directory, say, usage,
-};
+use super::{Flags, Setup, confine::confine, group, owned::Settings, say, usage};
 use crate::volume::Token;
 use crate::{
     export::Export,
-    volume::{Opener, VolumeRoot, reopen},
+    volume::{Opener, VolumeRoot},
 };
 use rustix::process::Pid;
 use std::{
@@ -39,8 +37,6 @@ pub(crate) const OWNED: &str = "--owned";
 pub(crate) const RESTORED: &str = "--restored";
 /// Its argument is the hash of the state the last clean stop saved.
 pub(crate) const RESUME: &str = "--resume";
-/// The first word of the command line of a revocation marker's writer.
-pub(crate) const PERSIST_FLAG: &str = "--persist-child";
 /// What stands for no cgroup on a process's command line.
 pub(crate) const NO_CELL: &str = "-";
 /// The exports this process serves.
@@ -187,8 +183,6 @@ fn opened(owner: Option<Owner>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)
     // Before READY: a helper that does not open what this serves is no export.
     opener.check(&root)?;
     root.opener = Some(opener);
-    // Where a Kerberos export keeps its keytab and replay cache.
-    rustix::process::fchdir(&root.private)?;
     #[cfg(feature = "fixture")]
     probe()?;
     Ok((listener, root))
@@ -222,24 +216,6 @@ fn termination() -> io::Result<OwnedFd> {
         signal_hook::low_level::pipe::register(signal, tell.try_clone()?)?;
     }
     Ok(told)
-}
-
-/// Write one handed-over export's revocation marker, confined as its server
-/// is, for a supervisor that has no process serving it. Success means the
-/// marker is durable.
-pub(crate) fn persist(args: &[OsString]) -> io::Result<()> {
-    let [supervisor, cell] = args else {
-        return Err(usage());
-    };
-    name()?;
-    let [namespace, private] = receive()?;
-    member(cell)?;
-    confine(namespace, process_id(supervisor)?, Settings::default())?;
-    let private = reopen(private)?;
-    std::thread::scope(|scope| {
-        let write = scope.spawn(|| Directory::of(&private)?.persist());
-        crate::report::joined("marker writer", write.join())?
-    })
 }
 
 /// Refuse unless this process is in `cell`. What it and anything it starts

@@ -232,14 +232,6 @@ impl AsPrivate {
     }
 }
 
-/// Run code that reads the server's files without coming through the disk
-/// module (the GSS library's keytab and replay cache) as the server. A thread
-/// otherwise keeps whichever identity it had last.
-#[cfg(feature = "krb5i")]
-pub(crate) fn as_server<R>(work: impl FnOnce() -> R) -> R {
-    AsServer::server().run(work)
-}
-
 impl<I: Identity> As<I> {
     /// Make the system calls of `work` as `I`.
     pub(crate) fn run<R>(&self, work: impl FnOnce() -> R) -> R {

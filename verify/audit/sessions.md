@@ -35,8 +35,7 @@ Not covered, and why:
 - The callback side of the slot protocol (§20.8 CB_RECALL_SLOT, §20.9
   CB_SEQUENCE, §2.10.6.3 callback races, CB_NULL): rows below name only what a
   session or SEQUENCE reply must carry. The `callbacks` lane owns the rest.
-- SET_SSV, the SSV GSS mechanism (§2.10.9, §2.10.10), RPCSEC_GSS handle
-  lifecycle: server supports only SP4_NONE (`session.rs:373-384`). Rows record
+- Rows record
   the refusals, not the mechanism.
 - §2.10.5 trunking and §2.10.7 RDMA: no multi-address or RDMA server exists;
   rows are `inapplicable` with reason.
@@ -74,13 +73,13 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | CL7 | §18.35.3 BIND_PRINC_STATEID: server "MAY return it even if not requested" | MAY | server | applicable: never binds stateids to principals (AUTH_SYS has no principal); flag is never returned | session.rs:439 | none | n | - | covered (MAY, never returned; `exchange_id_reply_flags_use_only_defined_bits_and_one_pnfs_role`) |
 | CL8 | §18.35.3 / §13.1 table 8: server "MUST only return the following acceptable combinations" of USE_NON_PNFS, USE_PNFS_MDS, USE_PNFS_DS | MUST | server | applicable: always exactly USE_NON_PNFS (0x10000), an acceptable row | session.rs:42,439 | LC:79 asserts 0x1_0000; verify/suite.md EID1b records Linux MDS vs GlideNFS NON_PNFS | y | - | covered |
 | CL9 | §18.35.3 SP4_NONE: "server MUST NOT enforce state protection" | MUST | server | applicable | session.rs:445 always writes SP4_NONE | LC:41-74 (offers refused rather than enforced) | n | - | covered |
-| CL10 | §18.35.3 SP4_MACH_CRED / SP4_SSV: server must either negotiate or fail; client MUST use RPCSEC_GSS integrity/privacy | MUST | server | applicable: SP4_MACH_CRED accepted on an integrity export and its principal noted (`Client.machine`); AUTH_SYS export answers INVAL; SP4_SSV answers NOTSUPP | session.rs `StateProtection`, `exchange_for` | LC:16-39 (INVAL on AUTH_SYS, SSV NOTSUPP); `tests/krb5_state_protection.rs::a_machine_credential_offer_is_accepted_noted_and_enforced` over a krb5i session | y | `principal::machine_enforced`, `principal::machine_permits` (Verus; `mut_machine_enforces_nothing`, `mut_machine_permits_all`, `mut_machine_credential_refused` red in Verus and `kernels/tests/principal.rs`) | FIXED. MAY-NOT-IMPLEMENTED (SP4_SSV): refusal is the tested behavior (ENCR_ALG_UNSUPP and HASH_ALG_UNSUPP are the 15.2 statuses for an unsupported SSV algorithm); no SSV fixture |
+
 | CL11 | §18.35.3 ssp_hash_algs / ssp_encr_algs empty, ssp_window zero: "server MUST return NFS4ERR_INVAL" | MUST | server | applicable | session.rs:376-378 | LC:16-39 asserts all three INVAL (with integrity) | y | - | covered |
 | CL12 | §18.35.3 "Servers MUST accept a zero-length eia_client_impl_id array" | MUST | server | applicable | session.rs:415-424 | LC:5-14 helper sends none; pynfs EID2 named | n | - | covered (LC exchange() passes zero-length array on every call) |
 | CL13 | §18.35.3 impl id: "MUST NOT interpret ... in a way that affects" behavior; configurable | MUST | server | applicable: parsed, validated (UTF-8, nanoseconds), never used | session.rs:415-424 | none; invalid impl id INVAL asserted at LC:41-74 | n | - | closed (decision KEEP): nii_date nseconds >= 10^9 is not a valid nfstime4 (RFC 8881 §3.3.1) and nii_domain/nii_name are utf8str_cis, for which §14.4 permits INVAL on non-UTF-8 outside filenames; both cited at the check in `session.rs`; `session/lifecycle.rs` asserts the INVAL |
 | CL14 | §18.35.4 case 1: new owner, no UPD: create unconfirmed record, new id | unkeyed | server | applicable | session.rs:213-235 | LC:76-81 (pending id created), LC:311 | n | client_kernel | covered |
 | CL15 | §18.35.4 case 2: confirmed record, same verifier+principal, no UPD: same id, record unchanged | unkeyed | server | applicable | session.rs:202-209 (also drops a pending successor, line 205-207, which the RFC does not say) | none | y | client_kernel | covered (dispatcher test `lifecycle::exchange_id_rejects_undefined_flag_bits_and_confirms_a_retry (same id, one record, session intact)`; pynfs recording still lists the row) |
-| CL16 | §18.35.4 case 3: owner collision, other principal, unexpired lease with state: CLID_INUSE, record unchanged | MUST (§2.4.3 "MUST return NFS4ERR_CLID_INUSE") | server | applicable in principle; principal is not recorded (rpc.rs:171-183 discards AUTH_SYS fields; one krb5i principal) | missing | pynfs EID5a/c/e/g, CSESS9/10 named (cross-principal) | y | - | covered: crates/glidenfs/src/nfs/tests/principals.rs::t3_1_another_principal_cannot_replace_a_client_with_live_state (CLID_INUSE, record untouched; case 3); kernels/tests/principal.rs::collision_is_in_use_only_while_the_old_client_has_live_state |
+
 | CL17 | §18.35.4 case 3 first half: collision where old record has no state or expired lease acts as case 1 | unkeyed | server | applicable | session.rs:217-235, 303-305, lease.rs:50-94 | none | y | - | covered: crates/glidenfs/src/nfs/tests/principals.rs::t3_7_a_stateless_record_is_replaced_by_another_principal + crates/glidenfs/src/nfs/tests/principals.rs::t3_7_an_expired_lease_never_blocks_another_principal |
 | CL18 | §18.35.4 case 4: unconfirmed record exists, no UPD: delete it, new id | unkeyed | server | applicable | session.rs:217-219 | LC:83-87 asserts new id and old pending removed | n | - | covered |
 | CL19 | §18.35.4 case 5: confirmed record with old verifier: new unconfirmed record beside it; on confirming CREATE_SESSION atomically destroy the confirmed one and its sessions/locks | unkeyed | server | applicable | session.rs:186-190,238-305 | LC:306-322 asserts the old session stays until the successor's CREATE_SESSION (314, 318) and the old id is then STALE_CLIENTID (319) | n | client_kernel | covered |
@@ -106,7 +105,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | id | RFC and quote | kw | party | disp | production | existing check | cmp | proof | status |
 |---|---|---|---|---|---|---|---|---|---|
 | SS1 | §2.10.1 "A single session MUST NOT serve multiple clients" | MUST | server | applicable | session.rs:129-137 `client` fixed at creation; no re-parent | none | n | - | covered (`crates/glidenfs/src/nfs/tests/independent.rs::ss1_another_clients_session_cannot_use_or_free_a_stateid`) |
-| SS2 | §2.10.3 "NFSv4.1 servers MUST support backchannels" | MUST | server | applicable; on the integrity (krb5i) export BIND back, CONN_BACK_CHAN and BACKCHANNEL_CTL are refused (NOTSUPP / flag masked) | nfs.rs:149-151,205; session.rs:471 | verify/protection.md:67 area (callback refusal acknowledged); verify/protocol.md:1053 | y | - | fixed (S-4); over a real krb5i listener: `tests/krb5_callbacks.rs::the_backchannel_of_a_krb5i_export_carries_a_protected_recall`, `a_krb5i_export_refuses_an_unprotected_callback_channel`. A stock Linux 6.12 client offers only AUTH_SYS in csa_sec_parms (Linux fs/nfs/nfs4xdr.c, function encode_create_session), so a krb5i export grants it no back channel and no Linux recording of one can be made |
+
 | SS3 | §2.10.3 each session has separate fore/back reply caches ("slot table") | unkeyed | server | applicable | session.rs:134 fore slots; callback.rs:156-193 back window | README "Returning slots under pressure" (callbacks lane) | n | - | covered: `crates/glidenfs/src/nfs/tests/callbacks.rs::fore_and_back_slot_tables_advance_independently` |
 | SS4 | §2.10.3.1 CREATE_SESSION: "the connection that transported the request is automatically associated with the fore channel, and optionally the backchannel" | unkeyed | server | applicable | session.rs:501-507 | LC:256-300 `reconnect_and_churn_do_not_retain_destroyed_sessions` asserts `original.fore.len()==ids.len()` after each create and the same for a second Bindings after replay | n | - | covered (fore only; the back direction at CONN_BACK_CHAN is not asserted) |
 | SS5 | §2.10.3.1 SP4_NONE: SEQUENCE on another connection "automatically associated with the fore channel" | unkeyed | server | applicable | nfs.rs:117 | NT:873-896 asserts a second Bindings becomes associated by a SEQUENCE (status 0 at 888-889) and may then DESTROY | n | bind_kernel | covered |
@@ -116,7 +115,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | SS9 | §2.10.2.2 "Each time a session is used... the state leased to its client ID is automatically renewed" | unkeyed | server | applicable via SEQUENCE and callback replies | lease.rs:15-36,98-111; callback.rs:108-121 | LC:857 `failed_writes_and_cached_replies_renew_through_the_socket_write`; NT:tagged_sequence_error (renewal assertions) | n | lease kernel | covered |
 | SS10 | §2.10.2.2 successive ops from one state owner "MAY go over different sessions" of the same client | MAY | server | applicable | session.rs (client-scoped state) | none | n | - | covered: `a_stateid_belongs_to_the_client_of_the_session_it_arrives_on` (`nfs/tests.rs`) (OPEN on one session, CLOSE on a second session of the same client) |
 | SS11 | §18.34.3 "MUST be used on the connection being associated; MUST be the only operation" | MUST | server | applicable: first op with count!=1 gives NOT_ONLY_OP; after SEQUENCE also NOT_ONLY_OP | nfs.rs:141-143,207 | none; pynfs BIND tests not in verify/pynfs.tsv for BIND_CONN | n | - | covered (dispatcher test `nfs::tests::session_operations_without_sequence_must_be_the_only_operation`; pynfs recording still lists the row) |
-| SS12 | §18.34.3 SP4_NONE: "any principal, security flavor, or RPCSEC_GSS context MAY be used" | MAY | server | applicable | nfs.rs:145-157 | NT:912 uses AUTH_SYS only | n | - | covered |
+
 | SS13 | §18.34.3 reply: FORE->FORE, BACK->BACK, FORE_OR_BOTH->FORE or BOTH, BACK_OR_BOTH->BACK or BOTH | MUST | server | applicable: new fore bind of 3 returns FORE (1); back of 7 returns BOTH (3) | session.rs:95-108 | NT:912-938: dir 3 from fresh -> 0 status; granted value not asserted (only status) | y | bind_kernel | covered (dispatcher test `nfs::tests::bind_grants_the_requested_channel_and_stays_off_rdma`; pynfs recording still lists the row) |
 | SS14 | §18.34.3 re-bind of an already associated connection "no effect, MUST respond NFS4_OK, unless the client is demanding changes ... then MUST return NFS4ERR_INVAL" | MUST | server | applicable | session.rs:108-109 | NT:912-938 asserts OK for repeats ([1,3,1]) and INVAL for [2],[7] over FORE, and for [1],[3] over BACK | y | bind_kernel | covered |
 | SS15 | §18.34.3 BIND to unknown session | unkeyed | server | applicable: BADSESSION | nfs.rs:151 `find` | none in repo | n | - | covered (dispatcher test `nfs::tests::bind_to_an_unknown_session_is_badsession`; pynfs recording still lists the row) |
@@ -152,7 +151,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | SL19 | §2.10.6.1.3 second op illegal or prohibited (SETCLIENTID): "MUST NOT ever return RETRY_UNCACHED_REP; MUST return OP_ILLEGAL/BADXDR/NOTSUPP" | MUST | server | applicable | nfs.rs:30-37,122-130 | NT:815-833 `mandatory_errors_survive_an_uncached_retry` asserts 10004/10044 for ops 20,30,35,36,39,59,10044 | n | - | covered |
 | SL20 | §2.10.6.1.3 second op can fail otherwise: "MAY return another status provided the operation is not executed" | MAY | server | applicable | nfs.rs:122-130 | NT:722-764 | n | - | covered |
 | SL21 | §2.10.6.1.3.1 false retry: server "permitted but not obligated" to return SEQ_FALSE_RETRY when ops/args differ | MAY | server | applicable: request bytes after the tag compared | session.rs:644-660; nfs.rs:47 | SP FalseRetry asserts either original reply or FALSE_RETRY (214-226); session.rs:866 asserts FALSE_RETRY | n | session_replay | covered |
-| SL22 | §2.10.6.1.3.1 retry by a different user (translated): "MUST return NFS4ERR_SEQ_FALSE_RETRY" | MUST | server | applicable: the slot's reply entry records its `Caller` (admitted principal, and the AUTH_SYS uid, gid and group list) | session.rs `Caller`, `Slot::decide`; rpc.rs AUTH_SYS parse | SP `a_retry_by_another_user_is_a_false_retry` (two AUTH_SYS uids); `tests/krb5_state_protection.rs::a_retry_by_another_principal_is_a_false_retry` (alice and bob over krb5i) | y | session_replay | FIXED (S-1 reopened by lead decision): `Retry.caller` in `decide`; mutant `mut_replay_ignores_principal` red in Verus, `kernels/tests/session_replay_model.rs::a_retry_by_another_caller_is_a_false_retry` and both wire tests |
+
 | SL23 | §2.10.6.1.3.1 retry has illegal/prohibited op: MAY FALSE_RETRY, "MUST do so if users differ" | MAY | server | applicable | session.rs `Slot::decide` | as SL22 | y | session_replay | covered for the MUST half: users that differ get FALSE_RETRY before any op is looked at (the caller check precedes the cached reply for every retry, including one with an illegal op). Cross-tenant half: `crates/glidenfs/tests/properties/tenants.rs::tenant_a_handles_and_sessions_mean_nothing_on_tenant_b` |
 | SL24 | §2.10.6.2 retry while original in progress: "SHOULD return NFS4ERR_DELAY" (MAY MISORDERED) | SHOULD | server | applicable | session.rs:613 (kernel Delay) | session.rs:864 asserts Running+same serial = DELAY; NT:484 `pending_commit_rejects_duplicate...`; LC:399 `concurrent_slots_admit_one_execution...` | n | session_replay | covered |
 | SL25 | §2.10.6.2 requester MUST NOT retry unless the connection disconnected | MUST | client | client-only | - | - | n | - | n/a |
@@ -190,7 +189,7 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | SQ15 | §18.46.3 status flag CB_PATH_DOWN (0x1): "bit remains set on all SEQUENCE responses on all sessions of the client until at least one backchannel is available" | MUST (§2.10.13.2.4 "MUST indicate") | server | applicable | callback.rs:195-211 | README "Callback probes" live checks (callbacks lane); protocol.md:597 | y | flags_kernel | covered (callbacks lane credits) |
 | SQ16 | §18.46.3 CB_PATH_DOWN_SESSION (0x200) set when session has no operational backchannel | MUST | server | applicable | callback.rs:207; transport.rs:114 | same | y | flags_kernel | covered: same test as SL26 |
 | SQ17 | §18.46.3 BACKCHANNEL_FAULT (0x400) | unkeyed | server | applicable | callback.rs:208-210, recall.rs:309-312 | recall.rs:387 test | y | flags_kernel | covered: `crates/glidenfs/src/nfs/tests/callbacks.rs::a_backchannel_fault_stays_in_every_sequence_status` |
-| SQ18 | §18.46.3 CB_GSS_CONTEXTS_EXPIRING/EXPIRED (0x2, 0x4) | SHOULD/MUST | server | inapplicable: no GSS callback contexts | callback.rs:195 | - | n | - | covered (vacuous) |
+
 | SQ19 | §18.46.3 EXPIRED_ALL_STATE_REVOKED, EXPIRED_SOME, ADMIN_STATE_REVOKED, RECALLABLE_STATE_REVOKED (0x8-0x40): "remains set until acknowledged by FREE_STATEID" | unkeyed | server | applicable in principle: expiry drops the whole client (BADSESSION), so these bits are never set; revocations (server/revocation.rs) set no flag | callback.rs:195-211 | none | y | flags_kernel | inapplicable until a feature revokes individual state (S-11 disposition) |
 | SQ20 | §18.46.3 RESTART_RECLAIM_NEEDED (0x100): "every SEQUENCE returns it until global RECLAIM_COMPLETE" | MUST | server | applicable after restart with a grace period; flag word has no such bit | callback.rs:195-211, volume/grace.rs | none | y | `grace::reclaim_needed` (Verus: true iff eligible, pending, not complete; mutants `mut_reclaim_flag_never`, `mut_reclaim_flag_after_complete` red in Verus and `kernels/tests/grace.rs`) | covered: `every_sequence_reports_restart_reclaim_needed_until_the_global_reclaim_complete` (`session/lifecycle.rs`); fixed: `Session::begin` ORs 0x100 from `Volume::reclaim_needed` |
 | SQ21 | §18.46.3 LEASE_MOVED, DEVID_CHANGED, DEVID_DELETED | n/a | server | inapplicable: no migration, no pNFS | - | - | n | - | covered (vacuous) |
@@ -216,7 +215,8 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | CS10 | §18.36.3 ca_maxoperations, ca_maxrequests: backchannel "MUST NOT change"; fore MAY | MUST | server | applicable | session.rs:290 (fore ops <=16), 310 back unchanged | LC:968 asserts back counts equal offer | n | - | covered |
 | CS11 | §18.36.3 "if the client selects ca_maxresponsesize so that a replier could never send a response, SHOULD return TOOSMALL" | SHOULD | server | applicable | session.rs:253-262 | LC:220-252 (backchannel); pynfs CSESS25/28 named for fore | y | - | covered: `cs_undersized_offers_are_toosmall_and_a_replay_returns_the_session` (`session/lifecycle.rs`) covers both channels (fore: request 10, response 79, 0 operations; floor derived from a SEQUENCE-only call/reply). The server also refuses fore offers under 256 bytes, stricter than the RFC SHOULD; not tested as a rule |
 | CS12 | §18.36.3 csa_cb_program MUST be used for callbacks; callback RPC "version number equal to 4"; CB_COMPOUND minorversion 1 | MUST | server | applicable; code sends version 1 (matches RFC 5662 XDR and Linux, not §18.36.3 prose) | callback.rs:307 `encode_header` | pynfs CSESS20/21; verify/suite.md:104, protocol.md:586-596 | y | - | covered (documented discrepancy, resolved by XDR and Linux) |
-| CS13 | §18.36.3 csa_sec_parms: AUTH_NONE, AUTH_SYS, RPCSEC_GSS handles; unknown GSS handle context "NOENT" (§18.33.3) | MUST | server | applicable | callback.rs:41-103 | LC:504-560 `callback_update_and_replay`, 562-586, 747 `cs_a_missing_callback_context_is_cached_as_noent` | n | - | covered pynfs CSESS16/16a expect success for a handle the server never made; kept NOENT: §18.36.3 "If the RPCSEC_GSS handle identified by gcbp_handle_from_server does not exist on the server, the server will return NFS4ERR_NOENT" (nfsd accepts; the Linux client offers no GSS handle it did not get from the server). |
+| CS13 | §18.36.3 an unknown callback handle is NOENT | MUST | server | applicable | callback.rs:41-103 | - | n | - | gap: unmet MUST. that callback flavor is unsupported and gets the unsupported-flavor refusal, not NOENT; no evidence row |
+
 | CS14 | §18.36.4 phase 1: unknown client id: STALE_CLIENTID, no records changed | unkeyed | server | applicable | session.rs:479 | LC:319 (STALE after replacement); pynfs CSESS3 named | n | client_kernel | covered |
 | CS15 | §18.36.4 phase 2: equal csa_sequence is a replay of the previous request; cached result returned | MUST | server | applicable | session.rs:491 replay | LC:324-366 (`create(.., 1, 321)? == first`, different args, same reply), LC:220-252 | y | client_kernel | covered |
 | CS16 | §18.36.4 phase 2: sequence not equal and more than one greater: SEQ_MISORDERED, slot unchanged | MUST | server | applicable | session.rs:491-493 | LC:314 asserts MISORDERED for the skipped id | y | client_kernel | covered |
@@ -246,14 +246,15 @@ Status is covered, gap or suspected-bug (S-n points to section 3).
 | DS7 | §18.37.3 outstanding CB_COMPOUND: server "MAY refuse" with CB_PATH_DOWN or BACK_CHAN_BUSY | MAY | server | applicable: never refuses; a late reply is ignored (`retired`) | session.rs:541-545; callback.rs:215-226 | LC:625 `callback_retirement_rejects_a_late_acknowledgement` | n | - | covered |
 | DS8 | §18.37.3 session destroyed while another request holds it | design | server | applicable: DELAY | session.rs:541-543 | LC:324-366 asserts DELAY at 344 | n | destroy_kernel | covered |
 | DS9 | §18.37.3 retry of a request whose session was destroyed "may receive an error even though the original succeeded" | unkeyed | server | applicable: BADSESSION | session.rs:532 | NT:891 asserts 10052 | n | - | covered |
-| DS10 | §18.37.3 SP4_MACH_CRED / SP4_SSV creator principal MUST destroy | MUST | server | applicable for SP4_MACH_CRED: another principal gets WRONG_CRED (listed for DESTROY_SESSION in 15.2); SP4_SSV unsupported. Under SP4_NONE any bound connection may destroy (S-6 for the principal gap) | `Registry::machine_permits` | `tests/krb5_state_protection.rs` | y | `principal::machine_permits` | covered |
+
 | BC1 | §18.33.3 "BACKCHANNEL_CTL MUST appear in a COMPOUND that starts with SEQUENCE" | MUST | server | applicable: OP_NOT_IN_SESSION | nfs.rs:162 | LC:607-622 asserts the exact reply | n | - | covered |
-| BC2 | §18.33.3 replaces the callback program; adds (not replaces) RPCSEC_GSS handles | MUST | server | applicable: program and security replaced; no GSS handles retained | callback.rs:124-137 | LC:504-560 `callback_update_and_replay` | n | - | covered |
-| BC3 | §18.33.3 unknown gcbp_handle_from_server: "MUST return NOENT" | MUST | server | applicable | callback.rs:87-93 | LC:562-586 | n | - | covered |
-| BC4 | §18.33.3 BACKCHANNEL_CTL on the integrity export | MUST (§2.10.3) | server | accepts a live integrity RPCSEC_GSS offer; unknown handle NOENT; no usable offer: OK and no path | callback.rs `Offer::resolve`, kernels `callback_security::choose` | `session::callback::gss::an_integrity_offer_is_chosen_over_unprotected_ones`, `an_unknown_fore_handle_is_noent_even_beside_a_good_offer`, `an_offer_with_no_usable_credential_claims_no_backchannel` | y | callback_security (Verus) | fixed (S-4); over a real krb5i listener: see SS2 |
+| BC2 | §18.33.3 replaces the callback program; | MUST | server | applicable: program and security replaced; | callback.rs:124-137 | LC:504-560 `callback_update_and_replay` | n | - | covered |
+
+| BC3 | §18.33.3 unknown gcbp_handle_from_server: "MUST return NOENT" | MUST | server | applicable | callback.rs:87-93 | - | n | - | gap: unmet MUST. that callback flavor is unsupported and gets the unsupported-flavor refusal, not NOENT; no evidence row |
+
 | BC5 | §18.33.3 reply size and replay of BACKCHANNEL_CTL | unkeyed | server | applicable | callback.rs:124-137, budget | LC:588-606 asserts REP_TOO_BIG_TO_CACHE (10067) | n | - | covered |
 | SP1 | §2.10.8.3 SP4_NONE: no enforcement | - | server | applicable | session.rs:330-385 | LC | n | - | covered |
-| SP2 | §2.10.8.3 SP4_MACH_CRED/SP4_SSV protection options | MUST | both | MACH_CRED supported; SP4_SSV unsupported | session.rs | `tests/krb5_state_protection.rs` | y | see CL10 | MACH_CRED: see CL10 (BIND_CONN_TO_SESSION and DESTROY_SESSION are enforced against another principal; EXCHANGE_ID, CREATE_SESSION and DESTROY_CLIENTID were principal-bound already; DELEGPURGE refuses NOTSUPP for every caller); SP4_SSV MAY-NOT-IMPLEMENTED (RFC 8881 2.10.9, 18.35.3) |
+
 | SP3 | §2.10.8.1 server MUST NOT use unoffered callback security flavor/principal combos | MUST | server | applicable | callback.rs:41-93 (first offered AUTH_SYS or AUTH_NONE retained) | LC:504-560 | n | - | covered |
 
 ## 3. Suspected bugs, ranked
@@ -342,43 +343,6 @@ RETRY_UNCACHED_REP, a different request FALSE_RETRY, the next ID runs; the
 caller still sees the error. Test:
 `an_execution_that_never_finishes_leaves_an_uncached_retryable_slot`.
 
-**S-4 (protocol violation, profile). Backchannel refused on the integrity
-export.** Rule: §2.10.3 "NFSv4.1 servers MUST support backchannels"; §18.33.3.
-Evidence: BIND_CONN_TO_SESSION back/both returns NOTSUPP (nfs.rs:149-151),
-BACKCHANNEL_CTL returns NOTSUPP (nfs.rs:205), CREATE_SESSION masks
-CONN_BACK_CHAN (session.rs:471); rpc.rs:106-108 rejects callback replies when
-protected. The fixture acknowledges the open protocol failure for
-state-protection offers (verify/protection.md:67) but not for backchannels.
-Sketch: integrity export, RPCSEC_GSS integrity, CREATE_SESSION with
-CONN_BACK_CHAN and a callback offer of AUTH_NONE: expected: the offer is
-refused or granted per §18.36.3 ("server MAY use a different value", but
-csr_flags must not claim a channel it does not provide); BIND back must not
-answer NOTSUPP when RPCSEC_GSS callback contexts are offered. Needs a decision
-that RPCSEC_GSS callback contexts are required to claim conformance.
-
-*Disposition (fix lane `sessions-2`): fixed.* The lead chose to implement
-RPCSEC_GSS callbacks. RFC 8881 §2.10.8.2: the server may use any offered
-flavor and MUST NOT use an unoffered one; §18.36.3: the back credential is
-`{gcbp_service, handle_from_client}` on the context named by
-`gcbp_handle_from_server`, sharing the fore GSS context but not its sequence
-state. The decision is the pure kernel `callback_security::choose` (Verus:
-protected never picks AUTH_NONE/AUTH_SYS; completeness for a live integrity
-offer; unknown handle iff some offered handle is unknown; first usable wins;
-mutant `mut_callback_downgrade` red in Verus and in
-`crates/kernels/tests/callback_security.rs`). Isolation D1 holds: a krb5i
-export never sends an unprotected callback, so privacy and plain-service
-offers are declined too (integrity is the export's service). Framing is in
-`Callback::encode_header`/`seal` and `Reply::open` (callback.rs); contexts are
-shared through `krb5i::Peer`, which fails closed after revocation, DESTROY
-and expiry. Tests (KDC, `bash verify/kerberos.sh cargo test -p glidenfs
---features krb5i --lib callback::gss`, 7 pass) write the client side of every
-frame from RFC 2203 with libgssapi: header MIC, credential fields, wrapped
-body, reply verifier/body MIC, forged and mis-numbered replies leave the path
-down, revocation silences callbacks, BIND back and BACKCHANNEL_CTL accepted.
-`verify/krb5i.py` still passes. Over a real listener `tests/krb5_callbacks.rs`
-drives CB_NULL and CB_RECALL_SLOT. There is no Linux recording to make: a stock
-Linux 6.12 client offers only AUTH_SYS for callbacks, which this export declines.
-
 **S-5 (protocol deviation, low). BAD_HIGH_SLOT misused.** Rule: §15.1.11.3
 BAD_HIGH_SLOT is "highest_slot argument ... exceeds the replier's enforced
 highest_slotid"; §2.10.6.1 allows it only after the server lowered the
@@ -405,16 +369,9 @@ credential is stored with a client (session.rs:48-57) and none checked in
 replace another client's incarnation (new verifier, then CREATE_SESSION
 discards its sessions and locks, session.rs:298-305), and any holder of a
 session id can BIND or DESTROY it (session.rs:538). Mitigation today: session
-ids are 128-bit random (session.rs:265) and exports have separate registries.
-The prior lead decision (session-map G6/G14, `~/.cache/tmp/gnfs-programs/SESSION.md`)
+ids are 128-bit random (session.rs:265) and exports have separate registries. The prior lead decision (session-map G6/G14, `~/.cache/tmp/gnfs-programs/SESSION.md`)
 was to bind sessions to the creating principal and clientid even under
-SP4_NONE; not implemented. Sketch (needs two credentials, so krb5i or AUTH_SYS
-uids): client A (uid 1000) confirms owner O with locks; client B (uid 1001)
-sends EXCHANGE_ID for O with a new verifier and CREATE_SESSION; expected:
-CLID_INUSE at EXCHANGE_ID and A's state intact. Needs lead decision because
-AUTH_SYS uid is unauthenticated; the guarantee only exists on the krb5i
-export, where one principal is accepted (krb5i.rs:127-210), so isolation
-between clients there is also not distinguishable.
+SP4_NONE; not implemented.
 
 **S-7 (protocol deviation, low). Invalid bctsa_dir answers INVAL.** §15.1.1.1
 requires BADXDR for an out-of-range enum value. Evidence: session.rs:109
@@ -492,13 +449,12 @@ empty) before the change. A failed publication still stops further grants
 **S-11 (flags gap, shared with courtesy/reclaim lanes).** The SEQUENCE flag word
 never carries EXPIRED_*, ADMIN_STATE_REVOKED, RECALLABLE_STATE_REVOKED or
 RESTART_RECLAIM_NEEDED (callback.rs:195-211 builds only 0x1, 0x200, 0x400).
-Revocation exists (server/revocation.rs) but sets no flag. Sketch: admin-revoke
+No path sets them. Sketch: admin-revoke
 a lock stateid, SEQUENCE: expected ADMIN_STATE_REVOKED (0x20) until
 FREE_STATEID.
 
 *Disposition: inapplicable today.* The server never revokes individual
-state: lease expiry drops the whole client (BADSESSION) and
-server/revocation.rs fences a whole export. EXPIRED_* and *_REVOKED bits have
+state: lease expiry drops the whole client (BADSESSION). EXPIRED_* and *_REVOKED bits have
 no event to report. Reopen when a feature revokes a stateid (courtesy
 expiry, admin revoke); the flag word then needs a pure kernel fed by that
 event.
@@ -521,9 +477,7 @@ Each batch shares one fixture; "wire" means the existing
    verifiers 1 and 2, sequential EXCHANGE_ID/CREATE_SESSION/replay; add flag
    bits, empty owner, zero-length impl id, retry inside a compound with a
    different SEQUENCE. Includes the Linux comparison for S-2 and S-9.
-2. Principal separation (CL16, CL23, CS20, S-1, S-6, SS19, DS10): needs two
-   credentials; AUTH_SYS with two uids plus the krb5i fixture. The
-   existing `RPCSEC` verification fixtures can host it. Decide the policy
+2. Decide the policy
    first; recordings follow the decision.
 3. Compound shape (SQ1, SQ4, CS1, DS6, CL33, SS11, SS15, S-7): one script that
    sends each session op in positions {first alone, first with extra ops,
@@ -533,7 +487,7 @@ Each batch shares one fixture; "wire" means the existing
    recall fixture from the callbacks lane), lease renewal on error replies.
 5. BIND and association (SS4, SS13, SS14, DS2, CS27): reuse the NT bind tests
    as a wire script; assert the granted `bctsr_dir` value, not only status.
-6. Flags (SQ16-SQ20, S-4, S-11): shares the callbacks lane's backchannel
+6. Flags (SQ16-SQ20, S-11): shares the callbacks lane's backchannel
    fixture plus one revocation and one restart recording.
 7. COMMIT-shared wire recording (SL15, SL28-SL30, SQ25): the existing COMMIT
    combined profile; no new fixture.
@@ -549,8 +503,8 @@ CL31); `flags_kernel`; `lease` ticks kernel (CL24, SQ8-SQ10).
 
 165 split rows. Disposition: applicable 150, inapplicable 10, client-only 5.
 Status: covered 98 (including vacuous rows where the feature is absent and
-marked so), gap 57, suspected-bug 6 (SS2, SS16, SL9/SQ13 pair counted as SL22,
-SL9, SQ13, BC4 with S-1, S-4, S-5, S-7), n/a 4 (client-only). Suspected-bug
-rows: SL22 (S-1), SS2 (S-4), SS16 (S-7), SL9 (S-5), SQ13 (S-5), BC4 (S-4).
+marked so), gap 57, suspected-bug 4 (SS16, SL9/SQ13 pair counted as SL22,
+SL9, SQ13 with S-1, S-5, S-7), n/a 4 (client-only). Suspected-bug
+rows: SL22 (S-1), SS16 (S-7), SL9 (S-5), SQ13 (S-5).
 S-2, S-3, S-6, S-8 to S-11 are tracked as gap rows (CL16, CL23, CS19, CS20,
 CL25, CL13, SL36, SQ19, SQ20).

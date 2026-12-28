@@ -7,7 +7,6 @@ use super::*;
 use crate::status::{
     BAD_SESSION, CLID_INUSE, CLIENTID_BUSY, IO, NOT_SAME, PERM, STALE_CLIENT, WRONG_CRED,
 };
-use glidenfs_kernels::admission::Principal;
 
 const OP_EXCHANGE_ID: u32 = 42;
 const OP_CREATE_SESSION: u32 = 43;
@@ -23,9 +22,7 @@ pub(super) struct Who(Bindings);
 #[allow(clippy::field_reassign_with_default)] // `fore` is private to session
 pub(super) fn who(name: &str) -> Who {
     let mut bindings = Bindings::default();
-    bindings.principal = Some(std::sync::Arc::new(Principal::Gss(
-        format!("{name}@GLIDENFS.TEST").into_bytes(),
-    )));
+    bindings.principal = Some(std::sync::Arc::new(crate::testing::named(name)));
     Who(bindings)
 }
 

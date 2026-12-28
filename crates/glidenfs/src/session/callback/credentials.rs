@@ -532,9 +532,6 @@ fn callbacks_carry_auth_none_when_the_client_offers_it() -> Result<()> {
 // credential specified" (§18.36.3). After BACKCHANNEL_CTL replaces the
 // parameters, the next callback carries the new credential. (pynfs DELEG7,
 // testCBSecParmsChange: uid 17/gid 19, then uid 29/gid 31.)
-// Also: RFC 5531 §8.2 bounds a credential body at 400 bytes, so a 257-byte
-// GSS back handle is unusable; the offer is refused (NFS4ERR_INVAL, §15.1.1.2
-// "invalid argument") and counted, because the peer caused it.
 #[test]
 fn backchannel_ctl_changes_the_credential_of_the_next_callback() -> Result<()> {
     let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
@@ -567,13 +564,6 @@ fn backchannel_ctl_changes_the_credential_of_the_next_callback() -> Result<()> {
         }
     );
     answer(&export, id, &mut bindings, &call, 2)?;
-    let mut gss = Output::default();
-    gss.words(&[1, 6, 1]);
-    gss.opaque(&[0; 8])?;
-    gss.opaque(&[0; 257])?;
-    let before = MALFORMED_HANDLES.get();
-    assert_ne!(backchannel_ctl_status(&export, id, &gss.0)?, 0, "refused");
-    assert!(MALFORMED_HANDLES.get() > before, "malformed handle counted");
     Ok(())
 }
 

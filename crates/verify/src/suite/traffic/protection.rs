@@ -110,7 +110,7 @@ mod tests {
         let original = trace("NFS4ERR_NOTSUPP");
         for changed in [
             ARGV.replace("--uid=1000", "--uid=0"),
-            ARGV.replace("EID50", "--security=krb5i EID50"),
+            ARGV.replace("EID50", "--security=sys EID50"),
         ] {
             assert!(check(&original, &changed).is_err());
         }

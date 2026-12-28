@@ -9,21 +9,14 @@ use crate::wire::io_recovery_rows::{Claim, close, open_read, opened, reclaim_com
 
 const OP_DESTROY_CLIENTID: u32 = 57;
 
-/// callback_sec_flavor AUTH_SYS and RPCSEC_GSS (RFC 8881 §18.33.1, `callback_sec_parms4`).
+/// callback_sec_flavor AUTH_SYS (RFC 8881 §18.33.1, `callback_sec_parms4`).
 const AUTH_SYS: u32 = 1;
-const RPCSEC_GSS: u32 = 6;
-/// RPC_GSS_SVC_INTEGRITY (RFC 2203 §5): the service a back handle asks for.
-const GSS_SERVICE_INTEGRITY: u32 = 2;
 const CALLBACK_STAMP: u32 = 0x5e55_1011;
 const CALLBACK_MACHINE: &str = "sessions-more";
-/// RPCSEC_GSS handles no server issued (RFC 8881 §18.33.3: "does not exist on the server").
-const UNKNOWN_FORE_HANDLE: [u8; 8] = [0xa5; 8];
-const UNKNOWN_BACK_HANDLE: [u8; 8] = [0x5a; 8];
 /// Bytes of the last three words `create_session` writes: `csa_cb_program`, one parameter, AUTH_NONE.
 const CALLBACK_TAIL: usize = 12;
 /// Salts that give each client of the case an owner of its own.
 const CREATE_INSIDE_SALT: u64 = 0xd1d1;
-const FAILED_CREATE_SALT: u64 = 0xf1f1;
 const DESTROYED_SALT: u64 = 0xe1e1;
 /// A COMPOUND tag that is not UTF-8 (RFC 8881 §16.2.3, Table 15).
 const NOT_UTF8: &[u8] = &[0xff, 0xfe];
@@ -37,43 +30,27 @@ const CALLBACK_SALT: u64 = 0xcb0cb0;
 const OWNER_SALT: u64 = 0xa0a0;
 const FOREIGN_SALT: u64 = 0xb0b0;
 
-/// The callback security parameter a BACKCHANNEL_CTL or CREATE_SESSION carries.
-enum Parm {
-    AuthSys,
-    UnknownGssHandle,
-}
-
-impl Parm {
-    fn encode(&self, call: &mut Call) -> Result<()> {
-        match self {
-            Self::AuthSys => {
-                call.words(&[AUTH_SYS, CALLBACK_STAMP]);
-                call.opaque(CALLBACK_MACHINE.as_bytes())?;
-                call.words(&[1000, 1000, 0]);
-            }
-            Self::UnknownGssHandle => {
-                call.words(&[RPCSEC_GSS, GSS_SERVICE_INTEGRITY]);
-                call.opaque(&UNKNOWN_FORE_HANDLE)?;
-                call.opaque(&UNKNOWN_BACK_HANDLE)?;
-            }
-        }
-        Ok(())
-    }
+/// The callback security parameter a BACKCHANNEL_CTL or CREATE_SESSION carries: AUTH_SYS.
+fn auth_sys(call: &mut Call) -> Result<()> {
+    call.words(&[AUTH_SYS, CALLBACK_STAMP]);
+    call.opaque(CALLBACK_MACHINE.as_bytes())?;
+    call.words(&[1000, 1000, 0]);
+    Ok(())
 }
 
 /// BACKCHANNEL_CTL with the recorder's callback program and one security parameter.
-fn backchannel_ctl(parm: &Parm) -> Result<Call> {
+fn backchannel_ctl() -> Result<Call> {
     let mut call = ops(&[OP_BACKCHANNEL_CTL, CB_PROGRAM, 1]);
-    parm.encode(&mut call)?;
+    auth_sys(&mut call)?;
     Ok(call)
 }
 
-/// CREATE_SESSION whose one callback parameter is `parm` instead of AUTH_NONE.
-fn create_session_with(client: u64, serial: u32, parm: &Parm) -> Result<Call> {
+/// CREATE_SESSION whose one callback parameter is AUTH_SYS instead of AUTH_NONE.
+fn create_session_with(client: u64, serial: u32) -> Result<Call> {
     let mut call = create_session(client, serial);
     call.0.truncate(call.0.len() - CALLBACK_TAIL);
     call.words(&[CB_PROGRAM, 1]);
-    parm.encode(&mut call)?;
+    auth_sys(&mut call)?;
     Ok(call)
 }
 
@@ -110,26 +87,18 @@ pub(crate) fn check(
     callback_path(&mut rec, peer, nonce ^ CALLBACK_SALT)?;
     bad_tag(&mut rec, &session)?;
     create_inside_sequence(&mut rec, &session, nonce ^ CREATE_INSIDE_SALT)?;
-    failed_create(&mut rec, nonce ^ FAILED_CREATE_SALT)?;
     destroyed_twice(&mut rec, nonce ^ DESTROYED_SALT)?;
     foreign_stateid(&mut rec, nonce ^ OWNER_SALT, nonce ^ FOREIGN_SALT)?;
     rec.finish(dir)
 }
 
-/// RFC 8881 §18.33.3: BACKCHANNEL_CTL replaces the callback program, its retry is answered from the slot,
-/// and a GSS handle the server never issued is NOENT. Slot 0 of the session carries all three.
+/// RFC 8881 §18.33.3: BACKCHANNEL_CTL replaces the callback program and its retry is answered from the slot.
+/// Slot 0 of the session carries both.
 fn backchannel(rec: &mut Recorder<'_>, session: &Id) -> Result<()> {
-    let control = then(
-        sequence(session, 1, 0, true),
-        &backchannel_ctl(&Parm::AuthSys)?,
-    );
+    let control = then(sequence(session, 1, 0, true), &backchannel_ctl()?);
     let sent = rec.call("bc-ctl", &[BC2], 2, &control)?;
     rec.resend("bc-ctl-replay", &[BC5], &sent.request)?;
-    let unknown = then(
-        sequence(session, 2, 0, false),
-        &backchannel_ctl(&Parm::UnknownGssHandle)?,
-    );
-    step(rec, "bc-ctl-unknown-handle", &[BC3], 2, &unknown)
+    Ok(())
 }
 
 /// RFC 8881 §18.36.3: a CREATE_SESSION after SEQUENCE has no direct relation to that session, though both may
@@ -153,22 +122,6 @@ fn create_inside_sequence(rec: &mut Recorder<'_>, session: &Id, owner: u64) -> R
         &[CS2],
         1,
         &destroy_clientid(client),
-    )
-}
-
-/// RFC 8881 §18.36.4 phase 2 sets the client ID's slot before the later phases: a CREATE_SESSION that fails on a
-/// GSS handle no server issued (§18.36.3) is replayed as that failure, and the next csa_sequence goes on.
-fn failed_create(rec: &mut Recorder<'_>, owner: u64) -> Result<()> {
-    let (client, first) = exchange(rec, "exchange-id-f", owner)?;
-    let failing = create_session_with(client, first, &Parm::UnknownGssHandle)?;
-    let sent = rec.call("create-unknown-gss", &[CS13], 1, &failing)?;
-    rec.resend("create-unknown-gss-replay", &[CS17], &sent.request)?;
-    step(
-        rec,
-        "create-after-failed",
-        &[CS17],
-        1,
-        &create_session(client, first.wrapping_add(1)),
     )
 }
 
@@ -262,7 +215,7 @@ fn bad_tag(rec: &mut Recorder<'_>, session: &Id) -> Result<()> {
 /// only GlideNFS has a callback to decode.
 fn callback_path(rec: &mut Recorder<'_>, peer: Peer, owner: u64) -> Result<()> {
     let (client, first) = exchange(rec, "exchange-id-cb", owner)?;
-    let mut call = create_session_with(client, first, &Parm::AuthSys)?;
+    let mut call = create_session_with(client, first)?;
     call.0
         .get_mut(CREATE_FLAGS_AT..CREATE_FLAGS_AT + 4)
         .ok_or("short CREATE_SESSION")?

@@ -1,10 +1,10 @@
 //! One export's server process, as the supervisor holds it.
 use super::{cgroup::Cell, handed::Handed};
-use crate::server::child::{FLAG, NO_CELL, OWNED, PERSIST_FLAG, RESTORED};
+use crate::server::child::{FLAG, NO_CELL, OWNED, RESTORED};
 use rustix::process::{Pid, Signal, kill_process};
 use std::{
     ffi::{OsStr, OsString},
-    io::{self, Read, Write},
+    io::{self, Read},
     net::TcpListener,
     os::{
         fd::{AsFd, OwnedFd},
@@ -18,8 +18,8 @@ const LINE_MAX: usize = "SAVED ".len() + 2 * blake3::OUT_LEN;
 
 pub(super) struct Process {
     child: Child,
-    /// The child's stdin: its listener, then the controller's lines.
-    control: UnixStream,
+    /// The child's stdin, which carried its listener; held until it is reaped.
+    _control: UnixStream,
     output: ChildStdout,
     /// A line not yet ended.
     partial: Vec<u8>,
@@ -43,15 +43,11 @@ impl Process {
         let (control, theirs) = UnixStream::pair()?;
         let mut command = own_program(FLAG);
         if let Some(handed) = handed {
-            // A Kerberos export's keytab and replay cache are in the private
-            // directory, which its process makes its working directory.
             command
                 .arg(OWNED)
                 .arg(std::process::id().to_string())
                 .arg(&handed.settings)
-                .arg(cell_word(cell))
-                .env("KRB5_KTNAME", "FILE:keytab")
-                .env("KRB5RCACHEDIR", ".");
+                .arg(cell_word(cell));
         }
         if restored {
             command.arg(RESTORED);
@@ -80,7 +76,7 @@ impl Process {
         match started {
             Ok(output) => Ok(Self {
                 child,
-                control,
+                _control: control,
                 output,
                 partial: Vec::new(),
                 closed: false,
@@ -123,11 +119,6 @@ impl Process {
             }
         }
         Ok(lines)
-    }
-
-    /// Pass a controller line on. A process that cannot take it is exiting.
-    pub(super) fn tell(&mut self, line: &str) -> io::Result<()> {
-        self.control.write_all(line.as_bytes())
     }
 
     pub(super) fn signal(&self, signal: Signal) -> io::Result<()> {
@@ -176,30 +167,4 @@ fn send(control: &UnixStream, listener: &TcpListener, handed: Option<&Handed>) -
 
 fn cell_word(cell: Option<&Cell>) -> &OsStr {
     cell.map_or(OsStr::new(NO_CELL), |cell| cell.path().as_os_str())
-}
-
-/// Write a handed-over export's revocation marker in a confined process of its
-/// own, in the export's cgroup. `Ok` only if it reports the marker durable.
-pub(super) fn persist_confined(handed: &Handed, cell: Option<&Cell>) -> io::Result<()> {
-    let (control, theirs) = UnixStream::pair()?;
-    // Its stdout is not the launcher's pipe: the answer is its exit status.
-    let mut child = own_program(PERSIST_FLAG)
-        .arg(std::process::id().to_string())
-        .arg(cell_word(cell))
-        .stdin(Stdio::from(OwnedFd::from(theirs)))
-        .stdout(Stdio::null())
-        .spawn()?;
-    let fds = [handed.namespace.as_fd(), handed.private.as_fd()];
-    // In the cgroup first: without the descriptors it never takes the ids.
-    let sent = cell
-        .map_or(Ok(()), |cell| cell.add(child.id()))
-        .and_then(|()| crate::handover::send(&control, b"P", &fds));
-    drop(control);
-    let status = child.wait()?;
-    sent?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!("the marker's writer: {status}")))
-    }
 }
