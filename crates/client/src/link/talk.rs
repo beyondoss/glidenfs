@@ -4,6 +4,7 @@
 //!
 //! What is out is forgotten with its connection, and asked again from the
 //! kernel's due list. What must not be forgotten (a grant to give back) stays.
+mod late;
 mod leaving;
 pub(super) mod named;
 
@@ -32,7 +33,7 @@ use glidenfs_wire::{
     xdr::{Input, Status},
 };
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
     time::{Duration, Instant},
 };
@@ -266,6 +267,8 @@ pub(super) struct Talk {
     sleep: Sleep,
     /// A generation the holder was not told about, and since when.
     unworded: Option<(u64, Instant)>,
+    /// When each grant kept too long was last said to be ([`late`]).
+    late: BTreeMap<GrantId, Millis>,
     hold_until: Millis,
     hold_ms: u64,
     /// Since the oldest call out, or the last reply.
@@ -360,6 +363,7 @@ impl Talk {
             wanted: VecDeque::new(),
             sleep: Sleep::Awake,
             unworded: None,
+            late: BTreeMap::new(),
             hold_until: Millis(0),
             hold_ms: HOLD_MS,
             heard: Instant::now(),
@@ -524,6 +528,7 @@ impl Talk {
             self.unworded(owner, host, clock.generation)?;
             return Ok(Turn::Send(Vec::new()));
         }
+        self.say_late(owner, clock.now);
         let mut out = std::mem::take(&mut self.ready);
         if self.ended.is_some() || clock.now < self.hold_until {
             return Ok(Turn::Send(out));
