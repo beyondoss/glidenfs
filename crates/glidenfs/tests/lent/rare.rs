@@ -5,7 +5,11 @@ use super::{
     PATIENCE, again, borrow, check, contents, counts, joined, signal_server, tell, variable, within,
 };
 use glidenfs_client::probe::{self, Point};
-use rustix::{io::Errno, process::Signal};
+use rustix::{
+    fs::{CWD, FileType, Mode, mknodat},
+    io::Errno,
+    process::Signal,
+};
 use std::{
     cell::Cell,
     fs::{self, File, FileTimes, OpenOptions},
@@ -731,6 +735,73 @@ fn sparse_keeps_its_blocks(holder: &Path, other: &Path, export: &Path) -> io::Re
     Ok(())
 }
 
+/// A regular file, a FIFO and a socket: what chown(2) can find with set-id
+/// bits.
+const SET_ID_FILES: [&str; 3] = ["regular", "fifo", "socket"];
+
+/// A change of owner or group, by root or by the owner, takes the set-id bits
+/// from anything but a folder. Run on a local file system too, which holds
+/// the expectation to Linux's own.
+fn chown_takes_set_id(folder: &Path) -> io::Result<()> {
+    fs::create_dir_all(folder)?;
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o755))?;
+    for (name, kind) in
+        SET_ID_FILES
+            .into_iter()
+            .zip([FileType::RegularFile, FileType::Fifo, FileType::Socket])
+    {
+        let path = folder.join(name);
+        mknodat(CWD, &path, kind, Mode::from_raw_mode(0o644), 0)?;
+        std::os::unix::fs::chown(&path, Some(1000), Some(1000))?;
+        for by_owner in [true, false] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o6555))?;
+            if by_owner {
+                let status = Command::new("setpriv")
+                    .args(["--reuid=1000", "--regid=1000", "--groups=1001"])
+                    .args(["chown", "1000:1001", name])
+                    .current_dir(folder)
+                    .status()?;
+                check(
+                    || format!("{name}: the owner's chown: {status}"),
+                    status.success(),
+                )?;
+            } else {
+                std::os::unix::fs::chown(&path, Some(1000), Some(1000))?;
+            }
+            let mode = fs::symlink_metadata(&path)?.mode() & 0o7777;
+            check(
+                || {
+                    format!(
+                        "{}: {mode:o} after chown, by_owner {by_owner}",
+                        path.display()
+                    )
+                },
+                mode == 0o555,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The same answered by the holder of a lent folder, and held by the server
+/// once given back.
+fn chown_of_a_lent_folder(holder: &Path, other: &Path, export: &Path) -> io::Result<()> {
+    fs::create_dir(other)?;
+    borrow(holder)?;
+    chown_takes_set_id(holder)?;
+    // Another's change takes the folder back.
+    fs::write(other.join("poke"), b"x")?;
+    thread::sleep(Duration::from_millis(500));
+    for name in SET_ID_FILES {
+        let mode = fs::symlink_metadata(export.join(name))?.mode() & 0o7777;
+        check(
+            || format!("{name}: the server holds {mode:o}"),
+            mode == 0o555,
+        )?;
+    }
+    Ok(())
+}
+
 /// What the server would refuse fails its own call in a lent folder, as it
 /// does on plain NFS: nothing of it is logged, and what follows reaches the
 /// server.
@@ -1388,6 +1459,11 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
         }
         "sparse" => {
             sparse_keeps_its_blocks(&in_a("sparse"), &in_b("sparse"), &export.join("sparse"))
+        }
+        "setid" => {
+            let plain = dir.join("setid-plain");
+            chown_takes_set_id(&plain)?;
+            chown_of_a_lent_folder(&in_a("setid"), &in_b("setid"), &export.join("setid"))
         }
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),

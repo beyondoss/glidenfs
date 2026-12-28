@@ -539,7 +539,8 @@ fn set_of(
     }
     if changes.kill
         && set.mode.is_none()
-        && attr.kind == FileType::Regular
+        // As `chown_common`: a FIFO or a socket loses them too.
+        && attr.kind != FileType::Directory
         && attr.mode & SET_ID != 0
     {
         let clear = SetId::Clear {
