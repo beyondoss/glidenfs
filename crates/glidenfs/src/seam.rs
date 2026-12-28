@@ -201,14 +201,14 @@ pub(crate) fn before_record() {
     }
 }
 
-/// Run `hook` once, in the next plain request this thread places for a claim,
-/// after its names are read and before the claim is made.
+/// Run `hook` once, in the next request of this thread that takes a name, after
+/// its names are read and before the claim is made.
 pub(crate) fn arm_before_claim(hook: impl FnOnce() + 'static) -> Armed {
     BEFORE_CLAIM.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
     Armed(Slot::BeforeClaim)
 }
 
-/// Called between placing a plain request and claiming what it reaches.
+/// Called between placing a request that takes a name and claiming it.
 pub(crate) fn before_claim() {
     if let Some(hook) = BEFORE_CLAIM.with(|armed| armed.borrow_mut().take()) {
         hook();

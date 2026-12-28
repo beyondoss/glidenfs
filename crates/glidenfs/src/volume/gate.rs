@@ -347,7 +347,10 @@ impl<'a> Files<'a> {
                 renamed,
                 lost,
             } = self.placed(owners, touched_by)?;
-            crate::seam::before_claim();
+            // Of a request that takes no name there is nothing to look at again.
+            if !names.is_empty() {
+                crate::seam::before_claim();
+            }
             // Before it runs: a chain read meanwhile is not kept past `seen`.
             for (id, changed) in &renamed {
                 owners.parents.forget(*id, *changed);
