@@ -181,6 +181,28 @@ fn at_server(
     Script::start(&[case, path(&file)?, path(&theirs)?, path(&server)?])?.ended(case)
 }
 
+/// An unlock while a write of the file is out: the relay keeps the WRITE back
+/// until the mount has said it waits for it.
+fn flight(folder: &Path, other: &Path, unlent: &Path, export: &Path) -> io::Result<()> {
+    taken_and_kept(other, unlent)?;
+    let file = folder.join("flight");
+    fs::write(&file, [b'1'; 4096])?;
+    let (theirs, server) = (other.join("flight"), export.join("flight"));
+    let (keep, said) = (
+        unlent.with_file_name("keep"),
+        unlent.with_file_name("said-l"),
+    );
+    Script::start(&[
+        "flight",
+        path(&file)?,
+        path(&theirs)?,
+        path(&server)?,
+        path(&keep)?,
+        path(&said)?,
+    ])?
+    .ended("flight")
+}
+
 /// What was written to a mapping of a lent file and is still only there:
 /// `case` of the script under a lock it let go, or with none at all.
 fn unflushed(case: &str, folder: &Path, other: &Path, unlent: &Path) -> io::Result<()> {
@@ -337,8 +359,7 @@ pub(crate) fn run(a: &Path, b: &Path, unlent: &Path, export: &Path) -> io::Resul
         }),
         ("flight", &|| {
             let folder = made(a, "flight")?;
-            let at = (&*folder, &*b.join("flight"), unlent);
-            at_server("flight", at, &export.join("flight"), &vec![b'1'; 32 << 20])
+            flight(&folder, &b.join("flight"), unlent, &export.join("flight"))
         }),
         ("unflushed", &|| {
             let folder = made(a, "unflushed")?;

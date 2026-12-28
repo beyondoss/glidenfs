@@ -259,28 +259,55 @@ def mapped(mine, theirs, server):
     told(wrong)
 
 
-def flight(mine, theirs, server):
-    """An unlock waits for mapped writes the kernel is already writing back:
-    the server has all of them as soon as it returns."""
+def flight(mine, theirs, server, keep, said):
+    """An unlock waits for a mapped write the kernel is already writing back:
+    the server has it as soon as the unlock returns. The write is kept from the
+    server, by the relay, until the mount says the unlock waits for it."""
     a = os.open(mine, os.O_RDWR)
     b = os.open(theirs, os.O_RDWR)
     pages = mmap.mmap(a, 0)
     length = len(pages)
     start = ctypes.CDLL(None, use_errno=True).sync_file_range
     start.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+    marker = b"a write kept back;"
+    written = (marker * length)[:length]
+
+    def at_server():
+        with open(server, "rb") as file:
+            return file.read()
+
+    def waits_said():
+        with open(said, "rb") as file:
+            return file.read().count(b"writes are still out")
+
     wrong = []
-    for byte in (b"2", b"3", b"4", b"5"):
-        fcntl.lockf(a, fcntl.LOCK_EX)
-        pages[:] = byte * length
+    fcntl.lockf(a, fcntl.LOCK_EX)
+    with open(keep + ".new", "wb") as file:
+        file.write(marker)
+    os.rename(keep + ".new", keep)
+    try:
+        before = waits_said()
+        pages[:] = written
         # SYNC_FILE_RANGE_WRITE: begun, not waited for.
         same(wrong, "writeback begun", start(a, 0, 0, 2), 0)
-        fcntl.lockf(a, fcntl.LOCK_UN)
-        with open(server, "rb") as file:
-            missing = length - file.read().count(byte)
-        same(wrong, f"round {byte}: bytes the server lacks after the unlock", missing, 0)
-        fcntl.lockf(b, fcntl.LOCK_EX)
-        same(wrong, f"round {byte}: the next holder", os.pread(b, 4096, length - 4096), byte * 4096)
-        fcntl.lockf(b, fcntl.LOCK_UN)
+        unlock = threading.Thread(target=fcntl.lockf, args=(a, fcntl.LOCK_UN), daemon=True)
+        unlock.start()
+        end = time.monotonic() + STUCK
+        while unlock.is_alive() and waits_said() == before:
+            if time.monotonic() > end:
+                wrong.append("the unlock neither returned nor said it waits")
+                break
+            unlock.join(0.05)
+        if not unlock.is_alive():
+            lacks = at_server() != written
+            wrong.append(f"the unlock returned with the write kept back, the server lacks it: {lacks}")
+    finally:
+        os.remove(keep)
+    unlock.join()
+    same(wrong, "the server has the write after the unlock", at_server() == written, True)
+    fcntl.lockf(b, fcntl.LOCK_EX)
+    same(wrong, "the next holder", os.pread(b, length, 0) == written, True)
+    fcntl.lockf(b, fcntl.LOCK_UN)
     told(wrong)
 
 
