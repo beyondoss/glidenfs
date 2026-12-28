@@ -203,13 +203,23 @@ impl Line {
 /// Wait until every write begun before is answered, calling `long` each time
 /// another [`SAID`] has gone by. A write that failed is answered: the program
 /// is told by its own `fsync` or `close`.
-pub(crate) fn written(mut long: impl FnMut()) -> io::Result<()> {
+pub(crate) fn written(long: impl FnMut()) -> io::Result<()> {
+    none_out(long, || {
+        // A count still in a CPU's own bucket would read as not there.
+        std::fs::read("/proc/sys/vm/stat_refresh")?;
+        std::fs::read_to_string("/proc/meminfo")
+    })
+}
+
+/// [`written`], with the text of `/proc/meminfo` as `meminfo` reads it.
+fn none_out(
+    mut long: impl FnMut(),
+    mut meminfo: impl FnMut() -> io::Result<String>,
+) -> io::Result<()> {
     let mut pause = Duration::from_micros(100);
     let mut said = Instant::now();
     loop {
-        // A count still in a CPU's own bucket would read as not there.
-        std::fs::read("/proc/sys/vm/stat_refresh")?;
-        let info = std::fs::read_to_string("/proc/meminfo")?;
+        let info = meminfo()?;
         let out = writeback_tmp(&info).ok_or_else(|| io::Error::other("no WritebackTmp"))?;
         if out == 0 {
             return Ok(());
@@ -279,6 +289,20 @@ mod tests {
             serving.join().expect("the thread saw itself marked");
         }
         assert!(crate::sync::lock(&asking.0).is_empty());
+    }
+
+    #[test]
+    fn the_wait_for_writes_ends_only_once_none_is_out() {
+        let mut left = [8, 4, 4, 0].into_iter();
+        let waited = none_out(
+            || {},
+            || {
+                let out = left.next().ok_or_else(|| io::Error::other("read past 0"))?;
+                Ok(format!("WritebackTmp: {out} kB\n"))
+            },
+        );
+        assert!(waited.is_ok(), "{waited:?}");
+        assert_eq!(left.len(), 0, "it ended with writes still out");
     }
 
     #[test]
