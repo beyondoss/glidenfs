@@ -1887,3 +1887,61 @@ fn a_grant_the_answer_to_hello_does_not_list_is_dropped() -> io::Result<()> {
             .holder(|h| h.grants.iter().all(|g| !had.contains(&g.number)))
     })
 }
+
+/// A connection that keeps what each write carried and takes `room` bytes of
+/// each at most.
+struct Writes {
+    took: Vec<Vec<u8>>,
+    room: usize,
+}
+
+impl Write for Writes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_vectored(&[io::IoSlice::new(bytes)])
+    }
+
+    fn write_vectored(&mut self, parts: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        let bytes = parts.iter().flat_map(|part| part.iter().copied());
+        let took: Vec<u8> = bytes.take(self.room).collect();
+        let n = took.len();
+        self.took.push(took);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn ready_records_go_out_in_one_write() -> io::Result<()> {
+    let records: Vec<Vec<u8>> = (1..=8).map(|n| vec![n; usize::from(n)]).collect();
+    let all = records.concat();
+
+    let mut to = Writes {
+        took: Vec::new(),
+        room: usize::MAX,
+    };
+    rpc::write(&mut to, &records, || true)?;
+    assert_eq!(to.took, vec![all.clone()]);
+
+    // A connection that takes less goes on from the byte it stopped at.
+    to = Writes {
+        took: Vec::new(),
+        room: 5,
+    };
+    rpc::write(&mut to, &records, || true)?;
+    assert_eq!(to.took.len(), all.len().div_ceil(5));
+    assert_eq!(to.took.concat(), all);
+
+    // Restored between two writes: nothing more leaves.
+    to.took.clear();
+    let mut asked = 0;
+    let stopped = rpc::write(&mut to, &records, || {
+        asked += 1;
+        asked == 1
+    });
+    assert!(stopped.is_err());
+    assert_eq!(Some(to.took.concat().as_slice()), all.get(..5));
+    Ok(())
+}

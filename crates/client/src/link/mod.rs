@@ -367,14 +367,10 @@ impl Link {
                     return;
                 }
             };
-            let sent = records.iter().try_for_each(|r| {
-                // The last step before every send: the sandbox may have been
-                // restored since the records were made.
-                if self.host.clock().generation != generation {
-                    return Err(io::Error::other("restored with records unsent"));
-                }
-                write.write_all(r)
-            });
+            // The last step before every write: the sandbox may have been
+            // restored since the records were made.
+            let current = || self.host.clock().generation == generation;
+            let sent = rpc::write(write, &records, current);
             if let Err(e) = sent {
                 log(format_args!("owner link: {e}"));
                 return;

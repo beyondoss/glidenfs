@@ -2221,6 +2221,12 @@ server does not know who sent it (STALE_CLIENTID; STALE is for a grant that is
 gone), and a mount with a new NFS session, each end the link's connection, and
 HELLO is said again on the next.
 
+**What leaves together.** The records the sender composes in one turn, the
+answers to the server's calls first and the log in its order, go in one vectored
+write ([`rpc.rs`](crates/client/src/link/rpc.rs)): the same bytes as one write a
+record. Nothing waits for a turn to grow. The generation is checked before each
+write.
+
 **Changes that are not entries.** A rename or link that reaches outside a grant
 is a crossing: the holder first gives back its own grants over both ends, holds
 local calls on those names, and sends it after its log. A grant is given back once its opens and locks are adopted, nothing
@@ -2795,7 +2801,8 @@ request. `fsync` waits for the requests but takes the file's inode lock, which
 the very call that needs the give-back may hold. So the wait takes no lock
 ([`syncer.rs`](crates/client/src/syncer.rs)): `syncfs` of the mount starts the
 writeback of every dirty page, then `WritebackTmp` in `/proc/meminfo`, which
-counts the pages of every unanswered FUSE write, is waited for to be 0. The
+counts the pages of every unanswered FUSE write, is waited for to be 0: looked
+at again after a yield a few times, then after sleeps that double. The
 supervisor makes the `syncfs`, asked over a socket, because opening the mount's
 folder is a request and a worker waiting on its own cannot be killed. The
 requests of that open are answered by the worker and reach no server. They are
