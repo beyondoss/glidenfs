@@ -69,7 +69,7 @@ impl Table {
         let fenced: Vec<OwnerId> = self.fenced().collect();
         let (server, out) = server::step(std::mem::take(&mut self.server), event, now);
         self.server = server;
-        self.report_overdue(&fenced);
+        self.report_overdue(&fenced, now);
         let left = &self.server.logs;
         self.gone.extend(
             logs.into_iter()
@@ -112,13 +112,14 @@ impl Table {
     }
 
     /// Say which owners a step found overdue: those that were not `before`.
-    fn report_overdue(&self, before: &[OwnerId]) {
+    fn report_overdue(&self, before: &[OwnerId], now: Millis) {
         for owner in self.fenced().filter(|owner| !before.contains(owner)) {
-            let folder = self
+            let grant = self
                 .server
                 .grants
                 .iter()
-                .find(|g| g.owner == owner && self.server.recalled.contains(&g.number))
+                .find(|g| g.owner == owner && self.server.recalled.contains(&g.number));
+            let folder = grant
                 .and_then(|g| g.node.last().copied())
                 .unwrap_or_default();
             self.overdue.bump(
@@ -136,7 +137,41 @@ impl Table {
                 "owner {:032x} overdue: folder {} not given back in time; it is not renewed and is ended; {why}",
                 owner.0, folder.0
             ));
+            if let Some(grant) = grant {
+                self.report_standing(grant, now);
+            }
         }
+    }
+
+    /// What an overdue owner had not done, and who waited: with only the line
+    /// above, a holder that was stuck cannot be told from one that was slow.
+    fn report_standing(&self, grant: &server::Grant, now: Millis) {
+        let server = &self.server;
+        let ago = |then: Millis| now.0.saturating_sub(then.0);
+        let stall = server.stalls.iter().find(|s| s.number == grant.number);
+        let log = server.logs.iter().find(|log| log.owner == grant.owner);
+        let waiting: Vec<String> = server
+            .waiters
+            .iter()
+            .filter(|w| w.who != grant.owner && overlaps(&w.node, &grant.node))
+            .map(|w| {
+                format!(
+                    "{:032x} at {:?}{}",
+                    w.who.0,
+                    w.node.last().map(|n| n.0),
+                    if w.moves { " moving" } else { "" }
+                )
+            })
+            .collect();
+        report(format_args!(
+            "overdue owner {:032x}, grant {}: waited for {:?} ms, no progress for {:?} ms; log started/applied/durable/asked {:?}; waited for by [{}]",
+            grant.owner.0,
+            grant.number.0,
+            stall.map(|s| ago(s.since)),
+            stall.map(|s| ago(s.moved)),
+            log.map(|l| (l.started.0, l.applied.0, l.durable.0, l.asked.0)),
+            waiting.join(", ")
+        ));
     }
 
     /// The owner that `client` is, connected or not: a closed connection does
