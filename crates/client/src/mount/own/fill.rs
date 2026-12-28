@@ -1,7 +1,11 @@
 //! What a grant makes true has first to be learnt: every name of a lent folder
 //! and the attributes of what is in it, from the server, which by then has
 //! everything this holder logged before it asked.
-use super::{Asked, Mount, Step, held, names::certain, route::Subject};
+use super::{
+    Asked, Mount, Step, held,
+    names::certain,
+    route::{Subject, grant_over},
+};
 use crate::{
     mount::{Served, rule},
     nfs,
@@ -65,7 +69,7 @@ impl Mount {
     pub(in crate::mount) fn holding_in(&self, state: &State, node: NodeId) -> Option<GrantId> {
         let named = self.object_named(state, node);
         match named.names.first() {
-            Some(chain) => super::route::grant_over(state, chain),
+            Some(chain) => grant_over(state, chain),
             None => named.opened,
         }
     }
@@ -157,6 +161,14 @@ impl Mount {
         }
         state.tree.filled(folder, grant)?;
         Ok(true)
+    }
+
+    /// The grant over `folder` with all its names and its attributes right
+    /// under it: what [`Mount::filled`] finds with nothing to ask for.
+    pub(super) fn filled_in(&self, state: &State, folder: NodeId) -> Option<GrantId> {
+        let grant = grant_over(state, &rule::chain(state, folder))?;
+        let tree = &state.tree;
+        (tree.is_filled(folder, grant) && tree.is_fresh(folder, grant)).then_some(grant)
     }
 
     /// The lock of those who learn `folder`'s names: one at a time.

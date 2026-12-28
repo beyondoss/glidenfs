@@ -3,7 +3,7 @@
 use super::{
     Asked, Mount, Owned, Reply, Step,
     change::{Appended, Said, object},
-    names::{FILE_MOST, too_long},
+    names::{FILE_MOST, certain, too_long},
     route::{Named, Subject, grant_over},
 };
 use crate::{
@@ -106,7 +106,14 @@ impl Mount {
         let Some(grant) = self.filled(asked, folder)? else {
             return self.to_server_after_all(asked, subject);
         };
-        if let Some(there) = self.known_in(asked.unique, folder, name)? {
+        // Looked at and made under one take of the lock.
+        let mut state = self.owner.state();
+        let Some(there) = certain(state.tree.find(folder, name)) else {
+            drop(state);
+            return Err(self.ask_again(asked.unique));
+        };
+        if let Some(there) = there {
+            drop(state);
             if flags & EXCLUSIVE != 0 {
                 return Ok(Some(Reply::Fail(Errno::EXIST)));
             }
@@ -122,7 +129,6 @@ impl Mount {
         }
         // The open is recorded before the entry that makes its file, so that
         // a successor that finds the entry finds the open.
-        let mut state = self.owner.state();
         let node = state.next_made();
         let named = self.subject_named(&state, subject);
         let room = Call {
@@ -171,13 +177,16 @@ impl Mount {
         };
         state.tree.fresh(made, grant)?;
         state.tree.opened(made, id.0)?;
-        drop(state);
-        self.created(made, id)
+        self.created_in(&mut state, made, id)
     }
 
     /// CREATE's reply: the entry, then the open.
     fn created(&self, node: NodeId, id: OpenId) -> Owned {
-        let mut data = self.entry(&mut self.owner.state(), node)?.to_vec();
+        self.created_in(&mut self.owner.state(), node, id)
+    }
+
+    fn created_in(&self, state: &mut State, node: NodeId, id: OpenId) -> Owned {
+        let mut data = self.entry(state, node)?.to_vec();
         data.extend_from_slice(&reply::opened(id.0, cache::OPEN_FLAGS));
         Ok(Some(Reply::Data(data)))
     }

@@ -539,7 +539,7 @@ fn a_logged_and_unanswered_change_outlives_its_worker() -> io::Result<()> {
     assert!(logged(&first), "kept while the program waits");
     let successor = owner_of(&a, &[10])?;
     assert!(logged(&successor), "its successor answers from it");
-    successor.answered(10)?;
+    successor.answered(10).released?;
     assert!(!logged(&successor), "told: it may go");
     Ok(())
 }

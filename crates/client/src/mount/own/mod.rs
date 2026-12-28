@@ -63,7 +63,7 @@ impl Mount {
             return Ok(None);
         };
         let owned = match self.ruled_about(asked.unique, &about)? {
-            Ruling::Owned => self.local(asked, call, &about)?,
+            Ruling::Owned { ids } => self.local(asked, call, &about, ids)?,
             Ruling::Server => {
                 self.want(asked.unique, &about.subject);
                 None
@@ -75,10 +75,15 @@ impl Mount {
         }
     }
 
-    fn local(&self, asked: &mut Asked<'_, '_>, call: &Call<'_>, about: &About<'_>) -> Owned {
+    fn local(
+        &self,
+        asked: &mut Asked<'_, '_>,
+        call: &Call<'_>,
+        about: &About<'_>,
+        ids: u32,
+    ) -> Owned {
         // A caller the volume has no id for is not answered here: the server
         // refuses it, as it does on plain NFS.
-        let ids = self.owner.state().owned.holder().ids;
         if asked.caller.uid() >= ids || asked.caller.gid() >= ids {
             return self.elsewhere(asked, about);
         }

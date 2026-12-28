@@ -18,7 +18,7 @@ use crate::{
     tree::{Handle, Tree},
 };
 use glidenfs_kernels::ownership::{
-    Boot, GrantId, Millis, Node, NodeId, OwnerId, Position,
+    Boot, CrossId, GrantId, Millis, Node, NodeId, OwnerId, Position,
     holder::{Answer, Call, Clock, Due, Event, Holder, Saved, Tell, gone, heard, log_end, waits},
     window::{Naming, forgets_handle, naming},
 };
@@ -117,8 +117,17 @@ impl Taken {
     }
 }
 
-/// The requests taken from the guest kernel and not yet answered. The ring
-/// keeps the entry one of them wrote, so that a successor finds it.
+/// What ending a request found.
+pub struct Answered {
+    /// The log is lost, and may be begun again once no file it took is open.
+    pub lost: bool,
+    /// Whether what the server holds could be let go.
+    pub released: io::Result<()>,
+}
+
+/// The requests not yet answered that have logged, and those an earlier worker
+/// left unanswered. The ring keeps the entry one of them wrote, so that a
+/// successor finds it.
 #[derive(Default)]
 struct Serving {
     mount: Mount,
@@ -260,16 +269,20 @@ impl Owner {
         state.serving.requests.extend(unanswered);
     }
 
-    /// The request `unique` is taken up.
-    pub fn serving(&self, unique: u64) {
-        self.state().serving.requests.insert(unique);
+    /// The request `unique` has been answered: its entry may go.
+    pub fn answered(&self, unique: u64) -> Answered {
+        self.state().answered(unique)
     }
 
-    /// It has been answered: its entry may go.
-    pub fn answered(&self, unique: u64) -> io::Result<()> {
+    /// [`Owner::answered`] of a request with no crossing left; `None`, and
+    /// nothing done, for one whose crossing is to be ended first.
+    pub(crate) fn answered_uncrossed(&self, unique: u64) -> Option<Answered> {
         let mut state = self.state();
-        state.serving.requests.remove(&unique);
-        state.release()
+        let id = CrossId(unique);
+        if state.owned.holder().crossings.iter().any(|c| c.id == id) {
+            return None;
+        }
+        Some(state.answered(unique))
     }
 
     /// The owner id the log is under: another after a loss or a renewal.
@@ -392,6 +405,13 @@ impl Owner {
             generation: self.counter.again(clock.generation),
             ..clock
         };
+        // The request is noted as unanswered before its entry is in the ring,
+        // under this lock: nothing looks for one that has logged nothing.
+        if let Some(draft) = &draft
+            && draft.stamp.unique != 0
+        {
+            state.serving.requests.insert(draft.stamp.unique);
+        }
         let answer = state.decide(asked, draft, clock)?;
         let now = owes(state.owned.holder());
         // A lock listed owes nothing; one unlisted may let a grant go.
@@ -622,6 +642,13 @@ impl Owner {
 }
 
 impl State {
+    fn answered(&mut self, unique: u64) -> Answered {
+        self.serving.requests.remove(&unique);
+        let released = self.release();
+        let lost = self.owned.holder().lost;
+        Answered { lost, released }
+    }
+
     /// `said`, as far as the holder may take it.
     fn bounded(&self, said: Position) -> Position {
         let first = self.unhandled.keys().next().copied();

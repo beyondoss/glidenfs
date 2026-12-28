@@ -85,8 +85,9 @@ pub(super) fn go_after(saved: Saved, seen: u64) -> Result<(), Step> {
 pub(super) enum Ruling {
     /// To the server, now.
     Server,
-    /// Answered here.
-    Owned,
+    /// Answered here. `ids`: how many users and groups the volume has ids for,
+    /// read with the ruling.
+    Owned { ids: u32 },
 }
 
 impl Mount {
@@ -150,7 +151,9 @@ impl Mount {
                 Ok(Ruling::Server)
             }
             Answer::Wait => Err(Step::Park { seen }),
-            Answer::Local => Ok(Ruling::Owned),
+            Answer::Local => Ok(Ruling::Owned {
+                ids: state.owned.holder().ids,
+            }),
         }
     }
 
@@ -200,8 +203,15 @@ impl Mount {
         if self
             .owner
             .holder(|h| h.crossings.iter().any(|c| c.id == id))
-            && let Err(e) = self.owner.event(Event::Crossed { id }, self.owner.clock())
         {
+            self.crossed(unique);
+        }
+    }
+
+    /// End the crossing the call `unique` has.
+    pub(super) fn crossed(&self, unique: u64) {
+        let id = CrossId(unique);
+        if let Err(e) = self.owner.event(Event::Crossed { id }, self.owner.clock()) {
             crate::log(format_args!("a finished request could not be kept: {e}"));
         }
     }

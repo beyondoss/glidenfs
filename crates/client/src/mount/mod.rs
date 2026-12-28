@@ -325,7 +325,6 @@ impl Mount {
     fn run(&self, request: Request) {
         let header = request.header();
         let unique = header.unique;
-        self.owner.serving(unique);
         let Some(call) = request.call() else {
             request.fail(Errno::NOSYS);
             return self.answered(header);
@@ -396,8 +395,9 @@ impl Mount {
                     Reply::Nothing => request.done(),
                 }
                 probe::at(Point::Replied, unique);
-                self.answered(header);
-                self.clear_if_done();
+                if self.ended(header) {
+                    self.clear_lost();
+                }
             }
             Step::Park { seen } => {
                 drop(asked);
@@ -517,6 +517,11 @@ impl Mount {
     /// The program has its answer to `unique`: its request at the server is
     /// over, its entry may leave the ring, and what it wanted is asked for.
     fn answered(&self, asked: Header) {
+        self.ended(asked);
+    }
+
+    /// [`Mount::answered`]; true where the log is lost.
+    fn ended(&self, asked: Header) -> bool {
         let unique = asked.unique;
         // Only these can have an entry: no other request takes either lock.
         match asked.opcode {
@@ -526,8 +531,11 @@ impl Mount {
             fuse::opcode::SETLKW => lock(&self.programs).done(unique),
             _ => {}
         }
-        self.cross_done(unique);
-        if let Err(e) = self.owner.answered(unique) {
+        let ended = self.owner.answered_uncrossed(unique).unwrap_or_else(|| {
+            self.crossed(unique);
+            self.owner.answered(unique)
+        });
+        if let Err(e) = ended.released {
             log(format_args!(
                 "what the server holds could not be let go: {e}"
             ));
@@ -537,11 +545,19 @@ impl Mount {
             // Still not to be asked for: the request in the way wants it too.
             let _asked = self.ask_for(folder);
         }
+        ended.lost
     }
 
     /// Begin again after a loss, once no file it took is open.
     fn clear_if_done(&self) {
-        if !self.owner.holder(|h| h.lost) || self.client.any_lost() {
+        if self.owner.holder(|h| h.lost) {
+            self.clear_lost();
+        }
+    }
+
+    /// [`Mount::clear_if_done`] where the log is known to be lost.
+    fn clear_lost(&self) {
+        if self.client.any_lost() {
             return;
         }
         match self.owner.clear() {
