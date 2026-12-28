@@ -942,17 +942,19 @@ fn a_name_that_changes_under_a_move() {
 /// made there and lent: by what takes no name away, so the move is not told to
 /// read again. It looks again once it has claimed, and never moves the folder
 /// from under its grant.
+///
+/// A folder is lent alone only where the folders above it are not: somebody has
+/// looked at `d` while the holder had it. Otherwise the grant made would cover
+/// the name the move takes, and the move would be told to wait for it.
 #[test]
 fn a_folder_made_and_lent_under_a_move() {
     let scenario = Scenario {
-        asks: [&[At::E], &[]],
-        files: [&[At::G], &[]],
-        plain: &[Use::Move(At::F)],
+        asks: [&[At::D, At::E], &[]],
+        plain: &[Use::Read(At::D), Use::Move(At::F)],
         long_moves: true,
         raced: true,
         makes: true,
         asked: 2,
-        writes: 1,
         eager: true,
         ..NOTHING
     };
