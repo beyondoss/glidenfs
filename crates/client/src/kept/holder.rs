@@ -77,6 +77,9 @@ fn grant(x: &mut Input<'_>) -> Coded<holder::Held> {
             inodes: x.quad()?,
         },
         opens: x.quad()?,
+        // Not kept: a successor's kernel takes every name as lent when it
+        // starts ([`holder::Event::WorkerRestarted`]).
+        lent_at: Millis(0),
     })
 }
 

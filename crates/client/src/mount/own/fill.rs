@@ -1,7 +1,11 @@
 //! What a grant makes true has first to be learnt: every name of a lent folder
 //! and the attributes of what is in it, from the server, which by then has
 //! everything this holder logged before it asked.
-use super::{Asked, Mount, Step, held, names::certain, route::Subject};
+use super::{
+    Asked, Mount, Step, held,
+    names::certain,
+    route::{Named, Subject},
+};
 use crate::{
     mount::{Served, rule},
     nfs,
@@ -63,11 +67,7 @@ impl Mount {
     }
 
     pub(in crate::mount) fn holding_in(&self, state: &State, node: NodeId) -> Option<GrantId> {
-        let named = self.object_named(state, node);
-        match named.names.first() {
-            Some(chain) => super::route::grant_over(state, chain),
-            None => named.opened,
-        }
+        holding_of(state, &self.object_named(state, node))
     }
 
     /// Wait until the server has what was logged before this call first asked,
@@ -316,6 +316,14 @@ impl Mount {
             Some(node) => Ok(node),
             None => Err(self.ask_again(unique)),
         }
+    }
+}
+
+/// [`Mount::holding_in`] of an object already named.
+pub(super) fn holding_of(state: &State, named: &Named) -> Option<GrantId> {
+    match named.names.first() {
+        Some(chain) => super::route::grant_over(state, chain),
+        None => named.opened,
     }
 }
 

@@ -21,8 +21,9 @@
 //! * the successor of a dead worker says [`Event::Unanswered`] with the
 //!   requests that have no answer: the others are over;
 //! * it names every lock it takes with an `id` it has not used before;
-//! * it lends the guest kernel no name or attribute for longer than `lend`,
-//!   none past `until`, and drops its cache of a node with the grant;
+//! * it lends the guest kernel a name or attribute only if [`lend`] says so,
+//!   for at most half of the holder's `lend`, none past `until`, and drops its
+//!   cache of a node with the grant;
 //! * [`Clock::now`] advances while the holder runs, and
 //!   [`Clock::generation`] changes whenever the holder may have been stopped,
 //!   restored or copied, before any program runs again. It reads both before
@@ -62,7 +63,9 @@
 //!   is waited for ([`Event::Drained`]); every grant with none of its changes
 //!   unsent, its opens and
 //!   locks adopted, none of its locks still local, and every name lent under
-//!   it run out;
+//!   it run out: the last one, or the grant's own start, is `lend` ago;
+//! * nothing is lent under a grant that is being taken back, so one that is
+//!   idle goes back at once;
 //! * a grant refused while a lock is listed makes the holder lost;
 //! * a grant's room for opens limits those held at once: an open takes a place
 //!   and [`Event::Closed`] gives it back, and a successor counts them again
@@ -113,7 +116,10 @@ pub use room::may_ask;
 #[cfg(verus_keep_ghost)]
 pub use room::{askable, held_under};
 
+pub use grants::lend;
 use grants::{adopted, counted, drained, give_back, granted, recall, refused, renewed, roomed};
+#[cfg(verus_keep_ghost)]
+pub use grants::{lends_under, lent_now, lent_one, may_lend};
 use life::{cleared, expired, guest_restarted, rejoined, woke, worker_restarted};
 use locks::{crossed, ran, unanswered};
 use log::synced;
@@ -138,6 +144,10 @@ pub struct Held {
     pub room: Room,
     /// Opens held under it now.
     pub opens: u64,
+    /// The latest a name or attribute it answers for was lent to the guest
+    /// kernel ([`lend`]), and at first when it was taken, which covers what
+    /// was lent before. It goes back no sooner than [`Holder::lend`] after.
+    pub lent_at: Millis,
 }
 
 /// Why a holder began to give a grant back.
@@ -213,6 +223,7 @@ pub open spec fn same_held(new: Seq<Held>, old: Seq<Held>) -> bool {
             &&& (#[trigger] new[i]).number == old[i].number
             &&& new[i].node == old[i].node
             &&& new[i].adopted == old[i].adopted
+            &&& new[i].lent_at == old[i].lent_at
             &&& old[i].recalled is Some ==> new[i].recalled == old[i].recalled
             &&& old[i].drained ==> new[i].drained
         }
@@ -286,7 +297,8 @@ pub struct Holder {
     pub generation: u64,
     /// The length of the lease.
     pub lease: Millis,
-    /// The longest a name is lent to the guest kernel.
+    /// How long after the last name lent a grant may go, at least twice as
+    /// long as any is lent.
     pub lend: Millis,
     /// Answer alone only before then.
     pub until: Millis,
@@ -810,9 +822,13 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
         // under it has run out.
         event matches Event::GiveBack { number } ==> (result.1 is Release ==> exists|i: int|
             0 <= i < h.grants@.len() && (#[trigger] h.grants@[i]).number == number
-                && h.grants@[i].adopted && unwaited(h.grants@[i]) && (h.grants@[i].recalled matches Some(
-                at,
-            ) && at.0 + h.lend.0 <= clock.now.0)),
+                && h.grants@[i].adopted && unwaited(h.grants@[i]) && h.grants@[i].recalled is Some
+                && h.grants@[i].lent_at.0 + h.lend.0 <= clock.now.0),
+        // A successor cannot know what the worker before it lent last: it
+        // takes it that everything was, as it started.
+        event is WorkerRestarted && clock.generation == h.generation ==> result.0.grants@.len()
+            == h.grants@.len() && forall|i: int|
+            0 <= i < h.grants@.len() ==> (#[trigger] result.0.grants@[i]).lent_at.0 >= clock.now.0,
         // Once said, a recalled grant waits for no write back.
         event matches Event::Drained { number } ==> (clock.generation == h.generation ==> forall|
             i: int,
@@ -838,7 +854,8 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
                 (h, Tell::Done)
             } else {
                 let h = counted(h, number, upto, keeps);
-                (Holder { ids, times, ..granted(h, number, node, upto, sent, room) }, Tell::Done)
+                let h = granted(h, number, node, upto, sent, room, clock.now);
+                (Holder { ids, times, ..h }, Tell::Done)
             }
         },
         Event::Renewed { sent, generation } => if generation == h.generation {
@@ -887,7 +904,7 @@ pub fn step(h: Holder, event: Event, clock: Clock) -> (result: (Holder, Tell))
             (h, Tell::Done)
         },
         Event::Wanted { upto } => (call::wants(h, upto), Tell::Done),
-        Event::WorkerRestarted => (worker_restarted(h), Tell::Done),
+        Event::WorkerRestarted => (worker_restarted(h, clock.now), Tell::Done),
         Event::GuestRestarted { kept, boot } => (
             guest_restarted(h, kept, boot, clock.generation),
             Tell::Done,

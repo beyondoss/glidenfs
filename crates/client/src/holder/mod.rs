@@ -15,7 +15,7 @@ use crate::{
     ring::{self, Entry, Leaving, Located, Plan, Ring, Stamp},
 };
 use glidenfs_kernels::ownership::{
-    GrantId, NodeId, OwnerId, Position,
+    GrantId, Node, NodeId, OwnerId, Position,
     holder::{self, Answer, Call, Clock, Due, Event, Given, Holder, Kind, Saved, Tell, WriteBack},
 };
 use glidenfs_wire::{attr::Time, owner::Change};
@@ -325,6 +325,17 @@ impl Owned {
         say_given(given, self.holder.given);
         self.keep()?;
         Ok(tell)
+    }
+
+    /// Whether a name or attribute may be lent to the guest kernel now
+    /// ([`holder::lend`]). Nothing is kept for it: a successor takes every
+    /// name as lent when it starts.
+    pub fn lend(&mut self, names: &[Node], opened: Option<GrantId>, clock: Clock) -> bool {
+        let holder = std::mem::replace(&mut self.holder, placeholder());
+        let names = names.to_vec();
+        let (holder, lent) = holder::lend(holder, &names, opened, clock);
+        self.holder = holder;
+        lent
     }
 
     /// What is owed to the server.

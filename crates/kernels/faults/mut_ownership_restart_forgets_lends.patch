@@ -1,0 +1,17 @@
+A successor gives back at once what the dead worker had just lent.
+verus: refused
+tests: a_successor_waits_as_if_it_had_just_lent
+diff --git a/crates/kernels/src/ownership/holder/life.rs b/crates/kernels/src/ownership/holder/life.rs
+index 8a671541..8907b1fc 100644
+--- a/crates/kernels/src/ownership/holder/life.rs
++++ b/crates/kernels/src/ownership/holder/life.rs
+@@ -71,9 +71,6 @@ pub(super) fn worker_restarted(h: Holder, now: Millis) -> (result: Holder)
+     {
+         let ghost was = h.grants@;
+         let mut grant = h.grants.remove(i);
+-        if grant.lent_at.0 < now.0 {
+-            grant.lent_at = now;
+-        }
+         h.grants.insert(i, grant);
+         assert(h.grants@ =~= was.update(i as int, grant));
+         i += 1;

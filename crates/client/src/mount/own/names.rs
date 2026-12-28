@@ -5,6 +5,7 @@
 use super::{
     Asked, Mount, Owned, Reply, Step,
     change::{Appended, Said, now, object},
+    fill::holding_of,
     route::{About, Subject, grant_over},
 };
 use crate::{
@@ -52,15 +53,23 @@ impl Mount {
     /// unless the grant over it is still held and what is said of it was taken
     /// under that grant. A call that waited for the server may answer after the
     /// folder went back. `state` is the caller's lock, so the reply is made
-    /// from what was looked at.
-    fn lent(&self, state: &State, node: NodeId) -> Duration {
-        let held = self.holding_in(state, node);
+    /// from what was looked at. Every time given here but none is told to the
+    /// holder first: its grant goes back only when what was lent has run out.
+    fn lent(&self, state: &mut State, node: NodeId) -> Duration {
+        let named = self.object_named(state, node);
+        let held = holding_of(state, &named);
         if !held.is_some_and(|grant| state.tree.is_fresh(node, grant)) {
             return cache::valid(None);
         }
-        let now = self.owner.clock().now;
+        let clock = self.owner.clock();
         let until = state.owned.holder().until;
-        let Millis(left) = Millis(until.0.saturating_sub(now.0));
+        let Millis(left) = Millis(until.0.saturating_sub(clock.now.0));
+        if left == 0 {
+            return cache::valid(None);
+        }
+        if !state.owned.lend(&named.names, named.opened, clock) {
+            return cache::valid(None);
+        }
         cache::valid(Some(Duration::from_millis(left).min(LENT)))
     }
 
@@ -81,10 +90,11 @@ impl Mount {
     }
 
     fn attributes_of(&self, node: NodeId) -> Owned {
-        let state = self.owner.state();
+        let mut state = self.owner.state();
         let attr = state.tree.attr(node);
         let attr = attr.ok_or_else(|| Step::fail(Errno::STALE))?;
-        let reply = reply::attributes(self.lent(&state, node), &stat(&attr));
+        let shown = stat(&attr);
+        let reply = reply::attributes(self.lent(&mut state, node), &shown);
         Ok(Some(Reply::Data(reply.to_vec())))
     }
 

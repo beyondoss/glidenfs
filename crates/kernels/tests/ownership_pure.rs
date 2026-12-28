@@ -1406,3 +1406,128 @@ fn a_top_up_is_bounded_by_what_is_free_and_skips_a_grant_wanted_back() {
     assert_eq!(left(&Vec::new(), plenty), Some(SHARE.blocks));
     assert_eq!(left(&vec![GrantId(1)], free), Some(10));
 }
+
+/// A clock in the generation a new holder knows.
+fn time(now: u64) -> Clock {
+    Clock {
+        now: Millis(now),
+        generation: 0,
+    }
+}
+
+/// `holder` granted the folder `nodes` ends in, as `number`, at `now`.
+fn taking(holder: holder::Holder, number: u64, nodes: &[u64], now: u64) -> holder::Holder {
+    let event = Event::Granted {
+        number: GrantId(number),
+        node: chain(nodes),
+        upto: Position(0),
+        sent: Millis(now),
+        generation: 0,
+        ids: u32::MAX,
+        times: holder::Times {
+            oldest: i64::MIN,
+            newest: i64::MAX,
+        },
+        keeps: 0,
+        room: Room {
+            opens: 8,
+            locks: 8,
+            blocks: 8,
+            inodes: 8,
+        },
+    };
+    step(holder, event, time(now)).0
+}
+
+/// Recalled at `now` with nothing left to send, and the server has its opens.
+fn taken_back_at(holder: holder::Holder, number: u64, now: u64) -> holder::Holder {
+    let number = GrantId(number);
+    let (holder, _) = step(holder, Event::Recalled { number }, time(now));
+    step(holder, Event::Adopted { number }, time(now)).0
+}
+
+/// Lend the object with the one name `nodes`.
+fn lending(holder: holder::Holder, nodes: &[u64], now: u64) -> (holder::Holder, bool) {
+    holder::lend(holder, &vec![chain(nodes)], None, time(now))
+}
+
+#[test]
+fn an_idle_holder_gives_a_grant_back_as_it_is_recalled() {
+    let holder = taking(Holder::new(LEASE, LEND, 8, 8, Boot(1)), 1, &[1], 0);
+    let (holder, lent) = lending(holder, &[1, 2], 100);
+    assert!(lent);
+    let at = 100 + 2 * LEND.0;
+    let holder = taken_back_at(holder, 1, at);
+    let number = GrantId(1);
+    assert_eq!(holder::due(&holder, time(at)), [Due::GiveBack { number }]);
+    let (_, tell) = step(holder, Event::GiveBack { number }, time(at));
+    assert_eq!(tell, holder::Tell::Release { number });
+}
+
+#[test]
+fn a_name_lent_before_the_recall_holds_the_grant() {
+    let holder = taking(Holder::new(LEASE, LEND, 8, 8, Boot(1)), 1, &[1], 0);
+    let lent_at = 2 * LEND.0;
+    let (holder, lent) = lending(holder, &[1, 2], lent_at);
+    assert!(lent);
+    let holder = taken_back_at(holder, 1, lent_at + 100);
+    let number = GrantId(1);
+    let back = lent_at + LEND.0;
+    assert_eq!(holder::due(&holder, time(back - 1)), []);
+    assert_eq!(
+        holder::next_due(&holder, time(lent_at + 100)),
+        Some(Millis(back))
+    );
+    let (holder, tell) = step(holder, Event::GiveBack { number }, time(back - 1));
+    assert_eq!(tell, holder::Tell::Done);
+    let (_, tell) = step(holder, Event::GiveBack { number }, time(back));
+    assert_eq!(tell, holder::Tell::Release { number });
+}
+
+/// Something may have been lent of what the grant covers before it was taken.
+#[test]
+fn a_new_grant_waits_out_what_was_lent_before_it() {
+    let taken = 2 * LEND.0;
+    let holder = taking(Holder::new(LEASE, LEND, 8, 8, Boot(1)), 1, &[1], taken);
+    let holder = taken_back_at(holder, 1, taken);
+    let number = GrantId(1);
+    let (_, tell) = step(holder, Event::GiveBack { number }, time(taken + LEND.0 - 1));
+    assert_eq!(tell, holder::Tell::Done);
+}
+
+#[test]
+fn nothing_is_lent_under_a_grant_going_back_or_under_none() {
+    let holder = taking(Holder::new(LEASE, LEND, 8, 8, Boot(1)), 1, &[1], 0);
+    let holder = taking(holder, 2, &[3], 0);
+    let (holder, lent) = lending(holder, &[9], 1);
+    assert!(!lent, "not held");
+    // A file with a name in each folder holds both back.
+    let now = 2 * LEND.0;
+    let names = vec![chain(&[1, 5]), chain(&[3, 5])];
+    let (holder, lent) = holder::lend(holder, &names, None, time(now));
+    assert!(lent);
+    assert!(holder.grants.iter().all(|g| g.lent_at == Millis(now)));
+    let holder = taken_back_at(holder, 2, now);
+    let (after, lent) = holder::lend(holder.clone(), &names, None, time(now + 1));
+    assert!(!lent);
+    assert_eq!(after, holder);
+    // Nor a file left with no name, opened under it.
+    let (_, lent) = holder::lend(holder.clone(), &Vec::new(), Some(GrantId(2)), time(now + 1));
+    assert!(!lent);
+    let (_, lent) = holder::lend(holder, &Vec::new(), Some(GrantId(1)), time(now + 1));
+    assert!(lent);
+}
+
+/// What the dead worker lent last is not kept.
+#[test]
+fn a_successor_waits_as_if_it_had_just_lent() {
+    let holder = taking(Holder::new(LEASE, LEND, 8, 8, Boot(1)), 1, &[1], 0);
+    let now = 2 * LEND.0;
+    let (holder, _) = step(holder, Event::WorkerRestarted, time(now));
+    let holder = taken_back_at(holder, 1, now);
+    let number = GrantId(1);
+    let (holder, tell) = step(holder, Event::GiveBack { number }, time(now + LEND.0 - 1));
+    assert_eq!(tell, holder::Tell::Done);
+    let (_, tell) = step(holder, Event::GiveBack { number }, time(now + LEND.0));
+    assert_eq!(tell, holder::Tell::Release { number });
+}

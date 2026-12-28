@@ -1,0 +1,15 @@
+A name is lent and the grant does not learn of it.
+verus: refused
+tests: a_name_lent_before_the_recall_holds_the_grant scenarios::lent_names
+diff --git a/crates/kernels/src/ownership/holder/grants.rs b/crates/kernels/src/ownership/holder/grants.rs
+index 87bff1e9..555e4410 100644
+--- a/crates/kernels/src/ownership/holder/grants.rs
++++ b/crates/kernels/src/ownership/holder/grants.rs
+@@ -586,7 +586,6 @@ pub fn lend(h: Holder, names: &Vec<Node>, opened: Option<GrantId>, clock: Clock)
+         if answers_for(&h.grants[i], names, opened) && h.grants[i].lent_at.0 < now.0 {
+             let ghost was = h.grants@;
+             let mut grant = h.grants.remove(i);
+-            grant.lent_at = now;
+             h.grants.insert(i, grant);
+             assert(h.grants@ =~= was.update(i as int, grant));
+         }

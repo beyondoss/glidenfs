@@ -1198,6 +1198,13 @@ impl World {
         if s.lend == 0 {
             return;
         }
+        let names = World::told(s, at).0;
+        let clock = self.clock(h);
+        let (next, lent) = holder::lend(self.holders[h].h.clone(), &names, None, clock);
+        if !lent {
+            return;
+        }
+        self.holders[h].h = next;
         let file = self.file(at);
         let until = (self.clock(h).now.0 + s.lend).min(self.holders[h].h.until.0);
         self.holders[h].lent.insert(file, until);

@@ -62,6 +62,17 @@ pub(super) fn after(attr: Attr, role: Role, change: &Change<'_>, time: Time) -> 
     attr
 }
 
+/// The attributes of an object a rename at `time` took a name from: the one
+/// it replaced. A folder has one name, so nothing names it.
+pub(super) fn replaced(attr: Attr, time: Time) -> Attr {
+    let mut attr = touched(attr, time);
+    attr.links = match attr.kind {
+        FileType::Directory => 0,
+        _ => attr.links.saturating_sub(1),
+    };
+    attr
+}
+
 /// What is shown of the atime after the server, holding what `attr` says, has
 /// read the file. Its `relatime` leaves it after the last change of the data
 /// and the attributes; no later time is certain, and one later than the

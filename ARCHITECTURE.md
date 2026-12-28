@@ -2225,7 +2225,10 @@ HELLO is said again on the next.
 is a crossing: the holder first gives back its own grants over both ends, holds
 local calls on those names, and sends it after its log. A grant is given back once its opens and locks are adopted, nothing
 under it is unsaved, no running crossing is under it, and 500 ms have passed
-since it was recalled. A give-back is owed only then, so the sender is never
+since a name or attribute it answers for was last lent to the guest kernel (or
+since the grant was taken). Nothing is lent under a grant going back, so an
+idle holder gives back at once. The time is not kept: a successor takes it that
+everything was lent as it started. A give-back is owed only then, so the sender is never
 given one the kernel refuses; the crossing that ends, the lock that is let go
 and a call that itself took a grant back each wake it.
 
@@ -2236,7 +2239,8 @@ sent goes with a later step, at the latest the next second's.
 A put-off call waits 10 ms, twice as long after each answer, up to 1 s, or
 until the server's PROCEED, which makes every put-off call of the mount at
 once, one whose answer the PROCEED overtook included. So a mount that wants a
-lent folder waits the 500 ms and one round trip more.
+lent folder waits one round trip, and up to 500 ms more if its holder has just
+lent a name in it.
 
 **A crossing is named by the program's request number.** A request asked again
 finds its record, goes to the server with the same number and gets the answer
@@ -2256,7 +2260,9 @@ attributes, with LOOKUP only for an entry that comes without them; one caller
 lists a folder at a time, other folders beside it. A folder removed or renamed
 over while a program holds it has no link: its getattr is answered from the tree,
 for it has no name to be lent by and the server no longer has it. The guest kernel is trusted with a name or an attribute only if, at the
-reply, the grant over the node is still held and the node was taken under it.
+reply, the grant over the node is still held, the node was taken under it, and
+the holder has recorded the lend under every grant over a name of the node
+(none of them going back).
 
 **Nothing holds a lent folder while it waits for the server to be ready.** A
 request the server puts off ends its crossing and is made again as a new one,
