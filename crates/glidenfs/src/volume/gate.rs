@@ -515,7 +515,7 @@ impl Volume {
     }
 
     /// The folder `dir` and what `name` shows in it, if anything.
-    fn shown(
+    fn looked_up(
         &self,
         core: &Core,
         dir: ObjectId,
@@ -538,7 +538,7 @@ impl Volume {
 
     /// The inode of the folder `name` shows in `dir`, if it shows one.
     fn folder_shown(&self, core: &Core, dir: ObjectId, name: &[u8]) -> Result<Option<u64>> {
-        let Some((_, file)) = self.shown(core, dir, name)? else {
+        let Some((_, file)) = self.looked_up(core, dir, name)? else {
             return Ok(None);
         };
         let metadata = Self::metadata(&file)?;
@@ -553,7 +553,7 @@ impl Volume {
         dir: ObjectId,
         name: &[u8],
     ) -> Result<Option<(ObjectId, Node, bool)>> {
-        let Some((folder, file)) = self.shown(core, dir, name)? else {
+        let Some((folder, file)) = self.looked_up(core, dir, name)? else {
             return Ok(None);
         };
         let metadata = Self::metadata(&file)?;
