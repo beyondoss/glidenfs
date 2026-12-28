@@ -1,0 +1,15 @@
+A holder takes set-ID bits from regular files only, so a chown leaves a FIFO's and a socket's.
+lent: setid
+diff --git a/crates/client/src/mount/own/names.rs b/crates/client/src/mount/own/names.rs
+index 7d5d67c4..8bef0b54 100644
+--- a/crates/client/src/mount/own/names.rs
++++ b/crates/client/src/mount/own/names.rs
+@@ -540,7 +540,7 @@ fn set_of(
+     if changes.kill
+         && set.mode.is_none()
+         // As `chown_common`: a FIFO or a socket loses them too.
+-        && attr.kind != FileType::Directory
++        && attr.kind == FileType::Regular
+         && attr.mode & SET_ID != 0
+     {
+         let clear = SetId::Clear {
