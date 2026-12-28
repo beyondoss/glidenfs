@@ -191,7 +191,7 @@ impl Mount {
         handle: Handle,
     ) -> Result<Option<u32>, Step> {
         let attr = self.client.getattr(asked.caller.cred(), &handle.0)?;
-        if attr.kind != FileType::Regular || attr.mode & SET_ID == 0 {
+        if attr.kind == FileType::Directory || attr.mode & SET_ID == 0 {
             return Ok(None);
         }
         let member = asked.caller.keeps_group_id(attr.gid);

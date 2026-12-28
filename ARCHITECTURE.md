@@ -489,7 +489,8 @@ holder's log: the server is in no group of the volume's, and the holder has
 already decided, by its program's groups, who keeps the bit.
 So is a write or truncation from that log: the holder has logged, as a change of
 mode, the set-ID bits it takes, which its kernel asks only for a program
-without `CAP_FSETID`. The client's kernel is told to keep no attributes of a
+without `CAP_FSETID`. A change of owner or group takes them from anything
+but a folder, FIFOs and sockets too, as Linux does. The client's kernel is told to keep no attributes of a
 file with such a bit: after a WRITE it holds only size and times to be old, and
 would answer `statx` for the mode alone with the old bits.
 
