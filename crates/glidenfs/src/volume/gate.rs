@@ -549,7 +549,9 @@ impl Volume {
         if !Self::metadata(&pin)?.is_dir() {
             return Err(NOTDIR);
         }
-        self.climb_chain(&pin)
+        let climbed = self.climb_chain(&pin)?;
+        // Read after the climb. One removed later is refused as a move.
+        Ok(parents::folder(Self::metadata(&pin)?.nlink(), climbed))
     }
 
     /// The chains of `objects`; empty for one that cannot be placed.

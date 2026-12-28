@@ -2320,6 +2320,13 @@ alone: the client takes its own chain of the handle it asked with and requires
 every fileid down to the lent folder to agree. A grant of no folder it knows is
 given back at once, as one recalled that is not held.
 
+A removed folder is lent to nobody
+([`parents::folder`](crates/kernels/src/ownership/parents.rs)). While the server
+has one open, its handle still resolves and `..` still leads to where it was. A
+grant over it would cover nothing: no listing finds it, so it cannot be given
+back by name, and whoever still asks for the folder by its handle would wait for
+that grant until the owner ends.
+
 **The small kernels.** [`redo`](crates/kernels/src/ownership/redo.rs): where a
 batch of name entries ends, and where a holder's repeat stands after a restart
 and what it does with each;

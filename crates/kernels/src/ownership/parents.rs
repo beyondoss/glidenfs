@@ -224,6 +224,22 @@ pub fn touched(links: u64, remembered: Option<Node>) -> (result: Node)
     }
 }
 
+/// Where the folder a handle names lies, from its count of names, read after
+/// the chain was climbed, and that chain. A folder removed while somebody
+/// still has it open climbs `..` to where it was, and lies nowhere: a grant
+/// over it would cover nothing, and its holder could not give it back.
+pub fn folder(links: u64, climbed: Node) -> (result: Node)
+    ensures
+        links > 0 ==> result == climbed,
+        links == 0 ==> result@.len() == 0,
+{
+    if links == 0 {
+        Vec::new()
+    } else {
+        climbed
+    }
+}
+
 /// The stamps of the latest changes of names that may have made a chain wrong.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Since {

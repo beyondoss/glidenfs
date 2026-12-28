@@ -1,0 +1,19 @@
+A folder removed while held open is placed where it was, and lent with no name.
+verus: refused
+tests: scenarios::a_removed_folder_is_not_lent
+server: nfs::tests::owners::gone::a_removed_folder_is_not_lent
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -233,11 +233,7 @@
+         links > 0 ==> result == climbed,
+         links == 0 ==> result@.len() == 0,
+ {
+-    if links == 0 {
+-        Vec::new()
+-    } else {
+-        climbed
+-    }
++    climbed
+ }
+ 
+ /// The stamps of the latest changes of names that may have made a chain wrong.

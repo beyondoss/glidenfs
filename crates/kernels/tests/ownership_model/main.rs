@@ -726,7 +726,10 @@ fn served(m: &Owned, w: &World) -> bool {
             && !side.h.lost
             && side.blocked.is_none()
             && side.asked > 0
-            && !m.0.asks[h].is_empty()
+            // A folder with no name is never lent again.
+            && m.0.asks[h]
+                .iter()
+                .any(|&at| !(w.vanished && m.0.vanishes == Some(at)))
             && side.h.seen.0 > 0
             && side.h.grants.is_empty()
             && w.waiting.is_none()
@@ -818,6 +821,17 @@ impl Model for Owned {
         }
         if self.0.raced && !w.swapped {
             out.push(Action::Swap);
+        }
+        // Removing a lent folder waits for the grant.
+        if let Some(at) = self.0.vanishes
+            && !w.vanished
+            && !w
+                .server
+                .grants
+                .iter()
+                .any(|g| at.node().starts_with(&g.node))
+        {
+            out.push(Action::Vanish);
         }
         if w.delegated.is_some() || w.plain_locked {
             out.push(Action::Done);
@@ -955,6 +969,7 @@ impl Model for Owned {
                         .is_some_and(|at| w.server.grants.iter().any(|g| g.node == at.node()))
             }),
             Property::sometimes(RACED, |_, w: &World| w.again),
+            Property::sometimes(VANISHED, |_, w: &World| w.asked_vanished),
             Property::sometimes(REMOUNTED, |_, w: &World| {
                 let side = &w.holders[0];
                 side.mount > 1 && side.h.base.0 > 0 && !side.h.rejoining
@@ -1072,6 +1087,7 @@ const REVOKED: &str = "a lock is revoked";
 const ALONE: &str = "a lock is held without the server";
 const HANDED: &str = "a local lock is taken at the server on recall";
 const RACED: &str = "a move reads its name again";
+const VANISHED: &str = "a folder with no name is asked for";
 const RUNS_SWAPPED: &str = "a move runs on a name that shows another folder";
 const ASIDE: &str = "the folder beside the touched file is lent again";
 const ACROSS: &str = "a file not under it is renamed while its owner holds a folder";

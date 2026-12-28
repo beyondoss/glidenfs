@@ -11,7 +11,7 @@ use glidenfs_kernels::ownership::{
     forgets,
     holder::{self, Answer, Call, Due, Kind, Mounted, Saved, Tell, WriteBack},
     is_covered, keeps_left, may_keep,
-    parents::{Indexed, Since, answer, places, running_at},
+    parents::{self, Indexed, Since, answer, places, running_at},
     redo::{self, Batch, Class, Mark, Redo, Replay},
     server::{self, Reply},
     window::{self, Naming},
@@ -131,6 +131,7 @@ impl World {
             }
             Action::Try(indexes) => w.plain(s, indexes),
             Action::Swap => w.swap(),
+            Action::Vanish => w.vanished = true,
             Action::Renamed => w.renamed = true,
             Action::Moved => {
                 let at = w.moving.take()?;
@@ -2028,11 +2029,15 @@ impl World {
         if self.plain_locked || self.lock.is_some_and(|by| by != h) {
             held.extend(World::names(s, At::F).0);
         }
+        // Placed as the server places the folder a handle names.
+        let gone = self.vanished && s.vanishes == Some(at);
+        self.asked_vanished |= gone;
+        let chain = parents::folder(u64::from(!gone), at.node());
         let event = server::Event::Grant {
             owner: oid(owner),
             principal: Principal(h as u64),
             boot: Boot(boot),
-            chain: at.node(),
+            chain,
             busy,
             held,
             moving,
@@ -2048,6 +2053,9 @@ impl World {
         let held = self.owns(owner);
         let reply = self.serve(event);
         self.not_under_a_move(at, &reply);
+        if gone && matches!(reply, Reply::Granted { .. }) {
+            self.broken = Some("a folder with no name was lent");
+        }
         if h == 0 && s.aside == Some(at) && !held && !matches!(reply, Reply::Granted { .. }) {
             self.broken = Some("the folder beside was not lent at once");
         }

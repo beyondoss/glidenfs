@@ -190,6 +190,9 @@ pub struct Scenario {
     pub raced: bool,
     /// The plain client makes its requests again and again.
     pub again: bool,
+    /// A folder that is removed, once, while nothing is lent over it. A
+    /// holder's handle of it still names it at the server, which has it open.
+    pub vanishes: Option<At>,
     /// A folder of holder 0's that nobody else touches: it is lent whenever
     /// holder 0 holds nothing and asks for it.
     pub aside: Option<At>,
@@ -264,6 +267,7 @@ pub const NOTHING: Scenario = Scenario {
     long_moves: false,
     raced: false,
     again: false,
+    vanishes: None,
     aside: None,
     pending: false,
     opens_room: 100,
@@ -620,6 +624,10 @@ pub struct World {
     pub placed: Option<(bool, u8)>,
     /// Requests that took a name and have ended.
     pub names_ended: u8,
+    /// [`Scenario::vanishes`] has no name any more.
+    pub vanished: bool,
+    /// A GRANT for it was asked after that.
+    pub asked_vanished: bool,
     /// The name the plain client moves shows `E`.
     pub swapped: bool,
     /// A move was told to read its name again.
@@ -703,6 +711,8 @@ pub struct World {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Action {
     Ask(usize, At),
+    /// [`Scenario::vanishes`] is removed.
+    Vanish,
     Write(usize, At),
     /// A program stores into a mapping of a file.
     Store(usize, At),
@@ -882,6 +892,8 @@ impl World {
             renamed: false,
             placed: None,
             names_ended: 0,
+            vanished: false,
+            asked_vanished: false,
             swapped: false,
             again: false,
             known: true,

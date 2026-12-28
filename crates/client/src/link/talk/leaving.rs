@@ -10,7 +10,7 @@
 //! that carries the id living on, and everyone who wants those folders would
 //! wait for good. The holder is already the next owner's, so nothing heard here
 //! is for it.
-use super::{Answer, Asked, Greeting, Purpose, Talk, answer, coded, wire};
+use super::{Answer, Asked, Greeting, Purpose, Talk, answer, coded, stale_release, wire};
 use crate::{
     link::{Ended, Host},
     owner::Owner,
@@ -134,7 +134,12 @@ impl Talk {
                 self.on.released_out.remove(&number);
                 match answer::<Released>(results)? {
                     // A failed owner keeps nothing, and a stale grant is gone.
-                    Answer::Done(_) | Answer::Failed { .. } | Answer::Refused(STALE) => {
+                    answered @ (Answer::Done(_)
+                    | Answer::Failed { .. }
+                    | Answer::Refused(STALE)) => {
+                        if matches!(answered, Answer::Refused(_)) {
+                            stale_release(number);
+                        }
                         self.releasing.remove(&number);
                     }
                     Answer::Refused(status) => self.refused("RELEASE", status, now),

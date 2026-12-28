@@ -938,6 +938,20 @@ fn a_name_that_changes_under_a_move() {
     check(scenario, &[RACED, RUNS_SWAPPED]);
 }
 
+/// A folder is removed while a holder is about to ask for it, or has asked,
+/// and the server still has it open: it is not lent.
+#[test]
+fn a_removed_folder_is_not_lent() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        vanishes: Some(At::E),
+        asked: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[VANISHED]);
+}
+
 /// Files deleted while open, one place to keep them: the next delete goes to
 /// the server, a close gives the place back, and the grant goes back with one
 /// kept.

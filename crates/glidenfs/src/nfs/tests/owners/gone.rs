@@ -150,3 +150,23 @@ fn a_grant_whose_folder_is_gone_is_given_back() -> Result<()> {
     );
     Ok(())
 }
+
+/// A folder removed while something on the server still has it open is still
+/// named by its handle, and `..` still leads to where it was. Lending it would
+/// give a grant over nothing, which its holder could not give back.
+#[test]
+fn a_removed_folder_is_not_lent() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut holder = owner(&fixture, &Arc::default())?;
+    let handle = fixture.lent_handle()?;
+    let open = std::fs::File::open(fixture.root.join("lent")).map_err(|_| BAD_STATE)?;
+    std::fs::remove_dir(fixture.root.join("lent")).map_err(|_| BAD_STATE)?;
+
+    assert!(fixture.grant_handle(&mut holder, &handle)?.is_none());
+    drop(open);
+
+    // The one made in its place is lent.
+    std::fs::create_dir(fixture.root.join("lent")).map_err(|_| BAD_STATE)?;
+    assert!(fixture.grant(&mut holder)?.is_some());
+    Ok(())
+}
