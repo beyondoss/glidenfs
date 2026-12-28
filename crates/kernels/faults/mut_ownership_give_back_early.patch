@@ -1,6 +1,6 @@
 A grant goes back while a name lent under it may still be used.
 verus: refused
-tests: a_name_lent_before_the_recall_holds_the_grant a_new_grant_waits_out_what_was_lent_before_it lent_names
+tests: a_name_lent_before_the_recall_holds_the_grant a_new_grant_waits_out_what_was_lent_before_it scenarios::lent_names
 diff --git a/crates/kernels/src/ownership/holder/due.rs b/crates/kernels/src/ownership/holder/due.rs
 index cf83675f..cc35fe95 100644
 --- a/crates/kernels/src/ownership/holder/due.rs

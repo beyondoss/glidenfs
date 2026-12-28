@@ -1,6 +1,6 @@
 A name is lent and the grant does not learn of it.
 verus: refused
-tests: a_name_lent_before_the_recall_holds_the_grant lent_names
+tests: a_name_lent_before_the_recall_holds_the_grant scenarios::lent_names
 diff --git a/crates/kernels/src/ownership/holder/grants.rs b/crates/kernels/src/ownership/holder/grants.rs
 index 87bff1e9..555e4410 100644
 --- a/crates/kernels/src/ownership/holder/grants.rs
