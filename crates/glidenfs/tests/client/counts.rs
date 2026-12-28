@@ -32,6 +32,30 @@ pub(crate) fn logged(dir: &Path, mount: &str) -> io::Result<u64> {
     }
 }
 
+/// Count one reply of a worker of `mount`, and the `locks` its thread took
+/// since its reply before: while the file `takes-on` is there.
+#[allow(dead_code, reason = "the lent mount test writes it")]
+pub(crate) fn took(dir: &Path, mount: &str, locks: u64) {
+    if !dir.join("takes-on").exists() {
+        return;
+    }
+    for (name, count) in [("takes", locks), ("replies", 1)] {
+        let file = dir.join(format!("{name}-{mount}"));
+        let noted = OpenOptions::new().append(true).create(true).open(file);
+        let dots = vec![b'.'; usize::try_from(count).unwrap_or(0)];
+        if let Err(e) = noted.and_then(|mut file| file.write_all(&dots)) {
+            eprintln!("not counted: {e}");
+        }
+    }
+}
+
+/// The locks taken and the replies counted by [`took`] for `mount`.
+#[allow(dead_code, reason = "the lent mount test reads it")]
+pub(crate) fn takes(dir: &Path, mount: &str) -> io::Result<(u64, u64)> {
+    let count = |name: &str| fs::metadata(dir.join(format!("{name}-{mount}"))).map(|m| m.len());
+    Ok((count("takes")?, count("replies")?))
+}
+
 /// The APPLY answers and the plain changes of `mount` so far.
 pub(crate) fn read(dir: &Path, mount: &str) -> io::Result<(u64, u64)> {
     let count = |name: &str| match fs::metadata(dir.join(format!("{name}-{mount}"))) {

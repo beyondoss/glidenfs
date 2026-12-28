@@ -829,6 +829,7 @@ const SHARDS: [&[&str]; 4] = [
         "unplaced",
         "atime",
         "sparse",
+        "takes",
     ],
     &["stale", "silence", "locked", "names", "crossed", "handles"],
     &[
@@ -980,6 +981,7 @@ fn parent() -> io::Result<()> {
         "unplaced",
         "atime",
         "sparse",
+        "takes",
     ] {
         if wanted(phase) {
             rare::run(&dir, phase, server.id())?;

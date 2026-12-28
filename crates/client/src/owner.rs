@@ -357,6 +357,7 @@ impl Owner {
     }
 
     pub(crate) fn state(&self) -> MutexGuard<'_, State> {
+        probe::locked();
         lock(&self.state)
     }
 

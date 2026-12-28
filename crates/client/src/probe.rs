@@ -1,6 +1,6 @@
 //! The points between logging a change and answering it, for a test that kills
 //! the worker at each of them. Nothing watches them otherwise.
-use std::sync::OnceLock;
+use std::{cell::Cell, sync::OnceLock};
 
 /// Where a change is on its way from the log to its program.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,4 +47,17 @@ pub(crate) fn at(point: Point, unique: u64) {
     if let Some(watch) = WATCH.get() {
         watch(point, unique);
     }
+}
+
+thread_local!(static LOCKS: Cell<u64> = const { Cell::new(0) });
+
+/// The owner's lock is about to be taken by this thread.
+pub(crate) fn locked() {
+    LOCKS.set(LOCKS.get() + 1);
+}
+
+/// How often this thread has taken the owner's lock: what a request costs of
+/// the one lock every worker thread shares.
+pub fn locks() -> u64 {
+    LOCKS.get()
 }
