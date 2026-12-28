@@ -43,6 +43,9 @@ pub(crate) const ADDRESS: &str = "GLIDENFS_SYNCER";
 /// The file handle of the folder opened to be synced: no open of a program has
 /// it, so its release is known even by a successor.
 pub(crate) const HANDLE: u64 = u64::MAX;
+/// How often a wait that goes on looks again after only yielding, before it
+/// sleeps: a short sleep takes longer than it asks for.
+const YIELDS: u32 = 4;
 /// How often a wait that goes on is said.
 const SAID: Duration = Duration::from_secs(10);
 
@@ -204,6 +207,7 @@ impl Line {
 /// another [`SAID`] has gone by. A write that failed is answered: the program
 /// is told by its own `fsync` or `close`.
 pub(crate) fn written(mut long: impl FnMut()) -> io::Result<()> {
+    let mut yields = YIELDS;
     let mut pause = Duration::from_micros(100);
     let mut said = Instant::now();
     loop {
@@ -218,8 +222,13 @@ pub(crate) fn written(mut long: impl FnMut()) -> io::Result<()> {
             said = Instant::now();
             long();
         }
-        thread::sleep(pause);
-        pause = pause.saturating_mul(2).min(Duration::from_millis(10));
+        if let Some(left) = yields.checked_sub(1) {
+            yields = left;
+            thread::yield_now();
+        } else {
+            thread::sleep(pause);
+            pause = pause.saturating_mul(2).min(Duration::from_millis(10));
+        }
     }
 }
 

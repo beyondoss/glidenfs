@@ -6,7 +6,7 @@ use glidenfs_wire::{
     owner::{PROGRAM, VERSION},
     xdr::{Coded, Input, Malformed, Output},
 };
-use std::io::{self, Read};
+use std::io::{self, IoSlice, Read, Write};
 
 /// The record mark's last-fragment bit (RFC 5531 §11).
 const LAST: u32 = 1 << 31;
@@ -66,6 +66,30 @@ fn mark(mut out: Output) -> Coded<Vec<u8>> {
     let length = u32::try_from(out.0.len() - 4).map_err(|_| Malformed)?;
     out.patch(0, LAST | length)?;
     Ok(out.0)
+}
+
+/// Write `records`, in their order, in as few writes as the connection takes:
+/// one where there is room for all. `current` is asked before each write; once
+/// it is false nothing more leaves.
+pub(super) fn write(
+    to: &mut dyn Write,
+    records: &[Vec<u8>],
+    mut current: impl FnMut() -> bool,
+) -> io::Result<()> {
+    let mut slices: Vec<IoSlice<'_>> = records.iter().map(|r| IoSlice::new(r)).collect();
+    let mut left = slices.as_mut_slice();
+    while !left.is_empty() {
+        if !current() {
+            return Err(io::Error::other("restored with records unsent"));
+        }
+        match to.write_vectored(left) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut left, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Read one record, without its marks.
