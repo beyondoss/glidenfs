@@ -20,6 +20,10 @@ impl Probe {
 
 type Case = (&'static str, &'static str);
 
+/// In the pinned upstream inventory, but they offer GSS callback security and
+/// Kerberos is not supported, so no fixture runs them.
+const UNSUPPORTED: &[&str] = &["CSESS16", "CSESS16a"];
+
 fn lookup(id: &str) -> Option<(Case, Option<Probe>)> {
     inventory::LEDGER.lines().skip(1).find_map(|line| {
         let mut fields = line.split('\t');
@@ -62,6 +66,9 @@ pub(super) fn single(id: &str) -> Result<Case, String> {
 pub(super) fn route(id: &str) -> Result<String, String> {
     let all = inventory::load()?;
     let (case, probe) = lookup(id).ok_or_else(|| format!("unknown pinned case {id}"))?;
+    if UNSUPPORTED.contains(&id) {
+        return Err(format!("{id} needs Kerberos, which is not supported"));
+    }
     if let Some(mode) = probe {
         let name = match mode {
             Probe::Independent => "independent",
@@ -267,6 +274,10 @@ mod tests {
             let mut fields = line.split('\t');
             let id = fields.next().ok_or("missing id")?;
             let test = fields.next().ok_or("missing test")?;
+            if UNSUPPORTED.contains(&id) {
+                assert!(route(id).is_err());
+                continue;
+            }
             let route = route(id)?;
             let mut words = route.split_whitespace();
             let flag = words.next().ok_or("missing fixture")?.to_owned();
@@ -285,7 +296,7 @@ mod tests {
             assert_eq!(words.next(), None);
             *modes.entry(flag).or_insert(0usize) += 1;
         }
-        assert_eq!(modes.values().sum::<usize>(), 266);
+        assert_eq!(modes.values().sum::<usize>(), 266 - UNSUPPORTED.len());
         for (mode, n) in [
             ("--extended", 114),
             ("--conditional", 48),

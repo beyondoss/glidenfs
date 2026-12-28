@@ -423,7 +423,6 @@ target/debug/glidenfs-verify suite courtesy-cases COUR1
 target/debug/glidenfs-verify suite courtesy-cases COUR7
 target/debug/glidenfs-verify suite reboot-cases
 target/debug/glidenfs-verify suite callback-cases
-target/debug/glidenfs-verify suite callback-parameter-cases
 target/debug/glidenfs-verify suite binding-cases
 target/debug/glidenfs-verify suite tree-cases
 target/debug/glidenfs-verify suite cross-fs-cases
@@ -448,9 +447,11 @@ bash verify/pynfs.sh --case DELEG1 "$src" "$CANDIDATE_BIN"
 target/debug/glidenfs-verify suite compare-probe DELEG1 "$run/linux" "$run/second"
 ```
 
-The previous profiles cover 185 distinct IDs. The identity profile adds
+The previous profiles cover 183 distinct IDs. The identity profile adds
 11. The remaining 70 each have a standalone invocation in fresh paired
 guests with traffic recording. **Selection counts include failures**.
+CSESS16 and CSESS16a have no fixture: they offer GSS callback security, and
+Kerberos is not supported.
 For each of the five cases with a declared dependency, `--case` uses the
 pinned driver's `--force` to exercise the body independently. It cannot
 prove the dependency. Keep the original grouped CSESS6 result as well.
