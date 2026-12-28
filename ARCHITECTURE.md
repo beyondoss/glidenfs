@@ -2772,6 +2772,11 @@ data is written stable, and the kernel may trust no name or attribute. **In a
 lent folder** the answer comes from the tree and a change is an entry of the
 log, sent later by the link.
 
+**While any volume is mounted an idle CPU of the guest polls 200 us before it
+halts** ([`haltpoll.rs`](crates/client/src/haltpoll.rs)); the last unmount puts
+back what was there, and after a mount that died the next one does. A guest
+without the setting mounts as before.
+
 **Inode numbers are the server's**, so one file has one number in every
 sandbox and `stat` of a file changed elsewhere converges. The holder of a
 lent folder makes an object before the server has it, so it shows a number of

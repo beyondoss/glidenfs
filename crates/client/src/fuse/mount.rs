@@ -1,7 +1,7 @@
 //! The mount and what only the process holding it does: made once, kept while
 //! servers come and go, and its settings undone when it ends.
 use super::{Config, abi};
-use crate::{log, syncer::Mounted};
+use crate::{haltpoll, log, syncer::Mounted};
 use rustix::{
     io::Errno,
     mount::{MountFlags, UnmountFlags},
@@ -34,6 +34,8 @@ pub struct Device {
     pub(super) memory: OwnedFd,
     /// What the compaction setting was before [`attach`].
     compaction: Option<String>,
+    /// Halt polling raised, from [`attach`] until the drop.
+    _halt_poll: Option<haltpoll::Hold>,
     /// Where it is mounted: known to the process that mounted it only.
     pub(crate) mounted: Option<Mounted>,
 }
@@ -46,6 +48,7 @@ impl Device {
             fuse: rustix::io::dup(rustix::stdio::stdin())?,
             memory: rustix::io::dup(rustix::stdio::stdout())?,
             compaction: None,
+            _halt_poll: None,
             mounted: None,
         };
         rustix::stdio::dup2_stdout(rustix::stdio::stderr())?;
@@ -128,6 +131,7 @@ pub fn attach(target: &Path, config: Config) -> io::Result<Device> {
         fuse,
         memory,
         compaction: None,
+        _halt_poll: haltpoll::Paths::default().hold(),
         mounted: None,
     };
     device.compaction = stop_compaction();

@@ -1,0 +1,14 @@
+The last unmount leaves halt polling raised.
+client: haltpoll::tests::the_last_unmount_puts_back_what_was_there
+diff --git a/crates/client/src/haltpoll.rs b/crates/client/src/haltpoll.rs
+index 1dfcab73..b2021e8a 100644
+--- a/crates/client/src/haltpoll.rs
++++ b/crates/client/src/haltpoll.rs
+@@ -85,7 +85,6 @@ impl Paths {
+         held.unlock()?;
+         if alone(held)? {
+             let prior = self.state.join("prior");
+-            fs::write(&self.param, fs::read(&prior)?)?;
+             fs::remove_file(prior)?;
+         }
+         Ok(())
