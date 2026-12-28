@@ -149,8 +149,7 @@ fn staged_state_is_created_exclusively_and_its_descriptor_is_not_inherited() -> 
     assert_eq!(fs::read(scratch.0.join("state"))?, b"one");
 
     // A full volume has no inode to give: once both names are there, a save
-    // only exchanges them. A crash before the exchange leaves the old record,
-    // and a revocation renames the spare made for it.
+    // only exchanges them. A crash before the exchange leaves the old record.
     fs::remove_file(&temp)?;
     dir.replace("state", "state.tmp", b"second")?;
     let inodes = || -> std::io::Result<(u64, u64)> {
@@ -166,16 +165,6 @@ fn staged_state_is_created_exclusively_and_its_descriptor_is_not_inherited() -> 
     assert_eq!(fs::read(&temp)?, b"second");
     dir.stage("state", "state.tmp", b"cut")?;
     assert_eq!(fs::read(scratch.0.join("state"))?, b"3");
-
-    let marker = crate::volume::revocation::Directory::open(&scratch.0)?;
-    marker.provision()?;
-    let spare = fs::metadata(scratch.0.join(".glidenfs-revoked.spare"))?.ino();
-    marker.persist()?;
-    assert!(marker.revoked()?);
-    assert_eq!(
-        fs::metadata(scratch.0.join(".glidenfs-revoked"))?.ino(),
-        spare
-    );
     Ok(())
 }
 
@@ -369,56 +358,4 @@ fn a_fifo_in_place_of_the_key_is_refused_without_blocking() -> Result<()> {
         "the export did not refuse a FIFO key"
     );
     Ok(())
-}
-
-#[cfg(feature = "krb5i")]
-mod revocation {
-    use super::*;
-    use crate::server::revocation::Directory;
-
-    // The cutoff directory is a directory, and its volume subdirectory is
-    // one too: a regular file where `v000` belongs is refused, not accepted
-    // as the persistent volume it is not.
-    #[test]
-    fn the_cutoff_directory_and_its_volume_are_directories() -> Result<()> {
-        let scratch = Scratch::new()?;
-        let plain = scratch.0.join("plain");
-        private_file(&plain, b"x")?;
-        assert!(
-            Directory::open(&plain).is_err(),
-            "a file is no cutoff directory"
-        );
-        let dir = Directory::open(&scratch.0)?;
-        private_file(&scratch.0.join("v000"), b"x")?;
-        assert!(dir.require_local_volume().is_err(), "a file is no volume");
-        fs::remove_file(scratch.0.join("v000"))?;
-        fs::create_dir(scratch.0.join("v000"))?;
-        dir.require_local_volume()?;
-        Ok(())
-    }
-
-    // The marker is written through a descriptor opened for writing, that no
-    // child process inherits and that does not follow a link, and the cutoff
-    // it stands for is then durable.
-    #[test]
-    fn the_cutoff_marker_is_created_write_only_and_not_inherited() -> Result<()> {
-        let scratch = Scratch::new()?;
-        let dir = Directory::open(&scratch.0)?;
-        let seen = Held::default();
-        let sink = Rc::clone(&seen);
-        let _armed = seam::arm_site(move |site| {
-            if let Site::Marker(fd) = site {
-                inspect(fd, &sink);
-            }
-        });
-        dir.persist()?;
-        let (fd_flags, status_flags) = seen.take().ok_or(Errno::INVAL)?;
-        assert!(fd_flags.contains(FdFlags::CLOEXEC), "{fd_flags:?}");
-        assert!(
-            status_flags.contains(OFlags::WRONLY | OFlags::NOFOLLOW),
-            "{status_flags:?}"
-        );
-        assert!(dir.revoked()?);
-        Ok(())
-    }
 }

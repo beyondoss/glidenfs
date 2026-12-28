@@ -42,7 +42,6 @@ fn credentials_by_policy() {
     let plain = policy(false, None);
     let squash = policy(true, None);
     let forced = policy(false, Some(user(7, 8, &[9])));
-    let kerberos = Principal::Gss(b"host/a".to_vec());
     let rows = [
         (&plain, &PEER, sys(0, 0, &[0, 5]), Ok(user(0, 0, &[0, 5]))),
         (
@@ -66,8 +65,7 @@ fn credentials_by_policy() {
             Ok(user(NOBODY, NOBODY, &[])),
         ),
         (&forced, &PEER, sys(0, 0, &[1]), Ok(user(7, 8, &[9]))),
-        (&forced, &kerberos, Wire::Anonymous, Ok(user(7, 8, &[9]))),
-        (&plain, &kerberos, sys(1, 1, &[]), Err(Refusal::NeedsForced)),
+        (&forced, &PEER, Wire::Anonymous, Ok(user(7, 8, &[9]))),
     ];
     for (policy, principal, wire, want) in rows {
         assert_eq!(
@@ -213,7 +211,6 @@ fn source_ports_below_1024() {
     for (policy, flavor, port, admitted) in [
         (PortPolicy::Privileged, Flavor::Sys, 1023, true),
         (PortPolicy::Privileged, Flavor::Sys, 1024, false),
-        (PortPolicy::Privileged, Flavor::Gss, 40_000, true),
         (PortPolicy::Any, Flavor::Sys, 40_000, true),
     ] {
         assert_eq!(

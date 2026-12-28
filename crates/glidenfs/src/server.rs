@@ -4,15 +4,12 @@ mod access;
 pub(crate) mod child;
 pub(crate) mod commands;
 mod confine;
-#[cfg(feature = "krb5i")]
-pub(crate) mod control;
 pub(crate) mod owned;
 mod setup;
 pub(crate) use setup::{Flags, Group, Setup, group, groups};
 #[cfg(test)]
 mod tests;
 use crate::identity;
-pub(crate) use crate::volume::revocation;
 use crate::{
     admission::{self, PreAuthSlot},
     export::Export,
@@ -21,7 +18,10 @@ use crate::{
 };
 pub(crate) use access::MOST_PEERS;
 use access::{Access, Admitted};
-use glidenfs_kernels::{admission::Principal, claim::port_admission};
+use glidenfs_kernels::{
+    admission::{Flavor, Principal},
+    claim::port_admission,
+};
 #[cfg(any(test, feature = "fixture"))]
 use std::ffi::OsString;
 use std::{
@@ -40,7 +40,7 @@ use std::{
 pub(crate) fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected [--recovery] (--krb5i SERVICE | --attested [--owners]) groups of ADDRESS PORT VOLUME_ROOT GRANT",
+        "expected [--recovery] --attested [--owners] groups of ADDRESS PORT VOLUME_ROOT GRANT",
     )
 }
 
@@ -91,47 +91,28 @@ struct Serving<'a> {
     woken: Option<&'a OwnedFd>,
 }
 
-/// What the thread that runs the listeners does once all of them are up.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Caller {
-    /// Serves the last listener itself: nothing else is asked of it, and a
-    /// process of one export then has no thread that only waits for another.
-    Serves,
-    /// Is kept by `started`, which reads the controller until `stop`.
-    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
-    Kept,
-}
-
 /// Run every listener until `stop`, then drain each export. Each has a thread
-/// of its own, but for the one `caller` serves. `started` runs once all of
+/// of its own, but for the last, which this one serves. `started` runs once all of
 /// them are listening.
 fn run_listeners(
-    mut listeners: Vec<(TcpListener, Option<Arc<Export>>, Access)>,
+    mut listeners: Vec<(TcpListener, Arc<Export>, Access)>,
     serving: &Serving<'_>,
-    caller: Caller,
     started: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let stop = serving.stop;
-    let mine = match caller {
-        Caller::Serves => listeners.pop(),
-        Caller::Kept => None,
-    };
+    let mine = listeners.pop();
     thread::scope(|scope| {
         // Also stop listeners started before a spawn or READY failure.
         let _stop = StopOnExit(stop);
-        let run = move |index, (listener, export, access): (_, Option<Arc<Export>>, _)| {
+        let run = move |index, (listener, export, access): (_, Arc<Export>, _)| {
             let _stop = StopOnExit(stop);
-            let result = listen(listener, export.as_deref(), &access, serving, index);
+            let result = listen(listener, &export, &access, serving, index);
             stop.store(true, Ordering::Release);
-            let drained = export.map_or(Ok(()), |export| export.drain());
+            let drained = export.drain();
             result.and(drained)
         };
         // Starts State's clock, so grace runs from here.
-        let tick = |export: &Option<Arc<Export>>| {
-            if let Some(export) = export {
-                export.core.tick();
-            }
-        };
+        let tick = |export: &Arc<Export>| export.core.tick();
         let mut workers = Vec::new();
         let others = listeners.len();
         for (index, one) in listeners.into_iter().enumerate() {
@@ -198,7 +179,6 @@ struct Refusals {
 /// whose calls are answered with the reason.
 struct Gate<'a> {
     access: &'a Access,
-    unauthenticated: &'a admission::PreAuth,
     sources: &'a admission::Sources,
     pool: &'a Arc<crate::pool::Pool>,
     index: usize,
@@ -220,7 +200,6 @@ enum Entry {
 /// What an admitted connection holds until its handler ends.
 struct Admission {
     principal: Option<Arc<Principal>>,
-    preauth: Option<PreAuthSlot>,
     source: admission::Slot<IpAddr>,
     permit: crate::pool::Permit,
 }
@@ -229,16 +208,15 @@ impl Gate<'_> {
     fn admit(&self, stream: &TcpStream, peer: SocketAddr, readers: &mut Readers<'_>) -> Entry {
         let principal = match self.access.admit(stream, peer) {
             Admitted::Refused => return Entry::Close,
-            Admitted::Pending => None,
             Admitted::As(who) => Some(who),
         };
         // AUTH_SYS calls are taken only from a source port below
         // 1024, which only a privileged process on the peer can bind, unless
         // the export switches it off. Asked after the grant: a stranger is
-        // told nothing. A listener speaks one flavor, so once per connection
+        // told nothing. Every call is AUTH_SYS, so once per connection
         // is once per call.
         if let Some(owned) = identity::owned()
-            && !port_admission(owned.ports, self.access.flavor(), peer.port())
+            && !port_admission(owned.ports, Flavor::Sys, peer.port())
         {
             self.refused.unprivileged.bump(
                 "unprivileged_source_ports_refused",
@@ -270,22 +248,12 @@ impl Gate<'_> {
                 return None;
             }
         }
-        // A Kerberos listener cannot know a peer before its first signed
-        // RPC. Such connections draw on a small pool of their own, and
-        // one address holds only a part of it, taken first.
-        let preauth = if matches!(self.access, Access::Principals) {
-            Some(self.unauthenticated.acquire(peer.ip())?)
-        } else {
-            None
-        };
         // One address cannot take the whole listener (Linux nconnect
-        // stays legal), whether it is a Kerberos client or an attested
-        // peer: a grant names up to 1,024 of them.
+        // stays legal): a grant names up to 1,024 of them.
         let source = self.sources.acquire(&peer.ip())?;
         let permit = self.pool.acquire(self.index)?;
         Some(Admission {
             principal,
-            preauth,
             source,
             permit,
         })
@@ -365,24 +333,24 @@ fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 /// before the export drains.
 fn listen(
     listener: TcpListener,
-    export: Option<&Export>,
+    export: &Export,
     access: &Access,
     serving: &Serving<'_>,
     index: usize,
 ) -> io::Result<()> {
     let capacity = &rpc::Capacity::new(serving.threads);
     thread::scope(|workers| {
-        let staff = export.map(|export| capacity.start(workers, export, serving.stop));
-        accept(listener, export, access, serving, staff.as_ref(), index)
+        let staff = capacity.start(workers, export, serving.stop);
+        accept(listener, export, access, serving, &staff, index)
     })
 }
 
 fn accept(
     listener: TcpListener,
-    export: Option<&Export>,
+    export: &Export,
     access: &Access,
     serving: &Serving<'_>,
-    staff: Option<&rpc::Staff<'_, '_>>,
+    staff: &rpc::Staff<'_, '_>,
     index: usize,
 ) -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags};
@@ -394,12 +362,10 @@ fn accept(
         ..
     } = *serving;
     listener.set_nonblocking(true)?;
-    let unauthenticated = admission::PreAuth::default();
     let sources = admission::sources();
     let denials = admission::PreAuth::named("port_denial_pool_full", "port_denial_source_full");
     let gate = Gate {
         access,
-        unauthenticated: &unauthenticated,
         sources: &sources,
         pool,
         index,
@@ -420,7 +386,7 @@ fn accept(
             .chain(woken.map(|fd| PollFd::new(fd, PollFlags::IN)))
             .collect();
         while !stop.load(Ordering::Acquire) {
-            expire_leases(export);
+            expire_leases(Some(export));
             // After the sweep, which takes the export's state locks: a
             // deadlocked export stops beating.
             beat();
@@ -430,10 +396,6 @@ fn accept(
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            // A revoked export has no staff: its connections close unread.
-            let Some(staff) = staff else {
-                continue;
-            };
             let admitted = match gate.admit(&stream, peer, &mut readers) {
                 Entry::Serve(admitted) => admitted,
                 Entry::Deny(slot) => {
@@ -442,7 +404,7 @@ fn accept(
                 }
                 Entry::Close => continue,
             };
-            let socket = Arc::new(Socket::new(stream, admitted.preauth.is_some()));
+            let socket = Arc::new(Socket::new(stream, false));
             readers.sockets.push(Arc::downgrade(&socket));
             spawned(
                 thread::Builder::new()
@@ -463,7 +425,6 @@ fn connection(
 ) {
     let Admission {
         principal,
-        preauth,
         permit,
         source,
     } = admitted;
@@ -473,7 +434,7 @@ fn connection(
         _permit: permit,
     };
     let _panic = StopOnPanic(stop);
-    if let Err(e) = handle(&held.socket, preauth, principal, staff)
+    if let Err(e) = handle(&held.socket, principal, staff)
         && e.kind() != io::ErrorKind::UnexpectedEof
     {
         if e.get_ref()
@@ -545,14 +506,13 @@ struct Held {
 
 fn handle(
     socket: &Arc<Socket>,
-    preauth: Option<PreAuthSlot>,
     principal: Option<Arc<Principal>>,
     staff: &rpc::Staff<'_, '_>,
 ) -> io::Result<()> {
     // Until the first signed RPC the connection runs on the pre-authentication
     // deadline, for writes as for reads; `rpc::tcp_connection` enforces it.
     socket.configure(rpc::IDLE)?;
-    rpc::tcp_connection(socket, preauth, principal, staff)
+    rpc::tcp_connection(socket, principal, staff)
 }
 
 #[cfg(feature = "fixture")]
@@ -694,11 +654,13 @@ mod admit_tests {
     fn the_registry_bounds_a_listener_and_a_socket_drops_before_its_permit() -> io::Result<()> {
         let live = one_socket()?;
         let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
-        let (unauthenticated, sources) = (admission::PreAuth::default(), admission::sources());
+        let sources = admission::sources();
         let denials = admission::PreAuth::default();
         let gate = Gate {
-            access: &Access::Principals,
-            unauthenticated: &unauthenticated,
+            access: &Access::Attested(glidenfs_kernels::admission::Grant::Attested {
+                path: 0,
+                peers: Vec::new(),
+            }),
             sources: &sources,
             pool: &pool,
             index: 0,

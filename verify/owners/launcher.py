@@ -73,12 +73,6 @@ theirs.close()
 try:
     expect("launcher-ready-export", f"READY {ip} 20491")
     expect("launcher-ready", "READY")
-    marker = os.path.join(second, "private/.glidenfs-revoked")
-    open(marker, "w").close()
-    refused = add()
-    check("launcher-add-revoked-is-refused",
-          refused.returncode != 0 and "revoked" in refused.stderr, refused.stderr)
-    os.remove(marker)
     added = add()
     check("launcher-add-owners", added.returncode == 0, added.stderr)
     expect("launcher-added-export-ready", f"READY {ip} 20493")

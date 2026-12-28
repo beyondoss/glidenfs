@@ -8,10 +8,9 @@ use super::super::commit_rows::lookup;
 use super::super::evidence::{CB_PROGRAM, OP_PUTROOTFH, Recorder, ops, setup, then};
 use super::super::*;
 use super::callbacks::{
-    CONN_BACK_CHAN, GSS_SVC_PRIVACY, Sec, callback_session_with, conflict,
-    create_session_offering_sec, directory, exhaust_slots, grant, session_id_of,
+    Sec, callback_session_with, conflict, directory, exhaust_slots, grant, session_id_of,
 };
-use super::{CSESS16, CSESS16A, DELEG5, DELEG6, DELEG7, DSESS9002, OP_RECLAIM_COMPLETE, Slot};
+use super::{DELEG5, DELEG6, DELEG7, DSESS9002, OP_RECLAIM_COMPLETE, Slot};
 use std::fs::File;
 use std::path::Path;
 
@@ -204,66 +203,4 @@ pub(crate) fn check(
     );
     rec.finish(dir)?;
     provoked
-}
-
-/// The handles pynfs `testCbSecParms` offers in its RPCSEC_GSS callback parameters.
-const GSS_FROM_SERVER: &[u8] = b"Handle from server";
-const GSS_FROM_CLIENT: &[u8] = b"Client handle";
-
-/// A fresh client's CREATE_SESSION offering `secs`, recorded as `step` for `rows`.
-fn offer(
-    rec: &mut Recorder<'_>,
-    nonce: u64,
-    (step, rows, secs): (&'static str, super::Rows<'_>, &[Sec<'_>]),
-) -> Result<()> {
-    let (client, serial) = setup(rec, nonce, &[])?;
-    let call = create_session_offering_sec((client, serial, CONN_BACK_CHAN), CB_PROGRAM, secs)?;
-    rec.call(step, rows, 1, &call)?;
-    Ok(())
-}
-
-/// RFC 8881 §18.36.3: CREATE_SESSION offering an RPCSEC_GSS callback handle the server does not hold is
-/// answered NFS4ERR_NOENT. Two fresh clients offer pynfs's two arrays: GSS in the middle and GSS last.
-pub(crate) fn check_parameters(
-    (mut stream, mut capture): (TcpStream, File),
-    case: &'static str,
-    nonce: u64,
-    (peer, build, dir): (Peer, &str, &Path),
-) -> Result<()> {
-    let mut rec = Recorder::new((&mut stream, &mut capture), case, peer, build);
-    let long = Sec::Sys {
-        stamp: 5,
-        machine: "Random machine name",
-        uid: 7,
-        gid: 11,
-        gids: &[13, 17, 19, 23, 29],
-    };
-    let short = Sec::Sys {
-        stamp: 5,
-        machine: "Random machine name",
-        uid: 7,
-        gid: 11,
-        gids: &[],
-    };
-    let gss = Sec::Gss {
-        service: GSS_SVC_PRIVACY,
-        from_server: GSS_FROM_SERVER,
-        from_client: GSS_FROM_CLIENT,
-    };
-    offer(
-        &mut rec,
-        nonce,
-        ("offered-gss-middle", &[CSESS16], &[Sec::None, long, gss]),
-    )?;
-    let gss = Sec::Gss {
-        service: GSS_SVC_PRIVACY,
-        from_server: GSS_FROM_SERVER,
-        from_client: GSS_FROM_CLIENT,
-    };
-    offer(
-        &mut rec,
-        nonce + 1,
-        ("offered-gss-last", &[CSESS16A], &[Sec::None, gss, short]),
-    )?;
-    rec.finish(dir)
 }

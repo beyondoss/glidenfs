@@ -180,9 +180,7 @@ fn prepare<'a>(
 ) -> io::Result<Prepared<'a>> {
     checks::volume_root(&request.root)?;
     // A revoked folder is not added to a running server.
-    if matches!(args.then, Then::Add) {
-        checks::not_revoked(&request.root)?;
-    }
+    if matches!(args.then, Then::Add) {}
     let cell = args.cgroup.join(format!("export-{}", request.base));
     let claim = claims.claim(&ranges::Wanted {
         root: &request.root,

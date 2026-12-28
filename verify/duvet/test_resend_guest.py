@@ -134,7 +134,7 @@ class ResendGuest(unittest.TestCase):
     def test_mutations(self):
         text = trace(True)
         for old, new in (("4000", "4010"), (KERNEL["image"], "d" * 64), (INIT, PROBE), (PROBE, INIT),
-                         ("sec=sys", "sec=krb5i"), ("PROBE_OK", "PROBE_FAILED"),
+                         ("sec=sys", "sec=none"), ("PROBE_OK", "PROBE_FAILED"),
                          ("entries-written: ", "entries-written: 1"),
                          ("res=65536", "res=65535"), ("offset=65536", "offset=0"),
                          ("dport=2049", "dport=80"), ("TCP_CLOSE_WAIT", "TCP_CLOSE"),

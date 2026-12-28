@@ -8,8 +8,8 @@ starts the same binary once per export. A group that does not check out, or a
 listener without a grant, starts nothing. Each process serves one export
 exactly as the sections below describe. It names itself `glidenfs`, which its
 connection readers keep and its `nfs-worker` threads replace. It gets its listener over stdin
-(`SCM_RIGHTS`), which then carries the controller's lines, and reports
-`READY`, a heartbeat and revocation answers on stdout. The supervisor keeps
+(`SCM_RIGHTS`), and reports
+`READY` and a heartbeat on stdout. The supervisor keeps
 its own copy of the listener, so a connection made while no process runs waits
 in the backlog instead of being refused.
 
@@ -32,7 +32,7 @@ refused ([`release.sh`](verify/owners/release.sh)).
 glidenfs-prepare --user UID:GID [--claims DIR] [--window IDS] --cgroup DIR \
     --export ADDRESS PORT VOLUME_ROOT GRANT BASE [--root-squash] [--any-port] \
         [--identity UID:GID[:GID,...]]... \
-    -- /PATH/glidenfs --cgroup DIR MEMORY_BYTES THREADS [--recovery] (--krb5i SERVICE | --attested)
+    -- /PATH/glidenfs --cgroup DIR MEMORY_BYTES THREADS [--recovery] --attested
 ```
 
 A fixture build (never released) also opens a `ROOT` named on its command line
@@ -45,8 +45,7 @@ it without root.
 root, mode 0700, every parent root's and writable by no one else, no symbolic
 link on the way. It holds, on its own mount, `v000`
 (the files clients see) and `private` (the private id 4294967294, closed to
-everyone else: the key, epoch, recovery records, revocation marker and Kerberos
-`keytab`). Any other layout is refused with one message; nothing converts one.
+everyone else: the key, epoch, recovery records). Any other layout is refused with one message; nothing converts one.
 The volume's owner makes a new one, as root:
 
 ```sh
@@ -58,7 +57,6 @@ chmod 600 ROOT/private/.glidenfs-key ROOT/private/.glidenfs-epoch
 chown -R 4294967294:4294967294 ROOT/private
 ```
 
-A Kerberos export also needs `ROOT/private/keytab` and an `--identity`.
 
 One server at a time has a tree: it holds an exclusive `flock` on `v000` and unlocks it
 when it stops, not only by closing its descriptor, since a process another thread is
@@ -77,9 +75,9 @@ take everything. Both parts are kept from them:
   clean stop saves about 200 bytes an open or lock, and when those do not fit
   the next start has a grace period instead.
 - **Inodes.** ext4 keeps no inode back. The first start makes every private
-  file (`.glidenfs-epoch`, `-clients` and `-state`, each with its `.tmp`, and
-  `.glidenfs-revoked.spare`), and none is removed after that: a save writes the
-  `.tmp` over and exchanges the two names, and a revocation renames the spare. A
+  file (`.glidenfs-epoch`, `-clients` and `-state`, each with its `.tmp`), and
+  none is removed after that: a save writes the
+  `.tmp` over and exchanges the two names. A
   volume that had no free inode before those files were made does not start,
   and the error names the file.
 
@@ -99,7 +97,7 @@ so it never serves without its limits. Use `--recovery`: without it a
 restarted export is a new server and its clients' handles go stale.
 
 stdout carries `READY` once every export serves or has been given up,
-`DOWN PORT` for one given up, and the revocation answers. stderr carries
+`DOWN PORT` for one given up. stderr carries
 every process's diagnostics, each prefixed `export PORT:`.
 
 ### What happens when something fails
@@ -119,7 +117,6 @@ start, restart, kill and give-up; a
 | Crash loop | Given up after 10 restarts in a row (5 if it never was ready): the listener closes and `DOWN PORT` is printed. Only a new supervisor starts it again. |
 | Partial start | The other exports serve; `READY` follows when each is serving or given up. If none serves, the server exits with an error. |
 | Shutdown during a restart | The pending restart is dropped; running processes drain. |
-| Revoked, process dies before answering | No process starts until the supervisor has written the marker. If it cannot, the export stays down and the answer is `REVOKE_FAILED`. |
 
 A process that has not become ready is never killed for being slow (the
 startup scan grows with the volume); it is reported every 30 s. A restart is a
@@ -157,7 +154,7 @@ Without it nothing below is read or written. An export is named
 | Line | Meaning |
 | --- | --- |
 | `ADD A P ROOT GRANT [restored] [resume=TOKEN] [squash] [any-port] [identity=..]` (in) | Start one more export, sent in one message with its four descriptors on a Unix socket (`glidenfs-prepare --add` writes it). `GRANT` is the whole peer list: what the launcher says at each `ADD` is the truth about who is allowed. No spaces in `ROOT`. |
-| `REFUSED ADD A P REASON` (out) | Nothing started: `exists` (the name or the folder is another's), `stopping`, `full`, `revoked`, `invalid` (stderr says why), `listen` (the address is taken). |
+| `REFUSED ADD A P REASON` (out) | Nothing started: `exists` (the name or the folder is another's), `stopping`, `full`, `invalid` (stderr says why), `listen` (the address is taken). |
 | `LISTEN A P` (in) | Optional: the launcher's own listening socket for the next `ADD` of `A P`, one descriptor sent with the line. See [a restart nobody waits for](#a-restart-nobody-waits-for). |
 | `REFUSED LISTEN A P` (out) | The descriptor is not a socket listening on exactly `A P`, or more wait than `SLOTS`; stderr says which. |
 | `STOP A P` (in) | End this export alone. |
@@ -177,7 +174,7 @@ the records this instance's clients wrote. If the server dies, the launcher
 says `restored` again until it has seen `READY`.
 
 `glidenfs-prepare --add`, with the launcher's end of the socket as its stdin,
-prepares a volume as at start and sends that `ADD`; it refuses a revoked one.
+prepares a volume as at start and sends that `ADD`.
 
 | Killed | Left behind | The launcher |
 | --- | --- | --- |
@@ -193,8 +190,7 @@ afterwards. A process in uninterruptible IO is not reaped by its kill, and no
 `STOPPED` is said until it is. A clean stop is decided by
 [`supervise`](crates/kernels/src/supervise.rs): only a drain that succeeded
 restores it after a process has served. To a client a stop is a server
-restart. `REVOKE PORT` still needs `--krb5i ... --control-stdin`; for a port no
-export has it answers `REVOKE_FAILED`. The end of stdin, or a line that is no
+restart. The end of stdin, or a line that is no
 command, drains every export and ends the server. Once the server is stopping
 it reads no more lines. [The tests](crates/glidenfs/tests/wirefx/launcher.rs)
 drive the binary.
@@ -242,8 +238,7 @@ against nobody's lease.
 verifier, what the client may do and the hash of its principal; the file's
 header holds the hash of the terms (identity settings and RPC flavors). The
 file is tagged under a key of the volume alone, so a changed grant opens it.
-A record stays only if the grant admits its principal (the attested address,
-or the Kerberos name) and the terms are the same (`grace::carried`, Verus).
+A record stays only if the grant admits its principal (the attested address) and the terms are the same (`grace::carried`, Verus).
 A record that stays may reclaim as before, so adding a peer costs the clients
 already there nothing, and grace waits for them only. One that goes cannot
 reclaim, and its locks are free at once. A peer added has no record. The same
@@ -377,8 +372,8 @@ its own user namespace and two mounts.
   its file is locked, by the preparation that made it or the supervisor that
   was handed the descriptor, which no export process ever gets; or its cgroup
   holds a process (`cgroup.events`), which covers whatever an export left
-  running, since a confined process cannot leave it. Each export process and
-  marker writer checks that it is in that cgroup before it takes the ids.
+  running, since a confined process cannot leave it. Each export process
+  checks that it is in that cgroup before it takes the ids.
   Otherwise the claim is free and the next preparation removes it: a reboot, or
   the last process gone, needs no cleaner.
   [`range_claim`](crates/kernels/src/claim.rs) decides. The claims directory
@@ -398,12 +393,10 @@ its own user namespace and two mounts.
   it to no further namespaces; keep six capabilities effective and `CAP_FSETID` permitted only; `no_new_privs`; seccomp
   (the table in `confine.rs`); then the parent-death signal.
 - **Failure.** An export that fails preparation is not started and the reason is
-  printed; the others are. A revocation with no export process running is
-  written by a short confined process, and answers `REVOKED` only once that one
-  reports the marker durable.
+  printed; the others are.
 - **Restart.** The descriptors live in the supervisor: it restarts export
   processes alone, and a restart of the supervisor runs preparation again.
-- **Launchers** pass `--identity` for a Kerberos export, and may `chown` a new
+- **Launchers** may `chown` a new
   volume's `v000` (it is `root:root 0755` otherwise).
 
 ### Who a request is
@@ -414,13 +407,9 @@ after the forced identity or root squash. A uid or primary gid outside the
 window refuses the request. A supplementary group outside it is dropped: no
 file in the export can carry it, because startup refuses a volume with an owner
 or group outside the window, `chgrp` to one is EINVAL and setgid directories
-only copy existing groups. A Kerberos export must force an identity or the
-server does not start. AUTH_SYS calls from source ports of 1024 and above are
+only copy existing groups. AUTH_SYS calls from source ports of 1024 and above are
 refused unless the export says `--any-port`: the port vouches for the uid the
-body claims, though root inside a client can still claim any user. RPCSEC_GSS
-proves who calls, so a Kerberos listener, which answers every AUTH_SYS call
-AUTH_TOOWEAK whatever its port, asks nothing of the port (`rpc.gssd` sets a
-context up from an unprivileged one). A refused peer is accepted and every
+body claims, though root inside a client can still claim any user. A refused peer is accepted and every
 call it makes, but a NULL probe without a credential, is answered MSG_DENIED,
 AUTH_ERROR, AUTH_TOOWEAK, from a pool of its own (16 per listener, 4 per
 address, 5 seconds each) that uses none of the export's connections: closing at
@@ -436,8 +425,6 @@ thread's identity, through [`switch`](crates/kernels/src/switch.rs): effective
 uid 0, groups, gid, uid, with the real ids left 0. A thread keeps its last
 identity and switches only on change; a new thread trusts nothing; a switch
 that fails part way ends the process; the main thread never does disk work.
-Code that reads the server's files outside the disk module (the GSS library)
-runs through `identity::as_server`.
 
 ### What is asked when
 
@@ -519,16 +506,13 @@ listener without a grant and refuses storage without recovery mode. Tests, the
 verify scripts and the fixture launchers build with `--features fixture`.
 
 The server accepts `[--cgroup DIR MEMORY_BYTES THREADS] [--recovery]
-(--krb5i SERVICE | --attested)` and repeated groups of
+--attested` and repeated groups of
 `ADDRESS PORT ROOT GRANT`, and runs each export in a
 [process of its own](#one-process-per-export). Each listener has exactly one
 grant, and only [`admission`](crates/kernels/src/admission.rs) (Verus, no
 bound) turns evidence into a principal. Default deny.
 
-* `--krb5i`: GRANT is 1 to 64 comma-separated machine principals. A context
-  completes only for one of them. A foreign principal is rejected exactly as
-  an unknown context handle is. AUTH_SYS on this listener is never accepted.
-* `--attested` (sandbox guests, which cannot hold Kerberos keys): GRANT is 1
+* `--attested` (sandbox guests): GRANT is 1
   to 64 comma-separated peer IPv4 addresses. The server receives the address
   the connection arrived on and the transport peer address. The host
   guarantees that ADDRESS is a per-tenant address reachable only from that
@@ -542,8 +526,7 @@ bound) turns evidence into a principal. Default deny.
 
 The old fixed-peer form is the fixture build's trusted loopback fixture.
 
-A client record remembers the principal that established it (the context's
-principal on a `--krb5i` listener, the attested peer address otherwise). The
+A client record remembers the principal that established it (the attested peer address). The
 [`principal`](crates/kernels/src/principal.rs) kernel (Verus) decides
 EXCHANGE_ID by RFC 8881 section 18.35.4 cases 1 to 9: another principal gets
 CLID_INUSE while the record has live state (a session, an open or lock, an
@@ -560,7 +543,7 @@ credential check, decision D2).
 The composition of the admission, principal and budget kernels is model-checked
 by [`crates/kernels/tests/isolation_model.rs`](crates/kernels/tests/isolation_model.rs)
 (Stateright; 2 exports, 2 granted principals each, an adversary connecting as
-anyone to anything, lease expiry, revocation and a shared pool; 102,973 states,
+anyone to anything, lease expiry and a shared pool; 102,973 states,
 exhaustive). It calls the production kernels and restates none of them. Its
 mutants (`mut_principal_ignored`, `mut_replace_live`, `mut_admit_any_name`,
 `mut_budget_ignores_floor`, `mut_budget_leaks_shared`) each go red. Not covered:
@@ -576,30 +559,12 @@ full table drops the oldest record of the principal holding the most
 (`principal::pending_victim`, Verus), so one principal's EXCHANGE_ID flood
 sheds its own records and never evicts another principal's.
 
-Before a peer is authenticated it can hold only bounded resources. A
-`--krb5i` connection with no authenticated RPC yet takes a slot from a pool of
-16 per listener (`admission::PRE_AUTH_POOL`), separate from the 256-connection
-ceiling, and has 5 seconds in total (not per read or write) to make one before
-it is closed: a peer that never reads its replies loses the slot as a silent
-one does. One source address holds at most 4 of the 16
-(`admission::may_preauth_from`, Verus), taken before the pool, so it can
-never fill the pool for everyone else. The slot is released at the first
-signed RPC; the normal 180-second idle timeout then applies. At most 16 GSS
-contexts per export, and 4 per source address, may be negotiating at once
-(`admission::may_negotiate`, Verus), and a negotiation belongs to the address
-that began it: another address's CONTINUE is an unknown handle and leaves the
-context alone. An INIT never evicts or counts against an established context,
-and a refused INIT is rejected exactly like an unknown handle. An export keeps
-at most 64 contexts, and one principal at most 8 established
-(`admission::may_establish`, Verus), so one grant member cannot fill the
-table. One source address may hold at most 32 connections on any listener,
-Kerberos or attested (`admission::may_connect`, Verus; 32 keeps Linux
+One source address may hold at most 32 connections on any listener (`admission::may_connect`, Verus; 32 keeps Linux
 `nconnect`, up to 16 per mount, legal), counted from accept; a 33rd is closed
 unanswered and a closed connection frees its place. Attested peers are
 admitted at accept and take no pre-authentication slot, but a grant names up
 to 1,024 of them, one for each client an export records, so each is held to
-the per-address cap. After revocation a
-connection that sends an RPC REPLY is closed like one that sends a call.
+the per-address cap.
 Process-wide pools share one rule, `glidenfs_kernels::budget` (Verus), applied
 by `pool::Pool` and nothing else: each export has a floor no neighbour can take
 (`total / exports`, at most the ceiling), never exceeds its ceiling, and is
@@ -615,9 +580,7 @@ aliases. Only a trusted launcher should supply these paths.
 
 The [direct remount test](verify/restart.md#live-glidefs-remount)
 allows two fixed addresses on a private guest network. This requires
-the guest marker, a single export and restart mode. In the signed
-variant, the two addresses must also present the granted Kerberos
-principal. Both clients are trusted and share the same OS identity.
+the guest marker, a single export and restart mode. Both clients are trusted and share the same OS identity.
 
 A connection inherits its listener's export before the first RPC. Sessions,
 slot caches, file handles, opens and locks belong to that export. A client
@@ -668,7 +631,7 @@ names and changes a thread's identity:
 |---|---|---|
 | `AsCaller` | a request's `Credentials` | `caller`: lookups, opens, listings, ACCESS, every change the user asked for |
 | `AsServer` | nothing | `server`: flushes, the writeback witness, containment walks, undo, staged names, the create verifier, leftover private names |
-| `AsPrivate` | nothing | `durable`, `recovery`, `revocation`: the server's own files, the saved state among them |
+| `AsPrivate` | nothing | `durable`, `recovery`: the server's own files, the saved state among them |
 
 `held` has the calls on held descriptors that ask no permission. In the
 unconfined fixture server all three tokens are the process's own identity and
@@ -693,101 +656,15 @@ supplies the current time or preserves an omitted field. The server
 validates both inputs before mutation and syncs successful changes even
 if a later filesystem operation fails.
 
-### Kerberos integrity experiment
+### Security flavors
 
-The separate [local RPCSEC_GSS mode](verify/kerberos.md) requires one
-fully qualified Kerberos principal per listener. All exports in that
-process use this mode. The acceptor uses the configured service identity,
-checks the mechanism, source and target, requires integrity, and declines anonymous or delegated
-credentials. It does not require mutual authentication: that is the
-initiator's protection, RFC 2203 does not ask for it, and a plain Linux
-`rpc.gssd` does not either. A client authenticates the server by the verifier
-over the sequence window and over every reply. Each
-export retains its own bounded context table. The NFS slot cache belongs
-to the sole granted identity. Supporting multiple principals on one export
-requires binding client and replay state to the translated user.
-
-A Kerberos call takes the same path as any other. The
-[RPC layer](crates/glidenfs/src/rpc/krb5i.rs) authenticates it on the
-connection's reader, in arrival order: the header MIC, the 64-entry RPC
-sequence window (RFC 2203 §5.3.3.1: a number already seen or below the window
-is silently discarded), and the arguments, which it leaves at the end of the
-record, in the clear. The COMPOUND then runs on the reader or on a worker
-[like any other](#which-thread-runs-a-request), requests of one context side
-by side, and replies leave in the order they finish (RFC 2203 §5.2.3.1). The
-thread that posts a reply signs or encrypts it. A reply to an accepted retry
-of a slot is protected afresh. A context destroyed or cleared while a request
-ran under it denies that request RPCSEC_GSS_CREDPROBLEM, and one whose
-lifetime ended RPCSEC_GSS_CTXPROBLEM (§5.3.3.3): the client makes a context
-and retries, and the slot answers. Session admission reserves space for the
-trailing checksum before executing any mutations. This relies on the fixed
-MIC length of the tested MIT Kerberos mechanism.
-
-The mechanism's context is not thread safe, so each context takes one GSS call
-at a time: the cryptography of one context (one user of one client) runs on
-one core, while its file system work overlaps with it. Nothing else waits
-behind a GSS call: the context table, a context's phase and window, expiry,
-destroy and revocation use a second lock. Separate contexts are independent.
-A privacy call holds one more copy of its plaintext while it is decoded or
-encrypted. An export is one process in its own cgroup with equal CPU weight,
-so one tenant's cryptography takes no other tenant's share.
-
-All three Kerberos services are implemented (RFC 2203 §5.3.2): krb5 passes
-arguments and results unprotected under a signed header, krb5i signs them
-and krb5p wraps them with confidentiality (the reply token must carry the
-Sealed flag, RFC 4121 §4.2.2, and adds the request token's overhead, which
-is reserved like the MIC). krb5 is supported, as RFC 8881 §2.2.1.1.1.2 requires
-("NFSv4.1 clients and servers MUST support the Kerberos V5 security mechanism",
-audit row SN07), and the default export is AUTH_SYS, like EFS. Each export accepts a set of services
-(`glidenfs_kernels::admission::Services`, part of the `--krb5i` grant, launcher flag
-`--krb5-services krb5,krb5i,krb5p`, default `krb5i,krb5p`). A call under a
-refused service is not an RPC error: SEQUENCE and session operations run,
-and a put-filehandle operation answers NFS4ERR_WRONGSEC unless SECINFO or
-SECINFO_NO_NAME follows (RFC 8881 §2.6.3.1.1.5). SECINFO lists exactly the
-accepted services. Every call is judged by one kernel
-decision, `admission::judge(grant, evidence, flavor, service)`: a caller outside
-the grant is denied, a member under a refused service gets WRONGSEC, any other
-member proceeds. The context handshake uses `admission::admit` over the same
-grant. SECINFO lists `admission::offered(grant)`.
-
-The [trusted controller](crates/glidenfs/src/server/control.rs) can revoke
-an export. A completed RPC record must acquire a permit before admission.
-The grant's revoked bit and permit count share one atomic word. A revoke
-prevents new permits immediately. Existing calls retain their permits
-through reply transmission: the reply carries its call's permit until it has
-been written to the socket or dropped. Acknowledgment follows permit release and GSS
-context cleanup. The last call's lease renewal can finish after that
-acknowledgment. Transient NFS state expires on the ordinary lease schedule.
-Revocation cannot retract previously transmitted bytes or invalidate
-client caches. The server keeps the listener until shutdown. The export's
-own process does all of this; if it dies before it has answered, the
-[supervisor](#one-process-per-export) writes the marker itself before any
-process for that export starts again.
-
-Every controlled listener writes a terminal revocation marker in
-the private export directory, even when open and lock recovery is
-disabled. One worker per revoked export at most
-syncs the file and directory while calls drain. Both must succeed
-before acknowledgment. A failure leaves the live grant closed and
-returns `REVOKE_FAILED`. Losing the controller stops admission before
-waiting for outstanding syncs. Hung storage can still delay process exit.
-
-At startup, the server locks each volume before checking the marker.
-Even a malformed marker disables that listener. It closes incoming
-connections without creating any RPC workers or loading client state.
-All authentication modes check the marker. The launcher must preserve
-the private directory and prevent concurrent writers, rollback,
-alternate paths to the data and downgrade to an unaware binary.
-The [restart witnesses](verify/kerberos.md#revocation-across-restart)
-cover process loss and storage VM death with the cache disk intact.
-They leave loss of that disk unproven.
+Kerberos (RPCSEC_GSS) is not supported, as with EFS: a call with that flavor is refused like any unknown flavor.
 
 The launcher, its inherited
-pipe, the kernel, MIT GSS and server process are trusted. Traffic contents
-are visible to anyone on the path under krb5 and krb5i. There is no client UID mapping,
+pipe, the kernel and server process are trusted. Traffic contents
+are visible to anyone on the path. There is no client UID mapping,
 grant replacement, production key management or proven tenant containment.
-Rust's unsafe-code prohibition covers workspace code. GSS uses native code
-through a third-party library.
+Rust's unsafe-code prohibition covers workspace code.
 
 ## Protocol state
 
@@ -889,7 +766,7 @@ authenticated and admitted in the order they arrived.
 A follower counts against the export's 64 workers. One stays while any connection is in the
 set, so that nobody has to be woken to hand the role on; the rest go after a second without
 work. Without a descriptor or a free worker the role is not lent.
-A Kerberos export never lends it, nor does a connection that has carried an ownership
+Nor is it lent by a connection that has carried an ownership
 call (`--owners`): a holder's connection is read by one thread. Stock clients of the same
 server are lent like any other.
 
@@ -944,8 +821,7 @@ whenever anything overlaps it: that costs more than the hand-off.
 ### How a reply is sent
 
 The reply is one `rpc::ReplyFrame` (`rpc/frame.rs`): a pooled buffer, where
-GARBAGE_ARGS goes and under
-Kerberos the protection applied last, by the posting thread. It is posted to the connection's
+GARBAGE_ARGS goes. It is posted to the connection's
 `ReplyStream` (`rpc/stream.rs`), the only thing that can write the socket: the
 `TcpStream` is private to `rpc/stream/socket.rs`, and the reader's `ReadHalf`
 has no write.
@@ -967,15 +843,11 @@ execute and record their replies in their slots for a retry.
 
 The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
 
-* **Transfer size.** `maxread` and `maxwrite` are 1 MiB (`MAX_TRANSFER`), and
-  256 KiB (`PROTECTED_TRANSFER`) on an RPCSEC_GSS export: what its channel
-  carries. A Linux 6.12 client sizes its WRITE by the attribute alone, so a
+* **Transfer size.** `maxread` and `maxwrite` are 1 MiB (`MAX_TRANSFER`). A Linux 6.12 client sizes its WRITE by the attribute alone, so a
   larger one fails every large write; `limits.rs` proves at compile time that
   the payload and everything around it fit the grant.
   A fore channel is granted at most 1 MiB + 4 KiB (`MAX_REQUEST`) for requests
-  and replies, an RPCSEC_GSS export's at most 256 KiB + 4 KiB
-  (`PROTECTED_REQUEST`: one context's cryptography is one message at a time, so
-  smaller ones let client and server overlap), and a back channel at most
+  and replies, and a back channel at most
   69,632 bytes (`SMALL_REQUEST`). A request above its grant is REQ_TOO_BIG, never cut. A
   grant costs no replay memory: a slot keeps a digest, not the request, so
   large channels take no sessions or slots from anyone.
@@ -1036,8 +908,7 @@ The constants are in [`limits.rs`](crates/glidenfs/src/limits.rs).
   work, so an idle export holds neither, or one follower while a connection
   has lent its reading side (above). Besides these it has two: the main
   thread, which does no disk work, and the one that opened the volume, which
-  then accepts the connections (under `--control-stdin` that one reads the
-  controller, and the listener has a thread of its own). `pids.max` of the
+  then accepts the connections. `pids.max` of the
   export's cgroup caps them all.
 * **Memory** of the whole export process, page cache included, is capped by
   `memory.max` of its cgroup: each export is its own process, so one export's
@@ -1065,15 +936,7 @@ all its associations. A client may reconnect during the lease. Implicit
 association is a protocol feature under SP4_NONE and supplies no proof of
 client identity.
 
-SP4_MACH_CRED (RFC 8881 18.35.3) is accepted on an export that authenticates
-with RPCSEC_GSS integrity. EXCHANGE_ID notes the principal (the machine
-credential; the server speaks one GSS mechanism) and the reply's
-`spo_must_enforce` is the requested operations among EXCHANGE_ID,
-CREATE_SESSION, DELEGPURGE, DESTROY_SESSION, BIND_CONN_TO_SESSION and
-DESTROY_CLIENTID (`principal::machine_enforced`); `spo_must_allow` is empty.
-Of those, BIND_CONN_TO_SESSION (BADSESSION) and DESTROY_SESSION (WRONG_CRED)
-refuse another principal where enforced (`principal::machine_permits`). The
-others are principal-bound for every client. SP4_SSV is not supported.
+SP4_MACH_CRED and SP4_SSV are not supported.
 
 CREATE_SESSION charges each granted slot a fixed
 `SLOT_BYTES` (3,680: the cached reply of at most 2,128 bytes, the first 1,024
@@ -1162,7 +1025,7 @@ drives the same functions. See [the proof notes](verify/replay.md). State calls
 it from [`session/sequence.rs`](crates/state/src/session/sequence.rs).
 
 A slot's reply entry records its caller (`glidenfs_state::Caller`): the admitted
-principal (GSS name or attested peer) and, for an AUTH_SYS call, the uid, gid
+principal (attested peer) and, for an AUTH_SYS call, the uid, gid
 and group list the credential named (never the stamp or machine name). A retry
 from another caller is NFS4ERR_SEQ_FALSE_RETRY, never the cached reply (RFC
 8881 §2.10.6.1.3.1). The AUTH_SYS body is client-asserted, so it still never
@@ -1262,29 +1125,9 @@ session still reports loss.
 ### Callback security
 
 RFC 8881 §2.10.8.2: the server uses an offered flavor and no other.
-`callback_security::choose` (Verus-proved, crates/kernels) decides from
-the offered list and whether the export is protected. An open export takes
-the first AUTH_NONE or AUTH_SYS offer. The krb5i export never sends an
-unprotected callback, which keeps the AUTH_SYS-only-on-attested rule of
-`verify/isolation-design.md` D1. It takes the first RPCSEC_GSS offer for
-the integrity service whose `gcbp_handle_from_server` names a live
-context of that export. A handle that names no context fails the whole
-request with NOENT (RFC 8881 §18.36.3; nfsd accepts an unknown handle, pynfs
-CSESS16 and CSESS16a). If nothing offered is usable, CREATE_SESSION clears
-`CONN_BACK_CHAN` and the session has no callback path. RPCSEC_GSS privacy
-and plain-authentication offers are not honored.
-
-A chosen offer keeps a handle to the fore channel's GSS context
-(`rpc::krb5i::Peer`) and the client's back handle. Every use checks that
-the context is still active, so revocation, DESTROY and expiry end
-callbacks as they end the fore channel. The credential is `{1, DATA, seq,
-integrity, back handle}`. The verifier is a MIC of the call header through
-the credential, and the body is `{seq, args}` with its MIC (RFC 2203
-§5.3). Sequence numbers come from one counter per context, so each back
-handle sees increasing numbers. Each outstanding call retains its sequence
-number. A reply is accepted only if its verifier is a MIC of that number
-and its body checks and echoes it. Otherwise the probe never confirms a
-path, and a malformed body closes the transport.
+The server takes
+the first AUTH_NONE or AUTH_SYS offer. If nothing offered is usable, CREATE_SESSION clears
+`CONN_BACK_CHAN` and the session has no callback path.
 
 ### Stateid numbers
 
@@ -1427,8 +1270,7 @@ its loop device and the storage under it are not in it). Largest first:
 
 The totals are from the cgroup's `memory.stat`; the split of kernel objects is
 from tracing allocations, which sees more than the cgroup is charged, so read
-those rows as a ranking. A build with `krb5i` costs 150 to 190 KiB more: the
-written pages of eight more shared libraries, libkrb5 the largest.
+those rows as a ranking.
 
 A static-pie build was measured and not taken: it saved 117 KiB a volume, but
 Linux places a static-pie image of 2 MiB or more on a 2 MiB boundary, leaving
@@ -1472,7 +1314,7 @@ What it may open is judged by what it names:
 
 - **Another volume or export:** a volume is a file system of its own with its
   own helper and process. An inode number names nothing outside it.
-- **The server's own files** (`private`: the key, the records, the keytab) are
+- **The server's own files** (`private`: the key, the records) are
   on the same file system, owned by the private id, outside every export's
   ids: refused as any object outside them is. `lost+found` holds only the
   volume's own orphans.
@@ -1599,20 +1441,11 @@ here.
 3. `Backchannel::routes`, one per session. Taken under the table's lock when a
    channel is closed or chosen for a slot recall. Never held over a call into
    `Core`.
-4. `Acceptor::contexts`, the table of RPCSEC_GSS contexts
-   ([`krb5i.rs`](crates/glidenfs/src/rpc/krb5i.rs)). Under it a context is only
-   tried (`try_lock`), never waited for.
-5. One GSS context: its `state` (phase, window, lifetime), taken under a
-   channel's `routes` to sign a callback, then `gss`, the mechanism's own,
-   held over one GSS call. Only a negotiation holds both. Neither is held over
-   file system work or a send.
-6. A connection's outbox ([`stream.rs`](crates/glidenfs/src/rpc/stream.rs)).
-   Dropping queued replies returns their buffers and may drop the last holder of
-   a context, so it sits above the buffer pool and the admission counts.
-7. Leaves. Nothing is locked under one of these.
+4. A connection's outbox ([`stream.rs`](crates/glidenfs/src/rpc/stream.rs)).
+   Dropping queued replies returns their buffers and so it sits above the buffer pool and the admission counts.
+5. Leaves. Nothing is locked under one of these.
    * The buffer pool (`buffers.rs`) and the export pools' counts (`pool.rs`).
-   * The admission counts (`Counted::held` in `admission.rs`), reached
-     under a context or the context table.
+   * The admission counts (`Counted::held` in `admission.rs`).
    * A lane to the open helper (`volume/opener.rs`), held over one request
      and its reply.
    * The READDIR checkpoints (`volume/readdir.rs`) and the shared data
@@ -1927,12 +1760,11 @@ key and the client records back together, and the server cannot detect it.
 | Client ID, session, stateid | random per instance: refused as stale or bad |
 | Filehandle | an object the copy does not hold is STALE |
 | Right to reclaim | **not safe by itself**: an older record can name a client that has since lost its state, which [§8.4.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.3) says must be refused |
-| Revocation marker made after the copy | gone |
 
 So whoever restores removes `.glidenfs-clients` before the next start: every
 reclaim is then NFS4ERR_NO_GRACE and clients learn they lost their locks. A
 client that connected only after the copy has no record and is refused either
-way. It does not serve a revoked export again. Data that was reported stable and
+way. Data that was reported stable and
 is not in the copy is lost; no verifier brings it back.
 
 **Storage contract.** A FILE_SYNC4 or DATA_SYNC4 reply, and COMMIT, rely on
@@ -2032,9 +1864,6 @@ request-path change, on the same machine. Reference run (E2B, 4 vCPU):
   `range_table_refused`. Check client behavior under saturation before relying on
   partial unlocks. An OPEN past the export's opens answers DQUOT
   (§15.1.4.2), which a Linux client reports as `EDQUOT`.
-- Under Kerberos an export keeps 64 contexts, below the 1,024 clients it
-  records, and the peers of a live export cannot be added to. Both need a
-  design.
 - Delegation, complete callback error handling, restart recovery and complete operation
   and error coverage remain unfinished.
 - One export holds at most 131,072 open files, and fewer as

@@ -127,4 +127,3 @@ One connection runs its SEQUENCE'd COMPOUNDs on its export's workers
 | I8 | Write failure | `ReplyStream` marks itself dead and shuts the socket; the reader finishes what it admitted | `teardown_of_a_stalled_connection_waits_one_send_timeout_and_unpins` |
 | I9 | fsync errseq | `failed` set inside `sync()` under `node.sync`, before release | `concurrent_stable_writers_of_one_inode_all_fail_once_a_barrier_failed` |
 | I10 | One connection, every slot in flight | stable WRITEs, then retries with fresh XIDs: each applied once | `one_connection_with_every_slot_in_flight_applies_each_write_once` |
-| I14 | krb5i integrity records | serial: the branch returns before `defer`, never offered to a worker | `krb5i/tests.rs` asserts `offered() == 0`; concurrent krb5i OPEN follow-up |

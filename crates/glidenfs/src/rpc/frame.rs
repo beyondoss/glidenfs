@@ -17,18 +17,13 @@ const LAST: u32 = 1 << 31;
 const HEADER: usize = 12;
 
 /// The reply to one call: the record being built, what turns it into
-/// GARBAGE_ARGS, and the protection applied last.
+/// GARBAGE_ARGS.
 pub(crate) struct ReplyFrame {
     out: Buffer,
     /// When this reply must have left, if it holds a large buffer.
     pub(super) send_by: Option<Instant>,
     /// Where `accept_stat` is, once the accepted header has been written.
     accept_at: Option<usize>,
-    #[cfg(feature = "krb5i")]
-    seal: Option<super::krb5i::Seal>,
-    /// The revocation barrier holds until this reply has left or is dropped.
-    #[cfg(feature = "krb5i")]
-    permit: Option<crate::grant::Permit>,
 }
 
 impl ReplyFrame {
@@ -37,17 +32,7 @@ impl ReplyFrame {
             out,
             send_by: None,
             accept_at: None,
-            #[cfg(feature = "krb5i")]
-            seal: None,
-            #[cfg(feature = "krb5i")]
-            permit: None,
         }
-    }
-
-    /// The call this answers entered its listener's grant.
-    #[cfg(feature = "krb5i")]
-    pub(crate) fn hold(&mut self, permit: crate::grant::Permit) {
-        self.permit = Some(permit);
     }
 
     /// Start the reply to `xid`, with room for the record mark.
@@ -55,11 +40,6 @@ impl ReplyFrame {
         self.out.0.clear();
         self.out.words(&[0, xid, 1]);
         self.accept_at = None;
-        #[cfg(feature = "krb5i")]
-        {
-            self.permit = None;
-            self.seal = None;
-        }
     }
 
     /// MSG_ACCEPTED with an AUTH_NONE verifier; `accept_stat` follows.
@@ -68,18 +48,8 @@ impl ReplyFrame {
         self.accept_at = Some(self.out.0.len());
     }
 
-    /// The caller wrote the accepted header itself: `accept_stat` is at `at`.
-    #[cfg(feature = "krb5i")]
-    pub(crate) fn accepted_at(&mut self, at: usize) {
-        self.accept_at = Some(at);
-    }
-
     /// Replace whatever was encoded with an accepted GARBAGE_ARGS.
     pub(crate) fn garbage_args(&mut self) {
-        #[cfg(feature = "krb5i")]
-        {
-            self.seal = None;
-        }
         if let Some(at) = self.accept_at {
             self.out.0.truncate(at);
         } else {
@@ -95,22 +65,6 @@ impl ReplyFrame {
         self.out.enlarge(share)
     }
 
-    /// The results that follow are protected as `seal` says, last of all.
-    #[cfg(feature = "krb5i")]
-    pub(crate) fn seal_with(&mut self, mut seal: super::krb5i::Seal) {
-        seal.begin(&mut self.out);
-        self.seal = Some(seal);
-    }
-
-    /// Whether protecting this reply costs work over its results.
-    pub(super) fn protects_results(&self) -> bool {
-        #[cfg(feature = "krb5i")]
-        if let Some(seal) = &self.seal {
-            return seal.protects_results();
-        }
-        false
-    }
-
     pub(crate) fn is_large(&self) -> bool {
         self.out.is_large()
     }
@@ -122,17 +76,6 @@ impl ReplyFrame {
         if let Some(mark) = self.out.0.first_chunk_mut::<4>() {
             *mark = (LAST | length).to_be_bytes();
         }
-    }
-
-    /// Protect the results, the last step before the send, on the thread that
-    /// posts the reply. `false`: the reply cannot be protected as negotiated
-    /// and must not be sent.
-    pub(crate) fn protect(&mut self) -> bool {
-        #[cfg(feature = "krb5i")]
-        if let Some(seal) = self.seal.take() {
-            return seal.apply(&mut self.out);
-        }
-        true
     }
 }
 

@@ -137,18 +137,7 @@ pub(super) enum Sec<'a> {
         gid: u32,
         gids: &'a [u32],
     },
-    /// RPCSEC_GSS with the handles of `gss_cb_handles4` (RFC 8881 §18.36.3): the service and two opaque handles.
-    Gss {
-        service: u32,
-        from_server: &'a [u8],
-        from_client: &'a [u8],
-    },
 }
-
-/// `RPC_GSS_SVC_PRIVACY` (RFC 2203 §5): the service pynfs offers.
-pub(super) const GSS_SVC_PRIVACY: u32 = 3;
-/// `AUTH_SYS` and `RPCSEC_GSS` flavor numbers.
-const FLAVOR_GSS: u32 = 6;
 
 impl Sec<'_> {
     /// One element of the `callback_sec_parms4<>` array.
@@ -170,15 +159,6 @@ impl Sec<'_> {
                     u32::try_from(gids.len()).map_err(|e| e.to_string())?,
                 ]);
                 call.words(gids);
-            }
-            Self::Gss {
-                service,
-                from_server,
-                from_client,
-            } => {
-                call.words(&[FLAVOR_GSS, *service]);
-                call.opaque(from_server)?;
-                call.opaque(from_client)?;
             }
         }
         Ok(())

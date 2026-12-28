@@ -11,8 +11,6 @@ use std::path::Path;
 pub(crate) mod conn;
 pub(crate) mod exports;
 pub(crate) mod more;
-#[cfg(feature = "krb5i")]
-pub(crate) mod principals;
 pub(crate) mod renew;
 pub(crate) mod sizes;
 
@@ -118,13 +116,10 @@ const CL1: (&str, &[u64]) = ("CL1", &[1_291_221]);
 const CL27: (&str, &[u64]) = ("CL27", &[63_963]);
 const CL35: (&str, &[u64]) = ("CL35", &[945_663]);
 const BC2: (&str, &[u64]) = ("BC2", &[1_278_230]);
-const BC3: (&str, &[u64]) = ("BC3", &[1_278_781]);
 const BC5: (&str, &[u64]) = ("BC5", &[119_080]);
 const CS2: (&str, &[u64]) = ("CS2", &[1_327_912]);
 const CS18: (&str, &[u64]) = ("CS18", &[1_342_855]);
 const CS23: (&str, &[u64]) = ("CS23", &[1_328_963]);
-const CS13: (&str, &[u64]) = ("CS13", &[1_339_658]);
-const CS17: (&str, &[u64]) = ("CS17", &[1_344_750]);
 const SS19: (&str, &[u64]) = ("SS19", &[942_021]);
 const SQ22: (&str, &[u64]) = ("SQ22", &[1_431_526]);
 const SS1: (&str, &[u64]) = ("SS1", &[93_570]);
@@ -135,30 +130,6 @@ const SQ3: (&str, &[u64]) = ("SQ3", &[1_420_819]);
 const SQ26: (&str, &[u64]) = ("SQ26", &[1_430_699]);
 const SS9: (&str, &[u64]) = ("SS9", &[96_396]);
 const SQ7: (&str, &[u64]) = ("SQ7", &[1_431_320]);
-#[cfg(feature = "krb5i")]
-const SL22: (&str, &[u64]) = ("SL22", &[140_102]);
-#[cfg(feature = "krb5i")]
-const SL23: (&str, &[u64]) = ("SL23", &[140_462]);
-#[cfg(feature = "krb5i")]
-const SS12: (&str, &[u64]) = ("SS12", &[1_280_448]);
-#[cfg(feature = "krb5i")]
-const SP1: (&str, &[u64]) = ("SP1", &[1_303_351]);
-#[cfg(feature = "krb5i")]
-const CL16: (&str, &[u64]) = ("CL16", &[1_321_020]);
-#[cfg(feature = "krb5i")]
-const CL17: (&str, &[u64]) = ("CL17", &[1_320_412]);
-#[cfg(feature = "krb5i")]
-const CL23: (&str, &[u64]) = ("CL23", &[1_325_767]);
-#[cfg(feature = "krb5i")]
-const CS20: (&str, &[u64]) = ("CS20", &[1_346_950]);
-#[cfg(feature = "krb5i")]
-pub(super) const CL10: (&str, &[u64]) = ("CL10", &[1_303_791, 1_306_725]);
-#[cfg(feature = "krb5i")]
-pub(super) const DS10: (&str, &[u64]) = ("DS10", &[1_351_354]);
-#[cfg(feature = "krb5i")]
-pub(super) const SS18: (&str, &[u64]) = ("SS18", &[1_306_829]);
-#[cfg(feature = "krb5i")]
-pub(super) const SP2: (&str, &[u64]) = ("SP2", &[932_210]);
 pub(super) const SL35: (&str, &[u64]) = ("SL35", &[199_130]);
 pub(super) const SQ20: (&str, &[u64]) = ("SQ20", &[1_428_594]);
 pub(super) const CL24: (&str, &[u64]) = ("CL24", &[1_316_379]);

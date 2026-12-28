@@ -1,6 +1,6 @@
 A stop takes a file removed while open for one that is there: the resume
 cannot open it and everyone waits for a grace period.
-krb5: wirefx resume::a_file_removed_while_open_is_revoked_and_nobody_waits
+binary: wirefx resume::a_file_removed_while_open_is_revoked_and_nobody_waits
 --- a/crates/glidenfs/src/volume/data.rs
 +++ b/crates/glidenfs/src/volume/data.rs
 @@ -46,7 +46,7 @@

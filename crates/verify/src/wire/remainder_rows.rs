@@ -13,22 +13,15 @@ mod cbsec;
 mod clients;
 mod conn;
 mod courtesy;
-#[cfg(all(test, feature = "krb5i"))]
-mod principals;
 mod reboot;
 mod scratch;
 mod sessions;
 pub(crate) use callbacks::check as check_callbacks;
 pub(crate) use callbacks::check_programs;
-pub(crate) use cbsec::{
-    Case as CallbackCase, check as check_callback_security,
-    check_parameters as check_callback_parameters,
-};
+pub(crate) use cbsec::{Case as CallbackCase, check as check_callback_security};
 pub(crate) use clients::check as check_clients;
 pub(crate) use conn::check as check_conn;
 pub(crate) use courtesy::check as check_courtesy;
-#[cfg(all(test, feature = "krb5i"))]
-pub(crate) use principals::check as check_principals;
 pub(crate) use reboot::{Kind as RebootKind, late as check_late_reclaim, many as check_reboot};
 
 /// Opcode of the ILLEGAL operation (RFC 8881 §18.52), the one illegal opcode the decoder can name.
@@ -114,28 +107,6 @@ const DELEG5: (&str, &[u64]) = ("DELEG5", &[164_259]);
 const DELEG6: (&str, &[u64]) = ("DELEG6", &[164_259]);
 const DELEG7: (&str, &[u64]) = ("DELEG7", &[1_278_230, 164_259]);
 const DSESS9002: (&str, &[u64]) = ("DSESS9002", &[106_021]);
-#[cfg(all(test, feature = "krb5i"))]
-const CSESS9: (&str, &[u64]) = ("CSESS9", &[1_346_950]);
-#[cfg(all(test, feature = "krb5i"))]
-const CSESS6: (&str, &[u64]) = ("CSESS6", &[1_346_950]);
-#[cfg(all(test, feature = "krb5i"))]
-const EID5A: (&str, &[u64]) = ("EID5a", &[1_322_045]);
-#[cfg(all(test, feature = "krb5i"))]
-const EID5C: (&str, &[u64]) = ("EID5c", &[1_322_045]);
-#[cfg(all(test, feature = "krb5i"))]
-const EID5E: (&str, &[u64]) = ("EID5e", &[1_320_412]);
-#[cfg(all(test, feature = "krb5i"))]
-const EID5G: (&str, &[u64]) = ("EID5g", &[1_320_412]);
-#[cfg(all(test, feature = "krb5i"))]
-const EID6A: (&str, &[u64]) = ("EID6a", &[1_325_037]);
-#[cfg(all(test, feature = "krb5i"))]
-const EID6C: (&str, &[u64]) = ("EID6c", &[1_325_037]);
-#[cfg(all(test, feature = "krb5i"))]
-const EID6E: (&str, &[u64]) = ("EID6e", &[1_325_536]);
-#[cfg(all(test, feature = "krb5i"))]
-const EID6G: (&str, &[u64]) = ("EID6g", &[1_325_949]);
-const CSESS16: (&str, &[u64]) = ("CSESS16", &[1_339_658]);
-const CSESS16A: (&str, &[u64]) = ("CSESS16a", &[1_339_658]);
 const RC02: (&str, &[u64]) = ("RC02", &[1_069_319]);
 const RC03: (&str, &[u64]) = ("RC03", &[1_081_913]);
 const RC07: (&str, &[u64]) = ("RC07", &[1_083_114]);

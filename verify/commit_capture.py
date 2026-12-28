@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 import re
 
-from krb5i import Xdr, require
+from rpcwire import Xdr, require
 
 
 def read_writer(capture, index, owner):

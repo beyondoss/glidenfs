@@ -22,8 +22,7 @@ if [[ $budget != 0 && ( $budget != 1 || $# -gt 2 || $fault != 0 || $restart != 0
 fi
 if [[ $rows != 0 && ( $rows != 1 || $# != 2 || $fault != 0 || $restart != 0 || $reclaim != 0 ||
     $crash != 0 || $storage_cut != 0 || $budget != 0 || -n ${SUITE_DIR:-} ||
-    ${GLIDENFS_SQLITE:-0} != 0 || ${GLIDENFS_TRACE_MOVES:-0} != 0 || ${GLIDENFS_TRACE_COMMIT:-0} != 0 ||
-    ${GLIDENFS_GUEST_SIGNED_LOAD:-0} != 0 ) ]]; then
+    ${GLIDENFS_SQLITE:-0} != 0 || ${GLIDENFS_TRACE_MOVES:-0} != 0 || ${GLIDENFS_TRACE_COMMIT:-0} != 0 ) ]]; then
     echo 'Row restarts need a plain two-argument guest with no other profile.' >&2
     exit 2
 fi
@@ -55,7 +54,7 @@ source "$(dirname "$0")/linux/image.sh"
 if [[ $reclaim != 0 ]]; then
     [[ $reclaim == 1 && $# == 4 && -z $3 && -z $link_dir && -z ${SUITE_DIR:-} &&
        $restart == 0 && $crash == 0 && $storage_cut == 0 && $fault == 0 &&
-       ${GLIDENFS_GUEST_SIGNED_LOAD:-0} == 0 && ${GLIDENFS_SQLITE:-0} == 0 &&
+       ${GLIDENFS_SQLITE:-0} == 0 &&
        ${GLIDENFS_TRACE_COMMIT:-0} == 0 ]] || exit 2
     add_tool "$(command -v dumpe2fs)" dumpe2fs
     install -m644 "$(dirname "$0")/linux/reclaim" "$root/reclaim"
@@ -120,12 +119,6 @@ fi
 if [[ $restart == 1 ]]; then
     install -m755 "$(dirname "$0")/linux/restart-init" "$root/restart-init"
     sha256sum "$root/restart-init" >&2
-    if [[ ${GLIDENFS_SIGNED_RESTART:-0} == 1 ]]; then
-        [[ $# == 4 && $tmp == /dev/shm/* && -n $link_dir &&
-           ${GLIDENFS_GUEST_REALM:-} =~ ^/dev/shm/glidenfs-kerberos\.[[:alnum:]]{8}$ &&
-           $(stat -c '%u:%a' "$GLIDENFS_GUEST_REALM") == "$EUID:700" ]] || exit 2
-        install -m600 "$GLIDENFS_GUEST_REALM/server.keytab" "$root/server.keytab"
-    fi
 fi
 if [[ ${GLIDENFS_SQLITE:-0} == 1 ]]; then add_sqlite; fi
 if [[ -n ${SUITE_DIR:-} ]]; then
@@ -178,31 +171,6 @@ if [[ -n ${2:-} ]]; then
     fi
 fi
 modules=(virtio_blk ext4 nfsd)
-if [[ ${GLIDENFS_GUEST_SIGNED_LOAD:-0} == 1 ]]; then
-    # Two arguments with a second export: the row evidence guest (verify/EVIDENCE.md "Two principals").
-    [[ ( $# == 4 || ( $# == 2 && -n $second ) ) && $restart == 0 && $fault == 0 && -z ${SUITE_DIR:-} &&
-       ${GLIDENFS_SQLITE:-0} == 0 && $tmp == /dev/shm/* &&
-       ${KRB5_KTNAME:-} =~ ^FILE:/dev/shm/glidenfs-kerberos\.[[:alnum:]]{8}/nfs\.keytab$ ]] || exit 2
-    install -m600 "${KRB5_KTNAME#FILE:}" "$root/load.keytab"
-    modules+=(cts rpcsec_gss_krb5)
-    if [[ -z $2 ]]; then
-        # gssproxy hands nfsd the client principal rpc.svcgssd does not (nfs4state.c refuses SP4_MACH_CRED
-        # with SERVERFAULT when the credential has none).
-        prefix=${GLIDENFS_GSS_PREFIX:-}
-        libs=$prefix/usr/lib/x86_64-linux-gnu
-        LD_LIBRARY_PATH=$libs add_tool "$prefix/usr/sbin/gssproxy" gssproxy
-        LD_LIBRARY_PATH=$libs add_tool "$libs/libverto-libev.so.1" libverto-libev.so.1
-        # libverto finds its backend in the directory of libverto.so.1 itself.
-        verto=$(find "$root" -name libverto.so.1 -print -quit)
-        [[ -n $verto ]] || exit 1
-        install -m755 "$libs/libverto-libev.so.1" "$(dirname "$verto")/libverto-libev.so.1"
-        if [[ -n $prefix ]]; then
-            cp -a "$root$libs/." "$root/bin/"
-        fi
-        lib=/usr/lib/x86_64-linux-gnu/libnfsidmap/nsswitch.so
-        install -Dm755 "$lib" "$root$lib"
-    fi
-fi
 format=()
 if [[ $fault == 1 ]]; then
     modules+=(dm_mod)

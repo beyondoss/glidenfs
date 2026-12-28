@@ -14,7 +14,7 @@ LEAVES = {
     "status", "sync", "wake", "xdr",
 }
 # Still a cycle: state is reached through `core`, whose files and callback
-# channels call back into it, a Kerberos export's acceptor runs COMPOUNDs, and
+# channels call back into it, and
 # `owner` applies changes through `volume`, which asks it before it runs one.
 KNOT = {"core", "export", "nfs", "owner", "rpc", "session", "volume"}
 # Bottom up: a module may name the leaves and what is listed for it.

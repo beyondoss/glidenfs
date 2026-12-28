@@ -5,7 +5,6 @@ pub(super) mod identity;
 pub(super) mod layouts;
 pub(super) mod limits;
 pub(super) mod nodes;
-pub(super) mod parameters;
 pub(super) mod protection;
 mod reclaim;
 pub(super) mod utf8;

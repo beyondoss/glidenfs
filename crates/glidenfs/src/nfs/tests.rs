@@ -9,8 +9,6 @@ mod concurrency;
 mod courtesy;
 mod decode;
 mod dispatch;
-#[cfg(feature = "krb5i")]
-mod gss_callbacks;
 mod independent;
 mod independent_b;
 mod independent_b_red;
@@ -1763,7 +1761,7 @@ fn an_open_stateid_works_for_another_principal_of_the_same_session() -> Result<(
 }
 
 fn kernels_principal_bob() -> glidenfs_kernels::admission::Principal {
-    glidenfs_kernels::admission::Principal::Gss(b"bob@GLIDENFS.TEST".to_vec())
+    crate::testing::named("bob")
 }
 
 #[test]

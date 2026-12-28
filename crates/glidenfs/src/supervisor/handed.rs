@@ -1,8 +1,6 @@
 //! Every export's volume root is out of this process's reach: a preparation program,
 //! run by root before it, hands over each one's user namespace and two
 //! idmapped mounts on stdin, then the launcher's own stdin.
-#[cfg(any(test, feature = "fixture"))]
-use crate::server::revocation::Directory;
 use crate::server::usage;
 use std::{
     collections::HashMap,
@@ -83,11 +81,11 @@ impl Handed {
     }
 }
 
-/// Where the supervisor writes an export's revocation marker.
+/// What an export's volume came as.
 pub(super) enum Volume {
     /// Its own process can reach the volume root: the unconfined fixture.
     #[cfg(any(test, feature = "fixture"))]
-    Path(Directory),
+    Path,
     Handed(Handed),
 }
 
@@ -95,7 +93,7 @@ impl Volume {
     pub(super) fn handed(&self) -> Option<&Handed> {
         match self {
             #[cfg(any(test, feature = "fixture"))]
-            Self::Path(_) => None,
+            Self::Path => None,
             Self::Handed(handed) => Some(handed),
         }
     }
@@ -103,7 +101,7 @@ impl Volume {
     pub(super) fn handed_mut(&mut self) -> Option<&mut Handed> {
         match self {
             #[cfg(any(test, feature = "fixture"))]
-            Self::Path(_) => None,
+            Self::Path => None,
             Self::Handed(handed) => Some(handed),
         }
     }

@@ -28,7 +28,7 @@ if [ -f /reclaim ]; then
     # shellcheck source=verify/linux/reclaim
     . /reclaim
 fi
-if [ -f /load.keytab ] || [ -f /reclaim ]; then
+if [ -f /reclaim ]; then
     mkdir /private
     mount -t ext4 /dev/vda /private
     if [ "$resume" = 0 ]; then mkdir /private/export /private/state; fi
@@ -229,37 +229,6 @@ ln -s /proc/mounts /etc/mtab
 echo 'root:x:0:0:root:/:/bin/sh' >/etc/passwd
 echo 'root:x:0:' >/etc/group
 echo 'tcp tpi_cots_ord v inet tcp - -' >/etc/netconfig
-security=sys
-if [ -f /load.keytab ]; then
-    security=krb5i
-    echo '127.0.0.1 localhost' >/etc/hosts
-    echo '10.0.2.15 glidenfs-reference' >>/etc/hosts
-    echo 'alice:x:1000:1000:alice:/:/bin/sh' >>/etc/passwd
-    echo 'alice:x:1000:' >>/etc/group
-    # The second principal of the row evidence guest (a second export): known to the idmap like alice.
-    if [ -f /second ]; then
-        echo 'bob:x:1001:1001:bob:/:/bin/sh' >>/etc/passwd
-        echo 'bob:x:1001:' >>/etc/group
-    fi
-    printf '[General]\nDomain = glidenfs.test\nLocal-Realms = GLIDENFS.TEST\n[Translation]\nMethod = nsswitch\n' >/etc/idmapd.conf
-    export KRB5_CONFIG=/run/krb5.conf
-    cat >"$KRB5_CONFIG" <<'EOF'
-[libdefaults]
-    default_realm = GLIDENFS.TEST
-    dns_lookup_kdc = false
-    dns_lookup_realm = false
-    dns_canonicalize_hostname = false
-    rdns = false
-    default_rcache_name = file2:/run/test/replay
-EOF
-    # A confined export keeps its replay cache beside its keytab.
-    if [ -f /confined ]; then sed -i /default_rcache_name/d "$KRB5_CONFIG"; fi
-    chmod 644 "$KRB5_CONFIG"
-    mkdir -m 700 /run/test
-    mv /load.keytab /run/test/service
-    export KRB5_KTNAME=FILE:/run/test/service
-    echo "SIGNED LOAD sec=$security state=ext4 data=ext4"
-fi
 # Inherit the same soft descriptor limit in each reboot guest's daemons.
 if [ -f /suite-reboot ]; then ulimit -n 4096; fi
 if [ -x /bin/glidenfs ]; then
@@ -280,26 +249,8 @@ if [ -x /bin/glidenfs ]; then
             fi
         elif [ -f /reclaim ]; then
             set -- --recovery "$@"
-        elif [ "$security" = krb5i ]; then
-            chmod 755 /etc
-            seed_volume /export
-            chown 1000:1000 /run/test /run/test/service
-            set -- --recovery --krb5i nfs/localhost@GLIDENFS.TEST 10.0.2.15 2049 /export alice@GLIDENFS.TEST
-            if [ -f /second ]; then
-                # Two exports, two principals on each (RFC 2203 contexts of alice and bob share one connection).
-                seed_volume "$other"
-                grant=alice@GLIDENFS.TEST,bob@GLIDENFS.TEST
-                set -- --recovery --krb5i nfs/localhost@GLIDENFS.TEST \
-                       10.0.2.15 2049 /export "$grant" 10.0.2.15 2050 "$other" "$grant"
-            fi
-            if [ -f /confined ]; then
-                for root in /export ${other:-}; do
-                    install -m600 /run/test/service "$root/private/keytab"
-                    chown 4294967294:4294967294 "$root/private/keytab"
-                done
-            fi
         fi
-        if [ -f /confined ] && [ "$security" != krb5i ]; then
+        if [ -f /confined ]; then
             # Attested peers on the guest's own address: no relays.
             if [ -f /second ]; then
                 set -- --recovery 10.0.2.15 2049 /export 10.0.2.2 10.0.2.15 2050 "$other" 10.0.2.2
@@ -309,7 +260,7 @@ if [ -x /bin/glidenfs ]; then
                 [ -d /healthy/private ] || seed_volume /healthy
             fi
             [ -d /export/private ] || seed_volume /export
-        elif [ -f /second ] && [ "$security" != krb5i ]; then
+        elif [ -f /second ]; then
             # A server of two exports binds loopback only; relay one connection to each, as the writeback fault guest does.
             set -- 127.0.0.1 3049 /export 127.0.0.1 127.0.0.1 3050 /export/b 127.0.0.1
             relay="/bin/setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs /bin/nc -l -p"
@@ -345,7 +296,7 @@ if [ -x /bin/glidenfs ]; then
         fi
     fi
 else
-opts=sync,insecure,no_subtree_check,all_squash,anonuid=1000,anongid=1000,sec=$security
+opts=sync,insecure,no_subtree_check,all_squash,anonuid=1000,anongid=1000,sec=sys
 echo "/export 10.0.2.2(ro,fsid=0,$opts)" >/etc/exports
 echo "/export/v000 10.0.2.2(rw,fsid=1,$opts)" >>/etc/exports
 if [ -f /second ]; then echo "/export/b/v000 10.0.2.2(rw,fsid=2,$opts)" >>/etc/exports; fi
@@ -366,38 +317,13 @@ wait_for_fd() {
 }
 # Wait for nfsdcld to watch rpc_pipefs before nfsd creates its upcall pipe.
 wait_for_fd "$cld" anon_inode:inotify
-if [ "$security" = krb5i ]; then
-    # gssproxy (kernel_nfsd) gives nfsd the client principal, so SP4_MACH_CRED works; rpc.svcgssd gives none.
-    mkdir -p /etc/gssproxy /var/lib/gssproxy/clients
-    [ -e /var/run ] || ln -s /run /var/run
-    cat >/etc/gssproxy/gssproxy.conf <<'EOF'
-[gssproxy]
-[service/nfs-server]
-  mechs = krb5
-  socket = /run/gssproxy.sock
-  cred_store = keytab:/run/test/service
-  trusted = yes
-  kernel_nfsd = yes
-  euid = 0
-EOF
-    export LD_LIBRARY_PATH=/bin:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu
-    gssproxy -i -s /run/gssproxy.sock &
-    proxy=$!
-    for _ in $(seq 1 200); do
-        if [ -S /run/gssproxy.sock ] && [ "$(cat /proc/net/rpc/use-gss-proxy 2>/dev/null)" = 1 ]; then break; fi
-        usleep 50000
-    done
-    test -S /run/gssproxy.sock
-    kill -0 "$proxy"
-    grep -qx 1 /proc/net/rpc/use-gss-proxy
-fi
 # In the first second after boot Linux 6.12 can report NFS4ERR_EXPIRED
 # immediately after CREATE_SESSION. Keep this separate from the grace check.
 while grep -q '^0\.' /proc/uptime; do usleep 50000; done
 # Reboot comparisons exercise up to 1,000 clients. Use the same lease
 # and initial grace as GlideNFS on both sides of the Linux restart.
 lease=12
-if [ -f /suite-reboot ] || [ "$security" = krb5i ] || [ -f /reclaim ]; then lease=90; fi
+if [ -f /suite-reboot ] || [ -f /reclaim ]; then lease=90; fi
 start_nfsd() {
     echo '-3 +4 -4.0 +4.1 -4.2' >/proc/fs/nfsd/versions
     echo "$lease" >/proc/fs/nfsd/nfsv4gracetime

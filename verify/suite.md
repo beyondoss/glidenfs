@@ -15,7 +15,6 @@ The independent [linux-nfs/pynfs client](https://github.com/linux-nfs/pynfs/tree
 | `--courtesy COUR1` or `--courtesy COUR7` | 2, one per run | [Lock after two leases and conflicting OPEN after 1,000 clients](courtesy.md) | `compare-courtesy COUR1` or `compare-courtesy COUR7` |
 | `--reboot [REBT_ID]` | 11, one per run | OPEN reclaim across service restarts, duplicate and late recovery, capacity | `compare-reboot [REBT_ID]` |
 | `--callbacks` | 2 | CB_NULL with a transient program number and the registered callback version | `compare-callbacks` |
-| `--callback-parameters` | 2 | CREATE_SESSION with mixed callback flavors and a nonexistent server handle | `compare-callback-parameters` |
 | `--binding` | 1 | DESTROY_SESSION on a second connection before and after SEQUENCE | `compare-binding` |
 | `--cross-fs` | 1 | LKPP4 crossing from the pseudoroot to v000 and back. Requires a Python 3 CLI adapter. | `compare-cross-fs` |
 | `--tree` | 16 | LOOKUPP, PUTFH and RENAME checks with preexisting FIFOs, sockets and device inodes | `compare-tree` |
@@ -36,7 +35,7 @@ and 300 seconds and limits each driver output stream to 64 MiB. Rechecking
 accepts up to 16 MiB of decoded traffic, or 64 MiB for the 1,000-file cases. Timeouts or
 truncated records fail the run.
 
-Run as an unprivileged user from the project root. Use the [Linux fixture prerequisites](linux/README.md). The external suite needs Git, GNU coreutils and Python with setuptools, gssapi, ply and either xdrlib or xdrlib3. On Python 3.13 use xdrlib3. These dependencies are specific to the upstream driver. Offline replay and normal Cargo checks need no Python.
+Run as an unprivileged user from the project root. Use the [Linux fixture prerequisites](linux/README.md). The external suite needs Git, GNU coreutils and Python with setuptools, ply and either xdrlib or xdrlib3. On Python 3.13 use xdrlib3. These dependencies are specific to the upstream driver. Offline replay and normal Cargo checks need no Python.
 
 The Mise tasks look for a Git object store under `target/pynfs-src` or the path in `PYNFS`. For a new workspace fetch the pinned commit once. No checkout or modifications to upstream are required. Recreate these inputs after `cargo clean` if they live under `target`.
 
@@ -48,13 +47,13 @@ git init -q "$src"
 git -C "$src" fetch --depth=1 https://github.com/linux-nfs/pynfs.git "$pin"
 ```
 
-Use an environment that already provides the dependencies, or set one up under `target`. On Debian 13, python3-venv and python3-gssapi provide the virtual environment and the native GSSAPI module. Building gssapi from source instead requires Python headers, a C compiler and Kerberos development tools including krb5-config.
+Use an environment that already provides the dependencies, or set one up under `target`. On Debian 13, python3-venv provides the virtual environment.
 
 ```sh
 /usr/bin/python3 -m venv --system-site-packages target/pynfs-env
 export PATH="$PWD/target/pynfs-env/bin:$PATH"
 python3 -m pip install setuptools==78.1.1 ply==3.11 xdrlib3==0.1.1
-python3 -c 'import gssapi, setuptools, ply, xdrlib3'
+python3 -c 'import setuptools, ply, xdrlib3'
 ```
 
 Check the fixture first. This launches two independent Linux nfsd guests. It explicitly reports a Linux control even when both pass.
@@ -104,30 +103,6 @@ These opt-in profiles run the unchanged driver with `--showtraffic`. Both compar
 [CSESS20 and CSESS21](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_create_session.py) install temporary RPC checks. The verifier requires exactly one report each of program `0x40000004` and version `1` in the observed test order. Setup, CSESS21 and cleanup use program `0x40000000`. All four sessions request AUTH_NONE for callbacks. Each must negotiate a backchannel and log one CB_NULL handler invocation between its CREATE_SESSION request and the next EXCHANGE_ID or end of trace. This rejects a missing setup probe followed by a late callback during CSESS21. [CB_NULL](https://www.rfc-editor.org/rfc/rfc8881.html#section-19.1) carries no session ID. These timing checks are specific to this fixture and cannot establish session identity, validate the callback reply or exercise CB_COMPOUND.
 
 [DSESS9001](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_destroy_session.py) checks both DESTROY_SESSION replies. The verifier additionally checks the intervening SEQUENCE result. [RFC 8881 §18.37.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.37.3) requires an associated connection. [§15.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-15.2) lists CONN_NOT_BOUND_TO_SESSION as a valid error for DESTROY_SESSION. The gate retains that upstream expectation despite the Linux result.
-
-## Mixed callback parameters
-
-Run `bash verify/pynfs.sh --callback-parameters "$src" "$CANDIDATE_BIN"` and
-recheck with `target/debug/glidenfs-verify suite compare-callback-parameters "$RUN/linux" "$RUN/second"`.
-
-[CSESS16 and CSESS16a](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/st_create_session.py#L245-L275)
-use AUTH_SYS on the forechannel. They offer AUTH_NONE first, then AUTH_SYS
-and RPCSEC_GSS in opposite orders. The verifier checks both arrays including
-the five versus zero supplementary groups and both placeholder handles.
-It matches each CREATE_SESSION to the client and sequence from EXCHANGE_ID.
-Neither fixture has issued the fore handle `Handle from server`.
-[RFC 8881 §18.36.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.3)
-requires NFS4ERR_NOENT for this case, even with other flavors available.
-The verifier requires that status on both the operation and COMPOUND.
-The unchanged driver expects NFS4_OK.
-
-| Fixture | CREATE_SESSION in both cases | Upstream | RFC check |
-| --- | --- | --- | --- |
-| Linux nfsd 6.12.74+deb13+1-amd64 | NFS4_OK | 2/2 | 0/2 |
-| GlideNFS SHA-256 `492288f5358fd2fa27cecd112c31614f4f8046ce66fd8bb48ccf7463e8027de8` | NFS4ERR_NOENT | 0/2 | 2/2 |
-
-The paired comparison **failed**. Both verdicts remain visible. This profile
-does not exercise an established GSS context or a callback RPC.
 
 ## LOOKUPP across filesystems
 

@@ -87,7 +87,7 @@ def fattr(size=None, mode=None, owner=None, group=None, mtime=None, now=False):
 
 def bare_call(port, proc, flavor, cred_body=None, args=b""):
     """One call from an unprivileged source port, without a session. Returns
-    "accepted <accept_stat>" (with the results, for RPCSEC_GSS) or
+    "accepted <accept_stat>" or
     "denied <reject_stat> <auth_stat>"."""
     if cred_body is None:
         cred_body = cred(1000, 1000)[8:] if flavor == 1 else b""

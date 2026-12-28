@@ -93,7 +93,6 @@ if [[ ${GLIDENFS_IDLE_PROBE:-0} == 1 ]]; then
     sleep 55
 fi
 options=()
-if [[ ${GLIDENFS_SIGNED_RESTART:-0} == 1 ]]; then options+=(--krb5i); fi
 if [[ ${GLIDENFS_CRASH_VM:-0} == 1 ]]; then options+=(--crash-vm); fi
 if [[ ${GLIDENFS_DIAGNOSE_IO:-0} == 1 ]]; then options+=(--diagnose-io); fi
 mount_cmd=(python3 -B "$source_dir/../restart_mount.py" "$candidate" --probe "$probe" --direct --persistent "$socket" "${options[@]}")

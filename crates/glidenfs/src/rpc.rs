@@ -7,8 +7,7 @@
 //! 2. `drive`, the reader's loop, waits for room in the connection's budget,
 //!    then for a record, and reads it into a pooled buffer (`read_record`).
 //! 3. `call_record` authenticates the call by the listener's flavor
-//!    (`plain`, or `krb5i` under RPCSEC_GSS, which also leaves only the
-//!    arguments in the record), then `procedure` hands them to
+//!    (`plain`), then `procedure` hands them to
 //!    `nfs::compound`. Everything below is one path for every flavor.
 //! 4. `nfs::compound` decodes the operations. SEQUENCE takes the slot
 //!    (`Session::begin`); a replay is answered from it.
@@ -19,13 +18,10 @@
 //! 6. `Admitted::run` executes the operations in order (`nfs/request.rs`,
 //!    `volume`), records the reply in the slot and releases the session.
 //! 7. The reply, a [`ReplyFrame`], is posted to the `ReplyStream`: the
-//!    posting thread signs or encrypts it, if its flavor says so, and the
 //!    stream writes it and then drops it: the lease unpins, the buffer
 //!    returns and the revocation barrier opens.
 pub(crate) mod follow;
 mod frame;
-#[cfg(feature = "krb5i")]
-pub(crate) mod krb5i;
 mod lend;
 pub(crate) mod stream;
 pub(crate) mod workers;
@@ -144,15 +140,9 @@ fn read_body(input: &mut impl Read, mut body: &mut [u8], deadline: Instant) -> i
 }
 
 /// What the transport tells the RPC layer about its peer.
-pub(crate) struct Link<'a> {
-    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
-    pub(crate) source: Option<std::net::IpAddr>,
+pub(crate) struct Link {
     /// The attested peer, for listeners that admit at accept.
     pub(crate) principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
-    /// Called once, after the first authenticated RPC. A failure ends the
-    /// connection: it must not stay on the pre-authentication limits.
-    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
-    pub(crate) on_auth: &'a mut dyn FnMut() -> io::Result<()>,
 }
 
 /// One export's buffers and worker threads (R5): made when its listener
@@ -285,7 +275,6 @@ pub(super) struct Role<I = io::BufReader<stream::ReadHalf>> {
     bindings: crate::session::Bindings,
     placement: Placement,
     callback: Output,
-    source: Option<std::net::IpAddr>,
     /// The attested peer, for listeners that admit at accept.
     principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
     /// When a record was last read: what the idle timeout counts from.
@@ -296,7 +285,6 @@ impl<I> Role<I> {
     fn new(
         input: I,
         bindings: crate::session::Bindings,
-        source: Option<std::net::IpAddr>,
         principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
     ) -> Self {
         Self {
@@ -304,7 +292,6 @@ impl<I> Role<I> {
             bindings,
             placement: Placement::default(),
             callback: Output::default(),
-            source,
             principal,
             heard: Instant::now(),
         }
@@ -406,8 +393,8 @@ impl<T: Transport> Serving<'_, T> {
 
     /// Read the next record, waiting for a large buffer if it needs one.
     fn receive(&self, input: &mut impl Inbound, record: &mut Buffer) -> io::Result<()> {
-        // RFC 2203 context tokens fit a small record, so a peer that has yet
-        // to authenticate never gets a large buffer.
+        // A peer on its pre-authentication deadline is only being turned
+        // away; it never gets a large buffer.
         let max = if input.unauthenticated()? {
             SMALL_RECORD
         } else {
@@ -501,18 +488,10 @@ pub(crate) fn turn_away(socket: &Arc<Socket>) -> io::Result<()> {
 
 pub(crate) fn tcp_connection(
     socket: &Arc<Socket>,
-    preauth: Option<crate::admission::PreAuthSlot>,
     principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
     staff: &Staff<'_, '_>,
 ) -> io::Result<()> {
     let hand = staff.0;
-    let mut slot = preauth;
-    let mut authenticated = || -> io::Result<()> {
-        if slot.take().is_some() {
-            socket.authenticated(IDLE)?;
-        }
-        Ok(())
-    };
     let (reader, replies) = stream::split(Arc::clone(socket));
     let mut bindings = crate::session::Bindings::default();
     bindings.back.share_wake(replies.wake());
@@ -526,7 +505,6 @@ pub(crate) fn tcp_connection(
     let mut role = Some(Box::new(Role::new(
         io::BufReader::with_capacity(8192, reader),
         bindings,
-        socket.peer(),
         principal,
     )));
     let serving = Serving {
@@ -535,19 +513,11 @@ pub(crate) fn tcp_connection(
         replies: &replies,
         buffers: &hand.capacity.buffers,
         workers: Some(staff),
-        // A Kerberos export keeps one reader per connection, unchanged.
-        lends: !hand.export.protected(),
+        lends: true,
     };
     let followers = &hand.capacity.followers;
     let mut lent = None;
-    let result = follow::home(
-        &mut role,
-        &conn,
-        &mut lent,
-        &serving,
-        staff,
-        &mut authenticated,
-    );
+    let result = follow::home(&mut role, &conn, &mut lent, &serving, staff);
     // A follower that ended the connection left the role in the slot.
     if role.is_none() {
         role = lock_io(&conn.slot)?.role.take();
@@ -584,7 +554,6 @@ pub(crate) fn connection(
     let mut role = Role::new(
         input,
         crate::session::Bindings::default(),
-        None,
         Some(Arc::new(crate::session::test_principal())),
     );
     let serving = Serving {
@@ -595,7 +564,7 @@ pub(crate) fn connection(
         workers: None,
         lends: false,
     };
-    let result = drive(&mut role, &serving, &mut || Ok(())).map(drop);
+    let result = drive(&mut role, &serving).map(drop);
     replies.failure().and(result)
 }
 
@@ -609,9 +578,6 @@ pub(crate) fn send(out: &mut Output, socket: &mut impl Write) -> io::Result<()> 
 enum Step {
     /// The reply is in the frame, for the reader to send.
     Reply,
-    /// None is owed (RFC 2203 §5.3.3.1 discards a replayed call silently).
-    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
-    Silent,
     /// SEQUENCE admitted it and the rest is left to run.
     Admitted(crate::nfs::Admitted),
 }
@@ -621,7 +587,6 @@ enum Step {
 fn drive<I: Inbound, T: Transport>(
     role: &mut Role<I>,
     serving: &Serving<'_, T>,
-    on_auth: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<Option<Box<Job<T>>>> {
     while !serving.stop.load(Ordering::Acquire) {
         serving.replies.failure()?;
@@ -633,15 +598,13 @@ fn drive<I: Inbound, T: Transport>(
             continue;
         }
         role.heard = Instant::now();
-        let Some(mut taken) = take(role, serving, on_auth)? else {
+        let Some(mut taken) = take(role, serving)? else {
             // A stop after the admission point drops what is buffered.
             continue;
         };
         let needs = taken.admitted.needs();
         let (backlog, running) = (role.input.backlog(), serving.replies.running()? != 0);
-        let thread = role
-            .placement
-            .place(needs, backlog, running, taken.out.protects_results());
+        let thread = role.placement.place(needs, backlog, running);
         if serving.lends
             && (backlog != 0 || running)
             && needs.lends()
@@ -686,7 +649,6 @@ struct Taken {
 fn take<I: Inbound, T: Transport>(
     role: &mut Role<I>,
     serving: &Serving<'_, T>,
-    on_auth: &mut dyn FnMut() -> io::Result<()>,
 ) -> io::Result<Option<Taken>> {
     // Taken only for a record that is arriving. A connection that is
     // waiting holds none of the export's buffer bytes, however many wait.
@@ -712,10 +674,8 @@ fn take<I: Inbound, T: Transport>(
         }
         _ => return Err(crate::invalid(BAD_RECORD)),
     }
-    let mut link = Link {
-        source: role.source,
+    let link = Link {
         principal: role.principal.clone(),
-        on_auth,
     };
     match call_record(
         &mut request,
@@ -723,11 +683,8 @@ fn take<I: Inbound, T: Transport>(
         &mut out,
         serving,
         &mut role.bindings,
-        &mut link,
+        &link,
     )? {
-        // Dropping the frame takes with it the grant entered for a
-        // reply that never comes.
-        Step::Silent => Ok(None),
         Step::Reply => serving.send(&mut out).map(|()| None),
         Step::Admitted(admitted) => Ok(Some(Taken {
             admitted,
@@ -773,9 +730,6 @@ fn inline<I: Inbound, T: Transport>(
 pub(crate) enum Checked {
     /// The reply is complete.
     Answered,
-    /// The call is discarded: no reply.
-    #[cfg_attr(not(feature = "krb5i"), allow(dead_code))]
-    Silent,
     /// Authenticated: run its procedure.
     Run(Verified),
 }
@@ -787,21 +741,18 @@ pub(crate) struct Verified {
     pub(crate) procedure: u32,
     /// Where the arguments start in the record; they end with it.
     pub(crate) args: usize,
-    /// What protects the results (RPCSEC_GSS).
-    #[cfg(feature = "krb5i")]
-    pub(crate) seal: Option<krb5i::Seal>,
 }
 
 /// Answer one call record, as far as the reader goes: the whole reply, or the
 /// admitted COMPOUND whose operations are left to run. Calls are
-/// authenticated here, in the order they arrive (RFC 2203 §5.3.3.1's window).
+/// authenticated here, in the order they arrive.
 fn call_record<T: Transport>(
     record: &mut Buffer,
     xid: u32,
     out: &mut ReplyFrame,
     serving: &Serving<'_, T>,
     bindings: &mut crate::session::Bindings,
-    link: &mut Link<'_>,
+    link: &Link,
 ) -> io::Result<Step> {
     let export = serving.export;
     out.begin(xid);
@@ -812,31 +763,10 @@ fn call_record<T: Transport>(
     //# credentials and verifiers) but excludes any RPC transport
     //# framing headers.
     let mut call = crate::nfs::Call::unauthenticated(record.0.len(), bindings);
-    call.source = link.source;
     call.defer = true;
-    #[cfg(feature = "krb5i")]
-    let checked = match &export.integrity {
-        Some(acceptor) => {
-            // The reply carries the permit, so the revocation barrier holds
-            // until it has left, a replayed one too. Idle readers and partial
-            // records never hold it.
-            let Some(permit) = acceptor.grant.enter() else {
-                out.words(&[1, 1, 1]);
-                return Ok(Step::Reply);
-            };
-            out.hold(permit);
-            acceptor.authenticate_record(&mut record.0, out, &mut call)
-        }
-        None => plain(&record.0, out, &mut call),
-    };
-    #[cfg(not(feature = "krb5i"))]
     let checked = plain(&record.0, out, &mut call);
-    if call.authenticated {
-        (link.on_auth)()?;
-    }
     Ok(match checked {
         Checked::Answered => Step::Reply,
-        Checked::Silent => Step::Silent,
         Checked::Run(verified) => procedure(&record.0, verified, out, export, &mut call),
     })
 }
@@ -870,10 +800,6 @@ fn procedure(
         }
     }
     out.word(0);
-    #[cfg(feature = "krb5i")]
-    if let Some(seal) = verified.seal {
-        out.seal_with(seal);
-    }
     let mut args = Input(record.get(verified.args..).unwrap_or_default());
     let result = match verified.procedure {
         0 => args.end().map_err(Into::into),
@@ -892,26 +818,13 @@ fn procedure(
     }
 }
 
-/// A reply carries no call, so it never meets the revocation barrier in
-/// [`drive`]. It changes callback state, so it enters the same way: after
-/// revocation the connection closes.
+/// A callback's reply.
 fn backchannel_reply(
     xid: u32,
     payload: &[u8],
     sessions: &crate::export::Export,
     bindings: &mut crate::session::Bindings,
 ) -> io::Result<()> {
-    #[cfg(feature = "krb5i")]
-    let _permit = sessions
-        .integrity
-        .as_ref()
-        .map(|acceptor| {
-            acceptor
-                .grant
-                .enter()
-                .ok_or(io::ErrorKind::PermissionDenied)
-        })
-        .transpose()?;
     bindings
         .back
         .reply(xid, payload, sessions)
@@ -963,8 +876,6 @@ fn header(record: &[u8], out: &mut ReplyFrame, call: &mut crate::nfs::Call<'_>) 
         version,
         procedure,
         args: record.len() - input.0.len(),
-        #[cfg(feature = "krb5i")]
-        seal: None,
     }))
 }
 

@@ -6,7 +6,7 @@
 //! value that owns everything it needs: the reader runs it at once, or moves
 //! it to a worker with its record.
 use super::{Budget, Op, decode, decode::Ops, decode::Slot, placement::Needs};
-use crate::status::{NO_FH, OK, SERVERFAULT, WRONGSEC};
+use crate::status::{NO_FH, OK, SERVERFAULT};
 use crate::{
     core::Running,
     session::{self, Bindings, MAX_OPS},
@@ -53,7 +53,6 @@ pub(crate) struct Admitted {
     /// Where the reply suffix the slot caches starts.
     pub(super) reply_start: usize,
     pub(super) count: u32,
-    pub(super) wrongsec: bool,
     pub(super) needs: Needs,
     /// The READ data this request may return, under its channel's limit.
     pub(super) read_bytes: usize,
@@ -177,7 +176,6 @@ impl Execution<'_> {
     ) -> Result<Step> {
         let Admitted {
             count,
-            wrongsec,
             limit,
             too_big,
             ..
@@ -195,29 +193,10 @@ impl Execution<'_> {
         if code.grants_state() {
             self.export.core.tick_if_due();
         }
-        let refused = wrongsec && {
-            let next = (index + 1..count)
-                .filter_map(|i| ops.get(i))
-                .find(|next| next.code() != OpCode::Savefh);
-            answers_wrongsec(op, next)
-        };
-        // A lookup is refused before it runs: an OPEN would create the file
-        // and grant a share. With no current filehandle (SECINFO took it) it
-        // runs and answers NFS4ERR_NOFILEHANDLE.
-        let result = if refused && !code.puts_filehandle() && self.files.has_filehandle() {
-            Err(WRONGSEC)
-        } else {
-            self.run(op, out, budget, following)
-        };
+        let result = self.run(op, out, budget, following);
         if self.files.would_have_waited() {
             return Ok(Step::WouldWait);
         }
-        // A put runs first: its own error stands.
-        let result = if refused {
-            result.and(Err(WRONGSEC))
-        } else {
-            result
-        };
         // Read-only responses can be sized after encoding. A failure may
         // itself carry data (LOCK_DENIED or a partially applied SETATTR).
         let result = match result {
@@ -301,25 +280,6 @@ impl Execution<'_> {
     }
 }
 
-/// Which operations of a call under a service the export refuses answer
-/// NFS4ERR_WRONGSEC (RFC 8881 §2.6.3.1.1): a LOOKUP, LOOKUPP or OPEN by name,
-/// and a put-filehandle operation unless the next one is such a lookup, another
-/// put, SECINFO, SECINFO_NO_NAME or nothing. `next` is the first operation
-/// after `op` that is not SAVEFH, which the rule pretends is absent.
-//= rfc8881.txt#section-2.6.3.1.1.7
-//# Therefore, the put filehandle
-//# operation MUST return NFS4ERR_WRONGSEC when there is a security tuple
-//# mismatch.
-fn answers_wrongsec(op: &Op<'_>, next: Option<&Op<'_>>) -> bool {
-    if !op.code().puts_filehandle() {
-        return op.looks_up_a_name();
-    }
-    next.is_some_and(|next| {
-        let code = next.code();
-        !(next.looks_up_a_name() || code.puts_filehandle() || code.is_secinfo())
-    })
-}
-
 // The bytes left for results: under the channel's limit (the TCP record mark
 // is not part of it), and within the buffer, which no reply grows: a small one
 // that could not be made large bounds the results too.
@@ -374,7 +334,6 @@ fn execute(
         export
             .volume
             .compound(&export.core, running, credentials, export.owners.as_deref());
-    files.services = export.services();
     files.must_not_wait = (!wait).then(Default::default);
     files.most_read = admitted.most_read(ops, out);
     let mut run = Execution {

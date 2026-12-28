@@ -11,8 +11,6 @@
     reason = "reply words at fixed offsets of a reply the test just read"
 )]
 use super::*;
-#[cfg(feature = "krb5i")]
-mod gss;
 use crate::{
     ids::ClientId,
     limits::CONNECTION_REPLIES,
@@ -150,7 +148,7 @@ fn serve<T>(
     with_workers(f, threads, |staff| {
         std::thread::scope(|scope| {
             let server = scope.spawn(|| {
-                crate::rpc::tcp_connection(&socket, None, Some(Arc::new(test_principal())), staff)
+                crate::rpc::tcp_connection(&socket, Some(Arc::new(test_principal())), staff)
             });
             let _close = Close(stream.try_clone()?);
             let result = client(&mut stream, &peer, staff);
@@ -852,7 +850,7 @@ fn stalled_reader(f: &Fixture, session: SessionId, half_close: bool) -> Result<S
         let server = scope.spawn(move || {
             let staff = staff;
             let result =
-                crate::rpc::tcp_connection(&socket, None, Some(Arc::new(test_principal())), &staff);
+                crate::rpc::tcp_connection(&socket, Some(Arc::new(test_principal())), &staff);
             (began.elapsed(), result.map_err(|e| e.kind()))
         });
         let _close = Close(client.try_clone()?);
@@ -1151,7 +1149,7 @@ fn connect<'scope, 'env>(
     rustix::net::sockopt::set_socket_send_buffer_size(&peer, 4096)?;
     let socket = Arc::new(Socket::new(peer, false));
     scope.spawn(move || {
-        crate::rpc::tcp_connection(&socket, None, Some(Arc::new(test_principal())), staff)
+        crate::rpc::tcp_connection(&socket, Some(Arc::new(test_principal())), staff)
     });
     Ok(stream)
 }
@@ -1332,7 +1330,7 @@ fn a_large_record_before_authentication_closes_the_connection() -> Result<()> {
     let socket = Arc::new(Socket::new(peer, true));
     with_workers(&f, 1, |staff| {
         std::thread::scope(|scope| {
-            scope.spawn(|| crate::rpc::tcp_connection(&socket, None, None, staff));
+            scope.spawn(|| crate::rpc::tcp_connection(&socket, None, staff));
             client.write_all(&(0x8000_0000 | MIB).to_be_bytes())?;
             assert_eq!(client.read(&mut [0; 1])?, 0, "the connection stayed open");
             Ok(())
@@ -1761,12 +1759,7 @@ fn a_lent_connection_still_ends_when_idle_or_stopped() -> Result<()> {
         with_workers(&f, 4, |staff| {
             std::thread::scope(|scope| {
                 let server = scope.spawn(|| {
-                    crate::rpc::tcp_connection(
-                        &socket,
-                        None,
-                        Some(Arc::new(test_principal())),
-                        staff,
-                    )
+                    crate::rpc::tcp_connection(&socket, Some(Arc::new(test_principal())), staff)
                 });
                 let _close = Close(client.try_clone()?);
                 let mut wire = walk(&f, session, (1, 0, 1))?;

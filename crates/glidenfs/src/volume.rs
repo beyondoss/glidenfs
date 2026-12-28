@@ -65,8 +65,6 @@ pub(crate) use disk::durable::fault;
 /// A test arms a syscall fault for its thread, then drives COMPOUND.
 #[cfg(all(test, feature = "fixture"))]
 pub(crate) use disk::durable::fault::arm as arm_fault;
-/// The revocation marker's crash window is a fault point of its own.
-pub(crate) use disk::durable::fault::{Point as FaultPoint, hit as hit_fault};
 mod epoch;
 #[cfg(test)]
 pub(crate) mod ext4;
@@ -127,8 +125,7 @@ pub(crate) mod unprivileged;
 mod wire;
 mod writeback;
 use args::Secinfo;
-pub(crate) use disk::revocation;
-pub(crate) use disk::root::{VolumeRoot, reopen};
+pub(crate) use disk::root::VolumeRoot;
 pub(crate) use stateid::StateId;
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
@@ -280,11 +277,6 @@ impl Drop for LockedRoot {
 }
 
 impl LockedRoot {
-    /// Write the filesystem under this tree to disk.
-    pub(crate) fn sync(&self) -> io::Result<()> {
-        rustix::fs::syncfs(&self.0).map_err(Into::into)
-    }
-
     /// Lock the client tree behind `tree` against every other server.
     pub(crate) fn lock(tree: File) -> io::Result<Self> {
         // Cooperative exclusion on this host only. The launcher must fence
@@ -295,13 +287,6 @@ impl LockedRoot {
 }
 
 impl Volume {
-    /// This export is served under RPCSEC_GSS, whose channel is smaller:
-    /// advertise no transfer it would refuse.
-    #[cfg(feature = "krb5i")]
-    pub(crate) fn advertise_protected(&mut self) {
-        self.max_transfer = crate::limits::PROTECTED_TRANSFER;
-    }
-
     #[cfg(test)]
     pub(crate) fn new(path: &Path) -> io::Result<Self> {
         Self::build(path, 1, false)
@@ -413,7 +398,6 @@ impl Volume {
             core,
             running,
             credentials,
-            services: None,
             current: None,
             state: None,
             saved: None,
@@ -447,8 +431,6 @@ enum Handle {
     Real(ObjectId),
 }
 pub(crate) struct Files<'a> {
-    /// The RPCSEC_GSS services an export accepts; `None` for AUTH_SYS.
-    pub(crate) services: Option<glidenfs_kernels::admission::Services>,
     /// Asked before an operation touches a name or object.
     owners: Option<&'a crate::owner::Ownership>,
     volume: &'a Volume,
@@ -501,9 +483,6 @@ impl<'a> Files<'a> {
     pub(crate) fn has_handle(&self) -> bool {
         self.current.is_some()
     }
-    pub(crate) fn has_filehandle(&self) -> bool {
-        self.current.is_some()
-    }
     fn handle(&self) -> Result<&Handle> {
         self.current.as_ref().ok_or(NO_FH)
     }
@@ -546,7 +525,7 @@ impl<'a> Files<'a> {
         self.state = state;
         Ok(())
     }
-    fn secinfo(&mut self, op: &Secinfo<'_>, out: &mut Output, budget: Budget) -> Result<()> {
+    fn secinfo(&mut self, op: &Secinfo<'_>, out: &mut Output) -> Result<()> {
         match *op {
             Secinfo::Name(name) => {
                 let name = component(name)?;
@@ -575,25 +554,7 @@ impl<'a> Files<'a> {
                 self.parent()?;
             }
         }
-        if let Some(services) = self.services {
-            // RFC 8881 §18.29, Kerberos V5, default QOP: one entry
-            // for each service the export accepts (§2.6.3.1.1.5).
-            use glidenfs_kernels::admission::{INTEGRITY, NONE, PRIVACY};
-            let accepted: Vec<u32> = [NONE, INTEGRITY, PRIVACY]
-                .into_iter()
-                .filter(|service| services.accepts(*service))
-                .collect();
-            budget.check(4 + 28 * accepted.len())?;
-            // discard: TryFromIntError carries no information; the size is the caller's
-            out.word(u32::try_from(accepted.len()).map_err(|_| BAD_XDR)?);
-            for service in accepted {
-                out.word(6);
-                out.opaque(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 1, 2, 2])?;
-                out.words(&[0, service]);
-            }
-        } else {
-            out.words(&[1, 1]);
-        }
+        out.words(&[1, 1]);
         self.current = None;
         self.state = None;
         Ok(())
@@ -649,7 +610,7 @@ impl<'a> Files<'a> {
             FileOp::RestoreFh => self.restore_fh()?,
             FileOp::Lookup(name) => self.set(Handle::Real(self.lookup(component(name)?)?)),
             FileOp::LookupP => self.set(self.parent()?),
-            FileOp::Secinfo(secinfo) => self.secinfo(secinfo, out, budget)?,
+            FileOp::Secinfo(secinfo) => self.secinfo(secinfo, out)?,
             FileOp::GetFh => out.opaque(match self.handle()? {
                 Handle::Pseudo => &self.volume.pseudo,
                 Handle::Real(id) => id,

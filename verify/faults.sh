@@ -9,8 +9,8 @@
 #   client: a b        these client library tests fail
 #   surface: a b       these wire tests fail (crates/glidenfs/tests/surface)
 #   lent: phase        this phase of the lent mount test fails (crates/glidenfs/tests/lent.rs)
-#   server: a b        these server tests fail, under the disposable Kerberos realm
-#   krb5: target a b   these tests of one integration test binary fail, under that realm
+#   server: a b        these server tests fail
+#   binary: target a b these tests of one integration test binary fail
 #   model: retry       the state model fails in this scenario
 #   red: <property>    ... with this property broken (one line each)
 #   unreached: <name>  ... without ever reaching this witness (one line each)
@@ -25,7 +25,7 @@
 # A patch that does not apply, a build that fails or a run that does not finish
 # is a failure, never a red. GREEN is a verdict: the checks ran and did not
 # refuse the fault. What could not be judged is a FAIL of its own word, and the
-# run exits non-zero: NO-<TOOL> (cargo, verus, sudo, a KDC, python3, ...) for a
+# run exits non-zero: NO-<TOOL> (cargo, verus, sudo, python3, ...) for a
 # missing tool, NO-THROWAWAY for a check that needs GNFS_THROWAWAY=1, NOT-RUN
 # for a run that reached no verdict. Each run is bounded (GNFS_FAULT_LIMIT seconds
 # replaces every bound): one over its bound is HUNG, and a run that leaves a
@@ -36,7 +36,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
-# The KDC's tools live in sbin, which a user's PATH may leave out.
+# Tests call tools in sbin, which a user's PATH may leave out.
 PATH=$PATH:/usr/sbin
 check=
 if [ "${1:-}" = --check ]; then
@@ -124,7 +124,7 @@ model() {
 # the faulted tree. A check that never ran is neither red nor green.
 owners() {
     local script=$1 want=$2
-    if ! out=$(cargo build --locked -p glidenfs --features fixture,krb5i 2>&1 &&
+    if ! out=$(cargo build --locked -p glidenfs --features fixture 2>&1 &&
         cargo build --locked -p glidenfs-prepare 2>&1); then
         norun+=" it does not build;"
         return
@@ -217,7 +217,7 @@ packages() {
         grep -q '^lent: ' "$1" && printf 'glidenfs\nglidenfs-prepare\n'
         grep -q '^model: ' "$1" && echo glidenfs-state
         grep -q '^client: ' "$1" && echo glidenfs-client
-        grep -qE '^(surface|server|krb5|sweep|gate|powercut|ownercut): ' "$1" && echo glidenfs
+        grep -qE '^(surface|server|binary|sweep|gate|powercut|ownercut): ' "$1" && echo glidenfs
         grep -qE '^(sweep|gate|ownercut): ' "$1" && echo glidenfs-prepare
     } | sort -u
 }
@@ -225,7 +225,7 @@ compiles() {
     local package features
     for package in $(packages "$1"); do
         features=()
-        [ "$package" != glidenfs ] || features=(--features fixture,krb5i)
+        [ "$package" != glidenfs ] || features=(--features fixture)
         out=$(cargo check --locked -p "$package" "${features[@]}" --tests 2>&1) ||
             why+=" $package does not compile;"
     done
@@ -238,7 +238,7 @@ lent_phase() {
     fi
     bounded 900 env GNFS_LENT_ONLY="$1" cargo test --locked -p glidenfs --test lent
 }
-# The build or a KDC can fail, or a test process die: then there is no result,
+# The build can fail, or a test process die: then there is no result,
 # which is neither red nor green.
 ran() {
     grep -q '^test result' <<<"$out" && return
@@ -268,18 +268,11 @@ lacks() {
         echo "THROWAWAY: needs root on a machine that is thrown away (GNFS_THROWAWAY=1)"
         return
     fi
-    if kinds 'surface|server|krb5|lent|sweep|gate|powercut|ownercut' && ! sudo -n true 2>/dev/null; then
+    if kinds 'surface|server|binary|lent|sweep|gate|powercut|ownercut' && ! sudo -n true 2>/dev/null; then
         echo "SUDO: sudo -n does not work here"
         return
     fi
-    if kinds 'server|krb5|gate'; then
-        for tool in krb5kdc kdb5_util kadmin.local kinit kvno; do
-            command -v "$tool" >/dev/null && continue
-            echo "KDC: $tool is not installed (krb5-kdc, krb5-admin-server, krb5-user)"
-            return
-        done
-    fi
-    if kinds 'server|krb5|powercut|ownercut' && ! command -v python3 >/dev/null; then
+    if kinds 'server|binary|powercut|ownercut' && ! command -v python3 >/dev/null; then
         echo "PYTHON3: python3 is not installed"
     fi
 }
@@ -364,15 +357,19 @@ for name in $names; do
         fi
     fi
     if want server && [ -z "$check" ]; then
-        bounded 1500 bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
+        # The tests' private trees rely on this umask. The target's own tmp stays open:
+        # mount tests walk it as other ids.
+        mkdir -p "$CARGO_TARGET_DIR/tmp"
+        bounded 1500 bash -c 'umask 077; exec "$@"' server cargo test --locked -p glidenfs --features fixture \
             --lib --no-fail-fast -- --exact $said
         ran && for test in $said; do
             grep -qxF "test $test ... FAILED" <<<"$out" || why+=" $test did not fail;"
         done
     fi
-    if want krb5 && [ -z "$check" ]; then
+    if want binary && [ -z "$check" ]; then
         read -r target tests <<<"$said"
-        bounded 1500 bash verify/kerberos.sh cargo test --locked -p glidenfs --features krb5i,fixture \
+        mkdir -p "$CARGO_TARGET_DIR/tmp"
+        bounded 1500 bash -c 'umask 077; exec "$@"' binary cargo test --locked -p glidenfs --features fixture \
             --test "$target" --no-fail-fast
         ran && for test in $tests; do
             grep -qE "test $test \.\.\. .*FAILED|^    $test$" <<<"$out" || why+=" $test did not fail;"

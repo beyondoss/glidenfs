@@ -4,17 +4,13 @@
 pub(crate) mod callback;
 #[cfg(test)]
 pub(crate) use callback::credentials as callback_client;
-#[cfg(all(test, feature = "krb5i"))]
-pub(crate) use callback::gss as callback_gss;
 mod args;
-use crate::status::{
-    BAD_SESSION, INVAL, NO_SPACE, NOENT, NOTSUPP, SERVERFAULT, TOOSMALL, WRONG_CRED,
-};
+use crate::status::{BAD_SESSION, INVAL, NO_SPACE, NOENT, SERVERFAULT, TOOSMALL, WRONG_CRED};
 use crate::{
     budget::Budget,
     core::{Running, Server},
     export::Export,
-    limits::{MAX_REQUEST, PROTECTED_REQUEST},
+    limits::MAX_REQUEST,
     random::random,
     xdr::{BAD_XDR, Input, Output, Result},
 };
@@ -61,7 +57,7 @@ pub(crate) struct Bindings {
     fore: Vec<SessionId>,
     pub(crate) back: callback::Links,
     /// The caller of the RPC being served, issued by the admission kernel.
-    /// Set per RPC: a GSS connection can carry several principals.
+    /// Set per RPC: each call is judged by its own.
     pub(crate) principal: Option<Arc<Principal>>,
     /// How the ownership program calls this connection back.
     pub(crate) pusher: Option<Arc<dyn crate::owner::Pusher>>,
@@ -151,30 +147,22 @@ pub(crate) fn exchange_id(
     if flags & !(UPDATE | EXCHANGE_FLAGS) != 0 || !args.valid_impl {
         return Err(INVAL);
     }
-    let offered = args.protection.machine();
-    args.protection.validate(export.protected())?;
-    // clientid, sequence, flags, the state protection (SP4_NONE, or
-    // SP4_MACH_CRED with two bitmaps of at most two words), owner, scope,
-    // no impl ID.
-    budget.check(
-        8 + 12
-            + if offered.is_some() { MACHINE_RESULT } else { 0 }
-            + 8
-            + 2 * (4 + export.owner.len().next_multiple_of(4))
-            + 4,
-    )?;
+    args.protection.validate()?;
+    // clientid, sequence, flags, the state protection (SP4_NONE), owner,
+    // scope, no impl ID.
+    budget.check(8 + 12 + 8 + 2 * (4 + export.owner.len().next_multiple_of(4)) + 4)?;
     let op = Op::ExchangeId {
         owner: export.core.owner(args.owner)?,
         verifier: args.verifier,
         update: flags & UPDATE != 0,
-        machine: offered,
+        machine: None,
         fresh: ClientId(u64::from_be_bytes(random()?)),
     };
     let Res::Client {
         client,
         serial,
         confirmed,
-        machine,
+        ..
     } = operate(export, running, op)?
     else {
         return Err(SERVERFAULT);
@@ -182,18 +170,8 @@ pub(crate) fn exchange_id(
     out.quad(client.0);
     let confirmed = if confirmed { CONFIRMED } else { 0 };
     out.words(&[serial, confirmed | NON_PNFS]);
-    match machine {
-        None => out.word(0),
-        Some(enforce) => {
-            // SP4_MACH_CRED, spo_must_enforce, and an empty spo_must_allow:
-            // no operation is allowed with the machine credential beyond
-            // the ones its owner may already do (§18.35.3 "MAY be different").
-            // Both halves fit: the mask is split at 32 bits.
-            let low = u32::try_from(enforce & 0xffff_ffff).unwrap_or_default();
-            let high = u32::try_from(enforce >> 32).unwrap_or_default();
-            out.words(&[1, 2, low, high, 0]);
-        }
-    }
+    // SP4_NONE.
+    out.word(0);
     out.quad(0);
     out.opaque(&export.owner)?;
     out.opaque(&export.owner)?;
@@ -204,12 +182,11 @@ pub(crate) fn exchange_id(
 /// The callback a CREATE_SESSION offers, or why it is refused, as State
 /// caches it (§18.36.4).
 fn offered(
-    export: &Export,
     args: &CreateSessionArgs,
 ) -> Result<std::result::Result<Arc<callback::Callback>, glidenfs_state::Status>> {
     use glidenfs_state::Status as S;
     let offer = args.offer.as_ref().map_err(|e| *e)?;
-    let callback = offer.resolve(export).and_then(|callback| {
+    let callback = offer.resolve().and_then(|callback| {
         check_offer(args.flags, &args.fore, &args.back)?;
         Ok(Arc::new(callback))
     });
@@ -220,15 +197,6 @@ fn offered(
         crate::status::DELAY => S::Delay,
         _ => S::ServerFault,
     }))
-}
-
-/// The fore channel granted for `offer` (see [`PROTECTED_REQUEST`]).
-fn fore_for(export: &Export, offer: Channel) -> Channel {
-    if export.protected() {
-        capped(offer, PROTECTED_REQUEST)
-    } else {
-        offer
-    }
 }
 
 /// CREATE_SESSION (RFC 8881 §18.36).
@@ -242,15 +210,12 @@ pub(crate) fn create_session(
 ) -> Result<()> {
     // Session ID, sequence, flags and two seven-word channel descriptors.
     budget.check(16 + 8 + 2 * 28)?;
-    let callback = offered(export, args)?;
-    // Never claim a callback on an integrity-only export when the client
-    // offered no RPCSEC_GSS context it may use (§2.10.8.2).
-    let usable = callback.as_ref().is_ok_and(|c| c.usable());
-    let backchannel = args.flags & CONN_BACK_CHAN != 0 && (!export.protected() || usable);
+    let callback = offered(args)?;
+    let backchannel = args.flags & CONN_BACK_CHAN != 0;
     let op = Op::CreateSession {
         client: args.client,
         serial: args.seq,
-        fore: fore_for(export, args.fore),
+        fore: args.fore,
         back: args.back,
         backchannel,
         callback,
@@ -364,7 +329,7 @@ pub(crate) fn backchannel_ctl(
     offer: &Result<Offer>,
     budget: Budget,
 ) -> Result<()> {
-    let callback = Arc::new(offer.as_ref().map_err(|e| *e)?.resolve(export)?);
+    let callback = Arc::new(offer.as_ref().map_err(|e| *e)?.resolve()?);
     budget.check(0)?;
     let session = running.sequence().ok_or(SERVERFAULT)?.session;
     let op = Op::BackchannelCtl {
@@ -437,24 +402,13 @@ fn check_offer(flags: u32, fore: &Channel, back: &Channel) -> Result<()> {
     }
     Ok(())
 }
-/// The bytes SP4_MACH_CRED adds to an EXCHANGE_ID result over SP4_NONE:
-/// spa_how's successor words, a two-word spo_must_enforce and an empty
-/// spo_must_allow (RFC 8881 §18.35.2).
-const MACHINE_RESULT: usize = 4 * (1 + 2 + 1);
 // RFC 8881 §18.35. Decode the complete union before deciding whether the
 // offer is usable. Counted lists borrow the RPC record and allocate nothing.
 #[derive(Clone, Copy)]
 enum StateProtection {
     None,
-    /// `must_enforce`, as a bitmap of operation numbers below 64.
-    Machine {
-        must_enforce: u64,
-    },
-    Ssv {
-        hashes: u32,
-        ciphers: u32,
-        window: u32,
-    },
+    /// SP4_MACH_CRED or SP4_SSV. Both need RPCSEC_GSS, which is not taken.
+    Protected,
 }
 
 impl StateProtection {
@@ -464,65 +418,29 @@ impl StateProtection {
             mode @ (1 | 2) => mode,
             _ => return Err(BAD_XDR),
         };
-        let mut must_enforce = 0;
-        for list in 0..2 {
-            // spo_must_enforce and spo_must_allow are unbounded bitmap4s. An
-            // operation at or above 64 is none this server enforces.
+        // spo_must_enforce and spo_must_allow are unbounded bitmap4s.
+        for _ in 0..2 {
             // discard: TryFromIntError carries no information; the size is the caller's
             let words = usize::try_from(x.word()?).map_err(|_| BAD_XDR)?;
-            let bitmap = x.take(words.checked_mul(4).ok_or(BAD_XDR)?)?;
-            if list == 0 {
-                let mut words = Input(bitmap);
-                for n in 0..bitmap.len().min(8) / 4 {
-                    must_enforce |= u64::from(words.word()?) << (32 * n);
+            x.take(words.checked_mul(4).ok_or(BAD_XDR)?)?;
+        }
+        if how == 2 {
+            for _ in 0..2 {
+                for _ in 0..x.word()? {
+                    x.opaque(usize::MAX)?;
                 }
             }
+            x.word()?; // ssp_window
+            x.word()?; // ssp_num_gss_handles
         }
-        if how == 1 {
-            return Ok(Self::Machine { must_enforce });
-        }
-        let mut algorithms = || -> Result<u32> {
-            let count = x.word()?;
-            for _ in 0..count {
-                x.opaque(usize::MAX)?;
-            }
-            Ok(count)
-        };
-        let hashes = algorithms()?;
-        let ciphers = algorithms()?;
-        let window = x.word()?;
-        x.word()?; // ssp_num_gss_handles may be zero
-        Ok(Self::Ssv {
-            hashes,
-            ciphers,
-            window,
-        })
+        Ok(Self::Protected)
     }
 
-    fn validate(self, integrity: bool) -> Result<()> {
+    /// RFC 8881 §18.35.3: these need an authentication this server has not.
+    fn validate(self) -> Result<()> {
         match self {
             Self::None => Ok(()),
-            Self::Ssv { hashes: 0, .. }
-            | Self::Ssv { ciphers: 0, .. }
-            | Self::Ssv { window: 0, .. } => Err(INVAL),
-            _ if !integrity => Err(INVAL),
-            // RFC 8881 §18.35.3: the machine credential is the principal and
-            // mechanism of this EXCHANGE_ID, which the export's RPCSEC_GSS
-            // integrity service has authenticated.
-            Self::Machine { .. } => Ok(()),
-            // SSV needs the SET_SSV mechanism. Do not silently downgrade it.
-            Self::Ssv { .. } => Err(NOTSUPP),
-        }
-    }
-
-    /// The `spo_must_enforce` this server returns, when the offer is
-    /// SP4_MACH_CRED (§18.35.3).
-    fn machine(&self) -> Option<u64> {
-        match self {
-            Self::Machine { must_enforce } => {
-                Some(glidenfs_kernels::principal::machine_enforced(*must_enforce))
-            }
-            _ => None,
+            Self::Protected => Err(INVAL),
         }
     }
 }

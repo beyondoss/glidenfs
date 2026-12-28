@@ -58,10 +58,8 @@ choices, statuses, confirmation bits and an omission relabeled as a pass.
 ## What the driver sends
 
 The [pinned environment](https://github.com/linux-nfs/pynfs/blob/e315fb80532a0d304d5abc8b5cd2801c00a4fe4e/nfs4.1/server41tests/environment.py#L118-L135)
-uses one client and two RPC credentials. A comes from the selected flavor.
-The [local runner](pynfs.sh) supplies AUTH_SYS UID/GID 1000/1000. B is
-always AUTH_SYS with UID/GID 1111/37 and machine name `shampoo`. Choosing
-Kerberos for A still leaves B on AUTH_SYS. [AUTH_SYS](https://www.rfc-editor.org/rfc/rfc5531.html#section-14)
+uses one client and two RPC credentials. A comes from the selected flavor. The [local runner](pynfs.sh) supplies AUTH_SYS UID/GID 1000/1000. B is
+always AUTH_SYS with UID/GID 1111/37 and machine name `shampoo`. [AUTH_SYS](https://www.rfc-editor.org/rfc/rfc5531.html#section-14)
 carries assertions from the client. A different number or machine name
 does not authenticate another person.
 
@@ -69,11 +67,9 @@ does not authenticate another person.
 | --- | --- | --- |
 | GlideNFS AUTH_SYS | [RPC dispatch](../crates/glidenfs/src/rpc.rs) validates and discards the fields. The [client registry](../crates/glidenfs/src/session.rs) has one implicit identity per export. | The server process accesses the files. Both calls use the same OS identity. |
 | Linux AUTH_SYS | Linux v6.12 compares the original [RPC credentials](https://github.com/torvalds/linux/blob/v6.12/fs/nfsd/nfs4state.c#L2410-L2423) during [exchange](https://github.com/torvalds/linux/blob/v6.12/fs/nfsd/nfs4state.c#L3372-L3425) and [first confirmation](https://github.com/torvalds/linux/blob/v6.12/fs/nfsd/nfs4state.c#L3636-L3665). A and B can therefore take different branches. | The [guest](linux/init) selects all_squash. [nfsd](https://github.com/torvalds/linux/blob/v6.12/fs/nfsd/auth.c#L32-L42) maps both to 1000/1000 for filesystem operations. |
-| GlideNFS krb5i | The [acceptor](../crates/glidenfs/src/rpc/krb5i.rs) permits one Kerberos principal per listener. Each [export](../crates/glidenfs/src/server.rs) has its own registry. | [Two exports](kerberos.md) exercise independent grants. A different listener cannot supply a second principal to the first registry. |
 
 A Linux AUTH_SYS run can demonstrate credential comparison on that kernel.
-A GlideNFS AUTH_SYS run can demonstrate single-identity semantics. The
-signed fixture can demonstrate admission and revocation of its one grant.
+A GlideNFS AUTH_SYS run can demonstrate single-identity semantics.
 An RPC rejection before EXCHANGE_ID or CREATE_SESSION leaves the NFS
 transition untested.
 
@@ -137,8 +133,7 @@ and [§18.36.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.4).
    [§18.35.3](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.35.3)
    distinguishes negotiated state protection from ordinary confirmation.
 3. **Use two authorized test principals on one disposable export** on
-   GlideNFS and Linux nfsd. Use independent RPCSEC_GSS integrity contexts,
-   matched filesystem policy and a common client address. Check both
+   GlideNFS and Linux nfsd. Check both
    identities through independent server-side observations and repeat with
    their roles exchanged. Keep upstream AUTH_SYS results separate from any
    adapted driver or independent RPC client. Capture sanitized operation
@@ -157,8 +152,6 @@ and [§18.36.4](https://www.rfc-editor.org/rfc/rfc8881.html#section-18.36.4).
    For a cached **SEQUENCE** retry, different effective users require
    [SEQ_FALSE_RETRY](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6.1.3.1).
    That rule differs from standalone CREATE_SESSION sequencing.
-   [Recovery](../crates/glidenfs/src/volume/disk/recovery.rs) currently binds a
-   signed export to one grant and [grace records](../crates/state/src/recovery.rs)
-   use owner and verifier. Preserve principal separation across restart,
-   recheck permissions on reclaim and verify revocation of one grant leaves
-   the other functional.
+   [Grace records](../crates/state/src/recovery.rs)
+   use owner and verifier. Preserve principal separation across restart and
+   recheck permissions on reclaim.

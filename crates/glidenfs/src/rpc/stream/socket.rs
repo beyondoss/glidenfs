@@ -6,9 +6,9 @@ use rustix::io::ioctl_fionread;
 use rustix::net::{RecvFlags, SendAncillaryBuffer, SendFlags, recv, sendmsg};
 use std::{
     io::{self, IoSlice, Read},
-    net::{IpAddr, Shutdown, TcpStream},
+    net::{Shutdown, TcpStream},
     os::fd::{AsFd, BorrowedFd},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -20,7 +20,6 @@ pub(crate) const PRE_AUTH: Duration = Duration::from_secs(5);
 /// first authenticated RPC and never returns.
 struct PreAuth {
     until: Option<Instant>,
-    cleared: AtomicBool,
 }
 
 /// A timeout as the server last set it, kept so that asking for it costs no
@@ -67,7 +66,6 @@ impl Socket {
             write_idle,
             preauth: PreAuth {
                 until: preauth.then(|| Instant::now() + PRE_AUTH),
-                cleared: AtomicBool::new(false),
             },
         }
     }
@@ -87,18 +85,9 @@ impl Socket {
         Ok(())
     }
 
-    /// The peer authenticated: the deadline ends and `idle` applies.
-    pub(crate) fn authenticated(&self, idle: Duration) -> io::Result<()> {
-        self.preauth.cleared.store(true, Ordering::Release);
-        self.set_idle(idle)
-    }
-
     /// The time left before the pre-authentication deadline, or `TimedOut`
     /// once it has passed.
     pub(super) fn preauth_left(&self) -> io::Result<Option<Duration>> {
-        if self.preauth.cleared.load(Ordering::Acquire) {
-            return Ok(None);
-        }
         self.preauth
             .until
             .map(|until| {
@@ -134,10 +123,6 @@ impl Socket {
     pub(super) fn arrived(&self) -> usize {
         // A failed query is a dead socket, which the next read reports.
         usize::try_from(ioctl_fionread(&self.stream).unwrap_or(0)).unwrap_or(usize::MAX)
-    }
-
-    pub(crate) fn peer(&self) -> Option<IpAddr> {
-        self.stream.peer_addr().ok().map(|a| a.ip())
     }
 
     /// Wake the reader with end of stream; replies still go out.

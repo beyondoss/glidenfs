@@ -91,10 +91,6 @@ fn reboot_files(id: &str) -> usize {
     }
 }
 
-const CALLBACK_PARAMETERS: Selection<'_> = &[
-    ("CSESS16", "st_create_session.testCbSecParms"),
-    ("CSESS16a", "st_create_session.testCbSecParmsDec"),
-];
 const SESSION_LIMITS: Selection<'_> = &[
     ("CSESS22", "st_create_session.testMaxreqs"),
     ("CSESS29", "st_create_session.testDRCMemLeak"),
@@ -494,7 +490,6 @@ fn metadata(dir: &Path, selected: Selection<'_>) -> Result<Capture, String> {
         " --showtraffic --nocleanup"
     } else if selected == CALLBACKS
         || selected == BINDING
-        || selected == CALLBACK_PARAMETERS
         || selected == SPECIAL_NODES
         || selected == ERRORS
         || selected == XDR
@@ -629,7 +624,6 @@ fn check_capture(dir: &Path, selected: Selection<'_>, capture: &Capture) -> Resu
         || selected == PROTECTION
         || courtesy.is_some()
         || selected == SESSION_LIMITS
-        || selected == CALLBACK_PARAMETERS
         || selected == SPECIAL_NODES
     {
         let role = if linux { "Linux" } else { "candidate" };
@@ -666,10 +660,6 @@ fn check_capture(dir: &Path, selected: Selection<'_>, capture: &Capture) -> Resu
             traffic::nodes::check(&stderr, scratch, linux).and_then(|status| {
                 println!("{role} ({}) RNM1b and RNM1c both returned {status} on NF4BLK CREATE, allowed by RFC 8881 §15.2.", digest.trim_end());
                 Err("neither test reached RENAME, pynfs requires CREATE success".into())
-            })
-        } else if selected == CALLBACK_PARAMETERS {
-            traffic::parameters::check(&stderr).map(|()| {
-                println!("{role} ({}) CSESS16 and CSESS16a returned NFS4ERR_NOENT per RFC 8881 §18.36.3.", digest.trim_end());
             })
         } else {
             traffic::limits::check(&stderr).and_then(|report| {
@@ -798,7 +788,6 @@ fn compare(nfsd: &Path, second: &Path, selected: Selection<'_>) -> Result<(), St
     );
     if selected == CALLBACKS
         || selected == BINDING
-        || selected == CALLBACK_PARAMETERS
         || selected == SPECIAL_NODES
         || selected == UTF8
         || selected == SESSION_LIMITS
@@ -851,7 +840,6 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
         [cmd] if cmd == "expanded-cases" => println!("{}", cases(&inventory::load()?.expanded)),
         [cmd] if cmd == "extended-cases" => println!("{}", cases(&inventory::load()?.extended)),
         [cmd] if cmd == "lease-cases" => println!("{}", cases(&inventory::load()?.lease)),
-        [cmd] if cmd == "callback-parameter-cases" => println!("{}", cases(CALLBACK_PARAMETERS)),
         [cmd] if cmd == "callback-cases" => println!("{}", cases(CALLBACKS)),
         [cmd] if cmd == "binding-cases" => println!("{}", cases(BINDING)),
         [cmd] if cmd == "utf8-cases" => println!("{}", cases(UTF8)),
@@ -906,11 +894,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
                 "Both captures passed the same 15 pynfs NFSv4.1 cases. This checks smoke verdicts only."
             );
         }
-        [cmd, reference, candidate] if matches!(cmd.as_str(), "compare-expanded" | "compare-baseline" | "compare-extended" | "compare-lease" | "compare-callbacks" | "compare-callback-parameters" | "compare-binding" | "compare-tree" | "compare-special" | "compare-special-nodes" | "compare-utf8" | "compare-xdr" | "compare-errors" | "compare-session-errors" | "compare-session-limits" | "compare-reboot") => {
+        [cmd, reference, candidate] if matches!(cmd.as_str(), "compare-expanded" | "compare-baseline" | "compare-extended" | "compare-lease" | "compare-callbacks" | "compare-binding" | "compare-tree" | "compare-special" | "compare-special-nodes" | "compare-utf8" | "compare-xdr" | "compare-errors" | "compare-session-errors" | "compare-session-limits" | "compare-reboot") => {
             let inventory = inventory::load()?;
             let selected: Selection<'_> = match cmd.as_str() {
                 "compare-callbacks" => CALLBACKS,
-                "compare-callback-parameters" => CALLBACK_PARAMETERS,
                 "compare-binding" => BINDING,
                 "compare-tree" => TREE,
                 "compare-special" => SPECIAL,
@@ -929,7 +916,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), String> {
             compare(Path::new(reference), Path::new(candidate), selected)?;
             println!("Both captures passed {} pynfs NFSv4.1 cases.", selected.len());
         }
-        _ => return Err("suite pin | inventory | registry | route ID | compare-probe ID <nfsd-dir> <candidate-dir> | cases | baseline-cases | expanded-cases | extended-cases | tree-cases | identity-cases | protection-cases | cross-fs-cases | cross-fs-sources | special-cases | special-node-cases | utf8-cases | xdr-cases | error-cases | session-error-cases | session-limit-cases | courtesy-cases COUR_ID | reboot-cases [REBT_ID] | lease-cases | callback-cases | callback-parameter-cases | binding-cases | replay | compare|compare-baseline|compare-expanded|compare-extended|compare-tree|compare-identity|compare-protection|compare-cross-fs|compare-special|compare-special-nodes|compare-utf8|compare-xdr|compare-errors|compare-session-errors|compare-session-limits|compare-courtesy COUR_ID|compare-reboot [REBT_ID]|compare-lease|compare-callbacks|compare-callback-parameters|compare-binding <nfsd-dir> <candidate-dir>".into()),
+        _ => return Err("suite pin | inventory | registry | route ID | compare-probe ID <nfsd-dir> <candidate-dir> | cases | baseline-cases | expanded-cases | extended-cases | tree-cases | identity-cases | protection-cases | cross-fs-cases | cross-fs-sources | special-cases | special-node-cases | utf8-cases | xdr-cases | error-cases | session-error-cases | session-limit-cases | courtesy-cases COUR_ID | reboot-cases [REBT_ID] | lease-cases | callback-cases | binding-cases | replay | compare|compare-baseline|compare-expanded|compare-extended|compare-tree|compare-identity|compare-protection|compare-cross-fs|compare-special|compare-special-nodes|compare-utf8|compare-xdr|compare-errors|compare-session-errors|compare-session-limits|compare-courtesy COUR_ID|compare-reboot [REBT_ID]|compare-lease|compare-callbacks|compare-binding <nfsd-dir> <candidate-dir>".into()),
     }
     Ok(())
 }

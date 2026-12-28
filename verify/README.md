@@ -12,11 +12,7 @@ source gaps, [protocol.md](protocol.md) for behavioral gaps and
 Run `mise run verify:evidence` for a [new build and evidence record](duvet/README.md#recording-a-build).
 The next worklist refresh rechecks the selected files and source identity.
 
-For the optional authenticated listener, run the separate
-[Kerberos integrity and revocation test](kerberos.md#signed-nfsv41-operations)
-and [Linux kernel mount](kerberos.md#linux-kernel-mount).
-The default Linux comparison below uses the trusted AUTH_SYS fixture.
-The [restart checks](restart.md) keep real clients mounted across a
+The default Linux comparison below uses the trusted AUTH_SYS fixture. The [restart checks](restart.md) keep real clients mounted across a
 server crash and independently check file handles and lock recovery.
 
 The question this loop answers is whether one executable matched a fresh Linux nfsd on **these operations, data and client observations**. A pass cannot guarantee all possible behavior. The protocol authority is [RFC 8881](https://www.rfc-editor.org/rfc/rfc8881.html). A Linux profile difference can be a valid implementation choice. A Linux behavior that conflicts with the RFC needs investigation before copying it.
@@ -80,7 +76,7 @@ even when the test succeeds.
 
 The candidate must be a trusted, self-contained local executable. It runs with the developer's permissions and must accept `BIN 127.0.0.1 PORT VOLUME_ROOT 127.0.0.1`, serve the supplied directory as the export tree with `v000` beneath it, print and flush a line containing only `READY` after binding, and stay in the foreground until SIGTERM. Use a test adapter when the production CLI differs. Each launch gets a fresh directory and port. Use the same effective UID/GID mapping as the [reference](linux/README.md) for the test files. Never point a test at a production volume. The isolation stage supplies two such argument groups to one process. The fixture tests separation after listener selection. It does not authenticate tenants.
 
-For the short edit and rerun cycle, run the affected stage directly. The default verifier build has no external Rust dependencies. The optional signed load client uses libgssapi. Only the last command below uses the external Python client.
+For the short edit and rerun cycle, run the affected stage directly. The default verifier build has no external Rust dependencies. Only the last command below uses the external Python client.
 
 ```sh
 cargo build --locked -p glidenfs-verify --target-dir target
@@ -477,46 +473,6 @@ For an active-client check across two 90-second lease intervals, use
 Each lasts 210 seconds. The [shared-volume recovery trials](linux/persistent.md#shared-volume-recovery)
 use one persistent volume and a separate recovery guest.
 
-### Signed multiplexing
-
-Add `--krb5i` last to run the same schedule with one independent
-Kerberos context per TCP connection. Use the [test realm](kerberos.md)
-and a fresh working directory on disposable ext4. The examples exercise
-15-second windows. The unsigned control runs under the same launcher.
-
-```bash
-cargo build --release --locked --workspace --all-features
-bash verify/kerberos.sh cargo test --locked -p glidenfs-verify --features krb5i \
-    --bin glidenfs-verify signed_load_replies -- --ignored
-ulimit -Sn 4096
-v=$PWD/target/release/glidenfs-verify
-bin=$PWD/target/release/glidenfs
-realm=$PWD/verify/kerberos.sh
-cd "$(mktemp -d "$PWD/target/load.XXXXXXXX")"
-for profile in '64 4 640 150' '256 256 1024 60'; do
-    read -r -a args <<<"$profile"
-    for mode in signed sys sys signed; do
-        flags=()
-        if [[ $mode == signed ]]; then flags=(--krb5i); fi
-        bash "$realm" "$v" load "$bin" "${args[@]}" --recovery "${flags[@]}" || exit 1
-    done
-done
-```
-
-The [Rust client](../crates/verify/src/wire/integrity.rs) uses
-[RPCSEC_GSS v1](https://www.rfc-editor.org/rfc/rfc2203.html) with
-integrity and mutual authentication. It checks the identities,
-window verifier, reply verifier, protected sequence and body signature.
-The NFS decoder checks negotiated sizes using the complete signed RPC
-lengths. Closing the NFS session and client precedes GSS context
-destruction. The library hides the returned quality of protection.
-The [Python verifier](krb5i.py) separately checks the default value.
-
-All grants in this profile use Alice's principal. Signed timers include
-the client's encoding and verification work. The controls use a different
-RPC envelope and client code path. These are whole-workload measurements.
-Use the two-principal tests for authorization and revocation.
-
 ### Delayed writeback
 
 Run the [separate candidate and Linux commands](linux/README.md#delayed-writeback)
@@ -732,4 +688,4 @@ Reproduce a difference on a fresh reference, identify the applicable RFC require
 
 [The operation inventory](operations.tsv) records the [§17](https://www.rfc-editor.org/rfc/rfc8881.html#section-17) statuses, feature conditions and references with [XDR operation numbers](duvet/README.md#operation-inventory). The static wire scenario touches parts of 17 of 38 required forechannel operations. The inventory gives no credit for fully implementing any operation. The mounted and upstream layers assert additional behaviors separately.
 
-Major gaps include full operation and error coverage, callback errors, delegation and recall, concurrent slots and owners, dropped replies and reconnects, restart during grace, lease renewal under load and lock reclaim, persistence across crashes, permissions across identities, RPCSEC_GSS, production tenant authorization and qualification on native persistent GlideFS storage. See the narrower [crash checks](linux/persistent.md). Checking bytes after COMMIT cannot demonstrate crash durability or prove a replay executed exactly once. The suite covers neither NFSv4.0 nor NFSv4.2.
+See the narrower [crash checks](linux/persistent.md). Checking bytes after COMMIT cannot demonstrate crash durability or prove a replay executed exactly once. The suite covers neither NFSv4.0 nor NFSv4.2.

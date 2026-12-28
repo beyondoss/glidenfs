@@ -12,19 +12,11 @@ pub(crate) use plan::validate_load;
 use plan::{EXTENT, Plan};
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Auth {
-    Sys,
-    #[cfg(feature = "krb5i")]
-    Krb5i,
-}
-
-#[derive(Debug, Clone, Copy)]
 pub(crate) struct Traffic {
     pub volumes: usize,
     pub rate: u32,
     pub cycles: u32,
     pub hot: u32,
-    pub auth: Auth,
 }
 
 struct Ready {
@@ -90,17 +82,12 @@ fn worker(
     mut stream: TcpStream,
     p: Plan,
     nonce: u64,
-    auth: Auth,
     ready: mpsc::Sender<(Plan, Ready)>,
 ) -> Result<Outcome> {
     let mut sink = std::io::sink();
-    let channel = match auth {
-        Auth::Sys => Channel::Live {
-            stream: &mut stream,
-            capture: &mut sink,
-        },
-        #[cfg(feature = "krb5i")]
-        Auth::Krb5i => Channel::Signed(Box::new(integrity::Client::connect(&mut stream)?)),
+    let channel = Channel::Live {
+        stream: &mut stream,
+        capture: &mut sink,
     };
     let mut trace = Trace::new(
         channel,
@@ -193,7 +180,6 @@ pub(crate) fn load(
         rate,
         cycles,
         hot,
-        auth,
     } = traffic;
     let sessions = streams.len();
     validate_load(sessions, volumes, rate, cycles, hot)?;
@@ -205,7 +191,7 @@ pub(crate) fn load(
         let tx = ready.clone();
         let job = thread::Builder::new()
             .name(format!("session-{i}"))
-            .spawn(move || worker(stream, plan, nonce, auth, tx));
+            .spawn(move || worker(stream, plan, nonce, tx));
         jobs.push((plan, job));
     }
     drop(ready);
@@ -290,73 +276,21 @@ pub(crate) fn shared_image(
     log: &mut dyn Write,
 ) -> Result<Vec<u8>> {
     let sessions = streams.len();
-    let Traffic { auth, cycles, .. } = traffic;
-    match auth {
-        Auth::Sys => ensure(
-            sessions == 16 && cycles == 8,
-            "unexpected shared image schedule",
-        )?,
-        #[cfg(feature = "krb5i")]
-        Auth::Krb5i => ensure(matches!(sessions, 1 | 16), "unexpected signed owner count")?,
-    }
+    let Traffic { cycles, .. } = traffic;
+    ensure(
+        sessions == 16 && cycles == 8,
+        "unexpected shared image schedule",
+    )?;
     let [image]: [Vec<u8>; 1] = load(streams, nonce, traffic, log)?
         .try_into()
         .map_err(|_| "expected one shared volume")?;
-    match auth {
-        Auth::Sys => check_load_image(&image)?,
-        #[cfg(feature = "krb5i")]
-        Auth::Krb5i => check_signed_image(&image, sessions, cycles)?,
-    }
+    check_load_image(&image)?;
     Ok(image)
-}
-
-#[cfg(feature = "krb5i")]
-fn check_signed_image(image: &[u8], sessions: usize, cycles: u32) -> Result<()> {
-    ensure(
-        image.len() == FILE && cycles >= 16,
-        "incomplete signed image",
-    )?;
-    for (owner, extent) in image.chunks_exact(EXTENT).enumerate() {
-        if owner >= sessions {
-            ensure(extent.iter().all(|b| *b == 0), "unused extent was changed")?;
-            continue;
-        }
-        for (index, block) in extent.chunks_exact(BLOCK).enumerate() {
-            // 3 is the inverse of the 11-page stride modulo 16.
-            let generation = cycles - (cycles + 16 - (size(index)? * 3 % 16)) % 16;
-            ensure(block == page(owner, generation), "wrong final signed page")?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(feature = "krb5i")]
-    #[test]
-    fn signed_image_checks_all_pages_and_unused_extents() -> Result<()> {
-        for (owners, cycles) in [(1, 120), (1, 960), (16, 60)] {
-            let mut image = vec![0; FILE];
-            for (index, extent) in image.chunks_exact_mut(EXTENT).take(owners).enumerate() {
-                for generation in 0..=cycles {
-                    let offset = (generation * 11 % 16) * BLOCK;
-                    extent
-                        .get_mut(offset..offset + BLOCK)
-                        .ok_or("invalid test offset")?
-                        .copy_from_slice(&page(index, size(generation)?));
-                }
-            }
-            check_signed_image(&image, owners, size(cycles)?)?;
-            for offset in [0, BLOCK * 11, FILE - 1] {
-                let mut wrong = image.clone();
-                *wrong.get_mut(offset).ok_or("bad page")? ^= 1;
-                assert!(check_signed_image(&wrong, owners, size(cycles)?).is_err());
-            }
-        }
-        Ok(())
-    }
 
     #[test]
     fn page_identity_covers_session_and_generation() {

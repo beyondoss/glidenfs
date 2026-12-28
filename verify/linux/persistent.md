@@ -1,7 +1,5 @@
 # GlideFS recovery probe
 
-For a signed two-client run with simultaneous storage and NFS guest
-loss, see [Kerberos recovery](../kerberos.md#signed-recovery-after-loss-of-both-vms).
 When the unmounted filesystem's last write time is ahead of the host
 by up to two seconds, the fixture logs the skew and waits for the host
 clock before running the read-only filesystem check. Larger differences
@@ -252,64 +250,6 @@ does not establish clean recovery: read the journal state too. Diagnostics
 595cb5b8bee73ec6 (a second cache sync) and b1ab9541b8197c16 (a journal
 warning) do not count as passing. The trial adds observations only.
 
-## Signed server comparison on persistent storage
-
-Use the [private Kerberos realm](../kerberos.md) and the
-[storage VM setup](#dedicated-cache-disk-for-acknowledgement-cuts).
-Set absolute paths for `GLIDEFS`, `MINIO` and, if required,
-`MINIO_TEST_ADAPTER`. The Linux image also needs
-[rpc.svcgssd](https://man7.org/linux/man-pages/man8/rpc.svcgssd.8.html)
-and the Debian x86-64 libnfsidmap nsswitch plugin. Run as a regular
-user with KVM access. Each pair gets fresh storage for each side.
-The driver copies the candidate into the private run directory before
-starting Linux and records the digest of that copy in `verdict`.
-
-```bash
-cargo build --locked --release --workspace --all-features
-export TMPDIR=/dev/shm GLIDENFS_STORAGE_VM=1
-v=$PWD/target/release/glidenfs-verify
-bin=$PWD/target/release/glidenfs
-for mode in signed-single-low signed-shared signed-single; do
-    bash verify/kerberos.sh "$v" recovery "$bin" "$GLIDEFS" "$mode" || exit 1
-done
-```
-
-| Profile | Sessions | Total cycles/s | Cycles per session |
-| --- | ---: | ---: | ---: |
-| signed-single-low | 1 | 8 | 120 |
-| signed-shared | 16 | 64 | 60 |
-| signed-single | 1 | 64 | 960 |
-
-Each trial uses the [signed six-RPC cycle](../README.md#signed-multiplexing)
-with a 15-second schedule on one file. Sessions write distinct 64 KiB
-regions. Both servers get two vCPUs, 512 MiB, a local ext4 disk for
-recovery state, the same QEMU network forwarding and a 90-second lease.
-Linux uses four nfsd threads and
-[sec=krb5i](https://man7.org/linux/man-pages/man5/exports.5.html).
-The unsigned control requires an RPC authentication refusal or an
-explicit NFS4ERR_WRONGSEC in the path to the export. Linux squashes
-allowed identities to UID 1000. GlideNFS requires the test realm's
-Alice principal and runs as UID 1000. This matches the exercised
-identity and protection, leaving policy equivalence open.
-
-The driver drains the mounted seed before session setup. It checks the
-final page generation at every offset and unused extents independently.
-Only after readback, client destruction and metrics collection does it
-kill the storage VM. It checks that the NFS guest process is still
-running when storage death is confirmed. The server guest receives no
-sync request after the load. Replay and comparison use the same retained-cache checks as
-the other cuts. A failure before the cut proves nothing about recovery.
-
-Compare `measurements` in both trial directories, including the scheduled
-count, dispatch and completion counts, late cycles and returned write
-stability. Inspect `manifest` for the VM and client CPU ticks, clock
-rate and process memory. The VM numbers include the guest kernel,
-network and block device emulation. The storage guest is separate.
-The accounting interval includes setup, warmup, teardown and metrics.
-VmHWM covers the process lifetime through sampling. The storage verdict
-requires the expected bytes, directory and successful operations.
-Throughput and p99 still need separate qualification on dedicated hosts.
-
 ## Shared-volume recovery
 
 Use the same prerequisites and storage configuration as for the immediate
@@ -382,7 +322,7 @@ only after the storage cut. Inspect the `EXT4_SYNC` line in each
 `vm/stderr` for the data file's device, inode and counts. The run
 requires a complete trace buffer, matching nonzero counts and zero
 sync errors. A call may complete without issuing physical I/O. These
-counts include warmup in `after-load` and the signed load profiles.
+counts include warmup in `after-load`.
 `EXT4_TIME` pairs entry and exit by task ID on the guest monotonic clock.
 The total sums individual call durations, which can overlap. The
 percentiles are for file syncs, not whole COMMIT requests. The parser

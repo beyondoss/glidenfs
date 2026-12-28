@@ -20,9 +20,6 @@ const CONFIRMED_R: u32 = 0x8000_0000;
 const PERSIST: u32 = 1;
 const CONN_BACK_CHAN: u32 = 2;
 const CONN_RDMA: u32 = 4;
-/// AUTH_NONE then an unknown (but correctly encoded) GSS handle: RFC 8881
-/// §18.33.3 requires NOENT even if another option was offered.
-const MISSING_GSS: &[u32] = &[2, 0, 6, 3, 4, 1, 4, 2];
 const OK: u32 = 0;
 
 /// A channel offer: header pad, request, response, cached response, operations
@@ -71,8 +68,7 @@ fn pending(f: &Fixture, by: &mut Who, owner: &[u8], verifier: u64) -> Result<u64
 // RFC 8881 §18.35.3: SP4_SSV carries ssp_hash_algs, ssp_encr_algs, ssp_window
 // and ssp_num_gss_handles; an offer with no hash algorithm, no encryption
 // algorithm or a zero window is NFS4ERR_INVAL. This server has no
-// RPCSEC_GSS integrity service on the in-process connection, so even a
-// well-formed offer is INVAL here (it is NFS4ERR_NOTSUPP only on a protected
+// RPCSEC_GSS, so even a well-formed offer is INVAL.
 // connection: that arm stays in the unit test).
 #[test]
 fn cl_ssv_requires_both_algorithm_lists_and_a_window() -> Result<()> {
@@ -89,7 +85,7 @@ fn cl_ssv_requires_both_algorithm_lists_and_a_window() -> Result<()> {
                 arg.opaque(&[6, 1, 42])?;
             }
         }
-        arg.words(&[window, 0, 0]); // window, zero GSS handles, no impl id
+        arg.words(&[window, 0, 0]); // window, zero handles, no impl id
         let (status, _) = f.solo(&mut by, OP_EXCHANGE_ID, &arg)?;
         assert_eq!(
             status, INVAL.0,
@@ -360,31 +356,6 @@ fn cs_the_callback_grant_is_part_of_the_creation_reply_cache() -> Result<()> {
     assert_eq!(status, OK);
     assert_eq!(granted_flags(&reply)?, CONN_BACK_CHAN);
     assert_eq!(ask(&f, &mut by)?, (OK, reply));
-    Ok(())
-}
-
-// RFC 8881 §18.36.4: the result of CREATE_SESSION, an error too, is cached
-// under its sequence id; a CREATE_SESSION that names a callback GSS handle
-// that does not exist is NFS4ERR_NOENT (§18.33.3), a retry replays it, and
-// the next sequence id succeeds with nothing left behind.
-#[test]
-fn cs_a_missing_callback_context_is_cached_as_noent() -> Result<()> {
-    let f = Fixture::new()?;
-    let mut by = who("alice");
-    let client = pending(&f, &mut by, b"client", 1)?;
-    let mut tail = vec![123];
-    tail.extend_from_slice(MISSING_GSS);
-    let (status, _) = create(
-        &f,
-        &mut by,
-        client,
-        (1, CONN_BACK_CHAN),
-        (ROOMY, ROOMY),
-        &tail,
-    )?;
-    assert_eq!(status, NOENT.0);
-    assert_eq!(f.create_as(&mut by, client, 1)?.0, NOENT.0, "replayed");
-    assert_eq!(f.create_as(&mut by, client, 2)?.0, OK);
     Ok(())
 }
 

@@ -6,7 +6,7 @@ The local test needs ext4 under `target/` with creation times and native
 file handles available. The mounted tests also need the [KVM fixture](linux/README.md).
 
 ```sh
-cargo build --locked --release -p glidenfs --features krb5i,fixture
+cargo build --locked --release -p glidenfs --features fixture
 cargo build --locked -p glidenfs-verify --bin mount-probe
 server=$PWD/target/release/glidenfs
 python3 -B verify/restart.py "$server"
@@ -36,14 +36,8 @@ Linux procfs. It requires one shared read/write descriptor for that
 inode until the final CLOSE and none afterward. This exercises lifetime
 and isolation for compatible opens, with no concurrent I/O.
 
-For signed wire tests, use the [disposable Kerberos realm](kerberos.md)
-with the same release binary. Each server restart creates fresh GSS
-contexts for both users and checks refusal on the other user's listener.
-
 ```sh
-bash verify/kerberos.sh /usr/bin/python3 -B verify/restart.py "$server" --krb5i
 for case in --edges --isolation --namespace --expiry --unstable; do
-    bash verify/kerberos.sh /usr/bin/python3 -B verify/restart.py "$server" --krb5i "$case"
 done
 ```
 
@@ -54,7 +48,7 @@ leaves dirty pages in the host cache. While the process is dead, the test
 restores the last synced contents on the same inode and verifies the bytes.
 This models loss before COMMIT. It cannot demonstrate actual device failure.
 
-* The [wire client](restart.py) uses AUTH_SYS or krb5i. After reclaim it
+* The [wire client](restart.py) uses AUTH_SYS. After reclaim it
   checks that COMMIT reports a new verifier, resends the overwrite with
   FILE_SYNC and verifies the bytes after a second restart.
 * The [mounted test](unstable.py) calls fsync once on a locked file.
@@ -187,7 +181,7 @@ expectations, including fileid equal to the backing inode on real files.
 * `--upgrade-from "$previous"` starts a trusted V1 executable, kills
   it with a live lock, then starts the specified V2 server. It checks
   that the holder recovers and the second client is recorded as a
-  participant. Add `--krb5i` inside the realm for the signed variant.
+  participant.
 * `--enrollment` times global completion, first OPEN and another OPEN
   from each of 64 new clients on the same export. It records elapsed
   nanoseconds on the caller, excluding setup and the initial lookup.
@@ -412,9 +406,5 @@ rollback or replacement. Fence competing writers before activation.
 The advisory lock on the export directory provides only local exclusion.
 Do not alternate between ephemeral and recovery servers on the same data.
 
-Mounted tests default to trusted AUTH_SYS clients. The
-[signed variants](kerberos.md#two-mounted-clients-across-a-restart)
-share one temporary Kerberos machine grant across two Linux kernels.
-See [architecture](../ARCHITECTURE.md#restart-on-ext4)
-for admission limits and the assumption of honest reclaim requests.
-See [measured outcomes](results.md) for build-specific evidence.
+Mounted tests default to trusted AUTH_SYS clients. See [architecture](../ARCHITECTURE.md#restart-on-ext4)
+for admission limits and the assumption of honest reclaim requests. See [measured outcomes](results.md) for build-specific evidence.

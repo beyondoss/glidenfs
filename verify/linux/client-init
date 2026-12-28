@@ -35,74 +35,6 @@ echo 'root:x:0:0:root:/:/bin/sh' >/etc/passwd
 echo 'root:x:0:' >/etc/group
 echo 'tcp tpi_cots_ord v inet tcp - -' >/etc/netconfig
 printf "tcp 6 TCP\nudp 17 UDP\n" >/etc/protocols
-security=sys
-if [ -x /bin/rpc.gssd ]; then
-    # Both restart guests share the machine grant. The NFS owner prefix
-    # above remains different in each kernel.
-    hostname client-a.glidenfs.test
-    kdc=10.0.2.101
-    if [ -f /direct ]; then
-        ip addr add 10.0.3.15/24 dev eth1
-        ip link set eth1 up
-        kdc=10.0.3.101
-    fi
-    cat >/etc/hosts <<EOF
-127.0.0.1 localhost
-$server_ip server.glidenfs.test
-$client_ip client-a.glidenfs.test
-EOF
-    echo 'hosts: files' >/etc/nsswitch.conf
-    cat >/etc/krb5.conf <<EOF
-[libdefaults]
-    default_realm = GLIDENFS.TEST
-    dns_lookup_kdc = false
-    dns_lookup_realm = false
-    dns_canonicalize_hostname = false
-    rdns = false
-    udp_preference_limit = 1
-[realms]
-    GLIDENFS.TEST = {
-        kdc = $kdc:88
-    }
-[domain_realm]
-    .glidenfs.test = GLIDENFS.TEST
-EOF
-    mkdir -p /var/lib/nfs/rpc_pipefs /run /tmp
-    ln -s /run /var/run
-    mount -t rpc_pipefs sunrpc /var/lib/nfs/rpc_pipefs
-    export LD_LIBRARY_PATH=/bin
-    # rpc.gssd as a stock client runs it: it asks for no mutual authentication.
-    # An image that carries gssproxy (client.sh) sends gssd through it instead,
-    # which does ask.
-    proxy=
-    if [ -x /bin/gssproxy ]; then
-        mkdir -p /var/lib/gssproxy /etc/gssproxy
-        cat >/etc/gssproxy/gssproxy.conf <<'EOF'
-[gssproxy]
-[service/nfs-client]
-  mechs = krb5
-  cred_store = client_keytab:/etc/krb5.keytab
-  cred_store = ccache:FILE:/run/krb5cc_0
-  euid = 0
-  enforce_flags = +MUTUAL_AUTH +INTEGRITY
-EOF
-        printf '[gssd]\nuse-gss-proxy=1\n' >/etc/nfs.conf
-        gssproxy -i -s /run/gssproxy.sock &
-        proxy=$!
-        for _ in $(seq 1 100); do
-            if [ -S /run/gssproxy.sock ]; then break; fi
-            usleep 10000
-        done
-        test -S /run/gssproxy.sock
-        export GSS_USE_PROXY=yes GSSPROXY_BEHAVIOR=REMOTE_ONLY GSSPROXY_SOCKET=/run/gssproxy.sock
-    fi
-    rpc.gssd -f -v -M -p /var/lib/nfs/rpc_pipefs -k /etc/krb5.keytab &
-    daemon=$!
-    sleep 1
-    kill -0 "$daemon"
-    security=krb5i
-    server_ip=server.glidenfs.test
-fi
 profile=$(cat /cache-profile)
 case "$profile" in
     normal) extra= ;;
@@ -114,17 +46,14 @@ esac
 if [ -f /timeo ]; then extra="$extra,timeo=$(cat /timeo)"; fi
 # A test about how a client splits its I/O pins the transfer size.
 if [ -f /iosize ]; then extra="$extra,rsize=$(cat /iosize),wsize=$(cat /iosize)"; fi
-mount.nfs -n -o vers=4.1,proto=tcp,hard,sec="$security",local_lock=none,port=2049,retry=0,nodev,nosuid,noexec"$extra" "$server_ip:/v000" /mnt
+mount.nfs -n -o vers=4.1,proto=tcp,hard,sec=sys,local_lock=none,port=2049,retry=0,nodev,nosuid,noexec"$extra" "$server_ip:/v000" /mnt
 line=$(grep -F "$server_ip:/v000 /mnt nfs4 " /proc/mounts)
 case "$line" in "$server_ip:/v000 /mnt nfs4 "*) ;; *) exit 1 ;; esac
 echo "$name $line"
-if [ "$security" = krb5i ]; then
-    echo "$name nfs4_unique_id=$(cat /sys/module/nfs/parameters/nfs4_unique_id)"
-fi
 if [ -f /timeo ]; then
     case "$line" in *",timeo=$(cat /timeo),"*) ;; *) exit 1 ;; esac
 fi
-for option in vers=4.1 proto=tcp hard "sec=$security" local_lock=none; do
+for option in vers=4.1 proto=tcp hard sec=sys local_lock=none; do
     case "${line% 0 0}," in *",$option,"*) ;; *) exit 1 ;; esac
 done
 case ",$line," in
@@ -150,20 +79,13 @@ if [ -f /trace-restart ]; then
     done
     echo 1 >/tmp/tracing/tracing_on
 fi
-if [ "$security" = krb5i ] && [ ! -x /bin/probe ]; then
-    test "$(cat /mnt/input)" = 'hello from the server'
-    echo 'hello from Linux' >/mnt/output
-    sync -d /mnt/output
-else
-    probe /mnt >/dev/ttyS0
-fi
+probe /mnt >/dev/ttyS0
 if [ -f /trace-restart ]; then
     echo 0 >/tmp/tracing/tracing_on
     cat /tmp/tracing/trace
     umount /tmp/tracing
 fi
 umount /mnt
-if [ "$security" = krb5i ]; then kill "$daemon" $proxy; fi
 echo PROBE_OK
 trap - EXIT
 poweroff -f

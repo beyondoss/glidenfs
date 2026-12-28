@@ -27,16 +27,16 @@
 //! Not covered: BIND_CONN_TO_SESSION, SEQUENCE and DESTROY_SESSION by a
 //! principal other than the owner (a session id is still a bearer secret,
 //! decision D2 waits on a Linux recording), more than one record per export,
-//! GSS contexts, restart.
+//! restart.
 use glidenfs_kernels::{
-    admission::{Decision, Evidence, Flavor, Grant, Principal, Services, admit, same_principal},
+    admission::{Decision, Evidence, Flavor, Grant, Principal, admit, same_principal},
     budget,
     principal::{Exchange, Held, create_session, destroy_client, exchange},
 };
 use stateright::{Checker, Model, Property};
 
-/// Principals 0 and 1 are granted export 0, principals 2 and 3 export 1.
-const NAMES: [&[u8]; 4] = [b"alice@0", b"bob@0", b"carol@1", b"dave@1"];
+/// Peers 0 and 1 are granted export 0, peers 2 and 3 export 1.
+const NAMES: [u32; 4] = [0x0a00_0001, 0x0a00_0002, 0x0a00_0003, 0x0a00_0004];
 const EXPORTS: usize = 2;
 /// Pool of 4 units, floor 1 per export, ceiling 3: 2 units are shared.
 const TOTAL: usize = 4;
@@ -95,18 +95,22 @@ fn bit(export: usize, who: usize) -> u8 {
 }
 
 fn who(index: usize) -> Principal {
-    Principal::Gss(NAMES.get(index).copied().unwrap_or_default().to_vec())
+    Principal::Peer(NAMES.get(index).copied().unwrap_or_default())
+}
+
+/// The path the host assigned to `export` alone.
+fn path(export: usize) -> u32 {
+    if export == 0 {
+        0x0a01_0001
+    } else {
+        0x0a01_0002
+    }
 }
 
 fn grant(export: usize) -> Grant {
-    Grant::Krb5i {
-        principals: NAMES
-            .iter()
-            .skip(2 * export)
-            .take(2)
-            .map(|n| n.to_vec())
-            .collect(),
-        services: Services::standard(),
+    Grant::Attested {
+        path: path(export),
+        peers: NAMES.iter().skip(2 * export).take(2).copied().collect(),
     }
 }
 
@@ -179,7 +183,14 @@ impl Model for Isolation {
         let mut next = world.clone();
         match action {
             Act::Connect(e, p) => {
-                let admitted = admit(&grant(e), Evidence::Name(NAMES.get(p)?), Flavor::Gss);
+                let admitted = admit(
+                    &grant(e),
+                    Evidence::Path {
+                        local: path(e),
+                        peer: *NAMES.get(p)?,
+                    },
+                    Flavor::Sys,
+                );
                 if matches!(admitted, Decision::Admit(_)) {
                     next.conns |= bit(e, p);
                 }

@@ -8,27 +8,6 @@ test -x /bin/glidenfs
 chmod 755 / /bin /run
 peers=10.0.2.2
 if [ -f /direct ]; then peers=10.0.2.2,10.0.2.3; fi
-if [ -f /server.keytab ]; then
-    # The acceptor needs only its disposable service key. Keep both the
-    # key and the MIT replay cache off the filesystem being tested.
-    mkdir -m 700 /run/krb5
-    mv /server.keytab /run/krb5/service
-    chown -R 1000:1000 /run/krb5
-    export KRB5_CONFIG=/run/krb5.conf KRB5_KTNAME=FILE:/run/krb5/service
-    cat >"$KRB5_CONFIG" <<'EOF'
-[libdefaults]
-    default_realm = GLIDENFS.TEST
-    dns_lookup_kdc = false
-    dns_lookup_realm = false
-    dns_canonicalize_hostname = false
-    rdns = false
-    default_rcache_name = file2:/run/krb5/replay
-EOF
-    # A confined export keeps its replay cache beside its keytab.
-    if [ -f /confined ]; then sed -i /default_rcache_name/d "$KRB5_CONFIG"; fi
-    chmod 644 "$KRB5_CONFIG"
-    peers=nfs/client-a.glidenfs.test@GLIDENFS.TEST
-fi
 touch /run/glidenfs-fixture
 mkdir /storage
 attach() {
@@ -36,11 +15,7 @@ attach() {
     grep -q '^/dev/vdb /storage ext4 ' /proc/mounts
 }
 launch() {
-    set -- --recovery
-    if [ -n "${KRB5_KTNAME:-}" ]; then
-        set -- "$@" --krb5i nfs/server.glidenfs.test@GLIDENFS.TEST
-    fi
-    launch_server "$@" 10.0.2.15 2049 /storage/export "$peers" </dev/null &
+    launch_server --recovery 10.0.2.15 2049 /storage/export "$peers" </dev/null &
     server=$!
 }
 umask 077
@@ -61,16 +36,6 @@ snapshot() {
     test "$size" -ge "$((head+width))"
     test "$size" -le "$((head+1024*width))"
     test "$(((size-head)%width))" -eq 0
-    if [ -n "${KRB5_KTNAME:-}" ]; then
-        # Two eligible client owners, checked independently of the server.
-        test "$size" = "$((head+2*width))"
-        for offset in 72 137; do
-            test "$(od -An -tu1 -j "$offset" -N 1 "$records" | tr -d ' ')" = 1
-        done
-        dd if="$records" of=/run/owner1 bs=1 skip=40 count=24 2>/dev/null
-        dd if="$records" of=/run/owner2 bs=1 skip=105 count=24 2>/dev/null
-        ! cmp -s /run/owner1 /run/owner2 || exit 1
-    fi
     sha256sum "$key" "$records" >/run/digests
     hash=$(sha256sum /run/digests)
     echo "STATE $boot $uuid $size ${hash%% *}"
@@ -100,10 +65,6 @@ else
     mkdir -p /storage/export/v000/d000
     seed_volume /storage/export
     chown -R 1000:1000 /storage/export/v000
-    if [ -f /confined ] && [ -n "${KRB5_KTNAME:-}" ]; then
-        install -m600 /run/krb5/service "$private/keytab"
-        chown 4294967294:4294967294 "$private/keytab"
-    fi
     sync
 fi
 launch

@@ -2,8 +2,7 @@ verus: refused
 tests: one_source_is_bounded_in_the_pre_auth_pool
 --- a/crates/kernels/src/admission.rs
 +++ b/crates/kernels/src/admission.rs
-@@ -450,8 +450,9 @@
-         // closes a connection can open another.
+@@ -194,6 +194,7 @@
          from_source == 0 ==> ok,
          from_source + 1 == PRE_AUTH_PER_SOURCE ==> ok,
  {
@@ -11,4 +10,3 @@ tests: one_source_is_bounded_in_the_pre_auth_pool
      from_source < PRE_AUTH_PER_SOURCE
  }
  
- /// Whether the listener's pre-authentication pool, holding `in_pool`, has

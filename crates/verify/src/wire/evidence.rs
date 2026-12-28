@@ -3,8 +3,6 @@
 //! which names the audit rows each exchange answers, their Duvet offsets and the build hash.
 //! `verify/duvet/rowev.py` decides the rows from those bytes alone; this code never judges an outcome.
 //! See verify/EVIDENCE.md.
-#[cfg(feature = "krb5i")]
-use super::integrity::{Session, compound_of};
 use super::*;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -97,12 +95,6 @@ struct Lane<'a> {
 pub(super) struct Recorder<'a> {
     lanes: Vec<Lane<'a>>,
     on: usize,
-    /// RPCSEC_GSS contexts of each lane's connection, one per principal (empty: AUTH_SYS), and the
-    /// one that signs the next call. Several principals share one connection and one capture.
-    #[cfg(feature = "krb5i")]
-    contexts: Vec<Vec<Session>>,
-    #[cfg(feature = "krb5i")]
-    who: usize,
     control: Option<Control<'a>>,
     case: &'static str,
     peer: Peer,
@@ -112,25 +104,6 @@ pub(super) struct Recorder<'a> {
     callbacks: VecDeque<Pending>,
     /// The program number the server must use in callbacks: the one CREATE_SESSION offered.
     program: u32,
-}
-
-#[cfg(feature = "krb5i")]
-fn mark(
-    marks: &mut Vec<Mark>,
-    (capture, step, xid): (&'static str, &'static str, u32),
-    rows: Rows<'_>,
-) {
-    for &(id, offsets) in rows {
-        marks.push(Mark {
-            capture,
-            id,
-            step,
-            xid,
-            offsets,
-            back: false,
-            closed: false,
-        });
-    }
 }
 
 fn token(text: &str) -> Result<&str> {
@@ -160,10 +133,6 @@ impl<'a> Recorder<'a> {
                 name: CAPTURE,
             }],
             on: 0,
-            #[cfg(feature = "krb5i")]
-            contexts: vec![Vec::new()],
-            #[cfg(feature = "krb5i")]
-            who: 0,
             control: None,
             case,
             peer,
@@ -187,8 +156,6 @@ impl<'a> Recorder<'a> {
             capture,
             name: CAPTURE_B,
         });
-        #[cfg(feature = "krb5i")]
-        self.contexts.push(Vec::new());
         self
     }
 
@@ -209,8 +176,6 @@ impl<'a> Recorder<'a> {
             capture,
             name: CAPTURE_C,
         });
-        #[cfg(feature = "krb5i")]
-        self.contexts.push(Vec::new());
         self
     }
 
@@ -218,32 +183,6 @@ impl<'a> Recorder<'a> {
     pub(super) fn second_connection(&mut self) -> Result<()> {
         self.on = self.lanes.len().checked_sub(1).ok_or("no connection")?;
         ensure(self.on > 0, "no second connection")
-    }
-
-    /// Create an RPCSEC_GSS (RFC 2203) context for each principal on the current connection,
-    /// recording every INIT exchange. Index `i` of `principals` is what `as_principal(i)` selects; later
-    /// calls on this connection are integrity protected under that principal's context.
-    #[cfg(feature = "krb5i")]
-    pub(super) fn sign(&mut self, principals: &[&str]) -> Result<()> {
-        for who in principals {
-            self.xid = self.xid.checked_add(1).ok_or("XID exhausted")?;
-            let lane = self.lanes.get_mut(self.on).ok_or("no connection")?;
-            let stream = lane.fresh.as_mut().unwrap_or(&mut *lane.stream);
-            let (session, wire) = Session::connect(stream, Some(*who), self.xid)?;
-            transport::write_frame(&mut *lane.capture, &wire.request, 0)?;
-            transport::write_frame(&mut *lane.capture, &wire.reply, 0)?;
-            self.contexts
-                .get_mut(self.on)
-                .ok_or("no connection")?
-                .push(session);
-        }
-        Ok(())
-    }
-
-    /// Sign the next calls with the context of principal `who` (an index given to `sign`).
-    #[cfg(feature = "krb5i")]
-    pub(super) fn as_principal(&mut self, who: usize) {
-        self.who = who;
     }
 
     /// Send the next calls to `export` (the first export until this is called).
@@ -350,40 +289,12 @@ impl<'a> Recorder<'a> {
             .get_mut(..4)
             .ok_or("missing XID")?
             .copy_from_slice(&self.xid.to_be_bytes());
-        #[cfg(feature = "krb5i")]
-        let signed = self
-            .contexts
-            .get_mut(self.on)
-            .and_then(|c| c.get_mut(self.who));
         let lane = self.lanes.get_mut(self.on).ok_or("no connection")?;
         ensure(
             !lane.closed,
             "a step after the server closed the connection",
         )?;
         let stream = lane.fresh.as_mut().unwrap_or(&mut *lane.stream);
-        #[cfg(feature = "krb5i")]
-        if let Some(session) = signed {
-            // RPCSEC_GSS: the capture holds the signed frames; the caller reads the same results it
-            // would read from an unsigned reply, so they come back under a plain accepted header.
-            let wire = session
-                .protected(stream, self.xid, Some(compound_of(&request)?))
-                .map_err(|e| format!("{step}: {e}"))?;
-            transport::write_frame(&mut *lane.capture, &wire.request, 0)?;
-            transport::write_frame(&mut *lane.capture, &wire.reply, 0)?;
-            eprintln!(
-                "{:?} {step}: COMPOUND status word {:?}",
-                self.peer,
-                wire.body.get(..4)
-            );
-            let mut reply = Call::default();
-            reply.words(&[self.xid, 1, 0, 0, 0, 0]);
-            reply.0.extend_from_slice(&wire.body);
-            mark(&mut self.marks, (lane.name, step, self.xid), rows);
-            return Ok(Some(Sent {
-                request,
-                reply: reply.0,
-            }));
-        }
         transport::write_frame(&mut *lane.capture, &request, 0)?;
         let mut closed = false;
         let mut reply = Vec::new();
@@ -511,20 +422,9 @@ impl<'a> Recorder<'a> {
     }
 
     /// Write `evidence.json` into `dir`, once. The capture is complete only after this succeeds.
-    #[cfg_attr(not(feature = "krb5i"), expect(unused_mut))]
-    pub(super) fn finish(mut self, dir: &Path) -> Result<()> {
+    pub(super) fn finish(self, dir: &Path) -> Result<()> {
         // Destroy every context (RFC 2203 §5.4), recording each exchange, before the manifest names
         // the build: a server that keeps the context past the call is not what the capture shows.
-        #[cfg(feature = "krb5i")]
-        for (lane, contexts) in self.lanes.iter_mut().zip(self.contexts.iter_mut()) {
-            for session in contexts.iter_mut() {
-                self.xid = self.xid.checked_add(1).ok_or("XID exhausted")?;
-                let stream = lane.fresh.as_mut().unwrap_or(&mut *lane.stream);
-                let wire = session.protected(stream, self.xid, None)?;
-                transport::write_frame(&mut *lane.capture, &wire.request, 0)?;
-                transport::write_frame(&mut *lane.capture, &wire.reply, 0)?;
-            }
-        }
         let peer = match self.peer {
             Peer::Linux => "linux",
             Peer::GlideNfs => "glidenfs",

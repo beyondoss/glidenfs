@@ -20,7 +20,7 @@ fn cpu_ticks(stat: &str) -> Result<u64> {
         .ok_or_else(|| "CPU tick overflow".into())
 }
 
-pub(super) fn observe_process(proc: &Path, label: &str, log: &mut File) -> Result<u64> {
+fn observe_process(proc: &Path, label: &str, log: &mut File) -> Result<u64> {
     let ticks = cpu_ticks(&fs::read_to_string(proc.join("stat"))?)?;
     let status = fs::read_to_string(proc.join("status"))?;
     let descriptors = fs::read_dir(proc.join("fd"))?
@@ -42,21 +42,12 @@ fn launch_exports(
     bin: &Path,
     volumes: usize,
     recovery: bool,
-    auth: wire::Auth,
 ) -> Result<(Service, Vec<SocketAddr>, Vec<PathBuf>)> {
     let mut cmd = Command::new(bin);
     if recovery {
         cmd.arg("--recovery");
     }
-    let peer = match auth {
-        wire::Auth::Sys => "127.0.0.1",
-        #[cfg(feature = "krb5i")]
-        wire::Auth::Krb5i => {
-            wire::integrity::check_realm()?;
-            cmd.args(["--krb5i", wire::integrity::SERVICE]);
-            wire::integrity::PRINCIPAL
-        }
-    };
+    let peer = "127.0.0.1";
     let mut ports = Vec::new();
     let mut addresses = Vec::new();
     let mut roots = Vec::new();
@@ -106,7 +97,6 @@ pub(super) fn run(dir: &Path, binary: &Path, workload: Workload) -> Result<()> {
         rate,
         cycles,
         hot,
-        auth,
     } = traffic;
     wire::validate_load(sessions, volumes, rate, cycles, hot)?;
     let mut manifest = File::create_new(dir.join("manifest"))?;
@@ -121,10 +111,10 @@ pub(super) fn run(dir: &Path, binary: &Path, workload: Workload) -> Result<()> {
     )?;
     writeln!(
         manifest,
-        "auth={auth:?} verifier_sha256={}",
+        "verifier_sha256={}",
         digest(Path::new("/proc/self/exe"))?
     )?;
-    let (mut server, addresses, roots) = launch_exports(dir, &bin, volumes, recovery, auth)?;
+    let (mut server, addresses, roots) = launch_exports(dir, &bin, volumes, recovery)?;
     let proc = PathBuf::from(format!("/proc/{}", server.child.id()));
     let hz = Command::new("getconf").arg("CLK_TCK").output()?;
     if !hz.status.success() {
@@ -232,7 +222,7 @@ mod tests {
     #[ignore = "needs CANDIDATE, python3 and Linux file leases"]
     fn live_anonymous_progress() -> Result<()> {
         let (bin, dir, mut log, hash) = live_fixture()?;
-        let (mut server, addresses, roots) = launch_exports(&dir, &bin, 1, false, wire::Auth::Sys)?;
+        let (mut server, addresses, roots) = launch_exports(&dir, &bin, 1, false)?;
         let ([addr], [root]) = (addresses.as_slice(), roots.as_slice()) else {
             return Err("expected a single export".into());
         };
@@ -440,7 +430,7 @@ with open(sys.argv[1], 'rb') as f:
     #[ignore = "needs CANDIDATE and room for 64 MiB of live replay data"]
     fn live_replay_payload_occupancy() -> Result<()> {
         let (bin, dir, mut log, hash) = live_fixture()?;
-        let (mut server, addresses, roots) = launch_exports(&dir, &bin, 2, false, wire::Auth::Sys)?;
+        let (mut server, addresses, roots) = launch_exports(&dir, &bin, 2, false)?;
         let proc = PathBuf::from(format!("/proc/{}", server.child.id()));
         let ([first, second], [left, right]) = (addresses.as_slice(), roots.as_slice()) else {
             return Err("missing replay exports".into());
@@ -476,8 +466,7 @@ with open(sys.argv[1], 'rb') as f:
         for volumes in [2, 16] {
             let dir = base.join(format!("exports-{volumes}"));
             fs::create_dir(&dir)?;
-            let (mut server, addresses, _) =
-                launch_exports(&dir, &bin, volumes, false, wire::Auth::Sys)?;
+            let (mut server, addresses, _) = launch_exports(&dir, &bin, volumes, false)?;
             let proc = PathBuf::from(format!("/proc/{}", server.child.id()));
             let [first, second, ..] = addresses.as_slice() else {
                 return Err("missing listeners".into());
@@ -511,7 +500,7 @@ with open(sys.argv[1], 'rb') as f:
     #[ignore = "needs CANDIDATE, four exports and room for 512 worker threads"]
     fn live_admission_releases_and_reserves_slots() -> Result<()> {
         let (bin, dir, mut log, hash) = live_fixture()?;
-        let (mut server, addresses, _) = launch_exports(&dir, &bin, 4, false, wire::Auth::Sys)?;
+        let (mut server, addresses, _) = launch_exports(&dir, &bin, 4, false)?;
         let [a, b, c, d] = addresses.as_slice() else {
             return Err("bad export count".into());
         };
