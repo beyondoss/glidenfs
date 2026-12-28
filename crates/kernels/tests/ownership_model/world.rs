@@ -188,8 +188,15 @@ pub struct Scenario {
     /// The plain client's move is read and asked about in two steps, and
     /// meanwhile another client may put the folder `E` under its name.
     pub raced: bool,
+    /// The folder `E` is made under that name instead, by what takes no name
+    /// away (a mkdir, an owner's log): no move ends, and `E` is lent only
+    /// once it is there.
+    pub makes: bool,
     /// The plain client makes its requests again and again.
     pub again: bool,
+    /// A folder that is removed, once, while nothing is lent over it. A
+    /// holder's handle of it still names it at the server, which has it open.
+    pub vanishes: Option<At>,
     /// A folder of holder 0's that nobody else touches: it is lent whenever
     /// holder 0 holds nothing and asks for it.
     pub aside: Option<At>,
@@ -263,7 +270,9 @@ pub const NOTHING: Scenario = Scenario {
     alone: false,
     long_moves: false,
     raced: false,
+    makes: false,
     again: false,
+    vanishes: None,
     aside: None,
     pending: false,
     opens_room: 100,
@@ -286,6 +295,16 @@ pub enum Use {
     Delegate(At),
     /// Lock `f`.
     Lock,
+}
+
+/// A move whose claim is made and whose name has not been looked at again.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Claim {
+    /// Made for the name as it was read: whether it showed `E`.
+    Made(bool),
+    /// The name showed another folder: the move is placed again, the claim
+    /// still made.
+    Again,
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -618,8 +637,14 @@ pub struct World {
     /// The plain client's move has read its name: whether it showed `E` then,
     /// and how many moves had ended.
     pub placed: Option<(bool, u8)>,
+    /// The plain client's move has claimed and not yet looked again.
+    pub claim: Option<Claim>,
     /// Requests that took a name and have ended.
     pub names_ended: u8,
+    /// [`Scenario::vanishes`] has no name any more.
+    pub vanished: bool,
+    /// A GRANT for it was asked after that.
+    pub asked_vanished: bool,
     /// The name the plain client moves shows `E`.
     pub swapped: bool,
     /// A move was told to read its name again.
@@ -703,6 +728,8 @@ pub struct World {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Action {
     Ask(usize, At),
+    /// [`Scenario::vanishes`] is removed.
+    Vanish,
     Write(usize, At),
     /// A program stores into a mapping of a file.
     Store(usize, At),
@@ -741,7 +768,8 @@ pub enum Action {
     Open(usize),
     /// A program closes `f`.
     Close(usize),
-    /// Another client renames `E` onto the name the plain client moves.
+    /// Another client renames `E` onto the name the plain client moves, or
+    /// makes it there ([`Scenario::makes`]).
     Swap,
     /// The server runs a rename sent beside the log.
     Execute(usize),
@@ -881,7 +909,10 @@ impl World {
             moving: None,
             renamed: false,
             placed: None,
+            claim: None,
             names_ended: 0,
+            vanished: false,
+            asked_vanished: false,
             swapped: false,
             again: false,
             known: true,

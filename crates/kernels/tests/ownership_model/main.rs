@@ -37,7 +37,9 @@ use glidenfs_kernels::ownership::{
 };
 use stateright::{Checker, Expectation, HasDiscoveries, Model, Property};
 
-use world::{Action, At, Change, Flight, IDS, Keep, Msg, Paused, Scenario, World, id_of, oid};
+use world::{
+    Action, At, Change, Claim, Flight, IDS, Keep, Msg, Paused, Scenario, World, id_of, oid,
+};
 
 struct Owned(Scenario);
 
@@ -346,7 +348,9 @@ impl Owned {
         }
         go(w, Action::Try(0));
         // A move that reads its name in a step of its own asks in the next.
+        // And looks at the name again in a third.
         if s.raced {
+            go(w, Action::Try(0));
             go(w, Action::Try(0));
         }
         for owner in lapsed(w) {
@@ -726,7 +730,10 @@ fn served(m: &Owned, w: &World) -> bool {
             && !side.h.lost
             && side.blocked.is_none()
             && side.asked > 0
-            && !m.0.asks[h].is_empty()
+            // A folder with no name is never lent again.
+            && m.0.asks[h]
+                .iter()
+                .any(|&at| !(w.vanished && m.0.vanishes == Some(at)))
             && side.h.seen.0 > 0
             && side.h.grants.is_empty()
             && w.waiting.is_none()
@@ -810,7 +817,7 @@ impl Model for Owned {
                 .filter(|(i, _)| w.todo & (1 << i) != 0);
             out.extend(todo.map(|(_, &u)| Action::Want(u)));
         }
-        if w.moving.is_some() {
+        if w.moving.is_some() && w.claim.is_none() {
             out.push(Action::Moved);
             if !w.renamed && w.moving.is_some_and(At::folder) {
                 out.push(Action::Renamed);
@@ -818,6 +825,17 @@ impl Model for Owned {
         }
         if self.0.raced && !w.swapped {
             out.push(Action::Swap);
+        }
+        // Removing a lent folder waits for the grant.
+        if let Some(at) = self.0.vanishes
+            && !w.vanished
+            && !w
+                .server
+                .grants
+                .iter()
+                .any(|g| at.node().starts_with(&g.node))
+        {
+            out.push(Action::Vanish);
         }
         if w.delegated.is_some() || w.plain_locked {
             out.push(Action::Done);
@@ -955,6 +973,7 @@ impl Model for Owned {
                         .is_some_and(|at| w.server.grants.iter().any(|g| g.node == at.node()))
             }),
             Property::sometimes(RACED, |_, w: &World| w.again),
+            Property::sometimes(VANISHED, |_, w: &World| w.asked_vanished),
             Property::sometimes(REMOUNTED, |_, w: &World| {
                 let side = &w.holders[0];
                 side.mount > 1 && side.h.base.0 > 0 && !side.h.rejoining
@@ -968,7 +987,13 @@ impl Model for Owned {
                 // Under the id that slept: a new id was never asleep.
                 side.slept_over && side.epoch == 0 && !side.h.grants.is_empty()
             }),
-            Property::sometimes(RUNS_SWAPPED, |_, w: &World| w.swapped && w.moving.is_some()),
+            Property::sometimes(RUNS_SWAPPED, |_, w: &World| {
+                w.swapped && w.moving.is_some() && w.claim.is_none()
+            }),
+            Property::sometimes(MADE_UNDER, |_, w: &World| {
+                let lent = w.server.grants.iter().any(|g| g.node == At::E.node());
+                w.claim == Some(Claim::Again) && lent
+            }),
             Property::sometimes(ACROSS, |_, w: &World| {
                 (0..2).any(|h| {
                     w.ready(h)
@@ -1072,7 +1097,9 @@ const REVOKED: &str = "a lock is revoked";
 const ALONE: &str = "a lock is held without the server";
 const HANDED: &str = "a local lock is taken at the server on recall";
 const RACED: &str = "a move reads its name again";
+const VANISHED: &str = "a folder with no name is asked for";
 const RUNS_SWAPPED: &str = "a move runs on a name that shows another folder";
+const MADE_UNDER: &str = "a claimed move finds a folder lent under its name";
 const ASIDE: &str = "the folder beside the touched file is lent again";
 const ACROSS: &str = "a file not under it is renamed while its owner holds a folder";
 const FULL: &str = "the log reaches its cap";

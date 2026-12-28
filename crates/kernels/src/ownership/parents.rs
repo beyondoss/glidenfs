@@ -224,6 +224,22 @@ pub fn touched(links: u64, remembered: Option<Node>) -> (result: Node)
     }
 }
 
+/// Where the folder a handle names lies, from its count of names, read after
+/// the chain was climbed, and that chain. A folder removed while somebody
+/// still has it open climbs `..` to where it was, and lies nowhere: a grant
+/// over it would cover nothing, and its holder could not give it back.
+pub fn folder(links: u64, climbed: Node) -> (result: Node)
+    ensures
+        links > 0 ==> result == climbed,
+        links == 0 ==> result@.len() == 0,
+{
+    if links == 0 {
+        Vec::new()
+    } else {
+        climbed
+    }
+}
+
 /// The stamps of the latest changes of names that may have made a chain wrong.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Since {
@@ -256,6 +272,26 @@ pub fn running_at(chain: Node, read_at: u64, now: u64, since: Since, own: bool) 
         chain
     } else {
         Vec::new()
+    }
+}
+
+/// Whether what a request claimed for a name it takes is still right, asked
+/// once the claim is made. `claimed`: the inode of the folder the name showed
+/// when the request was placed; `shows`: of the folder it shows now; `None`
+/// where it shows no folder. From the claim on nothing below the folder of the
+/// name is lent anew, but a folder put under the name before that (a mkdir, an
+/// owner's log) may have been lent already, and was not asked about: the
+/// request is then placed again.
+pub fn claim_stands(claimed: Option<u64>, shows: Option<u64>) -> (stands: bool)
+    ensures
+        stands <==> shows is None || shows == claimed,
+{
+    match shows {
+        None => true,
+        Some(folder) => match claimed {
+            Some(asked) => asked == folder,
+            None => false,
+        },
     }
 }
 

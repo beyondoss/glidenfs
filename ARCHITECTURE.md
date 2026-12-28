@@ -2320,6 +2320,13 @@ alone: the client takes its own chain of the handle it asked with and requires
 every fileid down to the lent folder to agree. A grant of no folder it knows is
 given back at once, as one recalled that is not held.
 
+A removed folder is lent to nobody
+([`parents::folder`](crates/kernels/src/ownership/parents.rs)). While the server
+has one open, its handle still resolves and `..` still leads to where it was. A
+grant over it would cover nothing: no listing finds it, so it cannot be given
+back by name, and whoever still asks for the folder by its handle would wait for
+that grant until the owner ends.
+
 **The small kernels.** [`redo`](crates/kernels/src/ownership/redo.rs): where a
 batch of name entries ends, and where a holder's repeat stands after a restart
 and what it does with each;
@@ -2485,8 +2492,12 @@ anything below it, so removing or renaming another object takes no lent folder
 with it: it is claimed as touched, not moved. A name may show something else
 between being read and being claimed, so a remove or rename that finds one was
 taken meanwhile reads its names again, and while it runs nothing below the
-folder whose name it takes is lent. A request that moves nothing then
-asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
+folder whose name it takes is lent. A folder put under a name by what takes
+none away (a mkdir, an owner's log) may have been lent before the claim was
+made, so the names are looked at again once claimed, and the request is placed
+again if one shows another folder
+([`parents::claim_stands`](crates/kernels/src/ownership/parents.rs)). A request
+that moves nothing then asks a copy of the grants ([`looks.rs`](crates/glidenfs/src/owner/looks.rs))
 whether anything is in the way (`server::clear`, proven to be what a step would
 answer) and takes no lock that another such request holds but to note itself as
 running. GRANT holds the copy to itself while it decides, so it has either seen
@@ -2605,7 +2616,10 @@ recovers at once; none waits for another.
 * A call from a client that has said no HELLO on the connection is refused
   STALE_CLIENTID.
 * META lists a lent folder in pages, a folder before what is in it.
-* RELEASE answers the lent folder's change attribute.
+* RELEASE answers the lent folder's change attribute. A folder no longer where
+  it was lent has none told and is logged; the grant is given back all the same.
+  RELEASE is never answered STALE for a folder: the holder takes that for a
+  grant already gone, and the server would keep it until the holder is ended.
 * A file removed while open keeps a hidden name. ADOPT makes it an ordinary
   open; the name goes once its owner holds no grant and nobody has the file
   open (looked at once a second after a grant ends, and after a restart;
@@ -2771,6 +2785,11 @@ A request takes one of two ways. **A file that is not lent** goes to the server:
 data is written stable, and the kernel may trust no name or attribute. **In a
 lent folder** the answer comes from the tree and a change is an entry of the
 log, sent later by the link.
+
+**While any volume is mounted an idle CPU of the guest polls 200 us before it
+halts** ([`haltpoll.rs`](crates/client/src/haltpoll.rs)); the last unmount puts
+back what was there, and after a mount that died the next one does. A guest
+without the setting mounts as before.
 
 **Inode numbers are the server's**, so one file has one number in every
 sandbox and `stat` of a file changed elsewhere converges. The holder of a

@@ -665,6 +665,23 @@ fn evidence(server: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The end of what each mount's workers said, and where the threads of a
+/// program that hung stood: a full run keeps only this output.
+fn said_at_end(dir: &Path) {
+    for file in [dir.join("said"), dir.join("other/said"), dir.join("stuck")] {
+        // One that was never written has nothing to say.
+        let Ok(said) = fs::read(&file) else {
+            continue;
+        };
+        let said = String::from_utf8_lossy(&said);
+        let lines: Vec<&str> = said.lines().collect();
+        println!("MOUNTED end of {}:", file.display());
+        for line in lines.iter().skip(lines.len().saturating_sub(200)) {
+            println!("{line}");
+        }
+    }
+}
+
 /// What a sandbox user with one group may and may not do in a folder, one line
 /// a call. `$u` runs a command as that user.
 const PERMISSIONS: &str = r#"
@@ -1015,6 +1032,7 @@ fn parent() -> io::Result<()> {
     let result = programs(&dir, &mut server);
     if result.is_err() {
         println!("MOUNTED evidence {}", dir.display());
+        said_at_end(&dir);
         evidence(server.root())?;
     }
     let ended = unmounted(&target, supervisor);

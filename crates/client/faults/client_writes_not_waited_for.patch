@@ -1,10 +1,10 @@
 A lock is let go while the writes of its file are still out: the server lacks them.
-lent: locked
+client: syncer::tests::the_wait_for_writes_ends_only_once_none_is_out
 --- a/crates/client/src/syncer.rs
 +++ b/crates/client/src/syncer.rs
-@@ -184,7 +184,7 @@ pub(crate) fn written(mut long: impl FnMut()) -> io::Result<()> {
-         std::fs::read("/proc/sys/vm/stat_refresh")?;
-         let info = std::fs::read_to_string("/proc/meminfo")?;
+@@ -221,7 +221,7 @@ fn none_out(
+     loop {
+         let info = meminfo()?;
          let out = writeback_tmp(&info).ok_or_else(|| io::Error::other("no WritebackTmp"))?;
 -        if out == 0 {
 +        if out == 0 || out > 0 {

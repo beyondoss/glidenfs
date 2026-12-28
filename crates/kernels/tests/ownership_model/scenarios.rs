@@ -3,10 +3,10 @@ use crate::world::{At, NOTHING, Scenario, Use};
 use crate::{
     ACROSS, ALONE, ASIDE, BACK, BY_ID, CLOSED, CRASH_AND_DROP, CRASH_AND_DUP, CROSSED, CUT,
     DURABLE, ENDED, FORGOTTEN, FULL, GIVEN_BACK, HANDED, HANDED_KEPT, KEPT, LAPSED,
-    LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST, OPEN, PAST, RACED,
-    REBOOTED, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED, REPLY_LOST,
-    RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED, SERVED, STREAMED,
-    TWO, check,
+    LAPSED_AFTER_CRASH, LATE, LENT_AGAIN, LENT_ANEW, LENT_AWAKE, LOCAL, LOST, MADE_UNDER, OPEN,
+    PAST, RACED, REBOOTED, RECOVERED, REMOUNTED, RENEWED_GONE, REOPENED, REPEATED, REPLAYED,
+    REPLY_LOST, RESTARTED, RESTARTED_ACROSS, RESTARTED_OPEN, RETURNED, REVOKED, RUNS_SWAPPED,
+    SERVED, STREAMED, TWO, VANISHED, check,
 };
 use glidenfs_kernels::ownership::room::{Takes, takes};
 
@@ -936,6 +936,43 @@ fn a_name_that_changes_under_a_move() {
         ..NOTHING
     };
     check(scenario, &[RACED, RUNS_SWAPPED]);
+}
+
+/// A plain move reads that its name shows no folder. Before it claims, one is
+/// made there and lent: by what takes no name away, so the move is not told to
+/// read again. It looks again once it has claimed, and never moves the folder
+/// from under its grant.
+///
+/// A folder is lent alone only where the folders above it are not: somebody has
+/// looked at `d` while the holder had it. Otherwise the grant made would cover
+/// the name the move takes, and the move would be told to wait for it.
+#[test]
+fn a_folder_made_and_lent_under_a_move() {
+    let scenario = Scenario {
+        asks: [&[At::D, At::E], &[]],
+        plain: &[Use::Read(At::D), Use::Move(At::F)],
+        long_moves: true,
+        raced: true,
+        makes: true,
+        asked: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[MADE_UNDER, RUNS_SWAPPED]);
+}
+
+/// A folder is removed while a holder is about to ask for it, or has asked,
+/// and the server still has it open: it is not lent.
+#[test]
+fn a_removed_folder_is_not_lent() {
+    let scenario = Scenario {
+        asks: [&[At::E], &[]],
+        vanishes: Some(At::E),
+        asked: 2,
+        eager: true,
+        ..NOTHING
+    };
+    check(scenario, &[VANISHED]);
 }
 
 /// Files deleted while open, one place to keep them: the next delete goes to

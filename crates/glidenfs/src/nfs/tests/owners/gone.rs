@@ -1,14 +1,15 @@
 //! A holder that goes away without giving back: its grant ends with its NFS
 //! client's lease and no later. A restarted server's absent owner is in
 //! `adopt`.
-use super::{Calls, Client, Fixture, OWNER, owner};
+use super::{Calls, Client, Fixture, OWNER, encoded, owner};
 use crate::{
-    status::{ACCESS, BAD_STATE, DELAY, OK},
-    xdr::Result,
+    nfs::{Call as Compound, compound},
+    status::{ACCESS, BAD_STATE, DELAY, OK, SERVERFAULT},
+    xdr::{Input, Output, Result, Status},
 };
 use glidenfs_kernels::ownership::LEASE;
-use glidenfs_wire::owner::{self as wire, Answer};
-use std::sync::Arc;
+use glidenfs_wire::owner::{self as wire, Answer, List, procedure};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 /// A holder of the lent folder whose connection then closed.
 fn holder_gone(fixture: &Fixture, calls: &Arc<Calls>) -> Result<(Client, wire::GrantId)> {
@@ -111,5 +112,118 @@ fn a_holder_whose_client_rebooted_and_never_came_back_is_ended_with_its_lease() 
     }
     let mut rival = fixture.client(2, b"rival")?;
     assert_eq!(fixture.look_into_lent(&mut rival)?, OK);
+    Ok(())
+}
+
+/// A lent folder that is no longer where it was lent is still given back. An
+/// answer of STALE would be taken for a grant already gone: the holder forgets
+/// it, the server keeps it, and whoever waits for it waits until the holder is
+/// ended.
+#[test]
+fn a_grant_whose_folder_is_gone_is_given_back() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut holder = owner(&fixture, &Arc::default())?;
+    let mut plain = fixture.client(2, b"plain")?;
+    // Somebody looks at the root: from then on `lent` alone is lent.
+    let root = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    assert_eq!(fixture.stat_root(&mut plain)?, DELAY);
+    fixture.release(&mut holder, root)?;
+    let granted = fixture.grant(&mut holder)?.ok_or(ACCESS)?;
+    assert_eq!(granted.node.len(), 2);
+
+    std::fs::remove_dir(fixture.root.join("lent")).map_err(|_| BAD_STATE)?;
+
+    assert_eq!(fixture.release(&mut holder, granted.grant)?, 0);
+    let renew = wire::RenewArgs {
+        session: wire::SessionId(holder.session),
+        grants: List::new(vec![granted.grant]).ok_or(BAD_STATE)?,
+    };
+    let mut results = Output::default();
+    let renewed: Answer<wire::Renewed> = fixture.call(
+        &mut holder,
+        procedure::RENEW,
+        &encoded(&renew)?,
+        &mut results,
+    )?;
+    assert!(
+        matches!(renewed, Answer::Done(renewed) if renewed.stale.iter().eq([&granted.grant])),
+        "the server no longer has it"
+    );
+    Ok(())
+}
+
+/// A folder removed while something on the server still has it open is still
+/// named by its handle, and `..` still leads to where it was. Lending it would
+/// give a grant over nothing, which its holder could not give back.
+#[test]
+fn a_removed_folder_is_not_lent() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut holder = owner(&fixture, &Arc::default())?;
+    let handle = fixture.lent_handle()?;
+    let open = std::fs::File::open(fixture.root.join("lent")).map_err(|_| BAD_STATE)?;
+    std::fs::remove_dir(fixture.root.join("lent")).map_err(|_| BAD_STATE)?;
+
+    assert!(fixture.grant_handle(&mut holder, &handle)?.is_none());
+    drop(open);
+
+    // The one made in its place is lent.
+    std::fs::create_dir(fixture.root.join("lent")).map_err(|_| BAD_STATE)?;
+    assert!(fixture.grant(&mut holder)?.is_some());
+    Ok(())
+}
+
+/// REMOVE `v000/<name>`.
+fn remove(fixture: &Fixture, client: &mut Client, name: &[u8]) -> Result<Status> {
+    client.slot_serial += 1;
+    let mut call = Output::default();
+    call.words(&[0, 1, 4, 53]);
+    call.0.extend_from_slice(&client.session);
+    call.words(&[client.slot_serial, 0, 0, 0, 24, 15]);
+    call.opaque(b"v000")?;
+    call.word(28);
+    call.opaque(name)?;
+    let mut reply = Output::default();
+    let mut context = Compound::new(call.0.len() + 64, &mut client.bindings);
+    compound(
+        &mut Input(&call.0),
+        &mut reply,
+        &fixture.export,
+        &mut context,
+    )?;
+    Ok(Status(Input(&reply.0).word()?))
+}
+
+/// A REMOVE reads that its name shows nothing. Before it claims, a folder is
+/// made there and lent: the REMOVE must not take it from its holder.
+#[test]
+fn a_folder_made_and_lent_under_a_name_being_removed_stays() -> Result<()> {
+    let fixture = Rc::new(Fixture::new()?);
+    let mut holder = owner(&fixture, &Arc::default())?;
+    let mut plain = fixture.client(2, b"plain")?;
+    // Somebody looks at the root: from then on a folder in it alone is lent.
+    let root = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    assert_eq!(fixture.stat_root(&mut plain)?, DELAY);
+    fixture.release(&mut holder, root)?;
+
+    let holder = Rc::new(RefCell::new(holder));
+    let lent = Rc::new(RefCell::new(None));
+    let (seen, asked, shared) = (lent.clone(), holder.clone(), fixture.clone());
+    let armed = crate::seam::arm_before_claim(move || {
+        let made = shared.root.join("new");
+        let grant = std::fs::create_dir(&made)
+            .and_then(|()| std::fs::File::open(&made))
+            .map_err(|_| BAD_STATE)
+            .and_then(|folder| {
+                let handle = crate::volume::handle_for_test(&shared.export.volume, &folder)?;
+                shared.grant_handle(&mut asked.borrow_mut(), &handle)
+            });
+        *seen.borrow_mut() = Some(grant);
+    });
+    let removed = remove(&fixture, &mut plain, b"new")?;
+    drop(armed);
+    let granted = lent.borrow_mut().take().ok_or(SERVERFAULT)??;
+    assert_eq!(granted.ok_or(ACCESS)?.node.len(), 2, "the folder alone");
+    assert_eq!(removed, DELAY);
+    assert!(fixture.root.join("new").is_dir(), "taken from its holder");
     Ok(())
 }

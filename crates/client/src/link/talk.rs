@@ -4,6 +4,7 @@
 //!
 //! What is out is forgotten with its connection, and asked again from the
 //! kernel's due list. What must not be forgotten (a grant to give back) stays.
+mod late;
 mod leaving;
 pub(super) mod named;
 
@@ -32,7 +33,7 @@ use glidenfs_wire::{
     xdr::{Input, Status},
 };
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
     time::{Duration, Instant},
 };
@@ -266,6 +267,8 @@ pub(super) struct Talk {
     sleep: Sleep,
     /// A generation the holder was not told about, and since when.
     unworded: Option<(u64, Instant)>,
+    /// When each grant kept too long was last said to be ([`late`]).
+    late: BTreeMap<GrantId, Millis>,
     hold_until: Millis,
     hold_ms: u64,
     /// Since the oldest call out, or the last reply.
@@ -360,6 +363,7 @@ impl Talk {
             wanted: VecDeque::new(),
             sleep: Sleep::Awake,
             unworded: None,
+            late: BTreeMap::new(),
             hold_until: Millis(0),
             hold_ms: HOLD_MS,
             heard: Instant::now(),
@@ -524,6 +528,7 @@ impl Talk {
             self.unworded(owner, host, clock.generation)?;
             return Ok(Turn::Send(Vec::new()));
         }
+        self.say_late(owner, clock.now);
         let mut out = std::mem::take(&mut self.ready);
         if self.ended.is_some() || clock.now < self.hold_until {
             return Ok(Turn::Send(out));
@@ -1101,7 +1106,10 @@ impl Talk {
                 self.on.released_out.remove(&number);
                 match answer::<Released>(results)? {
                     // Stale: the server no longer has it, which is the same.
-                    Answer::Done(_) | Answer::Refused(STALE) => {
+                    answered @ (Answer::Done(_) | Answer::Refused(STALE)) => {
+                        if matches!(answered, Answer::Refused(_)) {
+                            stale_release(number);
+                        }
                         self.releasing.remove(&number);
                         self.given.remove(&number);
                         Ok(())
@@ -1389,4 +1397,13 @@ impl Talk {
         log(format_args!("lent: grant {}", number.0));
         Ok(())
     }
+}
+
+/// A RELEASE answered STALE is taken for a grant already gone, and forgotten:
+/// said, for one the server in fact kept is waited for until its owner ends.
+fn stale_release(number: GrantId) {
+    log(format_args!(
+        "lent: grant {} given back: the server no longer has it",
+        number.0
+    ));
 }
