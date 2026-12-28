@@ -1,0 +1,23 @@
+A claim is taken as right whatever its names show by then: a folder made and
+lent under one before the claim is moved or removed from under its holder.
+verus: refused
+tests: scenarios::a_folder_made_and_lent_under_a_move
+server: nfs::tests::owners::gone::a_folder_made_and_lent_under_a_name_being_removed_stays
+diff --git a/crates/kernels/src/ownership/parents.rs b/crates/kernels/src/ownership/parents.rs
+--- a/crates/kernels/src/ownership/parents.rs
++++ b/crates/kernels/src/ownership/parents.rs
+@@ -286,13 +286,7 @@ pub fn claim_stands(claimed: Option<u64>, shows: Option<u64>) -> (stands: bool)
+     ensures
+         stands <==> shows is None || shows == claimed,
+ {
+-    match shows {
+-        None => true,
+-        Some(folder) => match claimed {
+-            Some(asked) => asked == folder,
+-            None => false,
+-        },
+-    }
++    true
+ }
+ 
+ /// What becomes of an owner's change of a file.

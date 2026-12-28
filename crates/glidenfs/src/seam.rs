@@ -126,6 +126,7 @@ thread_local! {
     static UNDER_SETATTR_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static BEFORE_RECORD: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static BEFORE_LOG: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    static BEFORE_CLAIM: RefCell<Option<Hook>> = const { RefCell::new(None) };
     static SITE: RefCell<Option<SiteHook>> = const { RefCell::new(None) };
 }
 
@@ -156,6 +157,7 @@ enum Slot {
     UnderSetattrLock,
     BeforeRecord,
     BeforeLog,
+    BeforeClaim,
     Site,
 }
 
@@ -179,6 +181,7 @@ impl Drop for Armed {
             Slot::UnderSetattrLock => UNDER_SETATTR_LOCK.with(|armed| *armed.borrow_mut() = None),
             Slot::BeforeRecord => BEFORE_RECORD.with(|armed| *armed.borrow_mut() = None),
             Slot::BeforeLog => BEFORE_LOG.with(|armed| *armed.borrow_mut() = None),
+            Slot::BeforeClaim => BEFORE_CLAIM.with(|armed| *armed.borrow_mut() = None),
             Slot::Site => SITE.with(|armed| *armed.borrow_mut() = None),
         }
     }
@@ -194,6 +197,20 @@ pub(crate) fn arm_before_record(hook: impl FnOnce() + 'static) -> Armed {
 /// Called before the recovery records are written.
 pub(crate) fn before_record() {
     if let Some(hook) = BEFORE_RECORD.with(|armed| armed.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Run `hook` once, in the next plain request this thread places for a claim,
+/// after its names are read and before the claim is made.
+pub(crate) fn arm_before_claim(hook: impl FnOnce() + 'static) -> Armed {
+    BEFORE_CLAIM.with(|armed| *armed.borrow_mut() = Some(Box::new(hook)));
+    Armed(Slot::BeforeClaim)
+}
+
+/// Called between placing a plain request and claiming what it reaches.
+pub(crate) fn before_claim() {
+    if let Some(hook) = BEFORE_CLAIM.with(|armed| armed.borrow_mut().take()) {
         hook();
     }
 }

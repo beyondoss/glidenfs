@@ -3,12 +3,13 @@
 //! `adopt`.
 use super::{Calls, Client, Fixture, OWNER, encoded, owner};
 use crate::{
-    status::{ACCESS, BAD_STATE, DELAY, OK},
-    xdr::{Output, Result},
+    nfs::{Call as Compound, compound},
+    status::{ACCESS, BAD_STATE, DELAY, OK, SERVERFAULT},
+    xdr::{Input, Output, Result, Status},
 };
 use glidenfs_kernels::ownership::LEASE;
 use glidenfs_wire::owner::{self as wire, Answer, List, procedure};
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 /// A holder of the lent folder whose connection then closed.
 fn holder_gone(fixture: &Fixture, calls: &Arc<Calls>) -> Result<(Client, wire::GrantId)> {
@@ -168,5 +169,61 @@ fn a_removed_folder_is_not_lent() -> Result<()> {
     // The one made in its place is lent.
     std::fs::create_dir(fixture.root.join("lent")).map_err(|_| BAD_STATE)?;
     assert!(fixture.grant(&mut holder)?.is_some());
+    Ok(())
+}
+
+/// REMOVE `v000/<name>`.
+fn remove(fixture: &Fixture, client: &mut Client, name: &[u8]) -> Result<Status> {
+    client.slot_serial += 1;
+    let mut call = Output::default();
+    call.words(&[0, 1, 4, 53]);
+    call.0.extend_from_slice(&client.session);
+    call.words(&[client.slot_serial, 0, 0, 0, 24, 15]);
+    call.opaque(b"v000")?;
+    call.word(28);
+    call.opaque(name)?;
+    let mut reply = Output::default();
+    let mut context = Compound::new(call.0.len() + 64, &mut client.bindings);
+    compound(
+        &mut Input(&call.0),
+        &mut reply,
+        &fixture.export,
+        &mut context,
+    )?;
+    Ok(Status(Input(&reply.0).word()?))
+}
+
+/// A REMOVE reads that its name shows nothing. Before it claims, a folder is
+/// made there and lent: the REMOVE must not take it from its holder.
+#[test]
+fn a_folder_made_and_lent_under_a_name_being_removed_stays() -> Result<()> {
+    let fixture = Rc::new(Fixture::new()?);
+    let mut holder = owner(&fixture, &Arc::default())?;
+    let mut plain = fixture.client(2, b"plain")?;
+    // Somebody looks at the root: from then on a folder in it alone is lent.
+    let root = fixture.grant(&mut holder)?.ok_or(ACCESS)?.grant;
+    assert_eq!(fixture.stat_root(&mut plain)?, DELAY);
+    fixture.release(&mut holder, root)?;
+
+    let holder = Rc::new(RefCell::new(holder));
+    let lent = Rc::new(RefCell::new(None));
+    let (seen, asked, shared) = (lent.clone(), holder.clone(), fixture.clone());
+    let armed = crate::seam::arm_before_claim(move || {
+        let made = shared.root.join("new");
+        let grant = std::fs::create_dir(&made)
+            .and_then(|()| std::fs::File::open(&made))
+            .map_err(|_| BAD_STATE)
+            .and_then(|folder| {
+                let handle = crate::volume::handle_for_test(&shared.export.volume, &folder)?;
+                shared.grant_handle(&mut asked.borrow_mut(), &handle)
+            });
+        *seen.borrow_mut() = Some(grant);
+    });
+    let removed = remove(&fixture, &mut plain, b"new")?;
+    drop(armed);
+    let granted = lent.borrow_mut().take().ok_or(SERVERFAULT)??;
+    assert_eq!(granted.ok_or(ACCESS)?.node.len(), 2, "the folder alone");
+    assert_eq!(removed, DELAY);
+    assert!(fixture.root.join("new").is_dir(), "taken from its holder");
     Ok(())
 }

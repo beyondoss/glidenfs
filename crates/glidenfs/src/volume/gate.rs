@@ -105,9 +105,13 @@ pub(super) struct Watch<'a> {
     renamed: Vec<(ObjectId, Changed)>,
 }
 
+/// A name an operation takes: its folder, the name and the inode of the folder
+/// it showed, if it showed one.
+type Taken<'n> = (ObjectId, &'n [u8], Option<u64>);
+
 /// What an operation reaches: what it touches, what it moves and whose
 /// remembered folder it makes wrong.
-struct Placed {
+struct Placed<'n> {
     touched: Vec<Node>,
     /// Folders whose name goes, with all below them.
     moved: Vec<Node>,
@@ -116,9 +120,17 @@ struct Placed {
     /// The folders in which a name is taken, whether or not it names anything
     /// yet.
     taking: Vec<Node>,
+    /// What each of those names showed.
+    names: Vec<Taken<'n>>,
     renamed: Vec<(ObjectId, Changed)>,
     /// The inodes of those whose chain is not known.
     lost: Vec<u64>,
+}
+
+/// The inode of the folder a name was found to show, from [`Volume::named`].
+fn folder_of(found: Option<&(ObjectId, Node, bool)>) -> Option<u64> {
+    let (_, chain, folder) = found?;
+    chain.last().filter(|_| *folder).map(|node| node.0)
 }
 
 impl<'a> Files<'a> {
@@ -145,11 +157,12 @@ impl<'a> Files<'a> {
     }
 
     /// Where what `touched_by` reaches lies, as grants are placed.
-    fn placed(&self, owners: &Ownership, touched_by: Touch<'_>) -> Result<Placed> {
+    fn placed<'n>(&self, owners: &Ownership, touched_by: Touch<'n>) -> Result<Placed<'n>> {
         let mut touched = Vec::new();
         let mut moved = Vec::new();
         let mut unnamed = Vec::new();
         let mut taking = Vec::new();
+        let mut names = Vec::new();
         let mut renamed = Vec::new();
         let current = self.current_object();
         let saved = match self.saved {
@@ -181,7 +194,9 @@ impl<'a> Files<'a> {
                     let chain = place(dir)?;
                     taking.push(chain.clone());
                     touched.push(chain);
-                    if let Some((id, chain, folder)) = volume.named(core, dir, name)? {
+                    let found = volume.named(core, dir, name)?;
+                    names.push((dir, name, folder_of(found.as_ref())));
+                    if let Some((id, chain, folder)) = found {
                         note(id, &chain);
                         // A folder REMOVE takes is empty: none moves.
                         renamed.push((id, self.name_changed(id, &chain, false)));
@@ -195,7 +210,9 @@ impl<'a> Files<'a> {
                     let chain = place(dir)?;
                     taking.push(chain.clone());
                     touched.push(chain);
-                    if let Some((id, chain, folder)) = volume.named(core, dir, name)? {
+                    let found = volume.named(core, dir, name)?;
+                    names.push((dir, name, folder_of(found.as_ref())));
+                    if let Some((id, chain, folder)) = found {
                         note(id, &chain);
                         renamed.push((id, self.name_changed(id, &chain, folder)));
                         if folder { &mut moved } else { &mut unnamed }.push(chain);
@@ -219,9 +236,22 @@ impl<'a> Files<'a> {
             moved,
             unnamed,
             taking,
+            names,
             renamed,
             lost,
         })
+    }
+
+    /// Whether what was claimed for `names` is still what they show
+    /// (`parents::claim_stands`).
+    fn claim_stands(&self, names: &[Taken<'_>]) -> Result<bool> {
+        for &(dir, name, claimed) in names {
+            let shows = self.volume.folder_shown(self.core, dir, name)?;
+            if !parents::claim_stands(claimed, shows) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Ask whether `op` may run. NFS4ERR_DELAY while a grant is in its way.
@@ -295,7 +325,8 @@ impl<'a> Files<'a> {
     /// Place what `touched_by` reaches and claim it for `client`: the stamp
     /// its chains were read under, and what is renamed. What a name shows may
     /// change before the claim on it is made: it is then read again, a few
-    /// times, and then the client is told to wait.
+    /// times, and then the client is told to wait. A folder put under a name
+    /// by what takes no name away is seen by looking again once claimed.
     fn place_and_claim(
         &self,
         owners: &Ownership,
@@ -312,9 +343,11 @@ impl<'a> Files<'a> {
                 moved,
                 unnamed,
                 taking,
+                names,
                 renamed,
                 lost,
             } = self.placed(owners, touched_by)?;
+            crate::seam::before_claim();
             // Before it runs: a chain read meanwhile is not kept past `seen`.
             for (id, changed) in &renamed {
                 owners.parents.forget(*id, *changed);
@@ -327,7 +360,8 @@ impl<'a> Files<'a> {
                 seen,
                 lost,
             };
-            if owners.access(self.core, running, client, reach)? {
+            // The claim made stays while the names are read again.
+            if owners.access(self.core, running, client, reach)? && self.claim_stands(&names)? {
                 return Ok((stamp, renamed));
             }
         }
@@ -480,14 +514,13 @@ impl Volume {
         Ok(parents::touched(metadata.nlink(), remembered))
     }
 
-    /// What `name` shows in the folder `dir`, its chain, and whether it is a
-    /// folder; a file with several names is not known.
-    fn named(
+    /// The folder `dir` and what `name` shows in it, if anything.
+    fn shown(
         &self,
         core: &Core,
         dir: ObjectId,
         name: &[u8],
-    ) -> Result<Option<(ObjectId, Node, bool)>> {
+    ) -> Result<Option<(Arc<data::Descriptor>, File)>> {
         // A name the operation itself will refuse touches nothing.
         let Ok(name) = component(name) else {
             return Ok(None);
@@ -496,10 +529,32 @@ impl Volume {
         if !Self::metadata(&folder)?.is_dir() {
             return Ok(None);
         }
-        let file = match disk::server::lookup(&AsServer::server(), &folder, name, None) {
-            Ok(file) => file,
-            Err(NOENT) => return Ok(None),
-            Err(e) => return Err(e),
+        match disk::server::lookup(&AsServer::server(), &folder, name, None) {
+            Ok(file) => Ok(Some((folder, file))),
+            Err(NOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The inode of the folder `name` shows in `dir`, if it shows one.
+    fn folder_shown(&self, core: &Core, dir: ObjectId, name: &[u8]) -> Result<Option<u64>> {
+        let Some((_, file)) = self.shown(core, dir, name)? else {
+            return Ok(None);
+        };
+        let metadata = Self::metadata(&file)?;
+        Ok(metadata.is_dir().then(|| metadata.ino()))
+    }
+
+    /// What `name` shows in the folder `dir`, its chain, and whether it is a
+    /// folder; a file with several names is not known.
+    fn named(
+        &self,
+        core: &Core,
+        dir: ObjectId,
+        name: &[u8],
+    ) -> Result<Option<(ObjectId, Node, bool)>> {
+        let Some((folder, file)) = self.shown(core, dir, name)? else {
+            return Ok(None);
         };
         let metadata = Self::metadata(&file)?;
         let id = object::of(&self.identity_key, &file)?;

@@ -18,8 +18,8 @@ use glidenfs_kernels::ownership::{
 };
 
 use crate::world::{
-    Action, At, BORDER, Change, Cross, Flight, Keep, Msg, OTHER, PLAIN, Paused, Scenario, TICK,
-    Use, World, class_of, oid, touch_of,
+    Action, At, BORDER, Change, Claim, Cross, Flight, Keep, Msg, OTHER, PLAIN, Paused, Scenario,
+    TICK, Use, World, class_of, oid, touch_of,
 };
 use crate::{
     LAPSED_AFTER, Owned, RENEW_GONE, REPEAT_SEEN, RESTART_ACROSS, RESTART_OPEN, WELCOME_DROP,
@@ -130,10 +130,13 @@ impl World {
                 w.waiting = Some(wanted);
             }
             Action::Try(indexes) => w.plain(s, indexes),
-            Action::Swap => w.swap(),
+            Action::Swap => w.swap(s),
             Action::Vanish => w.vanished = true,
             Action::Renamed => w.renamed = true,
             Action::Moved => {
+                if w.claim.is_some() {
+                    return None;
+                }
                 let at = w.moving.take()?;
                 w.renamed = false;
                 w.names_ended = w.names_ended.saturating_add(u8::from(s.raced));
@@ -152,6 +155,7 @@ impl World {
         }
         // The move runs by name: what it takes is what the name shows now.
         if let Some(at) = w.moving
+            && w.claim.is_none()
             && s.raced
             && w.server
                 .grants
@@ -989,6 +993,8 @@ impl World {
         self.known = self.delegated.is_none();
         // A request running on the old server died with it.
         self.moving = None;
+        self.claim = None;
+        self.placed = None;
         self.renamed = false;
         self.grace = true;
         // Requests on the old connections are gone; late answers are not, but
@@ -1455,8 +1461,17 @@ impl World {
         if s.unplaced { Node::new() } else { at.node() }
     }
 
-    /// Another client's rename, run and ended.
-    fn swap(&mut self) {
+    /// Another client's rename, run and ended; or the folder made there
+    /// ([`Scenario::makes`]).
+    fn swap(&mut self, s: &Scenario) {
+        if s.makes {
+            // A plain mkdir is admitted in a folder that nothing covers.
+            self.swapped |=
+                !self.server.grants.iter().any(|g| {
+                    At::D.node().starts_with(&g.node) || g.node.starts_with(&At::E.node())
+                });
+            return;
+        }
         let admitted = self.serve(server::Event::Access {
             who: oid(PLAIN),
             touched: vec![At::E.node(), At::D.node()],
@@ -1480,15 +1495,30 @@ impl World {
 
     /// The plain client makes one request at a time.
     fn plain(&mut self, s: &Scenario, indexes: u8) {
-        let (Some(wanted), None) = (self.waiting, self.moving) else {
+        let Some(wanted) = self.waiting else {
             return;
         };
+        if self.moving.is_some() && self.claim.is_none() {
+            return;
+        }
         let (at, moves) = match wanted {
             Use::Read(at) | Use::Write(at) | Use::Delegate(at) => (at, false),
             Use::Move(at) => (at, true),
             Use::Lock => (At::F, false),
         };
+        // Claimed: the name is looked at again before the move runs.
+        if let Some(Claim::Made(read)) = self.claim {
+            let folder = |shows_e: bool| shows_e.then(|| At::E.node().last().map(|n| n.0));
+            if parents::claim_stands(folder(read).flatten(), folder(self.swapped).flatten()) {
+                self.claim = None;
+                self.waiting = None;
+            } else {
+                self.claim = Some(Claim::Again);
+            }
+            return;
+        }
         // Its name is read in one step, and asked about in the next.
+        let mut read = false;
         let (at, stale) = match (s.raced && moves, self.placed) {
             (false, _) => (at, false),
             (true, None) => {
@@ -1497,6 +1527,7 @@ impl World {
             }
             (true, Some((swapped, seen))) => {
                 self.placed = None;
+                read = swapped;
                 (if swapped { At::E } else { at }, seen != self.names_ended)
             }
         };
@@ -1536,6 +1567,12 @@ impl World {
             self.recalls = (self.recalls + 1).min(2);
         }
         if reply != Reply::Admit {
+            // Told to read again, a claim stays; told to wait, it goes with
+            // the request.
+            if reply != Reply::Again {
+                self.moving = None;
+                self.claim = None;
+            }
             return;
         }
         let node = at.node();
@@ -1549,6 +1586,12 @@ impl World {
             if hidden && !side.h.lost && !self.failed.contains(&self.owner(h)) {
                 self.broken = Some("a client was shown less than a holder had done");
             }
+        }
+        // What was asked about is what is claimed, to be looked at again.
+        if moves && s.raced {
+            self.moving = Some(at);
+            self.claim = Some(Claim::Made(read));
+            return;
         }
         match wanted {
             Use::Move(at) if s.long_moves => self.moving = Some(at),
@@ -2029,9 +2072,11 @@ impl World {
         if self.plain_locked || self.lock.is_some_and(|by| by != h) {
             held.extend(World::names(s, At::F).0);
         }
-        // Placed as the server places the folder a handle names.
+        // Placed as the server places the folder a handle names. One not yet
+        // made has no name either.
         let gone = self.vanished && s.vanishes == Some(at);
         self.asked_vanished |= gone;
+        let gone = gone || s.makes && !self.swapped && at == At::E;
         let chain = parents::folder(u64::from(!gone), at.node());
         let event = server::Event::Grant {
             owner: oid(owner),

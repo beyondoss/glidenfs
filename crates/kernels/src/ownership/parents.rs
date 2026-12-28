@@ -275,6 +275,26 @@ pub fn running_at(chain: Node, read_at: u64, now: u64, since: Since, own: bool) 
     }
 }
 
+/// Whether what a request claimed for a name it takes is still right, asked
+/// once the claim is made. `claimed`: the inode of the folder the name showed
+/// when the request was placed; `shows`: of the folder it shows now; `None`
+/// where it shows no folder. From the claim on nothing below the folder of the
+/// name is lent anew, but a folder put under the name before that (a mkdir, an
+/// owner's log) may have been lent already, and was not asked about: the
+/// request is then placed again.
+pub fn claim_stands(claimed: Option<u64>, shows: Option<u64>) -> (stands: bool)
+    ensures
+        stands <==> shows is None || shows == claimed,
+{
+    match shows {
+        None => true,
+        Some(folder) => match claimed {
+            Some(asked) => asked == folder,
+            None => false,
+        },
+    }
+}
+
 /// What becomes of an owner's change of a file.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Reach {
