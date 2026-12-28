@@ -627,11 +627,7 @@ fn says(record: &[u8], procedure: u32, naming: &[u8]) -> bool {
     words
         .iter()
         .all(|(at, word)| record.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
-        && carries(record, naming)
-}
-
-fn carries(record: &[u8], bytes: &[u8]) -> bool {
-    !bytes.is_empty() && record.windows(bytes.len()).any(|w| w == bytes)
+        && record.windows(naming.len()).any(|w| w == naming)
 }
 
 /// Send `record` once the file `there` is gone.
@@ -659,7 +655,6 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
     let mute = cut.with_file_name("mute");
     let (stall, stalled) = (cut.with_file_name("stall"), cut.with_file_name("stalled"));
     let lose = cut.with_file_name("lose");
-    let keep = cut.with_file_name("keep");
     let late = cut.with_file_name("late-asks");
     let out = Arc::new(AtomicBool::new(false));
     let to = Arc::new(Mutex::new(to));
@@ -705,12 +700,6 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
                 note(cut, "overlapped");
             }
             sent_late(Arc::clone(&to), Arc::clone(&out), chunk);
-            continue;
-        }
-        // The one request that carries what `keep` says, and only that one:
-        // whatever is sent behind it goes on.
-        if fs::read(&keep).is_ok_and(|bytes| carries(&chunk, &bytes)) {
-            kept_while(Arc::clone(&to), keep.clone(), chunk);
             continue;
         }
         // The rename `stall` names: the client has sent it, the server has not
@@ -777,8 +766,6 @@ fn answered(mut from: TcpStream, mut to: TcpStream, cut: &Path, kept: &AtomicBoo
 /// it to lend nothing while `unlent` beside it is, carries no call of the
 /// ownership program while `deaf` is and drops those made while `mute` is, holds the answers from the APPLY that
 /// `lose` names as `hold` does, and
-/// keeps back the requests that carry what the file `keep` says while it is
-/// there, and
 /// keeps back the answers of the connection whose request the file `hold` beside
 /// it asks for, while the file `held` is there.
 fn through(server: SocketAddr, cut: PathBuf) -> io::Result<SocketAddr> {
@@ -1080,12 +1067,9 @@ fn parent() -> io::Result<()> {
     }
     if wanted("locked") {
         let way = through(server.address(), dir.join("cut"))?;
-        let said = dir.join("said-l");
-        let l = mounted_saying(&dir, "l", way, Some(File::create(&said)?))?;
-        let done = rare::run(&dir, "locked", server.id());
-        eprint!("{}", fs::read_to_string(said)?);
+        let l = mounted(&dir, "l", way)?;
+        rare::run(&dir, "locked", server.id())?;
         unmounted(&dir, "l", l)?;
-        done?;
     }
     if wanted("signalled") {
         let way = through(server.address(), dir.join("cut"))?;
