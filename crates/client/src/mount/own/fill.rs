@@ -4,7 +4,7 @@
 use super::{
     Asked, Mount, Step, held,
     names::certain,
-    route::{Named, Subject},
+    route::{Named, Subject, grant_over},
 };
 use crate::{
     mount::{Served, rule},
@@ -157,6 +157,14 @@ impl Mount {
         }
         state.tree.filled(folder, grant)?;
         Ok(true)
+    }
+
+    /// The grant over `folder` with all its names and its attributes right
+    /// under it: what [`Mount::filled`] finds with nothing to ask for.
+    pub(super) fn filled_in(&self, state: &State, folder: NodeId) -> Option<GrantId> {
+        let grant = grant_over(state, &rule::chain(state, folder))?;
+        let tree = &state.tree;
+        (tree.is_filled(folder, grant) && tree.is_fresh(folder, grant)).then_some(grant)
     }
 
     /// The lock of those who learn `folder`'s names: one at a time.
@@ -322,7 +330,7 @@ impl Mount {
 /// [`Mount::holding_in`] of an object already named.
 pub(super) fn holding_of(state: &State, named: &Named) -> Option<GrantId> {
     match named.names.first() {
-        Some(chain) => super::route::grant_over(state, chain),
+        Some(chain) => grant_over(state, chain),
         None => named.opened,
     }
 }

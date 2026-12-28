@@ -45,6 +45,11 @@ pub(crate) fn watch() {
             return;
         };
         counts::note(Path::new(&dir), &mount, point);
+        if point == Point::Replied {
+            thread_local!(static SEEN: Cell<u64> = const { Cell::new(0) });
+            let locks = probe::locks();
+            counts::took(Path::new(&dir), &mount, locks - SEEN.replace(locks));
+        }
         // The request whose entry this thread logged last, 0 for an entry
         // that answers none (a DROP): then it is the next reply's.
         thread_local!(static LOGGING: Cell<Option<u64>> = const { Cell::new(None) });
@@ -312,6 +317,28 @@ fn taken_back_while_listing(holder: &Path, other: &Path) -> io::Result<()> {
 
 /// A listing held open shows a name from the moment its own stat of the folder
 /// shows the new time.
+/// What a request answered in a lent folder takes of the owner's lock, which
+/// every worker thread shares: files made, written, closed and asked about.
+/// Once for its ruling, once or twice for its answer and once as it ends.
+fn takes_a_request(dir: &Path, holder: &Path) -> io::Result<()> {
+    fs::create_dir(holder)?;
+    borrow(holder)?;
+    let on = dir.join("takes-on");
+    fs::write(&on, b"")?;
+    for i in 0..200 {
+        let file = holder.join(format!("t{i}"));
+        fs::write(&file, b"x")?;
+        fs::metadata(&file)?;
+    }
+    fs::remove_file(on)?;
+    let (locks, replies) = counts::takes(dir, "a")?;
+    println!("LENT {locks} takes of the owner's lock in {replies} replies");
+    check(
+        || format!("{locks} takes in {replies} replies: over 6 a request"),
+        replies >= 600 && locks <= 6 * replies,
+    )
+}
+
 fn listed_after_stat(holder: &Path, other: &Path) -> io::Result<()> {
     fs::create_dir(holder)?;
     borrow(holder)?;
@@ -1465,6 +1492,7 @@ pub(crate) fn program(dir: &Path, phase: &str) -> io::Result<()> {
             chown_takes_set_id(&plain)?;
             chown_of_a_lent_folder(&in_a("setid"), &in_b("setid"), &export.join("setid"))
         }
+        "takes" => takes_a_request(dir, &in_a("takes")),
         "listed" => listed_after_stat(&in_a("listed"), &in_b("listed")),
         "mapped" => mapped_while_taken_back(dir, &in_a("mapped"), &in_b("mapped")),
         "putoff" => {

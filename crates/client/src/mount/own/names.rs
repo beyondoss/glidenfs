@@ -90,11 +90,14 @@ impl Mount {
     }
 
     fn attributes_of(&self, node: NodeId) -> Owned {
-        let mut state = self.owner.state();
+        self.attributes_in(&mut self.owner.state(), node)
+    }
+
+    fn attributes_in(&self, state: &mut State, node: NodeId) -> Owned {
         let attr = state.tree.attr(node);
         let attr = attr.ok_or_else(|| Step::fail(Errno::STALE))?;
         let shown = stat(&attr);
-        let reply = reply::attributes(self.lent(&mut state, node), &shown);
+        let reply = reply::attributes(self.lent(state, node), &shown);
         Ok(Some(Reply::Data(reply.to_vec())))
     }
 
@@ -107,6 +110,9 @@ impl Mount {
     ) -> Result<Option<GrantId>, Step> {
         let grant = {
             let state = self.owner.state();
+            if let Some(grant) = self.filled_in(&state, folder) {
+                return Ok(Some(grant));
+            }
             grant_over(&state, &rule::chain(&state, folder))
         };
         let Some(grant) = grant else { return Ok(None) };
@@ -128,6 +134,9 @@ impl Mount {
 
     /// The node asked about, its attributes right under the grant over it.
     pub(super) fn current(&self, asked: &Asked<'_, '_>) -> Result<Option<GrantId>, Step> {
+        if let Some(grant) = self.fresh_in(&self.owner.state(), asked.node) {
+            return Ok(Some(grant));
+        }
         // A write the guest kernel still holds is answered under a grant that
         // is going back.
         let held = self.holding(asked.node).or_else(|| {
@@ -141,11 +150,38 @@ impl Mount {
         Ok(Some(grant))
     }
 
+    /// The grant `node` is held under, its attributes right under it: what
+    /// [`Mount::current`] finds with nothing to ask for.
+    fn fresh_in(&self, state: &State, node: NodeId) -> Option<GrantId> {
+        let grant = self.holding_in(state, node)?;
+        state.tree.is_fresh(node, grant).then_some(grant)
+    }
+
+    /// The LOOKUP of a name that nothing is to be asked about: answered under
+    /// one take of the lock. `None`: [`Mount::own_lookup`] goes the long way.
+    fn looked_up_here(&self, folder: NodeId, name: &[u8]) -> Owned {
+        let mut state = self.owner.state();
+        let Some(grant) = self.filled_in(&state, folder) else {
+            return Ok(None);
+        };
+        match state.tree.find(folder, name) {
+            tree::Find::Absent => fail(Errno::NOENT),
+            tree::Find::Node(node) if state.tree.is_fresh(node, grant) => {
+                let entry = self.entry(&mut state, node)?;
+                Ok(Some(Reply::Data(entry.to_vec())))
+            }
+            tree::Find::Node(_) | tree::Find::Unknown => Ok(None),
+        }
+    }
+
     pub(super) fn own_lookup(&self, asked: &mut Asked<'_, '_>, name: &[u8]) -> Owned {
         if too_long(name) {
             return fail(Errno::NAMETOOLONG);
         }
         let folder = asked.node;
+        if let Some(reply) = self.looked_up_here(folder, name)? {
+            return Ok(Some(reply));
+        }
         let Some(grant) = self.filled(asked, folder)? else {
             return self.to_server_after_all(asked, Subject::Name(folder, name));
         };
@@ -178,6 +214,12 @@ impl Mount {
     }
 
     pub(super) fn own_getattr(&self, asked: &mut Asked<'_, '_>) -> Owned {
+        {
+            let mut state = self.owner.state();
+            if self.fresh_in(&state, asked.node).is_some() {
+                return self.attributes_in(&mut state, asked.node);
+            }
+        }
         if self.current(asked)?.is_none() {
             return self.to_server_after_all(asked, Subject::Object(asked.node));
         }
