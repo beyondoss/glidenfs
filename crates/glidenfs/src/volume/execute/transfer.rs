@@ -245,9 +245,7 @@ fn encode_read(fd: &File, reading: &mut Reading<'_>) -> Result<()> {
     let eof = offset.saturating_add(n as u64) >= fd.metadata()?.len();
     out.patch(pos, u32::from(eof))?;
     // discard: TryFromIntError carries no information; the size is the caller's
-    out.patch(
-        pos.saturating_add(4),
-        u32::try_from(n).map_err(|_| BAD_XDR)?,
-    )?;
+    let length = u32::try_from(n).map_err(|_| BAD_XDR)?;
+    out.patch(pos.saturating_add(4), length)?;
     Ok(())
 }

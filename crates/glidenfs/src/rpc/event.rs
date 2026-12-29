@@ -16,7 +16,7 @@ use crate::{
     export::Export,
     limits::{MAX_THREADS, RESERVED_THREADS, WORKER_QUIET},
     report::report,
-    sync::lock_io,
+    sync::{Rank, Ranked, lock_io},
 };
 use glidenfs_kernels::admission::Principal;
 use rustix::event::{
@@ -35,7 +35,7 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -62,7 +62,7 @@ pub(crate) type Accept = Box<dyn FnMut(TcpStream, SocketAddr) + Send>;
 struct Acceptor {
     listener: TcpListener,
     /// `None` once the listener is closing.
-    accept: Mutex<Option<Accept>>,
+    accept: Ranked<Option<Accept>>,
 }
 
 #[derive(Clone)]
@@ -84,21 +84,21 @@ struct Timers {
 
 pub(crate) struct Loop {
     epoll: OwnedFd,
-    queue: Mutex<VecDeque<Ready>>,
+    queue: Ranked<VecDeque<Ready>>,
     /// Counts what is in `queue`: each read takes one.
     queued: OwnedFd,
     quit_now: OwnedFd,
     quit: AtomicBool,
-    entries: Mutex<HashMap<u64, Entry>>,
+    entries: Ranked<HashMap<u64, Entry>>,
     tokens: AtomicU64,
     /// Threads in, or on their way to, the wait.
     waiting: AtomicUsize,
-    live: Mutex<usize>,
+    live: Ranked<usize>,
     ended: Condvar,
-    timers: Mutex<Timers>,
+    timers: Ranked<Timers>,
     timers_changed: Condvar,
-    timer: Mutex<Option<JoinHandle<()>>>,
-    volumes: Mutex<Vec<Weak<Volume>>>,
+    timer: Ranked<Option<JoinHandle<()>>>,
+    volumes: Ranked<Vec<Weak<Volume>>>,
     /// Requests in flight, over all volumes.
     requests: AtomicUsize,
 }
@@ -118,19 +118,19 @@ impl Loop {
         epoll::add(&epoll, &quit_now, EventData::new_u64(QUIT), EventFlags::IN)?;
         let this = Arc::new(Self {
             epoll,
-            queue: Mutex::default(),
+            queue: Ranked::new(Rank::Shared, VecDeque::new()),
             queued,
             quit_now,
             quit: AtomicBool::new(false),
-            entries: Mutex::default(),
+            entries: Ranked::new(Rank::Shared, HashMap::new()),
             tokens: AtomicU64::new(FIRST_TOKEN),
             waiting: AtomicUsize::new(0),
-            live: Mutex::new(0),
+            live: Ranked::new(Rank::Shared, 0),
             ended: Condvar::new(),
-            timers: Mutex::default(),
+            timers: Ranked::new(Rank::Shared, Timers::default()),
             timers_changed: Condvar::new(),
-            timer: Mutex::new(None),
-            volumes: Mutex::default(),
+            timer: Ranked::new(Rank::Shared, None),
+            volumes: Ranked::new(Rank::Shared, Vec::new()),
             requests: AtomicUsize::new(0),
         });
         let timer = Arc::clone(&this);
@@ -170,7 +170,7 @@ impl Loop {
         let token = self.token();
         let acceptor = Arc::new(Acceptor {
             listener,
-            accept: Mutex::new(Some(accept)),
+            accept: Ranked::new(Rank::Accept, Some(accept)),
         });
         lock_io(&self.entries)?.insert(token, Entry::Listener(Arc::clone(&acceptor)));
         let listening = Listening {
@@ -203,8 +203,9 @@ impl Loop {
         {
             crate::report::joined("timer", timer.join()).ok();
         }
-        if let Ok(live) = lock_io(&self.live) {
-            drop(self.ended.wait_while(live, |live| *live != 0));
+        let mut held = lock_io(&self.live).ok();
+        while let Some(live) = held.take().filter(|live| **live != 0) {
+            held = live.wait_timeout(&self.ended, TICK).map(|woken| woken.0);
         }
         if let Ok(mut entries) = lock_io(&self.entries) {
             let dropped = std::mem::take(&mut *entries);
@@ -306,9 +307,8 @@ impl Loop {
             let next = timers.due.peek().map_or(tick, |Reverse((at, _))| *at);
             if due.is_empty() && !self.quit.load(Ordering::Acquire) {
                 let wait = next.min(tick).saturating_duration_since(Instant::now());
-                match self.timers_changed.wait_timeout(timers, wait) {
-                    Ok(woken) => drop(woken),
-                    Err(e) => return crate::sync::poisoned(&e),
+                if timers.wait_timeout(&self.timers_changed, wait).is_none() {
+                    return;
                 }
             } else {
                 drop(timers);

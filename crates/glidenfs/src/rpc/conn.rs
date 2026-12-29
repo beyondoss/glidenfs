@@ -16,13 +16,18 @@ use super::{
     served::Volume,
     stream::{self, ReplyStream, Room, socket::Socket},
 };
-use crate::{buffers::Buffer, limits::RECORD_DEADLINE, report::report, sync::lock_io};
+use crate::{
+    buffers::Buffer,
+    limits::RECORD_DEADLINE,
+    report::report,
+    sync::{Rank, Ranked, lock_io},
+};
 use rustix::event::epoll::EventFlags;
 use std::{
     any::Any,
     cell::RefCell,
     io,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -122,7 +127,7 @@ impl Drop for Member {
 }
 
 pub(super) struct Conn {
-    slot: Mutex<Slot>,
+    slot: Ranked<Slot>,
     replies: Arc<ReplyStream<Arc<Socket>>>,
     socket: Arc<Socket>,
     member: Member,
@@ -168,11 +173,14 @@ impl Conn {
             timer: None,
         };
         Ok(Arc::new(Self {
-            slot: Mutex::new(Slot {
-                state: Some(Box::new(state)),
-                woken: false,
-                writable: false,
-            }),
+            slot: Ranked::new(
+                Rank::Leaf,
+                Slot {
+                    state: Some(Box::new(state)),
+                    woken: false,
+                    writable: false,
+                },
+            ),
             replies,
             socket,
             member,
@@ -183,7 +191,7 @@ impl Conn {
         &mut self,
         principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
     ) {
-        if let Ok(slot) = self.slot.get_mut()
+        if let Ok(mut slot) = self.slot.lock()
             && let Some(state) = slot.state.as_mut()
         {
             state.role.principal = principal;
@@ -263,6 +271,9 @@ impl Conn {
     /// for the connection meanwhile, unless this thread has a request to run
     /// (`runs`): then the queue hands that on too.
     fn put_back(&self, state: Box<State>, read: bool, runs: bool) -> Option<(Box<State>, bool)> {
+        // Before the slot, which ranks under the outbox. A send that stalls
+        // after this wakes the connection, which the slot then notes.
+        let stalled = self.replies.stalled();
         let mut slot = lock_io(&self.slot).ok()?;
         let woken = std::mem::take(&mut slot.woken);
         if woken && !runs {
@@ -271,7 +282,7 @@ impl Conn {
         let buffered = read && state.inbox.is_some();
         let mut events = EventFlags::empty();
         events.set(EventFlags::IN | EventFlags::RDHUP, read);
-        events.set(EventFlags::OUT, self.replies.stalled());
+        events.set(EventFlags::OUT, stalled);
         slot.state = Some(state);
         #[cfg(test)]
         if let Ok(mut hook) = self.member.volume.probe.before_arm.lock()

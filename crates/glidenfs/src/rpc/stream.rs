@@ -26,13 +26,13 @@ use super::ReplyFrame;
 use crate::{
     buffers::{Buffers, Share},
     limits::{CONNECTION_REPLIES, RECORD_DEADLINE},
-    sync::lock_io,
+    sync::{Rank, Ranked, lock_io},
     wake::Wake,
 };
 use std::{
     collections::VecDeque,
     io::{self, IoSlice},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -103,7 +103,7 @@ impl Outbox {
 
 pub(crate) struct ReplyStream<T> {
     transport: T,
-    outbox: Mutex<Outbox>,
+    outbox: Ranked<Outbox>,
     /// The failure that ended the sends.
     failed: OnceLock<io::ErrorKind>,
     wake: Arc<Wake>,
@@ -148,14 +148,17 @@ impl<T: Transport> ReplyStream<T> {
     pub(crate) fn new(transport: T) -> Self {
         Self {
             transport,
-            outbox: Mutex::new(Outbox {
-                posted: Vec::new(),
-                idle: Some(Batch::default()),
-                stalled: None,
-                queued: 0,
-                running: 0,
-                reader_waits: false,
-            }),
+            outbox: Ranked::new(
+                Rank::Outbox,
+                Outbox {
+                    posted: Vec::new(),
+                    idle: Some(Batch::default()),
+                    stalled: None,
+                    queued: 0,
+                    running: 0,
+                    reader_waits: false,
+                },
+            ),
             failed: OnceLock::new(),
             wake: Arc::default(),
             share: Arc::default(),
@@ -476,7 +479,7 @@ pub(crate) fn with_large_deadline<T: Transport>(
 
 /// An in-memory transport: it takes all it is given, or fails.
 #[cfg(test)]
-pub(crate) struct Memory<W>(pub(crate) Mutex<W>);
+pub(crate) struct Memory<W>(pub(crate) std::sync::Mutex<W>);
 
 #[cfg(test)]
 impl<W: io::Write + Send> Transport for Memory<W> {

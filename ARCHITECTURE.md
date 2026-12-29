@@ -1367,7 +1367,8 @@ stateids, sessions, leases, reservations, handles and change values is a field
 of one [`State`](crates/state/src/lib.rs), behind one mutex in
 [`core.rs`](crates/glidenfs/src/core.rs). State does no I/O, so that mutex is
 never held across a system call that touches the disk or a socket. A panic
-while it is held aborts the process: State may be half updated.
+while it is held ends the volume: State may be half updated (see "A panic
+ends one volume").
 
 ### Reservations are not locks
 
@@ -1403,31 +1404,45 @@ again.
 ### Lock order
 
 This is the only list. A thread that holds a lock takes only locks further
-down. Code comments refer here instead of restating it, and a new lock is added
-here.
+down, and never the locks of two volumes. Code comments refer here instead of
+restating it. Every lock is a `Ranked` or `RankedRw`
+([`sync.rs`](crates/glidenfs/src/sync.rs)) at one of these ranks, and test and
+fixture builds report a lock taken out of this order or for a second volume,
+and unwind. A new lock is added here and to `Rank`.
 
-1. `Core::state`, State's mutex ([`core.rs`](crates/glidenfs/src/core.rs)).
-2. `Backchannels::table`
-   ([`table.rs`](crates/glidenfs/src/session/callback/table.rs)). Taken under
-   State's mutex to open or close a session's channel.
-3. `Backchannel::routes`, one per session. Taken under the table's lock when a
-   channel is closed or chosen for a slot recall. Never held over a call into
-   `Core`.
-4. A connection's outbox ([`stream.rs`](crates/glidenfs/src/rpc/stream.rs)).
-   Dropping queued replies returns their buffers and so it sits above the buffer pool and the admission counts.
-5. Leaves. Nothing is locked under one of these.
-   * The buffer pool (`buffers.rs`) and the export pools' counts (`pool.rs`).
-   * The admission counts (`Counted::held` in `admission.rs`).
-   * A lane to the open helper (`volume/opener.rs`), held over one request
-     and its reply.
-   * The READDIR checkpoints (`volume/readdir.rs`) and the shared data
-     descriptors (`volume/data.rs`).
-   * The recovery records (`volume/records.rs`), held over their own fsync.
-   * The mail of parked requests (`core.rs`, with its condition variable).
-   * The loop's queue, timers and table of connections (`rpc/event.rs`), and a
-     volume's gate (`rpc/served.rs`), held over its admission verdict.
+| Rank | Lock | Held over |
+|---|---|---|
+| `Accept` | a listener's accept callback ([`rpc/event.rs`](crates/glidenfs/src/rpc/event.rs)) | taking a connection in |
+| `OwnersGate` | `Ownership::gate` ([`owner/mod.rs`](crates/glidenfs/src/owner/mod.rs)) | a whole plain request while no owner has come |
+| `OwnerLog` | one owner's log, a value of `Ownership::applying` | the owner's changes, run through the volume and State |
+| `OwnerApplying` | the map `Ownership::applying` | finding or dropping a log |
+| `OwnerStore` | `Ownership::store` | writing the table and marks |
+| `OwnerView` | the grants as plain requests see them ([`owner/looks.rs`](crates/glidenfs/src/owner/looks.rs)) | deciding a grant |
+| `OwnerTable` | `Ownership::table` | one step of the ownership kernel |
+| `OwnerNoted` | one shard of the noted requests | |
+| `OwnerParents` | the known folders of files ([`owner/parents.rs`](crates/glidenfs/src/owner/parents.rs)) | |
+| `OwnerReached` | where each owner reached a file | |
+| `State` | `Core::state` ([`core.rs`](crates/glidenfs/src/core.rs)) | one call into State |
+| `Backchannels` | `Backchannels::table` ([`table.rs`](crates/glidenfs/src/session/callback/table.rs)) | opening or closing a session's channel, under State's |
+| `Routes` | `Backchannel::routes`, one per session | never over a call into `Core` |
+| `Outbox` | a connection's outbox ([`stream.rs`](crates/glidenfs/src/rpc/stream.rs)) | dropping queued replies, which returns their buffers |
+| `Leaf` | a volume's recovery records (held over their fsync), the mail of parked requests, the shared data descriptors, a descriptor's I/O approvals, the staging slots, a connection's place in the loop (`rpc/conn.rs`), a volume's gate and caps (`rpc/served.rs`) | nothing is locked under it |
+| `Shared` | the buffer pool, the pools' and admission counts, a lane to the open helper, the loop's queue, timers and tables (`rpc/event.rs`) | nothing is locked under it, and it belongs to no volume |
 
-A poisoned lock is reported and fails the request; a poisoned state mutex aborts.
+A poisoned lock is reported and fails the request.
+
+### A panic ends one volume
+
+One process serves every volume, so shipped code of `glidenfs`, `state` and
+`wire` denies unchecked arithmetic, `assert!` and the slice and `Vec` calls
+that panic. What still panics ends one volume. Every request of a volume runs
+inside `Export::fence` ([`fence.rs`](crates/glidenfs/src/fence.rs)). A panic
+trips it: the volume answers nothing more, saves no state and writes nothing
+from memory, and whoever serves it drops it and opens it again from disk, as
+after a kill, so its clients reclaim in a grace period. It is reported each time
+and counted (`volumes_fenced_by_panic`). State half changed by a panic is never
+read again: its lock is poisoned, and `Core` refuses whatever is asked of it.
+The other volumes are untouched.
 
 ## Files and locks
 

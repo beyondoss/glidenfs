@@ -2,13 +2,17 @@
 //! and what its requests may hold of the server's threads. The decision is
 //! [`glidenfs_kernels::inflight`]; this keeps the counts and who waits.
 use super::event::Loop;
-use crate::{buffers::Buffers, export::Export, sync::lock};
+use crate::{
+    buffers::Buffers,
+    export::Export,
+    sync::{Rank, Ranked, lock},
+};
 use glidenfs_kernels::inflight::{self, CAPS, Caps, Held};
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -42,13 +46,13 @@ pub(super) struct Volume {
     pub(super) export: Arc<Export>,
     pub(super) buffers: Arc<Buffers>,
     pub(super) event_loop: Arc<Loop>,
-    gate: Mutex<Gate>,
+    gate: Ranked<Gate>,
     /// Signalled when the last connection, or a tick, has ended.
     gone: Condvar,
     /// The gate's `closing`, readable without it.
     closing: AtomicBool,
     pub(super) ticking: AtomicBool,
-    caps: Mutex<Caps>,
+    caps: Ranked<Caps>,
     #[cfg(test)]
     pub(super) probe: Probe,
 }
@@ -59,9 +63,9 @@ pub(super) struct Volume {
 pub(super) struct Probe {
     /// Runs when a connection's state is back and its socket not yet armed:
     /// the window a test writes into.
-    pub(super) before_arm: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    pub(super) before_arm: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Why each connection that has ended did.
-    pub(super) ended: Mutex<Vec<Result<(), std::io::ErrorKind>>>,
+    pub(super) ended: std::sync::Mutex<Vec<Result<(), std::io::ErrorKind>>>,
 }
 
 impl Volume {
@@ -74,18 +78,21 @@ impl Volume {
             export,
             buffers: Arc::default(),
             event_loop,
-            gate: Mutex::new(Gate {
-                held: Held::default(),
-                running: HashMap::new(),
-                tickets: 0,
-                waiting: VecDeque::new(),
-                connections: HashMap::new(),
-                closing: false,
-            }),
+            gate: Ranked::new(
+                Rank::Leaf,
+                Gate {
+                    held: Held::default(),
+                    running: HashMap::new(),
+                    tickets: 0,
+                    waiting: VecDeque::new(),
+                    connections: HashMap::new(),
+                    closing: false,
+                },
+            ),
             gone: Condvar::new(),
             closing: AtomicBool::new(false),
             ticking: AtomicBool::new(false),
-            caps: Mutex::new(CAPS),
+            caps: Ranked::new(Rank::Leaf, CAPS),
             #[cfg(test)]
             probe: Probe::default(),
         });
@@ -255,18 +262,19 @@ impl Volume {
     }
 
     pub(super) fn closed_within(&self, limit: Duration) -> bool {
-        let Ok(gate) = lock(&self.gate) else {
-            return false;
-        };
-        let open =
-            |gate: &mut Gate| !gate.connections.is_empty() || self.ticking.load(Ordering::Acquire);
-        match self.gone.wait_timeout_while(gate, limit, open) {
-            Ok((_, waited)) => !waited.timed_out(),
-            Err(e) => {
-                crate::sync::poisoned(&e);
-                false
+        let by = Instant::now().checked_add(limit);
+        let mut held = lock(&self.gate).ok();
+        while let Some(gate) = held.take() {
+            if gate.connections.is_empty() && !self.ticking.load(Ordering::Acquire) {
+                return true;
             }
+            let left = by.map_or(limit, |by| by.saturating_duration_since(Instant::now()));
+            if left.is_zero() {
+                return false;
+            }
+            held = gate.wait_timeout(&self.gone, left).map(|woken| woken.0);
         }
+        false
     }
 }
 
