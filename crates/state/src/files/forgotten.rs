@@ -44,7 +44,7 @@ impl Forgotten {
         let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
         object.hash(&mut hasher);
         let buckets = u64::try_from(self.floors.len()).unwrap_or(u64::MAX);
-        usize::try_from(hasher.finish() % buckets.max(1)).unwrap_or_default()
+        usize::try_from(hasher.finish().checked_rem(buckets).unwrap_or(0)).unwrap_or_default()
     }
 
     /// The change value of an object State does not hold (RFC 8881 §5.8.1.4):

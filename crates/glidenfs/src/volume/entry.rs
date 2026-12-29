@@ -533,7 +533,7 @@ impl Volume {
         let name = kept_folder_name();
         match disk::server::lookup(&AsServer::server(), &self.root.file, &name, None) {
             Err(NOENT) => Ok(links),
-            found => found.map(|_| links - 1),
+            found => found.map(|_| links.saturating_sub(1)),
         }
     }
 

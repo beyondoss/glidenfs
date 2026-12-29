@@ -9,13 +9,14 @@
 //! in the copy. Whatever takes a grant or a waiter away may reach the copy
 //! late: it then only sends more requests to the table.
 use super::{Running, Table, parents::Parents};
+use crate::sync::{Held, Rank, Ranked, RankedRw};
 use glidenfs_kernels::ownership::{
     Node, OwnerId,
     server::{Grant, Look, Waiter, clear},
 };
 use glidenfs_state::ClientId;
 use std::sync::{
-    Mutex, RwLock, RwLockWriteGuard,
+    RwLockWriteGuard,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -77,18 +78,18 @@ impl View {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Looks {
-    view: RwLock<View>,
-    noted: [Mutex<Vec<Noted>>; SHARDS],
+    view: RankedRw<View>,
+    noted: [Ranked<Vec<Noted>>; SHARDS],
     next: AtomicU64,
 }
 
 impl Looks {
     pub(super) fn new(view: View) -> Self {
         Self {
-            view: RwLock::new(view),
-            ..Self::default()
+            view: RankedRw::new(Rank::OwnerView, view),
+            noted: std::array::from_fn(|_| Ranked::new(Rank::OwnerNoted, Vec::new())),
+            next: AtomicU64::new(0),
         }
     }
 
@@ -125,8 +126,8 @@ impl Looks {
     }
 
     #[allow(clippy::indexing_slicing, reason = "a remainder of the length")]
-    fn shard(&self, id: u64) -> &Mutex<Vec<Noted>> {
-        let at = usize::try_from(id % SHARDS as u64).unwrap_or(0);
+    fn shard(&self, id: u64) -> &Ranked<Vec<Noted>> {
+        let at = usize::try_from(id.checked_rem(SHARDS as u64).unwrap_or(0)).unwrap_or(0);
         &self.noted[at]
     }
 
@@ -141,7 +142,7 @@ impl Looks {
     }
 
     /// Hold the copy to itself: for deciding a grant.
-    pub(super) fn exclude(&self) -> Result<RwLockWriteGuard<'_, View>> {
+    pub(super) fn exclude(&self) -> Result<Held<RwLockWriteGuard<'_, View>>> {
         self.view.write().map_err(|e| {
             crate::sync::poisoned(&e);
             SERVERFAULT

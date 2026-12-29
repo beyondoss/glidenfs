@@ -18,7 +18,7 @@ pub fn set_fixture_lease_seconds(seconds: u32) {
 /// The lease as State's clock counts it: whole seconds, one more than the
 /// client was told, so that none lapses early.
 pub(crate) fn lease_units() -> u64 {
-    lease().as_secs() + 1
+    lease().as_secs().saturating_add(1)
 }
 
 /// The lease in force (RFC 8881 §8.3).

@@ -127,7 +127,10 @@ pub(super) fn request<'a>(ops: &mut Ops<'_, 'a>, x: &mut Input<'a>, count: u32) 
     // does not run; the operations before it do.
     match x.end() {
         Err(Malformed) => {
-            let last = ops.slots.get_mut(count as usize - 1).ok_or(BAD_XDR)?;
+            let last = (count as usize)
+                .checked_sub(1)
+                .and_then(|at| ops.slots.get_mut(at))
+                .ok_or(BAD_XDR)?;
             let code = last.as_ref().map_or(OpCode::Illegal, Op::code);
             *last = Some(Op::Refused {
                 code,

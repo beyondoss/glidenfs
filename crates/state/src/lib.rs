@@ -14,6 +14,14 @@
 //!
 //! `session::lease` expires clients, `recovery` runs the grace period, and
 //! `room` makes space in a full table. `bounded` limits every table.
+// One process serves every volume, so a panic in shipped code ends all of
+// their requests: arithmetic says what it does at its bounds, and nothing
+// asserts.
+#![cfg_attr(
+    not(test),
+    deny(clippy::arithmetic_side_effects, clippy::disallowed_macros)
+)]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![no_std]
 #![forbid(unsafe_code)]
 

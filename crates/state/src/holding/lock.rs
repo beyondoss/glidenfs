@@ -62,7 +62,12 @@ impl Change {
             let gone = self.remove.iter().filter(|(s, _)| *s == id).count();
             let came = self.add.iter().filter(|(s, _)| *s == id).count();
             // Only a change that adds can pass the bound.
-            came > gone && state.ranges_of(id).count() + came - gone > state.limits.ranges_per_state
+            came > gone
+                && state
+                    .ranges_of(id)
+                    .count()
+                    .saturating_add(came.saturating_sub(gone))
+                    > state.limits.ranges_per_state
         })
     }
 
@@ -73,7 +78,9 @@ impl Change {
         who: &glidenfs_kernels::admission::Principal,
     ) -> bool {
         let more = self.add.len().saturating_sub(self.remove.len());
-        state.ranges.fits(who, more, more * size_of::<Locked<T>>())
+        state
+            .ranges
+            .fits(who, more, more.saturating_mul(size_of::<Locked<T>>()))
     }
 }
 
@@ -395,6 +402,7 @@ impl<T: Types> State<T> {
 
     /// Make a change whose room was checked. `new` names the state that had
     /// none yet.
+    #[allow(clippy::disallowed_macros, reason = "debug_assert: debug builds only")]
     fn apply_change(
         &mut self,
         change: Change,

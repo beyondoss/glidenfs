@@ -71,7 +71,7 @@ impl Drop for Link {
             channel.lost.store(true, Ordering::Release);
         }
         if matches!(self.state, Probe::Up) && self.epoch == Some(routes.epoch) {
-            routes.confirmed -= 1;
+            routes.confirmed = routes.confirmed.saturating_sub(1);
             channel.paths.fetch_sub(1, Ordering::AcqRel);
         }
         channel.update_loss(&routes);
@@ -200,7 +200,7 @@ impl Links {
                 && matches!(link.state, Probe::Up)
             {
                 link.state = Probe::Down;
-                routes.confirmed -= 1;
+                routes.confirmed = routes.confirmed.saturating_sub(1);
                 channel.paths.fetch_sub(1, Ordering::AcqRel);
             }
             link.recall = None;
@@ -227,7 +227,7 @@ impl Links {
                 return Ok(());
             }
             if check.check_null(payload).is_ok() {
-                routes.confirmed += 1;
+                routes.confirmed = routes.confirmed.saturating_add(1);
                 channel.paths.fetch_add(1, Ordering::AcqRel);
                 link.state = Probe::Up;
                 channel.update_loss(&routes);
@@ -266,7 +266,7 @@ impl Link {
         // Never recycle a callback XID on this transport.
         *xid = xid.checked_add(1).ok_or(DELAY)?;
         let reply = routes.config.encode_header(out, *xid, 0)?;
-        if out.0.len() - 4 > channel.back.request as usize {
+        if out.0.len() > (channel.back.request as usize).saturating_add(4) {
             return Ok(false);
         }
         self.state = Probe::Pending(*xid, reply);

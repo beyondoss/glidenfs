@@ -102,11 +102,11 @@ impl Indexes {
         let Some(principal) = self.grants.get(&grant).map(|index| index.principal) else {
             return;
         };
-        let (mut total, mut own) = (0, 0);
+        let (mut total, mut own) = (0usize, 0usize);
         for index in self.grants.values() {
-            total += index.inodes.len();
+            total = total.saturating_add(index.inodes.len());
             if index.principal == principal {
-                own += index.inodes.len();
+                own = own.saturating_add(index.inodes.len());
             }
         }
         let mut room = index_room(total, own, self.most.saturating_mul(FULL));
@@ -127,7 +127,7 @@ impl Indexes {
                 return;
             }
             index.inodes.insert(inode);
-            room -= 1;
+            room = room.saturating_sub(1);
         }
     }
 

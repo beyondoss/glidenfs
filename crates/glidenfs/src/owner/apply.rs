@@ -251,7 +251,8 @@ impl Ownership {
             wire::Change::Rename { .. } | wire::Change::Remove { .. }
         ) {
             // A chain read before this is not granted.
-            lock(&self.table)?.moved += 1;
+            let mut table = lock(&self.table)?;
+            table.moved = table.moved.saturating_add(1);
         }
         let errno = ran.as_ref().err().map(|status| status.0);
         let (_, effects) = self.step(Event::Finished {
@@ -287,7 +288,7 @@ impl Ownership {
             && let Some(touch) = touch(&args.change, |id| lent.made.get(id))
         {
             if lent.made.must_mark(&touch) {
-                let before = Position(lent.at - 1);
+                let before = Position(lent.at.saturating_sub(1));
                 // Before the change: nothing of it is done if this fails, and
                 // the batch is as it was.
                 let marked = lock(&self.store)?.mark(OwnerId(lent.owner), before, None);

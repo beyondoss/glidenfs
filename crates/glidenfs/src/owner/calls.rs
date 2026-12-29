@@ -5,6 +5,7 @@ use super::{
     applied::{LogOf, Made},
     looks::View,
 };
+use crate::sync::Held;
 use crate::{
     export::Export,
     report::report,
@@ -236,7 +237,7 @@ impl Ownership {
         log: &'a LogOf<'_>,
         caller: &Caller,
         from: From,
-    ) -> Result<MutexGuard<'a, Made>> {
+    ) -> Result<Held<MutexGuard<'a, Made>>> {
         crate::seam::before_log();
         let made = log.lock()?;
         lock(&self.table)?.peer_of(caller.owner, caller.client, caller.principal, from)?;
@@ -277,7 +278,7 @@ impl Ownership {
         self.end_grace(&export.core)?;
         let moved = lock(&self.table)?.moved;
         let chain = export.volume.folder_chain(&export.core, args.handle.0)?;
-        let held = export.core.held_by_others(caller.client);
+        let held = export.core.held_by_others(caller.client)?;
         // A file another client holds that cannot be placed may be anywhere:
         // its chain is empty.
         let held = export.volume.chains_of(&export.core, self, &held);
@@ -648,7 +649,9 @@ impl super::Table {
         if sleeping {
             theirs.push(owner);
         }
-        let forgotten = (theirs.len() > SLEEPERS).then(|| theirs.remove(0));
+        let forgotten = (theirs.len() > SLEEPERS)
+            .then(|| theirs.drain(..1).next())
+            .flatten();
         // A sandbox with none asleep leaves no entry behind.
         if theirs.is_empty() {
             self.sleepers.remove(&by);

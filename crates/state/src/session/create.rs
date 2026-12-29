@@ -155,7 +155,10 @@ impl<T: Types> State<T> {
     /// The fore slots of a new session: what is asked, or fewer when the rest
     /// of the clients the book holds could not all be given theirs.
     fn slots_for(&self, asked: u32) -> u32 {
-        let others = self.limits.records.saturating_sub(self.sessions.len() + 1);
+        let others = self
+            .limits
+            .records
+            .saturating_sub(self.sessions.len().saturating_add(1));
         let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         budget::grant_slots(
             asked,

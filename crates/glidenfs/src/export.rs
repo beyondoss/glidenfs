@@ -2,6 +2,7 @@
 //! RPC and COMPOUND layers serve, and what the server builds and drains.
 use crate::{
     core::{Core, Server},
+    fence::Fence,
     owner::Ownership,
     random::random,
     volume::{
@@ -43,6 +44,9 @@ impl Start<'static> {
 pub(crate) struct Export {
     /// The export's protocol state.
     pub core: Arc<Core>,
+    /// What every request of this export runs inside: a panic ends this
+    /// export alone.
+    pub fence: Arc<Fence>,
     pub volume: Arc<crate::volume::Volume>,
     /// Set when the server lends folders (`--owners`).
     pub owners: Option<Box<Ownership>>,
@@ -90,6 +94,7 @@ impl Export {
         core.root(volume.root_entry()?)
             .map_err(|status| io::Error::other(format!("export root refused: {}", status.0)))?;
         Ok(Self {
+            fence: Arc::clone(core.fence()),
             core,
             volume: Arc::new(volume),
             owners: None,
@@ -158,7 +163,7 @@ impl Export {
     }
 
     /// Save the drained export's state for the next instance. `None` when it
-    /// keeps none or is not at rest.
+    /// keeps none, is not at rest or is fenced.
     pub(crate) fn save(&self) -> io::Result<Option<Token>> {
         match self.core.image() {
             Some(image) => self.volume.save(image, &self.security),
@@ -166,8 +171,12 @@ impl Export {
         }
     }
 
-    /// Flush what is still owed, at shutdown.
+    /// Flush what is still owed, at shutdown. A fenced export writes nothing
+    /// from its memory: as after a kill, the disk is what there is.
     pub(crate) fn drain(&self) -> io::Result<()> {
+        if self.fence.down() {
+            return Ok(());
+        }
         if let Some(owners) = self.owners.as_deref() {
             owners.write_out(&self.core).map_err(|status| {
                 io::Error::other(format!("owners' changes not written out: {status:?}"))
@@ -178,6 +187,9 @@ impl Export {
 
     /// The replay share of each of `exports`.
     pub(crate) fn replay_bytes(exports: usize) -> usize {
-        (PROCESS_REPLAY_BYTES / exports.max(1)).min(EXPORT_REPLAY_BYTES)
+        PROCESS_REPLAY_BYTES
+            .checked_div(exports)
+            .unwrap_or(PROCESS_REPLAY_BYTES)
+            .min(EXPORT_REPLAY_BYTES)
     }
 }

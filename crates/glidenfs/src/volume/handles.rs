@@ -244,7 +244,7 @@ impl Volume {
         // A name must follow the slash: an export served through a detached
         // mount reads as `/`, and so does everything outside that mount.
         Ok(Some(
-            here.len() > root.len() + 1
+            here.len() > root.len().saturating_add(1)
                 && here.starts_with(root)
                 && here.get(root.len()) == Some(&b'/'),
         ))

@@ -25,6 +25,7 @@ impl Window {
         }
         .packed()
     }
+    #[allow(clippy::disallowed_macros, reason = "debug_assert: debug builds only")]
     fn packed(self) -> u32 {
         debug_assert!(
             self.target <= self.highest
@@ -219,9 +220,13 @@ impl Callback {
             Security::AuthNone => 0,
             Security::AuthSys {
                 machine, groups, ..
-            } => 20 + machine.len().next_multiple_of(4) + groups.len() * 4,
+            } => machine
+                .len()
+                .next_multiple_of(4)
+                .saturating_add(groups.len().saturating_mul(4))
+                .saturating_add(20),
         };
-        104 + auth <= limit as usize
+        auth.saturating_add(104) <= limit as usize
     }
 }
 
@@ -241,6 +246,7 @@ pub(super) enum Outcome {
 }
 
 impl Routes {
+    #[allow(clippy::disallowed_macros, reason = "debug_assert: debug builds only")]
     pub(super) fn send_recall(
         &mut self,
         channel: &Backchannel,
@@ -257,7 +263,7 @@ impl Routes {
         // One slot. Reduction is idempotent, including for clients with
         // no callback payload cache. No delegation refers to earlier calls.
         out.words(&[self.recall.serial, 0, 0, 0, 0, 10, channel.window().target]);
-        debug_assert!(out.0.len() - 4 <= channel.back.request as usize);
+        debug_assert!(out.0.len() <= (channel.back.request as usize).saturating_add(4));
         self.recall.stage = Stage::Sent;
         Ok(Some(Outstanding {
             xid: *xid,
@@ -306,7 +312,7 @@ impl Routes {
         call: &Outstanding,
         bytes: &[u8],
     ) -> Result<Outcome> {
-        if bytes.len() + 8 > channel.back.response as usize {
+        if bytes.len().saturating_add(8) > channel.back.response as usize {
             return Err(BAD_XDR);
         }
         let mut x = Input(bytes);

@@ -1,0 +1,17 @@
+disallowed-macros = [
+    { path = "std::assert", reason = "a panic reaches every volume: return an error" },
+    { path = "std::assert_eq", reason = "a panic reaches every volume: return an error" },
+    { path = "std::assert_ne", reason = "a panic reaches every volume: return an error" },
+    { path = "core::assert", reason = "a panic reaches every volume: return an error" },
+    { path = "core::assert_eq", reason = "a panic reaches every volume: return an error" },
+    { path = "core::assert_ne", reason = "a panic reaches every volume: return an error" },
+]
+disallowed-methods = [
+    { path = "slice::copy_from_slice", reason = "panics on unequal lengths" },
+    { path = "slice::split_at", reason = "panics past the end: split_at_checked" },
+    { path = "str::split_at", reason = "panics past the end: split_at_checked" },
+    { path = "slice::split_at_mut", reason = "panics past the end: split_at_mut_checked" },
+    { path = "alloc::vec::Vec::remove", reason = "panics past the end" },
+    { path = "core::cell::RefCell::borrow_mut", reason = "panics if borrowed: try_borrow_mut" },
+    { path = "std::thread::spawn", reason = "panics when no thread can be made: thread::Builder" },
+]

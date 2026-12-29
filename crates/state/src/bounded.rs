@@ -117,13 +117,17 @@ impl<K: Copy + Ord, V: Weigh> Bounded<K, V> {
     ) -> bool {
         let (mut count, mut own, mut freed) = (0, 0, 0);
         for (holder, value) in gone.into_iter().filter_map(|k| self.entries.get(&k)) {
-            count += 1;
-            own += usize::from(holder == principal);
-            freed += value.weight();
+            count = usize::saturating_add(count, 1);
+            own = usize::saturating_add(own, usize::from(holder == principal));
+            freed = usize::saturating_add(freed, value.weight());
         }
-        let entries = self.entries.len().saturating_add(self.charged) - count;
+        let entries = self
+            .entries
+            .len()
+            .saturating_add(self.charged)
+            .saturating_sub(count);
         entries < self.limit.count
-            && self.held(principal) - own < self.limit.share
+            && self.held(principal).saturating_sub(own) < self.limit.share
             && self.bytes.saturating_sub(freed).saturating_add(bytes) <= self.limit.bytes
     }
 
@@ -141,7 +145,7 @@ impl<K: Copy + Ord, V: Weigh> Bounded<K, V> {
                 *n == 0
             });
             if empty {
-                self.held.remove(at);
+                self.held.drain(at..=at);
             }
         }
     }

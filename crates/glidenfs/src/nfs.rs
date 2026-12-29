@@ -255,7 +255,7 @@ fn answer(
         Ok(answered) => answered,
         Err(e) => {
             out.0.truncate(start);
-            out.patch(start - 4, e.0)?;
+            out.patch(start.checked_sub(4).ok_or(SERVERFAULT)?, e.0)?;
             Decoded::Answered {
                 status: e.0,
                 done: 1,
@@ -438,7 +438,7 @@ fn sequenced(
     let credentials = export
         .volume
         .credentials(&arrival.caller.principal, call.sys.as_ref())?;
-    let written = out.0.len() + SEQUENCE_RESULT;
+    let written = out.0.len().saturating_add(SEQUENCE_RESULT);
     let trailer = call.trailer;
     let mut room = None;
     //= rfc8881.txt#section-2.10.6.4

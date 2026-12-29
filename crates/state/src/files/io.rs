@@ -132,7 +132,11 @@ impl<T: Types> State<T> {
                 let open = self.open_behind(id).and_then(|open| self.states.get(open));
                 let fd = match open.map(|h| &h.held) {
                     Some(Held::Open { modes, fds, .. }) if modes.access & want.mode != 0 => {
-                        fds.get(want.mode as usize - 1).cloned().flatten()
+                        (want.mode as usize)
+                            .checked_sub(1)
+                            .and_then(|at| fds.get(at))
+                            .cloned()
+                            .flatten()
                     }
                     _ => return Err(Next::fail(Status::OpenMode)),
                 };
@@ -262,7 +266,7 @@ impl<T: Types> State<T> {
         }
         let opens = !sync && witness.is_none();
         if opens {
-            self.witnesses += 1;
+            self.witnesses = self.witnesses.saturating_add(1);
         }
         let drain = witness.filter(|_| sync);
         Next::Run(

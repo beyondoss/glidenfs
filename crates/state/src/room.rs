@@ -87,7 +87,10 @@ impl<T: Types> State<T> {
 
 /// Bytes a client record charges.
 pub(crate) fn client_bytes<T: Types>(owner: &[u8]) -> usize {
-    size_of::<Client<T>>() + 2 * owner.len()
+    owner
+        .len()
+        .saturating_mul(2)
+        .saturating_add(size_of::<Client<T>>())
 }
 
 impl<T: Types> Weigh for Client<T> {

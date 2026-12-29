@@ -207,11 +207,7 @@ impl Files<'_> {
             Err(e) => return Err(e),
         }
         let bytes = out.0.get_mut(range).ok_or(BAD_XDR)?;
-        if id.len() != bytes.len() {
-            return Err(BAD_XDR);
-        }
-        bytes.copy_from_slice(&id);
-        Ok(())
+        crate::xdr::copy(bytes, &id).ok_or(BAD_XDR)
     }
 
     /// The directory to list, and where a listing from `cookie` picks up.
@@ -284,7 +280,7 @@ impl Files<'_> {
             None => 0,
         };
         out.quad(verifier);
-        let mut used = 0;
+        let mut used = 0usize;
         let mut visit = |index, name: &[u8]| -> Result<bool> {
             let offset = out.0.len();
             out.word(1);
@@ -301,7 +297,7 @@ impl Files<'_> {
                 }
                 Err(e) => return Err(e),
             };
-            let size = out.0.len() + 8 - start;
+            let size = out.0.len().saturating_add(8).saturating_sub(start);
             if size > max || size > channel {
                 out.0.truncate(offset);
                 if used == 0 {
@@ -316,7 +312,7 @@ impl Files<'_> {
                 let (id, _) = dir.as_ref().ok_or(STALE)?;
                 self.pin_entry(pinned, name, range, *id, out)?;
             }
-            used += 1;
+            used = used.saturating_add(1);
             Ok(true)
         };
         let eof = match &dir {
