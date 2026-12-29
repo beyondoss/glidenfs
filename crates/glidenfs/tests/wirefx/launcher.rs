@@ -202,8 +202,7 @@ fn a_killed_server_adds_its_volume_again_and_loses_nothing_committed() -> Res<()
     let mut back = folder.client(b"holder", true)?;
     let (status, _) = reclaim(&mut back, &open.fh, (BOTH, DENY_NONE), b"o")?;
     assert_eq!(status, 0, "the open was lost: {}", server.stderr());
-    let on_disk = std::fs::read(folder.root.join("v000/f")).map_err(|e| e.to_string())?;
-    assert_eq!(on_disk, b"kept");
+    assert_eq!(found(&folder.root, "f")?, b"kept", "a committed write");
     assert_eq!(server.stop(folder)?, "clean");
     Ok(())
 }
@@ -224,6 +223,22 @@ fn a_lost_or_broken_launcher_stops_nothing() -> Res<()> {
     assert!(answered(&mut null(folder.port)?, WAIT)?);
     assert!(server.child.try_wait().map_err(|e| e.to_string())?.is_none());
     Ok(())
+}
+
+/// What the file `name` holds, wherever under `dir` the client made it.
+fn found(dir: &std::path::Path, name: &str) -> Res<Vec<u8>> {
+    let mut dirs = vec![dir.join("v000")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name().is_some_and(|n| n == name) {
+                return std::fs::read(path).map_err(|e| e.to_string());
+            }
+        }
+    }
+    fail(format!("no file {name}"))
 }
 
 /// The percentile `p` of `samples`, which it sorts.

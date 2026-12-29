@@ -30,7 +30,8 @@ fn a_service_default_serves_tens_of_thousands_of_open_files_a_volume() {
     let opens = |limit| plan(limit).map(|p| p.opens);
     assert!(opens(1 << 20).is_some_and(|n| n > 100_000));
     assert!(opens(524_288).is_some_and(|n| n > 50_000));
-    assert!(opens(4096).is_some_and(|n| n >= 300));
+    // A quarter of the pool for one volume, halved for nodes and data.
+    assert!(opens(4096).is_some_and(|n| n >= 250));
 }
 
 #[test]

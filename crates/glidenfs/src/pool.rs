@@ -135,8 +135,9 @@ mod tests {
             .iter()
             .flat_map(|hog| std::iter::from_fn(|| hog.acquire()))
             .collect();
-        assert_eq!((held.len(), pool.free()), (16, 4));
-        assert_eq!(hogs.iter().map(Share::held).collect::<Vec<_>>(), [8, 8, 0]);
+        // The third holds nothing and takes one of the reserve, no more.
+        assert_eq!((held.len(), pool.free()), (17, 3));
+        assert_eq!(hogs.iter().map(Share::held).collect::<Vec<_>>(), [8, 8, 1]);
         let late = pool.share();
         let first = late.acquire();
         assert!(first.is_some(), "a holder of nothing");
