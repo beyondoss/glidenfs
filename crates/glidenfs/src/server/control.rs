@@ -188,6 +188,7 @@ fn tell(stream: &mut UnixStream, said: &Said) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     /// ARCHITECTURE, control socket: a client that reads nothing is dropped,
     /// not waited for, and the server says so. A unit test: what a socket
@@ -219,12 +220,6 @@ mod tests {
         assert!(said.iter().any(|l| l.contains("was dropped")), "{said:?}");
         Ok(())
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
 
     // Unit: a launcher that sends one line and waits never does this, so no
     // run of one shows it.
