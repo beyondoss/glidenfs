@@ -141,6 +141,12 @@ impl Launched {
     pub(crate) fn hand_over_with(&mut self, env: &[(&str, &str)]) -> Res<ExitStatus> {
         let mut from = self.socket.clone().into_os_string();
         from.push(".handoff");
+        self.hand_over_from(Path::new(&from), env)
+    }
+
+    /// [`Self::hand_over_with`] to a successor that asks at `from`: what
+    /// stands between the two servers there is what it hears.
+    pub(crate) fn hand_over_from(&mut self, from: &Path, env: &[(&str, &str)]) -> Res<ExitStatus> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_glidenfs"));
         command.arg("--handoff-from").arg(from);
         command.arg("--control").arg(&self.socket).args(&self.flags);
