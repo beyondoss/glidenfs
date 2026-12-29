@@ -14,8 +14,9 @@ verus! {
 pub const STANDING: usize = 80;
 /// What a volume holds from ADD to STOP: its listener and the loop's copy of
 /// it, the two mounts it was opened through, its tree and private directory,
-/// and the directories its records live in.
-pub const PER_VOLUME: usize = 10;
+/// and the directories its records live in. Counted with 1,000 volumes served
+/// (verify/one/proof.py).
+pub const PER_VOLUME: usize = 11;
 /// Its socket: the event loop wakes its threads for all connections at once.
 pub const PER_CONNECTION: usize = 1;
 /// Connections of one volume, at most: one for each client a volume records
@@ -52,7 +53,7 @@ pub const SHARES: usize = 4;
 /// The least limit that serves: the standing descriptors, the fewest
 /// connections, one writeback descriptor, the transient ones, and a pool of
 /// objects four smallest tables fit, each counted twice.
-pub const MINIMUM: usize = 305;
+pub const MINIMUM: usize = 306;
 
 /// What the pools hold and what one volume may draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
