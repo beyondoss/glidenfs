@@ -1148,11 +1148,14 @@ storage owner's responsibility.
 ## What an idle volume costs
 
 A volume is 11 descriptors and its `Export`; it has no thread and no process of
-its own. 1,000 volumes added to one server: 4 threads, 19.6 MiB resident
-(about 18 KiB a volume, start included), 11,015 descriptors, added one by one
-in 25 s including a `glidenfs add` each, and stopped by SIGTERM in 1.2 s, all
-clean ([`proof.py`](verify/one/proof.py), 2 CPUs). The ext4 mount, its loop
-device, the kernel's objects and the storage under it are not in the figure.
+its own. 1,000 volumes added one by one to one server on a c8i.4xlarge (16
+CPUs, Linux 6.12): 4 threads, 134,008 KiB resident (about 134 KiB a volume,
+start included), 11,014 descriptors, added in 104.5 s including a
+`glidenfs add` each, and stopped by SIGTERM in 0.41 s
+([`proof.py`](verify/one/proof.py)). A 2-CPU virtual machine gave 19.6 MiB and
+25 s for the same script; the difference is not yet explained. The ext4 mount,
+its loop device, the kernel's objects and the storage under it are not in the
+figure.
 
 ## Filehandles
 
