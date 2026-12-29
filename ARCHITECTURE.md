@@ -2971,6 +2971,11 @@ callbacks, no thread that waits for a lock. The XDR codec is the server's
   whatever an earlier one left at the server. With one verifier for a whole
   boot, one mount that died without its goodbye kept its session for good, and
   every later unmount was refused NFS4ERR_CLIENTID_BUSY.
+* **The lease** is renewed by a thread per mount, a SEQUENCE thrice in a lease,
+  while the mount holds an open or a lock (`Client::keep_lease`): no call of a
+  program carries it on an idle mount, and a courtesy client loses all of them
+  to the first conflicting request. A mount that holds neither lets its lease
+  lapse, so that its volume can sleep, and makes a new session at its next call.
 * **An unmount** says goodbye only once the holder's link has an answer to
   HELLO: only that says what an earlier boot was lent, which is given back
   first. A server that answers nothing is given up as ever, to the lease.
