@@ -1,7 +1,7 @@
 """The machine the exam runs on: object store, GlideFS, volumes on ext4 on ublk, the launcher, sandboxes and callers.
 Root, on a throwaway machine only. <dir> holds bin/{glidefs,glidenfs,launcher[-PLANT]},
 kit/{firecracker,vmlinux-x86_64} and out/."""
-import ast, base64, collections, fcntl, json, os, re, resource, secrets, select, shutil, signal, socket, struct, subprocess, threading, time
+import ast, base64, collections, fcntl, json, os, re, resource, secrets, select, shutil, signal, socket, struct, subprocess, sys, threading, time
 import hashlib, http.client, traceback, urllib.error, urllib.request
 
 WORK = "/srv/sl"                # every parent of a volume root is root's and writable by no one else
@@ -160,16 +160,20 @@ class Bench:
         self.control = socket.create_server((HOST, 9000), backlog=1024)
 
     def start_s3(self):
-        self.gw = subprocess.Popen(["versitygw", "--port", "127.0.0.1:7070", "--access", KEY, "--secret", KEYSECRET,
-                                    "--access-log", S3LOG, "posix", f"{WORK}/s3"],
-                                   stdout=open(f"{self.out}/versitygw.log", "a"), stderr=subprocess.STDOUT)
+        """versitygw, and in front of it the conditional DELETE it lacks (s3cond.py)."""
+        log = open(f"{self.out}/versitygw.log", "a")
+        self.gw = subprocess.Popen(["versitygw", "--port", "127.0.0.1:7071", "--access", KEY, "--secret", KEYSECRET,
+                                    "--access-log", S3LOG, "posix", f"{WORK}/s3"], stdout=log, stderr=subprocess.STDOUT)
+        front = os.path.join(os.path.dirname(os.path.abspath(__file__)), "s3cond.py")
+        self.front = subprocess.Popen([sys.executable, "-I", front, "7070", "7071", f"{WORK}/s3"], stdout=log, stderr=subprocess.STDOUT)
         time.sleep(1)
-        check(self.gw.poll() is None, "versitygw did not start")
+        check(self.gw.poll() is None and self.front.poll() is None, "versitygw did not start")
 
     def s3_down(self):
         """Away: the port answers nothing, the objects stay."""
-        self.gw.kill()
-        self.gw.wait()
+        for p in (self.front, self.gw):
+            p.kill()
+            p.wait()
 
     def s3_up(self):
         self.start_s3()
@@ -206,6 +210,7 @@ class Bench:
         if self.gfs:
             self.gfs.kill()
         if self.gw:
+            self.front.kill()
             self.gw.kill()
 
     def power_cut(self):
