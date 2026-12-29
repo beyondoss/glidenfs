@@ -132,7 +132,10 @@ pub(super) struct Conn {
 /// What the loop does with a connection after its turn.
 enum Next {
     /// Wake it for more requests (`read`), and by `by` at the latest.
-    Arm { read: bool, by: Option<Instant> },
+    Arm {
+        read: bool,
+        by: Option<Instant>,
+    },
     Run(Box<Job<Arc<Socket>>>),
     End,
 }
@@ -150,7 +153,12 @@ impl Conn {
             }
         });
         role.bindings.back.share_wake(replies.wake());
-        push_to_owners(&mut role.bindings, &volume.export, &replies, &volume.buffers);
+        push_to_owners(
+            &mut role.bindings,
+            &volume.export,
+            &replies,
+            &volume.buffers,
+        );
         let state = State {
             role,
             inbox: None,
@@ -172,7 +180,10 @@ impl Conn {
         }))
     }
 
-    pub(super) fn attach(&mut self, principal: Option<Arc<glidenfs_kernels::admission::Principal>>) {
+    pub(super) fn attach(
+        &mut self,
+        principal: Option<Arc<glidenfs_kernels::admission::Principal>>,
+    ) {
         if let Ok(slot) = self.slot.get_mut()
             && let Some(state) = slot.state.as_mut()
         {
@@ -254,12 +265,7 @@ impl Conn {
     /// next finds it, and arms after. The state comes back if something came
     /// for the connection meanwhile, unless this thread has a request to run
     /// (`runs`): then the queue hands that on too.
-    fn put_back(
-        &self,
-        state: Box<State>,
-        read: bool,
-        runs: bool,
-    ) -> Option<(Box<State>, bool)> {
+    fn put_back(&self, state: Box<State>, read: bool, runs: bool) -> Option<(Box<State>, bool)> {
         let mut slot = lock_io(&self.slot).ok()?;
         let woken = std::mem::take(&mut slot.woken);
         if woken && !runs {
@@ -279,11 +285,11 @@ impl Conn {
         // With nothing to wait for it stays disarmed: a hung-up socket would
         // otherwise wake a thread for ever.
         if !events.is_empty()
-            && let Err(e) = self
-                .member
-                .volume
-                .event_loop
-                .arm(self.socket.descriptor(), self.member.token, events)
+            && let Err(e) = self.member.volume.event_loop.arm(
+                self.socket.descriptor(),
+                self.member.token,
+                events,
+            )
         {
             report(format_args!("connection: cannot arm: {e}"));
             self.socket.stop_reading();

@@ -1148,7 +1148,10 @@ fn a_full_socket_is_waited_for_not_polled_in_a_loop() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(500));
         let turns = turns.load(Ordering::SeqCst);
-        assert!(turns < 40, "{turns} turns of a connection with a full socket");
+        assert!(
+            turns < 40,
+            "{turns} turns of a connection with a full socket"
+        );
         widen(client, server)?;
         for _ in 0..4 {
             assert_eq!(read_reply(client)?.1[REPLY_STATUS], 0);
@@ -1321,9 +1324,7 @@ fn answered(client: &mut TcpStream, xid: u32) -> Result<()> {
 
 /// Run `body` on a connection in that state; the held request is answered
 /// after it.
-fn lent(
-    body: impl FnOnce(&Fixture, &Lent, &mut TcpStream, &Served) -> Result<()>,
-) -> Result<()> {
+fn lent(body: impl FnOnce(&Fixture, &Lent, &mut TcpStream, &Served) -> Result<()>) -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join("big"), vec![7; 4096])?;
     let session = session_with(&f, 16, 8192)?;
@@ -1545,7 +1546,12 @@ fn a_request_past_the_parked_cap_is_delayed() -> Result<()> {
         let mut client = connect(served)?;
         let [root, v000, name] = file(b"big");
         let write = write_words(&[0x6166_7465, 0x722e_2e2e]);
-        client.write_all(&call(&f, session, (1, 0, 1), &[&root, &v000, &name, &write])?)?;
+        client.write_all(&call(
+            &f,
+            session,
+            (1, 0, 1),
+            &[&root, &v000, &name, &write],
+        )?)?;
         assert!(entered.wait(WAIT), "the slow work never ran");
         client.write_all(&read_of(&f, session, (2, 1, 1), 8)?)?;
         client.write_all(&read_of(&f, session, (3, 2, 1), 8)?)?;
@@ -1645,7 +1651,10 @@ fn a_volume_closes_and_drains_under_load() -> Result<()> {
                 answered += 1;
             }
         }
-        assert!(answered <= runs.load(Ordering::SeqCst), "a reply with no run");
+        assert!(
+            answered <= runs.load(Ordering::SeqCst),
+            "a reply with no run"
+        );
         let late = TcpListener::bind(("127.0.0.1", 0))?;
         let _peer = TcpStream::connect(late.local_addr()?)?;
         let socket = Arc::new(Socket::new(late.accept()?.0, false));

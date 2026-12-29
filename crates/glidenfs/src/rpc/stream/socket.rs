@@ -141,5 +141,4 @@ impl Transport for std::sync::Arc<Socket> {
         // Fails only when the connection is already gone.
         drop(self.stream.shutdown(Shutdown::Both));
     }
-
 }

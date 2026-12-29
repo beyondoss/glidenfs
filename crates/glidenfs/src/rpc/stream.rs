@@ -418,7 +418,6 @@ impl<T: Transport> ReplyStream<T> {
     pub(crate) fn share(&self) -> &Arc<Share> {
         &self.share
     }
-
 }
 
 /// What [`ReplyStream::room`] found.
@@ -466,7 +465,10 @@ impl std::error::Error for Late {}
 /// [`ReplyStream::new`] with a shorter deadline for large replies than a
 /// test can wait.
 #[cfg(test)]
-pub(crate) fn with_large_deadline<T: Transport>(transport: T, deadline: Duration) -> ReplyStream<T> {
+pub(crate) fn with_large_deadline<T: Transport>(
+    transport: T,
+    deadline: Duration,
+) -> ReplyStream<T> {
     let mut replies = ReplyStream::new(transport);
     replies.large_deadline = deadline;
     replies

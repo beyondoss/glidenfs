@@ -528,7 +528,11 @@ impl Served {
 
     /// Answer a refused peer's calls with why, until it closes or the deadline
     /// of a peer that never authenticated passes.
-    pub(crate) fn deny(&self, socket: Arc<Socket>, held: Box<dyn Any + Send + Sync>) -> io::Result<()> {
+    pub(crate) fn deny(
+        &self,
+        socket: Arc<Socket>,
+        held: Box<dyn Any + Send + Sync>,
+    ) -> io::Result<()> {
         self.join(socket, None, held, true)
     }
 

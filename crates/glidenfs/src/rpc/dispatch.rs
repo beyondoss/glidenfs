@@ -335,4 +335,3 @@ fn auth_sys(cred: &[u8]) -> Result<crate::session::SysCred> {
         count: words,
     })
 }
-

@@ -262,9 +262,7 @@ impl<'a> Setup<'a> {
         };
         let pool = crate::pool::Pool::new(shape, self.exports)?;
         let Setup {
-            listeners,
-            woken,
-            ..
+            listeners, woken, ..
         } = self;
         let serving = Serving {
             stop,

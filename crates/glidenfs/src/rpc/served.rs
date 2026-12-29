@@ -252,9 +252,8 @@ impl Volume {
         let Ok(gate) = lock(&self.gate) else {
             return false;
         };
-        let open = |gate: &mut Gate| {
-            !gate.connections.is_empty() || self.ticking.load(Ordering::Acquire)
-        };
+        let open =
+            |gate: &mut Gate| !gate.connections.is_empty() || self.ticking.load(Ordering::Acquire);
         match self.gone.wait_timeout_while(gate, limit, open) {
             Ok((_, waited)) => !waited.timed_out(),
             Err(e) => {
