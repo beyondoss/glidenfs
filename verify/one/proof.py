@@ -7,21 +7,28 @@ kernel's own NFS client. Run as root on a disposable machine:
 It proves: one volume stopped under the load of another; kill -9 of the server,
 ADD again, every fsynced write there and the lock still held; SIGTERM stops all
 volumes side by side; and measures VOLUMES volumes in one process."""
-import json, os, shutil, signal, socket, subprocess, sys, threading, time
+import faulthandler, fcntl, json, os, resource, select, signal, socket, subprocess, sys, threading, time, traceback
 
 BINARY = os.path.abspath(sys.argv[1])
-MANY = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
+MANY = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[1] != "--write" else 1000
 HERE = "/srv/one"
 MNT = "/mnt/one"
 ADDRESS = "10.77.0.1"
 SOCKET = "/run/glidenfs-one.sock"
 IDS = "1000000:65536"
 PRIVATE = 4294967294
+# What the server's unit would give it: room for ten a volume and its clients.
+DESCRIPTORS = 65536
 SERVER = [BINARY, "--control", SOCKET, "--ids", IDS, "--recovery", "--attested"]
 
 
+def step(what):
+    """Progress on stderr, so a hang names where it is."""
+    print(f"{time.strftime('%T')} {what}", file=sys.stderr, flush=True)
+
+
 def run(*args, check=True):
-    done = subprocess.run(args, capture_output=True, text=True)
+    done = subprocess.run(args, capture_output=True, text=True, timeout=200)
     if check and done.returncode:
         raise SystemExit(f"{' '.join(args)}: {done.returncode} {done.stdout}{done.stderr}")
     return done
@@ -106,40 +113,68 @@ def mount(k):
     return at
 
 
+def write(path, lock):
+    """The writer process: append numbered records, each fsynced, and say each
+    one answered for, until a line arrives; hold the file, and its lock, until
+    a second one."""
+    with open(path, "ab", buffering=0) as file:
+        if lock:
+            fcntl.lockf(file, fcntl.LOCK_EX)
+        n = 0
+        while not select.select([sys.stdin], [], [], 0.002)[0]:
+            file.write(b"%015d\n" % n)
+            os.fsync(file.fileno())
+            n += 1
+            print(n, flush=True)
+        sys.stdin.readline()
+        print("done", flush=True)
+        sys.stdin.readline()
+
+
 class Writer:
-    """Appends numbered records, each fsynced; `acked` counts those the server
-    has answered for."""
+    """A process of its own that writes: a process with a file open on a mount
+    whose server is down cannot start another, which would flush the file as it
+    closes it. `acked` counts the records the server has answered for."""
 
     def __init__(self, path, lock=False):
-        self.path, self.acked, self.halt, self.error = path, 0, threading.Event(), None
-        self.file = open(path, "ab", buffering=0)
-        if lock:
-            import fcntl
-            fcntl.lockf(self.file, fcntl.LOCK_EX)
-        self.thread = threading.Thread(target=self.write, daemon=True)
-        self.thread.start()
+        self.path, self.acked, self.done = path, 0, threading.Event()
+        self.process = subprocess.Popen(
+            [sys.executable, "-u", __file__, "--write", path, "lock" if lock else ""],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        threading.Thread(target=self.hear, daemon=True).start()
 
-    def write(self):
-        try:
-            while not self.halt.is_set():
-                self.file.write(b"%015d\n" % self.acked)
-                os.fsync(self.file.fileno())
-                self.acked += 1
-                time.sleep(0.002)
-        except OSError as e:
-            self.error = e
+    def hear(self):
+        for line in self.process.stdout:
+            if line.strip() == "done":
+                self.done.set()
+            else:
+                self.acked = int(line)
 
-    def past(self, n, within=200):
+    def say(self):
+        self.process.stdin.write("\n")
+        self.process.stdin.flush()
+
+    def past(self, n, within=150):
         end = time.time() + within
         while self.acked <= n:
-            assert self.error is None and time.time() < end, f"{self.path} stalled: {self.error} {tail()}"
+            assert self.process.poll() is None and time.time() < end, \
+                f"{self.path} stalled at {self.acked}: {tail()}"
             time.sleep(0.01)
 
     def finish(self):
-        self.halt.set()
-        self.thread.join(200)
-        assert not self.thread.is_alive() and self.error is None, f"{self.path}: {self.error}"
+        """Stop writing; the file and its lock stay held."""
+        self.say()
+        assert self.done.wait(150), f"{self.path} did not stop: {tail()}"
         return self.acked
+
+    def release(self):
+        self.say()
+        assert self.process.wait(150) == 0, f"{self.path}: the writer failed"
+
+    def close(self):
+        acked = self.finish()
+        self.release()
+        return acked
 
 
 def records(path):
@@ -159,22 +194,26 @@ def confinement(server):
 
 
 def main():
+    resource.setrlimit(resource.RLIMIT_NOFILE, (DESCRIPTORS, DESCRIPTORS))
+    # A hung mount or write: say where, before the caller gives up.
+    faulthandler.dump_traceback_later(500)
     result = {}
     os.makedirs(HERE, exist_ok=True)
     run("ip", "addr", "replace", f"{ADDRESS}/32", "dev", "lo")
     for k in (1, 2):
         make(k)
+    step("start, two volumes")
     server = Server()
     server.add(1)
     server.add(2)
     result["confinement"] = confinement(server)
 
-    # One volume stopped under the load of another.
+    step("stop one volume under load of another")
     one, two = mount(1), mount(2)
     first, second = Writer(f"{one}/log"), Writer(f"{two}/log")
     first.past(50)
     second.past(50)
-    first.finish()
+    first.close()
     run("umount", one)
     before = second.acked
     began = time.time()
@@ -183,10 +222,10 @@ def main():
     assert said.split()[3] == "clean", said
     second.past(before + 200)
     result["stop_under_load"]["neighbour_acked_after"] = second.acked - before
-    second.finish()
+    second.close()
     server.add(1)
 
-    # kill -9, ADD again: every acknowledged write, and the lock.
+    step("kill -9 and ADD again")
     holder = Writer(f"{two}/locked", lock=True)
     holder.past(100)
     run("dmesg", "-C", check=False)
@@ -203,12 +242,12 @@ def main():
     assert got[: total] == [b"%015d" % n for n in range(total)], f"{len(got)} records of {total}"
     lost = [line for line in run("dmesg", check=False).stdout.splitlines() if "reclaim" in line and "fail" in line]
     assert not lost, lost
-    holder.file.close()
+    holder.release()
     result["kill"] = {"acked_before": at_kill, "acked_total": total, "on_disk": len(got),
                       "seconds_to_serve_again": round(time.time() - began, 1)}
     run("umount", two)
 
-    # One process, MANY volumes.
+    step(f"{MANY} volumes in one process")
     for k in range(3, MANY + 1):
         make(k)
     began = time.time()
@@ -220,6 +259,8 @@ def main():
         "volumes": MANY,
         "seconds_to_add": round(added, 1),
         "rss_kib": int(status["VmRSS"].split()[0]),
+        "peak_rss_kib": int(status["VmHWM"].split()[0]),
+        "virtual_kib": int(status["VmSize"].split()[0]),
         "threads": int(status["Threads"]),
         "descriptors": len(os.listdir(f"/proc/{server.process.pid}/fd")),
     }
@@ -229,7 +270,7 @@ def main():
             f.write("x")
         run("umount", at)
 
-    # SIGTERM stops all of them, side by side.
+    step("SIGTERM")
     began = time.time()
     server.process.send_signal(signal.SIGTERM)
     stopped = {}
@@ -247,9 +288,15 @@ def clean():
                    " rm -rf %s %s %s" % (os.getpid(), MNT, HERE, HERE, MNT, SOCKET), shell=True)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and sys.argv[1] == "--write":
+    write(sys.argv[2], sys.argv[3] == "lock")
+elif __name__ == "__main__":
     clean()
     try:
         main()
+    except BaseException:
+        # Before the cleanup, which can itself hang on a dead server's mount.
+        traceback.print_exc()
+        raise
     finally:
         clean()
