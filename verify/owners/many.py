@@ -74,7 +74,8 @@ class Server:
 
     def stop_all(self, ids):
         t = time.time()
-        self.control.tell("\n".join(f"STOP {ip} {PORT + i}" for i in ids))
+        for i in ids:
+            self.control.tell(f"STOP {ip} {PORT + i}")
         ends = []
         while len(ends) < len(ids):
             l = self.line()

@@ -228,7 +228,7 @@ impl Volumes {
         }
     }
 
-    /// One line of a client, with the descriptors sent with it.
+    /// One command of a client, with the descriptors sent with it.
     pub(super) fn command(&mut self, line: Line, fds: Vec<OwnedFd>) {
         match line {
             Line::Stop(name) => self.stop(name),

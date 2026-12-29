@@ -67,19 +67,19 @@ class Server:
         self.process = subprocess.Popen(SERVER, stdout=subprocess.PIPE, stderr=self.log, text=True)
         said = self.process.stdout.readline().strip()
         assert said == "READY", f"the server said {said!r}: {tail()}"
-        self.control = socket.socket(socket.AF_UNIX)
+        self.control = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.control.connect(SOCKET)
         # Read as they come: the server drops a client that reads nothing.
         self.lines = queue.Queue()
         threading.Thread(target=self.hear, daemon=True).start()
 
     def hear(self):
-        for line in self.control.makefile():
-            self.lines.put(line)
+        while message := self.control.recv(65536):
+            self.lines.put(message.decode())
         self.lines.put("")
 
     def tell(self, line):
-        self.control.sendall(line.encode() + b"\n")
+        self.control.send(line.encode())
 
     def expect(self, *starts):
         while True:

@@ -1,12 +1,17 @@
 //! The server binary as a launcher drives it: its control socket, what it says
 //! on stderr, and what it holds open.
 use crate::wire::{Boot, Client, Res, fail};
+use rustix::net::{
+    AddressFamily, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown,
+    SocketAddrUnix, SocketFlags, SocketType, sendmsg,
+};
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    io::{BufRead, BufReader, IoSlice, Write},
+    io::{BufRead, BufReader, IoSlice},
+    mem::MaybeUninit,
     net::{TcpListener, TcpStream},
-    os::{fd::AsFd, unix::net::UnixStream},
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -48,8 +53,8 @@ impl Folder {
 pub(crate) struct Launched {
     pub(crate) child: Child,
     /// The control socket.
-    control: Option<UnixStream>,
-    socket: PathBuf,
+    control: Option<Arc<OwnedFd>>,
+    pub(crate) socket: PathBuf,
     lines: mpsc::Receiver<String>,
     said: Arc<Mutex<String>>,
     /// `BUSY` and `IDLE` lines, which come between any others, not yet asked
@@ -123,38 +128,28 @@ impl Launched {
         Ok(server)
     }
 
+    /// One command, which is one message.
     pub(crate) fn tell(&mut self, line: &str) -> Res<()> {
-        let control = self.control.as_mut().ok_or("the socket is closed")?;
-        control
-            .write_all(format!("{line}\n").as_bytes())
-            .map_err(|e| e.to_string())
+        send(self.control()?, line.as_bytes(), &[])
+    }
+
+    fn control(&self) -> Res<BorrowedFd<'_>> {
+        Ok(self.control.as_ref().ok_or("the socket is closed")?.as_fd())
     }
 
     /// `LISTEN`, with the launcher's socket.
     pub(crate) fn listen(&mut self, folder: &Folder, listener: &TcpListener) -> Res<()> {
-        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
-        let line = format!("LISTEN {LO} {}\n", folder.port);
-        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-        let mut ancillary = SendAncillaryBuffer::new(&mut space);
-        let fds = [listener.as_fd()];
-        if !ancillary.push(SendAncillaryMessage::ScmRights(&fds)) {
-            return fail("no room for the descriptor");
-        }
-        let control = self.control.as_ref().ok_or("the socket is closed")?;
-        sendmsg(
-            control,
-            &[IoSlice::new(line.as_bytes())],
-            &mut ancillary,
-            SendFlags::NOSIGNAL,
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        let line = format!("LISTEN {LO} {}", folder.port);
+        send(self.control()?, line.as_bytes(), &[listener.as_fd()])
     }
 
-    /// The launcher goes away.
-    /// Close the control connection, which the server does not mind.
+    /// The launcher goes away: its connection closes, which the server does
+    /// not mind.
     pub(crate) fn hang_up(&mut self) {
-        self.control = None;
+        if let Some(control) = self.control.take() {
+            // Its reading thread holds it too.
+            let _ = rustix::net::shutdown(&*control, Shutdown::Both);
+        }
     }
 
     /// The next launcher connects.
@@ -363,14 +358,61 @@ impl Launched {
     }
 }
 
+/// A new connection to the control socket at `path`.
+pub(crate) fn dial(path: &Path) -> Res<OwnedFd> {
+    let socket = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let address = SocketAddrUnix::new(path).map_err(|e| e.to_string())?;
+    rustix::net::connect(&socket, &address).map_err(|e| e.to_string())?;
+    Ok(socket)
+}
+
+/// One message with `fds`.
+pub(crate) fn send(socket: impl AsFd, message: &[u8], fds: &[BorrowedFd<'_>]) -> Res<()> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut space);
+    if !fds.is_empty() && !ancillary.push(SendAncillaryMessage::ScmRights(fds)) {
+        return fail("no room for the descriptors");
+    }
+    sendmsg(
+        socket,
+        &[IoSlice::new(message)],
+        &mut ancillary,
+        SendFlags::NOSIGNAL,
+    )
+    .map(drop)
+    .map_err(|e| e.to_string())
+}
+
+/// The next message; none when the other end has closed.
+pub(crate) fn receive(socket: impl AsFd) -> Option<String> {
+    let mut buffer = [0; 512];
+    loop {
+        match rustix::net::recv(&socket, &mut buffer[..], RecvFlags::empty()) {
+            Ok((0, _)) => return None,
+            Ok((n, _)) => return Some(String::from_utf8_lossy(&buffer[..n]).into_owned()),
+            // It closed with messages of ours unread: what it said comes next.
+            Err(rustix::io::Errno::INTR | rustix::io::Errno::CONNRESET) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 /// The control socket at `path`, and the lines it says.
-fn connect(path: &Path) -> Res<(UnixStream, mpsc::Receiver<String>)> {
-    let control = UnixStream::connect(path).map_err(|e| e.to_string())?;
-    let taken = control.try_clone().map_err(|e| e.to_string())?;
+fn connect(path: &Path) -> Res<(Arc<OwnedFd>, mpsc::Receiver<String>)> {
+    let control = Arc::new(dial(path)?);
+    let taken = Arc::clone(&control);
     let (send, lines) = mpsc::channel();
     std::thread::spawn(move || {
-        for line in BufReader::new(taken).lines().map_while(Result::ok) {
-            let _ = send.send(line);
+        while let Some(line) = receive(&*taken) {
+            if send.send(line).is_err() {
+                break;
+            }
         }
     });
     Ok((control, lines))
