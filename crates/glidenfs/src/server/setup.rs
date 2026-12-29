@@ -243,7 +243,8 @@ impl<'a> Setup<'a> {
             // Under the lock: no other server is writing them.
             crate::volume::discard_records(&root.private)?;
         }
-        let export = self.attach(locked, root.opener, &root.private, &group, saved)?;
+        let settings = (root.opener, root.owned);
+        let export = self.attach(locked, settings, &root.private, &group, saved)?;
         self.listeners.push((listen()?, export, group.access));
         Ok(())
     }
@@ -281,7 +282,7 @@ impl<'a> Setup<'a> {
     fn attach(
         &mut self,
         locked: crate::volume::LockedRoot,
-        opener: Option<crate::volume::Opener>,
+        (opener, owned): (Option<crate::volume::Opener>, Option<crate::identity::Owned>),
         private: &File,
         group: &Group<'_>,
         saved: Option<&Token>,
@@ -296,6 +297,10 @@ impl<'a> Setup<'a> {
         )?;
         if let Some(opener) = opener {
             volume.use_opener(opener);
+        }
+        // Before the recovery records, which are compared under the policy.
+        if let Some(owned) = owned {
+            volume.serve_as(owned);
         }
         // A saved state and the client records are compared under the flavors
         // the export takes: AUTH_SYS alone.

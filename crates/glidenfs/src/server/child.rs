@@ -178,8 +178,9 @@ fn opened(owner: Option<Owner>, path: &Path) -> io::Result<(OwnedFd, VolumeRoot)
     };
     let opener = Opener::new(fds.collect())?;
     member(&owner.cell)?;
-    confine(namespace, owner.supervisor, owner.settings)?;
+    let owned = confine(namespace, owner.supervisor, owner.settings)?;
     let mut root = VolumeRoot::within(tree, private)?;
+    root.owned = Some(owned);
     // Before READY: a helper that does not open what this serves is no export.
     opener.check(&root)?;
     root.opener = Some(opener);

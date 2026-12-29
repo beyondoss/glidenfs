@@ -164,8 +164,7 @@ pub(crate) fn resize(server: &AsServer, file: &File, size: u64) -> io::Result<()
 #[allow(clippy::disallowed_methods, reason = "a test makes its own files")]
 mod tests {
     use super::*;
-    use crate::identity::{Owned, act_as_owners};
-    use glidenfs_kernels::{claim::PortPolicy, identity::Policy};
+    use crate::identity::act_as_owners;
     use std::{
         os::unix::fs::MetadataExt, os::unix::fs::PermissionsExt, path::Path, process::Command,
     };
@@ -218,14 +217,7 @@ mod tests {
         made(&file, 0o644, 50)?;
         // Set-group-id without group execute stays over a chgrp by root.
         made(&marked, 0o2644, 0)?;
-        act_as_owners(Owned {
-            policy: Policy {
-                window: u32::MAX,
-                root_squash: false,
-                forced: None,
-            },
-            ports: PortPolicy::Privileged,
-        })?;
+        act_as_owners(u32::MAX)?;
         let paths = [folder.clone(), file.clone(), marked.clone()];
         let held = programs.clone();
         // Not this thread: the main one may not switch.

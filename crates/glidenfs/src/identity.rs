@@ -35,19 +35,19 @@ pub(crate) const RAISED: CapabilitySet = CapabilitySet::FSETID;
 /// Supplementary groups an identity may hold (RFC 5531 §14, AUTH_SYS).
 pub(crate) const MAX_GROUPS: usize = 16;
 
-/// What this export was told about identity. A process that acts as owners
-/// serves this one export.
+/// What one export was told about identity. It belongs to its volume.
 pub(crate) struct Owned {
     pub(crate) policy: Policy,
     pub(crate) ports: PortPolicy,
 }
 
-static OWNED: OnceLock<Owned> = OnceLock::new();
+/// The id window of a confined process, set when it starts to act as owners.
+static WINDOW: OnceLock<u32> = OnceLock::new();
 
-/// From here on every token switches the thread that uses it. Called once, by
-/// a confined process while it has one thread.
-pub(crate) fn act_as_owners(owned: Owned) -> io::Result<()> {
-    if OWNED.set(owned).is_err() {
+/// From here on every token switches the thread that uses it, among the ids
+/// `0..window`. Called once, by a confined process while it has one thread.
+pub(crate) fn act_as_owners(window: u32) -> io::Result<()> {
+    if WINDOW.set(window).is_err() {
         return Err(io::Error::other("this process already acts as owners"));
     }
     Ok(())
@@ -56,8 +56,8 @@ pub(crate) fn act_as_owners(owned: Owned) -> io::Result<()> {
 /// The volume's user and group ids are `0..ids()`: the namespace's window,
 /// and all but "leave unchanged" where there is none.
 pub(crate) fn ids() -> u32 {
-    if let Some(owned) = OWNED.get() {
-        return owned.policy.window;
+    if let Some(&window) = WINDOW.get() {
+        return window;
     }
     // An unconfined fixture server has every id, unless a test gives it fewer.
     #[cfg(any(test, feature = "fixture"))]
@@ -70,16 +70,17 @@ pub(crate) fn ids() -> u32 {
     u32::MAX
 }
 
-/// The export's identity settings, in a confined process.
-pub(crate) fn owned() -> Option<&'static Owned> {
-    OWNED.get()
+/// Whether this process switches identity for its callers.
+pub(crate) fn confined() -> bool {
+    WINDOW.get().is_some()
 }
 
 /// Who owns the files that are the server's alone.
 pub(crate) fn private_uid() -> u32 {
-    match OWNED.get() {
-        Some(_) => PRIVATE,
-        None => rustix::process::geteuid().as_raw(),
+    if confined() {
+        PRIVATE
+    } else {
+        rustix::process::geteuid().as_raw()
     }
 }
 
@@ -163,7 +164,7 @@ impl<'a> AsCaller<'a> {
     /// file whose group root is not in, as on a local file system. It is
     /// effective at no other time: a write always clears set-ID bits.
     pub(crate) fn run_keeping_setgid<R>(&self, work: impl FnOnce() -> R) -> R {
-        let root = OWNED.get().is_some() && self.who().uid == 0;
+        let root = confined() && self.who().uid == 0;
         self.run(|| {
             let _raised = root.then(Raised::new);
             work()
@@ -218,9 +219,9 @@ impl AsServer {
     /// bit goes but those the holder logged: it knows its program's groups and
     /// whether it has CAP_FSETID.
     pub(crate) fn run_keeping_setgid<R>(&self, work: impl FnOnce() -> R) -> R {
-        let confined = OWNED.get().is_some();
+        let raise = confined();
         self.run(|| {
-            let _raised = confined.then(Raised::new);
+            let _raised = raise.then(Raised::new);
             work()
         })
     }
@@ -235,7 +236,7 @@ impl AsPrivate {
 impl<I: Identity> As<I> {
     /// Make the system calls of `work` as `I`.
     pub(crate) fn run<R>(&self, work: impl FnOnce() -> R) -> R {
-        if OWNED.get().is_none() {
+        if !confined() {
             return work();
         }
         THREAD.with(|thread| {

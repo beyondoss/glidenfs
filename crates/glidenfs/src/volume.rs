@@ -12,6 +12,7 @@ use crate::{
     xdr::{BAD_XDR, Input, Output, Result, Status},
 };
 use glidenfs_kernels::{
+    claim::PortPolicy,
     descriptors::Plan,
     identity::{Credentials, Policy},
     opcode::OpCode,
@@ -174,6 +175,8 @@ pub(crate) struct Volume {
     identity_key: [u8; 32],
     /// Who the requests of this export act as.
     identity: Policy,
+    /// The source ports its callers may use.
+    ports: PortPolicy,
     /// Requests refused because their ids are not the export's.
     unmapped: crate::report::Counter,
     /// OPEN records, and so open files, this export may hold (`descriptors`).
@@ -338,13 +341,27 @@ impl Volume {
             times: OnceLock::new(),
             max_transfer: crate::limits::TRANSFER,
             identity_key,
-            identity: match disk::identity::owned() {
-                Some(owned) => owned.policy.clone(),
+            identity: if disk::identity::confined() {
+                // Until [`Self::serve_as`] gives this volume its own.
+                Policy {
+                    window: disk::identity::ids(),
+                    root_squash: false,
+                    forced: None,
+                }
+            } else {
                 // An unconfined fixture server acts as itself.
                 #[cfg(any(test, feature = "fixture"))]
-                None => credentials::own_identity()?,
+                {
+                    credentials::own_identity()?
+                }
                 #[cfg(not(any(test, feature = "fixture")))]
-                None => return Err(io::Error::other("a volume is served only confined")),
+                return Err(io::Error::other("a volume is served only confined"));
+            },
+            // An unconfined fixture server takes any source port.
+            ports: if disk::identity::confined() {
+                PortPolicy::Privileged
+            } else {
+                PortPolicy::Any
             },
             unmapped: crate::report::Counter::new(),
             open_limit: shares.opens,

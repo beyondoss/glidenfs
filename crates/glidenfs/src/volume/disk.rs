@@ -35,10 +35,10 @@ use glidenfs_kernels::identity::NOBODY;
 /// own nothing here. An id the namespace does not map shows as 65534, like a
 /// real one, but even the server may not write its file.
 pub(super) fn owned_ids(pin: &File, m: &Metadata) -> io::Result<()> {
-    let Some(owned) = identity::owned() else {
+    if !identity::confined() {
         return Ok(());
-    };
-    let inside = |id: u32| id < owned.policy.window;
+    }
+    let inside = |id: u32| id < identity::ids();
     // Asked as the server, whoever the thread last was: a user who may not
     // write a file of the real 65534 is refused by its mode, not by its ids.
     let unmapped = (m.uid() == NOBODY || m.gid() == NOBODY)
@@ -155,14 +155,8 @@ fn open_dir(dir: &File) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        identity::{Owned, act_as_owners},
-        testing::Scratch,
-    };
-    use glidenfs_kernels::{
-        claim::PortPolicy,
-        identity::{Credentials, Policy},
-    };
+    use crate::{identity::act_as_owners, testing::Scratch};
+    use glidenfs_kernels::identity::Credentials;
     use std::{io, os::unix::fs::PermissionsExt, process::Command};
 
     /// Marks the child process: root, and confined as a server is.
@@ -192,14 +186,7 @@ mod tests {
         std::fs::write(&at, b"")?;
         std::os::unix::fs::chown(&at, Some(NOBODY), Some(NOBODY))?;
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o444))?;
-        act_as_owners(Owned {
-            policy: Policy {
-                window: u32::MAX,
-                root_squash: false,
-                forced: None,
-            },
-            ports: PortPolicy::Privileged,
-        })?;
+        act_as_owners(u32::MAX)?;
         let path = at.clone();
         // Not this thread: the main one may not switch.
         std::thread::spawn(move || -> io::Result<()> {

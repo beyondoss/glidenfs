@@ -4,7 +4,7 @@
 //! file owners, section 4.2). It must run while the process has one thread, so
 //! every later thread inherits all of it.
 use super::owned::{Settings, window};
-use crate::identity::{KEPT, RAISED, act_as_owners};
+use crate::identity::{KEPT, Owned, RAISED, act_as_owners};
 use rustix::{
     process::{Pid, Signal, getppid, set_parent_process_death_signal},
     thread::{
@@ -80,7 +80,7 @@ const FIRST_ARGUMENT_AT: u32 = 16;
 
 /// Enter the namespace behind `namespace` and drop to what serving needs.
 /// `parent` is the supervisor: if it has already died, this fails.
-pub(crate) fn confine(namespace: impl AsFd, parent: Pid, settings: Settings) -> io::Result<()> {
+pub(crate) fn confine(namespace: impl AsFd, parent: Pid, settings: Settings) -> io::Result<Owned> {
     move_into_link_name_space(namespace.as_fd(), Some(LinkNameSpaceType::User))?;
     // The process has one thread here, so the per-thread calls are whole.
     set_thread_groups(&[])?;
@@ -89,7 +89,9 @@ pub(crate) fn confine(namespace: impl AsFd, parent: Pid, settings: Settings) -> 
     // Every token switches identity from here, while there is one thread. A
     // client applies its own umask; the server's would strip bits from what a
     // caller makes.
-    act_as_owners(settings.owned(window()?)?)?;
+    let window = window()?;
+    let owned = settings.owned(window)?;
+    act_as_owners(window)?;
     rustix::process::umask(rustix::fs::Mode::empty());
     // While it still may: no namespace below this one.
     for kind in NAMESPACES {
@@ -105,7 +107,7 @@ pub(crate) fn confine(namespace: impl AsFd, parent: Pid, settings: Settings) -> 
     if getppid() != Some(parent) {
         return Err(io::Error::other("the supervisor is gone"));
     }
-    Ok(())
+    Ok(owned)
 }
 
 fn drop_capabilities() -> io::Result<()> {

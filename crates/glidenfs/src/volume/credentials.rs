@@ -6,14 +6,15 @@
 //! claims.
 use super::Volume;
 use crate::{
+    identity::Owned,
     session::SysCred,
     status::ACCESS,
     xdr::{Result, Status},
 };
-use glidenfs_kernels::identity::Policy;
 use glidenfs_kernels::{
     admission::Principal,
-    identity::{Credentials, Wire, credentials},
+    claim::PortPolicy,
+    identity::{Credentials, Policy, Wire, credentials},
 };
 #[cfg(any(test, feature = "fixture"))]
 use std::io;
@@ -43,6 +44,17 @@ impl Volume {
     /// How the export acts for its callers.
     pub(crate) fn policy(&self) -> &Policy {
         &self.identity
+    }
+
+    /// The source ports this export's callers may use.
+    pub(crate) fn ports(&self) -> PortPolicy {
+        self.ports
+    }
+
+    /// Serve under the settings the export was added with.
+    pub(crate) fn serve_as(&mut self, owned: Owned) {
+        self.identity = owned.policy;
+        self.ports = owned.ports;
     }
 
     /// Act under `policy`, for a test of what an export's settings decide.

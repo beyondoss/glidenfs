@@ -9,7 +9,6 @@ mod setup;
 pub(crate) use setup::{Flags, Group, Setup, group, groups};
 #[cfg(test)]
 mod tests;
-use crate::identity;
 use crate::{
     admission::{self, PreAuthSlot},
     export::Export,
@@ -20,7 +19,7 @@ pub(crate) use access::MOST_PEERS;
 use access::{Access, Admitted};
 use glidenfs_kernels::{
     admission::{Flavor, Principal},
-    claim::port_admission,
+    claim::{PortPolicy, port_admission},
 };
 #[cfg(any(test, feature = "fixture"))]
 use std::ffi::OsString;
@@ -179,6 +178,8 @@ struct Refusals {
 /// whose calls are answered with the reason.
 struct Gate<'a> {
     access: &'a Access,
+    /// The source ports the export's callers may use.
+    ports: PortPolicy,
     sources: &'a admission::Sources,
     pool: &'a Arc<crate::pool::Pool>,
     index: usize,
@@ -215,9 +216,7 @@ impl Gate<'_> {
         // the export switches it off. Asked after the grant: a stranger is
         // told nothing. Every call is AUTH_SYS, so once per connection
         // is once per call.
-        if let Some(owned) = identity::owned()
-            && !port_admission(owned.ports, Flavor::Sys, peer.port())
-        {
+        if !port_admission(self.ports, Flavor::Sys, peer.port()) {
             self.refused.unprivileged.bump(
                 "unprivileged_source_ports_refused",
                 &format_args!("port {}", peer.port()),
@@ -366,6 +365,7 @@ fn accept(
     let denials = admission::PreAuth::named("port_denial_pool_full", "port_denial_source_full");
     let gate = Gate {
         access,
+        ports: export.volume.ports(),
         sources: &sources,
         pool,
         index,
@@ -661,6 +661,7 @@ mod admit_tests {
                 path: 0,
                 peers: Vec::new(),
             }),
+            ports: PortPolicy::Any,
             sources: &sources,
             pool: &pool,
             index: 0,

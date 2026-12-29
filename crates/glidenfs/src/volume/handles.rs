@@ -286,10 +286,8 @@ impl Volume {
                     .bump("open_helper_slow", &"no reply in time");
                 Err(DELAY)
             }
-            Err(NotOpened::Gone(e)) => match disk::identity::owned() {
-                Some(_) => opener::gone(&e),
-                None => Err(e.into()),
-            },
+            Err(NotOpened::Gone(e)) if disk::identity::confined() => opener::gone(&e),
+            Err(NotOpened::Gone(e)) => Err(e.into()),
         }
     }
 

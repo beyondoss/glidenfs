@@ -1,7 +1,7 @@
 //! The two directories an export is served from, opened once. Everything
 //! below works from these descriptors and never from the volume root's path, so
 //! a process can serve an export whose path it cannot reach.
-use crate::volume::Opener;
+use crate::{identity::Owned, volume::Opener};
 use rustix::fs::{self, Mode, OFlags};
 use std::{fs::File, io, os::fd::AsFd};
 
@@ -14,6 +14,8 @@ pub(crate) struct VolumeRoot {
     /// The volume's open helper. An unconfined fixture has none and starts
     /// its own when it first needs one.
     pub(crate) opener: Option<Opener>,
+    /// The export's identity settings, in a confined process.
+    pub(crate) owned: Option<Owned>,
 }
 
 impl VolumeRoot {
@@ -35,6 +37,7 @@ impl VolumeRoot {
             tree: tree.into(),
             private: private.into(),
             opener: None,
+            owned: None,
         })
     }
 
@@ -46,6 +49,7 @@ impl VolumeRoot {
             tree: reopen(tree)?,
             private: reopen(private)?,
             opener: None,
+            owned: None,
         })
     }
 }

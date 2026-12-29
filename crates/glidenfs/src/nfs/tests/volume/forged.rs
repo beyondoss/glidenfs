@@ -3,10 +3,9 @@
 //! other side: the ones it did give stay good whatever the names do.
 use super::namespace::{named, raw};
 use super::*;
-use crate::identity::{Owned, act_as_owners};
+use crate::identity::act_as_owners;
 use crate::status::{BADHANDLE, STALE};
 use crate::volume::ext4::Ext4;
-use glidenfs_kernels::{claim::PortPolicy, identity::Policy};
 use std::os::unix::fs::MetadataExt;
 
 const OP_GETFH: u32 = 10;
@@ -217,14 +216,7 @@ fn a_bare_handle_never_opens_a_file_outside_the_exports_ids() -> Result<()> {
     let (inside, private) = (named_by_the_disk(&inside)?, named_by_the_disk(&private)?);
     let mut p = f.caller(true)?;
     assert_eq!(status(&f, &mut p, &warm)?, 0, "the helper");
-    act_as_owners(Owned {
-        policy: Policy {
-            window: 1 << 16,
-            root_squash: false,
-            forced: None,
-        },
-        ports: PortPolicy::Privileged,
-    })?;
+    act_as_owners(1 << 16)?;
     // Not this thread: the main one may not switch.
     std::thread::scope(|scope| {
         scope
