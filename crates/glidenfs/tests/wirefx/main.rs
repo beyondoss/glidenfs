@@ -19,6 +19,7 @@ mod server;
 #[path = "../properties/wire.rs"]
 mod wire;
 
+mod control;
 mod descriptors;
 mod grace;
 mod grant;

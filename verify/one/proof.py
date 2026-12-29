@@ -2,15 +2,18 @@
 """The one-process server, the production binary, on real ext4 volumes and the
 kernel's own NFS client. Run as root on a disposable machine:
 
-    python3 verify/one/proof.py target/release/glidenfs [VOLUMES]
+    python3 verify/one/proof.py target/release/glidenfs [VOLUMES [AT_ONCE]]
 
 It proves: one volume stopped under the load of another; kill -9 of the server,
 ADD again, every fsynced write there and the lock still held; SIGTERM stops all
-volumes side by side; and measures VOLUMES volumes in one process."""
+volumes side by side; and measures VOLUMES volumes in one process, added
+AT_ONCE (1) `glidenfs add` commands at a time."""
 import faulthandler, fcntl, json, os, queue, resource, select, signal, socket, subprocess, sys, threading, time, traceback
+from concurrent.futures import ThreadPoolExecutor
 
 BINARY = os.path.abspath(sys.argv[1])
 MANY = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[1] != "--write" else 1000
+AT_ONCE = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[1] != "--write" else 1
 HERE = "/srv/one"
 MNT = "/mnt/one"
 ADDRESS = "10.77.0.1"
@@ -258,12 +261,13 @@ def main():
     for k in range(3, MANY + 1):
         make(k)
     began = time.time()
-    for k in range(3, MANY + 1):
-        server.add(k)
+    with ThreadPoolExecutor(AT_ONCE) as adds:
+        list(adds.map(server.add, range(3, MANY + 1)))
     added = time.time() - began
     status = server.status()
     result["many"] = {
         "volumes": MANY,
+        "at_once": AT_ONCE,
         "seconds_to_add": round(added, 1),
         "rss_kib": int(status["VmRSS"].split()[0]),
         "peak_rss_kib": int(status["VmHWM"].split()[0]),

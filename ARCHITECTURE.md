@@ -160,8 +160,9 @@ clients to take the last `STOPPED` lines. At most 64 clients at once.
 
 A message that is no command is answered `REFUSED MESSAGE REASON` to its sender
 alone, its descriptors are closed, and the sender stays: `truncated` (longer
-than any command), `descriptors` (a `STOP` with one, or more than were read:
-over two, or the server has no descriptor free), `invalid` (not a command).
+than any command), `descriptors` (a `STOP` with one, or more than the server
+reads or has a free descriptor for), `invalid` (not a command). An `ADD` or
+`LISTEN` with another count than it takes is refused by the name it has.
 
 | Message | Meaning |
 | --- | --- |

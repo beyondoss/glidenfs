@@ -372,9 +372,12 @@ pub(crate) fn dial(path: &Path) -> Res<OwnedFd> {
     Ok(socket)
 }
 
+/// More descriptors than any command takes, and than the server reads.
+pub(crate) const MOST_SENT: usize = 8;
+
 /// One message with `fds`.
 pub(crate) fn send(socket: impl AsFd, message: &[u8], fds: &[BorrowedFd<'_>]) -> Res<()> {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(4))];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_SENT))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
     if !fds.is_empty() && !ancillary.push(SendAncillaryMessage::ScmRights(fds)) {
         return fail("no room for the descriptors");
