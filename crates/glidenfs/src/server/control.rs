@@ -165,28 +165,44 @@ impl Client {
         let (count, fds) = crate::handover::message(&self.stream, &mut buffer)?;
         // A read never crosses into another send's descriptors, so these
         // belong to the line this read ends, or to the one it leaves open.
+        let arrived = !fds.is_empty();
         self.fds.extend(fds);
         if self.fds.len() > super::protocol::HANDED {
             return Err(super::usage());
         }
-        let Self {
-            commands,
-            fds: held,
-            ..
-        } = self;
-        // Descriptors with more than one line could be either's.
-        let carried = !held.is_empty();
+        let data = buffer.get(..count).unwrap_or_default();
+        // The kernel ends a read with the send that carried descriptors, and
+        // may put earlier sends in front of it: ones that came just now with
+        // an unfinished line are that line's.
+        let unfinished = arrived && !data.ends_with(b"\n");
         let before = lines.len();
-        commands.feed(buffer.get(..count).unwrap_or_default(), |line| {
-            lines.push((Line::parse(line)?, std::mem::take(held)));
+        self.commands.feed(data, |line| {
+            lines.push((Line::parse(line)?, Vec::new()));
             Ok(())
         })?;
-        if carried && lines.len() > before.saturating_add(1) {
-            lines.truncate(before);
-            return Err(super::usage());
+        let read = lines.get_mut(before..).unwrap_or_default();
+        if !unfinished && !self.fds.is_empty() && !read.is_empty() {
+            let Some((_, held)) = owner(read) else {
+                lines.truncate(before);
+                return Err(super::usage());
+            };
+            *held = std::mem::take(&mut self.fds);
         }
         Ok(count != 0)
     }
+}
+
+/// Whose the descriptors are, of the lines one read ended: the only line, or
+/// the only one of a kind that takes any.
+fn owner(read: &mut [(Line, Vec<OwnedFd>)]) -> Option<&mut (Line, Vec<OwnedFd>)> {
+    if read.len() == 1 {
+        return read.first_mut();
+    }
+    let mut takers = read
+        .iter_mut()
+        .filter(|(line, _)| matches!(line, Line::Listen(_) | Line::Add(_)));
+    let taker = takers.next()?;
+    takers.next().is_none().then_some(taker)
 }
 
 /// Give the client the line; an error when it did not take it in time.
@@ -295,6 +311,32 @@ mod tests {
             assert!(client.read(&mut lines).is_err(), "{first:?}");
             assert!(lines.is_empty(), "a line was taken");
         }
+        Ok(())
+    }
+
+    // Unit: the kernel joins two sends only when the server reads late, which
+    // no run can arrange.
+    #[test]
+    fn descriptors_read_behind_an_earlier_line_are_the_listens() -> io::Result<()> {
+        let (far, near) = UnixStream::pair()?;
+        let mut client = Client {
+            stream: near,
+            commands: Commands::longest(LINE_MAX),
+            fds: Vec::new(),
+            gone: false,
+        };
+        (&far).write_all(b"STOP 127.0.0.1 1\n")?;
+        let fd = far.try_clone()?;
+        crate::handover::send(&far, b"LISTEN 127.0.0.1 2\n", &[fd.as_fd()])?;
+        let mut lines = Vec::new();
+        assert!(client.read(&mut lines)?);
+        assert!(
+            matches!(
+                lines.as_slice(),
+                [(Line::Stop(_), none), (Line::Listen(_), one)] if none.is_empty() && one.len() == 1
+            ),
+            "one read took both, and the descriptor is the second's"
+        );
         Ok(())
     }
 }
