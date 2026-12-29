@@ -141,8 +141,9 @@ request.
 
 ### The control socket
 
-One command a line; every client is told every line. A client that stops
-reading is dropped, so a launcher reads as lines come. A volume is named
+One command a line; every client is told every line. No read or write of a
+client waits on it: a client is given 1 s in all to take what a line could not
+hand it at once, then dropped, so a launcher reads as lines come. A volume is named
 `ADDRESS PORT`, as two may share a port. A new client is first told the state
 of every volume: `SERVING A P` and its `IDLE` or `BUSY`, or `DOWN A P`. A volume
 still opening or stopping is told when it gets there.

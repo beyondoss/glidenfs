@@ -1,13 +1,15 @@
 //! The control socket: a Unix stream socket only root can connect to. Any
 //! client may send a command; every client is told every line, and picks out
-//! the volumes it asked about. A client that reads nothing is dropped rather
-//! than waited for.
+//! the volumes it asked about. No read of a client waits, and a line waits
+//! only so long for one that takes it slowly, which is then dropped: the one
+//! thread that runs this also adds and stops every volume.
 use super::{
     commands::Commands,
     protocol::{LINE_MAX, Line, Said},
 };
 use crate::report::report;
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::Mode,
     net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType},
 };
@@ -18,12 +20,13 @@ use std::{
         unix::net::{UnixListener, UnixStream},
     },
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Clients at once: the launcher and the `glidenfs add` commands it runs.
 const CLIENTS: usize = 64;
-/// How long a line may wait for a client to take it.
+/// How long the server waits, in all, for a client to take lines before it
+/// takes one again without being waited for.
 const SEND_WITHIN: Duration = Duration::from_secs(1);
 /// What one read takes.
 const READ: usize = 4096;
@@ -76,6 +79,8 @@ struct Client {
     commands: Commands,
     /// Descriptors that came and whose line is not yet whole.
     fds: Vec<OwnedFd>,
+    /// Time spent waiting for it since it last took a line at once.
+    stalled: Duration,
     gone: bool,
 }
 
@@ -100,7 +105,7 @@ impl Control {
     /// Take a waiting client, which is told `now`: what it missed.
     pub(super) fn accept(&mut self, now: &[Said]) {
         let taken = self.listener.accept().and_then(|(stream, _)| {
-            stream.set_write_timeout(Some(SEND_WITHIN))?;
+            stream.set_nonblocking(true)?;
             Ok(stream)
         });
         match taken {
@@ -109,12 +114,10 @@ impl Control {
                     stream,
                     commands: Commands::longest(LINE_MAX),
                     fds: Vec::new(),
+                    stalled: Duration::ZERO,
                     gone: false,
                 };
-                match now
-                    .iter()
-                    .try_for_each(|said| tell(&mut client.stream, said))
-                {
+                match now.iter().try_for_each(|said| tell(&mut client, said)) {
                     Ok(()) => self.clients.push(client),
                     Err(e) => report(format_args!("control: a new client took no line: {e}")),
                 }
@@ -129,7 +132,7 @@ impl Control {
     pub(super) fn say(&mut self, said: &Said) {
         for client in self.clients.iter_mut().filter(|c| !c.gone) {
             // Not silently: a launcher dropped hears no STOPPED or DOWN.
-            if let Err(e) = tell(&mut client.stream, said) {
+            if let Err(e) = tell(client, said) {
                 report(format_args!(
                     "control: a client that took no line was dropped: {e}"
                 ));
@@ -162,7 +165,11 @@ impl Client {
     /// Whether the client is still there.
     fn read(&mut self, lines: &mut Vec<(Line, Vec<OwnedFd>)>) -> io::Result<bool> {
         let mut buffer = [0; READ];
-        let (count, fds) = crate::handover::message(&self.stream, &mut buffer)?;
+        let (count, fds) = match crate::handover::message(&self.stream, &mut buffer) {
+            // Nothing there after all: never waited for.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+            read => read?,
+        };
         // A read never crosses into another send's descriptors, so these
         // belong to the line this read ends, or to the one it leaves open.
         let arrived = !fds.is_empty();
@@ -206,8 +213,43 @@ fn owner(read: &mut [(Line, Vec<OwnedFd>)]) -> Option<&mut (Line, Vec<OwnedFd>)>
 }
 
 /// Give the client the line; an error when it did not take it in time.
-fn tell(stream: &mut UnixStream, said: &Said) -> io::Result<()> {
-    stream.write_all(format!("{said}\n").as_bytes())
+fn tell(client: &mut Client, said: &Said) -> io::Result<()> {
+    let line = format!("{said}\n");
+    let mut rest = line.as_bytes();
+    let mut waited = false;
+    while !rest.is_empty() {
+        match client.stream.write(rest) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => rest = rest.get(n..).unwrap_or_default(),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                waited = true;
+                wait_to_write(client)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !waited {
+        client.stalled = Duration::ZERO;
+    }
+    Ok(())
+}
+
+/// Wait for room, out of what is left of [`SEND_WITHIN`].
+fn wait_to_write(client: &mut Client) -> io::Result<()> {
+    let left = SEND_WITHIN.saturating_sub(client.stalled);
+    if left.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let limit = Timespec::try_from(left).map_err(io::Error::other)?;
+    let from = Instant::now();
+    let mut fds = [PollFd::new(&client.stream, PollFlags::OUT)];
+    let polled = poll(&mut fds, Some(&limit));
+    client.stalled = client.stalled.saturating_add(from.elapsed());
+    match polled {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]
@@ -221,13 +263,14 @@ mod tests {
     #[test]
     fn a_client_that_takes_no_line_is_dropped_and_it_is_said() -> io::Result<()> {
         let (stream, _unread) = UnixStream::pair()?;
-        stream.set_write_timeout(Some(Duration::from_millis(10)))?;
+        stream.set_nonblocking(true)?;
         let path = std::env::temp_dir().join(format!("gnfs-control-{}", std::process::id()));
         let mut control = bind(&path)?.listen()?;
         control.clients.push(Client {
             stream,
             commands: Commands::longest(LINE_MAX),
             fds: Vec::new(),
+            stalled: Duration::ZERO,
             gone: false,
         });
         let before = crate::report::reported();
@@ -258,11 +301,12 @@ mod tests {
         let mut peers = Vec::new();
         for _ in 0..3 {
             let (stream, peer) = UnixStream::pair()?;
-            stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+            stream.set_nonblocking(true)?;
             control.clients.push(Client {
                 stream,
                 commands: Commands::longest(LINE_MAX),
                 fds: Vec::new(),
+                stalled: Duration::ZERO,
                 gone: false,
             });
             peers.push(peer);
@@ -274,6 +318,9 @@ mod tests {
             .ok_or_else(|| io::Error::other("no second client"))?
             .write_all(b"STOP 127.0.0.1 2049\n")?;
         control.say(&Said::Held((std::net::Ipv4Addr::LOCALHOST, 2049), true));
+        // A read of the one that said nothing returns at once, whatever the
+        // poll is taken to have said.
+        assert!(control.read(2).is_empty());
         let lines = control.read(1);
         #[allow(clippy::disallowed_methods, reason = "the test's own socket")]
         std::fs::remove_file(&path)?;
@@ -297,6 +344,7 @@ mod tests {
                 stream: near,
                 commands: Commands::longest(LINE_MAX),
                 fds: Vec::new(),
+                stalled: Duration::ZERO,
                 gone: false,
             };
             let mut lines = Vec::new();
@@ -323,6 +371,7 @@ mod tests {
             stream: near,
             commands: Commands::longest(LINE_MAX),
             fds: Vec::new(),
+            stalled: Duration::ZERO,
             gone: false,
         };
         (&far).write_all(b"STOP 127.0.0.1 1\n")?;
