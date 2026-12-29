@@ -83,13 +83,13 @@ fn words(tc: &TestCase) -> String {
         25 => format!("fsync {slot}"),
         26 => format!("mapread {} {offset} {length}", name(tc)),
         27..=28 => format!("mapwrite {} {offset} {length} {fill}", name(tc)),
-        29..=32 => {
-            // Length 0 is to the end of the file.
+        29..=36 => {
+            // Length 0 is to the end of the file. A program of `flock`s takes
+            // no heed of the range.
             let start = below(tc, 100);
             let bytes = below(tc, 100);
-            format!("lockf {slot} {} {start} {bytes}", kind(tc))
+            format!("lock {slot} {} {start} {bytes}", kind(tc))
         }
-        33..=36 => format!("flock {slot} {}", kind(tc)),
         37..=38 => format!("getlk {slot} {} {}", below(tc, 100), below(tc, 100)),
         _ => format!("probe {}", name(tc)),
     }
@@ -114,6 +114,9 @@ pub(crate) fn step(tc: &TestCase) -> Step {
 #[derive(Clone, Debug)]
 pub(crate) struct Program {
     pub(crate) two_mounts: bool,
+    /// Every lock is a `flock`, or every lock is a record lock. The two are one
+    /// on an NFS client (flock(2), "NFS details") and two on ext4.
+    pub(crate) flocks: bool,
     pub(crate) steps: Vec<Step>,
 }
 
@@ -121,6 +124,7 @@ pub(crate) struct Program {
 pub(crate) fn program(tc: &TestCase) -> Program {
     Program {
         two_mounts: tc.draw(gs::booleans()),
+        flocks: tc.draw(gs::booleans()),
         steps: tc.draw(gs::vecs(step()).min_size(1).max_size(60)),
     }
 }
