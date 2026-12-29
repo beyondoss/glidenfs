@@ -2,7 +2,21 @@
 bounded.rs entries | the table itself, inside its limits
 bounded.rs held | one count per principal that holds an entry
 bounded.rs index | at most two keys per entry of the table it belongs to
+carry.rs clients | one per entry of the client table it was copied from
+carry.rs conns | at most MAX_CONNS, as the session it was copied from
+carry.rs floors | one per bucket written, of the number fixed at construction
+carry.rs nodes | the handle table
+carry.rs owner | at most MAX_OWNER, weighed by the table it was copied from
+carry.rs pending | the recovery records not yet reclaimed, bounded where they are loaded
+carry.rs prefix | at most IDENTITY_BYTES, charged with its slot
+carry.rs ranges | the range table
+carry.rs sessions | one per entry of the session table
+carry.rs slots | at most SLOTS, weighed by the session table
+carry.rs stateids | the stateid table
+carry.rs unnamed | one per bucket written, of the number fixed at construction
 drive.rs events | one per plan of the steps this call ran
+files/forgotten.rs reached | one bit per GROUP of the buckets, whose number is fixed at construction
+files/forgotten.rs Sparse | at most one per bucket
 files/forgotten.rs floors | the number of buckets fixed at construction
 files/forgotten.rs unnamed | the number of buckets fixed at construction
 holding/lock.rs add | the ranges one LOCK leaves: at most what it merges and one more

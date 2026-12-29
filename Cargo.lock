@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "glidenfs"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "glidenfs-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "glidenfs-kernels",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "glidenfs-kernels"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "stateright",
  "vstd",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "glidenfs-state"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "glidenfs-kernels",
  "serde",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "glidenfs-wire"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "glidenfs-kernels",
  "rustix",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "glidenfs-writeout"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
 ]

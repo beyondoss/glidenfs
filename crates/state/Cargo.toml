@@ -1,6 +1,6 @@
 [package]
 name = "glidenfs-state"
-version = "0.1.0"
+version = "1.0.0"
 description = "The one state core per export (redesign stage 3)"
 edition.workspace = true
 rust-version.workspace = true

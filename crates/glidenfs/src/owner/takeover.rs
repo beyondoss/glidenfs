@@ -193,38 +193,11 @@ fn carried_server(server: &Server) -> CarriedServer {
     } = server;
     CarriedServer {
         last: last.0,
-        grants: grants
-            .iter()
-            .map(|g| {
-                let Grant {
-                    number,
-                    owner,
-                    principal,
-                    node,
-                } = g;
-                CarriedGrant {
-                    number: number.0,
-                    owner: owner.0,
-                    principal: principal.0,
-                    node: nodes(node),
-                }
-            })
-            .collect(),
+        grants: grants.iter().map(carried_grant).collect(),
         logs: logs.iter().map(carried_log).collect(),
         floor: floor.0,
         recalled: recalled.iter().map(|g| g.0).collect(),
-        waiters: waiters
-            .iter()
-            .map(|w| {
-                let Waiter {
-                    who,
-                    node,
-                    moves,
-                    until,
-                } = w;
-                (who.0, nodes(node), *moves, until.0)
-            })
-            .collect(),
+        waiters: waiters.iter().map(carried_waiter).collect(),
         cooled: cooled
             .iter()
             .map(|c| {
@@ -232,40 +205,63 @@ fn carried_server(server: &Server) -> CarriedServer {
                 (nodes(node), *whole, until.0)
             })
             .collect(),
-        stalls: stalls
-            .iter()
-            .map(|s| {
-                let Stall {
-                    number,
-                    since,
-                    moved,
-                    asked,
-                } = s;
-                [number.0, since.0, moved.0, asked.0]
-            })
-            .collect(),
+        stalls: stalls.iter().map(carried_stall).collect(),
         rooms: rooms
             .iter()
             .map(|r| [r.number.0, r.left.blocks, r.left.inodes])
             .collect(),
-        taken: taken
-            .iter()
-            .map(|t| {
-                let Taken {
-                    owner,
-                    number,
-                    cut,
-                    before,
-                    after,
-                } = t;
-                let took = [before.blocks, before.inodes, after.blocks, after.inodes];
-                (owner.0, number.0, cut.0, took)
-            })
-            .collect(),
+        taken: taken.iter().map(carried_taken).collect(),
         sleeping: sleeping.iter().map(|s| (s.owner.0, s.boot.0)).collect(),
         grace: *grace,
         lease: lease.0,
     }
+}
+
+fn carried_grant(grant: &Grant) -> CarriedGrant {
+    let Grant {
+        number,
+        owner,
+        principal,
+        node,
+    } = grant;
+    CarriedGrant {
+        number: number.0,
+        owner: owner.0,
+        principal: principal.0,
+        node: nodes(node),
+    }
+}
+
+fn carried_waiter(waiter: &Waiter) -> (u128, Vec<u64>, bool, u64) {
+    let Waiter {
+        who,
+        node,
+        moves,
+        until,
+    } = waiter;
+    (who.0, nodes(node), *moves, until.0)
+}
+
+fn carried_stall(stall: &Stall) -> [u64; 4] {
+    let Stall {
+        number,
+        since,
+        moved,
+        asked,
+    } = stall;
+    [number.0, since.0, moved.0, asked.0]
+}
+
+fn carried_taken(taken: &Taken) -> (u128, u64, u64, [u64; 4]) {
+    let Taken {
+        owner,
+        number,
+        cut,
+        before,
+        after,
+    } = taken;
+    let took = [before.blocks, before.inodes, after.blocks, after.inodes];
+    (owner.0, number.0, cut.0, took)
 }
 
 fn carried_log(log: &Log) -> CarriedLog {
@@ -479,14 +475,127 @@ fn taken_made(from: CarriedMade) -> Made {
     }
 }
 
+/// The files no sync covers, each under the place of its descriptor.
+fn carried_touched(
+    of: &HashMap<OwnerId, Touched>,
+) -> io::Result<(Vec<CarriedWritten>, Vec<Arc<Written>>)> {
+    let mut files = Vec::new();
+    let mut touched = Vec::new();
+    for (owner, held) in of {
+        for (id, at, file) in held.held() {
+            touched.push(CarriedWritten {
+                owner: owner.0,
+                id,
+                at,
+                lost: file.unheard()?,
+                file: u32::try_from(files.len()).map_err(io::Error::other)?,
+            });
+            files.push(Arc::clone(file));
+        }
+    }
+    Ok((touched, files))
+}
+
+/// The written files by their owners, each with the descriptor carried for it.
+fn taken_touched(
+    account: &Arc<Account>,
+    carried: Vec<CarriedWritten>,
+    files: Vec<File>,
+) -> io::Result<HashMap<OwnerId, Touched>> {
+    let mut files: Vec<_> = files.into_iter().map(Some).collect();
+    let mut touched: HashMap<OwnerId, Touched> = HashMap::new();
+    for written in carried {
+        let file = usize::try_from(written.file)
+            .ok()
+            .and_then(|at| files.get_mut(at)?.take())
+            .ok_or_else(|| broken("a written file is missing"))?;
+        let charge = account
+            .owners_data()
+            .ok_or_else(|| broken("no descriptor for a written file"))?;
+        let file = Written::adopted(file, written.lost, charge);
+        touched
+            .entry(OwnerId(written.owner))
+            .or_default()
+            .hold(written.id, file, written.at);
+    }
+    Ok(touched)
+}
+
+/// The table as it was, but for the connections of its owners: each is put
+/// back when it is taken up ([`Ownership::returned`]).
+fn taken_table(
+    account: &Arc<Account>,
+    carried: CarriedOwners,
+    files: Vec<File>,
+) -> io::Result<Table> {
+    let server = taken_server(carried.server);
+    account.owner_logs(server.logs.len());
+    let touched = taken_touched(account, carried.touched, files)?;
+    Ok(Table {
+        server,
+        generation: carried.generation,
+        peers: HashMap::new(),
+        clients: carried
+            .clients
+            .into_iter()
+            .map(|(o, c)| (OwnerId(o), ClientId(c)))
+            .collect(),
+        gone: carried.gone.into_iter().map(OwnerId).collect(),
+        heard: carried
+            .heard
+            .into_iter()
+            .map(|(o, at)| (OwnerId(o), Millis(at)))
+            .collect(),
+        walks: carried
+            .walks
+            .into_iter()
+            .map(|(grant, walk)| (grant, Walking::Here(walk)))
+            .collect(),
+        ended: Counter::new(),
+        refused: Counter::new(),
+        grant_refused: std::array::from_fn::<_, { refusal::REASONS }, _>(|_| Counter::new()),
+        postponed: Counter::new(),
+        over_room: Counter::new(),
+        stuck: carried
+            .stuck
+            .into_iter()
+            .map(|(o, at, errno)| (OwnerId(o), (Position(at), errno)))
+            .collect(),
+        overdue: Counter::new(),
+        unswept: carried.unswept,
+        running: BTreeMap::new(),
+        next_running: carried.next_running,
+        moved: carried.moved,
+        recalled: HashMap::new(),
+        owed: carried.owed.into_iter().map(OwnerId).collect(),
+        touched,
+        kept: Kept::default(),
+        indexes: Indexes::charged(Arc::clone(account)),
+        flushes: carried
+            .flushes
+            .into_iter()
+            .map(|(o, at)| (OwnerId(o), Position(at)))
+            .collect(),
+        marks: carried
+            .marks
+            .into_iter()
+            .map(|(o, at)| (OwnerId(o), Position(at)))
+            .collect(),
+        sleepers: carried
+            .sleepers
+            .into_iter()
+            .map(|(p, of)| (Principal(p), of.into_iter().map(OwnerId).collect()))
+            .collect(),
+        returning: carried.peers,
+    })
+}
+
 impl Ownership {
-    /// What a successor takes up, with the files no sync covers in the order
-    /// it names them. The loop is paused and still.
-    pub(crate) fn carry(&self) -> io::Result<(CarriedOwners, Vec<Arc<Written>>)> {
-        let locked = |_status| broken("a lock is broken");
-        // The logs come out of the map first: none is locked under it.
+    /// What each owner's log made. The logs come out of the map first: none is
+    /// locked under it.
+    fn carried_logs(&self) -> io::Result<Vec<CarriedMade>> {
         let logs: Vec<_> = lock(&self.applying)
-            .map_err(locked)?
+            .map_err(|_status| broken("a lock is broken"))?
             .iter()
             .map(|(&owner, log)| (owner, Arc::clone(log)))
             .collect();
@@ -495,6 +604,14 @@ impl Ownership {
             let held = log.try_lock().map_err(|_busy| broken("a log is in use"))?;
             made.push(carried_made(owner, &held));
         }
+        Ok(made)
+    }
+
+    /// What a successor takes up, with the files no sync covers in the order
+    /// it names them. The loop is paused and still.
+    pub(crate) fn carry(&self) -> io::Result<(CarriedOwners, Vec<Arc<Written>>)> {
+        let locked = |_status| broken("a lock is broken");
+        let made = self.carried_logs()?;
         let written = lock(&self.store).map_err(locked)?.written();
         let table = lock(&self.table).map_err(locked)?;
         if !table.running.is_empty() {
@@ -507,20 +624,7 @@ impl Ownership {
             };
             walks.push((grant, walk.clone()));
         }
-        let mut files = Vec::new();
-        let mut touched = Vec::new();
-        for (owner, held) in &table.touched {
-            for (id, at, file) in held.held() {
-                touched.push(CarriedWritten {
-                    owner: owner.0,
-                    id,
-                    at,
-                    lost: file.unheard()?,
-                    file: u32::try_from(files.len()).map_err(io::Error::other)?,
-                });
-                files.push(Arc::clone(file));
-            }
-        }
+        let (touched, files) = carried_touched(&table.touched)?;
         let peers = table.peers.iter().map(|(owner, peer)| CarriedPeer {
             owner: owner.0,
             client: peer.client.0,
@@ -572,29 +676,16 @@ impl Ownership {
         filesystem: File,
         policy: &Policy,
         account: Arc<Account>,
-        carried: CarriedOwners,
+        mut carried: CarriedOwners,
         files: Vec<File>,
     ) -> io::Result<Self> {
-        let server = taken_server(carried.server);
-        account.owner_logs(server.logs.len());
-        let mut files: Vec<_> = files.into_iter().map(Some).collect();
-        let mut touched: HashMap<OwnerId, Touched> = HashMap::new();
-        for written in carried.touched {
-            let file = usize::try_from(written.file)
-                .ok()
-                .and_then(|at| files.get_mut(at)?.take())
-                .ok_or_else(|| broken("a written file is missing"))?;
-            let charge = account
-                .owners_data()
-                .ok_or_else(|| broken("no descriptor for a written file"))?;
-            let file = Written::adopted(file, written.lost, charge);
-            touched
-                .entry(OwnerId(written.owner))
-                .or_default()
-                .hold(written.id, file, written.at);
-        }
-        let applying = carried
-            .made
+        let made = std::mem::take(&mut carried.made);
+        let parents_of = std::mem::take(&mut carried.parents);
+        let reached_of = std::mem::take(&mut carried.reached);
+        let (age, written) = (carried.age, carried.written);
+        let (watched, instance) = (carried.watched, carried.instance);
+        let table = taken_table(&account, carried, files)?;
+        let applying = made
             .into_iter()
             .map(|made| {
                 let owner = OwnerId(made.owner);
@@ -602,81 +693,21 @@ impl Ownership {
                 (owner, log)
             })
             .collect();
-        let kept_room = promised(&server.grants, &server.rooms, None);
-        let table = Table {
-            server,
-            generation: carried.generation,
-            peers: HashMap::new(),
-            clients: carried
-                .clients
-                .into_iter()
-                .map(|(o, c)| (OwnerId(o), ClientId(c)))
-                .collect(),
-            gone: carried.gone.into_iter().map(OwnerId).collect(),
-            heard: carried
-                .heard
-                .into_iter()
-                .map(|(o, at)| (OwnerId(o), Millis(at)))
-                .collect(),
-            walks: carried
-                .walks
-                .into_iter()
-                .map(|(grant, walk)| (grant, Walking::Here(walk)))
-                .collect(),
-            ended: Counter::new(),
-            refused: Counter::new(),
-            grant_refused: std::array::from_fn::<_, { refusal::REASONS }, _>(|_| Counter::new()),
-            postponed: Counter::new(),
-            over_room: Counter::new(),
-            stuck: carried
-                .stuck
-                .into_iter()
-                .map(|(o, at, errno)| (OwnerId(o), (Position(at), errno)))
-                .collect(),
-            overdue: Counter::new(),
-            unswept: carried.unswept,
-            running: BTreeMap::new(),
-            next_running: carried.next_running,
-            moved: carried.moved,
-            recalled: HashMap::new(),
-            owed: carried.owed.into_iter().map(OwnerId).collect(),
-            touched,
-            kept: Kept::default(),
-            indexes: Indexes::charged(Arc::clone(&account)),
-            flushes: carried
-                .flushes
-                .into_iter()
-                .map(|(o, at)| (OwnerId(o), Position(at)))
-                .collect(),
-            marks: carried
-                .marks
-                .into_iter()
-                .map(|(o, at)| (OwnerId(o), Position(at)))
-                .collect(),
-            sleepers: carried
-                .sleepers
-                .into_iter()
-                .map(|(p, of)| (Principal(p), of.into_iter().map(OwnerId).collect()))
-                .collect(),
-            returning: carried.peers,
-        };
+        let kept_room = promised(&table.server.grants, &table.server.rooms, None);
         let parents = Parents::default();
-        parents.restore(carried.parents);
+        parents.restore(parents_of);
         let reached = Reached::default();
-        reached.restore(carried.reached);
+        reached.restore(reached_of);
         let origin = Instant::now()
-            .checked_sub(Duration::from_millis(carried.age))
+            .checked_sub(Duration::from_millis(age))
             .ok_or_else(|| broken("a clock older than this machine"))?;
         Ok(Self {
             looks: Looks::new(View::of(&table)),
             account,
             table: Ranked::new(Rank::OwnerTable, table),
-            store: Ranked::new(
-                Rank::OwnerStore,
-                store::Store::at(directory, carried.written),
-            ),
+            store: Ranked::new(Rank::OwnerStore, store::Store::at(directory, written)),
             gate: RankedRw::new(Rank::OwnersGate, ()),
-            watched: AtomicBool::new(carried.watched),
+            watched: AtomicBool::new(watched),
             lends: identity::lends(policy),
             kept_most: super::kept_most(),
             kept_blocks: AtomicU64::new(kept_room.blocks),
@@ -684,7 +715,7 @@ impl Ownership {
             parents,
             index_wanted: AtomicBool::new(false),
             reached,
-            instance: carried.instance,
+            instance,
             applying: Ranked::new(Rank::OwnerApplying, applying),
             filesystem,
             origin,

@@ -30,6 +30,7 @@ use std::{
     any::Any,
     cell::RefCell,
     io,
+    ops::ControlFlow,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     time::{Duration, Instant},
@@ -581,19 +582,9 @@ impl Conn {
             if volume.event_loop.paused() {
                 return self.wait(state, false);
             }
-            let record = if let Some(record) = state.held.take() {
-                record
-            } else {
-                match self.replies.room(&volume.buffers)? {
-                    Room::Free => {}
-                    Room::Full => return self.wait(state, false),
-                    Room::Starved => return self.retry(),
-                }
-                match self.read(state)? {
-                    Read::Record(record) => record,
-                    Read::Pending => return self.wait(state, true),
-                    Read::NoBuffer => return self.retry(),
-                }
+            let record = match self.next_record(state)? {
+                ControlFlow::Continue(record) => record,
+                ControlFlow::Break(next) => return Ok(next),
             };
             let quiet = || -> io::Result<bool> {
                 Ok(state.inbox.is_none()
@@ -620,6 +611,24 @@ impl Conn {
                 Dispatched::Run(job) => return Ok(Next::Run(job)),
             }
         }
+    }
+
+    /// The record to dispatch next, or what the connection does until there
+    /// is one.
+    fn next_record(&self, state: &mut State) -> io::Result<ControlFlow<Next, Buffer>> {
+        if let Some(record) = state.held.take() {
+            return Ok(ControlFlow::Continue(record));
+        }
+        match self.replies.room(&self.member.volume.buffers)? {
+            Room::Free => {}
+            Room::Full => return self.wait(state, false).map(ControlFlow::Break),
+            Room::Starved => return self.retry().map(ControlFlow::Break),
+        }
+        Ok(match self.read(state)? {
+            Read::Record(record) => ControlFlow::Continue(record),
+            Read::Pending => ControlFlow::Break(self.wait(state, true)?),
+            Read::NoBuffer => ControlFlow::Break(self.retry()?),
+        })
     }
 
     fn wait(&self, state: &mut State, read: bool) -> io::Result<Next> {

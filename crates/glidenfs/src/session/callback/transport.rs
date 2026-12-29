@@ -2,7 +2,10 @@
 //! matches their replies, even when another transport changes its callback
 //! parameters via BACKCHANNEL_CTL; other threads only mark it and wake it.
 use super::*;
-use crate::{sync::lock, wake::Wake};
+use crate::{
+    sync::{lock, lock_io},
+    wake::Wake,
+};
 use glidenfs_state::SessionId;
 use std::{
     io,
@@ -104,8 +107,7 @@ impl Links {
                     dirty: AtomicBool::new(true),
                 })
             });
-            let mut routes =
-                lock(&channel.routes).map_err(|_| io::Error::other("a callback path is broken"))?;
+            let mut routes = lock_io(&channel.routes)?;
             routes.peers.push(Arc::downgrade(signal));
             if matches!(carried.state, Probe::Up) && carried.epoch == Some(routes.epoch) {
                 routes.confirmed = routes.confirmed.saturating_add(1);

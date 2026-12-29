@@ -1,6 +1,6 @@
 [package]
 name = "glidenfs-writeout"
-version = "0.1.0"
+version = "1.0.0"
 description = "Start and wait for the write-out of one file's pages: the one system call with no safe binding"
 edition.workspace = true
 rust-version.workspace = true

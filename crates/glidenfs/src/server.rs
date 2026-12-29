@@ -111,40 +111,73 @@ pub(crate) fn expire_leases(export: Option<&crate::export::Export>) {
     }
 }
 
+/// The control socket's command line.
+struct Options<'a> {
+    /// The server to take over from.
+    from: Option<&'a OsString>,
+    /// What follows `--handoff-from`, which a successor and a door compare.
+    args: &'a [OsString],
+    socket: &'a OsString,
+    window: Option<Window>,
+    memory: usize,
+    flags: Flags,
+}
+
+impl<'a> Options<'a> {
+    fn parse(args: &'a [OsString]) -> io::Result<Self> {
+        // `--handoff-from SOCKET`: take over from the server that serves there.
+        let (from, args) = match args {
+            [flag, socket, rest @ ..] if flag == "--handoff-from" => (Some(socket), rest),
+            _ => (None, args),
+        };
+        let [control, socket, rest @ ..] = args else {
+            return Err(usage());
+        };
+        if control != "--control" {
+            return Err(usage());
+        }
+        let (window, rest) = match rest {
+            [ids, window, rest @ ..] if ids == "--ids" => {
+                (Some(protocol::window(window).ok_or_else(usage)?), rest)
+            }
+            // A fixture without `--ids` serves unconfined, by path (`direct`).
+            #[cfg(feature = "fixture")]
+            _ => (None, rest),
+            #[cfg(not(feature = "fixture"))]
+            _ => return Err(usage()),
+        };
+        let (memory, rest) = match rest {
+            [flag, mib, rest @ ..] if flag == "--memory" => (Some(mebibytes(mib)?), rest),
+            _ => (None, rest),
+        };
+        let memory = memory.unwrap_or_else(memory_pool);
+        let (flags, rest) = Flags::parse(rest)?;
+        if !rest.is_empty() {
+            return Err(usage());
+        }
+        Ok(Self {
+            from,
+            args,
+            socket,
+            window,
+            memory,
+            flags,
+        })
+    }
+}
+
 /// Serve what the control socket asks until `stop`, then stop every volume
 /// side by side. `args` is `--control SOCKET --ids BASE[:COUNT] [--memory
 /// MIB]` and the server's flags. `READY` on stdout says that the socket takes commands.
 pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
-    // `--handoff-from SOCKET`: take over from the server that serves there.
-    let (from, args) = match args {
-        [flag, socket, rest @ ..] if flag == "--handoff-from" => (Some(socket), rest),
-        _ => (None, args),
-    };
-    let [control, socket, rest @ ..] = args else {
-        return Err(usage());
-    };
-    if control != "--control" {
-        return Err(usage());
-    }
-    let (window, rest) = match rest {
-        [ids, window, rest @ ..] if ids == "--ids" => {
-            (Some(protocol::window(window).ok_or_else(usage)?), rest)
-        }
-        // A fixture without `--ids` serves unconfined, by path (`direct`).
-        #[cfg(feature = "fixture")]
-        _ => (None, rest),
-        #[cfg(not(feature = "fixture"))]
-        _ => return Err(usage()),
-    };
-    let (memory, rest) = match rest {
-        [flag, mib, rest @ ..] if flag == "--memory" => (Some(mebibytes(mib)?), rest),
-        _ => (None, rest),
-    };
-    let memory = memory.unwrap_or_else(memory_pool);
-    let (flags, rest) = Flags::parse(rest)?;
-    if !rest.is_empty() {
-        return Err(usage());
-    }
+    let Options {
+        from,
+        args,
+        socket,
+        window,
+        memory,
+        flags,
+    } = Options::parse(args)?;
     // Before any other thread and any arena of theirs: with huge pages on, a
     // volume's scattered records each hold 2 MiB (1,000 idle volumes: 121 MB,
     // without them 20 MB; verify/one/proof.py, c8i.4xlarge).

@@ -7,6 +7,7 @@ use super::super::{
     takeover::{Fds, Received},
 };
 use super::*;
+use crate::report::joined;
 use crate::rpc::stream::socket::Socket;
 use crate::{
     export::{CarriedExport, Carrying},
@@ -124,11 +125,7 @@ fn side_by_side(
             .collect::<io::Result<Vec<_>>>()?;
         let mut made = Vec::new();
         for thread in threads {
-            made.extend(
-                thread
-                    .join()
-                    .map_err(|_| unfit("taking up a volume panicked"))??,
-            );
+            made.extend(joined("taking up a volume", thread.join())??);
         }
         Ok(made)
     })
@@ -145,6 +142,64 @@ pub(in crate::server) struct Held {
     descriptors: Vec<Carrying>,
     sockets: Vec<Vec<(Arc<Socket>, Option<rpc::CarriedConn>)>>,
     exports: Vec<CarriedExport>,
+}
+
+fn carried_source<'a>(source: &'a Source, fds: &mut Fds<'a>) -> Option<CarriedSource> {
+    match source {
+        Source::Mounts {
+            tree,
+            private,
+            dev,
+            settings,
+            ..
+        } => Some(CarriedSource {
+            settings: settings.clone(),
+            tree: fds.add(tree.as_fd()),
+            private: fds.add(private.as_fd()),
+            dev: *dev,
+        }),
+        #[cfg(any(test, feature = "fixture"))]
+        Source::Path => None,
+    }
+}
+
+/// What a serving volume holds: its export, and the numbers of everything open.
+fn carried_serving<'a>(
+    serving: &'a Serving,
+    export: CarriedExport,
+    carrying: &'a Carrying,
+    connections: &'a mut [(Arc<Socket>, Option<rpc::CarriedConn>)],
+    fds: &mut Fds<'a>,
+) -> io::Result<CarriedServing> {
+    let tree = fds.add(serving.export.volume.tree_descriptor()?);
+    let mut descriptors = Vec::new();
+    for descriptor in &carrying.descriptors {
+        let (file, held) = descriptor
+            .carry()
+            .map_err(|status| unfit(&format!("a descriptor: {}", status.0)))?;
+        descriptors.push((fds.add(file), held));
+    }
+    let mut written = Vec::new();
+    for file in &carrying.written {
+        written.push(fds.add(file.descriptor()));
+    }
+    let connections = connections
+        .iter_mut()
+        .filter_map(|(socket, state)| Some((fds.add(socket.descriptor()), state.take()?)))
+        .collect();
+    Ok(CarriedServing {
+        export,
+        tree,
+        descriptors,
+        written,
+        connections,
+    })
+}
+
+fn carried_gone((name, end, saved): (Name, End, Option<Token>)) -> (Name, u8, Option<String>) {
+    let end = ENDS.iter().position(|&e| e == end).unwrap_or_default();
+    let saved = saved.map(|token| token.to_string());
+    (name, u8::try_from(end).unwrap_or_default(), saved)
 }
 
 impl Volumes {
@@ -198,54 +253,21 @@ impl Volumes {
         let mut exports = exports.drain(..);
         let mut entries = Vec::new();
         for (&name, entry) in &self.entries {
-            let source = match &entry.spec.source {
-                Source::Mounts {
-                    tree,
-                    private,
-                    dev,
-                    settings,
-                    ..
-                } => Some(CarriedSource {
-                    settings: settings.clone(),
-                    tree: fds.add(tree.as_fd()),
-                    private: fds.add(private.as_fd()),
-                    dev: *dev,
-                }),
-                #[cfg(any(test, feature = "fixture"))]
-                Source::Path => None,
-            };
+            let source = carried_source(&entry.spec.source, fds);
             let serving = match &entry.serving {
                 None => None,
                 Some(serving) => {
                     let missing = || unfit("one changed while it was taken");
                     let export = exports.next().ok_or_else(missing)?;
-                    let tree = fds.add(serving.export.volume.tree_descriptor()?);
-                    let mut carried = Vec::new();
                     let carrying = descriptors.next().ok_or_else(missing)?;
-                    for descriptor in &carrying.descriptors {
-                        let (file, held) = descriptor
-                            .carry()
-                            .map_err(|status| unfit(&format!("a descriptor: {}", status.0)))?;
-                        carried.push((fds.add(file), held));
-                    }
-                    let mut written = Vec::new();
-                    for file in &carrying.written {
-                        written.push(fds.add(file.descriptor()));
-                    }
                     let connections = sockets.next().ok_or_else(missing)?;
-                    let connections = connections
-                        .iter_mut()
-                        .filter_map(|(socket, state)| {
-                            Some((fds.add(socket.descriptor()), state.take()?))
-                        })
-                        .collect();
-                    Some(CarriedServing {
+                    Some(carried_serving(
+                        serving,
                         export,
-                        tree,
-                        descriptors: carried,
-                        written,
+                        carrying,
                         connections,
-                    })
+                        fds,
+                    )?)
                 }
             };
             entries.push(CarriedEntry {
@@ -270,15 +292,7 @@ impl Volumes {
             .iter()
             .map(|(&name, listener)| (name, fds.add(listener.as_fd())))
             .collect();
-        let gone = self
-            .gone
-            .iter()
-            .map(|&(name, end, saved)| {
-                let end = ENDS.iter().position(|&e| e == end).unwrap_or_default();
-                let saved = saved.map(|token| token.to_string());
-                (name, u8::try_from(end).unwrap_or_default(), saved)
-            })
-            .collect();
+        let gone = self.gone.iter().copied().map(carried_gone).collect();
         Ok(CarriedVolumes {
             instances: self.instances,
             age: self.now_ms(),
@@ -331,25 +345,7 @@ impl Volumes {
         fds: &mut Received,
     ) -> io::Result<Option<(Adopting, Export)>> {
         let name = carried.name;
-        let (folder, source) = match carried.source {
-            Some(from) => {
-                let window = self
-                    .window
-                    .ok_or_else(|| unfit("an unconfined server takes no mounts"))?;
-                let source = Source::Mounts {
-                    tree: fds.take(from.tree)?,
-                    private: fds.take(from.private)?,
-                    dev: from.dev,
-                    settings: from.settings.clone(),
-                    window,
-                };
-                (Folder::Handed(from.settings), source)
-            }
-            #[cfg(any(test, feature = "fixture"))]
-            None => (Folder::Direct, Source::Path),
-            #[cfg(not(any(test, feature = "fixture")))]
-            None => return Err(unfit("a folder by its path")),
-        };
+        let (folder, source) = self.source_taken(carried.source, fds)?;
         let spec = Spec {
             root: carried.root,
             grant: carried.grant,
@@ -392,31 +388,60 @@ impl Volumes {
         };
         let words: [OsString; 4] = spec.words(name);
         let group = setup::group(&self.flags, &words)?;
-        let tree = fds.take(serving.tree)?;
-        let descriptors = serving
-            .descriptors
-            .into_iter()
-            .map(|(at, held)| Ok((fds.take(at)?, held)))
-            .collect::<io::Result<Vec<_>>>()?;
-        let written = serving
-            .written
-            .into_iter()
-            .map(|at| fds.take(at))
-            .collect::<io::Result<Vec<_>>>()?;
-        let export = Export {
+        let CarriedServing {
+            export,
             tree,
-            shares: self.pools.share(account),
-            carried: serving.export,
             descriptors,
             written,
+            connections,
+        } = serving;
+        let export = Export {
+            tree: fds.take(tree)?,
+            shares: self.pools.share(account),
+            carried: export,
+            descriptors: descriptors
+                .into_iter()
+                .map(|(at, held)| Ok((fds.take(at)?, held)))
+                .collect::<io::Result<Vec<_>>>()?,
+            written: written
+                .into_iter()
+                .map(|at| fds.take(at))
+                .collect::<io::Result<Vec<_>>>()?,
         };
         let volume = Adopting {
             name,
             spec,
             access: group.access,
-            connections: serving.connections,
+            connections,
         };
         Ok(Some((volume, export)))
+    }
+
+    /// Where the files of a carried volume come from.
+    fn source_taken(
+        &self,
+        carried: Option<CarriedSource>,
+        fds: &mut Received,
+    ) -> io::Result<(Folder, Source)> {
+        match carried {
+            Some(from) => {
+                let window = self
+                    .window
+                    .ok_or_else(|| unfit("an unconfined server takes no mounts"))?;
+                let source = Source::Mounts {
+                    tree: fds.take(from.tree)?,
+                    private: fds.take(from.private)?,
+                    dev: from.dev,
+                    settings: from.settings.clone(),
+                    window,
+                };
+                Ok((Folder::Handed(from.settings), source))
+            }
+            #[cfg(any(test, feature = "fixture"))]
+            None => Ok((Folder::Direct, Source::Path)),
+            #[cfg(not(any(test, feature = "fixture")))]
+            None => Err(unfit("a folder by its path")),
+        }
     }
 
     fn install(

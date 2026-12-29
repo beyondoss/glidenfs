@@ -1,6 +1,6 @@
 [package]
 name = "glidenfs-wire"
-version = "0.1.0"
+version = "1.0.0"
 description = "What GlideNFS's server and in-sandbox client put on the wire"
 edition.workspace = true
 rust-version.workspace = true
