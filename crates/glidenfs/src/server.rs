@@ -357,7 +357,10 @@ fn accept_mounts<'a>(
                 .is_some_and(|at| at <= window.count())
         };
         if !mapped(root.st_uid) || !mapped(root.st_gid) {
-            return refused("ADD takes mounts mapped to the server's ids");
+            return Err(io::Error::other(format!(
+                "ADD takes mounts mapped to the server's ids: this one is owned by {}:{}",
+                root.st_uid, root.st_gid
+            )));
         }
         stats.push(root);
     }

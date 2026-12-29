@@ -46,7 +46,7 @@ pub(super) fn require_util_linux() -> io::Result<()> {
 fn map(base: u32, count: u32) -> io::Result<String> {
     let private = base.checked_add(count).ok_or(io::ErrorKind::InvalidInput)?;
     Ok(format!(
-        "X-mount.idmap=b:{base}:0:{count} b:{private}:{PRIVATE}:1"
+        "X-mount.idmap=b:0:{base}:{count} b:{PRIVATE}:{private}:1"
     ))
 }
 
