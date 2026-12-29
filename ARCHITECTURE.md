@@ -16,6 +16,12 @@ by a hostile client. A panic is not one of these
 starts the server again and adds each volume, and clients reclaim as after any
 restart.
 
+The server's allocator is jemalloc, without its background thread (that thread
+would start before the server confines itself). One process stays for every
+volume, so what a burst of wakes took must be of use to the next one: with
+glibc's arena a thread, memory at rest crept up for as long as volumes slept
+and woke, with under 1 MiB of it in use.
+
 ### Starting it
 
 ```text

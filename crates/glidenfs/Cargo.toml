@@ -32,6 +32,9 @@ signal-hook = { version = "0.4.4", default-features = false }
 rustix = { version = "1.1.6", features = ["fs", "event", "mount", "net", "process", "system", "thread", "time"] }
 # `unshare` only: rustix has no safe one.
 nix = { version = "0.31.4", default-features = false, features = ["sched"] }
+# The server's allocator: what a burst of wakes took goes back. Never with its
+# background thread, which would start before the server confines itself.
+tikv-jemallocator = "0.6"
 
 [dev-dependencies]
 nix = { version = "0.31.4", default-features = false, features = ["ptrace", "sched"] }

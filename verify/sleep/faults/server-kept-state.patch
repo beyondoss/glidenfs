@@ -1,13 +1,13 @@
-Planted: a volume's protocol state is kept after its STOP. exam many@server-kept-state is red (the server's memory at rest climbs with the sleeps).
+Planted: 16 KiB of each volume's memory is kept after its STOP. exam many@server-kept-state is red (the server's memory at rest climbs with the sleeps). Keeping the volume's own protocol state instead holds its disk open, and is red sooner: no disk is released.
 diff --git a/crates/glidenfs/src/server/instance.rs b/crates/glidenfs/src/server/instance.rs
-index c7ed6e2e..19847f00 100644
+index c7ed6e2e..3a72d8e4 100644
 --- a/crates/glidenfs/src/server/instance.rs
 +++ b/crates/glidenfs/src/server/instance.rs
-@@ -180,6 +180,7 @@ pub(super) fn close(serving: Serving, port: u16) -> Closed {
- /// zero is not enough: the last holder may still be inside the drop.
- pub(super) fn release(export: Arc<Export>) {
-     let export = sole(export);
-+    std::mem::forget(Arc::clone(&export.core));
-     let volume = Arc::clone(&export.volume);
-     drop(export);
-     drop(sole(volume));
+@@ -172,6 +172,7 @@ pub(super) fn close(serving: Serving, port: u16) -> Closed {
+         None
+     });
+     release(export);
++    std::mem::forget(std::hint::black_box(vec![1_u8; 16 * 1024]));
+     Closed { drained, saved }
+ }
+ 
