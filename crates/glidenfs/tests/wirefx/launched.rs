@@ -49,6 +49,7 @@ pub(crate) struct Launched {
     pub(crate) child: Child,
     /// The control socket.
     control: Option<UnixStream>,
+    socket: PathBuf,
     lines: mpsc::Receiver<String>,
     said: Arc<Mutex<String>>,
     /// `BUSY` and `IDLE` lines, which come between any others, not yet asked
@@ -106,16 +107,10 @@ impl Launched {
             let _ = child.wait();
             return fail(format!("the server did not start: {ready:?}"));
         }
-        let control = UnixStream::connect(&path).map_err(|e| e.to_string())?;
-        let taken = control.try_clone().map_err(|e| e.to_string())?;
-        let (send, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(taken).lines().map_while(Result::ok) {
-                let _ = send.send(line);
-            }
-        });
+        let (control, lines) = connect(&path)?;
         let mut server = Self {
             control: Some(control),
+            socket: path,
             child,
             lines,
             said,
@@ -160,6 +155,15 @@ impl Launched {
     /// Close the control connection, which the server does not mind.
     pub(crate) fn hang_up(&mut self) {
         self.control = None;
+    }
+
+    /// The next launcher connects.
+    pub(crate) fn reconnect(&mut self) -> Res<()> {
+        let (control, lines) = connect(&self.socket)?;
+        self.control = Some(control);
+        self.lines = lines;
+        self.words.borrow_mut().clear();
+        Ok(())
     }
 
     pub(crate) fn line(&self) -> Res<String> {
@@ -357,6 +361,19 @@ impl Launched {
     pub(crate) fn terminate(&self) -> Res<()> {
         signal(self.child.id(), rustix::process::Signal::TERM)
     }
+}
+
+/// The control socket at `path`, and the lines it says.
+fn connect(path: &Path) -> Res<(UnixStream, mpsc::Receiver<String>)> {
+    let control = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    let taken = control.try_clone().map_err(|e| e.to_string())?;
+    let (send, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(taken).lines().map_while(Result::ok) {
+            let _ = send.send(line);
+        }
+    });
+    Ok((control, lines))
 }
 
 impl Drop for Launched {

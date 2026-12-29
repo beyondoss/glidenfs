@@ -24,3 +24,12 @@ pub(super) fn at_beat(fence: &Fence, root: &str) {
         });
     }
 }
+
+/// `stuck` holds the volume's close, as a disk that does not answer would,
+/// while the file says so.
+pub(super) fn at_close(root: &str) {
+    let file = Path::new(root).join(FILE);
+    while std::fs::read_to_string(&file).is_ok_and(|name| name == "stuck") {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}

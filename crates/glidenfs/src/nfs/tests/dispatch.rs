@@ -128,7 +128,7 @@ fn with_loop<T>(f: &Fixture, requests: u32, body: impl FnOnce(&Served) -> Result
     let result = body(&served);
     served.close();
     let drained = served.closed_within(WAIT);
-    event_loop.shutdown();
+    event_loop.shutdown(std::time::Duration::from_secs(60));
     let result = result?;
     assert!(drained, "a connection did not end");
     Ok(result)
@@ -1610,7 +1610,7 @@ fn a_stuck_volume_takes_no_thread_another_needs() -> Result<()> {
     slow_served.close();
     quick_served.close();
     let drained = slow_served.closed_within(WAIT) && quick_served.closed_within(WAIT);
-    event_loop.shutdown();
+    event_loop.shutdown(std::time::Duration::from_secs(60));
     result.map(|()| assert!(drained))
 }
 

@@ -39,6 +39,21 @@ use std::{
 };
 use volumes::{Done, Mail, Volumes, Watched};
 
+/// How long a stop may take to finish the requests it holds and write what is
+/// owed, before it is answered unclean. Under systemd's 90 s.
+const DRAIN_DEADLINE: Duration = Duration::from_secs(60);
+
+fn drain_deadline() -> Duration {
+    // A wire test waits seconds, not a minute.
+    #[cfg(feature = "fixture")]
+    if let Some(ms) = std::env::var("GLIDENFS_DRAIN_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    DRAIN_DEADLINE
+}
 /// How often each volume is asked whether clients hold it.
 const BEAT_EVERY: Duration = Duration::from_millis(500);
 /// How long the control thread sleeps with nothing to wake it: a signal wakes
@@ -226,6 +241,7 @@ impl Serving {
             if !opening && stop.load(Ordering::Acquire) {
                 self.volumes.stop_all();
             }
+            self.volumes.expire();
             for said in self.volumes.said() {
                 if let Some(control) = &mut control {
                     control.say(&said);
@@ -248,7 +264,9 @@ impl Serving {
                 break Err(e);
             }
         };
-        self.event_loop.shutdown();
+        // A request on a dead disk keeps its thread; the process leaves
+        // without it.
+        self.event_loop.shutdown(drain_deadline());
         ended
     }
 
