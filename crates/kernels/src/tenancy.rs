@@ -286,8 +286,17 @@ pub fn step(t: Tenancy, event: Event) -> (r: (Tenancy, Action))
                 Action::GiveUp
             }
         },
-        (Phase::Opening, Event::Overdue) | (Phase::Reopening, Event::Overdue)
-        | (Phase::Failing, Event::Overdue) if t.stop_asked => {
+        (Phase::Opening, Event::Overdue) if t.stop_asked => {
+            n.phase = Phase::Stopped { end: End::Failed };
+            n.stop_asked = false;
+            Action::Finished { end: End::Failed }
+        },
+        (Phase::Reopening, Event::Overdue) if t.stop_asked => {
+            n.phase = Phase::Stopped { end: End::Failed };
+            n.stop_asked = false;
+            Action::Finished { end: End::Failed }
+        },
+        (Phase::Failing, Event::Overdue) if t.stop_asked => {
             n.phase = Phase::Stopped { end: End::Failed };
             n.stop_asked = false;
             Action::Finished { end: End::Failed }

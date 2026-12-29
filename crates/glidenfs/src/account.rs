@@ -10,7 +10,7 @@ use glidenfs_kernels::{budget::lease, descriptors::PER_VOLUME};
 use glidenfs_state::Growth;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 /// State memory every volume is sure of: a client with one session of 64
@@ -64,6 +64,8 @@ struct Holding {
     floor: usize,
     ceiling: usize,
     held: AtomicUsize,
+    /// The pool refused the last step asked for.
+    short: AtomicBool,
 }
 
 impl Holding {
@@ -73,6 +75,7 @@ impl Holding {
             floor,
             ceiling: ceiling.max(floor),
             held: AtomicUsize::new(0),
+            short: AtomicBool::new(false),
         }
     }
 
@@ -174,9 +177,10 @@ impl Account {
     fn room(&self, holding: &Holding, used: usize, step: usize) -> bool {
         let next = used.saturating_add(step);
         let want = next.checked_next_multiple_of(step).unwrap_or(next);
-        let had = holding.held.load(Ordering::Relaxed);
         let ok = holding.settle(&self.machine, want) >= next;
-        if !ok && had >= next {
+        // Asked at every operation: count each time the pool runs short, not
+        // each operation that finds it so.
+        if !holding.short.swap(!ok, Ordering::Relaxed) && !ok {
             self.refused(holding.of, used);
         }
         ok
