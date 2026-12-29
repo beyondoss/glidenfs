@@ -12,6 +12,7 @@ use super::{
     served::Volume,
     stream::socket::Socket,
 };
+use crate::rpc::after;
 use crate::{
     export::Export,
     limits::{MAX_THREADS, RESERVED_THREADS, WORKER_QUIET},
@@ -282,12 +283,12 @@ impl Loop {
     }
 
     fn keep_time(&self) {
-        let mut tick = Instant::now() + TICK;
+        let mut tick = after(Instant::now(), TICK);
         let mut ticks = 0u64;
         while !self.quit.load(Ordering::Acquire) {
             let now = Instant::now();
             if now >= tick {
-                tick = now + TICK;
+                tick = after(now, TICK);
                 ticks = ticks.wrapping_add(1);
                 self.tick(ticks.is_multiple_of(QUIET_TICKS));
             }
@@ -344,7 +345,7 @@ impl Loop {
             if *live >= MAX_THREADS {
                 return;
             }
-            *live += 1;
+            *live = live.saturating_add(1);
         }
         self.waiting.fetch_add(1, Ordering::AcqRel);
         let this = Arc::clone(self);
@@ -360,7 +361,7 @@ impl Loop {
 
     fn left(&self) {
         if let Ok(mut live) = lock_io(&self.live) {
-            *live -= 1;
+            *live = live.saturating_sub(1);
             self.ended.notify_all();
         }
     }
@@ -384,7 +385,7 @@ impl Loop {
                 let another = self
                     .waiting
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                        (n > 1).then(|| n - 1)
+                        (n > 1).then(|| n.saturating_sub(1))
                     });
                 if another.is_ok() {
                     return self.left();
@@ -455,7 +456,7 @@ impl Loop {
                 // The machine is short of something: not at once again.
                 Err(e) => {
                     report(format_args!("accept: {e}"));
-                    return self.at(Instant::now() + ACCEPT_AGAIN, token);
+                    return self.at(after(Instant::now(), ACCEPT_AGAIN), token);
                 }
             }
         }
@@ -467,7 +468,7 @@ impl Loop {
             events,
         ) {
             report(format_args!("listener: cannot arm: {e}"));
-            self.at(Instant::now() + ACCEPT_AGAIN, token);
+            self.at(after(Instant::now(), ACCEPT_AGAIN), token);
         }
     }
 
@@ -566,7 +567,7 @@ impl Served {
         // Its pre-authentication deadline, or idle timeout, starts now.
         let due = conn.socket().preauth_left()?;
         if let Some(due) = due.or(conn.socket().timeouts().0) {
-            event_loop.at(Instant::now() + due, token);
+            event_loop.at(after(Instant::now(), due), token);
         }
         event_loop.staff();
         Ok(())

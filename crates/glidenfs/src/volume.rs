@@ -116,7 +116,7 @@ mod shared;
 mod state_gaps;
 mod stateid;
 mod storage;
-pub(crate) use storage::require_durable;
+pub(crate) use storage::{HOST, require_durable};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -248,8 +248,9 @@ impl Shares {
     /// Pools for one volume that serves nothing else, as fixtures need.
     #[cfg(test)]
     pub(crate) fn solo() -> Self {
-        // What a 1,024 descriptor limit gives.
-        let (table, opens) = glidenfs_kernels::descriptors::plan(1024)
+        // What a 4,096 descriptor limit gives: a volume draws a quarter of the
+        // pool, and the OPEN and listing fixtures hold some 200 objects.
+        let (table, opens) = glidenfs_kernels::descriptors::plan(4096)
             .map_or((0, 0), |plan| (plan.table, plan.opens));
         Self {
             table,

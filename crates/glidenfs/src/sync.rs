@@ -244,7 +244,6 @@ pub(crate) fn poisoned(e: &impl std::fmt::Display) {
 
 /// Say that this thread serves the volume named `volume` until the answer is
 /// dropped: its locks belong to that volume.
-#[allow(unused_imports, reason = "used by fence.rs, which the batch wires")]
 pub(crate) use check::serving;
 
 /// The order, watched.
@@ -372,10 +371,8 @@ mod check {
         }
     }
 
-    #[allow(dead_code, reason = "used by fence.rs, which the batch wires")]
     pub(crate) struct Serving;
 
-    #[allow(dead_code, reason = "used by fence.rs, which the batch wires")]
     pub(crate) fn serving(_volume: usize) -> Serving {
         Serving
     }

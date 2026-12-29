@@ -31,12 +31,6 @@
 use glidenfs_wire::{status, xdr};
 
 mod add;
-// Lane ONE or LOOP rewrites it: the batch removes this.
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::disallowed_macros,
-    clippy::disallowed_methods
-)]
 mod admission;
 mod budget;
 mod buffers;
@@ -60,12 +54,6 @@ mod sync;
 mod testing;
 mod wake;
 
-// Lane ONE or LOOP rewrites it: the batch removes this.
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::disallowed_macros,
-    clippy::disallowed_methods
-)]
 mod rpc;
 mod server;
 /// Shorten the lease in this process. Fixture builds only.
@@ -99,21 +87,9 @@ pub(crate) fn invalid(what: &'static str) -> std::io::Error {
 
 mod descriptors;
 mod handover;
-// Lane ONE or LOOP rewrites it: the batch removes this.
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::disallowed_macros,
-    clippy::disallowed_methods
-)]
 mod identity;
 mod nfs;
 mod owner;
-// Lane ONE or LOOP rewrites it: the batch removes this.
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::disallowed_macros,
-    clippy::disallowed_methods
-)]
 mod pool;
 mod session;
 

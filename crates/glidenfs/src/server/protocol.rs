@@ -9,7 +9,7 @@ use std::{ffi::OsString, fmt, io, net::Ipv4Addr};
 /// name (15 characters and a comma each).
 pub(crate) const LINE_MAX: usize = 8192 + 16 * super::MOST_PEERS;
 /// The descriptors of an `ADD`: the tree and the private directory.
-pub(crate) const HANDED: usize = 2;
+pub(crate) const HANDED: usize = crate::handover::MOST;
 /// Ids of a volume when `--ids` names no count.
 const DEFAULT_IDS: u32 = 1 << 20;
 

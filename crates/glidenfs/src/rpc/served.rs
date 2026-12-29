@@ -130,7 +130,7 @@ impl Volume {
         let (held, verdict) = match kind {
             Kind::Owner => inflight::owner(gate.held, caps),
             Kind::Request => {
-                let unparked = gate.held.requests - gate.held.parked;
+                let unparked = gate.held.requests.saturating_sub(gate.held.parked);
                 let stuck = unparked >= inflight::STUCK_LEAST && {
                     let newest = gate.running.values().map(|since| since.0).max();
                     let age = newest.map_or(0, |at| millis(now.saturating_duration_since(at)));
@@ -143,7 +143,7 @@ impl Volume {
         gate.held = held;
         match verdict {
             Verdict::Run => {
-                gate.tickets += 1;
+                gate.tickets = gate.tickets.wrapping_add(1);
                 let id = gate.tickets;
                 if kind == Kind::Request {
                     gate.running.insert(id, Since(now));

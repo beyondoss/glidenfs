@@ -305,7 +305,7 @@ fn header(record: &[u8], out: &mut ReplyFrame, call: &mut crate::nfs::Call<'_>) 
         program,
         version,
         procedure,
-        args: record.len() - input.0.len(),
+        args: record.len().saturating_sub(input.0.len()),
     }))
 }
 

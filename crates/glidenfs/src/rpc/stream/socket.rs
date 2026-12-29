@@ -2,6 +2,7 @@
 //! server can read it, wait for it and close it, and only a
 //! [`super::ReplyStream`] can write it.
 use super::Transport;
+use crate::rpc::after;
 use rustix::io::ioctl_fionread;
 use rustix::net::{RecvFlags, SendAncillaryBuffer, SendFlags, recv, sendmsg};
 use std::{
@@ -65,7 +66,7 @@ impl Socket {
             read_idle,
             write_idle,
             preauth: PreAuth {
-                until: preauth.then(|| Instant::now() + PRE_AUTH),
+                until: preauth.then(|| after(Instant::now(), PRE_AUTH)),
             },
         }
     }

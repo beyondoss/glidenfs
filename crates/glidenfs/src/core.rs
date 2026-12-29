@@ -56,6 +56,9 @@ const LOCK_TRIES: u32 = 60;
 /// holder for a moment.
 const PAUSES_PER_TRY: u32 = 4;
 
+/// How often a parked operation looks at its volume's fence: whoever was to
+/// give its turn may be what panicked, and nothing wakes it for that.
+const PARK_LOOK: Duration = Duration::from_millis(100);
 /// How long a parked operation waits before it is told to retry (DELAY).
 const PARK_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -529,7 +532,11 @@ impl Core {
                 return Ok(Some(turn));
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            let wait = left.max(Duration::from_millis(100));
+            let wait = if left.is_zero() {
+                PARK_LOOK
+            } else {
+                left.min(PARK_LOOK)
+            };
             let (next, timed_out) = mail
                 .wait_timeout(&self.arrived, wait)
                 .ok_or(status::SERVERFAULT)?;

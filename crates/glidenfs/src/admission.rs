@@ -1,14 +1,17 @@
 //! Caps on connections per source address and before authentication, and the
 //! shape of the connection pool exports share. The locks cover counter updates
 //! only, never thread creation or RPCs.
-use crate::{pool::Shape, sync::lock};
+use crate::{
+    pool::Shape,
+    sync::{Rank, Ranked, lock},
+};
 use glidenfs_kernels::admission::{may_preauth_from, may_preauth_pool};
 use std::{
     collections::HashMap,
     hash::Hash,
     net::IpAddr,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -18,7 +21,7 @@ use std::{
 /// The lock covers counter updates only.
 pub(crate) struct Counted<K> {
     allow: fn(usize) -> bool,
-    held: Arc<Mutex<HashMap<K, usize>>>,
+    held: Arc<Ranked<HashMap<K, usize>>>,
     /// Acquisitions refused because the key was at its cap, counted under
     /// `name`: the limit an operator would look at.
     name: &'static str,
@@ -27,7 +30,7 @@ pub(crate) struct Counted<K> {
 
 /// One place held under a key. Dropped when the connection or context ends.
 pub(crate) struct Slot<K: Hash + Eq> {
-    held: Arc<Mutex<HashMap<K, usize>>>,
+    held: Arc<Ranked<HashMap<K, usize>>>,
     key: K,
 }
 
@@ -37,7 +40,7 @@ impl<K: Hash + Eq + Clone> Counted<K> {
         Self {
             name,
             allow,
-            held: Arc::default(),
+            held: Arc::new(Ranked::new(Rank::Shared, HashMap::new())),
             refused: crate::report::Counter::new(),
         }
     }
@@ -50,7 +53,7 @@ impl<K: Hash + Eq + Clone> Counted<K> {
             let mut held = lock(&self.held).ok()?;
             let n = held.get(key).copied().unwrap_or(0);
             if (self.allow)(n) {
-                held.insert(key.clone(), n + 1);
+                held.insert(key.clone(), n.saturating_add(1));
                 return Some(Slot {
                     held: Arc::clone(&self.held),
                     key: key.clone(),
@@ -73,7 +76,7 @@ impl<K: Hash + Eq> Drop for Slot<K> {
             return;
         };
         if let Some(n) = held.get_mut(&self.key) {
-            *n -= 1;
+            *n = n.saturating_sub(1);
             if *n == 0 {
                 held.remove(&self.key);
             }
@@ -134,7 +137,7 @@ impl PreAuth {
         let source = self.sources.acquire(&ip)?;
         self.in_pool
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                may_preauth_pool(n).then_some(n + 1)
+                may_preauth_pool(n).then_some(n.saturating_add(1))
             })
             .map_err(|n| {
                 self.refused.bump(self.full, &format_args!("{n} held"));

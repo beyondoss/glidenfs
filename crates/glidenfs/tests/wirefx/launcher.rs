@@ -209,12 +209,15 @@ fn a_panic_reopens_its_volume_and_the_others_never_notice() -> Res<()> {
     let load = Load::start(b)?;
     let mut holder = a.client(b"holder", false)?;
     let open = holder.open(BOTH, DENY_NONE, b"o", How::Create(b"f"))?;
+    let written = write_unstable(&mut holder, &open.fh, b"kept")?;
+    assert_eq!(commit(&mut holder, &open.fh)?, written);
     drop(holder);
     fault(&a.root, "panic")?;
     server.says("volume fenced")?;
     let mut back = a.client(b"holder", true)?;
     let (status, _) = reclaim(&mut back, &open.fh, (BOTH, DENY_NONE), b"o")?;
     assert_eq!(status, 0, "the open was lost: {}", server.stderr());
+    assert_eq!(found(&a.root, "f")?, b"kept", "a committed write");
     let done = load.done.load(Ordering::Acquire);
     let end = Instant::now() + WAIT;
     while load.done.load(Ordering::Acquire) <= done {

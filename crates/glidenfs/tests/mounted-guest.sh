@@ -11,8 +11,6 @@ cd "$repo"
 test=$(cargo test -p glidenfs --test mounted --no-run 2>&1 | tee /dev/stderr |
   sed -n 's/.*Executable tests\/mounted.rs (\(.*\))$/\1/p')
 test=$(realpath "$test")
-# The server's open helper: the guest has no toolchain to build it with.
-cargo build -p glidenfs-prepare
 target=$(dirname "$(dirname "$(dirname "$test")")")
 work=$(mktemp -d)
 trap 'sudo rm -rf "$work"' EXIT
@@ -22,7 +20,7 @@ sudo cp -a /usr /etc "$root"/
 for link in bin sbin lib lib64; do ln -s "usr/$link" "$root/$link"; done
 # The test finds the server, and its own scratch, where they were built.
 sudo mkdir -p "$root$target/tmp" "$root$(dirname "$test")"
-sudo cp "$target/debug/glidenfs" "$target/debug/glidenfs-prepare" "$root$target/debug/"
+sudo cp "$target/debug/glidenfs" "$root$target/debug/"
 sudo cp "$test" "$root$test"
 sudo ln -s "$test" "$root/init"
 

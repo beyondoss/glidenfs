@@ -23,6 +23,7 @@
 pub(crate) mod socket;
 
 use super::ReplyFrame;
+use crate::rpc::after;
 use crate::{
     buffers::{Buffers, Share},
     limits::{CONNECTION_REPLIES, RECORD_DEADLINE},
@@ -86,7 +87,7 @@ impl Outbox {
         let since = self.stalled?;
         let queued = self.idle.iter().flat_map(|batch| &batch.records);
         let large = queued.chain(&self.posted).find_map(|record| record.send_by);
-        [limit.map(|limit| since + limit), large]
+        [limit.map(|limit| after(since, limit)), large]
             .into_iter()
             .flatten()
             .min()
@@ -183,7 +184,8 @@ impl<T: Transport> ReplyStream<T> {
 
     /// Charge one request that is about to run elsewhere.
     pub(crate) fn start(self: &Arc<Self>) -> io::Result<Running<T>> {
-        lock_io(&self.outbox)?.running += 1;
+        let mut outbox = lock_io(&self.outbox)?;
+        outbox.running = outbox.running.saturating_add(1);
         Ok(Running {
             replies: Arc::clone(self),
             counted: true,
@@ -202,7 +204,7 @@ impl<T: Transport> ReplyStream<T> {
     /// means other connections hold the buffers, which does not wake it.
     pub(super) fn room(&self, buffers: &Buffers) -> io::Result<Room> {
         let mut outbox = lock_io(&self.outbox)?;
-        let charge = outbox.queued + outbox.running;
+        let charge = outbox.queued.saturating_add(outbox.running);
         let starved = charge != 0 && buffers.exhausted();
         outbox.reader_waits = charge >= CONNECTION_REPLIES || starved;
         Ok(match () {
@@ -230,7 +232,7 @@ impl<T: Transport> ReplyStream<T> {
     fn uncount(&self) {
         // A poisoned outbox is reported by `lock_io` and fails the reader too.
         if let Ok(mut outbox) = lock_io(&self.outbox) {
-            outbox.running -= 1;
+            outbox.running = outbox.running.saturating_sub(1);
             if outbox.reader_waits {
                 self.wake.notify();
             }
@@ -249,12 +251,12 @@ impl<T: Transport> ReplyStream<T> {
         record.mark();
         record.send_by = record
             .is_large()
-            .then(|| Instant::now() + self.large_deadline);
+            .then(|| after(Instant::now(), self.large_deadline));
         let Ok(mut outbox) = lock_io(&self.outbox) else {
             return self.fail(io::ErrorKind::Other);
         };
         if finishes {
-            outbox.running -= 1;
+            outbox.running = outbox.running.saturating_sub(1);
         }
         if self.failed.get().is_some() {
             if outbox.reader_waits {
@@ -263,7 +265,7 @@ impl<T: Transport> ReplyStream<T> {
             return;
         }
         outbox.posted.push(record);
-        outbox.queued += 1;
+        outbox.queued = outbox.queued.saturating_add(1);
         // Behind a full socket the reader takes it; with a writer at work,
         // the writer does.
         if outbox.stalled.is_some() {
@@ -310,7 +312,7 @@ impl<T: Transport> ReplyStream<T> {
             match self.write_once(&batch) {
                 Ok(0) => self.fail(io::ErrorKind::WriteZero),
                 Ok(sent) => {
-                    written.bytes += sent;
+                    written.bytes = written.bytes.saturating_add(sent);
                     self.sent(&mut batch, sent)?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -329,11 +331,11 @@ impl<T: Transport> ReplyStream<T> {
     fn write_once(&self, batch: &Batch) -> io::Result<usize> {
         let mut slices: [IoSlice<'_>; BATCH] = std::array::from_fn(|_| IoSlice::new(&[]));
         let mut skip = batch.sent;
-        let mut used = 0;
+        let mut used = 0_usize;
         for (slice, record) in slices.iter_mut().zip(&batch.records) {
             *slice = IoSlice::new(record.0.get(skip..).ok_or(io::ErrorKind::InvalidData)?);
             skip = 0;
-            used += 1;
+            used = used.saturating_add(1);
         }
         self.transport
             .write_now(slices.get(..used).ok_or(io::ErrorKind::InvalidData)?)
@@ -342,17 +344,17 @@ impl<T: Transport> ReplyStream<T> {
     /// Drop the records `bytes` more bytes completed: their leases unpin and
     /// their buffers return.
     fn sent(&self, batch: &mut Batch, bytes: usize) -> io::Result<()> {
-        batch.sent += bytes;
-        let mut done = 0;
+        batch.sent = batch.sent.saturating_add(bytes);
+        let mut done = 0_usize;
         while let Some(length) = batch.records.front().map(|r| r.0.len())
             && batch.sent >= length
         {
-            batch.sent -= length;
+            batch.sent = batch.sent.saturating_sub(length);
             batch.records.pop_front();
-            done += 1;
+            done = done.saturating_add(1);
         }
         let mut outbox = lock_io(&self.outbox)?;
-        outbox.queued -= done;
+        outbox.queued = outbox.queued.saturating_sub(done);
         if done != 0 && outbox.reader_waits {
             self.wake.notify();
         }

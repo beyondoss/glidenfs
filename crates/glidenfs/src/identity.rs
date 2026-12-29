@@ -300,15 +300,18 @@ impl Thread {
         let Some(window) = WINDOW.get() else {
             die(&"an identity switch without a window");
         };
-        let mut done = 0;
+        let mut done = 0_usize;
         for step in PLAN {
             if let Err(e) = take(*window, step, switch.wanted()) {
                 die(&format_args!("identity switch failed at {step:?}: {e}"));
             }
-            done += 1;
+            done = done.saturating_add(1);
         }
         self.record.finish(switch, done);
-        debug_assert_eq!(done, STEPS);
+        #[allow(clippy::disallowed_macros, reason = "debug_assert: debug builds only")]
+        {
+            debug_assert_eq!(done, STEPS);
+        }
     }
 }
 

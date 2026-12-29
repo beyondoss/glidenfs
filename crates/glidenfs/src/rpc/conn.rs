@@ -16,6 +16,7 @@ use super::{
     served::Volume,
     stream::{self, ReplyStream, Room, socket::Socket},
 };
+use crate::rpc::after;
 use crate::{
     buffers::Buffer,
     limits::RECORD_DEADLINE,
@@ -51,7 +52,7 @@ struct Inbox {
 
 impl Inbox {
     fn new() -> Self {
-        let spare = SPARE.with(|spare| spare.borrow_mut().take());
+        let spare = SPARE.with(|spare| spare.try_borrow_mut().ok().and_then(|mut s| s.take()));
         Self {
             bytes: spare.unwrap_or_else(|| Box::new([0; INBOX])),
             at: 0,
@@ -64,7 +65,11 @@ impl Inbox {
     }
 
     fn give_back(self) {
-        SPARE.with(|spare| spare.borrow_mut().replace(self.bytes));
+        SPARE.with(|spare| {
+            if let Ok(mut spare) = spare.try_borrow_mut() {
+                *spare = Some(self.bytes);
+            }
+        });
     }
 }
 
@@ -325,12 +330,12 @@ impl Conn {
     /// When the idle timeout, or the pre-authentication deadline, is next due.
     fn idle_by(&self, state: &State) -> Option<Instant> {
         let idle = self.socket.timeouts().0.map(|idle| {
-            let due = state.heard + idle;
+            let due = after(state.heard, idle);
             // One with requests running is looked at again, not ended.
-            due.max(Instant::now() + Duration::from_secs(1))
+            due.max(after(Instant::now(), Duration::from_secs(1)))
         });
         let preauth = self.socket.preauth_left().ok().flatten();
-        let preauth = preauth.map(|left| Instant::now() + left);
+        let preauth = preauth.map(|left| after(Instant::now(), left));
         [idle, preauth, state.partial.as_ref().map(|p| p.by)]
             .into_iter()
             .flatten()
@@ -464,7 +469,7 @@ impl Conn {
     fn retry(&self) -> io::Result<Next> {
         Ok(Next::Arm {
             read: false,
-            by: Some(Instant::now() + LOOK_AGAIN),
+            by: Some(after(Instant::now(), LOOK_AGAIN)),
         })
     }
 
@@ -484,7 +489,7 @@ impl Conn {
                     state.partial.insert(Partial {
                         record,
                         assembler: Assembler::new(unauthenticated),
-                        by: Instant::now() + RECORD_DEADLINE,
+                        by: after(Instant::now(), RECORD_DEADLINE),
                         wants_large: false,
                     })
                 }
@@ -497,9 +502,10 @@ impl Conn {
                     let unread = inbox.unread();
                     let n = unread.len().min(space.len());
                     if let (Some(to), Some(from)) = (space.get_mut(..n), unread.get(..n)) {
+                        #[allow(clippy::disallowed_methods, reason = "both are n long")]
                         to.copy_from_slice(from);
                     }
-                    inbox.at += n;
+                    inbox.at = inbox.at.saturating_add(n);
                     if inbox.unread().is_empty()
                         && let Some(inbox) = state.inbox.take()
                     {
@@ -524,7 +530,7 @@ impl Conn {
             let step = match step {
                 Step::Large if partial.record.enlarge(self.replies.share()) => {
                     partial.wants_large = false;
-                    partial.by = Instant::now() + RECORD_DEADLINE;
+                    partial.by = after(Instant::now(), RECORD_DEADLINE);
                     partial.assembler.fit(&mut partial.record)?
                 }
                 Step::Large => {

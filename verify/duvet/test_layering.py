@@ -19,11 +19,12 @@ LEAVES = {
 KNOT = {"core", "export", "nfs", "owner", "rpc", "session", "volume"}
 # Bottom up: a module may name the leaves and what is listed for it.
 ALLOWED = {
+    "add": {"handover", "server", "volume"},
     "descriptors": set(),
     "handover": set(),
     "pool": set(),
     "admission": {"pool"},
-    "core": {"session", "volume"},
+    "core": {"rpc", "session", "volume"},
     "volume": {"core", "handover", "owner", "pool", "session"},
     "session": {"core", "export", "owner", "rpc"},
     "nfs": {"core", "export", "session", "volume"},
@@ -31,7 +32,6 @@ ALLOWED = {
     "export": {"core", "owner", "rpc", "volume"},
     "owner": {"core", "export", "rpc", "session", "volume"},
     "server": {"admission", "descriptors", "export", "handover", "pool", "rpc", "volume"},
-    "supervisor": {"descriptors", "handover", "server"},
 }
 TEST_MODULE = re.compile(
     r"#\[cfg\((?:test|all\(test[^\]]*)\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([a-z]+\))?\s+)?mod\s+(\w+)\s*;"

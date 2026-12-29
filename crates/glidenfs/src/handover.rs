@@ -10,8 +10,8 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
-/// The most descriptors one message carries: a volume's two mounts.
-const MOST: usize = crate::server::protocol::HANDED;
+/// The most descriptors one message carries: the two mounts of an `ADD`.
+pub(crate) const MOST: usize = 2;
 
 /// One message: `payload` with `fds`.
 pub(crate) fn send(socket: impl AsFd, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {

@@ -4,6 +4,7 @@
 //! (onep/privilege.md, design: real file owners, section 4.2). It is done on
 //! the main thread before any other is made, so every thread inherits it.
 use crate::identity::{KEPT, RAISED, act_as_owners};
+use crate::volume::HOST;
 use glidenfs_kernels::identity::Window;
 use nix::sched::{CloneFlags, unshare};
 use rustix::mount::{
@@ -68,6 +69,10 @@ const CLONE_NEW: libc::c_int = libc::CLONE_NEWNS
     | libc::CLONE_NEWPID
     | libc::CLONE_NEWNET;
 
+/// Where the empty root is made: a directory every Linux has, and none of
+/// those bound into it. The mount is in a namespace of the server's own and
+/// hides nothing from the host.
+const EMPTY: &str = "/tmp";
 #[cfg(target_arch = "x86_64")]
 const AUDIT_ARCH: u32 = 0xc000_003e;
 #[cfg(target_arch = "aarch64")]
@@ -80,12 +85,6 @@ const NR_AT: u32 = 0;
 const ARCH_AT: u32 = 4;
 const FIRST_ARGUMENT_AT: u32 = 16;
 
-/// Where the empty root is made: a directory every Linux has, and none of
-/// those bound into it. The mount is in a namespace of the server's own and
-/// hides nothing from the host.
-const EMPTY: &str = "/tmp";
-/// Where the empty root has what it keeps of the host.
-pub(crate) const HOST: &str = "/host";
 /// What the durability check of a volume reads (`volume::storage`): device
 /// names and ext4 options.
 const KEPT_OF_HOST: [&str; 2] = ["/sys/dev/block", "/proc/fs/ext4"];

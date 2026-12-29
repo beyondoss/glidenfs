@@ -1706,3 +1706,44 @@ fn a_record_that_arrives_byte_by_byte_is_answered() -> Result<()> {
         Ok(())
     })
 }
+
+/// A request parked behind another's turn leaves when its volume is fenced
+/// (ARCHITECTURE, "A panic ends one volume"): whoever was to give the turn may
+/// be what panicked, so it does not wait out its park.
+#[test]
+fn a_fenced_volumes_parked_request_does_not_wait_out_its_park() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("big"), b"before..")?;
+    let session = session_with(&f, 4, 8192)?;
+    let (entered, release) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let _slow = seam::arm_slow(f.export.client_of(session)?, None, &entered, &release);
+    let _release = release.opens_on_drop();
+    let request = |slot: u32, op: &[u32]| -> Result<Output> {
+        let [root, v000, name] = file(b"big");
+        let mut x = f.steps(session, 1, &[&root, &v000, &name, op])?;
+        x.patch(36, slot)?;
+        x.patch(40, slot.max(1))?;
+        Ok(x)
+    };
+    let write = request(0, &write_words(&[0x6166_7465]))?;
+    let read = request(1, &[25, 0, 0, 0, 0, 0, 0, 8])?;
+    let fence = &f.export.fence;
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| fence.run("compound", || f.dispatch(&write).map(drop)));
+        assert!(entered.wait(WAIT), "the slow write never ran");
+        let reader = scope.spawn(|| fence.run("compound", || f.dispatch(&read).map(drop)));
+        // Long enough for the READ to have parked behind the held WRITE.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!reader.is_finished(), "the READ did not park");
+        let tripped = std::time::Instant::now();
+        fence.trip(&"planted");
+        let answered = reader.join().map(|reply| reply.is_some());
+        let took = tripped.elapsed();
+        release.open();
+        let written = writer.join().map(|reply| reply.is_some());
+        assert!(matches!(answered, Ok(false)), "a fenced READ was answered");
+        assert!(matches!(written, Ok(false)), "a fenced WRITE was answered");
+        assert!(took < std::time::Duration::from_secs(2), "waited {took:?}");
+    });
+    Ok(())
+}

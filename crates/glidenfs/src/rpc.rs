@@ -198,8 +198,14 @@ impl<T: Transport> Write for Records<'_, T> {
     }
 }
 
+/// `span` after `from`; `from` itself, which is already due, if the clock
+/// cannot say.
+pub(crate) fn after(from: std::time::Instant, span: std::time::Duration) -> std::time::Instant {
+    from.checked_add(span).unwrap_or(from)
+}
+
 pub(crate) fn send(out: &mut Output, socket: &mut impl Write) -> io::Result<()> {
-    let len = u32::try_from(out.0.len() - 4)
+    let len = u32::try_from(out.0.len().saturating_sub(4))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     out.patch(0, LAST | len)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;

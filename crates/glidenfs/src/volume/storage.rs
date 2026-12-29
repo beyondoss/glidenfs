@@ -9,6 +9,9 @@ const TMPFS: u64 = 0x0102_1994;
 const RAMFS: u64 = 0x8584_58f6;
 const EXT4: u64 = 0xef53;
 
+/// Where the server's empty root has what it keeps of the host.
+pub(crate) const HOST: &str = "/host";
+
 /// Why a backing store cannot persist an acknowledged write.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NotDurable {
@@ -72,7 +75,7 @@ fn ordered(options: &str) -> Result<(), NotDurable> {
 /// an ext4 was mounted with.
 fn host() -> &'static str {
     if crate::identity::confined() {
-        crate::server::HOST
+        HOST
     } else {
         ""
     }
