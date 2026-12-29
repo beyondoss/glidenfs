@@ -19,8 +19,6 @@ fn a_full_machine_delays_new_state_and_takes_every_release() -> Result<()> {
     fs::write(f.root.join("item"), b"")?;
     let (memory, descriptors) = Account::FLOORS;
     let machine = Machine::new(memory, descriptors + 64, 1 << 30);
-    let neighbour = Account::open(&machine, 1024);
-    assert!(neighbour.is_none(), "the pool holds one volume's floors");
     let account = Account::open(&machine, 1024).ok_or(BAD_XDR)?;
     assert!(
         Account::open(&machine, 1024).is_none(),

@@ -2,13 +2,11 @@ model: lock-states-capped
 red: opens, lock states and ranges inside their caps
 --- a/crates/state/src/holding/lock.rs
 +++ b/crates/state/src/holding/lock.rs
-@@ -247,8 +247,7 @@
-             return Next::fail(Status::ServerFault);
-         }
-         let weight = Holding::<T>::weight_of(&target.owner);
--        let states =
--            !new || self.tally.locks < self.limits.lock_states && self.states.fits(&who, 1, weight);
-+        let states = !new || self.states.fits(&who, 1, weight);
-         let ranges = change.fits(self, &who);
-         if !states || !ranges {
-             let (room, table) = if states {
+@@ -320,7 +320,6 @@
+         let grows = self.growth.memory;
+         let states = !new
+             || grows
+-                && self.tally.locks < self.limits.lock_states
+                 && self.states.fits(&who, 1, weight);
+         // Only a LOCK asks: an unlock that cuts a range in two is never refused
+         // for the machine's sake.
