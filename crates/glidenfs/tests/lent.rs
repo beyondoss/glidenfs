@@ -8,6 +8,8 @@
 mod churn;
 #[path = "client/counts.rs"]
 mod counts;
+#[path = "client/served.rs"]
+mod served;
 #[path = "lent/crashed.rs"]
 mod crashed;
 #[path = "lent/crossed.rs"]

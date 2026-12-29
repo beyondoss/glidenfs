@@ -61,6 +61,11 @@ harness = false
 name = "lent"
 harness = false
 
+# Random file programs on a real mount, against a plain folder.
+[[test]]
+name = "programs"
+harness = false
+
 [[bench]]
 name = "compound"
 harness = false
