@@ -129,7 +129,7 @@ pub open spec fn wf(t: Tenancy) -> bool {
     &&& t.trips <= REOPENS + 1
     &&& (t.phase is Opening || t.phase is Serving || t.phase is Reopening ==> t.trips <= REOPENS)
     &&& (t.phase is Serving ==> t.served && !t.stop_asked)
-    &&& (t.phase is Stopped ==> !t.stop_asked)
+    &&& (t.phase is Stopped || t.phase is Down ==> !t.stop_asked)
 }
 
 /// Steps left until a volume asked to stop has stopped.

@@ -29,6 +29,8 @@ fn a_full_machine_delays_new_state_and_takes_every_release() -> Result<()> {
     let mut limits = export.volume.limits();
     limits.lease = crate::lease::lease_units();
     limits.sessions.bytes = crate::export::REPLAY_BYTES;
+    // The memory is what runs out, not the fixture's small table of opens.
+    limits.opens = OWNERS;
     let seed = export.volume.change_seed();
     export.core = crate::core::Core::new(limits, None, &[], seed, [0; 32])?;
     export.core.root(export.volume.root_entry()?)?;
