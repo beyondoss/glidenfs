@@ -1,21 +1,19 @@
-//! The lines of the control socket, both ways. A volume is named `ADDRESS
-//! PORT`, as two may share a port.
+//! The messages of the control socket, both ways: each is one line of words,
+//! without a newline. A volume is named `ADDRESS PORT`, as two may share a port.
 use super::usage;
 use crate::volume::Token;
 use glidenfs_kernels::{identity::Window, tenancy::End};
 use std::{ffi::OsString, fmt, io, net::Ipv4Addr};
 
-/// The longest line: a path and the settings, and a grant of every peer it may
-/// name (15 characters and a comma each).
-pub(crate) const LINE_MAX: usize = 8192 + 16 * super::MOST_PEERS;
-/// The descriptors of an `ADD`: the tree and the private directory.
-pub(crate) const HANDED: usize = crate::handover::MOST;
+/// The longest command: a path and the settings, and a grant of every peer it
+/// may name (15 characters and a comma each).
+pub(crate) const COMMAND_MAX: usize = 8192 + 16 * super::MOST_PEERS;
 /// Ids of a volume when `--ids` names no count.
 const DEFAULT_IDS: u32 = 1 << 20;
 
 pub(crate) type Name = (Ipv4Addr, u16);
 
-/// One line of a client of the control socket.
+/// One command of a client of the control socket.
 pub(crate) enum Line {
     Stop(Name),
     /// The launcher's own listening socket for the next `ADD` of this name,
@@ -76,9 +74,13 @@ impl Add {
 }
 
 impl Line {
-    /// The line, without its newline.
+    /// The words of one message.
     pub(crate) fn parse(line: &[u8]) -> io::Result<Self> {
         let text = std::str::from_utf8(line).map_err(io::Error::other)?;
+        // One command is one message: nothing here ends or joins lines.
+        if text.contains('\n') {
+            return Err(usage());
+        }
         let two = |rest: &str| name(&mut rest.split(' ')).filter(|_| rest.split(' ').count() == 2);
         match text.split_once(' ') {
             Some(("STOP", rest)) => two(rest).map(Self::Stop),
@@ -119,8 +121,21 @@ pub(crate) enum Refusal {
     Listen,
 }
 
-/// One line the server says.
+/// Why a message was not taken as a command.
+#[derive(Clone, Copy)]
+pub(crate) enum Unread {
+    /// Longer than any command.
+    Truncated,
+    /// Not as many descriptors as its command takes, or more than were read.
+    Descriptors,
+    /// Not a command.
+    Invalid,
+}
+
+/// One message the server says.
 pub(crate) enum Said {
+    /// To the sender alone: its message named nothing that can be answered.
+    Unread(Unread),
     Ready(Name),
     /// To a client that connects: the volume is served.
     Serving(Name),
@@ -136,6 +151,14 @@ pub(crate) enum Said {
 impl fmt::Display for Said {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::Unread(why) => {
+                let why = match why {
+                    Unread::Truncated => "truncated",
+                    Unread::Descriptors => "descriptors",
+                    Unread::Invalid => "invalid",
+                };
+                write!(f, "REFUSED MESSAGE {why}")
+            }
             Self::Ready((a, p)) => write!(f, "READY {a} {p}"),
             Self::Serving((a, p)) => write!(f, "SERVING {a} {p}"),
             Self::Down((a, p)) => write!(f, "DOWN {a} {p}"),

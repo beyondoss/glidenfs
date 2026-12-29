@@ -1,24 +1,21 @@
 //! The event loop: one `epoll` set for every connection and listener of every
-//! volume, the threads that serve it, and one timer thread.
+//! volume, the threads that wait in it, and one timer thread.
 //!
-//! One idle thread waits on the set ([`idle`]). A thread that wakes takes one
-//! thing, hands the wait to another and, before it works, sees that one is
-//! idle: threads are made on demand, at most [`MAX_THREADS`], and all but one
-//! leave when not needed. A connection holds no thread. Sockets are armed
+//! A thread that wakes takes one thing and, before it works, sees that another
+//! waits: threads are made on demand, at most [`MAX_THREADS`], and all but one
+//! leave after a quiet second. A connection holds no thread. Sockets are armed
 //! one-shot; whatever else wants a connection looked at (a callback, room in
 //! its budget, a deadline, a stop) puts its name in a queue the same threads
 //! serve.
-mod idle;
-
 use super::{
-    conn::{Conn, Member},
+    conn::{CarriedConn, Conn, Member},
     served::Volume,
     stream::socket::Socket,
 };
 use crate::rpc::after;
 use crate::{
     export::Export,
-    limits::{MAX_THREADS, PARKED_QUIET, RESERVED_THREADS, WORKER_QUIET},
+    limits::{MAX_THREADS, RESERVED_THREADS, WORKER_QUIET},
     report::{die, report},
     sync::{Rank, Ranked, lock_io},
 };
@@ -55,6 +52,8 @@ const QUIT: u64 = 1;
 const FIRST_TOKEN: u64 = 2;
 /// How long a listener short of descriptors waits before it accepts again.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+/// How often a pause looks whether what was running has ended.
+const STILL_LOOK: Duration = Duration::from_micros(200);
 /// How often leases are looked at.
 const TICK: Duration = Duration::from_secs(1);
 /// A volume with no connection has its leases looked at every this many ticks.
@@ -96,8 +95,6 @@ pub(crate) struct Loop {
     tokens: AtomicU64,
     /// Threads in, or on their way to, the wait.
     waiting: AtomicUsize,
-    /// Which of those waits on the set, and the others.
-    idle: idle::Idle,
     live: Ranked<usize>,
     ended: Condvar,
     timers: Ranked<Timers>,
@@ -106,6 +103,10 @@ pub(crate) struct Loop {
     volumes: Ranked<Vec<Weak<Volume>>>,
     /// Requests in flight, over all volumes.
     requests: AtomicUsize,
+    /// Stopped at record boundaries: nothing is taken (`server/takeover`).
+    paused: AtomicBool,
+    /// Threads that are taking something now.
+    taking: AtomicUsize,
 }
 
 impl Loop {
@@ -130,7 +131,6 @@ impl Loop {
             entries: Ranked::vital(Rank::Shared, HashMap::new()),
             tokens: AtomicU64::new(FIRST_TOKEN),
             waiting: AtomicUsize::new(0),
-            idle: idle::Idle::new(),
             live: Ranked::vital(Rank::Shared, 0),
             ended: Condvar::new(),
             timers: Ranked::vital(Rank::Shared, Timers::default()),
@@ -138,6 +138,8 @@ impl Loop {
             timer: Ranked::vital(Rank::Shared, None),
             volumes: Ranked::vital(Rank::Shared, Vec::new()),
             requests: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
+            taking: AtomicUsize::new(0),
         });
         let timer = Arc::clone(&this);
         let timer = thread::Builder::new()
@@ -192,6 +194,43 @@ impl Loop {
         Ok(listening)
     }
 
+    /// Take nothing more: what is woken from now is dropped, and
+    /// [`Loop::resume`] looks at everything again. What runs goes on.
+    pub(crate) fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether nothing is being taken, within `limit` of [`Loop::pause`]: no
+    /// request runs and every connection is between records.
+    pub(crate) fn still_within(&self, limit: Duration) -> bool {
+        let by = after(Instant::now(), limit);
+        loop {
+            if self.taking.load(Ordering::SeqCst) == 0 {
+                return true;
+            }
+            if Instant::now() >= by {
+                return false;
+            }
+            thread::sleep(STILL_LOOK);
+        }
+    }
+
+    pub(super) fn paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// Take everything again. A dropped wakeup left its socket disarmed, so
+    /// every connection and listener is looked at.
+    pub(crate) fn resume(self: &Arc<Self>) {
+        self.paused.store(false, Ordering::SeqCst);
+        let tokens: Vec<u64> = lock_io(&self.entries)
+            .map_or_else(|_| Vec::new(), |entries| entries.keys().copied().collect());
+        for token in tokens {
+            self.wake(token);
+        }
+        self.staff();
+    }
+
     /// End every thread once it has finished what it took, waiting at most
     /// `limit`. Close the volumes first: what is still open is dropped as it
     /// is, unless a thread is still at work on it.
@@ -236,6 +275,12 @@ impl Loop {
 
     pub(super) fn full(&self) -> bool {
         self.requests.load(Ordering::Relaxed) >= MAX_THREADS - RESERVED_THREADS
+    }
+
+    /// Whether requests hold so many threads that each volume starts few.
+    pub(super) fn short(&self) -> bool {
+        let taken = self.requests.load(Ordering::Relaxed);
+        glidenfs_kernels::inflight::short(taken, MAX_THREADS - RESERVED_THREADS)
     }
 
     pub(super) fn took(&self) {
@@ -381,29 +426,13 @@ impl Loop {
         }
     }
 
-    /// Whether an idle thread may leave: all but the last do. One step, so
-    /// that two which give up together leave one.
-    fn spare(&self) -> bool {
-        self.waiting
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n > 1).then(|| n.saturating_sub(1))
-            })
-            .is_ok()
-    }
-
     /// A thread's life: it is counted in `waiting` here.
     fn work(self: Arc<Self>) {
         let quiet = Timespec::try_from(WORKER_QUIET).ok();
         while !self.quit.load(Ordering::Acquire) {
-            if !self.idle.lead(PARKED_QUIET, || self.spare()) {
-                return self.left();
-            }
             let mut events = [MaybeUninit::<epoll::Event>::uninit(); 1];
-            let waited = epoll::wait(&self.epoll, &mut events, quiet.as_ref())
-                .map(|(got, _)| got.first().map(|e| (e.data.u64(), e.flags)));
-            self.idle.pass();
-            let event = match waited {
-                Ok(event) => event,
+            let event = match epoll::wait(&self.epoll, &mut events, quiet.as_ref()) {
+                Ok((got, _)) => got.first().map(|e| (e.data.u64(), e.flags)),
                 Err(Errno::INTR) => continue,
                 Err(e) => {
                     report(format_args!("event loop: {e}"));
@@ -411,7 +440,14 @@ impl Loop {
                 }
             };
             let Some((token, flags)) = event else {
-                if self.spare() {
+                // Quiet: all but the last leave. One step, so that two which
+                // give up together leave one.
+                let another = self
+                    .waiting
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        (n > 1).then(|| n.saturating_sub(1))
+                    });
+                if another.is_ok() {
                     return self.left();
                 }
                 continue;
@@ -427,9 +463,17 @@ impl Loop {
             let writable = token != QUEUE && flags.contains(EventFlags::OUT);
             self.waiting.fetch_sub(1, Ordering::AcqRel);
             self.staff();
-            if catch_unwind(AssertUnwindSafe(|| self.take(ready, writable))).is_err() {
+            // Counted before the pause is read: whoever pauses and then
+            // finds none taking has nothing running behind it.
+            self.taking.fetch_add(1, Ordering::SeqCst);
+            if self.paused() {
+                if let Ready::Tick(volume) = ready {
+                    volume.ticked();
+                }
+            } else if catch_unwind(AssertUnwindSafe(|| self.take(ready, writable))).is_err() {
                 report(format_args!("event loop: a panic outside any request"));
             }
+            self.taking.fetch_sub(1, Ordering::SeqCst);
             self.waiting.fetch_add(1, Ordering::AcqRel);
         }
         self.waiting.fetch_sub(1, Ordering::AcqRel);
@@ -546,7 +590,7 @@ impl Served {
         principal: Option<Arc<Principal>>,
         held: Box<dyn Any + Send + Sync>,
     ) -> io::Result<()> {
-        self.join(socket, principal, held, false)
+        self.join(socket, principal, held, false, None)
     }
 
     /// Answer a refused peer's calls with why, until it closes or the deadline
@@ -556,7 +600,38 @@ impl Served {
         socket: Arc<Socket>,
         held: Box<dyn Any + Send + Sync>,
     ) -> io::Result<()> {
-        self.join(socket, None, held, true)
+        self.join(socket, None, held, true, None)
+    }
+
+    /// Serve a connection another instance served, from where it left it.
+    /// The loop is paused: nothing of it is read before [`Loop::resume`].
+    pub(crate) fn adopt(
+        &self,
+        socket: Arc<Socket>,
+        held: Box<dyn Any + Send + Sync>,
+        carried: CarriedConn,
+    ) -> io::Result<()> {
+        self.join(socket, None, held, false, Some(carried))
+    }
+
+    /// The connections of this volume, as a successor takes them up. The loop
+    /// is paused and still. A connection that is ending, and one that only is
+    /// told why it is refused, is not among them.
+    pub(crate) fn carry(&self) -> io::Result<Vec<(Arc<Socket>, CarriedConn)>> {
+        let entries: Vec<Entry> = lock_io(&self.0.event_loop.entries)?
+            .values()
+            .cloned()
+            .collect();
+        let mut carried = Vec::new();
+        for entry in entries {
+            if let Entry::Conn(conn) = entry
+                && conn.of(&self.0)
+                && let Some(state) = conn.carry()?
+            {
+                carried.push((conn.shared_socket(), state));
+            }
+        }
+        Ok(carried)
     }
 
     fn join(
@@ -565,6 +640,7 @@ impl Served {
         principal: Option<Arc<Principal>>,
         held: Box<dyn Any + Send + Sync>,
         denied: bool,
+        carried: Option<CarriedConn>,
     ) -> io::Result<()> {
         let volume = &self.0;
         let event_loop = &volume.event_loop;
@@ -583,6 +659,9 @@ impl Served {
         let mut conn = Conn::new(member, socket, denied)?;
         if let Some(conn) = Arc::get_mut(&mut conn) {
             conn.attach(principal);
+            if let Some(carried) = carried {
+                conn.restore(carried)?;
+            }
         }
         lock_io(&event_loop.entries)?.insert(token, Entry::Conn(Arc::clone(&conn)));
         let added = epoll::add(

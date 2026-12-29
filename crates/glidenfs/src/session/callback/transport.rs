@@ -46,10 +46,82 @@ struct Link {
     recall: Option<recall::Outstanding>,
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 enum Probe {
     Down,
     Pending(u32, Reply),
     Up,
+}
+
+/// One connection's part of the callback paths, as the next instance takes it
+/// up: an outstanding call keeps its XID, so its reply is still matched.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CarriedLinks {
+    xid: u32,
+    links: Vec<CarriedLink>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CarriedLink {
+    session: SessionId,
+    epoch: Option<u64>,
+    state: Probe,
+    recall: Option<recall::Outstanding>,
+}
+
+impl Links {
+    pub(crate) fn carry(&self) -> CarriedLinks {
+        let live = self.peers.iter().filter(|l| l.channel.strong_count() != 0);
+        CarriedLinks {
+            xid: self.xid,
+            links: live
+                .map(|l| CarriedLink {
+                    session: l.session,
+                    epoch: l.epoch,
+                    state: l.state,
+                    recall: l.recall,
+                })
+                .collect(),
+        }
+    }
+
+    /// Take `carried` up over the channels already made, without probing a
+    /// path that was up.
+    pub(crate) fn restore(
+        &mut self,
+        carried: CarriedLinks,
+        table: &Backchannels,
+    ) -> io::Result<()> {
+        self.xid = carried.xid;
+        for carried in carried.links {
+            let Some(channel) = table.get(carried.session) else {
+                continue;
+            };
+            let signal = self.signal.get_or_insert_with(|| {
+                Arc::new(Signal {
+                    wake: Arc::clone(&self.wake),
+                    // Its first turn sends what waits.
+                    dirty: AtomicBool::new(true),
+                })
+            });
+            let mut routes =
+                lock(&channel.routes).map_err(|_| io::Error::other("a callback path is broken"))?;
+            routes.peers.push(Arc::downgrade(signal));
+            if matches!(carried.state, Probe::Up) && carried.epoch == Some(routes.epoch) {
+                routes.confirmed = routes.confirmed.saturating_add(1);
+                channel.paths.fetch_add(1, Ordering::AcqRel);
+            }
+            self.peers.push(Link {
+                session: carried.session,
+                channel: Arc::downgrade(&channel),
+                signal: Arc::downgrade(signal),
+                epoch: carried.epoch,
+                state: carried.state,
+                recall: carried.recall,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Link {

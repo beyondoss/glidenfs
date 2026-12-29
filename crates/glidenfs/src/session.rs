@@ -50,6 +50,29 @@ pub(crate) fn test_principal() -> Principal {
     Principal::Peer(0)
 }
 
+/// One connection's associations, as the next instance takes them up.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CarriedBindings {
+    conn: u64,
+    fore: Vec<SessionId>,
+    back: callback::CarriedLinks,
+    owner: Option<u128>,
+    owner_calls: bool,
+}
+
+/// The connection names given out; the next instance goes on from here.
+static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
+
+/// The next connection name.
+pub(crate) fn next_conn() -> u64 {
+    NEXT_CONN.load(Ordering::Relaxed)
+}
+
+/// Give out no name below `next`.
+pub(crate) fn name_conns_from(next: u64) {
+    NEXT_CONN.fetch_max(next, Ordering::Relaxed);
+}
+
 /// What one connection is associated with.
 #[cfg_attr(not(test), derive(Default))]
 pub(crate) struct Bindings {
@@ -86,9 +109,8 @@ impl Default for Bindings {
 
 impl Bindings {
     pub(crate) fn conn(&mut self) -> Conn {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         if self.conn == 0 {
-            self.conn = NEXT.fetch_add(1, Ordering::Relaxed);
+            self.conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
         }
         Conn(self.conn)
     }
@@ -96,6 +118,31 @@ impl Bindings {
     /// The connection's name, if it ever had one.
     pub(crate) fn named(&self) -> Option<Conn> {
         (self.conn != 0).then_some(Conn(self.conn))
+    }
+
+    pub(crate) fn carry(&self) -> CarriedBindings {
+        CarriedBindings {
+            conn: self.conn,
+            fore: self.fore.clone(),
+            back: self.back.carry(),
+            owner: self.owner.map(|owner| owner.0),
+            owner_calls: self.owner_calls,
+        }
+    }
+
+    /// The connection's owners are still to be told of it
+    /// ([`Ownership::returned`](crate::owner::Ownership::returned)), once
+    /// nothing of the connection is locked.
+    pub(crate) fn restore(
+        &mut self,
+        carried: CarriedBindings,
+        export: &Export,
+    ) -> std::io::Result<()> {
+        self.conn = carried.conn;
+        self.fore = carried.fore;
+        self.owner = carried.owner.map(glidenfs_kernels::ownership::OwnerId);
+        self.owner_calls = carried.owner_calls;
+        self.back.restore(carried.back, &export.core.backchannels)
     }
 
     pub(crate) fn attach(&mut self, session: SessionId) {

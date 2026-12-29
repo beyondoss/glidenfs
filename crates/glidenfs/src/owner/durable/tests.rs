@@ -102,6 +102,7 @@ fn a_write_out_that_fails_for_another_owner_still_fails_its_own_sync() -> Result
     assert!(second.is_err(), "the first stays, so nothing is free");
     // What its sync does first; the mark after it is on the failed disk too.
     let files = owners.touched_by(OwnerId(1)).map_err(|_| IO)?;
+    let files: Vec<_> = files.into_iter().map(|(_, file)| file).collect();
     assert!(touched::write_out(&files).is_err(), "the sync is told");
     Ok(())
 }

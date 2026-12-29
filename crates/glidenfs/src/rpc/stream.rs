@@ -40,6 +40,14 @@ use std::{
 /// Records one vectored write takes.
 const BATCH: usize = 32;
 
+/// What was queued and not yet sent, as the next instance sends it.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct CarriedStream {
+    records: Vec<Vec<u8>>,
+    /// Bytes of the first that have left.
+    sent: usize,
+}
+
 /// What a [`ReplyStream`] writes to.
 pub(crate) trait Transport: Send + Sync {
     /// Write what is taken without waiting; `WouldBlock` if nothing is.
@@ -170,6 +178,48 @@ impl<T: Transport> ReplyStream<T> {
     /// Close both directions, after the last send.
     pub(crate) fn close(&self) {
         self.transport.shutdown();
+    }
+
+    /// What is queued. Nothing runs and nobody writes: the loop is still.
+    pub(crate) fn carry(&self) -> io::Result<CarriedStream> {
+        let outbox = lock_io(&self.outbox)?;
+        let Some(batch) = outbox.idle.as_ref().filter(|_| outbox.running == 0) else {
+            return Err(io::Error::other("a connection is still being written"));
+        };
+        let records = batch.records.iter().chain(&outbox.posted);
+        Ok(CarriedStream {
+            records: records.map(|r| r.0.clone()).collect(),
+            sent: batch.sent,
+        })
+    }
+
+    /// Queue what [`ReplyStream::carry`] took, as a stalled stream: the socket
+    /// is armed for room, and what had left is not sent again.
+    pub(crate) fn restore(&self, carried: CarriedStream, buffers: &Arc<Buffers>) -> io::Result<()> {
+        if carried.records.is_empty() {
+            return Ok(());
+        }
+        let mut batch = Batch {
+            records: VecDeque::new(),
+            sent: carried.sent,
+        };
+        for bytes in carried.records {
+            let mut frame = ReplyFrame::new(buffers.take());
+            if bytes.len() > crate::limits::SMALL_RECORD {
+                if !frame.enlarge(&self.share) {
+                    return Err(io::Error::other("no large buffer for a carried reply"));
+                }
+                frame.send_by = Some(after(Instant::now(), self.large_deadline));
+            }
+            frame.0.clear();
+            frame.0.extend_from_slice(&bytes);
+            batch.records.push_back(frame);
+        }
+        let mut outbox = lock_io(&self.outbox)?;
+        outbox.queued = batch.records.len();
+        outbox.stalled = Some(Instant::now());
+        outbox.idle = Some(batch);
+        Ok(())
     }
 
     /// What wakes the reader, for callbacks to share.

@@ -59,17 +59,20 @@ impl Disks {
         run(curl.arg(format!("{}{path}", self.api)))
     }
 
-    /// The block device of `name`, if the disk is attached.
-    pub(crate) fn attached(&self, name: &str) -> io::Result<Option<String>> {
+    /// GlideFS's entry for `name`, if it has one.
+    fn export(&self, name: &str) -> io::Result<Option<serde_json::Value>> {
         let all: serde_json::Value =
             serde_json::from_str(&self.call("GET", "/api/exports", None)?)
                 .map_err(io::Error::other)?;
         let exports = all.get("exports").and_then(serde_json::Value::as_array);
-        let device = exports.into_iter().flatten().find_map(|e| {
-            (e.get("name")?.as_str()? == name)
-                .then(|| e.get("device")?.as_str().map(str::to_owned))?
-        });
-        Ok(device)
+        let named = |e: &&serde_json::Value| e.get("name").and_then(|n| n.as_str()) == Some(name);
+        Ok(exports.into_iter().flatten().find(named).cloned())
+    }
+
+    /// The block device of `name`, if the disk is attached.
+    pub(crate) fn attached(&self, name: &str) -> io::Result<Option<String>> {
+        let device = |e: serde_json::Value| Some(e.get("device")?.as_str()?.to_owned());
+        Ok(self.export(name)?.and_then(device))
     }
 
     /// Mount the attached disk of `name` on `root`, if it is not.
@@ -117,7 +120,9 @@ impl Disks {
             run(Command::new("umount").arg(&spec.root))?;
         }
         gates.pass("umounted", &spec.name);
-        if self.attached(&spec.name)?.is_none() {
+        // Released only once GlideFS has no export: a removal that did not
+        // finish leaves one with no device, and is asked again.
+        if self.export(&spec.name)?.is_none() {
             return Ok(());
         }
         let export = format!("/api/exports/{}", spec.name);
@@ -134,7 +139,9 @@ impl Disks {
             Ok(_) => Ok(()),
             Err(e) => {
                 // Left as it was: attached and mounted.
-                self.mount(&spec.name, &spec.root)?;
+                if let Err(m) = self.mount(&spec.name, &spec.root) {
+                    return Err(io::Error::other(format!("{e}; not mounted again: {m}")));
+                }
                 Err(e)
             }
         }

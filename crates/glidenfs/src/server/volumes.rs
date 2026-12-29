@@ -39,6 +39,9 @@ const MOST_WAITING: usize = 1024;
 /// repeated `STOP`.
 const REMEMBERED: usize = 4096;
 
+mod takeover;
+pub(super) use takeover::CarriedVolumes;
+
 /// What a volume's threads tell the owner of [`Volumes`].
 pub(super) enum Done {
     Opened(Name, u64, io::Result<Box<Opened>>),
@@ -228,7 +231,7 @@ impl Volumes {
         }
     }
 
-    /// One line of a client, with the descriptors sent with it.
+    /// One command of a client, with the descriptors sent with it.
     pub(super) fn command(&mut self, line: Line, fds: Vec<OwnedFd>) {
         match line {
             Line::Stop(name) => self.stop(name),
@@ -486,7 +489,14 @@ impl Volumes {
 
     /// An instance was opened, or was not.
     fn opened(&mut self, name: Name, opened: io::Result<Box<Opened>>) {
-        match opened.and_then(|opened| self.serve(name, *opened)) {
+        let served = opened.and_then(|opened| {
+            let export = Arc::clone(&opened.export);
+            // Starts State's clock, so grace runs from here.
+            self.serve(name, *opened)?;
+            export.core.tick();
+            Ok(())
+        });
+        match served {
             Ok(()) => {
                 if let Some(entry) = self.entries.get_mut(&name) {
                     // Its records are gone: what its clients write is kept.
@@ -534,14 +544,13 @@ impl Volumes {
         let instance = entry.instance;
         let mail = self.mail.clone();
         export.fence.name(name.1);
-        // Starts State's clock, so grace runs from here.
-        export.core.tick();
         let served = self.event_loop.serve(
             Arc::clone(&export),
             Box::new(move || mail.send(Done::Tripped(name, instance))),
         );
         let ports = export.volume.ports();
-        let accept = gate::accept(access, ports, self.connections.share(), served.clone());
+        let gate = gate::gate(access, ports, self.connections.share());
+        let accept = gate::accept(Arc::clone(&gate), served.clone());
         let listening = self.event_loop.listen(listener, Box::new(accept))?;
         let watch = Watch {
             instance,
@@ -555,6 +564,7 @@ impl Volumes {
             listening,
             served,
             export,
+            gate,
         });
         Ok(())
     }

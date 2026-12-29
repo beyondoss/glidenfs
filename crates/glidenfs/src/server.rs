@@ -3,7 +3,6 @@
 //! both to [`volumes::Volumes`]; connections and requests run on the event
 //! loop ([`rpc::Loop`]).
 mod access;
-pub(crate) mod commands;
 mod confine;
 mod control;
 #[cfg(feature = "fixture")]
@@ -12,7 +11,10 @@ mod gate;
 mod instance;
 pub(crate) mod owned;
 pub(crate) mod protocol;
+mod service;
 mod setup;
+mod takeover;
+mod upgrade;
 mod volumes;
 
 use crate::rpc;
@@ -27,7 +29,7 @@ use std::{
     ffi::OsString,
     io::{self, PipeReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener},
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    os::fd::{AsFd, OwnedFd},
     path::Path,
     sync::{
         Arc,
@@ -37,6 +39,7 @@ use std::{
     thread,
     time::Duration,
 };
+pub(crate) use upgrade::upgrade;
 use volumes::{Done, Mail, Volumes, Watched};
 
 /// How long a stop may take to finish the requests it holds and write what is
@@ -67,7 +70,7 @@ const TURN: Timespec = Timespec {
 pub(crate) fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "expected --control SOCKET --ids BASE[:COUNT] [--memory MIB] [--recovery] --attested [--owners], or a control line",
+        "expected --control SOCKET --ids BASE[:COUNT] [--memory MIB] [--recovery] --attested [--owners], or a control command",
     )
 }
 
@@ -112,6 +115,11 @@ pub(crate) fn expire_leases(export: Option<&crate::export::Export>) {
 /// side by side. `args` is `--control SOCKET --ids BASE[:COUNT] [--memory
 /// MIB]` and the server's flags. `READY` on stdout says that the socket takes commands.
 pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
+    // `--handoff-from SOCKET`: take over from the server that serves there.
+    let (from, args) = match args {
+        [flag, socket, rest @ ..] if flag == "--handoff-from" => (Some(socket), rest),
+        _ => (None, args),
+    };
     let [control, socket, rest @ ..] = args else {
         return Err(usage());
     };
@@ -143,16 +151,48 @@ pub(crate) fn run(args: &[OsString], stop: &AtomicBool) -> io::Result<()> {
     rustix::thread::disable_transparent_huge_pages(true)?;
     // In this order: the socket's path and the limit are the host's, the root
     // and the capabilities go, and only then can anyone connect.
-    let bound = control::bind(Path::new(socket))?;
+    let successor = from
+        .map(|from| takeover::connect(Path::new(from), args))
+        .transpose()?;
+    let bound = match successor {
+        Some(_) => None,
+        None => {
+            let bound = control::bind(Path::new(socket))?;
+            Some((bound, takeover::door(Path::new(socket), args)?))
+        }
+    };
+    let manager = service::Manager::connect()?;
     let signalled = termination()?;
     let plan = crate::descriptors::plan()?;
     if let Some(window) = window {
         confine::isolate()?;
         confine::confine(window)?;
     }
-    let control = bound.listen()?;
-    let serving = Serving::new(flags, window, &plan, memory)?;
+    let (control, serving) = match (bound, successor) {
+        (Some((bound, door)), _) => {
+            let control = bound.listen()?;
+            let mut serving = Serving::new(flags, window, &plan, memory)?;
+            serving.door = Some(door);
+            serving.manager = manager;
+            (control, serving)
+        }
+        (None, Some(successor)) => {
+            let offered = successor.ask()?;
+            let mut serving = Serving::new(flags, window, &plan, memory)?;
+            // Nothing is read, accepted or ticked before the commit.
+            serving.event_loop.pause();
+            let control = takeover::take(&mut serving, offered, args);
+            serving.event_loop.resume();
+            serving.manager = manager;
+            (control, serving)
+        }
+        (None, None) => return Err(usage()),
+    };
     say(format_args!("READY"))?;
+    // The manager learns of a successor from its predecessor.
+    if from.is_none() {
+        serving.manager.ready();
+    }
     serving.run(stop, Some(control), Some(signalled))
 }
 
@@ -187,6 +227,9 @@ struct Serving {
     done: mpsc::Receiver<Done>,
     woken: PipeReader,
     event_loop: Arc<rpc::Loop>,
+    /// Where a successor asks for everything.
+    door: Option<takeover::Door>,
+    manager: service::Manager,
     /// A fixture's server: it says `READY` when every volume serves, and ends
     /// when one cannot.
     #[cfg(any(test, feature = "fixture"))]
@@ -214,6 +257,8 @@ impl Serving {
             done,
             woken,
             event_loop,
+            door: None,
+            manager: service::Manager::default(),
             #[cfg(any(test, feature = "fixture"))]
             fixture: false,
         })
@@ -247,6 +292,9 @@ impl Serving {
                     control.say(&said);
                 }
             }
+            if let Some(control) = &mut control {
+                control.flush();
+            }
             #[cfg(any(test, feature = "fixture"))]
             if opening {
                 if let Some(e) = self.volumes.failed() {
@@ -264,6 +312,10 @@ impl Serving {
                 break Err(e);
             }
         };
+        // The last `STOPPED` of each volume may still be waiting for room.
+        if let Some(control) = control {
+            control.drain();
+        }
         // A request on a dead disk keeps its thread; the process leaves
         // without it.
         self.event_loop.shutdown(drain_deadline());
@@ -277,25 +329,41 @@ impl Serving {
         control: Option<&mut control::Control>,
         signalled: Option<&OwnedFd>,
     ) -> io::Result<()> {
-        let mut control = control;
-        if let Some(control) = control.as_deref_mut() {
-            control.reap();
-        }
-        let own: Vec<BorrowedFd<'_>> = std::iter::once(self.woken.as_fd())
-            .chain(signalled.map(AsFd::as_fd))
-            .collect();
-        let ready: Vec<bool> = {
-            let mut fds: Vec<_> = own
+        // The door is polled after the other descriptors of its own.
+        let door = self
+            .door
+            .as_ref()
+            .map(|_| usize::from(signalled.is_some()).saturating_add(1));
+        let asked;
+        let ready: Vec<control::Source> = {
+            let own = std::iter::once(self.woken.as_fd())
+                .chain(signalled.map(AsFd::as_fd))
+                .chain(self.door.as_ref().map(takeover::Door::descriptor))
+                .map(|fd| (None, fd, PollFlags::IN));
+            let theirs = control
                 .iter()
-                .copied()
-                .chain(control.iter().flat_map(|c| c.descriptors()))
-                .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN))
-                .collect();
+                .flat_map(|c| c.polled())
+                .map(|(source, fd, flags)| (Some(source), fd, flags));
+            let (sources, mut fds): (Vec<_>, Vec<_>) = own
+                .chain(theirs)
+                .map(|(source, fd, flags)| (source, PollFd::from_borrowed_fd(fd, flags)))
+                .unzip();
             match poll(&mut fds, Some(&TURN)) {
-                Ok(_) => fds.iter().map(|fd| !fd.revents().is_empty()).collect(),
+                Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => return Ok(()),
                 Err(e) => return Err(e.into()),
             }
+            asked = door
+                .and_then(|at| fds.get(at))
+                .is_some_and(|fd| !fd.revents().is_empty());
+            // Room to write alone is taken by the flush at the top of the loop.
+            let to_read = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+            sources
+                .into_iter()
+                .zip(&fds)
+                .filter(|(_, fd)| fd.revents().intersects(to_read))
+                .filter_map(|(source, _)| source)
+                .collect()
         };
         // What woke is all taken at the top of the loop.
         let mut drain = [0; 64];
@@ -303,20 +371,21 @@ impl Serving {
         let Some(control) = control else {
             return Ok(());
         };
-        let listener = own.len();
-        for at in 0..ready.len().saturating_sub(listener.saturating_add(1)) {
-            if ready.get(listener.saturating_add(1).saturating_add(at)) == Some(&true) {
-                for (line, fds) in control.read(at) {
-                    self.volumes.command(line, fds);
-                    for said in self.volumes.said() {
-                        control.say(&said);
+        for source in ready {
+            match source {
+                control::Source::Client(client) => {
+                    if let Some((line, fds)) = control.read(client) {
+                        self.volumes.command(line, fds);
+                        for said in self.volumes.said() {
+                            control.say(&said);
+                        }
                     }
                 }
+                control::Source::Listener => control.accept(&self.volumes.now()),
             }
         }
-        if ready.get(listener) == Some(&true) {
-            control.reap();
-            control.accept(&self.volumes.now());
+        if asked {
+            takeover::give(self, control);
         }
         Ok(())
     }

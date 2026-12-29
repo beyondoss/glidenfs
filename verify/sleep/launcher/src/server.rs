@@ -8,18 +8,18 @@ use crate::{
     config::{Args, Spec},
 };
 use rustix::{
-    net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg},
+    net::{
+        AddressFamily, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
+        SocketAddrUnix, SocketFlags, SocketType, sendmsg,
+    },
     process::{Pid, Signal, kill_process},
 };
 use std::{
     fs::File,
-    io::{self, IoSlice, Read, Write},
+    io::{self, IoSlice, Read},
     net::TcpListener,
-    os::{
-        fd::{AsFd, BorrowedFd},
-        unix::net::UnixStream,
-    },
-    path::PathBuf,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
 };
 
@@ -34,8 +34,7 @@ pub(crate) struct Server {
     child: Child,
     stdout: ChildStdout,
     socket: PathBuf,
-    control: Option<UnixStream>,
-    buffer: Vec<u8>,
+    control: Option<OwnedFd>,
 }
 
 /// The launcher's own socket for a volume, listening as long as it lives.
@@ -53,11 +52,55 @@ fn drain(from: &mut impl Read, into: &mut Vec<u8>) -> io::Result<bool> {
             Ok(0) => return Ok(true),
             Ok(n) => into.extend_from_slice(chunk.get(..n).unwrap_or_default()),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(true),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Every message waiting on the control socket; whether the server closed it.
+fn hear(control: &OwnedFd, into: &mut Vec<String>) -> io::Result<bool> {
+    // Longer than any message the server says.
+    let mut message = [0; 512];
+    loop {
+        match rustix::net::recv(control, &mut message[..], RecvFlags::DONTWAIT) {
+            Ok((0, _)) => return Ok(true),
+            Ok((n, _)) => into
+                .push(String::from_utf8_lossy(message.get(..n).unwrap_or_default()).into_owned()),
+            Err(rustix::io::Errno::AGAIN) => return Ok(false),
+            Err(rustix::io::Errno::CONNRESET) => return Ok(true),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The control socket at `path`.
+fn connect(path: &Path) -> io::Result<OwnedFd> {
+    let control = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    rustix::net::connect(&control, &SocketAddrUnix::new(path)?)?;
+    Ok(control)
+}
+
+/// One command, which is one message, with `fds`.
+fn send(control: &OwnedFd, command: &str, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary = SendAncillaryBuffer::new(&mut space);
+    if !fds.is_empty() && !ancillary.push(SendAncillaryMessage::ScmRights(fds)) {
+        return Err(io::Error::other("no room for the descriptor"));
+    }
+    sendmsg(
+        control,
+        &[IoSlice::new(command.as_bytes())],
+        &mut ancillary,
+        SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
+    )?;
+    Ok(())
 }
 
 impl Server {
@@ -93,7 +136,6 @@ impl Server {
             stdout,
             socket,
             control: None,
-            buffer: Vec::new(),
         })
     }
 
@@ -111,7 +153,7 @@ impl Server {
         std::iter::once(self.stdout.as_fd()).chain(self.control.iter().map(AsFd::as_fd))
     }
 
-    /// Whole lines said since the last time, and whether the server has ended.
+    /// What was said since the last time, and whether the server has ended.
     pub(crate) fn lines(&mut self) -> io::Result<(Vec<String>, bool)> {
         let mut said = Vec::new();
         // Before the socket: all an ended server said is then there to read.
@@ -119,24 +161,18 @@ impl Server {
         if !self.ready && said.starts_with(b"READY\n") {
             self.ready = true;
             if !ended {
-                let control = UnixStream::connect(&self.socket)?;
-                control.set_nonblocking(true)?;
-                self.control = Some(control);
+                self.control = Some(connect(&self.socket)?);
             }
         }
         // A server that dropped us says nothing more: it is replaced.
-        if let Some(control) = &mut self.control
-            && drain(control, &mut self.buffer)?
+        let mut lines = Vec::new();
+        if let Some(control) = &self.control
+            && hear(control, &mut lines)?
         {
             self.control = None;
             if !ended {
                 self.end()?;
             }
-        }
-        let mut lines = Vec::new();
-        while let Some(at) = self.buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buffer.drain(..=at).collect();
-            lines.push(String::from_utf8_lossy(&line).trim_end().to_owned());
         }
         if ended {
             self.child.wait()?;
@@ -145,8 +181,8 @@ impl Server {
     }
 
     pub(crate) fn tell(&mut self, line: &str) -> io::Result<()> {
-        match &mut self.control {
-            Some(control) => control.write_all(format!("{line}\n").as_bytes()),
+        match &self.control {
+            Some(control) => send(control, line, &[]),
             None => Ok(()),
         }
     }
@@ -171,7 +207,7 @@ impl Server {
 }
 
 pub(crate) struct Adder {
-    control: UnixStream,
+    control: OwnedFd,
     socket: PathBuf,
     address: String,
     glidenfs: PathBuf,
@@ -186,19 +222,8 @@ impl Adder {
         listener: &TcpListener,
         token: Option<Token>,
     ) -> io::Result<()> {
-        let line = format!("LISTEN {} {}\n", self.address, spec.port);
-        let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-        let mut ancillary = SendAncillaryBuffer::new(&mut space);
-        let fds = [listener.as_fd()];
-        if !ancillary.push(SendAncillaryMessage::ScmRights(&fds)) {
-            return Err(io::Error::other("no room for the descriptor"));
-        }
-        sendmsg(
-            &self.control,
-            &[IoSlice::new(line.as_bytes())],
-            &mut ancillary,
-            SendFlags::NOSIGNAL,
-        )?;
+        let line = format!("LISTEN {} {}", self.address, spec.port);
+        send(&self.control, &line, &[listener.as_fd()])?;
         let mut add = Command::new(&self.glidenfs);
         add.arg("add")
             .arg("--control")

@@ -1,11 +1,16 @@
 //! What the volumes of one server hold of the machine: the memory of their
-//! protocol state, the descriptors their handles and opens pin, and their
-//! request buffers. Each has a floor, taken at `ADD` and its own until the
+//! protocol state and of what their owners' folders take, the descriptors
+//! their handles and opens pin, their request buffers, and their unwritten
+//! pages ([`crate::dirty`]). Each has a floor, taken at `ADD` and its own until the
 //! volume ends, and above it draws on what is free; no volume has a share of
 //! that. A leaf. The decision is [`glidenfs_kernels::budget::lease`]; this
 //! keeps the counts. One lock, under which nothing is locked, taken only when a volume
 //! crosses one of its steps.
-use crate::sync::{Rank, Ranked};
+use crate::{
+    dirty::{Total, Unwritten},
+    owner::applied::LOG_BYTES,
+    sync::{Rank, Ranked},
+};
 use glidenfs_kernels::{budget::lease, descriptors::PER_VOLUME};
 use glidenfs_state::Growth;
 use std::sync::{
@@ -38,6 +43,11 @@ const BUFFER_FLOOR: usize = 2 << 20;
 const BUFFER_STEP: usize = 4 << 20;
 const BUFFER_CEILING: usize = 2 * crate::limits::EXPORT_BUFFER_BYTES;
 
+/// One inode of a lent folder's index: 8 bytes and its control byte, in a
+/// table no emptier than 7 in 16.
+const INODE_BYTES: usize = 21;
+const INDEX_STEP: usize = 256 << 10;
+
 #[derive(Clone, Copy)]
 enum Of {
     Memory = 0,
@@ -49,11 +59,15 @@ enum Of {
 pub(crate) struct Machine {
     free: Ranked<[usize; 3]>,
     refused: [crate::report::Counter; 3],
+    unwritten: Arc<Total>,
 }
 
 impl Machine {
     pub(crate) fn new(memory: usize, descriptors: usize, buffers: usize) -> Arc<Self> {
         Arc::new(Self {
+            // The kernel holds unwritten pages back for every writer past a
+            // fifth of the memory: an eighth is shared out before that.
+            unwritten: Total::new(memory as u64 / 2),
             free: Ranked::vital(Rank::Shared, [memory, descriptors, buffers]),
             refused: std::array::from_fn(|_| crate::report::Counter::new()),
         })
@@ -126,6 +140,10 @@ pub(crate) struct Account {
     handles: Holding,
     data: Holding,
     buffers: Holding,
+    /// Its owners' logs, and the indexes of the folders lent to them.
+    logs: Holding,
+    indexed: Holding,
+    unwritten: Unwritten,
     /// Data descriptors in use.
     opened: AtomicUsize,
     /// The spare for owners is in use.
@@ -156,6 +174,9 @@ impl Account {
             handles: Holding::new(Of::Descriptors, HANDLE_FLOOR + HANDLE_STEP, table),
             data: Holding::new(Of::Descriptors, DATA_FLOOR, table),
             buffers: Holding::new(Of::Buffers, BUFFER_FLOOR, BUFFER_CEILING),
+            logs: Holding::new(Of::Memory, 0, usize::MAX),
+            indexed: Holding::new(Of::Memory, 0, usize::MAX),
+            unwritten: Unwritten::new(Arc::clone(&machine.unwritten)),
             opened: AtomicUsize::new(0),
             spare: AtomicBool::new(false),
         };
@@ -176,6 +197,32 @@ impl Account {
     #[cfg(test)]
     pub(crate) fn solo() -> Option<Arc<Self>> {
         Self::open(&Machine::new(1 << 30, 1 << 20, 1 << 30), 1 << 17)
+    }
+
+    pub(crate) fn unwritten(&self) -> &Unwritten {
+        &self.unwritten
+    }
+
+    /// Whether the machine has room for `logs` owners' logs of this volume;
+    /// with fewer than it had, the rest goes back.
+    pub(crate) fn owner_logs(&self, logs: usize) -> bool {
+        let bytes = logs.saturating_mul(LOG_BYTES);
+        self.covers(&self.logs, bytes, bytes)
+    }
+
+    /// Whether the machine has room for indexes of `inodes` in all.
+    pub(crate) fn indexed(&self, inodes: usize) -> bool {
+        let bytes = inodes.saturating_mul(INODE_BYTES);
+        let want = bytes.checked_next_multiple_of(INDEX_STEP).unwrap_or(bytes);
+        self.covers(&self.indexed, bytes, want)
+    }
+
+    fn covers(&self, holding: &Holding, used: usize, want: usize) -> bool {
+        let ok = holding.settle(&self.machine, want) >= used;
+        if !ok {
+            self.refused(holding.of, used);
+        }
+        ok
     }
 
     /// What State may add, holding `footprint` bytes and `handles` handles.
@@ -292,8 +339,41 @@ impl Drop for Account {
             &self.handles,
             &self.data,
             &self.buffers,
+            &self.logs,
+            &self.indexed,
         ] {
             holding.give_back(&self.machine);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Unit: each lease is refused only by a pool that volumes beside it have
+    // emptied, which the wire cannot arrange without thousands of them.
+    #[test]
+    #[allow(clippy::unreachable, reason = "the machine holds two floors")]
+    fn a_drawn_out_machine_refuses_each_kind_of_charge() {
+        let (memory, descriptors) = Account::FLOORS;
+        let machine = Machine::new(2 * memory, 2 * descriptors, 2 * BUFFER_FLOOR);
+        let open = || Account::open(&machine, 1 << 17).unwrap_or_else(|| unreachable!());
+        let (hog, other) = (open(), open());
+        // The floors are the whole of each pool.
+        assert!(
+            (0..DATA_FLOOR).all(|_| hog.take_data()),
+            "data descriptors within the floor"
+        );
+        assert!(!hog.take_data(), "a data descriptor past the floor");
+        assert!(hog.buffers(BUFFER_FLOOR), "buffers within the floor");
+        assert!(!hog.buffers(BUFFER_FLOOR + 1), "buffers past it");
+        assert!(!hog.owner_logs(1), "an owner's log with no memory");
+        assert!(!hog.indexed(1), "an index with no memory");
+        // Giving a volume back is what ends the refusals.
+        drop(other);
+        assert!(hog.take_data() && hog.buffers(BUFFER_FLOOR + 1));
+        assert!(hog.owner_logs(1) && hog.indexed(1));
+        assert!(hog.owner_logs(0) && hog.indexed(0));
     }
 }

@@ -12,7 +12,8 @@ use glidenfs_kernels::{
     claim::{PortPolicy, port_admission},
 };
 use std::{
-    net::{IpAddr, SocketAddr, TcpStream},
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     sync::Arc,
 };
 
@@ -28,7 +29,7 @@ struct Refusals {
 /// The admission state of one listener. The checks run in a fixed order. A
 /// refusal closes the connection without a reply, except a source port's,
 /// whose calls are answered with the reason.
-struct Gate {
+pub(super) struct Gate {
     access: Access,
     /// The source ports the export's callers may use.
     ports: PortPolicy,
@@ -110,21 +111,52 @@ impl Gate {
     }
 }
 
-/// What [`rpc::Loop::listen`] does with each connection of one volume.
-pub(super) fn accept(
-    access: Access,
-    ports: PortPolicy,
-    pool: crate::pool::Share,
-    served: rpc::Served,
-) -> impl FnMut(TcpStream, SocketAddr) + Send + 'static {
-    let gate = Gate {
+/// The admission state of a volume's listener.
+pub(super) fn gate(access: Access, ports: PortPolicy, pool: crate::pool::Share) -> Arc<Gate> {
+    Arc::new(Gate {
         access,
         ports,
         sources: admission::sources(),
         pool,
         denials: admission::PreAuth::named("port_denial_pool_full", "port_denial_source_full"),
         refused: Refusals::default(),
-    };
+    })
+}
+
+/// Take a connection the instance before admitted and served: it counts here
+/// as it did there.
+pub(super) fn adopt(
+    gate: &Gate,
+    served: &rpc::Served,
+    stream: TcpStream,
+    carried: rpc::CarriedConn,
+) -> io::Result<()> {
+    let principal = carried
+        .peer()
+        .ok_or_else(|| io::Error::other("a carried connection has no peer"))?;
+    let Principal::Peer(address) = principal;
+    let admitted = gate
+        .take(
+            SocketAddr::from((Ipv4Addr::from(address), 0)),
+            Some(Arc::new(principal)),
+            served.connections(),
+        )
+        .ok_or_else(|| io::Error::other("no place for a carried connection"))?;
+    let socket = Arc::new(Socket::new(stream, false));
+    rpc::configure(&socket)?;
+    let Admission {
+        permit,
+        source,
+        principal: _,
+    } = admitted;
+    served.adopt(socket, Box::new((source, permit)), carried)
+}
+
+/// What [`rpc::Loop::listen`] does with each connection of one volume.
+pub(super) fn accept(
+    gate: Arc<Gate>,
+    served: rpc::Served,
+) -> impl FnMut(TcpStream, SocketAddr) + Send + 'static {
     move |stream, peer| {
         // A panic here would leave the listener deaf: it fences the volume.
         served.fenced("accept", || {
@@ -163,7 +195,6 @@ fn take(gate: &Gate, served: &rpc::Served, stream: TcpStream, peer: SocketAddr) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
 
     /// The bound on a listener's connections, apart from the permit pool: at
     /// 1,088 the next is refused even where the pool has a free permit. Kept

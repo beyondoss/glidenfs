@@ -39,7 +39,7 @@ impl Window {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Stage {
     #[default]
     Idle,
@@ -51,6 +51,7 @@ pub(super) enum Stage {
     Fault,
 }
 
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct Recall {
     pub(super) stage: Stage,
     serial: u32,
@@ -232,6 +233,7 @@ impl Callback {
 
 // Retain the verifier type separately: BACKCHANNEL_CTL can change a
 // session's credentials while an earlier callback is on the wire.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(super) struct Outstanding {
     pub(super) xid: u32,
     pub(super) epoch: u64,

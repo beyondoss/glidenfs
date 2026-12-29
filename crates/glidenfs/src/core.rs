@@ -63,15 +63,19 @@ const PARK_LOOK: Duration = Duration::from_millis(100);
 const PARK_DEADLINE: Duration = Duration::from_secs(10);
 
 mod host;
+mod takeover;
 use host::Run;
 pub(crate) use host::wire;
+pub(crate) use takeover::CarriedCore;
 
 /// The server's side of [`state::Types`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Server {}
 
 /// An object's handle bytes as State names it: files and directories alike.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) struct ObjectId {
     len: u8,
     bytes: [u8; 16],
@@ -154,6 +158,8 @@ pub(crate) struct Core {
     clock: crate::seam::Clock,
     /// Digests the tails of this instance's requests.
     digest: Digest,
+    /// Its key, which a successor process needs to know a retry by.
+    digest_key: [u8; 32],
     /// OPENs answered DQUOT: the export's open table was full.
     open_refused: crate::report::Counter,
     /// Refusals by State's other full tables: client places, lock stateids,
@@ -269,6 +275,7 @@ impl Core {
             ticked: AtomicU64::new(0),
             clock: Default::default(),
             digest: Digest::new(digest_key),
+            digest_key,
             open_refused: crate::report::Counter::new(),
             places_refused: crate::report::Counter::new(),
             locks_refused: crate::report::Counter::new(),

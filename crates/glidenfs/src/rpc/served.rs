@@ -137,8 +137,8 @@ impl Volume {
                     let age = newest.map_or(0, |at| millis(now.saturating_duration_since(at)));
                     inflight::stuck(unparked, age)
                 };
-                let full = self.event_loop.full();
-                inflight::request(gate.held, caps, stuck, full, holder)
+                let (short, full) = (self.event_loop.short(), self.event_loop.full());
+                inflight::request(gate.held, caps, stuck, short, full, holder)
             }
         };
         gate.held = held;

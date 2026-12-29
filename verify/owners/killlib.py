@@ -111,10 +111,10 @@ class Control:
     """A client of the control socket. BUSY and IDLE are passed over.
 
     What the server says is read as it comes, as a launcher does: the server
-    drops a client that leaves its lines in the socket."""
+    drops a client that leaves its messages in the socket."""
 
     def __init__(self, sock):
-        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.sock.connect(sock)
         self.lines = self
         self.said = queue.Queue()
@@ -122,8 +122,8 @@ class Control:
 
     def drain(self):
         try:
-            for line in self.sock.makefile("r"):
-                self.said.put(TOKEN.sub(r"\1", line.rstrip("\n")))
+            while message := self.sock.recv(65536):
+                self.said.put(TOKEN.sub(r"\1", message.decode()))
         except OSError:
             pass  # closed
         self.said.put(None)
@@ -139,7 +139,8 @@ class Control:
         return line
 
     def tell(self, line):
-        self.sock.sendall(f"{line}\n".encode())
+        """One command, which is one message."""
+        self.sock.send(line.encode())
 
     def until(self, pred, timeout=30):
         end = time.time() + timeout

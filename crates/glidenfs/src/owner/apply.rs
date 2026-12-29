@@ -325,10 +325,12 @@ impl Ownership {
         change: &wire::Change<'_>,
         mut placed: Placed,
     ) -> std::result::Result<Option<ObjectId>, Stopped> {
+        let mut wrote = None;
         match change {
             // Held before the write, so that its write-out can fail.
-            wire::Change::Write { .. } => {
+            wire::Change::Write { data, .. } => {
                 let (id, pin) = placed.first().ok_or(SERVERFAULT)?;
+                wrote = Some((id, data.0.len()));
                 let file = self.touching(OwnerId(lent.owner), id, lent.at, || {
                     export.volume.writer(pin)
                 })?;
@@ -346,7 +348,12 @@ impl Ownership {
         let ran = export.volume.enact(lent, change, placed);
         // Failed half way too: a plain client looks again at what was touched.
         export.core.made_outside(&std::mem::take(&mut lent.moved));
-        Ok(ran?)
+        let ran = ran?;
+        if let Some((id, bytes)) = wrote {
+            export.volume.account().unwritten().wrote(id, bytes);
+            crate::dirty::hold_back(&export.volume, &export.core, Some(self));
+        }
+        Ok(ran)
     }
 }
 

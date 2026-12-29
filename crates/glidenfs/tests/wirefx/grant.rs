@@ -35,7 +35,7 @@ const RECORD: u64 = 32 + 1 + 32;
 
 /// Client `owner` of the export on `port`, from `source`, as it comes back
 /// after a restart (`reclaiming`) or as it first joins.
-fn join(
+pub(crate) fn join(
     port: u16,
     root: &Path,
     owner: &[u8],
@@ -54,14 +54,14 @@ fn join(
 }
 
 /// A file `client` holds open, denying writers, and locked over [`SPAN`].
-fn hold(client: &mut Client, name: &[u8]) -> Res<Vec<u8>> {
+pub(crate) fn hold(client: &mut Client, name: &[u8]) -> Res<Vec<u8>> {
     let open = client.open(BOTH, DENY_WRITE, b"o", How::Create(name))?;
     granted(lock_new(client, &open.fh, open.id, SPAN, b"l"))?;
     Ok(open.fh)
 }
 
 /// The open and the lock [`hold`] took, reclaimed.
-fn take_back(client: &mut Client, fh: &[u8]) -> Res<()> {
+pub(crate) fn take_back(client: &mut Client, fh: &[u8]) -> Res<()> {
     let (status, open) = reclaim(client, fh, (BOTH, DENY_WRITE), b"o")?;
     let Some(open) = open else {
         return fail(format!("the OPEN reclaim answered {status}"));
@@ -87,7 +87,7 @@ fn records(root: &Path) -> Res<u64> {
 }
 
 /// `ADD` the folder on the loopback path for `peers`.
-fn add(server: &mut Launched, folder: &Folder, peers: &str) -> Res<()> {
+pub(crate) fn add(server: &mut Launched, folder: &Folder, peers: &str) -> Res<()> {
     let root = folder.root.display();
     let ready = format!("READY {LO} {}", folder.port);
     let end = Instant::now() + Duration::from_secs(10);

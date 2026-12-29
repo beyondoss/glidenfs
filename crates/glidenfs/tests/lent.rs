@@ -17,6 +17,8 @@ mod full;
 #[allow(dead_code, reason = "shared with the client tests")]
 #[path = "../../client/tests/guest/mod.rs"]
 mod guest;
+#[path = "lent/handed.rs"]
+mod handed;
 #[path = "lent/handles.rs"]
 mod handles;
 #[path = "lent/kept.rs"]
@@ -635,6 +637,13 @@ fn asked(mut from: TcpStream, to: TcpStream, cut: &Path, kept: &AtomicBool) {
         while cut.exists() {
             thread::sleep(Duration::from_millis(50));
         }
+        let hello = [(16, PROGRAM), (24, procedure::HELLO)];
+        if hello
+            .iter()
+            .all(|(at, word)| chunk.get(*at..*at + 4) == Some(&word.to_be_bytes()[..]))
+        {
+            note(cut, "hellos");
+        }
         if slow.exists() {
             thread::sleep(SLOWED);
         }
@@ -822,6 +831,7 @@ const SHARDS: [&[&str]; 4] = [
         "longwrite",
         "restarted",
         "guestfull",
+        "handed",
     ],
 ];
 
@@ -1032,6 +1042,9 @@ fn parent() -> io::Result<()> {
         let k = mounted(&dir, "k", way)?;
         rare::run(&dir, "names", server.id())?;
         unmounted(&dir, "k", k)?;
+    }
+    if wanted("handed") {
+        handed::run()?;
     }
     if wanted("handles") {
         handles::run(&dir, &server)?;

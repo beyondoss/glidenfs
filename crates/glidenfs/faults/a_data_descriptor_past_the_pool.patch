@@ -1,0 +1,12 @@
+server: account::tests::a_drawn_out_machine_refuses_each_kind_of_charge
+--- a/crates/glidenfs/src/account.rs
++++ b/crates/glidenfs/src/account.rs
+@@ -266,7 +266,7 @@
+             .fetch_add(1, Ordering::Relaxed)
+             .saturating_add(1);
+         let (held, want) = self.settle_data();
+-        if held >= used.min(want) {
++        if held >= used.min(want) || want > 0 {
+             return true;
+         }
+         self.opened.fetch_sub(1, Ordering::Relaxed);

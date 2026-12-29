@@ -24,7 +24,7 @@ pub trait Types: Copy + Debug + Eq + Hash + Ord {
 macro_rules! ids {
     ($($(#[$doc:meta])* $name:ident($inner:ty);)*) => {$(
         $(#[$doc])*
-        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub struct $name(pub $inner);
     )*};
 }
@@ -38,7 +38,9 @@ ids! {
 }
 
 /// The user an AUTH_SYS credential names (RFC 5531 §8.2).
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, Eq, Hash, PartialEq,
+)]
 pub struct User {
     /// uid.
     pub uid: u32,
@@ -88,7 +90,9 @@ impl Handle {
 }
 
 /// The limits negotiated for one channel of a session (§18.36.3).
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, Eq, Hash, PartialEq,
+)]
 pub struct Channel {
     /// ca_maxrequestsize.
     pub request: u32,

@@ -1,7 +1,8 @@
 //! Descriptors passed over a Unix socket (`SCM_RIGHTS`): `glidenfs add` sends a
-//! volume's mounts to the server, and a launcher its listener.
+//! volume's mounts to the server, a launcher its listener, and a server
+//! everything it holds to its successor.
 use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 use std::{
@@ -10,8 +11,8 @@ use std::{
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
-/// The most descriptors one message carries: the two mounts of an `ADD`.
-pub(crate) const MOST: usize = 2;
+/// The most descriptors one message carries: the kernel takes 253.
+pub(crate) const MOST: usize = 250;
 
 /// One message: `payload` with `fds`.
 pub(crate) fn send(socket: impl AsFd, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
@@ -29,9 +30,26 @@ pub(crate) fn send(socket: impl AsFd, payload: &[u8], fds: &[BorrowedFd<'_>]) ->
     Ok(())
 }
 
-/// What one read of `socket` brings: how much of `payload` it filled and the
-/// descriptors that came with it, close-on-exec.
-pub(crate) fn message(socket: impl AsFd, payload: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+/// What one read of a socket brought.
+pub(crate) struct Message {
+    /// How much of the payload it filled.
+    pub(crate) len: usize,
+    /// The descriptors that came with it, close-on-exec.
+    pub(crate) fds: Vec<OwnedFd>,
+    /// The kernel cut it short: the payload or the descriptors did not fit.
+    pub(crate) cut: Option<Cut>,
+}
+
+/// What of a [`Message`] did not fit, and is lost.
+#[derive(Clone, Copy)]
+pub(crate) enum Cut {
+    Payload,
+    /// Also when this process had no room for one more descriptor.
+    Descriptors,
+}
+
+/// One read of `socket` into `payload`.
+pub(crate) fn message(socket: impl AsFd, payload: &mut [u8]) -> io::Result<Message> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
     let message = recvmsg(
@@ -48,5 +66,17 @@ pub(crate) fn message(socket: impl AsFd, payload: &mut [u8]) -> io::Result<(usiz
         })
         .flatten()
         .collect();
-    Ok((message.bytes, fds))
+    let cut = if message.flags.contains(ReturnFlags::CTRUNC) {
+        Some(Cut::Descriptors)
+    } else {
+        message
+            .flags
+            .contains(ReturnFlags::TRUNC)
+            .then_some(Cut::Payload)
+    };
+    Ok(Message {
+        len: message.bytes.min(payload.len()),
+        fds,
+        cut,
+    })
 }

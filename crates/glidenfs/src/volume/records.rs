@@ -165,6 +165,16 @@ impl Records {
         Ok(recovery)
     }
 
+    /// The records found at start by their places, for a server that takes
+    /// over: its own reading of the disk may order them otherwise.
+    pub(crate) fn places(&self) -> &[Id] {
+        &self.loaded
+    }
+
+    pub(crate) fn keep_places(&mut self, places: Vec<Id>) {
+        self.loaded = places;
+    }
+
     /// Run one of State's record writes. A full book changed nothing; after a
     /// failed write State must fence the export.
     pub(crate) fn execute(&mut self, work: Work<Server>) -> Done<Server> {

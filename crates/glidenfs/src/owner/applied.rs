@@ -87,7 +87,14 @@ impl Ownership {
 /// in a table no emptier than 7 in 16.
 const ID_BYTES: u64 = 96;
 
-/// The ids of every log together: at most a window of creates each.
+/// What one owner's log takes of the machine's memory: a window of ids.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a constant of 24 KiB, evaluated by the compiler"
+)]
+pub(crate) const LOG_BYTES: usize = (WINDOW * ID_BYTES) as usize;
+
+/// The ids of one volume's logs together: at most a window of creates each.
 #[allow(clippy::disallowed_macros, reason = "the compiler evaluates it")]
 const _: () = assert!(MAX_LOGS as u64 * WINDOW * ID_BYTES <= 96 << 20);
 
@@ -104,16 +111,16 @@ pub(crate) struct Handed {
 pub(crate) struct Made {
     /// id -> (the position that made it, the object), of the creates inside
     /// the window ([`Self::applied`]).
-    created: HashMap<u64, (u64, ObjectId)>,
+    pub(super) created: HashMap<u64, (u64, ObjectId)>,
     /// Files whose last name went while open, by the id that keeps each.
-    kept: HashMap<u64, ObjectId>,
-    held: HashSet<ObjectId>,
+    pub(super) kept: HashMap<u64, ObjectId>,
+    pub(super) held: HashSet<ObjectId>,
     /// What ADOPT has handed over under each live grant.
-    handed: HashSet<Handed>,
+    pub(super) handed: HashSet<Handed>,
     /// The kept files an earlier instance left have been taken up.
     pub(crate) restored: bool,
     /// The name changes run since the mark.
-    batch: Batch,
+    pub(super) batch: Batch,
 }
 
 impl Made {

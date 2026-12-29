@@ -99,7 +99,12 @@ impl Fixture {
             volume.act_under(policy);
         }
         let mut export = crate::testing::export(volume)?;
-        export.owners = Some(Box::new(owners_under(&private, &root, &lent_under)?));
+        export.owners = Some(Box::new(owners_under(
+            &private,
+            &root,
+            &lent_under,
+            std::sync::Arc::clone(export.volume.account()),
+        )?));
         Ok(Self {
             root,
             export,
@@ -292,18 +297,22 @@ pub(super) const TRANSPARENT: Policy = Policy {
 };
 
 pub(super) fn owners(private: &std::path::Path, export: &std::path::Path) -> Result<Ownership> {
-    owners_under(private, export, &TRANSPARENT)
+    owners_under(private, export, &TRANSPARENT, solo()?)
+}
+
+fn solo() -> Result<std::sync::Arc<crate::account::Account>> {
+    let account = crate::account::Account::solo();
+    Ok(account.ok_or_else(|| std::io::Error::other("no account"))?)
 }
 
 fn owners_under(
     private: &std::path::Path,
     export: &std::path::Path,
     policy: &Policy,
+    account: std::sync::Arc<crate::account::Account>,
 ) -> Result<Ownership> {
     let directory = DurableDirectory::of(&fs::File::open(private)?)?;
     let filesystem = fs::File::open(export)?;
-    let account = crate::account::Account::solo();
-    let account = account.ok_or_else(|| std::io::Error::other("no account"))?;
     let owners = Ownership::load(directory, filesystem, Millis(90_000), policy, account)?;
     Ok(owners)
 }
@@ -1253,7 +1262,7 @@ fn a_policy_change_ends_what_was_lent() -> Result<()> {
         let mut holder = owner(&fixture, &calls)?;
         fixture.grant(&mut holder)?.ok_or(ACCESS)?;
         let private = fixture.root.with_extension("private");
-        let changed = owners_under(&private, &fixture.root, &policy)?;
+        let changed = owners_under(&private, &fixture.root, &policy, solo()?)?;
         fixture.export.owners = Some(Box::new(changed));
         let mut again = fixture.client(1, b"holder")?;
         again.bindings.pusher = Some(Arc::new(Calls::default()));
@@ -1325,6 +1334,12 @@ fn a_sync_covers_more_files_than_are_held() -> Result<()> {
             assert!(matches!(answer, Answer::Done(wire::Apply::Taken(_))));
         }
     }
+    // A byte applied is unwritten until its file is closed to make room or
+    // its owner syncs: it counts with the volume's plain writes
+    // (onep/limits/bounds.md, dirty pages).
+    let unwritten = fixture.export.volume.account().unwritten();
+    let counted = unwritten.counts().0;
+    assert!(counted > 0 && counted < files, "{counted} counted");
     let args = wire::SyncArgs {
         session,
         upto: at(seq),
@@ -1336,5 +1351,6 @@ fn a_sync_covers_more_files_than_are_held() -> Result<()> {
         matches!(&synced, Answer::Done(done) if done.at == at(seq)),
         "{synced:?}"
     );
+    assert_eq!(unwritten.counts().0, 0);
     Ok(())
 }

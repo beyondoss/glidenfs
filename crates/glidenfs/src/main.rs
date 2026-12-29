@@ -1,5 +1,5 @@
-//! The server binary: one process for every volume, and `add`, which hands it
-//! one.
+//! The server binary: one process for every volume; `add`, which hands it
+//! one; and `upgrade`, which starts its successor.
 use std::{io::Write, process::ExitCode};
 
 fn main() -> ExitCode {
