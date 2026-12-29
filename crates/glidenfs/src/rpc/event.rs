@@ -135,7 +135,7 @@ impl Loop {
         });
         let timer = Arc::clone(&this);
         let timer = thread::Builder::new()
-            .name("nfs-timer".into())
+            .name(WORKER_NAME.into())
             .spawn(move || timer.keep_time())?;
         *lock_io(&this.timer)? = Some(timer);
         this.staff();
