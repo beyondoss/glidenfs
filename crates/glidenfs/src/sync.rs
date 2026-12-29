@@ -10,8 +10,8 @@ use std::{
     io,
     ops::{Deref, DerefMut},
     sync::{
-        Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard,
-        RwLockWriteGuard, TryLockError, TryLockResult,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        TryLockError,
     },
     time::Duration,
 };
@@ -85,14 +85,35 @@ impl<G: DerefMut> DerefMut for Held<G> {
     }
 }
 
-fn held<G>(result: LockResult<G>, token: check::Token) -> LockResult<Held<G>> {
-    match result {
-        Ok(guard) => Ok(Held { guard, token }),
-        Err(e) => Err(PoisonError::new(Held {
-            guard: e.into_inner(),
-            token,
-        })),
+/// A lock whose holder panicked. Its guard is not kept: what it guards is
+/// never looked at again.
+#[derive(Debug)]
+pub(crate) struct Poisoned;
+
+impl Poisoned {
+    fn of<G>(_: PoisonError<G>) -> Self {
+        Self
     }
+}
+
+impl std::fmt::Display for Poisoned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a lock holder panicked")
+    }
+}
+
+/// Why [`Ranked::try_lock`] has no guard.
+pub(crate) enum Untaken {
+    Busy,
+    Poisoned(Poisoned),
+}
+
+fn held<G>(
+    result: Result<G, PoisonError<G>>,
+    token: check::Token,
+) -> Result<Held<G>, Poisoned> {
+    let guard = result.map_err(Poisoned::of)?;
+    Ok(Held { guard, token })
 }
 
 impl<T> Ranked<T> {
@@ -103,23 +124,21 @@ impl<T> Ranked<T> {
         }
     }
 
-    pub(crate) fn lock(&self) -> LockResult<Held<MutexGuard<'_, T>>> {
+    pub(crate) fn lock(&self) -> Result<Held<MutexGuard<'_, T>>, Poisoned> {
         let token = self.place.take();
         held(self.lock.lock(), token)
     }
 
-    pub(crate) fn try_lock(&self) -> TryLockResult<Held<MutexGuard<'_, T>>> {
-        match self.lock.try_lock() {
-            Ok(guard) => Ok(Held {
-                guard,
-                token: self.place.take(),
-            }),
-            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
-            Err(TryLockError::Poisoned(e)) => Err(TryLockError::Poisoned(PoisonError::new(Held {
-                guard: e.into_inner(),
-                token: self.place.take(),
-            }))),
-        }
+    pub(crate) fn try_lock(&self) -> Result<Held<MutexGuard<'_, T>>, Untaken> {
+        let guard = match self.lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Err(Untaken::Busy),
+            Err(TryLockError::Poisoned(e)) => return Err(Untaken::Poisoned(Poisoned::of(e))),
+        };
+        Ok(Held {
+            guard,
+            token: self.place.take(),
+        })
     }
 }
 
@@ -131,12 +150,12 @@ impl<T> RankedRw<T> {
         }
     }
 
-    pub(crate) fn read(&self) -> LockResult<Held<RwLockReadGuard<'_, T>>> {
+    pub(crate) fn read(&self) -> Result<Held<RwLockReadGuard<'_, T>>, Poisoned> {
         let token = self.place.take();
         held(self.lock.read(), token)
     }
 
-    pub(crate) fn write(&self) -> LockResult<Held<RwLockWriteGuard<'_, T>>> {
+    pub(crate) fn write(&self) -> Result<Held<RwLockWriteGuard<'_, T>>, Poisoned> {
         let token = self.place.take();
         held(self.lock.write(), token)
     }
@@ -162,7 +181,7 @@ pub(crate) trait Lockable {
     type Guard<'a>
     where
         Self: 'a;
-    fn acquire(&self) -> LockResult<Self::Guard<'_>>;
+    fn acquire(&self) -> Result<Self::Guard<'_>, Poisoned>;
 }
 
 impl<T> Lockable for Ranked<T> {
@@ -170,7 +189,7 @@ impl<T> Lockable for Ranked<T> {
         = Held<MutexGuard<'a, T>>
     where
         T: 'a;
-    fn acquire(&self) -> LockResult<Self::Guard<'_>> {
+    fn acquire(&self) -> Result<Self::Guard<'_>, Poisoned> {
         self.lock()
     }
 }
@@ -180,8 +199,8 @@ impl<T> Lockable for Mutex<T> {
         = MutexGuard<'a, T>
     where
         T: 'a;
-    fn acquire(&self) -> LockResult<Self::Guard<'_>> {
-        self.lock()
+    fn acquire(&self) -> Result<Self::Guard<'_>, Poisoned> {
+        self.lock().map_err(Poisoned::of)
     }
 }
 
@@ -190,7 +209,7 @@ impl<L: Lockable> Lockable for Arc<L> {
         = L::Guard<'a>
     where
         L: 'a;
-    fn acquire(&self) -> LockResult<Self::Guard<'_>> {
+    fn acquire(&self) -> Result<Self::Guard<'_>, Poisoned> {
         (**self).acquire()
     }
 }
@@ -218,7 +237,7 @@ pub(crate) fn lock_io<L: Lockable>(m: &L) -> io::Result<L::Guard<'_>> {
 }
 
 /// Report a poisoned lock met by code that does not take it through [`lock`].
-pub(crate) fn poisoned<G>(e: &PoisonError<G>) {
+pub(crate) fn poisoned(e: &impl std::fmt::Display) {
     report(format_args!("poisoned lock, failing closed: {e}"));
 }
 

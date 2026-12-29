@@ -2,7 +2,7 @@
 //! the batch of name changes since its mark. Held in memory: after a restart
 //! the holder asks for the handles (`find`).
 use super::Ownership;
-use crate::sync::{Held, Rank, Ranked};
+use crate::sync::{Held, Rank, Ranked, Untaken};
 use crate::{
     core::ObjectId,
     status::{DQUOT, SERVERFAULT},
@@ -17,7 +17,7 @@ use glidenfs_kernels::ownership::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, MutexGuard, TryLockError},
+    sync::{Arc, MutexGuard},
 };
 
 /// One caller's hold of an owner's lock. Its entry stays while the owner has a
@@ -39,8 +39,8 @@ impl LogOf<'_> {
     pub(super) fn try_lock(&self) -> Result<Option<Held<MutexGuard<'_, Made>>>> {
         match self.log.as_deref().ok_or(SERVERFAULT)?.try_lock() {
             Ok(made) => Ok(Some(made)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Poisoned(e)) => {
+            Err(Untaken::Busy) => Ok(None),
+            Err(Untaken::Poisoned(e)) => {
                 crate::sync::poisoned(&e);
                 Err(SERVERFAULT)
             }
