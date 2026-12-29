@@ -395,16 +395,20 @@ for _ in range(20):
     c.call(STRANGER, walk("pub") + [access()])
     c.call(ROOT, walk("pub") + [access()])
 # While the workers are still as the requests left them (the server runs on
-# this machine; its processes' real uid is their export's first host id).
-effective = []
-for status in glob.glob("/proc/[0-9]*/task/*/status"):
+# this machine, started by sweep.sh; a thread that acts for a user has that
+# user's host id, in the window from 268435456, as its effective uid).
+server = [p for p in glob.glob("/proc/[0-9]*")
+          if b"/run/gnfs-sweep.sock\0--ids" in open(p + "/cmdline", "rb").read()]
+check("one server process", 1, len(server))
+effective, window = [], 0
+for status in glob.glob(server[0] + "/task/*/status"):
     try:
         fields = dict(line.split(":\t", 1) for line in open(status).read().splitlines() if ":\t" in line)
     except OSError:
         continue
-    if int(fields["Uid"].split()[0]) >= 280_000_000:
-        effective.append(int(fields["CapEff"], 16))
-check("export threads were seen", True, bool(effective))
+    window += 268_435_456 <= int(fields["Uid"].split()[1]) < 268_435_456 + 65_536
+    effective.append(int(fields["CapEff"], 16))
+check("threads acting for a user were seen", True, window > 0)
 check("no thread keeps CAP_FSETID effective", 0, sum(1 for e in effective if e & 0x10))
 print(f"SWEEP: {'ALL PASS' if not failed else 'FAILED ' + str(len(failed))}")
 sys.exit(1 if failed else 0)

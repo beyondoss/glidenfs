@@ -38,6 +38,9 @@ pub(crate) struct Ext4 {
     /// backing store can run out of space.
     backing: Option<PathBuf>,
     bytes: u64,
+    /// The block size to format with, for a test that needs one; else
+    /// whatever `mke2fs.conf` picks on this machine.
+    block: Option<u32>,
 }
 
 /// Run `program args`, as root through `sudo -n` when this process is not
@@ -66,18 +69,23 @@ pub(super) fn privileged(program: &str, args: &[&std::ffi::OsStr]) -> io::Result
 impl Ext4 {
     /// A fresh ext4 mount holding `export/`, the key and the epoch file.
     pub(crate) fn new() -> io::Result<Self> {
-        Self::build(false, IMAGE_BYTES)
+        Self::build(false, IMAGE_BYTES, None)
     }
 
     /// As [`Self::new`], with room for what a grant sets aside.
     pub(crate) fn roomy() -> io::Result<Self> {
-        Self::build(false, 2 << 30)
+        Self::build(false, 2 << 30, None)
     }
 
     /// As [`Self::new`], with a volume of `bytes`.
     /// The image is sparse.
     pub(crate) fn sized(bytes: u64) -> io::Result<Self> {
-        Self::build(false, bytes)
+        Self::build(false, bytes, None)
+    }
+
+    /// As [`Self::sized`], formatted with blocks of `block` bytes.
+    pub(crate) fn with_blocks(bytes: u64, block: u32) -> io::Result<Self> {
+        Self::build(false, bytes, Some(block))
     }
 
     /// As [`Self::new`], with the image on a tmpfs of [`BACKING_BYTES`]. Once
@@ -86,10 +94,10 @@ impl Ext4 {
     /// real EIO (the loop device reports the failed write; ext4 aborts its
     /// journal). No device-mapper or fault injection is needed.
     pub(crate) fn on_small_backing() -> io::Result<Self> {
-        Self::build(true, IMAGE_BYTES)
+        Self::build(true, IMAGE_BYTES, None)
     }
 
-    fn build(small_backing: bool, bytes: u64) -> io::Result<Self> {
+    fn build(small_backing: bool, bytes: u64, block: Option<u32>) -> io::Result<Self> {
         let dir =
             std::env::temp_dir().join(format!("glidenfs-ext4-{:x}", u64::from_be_bytes(random()?)));
         let mount = dir.join("mount");
@@ -100,6 +108,7 @@ impl Ext4 {
             mount,
             backing,
             bytes,
+            block,
         };
         this.format_and_mount()
             .map_err(|e| io::Error::other(format!("persistent-mode fixture: {e}")))?;
@@ -149,10 +158,13 @@ impl Ext4 {
             None => self.dir.join("image"),
         };
         std::fs::File::create(&image)?.set_len(self.bytes)?;
-        privileged(
-            "mkfs.ext4",
-            &["-q".as_ref(), "-F".as_ref(), image.as_os_str()],
-        )?;
+        let block = self.block.map(|block| block.to_string());
+        let mut args: Vec<&std::ffi::OsStr> = vec!["-q".as_ref(), "-F".as_ref()];
+        if let Some(block) = &block {
+            args.extend([std::ffi::OsStr::new("-b"), block.as_ref()]);
+        }
+        args.push(image.as_os_str());
+        privileged("mkfs.ext4", &args)?;
         privileged(
             "mount",
             &[
