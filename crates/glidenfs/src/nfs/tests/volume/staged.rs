@@ -89,7 +89,7 @@ fn start(root: &Path) -> Result<Fixture> {
     let export = Export::new(volume, Export::replay_bytes(1), start)?;
     Ok(Fixture {
         root: PathBuf::new(),
-        export,
+        export: export.into(),
         disk: None,
     })
 }

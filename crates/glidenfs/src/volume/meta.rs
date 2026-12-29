@@ -104,7 +104,7 @@ impl Volume {
     ) -> Result<(Vec<Listed>, Option<u64>)> {
         let room = room.min(PAGE);
         let mut page = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = 0usize;
         let page_number =
             usize::try_from(cursor).map_err(|_range: std::num::TryFromIntError| INVAL)?;
         let start = if page_number == 0 {
@@ -116,7 +116,7 @@ impl Volume {
                 position: None,
                 found: 1,
             }];
-            bytes += NODE;
+            bytes = bytes.saturating_add(NODE);
             page.push(Listed {
                 parent: 0,
                 folder: None,
@@ -135,7 +135,7 @@ impl Volume {
         }
         .ok_or(INVAL)?;
         walk.folders.truncate(start.found);
-        walk.marks.truncate(page_number + 1);
+        walk.marks.truncate(page_number.saturating_add(1));
         let mut at = start;
         while let Some(&folder) = walk.folders.get(at.folder) {
             let filling = (&mut page, &mut bytes, room);
@@ -145,9 +145,9 @@ impl Volume {
                     position,
                     found: walk.folders.len(),
                 });
-                return Ok((page, Some(cursor + 1)));
+                return Ok((page, Some(cursor.saturating_add(1))));
             }
-            at.folder += 1;
+            at.folder = at.folder.saturating_add(1);
             at.position = None;
         }
         Ok((page, None))
@@ -198,7 +198,10 @@ impl Volume {
                 }
                 walk.folders.push(id);
             }
-            *bytes += NODE + name.len().next_multiple_of(4) + target.len().next_multiple_of(4);
+            *bytes = bytes
+                .saturating_add(NODE)
+                .saturating_add(name.len().next_multiple_of(4))
+                .saturating_add(target.len().next_multiple_of(4));
             page.push(Listed {
                 parent,
                 folder: Some(folder),

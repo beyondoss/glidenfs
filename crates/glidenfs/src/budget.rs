@@ -88,21 +88,26 @@ impl Budget {
             // OPEN and CREATE always return a pinned child with a 16-byte FH.
             // GETFH needs opcode, status, length and that handle.
             return Self {
-                following: self.following - 1,
+                following: self.following.saturating_sub(1),
                 next: self.then,
                 ..self
             }
-            .check(bytes + 28);
+            .check(bytes.saturating_add(28));
         }
         self.check(bytes)
     }
 
     pub(crate) fn open(self, bits: u128, requested: u32) -> Result<()> {
         let delegation = if requested & 0x3ff00 == 0 { 4 } else { 8 };
-        self.with_handle(16 + 20 + 4 + bitmap_size(bits) + delegation)
+        // The fixed parts of the result, a bitmap and the delegation.
+        self.with_handle(
+            bitmap_size(bits)
+                .saturating_add(delegation)
+                .saturating_add(16 + 20 + 4),
+        )
     }
     pub(crate) fn create(self, bits: u128) -> Result<()> {
-        self.with_handle(20 + bitmap_size(bits))
+        self.with_handle(bitmap_size(bits).saturating_add(20))
     }
     pub(crate) fn setattr(self, bits: u128) -> Result<()> {
         self.check(bitmap_size(bits))
@@ -111,5 +116,9 @@ impl Budget {
 
 // Match volume::attrs::bitmap, including its one-word empty encoding.
 fn bitmap_size(bits: u128) -> usize {
-    4 + 4 * (128 - bits.leading_zeros()).div_ceil(32).max(1) as usize
+    let words = 128u32
+        .saturating_sub(bits.leading_zeros())
+        .div_ceil(32)
+        .max(1) as usize;
+    words.saturating_mul(4).saturating_add(4)
 }

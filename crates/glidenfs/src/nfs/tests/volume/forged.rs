@@ -85,7 +85,7 @@ fn attach(ext4: &Ext4) -> Result<Fixture> {
     fs::create_dir(&root)?;
     Ok(Fixture {
         root,
-        export: crate::testing::export(ext4.attach()?)?,
+        export: crate::testing::export(ext4.attach()?)?.into(),
         disk: None,
     })
 }

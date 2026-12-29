@@ -26,14 +26,14 @@ fn ss_identifiers_of_a_previous_instance_are_stale_and_never_reused() -> Result<
     let (client, session) = f.confirmed_as(&mut by, b"owner")?;
     let (mut clients, mut sessions) = (vec![client], vec![session]);
     // A new instance of the server over the same directory.
-    f.export = crate::testing::export(Volume::new(&f.root)?)?;
+    f.export = crate::testing::export(Volume::new(&f.root)?)?.into();
     for unknown in [client, 0, u64::MAX] {
         assert_eq!(f.create_as(&mut by, unknown, 1)?.0, STALE_CLIENT.0);
     }
     assert_eq!(f.destroy_client_as(&mut by, client)?, STALE_CLIENT.0);
     assert_eq!(f.answers(session, 1)?, BAD_SESSION.0);
     for _ in 0..63 {
-        f.export = crate::testing::export(Volume::new(&f.root)?)?;
+        f.export = crate::testing::export(Volume::new(&f.root)?)?.into();
         let (client, session) = f.confirmed_as(&mut by, b"owner")?;
         clients.push(client);
         sessions.push(session);

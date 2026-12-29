@@ -66,7 +66,7 @@ fn reply_space_includes_the_next_error_without_overflow() {
 
 struct Fixture {
     root: PathBuf,
-    export: Export,
+    export: std::sync::Arc<Export>,
     /// The file system `root` is on, when the fixture made it. After `export`,
     /// so that it is detached once nothing is served from it.
     disk: Option<crate::volume::ext4::Ext4>,
@@ -104,6 +104,11 @@ impl Fixture {
         })
     }
 
+    /// The export, to change before anything serves it.
+    fn export_mut(&mut self) -> Result<&mut Export> {
+        std::sync::Arc::get_mut(&mut self.export).ok_or(crate::status::SERVERFAULT)
+    }
+
     fn under(parent: &std::path::Path) -> Result<Self> {
         let root = parent.join(format!(
             "glidenfs-budget-{:x}",
@@ -113,7 +118,7 @@ impl Fixture {
         let export = crate::testing::export(Volume::new(&root)?)?;
         Ok(Self {
             root,
-            export,
+            export: export.into(),
             disk: None,
         })
     }

@@ -1,6 +1,14 @@
 # A name resolved or a permission asked outside `volume::disk` runs under
 # whatever identity the thread last had (design: real file owners, section
 # 4.3): the disk module is the only place for these.
+disallowed-macros = [
+    { path = "std::assert", reason = "a panic reaches every volume: return an error" },
+    { path = "std::assert_eq", reason = "a panic reaches every volume: return an error" },
+    { path = "std::assert_ne", reason = "a panic reaches every volume: return an error" },
+    { path = "core::assert", reason = "a panic reaches every volume: return an error" },
+    { path = "core::assert_eq", reason = "a panic reaches every volume: return an error" },
+    { path = "core::assert_ne", reason = "a panic reaches every volume: return an error" },
+]
 disallowed-methods = [
     { path = "std::fs::read", reason = "only volume::disk may, under a token" },
     { path = "std::fs::read_to_string", reason = "only volume::disk may, under a token" },
@@ -55,4 +63,11 @@ disallowed-methods = [
     { path = "rustix::fs::fchmod", reason = "only volume::disk may, under a token" },
     { path = "rustix::fs::fchown", reason = "only volume::disk may, under a token" },
     { path = "rustix::fs::futimens", reason = "only volume::disk may, under a token" },
+    { path = "slice::copy_from_slice", reason = "panics on unequal lengths" },
+    { path = "slice::split_at", reason = "panics past the end: split_at_checked" },
+    { path = "str::split_at", reason = "panics past the end: split_at_checked" },
+    { path = "slice::split_at_mut", reason = "panics past the end: split_at_mut_checked" },
+    { path = "alloc::vec::Vec::remove", reason = "panics past the end" },
+    { path = "core::cell::RefCell::borrow_mut", reason = "panics if borrowed: try_borrow_mut" },
+    { path = "std::thread::spawn", reason = "panics when no thread can be made: thread::Builder" },
 ]

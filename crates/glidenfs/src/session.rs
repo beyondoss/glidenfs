@@ -36,6 +36,7 @@ const EXCHANGE_FLAGS: u32 = 0x0007_0103;
 pub(crate) const EXPIRED_SOME_STATE_REVOKED: u32 = 0x10;
 /// SEQ4_STATUS_RESTART_RECLAIM_NEEDED (§18.46.3).
 pub(crate) const RESTART_RECLAIM_NEEDED: u32 = 0x100;
+#[allow(clippy::disallowed_macros, reason = "the compiler evaluates it")]
 const _: () = assert!(CONFIRMED & NON_PNFS == 0 && UPDATE & EXCHANGE_FLAGS == 0);
 /// CREATE_SESSION4_FLAG_CONN_BACK_CHAN (§18.36.1).
 const CONN_BACK_CHAN: u32 = 2;
@@ -100,7 +101,7 @@ impl Bindings {
     pub(crate) fn attach(&mut self, session: SessionId) {
         if !self.fore.contains(&session) {
             if self.fore.len() == BOUND_SESSIONS {
-                self.fore.remove(0);
+                self.fore.drain(..1);
             }
             self.fore.push(session);
         }
@@ -150,7 +151,8 @@ pub(crate) fn exchange_id(
     args.protection.validate()?;
     // clientid, sequence, flags, the state protection (SP4_NONE), owner,
     // scope, no impl ID.
-    budget.check(8 + 12 + 8 + 2 * (4 + export.owner.len().next_multiple_of(4)) + 4)?;
+    let owner = export.owner.len().next_multiple_of(4).saturating_add(4);
+    budget.check(owner.saturating_mul(2).saturating_add(8 + 12 + 8 + 4))?;
     let op = Op::ExchangeId {
         owner: export.core.owner(args.owner)?,
         verifier: args.verifier,

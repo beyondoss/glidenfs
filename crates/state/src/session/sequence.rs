@@ -198,7 +198,7 @@ impl<T: Types> Session<T> {
     pub(crate) fn bind(&mut self, conn: Conn) {
         if !self.bound(conn) {
             if self.conns.len() == MAX_CONNS {
-                self.conns.remove(0);
+                self.conns.drain(..1);
             }
             self.conns.push(conn);
         }
@@ -213,7 +213,10 @@ impl<T: Types> Session<T> {
 
     /// The memory the session reserves.
     pub(crate) fn bytes(&self) -> usize {
-        SESSION_BYTES + self.slots.len() * SLOT_BYTES
+        self.slots
+            .len()
+            .saturating_mul(SLOT_BYTES)
+            .saturating_add(SESSION_BYTES)
     }
 }
 

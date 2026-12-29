@@ -9,20 +9,29 @@ use super::{
     recall::{self, Recall},
     *,
 };
+use crate::sync::{Rank, Ranked, RankedRw};
 use crate::sync::{lock, poisoned};
 use glidenfs_state::{Channel, ClientId, SessionId};
 use std::{
     collections::HashMap,
     sync::{
-        Mutex, RwLock, Weak,
+        Weak,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
 };
 
-#[derive(Default)]
 pub(crate) struct Backchannels {
-    table: RwLock<Table>,
+    table: RankedRw<Table>,
     refused: crate::report::Counter,
+}
+
+impl Default for Backchannels {
+    fn default() -> Self {
+        Self {
+            table: RankedRw::new(Rank::Backchannels, Table::default()),
+            refused: crate::report::Counter::default(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -121,7 +130,7 @@ impl Backchannels {
             .filter(|c| lock(&c.routes).is_ok_and(|routes| c.eligible(&routes)))
             .max_by_key(|c| {
                 let highest = c.window().highest;
-                (highest - highest / 2, std::cmp::Reverse(c.id))
+                (highest.div_ceil(2), std::cmp::Reverse(c.id))
             });
         if let Some(channel) = best {
             channel.request();
@@ -153,7 +162,7 @@ impl Backchannels {
 // Connections own their probes. The session retains only notification
 // handles, and the client shares one count across all its sessions.
 pub(crate) struct Backchannel {
-    pub(super) routes: Mutex<Routes>,
+    pub(super) routes: Ranked<Routes>,
     pub(super) paths: Arc<AtomicUsize>,
     pub(super) lost: AtomicBool,
     pub(super) id: SessionId,
@@ -193,10 +202,13 @@ impl Backchannel {
         highest: u32,
     ) -> Self {
         Self {
-            routes: Mutex::new(Routes {
-                config,
-                ..Routes::default()
-            }),
+            routes: Ranked::new(
+                Rank::Routes,
+                Routes {
+                    config,
+                    ..Routes::default()
+                },
+            ),
             paths,
             id,
             client,

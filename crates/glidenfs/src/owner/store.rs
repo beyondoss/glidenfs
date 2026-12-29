@@ -48,8 +48,10 @@ const ROW: usize = 8 + 4 + 2;
 /// system with ext4's header and its name, and a volume under 512 MiB is made
 /// with blocks of 1 KiB (`mke2fs.conf`, "small").
 const MOST_IN_A_SMALL_BLOCK: usize = 936;
+#[allow(clippy::disallowed_macros, reason = "the compiler evaluates it")]
 const _: () = assert!(RECORD <= MOST_IN_A_SMALL_BLOCK);
 #[allow(clippy::cast_lossless, reason = "`From` is not const")]
+#[allow(clippy::disallowed_macros, reason = "the compiler evaluates it")]
 const _: () = assert!(SHARE.blocks <= u32::MAX as u64 && SHARE.inodes <= u16::MAX as u64);
 /// What the largest table a server makes takes: its head, then every grant,
 /// every folder of their chains and every log there may be ([`encode`]).

@@ -21,6 +21,7 @@ pub mod descriptors;
 pub mod grace;
 pub mod handle;
 pub mod identity;
+pub mod inflight;
 pub mod io_check;
 pub mod opcode;
 pub mod ownership;

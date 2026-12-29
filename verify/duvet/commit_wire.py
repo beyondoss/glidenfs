@@ -13,9 +13,8 @@ import sys
 
 
 # The names of the server threads that run requests, which is how ext4 trace
-# lines name the caller of fsync: a connection's reader keeps its export
-# process's name (server/child.rs), a worker has its own (rpc/workers.rs). Which
-# of the two runs a request is the server's choice (nfs/placement.rs).
+# lines name the caller of fsync: the process's own name and the loop's
+# threads' (rpc/event.rs).
 SERVER_THREAD = "(?:glidenfs|nfs-worker)"
 
 

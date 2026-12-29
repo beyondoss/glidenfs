@@ -152,7 +152,7 @@ fn dev_with_a_mount() -> Result<Fixture> {
     fs::create_dir(&root)?;
     Ok(Fixture {
         root,
-        export: crate::testing::export(Volume::new(std::path::Path::new("/dev"))?)?,
+        export: crate::testing::export(Volume::new(std::path::Path::new("/dev"))?)?.into(),
         disk: None,
     })
 }

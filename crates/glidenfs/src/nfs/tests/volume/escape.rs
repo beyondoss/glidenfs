@@ -45,7 +45,7 @@ impl Escape {
             outside,
             f: Fixture {
                 root,
-                export,
+                export: export.into(),
                 disk: Some(disk),
             },
         })
@@ -237,7 +237,7 @@ fn nf_09_no_status_change_or_restart_turns_an_issued_handle_into_badhandle() -> 
     // New server instance on the same tree: the handles it issued before.
     let again = Fixture {
         root: e.base.join("scratch"),
-        export: crate::testing::export(Volume::new(root)?)?,
+        export: crate::testing::export(Volume::new(root)?)?.into(),
         disk: None,
     };
     let mut q = again.caller(true)?;

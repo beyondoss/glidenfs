@@ -116,14 +116,17 @@ impl Output {
     }
     /// Overwrite the word at `offset`.
     pub fn patch(&mut self, offset: usize, x: u32) -> Coded<()> {
-        self.0
-            .get_mut(offset..)
-            .and_then(|s| s.first_chunk_mut::<4>())
-            .ok_or(Malformed)?
-            .copy_from_slice(&x.to_be_bytes());
+        let word = self.0.get_mut(offset..).and_then(|s| s.first_chunk_mut());
+        *word.ok_or(Malformed)? = x.to_be_bytes();
         Ok(())
     }
 }
+/// `copy_from_slice` that refuses unequal lengths where that would panic.
+#[allow(clippy::disallowed_methods, reason = "the lengths are compared here")]
+pub fn copy(to: &mut [u8], from: &[u8]) -> Option<()> {
+    (to.len() == from.len()).then(|| to.copy_from_slice(from))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

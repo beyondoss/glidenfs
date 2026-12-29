@@ -91,7 +91,9 @@ impl Weigh for Recovered {
         let name = match &self.principal {
             Principal::Peer(_) => 0,
         };
-        size_of::<Self>() + self.owner.len() + name
+        size_of::<Self>()
+            .saturating_add(self.owner.len())
+            .saturating_add(name)
     }
     fn by(&self) -> [Option<Vec<u8>>; 2] {
         [Some(self.owner.clone()), None]
@@ -111,6 +113,7 @@ pub(crate) struct Book {
 }
 
 impl Book {
+    #[allow(clippy::disallowed_macros, reason = "debug_assert: debug builds only")]
     pub(crate) fn new(recovery: Option<Recovery>, lease: u64) -> Self {
         let enabled = recovery.is_some();
         let (records, deadline) = recovery.map_or((Vec::new(), 0), |r| (r.records, r.deadline));

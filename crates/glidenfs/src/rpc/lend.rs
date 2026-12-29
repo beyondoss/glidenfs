@@ -1,9 +1,10 @@
 //! What a server that lends folders (`--owners`) adds to the RPC layer: the
 //! ownership program's calls, and the way to the holder of a folder.
 use super::{
-    Hand, PROC_UNAVAIL, ReplyFrame, Verified, stream::ReplyStream, stream::socket::Socket,
+    ReplyFrame, dispatch::PROC_UNAVAIL, dispatch::Verified, stream::ReplyStream,
+    stream::socket::Socket,
 };
-use crate::{export::Export, session::SysCred, xdr::Input};
+use crate::{buffers::Buffers, export::Export, session::SysCred, xdr::Input};
 use glidenfs_wire::{
     owner::{self as owner_wire, procedure},
     xdr::Coded,
@@ -69,13 +70,14 @@ pub(crate) fn owner_results(
 /// Where a server that lends folders has something to say to the holder of one.
 pub(super) fn push_to_owners(
     bindings: &mut crate::session::Bindings,
-    hand: Hand<'_, '_>,
+    export: &Export,
     replies: &Arc<ReplyStream<Arc<Socket>>>,
+    buffers: &Arc<Buffers>,
 ) {
-    if hand.export.owners.is_some() {
+    if export.owners.is_some() {
         bindings.pusher = Some(Arc::new(crate::owner::StreamPusher::new(
             Arc::clone(replies),
-            Arc::clone(&hand.capacity.buffers),
+            Arc::clone(buffers),
         )));
     }
 }

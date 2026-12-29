@@ -46,7 +46,7 @@ impl Volume {
         // A LOCK needs an OPEN, so the lock-owners share the table the
         // opens are bounded in.
         let export = Limits::export();
-        let states = self.open_limit + export.lock_states;
+        let states = self.open_limit.saturating_add(export.lock_states);
         // Bytes never bind here: the counts are the descriptor budget's.
         let counted = |count: usize| Limit {
             count,

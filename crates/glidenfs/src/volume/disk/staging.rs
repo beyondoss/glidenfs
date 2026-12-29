@@ -11,10 +11,8 @@
 //! name that is there has its record.
 use super::*;
 use crate::identity::{As, Identity};
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-};
+use crate::sync::{Rank, Ranked};
+use std::{collections::HashMap, sync::OnceLock};
 
 const FOLDER: &str = ".glidenfs-staged";
 const RECORD: &str = "user.glidenfs.staged";
@@ -43,7 +41,7 @@ pub(in crate::volume) struct Staging {
     private: File,
     /// Made at the first start that has room for it, or the first create.
     folder: OnceLock<File>,
-    slots: Mutex<Slots>,
+    slots: Ranked<Slots>,
 }
 
 impl Staging {
@@ -51,7 +49,7 @@ impl Staging {
         Ok(Self {
             private: private.try_clone()?,
             folder: OnceLock::new(),
-            slots: Mutex::default(),
+            slots: Ranked::new(Rank::Leaf, Slots::default()),
         })
     }
 
@@ -90,8 +88,9 @@ impl Staging {
         if slots.made == SLOTS {
             return Err(rustix::io::Errno::NOSPC.into());
         }
-        slots.made += 1;
-        Ok(slots.made - 1)
+        let number = slots.made;
+        slots.made = number.saturating_add(1);
+        Ok(number)
     }
 
     /// A slot file nothing is in. A file already there is one of an earlier
@@ -123,7 +122,7 @@ impl Staging {
             Some(slot) => slot,
             None => self.new_slot()?,
         };
-        let mut value = Vec::with_capacity(1 + dir.len() + name.len());
+        let mut value = Vec::with_capacity(dir.len().saturating_add(name.len()).saturating_add(1));
         value.push(u8::try_from(dir.len()).map_err(io::Error::other)?);
         value.extend_from_slice(dir);
         value.extend_from_slice(name);

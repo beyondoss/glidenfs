@@ -1,5 +1,5 @@
-//! Listeners: one per export, each with its grant, its bounded connection
-//! admission, its workers and buffers, and a reader thread per connection.
+//! Listeners: one per export, each with its grant and its bounded connection
+//! admission. What is admitted is served by the event loop ([`rpc::Loop`]).
 mod access;
 pub(crate) mod child;
 pub(crate) mod commands;
@@ -13,7 +13,7 @@ use crate::{
     admission::{self, PreAuthSlot},
     export::Export,
     report::{Counter, joined, report},
-    rpc::{self, stream::socket::Socket, workers::StopOnPanic},
+    rpc::{self, stream::socket::Socket},
 };
 pub(crate) use access::MOST_PEERS;
 use access::{Access, Admitted};
@@ -28,7 +28,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     os::fd::OwnedFd,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -83,8 +83,6 @@ pub(crate) fn say(line: std::fmt::Arguments<'_>) -> io::Result<()> {
 struct Serving<'a> {
     stop: &'a AtomicBool,
     pool: &'a Arc<crate::pool::Pool>,
-    /// Worker threads per export.
-    threads: usize,
     beat: &'a (dyn Fn() + Sync),
     /// Readable once `stop` is being set, so that no listener sleeps on it.
     woken: Option<&'a OwnedFd>,
@@ -100,12 +98,15 @@ fn run_listeners(
 ) -> io::Result<()> {
     let stop = serving.stop;
     let mine = listeners.pop();
+    let event_loop = rpc::Loop::new()?;
+    let _end = EndLoop(&event_loop);
     thread::scope(|scope| {
         // Also stop listeners started before a spawn or READY failure.
         let _stop = StopOnExit(stop);
+        let event_loop = &event_loop;
         let run = move |index, (listener, export, access): (_, Arc<Export>, _)| {
             let _stop = StopOnExit(stop);
-            let result = listen(listener, &export, &access, serving, index);
+            let result = listen(event_loop, listener, &export, access, serving, index);
             stop.store(true, Ordering::Release);
             let drained = export.drain();
             result.and(drained)
@@ -139,18 +140,10 @@ impl Drop for StopOnExit<'_> {
     }
 }
 
-// Retain neither a second descriptor nor a live socket after disconnect.
-// Dropping the registry wakes all readers before the thread scope joins.
-struct Readers<'a> {
-    sockets: Vec<Weak<Socket>>,
-    stop: &'a AtomicBool,
-}
-impl Drop for Readers<'_> {
+struct EndLoop<'a>(&'a rpc::Loop);
+impl Drop for EndLoop<'_> {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        for socket in self.sockets.iter().filter_map(Weak::upgrade) {
-            socket.stop_reading();
-        }
+        self.0.shutdown();
     }
 }
 
@@ -206,7 +199,7 @@ struct Admission {
 }
 
 impl Gate<'_> {
-    fn admit(&self, stream: &TcpStream, peer: SocketAddr, readers: &mut Readers<'_>) -> Entry {
+    fn admit(&self, stream: &TcpStream, peer: SocketAddr, connections: usize) -> Entry {
         let principal = match self.access.admit(stream, peer) {
             Admitted::Refused => return Entry::Close,
             Admitted::As(who) => Some(who),
@@ -226,7 +219,7 @@ impl Gate<'_> {
                 .acquire(peer.ip())
                 .map_or(Entry::Close, Entry::Deny);
         }
-        self.take(peer, principal, readers)
+        self.take(peer, principal, connections)
             .map_or(Entry::Close, Entry::Serve)
     }
 
@@ -235,17 +228,14 @@ impl Gate<'_> {
         &self,
         peer: SocketAddr,
         principal: Option<Arc<Principal>>,
-        readers: &mut Readers<'_>,
+        connections: usize,
     ) -> Option<Admission> {
-        if readers.sockets.len() == admission::PER_EXPORT {
-            readers.sockets.retain(|s| s.strong_count() != 0);
-            if readers.sockets.len() == admission::PER_EXPORT {
-                self.refused.sockets.bump(
-                    "export_sockets_refused",
-                    &format_args!("{} live", admission::PER_EXPORT),
-                );
-                return None;
-            }
+        if connections >= admission::PER_EXPORT {
+            self.refused.sockets.bump(
+                "export_sockets_refused",
+                &format_args!("{} live", admission::PER_EXPORT),
+            );
+            return None;
         }
         // One address cannot take the whole listener (Linux nconnect
         // stays legal): a grant names up to 1,024 of them.
@@ -327,21 +317,26 @@ fn settled<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// Run one listener with its export's workers. The workers' scope holds the
-/// connections' one: the guard ends them once every connection is gone, and
-/// before the export drains.
+/// Run one listener, its connections on the loop, until `stop`; then wait for
+/// every request to finish and its reply to leave.
 fn listen(
+    event_loop: &Arc<rpc::Loop>,
     listener: TcpListener,
-    export: &Export,
-    access: &Access,
+    export: &Arc<Export>,
+    access: Access,
     serving: &Serving<'_>,
     index: usize,
 ) -> io::Result<()> {
-    let capacity = &rpc::Capacity::new(serving.threads);
-    thread::scope(|workers| {
-        let staff = capacity.start(workers, export, serving.stop);
-        accept(listener, export, access, serving, &staff, index)
-    })
+    // A volume whose request panicked ends this process, as a panic did.
+    let fenced = Arc::new(AtomicBool::new(false));
+    let served = event_loop.serve(Arc::clone(export), {
+        let fenced = Arc::clone(&fenced);
+        Box::new(move || fenced.store(true, Ordering::Release))
+    });
+    let result = accept(listener, export, &access, serving, &served, &fenced, index);
+    served.close();
+    while !served.closed_within(Duration::from_secs(1)) {}
+    result
 }
 
 fn accept(
@@ -349,7 +344,8 @@ fn accept(
     export: &Export,
     access: &Access,
     serving: &Serving<'_>,
-    staff: &rpc::Staff<'_, '_>,
+    served: &rpc::Served,
+    fenced: &AtomicBool,
     index: usize,
 ) -> io::Result<()> {
     use rustix::event::{PollFd, PollFlags};
@@ -358,7 +354,6 @@ fn accept(
         pool,
         beat,
         woken,
-        ..
     } = *serving;
     listener.set_nonblocking(true)?;
     let sources = admission::sources();
@@ -372,147 +367,45 @@ fn accept(
         denials: &denials,
         refused: Refusals::default(),
     };
-    thread::scope(|scope| {
-        let mut readers = Readers {
-            sockets: Vec::new(),
-            stop,
+    let mut fds: Vec<_> = std::iter::once(PollFd::new(&listener, PollFlags::IN))
+        .chain(woken.map(|fd| PollFd::new(fd, PollFlags::IN)))
+        .collect();
+    while !stop.load(Ordering::Acquire) && !fenced.load(Ordering::Acquire) {
+        expire_leases(Some(export));
+        // After the sweep, which takes the export's state locks: a
+        // deadlocked export stops beating.
+        beat();
+        let Some((stream, peer)) = next_connection(&listener, &mut fds)? else {
+            continue;
         };
-        // Kept apart: a peer being turned away holds no connection place.
-        let mut denied = Readers {
-            sockets: Vec::new(),
-            stop,
-        };
-        let mut fds: Vec<_> = std::iter::once(PollFd::new(&listener, PollFlags::IN))
-            .chain(woken.map(|fd| PollFd::new(fd, PollFlags::IN)))
-            .collect();
-        while !stop.load(Ordering::Acquire) {
-            expire_leases(Some(export));
-            // After the sweep, which takes the export's state locks: a
-            // deadlocked export stops beating.
-            beat();
-            let Some((stream, peer)) = next_connection(&listener, &mut fds)? else {
-                continue;
-            };
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            let admitted = match gate.admit(&stream, peer, &mut readers) {
-                Entry::Serve(admitted) => admitted,
-                Entry::Deny(slot) => {
-                    turn_away(scope, stream, slot, &mut denied)?;
-                    continue;
-                }
-                Entry::Close => continue,
-            };
-            let socket = Arc::new(Socket::new(stream, false));
-            readers.sockets.push(Arc::downgrade(&socket));
-            spawned(
-                thread::Builder::new()
-                    .spawn_scoped(scope, move || connection(admitted, socket, staff, stop)),
-            )?;
+        if stop.load(Ordering::Acquire) {
+            break;
         }
-        drop(listener);
-        Ok(())
-    })
-}
-
-/// One connection's thread, to its end.
-fn connection(
-    admitted: Admission,
-    socket: Arc<Socket>,
-    staff: &rpc::Staff<'_, '_>,
-    stop: &AtomicBool,
-) {
-    let Admission {
-        principal,
-        permit,
-        source,
-    } = admitted;
-    let held = Held {
-        socket,
-        _source: source,
-        _permit: permit,
-    };
-    let _panic = StopOnPanic(stop);
-    if let Err(e) = handle(&held.socket, principal, staff)
-        && e.kind() != io::ErrorKind::UnexpectedEof
-    {
-        if e.get_ref()
-            .is_some_and(|why| why.is::<rpc::stream::Idle>() || why.is::<rpc::stream::Late>())
-        {
-            report(format_args!("{e}"));
-        } else {
+        let added = match gate.admit(&stream, peer, served.connections()) {
+            Entry::Serve(admitted) => {
+                let socket = Arc::new(Socket::new(stream, false));
+                let Admission {
+                    principal,
+                    permit,
+                    source,
+                } = admitted;
+                rpc::configure(&socket)
+                    .and_then(|()| served.add(socket, principal, Box::new((source, permit))))
+            }
+            Entry::Deny(slot) => {
+                let socket = Arc::new(Socket::new(stream, true));
+                socket
+                    .configure(rpc::stream::socket::PRE_AUTH)
+                    .and_then(|()| served.deny(socket, Box::new(slot)))
+            }
+            Entry::Close => continue,
+        };
+        // A connection that could not be served has given back its places.
+        if let Err(e) = added {
             report(format_args!("connection: {e}"));
         }
     }
-}
-
-/// Answer a refused connection on a thread of its own.
-fn turn_away<'scope, 'env>(
-    scope: &'scope thread::Scope<'scope, 'env>,
-    stream: TcpStream,
-    slot: PreAuthSlot,
-    denied: &mut Readers<'env>,
-) -> io::Result<()> {
-    denied.sockets.retain(|s| s.strong_count() != 0);
-    let socket = Arc::new(Socket::new(stream, true));
-    denied.sockets.push(Arc::downgrade(&socket));
-    let stop = denied.stop;
-    spawned(thread::Builder::new().spawn_scoped(scope, move || {
-        let _slot = slot;
-        let _panic = StopOnPanic(stop);
-        deny(&socket);
-    }))
-}
-
-/// A connection's thread started, or the machine is short and it did not:
-/// the failed spawn has already dropped its socket and places.
-fn spawned<T>(result: io::Result<T>) -> io::Result<()> {
-    match result {
-        Ok(_) => Ok(()),
-        Err(e) if resource_pressure(&e) => {
-            report(format_args!("connection thread: {e}"));
-            thread::sleep(RETRY);
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// Tell a refused peer why, until it closes or the deadline of a peer that
-/// never authenticated passes: either is how this ends.
-fn deny(socket: &Arc<Socket>) {
-    if let Err(e) = socket
-        .configure(rpc::stream::socket::PRE_AUTH)
-        .and_then(|()| rpc::turn_away(socket))
-        && !matches!(
-            e.kind(),
-            io::ErrorKind::UnexpectedEof | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        )
-    {
-        report(format_args!("refused connection: {e}"));
-    }
-}
-
-/// What one connection thread holds. Fields drop in declaration order: the
-/// socket goes first, so its registry entry ([`Readers`]) is dead before the
-/// permit frees the slot. The other order leaves a window with a free permit
-/// and a live entry, in which [`Gate::admit`] refuses a client it has room for.
-struct Held {
-    socket: Arc<Socket>,
-    _source: admission::Slot<IpAddr>,
-    _permit: crate::pool::Permit,
-}
-
-fn handle(
-    socket: &Arc<Socket>,
-    principal: Option<Arc<Principal>>,
-    staff: &rpc::Staff<'_, '_>,
-) -> io::Result<()> {
-    // Until the first signed RPC the connection runs on the pre-authentication
-    // deadline, for writes as for reads; `rpc::tcp_connection` enforces it.
-    socket.configure(rpc::IDLE)?;
-    rpc::tcp_connection(socket, principal, staff)
+    Ok(())
 }
 
 #[cfg(feature = "fixture")]
@@ -632,27 +525,12 @@ mod production {
 #[cfg(test)]
 mod admit_tests {
     use super::*;
-    use std::cell::RefCell;
-    use std::net::TcpListener;
-    use std::rc::Rc;
 
-    fn one_stream() -> io::Result<TcpStream> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        TcpStream::connect(listener.local_addr()?)
-    }
-
-    fn one_socket() -> io::Result<Arc<Socket>> {
-        Ok(Arc::new(Socket::new(one_stream()?, false)))
-    }
-
-    /// The registry is a hard bound on a listener's connection records, apart
-    /// from the permit pool: 256 live records refuse the next connection even
-    /// where the pool has a free permit, and one dead record is forgotten to
-    /// make room; and a connection's socket is gone before its permit returns.
-    /// Kept as a unit test: neither state can be held open by a wire client.
+    /// The bound on a listener's connections, apart from the permit pool: at
+    /// 1,088 the next is refused even where the pool has a free permit. Kept
+    /// as a unit test: the state cannot be held open by a wire client.
     #[test]
-    fn the_registry_bounds_a_listener_and_a_socket_drops_before_its_permit() -> io::Result<()> {
-        let live = one_socket()?;
+    fn a_listener_refuses_the_connection_past_its_bound() -> io::Result<()> {
         let pool = crate::pool::Pool::new(admission::CONNECTIONS, 1)?;
         let sources = admission::sources();
         let denials = admission::PreAuth::default();
@@ -668,47 +546,9 @@ mod admit_tests {
             denials: &denials,
             refused: Refusals::default(),
         };
-        let stop = AtomicBool::new(false);
-        let mut readers = Readers {
-            sockets: (0..admission::PER_EXPORT)
-                .map(|_| Arc::downgrade(&live))
-                .collect(),
-            stop: &stop,
-        };
         let peer: SocketAddr = ([10, 9, 9, 9], 4000).into();
-        assert!(gate.take(peer, None, &mut readers).is_none());
-        assert_eq!(readers.sockets.len(), admission::PER_EXPORT);
-        let gone = one_socket()?;
-        readers.sockets.truncate(admission::PER_EXPORT - 1);
-        readers.sockets.push(Arc::downgrade(&gone));
-        drop(gone);
-        assert!(gate.take(peer, None, &mut readers).is_some());
-        assert_eq!(readers.sockets.len(), admission::PER_EXPORT - 1);
-        drop(readers.sockets.drain(..));
-
-        // A connection's socket is gone before its permit returns, so a new
-        // client never meets a free permit and a live record of a finished
-        // connection (the window is a few instructions wide: only a hook at
-        // the permit's release can observe it).
-        let socket = one_socket()?;
-        let record = Arc::downgrade(&socket);
-        let seen = Rc::new(RefCell::new(None));
-        let seen_in = Rc::clone(&seen);
-        crate::pool::RELEASED.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move || {
-                *seen_in.borrow_mut() = Some(record.strong_count());
-            }));
-        });
-        let held = Held {
-            socket,
-            _source: sources
-                .acquire(&IpAddr::from([10, 9, 9, 9]))
-                .ok_or(io::ErrorKind::Other)?,
-            _permit: pool.acquire(0).ok_or(io::ErrorKind::Other)?,
-        };
-        drop(held);
-        crate::pool::RELEASED.with(|hook| *hook.borrow_mut() = None);
-        assert_eq!(*seen.borrow(), Some(0));
+        assert!(gate.take(peer, None, admission::PER_EXPORT).is_none());
+        assert!(gate.take(peer, None, admission::PER_EXPORT - 1).is_some());
         Ok(())
     }
 }

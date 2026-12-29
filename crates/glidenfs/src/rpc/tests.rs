@@ -1,6 +1,7 @@
 //! Records in and out of an in-memory transport.
+use super::record::{Assembler, Step};
 use super::*;
-mod interrupted;
+use std::sync::atomic::{AtomicBool, Ordering};
 struct Writer<'a>(&'a AtomicBool, Vec<u8>);
 impl Write for Writer<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -31,22 +32,37 @@ fn stop_during_reply_finishes_one_record_and_excludes_the_pipeline() -> io::Resu
     Ok(())
 }
 
+// RFC 5531 §11: a record is its fragments, however the stream delivers them.
+// Kept as a unit test: only here is each split of the bytes chosen.
+#[test]
+fn a_record_that_arrives_byte_by_byte_is_assembled_whole() -> io::Result<()> {
+    let mut wire = Output::default();
+    // Two fragments, the first of them empty's neighbour: 8 bytes, 0, 4 last.
+    wire.words(&[8, 1, 2, 0, LAST | 4, 3]);
+    let mut record = Arc::<Buffers>::default().take();
+    record.0.clear();
+    let mut assembler = Assembler::new(false);
+    let mut steps = Vec::new();
+    for byte in &wire.0 {
+        let space = assembler.space(&mut record);
+        *space.first_mut().ok_or(io::ErrorKind::InvalidData)? = *byte;
+        steps.push(assembler.filled(1, &mut record)?);
+    }
+    assert_eq!(steps.pop(), Some(Step::Done));
+    assert!(steps.iter().all(|step| *step == Step::More), "{steps:?}");
+    let mut expected = Output::default();
+    expected.words(&[1, 2, 3]);
+    assert_eq!(record.0, expected.0);
+    Ok(())
+}
+
 #[test]
 fn record_limits_precede_allocation() {
     let mut record = Arc::<Buffers>::default().take();
-    let mut read = |input: &[u8]| read_record(&mut &*input, &mut record, MAX_RECORD, |_| Ok(()));
+    let mut read = |input: &[u8]| read_record(&mut &*input, &mut record);
     assert!(read(&[0xff; 4]).is_err());
     assert!(read(&[0; 1024]).is_err());
     assert_eq!(record.0.capacity(), crate::limits::BUFFER);
-    // A record that trickles in ends at its deadline.
-    struct Trickle;
-    impl io::Read for Trickle {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            Ok(1.min(buf.len()))
-        }
-    }
-    let got = read_body(&mut Trickle, &mut [0; 8], Instant::now());
-    assert_eq!(got.map_err(|e| e.kind()), Err(io::ErrorKind::TimedOut));
 }
 
 fn call(records: &[u32]) -> io::Result<Vec<u8>> {
@@ -88,5 +104,3 @@ fn null_takes_and_returns_nothing() -> io::Result<()> {
     assert_eq!(reply, garbage.0);
     Ok(())
 }
-
-mod timing;

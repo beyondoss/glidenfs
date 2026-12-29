@@ -148,6 +148,7 @@ impl<T: Types> State<T> {
         (req.sequence.map_or(0, |s| s.serial) == id.serial).then_some(req)
     }
 
+    #[allow(clippy::disallowed_macros, reason = "debug_assert: debug builds only")]
     pub(crate) fn begin(&mut self, ctx: &mut Ctx<T>, id: RequestId, op: Op<T>) {
         if self.live_request(id).is_none_or(|r| r.op.is_some()) {
             debug_assert!(false, "one operation of a request at a time");

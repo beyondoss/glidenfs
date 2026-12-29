@@ -55,6 +55,7 @@ mod store;
 mod table;
 pub(crate) mod touched;
 
+use crate::sync::{Rank, Ranked, RankedRw};
 use index::Indexes;
 use kept::Kept;
 use looks::{Looks, View};
@@ -88,7 +89,7 @@ use std::{
     fs::File,
     io,
     sync::{
-        Arc, Mutex, RwLock, RwLockReadGuard,
+        Arc, RwLockReadGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -171,12 +172,12 @@ enum Walking {
 
 /// One export's ownership.
 pub(crate) struct Ownership {
-    pub(crate) table: Mutex<Table>,
+    pub(crate) table: Ranked<Table>,
     looks: Looks,
-    store: Mutex<store::Store>,
+    store: Ranked<store::Store>,
     /// Plain requests hold it while no owner has come, so that the first HELLO
     /// can wait for those that did not say what they touch.
-    gate: RwLock<()>,
+    gate: RankedRw<()>,
     watched: AtomicBool,
     /// Whether the export's policy lets a folder be lent.
     lends: bool,
@@ -193,7 +194,7 @@ pub(crate) struct Ownership {
     /// What HELLO answers, another at every start.
     instance: u64,
     /// One lock per owner, taken through [`Self::log_of`].
-    pub(crate) applying: Mutex<HashMap<OwnerId, Arc<Mutex<applied::Made>>>>,
+    pub(crate) applying: Ranked<HashMap<OwnerId, Arc<Ranked<applied::Made>>>>,
     /// The export's file system.
     filesystem: File,
     origin: Instant,
@@ -281,9 +282,9 @@ impl Ownership {
         };
         Ok(Self {
             looks: Looks::new(View::of(&table)),
-            table: Mutex::new(table),
-            store: Mutex::new(store),
-            gate: RwLock::new(()),
+            table: Ranked::new(Rank::OwnerTable, table),
+            store: Ranked::new(Rank::OwnerStore, store),
+            gate: RankedRw::new(Rank::OwnersGate, ()),
             watched: AtomicBool::new(watched),
             lends,
             kept_most: kept_most(),
@@ -293,7 +294,7 @@ impl Ownership {
             index_wanted: AtomicBool::new(false),
             reached: Reached::default(),
             instance: u64::from_be_bytes(crate::random::random()?),
-            applying: Mutex::default(),
+            applying: Ranked::new(Rank::OwnerApplying, HashMap::new()),
             filesystem,
             origin: Instant::now(),
             #[cfg(test)]
@@ -316,14 +317,18 @@ impl Ownership {
 
     /// The log of `owner`, for a test to hold as a long change does.
     #[cfg(test)]
-    pub(crate) fn log_for_test(&self, owner: OwnerId) -> Result<Arc<Mutex<applied::Made>>> {
-        Ok(Arc::clone(lock(&self.applying)?.entry(owner).or_default()))
+    pub(crate) fn log_for_test(&self, owner: OwnerId) -> Result<Arc<Ranked<applied::Made>>> {
+        Ok(Arc::clone(
+            lock(&self.applying)?
+                .entry(owner)
+                .or_insert_with(applied::Made::lockable),
+        ))
     }
 
     /// Whether somebody has come for `log`, which the caller holds: it has
     /// taken it out of the map, or waits for it with the map in hand.
     #[cfg(test)]
-    pub(crate) fn log_waited_for_for_test(&self, log: &Arc<Mutex<applied::Made>>) -> bool {
+    pub(crate) fn log_waited_for_for_test(&self, log: &Arc<Ranked<applied::Made>>) -> bool {
         Arc::strong_count(log) > 2 || self.applying.try_lock().is_err()
     }
 
