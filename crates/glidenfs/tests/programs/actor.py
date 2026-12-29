@@ -109,7 +109,7 @@ def call(words):
     elif op == "rmdir":
         os.rmdir(at(a[0]))
     elif op == "readdir":
-        return " ".join(sorted(os.listdir(at(a[0]))))
+        return " ".join(sorted(os.listdir(at(a[0] if a else ""))))
     elif op == "chmod":
         os.chmod(at(a[0]), int(a[1], 8))
     elif op in ("mapread", "mapwrite"):

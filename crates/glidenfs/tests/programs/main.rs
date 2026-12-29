@@ -65,7 +65,7 @@ const DIR: &str = "GNFS_PROGRAMS_DIR";
 const SERVER: &str = "GNFS_PROGRAMS_SERVER";
 const MOUNT: &str = "GNFS_PROGRAMS_MOUNT";
 /// The fixture's lease, in seconds: an idle step waits out three.
-const LEASE: u64 = 3;
+const LEASE: u64 = 2;
 /// The longest any one call may take, events around it included.
 const PATIENCE: Duration = Duration::from_secs(90);
 /// How long a lock ended by a `close` may still be seen.
