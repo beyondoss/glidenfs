@@ -10,7 +10,7 @@ use crate::{
     nfs::{self, Client, Route},
     owner::Owner,
     platform::{Counter, Platform, Snapshots, VmClock},
-    pool::End,
+    pool::{self, End, Lane, Pool},
     ring::{self, Ring},
     tree::Tree,
 };
@@ -23,7 +23,7 @@ use std::{
     io,
     os::{fd::BorrowedFd, unix::fs::FileExt},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
     time::Duration,
 };
 
@@ -256,20 +256,27 @@ fn finish(
     mount.lend(settings.route, owner)?;
     mount.listen(end)?;
     mount.find_root(&folder)?;
-    keep_lease(&mount)?;
+    keep_lease(&mount, end)?;
     Ok(mount)
 }
 
 /// Keep the lease of a mount no program calls on, for as long as there is a
 /// mount.
-fn keep_lease(mount: &Arc<Mount>) -> io::Result<()> {
-    let mount = Arc::downgrade(mount);
-    std::thread::Builder::new().spawn(move || {
-        while let Some(held) = mount.upgrade() {
+fn keep_lease(mount: &Arc<Mount>, end: &Arc<End>) -> io::Result<()> {
+    let lease = Lane::new(1, end)?;
+    renew_after(pool::pool()?, lease, Arc::downgrade(mount), Duration::ZERO);
+    Ok(())
+}
+
+fn renew_after(pool: &'static Pool, lease: Arc<Lane>, mount: Weak<Mount>, pause: Duration) {
+    pool.after(pause, move || {
+        let again = Arc::clone(&lease);
+        // It waits for the server, and one that panics ends the mount.
+        lease.run(move || {
+            let Some(held) = mount.upgrade() else { return };
             let next = held.client.keep_lease();
             drop(held);
-            std::thread::sleep(next);
-        }
-    })?;
-    Ok(())
+            renew_after(pool, again, mount, next);
+        });
+    });
 }
