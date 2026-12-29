@@ -11,10 +11,7 @@ mod fault;
 
 use super::{Flags, Setup, confine::confine, group, owned::Settings, say, usage};
 use crate::volume::Token;
-use crate::{
-    export::Export,
-    volume::VolumeRoot,
-};
+use crate::{export::Export, volume::VolumeRoot};
 use rustix::process::Pid;
 use std::{
     ffi::{OsStr, OsString},

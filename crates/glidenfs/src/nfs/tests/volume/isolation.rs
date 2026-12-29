@@ -42,13 +42,20 @@ impl View {
         // As `glidenfs-prepare` wants them on the disk: the server's own files
         // are the private id's.
         for name in ["", ".glidenfs-key", ".glidenfs-epoch"] {
-            let path = if name.is_empty() { mount.to_owned() } else { mount.join(name) };
+            let path = if name.is_empty() {
+                mount.to_owned()
+            } else {
+                mount.join(name)
+            };
             chown(path, Some(PRIVATE), Some(PRIVATE))?;
         }
         fs::set_permissions(mount, fs::Permissions::from_mode(0o755))?;
         let view = mount.with_file_name("view");
         fs::create_dir(&view)?;
-        let option = format!("X-mount.idmap=0:{BASE}:{COUNT} {PRIVATE}:{}:1", BASE + COUNT);
+        let option = format!(
+            "X-mount.idmap=0:{BASE}:{COUNT} {PRIVATE}:{}:1",
+            BASE + COUNT
+        );
         let done = Command::new("mount")
             .args(["--bind", "-o", &option])
             .args([mount, &view])
@@ -218,7 +225,11 @@ fn nothing_of_one_volume_is_reached_from_another() -> Result<()> {
                 let mut pa = a.caller(true)?;
                 let mut pb = b.caller(true)?;
                 let sealed = b.handle_of(&mut pb, b"secret")?;
-                assert_eq!(ask(&b, &mut pb, 0, Some(&sealed), &getattr()?)?, 0, "control");
+                assert_eq!(
+                    ask(&b, &mut pb, 0, Some(&sealed), &getattr()?)?,
+                    0,
+                    "control"
+                );
                 for who in [0, 1000] {
                     // By handle: B's, B's bare, and A's own private key.
                     for (label, fh) in [
@@ -232,7 +243,10 @@ fn nothing_of_one_volume_is_reached_from_another() -> Result<()> {
                 }
                 // By name: a link to B's tree is a link, and followed by nobody.
                 let out = a.handle_of(&mut pa, b"out")?;
-                assert_eq!(ask(&a, &mut pa, 0, Some(&out), &lookup(b"secret")?)?, SYMLINK.0);
+                assert_eq!(
+                    ask(&a, &mut pa, 0, Some(&out), &lookup(b"secret")?)?,
+                    SYMLINK.0
+                );
                 // By uid: nothing outside the window acts or owns, for root too.
                 // Refused before SEQUENCE, so on a session of their own: the
                 // slot does not move.
@@ -271,7 +285,11 @@ fn nothing_of_one_volume_is_reached_from_another() -> Result<()> {
     std::thread::scope(|scope| {
         let writers: Vec<_> = (0..WRITERS)
             .map(|writer| {
-                let (f, volume) = if writer % 2 == 0 { (&a, "a") } else { (&b, "b") };
+                let (f, volume) = if writer % 2 == 0 {
+                    (&a, "a")
+                } else {
+                    (&b, "b")
+                };
                 scope.spawn(move || -> Result<()> {
                     let mut p = f.caller(true)?;
                     for n in 0..EACH {
@@ -300,7 +318,10 @@ fn nothing_of_one_volume_is_reached_from_another() -> Result<()> {
         for n in 0..EACH {
             let name = format!("{volume}-{writer}-{n}");
             assert_eq!(owner(&dir.join(&name))?, (who, who), "{name}");
-            assert!(!other.join(&name).try_exists()?, "{name} in the other volume");
+            assert!(
+                !other.join(&name).try_exists()?,
+                "{name} in the other volume"
+            );
         }
     }
     drop((a, b));

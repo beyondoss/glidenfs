@@ -3,10 +3,10 @@
 //! other side: the ones it did give stay good whatever the names do.
 use super::namespace::{named, raw};
 use super::*;
-use glidenfs_kernels::identity::Window;
 use crate::identity::act_as_owners;
 use crate::status::{BADHANDLE, STALE};
 use crate::volume::ext4::Ext4;
+use glidenfs_kernels::identity::Window;
 use std::os::unix::fs::MetadataExt;
 
 const OP_GETFH: u32 = 10;
