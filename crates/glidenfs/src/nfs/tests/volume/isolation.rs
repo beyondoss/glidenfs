@@ -109,6 +109,49 @@ impl Drop for View {
     }
 }
 
+/// What a confined server keeps of the host, where its start binds it
+/// (read-only): the durability check of a volume reads it there.
+struct Kept;
+
+const KEPT_OF_HOST: [&str; 2] = ["/sys/dev/block", "/proc/fs/ext4"];
+/// The directories [`Kept`] makes, deepest first. The parent removes them: the
+/// child has given up what it takes.
+const MADE_FOR_IT: [&str; 7] = [
+    "/host/sys/dev/block",
+    "/host/sys/dev",
+    "/host/sys",
+    "/host/proc/fs/ext4",
+    "/host/proc/fs",
+    "/host/proc",
+    "/host",
+];
+
+impl Kept {
+    fn bound() -> Result<Self> {
+        let kept = Self;
+        for from in KEPT_OF_HOST {
+            let at = format!("/host{from}");
+            fs::create_dir_all(&at)?;
+            let done = Command::new("mount")
+                .args(["--bind", "-o", "ro", from, &at])
+                .status()?;
+            assert!(done.success(), "bind {from}: {done}");
+        }
+        Ok(kept)
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        for from in KEPT_OF_HOST {
+            match Command::new("umount").arg(format!("/host{from}")).status() {
+                Ok(done) if done.success() => {}
+                other => eprintln!("isolation fixture: umount: {other:?}"),
+            }
+        }
+    }
+}
+
 fn user(uid: u32) -> SysCred {
     SysCred {
         uid,
@@ -192,8 +235,14 @@ fn nothing_of_one_volume_is_reached_from_another() -> Result<()> {
             .args(["--propagation", "private"])
             .arg(std::env::current_exe()?)
             .args(["--exact", NAME, "--nocapture"])
+            .status();
+        // Each may be shared with another, or never have been made.
+        let removed = Command::new("sudo")
+            .args(["-n", "rmdir"])
+            .args(MADE_FOR_IT)
             .status()?;
-        assert!(status.success(), "child: {status}");
+        let status = status?;
+        assert!(status.success(), "child: {status}, rmdir: {removed}");
         return Ok(());
     }
     let (first, second) = (Ext4::new()?, Ext4::new()?);
@@ -215,6 +264,7 @@ fn nothing_of_one_volume_is_reached_from_another() -> Result<()> {
     let secret = named_by_the_disk(&b_dir.join("secret"))?;
     let key = named_by_the_disk(&a_dir.with_file_name(".glidenfs-key"))?;
     let (a_view, b_view) = (View::of(&first)?, View::of(&second)?);
+    let _kept = Kept::bound()?;
     act_as_owners(Window::new(BASE, COUNT).ok_or(BAD_XDR)?)?;
     let (a, b) = (a_view.served()?, b_view.served()?);
 
