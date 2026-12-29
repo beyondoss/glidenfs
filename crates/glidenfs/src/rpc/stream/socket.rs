@@ -5,7 +5,7 @@ use super::Transport;
 use rustix::io::ioctl_fionread;
 use rustix::net::{RecvFlags, SendAncillaryBuffer, SendFlags, recv, sendmsg};
 use std::{
-    io::{self, IoSlice, Read},
+    io::{self, IoSlice},
     net::{Shutdown, TcpStream},
     os::fd::{AsFd, BorrowedFd},
     sync::atomic::{AtomicU64, Ordering},
@@ -104,15 +104,6 @@ impl Socket {
         (self.read_idle.get(), self.write_idle.get())
     }
 
-    /// Read, waiting for at most the idle timeout. A drip of bytes cannot
-    /// carry a peer past the pre-authentication deadline.
-    pub(super) fn read_blocking(&self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(left) = self.preauth_left()? {
-            self.stream.set_read_timeout(Some(left))?;
-        }
-        (&self.stream).read(buf)
-    }
-
     /// Read what has arrived; `WouldBlock` if nothing has.
     pub(super) fn read_now(&self, buf: &mut [u8]) -> io::Result<usize> {
         self.preauth_left()?;
@@ -151,7 +142,4 @@ impl Transport for std::sync::Arc<Socket> {
         drop(self.stream.shutdown(Shutdown::Both));
     }
 
-    fn socket(&self) -> Option<&Socket> {
-        Some(self)
-    }
 }

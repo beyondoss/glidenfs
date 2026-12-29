@@ -444,6 +444,22 @@ impl Core {
             no_wait.set(true);
             return Err(status::DELAY);
         }
+        // A volume parks only so many at once; the next one is told to wait.
+        let _parked = if res.is_none() {
+            let parked = crate::rpc::park();
+            if parked.is_none()
+                && self
+                    .drive(Some(&mut *disk), Some(id), |state, now| {
+                        state.timeout(now, id)
+                    })
+                    .is_some()
+            {
+                return Err(status::DELAY);
+            }
+            parked
+        } else {
+            None
+        };
         loop {
             match res {
                 Some(Res::Failed(status)) => {

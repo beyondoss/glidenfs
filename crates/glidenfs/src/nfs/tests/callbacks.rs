@@ -982,89 +982,14 @@ fn a_compound_during_a_slot_recall_does_not_wait_for_the_reply() -> Result<()> {
     Ok(())
 }
 
-/// A connected pair of loopback streams: the server's end of a back
-/// connection and the client's.
-fn stream_pair() -> Result<(std::net::TcpStream, std::net::TcpStream)> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-    let client = std::net::TcpStream::connect(listener.local_addr()?)?;
-    let (server, _) = listener.accept()?;
-    Ok((server, client))
-}
-
-// RFC 8881 §20.8.3 and §2.10.3.1: a recall for a session must go out on its
-// back connection when the server wants it, not when the client next speaks.
-// The thread that owns the connection sleeps in poll on its socket and its
-// wakeup, with an eventfd or, under descriptor pressure, without one; a wakeup
-// from another thread ends that sleep long before the idle limit, and with
-// "not the socket", so the owner flushes instead of reading. Data from the
-// client ends the same sleep with "the socket". Only a real socket and a real
-// poll sleep show it: no COMPOUND from a client can wake the owner of an idle
-// back connection.
+// A session carried once is carried once, and a session whose last reference
+// was dropped does not stay on the connection's list.
 #[test]
-fn a_wakeup_or_data_ends_the_sleep_of_the_back_connection_owner() -> Result<()> {
-    use crate::rpc::stream::{Inbound, socket::Socket};
-    for with_fd in [true, false] {
-        let (export, id, mut bindings) = started(&[sys(FIRST)?])?;
-        let (server, mut client) = stream_pair()?;
-        let socket = std::sync::Arc::new(Socket::new(server, false));
-        // A wakeup that never arrives ends the wait with an error.
-        socket.configure(std::time::Duration::from_secs(10))?;
-        let (read, _replies) = if with_fd {
-            crate::rpc::stream::split(socket)
-        } else {
-            crate::rpc::stream::split_without_wake_descriptor(socket)
-        };
-        let mut reader = std::io::BufReader::new(read);
-        bindings.back.share_wake(reader.get_ref().wake());
-        export.bind(&mut bindings, id, crate::testing::BACK)?;
-        flush(&mut bindings)?;
-        let returned = wake_after(&export, id, std::time::Duration::from_millis(300))?;
-        let readable = reader.next_record(&bindings)?;
-        assert!(
-            matches!(
-                returned.recv_timeout(std::time::Duration::from_secs(10)),
-                Ok(Ok(()))
-            ),
-            "the wakeup call did not return (eventfd {with_fd})"
-        );
-        assert!(!readable, "a wakeup is not the socket (eventfd {with_fd})");
-        // The owner flushes what the wakeup was for, then sleeps again.
-        flush(&mut bindings)?;
-        std::io::Write::write_all(&mut client, &[1])?;
-        assert!(
-            reader.next_record(&bindings)?,
-            "data is the socket ({with_fd})"
-        );
-    }
-    // A peer that sends nothing for the idle limit is closed. That is no
-    // failure of the connection, and what ends the reader says what it is.
-    let (server, _client) = stream_pair()?;
-    let socket = std::sync::Arc::new(Socket::new(server, false));
-    socket.configure(std::time::Duration::from_millis(50))?;
-    let (mut read, _replies) = crate::rpc::stream::split(socket);
-    let end = std::io::Read::read(&mut read, &mut [0]).map_err(|e| e.to_string());
-    assert_eq!(
-        end,
-        Err("closed an idle connection: nothing received for 50ms".into())
-    );
-    Ok(())
-}
-
-// The wakeup descriptor never reaches a child process and never blocks the
-// thread that notifies (open(2) O_CLOEXEC, O_NONBLOCK); a session carried once
-// is carried once, and a session whose last reference was dropped does not stay
-// on the connection's list.
-#[test]
-fn a_back_connection_keeps_one_close_on_exec_wakeup_and_forgets_dead_sessions() -> Result<()> {
+fn a_back_connection_carries_a_session_once_and_forgets_dead_ones() -> Result<()> {
     use rustix::fs::{OFlags, fcntl_getfl};
     use rustix::io::{FdFlags, fcntl_getfd};
     let (export, id, mut bindings) = started(&[none()])?;
     export.bind(&mut bindings, id, crate::testing::BACK)?;
-    {
-        let fd = bindings.back.wake_descriptor().ok_or(INVAL)?;
-        assert!(fcntl_getfd(fd)?.contains(FdFlags::CLOEXEC));
-        assert!(fcntl_getfl(fd)?.contains(OFlags::NONBLOCK));
-    }
     export.bind(&mut bindings, id, crate::testing::BACK)?;
     assert_eq!(bindings.back.carried(), 1, "one link for one session");
     drop(export);

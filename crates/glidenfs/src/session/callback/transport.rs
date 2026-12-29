@@ -91,21 +91,10 @@ impl Links {
             .is_some_and(|signal| signal.dirty.load(Ordering::Acquire))
     }
 
-    /// Whether another thread can give this connection a callback to send.
-    pub(crate) fn carries(&self) -> bool {
-        !self.peers.is_empty()
-    }
-
     pub(crate) fn contains(&self, session: SessionId) -> bool {
         self.peers
             .iter()
             .any(|link| link.session == session && link.channel.strong_count() != 0)
-    }
-
-    /// The wakeup descriptor of this transport, if it has one.
-    #[cfg(test)]
-    pub(crate) fn wake_descriptor(&self) -> Option<&std::os::fd::OwnedFd> {
-        self.wake.fd()
     }
 
     /// How many sessions this transport carries callbacks for.

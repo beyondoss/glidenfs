@@ -43,6 +43,9 @@ pub(crate) struct Call<'a> {
     /// The COMPOUND SEQUENCE admitted, left for the transport to run, when
     /// `defer` allowed it.
     pub(crate) deferred: Option<Admitted>,
+    /// The server has no room for it: its SEQUENCE is answered DELAY, and the
+    /// slot is not taken.
+    pub(crate) busy: bool,
 }
 impl<'a> Call<'a> {
     /// A call from the test principal.
@@ -63,6 +66,7 @@ impl<'a> Call<'a> {
             bindings,
             defer: false,
             deferred: None,
+            busy: false,
         }
     }
 }
@@ -290,6 +294,10 @@ fn first(
         return Err(*status);
     }
     if let Op::Sequence(seq) = op {
+        // RFC 8881 §15.1.1.3 (NFS4ERR_DELAY): not executed, ask again.
+        if call.busy {
+            return Err(crate::status::DELAY);
+        }
         return sequenced(seq, ops, count, out, export, call, identity);
     }
     match op {

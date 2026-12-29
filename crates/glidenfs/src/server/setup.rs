@@ -270,7 +270,6 @@ impl<'a> Setup<'a> {
         let serving = Serving {
             stop,
             pool: &pool,
-            threads: rpc::workers::per_export(exports),
             beat,
             woken: woken.as_ref(),
         };
