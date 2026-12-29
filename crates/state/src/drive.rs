@@ -1,6 +1,7 @@
 //! The loop around one operation. It is the only code that runs a `Plan`, and
 //! it feeds every result back, so each effect is finished exactly once. A
-//! panic in `execute` aborts the process and recovery takes over.
+//! panic in `execute` leaves the State unfinished: the server drops it and
+//! recovery takes over.
 
 use crate::plan::{Done, Outcome, Plan, Turn, Work};
 use crate::reply::Res;
