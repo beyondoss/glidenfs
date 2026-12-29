@@ -75,6 +75,10 @@ and the second upgrade ends the unit. An old server killed between its commit
 and that message takes the unit down with it, to be started again.
 [`verify/service/upgrade.sh`](verify/service/upgrade.sh) runs the unit under a
 real systemd: five reloads under a writing client, a refused one, and a kill.
+[`verify/service/handover.py`](verify/service/handover.py) does to the confined
+server what a lab cannot make it do by chance: a volume on a frozen file system
+(given up after 5 s, the old server goes on), `kill -9` of either side at every
+step, and 30 handovers while volumes are added, stopped and put to sleep.
 
 What moves, by `SCM_RIGHTS` and one memfd: the listeners, the control socket
 and its clients, each volume's two mounts and the descriptor that holds its

@@ -60,6 +60,18 @@ pub(crate) struct CarriedBindings {
     owner_calls: bool,
 }
 
+impl CarriedBindings {
+    /// Take the callback paths up into `links`, which lock the volume's
+    /// table: the connection's own lock must not be held.
+    pub(crate) fn take_links(
+        &mut self,
+        links: &mut callback::Links,
+        export: &Export,
+    ) -> std::io::Result<()> {
+        links.restore(std::mem::take(&mut self.back), &export.core.backchannels)
+    }
+}
+
 /// The connection names given out; the next instance goes on from here.
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
@@ -133,16 +145,12 @@ impl Bindings {
     /// The connection's owners are still to be told of it
     /// ([`Ownership::returned`](crate::owner::Ownership::returned)), once
     /// nothing of the connection is locked.
-    pub(crate) fn restore(
-        &mut self,
-        carried: CarriedBindings,
-        export: &Export,
-    ) -> std::io::Result<()> {
+    pub(crate) fn restore(&mut self, carried: CarriedBindings, back: callback::Links) {
         self.conn = carried.conn;
         self.fore = carried.fore;
         self.owner = carried.owner.map(glidenfs_kernels::ownership::OwnerId);
         self.owner_calls = carried.owner_calls;
-        self.back.restore(carried.back, &export.core.backchannels)
+        self.back = back;
     }
 
     pub(crate) fn attach(&mut self, session: SessionId) {

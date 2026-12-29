@@ -1193,7 +1193,12 @@ fn main() -> io::Result<()> {
                 "RUSTUP_TOOLCHAIN",
             ]
             .into_iter()
-            .chain(["GNFS_LENT_ONLY", "GNFS_LENT_SHARD", "GNFS_LOCKED_ONLY"])
+            .chain([
+                "GNFS_LENT_ONLY",
+                "GNFS_LENT_SHARD",
+                "GNFS_LOCKED_ONLY",
+                "GLIDENFS_HANDED_VOLUMES",
+            ])
             .filter_map(|name| Some(format!("{name}={}", std::env::var(name).ok()?)));
             let status = Command::new("sudo")
                 .args(["-n", "env", &format!("{ROLE}=parent")])

@@ -414,16 +414,7 @@ pub(super) fn take(serving: &mut Serving, offered: Offered, args: &[OsString]) -
     } = image;
     step("new-asked");
     let taken = (|| -> io::Result<Control> {
-        // On a thread of its own: a volume that recovers reads its files as
-        // their owner, which the main thread must never do.
-        let taking = &mut serving.volumes;
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .name("glidenfs-take".into())
-                .spawn_scoped(scope, || taking.take_up(volumes, &mut fds))?
-                .join()
-                .map_err(|_| wrong("taking up the volumes panicked"))?
-        })?;
+        serving.volumes.take_up(volumes, &mut fds)?;
         serving.door = Some(Door {
             listener: fds.take(listener)?,
             args: words(args),

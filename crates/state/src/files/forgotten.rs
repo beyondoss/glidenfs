@@ -25,6 +25,11 @@ impl Hasher for Fnv {
 /// A table's written buckets: each one's place and value.
 pub(crate) type Sparse = Vec<(usize, u64)>;
 
+/// Buckets that share a bit of [`Forgotten::reached`].
+const GROUP: usize = 64;
+/// Bits of one word of [`Forgotten::reached`].
+const WORD: usize = 64;
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct Forgotten {
     /// The highest change value anything given up from each bucket had; 0 is
@@ -33,14 +38,29 @@ pub(crate) struct Forgotten {
     /// When a name last went from anything in each bucket, as State counts
     /// names removed; 0 is never, and as cheap as an unwritten floor.
     unnamed: Vec<u64>,
+    /// A bit for each [`GROUP`] of buckets either table ever wrote.
+    /// [`Forgotten::written`] reads those alone: a handover asks it of every
+    /// volume while no client is served, and reading both tables whole was
+    /// 300 us a volume.
+    reached: Vec<u64>,
 }
 
 impl Forgotten {
     /// The buckets ever written, of both.
     pub(crate) fn written(&self) -> (Sparse, Sparse) {
+        let groups = self.reached.iter().enumerate().flat_map(|(word, &bits)| {
+            (0..WORD)
+                .filter(move |bit| bits & (1 << bit) != 0)
+                .map(move |bit| word.saturating_mul(WORD).saturating_add(bit))
+        });
+        let groups: Vec<usize> = groups.collect();
         let set = |all: &[u64]| {
-            let all = all.iter().copied().enumerate();
-            all.filter(|&(_, n)| n != 0).collect()
+            let read = groups.iter().flat_map(|&group| {
+                let from = group.saturating_mul(GROUP);
+                let buckets = all.iter().skip(from).take(GROUP);
+                (from..).zip(buckets.copied())
+            });
+            read.filter(|&(_, n)| n != 0).collect()
         };
         (set(&self.floors), set(&self.unnamed))
     }
@@ -52,10 +72,13 @@ impl Forgotten {
         floors: &[(usize, u64)],
         unnamed: &[(usize, u64)],
     ) -> Option<()> {
-        for (all, set) in [(&mut self.floors, floors), (&mut self.unnamed, unnamed)] {
-            for &(at, n) in set {
-                *all.get_mut(at)? = n;
-            }
+        for &(at, n) in floors {
+            *self.floors.get_mut(at)? = n;
+            self.reach(at);
+        }
+        for &(at, n) in unnamed {
+            *self.unnamed.get_mut(at)? = n;
+            self.reach(at);
         }
         Some(())
     }
@@ -64,6 +87,14 @@ impl Forgotten {
         Self {
             floors: vec![0; buckets.max(1)],
             unnamed: vec![0; buckets.max(1)],
+            reached: vec![0; buckets.max(1).div_ceil(GROUP).div_ceil(WORD)],
+        }
+    }
+
+    fn reach(&mut self, at: usize) {
+        let group = at / GROUP;
+        if let Some(bits) = self.reached.get_mut(group / WORD) {
+            *bits |= 1 << (group % WORD);
         }
     }
 
@@ -88,6 +119,7 @@ impl Forgotten {
             && let Some(floor) = self.floors.get_mut(at)
         {
             *floor = later(*floor, change);
+            self.reach(at);
         }
     }
 
@@ -96,6 +128,7 @@ impl Forgotten {
         let at = self.bucket(object);
         if let Some(stamp) = self.unnamed.get_mut(at) {
             *stamp = later(*stamp, now);
+            self.reach(at);
         }
     }
 
@@ -116,5 +149,34 @@ impl Forgotten {
     #[cfg(test)]
     pub fn clear(&mut self) {
         self.floors.fill(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a successor is sent is all that was written, wherever its bucket
+    /// lies: `written` reads only the groups it marked.
+    #[test]
+    fn what_is_carried_is_every_bucket_written() {
+        let buckets = 1 << 16;
+        let mut all = Forgotten::new(buckets);
+        for object in 0..2_000_u64 {
+            all.given_up(&object, object + 1, 0);
+            all.unnamed_at(&(object * 7), object + 1);
+        }
+        let whole = |table: &[u64]| {
+            let written = table.iter().copied().enumerate().filter(|&(_, n)| n != 0);
+            written.collect::<Sparse>()
+        };
+        let (floors, unnamed) = all.written();
+        assert_eq!(
+            (&floors, &unnamed),
+            (&whole(&all.floors), &whole(&all.unnamed))
+        );
+        let mut taken = Forgotten::new(buckets);
+        assert_eq!(taken.restore(&floors, &unnamed), Some(()));
+        assert_eq!(taken, all);
     }
 }

@@ -184,7 +184,7 @@ fn a_message_that_is_no_command_is_refused_and_its_sender_stays() -> Res<()> {
     let (read, write) = std::io::pipe().map_err(|e| e.to_string())?;
     let (stop, long) = (stop_of(2), vec![b'x'; 40_000]);
     let lined = format!("{stop}\n");
-    let cases: [(&str, &[u8], usize, &str); 9] = [
+    let cases: [(&str, &[u8], usize, &str); 10] = [
         ("longer than any command", &long, 0, "truncated"),
         (
             "a STOP with a descriptor",
@@ -209,6 +209,12 @@ fn a_message_that_is_no_command_is_refused_and_its_sender_stays() -> Res<()> {
         ),
         ("not text", b"\xff\xfe", 0, "invalid"),
         ("empty", b"", 0, "invalid"),
+        (
+            "a newline in a path",
+            b"ADD 127.0.0.1 2 /no\nwhere 127.0.0.1 direct",
+            0,
+            "invalid",
+        ),
     ];
     let pipes = |n: usize| -> Vec<BorrowedFd<'_>> {
         [read.as_fd(), write.as_fd()]
@@ -299,14 +305,18 @@ fn a_client_that_is_behind_loses_nothing_even_at_exit() -> Res<()> {
             server.tell(&stop_of(n))?;
             server.expect(&unknown(n))?;
         }
+        let port = folders[0].port;
         if exits {
             server.terminate()?;
+            server.expect(&format!("STOPPED {LO} {port} clean"))?;
+            // The server has nothing left to do but hand over what it owes: it
+            // is still there to do it for a client that reads late.
+            std::thread::sleep(QUIET / 2);
         }
         for n in 1..=FULL {
             behind.expect(&unknown(n))?;
         }
         if exits {
-            let port = folders[0].port;
             loop {
                 match behind.heard(SOON)? {
                     Heard::Said(s) if s.starts_with("IDLE ") => {}
