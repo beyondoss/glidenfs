@@ -9,7 +9,7 @@
 //! generation: all it has of a file after a remount (ARCHITECTURE.md,
 //! Filehandles).
 use super::*;
-use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
+use name_to_handle_at::AT_EMPTY_PATH;
 use std::io;
 
 /// The object's ext4 handle: inode and generation, little-endian.
@@ -27,7 +27,7 @@ pub(crate) fn of(key: &[u8; 32], file: &File) -> io::Result<ObjectId> {
 /// The handle of what `name` shows in `dir`. `flags` are
 /// `name_to_handle_at`'s.
 pub(super) fn of_name(key: &[u8; 32], dir: &File, name: &Path, flags: i32) -> io::Result<ObjectId> {
-    let (handle, _) = name_to_handle_at(dir, name, flags)?;
+    let handle = disk::checked::name_to_handle(dir, name, flags)?;
     let native = match <[u8; NATIVE]>::try_from(handle.handle.as_slice()) {
         Ok(native) if handle.handle_type == EXT4_HANDLE => native,
         // Only a test's export is on another file system (recovery takes ext4

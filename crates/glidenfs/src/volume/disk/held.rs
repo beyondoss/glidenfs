@@ -1,5 +1,9 @@
 //! Calls on a descriptor already held that ask no permission, so need no
 //! token: the same answer under any identity.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "no permission is asked: see above"
+)]
 use rustix::fs::{self, AtFlags, StatxFlags};
 use std::{ffi::CString, fs::File, mem::MaybeUninit, os::fd::AsRawFd};
 

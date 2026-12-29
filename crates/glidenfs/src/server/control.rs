@@ -157,10 +157,17 @@ impl Client {
             fds: held,
             ..
         } = self;
+        // Descriptors with more than one line could be either's.
+        let carried = !held.is_empty();
+        let before = lines.len();
         commands.feed(buffer.get(..count).unwrap_or_default(), |line| {
             lines.push((Line::parse(line)?, std::mem::take(held)));
             Ok(())
         })?;
+        if carried && lines.len() > before.saturating_add(1) {
+            lines.truncate(before);
+            return Err(super::usage());
+        }
         Ok(count != 0)
     }
 }
@@ -168,4 +175,37 @@ impl Client {
 /// Whether the client took the line.
 fn tell(stream: &mut UnixStream, said: &Said) -> bool {
     stream.write_all(format!("{said}\n").as_bytes()).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    // Unit: a launcher that sends one line and waits never does this, so no
+    // run of one shows it.
+    #[test]
+    fn descriptors_with_two_lines_are_refused() -> io::Result<()> {
+        for (first, rest) in [("", "STOP a 1\nSTOP b 2\n"), ("STOP a", " 1\nSTOP b 2\n")] {
+            let (mut far, near) = UnixStream::pair()?;
+            let mut client = Client {
+                stream: near,
+                commands: Commands::longest(LINE_MAX),
+                fds: Vec::new(),
+                gone: false,
+            };
+            let mut lines = Vec::new();
+            let fd = far.try_clone()?;
+            if first.is_empty() {
+                crate::handover::send(&far, rest.as_bytes(), &[fd.as_fd()])?;
+            } else {
+                crate::handover::send(&far, first.as_bytes(), &[fd.as_fd()])?;
+                assert!(client.read(&mut lines)?);
+                far.write_all(rest.as_bytes())?;
+            }
+            assert!(client.read(&mut lines).is_err(), "{first:?}");
+            assert!(lines.is_empty(), "a line was taken");
+        }
+        Ok(())
+    }
 }

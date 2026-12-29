@@ -1,0 +1,14 @@
+A volume with no descriptor left frees one from the writing owner's files only,
+so another owner's change waits for ever.
+server: owner::durable::tests::many_owners_on_a_full_budget_hold_nothing_uncharged
+--- a/crates/glidenfs/src/owner/durable.rs
++++ b/crates/glidenfs/src/owner/durable.rs
+@@ -255,7 +255,7 @@
+         let idle: Vec<(OwnerId, Idle)> = lock(&self.table)?
+             .touched
+             .iter()
+-            .filter(|(of, _)| !full || **of == owner)
++            .filter(|(of, _)| **of == owner)
+             .flat_map(|(of, touched)| touched.idle().map(|idle| (*of, idle)))
+             .collect();
+         idle.iter().for_each(|(_, idle)| idle.file.start());

@@ -2,11 +2,15 @@ SYNC answers before what the owner wrote is on disk.
 ownercut: --seeds 1 --cuts 200 --groups 40 --jobs 8
 --- a/crates/glidenfs/src/owner/durable.rs
 +++ b/crates/glidenfs/src/owner/durable.rs
-@@ -775,7 +775,6 @@
-     /// write out what it wrote, then move its mark. A file is forgotten only
+@@ -159,11 +159,6 @@
      /// once the mark that covers it is on disk.
      fn make_durable(&self, owner: OwnerId, upto: Position) -> io::Result<()> {
--        touched::write_out(&self.touched_by(owner)?)?;
+         let files = self.touched_by(owner)?;
+-        if let Err(e) = touched::write_out(&files) {
+-            // This sync fails for it; the next is asked afresh.
+-            files.iter().for_each(|file| file.told());
+-            return Err(e);
+-        }
+         // The charges of what is closed below come back here.
+         drop(files);
          {
-             let store =
-                 lock(&self.store).map_err(|_status| io::Error::other("ownership store lock"))?;

@@ -104,7 +104,7 @@ mod tests {
             for mode in [0, 0o100, 0o200, 0o400, 0o600] {
                 std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(mode))?;
                 let read = File::open(&moved).is_ok();
-                let write = OpenOptions::new().write(true).open(&moved).is_ok();
+                let write = std::fs::OpenOptions::new().write(true).open(&moved).is_ok();
                 let mask = READ | MODIFY | EXTEND;
                 let expected = (u32::from(read) * READ) | (u32::from(write) * (MODIFY | EXTEND));
                 assert_eq!(

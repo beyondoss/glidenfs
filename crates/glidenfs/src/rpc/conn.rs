@@ -28,6 +28,7 @@ use std::{
     any::Any,
     cell::RefCell,
     io,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -210,6 +211,27 @@ impl Conn {
     /// The connection was woken: by its socket (`writable`: it has room), or
     /// by the loop's queue.
     pub(super) fn woken(&self, writable: bool) {
+        // Each request runs in its volume's fence. A panic in the rest of a
+        // turn loses the connection's state: the volume is fenced, and the
+        // connection goes rather than stay with no one to read it.
+        if catch_unwind(AssertUnwindSafe(|| self.turns(writable))).is_err() {
+            let fence = &self.member.volume.export.fence;
+            fence.trip(&"a connection's turn panicked");
+            self.drop_socket();
+        }
+    }
+
+    /// End a connection whose State cannot be had: nothing else would ever
+    /// read it again.
+    fn drop_socket(&self) {
+        self.replies.close();
+        self.member
+            .volume
+            .event_loop
+            .forget(self.socket.descriptor(), self.member.token);
+    }
+
+    fn turns(&self, writable: bool) {
         let Some((mut state, mut writable)) = self.take(writable) else {
             return;
         };
@@ -257,7 +279,10 @@ impl Conn {
     }
 
     fn take(&self, writable: bool) -> Option<(Box<State>, bool)> {
-        let mut slot = lock_io(&self.slot).ok()?;
+        let Ok(mut slot) = lock_io(&self.slot) else {
+            self.drop_socket();
+            return None;
+        };
         let state = slot.state.take();
         if state.is_some() {
             // What was left for whoever came next.
@@ -279,7 +304,10 @@ impl Conn {
         // Before the slot, which ranks under the outbox. A send that stalls
         // after this wakes the connection, which the slot then notes.
         let stalled = self.replies.stalled();
-        let mut slot = lock_io(&self.slot).ok()?;
+        let Ok(mut slot) = lock_io(&self.slot) else {
+            self.finish(state);
+            return None;
+        };
         let woken = std::mem::take(&mut slot.woken);
         if woken && !runs {
             return Some((state, std::mem::take(&mut slot.writable)));

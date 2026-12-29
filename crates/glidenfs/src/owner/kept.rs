@@ -70,7 +70,7 @@ impl Ownership {
         id: ObjectId,
         pin: &Arc<Descriptor>,
     ) -> Result<()> {
-        let Some(charge) = self.charge() else {
+        let Some(charge) = self.account.data() else {
             return Ok(());
         };
         let mut table = lock(&self.table)?;
@@ -80,7 +80,9 @@ impl Ownership {
             .iter()
             .any(|g| g.number == grant && g.owner == owner);
         if stands {
-            table.kept.keep(owner, grant, id, (Arc::clone(pin), charge));
+            table
+                .kept
+                .keep(owner, grant, id, (Arc::clone(pin), Some(charge)));
         }
         Ok(())
     }

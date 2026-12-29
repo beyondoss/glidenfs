@@ -126,29 +126,37 @@ pub(super) fn accept(
         refused: Refusals::default(),
     };
     move |stream, peer| {
-        let added = match gate.admit(&stream, peer, served.connections()) {
-            Entry::Serve(admitted) => {
-                let socket = Arc::new(Socket::new(stream, false));
-                let Admission {
-                    principal,
-                    permit,
-                    source,
-                } = admitted;
-                rpc::configure(&socket)
-                    .and_then(|()| served.add(socket, principal, Box::new((source, permit))))
-            }
-            Entry::Deny(slot, permit) => {
-                let socket = Arc::new(Socket::new(stream, true));
-                socket
-                    .configure(rpc::stream::socket::PRE_AUTH)
-                    .and_then(|()| served.deny(socket, Box::new((slot, permit))))
-            }
-            Entry::Close => return,
-        };
-        // A connection that could not be served has given back its places.
-        if let Err(e) = added {
-            report(format_args!("connection: {e}"));
+        // A panic here would leave the listener deaf: it fences the volume.
+        served.fenced("accept", || {
+            take(&gate, &served, stream, peer);
+        });
+    }
+}
+
+/// Admit one accepted connection and serve it.
+fn take(gate: &Gate, served: &rpc::Served, stream: TcpStream, peer: SocketAddr) {
+    let added = match gate.admit(&stream, peer, served.connections()) {
+        Entry::Serve(admitted) => {
+            let socket = Arc::new(Socket::new(stream, false));
+            let Admission {
+                principal,
+                permit,
+                source,
+            } = admitted;
+            rpc::configure(&socket)
+                .and_then(|()| served.add(socket, principal, Box::new((source, permit))))
         }
+        Entry::Deny(slot, permit) => {
+            let socket = Arc::new(Socket::new(stream, true));
+            socket
+                .configure(rpc::stream::socket::PRE_AUTH)
+                .and_then(|()| served.deny(socket, Box::new((slot, permit))))
+        }
+        Entry::Close => return,
+    };
+    // A connection that could not be served has given back its places.
+    if let Err(e) = added {
+        report(format_args!("connection: {e}"));
     }
 }
 

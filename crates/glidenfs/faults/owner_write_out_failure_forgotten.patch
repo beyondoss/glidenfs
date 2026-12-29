@@ -1,0 +1,13 @@
+A write-out that fails for another owner's write is forgotten, and the file's
+own sync is answered as durable.
+server: owner::durable::tests::a_write_out_that_fails_for_another_owner_still_fails_its_own_sync
+--- a/crates/glidenfs/src/owner/touched.rs
++++ b/crates/glidenfs/src/owner/touched.rs
+@@ -50,7 +50,6 @@
+             .lock()
+             .map_err(|_poisoned| io::Error::other("a written file's lock"))?;
+         if let Err(e) = glidenfs_writeout::wait(&self.file) {
+-            *lost = true;
+             return Err(e);
+         }
+         if *lost {

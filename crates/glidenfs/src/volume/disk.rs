@@ -1,6 +1,6 @@
 //! Every call that resolves a name or asks the file system for permission
-//! (design: real file owners, steps 2 and 7). `clippy.toml` bans them
-//! elsewhere in this crate. Each takes the authority it runs under
+//! (design: real file owners, steps 2 and 7). They are made through
+//! [`checked`], and `clippy.toml` bans them elsewhere. Each takes the authority it runs under
 //! ([`crate::identity`]):
 //!
 //! - [`caller`], with [`AsCaller`]: work a request's user asked for, which
@@ -14,11 +14,12 @@
 //!
 //! [`held`] has the calls on held descriptors that ask no permission. The
 //! primitives that open an existing object are private to this module.
-#![allow(clippy::disallowed_methods, reason = "this is the disk module")]
 use super::*;
+use checked as fs;
 use std::{cell::Cell, fs::File};
 
 pub(super) mod caller;
+pub(crate) mod checked;
 pub(crate) mod durable;
 pub(super) mod entry;
 pub(super) mod held;
@@ -99,10 +100,11 @@ fn proc_path(file: &File) -> String {
 /// Open the object behind a descriptor again, with `access` (1 reads, 2
 /// writes).
 fn reopen(file: &File, access: u32) -> Result<File> {
-    Ok(OpenOptions::new()
-        .read(access & 1 != 0)
-        .write(access & 2 != 0)
-        .open(proc_path(file))?)
+    Ok(fs::reopen(
+        &proc_path(file),
+        access & 1 != 0,
+        access & 2 != 0,
+    )?)
 }
 
 /// As [`reopen`], of a regular file only: a FIFO or device open can block or

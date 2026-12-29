@@ -1,6 +1,10 @@
 //! The two directories an export is served from, opened once. Everything
 //! below works from these descriptors and never from the volume root's path, so
 //! a process can serve an export whose path it cannot reach.
+//!
+//! They are opened on a volume's own opening thread, as the host's root,
+//! before that thread is anyone: no identity to name.
+#![allow(clippy::disallowed_methods, reason = "see above")]
 use crate::identity::Owned;
 use rustix::fs::{self, Mode, OFlags};
 use std::{fs::File, io, os::fd::AsFd};

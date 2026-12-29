@@ -27,6 +27,7 @@ use std::{
     io::{self, PipeWriter, Write},
     net::TcpListener,
     os::fd::OwnedFd,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Weak, mpsc},
     thread,
     time::Instant,
@@ -115,6 +116,12 @@ pub(super) struct Volumes {
     /// The handles, and data descriptors, one volume may pin.
     table: usize,
     entries: HashMap<Name, Entry>,
+    /// The threads opening or closing an instance, by its number, each with the
+    /// volume's name and what it was added with. One whose stop was given up
+    /// stays until its disk answers: its folder is not taken meanwhile.
+    running: HashMap<u64, (Name, Arc<Spec>)>,
+    /// Closes no thread could be made for yet.
+    unstarted: Vec<(Name, u64, Serving)>,
     /// Listeners `LISTEN` left.
     waiting: HashMap<Name, TcpListener>,
     /// Volumes stopped, oldest first, with the answer each had.
@@ -151,10 +158,12 @@ impl Volumes {
             machine: Machine::new(memory, plan.objects, memory / 2),
             table: plan.table,
             entries: HashMap::new(),
+            running: HashMap::new(),
+            unstarted: Vec::new(),
             waiting: HashMap::new(),
             gone: VecDeque::new(),
             mail,
-            watched: Arc::new(crate::sync::Ranked::new(
+            watched: Arc::new(crate::sync::Ranked::vital(
                 crate::sync::Rank::Leaf,
                 HashMap::new(),
             )),
@@ -308,11 +317,13 @@ impl Volumes {
             resume,
             folder,
         } = add;
-        if self.entries.values().any(|e| overlap(&e.spec.root, &root)) {
-            let e = crate::invalid("another export serves this folder");
-            return Err((Refusal::Exists, e));
-        }
+        self.not_taken(|spec| overlap(&spec.root, &root))?;
         let source = self.source(&folder, fds).map_err(invalid)?;
+        // One volume a file system: that is what keeps one volume's mounts
+        // from another's files, its key and records among them.
+        if let Some(dev) = source.dev() {
+            self.not_taken(|spec| spec.source.dev() == Some(dev))?;
+        }
         let spec = Spec {
             root,
             grant,
@@ -349,6 +360,33 @@ impl Volumes {
         Ok(())
     }
 
+    /// Refuse what `has` finds at a volume here, or at one given up on whose
+    /// thread still holds it.
+    fn not_taken(&self, has: impl Fn(&Spec) -> bool) -> Result<(), (Refusal, io::Error)> {
+        let held = self.running.iter().find(|&(instance, (name, spec))| {
+            self.entries
+                .get(name)
+                .is_none_or(|e| e.instance != *instance)
+                && has(spec)
+        });
+        if let Some((_, ((_, port), _))) = held {
+            let why = format!(
+                "export {port} has not let go of this folder: its disk has not answered its stop"
+            );
+            return Err((Refusal::Stopping, io::Error::other(why)));
+        }
+        match self.entries.iter().find(|(_, e)| has(&e.spec)) {
+            Some(((_, port), _)) => {
+                let why = format!("another export serves this folder: export {port}");
+                Err((
+                    Refusal::Exists,
+                    io::Error::new(io::ErrorKind::InvalidData, why),
+                ))
+            }
+            None => Ok(()),
+        }
+    }
+
     fn source(&self, folder: &Folder, fds: Vec<OwnedFd>) -> io::Result<Source> {
         match folder {
             Folder::Handed(settings) => {
@@ -358,12 +396,12 @@ impl Volumes {
                 let Ok([tree, private]) = <[OwnedFd; 2]>::try_from(fds) else {
                     return Err(crate::invalid("ADD takes two mounts"));
                 };
-                let served = self.entries.values().map(|e| &e.spec.source);
-                super::accept_mounts(window, &tree, &private, served)?;
+                let dev = super::accept_mounts(window, &tree, &private)?;
                 super::owned::Settings::parse(settings)?.owned(window.count())?;
                 Ok(Source::Mounts {
                     tree,
                     private,
+                    dev,
                     settings: settings.clone(),
                     window,
                 })
@@ -381,6 +419,8 @@ impl Volumes {
         };
         entry.instance = self.instances;
         let spec = Arc::clone(&entry.spec);
+        self.running
+            .insert(self.instances, (name, Arc::clone(&spec)));
         let flags = Arc::clone(&self.flags);
         let shares = self.pools.share(Arc::clone(&entry.account));
         let mail = self.mail.clone();
@@ -391,7 +431,10 @@ impl Volumes {
             .name("glidenfs-open".into())
             .spawn(move || {
                 let _label = crate::report::labelled(Some(name.1));
-                let opened = instance::open(&flags, &spec, &words, shares, restored, saved);
+                let opened = catch_unwind(AssertUnwindSafe(|| {
+                    instance::open(&flags, &spec, &words, shares, restored, saved)
+                }))
+                .unwrap_or_else(|_| Err(io::Error::other("opening the volume panicked")));
                 mail.send(Done::Opened(name, instance, opened.map(Box::new)));
             });
         if let Err(e) = started {
@@ -400,6 +443,10 @@ impl Volumes {
     }
 
     pub(super) fn done(&mut self, done: Done) {
+        // Its thread is over, whether or not anyone still waits for it.
+        if let Done::Opened(_, instance, _) | Done::Closed(_, instance, _) = &done {
+            self.running.remove(instance);
+        }
         match done {
             // A word of an instance a stop gave up on changes nothing.
             Done::Opened(name, instance, opened) if self.current(name, instance) => {
@@ -550,6 +597,9 @@ impl Volumes {
     /// Give up on each stop that has had its time: a volume whose disk does
     /// not answer holds up no other, and not the process.
     pub(super) fn expire(&mut self) {
+        for (name, instance, serving) in std::mem::take(&mut self.unstarted) {
+            self.start_close(name, instance, serving);
+        }
         let now = Instant::now();
         let overdue: Vec<Name> = self
             .entries
@@ -559,7 +609,7 @@ impl Volumes {
             .collect();
         for name in overdue {
             report(format_args!(
-                "export {}: stop overdue: what it had not written may be lost",
+                "export {}: stop overdue: what it had not written may be lost, and its folder stays held until its disk answers",
                 name.1
             ));
             self.step(name, Event::Overdue);
@@ -587,28 +637,51 @@ impl Volumes {
             ));
             return;
         };
+        self.running
+            .insert(instance, (name, Arc::clone(&entry.spec)));
+        self.start_close(name, instance, serving);
+    }
+
+    /// Close `serving` on a thread of its own, or keep it for the next turn if
+    /// none can be made: never here, where a disk would stop every volume and
+    /// a change of identity would end the process.
+    fn start_close(&mut self, name: Name, instance: u64, serving: Serving) {
         let mail = self.mail.clone();
         let port = name.1;
         #[cfg(feature = "fixture")]
-        let spec = Arc::clone(&entry.spec);
-        // Kept here so that a thread that cannot start still closes it.
+        let spec = self
+            .running
+            .get(&instance)
+            .map(|(_, spec)| Arc::clone(spec));
+        // Kept here until the thread is there to take it.
         let (give, take) = mpsc::sync_channel::<Serving>(1);
         let started = thread::Builder::new()
             .name("glidenfs-close".into())
             .spawn(move || {
                 let _label = crate::report::labelled(Some(port));
                 if let Ok(serving) = take.recv() {
-                    #[cfg(feature = "fixture")]
-                    super::fault::at_close(&spec.root);
-                    mail.send(Done::Closed(name, instance, instance::close(serving, port)));
+                    let closed = catch_unwind(AssertUnwindSafe(|| {
+                        #[cfg(feature = "fixture")]
+                        if let Some(spec) = &spec {
+                            super::fault::at_close(&spec.root);
+                        }
+                        instance::close(serving, port)
+                    }))
+                    .unwrap_or_else(|_| {
+                        report(format_args!("closing the volume panicked"));
+                        Closed {
+                            drained: false,
+                            saved: None,
+                        }
+                    });
+                    mail.send(Done::Closed(name, instance, closed));
                 }
             });
         match started {
             Ok(_) => drop(give.send(serving)),
             Err(e) => {
-                report(format_args!("export {port}: closing here: {e}"));
-                let closed = instance::close(serving, port);
-                self.mail.send(Done::Closed(name, instance, closed));
+                report(format_args!("export {port}: no thread to close it: {e}"));
+                self.unstarted.push((name, instance, serving));
             }
         }
     }
@@ -644,3 +717,6 @@ fn overlap(a: &str, b: &str) -> bool {
     let (a, b) = (std::path::Path::new(a), std::path::Path::new(b));
     a.starts_with(b) || b.starts_with(a)
 }
+
+#[cfg(test)]
+mod tests;
